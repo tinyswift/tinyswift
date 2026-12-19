@@ -16,7 +16,8 @@ let y: Character = "y"
 print(c, c == "x", c < y, y < c, [c, y])
 let firstCh: Character = word.first ?? "?"
 let lastCh: Character = word.last ?? "?"
-print(firstCh, lastCh, "".first == nil, flags.last ?? "?")
+let lastFlag: Character = flags.last ?? "?"
+print(firstCh, lastCh, "".first == nil, lastFlag)
 var chars = Array("abc")
 chars.append("d")
 print(chars, String(chars), chars.count)
