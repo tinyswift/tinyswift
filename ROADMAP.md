@@ -93,7 +93,12 @@ Status: ✅ done · 🚧 in progress · ⏳ planned
 * ✅ Tuples: labeled and unlabeled tuple types and literals, `.0` / `.label`
   access and assignment, `let (a, b) = t` destructuring, tuple returns.
 * ✅ Ternary `c ? a : b`.
-* Computed properties, custom `init`, `static` members, `typealias`.
+* ✅ Computed properties (get-only, `get`/`set`, `set(name)`), custom
+  `init` (replacing the memberwise one, `self.init(...)` delegation,
+  definite-initialization check, `let` fields set in `init`, enum inits
+  assigning `self`), `static` stored properties (lazily initialized like
+  Swift's), `static` methods and computed properties, `Self`, `typealias`,
+  implicit returns from single-expression bodies.
 * Labeled statements.
 * Integer types `Int8`…`UInt64`, `Float`, explicit conversions, `&+` wrapping
   operators, bitwise operators.

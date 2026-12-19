@@ -97,6 +97,13 @@ impl Parser {
                 self.end_of_stmt()?;
             } else if *self.peek() == Tok::Mutating {
                 return Err(Diagnostic::error(self.span(), "'mutating' is only valid on methods"));
+            } else if matches!(self.peek(), Tok::Ident(n) if n == "typealias") {
+                let start = self.bump().span;
+                let (name, name_span) = self.ident("type alias name")?;
+                self.expect(&Tok::Assign, "in type alias")?;
+                let ty = self.type_ref()?;
+                items.push(Item::TypeAlias { name, name_span, ty, span: start.to(self.prev_span()) });
+                self.end_of_stmt()?;
             } else if *self.peek() == Tok::Enum {
                 items.push(Item::Enum(self.enum_decl()?));
                 self.end_of_stmt()?;
@@ -199,19 +206,29 @@ impl Parser {
         } else {
             None
         };
-        self.expect(&Tok::LBrace, "to start enum body")?;
-        let mut cases = Vec::new();
-        let mut methods = Vec::new();
+        let body = self.type_body(true)?;
+        Ok(EnumDecl { name, name_span, raw_type, cases: body.cases, methods: body.methods, statics: body.statics })
+    }
+
+    /// Parses `{ members }` of a struct or enum.
+    fn type_body(&mut self, is_enum: bool) -> Result<TypeBody> {
+        let what = if is_enum { "enum" } else { "struct" };
+        self.expect(&Tok::LBrace, &format!("to start {what} body"))?;
+        let mut body = TypeBody::default();
         loop {
+            let is_static = matches!(self.peek(), Tok::Ident(n) if n == "static");
+            if is_static {
+                self.bump();
+            }
             match self.peek().clone() {
-                Tok::RBrace => {
+                Tok::RBrace if !is_static => {
                     self.bump();
-                    break;
+                    return Ok(body);
                 }
-                Tok::Semi => {
+                Tok::Semi if !is_static => {
                     self.bump();
                 }
-                Tok::Case => {
+                Tok::Case if is_enum && !is_static => {
                     self.bump();
                     loop {
                         let (cname, span) = self.ident("enum case name")?;
@@ -235,38 +252,219 @@ impl Parser {
                             self.expect(&Tok::RParen, "to end associated values")?;
                         }
                         let raw = if self.eat(&Tok::Assign) { Some(self.unary()?) } else { None };
-                        cases.push(EnumCaseDecl { name: cname, span, payload, raw });
+                        body.cases.push(EnumCaseDecl { name: cname, span, payload, raw });
                         if !self.eat(&Tok::Comma) {
                             break;
                         }
                     }
                     self.end_of_stmt()?;
                 }
-                Tok::Func => {
-                    methods.push(self.func(false)?);
+                Tok::Let | Tok::Var => {
+                    let start = self.span();
+                    let mutable = self.bump().tok == Tok::Var;
+                    let (fname, fspan) = self.ident("property name")?;
+                    let ty = if self.eat(&Tok::Colon) { Some(self.type_ref()?) } else { None };
+                    if *self.peek() == Tok::LBrace {
+                        // Computed property.
+                        let Some(ty) = ty else {
+                            return Err(Diagnostic::error(fspan, "computed property must have an explicit type"));
+                        };
+                        if !mutable {
+                            return Err(Diagnostic::error(start, "'let' declarations cannot be computed properties"));
+                        }
+                        self.computed(&mut body, fname, fspan, ty, is_static)?;
+                        self.end_of_stmt()?;
+                        continue;
+                    }
+                    let default = if self.eat(&Tok::Assign) { Some(self.expr()?) } else { None };
+                    if ty.is_none() && default.is_none() {
+                        return Err(Diagnostic::error(fspan, "type annotation missing in pattern"));
+                    }
+                    let span = start.to(self.prev_span());
+                    if is_static {
+                        let Some(init) = default else {
+                            return Err(Diagnostic::error(
+                                fspan,
+                                "'static var' declaration requires an initializer expression",
+                            ));
+                        };
+                        body.statics.push(StaticDecl {
+                            mutable,
+                            name: fname,
+                            name_span: fspan,
+                            ty,
+                            init,
+                            unique: String::new(),
+                            resolved: Type::Unknown,
+                        });
+                    } else if is_enum {
+                        return Err(Diagnostic::error(start, "enums must not contain stored properties"));
+                    } else {
+                        body.fields.push(FieldDecl { mutable, name: fname, ty, default, span });
+                    }
                     self.end_of_stmt()?;
                 }
-                Tok::Mutating => {
+                Tok::Func => {
+                    let mut f = self.func(false)?;
+                    if is_static {
+                        f.kind = FuncKind::Static;
+                    }
+                    body.methods.push(f);
+                    self.end_of_stmt()?;
+                }
+                Tok::Mutating if !is_static => {
                     self.bump();
                     if *self.peek() != Tok::Func {
                         return Err(Diagnostic::error(self.span(), "expected 'func' after 'mutating'"));
                     }
-                    methods.push(self.func(true)?);
+                    body.methods.push(self.func(true)?);
                     self.end_of_stmt()?;
                 }
-                Tok::Let | Tok::Var => {
-                    return Err(Diagnostic::error(self.span(), "enums must not contain stored properties"));
+                Tok::Init if !is_static => {
+                    let start = self.bump().span;
+                    if *self.peek() == Tok::Question || *self.peek() == Tok::Bang {
+                        return Err(Diagnostic::error(self.span(), "failable initializers are not supported yet"));
+                    }
+                    let params = self.params()?;
+                    let body_block = self.func_body_block()?;
+                    body.methods.push(FuncDecl {
+                        mutating: true,
+                        kind: FuncKind::Init,
+                        symbol: String::new(),
+                        name: "init".into(),
+                        name_span: start,
+                        params,
+                        ret: None,
+                        body: body_block,
+                        span: start.to(self.prev_span()),
+                    });
+                    self.end_of_stmt()?;
                 }
-                Tok::Eof => return Err(Diagnostic::error(self.span(), "expected '}' at end of enum")),
+                Tok::Eof => return Err(Diagnostic::error(self.span(), format!("expected '}}' at end of {what}"))),
                 other => {
                     return Err(Diagnostic::error(
                         self.span(),
-                        format!("expected a 'case' or method declaration in enum, found {}", other.describe()),
+                        format!("expected a declaration in {what}, found {}", other.describe()),
                     ));
                 }
             }
         }
-        Ok(EnumDecl { name, name_span, raw_type, cases, methods })
+    }
+
+    /// `var name: T { get-body }` or `{ get { } set { } }`.
+    fn computed(
+        &mut self,
+        body: &mut TypeBody,
+        name: String,
+        name_span: Span,
+        ty: TypeRef,
+        is_static: bool,
+    ) -> Result<()> {
+        let start = self.span();
+        let is_accessor = |t: &Tok| matches!(t, Tok::Ident(n) if n == "get" || n == "set");
+        if is_accessor(self.peek_at(1)) && *self.peek_at(2) == Tok::LBrace
+            || is_accessor(self.peek_at(1)) && matches!(self.peek_at(2), Tok::LParen)
+        {
+            self.bump(); // {
+            let mut getter = None;
+            let mut setter = None;
+            while *self.peek() != Tok::RBrace {
+                let (acc, acc_span) = self.ident("'get' or 'set'")?;
+                match acc.as_str() {
+                    "get" => {
+                        let b = self.func_body_block()?;
+                        getter = Some(b);
+                    }
+                    "set" => {
+                        let mut pname = "newValue".to_string();
+                        if self.eat(&Tok::LParen) {
+                            pname = self.ident("setter parameter name")?.0;
+                            self.expect(&Tok::RParen, "after setter parameter")?;
+                        }
+                        let b = self.func_body_block()?;
+                        setter = Some((pname, b, acc_span));
+                    }
+                    _ => return Err(Diagnostic::error(acc_span, "expected 'get' or 'set' accessor")),
+                }
+                self.eat(&Tok::Semi);
+            }
+            self.bump(); // }
+            let Some(g) = getter else {
+                return Err(Diagnostic::error(start, "computed property must have a getter"));
+            };
+            body.methods.push(self.accessor(
+                &name,
+                name_span,
+                Some(ty.clone()),
+                vec![],
+                g,
+                FuncKind::Getter,
+                is_static,
+                start,
+            ));
+            if let Some((pname, b, span)) = setter {
+                if is_static {
+                    return Err(Diagnostic::error(
+                        span,
+                        "static computed properties with a setter are not supported yet",
+                    ));
+                }
+                let param = Param { label: None, name: pname, ty, span };
+                body.methods.push(self.accessor(
+                    &name,
+                    name_span,
+                    None,
+                    vec![param],
+                    b,
+                    FuncKind::Setter,
+                    is_static,
+                    start,
+                ));
+            }
+        } else {
+            let g = self.func_body_block()?;
+            body.methods.push(self.accessor(&name, name_span, Some(ty), vec![], g, FuncKind::Getter, is_static, start));
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn accessor(
+        &self,
+        name: &str,
+        name_span: Span,
+        ret: Option<TypeRef>,
+        params: Vec<Param>,
+        body: Block,
+        kind: FuncKind,
+        is_static: bool,
+        start: Span,
+    ) -> FuncDecl {
+        let kind = match (kind, is_static) {
+            (FuncKind::Getter, true) => FuncKind::StaticGetter,
+            (k, _) => k,
+        };
+        FuncDecl {
+            mutating: kind == FuncKind::Setter,
+            kind,
+            symbol: String::new(),
+            name: name.to_string(),
+            name_span,
+            params,
+            ret,
+            body,
+            span: start.to(self.prev_span()),
+        }
+    }
+
+    /// A function body, with loop/switch context reset.
+    fn func_body_block(&mut self) -> Result<Block> {
+        let saved = (self.loop_depth, self.switch_depth);
+        self.loop_depth = 0;
+        self.switch_depth = 0;
+        let body = self.block();
+        (self.loop_depth, self.switch_depth) = saved;
+        body
     }
 
     fn switch_stmt(&mut self) -> Result<Stmt> {
@@ -414,66 +612,11 @@ impl Parser {
         if *self.peek() == Tok::Colon {
             return Err(Diagnostic::error(self.span(), "protocol conformances are not supported yet"));
         }
-        self.expect(&Tok::LBrace, "to start struct body")?;
-        let mut fields = Vec::new();
-        let mut methods = Vec::new();
-        loop {
-            match self.peek().clone() {
-                Tok::RBrace => {
-                    self.bump();
-                    break;
-                }
-                Tok::Semi => {
-                    self.bump();
-                }
-                Tok::Let | Tok::Var => {
-                    let start = self.span();
-                    let mutable = self.bump().tok == Tok::Var;
-                    let (fname, fspan) = self.ident("property name")?;
-                    let ty = if self.eat(&Tok::Colon) { Some(self.type_ref()?) } else { None };
-                    let default = if self.eat(&Tok::Assign) { Some(self.expr()?) } else { None };
-                    if ty.is_none() && default.is_none() {
-                        return Err(Diagnostic::error(fspan, "type annotation missing in pattern"));
-                    }
-                    if *self.peek() == Tok::LBrace {
-                        return Err(Diagnostic::error(self.span(), "computed properties are not supported yet"));
-                    }
-                    fields.push(FieldDecl { mutable, name: fname, ty, default, span: start.to(self.prev_span()) });
-                    self.end_of_stmt()?;
-                }
-                Tok::Func => {
-                    methods.push(self.func(false)?);
-                    self.end_of_stmt()?;
-                }
-                Tok::Mutating => {
-                    self.bump();
-                    if *self.peek() != Tok::Func {
-                        return Err(Diagnostic::error(self.span(), "expected 'func' after 'mutating'"));
-                    }
-                    methods.push(self.func(true)?);
-                    self.end_of_stmt()?;
-                }
-                Tok::Init => {
-                    return Err(Diagnostic::error(
-                        self.span(),
-                        "custom initializers are not supported yet; the memberwise initializer is generated automatically",
-                    ));
-                }
-                Tok::Eof => return Err(Diagnostic::error(self.span(), "expected '}' at end of struct")),
-                other => {
-                    return Err(Diagnostic::error(
-                        self.span(),
-                        format!("expected a property or method declaration in struct, found {}", other.describe()),
-                    ));
-                }
-            }
-        }
-        Ok(StructDecl { name, name_span, fields, methods })
+        let body = self.type_body(false)?;
+        Ok(StructDecl { name, name_span, fields: body.fields, methods: body.methods, statics: body.statics })
     }
 
-    fn func(&mut self, mutating: bool) -> Result<FuncDecl> {
-        let start = self.expect(&Tok::Func, "")?;
-        let (name, name_span) = self.ident("function name")?;
+    fn params(&mut self) -> Result<Vec<Param>> {
         self.expect(&Tok::LParen, "to start parameter list")?;
         let mut params = Vec::new();
         while *self.peek() != Tok::RParen {
@@ -514,14 +657,18 @@ impl Parser {
             }
         }
         self.expect(&Tok::RParen, "to end parameter list")?;
+        Ok(params)
+    }
+
+    fn func(&mut self, mutating: bool) -> Result<FuncDecl> {
+        let start = self.expect(&Tok::Func, "")?;
+        let (name, name_span) = self.ident("function name")?;
+        let params = self.params()?;
         let ret = if self.eat(&Tok::Arrow) { Some(self.type_ref()?) } else { None };
-        let saved = (self.loop_depth, self.switch_depth);
-        self.loop_depth = 0;
-        self.switch_depth = 0;
-        let body = self.block()?;
-        (self.loop_depth, self.switch_depth) = saved;
+        let body = self.func_body_block()?;
         Ok(FuncDecl {
             mutating,
+            kind: FuncKind::Normal,
             symbol: String::new(),
             name,
             name_span,
@@ -1023,6 +1170,14 @@ impl Parser {
         }
         Ok(args)
     }
+}
+
+#[derive(Default)]
+struct TypeBody {
+    fields: Vec<FieldDecl>,
+    cases: Vec<EnumCaseDecl>,
+    methods: Vec<FuncDecl>,
+    statics: Vec<StaticDecl>,
 }
 
 const PREC_OR: u8 = 1;
