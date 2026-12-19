@@ -300,7 +300,13 @@ Status: ✅ done · 🚧 in progress · ⏳ planned
   written in Swift in the runtime. Literals, subscripts (with `default:`),
   `removeValue`, `updateValue`, `keys`, `values`, iteration, `==` and
   printing. Struct and enum keys hash through their fields.
-* tinyIR, next: `Character` properties and number parsing, class inheritance and `weak`, local
+* ✅ tinyIR `Character` properties (`isLetter`, `isNumber`, `isWhitespace`,
+  `asciiValue`, `wholeNumberValue`, ...) from the Unicode property table,
+  `Character(s)`, and parsing numbers from strings (`Int("42")`,
+  `Double("2.5")`). Double parsing is correctly rounded: an exact fast
+  path, then big-integer arithmetic in the Swift runtime (checked against
+  `strtod` on random and halfway inputs).
+* tinyIR, next: class inheritance and `weak`, local
   functions and existentials, then ARC optimization (retain/release
   pairing and elimination) and inlining.
 

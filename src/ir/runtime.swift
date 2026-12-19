@@ -3,7 +3,7 @@
 // interpreter or as WebAssembly.
 //
 // It may use the memory intrinsics `_tsLoad8/32/64`, `_tsStore8/32/64`,
-// `_tsWrite(address, count)`, `_tsDoubleBits`/`_tsFloatBits` and
+// `_tsWrite(address, count)`, `_tsDoubleBits`/`_tsFloatBits`/`_tsDoubleFromBits` and
 // `_tsMemorySize()`/`_tsMemoryGrow(pages)`, but no global variables.
 // Memory from 8192 to 32768 is its scratch space; the heap starts at 65536.
 //
@@ -121,6 +121,23 @@ func _bnAdd(_ dst: Int, _ a: Int, _ b: Int) {
         _bnSetLen(dst, n + 1)
     } else {
         _bnSetLen(dst, n)
+    }
+}
+
+/// b += v, for v < 2^32.
+func _bnAddSmall(_ b: Int, _ v: UInt64) {
+    var carry = v
+    var i = 0
+    let n = _bnLen(b)
+    while carry != 0 && i < n {
+        let x = _bnGet(b, i) + carry
+        _bnPut(b, i, x & 0xFFFF_FFFF)
+        carry = x >> 32
+        i += 1
+    }
+    if carry != 0 {
+        _bnPut(b, n, carry)
+        _bnSetLen(b, n + 1)
     }
 }
 
@@ -625,11 +642,17 @@ func _gcb(_ cp: Int) -> Int {
     if cp >= 0xAC00 && cp <= 0xD7A3 {
         return (cp - 0xAC00) % 28 == 0 ? 12 : 13
     }
+    return _rangeLookup(_gcbTable(), cp)
+}
+
+/// The value of the range holding `cp` in a range table laid out like
+/// the grapheme table, or 0.
+func _rangeLookup(_ table: Int, _ cp: Int) -> Int {
     var lo = 0
-    var hi = Int(_tsLoad64(_gcbTable())) - 1
+    var hi = Int(_tsLoad64(table)) - 1
     while lo <= hi {
         let mid = (lo + hi) / 2
-        let w = Int(_tsLoad64(_gcbTable() + 8 + mid * 8))
+        let w = Int(_tsLoad64(table + 8 + mid * 8))
         let first = w & 0x1F_FFFF
         let last = (w >> 21) & 0x1F_FFFF
         if last < cp {
@@ -862,4 +885,385 @@ func _tsStrHash(_ s: Int) -> Int {
 /// Folds hash `x` into `h` (for structs, field by field).
 func _tsHashCombine(_ h: Int, _ x: Int) -> Int {
     _tsMix(h &* 31 &+ x)
+}
+
+// ---- Character properties and number parsing ----------------------------------
+
+/// The character property table (`rt::props_table`) is at 65536, below the
+/// heap, in programs that use it. Same layout as the grapheme table.
+func _propsTable() -> Int { 65536 }
+
+/// Properties of Character `c` (from its first scalar): 1 letter, 2 number,
+/// 4 uppercase, 8 lowercase, 16 punctuation, 32 whitespace, 64 newline.
+func _tsCharProps(_ c: Int) -> Int {
+    let base = c + 32
+    let (cp, _) = _utf8Next(base, base + _tsStrCount(c))
+    var p = 0
+    if (cp >= 0x09 && cp <= 0x0D) || cp == 0x20 || cp == 0x85 || cp == 0xA0 || cp == 0x1680
+        || (cp >= 0x2000 && cp <= 0x200A) || cp == 0x2028 || cp == 0x2029 || cp == 0x202F
+        || cp == 0x205F || cp == 0x3000 {
+        p = 32
+    }
+    if (cp >= 10 && cp <= 13) || cp == 0x85 || cp == 0x2028 || cp == 0x2029 {
+        p |= 64
+    }
+    if cp >= 0x80 {
+        return p | _rangeLookup(_propsTable(), cp)
+    }
+    let lower = cp | 32
+    if lower >= 97 && lower <= 122 {
+        return cp <= 90 ? 1 | 4 : 1 | 8
+    }
+    if cp >= 48 && cp <= 57 {
+        return 2
+    }
+    if (cp >= 0x21 && cp <= 0x2F && cp != 36 && cp != 43) || (cp >= 0x3A && cp <= 0x40 && cp != 60 && cp != 61 && cp != 62)
+        || (cp >= 0x5B && cp <= 0x60 && cp != 94 && cp != 96) || cp == 123 || cp == 125 {
+        return 16
+    }
+    return p
+}
+
+/// The ASCII value of Character `c` (a CR LF pair counts as 10), or -1.
+func _tsCharAscii(_ c: Int) -> Int {
+    let n = _tsStrCount(c)
+    let b = Int(_tsLoad8(c + 32))
+    if n == 1 && b < 0x80 {
+        return b
+    }
+    if n == 2 && b == 13 {
+        return 10
+    }
+    return -1
+}
+
+/// Parses all of `s` as a decimal integer in `lo...hi`: whether it is
+/// one, and its value.
+func _tsParseInt(_ s: Int, _ lo: Int, _ hi: Int) -> (Bool, Int) {
+    let n = _tsStrCount(s)
+    var i = 0
+    var neg = false
+    if n > 0 {
+        let c = _tsLoad8(s + 32)
+        if c == 43 || c == 45 {
+            neg = c == 45
+            i = 1
+        }
+    }
+    if i == n {
+        return (false, 0)
+    }
+    // Accumulate negatively, so that Int.min fits.
+    var v = 0
+    while i < n {
+        let d = Int(_tsLoad8(s + 32 + i)) - 48
+        if d < 0 || d > 9 {
+            return (false, 0)
+        }
+        if v < (Int.min + d) / 10 {
+            return (false, 0)
+        }
+        v = v * 10 - d
+        i += 1
+    }
+    if !neg {
+        if v == Int.min {
+            return (false, 0)
+        }
+        v = -v
+    }
+    if v < lo || v > hi {
+        return (false, 0)
+    }
+    return (true, v)
+}
+
+/// Parses all of `s` as an unsigned decimal integer no larger than `hi`
+/// (compared as unsigned).
+func _tsParseUInt(_ s: Int, _ hi: UInt64) -> (Bool, UInt64) {
+    let n = _tsStrCount(s)
+    var i = 0
+    if n > 0 && _tsLoad8(s + 32) == 43 {
+        i = 1
+    }
+    if i == n {
+        return (false, 0)
+    }
+    var v: UInt64 = 0
+    while i < n {
+        let d = Int(_tsLoad8(s + 32 + i)) - 48
+        if d < 0 || d > 9 {
+            return (false, 0)
+        }
+        let dd = UInt64(d)
+        if v > (UInt64.max - dd) / 10 {
+            return (false, 0)
+        }
+        v = v * 10 + dd
+        i += 1
+    }
+    if v > hi {
+        return (false, 0)
+    }
+    return (true, v)
+}
+
+/// Positive infinity.
+func _inf() -> Double {
+    let zero = 0.0
+    return 1.0 / zero
+}
+
+/// `10^e` for `0 <= e <= 22` (exact).
+func _pow10(_ e: Int) -> Double {
+    var r = 1.0
+    var k = 0
+    while k < e {
+        r *= 10.0
+        k += 1
+    }
+    return r
+}
+
+/// The number of significant bits of big integer `b`.
+func _bnBitLen(_ b: Int) -> Int {
+    var n = _bnLen(b)
+    while n > 1 && _bnGet(b, n - 1) == 0 {
+        n -= 1
+    }
+    var top = _bnGet(b, n - 1)
+    var bits = 32 * (n - 1)
+    while top != 0 {
+        bits += 1
+        top >>= 1
+    }
+    return bits
+}
+
+/// Bit `i` of big integer `b`.
+func _bnBit(_ b: Int, _ i: Int) -> UInt64 {
+    let limb = i / 32
+    if limb >= _bnLen(b) {
+        return 0
+    }
+    return (_bnGet(b, limb) >> UInt64(i % 32)) & 1
+}
+
+/// Divides by 2, dropping the low bit.
+func _bnShr1(_ b: Int) {
+    let n = _bnLen(b)
+    for i in 0..<n {
+        let hi: UInt64 = i + 1 < n ? (_bnGet(b, i + 1) & 1) << 31 : 0
+        _bnPut(b, i, (_bnGet(b, i) >> 1) | hi)
+    }
+    if n > 1 && _bnGet(b, n - 1) == 0 {
+        _bnSetLen(b, n - 1)
+    }
+}
+
+/// The double nearest to q × 2^e (q != 0), rounding ties to even; `sticky`
+/// says that the exact value is a little more than that.
+func _makeDouble(_ q0: UInt64, _ e: Int, _ sticky: Bool) -> Double {
+    var q = q0
+    var b = e
+    while q < UInt64(1) << 63 {
+        q <<= 1
+        b -= 1
+    }
+    var e2 = b + 63
+    if e2 > 1023 {
+        return _inf()
+    }
+    var keep = 53
+    if e2 < -1022 {
+        keep = 53 - (-1022 - e2)
+    }
+    if keep < 0 {
+        return 0
+    }
+    let drop = 64 - keep
+    var mant: UInt64 = drop == 64 ? 0 : q >> UInt64(drop)
+    let rem: UInt64 = drop == 64 ? q : q & ((UInt64(1) << UInt64(drop)) - 1)
+    let half = UInt64(1) << UInt64(drop - 1)
+    if rem > half || (rem == half && (sticky || mant & 1 == 1)) {
+        mant += 1
+    }
+    if keep < 53 {
+        // Subnormal (or rounded up to the smallest normal number).
+        return _tsDoubleFromBits(mant)
+    }
+    if mant == UInt64(1) << 53 {
+        mant >>= 1
+        e2 += 1
+        if e2 > 1023 {
+            return _inf()
+        }
+    }
+    return _tsDoubleFromBits(UInt64(e2 + 1023) << 52 | (mant & ((UInt64(1) << 52) - 1)))
+}
+
+/// The double nearest to R × 10^e, for the big integer R in `_bnR()`.
+func _bigToDouble(_ e: Int, _ sticky0: Bool) -> Double {
+    let r = _bnR()
+    var sticky = sticky0
+    if e >= 0 {
+        _bnMulPow10(r, e)
+        let bits = _bnBitLen(r)
+        if bits <= 64 {
+            let hi: UInt64 = _bnLen(r) > 1 ? _bnGet(r, 1) << 32 : 0
+            return _makeDouble(_bnGet(r, 0) | hi, 0, sticky)
+        }
+        var q: UInt64 = 0
+        var i = bits - 1
+        while i >= bits - 64 {
+            q = q << 1 | _bnBit(r, i)
+            i -= 1
+        }
+        while i >= 0 && !sticky {
+            sticky = _bnBit(r, i) != 0
+            i -= 1
+        }
+        return _makeDouble(q, bits - 64, sticky)
+    }
+    // R / 10^-e: scale R so that the quotient has 63 or 64 bits, then
+    // divide bit by bit.
+    let d = _bnS()
+    _bnSet(d, 1)
+    _bnMulPow10(d, -e)
+    let k = _bnBitLen(d) - _bnBitLen(r) + 63
+    if k > 0 {
+        _bnShl(r, k)
+    } else if k < 0 {
+        _bnShl(d, -k)
+    }
+    let t = _bnT()
+    _bnCopy(t, d)
+    _bnShl(t, 63)
+    var q: UInt64 = 0
+    for _ in 0..<64 {
+        q <<= 1
+        if _bnCmp(r, t) >= 0 {
+            _bnSub(r, t)
+            q |= 1
+        }
+        _bnShr1(t)
+    }
+    if _bnBitLen(r) != 0 {
+        sticky = true
+    }
+    return _makeDouble(q, -k, sticky)
+}
+
+/// Whether the `n` bytes at `p` spell `word` (its bytes packed little
+/// endian, lowercase), ignoring ASCII case.
+func _wordIs(_ p: Int, _ n: Int, _ word: Int, _ len: Int) -> Bool {
+    if n != len {
+        return false
+    }
+    var i = 0
+    while i < n {
+        if (Int(_tsLoad8(p + i)) | 32) != (word >> (8 * i)) & 0xFF {
+            return false
+        }
+        i += 1
+    }
+    return true
+}
+
+/// Parses all of `s` as a decimal floating-point number (`1`, `-2.5`,
+/// `1e10`, `.5`, `inf`, `nan`). Correctly rounded, using big integers beyond the exact fast path.
+func _tsParseDouble(_ s: Int) -> (Bool, Double) {
+    let n = _tsStrCount(s)
+    let p = s + 32
+    var i = 0
+    var neg = false
+    if n > 0 && (_tsLoad8(p) == 43 || _tsLoad8(p) == 45) {
+        neg = _tsLoad8(p) == 45
+        i = 1
+    }
+    if _wordIs(p + i, n - i, 0x666e69, 3) || _wordIs(p + i, n - i, 0x7974696e69666e69, 8) {
+        return (true, neg ? -_inf() : _inf())
+    }
+    if _wordIs(p + i, n - i, 0x6e616e, 3) {
+        return (true, _inf() - _inf())
+    }
+    // The significant digits (at most 120 of them) go into a big
+    // integer; the value is that times 10^exp, plus a bit if `sticky`.
+    _bnSet(_bnR(), 0)
+    var digits = 0
+    var exp = 0
+    var seen = false
+    var dot = false
+    var sticky = false
+    while i < n {
+        let c = Int(_tsLoad8(p + i))
+        if c == 46 && !dot {
+            dot = true
+        } else if c >= 48 && c <= 57 {
+            seen = true
+            if digits < 120 {
+                if digits > 0 || c != 48 {
+                    digits += 1
+                    _bnMulSmall(_bnR(), 10)
+                    _bnAddSmall(_bnR(), UInt64(c - 48))
+                }
+                if dot {
+                    exp -= 1
+                }
+            } else {
+                if c != 48 {
+                    sticky = true
+                }
+                if !dot {
+                    exp += 1
+                }
+            }
+        } else {
+            break
+        }
+        i += 1
+    }
+    if !seen {
+        return (false, 0)
+    }
+    if i < n && (Int(_tsLoad8(p + i)) | 32) == 101 {
+        i += 1
+        var eneg = false
+        if i < n && (_tsLoad8(p + i) == 43 || _tsLoad8(p + i) == 45) {
+            eneg = _tsLoad8(p + i) == 45
+            i += 1
+        }
+        if i == n {
+            return (false, 0)
+        }
+        var e = 0
+        while i < n {
+            let d = Int(_tsLoad8(p + i)) - 48
+            if d < 0 || d > 9 {
+                return (false, 0)
+            }
+            if e < 100000 {
+                e = e * 10 + d
+            }
+            i += 1
+        }
+        exp += eneg ? -e : e
+    }
+    if i != n {
+        return (false, 0)
+    }
+    var v = 0.0
+    if digits == 0 || digits - 1 + exp < -325 {
+        v = 0
+    } else if digits - 1 + exp > 309 {
+        v = _inf()
+    } else if digits <= 15 && exp >= -22 && exp <= 22 && !sticky {
+        // Exact digits and power of ten: one correctly rounded operation.
+        let hi: UInt64 = _bnLen(_bnR()) > 1 ? _bnGet(_bnR(), 1) << 32 : 0
+        let m = Double(_bnGet(_bnR(), 0) | hi)
+        v = exp >= 0 ? m * _pow10(exp) : m / _pow10(-exp)
+    } else {
+        v = _bigToDouble(exp, sticky)
+    }
+    return (true, neg ? -v : v)
 }

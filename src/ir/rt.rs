@@ -66,7 +66,10 @@ pub const GRAPHEME_TABLE: u32 = 16384;
 /// The Grapheme_Cluster_Break table as the runtime reads it: the number of
 /// ranges, then a word per range.
 pub fn grapheme_table() -> Vec<u8> {
-    let t = crate::unicode_tables::GRAPHEME_BREAK;
+    range_table(crate::unicode_tables::GRAPHEME_BREAK)
+}
+
+fn range_table(t: &[(u32, u32, u8)]) -> Vec<u8> {
     let mut out = (t.len() as u64).to_le_bytes().to_vec();
     for &(lo, hi, v) in t {
         let w = lo as u64 | (hi as u64) << 21 | (v as u64) << 42;
@@ -75,14 +78,39 @@ pub fn grapheme_table() -> Vec<u8> {
     out
 }
 
-/// Whether `m` (not counting the runtime library) segments text into
-/// grapheme clusters, and so needs the table.
-pub fn uses_graphemes(m: &Module) -> bool {
+/// Where the character property table goes, in programs that use it:
+/// at the start of the heap, which then begins after it.
+pub const PROPS_TABLE: u32 = HEAP_START;
+
+/// Where the allocator keeps the top of the heap (`_heapTop()`).
+pub const HEAP_TOP: u32 = 12288;
+
+/// The character property table (`isLetter` and so on), laid out like
+/// the grapheme table.
+pub fn props_table() -> Vec<u8> {
+    range_table(crate::unicode_tables::CHAR_PROPS)
+}
+
+/// The data that `m` needs besides its string literals: (address, bytes)
+/// pairs for the Unicode tables it reads and the initial heap top.
+pub fn tables(m: &Module) -> Vec<(u32, Vec<u8>)> {
+    let mut out = Vec::new();
+    if uses(m, &["rt:_tsGraphemeEnd", "rt:_tsCharCount", "rt:_tsLastGrapheme", "rt:_tsNextPiece"]) {
+        out.push((GRAPHEME_TABLE, grapheme_table()));
+    }
+    if uses(m, &["rt:_tsCharProps"]) {
+        let t = props_table();
+        let top = (PROPS_TABLE as u64 + t.len() as u64).next_multiple_of(16);
+        out.push((PROPS_TABLE, t));
+        out.push((HEAP_TOP, top.to_le_bytes().to_vec()));
+    }
+    out
+}
+
+/// Whether `m` (not counting the runtime library) calls any of `names`.
+fn uses(m: &Module, names: &[&str]) -> bool {
     m.funcs.iter().filter(|f| !f.name.starts_with("rt:")).any(|f| {
-        f.blocks.iter().flat_map(|b| &b.insts).any(|i| {
-            matches!(&i.op, Op::Call(c, _) if matches!(c.as_str(),
-                "rt:_tsGraphemeEnd" | "rt:_tsCharCount" | "rt:_tsLastGrapheme" | "rt:_tsNextPiece"))
-        })
+        f.blocks.iter().flat_map(|b| &b.insts).any(|i| matches!(&i.op, Op::Call(c, _) if names.contains(&c.as_str())))
     })
 }
 

@@ -1845,7 +1845,8 @@ impl<'a> Gen<'a> {
                 let first = format!("((unsigned char){b}->data[0])");
                 let ascii = format!("({b}->len == 1)");
                 match name.as_str() {
-                    "isASCII" => format!("({ascii} && {first} < 0x80)"),
+                    // A CR LF pair counts as ASCII, like its `asciiValue`.
+                    "isASCII" => format!("(({ascii} && {first} < 0x80) || ({b}->len == 2 && {first} == 13))"),
                     "asciiValue" => {
                         let ascii_or_crlf =
                             format!("(({ascii} && {first} < 0x80) || ({b}->len == 2 && {first} == 13))");

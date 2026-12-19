@@ -36,9 +36,10 @@ pub fn run(m: &Module, out: &mut String) -> Result<u64, Trap> {
     let base = super::rt::STATIC_BASE as usize;
     it.memory[base..base + blob.len()].copy_from_slice(&blob);
     it.strings = strings;
-    let table = super::rt::grapheme_table();
-    let at = super::rt::GRAPHEME_TABLE as usize;
-    it.memory[at..at + table.len()].copy_from_slice(&table);
+    for (at, bytes) in super::rt::tables(m) {
+        let at = at as usize;
+        it.memory[at..at + bytes.len()].copy_from_slice(&bytes);
+    }
     for (g, t) in &m.globals {
         it.globals.insert(g.clone(), zero(*t));
     }
@@ -462,6 +463,7 @@ impl Interp<'_> {
                         }
                     }
                     Op::Bitcast(v) => match types[v.0 as usize] {
+                        _ if inst.results[0].1 == Type::Double => Val::Float(f64::from_bits(int(get(v)) as u64)),
                         Type::Float => Val::Int((float(get(v)) as f32).to_bits() as i128),
                         _ => Val::Int(float(get(v)).to_bits() as i128),
                     },
