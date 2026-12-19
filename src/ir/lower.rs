@@ -34,6 +34,8 @@ use crate::diag::{Diagnostic, Span};
 use crate::sema::{Checked, FuncSig};
 use std::collections::{HashMap, HashSet};
 
+mod array;
+
 type Result<T> = std::result::Result<T, Diagnostic>;
 
 fn unsupported(span: Span, what: &str) -> Diagnostic {
@@ -45,8 +47,9 @@ fn scalar(t: Type) -> bool {
     t.is_numeric() || t == Type::Bool
 }
 
+/// Whether values of type `t` are counted references to heap objects.
 fn is_ref(t: Type) -> bool {
-    matches!(t, Type::Class(_))
+    matches!(t, Type::Class(_) | Type::Array(_))
 }
 
 /// Where the first stored property of a class instance is, after the
@@ -66,6 +69,9 @@ struct Ctx<'a> {
     globals: HashMap<String, Type>,
     /// Default values of each struct's stored properties.
     defaults: HashMap<StructId, Vec<Option<&'a Expr>>>,
+    /// The element types of the arrays the program creates; `[T]` objects
+    /// have the kind `structs.len()` plus `T`'s index here.
+    arrays: std::cell::RefCell<Vec<Type>>,
 }
 
 impl<'a> Ctx<'a> {
@@ -193,7 +199,13 @@ impl<'a> Ctx<'a> {
 /// subset tinyIR covers so far. `module` is the Swift module name, which
 /// appears when nested values are printed.
 pub fn lower(checked: &Checked, module: &str) -> Result<Module> {
-    let mut cx = Ctx { checked, module: module.to_string(), globals: HashMap::new(), defaults: HashMap::new() };
+    let mut cx = Ctx {
+        checked,
+        module: module.to_string(),
+        globals: HashMap::new(),
+        defaults: HashMap::new(),
+        arrays: Default::default(),
+    };
     let mut m = Module::default();
     for (g, t) in &checked.globals {
         let leaves =
@@ -243,7 +255,6 @@ pub fn lower(checked: &Checked, module: &str) -> Result<Module> {
     for f in funcs {
         m.funcs.push(lower_func(&cx, f)?);
     }
-    m.funcs.extend(arc_functions(&cx));
     let mut b = FnBuilder::new(&cx, "main".into(), vec![], vec![]);
     b.push_scope();
     for s in top {
@@ -252,6 +263,8 @@ pub fn lower(checked: &Checked, module: &str) -> Result<Module> {
     b.pop_scope()?;
     b.terminate(Terminator::Return(vec![]));
     m.funcs.push(b.finish());
+    // Last: lowering registers the array kinds these functions cover.
+    m.funcs.extend(arc_functions(&cx));
     Ok(m)
 }
 
@@ -262,9 +275,12 @@ pub fn lower(checked: &Checked, module: &str) -> Result<Module> {
 fn arc_functions(cx: &Ctx) -> Vec<Function> {
     let classes: Vec<StructId> =
         (0..cx.checked.structs.len() as u32).map(StructId).filter(|id| cx.info(*id).is_class).collect();
-    if classes.is_empty() {
+    let arrays = cx.arrays.borrow().len() as u32;
+    if classes.is_empty() && arrays == 0 {
         return Vec::new();
     }
+    let first_array = cx.checked.structs.len() as u32;
+    let kinds: Vec<u32> = classes.iter().map(|c| c.0).chain(first_array..first_array + arrays).collect();
     let mut out = Vec::new();
 
     let mut b = FnBuilder::new(cx, RETAIN.into(), vec![Type::Int], vec![]);
@@ -293,13 +309,13 @@ fn arc_functions(cx: &Ctx) -> Vec<Function> {
     let dying = b.int(DYING);
     b.emit_void(Op::Store(p, dying, 0));
     let class = b.emit(Type::Int, Op::Load(p, 8));
-    for id in &classes {
-        let k = b.int(id.0 as i128);
+    for kind in &kinds {
+        let k = b.int(*kind as i128);
         let is = b.emit(Type::Bool, Op::Binary(BinOp::Eq, class, k));
         let (yes, no) = (b.new_block(), b.new_block());
         b.branch(is, yes, no);
         b.enter(yes);
-        b.emit_call(&destroy_name(*id), vec![p], &[]);
+        b.emit_call(&destroy_name(*kind), vec![p], &[]);
         b.terminate(Terminator::Return(vec![]));
         b.enter(no);
     }
@@ -308,7 +324,7 @@ fn arc_functions(cx: &Ctx) -> Vec<Function> {
 
     for id in classes {
         let t = Type::Class(id);
-        let mut b = FnBuilder::new(cx, destroy_name(id), vec![t], vec![]);
+        let mut b = FnBuilder::new(cx, destroy_name(id.0), vec![t], vec![]);
         let p = b.f.blocks[0].params[0].0;
         let deinit =
             cx.checked.funcs.values().find(|f| f.kind == FuncKind::Deinit && f.owner.is_some_and(|o| o.0 == id));
@@ -326,6 +342,7 @@ fn arc_functions(cx: &Ctx) -> Vec<Function> {
         b.terminate(Terminator::Return(vec![]));
         out.push(b.finish());
     }
+    out.extend(array::functions(cx));
     out
 }
 
@@ -335,8 +352,10 @@ const RELEASE: &str = "$release";
 const ALLOC: &str = "rt:_tsAlloc";
 const FREE: &str = "rt:_tsFree";
 
-fn destroy_name(id: StructId) -> String {
-    format!("$destroy{}", id.0)
+/// The function that destroys objects of this kind (a class id, or an
+/// array kind).
+fn destroy_name(kind: u32) -> String {
+    format!("$destroy{kind}")
 }
 
 /// The name of leaf `i` of variable `name` (just the name for scalars).
@@ -437,8 +456,19 @@ struct Place {
 #[derive(Clone)]
 enum Root {
     Var(String),
-    /// An object, kept alive (+1) until `end_place`.
-    Obj(Value),
+    /// Memory: leaf `i` is at `addr + header + 8 * i`. `keep` is an object
+    /// kept alive (+1) until `end_place`.
+    Mem {
+        addr: Value,
+        header: u32,
+        keep: Option<Value>,
+    },
+}
+
+impl Root {
+    fn obj(obj: Value) -> Root {
+        Root::Mem { addr: obj, header: OBJ_HEADER, keep: Some(obj) }
+    }
 }
 
 impl Place {
@@ -794,7 +824,7 @@ impl<'a> FnBuilder<'a> {
         let class = self.int(id.0 as i128);
         self.emit_void(Op::Store(obj, class, 8));
         let tys = self.cx.leaves(Type::Struct(id)).unwrap_or_default();
-        self.write_place(&Place { root: Root::Obj(obj), offset: 0, tys }, fields);
+        self.write_place(&Place { root: Root::obj(obj), offset: 0, tys }, fields);
         obj
     }
 
@@ -851,7 +881,7 @@ impl<'a> FnBuilder<'a> {
                 let off = self.cx.field_offset(id, idx);
                 if let Type::Class(_) = base.ty {
                     let obj = self.one(base)?;
-                    return Ok(Place { root: Root::Obj(obj), offset: off, tys });
+                    return Ok(Place { root: Root::obj(obj), offset: off, tys });
                 }
                 let p = self.place(base)?;
                 Ok(Place { root: p.root, offset: p.offset + off, tys })
@@ -860,6 +890,9 @@ impl<'a> FnBuilder<'a> {
                 let p = self.place(base)?;
                 let off = self.cx.tuple_offset(base.ty, *i);
                 Ok(Place { root: p.root, offset: p.offset + off, tys })
+            }
+            ExprKind::Subscript(base, index) if matches!(base.ty, Type::Array(_)) => {
+                self.element_place(base, index, tys)
             }
             _ => Err(unsupported(e.span, "assignment to this kind of target")),
         }
@@ -872,12 +905,12 @@ impl<'a> FnBuilder<'a> {
                 let all = self.read_var(var);
                 all[p.offset..p.offset + p.len()].to_vec()
             }
-            Root::Obj(obj) => {
-                let obj = *obj;
+            Root::Mem { addr, header, .. } => {
+                let (addr, header) = (*addr, *header);
                 p.tys
                     .iter()
                     .enumerate()
-                    .map(|(i, t)| self.emit(*t, Op::Load(obj, OBJ_HEADER + 8 * (p.offset + i) as u32)))
+                    .map(|(i, t)| self.emit(*t, Op::Load(addr, header + 8 * (p.offset + i) as u32)))
                     .collect()
             }
         }
@@ -898,10 +931,10 @@ impl<'a> FnBuilder<'a> {
                 all.splice(p.offset..p.offset + p.len(), vals);
                 self.write_var(&var, all);
             }
-            Root::Obj(obj) => {
-                let obj = *obj;
+            Root::Mem { addr, header, .. } => {
+                let (addr, header) = (*addr, *header);
                 for (i, v) in vals.into_iter().enumerate() {
-                    self.emit_void(Op::Store(obj, v, OBJ_HEADER + 8 * (p.offset + i) as u32));
+                    self.emit_void(Op::Store(addr, v, header + 8 * (p.offset + i) as u32));
                 }
             }
         }
@@ -915,7 +948,7 @@ impl<'a> FnBuilder<'a> {
     }
 
     fn end_place(&mut self, p: &Place) {
-        if let Root::Obj(obj) = p.root {
+        if let Root::Mem { keep: Some(obj), .. } = p.root {
             self.release(&[obj]);
         }
     }
@@ -1169,7 +1202,10 @@ impl<'a> FnBuilder<'a> {
             }
             StmtKind::Defer(b) => self.defers.last_mut().expect("open scope").push(b),
             StmtKind::Switch { subject, cases } => self.switch(subject, cases)?,
-            StmtKind::ForEach { .. } => return Err(unsupported(s.span, "'for-in' over collections")),
+            StmtKind::ForEach { vars, tuple, seq, body, elem } if matches!(seq.ty, Type::Array(_)) => {
+                self.for_each(vars, *tuple, seq, body, *elem)?
+            }
+            StmtKind::ForEach { .. } => return Err(unsupported(s.span, "'for-in' over this kind of sequence")),
             StmtKind::LocalFunc(f) => return Err(unsupported(f.name_span, "local functions")),
         }
         Ok(())
@@ -1576,6 +1612,7 @@ impl<'a> FnBuilder<'a> {
                 self.enter(end);
             }
             Type::Void => self.text("()"),
+            Type::Array(_) => self.print_array(t, v[0], span)?,
             _ => return Err(unsupported(span, &format!("printing values of type '{t}'"))),
         }
         Ok(())
@@ -1680,6 +1717,9 @@ impl<'a> FnBuilder<'a> {
                 ps
             }
             ExprKind::Call { .. } => self.call(e)?,
+            ExprKind::ArrayLit(elems) => self.array_literal(e.ty, elems)?,
+            ExprKind::Subscript(base, index) if matches!(base.ty, Type::Array(_)) => self.subscript(base, index)?,
+            ExprKind::Member(base, name, _) if matches!(base.ty, Type::Array(_)) => self.array_member(e, base, name)?,
             ExprKind::Member(..) | ExprKind::TupleField(..) if self.is_place(e) => {
                 // Straight from storage, copying only this part.
                 let p = self.place(e)?;
@@ -1823,6 +1863,7 @@ impl<'a> FnBuilder<'a> {
         }
         match t {
             Type::Enum(_) => Ok(self.emit(Type::Bool, Op::Binary(BinOp::Eq, a[0], b[0]))),
+            Type::Array(_) => self.arrays_equal(t, a[0], b[0], span),
             Type::Tuple(_) | Type::Optional(_) => {
                 // Component by component, stopping at the first difference;
                 // for optionals, payloads only matter when both have one.
@@ -1957,6 +1998,7 @@ impl<'a> FnBuilder<'a> {
                 Ok(self.enum_value(*id, *idx, payload))
             }
             CallTarget::RawInit(id) => self.raw_init(e, *id, &args[0].value),
+            CallTarget::Builtin(name) if name.starts_with("Array.") => self.array_call(e, name, callee, args),
             CallTarget::Builtin(name) => self.builtin(e, name, args).map(|v| v.into_iter().collect()),
             _ => Err(unsupported(e.span, "this kind of call")),
         }

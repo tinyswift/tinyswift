@@ -797,7 +797,7 @@ impl<'a> FnGen<'a> {
     fn binary(&mut self, bop: BinOp, a: Value, b: Value) -> Result<(), String> {
         // Class references compare as addresses.
         let t = match self.ty(a) {
-            Type::Class(_) => Type::UInt64,
+            Type::Class(_) | Type::Array(_) => Type::UInt64,
             t => t,
         };
         let (la, lb) = (self.local[a.0 as usize], self.local[b.0 as usize]);
