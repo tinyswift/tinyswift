@@ -102,6 +102,7 @@ pub fn check(mut program: Program) -> Result<Checked> {
         counter: 0,
         ret_ty: None,
         self_ctx: None,
+        opt_depth: 0,
         globals: Vec::new(),
         all_sigs: HashMap::new(),
     };
@@ -210,9 +211,10 @@ pub fn check(mut program: Program) -> Result<Checked> {
                 if let Some(d) = &mut f.default {
                     let want = cx.structs[id.0 as usize].fields[i].ty;
                     let hint = if want == Type::Unknown { None } else { Some(want) };
-                    let t = cx.expr(d, hint)?;
-                    if want != Type::Unknown && t != want {
-                        return Err(mismatch(d.span, t, want));
+                    let mut t = cx.expr(d, hint)?;
+                    if want != Type::Unknown {
+                        cx.convert(d, want)?;
+                        t = want;
                     }
                     if t == Type::Void || is_interpolated(d) {
                         return Err(Diagnostic::error(d.span, "invalid default value for a stored property"));
@@ -279,12 +281,25 @@ struct Checker {
     ret_ty: Option<Type>,
     /// Inside a method: its struct and whether it is `mutating`.
     self_ctx: Option<(StructId, bool)>,
+    /// Nesting depth of optional chains (`a?.b`).
+    opt_depth: usize,
     globals: Vec<(String, Type)>,
 }
 
 impl Checker {
     fn resolve_type(&self, t: &TypeRef) -> Result<Type> {
-        Ok(match t.name.as_str() {
+        let name = match &t.kind {
+            TypeRefKind::Name(n) => n,
+            TypeRefKind::Optional(inner) => return Ok(Type::optional(self.resolve_value_type(inner)?)),
+            TypeRefKind::Tuple(elems) => {
+                let mut out = Vec::new();
+                for (l, et) in elems {
+                    out.push((l.clone(), self.resolve_value_type(et)?));
+                }
+                return Ok(Type::tuple(out));
+            }
+        };
+        Ok(match name.as_str() {
             "Int" => Type::Int,
             "Double" => Type::Double,
             "Bool" => Type::Bool,
@@ -402,9 +417,13 @@ impl Checker {
             let info = cx.struct_info(id);
             let contained =
                 info.fields.iter().map(|f| f.ty).chain(info.cases.iter().flat_map(|c| c.payload.iter().map(|p| p.1)));
-            for t in contained {
-                if let Type::Struct(inner) | Type::Enum(inner) = t {
-                    visit(cx, inner, state, order, spans)?;
+            let mut stack: Vec<Type> = contained.collect();
+            while let Some(t) = stack.pop() {
+                match t {
+                    Type::Struct(inner) | Type::Enum(inner) => visit(cx, inner, state, order, spans)?,
+                    Type::Optional(_) => stack.push(t.optional_inner().unwrap()),
+                    Type::Tuple(_) => stack.extend(t.tuple_elems().unwrap().into_iter().map(|e| e.1)),
+                    _ => {}
                 }
             }
             state[id.0 as usize] = 2;
@@ -488,7 +507,9 @@ impl Checker {
         }
         self.ret_ty = Some(sig.ret);
         self.self_ctx = owner;
-        let r = self.block_in_current_scope(&mut f.body);
+        // Parameters live in their own scope, so the body may shadow them
+        // (`guard let x = x`).
+        let r = self.block(&mut f.body);
         self.self_ctx = None;
         self.ret_ty = None;
         self.scopes.pop();
@@ -530,11 +551,13 @@ impl Checker {
                         "declarations without an initial value are not supported yet",
                     ));
                 };
-                let actual = self.expr(init, annotated)?;
-                if let Some(want) = annotated
-                    && want != actual
-                {
-                    return Err(mismatch(init.span, actual, want));
+                let mut actual = self.expr(init, annotated)?;
+                if let Some(want) = annotated {
+                    self.convert(init, want)?;
+                    actual = want;
+                }
+                if actual == Type::Nil {
+                    return Err(Diagnostic::error(init.span, "'nil' requires a contextual type"));
                 }
                 if actual == Type::Void {
                     return Err(Diagnostic::error(
@@ -564,10 +587,9 @@ impl Checker {
                         ));
                     }
                 }
-                if vt != tt {
-                    return Err(mismatch(value.span, vt, tt));
-                }
-                if vt == Type::String && is_interpolated(value) {
+                let _ = vt;
+                self.convert(value, tt)?;
+                if tt == Type::String && is_interpolated(value) {
                     return Err(interp_unsupported(value.span));
                 }
             }
@@ -577,15 +599,21 @@ impl Checker {
                     return Err(interp_unsupported(e.span));
                 }
             }
-            StmtKind::If { cond, then, els } => {
-                self.cond(cond)?;
-                self.block(then)?;
+            StmtKind::If { conds, then, els } => {
+                self.scopes.push(HashMap::new());
+                let r = self.conds(conds).and_then(|_| self.block(then));
+                self.scopes.pop();
+                r?;
                 if let Some(b) = els {
                     self.block(b)?;
                 }
             }
-            StmtKind::Guard { cond, els } => {
-                self.cond(cond)?;
+            StmtKind::Guard { conds, els } => {
+                // Bindings are visible after the guard, but not in its else block.
+                self.scopes.push(HashMap::new());
+                let r = self.conds(conds);
+                let bound = self.scopes.pop().unwrap();
+                r?;
                 self.block(els)?;
                 if !block_exits(els) {
                     return Err(Diagnostic::error(
@@ -593,10 +621,42 @@ impl Checker {
                         "'guard' body must not fall through, consider using a 'return' or 'break' to exit the scope",
                     ));
                 }
+                for (name, info) in bound {
+                    if self.scopes.last().unwrap().contains_key(&name) {
+                        return Err(Diagnostic::error(s.span, format!("invalid redeclaration of '{name}'")));
+                    }
+                    if self.scopes.len() == 1 && self.ret_ty.is_none() {
+                        self.globals.push((info.unique.clone(), info.ty));
+                    }
+                    self.scopes.last_mut().unwrap().insert(name, info);
+                }
             }
-            StmtKind::While { cond, body } => {
-                self.cond(cond)?;
-                self.block(body)?;
+            StmtKind::TupleDecl { mutable, names, init, types } => {
+                let t = self.expr(init, None)?;
+                let Some(elems) = t.tuple_elems() else {
+                    return Err(Diagnostic::error(
+                        init.span,
+                        format!("cannot destructure a value of type '{t}' as a tuple"),
+                    ));
+                };
+                if elems.len() != names.len() {
+                    return Err(Diagnostic::error(
+                        s.span,
+                        format!("tuple pattern has {} elements, but the value has {}", names.len(), elems.len()),
+                    ));
+                }
+                *types = elems.iter().map(|e| e.1).collect();
+                for (n, (_, ty)) in names.iter_mut().zip(elems) {
+                    if let Some((name, span)) = n {
+                        *name = self.declare(name, *span, ty, *mutable)?;
+                    }
+                }
+            }
+            StmtKind::While { conds, body } => {
+                self.scopes.push(HashMap::new());
+                let r = self.conds(conds).and_then(|_| self.block(body));
+                self.scopes.pop();
+                r?;
             }
             StmtKind::RepeatWhile { body, cond } => {
                 self.block(body)?;
@@ -637,9 +697,7 @@ impl Checker {
                         if want == Type::Void {
                             return Err(Diagnostic::error(e.span, "unexpected non-void return value in void function"));
                         }
-                        if t != want {
-                            return Err(mismatch(e.span, t, want).with_note("in return statement"));
-                        }
+                        self.convert(e, want).map_err(|d| d.with_note("in return statement"))?;
                         if t == Type::String && is_interpolated(e) {
                             return Err(interp_unsupported(e.span));
                         }
@@ -699,9 +757,70 @@ impl Checker {
                     (Err(d), _) => Err(d),
                 }
             }
-            ExprKind::Paren(inner) => self.check_assignable(inner, verb),
+            ExprKind::Paren(inner) | ExprKind::TupleField(inner, _) => self.check_assignable(inner, verb),
             _ => Err(Diagnostic::error(e.span, format!("cannot {verb} this expression: it is not a variable"))),
         }
+    }
+
+    /// Converts an already type-checked expression to `want`, wrapping it in
+    /// an optional (`T` to `T?`, `nil` to `T?`) where Swift does so implicitly.
+    fn convert(&mut self, e: &mut Expr, want: Type) -> Result<()> {
+        let have = e.ty;
+        if have == want {
+            return Ok(());
+        }
+        if let Some(inner) = want.optional_inner() {
+            if have == Type::Nil {
+                e.ty = want;
+                return Ok(());
+            }
+            if have == inner || inner.optional_inner().is_some() {
+                if have != inner {
+                    self.convert(e, inner)?;
+                }
+                let span = e.span;
+                let old = std::mem::replace(e, Expr::new(ExprKind::Nil, span));
+                *e = Expr::new(ExprKind::InjectOptional(Box::new(old)), span);
+                e.ty = want;
+                return Ok(());
+            }
+        }
+        if have == Type::Nil {
+            return Err(Diagnostic::error(
+                e.span,
+                format!("'nil' cannot initialize or be assigned to non-optional type '{want}'"),
+            ));
+        }
+        let mut d = mismatch(e.span, have, want);
+        if have.optional_inner() == Some(want) {
+            d = Diagnostic::error(
+                e.span,
+                format!("value of optional type '{have}' must be unwrapped to a value of type '{want}'"),
+            )
+            .with_note("use 'if let', 'guard let', '??' or '!' to unwrap it");
+        }
+        Err(d)
+    }
+
+    /// Checks a condition list, declaring `let` bindings in the current scope.
+    fn conds(&mut self, conds: &mut [Cond]) -> Result<()> {
+        for c in conds {
+            match c {
+                Cond::Expr(e) => self.cond(e)?,
+                Cond::Let { mutable, name, name_span, value, ty } => {
+                    let t = self.expr(value, None)?;
+                    let Some(inner) = t.optional_inner() else {
+                        return Err(Diagnostic::error(
+                            value.span,
+                            format!("initializer for conditional binding must have Optional type, not '{t}'"),
+                        ));
+                    };
+                    *ty = inner;
+                    *name = self.declare(name, *name_span, inner, *mutable)?;
+                }
+            }
+        }
+        Ok(())
     }
 
     fn cond(&mut self, e: &mut Expr) -> Result<()> {
@@ -781,6 +900,27 @@ impl Checker {
                     return self.enum_case_ref(e, id, &field, fspan);
                 }
                 let bt = self.expr(base, None)?;
+                if let Some(elems) = bt.tuple_elems() {
+                    let Some(i) = elems.iter().position(|(l, _)| l.as_deref() == Some(field.as_str())) else {
+                        return Err(Diagnostic::error(
+                            *fspan,
+                            format!("value of tuple type '{bt}' has no member '{field}'"),
+                        ));
+                    };
+                    let ExprKind::Member(base, ..) = std::mem::replace(&mut e.kind, ExprKind::SelfRef) else {
+                        unreachable!()
+                    };
+                    e.kind = ExprKind::TupleField(base, i);
+                    e.ty = elems[i].1;
+                    return Ok(e.ty);
+                }
+                if bt.optional_inner().is_some() {
+                    return Err(Diagnostic::error(
+                        *fspan,
+                        format!("value of optional type '{bt}' must be unwrapped to refer to member '{field}'"),
+                    )
+                    .with_note("use '?.' to access the member only when the value is not nil"));
+                }
                 if let Type::Enum(id) = bt {
                     let info = self.struct_info(id);
                     if field == "rawValue"
@@ -811,6 +951,7 @@ impl Checker {
             }
             ExprKind::ImplicitMember(name, nspan) => {
                 let (name, nspan) = (name.clone(), *nspan);
+                let expected = expected.map(|t| t.optional_inner().unwrap_or(t));
                 let Some(Type::Enum(id)) = expected else {
                     return Err(Diagnostic::error(
                         nspan,
@@ -820,7 +961,130 @@ impl Checker {
                 return self.enum_case_ref(e, id, &name, nspan);
             }
             ExprKind::EnumLit(id, _) => Type::Enum(*id),
-            ExprKind::RawValue(_) => e.ty,
+            ExprKind::RawValue(_) | ExprKind::InjectOptional(_) => e.ty,
+            ExprKind::Nil => match expected {
+                Some(t) if t.optional_inner().is_some() => t,
+                _ => Type::Nil,
+            },
+            ExprKind::ForceUnwrap(inner) => {
+                let t = self.expr(inner, expected.map(Type::optional))?;
+                match t.optional_inner() {
+                    Some(i) => i,
+                    None => {
+                        return Err(Diagnostic::error(
+                            e.span,
+                            format!("cannot force unwrap value of non-optional type '{t}'"),
+                        ));
+                    }
+                }
+            }
+            ExprKind::BindOptional(inner) => {
+                if self.opt_depth == 0 {
+                    return Err(Diagnostic::error(
+                        e.span,
+                        "'?' must be followed by a call, member lookup, or subscript",
+                    ));
+                }
+                let t = self.expr(inner, None)?;
+                match t.optional_inner() {
+                    Some(i) => i,
+                    None => {
+                        return Err(Diagnostic::error(
+                            e.span,
+                            format!("cannot use optional chaining on non-optional value of type '{t}'"),
+                        ));
+                    }
+                }
+            }
+            ExprKind::OptionalEval(inner) => {
+                self.opt_depth += 1;
+                let r = self.expr(inner, None);
+                self.opt_depth -= 1;
+                let t = r?;
+                if contains_mutation_through_chain(inner) {
+                    return Err(Diagnostic::error(e.span, "mutating through an optional chain is not supported yet"));
+                }
+                match t {
+                    Type::Void => Type::Void,
+                    t if t.optional_inner().is_some() => t,
+                    t => Type::optional(t),
+                }
+            }
+            ExprKind::Coalesce(l, r) => {
+                let lt = self.expr(l, expected.map(Type::optional))?;
+                let Some(inner) = lt.optional_inner() else {
+                    return Err(Diagnostic::error(
+                        l.span,
+                        format!("left side of nil coalescing operator '??' has non-optional type '{lt}'"),
+                    ));
+                };
+                let rt = self.expr(r, Some(inner))?;
+                if rt == lt {
+                    lt
+                } else {
+                    self.convert(r, inner)?;
+                    inner
+                }
+            }
+            ExprKind::Ternary(c, a, b) => {
+                self.cond(c)?;
+                let at = self.expr(a, expected)?;
+                let bt = self.expr(b, expected.or(Some(at)))?;
+                let want = expected.filter(|w| self.convertible(at, *w) && self.convertible(bt, *w));
+                let t = match want {
+                    Some(w) => w,
+                    None if at == bt => at,
+                    None if self.convertible(bt, at) => at,
+                    None if self.convertible(at, bt) => bt,
+                    None => {
+                        return Err(Diagnostic::error(
+                            e.span,
+                            format!("result values in '? :' expression have mismatching types '{at}' and '{bt}'"),
+                        ));
+                    }
+                };
+                self.convert(a, t)?;
+                self.convert(b, t)?;
+                t
+            }
+            ExprKind::Tuple(elems) => {
+                let hints = expected.and_then(|t| t.tuple_elems()).filter(|h| h.len() == elems.len());
+                let mut types = Vec::new();
+                for (i, (label, x)) in elems.iter_mut().enumerate() {
+                    let hint = hints.as_ref().map(|h| h[i].1);
+                    let mut t = self.expr(x, hint)?;
+                    if let Some(h) = hint
+                        && self.convertible(t, h)
+                    {
+                        self.convert(x, h)?;
+                        t = h;
+                    }
+                    if t == Type::Void || t == Type::Nil {
+                        return Err(Diagnostic::error(x.span, format!("tuple element cannot have type '{t}'")));
+                    }
+                    if t == Type::String && is_interpolated(x) {
+                        return Err(interp_unsupported(x.span));
+                    }
+                    let label = label.clone().or_else(|| hints.as_ref().and_then(|h| h[i].0.clone()));
+                    types.push((label, t));
+                }
+                Type::tuple(types)
+            }
+            ExprKind::TupleField(base, i) => {
+                let bt = self.expr(base, None)?;
+                let Some(elems) = bt.tuple_elems() else {
+                    return Err(Diagnostic::error(e.span, format!("value of type '{bt}' has no member '{i}'")));
+                };
+                match elems.get(*i) {
+                    Some((_, t)) => *t,
+                    None => {
+                        return Err(Diagnostic::error(
+                            e.span,
+                            format!("value of tuple type '{bt}' has no member '{i}'"),
+                        ));
+                    }
+                }
+            }
             ExprKind::Paren(inner) => self.expr(inner, expected)?,
             ExprKind::Unary(op, inner) => {
                 let op = *op;
@@ -858,6 +1122,19 @@ impl Checker {
                     lt = self.expr(l, Some(Type::Double))?;
                 } else if rt == Type::Int && lt == Type::Double && is_int_literal_expr(r) {
                     rt = self.expr(r, Some(Type::Double))?;
+                }
+                // `opt == nil`, `opt == value`: convert the other side to the optional type.
+                if lt != rt && matches!(op, BinOp::Eq | BinOp::Ne) {
+                    if lt.optional_inner().is_some() && self.convertible(rt, lt) {
+                        self.convert(r, lt)?;
+                        rt = lt;
+                    } else if rt.optional_inner().is_some() && self.convertible(lt, rt) {
+                        self.convert(l, rt)?;
+                        lt = rt;
+                    }
+                }
+                if lt == Type::Nil && rt == Type::Nil {
+                    return Err(Diagnostic::error(e.span, "'nil' requires a contextual type"));
                 }
                 if lt != rt {
                     return Err(Diagnostic::error(
@@ -914,6 +1191,7 @@ impl Checker {
 
         let (name, name_span) = match callee {
             Callee::ImplicitMember(name, nspan) => {
+                let expected = expected.map(|t| t.optional_inner().unwrap_or(t));
                 let Some(Type::Enum(id)) = expected else {
                     return Err(Diagnostic::error(
                         *nspan,
@@ -972,6 +1250,17 @@ impl Checker {
         // Memberwise initializer.
         if let Some(&id) = self.struct_ids.get(&name) {
             let info = self.struct_info(id).clone();
+            if info.is_enum
+                && let Some(rt) = info.raw_type
+                && args.len() == 1
+                && args[0].label.as_deref() == Some("rawValue")
+            {
+                self.expr(&mut args[0].value, Some(rt))?;
+                self.convert(&mut args[0].value, rt)?;
+                *target = CallTarget::RawInit(id);
+                e.ty = Type::optional(Type::Enum(id));
+                return Ok(e.ty);
+            }
             if info.is_enum {
                 return Err(Diagnostic::error(
                     name_span,
@@ -988,9 +1277,7 @@ impl Checker {
                 }
                 if next < args.len() && args[next].label.as_deref() == Some(f.name.as_str()) {
                     let t = self.expr(&mut args[next].value, Some(f.ty))?;
-                    if t != f.ty {
-                        return Err(mismatch(args[next].value.span, t, f.ty));
-                    }
+                    self.convert(&mut args[next].value, f.ty)?;
                     if t == Type::String && is_interpolated(&args[next].value) {
                         return Err(interp_unsupported(args[next].value.span));
                     }
@@ -1069,7 +1356,19 @@ impl Checker {
         match t {
             Type::Int | Type::Double | Type::Bool | Type::String => true,
             Type::Enum(id) => self.struct_info(id).is_simple_enum(),
+            Type::Optional(_) => self.is_equatable(t.optional_inner().unwrap()),
             _ => false,
+        }
+    }
+
+    /// Whether `convert` would accept a value of type `have` for `want`.
+    fn convertible(&self, have: Type, want: Type) -> bool {
+        if have == want {
+            return true;
+        }
+        match want.optional_inner() {
+            Some(inner) => have == Type::Nil || self.convertible(have, inner),
+            None => false,
         }
     }
 
@@ -1119,9 +1418,7 @@ impl Checker {
         }
         for (a, (_, t)) in args.iter_mut().zip(&case.payload) {
             let got = self.expr(&mut a.value, Some(*t))?;
-            if got != *t {
-                return Err(mismatch(a.value.span, got, *t));
-            }
+            self.convert(&mut a.value, *t)?;
             if got == Type::String && is_interpolated(&a.value) {
                 return Err(interp_unsupported(a.value.span));
             }
@@ -1325,9 +1622,7 @@ impl Checker {
     fn check_args(&mut self, args: &mut [Arg], sig: &FuncSig) -> Result<()> {
         for (a, want) in args.iter_mut().zip(&sig.params) {
             let t = self.expr(&mut a.value, Some(*want))?;
-            if t != *want {
-                return Err(mismatch(a.value.span, t, *want).with_note(format!("in call to '{}'", sig.display())));
-            }
+            self.convert(&mut a.value, *want).map_err(|d| d.with_note(format!("in call to '{}'", sig.display())))?;
             if t == Type::String && is_interpolated(&a.value) {
                 return Err(interp_unsupported(a.value.span));
             }
@@ -1475,6 +1770,12 @@ fn is_int_literal_expr(e: &Expr) -> bool {
     }
 }
 
+/// True if an optional chain ends in an assignment target or a mutating call,
+/// which would need to write back through the optional.
+fn contains_mutation_through_chain(e: &Expr) -> bool {
+    matches!(&e.kind, ExprKind::Call { target: CallTarget::Method { mutating: true, .. }, .. })
+}
+
 fn is_implicit_member(e: &Expr) -> bool {
     match &e.kind {
         ExprKind::ImplicitMember(..) | ExprKind::Call { callee: Callee::ImplicitMember(..), .. } => true,
@@ -1511,7 +1812,11 @@ fn stmt_returns(s: &Stmt) -> bool {
         StmtKind::If { then, els: Some(els), .. } => block_returns(then) && block_returns(els),
         StmtKind::Block(b) => block_returns(b),
         StmtKind::Switch { cases, .. } => cases.iter().all(|c| block_returns(&c.body)),
-        StmtKind::While { cond: Expr { kind: ExprKind::Bool(true), .. }, body } => !contains_break(body),
+        StmtKind::While { conds, body }
+            if matches!(conds.as_slice(), [Cond::Expr(Expr { kind: ExprKind::Bool(true), .. })]) =>
+        {
+            !contains_break(body)
+        }
         _ => false,
     }
 }

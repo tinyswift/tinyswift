@@ -1,0 +1,22 @@
+Optional(5) nil
+5 -1
+true true true false
+nil
+found 30
+not found
+shorthand 20
+nothing small big
+Optional(30) Optional(31) nil
+Ana
+-1
+Optional(optionals.Level.mid) nil
+high
+30 20 10 
+Optional("hi") hi
+Optional(optionals.Person(name: "Bo", age: 2, boss: Optional(7)))
+big 1
+Optional(7)
+(min: 4, max: 9) 4 9
+1 2
+(2, "one") one
+-0.5

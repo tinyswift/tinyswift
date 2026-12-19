@@ -41,6 +41,7 @@ pub enum Tok {
     Switch,
     Default,
     Where,
+    Nil,
     // punctuation
     Dot,
     LParen,
@@ -72,6 +73,8 @@ pub enum Tok {
     AndAnd,
     OrOr,
     Bang,
+    Question,
+    QuestionQuestion,
     HalfOpen, // ..<
     Closed,   // ...
     Eof,
@@ -116,6 +119,7 @@ impl Tok {
             Tok::Switch => "switch",
             Tok::Default => "default",
             Tok::Where => "where",
+            Tok::Nil => "nil",
             Tok::Dot => ".",
             Tok::LParen => "(",
             Tok::RParen => ")",
@@ -145,6 +149,8 @@ impl Tok {
             Tok::AndAnd => "&&",
             Tok::OrOr => "||",
             Tok::Bang => "!",
+            Tok::Question => "?",
+            Tok::QuestionQuestion => "??",
             Tok::HalfOpen => "..<",
             Tok::Closed => "...",
             Tok::Ident(_) | Tok::Int(_) | Tok::Float(_) | Tok::Str(_) | Tok::Eof => "",
@@ -158,6 +164,9 @@ pub struct Token {
     pub span: Span,
     /// True if a newline appears between the previous token and this one.
     pub newline_before: bool,
+    /// True if whitespace or a comment appears right before this token
+    /// (distinguishes postfix `x!` / `x?` from binary and ternary uses).
+    pub space_before: bool,
 }
 
 pub fn lex(src: &str) -> Result<Vec<Token>> {
@@ -235,14 +244,21 @@ impl<'a> Lexer<'a> {
     fn run(mut self) -> Result<Vec<Token>> {
         let mut out = Vec::new();
         loop {
+            let before = self.pos;
             let newline_before = self.skip_trivia()? || out.is_empty();
+            let space_before = self.pos != before || out.is_empty();
             let start = self.pos;
             if self.pos >= self.src.len() {
-                out.push(Token { tok: Tok::Eof, span: self.span(start), newline_before: true });
+                out.push(Token { tok: Tok::Eof, span: self.span(start), newline_before: true, space_before: true });
                 return Ok(out);
             }
-            let tok = self.next_tok(start)?;
-            out.push(Token { tok, span: self.span(start), newline_before });
+            let after_dot = matches!(out.last(), Some(Token { tok: Tok::Dot, .. }));
+            let tok = if after_dot && self.peek().is_ascii_digit() {
+                self.tuple_index(start)?
+            } else {
+                self.next_tok(start)?
+            };
+            out.push(Token { tok, span: self.span(start), newline_before, space_before });
         }
     }
 
@@ -286,6 +302,8 @@ impl<'a> Lexer<'a> {
             [b'<', b'=', _] => (Tok::Le, 2),
             [b'>', b'=', _] => (Tok::Ge, 2),
             [b'&', b'&', _] => (Tok::AndAnd, 2),
+            [b'?', b'?', _] => (Tok::QuestionQuestion, 2),
+            [b'?', ..] => (Tok::Question, 1),
             [b'|', b'|', _] => (Tok::OrOr, 2),
             [b'.', ..] => (Tok::Dot, 1),
             [b'(', ..] => (Tok::LParen, 1),
@@ -312,6 +330,14 @@ impl<'a> Lexer<'a> {
         };
         self.pos += len;
         Ok(tok)
+    }
+
+    /// `t.0`: after a '.', digits are a tuple index, never a fraction.
+    fn tuple_index(&mut self, start: usize) -> Result<Tok> {
+        while self.peek().is_ascii_digit() {
+            self.pos += 1;
+        }
+        self.text[start..self.pos].parse().map(Tok::Int).map_err(|_| self.err(start, "invalid tuple index"))
     }
 
     fn ident(&mut self) -> Tok {
@@ -350,6 +376,7 @@ impl<'a> Lexer<'a> {
             "switch" => Tok::Switch,
             "default" => Tok::Default,
             "where" => Tok::Where,
+            "nil" => Tok::Nil,
             s => Tok::Ident(s.to_string()),
         }
     }
@@ -453,14 +480,21 @@ impl<'a> Lexer<'a> {
                             };
                             let mut toks = Vec::new();
                             loop {
+                                let before = sub.pos;
                                 let nl = sub.skip_trivia()?;
+                                let sp = sub.pos != before || toks.is_empty();
                                 let s = sub.pos;
                                 if sub.pos >= inner_end {
-                                    toks.push(Token { tok: Tok::Eof, span: sub.span(s), newline_before: true });
+                                    toks.push(Token {
+                                        tok: Tok::Eof,
+                                        span: sub.span(s),
+                                        newline_before: true,
+                                        space_before: true,
+                                    });
                                     break;
                                 }
                                 let t = sub.next_tok(s)?;
-                                toks.push(Token { tok: t, span: sub.span(s), newline_before: nl });
+                                toks.push(Token { tok: t, span: sub.span(s), newline_before: nl, space_before: sp });
                             }
                             parts.push(StrPart::Interp(toks));
                             self.pos = inner_end + 1; // skip ')'

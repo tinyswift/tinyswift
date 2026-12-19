@@ -7,13 +7,72 @@ use std::fmt;
 thread_local! {
     /// Struct names by id, so `Type` can stay `Copy` and still print nicely.
     pub static STRUCT_NAMES: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+    /// Interned structural types (optionals, tuples), indexed by `TyId`.
+    pub static COMPOSITES: RefCell<Vec<Composite>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Index into the interned structural types.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct TyId(pub u32);
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum Composite {
+    Optional(Type),
+    Tuple(Vec<(Option<String>, Type)>),
+}
+
+fn intern(c: Composite) -> TyId {
+    COMPOSITES.with(|all| {
+        let mut all = all.borrow_mut();
+        if let Some(i) = all.iter().position(|x| *x == c) {
+            return TyId(i as u32);
+        }
+        all.push(c);
+        TyId(all.len() as u32 - 1)
+    })
+}
+
+/// All structural types interned so far.
+pub fn composites() -> Vec<(TyId, Composite)> {
+    COMPOSITES.with(|all| all.borrow().iter().cloned().enumerate().map(|(i, c)| (TyId(i as u32), c)).collect())
+}
+
+impl Type {
+    pub fn optional(inner: Type) -> Type {
+        Type::Optional(intern(Composite::Optional(inner)))
+    }
+
+    pub fn tuple(elems: Vec<(Option<String>, Type)>) -> Type {
+        Type::Tuple(intern(Composite::Tuple(elems)))
+    }
+
+    /// For `T?`, returns `T`.
+    pub fn optional_inner(self) -> Option<Type> {
+        match self {
+            Type::Optional(id) => COMPOSITES.with(|all| match &all.borrow()[id.0 as usize] {
+                Composite::Optional(t) => Some(*t),
+                _ => unreachable!(),
+            }),
+            _ => None,
+        }
+    }
+
+    pub fn tuple_elems(self) -> Option<Vec<(Option<String>, Type)>> {
+        match self {
+            Type::Tuple(id) => COMPOSITES.with(|all| match &all.borrow()[id.0 as usize] {
+                Composite::Tuple(e) => Some(e.clone()),
+                _ => unreachable!(),
+            }),
+            _ => None,
+        }
+    }
 }
 
 /// Index into the program's struct table (`Checked::structs`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct StructId(pub u32);
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Type {
     Int,
     Double,
@@ -23,6 +82,10 @@ pub enum Type {
     Struct(StructId),
     /// Enums share the nominal-type table (and id space) with structs.
     Enum(StructId),
+    Optional(TyId),
+    Tuple(TyId),
+    /// The type of `nil` before it meets a contextual optional type.
+    Nil,
     /// Placeholder before type checking.
     Unknown,
 }
@@ -36,6 +99,29 @@ impl fmt::Display for Type {
             Type::String => "String",
             Type::Void => "Void",
             Type::Struct(id) | Type::Enum(id) => return STRUCT_NAMES.with(|n| f.write_str(&n.borrow()[id.0 as usize])),
+            Type::Optional(_) => {
+                let inner = self.optional_inner().unwrap();
+                return if matches!(inner, Type::Optional(_)) {
+                    write!(f, "Optional<{inner}>")
+                } else {
+                    write!(f, "{inner}?")
+                };
+            }
+            Type::Tuple(_) => {
+                let elems = self.tuple_elems().unwrap();
+                f.write_str("(")?;
+                for (i, (l, t)) in elems.iter().enumerate() {
+                    if i > 0 {
+                        f.write_str(", ")?;
+                    }
+                    if let Some(l) = l {
+                        write!(f, "{l}: ")?;
+                    }
+                    write!(f, "{t}")?;
+                }
+                return f.write_str(")");
+            }
+            Type::Nil => "nil",
             Type::Unknown => "<unknown>",
         };
         f.write_str(s)
@@ -44,8 +130,15 @@ impl fmt::Display for Type {
 
 #[derive(Clone, Debug)]
 pub struct TypeRef {
-    pub name: String,
+    pub kind: TypeRefKind,
     pub span: Span,
+}
+
+#[derive(Clone, Debug)]
+pub enum TypeRefKind {
+    Name(String),
+    Optional(Box<TypeRef>),
+    Tuple(Vec<(Option<String>, TypeRef)>),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -118,6 +211,8 @@ pub enum CallTarget {
     },
     /// Constructing an enum case with associated values.
     EnumCase(StructId, usize),
+    /// `Enum(rawValue:)`, which returns an optional.
+    RawInit(StructId),
 }
 
 #[derive(Clone, Debug)]
@@ -150,6 +245,24 @@ pub enum ExprKind {
     /// `x.rawValue` on an enum with raw values (set by the type checker).
     RawValue(Box<Expr>),
     SelfRef,
+    Nil,
+    /// `x!`
+    ForceUnwrap(Box<Expr>),
+    /// `x?` inside an optional chain; evaluates to the unwrapped value or
+    /// exits the enclosing `OptionalEval`.
+    BindOptional(Box<Expr>),
+    /// The extent of an optional chain such as `a?.b.c`.
+    OptionalEval(Box<Expr>),
+    /// `a ?? b`
+    Coalesce(Box<Expr>, Box<Expr>),
+    /// `c ? a : b`
+    Ternary(Box<Expr>, Box<Expr>, Box<Expr>),
+    /// `(a, b)` or `(x: a, y: b)`
+    Tuple(Vec<(Option<String>, Expr)>),
+    /// `t.0` (the index is resolved from labels by the type checker).
+    TupleField(Box<Expr>, usize),
+    /// Wraps a value into an optional (inserted by the type checker).
+    InjectOptional(Box<Expr>),
     Paren(Box<Expr>),
 }
 
@@ -191,13 +304,21 @@ pub enum StmtKind {
     },
     Expr(Expr),
     If {
-        cond: Expr,
+        conds: Vec<Cond>,
         then: Block,
         els: Option<Block>,
     },
     Guard {
-        cond: Expr,
+        conds: Vec<Cond>,
         els: Block,
+    },
+    /// `let (a, b) = t`
+    TupleDecl {
+        mutable: bool,
+        names: Vec<Option<(String, Span)>>,
+        init: Expr,
+        /// Element types, filled in by the type checker.
+        types: Vec<Type>,
     },
     Switch {
         subject: Expr,
@@ -208,7 +329,7 @@ pub enum StmtKind {
         cond: Expr,
     },
     While {
-        cond: Expr,
+        conds: Vec<Cond>,
         body: Block,
     },
     ForRange {
@@ -223,6 +344,20 @@ pub enum StmtKind {
     Break,
     Continue,
     Block(Block),
+}
+
+/// One element of a condition list: `if let x = y, x > 0 { ... }`.
+#[derive(Clone, Debug)]
+pub enum Cond {
+    Expr(Expr),
+    /// `let name = value` (or `let name` shorthand, where `value` is `name`).
+    Let {
+        mutable: bool,
+        name: String,
+        name_span: Span,
+        value: Expr,
+        ty: Type,
+    },
 }
 
 #[derive(Clone, Debug)]

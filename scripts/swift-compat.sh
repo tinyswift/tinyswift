@@ -7,8 +7,8 @@ status=0
 for f in tests/run/*.swift; do
     if grep -q "expect-trap" "$f"; then continue; fi
     expected="${f%.swift}.out"
-    if ! actual=$(swift "$f" 2>&1); then
-        echo "FAIL (swift error): $f"; echo "$actual"; status=1; continue
+    if ! actual=$(swift "$f" 2>/tmp/swift-stderr); then
+        echo "FAIL (swift error): $f"; cat /tmp/swift-stderr; echo "$actual"; status=1; continue
     fi
     if [ "$actual" != "$(cat "$expected")" ]; then
         echo "FAIL (output differs): $f"
