@@ -60,8 +60,9 @@ for firmware and other heapless targets. Set `CC` to use a different C compiler,
 no C compiler or other tools involved. It covers the parts of the language
 tinyIR handles so far (numbers, `Bool`, structs, enums, tuples, optionals,
 `inout`, `switch`, `defer`, classes with reference counting and `deinit`,
-and copy-on-write arrays); strings are next. Part of its runtime, including the
-heap allocator, is written in Swift and compiled by tinyswift itself.
+copy-on-write arrays and strings). Part of its runtime, including the heap
+allocator and the string functions, is written in Swift and compiled by
+tinyswift itself.
 
 ```
 tinyswift emit-wasm robots.swift -o robots.wasm

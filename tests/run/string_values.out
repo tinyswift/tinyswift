@@ -1,0 +1,25 @@
+alpha alpha-beta
+Hello, world!
+n=42 pi=3.25 f=0.5 ok=true u=200 neg=-7 min=-9223372036854775808
+0,1,2,3,4,
+false true
+["pear", "apple", "fig"]
+true false true true false true
+true false true
+(1, -2)
+point: (1, -2)
+[(1, -2), (3, 4)]
+tagged tagged!
+Node<root> Node<root>
+Optional("maybe") nil
+(Optional("maybe"), nil)
+quote "inner" tab	end
+["a\"b", "c\\d", "new\nline"]
+(name: "t", count: 2)
+color green [string_values.Color.green]
+pear apple fig done
+nested inner 43
+true true
+[string_values.Person(name: "Ann Smith", nick: nil), string_values.Person(name: "Bob", nick: Optional("B")), string_values.Person(name: "Cy", nick: Optional("2"))]
+first second third
+greek empty other(alpha-beta)
