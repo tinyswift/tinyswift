@@ -274,7 +274,13 @@ Status: ✅ done · 🚧 in progress · ⏳ planned
   inside collections. The string runtime is written in Swift.
 * ✅ tinyIR static stored properties, initialized lazily on first use like
   Swift's (a flag per property and an initializer function).
-* tinyIR, next: `String.count` and `Character`, the rest of the array API,
+* ✅ More of the array API in tinyIR: `contains`, `firstIndex(of:)`,
+  `insert(_:at:)`, `remove(at:)`, `removeFirst`, `swapAt`,
+  `append(contentsOf:)`, `+`/`+=`, `sort`/`sorted` (a generated stable
+  merge sort per element type, using `<` or a user `Comparable`
+  conformance), `reversed`, `min`/`max`, `enumerated` and `joined`. The
+  tinyIR verifier now checks SSA dominance.
+* tinyIR, next: `String.count` and `Character`, closure-taking array methods,
   class inheritance, then ARC optimization (retain/release pairing and
   elimination) and inlining.
 

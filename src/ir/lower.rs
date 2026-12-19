@@ -72,6 +72,8 @@ struct Ctx<'a> {
     /// The element types of the arrays the program creates; `[T]` objects
     /// have the kind `structs.len()` plus `T`'s index here.
     arrays: std::cell::RefCell<Vec<Type>>,
+    /// The element types of the arrays the program sorts.
+    sorted: std::cell::RefCell<Vec<Type>>,
     /// Static stored properties: globals initialized on first use.
     statics: HashSet<String>,
     /// Whether the program handles strings (and needs their destructor).
@@ -211,6 +213,7 @@ pub fn lower(checked: &Checked, module: &str) -> Result<Module> {
         arrays: Default::default(),
         statics: HashSet::new(),
         uses_strings: Default::default(),
+        sorted: Default::default(),
     };
     let mut m = Module::default();
     for (g, t) in &checked.globals {
@@ -1153,6 +1156,13 @@ impl<'a> FnBuilder<'a> {
                         let v = self.expr(value)?;
                         self.assign(&p, v);
                     }
+                    AssignOp::Compound(BinOp::Add) if matches!(target.ty, Type::Array(_)) => {
+                        let r = self.one(value)?;
+                        let cur = self.read_place(&p);
+                        let v = self.append_all(target.ty, cur[0], r);
+                        self.write_place(&p, vec![v]);
+                        self.release(&[r]);
+                    }
                     AssignOp::Compound(BinOp::Add) if target.ty == Type::String => {
                         let r = self.one(value)?;
                         let cur = self.read_place(&p);
@@ -1270,6 +1280,7 @@ impl<'a> FnBuilder<'a> {
                     StmtKind::While { .. }
                         | StmtKind::RepeatWhile { .. }
                         | StmtKind::ForRange { .. }
+                        | StmtKind::ForEach { .. }
                         | StmtKind::Switch { .. }
                 ) {
                     self.pending_label = Some(label.clone());
@@ -1871,6 +1882,13 @@ impl<'a> FnBuilder<'a> {
                 self.release(&lv);
                 self.release(&rv);
                 vec![res]
+            }
+            ExprKind::Binary(BinOp::Add, l, r) if matches!(l.ty, Type::Array(_)) => {
+                let lv = self.one(l)?;
+                let rv = self.one(r)?;
+                let p = self.append_all(l.ty, lv, rv);
+                self.release(&[rv]);
+                vec![p]
             }
             ExprKind::Binary(BinOp::Add, l, r) if l.ty == Type::String => {
                 let lv = self.one(l)?;
