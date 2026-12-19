@@ -152,11 +152,8 @@ impl<'a> FnBuilder<'a> {
                 let zero = self.int(0);
                 let has = self.emit(Type::Bool, Op::Binary(BinOp::Ge, a, zero));
                 if name == "isASCII" {
-                    // A CR LF pair has an ASCII value but is not ASCII.
-                    let n = self.emit_call("rt:_tsStrCount", vec![c], &[Type::Int])[0];
-                    let one = self.int(1);
-                    let single = self.emit(Type::Bool, Op::Binary(BinOp::Eq, n, one));
-                    vec![self.emit(Type::Bool, Op::Binary(BinOp::And, has, single))]
+                    // A CR LF pair counts as ASCII, like its `asciiValue`.
+                    vec![has]
                 } else {
                     let v = self.select(has, a, zero, Type::Int);
                     vec![has, self.emit(Type::UInt8, Op::Truncate(v))]
