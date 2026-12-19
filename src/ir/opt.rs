@@ -1,7 +1,8 @@
 //! tinyIR optimizations: constant folding (including branches on
 //! constants), removal of unreachable blocks, removal of block parameters
 //! that always receive the same value (the trivial phis that SSA
-//! construction leaves behind), and dead code elimination.
+//! construction leaves behind), dead code elimination, and removal of
+//! reference counting operations that cancel out (`arc_pairs`).
 
 use super::interp::{self, Val};
 use super::*;
@@ -16,6 +17,7 @@ pub fn optimize(m: &mut Module) {
             changed |= remove_unreachable(f);
             changed |= remove_trivial_params(f);
             changed |= remove_dead(f);
+            changed |= arc_pairs(f);
             if !changed {
                 break;
             }
@@ -243,4 +245,113 @@ fn remove_dead(f: &mut Function) -> bool {
         }
         changed = true;
     }
+}
+
+/// The value a `$retain` (`true`) or `$release` (`false`) call counts.
+fn arc_op(inst: &Inst) -> Option<(bool, Value)> {
+    match &inst.op {
+        Op::Call(name, args) if args.len() == 1 && name == "$retain" => Some((true, args[0])),
+        Op::Call(name, args) if args.len() == 1 && name == "$release" => Some((false, args[0])),
+        _ => None,
+    }
+}
+
+/// Whether `inst` reads or writes a reference count directly (the
+/// uniqueness checks of copy-on-write do).
+fn touches_count(inst: &Inst) -> bool {
+    matches!(inst.op, Op::Load(_, 0) | Op::Store(_, _, 0))
+}
+
+/// Whether `inst` may release references (and so destroy objects).
+fn may_release(inst: &Inst) -> bool {
+    match &inst.op {
+        Op::Call(name, _) => name != "$retain",
+        Op::CallIndirect(..) => true,
+        _ => false,
+    }
+}
+
+/// Whether `inst` may take over (consume) the reference `v`: storing it,
+/// or passing it to a runtime or collection helper, which may keep or free
+/// it. User functions, dispatchers and thunks borrow their arguments; the
+/// runtime library's string functions may take over only their first one
+/// (the buffer they append to).
+fn consumes(inst: &Inst, v: Value) -> bool {
+    match &inst.op {
+        Op::Store(_, x, _) => *x == v,
+        Op::Call(name, args) if name.starts_with("rt:") => args.first() == Some(&v),
+        Op::Call(name, args) => {
+            args.contains(&v)
+                && (name.starts_with("$arr")
+                    || name.starts_with("$dict")
+                    || name.starts_with("$destroy")
+                    || name == "$release")
+        }
+        Op::CallIndirect(_, args) => args.contains(&v),
+        _ => false,
+    }
+}
+
+/// Whether an earlier `$retain` of `v` in `insts[..i]` still holds its
+/// reference at `i`: no release, consumption or count check since.
+fn retained_before(insts: &[Inst], i: usize, v: Value) -> bool {
+    for inst in insts[..i].iter().rev() {
+        match arc_op(inst) {
+            Some((true, w)) if w == v => return true,
+            Some((false, w)) if w == v => return false,
+            _ => {}
+        }
+        if touches_count(inst) || consumes(inst, v) {
+            return false;
+        }
+    }
+    false
+}
+
+/// Removes a `$retain` of a value and a later `$release` of the same value
+/// in the same block when nothing between them can tell the difference:
+/// nothing reads a reference count or takes the value over, and nothing
+/// can release objects unless something else keeps the value alive (it is
+/// a parameter of the function, which the caller keeps alive, or an
+/// earlier retain in the block still holds it).
+/// Likewise a `$release` followed by a `$retain` of the same value with
+/// nothing between that can release objects: the value was alive after the
+/// release, so it did not reach zero.
+fn arc_pairs(f: &mut Function) -> bool {
+    let params: HashSet<Value> = f.blocks[0].params.iter().map(|p| p.0).collect();
+    let mut changed = false;
+    for b in &mut f.blocks {
+        let mut i = 0;
+        while i < b.insts.len() {
+            let Some((first, v)) = arc_op(&b.insts[i]) else {
+                i += 1;
+                continue;
+            };
+            let pinned = first && (params.contains(&v) || retained_before(&b.insts, i, v));
+            let mut found = None;
+            for j in i + 1..b.insts.len() {
+                let inst = &b.insts[j];
+                if let Some((kind, w)) = arc_op(inst)
+                    && w == v
+                {
+                    if kind != first {
+                        found = Some(j);
+                    }
+                    break;
+                }
+                if touches_count(inst) || consumes(inst, v) || (may_release(inst) && !pinned) {
+                    break;
+                }
+            }
+            match found {
+                Some(j) => {
+                    b.insts.remove(j);
+                    b.insts.remove(i);
+                    changed = true;
+                }
+                None => i += 1,
+            }
+        }
+    }
+    changed
 }

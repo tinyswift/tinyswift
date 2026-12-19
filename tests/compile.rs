@@ -238,3 +238,15 @@ fn examples_compile() {
         assert!(out.status.success(), "{}: {}", file.display(), String::from_utf8_lossy(&out.stderr));
     }
 }
+
+/// Retains and releases that cancel out are removed: here every count
+/// operation on the borrowed parameter goes away.
+#[test]
+fn arc_pairs_removed() {
+    let src = "final class Box {\n    var n = 0\n    func get() -> Int { n }\n}\n\
+               func twice(_ b: Box) -> Int {\n    b.get() + b.get()\n}\nprint(twice(Box()))\n";
+    let m = tinyswift::compile_to_ir(src, "main").unwrap();
+    let f = m.funcs.iter().find(|f| f.name.starts_with("twice")).expect("twice");
+    let text = f.to_string();
+    assert!(!text.contains("$retain") && !text.contains("$release"), "{text}");
+}
