@@ -150,6 +150,9 @@ pub fn check(mut program: Program) -> Result<Checked> {
         scopes: vec![HashMap::new()],
         counter: 0,
         ret_ty: None,
+        opaque: HashMap::new(),
+        opaque_pending: Vec::new(),
+        infer_ret: None,
         self_ctx: None,
         static_ctx: None,
         in_init: false,
@@ -544,12 +547,33 @@ pub fn check(mut program: Program) -> Result<Checked> {
     cx.ready = true;
     cx.finish_instances()?;
 
+    // Opaque result types (`-> some P`) come from the functions' bodies,
+    // which may use globals: they are inferred as soon as they can be.
+    for item in &program.items {
+        match item {
+            Item::Func(f) if is_opaque(f) => cx.opaque_pending.push((f.clone(), None)),
+            Item::Struct(StructDecl { name, methods, .. }) | Item::Enum(EnumDecl { name, methods, .. }) => {
+                let id = cx.struct_ids[name];
+                for m in methods.iter().filter(|m| is_opaque(m)) {
+                    cx.opaque_pending.push((m.clone(), Some((id, m.mutating))));
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut globals_seen = usize::MAX;
+
     // Pass 2: top-level statements (their variables are globals).
     for item in &mut program.items {
         if let Item::Stmt(s) = item {
+            if !cx.opaque_pending.is_empty() && cx.scopes[0].len() != globals_seen {
+                globals_seen = cx.scopes[0].len();
+                cx.infer_opaque(false)?;
+            }
             cx.stmt(s)?;
         }
     }
+    cx.infer_opaque(true)?;
 
     // Pass 3: function and method bodies, which may refer to any global.
     for item in &mut program.items {
@@ -761,6 +785,12 @@ struct Checker {
     scopes: Vec<HashMap<String, VarInfo>>,
     counter: usize,
     ret_ty: Option<Type>,
+    /// Underlying types of `some P` results, by function symbol.
+    opaque: HashMap<String, Type>,
+    /// Functions whose `some P` result type is not inferred yet.
+    opaque_pending: Vec<(FuncDecl, Option<(StructId, bool)>)>,
+    /// While inferring an opaque result type: the first return's type.
+    infer_ret: Option<Option<(Type, Span)>>,
     /// Inside a method: its struct and whether it is `mutating`.
     self_ctx: Option<(StructId, bool)>,
     /// Nesting depth of optional chains (`a?.b`).
@@ -865,6 +895,12 @@ impl Checker {
                     types.push(self.resolve_value_type(a)?);
                 }
                 return self.generic_type(name, types, t.span);
+            }
+            TypeRefKind::Opaque(_) => {
+                return Err(Diagnostic::error(
+                    t.span,
+                    "'some' types are only supported for function parameters and results",
+                ));
             }
         };
         if let Some(t) = self.type_params.get(name) {
@@ -1146,11 +1182,6 @@ impl Checker {
             }
             params.push(self.resolve_value_type(&p.ty)?);
         }
-        let ret = match (&f.ret, owner) {
-            (_, Some((id, _))) if f.kind == FuncKind::Init => self.nominal_type(id),
-            (Some(t), _) => self.resolve_type(t)?,
-            (None, _) => Type::Void,
-        };
         let labels: Vec<Option<String>> = f.params.iter().map(|p| p.label.clone()).collect();
         let mut symbol = match owner {
             Some((id, _)) => format!("{}.{}", self.struct_info(id).name, member_key(f.kind, &f.name).replace(' ', ".")),
@@ -1160,6 +1191,31 @@ impl Checker {
             symbol.push_str("__");
             symbol.push_str(l.as_deref().unwrap_or("_"));
         }
+        let ret = match (&f.ret, owner) {
+            (_, Some((id, _))) if f.kind == FuncKind::Init => self.nominal_type(id),
+            (Some(TypeRef { kind: TypeRefKind::Opaque(protos), span }), _) => {
+                if !self.type_params.is_empty() {
+                    return Err(Diagnostic::error(
+                        *span,
+                        "opaque result types in generic declarations are not supported yet",
+                    ));
+                }
+                for (p, pspan) in protos {
+                    if !self.is_protocol_name(p) {
+                        let msg = if self.struct_ids.contains_key(p) || is_builtin_type(p) {
+                            "an 'opaque' type must specify only protocols".to_string()
+                        } else {
+                            format!("cannot find type '{p}' in scope")
+                        };
+                        return Err(Diagnostic::error(*pspan, msg));
+                    }
+                }
+                // Known once the body's return statements are inferred.
+                self.opaque.get(&symbol).copied().unwrap_or(Type::Unknown)
+            }
+            (Some(t), _) => self.resolve_type(t)?,
+            (None, _) => Type::Void,
+        };
         let defaults = f.params.iter().map(|p| p.default.clone()).collect();
         Ok(FuncSig { name: f.name.clone(), labels, params, ret, owner, kind: f.kind, symbol, defaults })
     }
@@ -1210,6 +1266,9 @@ impl Checker {
     /// A function declared inside a function body. It is visible in the
     /// rest of the enclosing scope (and to itself, for recursion).
     fn local_func(&mut self, f: &mut FuncDecl) -> Result<()> {
+        if let Some(TypeRef { kind: TypeRefKind::Opaque(_), span }) = &f.ret {
+            return Err(Diagnostic::error(*span, "opaque result types on local functions are not supported yet"));
+        }
         let mut sig = self.signature(f, None)?;
         let key = local_func_key(&sig.name, &sig.labels);
         if self.scopes.last().unwrap().contains_key(&key) {
@@ -1473,6 +1532,77 @@ impl Checker {
     /// Checks field defaults of new generic instances and queues their
     /// method bodies. Runs with only globals in scope, since it may be
     /// reached from the middle of a function body.
+    /// Infers the underlying types of pending `some P` results by checking
+    /// copies of their bodies, repeating while that makes progress (one
+    /// opaque function may return another's result). With `last`, a body
+    /// that still fails reports its error.
+    fn infer_opaque(&mut self, last: bool) -> Result<()> {
+        loop {
+            let mut progress = false;
+            let mut first_err = None;
+            for (f, owner) in std::mem::take(&mut self.opaque_pending) {
+                let mut body = f.clone();
+                let outer = self.scopes.split_off(1);
+                let hidden = self.hidden.len();
+                let saved = (self.self_ctx, self.static_ctx, self.in_init, self.ret_ty, self.opt_depth);
+                let closures = std::mem::take(&mut self.closures);
+                self.infer_ret = Some(None);
+                let r = self.func_body(&mut body, owner);
+                let found = self.infer_ret.take().flatten();
+                self.scopes.truncate(1);
+                self.scopes.extend(outer);
+                self.hidden.truncate(hidden);
+                (self.self_ctx, self.static_ctx, self.in_init, self.ret_ty, self.opt_depth) = saved;
+                self.closures = closures;
+                let span = f.ret.as_ref().map(|r| r.span).unwrap_or(f.name_span);
+                match (r, found) {
+                    (Ok(()), Some((t, tspan))) if t != Type::Unknown => {
+                        let Some(TypeRef { kind: TypeRefKind::Opaque(protos), .. }) = &f.ret else { unreachable!() };
+                        for (p, _) in protos {
+                            if !self.conforms_to(t, p) {
+                                return Err(Diagnostic::error(
+                                    tspan,
+                                    format!("return type '{t}' does not conform to protocol '{p}'"),
+                                )
+                                .with_note("the function's result type is opaque ('some')"));
+                            }
+                        }
+                        let symbol = self.signature(&f, owner)?.symbol;
+                        self.opaque.insert(symbol.clone(), t);
+                        for sig in
+                            self.funcs.values_mut().chain(self.methods.values_mut()).chain(self.all_sigs.values_mut())
+                        {
+                            if sig.symbol == symbol {
+                                sig.ret = t;
+                            }
+                        }
+                        progress = true;
+                    }
+                    (Ok(()), None) => {
+                        return Err(Diagnostic::error(
+                            span,
+                            "function declares an opaque return type, but has no return statements in its body from which to infer an underlying type",
+                        ));
+                    }
+                    (r, _) => {
+                        if first_err.is_none() {
+                            first_err = Some(r.err().unwrap_or_else(|| {
+                                Diagnostic::error(span, "cannot infer the underlying type of this opaque result")
+                            }));
+                        }
+                        self.opaque_pending.push((f, owner));
+                    }
+                }
+            }
+            if !progress || self.opaque_pending.is_empty() {
+                return match first_err {
+                    Some(e) if last => Err(e),
+                    _ => Ok(()),
+                };
+            }
+        }
+    }
+
     fn finish_instances(&mut self) -> Result<()> {
         if !self.ready || self.instance_items.iter().all(|i| i.finished) {
             return Ok(());
@@ -1951,6 +2081,31 @@ impl Checker {
                 let Some(want) = self.ret_ty else {
                     return Err(Diagnostic::error(s.span, "return invalid outside of a func"));
                 };
+                if want == Type::Unknown && self.closures.is_empty() && self.infer_ret.is_some() {
+                    // Inferring an opaque result type: every return must
+                    // produce the same underlying type.
+                    let Some(e) = value else {
+                        return Err(Diagnostic::error(s.span, "non-void function should return a value"));
+                    };
+                    let t = self.expr(e, None)?;
+                    if is_fatal_call(e) {
+                        return Ok(());
+                    }
+                    let found = self.infer_ret.as_mut().unwrap();
+                    match found {
+                        None => *found = Some((t, e.span)),
+                        Some((first, _)) if *first == t => {}
+                        Some((first, _)) => {
+                            let first = *first;
+                            return Err(Diagnostic::error(
+                                e.span,
+                                "function declares an opaque return type, but the return statements in its body do not have matching underlying types",
+                            )
+                            .with_note(format!("return statement has underlying type '{t}', another has '{first}'")));
+                        }
+                    }
+                    return Ok(());
+                }
                 match value {
                     None if want != Type::Void => {
                         return Err(Diagnostic::error(
@@ -4691,6 +4846,11 @@ fn pattern_binds(p: &Pattern) -> bool {
 
 fn is_fatal_call(e: &Expr) -> bool {
     matches!(&e.kind, ExprKind::Call { target: CallTarget::Builtin(n), .. } if n == "fatalError")
+}
+
+/// True if `f` returns `some P`.
+fn is_opaque(f: &FuncDecl) -> bool {
+    matches!(&f.ret, Some(TypeRef { kind: TypeRefKind::Opaque(_), .. }))
 }
 
 /// Conservative "all paths return" analysis.

@@ -218,7 +218,12 @@ Status: ✅ done · 🚧 in progress · ⏳ planned
 * ✅ `defer`: runs on every exit from its scope (end of block, `return`,
   `break`, `continue`), in reverse order, before the scope's locals are
   released; control flow may not leave a `defer` body.
-* `some P` opaque result types, `any P` existentials, `associatedtype`.
+* ✅ `some P`: opaque result types (`func make() -> some Shape`, also on
+  methods and computed properties), inferred from the body's return
+  statements, which must agree on one underlying type; `some P` parameters
+  as shorthand for generic parameters (`func draw(_ s: some Shape)`).
+  Callers currently see the underlying type rather than an opaque one.
+* `any P` existentials, `associatedtype`.
 * tinyIR: a typed SSA mid-level IR between the AST and backends, with
   ARC optimization (retain/release elimination), inlining, constant folding
   and dead code elimination.
