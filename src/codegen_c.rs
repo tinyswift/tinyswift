@@ -528,7 +528,7 @@ fn c_type(t: Type) -> String {
         Type::Dict(id) => format!("TM_{}", id.0),
         Type::Func(_) => "ts_fn".into(),
         Type::Existential(_) => "ts_any".into(),
-        Type::Nil | Type::Unknown => unreachable!("unchecked type reached the backend"),
+        Type::Nil | Type::Unknown | Type::Object => unreachable!("unchecked type reached the backend"),
     }
 }
 
@@ -555,7 +555,7 @@ fn print_call(t: Type, nested: bool, v: &str) -> String {
         | Type::Dict(_) => {
             format!("ts_print_{}({v}, {nested})", c_type(t))
         }
-        Type::Void | Type::Nil | Type::Unknown => unreachable!(),
+        Type::Void | Type::Nil | Type::Unknown | Type::Object => unreachable!(),
     }
 }
 

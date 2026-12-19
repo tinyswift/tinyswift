@@ -304,15 +304,26 @@ pub fn compile(m: &ir::Module) -> Result<Vec<u8>, String> {
         pages: 1,
         data: Vec::new(),
         exports: vec![("_start".into(), RT_START)],
+        types: Vec::new(),
+        table: Vec::new(),
     };
+    // Function addresses are table indices: every module function, in
+    // order, when any address is taken.
+    let addressed =
+        m.funcs.iter().flat_map(|f| &f.blocks).flat_map(|b| &b.insts).any(|i| matches!(i.op, Op::FuncAddr(_)));
+    if addressed {
+        module.table = (0..m.funcs.len() as u32).map(|i| FIRST_USER + i).collect();
+    }
+    let mut sigs = Vec::new();
     for f in all {
-        let g = FnGen::new(f, &index, &globals, &hooks, &strings, &mut data);
+        let g = FnGen::new(f, &index, &globals, &hooks, &strings, &mut data, &mut sigs);
         module.funcs.push(g.run()?);
     }
     let end = DATA_START as usize + data.bytes.len();
     if end > ir::rt::HEAP_START as usize {
         return Err("this much constant data".into());
     }
+    module.types = sigs;
     module.pages = ir::interp::INITIAL_PAGES as u32;
     module.data.push((DATA_START, data.bytes));
     if ir::rt::uses_graphemes(m) {
@@ -344,6 +355,8 @@ struct FnGen<'a> {
     globals: &'a HashMap<&'a str, u32>,
     strings: &'a HashMap<String, u32>,
     data: &'a mut Data,
+    /// Function types for `call_indirect`.
+    sigs: &'a mut Vec<(Vec<ValType>, Vec<ValType>)>,
     code: Code,
     types: Vec<Type>,
     local: Vec<u32>,
@@ -366,6 +379,7 @@ impl<'a> FnGen<'a> {
         hooks: &'a Hooks,
         strings: &'a HashMap<String, u32>,
         data: &'a mut Data,
+        sigs: &'a mut Vec<(Vec<ValType>, Vec<ValType>)>,
     ) -> Self {
         let n = f.next_value as usize;
         let mut types = vec![Type::Void; n];
@@ -405,6 +419,7 @@ impl<'a> FnGen<'a> {
             globals,
             strings,
             data,
+            sigs,
             code: Code::default(),
             types,
             local,
@@ -658,6 +673,31 @@ impl<'a> FnGen<'a> {
                 }
                 return Ok(());
             }
+            Op::FuncAddr(name) => {
+                let idx = *self.index.get(name.as_str()).ok_or_else(|| format!("unknown function {name}"))?;
+                self.code.i64((idx - FIRST_USER) as i64);
+            }
+            Op::CallIndirect(callee, args) => {
+                for a in args {
+                    self.get(*a);
+                }
+                self.get(*callee).op(op::I32_WRAP_I64);
+                let params: Vec<ValType> = args.iter().map(|a| valtype(self.ty(*a))).collect();
+                let results: Vec<ValType> = inst.results.iter().map(|r| valtype(r.1)).collect();
+                let key = (params, results);
+                let ty = match self.sigs.iter().position(|t| *t == key) {
+                    Some(i) => i,
+                    None => {
+                        self.sigs.push(key);
+                        self.sigs.len() - 1
+                    }
+                } as u32;
+                self.code.call_indirect(ty);
+                for (r, _) in inst.results.iter().rev() {
+                    self.code.set(self.local[r.0 as usize]);
+                }
+                return Ok(());
+            }
             Op::LoadGlobal(g) => {
                 let gi = self.globals[g.as_str()];
                 self.code.global_get(gi);
@@ -809,7 +849,7 @@ impl<'a> FnGen<'a> {
     fn binary(&mut self, bop: BinOp, a: Value, b: Value) -> Result<(), String> {
         // Class references compare as addresses.
         let t = match self.ty(a) {
-            Type::Class(_) | Type::Array(_) | Type::String => Type::UInt64,
+            Type::Class(_) | Type::Array(_) | Type::String | Type::Character | Type::Object => Type::UInt64,
             t => t,
         };
         let (la, lb) = (self.local[a.0 as usize], self.local[b.0 as usize]);

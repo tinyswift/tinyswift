@@ -39,6 +39,10 @@ fn sort_name(kind: u32) -> String {
     format!("$arr_sort{kind}")
 }
 
+fn sort_by_name(kind: u32) -> String {
+    format!("$arr_sortby{kind}")
+}
+
 fn alloc_name(kind: u32) -> String {
     format!("$arr_alloc{kind}")
 }
@@ -49,7 +53,7 @@ fn reserve_name(kind: u32) -> String {
 
 /// The helper functions of every array kind the program uses: allocation,
 /// making a buffer unique with room for more elements, and destruction.
-pub(super) fn functions(cx: &Ctx) -> Vec<Function> {
+pub(super) fn functions<'a>(cx: &'a Ctx<'a>) -> Vec<Function> {
     let elems = cx.arrays.borrow().clone();
     let mut out = Vec::new();
     for elem in elems {
@@ -147,7 +151,10 @@ pub(super) fn functions(cx: &Ctx) -> Vec<Function> {
         out.push(b.finish());
 
         if cx.sorted.borrow().contains(&elem) {
-            out.push(sort_function(cx, elem, kind));
+            out.push(sort_function(cx, elem, kind, false));
+        }
+        if cx.sorted_by.borrow().contains(&elem) {
+            out.push(sort_function(cx, elem, kind, true));
         }
     }
     out
@@ -155,10 +162,14 @@ pub(super) fn functions(cx: &Ctx) -> Vec<Function> {
 
 /// `$arr_sort(array)`: sorts a unique buffer in place with a stable,
 /// bottom-up merge sort (like the C runtime's), comparing with `<`.
-fn sort_function(cx: &Ctx, elem: Type, kind: u32) -> Function {
+fn sort_function<'a>(cx: &'a Ctx<'a>, elem: Type, kind: u32, by: bool) -> Function {
     let at = Type::array(elem);
-    let mut b = FnBuilder::new(cx, sort_name(kind), vec![at], vec![]);
+    let (name, params) =
+        if by { (sort_by_name(kind), vec![at, Type::Int, Type::Object]) } else { (sort_name(kind), vec![at]) };
+    let mut b = FnBuilder::new(cx, name, params, vec![]);
     let p = b.f.blocks[0].params[0].0;
+    // With `by`, the comparison is a function value: code and environment.
+    let less_fn: Vec<Value> = b.f.blocks[0].params[1..].iter().map(|p| p.0).collect();
     let n = b.array_count(p);
     let two = b.int(2);
     let small = b.emit(Type::Bool, Op::Binary(BinOp::Lt, n, two));
@@ -221,7 +232,13 @@ fn sort_function(cx: &Ctx, elem: Type, kind: u32) -> Function {
                             let (iv, jv, kv) = (b.read_var(&i)[0], b.read_var(&j)[0], b.read_var(&k)[0]);
                             let x = b.load_element(p, jv, elem);
                             let y = b.load_element(p, iv, elem);
-                            let right = b.less(elem, &x, &y).expect("checked comparable");
+                            let right = if by {
+                                let mut a = x.clone();
+                                a.extend(&y);
+                                b.call_fn(&less_fn, a, &[Type::Bool])[0]
+                            } else {
+                                b.less(elem, &x, &y).expect("checked comparable")
+                            };
                             let one = b.int(1);
                             let (take_j, take_i, next) = (b.new_block(), b.new_block(), b.new_block());
                             b.branch(right, take_j, take_i);
@@ -443,6 +460,222 @@ impl<'a> FnBuilder<'a> {
         p
     }
 
+    /// `map`, `filter`, `reduce`, `forEach`, searches with a predicate and
+    /// sorting with a comparison: the methods that take a function value.
+    fn array_closure_call(&mut self, e: &'a Expr, name: &str, recv: &'a Expr, args: &'a [Arg]) -> Result<Vec<Value>> {
+        let at = recv.ty;
+        let elem = at.array_elem().unwrap();
+        let kind = self.cx.array_kind(elem);
+        let fe = &args.last().unwrap().value;
+        let (_, fr) = fe.ty.func_parts().unwrap();
+        if name == "Array.sortBy" || name == "Array.sortedBy" {
+            {
+                let mut all = self.cx.sorted_by.borrow_mut();
+                if !all.contains(&elem) {
+                    all.push(elem);
+                }
+            }
+            let f = self.expr(fe)?;
+            let sort = |b: &mut Self, p: Value| -> Value {
+                let n = b.array_count(p);
+                let (join, ps) = b.join_block(&[at]);
+                let zero = b.int(0);
+                let empty = b.emit(Type::Bool, Op::Binary(BinOp::Eq, n, zero));
+                let go = b.new_block();
+                b.terminate(Terminator::Branch(
+                    empty,
+                    Target { block: join, args: vec![p] },
+                    Target { block: go, args: vec![] },
+                ));
+                b.enter(go);
+                let q = b.emit_call(&reserve_name(kind), vec![p, zero], &[at])[0];
+                b.emit_call(&sort_by_name(kind), vec![q, f[0], f[1]], &[]);
+                b.jump_with(join, vec![q]);
+                b.enter(join);
+                ps[0]
+            };
+            let out = if name == "Array.sortBy" {
+                let pl = self.place(recv)?;
+                let p = self.read_place(&pl)[0];
+                let p = sort(self, p);
+                self.write_place(&pl, vec![p]);
+                self.end_place(&pl);
+                vec![]
+            } else {
+                let p = self.one(recv)?;
+                vec![sort(self, p)]
+            };
+            self.release(&f);
+            return Ok(out);
+        }
+        if name == "Array.removeAllWhere" {
+            let f = self.expr(fe)?;
+            let pl = self.place(recv)?;
+            let p = self.read_place(&pl)[0];
+            let keep = self.filter_into(at, p, &f, true);
+            self.assign(&pl, vec![keep]);
+            self.end_place(&pl);
+            self.release(&f);
+            return Ok(vec![]);
+        }
+        let p = self.one(recv)?;
+        let init = if name == "Array.reduce" { Some(self.expr(&args[0].value)?) } else { None };
+        let f = self.expr(fe)?;
+        let n = self.array_count(p);
+        let rt = e.ty;
+        let out = match name {
+            "Array.map" | "Array.compactMap" => {
+                self.hidden += 1;
+                let res = format!("$map{}", self.hidden);
+                self.declare_ty(&res, rt);
+                let empty = self.constant(rt, Const::Int(0));
+                self.write_var(&res, vec![empty]);
+                let tys = self.cx.leaves_at(fr, e.span)?;
+                self.for_index(n, |b, i| {
+                    let x = b.load_element(p, i, elem);
+                    let y = b.call_fn(&f, x, &tys);
+                    let cur = b.read_var(&res)[0];
+                    if name == "Array.map" {
+                        let a = b.push(rt, cur, &y);
+                        b.write_var(&res, vec![a]);
+                    } else {
+                        let (some, next) = (b.new_block(), b.new_block());
+                        b.branch(y[0], some, next);
+                        b.enter(some);
+                        let a = b.push(rt, cur, &y[1..]);
+                        b.write_var(&res, vec![a]);
+                        b.jump(next);
+                        b.enter(next);
+                    }
+                    Ok(())
+                })?;
+                self.read_var(&res)
+            }
+            "Array.filter" => vec![self.filter_into(at, p, &f, false)],
+            "Array.forEach" => {
+                self.for_index(n, |b, i| {
+                    let x = b.load_element(p, i, elem);
+                    b.call_fn(&f, x, &[]);
+                    Ok(())
+                })?;
+                vec![]
+            }
+            "Array.reduce" => {
+                let init = init.unwrap();
+                self.hidden += 1;
+                let acc = format!("$acc{}", self.hidden);
+                self.declare_ty(&acc, rt);
+                self.write_var(&acc, init);
+                let tys = self.cx.leaves_at(rt, e.span)?;
+                self.for_index(n, |b, i| {
+                    let mut a = b.read_var(&acc);
+                    let old = a.clone();
+                    a.extend(b.load_element(p, i, elem));
+                    let next = b.call_fn(&f, a, &tys);
+                    b.release(&old);
+                    b.write_var(&acc, next);
+                    Ok(())
+                })?;
+                self.read_var(&acc)
+            }
+            "Array.containsWhere" | "Array.firstIndexWhere" | "Array.firstWhere" | "Array.allSatisfy" => {
+                // Stop at the first element where the predicate holds (fails,
+                // for `allSatisfy`).
+                self.hidden += 1;
+                let (iv, found) = (format!("$wi{}", self.hidden), format!("$wf{}", self.hidden));
+                self.declare_ty(&iv, Type::Int);
+                self.declare_ty(&found, Type::Bool);
+                let zero = self.int(0);
+                let no = self.boolean(false);
+                self.write_var(&iv, vec![zero]);
+                self.write_var(&found, vec![no]);
+                let all = name == "Array.allSatisfy";
+                self.loop_while(
+                    |b| {
+                        let (i, fd) = (b.read_var(&iv)[0], b.read_var(&found)[0]);
+                        let more = b.emit(Type::Bool, Op::Binary(BinOp::Lt, i, n));
+                        let not = b.emit(Type::Bool, Op::Unary(UnaryOp::Not, fd));
+                        b.emit(Type::Bool, Op::Binary(BinOp::And, more, not))
+                    },
+                    |b| {
+                        let i = b.read_var(&iv)[0];
+                        let x = b.load_element(p, i, elem);
+                        let mut hit = b.call_fn(&f, x, &[Type::Bool])[0];
+                        if all {
+                            hit = b.emit(Type::Bool, Op::Unary(UnaryOp::Not, hit));
+                        }
+                        b.write_var(&found, vec![hit]);
+                        let one = b.int(1);
+                        let next = b.emit(Type::Int, Op::Binary(BinOp::WAdd, i, one));
+                        let i = b.select(hit, i, next, Type::Int);
+                        b.write_var(&iv, vec![i]);
+                    },
+                );
+                let (i, fd) = (self.read_var(&iv)[0], self.read_var(&found)[0]);
+                match name {
+                    "Array.containsWhere" => vec![fd],
+                    "Array.allSatisfy" => vec![self.emit(Type::Bool, Op::Unary(UnaryOp::Not, fd))],
+                    "Array.firstIndexWhere" => {
+                        let zero = self.int(0);
+                        vec![fd, self.select(fd, i, zero, Type::Int)]
+                    }
+                    _ => {
+                        let tys = self.cx.leaves_at(rt, e.span)?;
+                        let (join, ps) = self.join_block(&tys);
+                        let (some, none) = (self.new_block(), self.new_block());
+                        self.branch(fd, some, none);
+                        self.enter(some);
+                        let mut v = vec![self.boolean(true)];
+                        let x = self.load_element(p, i, elem);
+                        self.retain(&x);
+                        v.extend(x);
+                        self.jump_with(join, v);
+                        self.enter(none);
+                        let z = self.zeros(&tys);
+                        self.jump_with(join, z);
+                        self.enter(join);
+                        ps
+                    }
+                }
+            }
+            _ => return Err(unsupported(e.span, &format!("'{}'", name.trim_start_matches("Array.")))),
+        };
+        self.release(&f);
+        self.release(&[p]);
+        Ok(out)
+    }
+
+    /// A new array of the elements of `p` (borrowed) for which `f` holds
+    /// (or, with `invert`, does not).
+    fn filter_into(&mut self, at: Type, p: Value, f: &[Value], invert: bool) -> Value {
+        let elem = at.array_elem().unwrap();
+        let n = self.array_count(p);
+        self.hidden += 1;
+        let res = format!("$keep{}", self.hidden);
+        self.declare_ty(&res, at);
+        let empty = self.constant(at, Const::Int(0));
+        self.write_var(&res, vec![empty]);
+        self.for_index(n, |b, i| {
+            let x = b.load_element(p, i, elem);
+            let mut hit = b.call_fn(f, x.clone(), &[Type::Bool])[0];
+            if invert {
+                hit = b.emit(Type::Bool, Op::Unary(UnaryOp::Not, hit));
+            }
+            let (yes, next) = (b.new_block(), b.new_block());
+            b.branch(hit, yes, next);
+            b.enter(yes);
+            b.retain(&x);
+            let cur = b.read_var(&res)[0];
+            let a = b.push(at, cur, &x);
+            b.write_var(&res, vec![a]);
+            b.jump(next);
+            b.enter(next);
+            Ok(())
+        })
+        .expect("filtering cannot fail");
+        self.read_var(&res)[0]
+    }
+
     /// Checks that arrays of `elem` can be sorted, and registers their
     /// sort function.
     fn need_sort(&mut self, elem: Type, span: Span) -> Result<()> {
@@ -637,6 +870,24 @@ impl<'a> FnBuilder<'a> {
         };
         let elem = recv.ty.array_elem().unwrap();
         let kind = self.cx.array_kind(elem);
+        let takes_fn = matches!(
+            name,
+            "Array.map"
+                | "Array.compactMap"
+                | "Array.filter"
+                | "Array.forEach"
+                | "Array.reduce"
+                | "Array.containsWhere"
+                | "Array.firstIndexWhere"
+                | "Array.firstWhere"
+                | "Array.allSatisfy"
+                | "Array.sortBy"
+                | "Array.sortedBy"
+                | "Array.removeAllWhere"
+        );
+        if takes_fn {
+            return self.array_closure_call(e, name, recv, args);
+        }
         match name {
             "Array.append" => {
                 let x = self.expr(&args[0].value)?;

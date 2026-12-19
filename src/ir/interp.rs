@@ -50,7 +50,11 @@ pub fn run(m: &Module, out: &mut String) -> Result<u64, Trap> {
 
 /// Class references are compared as unsigned addresses.
 fn address_as_int(t: Type) -> Type {
-    if let Type::Class(_) | Type::Array(_) | Type::String = t { Type::UInt64 } else { t }
+    if let Type::Class(_) | Type::Array(_) | Type::String | Type::Character | Type::Object = t {
+        Type::UInt64
+    } else {
+        t
+    }
 }
 
 /// Linear memory grows in pages of 64 KiB, like WebAssembly's.
@@ -365,8 +369,15 @@ impl Interp<'_> {
             for inst in &b.insts {
                 let get = |v: &Value| vals[v.0 as usize];
                 let ty = inst.results.first().map_or(Type::Void, |r| r.1);
-                if let Op::Call(name, args) = &inst.op {
-                    let args = args.iter().map(get).collect();
+                let direct = match &inst.op {
+                    Op::Call(name, args) => Some((name.as_str(), args.iter().map(get).collect::<Vec<_>>())),
+                    Op::CallIndirect(callee, args) => {
+                        let at = int(get(callee)) as usize;
+                        Some((self.m.funcs[at].name.as_str(), args.iter().map(get).collect()))
+                    }
+                    _ => None,
+                };
+                if let Some((name, args)) = direct {
                     let rs = self.call(name, args)?;
                     for ((res, _), r) in inst.results.iter().zip(rs) {
                         vals[res.0 as usize] = r;
@@ -387,7 +398,10 @@ impl Interp<'_> {
                     },
                     Op::Convert(a) => convert(get(a), types[a.0 as usize], ty)?,
                     Op::Truncate(a) => Val::Int(wrap(int(get(a)), ty)),
-                    Op::Call(..) => unreachable!(),
+                    Op::Call(..) | Op::CallIndirect(..) => unreachable!(),
+                    Op::FuncAddr(name) => {
+                        Val::Int(self.m.funcs.iter().position(|f| f.name == *name).expect("verified") as i128)
+                    }
                     Op::LoadGlobal(g) => self.globals[g],
                     Op::StoreGlobal(g, v) => {
                         self.globals.insert(g.clone(), get(v));
