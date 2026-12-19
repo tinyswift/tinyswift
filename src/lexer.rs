@@ -292,6 +292,16 @@ impl<'a> Lexer<'a> {
         if c.is_ascii_alphabetic() || c == b'_' || c >= 0x80 {
             return Ok(self.ident());
         }
+        // `$0`: an implicit closure parameter; `@escaping`: an attribute.
+        if (c == b'$' && self.src.get(self.pos + 1).is_some_and(u8::is_ascii_digit))
+            || (c == b'@' && self.src.get(self.pos + 1).is_some_and(u8::is_ascii_alphabetic))
+        {
+            self.pos += 1;
+            while self.peek().is_ascii_alphanumeric() {
+                self.pos += 1;
+            }
+            return Ok(Tok::Ident(self.text[start..self.pos].to_string()));
+        }
         if c == b'`' {
             // Escaped identifier: `func`
             self.pos += 1;

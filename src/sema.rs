@@ -7,7 +7,7 @@
 
 use crate::ast::*;
 use crate::diag::{Diagnostic, Result, Span};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 #[derive(Clone, Debug)]
 pub struct FuncSig {
@@ -99,6 +99,9 @@ pub struct Checked {
     /// overrides, the subclasses whose implementation differs and that
     /// implementation's symbol.
     pub overrides: HashMap<String, Vec<(StructId, String)>>,
+    /// Local variables that closures capture by reference: they live in a
+    /// heap box shared with the closures.
+    pub boxed: HashSet<String>,
 }
 
 type FuncKey = (String, Vec<Option<String>>);
@@ -117,6 +120,8 @@ pub fn check(mut program: Program) -> Result<Checked> {
         static_ctx: None,
         in_init: false,
         hidden: Vec::new(),
+        closures: Vec::new(),
+        boxed: HashSet::new(),
         statics: HashMap::new(),
         aliases: HashMap::new(),
         opt_depth: 0,
@@ -557,7 +562,15 @@ pub fn check(mut program: Program) -> Result<Checked> {
         }
     }
 
-    Ok(Checked { program, funcs: cx.all_sigs, structs: cx.structs, struct_order, globals: cx.globals, overrides })
+    Ok(Checked {
+        program,
+        funcs: cx.all_sigs,
+        structs: cx.structs,
+        struct_order,
+        globals: cx.globals,
+        overrides,
+        boxed: cx.boxed,
+    })
 }
 
 /// Key under which a type member is stored in the method table.
@@ -659,6 +672,15 @@ struct Checker {
     statics: HashMap<(StructId, String), VarInfo>,
     aliases: HashMap<String, Type>,
     globals: Vec<(String, Type)>,
+    /// Closures being checked, outermost first.
+    closures: Vec<ClosureCtx>,
+    boxed: HashSet<String>,
+}
+
+struct ClosureCtx {
+    /// Variables in scopes below this index are outside the closure.
+    base: usize,
+    captures: Vec<Capture>,
 }
 
 impl Checker {
@@ -667,6 +689,13 @@ impl Checker {
             TypeRefKind::Name(n) => n,
             TypeRefKind::Optional(inner) => return Ok(Type::optional(self.resolve_value_type(inner)?)),
             TypeRefKind::Array(elem) => return Ok(Type::array(self.resolve_value_type(elem)?)),
+            TypeRefKind::Func(params, ret) => {
+                let mut ps = Vec::new();
+                for p in params {
+                    ps.push(self.resolve_value_type(p)?);
+                }
+                return Ok(Type::func(ps, self.resolve_type(ret)?));
+            }
             TypeRefKind::Dict(k, v) => {
                 let kt = self.resolve_value_type(k)?;
                 if !self.is_hashable(kt) {
@@ -948,7 +977,9 @@ impl Checker {
         self.hidden.push(outer);
         let saved = (self.self_ctx, self.static_ctx, self.in_init, self.ret_ty, self.opt_depth);
         (self.self_ctx, self.static_ctx, self.in_init, self.opt_depth) = (None, None, false, 0);
+        let closures = std::mem::take(&mut self.closures);
         let r = self.func_body(f, None);
+        self.closures = closures;
         (self.self_ctx, self.static_ctx, self.in_init, self.ret_ty, self.opt_depth) = saved;
         self.scopes.truncate(1);
         let outer = self.hidden.pop().unwrap();
@@ -1001,7 +1032,7 @@ impl Checker {
         }
         match f.kind {
             FuncKind::Static | FuncKind::StaticGetter => self.static_ctx = owner.map(|o| o.0),
-            _ => self.self_ctx = owner,
+            _ => self.self_ctx = sig.owner,
         }
         self.in_init = f.kind == FuncKind::Init;
         // Parameters live in their own scope, so the body may shadow them
@@ -1620,6 +1651,7 @@ impl Checker {
             }
             ExprKind::Name(n) => match self.lookup(n) {
                 Some(Resolved::Var(info)) => {
+                    self.note_capture(n, &info);
                     *n = info.unique;
                     info.ty
                 }
@@ -1643,6 +1675,20 @@ impl Checker {
                         )
                         .with_note("pass it as a parameter instead"));
                     }
+                    // A function used as a value.
+                    let want = expected.map(|t| t.optional_inner().unwrap_or(t)).and_then(Type::func_parts);
+                    let cands: Vec<&FuncSig> = self.funcs.values().filter(|s| s.name == *n).collect();
+                    let pick = match (cands.as_slice(), want) {
+                        ([one], _) => Some(*one),
+                        (_, Some((ps, r))) => cands.iter().copied().find(|s| s.params == ps && s.ret == r),
+                        _ => None,
+                    };
+                    if let Some(sig) = pick {
+                        let t = Type::func(sig.params.clone(), sig.ret);
+                        e.kind = ExprKind::FuncRef(sig.symbol.clone());
+                        e.ty = t;
+                        return Ok(t);
+                    }
                     let mut d = Diagnostic::error(e.span, format!("cannot find '{n}' in scope"));
                     if self.funcs.keys().any(|(f, _)| f == n) {
                         d = d.with_note(format!("'{n}' is a function; call it with '{n}(...)'"));
@@ -1653,7 +1699,24 @@ impl Checker {
                 }
             },
             ExprKind::SelfRef => match self.self_ctx {
-                Some((id, _)) => self.nominal_type(id),
+                Some((id, mutating)) => {
+                    let t = self.nominal_type(id);
+                    if !self.closures.is_empty() {
+                        if mutating {
+                            return Err(Diagnostic::error(
+                                e.span,
+                                "escaping closure captures mutating 'self' parameter",
+                            )
+                            .with_note("copy the values the closure needs into local constants first"));
+                        }
+                        for c in &mut self.closures {
+                            if !c.captures.iter().any(|x| x.name == "self") {
+                                c.captures.push(Capture { name: "self".into(), ty: t, boxed: false });
+                            }
+                        }
+                    }
+                    t
+                }
                 None => {
                     return Err(Diagnostic::error(
                         e.span,
@@ -1847,7 +1910,8 @@ impl Checker {
                 return self.enum_case_ref(e, id, &name, nspan);
             }
             ExprKind::EnumLit(id, _) => Type::Enum(*id),
-            ExprKind::RawValue(_) | ExprKind::InjectOptional(_) | ExprKind::Upcast(_) => e.ty,
+            ExprKind::RawValue(_) | ExprKind::InjectOptional(_) | ExprKind::Upcast(_) | ExprKind::FuncRef(_) => e.ty,
+            ExprKind::Closure(_) => return self.closure(e, expected),
             ExprKind::Cast { value, kind, ty, target } => {
                 let t = self.resolve_value_type(ty)?;
                 let kind = *kind;
@@ -2389,6 +2453,25 @@ impl Checker {
                     return Err(Diagnostic::error(*name_span, format!("value of type '{rt}' has no member '{name}'")));
                 };
                 let key = (id, name.clone(), labels.clone());
+                // A stored property holding a closure: `obj.handler(x)`.
+                if !self.methods.contains_key(&key)
+                    && let Some((_, f)) = self.struct_info(id).field(name)
+                    && f.ty.func_parts().is_some()
+                {
+                    let ft = f.ty;
+                    let Callee::Method(recv, name, nspan) =
+                        std::mem::replace(callee, Callee::Name(String::new(), span))
+                    else {
+                        unreachable!()
+                    };
+                    let mut m = Expr::new(ExprKind::Member(recv, name, nspan), span);
+                    m.ty = ft;
+                    *callee = Callee::Value(Box::new(m));
+                    let r = self.closure_args(args, ft, span)?;
+                    *target = CallTarget::Closure;
+                    e.ty = r;
+                    return Ok(r);
+                }
                 let Some(sig) = self.methods.get(&key).cloned() else {
                     return Err(self.no_method(id, name, &labels, *name_span, span));
                 };
@@ -2400,6 +2483,16 @@ impl Checker {
                 *target = CallTarget::Method { symbol: sig.symbol.clone(), mutating };
                 e.ty = sig.ret;
                 return Ok(sig.ret);
+            }
+            Callee::Value(f) => {
+                let ft = self.expr(f, None)?;
+                if ft.func_parts().is_none() {
+                    return Err(Diagnostic::error(f.span, format!("cannot call value of non-function type '{ft}'")));
+                }
+                let r = self.closure_args(args, ft, span)?;
+                *target = CallTarget::Closure;
+                e.ty = r;
+                return Ok(r);
             }
             Callee::Type(tr) => {
                 let t = self.resolve_value_type(tr)?;
@@ -2451,6 +2544,20 @@ impl Checker {
             Some(id) if name == "Self" && self.lookup(&name).is_none() => self.struct_info(id).name.clone(),
             _ => name,
         };
+
+        // A variable or property of function type.
+        let fn_valued = match self.lookup(&name) {
+            Some(Resolved::Var(v)) => v.ty.func_parts().is_some(),
+            Some(Resolved::SelfField) => {
+                let id = self.self_ctx.unwrap().0;
+                self.struct_info(id).field(&name).is_some_and(|(_, f)| f.ty.func_parts().is_some())
+            }
+            _ => false,
+        };
+        if fn_valued {
+            *callee = Callee::Value(Box::new(Expr::new(ExprKind::Name(name), name_span)));
+            return self.call(e, expected);
+        }
 
         // A local function shadows everything else.
         if let Some(symbol) = self.local_func_symbol(&name, &labels) {
@@ -2639,6 +2746,9 @@ impl Checker {
         span: Span,
         at: Type,
     ) -> Result<(String, Type)> {
+        if let Some(r) = self.array_closure_method(recv, name, args, at)? {
+            return Ok(r);
+        }
         let elem = at.array_elem().unwrap();
         let labels: Vec<Option<&str>> = args.iter().map(|a| a.label.as_deref()).collect();
         let opt = Type::optional(elem);
@@ -2694,6 +2804,82 @@ impl Checker {
             self.convert(&mut a.value, want)?;
         }
         Ok((op, ret))
+    }
+
+    /// Array methods that take a closure, such as `map` and `filter`.
+    fn array_closure_method(
+        &mut self,
+        recv: &Expr,
+        name: &str,
+        args: &mut [Arg],
+        at: Type,
+    ) -> Result<Option<(String, Type)>> {
+        let elem = at.array_elem().unwrap();
+        let labels: Vec<Option<&str>> = args.iter().map(|a| a.label.as_deref()).collect();
+        // A trailing closure drops its label: `contains { ... }`.
+        let closure_arg = args.last().is_some_and(|a| matches!(a.value.kind, ExprKind::Closure(_) | ExprKind::Name(_)));
+        let pred = Type::func(vec![elem], Type::Bool);
+        let (op, want) = match (name, labels.as_slice()) {
+            ("map" | "compactMap", [None]) => (name, Type::func(vec![elem], Type::Unknown)),
+            ("filter", [None]) => ("filter", pred),
+            ("forEach", [None]) => ("forEach", Type::func(vec![elem], Type::Void)),
+            ("allSatisfy", [None]) => ("allSatisfy", pred),
+            ("contains", [Some("where")]) => ("containsWhere", pred),
+            ("contains", [None]) if closure_arg && matches!(args[0].value.kind, ExprKind::Closure(_)) => {
+                ("containsWhere", pred)
+            }
+            ("first", [Some("where")] | [None]) => ("firstWhere", pred),
+            ("firstIndex", [Some("where")] | [None]) => ("firstIndexWhere", pred),
+            ("removeAll", [Some("where")] | [None]) => ("removeAllWhere", pred),
+            ("sorted" | "sort", [Some("by")] | [None]) => {
+                (if name == "sort" { "sortBy" } else { "sortedBy" }, Type::func(vec![elem, elem], Type::Bool))
+            }
+            ("reduce", [None, None]) => {
+                let rt = self.expr(&mut args[0].value, None)?;
+                if matches!(rt, Type::Nil | Type::Void) {
+                    return Err(Diagnostic::error(args[0].value.span, "'nil' requires a contextual type"));
+                }
+                ("reduce", Type::func(vec![rt, elem], rt))
+            }
+            _ => return Ok(None),
+        };
+        let op = format!("Array.{op}");
+        if is_mutating_array_op(&op) {
+            self.check_assignable(recv, "use mutating member on immutable")?;
+        }
+        let f = &mut args.last_mut().unwrap().value;
+        let ft = self.expr(f, Some(want))?;
+        let Some((_, fr)) = ft.func_parts() else {
+            return Err(Diagnostic::error(
+                f.span,
+                format!("cannot convert value of type '{ft}' to expected argument type '{want}'"),
+            ));
+        };
+        if want.func_parts().unwrap().1 != Type::Unknown {
+            self.convert(f, want)?;
+        }
+        let ret = match op.as_str() {
+            "Array.map" => Type::array(fr),
+            "Array.compactMap" => match fr.optional_inner() {
+                Some(inner) => Type::array(inner),
+                None => {
+                    return Err(Diagnostic::error(
+                        f.span,
+                        format!("'compactMap' needs a closure that returns an optional, not '{fr}'"),
+                    ));
+                }
+            },
+            "Array.filter" | "Array.sortedBy" => at,
+            "Array.forEach" | "Array.removeAllWhere" | "Array.sortBy" => Type::Void,
+            "Array.allSatisfy" | "Array.containsWhere" => Type::Bool,
+            "Array.firstWhere" => Type::optional(elem),
+            "Array.firstIndexWhere" => Type::optional(Type::Int),
+            _ => fr, // reduce
+        };
+        if fr == Type::Void && op == "Array.map" {
+            return Err(Diagnostic::error(f.span, "'map' needs a closure that returns a value; use 'forEach'"));
+        }
+        Ok(Some((op, ret)))
     }
 
     /// Rewrites `e` into a call of the static computed property `name` of `id`.
@@ -2995,6 +3181,163 @@ impl Checker {
         Ok(())
     }
 
+    /// Records that the closures being checked capture variable `name`.
+    fn note_capture(&mut self, name: &str, info: &VarInfo) {
+        if self.closures.is_empty() {
+            return;
+        }
+        let Some(idx) =
+            (1..self.scopes.len()).rev().find(|&i| self.scopes[i].get(name).is_some_and(|v| v.unique == info.unique))
+        else {
+            return; // a global
+        };
+        for c in self.closures.iter_mut().filter(|c| c.base > idx) {
+            if !c.captures.iter().any(|x| x.name == info.unique) {
+                c.captures.push(Capture { name: info.unique.clone(), ty: info.ty, boxed: info.mutable });
+            }
+        }
+        if info.mutable && self.closures.iter().any(|c| c.base > idx) {
+            self.boxed.insert(info.unique.clone());
+        }
+    }
+
+    /// `{ (x: T) -> R in ... }`, typed from its annotations and context.
+    fn closure(&mut self, e: &mut Expr, expected: Option<Type>) -> Result<Type> {
+        let span = e.span;
+        let ExprKind::Closure(c) = &mut e.kind else { unreachable!() };
+        let want = expected.map(|t| t.optional_inner().unwrap_or(t)).and_then(Type::func_parts);
+        let count = if c.implicit_params { want.as_ref().map_or(0, |w| w.0.len()) } else { c.params.len() };
+        if let Some((wp, _)) = &want
+            && wp.len() != count
+        {
+            return Err(Diagnostic::error(
+                span,
+                format!(
+                    "contextual closure type '{}' expects {} argument{}, but {count} {} used in closure body",
+                    expected.unwrap(),
+                    wp.len(),
+                    if wp.len() == 1 { "" } else { "s" },
+                    if count == 1 { "was" } else { "were" }
+                ),
+            ));
+        }
+        let mut ptys = Vec::new();
+        for i in 0..count {
+            let t = match c.params.get(i).and_then(|p| p.1.as_ref()) {
+                Some(tr) => self.resolve_value_type(tr)?,
+                None => match &want {
+                    Some((wp, _)) => wp[i],
+                    None => {
+                        let (n, sp) = c.params.get(i).map_or(("$0", span), |p| (p.0.as_str(), p.2));
+                        return Err(Diagnostic::error(
+                            sp,
+                            format!("unable to infer type of a closure parameter '{n}' in the current context"),
+                        )
+                        .with_note("write its type, as in '{ (x: Int) in ... }'"));
+                    }
+                },
+            };
+            ptys.push(t);
+        }
+        let mut ret = match &c.ret {
+            Some(tr) => Some(self.resolve_type(tr)?),
+            None => want.as_ref().map(|w| w.1).filter(|t| *t != Type::Unknown),
+        };
+
+        // The body is checked like a function's, in a scope of its own.
+        self.counter += 1;
+        c.symbol = format!("closure_{}", self.counter);
+        self.closures.push(ClosureCtx { base: self.scopes.len(), captures: Vec::new() });
+        self.scopes.push(HashMap::new());
+        let saved = (self.ret_ty, self.in_init, self.opt_depth);
+        let r = (|| -> Result<()> {
+            for (i, &pty) in ptys.iter().enumerate() {
+                let (name, sp) = match c.params.get(i) {
+                    Some((n, _, sp)) => (n.clone(), *sp),
+                    None => (format!("${i}"), span),
+                };
+                if name == "_" {
+                    self.counter += 1;
+                    c.params[i].0 = format!("_unused_{}", self.counter);
+                    continue;
+                }
+                let unique = self.declare(&name, sp, pty, false)?;
+                match c.params.get_mut(i) {
+                    Some(p) => p.0 = unique,
+                    None => c.params.push((unique, None, sp)),
+                }
+            }
+            let single = c.body.stmts.len() == 1 && matches!(c.body.stmts[0].kind, StmtKind::Expr(_));
+            if ret.is_none() {
+                // Infer the result from a single-expression body.
+                ret = Some(match &c.body.stmts.first() {
+                    Some(Stmt { kind: StmtKind::Expr(x), .. }) if single => {
+                        let mut probe = x.clone();
+                        let saved_boxed = self.boxed.clone();
+                        let t = self.expr(&mut probe, None)?;
+                        self.boxed = saved_boxed;
+                        if t == Type::Nil {
+                            return Err(Diagnostic::error(x.span, "'nil' requires a contextual type"));
+                        }
+                        t
+                    }
+                    _ => Type::Void,
+                });
+            }
+            let rt = ret.unwrap();
+            if single && rt != Type::Void {
+                let st = c.body.stmts.pop().unwrap();
+                let StmtKind::Expr(x) = st.kind else { unreachable!() };
+                c.body.stmts.push(Stmt { kind: StmtKind::Return(Some(x)), span: st.span });
+            }
+            self.ret_ty = Some(rt);
+            (self.in_init, self.opt_depth) = (false, 0);
+            self.block_in_current_scope(&mut c.body)?;
+            if rt != Type::Void && !block_returns(&c.body) {
+                return Err(Diagnostic::error(
+                    Span::new(span.end.saturating_sub(1), span.end),
+                    format!("missing return in closure expected to return '{rt}'"),
+                ));
+            }
+            Ok(())
+        })();
+        (self.ret_ty, self.in_init, self.opt_depth) = saved;
+        self.scopes.pop();
+        let ctx = self.closures.pop().unwrap();
+        r?;
+        c.captures = ctx.captures;
+        c.param_types = ptys.clone();
+        c.ret_type = ret.unwrap();
+        let t = Type::func(ptys, c.ret_type);
+        e.ty = t;
+        Ok(t)
+    }
+
+    /// Checks the arguments of a call to a closure of type `ft`.
+    fn closure_args(&mut self, args: &mut [Arg], ft: Type, span: Span) -> Result<Type> {
+        let (ps, r) = ft.func_parts().unwrap();
+        if let Some(a) = args.iter().find(|a| a.label.is_some()) {
+            return Err(Diagnostic::error(
+                a.value.span,
+                format!("extraneous argument label '{}:' in call", a.label.as_deref().unwrap()),
+            )
+            .with_note("closures are called without argument labels"));
+        }
+        if args.len() != ps.len() {
+            let d = if args.len() > ps.len() {
+                Diagnostic::error(args[ps.len()].value.span, "extra argument in call")
+            } else {
+                Diagnostic::error(span, format!("missing argument #{} in call", args.len() + 1))
+            };
+            return Err(d.with_note(format!("the closure has type '{ft}'")));
+        }
+        for (a, want) in args.iter_mut().zip(ps) {
+            self.expr(&mut a.value, Some(want))?;
+            self.convert(&mut a.value, want)?;
+        }
+        Ok(r)
+    }
+
     /// Inside a subclass member: the class and its superclass, for `super`.
     fn super_ctx(&self, span: Span) -> Result<(StructId, StructId)> {
         let Some((id, _)) = self.self_ctx.filter(|c| self.struct_info(c.0).is_class) else {
@@ -3292,6 +3635,8 @@ pub fn is_mutating_array_op(name: &str) -> bool {
             | "Array.popLast"
             | "Array.sort"
             | "Array.swapAt"
+            | "Array.sortBy"
+            | "Array.removeAllWhere"
     )
 }
 

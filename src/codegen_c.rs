@@ -6,7 +6,7 @@
 
 use crate::ast::*;
 use crate::sema::{Checked, FuncSig, is_mutating_array_op, is_nil_lit};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fmt::Write;
 
 /// Generates C for a checked program. `module` is the Swift module name,
@@ -31,6 +31,10 @@ pub fn generate(checked: &Checked, module: &str) -> String {
         init_ret: String::new(),
         emitted: HashSet::new(),
         module: module.to_string(),
+        closure_decls: String::new(),
+        closure_defs: String::new(),
+        boxes: HashMap::new(),
+        done_helpers: HashSet::new(),
     };
     g.out.push_str(RUNTIME);
     g.out.push_str("/*TS_LITERALS*/\n");
@@ -106,6 +110,7 @@ pub fn generate(checked: &Checked, module: &str) -> String {
             Composite::Tuple(_) => Type::Tuple(id),
             Composite::Array(_) => Type::Array(id),
             Composite::Dict(..) => Type::Dict(id),
+            Composite::Func(..) => Type::Func(id),
         });
     }
     for t in &arrays {
@@ -184,6 +189,7 @@ pub fn generate(checked: &Checked, module: &str) -> String {
         }
     }
     g.dispatchers();
+    g.out.push_str("/*TS_CLOSURES*/\n");
     for st in &statics {
         g.statics.insert(st.unique.clone());
         writeln!(g.out, "static {} *{}(void);", c_type(st.resolved), static_accessor(&st.unique)).unwrap();
@@ -347,7 +353,8 @@ pub fn generate(checked: &Checked, module: &str) -> String {
     }
     g.line("return 0;");
     g.out.push_str("}\n");
-    g.out.replace("/*TS_LITERALS*/\n", &g.lit_defs)
+    let closures = format!("{}\n{}", g.closure_decls, g.closure_defs);
+    g.out.replace("/*TS_LITERALS*/\n", &g.lit_defs).replacen("/*TS_CLOSURES*/\n", &closures, 1)
 }
 
 /// Collects every function declared inside `b`, including nested ones.
@@ -409,6 +416,7 @@ fn c_type(t: Type) -> String {
         Type::Tuple(id) => format!("TT_{}", id.0),
         Type::Array(id) => format!("TA_{}", id.0),
         Type::Dict(id) => format!("TM_{}", id.0),
+        Type::Func(_) => "ts_fn".into(),
         Type::Nil | Type::Unknown => unreachable!("unchecked type reached the backend"),
     }
 }
@@ -425,6 +433,7 @@ fn print_call(t: Type, nested: bool, v: &str) -> String {
         Type::Bool => format!("ts_print_bool({v})"),
         Type::String if nested => format!("ts_print_quoted({v})"),
         Type::String => format!("ts_print_str({v})"),
+        Type::Func(_) => format!("((void)({v}), ts_print_cstr(\"(Function)\"))"),
         Type::Struct(_)
         | Type::Enum(_)
         | Type::Class(_)
@@ -567,6 +576,14 @@ struct Gen<'a> {
     /// Types whose C definitions have been emitted.
     emitted: HashSet<Type>,
     module: String,
+    /// Closure environments, boxes and prototypes; then closure bodies.
+    /// Both go after the function prototypes.
+    closure_decls: String,
+    closure_defs: String,
+    /// The C struct of the heap box for captured variables of each type.
+    boxes: HashMap<Type, String>,
+    /// Thunks and other helpers emitted on demand, by name.
+    done_helpers: HashSet<String>,
 }
 
 impl<'a> Gen<'a> {
@@ -607,6 +624,155 @@ impl<'a> Gen<'a> {
         }
         let ps = if ps.is_empty() { "void".to_string() } else { ps.join(", ") };
         format!("static {} {}({})", c_type(sig.ret), func(&sig.symbol), ps)
+    }
+
+    /// The C struct of a heap box holding a variable of type `t`.
+    fn box_type(&mut self, t: Type) -> String {
+        if let Some(n) = self.boxes.get(&t) {
+            return n.clone();
+        }
+        let n = format!("TB_{}", self.boxes.len());
+        let ct = c_type(t);
+        let rel = self.release_s(t, "b->v").unwrap_or_default();
+        writeln!(
+            self.closure_decls,
+            "typedef struct {{ ts_obj h; {ct} v; }} {n};\nstatic void ts_boxdestroy_{n}(ts_obj *o) {{\n    {n} *b = ({n} *)o;\n    (void)b;\n    {rel}\n}}\n"
+        )
+        .unwrap();
+        self.boxes.insert(t, n.clone());
+        n
+    }
+
+    /// A function with a closure's calling convention that calls `symbol`.
+    fn thunk(&mut self, symbol: &str) -> String {
+        let name = mangle("t_", symbol);
+        if self.done_helpers.insert(name.clone()) {
+            let sig = &self.checked.funcs[symbol];
+            let mut ps = vec!["void *env".to_string()];
+            let mut args = Vec::new();
+            for (i, t) in sig.params.iter().enumerate() {
+                ps.push(format!("{} a{i}", c_type(*t)));
+                args.push(format!("a{i}"));
+            }
+            let ret = if sig.ret == Type::Void { "" } else { "return " };
+            writeln!(
+                self.closure_decls,
+                "static {} {name}({}) {{\n    (void)env;\n    {ret}{}({});\n}}\n",
+                c_type(sig.ret),
+                ps.join(", "),
+                func(symbol),
+                args.join(", ")
+            )
+            .unwrap();
+        }
+        name
+    }
+
+    /// Emits a closure's function and environment; returns the closure value.
+    fn closure(&mut self, c: &Closure) -> String {
+        let name = mangle("c_", &c.symbol);
+        let env = mangle("TE_", &c.symbol);
+        let field_ty = |cap: &Capture| if cap.boxed { "ts_obj *".to_string() } else { c_type(cap.ty) + " " };
+        // The environment: one field per captured variable.
+        if !c.captures.is_empty() {
+            let mut decl = "typedef struct {\n    ts_obj h;\n".to_string();
+            let mut destroy = String::new();
+            for (i, cap) in c.captures.iter().enumerate() {
+                writeln!(decl, "    {}c{i};", field_ty(cap)).unwrap();
+                let rel = if cap.boxed {
+                    Some(format!("ts_release(e->c{i});"))
+                } else {
+                    self.release_s(cap.ty, &format!("e->c{i}"))
+                };
+                if let Some(r) = rel {
+                    writeln!(destroy, "    {r}").unwrap();
+                }
+            }
+            writeln!(
+                decl,
+                "}} {env};\nstatic void ts_envdestroy_{env}(ts_obj *o) {{\n    {env} *e = ({env} *)o;\n    (void)e;\n{destroy}}}\n"
+            )
+            .unwrap();
+            self.closure_decls.push_str(&decl);
+        }
+        let mut ps = vec!["void *env_".to_string()];
+        for ((p, _, _), t) in c.params.iter().zip(&c.param_types) {
+            ps.push(format!("{} {}", c_type(*t), var(p)));
+        }
+        let proto = format!("static {} {name}({})", c_type(c.ret_type), ps.join(", "));
+        writeln!(self.closure_decls, "{proto};").unwrap();
+
+        // The body, generated in a fresh function context.
+        let saved_out = std::mem::take(&mut self.out);
+        let saved = (
+            self.indent,
+            std::mem::take(&mut self.scopes),
+            std::mem::take(&mut self.breaks),
+            std::mem::take(&mut self.labels),
+            self.pending_continue.take(),
+            std::mem::take(&mut self.opt_labels),
+            self.top_level,
+            self.in_init,
+            self.in_mutating,
+        );
+        (self.indent, self.top_level, self.in_init, self.in_mutating) = (1, false, false, false);
+        self.out.push_str(&format!("{proto} {{\n"));
+        self.line("(void)env_;");
+        if !c.captures.is_empty() {
+            self.line(&format!("{env} *env = env_;"));
+        }
+        for (i, cap) in c.captures.iter().enumerate() {
+            if cap.name == "self" {
+                self.line(&format!("{} v_self = env->c{i};", c_type(cap.ty)));
+            } else if cap.boxed {
+                let tb = self.box_type(cap.ty);
+                let (bx, p) = (mangle("bx_", &cap.name), mangle("p_", &cap.name));
+                self.line(&format!("ts_obj *{bx} = env->c{i};"));
+                self.line(&format!("{} *{p} = &(({tb} *){bx})->v;", c_type(cap.ty)));
+            } else {
+                self.line(&format!("const {} {} = env->c{i};", c_type(cap.ty), var(&cap.name)));
+            }
+        }
+        self.push_scope(ScopeKind::Function);
+        self.stmts(&c.body.stmts);
+        if c.ret_type == Type::Void {
+            self.cleanup_from(0);
+        } else {
+            self.line("__builtin_unreachable();");
+        }
+        self.out.push_str("}\n\n");
+        let body = std::mem::replace(&mut self.out, saved_out);
+        self.closure_defs.push_str(&body);
+        (
+            self.indent,
+            self.scopes,
+            self.breaks,
+            self.labels,
+            self.pending_continue,
+            self.opt_labels,
+            self.top_level,
+            self.in_init,
+            self.in_mutating,
+        ) = saved;
+
+        // The value: the code pointer plus a new environment.
+        if c.captures.is_empty() {
+            return format!("((ts_fn){{ (void *){name}, NULL }})");
+        }
+        let e = self.fresh();
+        self.line(&format!("{env} *{e} = ts_alloc(sizeof({env}), ts_envdestroy_{env});"));
+        for (i, cap) in c.captures.iter().enumerate() {
+            let v = if cap.name == "self" {
+                let s = if self.in_mutating { "(*v_self)" } else { "v_self" };
+                self.retain_e(cap.ty, s)
+            } else if cap.boxed {
+                format!("ts_retain({})", mangle("bx_", &cap.name))
+            } else {
+                self.retain_e(cap.ty, &var(&cap.name))
+            };
+            self.line(&format!("{e}->c{i} = {v};"));
+        }
+        self.owned(Type::func(c.param_types.clone(), c.ret_type), &format!("((ts_fn){{ (void *){name}, {e} }})"))
     }
 
     /// For a class initializer: the prototype of its body, which takes the
@@ -677,7 +843,7 @@ impl<'a> Gen<'a> {
     /// True if values of `t` hold references that need counting.
     fn managed(&self, t: Type) -> bool {
         match t {
-            Type::String | Type::Array(_) | Type::Dict(_) | Type::Class(_) => true,
+            Type::String | Type::Array(_) | Type::Dict(_) | Type::Class(_) | Type::Func(_) => true,
             Type::Struct(id) => self.checked.structs[id.0 as usize].fields.iter().any(|f| self.managed(f.ty)),
             Type::Enum(id) => {
                 self.checked.structs[id.0 as usize].cases.iter().any(|c| c.payload.iter().any(|p| self.managed(p.1)))
@@ -809,6 +975,17 @@ impl<'a> Gen<'a> {
         let v = self.retain_e(ty, value);
         if self.top_level {
             self.line(&format!("{} = {v};", var(name)));
+        } else if self.checked.boxed.contains(name) {
+            // Captured by a closure: the variable lives in a shared heap box.
+            let tb = self.box_type(ty);
+            let (bx, p) = (mangle("bx_", name), mangle("p_", name));
+            self.line(&format!("{tb} *{bx} = ts_alloc(sizeof({tb}), ts_boxdestroy_{tb});"));
+            self.line(&format!("{} *{p} = &{bx}->v;", c_type(ty)));
+            self.line(&format!("*{p} = {v};"));
+            // Released like any counted reference when the scope ends.
+            if let Some(sc) = self.scopes.last_mut() {
+                sc.locals.push((bx, Type::String));
+            }
         } else {
             let konst = if mutable { "" } else { "const " };
             self.line(&format!("{konst}{} {} = {v};", c_type(ty), var(name)));
@@ -1278,6 +1455,7 @@ impl<'a> Gen<'a> {
                 self.hoist(Type::String, r)
             }
             ExprKind::Name(n) if self.statics.contains(n) => format!("(*{}())", static_accessor(n)),
+            ExprKind::Name(n) if self.checked.boxed.contains(n) => format!("(*{})", mangle("p_", n)),
             ExprKind::Name(n) => var(n),
             ExprKind::SelfRef => {
                 if self.in_mutating {
@@ -1559,6 +1737,11 @@ impl<'a> Gen<'a> {
                 let rv = self.expr(r);
                 binary_c(*op, l.ty, r.ty, &lv, &rv)
             }
+            ExprKind::Closure(c) => self.closure(c),
+            ExprKind::FuncRef(symbol) => {
+                let thunk = self.thunk(symbol);
+                format!("((ts_fn){{ (void *){thunk}, NULL }})")
+            }
             ExprKind::Upcast(inner) => {
                 let v = self.expr(inner);
                 match e.ty.optional_inner() {
@@ -1613,7 +1796,7 @@ impl<'a> Gen<'a> {
     /// Emits `ts_retain_T`, `ts_release_T` and `ts_autorelease_T` for a
     /// managed composite type.
     fn arc_helpers(&mut self, t: Type) {
-        if !self.managed(t) || is_ref(t) {
+        if !self.managed(t) || is_ref(t) || matches!(t, Type::Func(_)) {
             return;
         }
         let name = c_type(t);
@@ -1753,6 +1936,13 @@ impl<'a> Gen<'a> {
                     vals.join(", ")
                 )
             }
+            CallTarget::Closure => {
+                let Callee::Value(f) = callee else { unreachable!() };
+                let fv = self.expr(f);
+                let fv = self.hoist(f.ty, fv);
+                let vals = self.args(args);
+                fn_call(f.ty, &fv, &vals)
+            }
             CallTarget::Super(symbol) => {
                 // A direct (not dynamically dispatched) call on `self`.
                 let sig = &self.checked.funcs[symbol];
@@ -1807,7 +1997,10 @@ impl<'a> Gen<'a> {
         };
         if e.ty == Type::Void {
             s
-        } else if matches!(target, CallTarget::Func(_) | CallTarget::Method { .. } | CallTarget::Super(_)) {
+        } else if matches!(
+            target,
+            CallTarget::Func(_) | CallTarget::Method { .. } | CallTarget::Super(_) | CallTarget::Closure
+        ) {
             // Functions return owned (+1) values; the pool takes them over.
             let s = self.autorelease_e(e.ty, &s);
             self.hoist(e.ty, s)
@@ -1910,6 +2103,25 @@ impl<'a> Gen<'a> {
                 "Array.removeAll" => self.line(&format!("ts_arr_clear(&{p});")),
                 "Array.sort" => self.line(&format!("ts_arr_sort(&{p}, &{td}, ts_cmp_{ta});")),
                 "Array.swapAt" => self.line(&format!("ts_arr_swap(&{p}, &{td}, {}, {});", vals[0], vals[1])),
+                "Array.sortBy" => {
+                    let f = self.hoist(args[0].value.ty, vals[0].clone());
+                    let less = self.less_helper(at, args[0].value.ty);
+                    self.line(&format!("ts_arr_sort_ctx(&{p}, &{td}, {less}, &{f});"));
+                }
+                "Array.removeAllWhere" => {
+                    let ft = args[0].value.ty;
+                    let f = self.hoist(ft, vals[0].clone());
+                    let (old, keep, i) = (self.fresh(), self.fresh(), self.fresh());
+                    self.line(&format!("{ta} {old} = ts_retain({p});"));
+                    self.line(&format!("{ta} {keep} = NULL;"));
+                    let x = format!("(({ct} *){old}->items)[{i}]");
+                    let test = fn_call(ft, &f, std::slice::from_ref(&x));
+                    self.line(&format!(
+                        "for (int64_t {i} = 0; {i} < ts_arr_count({old}); {i}++) if (!{test}) ts_arr_append(&{keep}, &{td}, &{x});"
+                    ));
+                    let p = self.place(recv);
+                    self.line(&format!("ts_release({p}); {p} = {keep}; ts_release({old});"));
+                }
                 other => unreachable!("unknown array method {other}"),
             }
             return "((void)0)".into();
@@ -1917,6 +2129,11 @@ impl<'a> Gen<'a> {
         let r = self.expr(recv);
         let r = self.hoist(at, r);
         let vals = self.args(args);
+        if let Some(f) = args.last().filter(|a| matches!(a.value.ty, Type::Func(_))) {
+            let ft = f.value.ty;
+            let fv = self.hoist(ft, vals.last().unwrap().clone());
+            return self.array_closure_call(e, name, at, r, ft, &fv, &vals);
+        }
         match name {
             "Array.contains" | "Array.firstIndex" => {
                 let x = self.hoist(et, vals[0].clone());
@@ -1960,6 +2177,118 @@ impl<'a> Gen<'a> {
             }
             other => unreachable!("unknown array method {other}"),
         }
+    }
+
+    /// `map`, `filter`, `reduce` and the other array methods that call a
+    /// closure `f` for each element of `r` (a borrowed array).
+    #[allow(clippy::too_many_arguments)]
+    fn array_closure_call(
+        &mut self,
+        e: &Expr,
+        name: &str,
+        at: Type,
+        r: String,
+        ft: Type,
+        f: &str,
+        vals: &[String],
+    ) -> String {
+        let (ta, td, ct) = (c_type(at), arr_desc(at), c_type(at.array_elem().unwrap()));
+        if name == "Array.sortedBy" {
+            let less = self.less_helper(at, ft);
+            let res = self.fresh();
+            self.line(&format!("{ta} {res} = ts_retain({r});"));
+            self.line(&format!("ts_arr_sort_ctx(&{res}, &{td}, {less}, &{f});"));
+            return self.owned(at, &res);
+        }
+        // The loop keeps the array alive even if the closure replaces it.
+        let (a, i) = (self.fresh(), self.fresh());
+        self.line(&format!("{ta} {a} = ts_retain({r});"));
+        let x = format!("(({ct} *){a}->items)[{i}]");
+        let head = format!("for (int64_t {i} = 0; {i} < ts_arr_count({a}); {i}++)");
+        let call = fn_call(ft, f, std::slice::from_ref(&x));
+        let rt = e.ty;
+        let res = self.fresh();
+        match name {
+            "Array.map" | "Array.compactMap" => {
+                let (_, fr) = ft.func_parts().unwrap();
+                let y = self.fresh();
+                self.line(&format!("{} {res} = NULL;", c_type(rt)));
+                let rd = arr_desc(rt);
+                let rel = self.release_s(fr, &y).unwrap_or_default();
+                let add = if name == "Array.map" {
+                    format!("ts_arr_append(&{res}, &{rd}, &{y});")
+                } else {
+                    format!("if ({y}.has) ts_arr_append(&{res}, &{rd}, &{y}.val);")
+                };
+                self.line(&format!("{head} {{ {} {y} = {call}; {add} {rel} }}", c_type(fr)));
+                self.line(&format!("ts_release({a});"));
+                self.owned(rt, &res)
+            }
+            "Array.filter" => {
+                self.line(&format!("{ta} {res} = NULL;"));
+                self.line(&format!("{head} if ({call}) ts_arr_append(&{res}, &{td}, &{x});"));
+                self.line(&format!("ts_release({a});"));
+                self.owned(rt, &res)
+            }
+            "Array.forEach" => {
+                self.line(&format!("{head} {call};"));
+                self.line(&format!("ts_release({a});"));
+                "((void)0)".into()
+            }
+            "Array.reduce" => {
+                let acc = self.retain_e(rt, &vals[0]);
+                self.line(&format!("{} {res} = {acc};", c_type(rt)));
+                let call = fn_call(ft, f, &[res.clone(), x.clone()]);
+                let n = self.fresh();
+                let rel = self.release_s(rt, &res).unwrap_or_default();
+                self.line(&format!("{head} {{ {} {n} = {call}; {rel} {res} = {n}; }}", c_type(rt)));
+                self.line(&format!("ts_release({a});"));
+                self.owned(rt, &res)
+            }
+            _ => {
+                // Searches: stop at the first element where the predicate is
+                // true (false for `allSatisfy`).
+                let k = self.fresh();
+                let test = if name == "Array.allSatisfy" { format!("!{call}") } else { call };
+                self.line(&format!("int64_t {k} = -1;"));
+                self.line(&format!("{head} if ({test}) {{ {k} = {i}; break; }}"));
+                let v = match name {
+                    "Array.allSatisfy" => format!("({k} < 0)"),
+                    "Array.containsWhere" => format!("({k} >= 0)"),
+                    "Array.firstIndexWhere" => format!("(({}){{ .has = {k} >= 0, .val = {k} }})", c_type(rt)),
+                    _ => {
+                        let o = c_type(rt);
+                        let item = format!("(({ct} *){a}->items)[{k}]");
+                        let item = self.retain_e(at.array_elem().unwrap(), &item);
+                        let v = self.fresh();
+                        self.line(&format!(
+                            "{o} {v} = {k} >= 0 ? ({o}){{ .has = true, .val = {item} }} : ({o}){{ 0 }};"
+                        ));
+                        self.line(&format!("ts_release({a});"));
+                        return self.owned(rt, &v);
+                    }
+                };
+                let out = self.hoist(rt, v);
+                self.line(&format!("ts_release({a});"));
+                out
+            }
+        }
+    }
+
+    /// A comparison function for sorting arrays of type `at` with the
+    /// `areInIncreasingOrder` closure (of type `ft`) passed as context.
+    fn less_helper(&mut self, at: Type, ft: Type) -> String {
+        let name = format!("ts_less_{}", c_type(at));
+        if self.done_helpers.insert(name.clone()) {
+            let ct = c_type(at.array_elem().unwrap());
+            let call = fn_call(ft, "(*f)", &[format!("*(const {ct} *)a"), format!("*(const {ct} *)b")]);
+            writeln!(
+                self.closure_decls,
+                "static int {name}(void *ctx, const void *a, const void *b) {{\n    const ts_fn *f = ctx;\n    return {call} ? -1 : 0;\n}}\n"
+            )
+            .unwrap();
+        }
+        name
     }
 
     /// Built-in dictionary initializers and methods.
@@ -2527,6 +2856,8 @@ fn contains_call(e: &Expr) -> bool {
         ExprKind::Tuple(elems) => elems.iter().any(|(_, x)| contains_call(x)),
         ExprKind::TupleField(i, _) | ExprKind::InjectOptional(i) | ExprKind::RawValue(i) => contains_call(i),
         ExprKind::Cast { .. } => true,
+        // Creating a capturing closure allocates its environment first.
+        ExprKind::Closure(c) => !c.captures.is_empty(),
         ExprKind::Upcast(i) => e.ty.optional_inner().is_some() || contains_call(i),
         ExprKind::Paren(i) | ExprKind::Unary(_, i) | ExprKind::Member(i, _, _) => contains_call(i),
         ExprKind::Binary(op, l, r) => {
@@ -2539,6 +2870,16 @@ fn contains_call(e: &Expr) -> bool {
         ExprKind::Str(parts) => parts.iter().any(|p| matches!(p, InterpPart::Expr(_))),
         _ => false,
     }
+}
+
+/// A C call of the closure value `f` (of function type `ft`).
+fn fn_call(ft: Type, f: &str, args: &[String]) -> String {
+    let (ps, r) = ft.func_parts().unwrap();
+    let mut pts = vec!["void *".to_string()];
+    pts.extend(ps.iter().map(|p| c_type(*p)));
+    let mut all = vec![format!("{f}.env")];
+    all.extend(args.iter().cloned());
+    format!("(({} (*)({})){f}.fn)({})", c_type(r), pts.join(", "), all.join(", "))
 }
 
 /// Runtime function suffix for an integer type.
@@ -2768,6 +3109,17 @@ static void *ts_alloc(size_t size, void (*destroy)(ts_obj *)) {
    drains after every statement. */
 static void **ts_arp;
 static size_t ts_arp_len, ts_arp_cap;
+
+/* A closure: code plus a counted environment (NULL when it captures nothing). */
+typedef struct ts_fn {
+    void *fn;
+    void *env;
+} ts_fn;
+
+static void *ts_autorelease(void *p);
+static inline ts_fn ts_retain_ts_fn(ts_fn f) { ts_retain(f.env); return f; }
+static inline void ts_release_ts_fn(ts_fn f) { ts_release(f.env); }
+static inline ts_fn ts_autorelease_ts_fn(ts_fn f) { ts_autorelease(f.env); return f; }
 
 static void *ts_autorelease(void *p) {
     if (!p || ((ts_obj *)p)->rc < 0) return p;
@@ -3227,7 +3579,10 @@ static int64_t ts_arr_extreme(const ts_arr *a, ts_cmp_fn cmp, int sign) {
 }
 
 /* A stable merge sort, like Swift's. */
-static void ts_sort_items(char *items, int64_t n, int64_t size, ts_cmp_fn cmp) {
+typedef int (*ts_cmp_ctx_fn)(void *ctx, const void *a, const void *b);
+
+/* Stable merge sort; an element moves ahead of another only when it compares lower. */
+static void ts_sort_items_ctx(char *items, int64_t n, int64_t size, ts_cmp_ctx_fn cmp, void *ctx) {
     if (n < 2) return;
     char *tmp = malloc((size_t)(n * size));
     if (!tmp) ts_fatal("out of memory");
@@ -3235,7 +3590,7 @@ static void ts_sort_items(char *items, int64_t n, int64_t size, ts_cmp_fn cmp) {
         for (int64_t lo = 0; lo < n - w; lo += 2 * w) {
             int64_t mid = lo + w, hi = lo + 2 * w < n ? lo + 2 * w : n, i = lo, j = mid, k = 0;
             while (i < mid && j < hi) {
-                if (cmp(items + j * size, items + i * size) < 0) memcpy(tmp + (k++) * size, items + (j++) * size, (size_t)size);
+                if (cmp(ctx, items + j * size, items + i * size) < 0) memcpy(tmp + (k++) * size, items + (j++) * size, (size_t)size);
                 else memcpy(tmp + (k++) * size, items + (i++) * size, (size_t)size);
             }
             while (i < mid) memcpy(tmp + (k++) * size, items + (i++) * size, (size_t)size);
@@ -3244,6 +3599,18 @@ static void ts_sort_items(char *items, int64_t n, int64_t size, ts_cmp_fn cmp) {
         }
     }
     free(tmp);
+}
+
+static void ts_arr_sort_ctx(ts_arr **p, const ts_arr_type *t, ts_cmp_ctx_fn cmp, void *ctx) {
+    if (ts_arr_count(*p) < 2) return;
+    ts_arr_reserve(p, t, 0);
+    ts_sort_items_ctx((*p)->items, (*p)->count, t->size, cmp, ctx);
+}
+
+static int ts_cmp_plain(void *ctx, const void *a, const void *b) { return (*(ts_cmp_fn *)ctx)(a, b); }
+
+static void ts_sort_items(char *items, int64_t n, int64_t size, ts_cmp_fn cmp) {
+    ts_sort_items_ctx(items, n, size, ts_cmp_plain, &cmp);
 }
 
 static void ts_arr_sort(ts_arr **p, const ts_arr_type *t, ts_cmp_fn cmp) {
