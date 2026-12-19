@@ -313,6 +313,9 @@ pub enum TypeRefKind {
     Func(Vec<TypeRef>, Box<TypeRef>),
     /// `Stack<Int>`: a generic type with its arguments.
     Generic(String, Vec<TypeRef>),
+    /// `some P & Q`: an opaque result type (in parameter position the
+    /// parser turns it into a generic parameter).
+    Opaque(Vec<(String, Span)>),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

@@ -196,7 +196,7 @@ impl Checker {
         Ok(())
     }
 
-    fn is_protocol_name(&self, n: &str) -> bool {
+    pub(super) fn is_protocol_name(&self, n: &str) -> bool {
         self.protocols.contains_key(n) || BUILTIN_PROTOCOLS.contains(&n)
     }
 

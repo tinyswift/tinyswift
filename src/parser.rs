@@ -203,6 +203,14 @@ impl Parser {
                 let end = self.expect(&Tok::RBracket, "to end array type")?;
                 TypeRef { kind: TypeRefKind::Array(Box::new(elem)), span: start.to(end) }
             }
+        } else if matches!(self.peek(), Tok::Ident(n) if n == "some")
+            && matches!(self.peek_at(1), Tok::Ident(_))
+            && !self.toks[self.pos + 1].newline_before
+        {
+            self.bump();
+            let protos = self.protocol_list()?;
+            let end = protos.last().unwrap().1;
+            TypeRef { kind: TypeRefKind::Opaque(protos), span: start.to(end) }
         } else {
             let (name, span) = self.ident("type name")?;
             if name == "Dictionary" && *self.peek() == Tok::Lt && !self.tok().space_before {
@@ -1053,7 +1061,18 @@ impl Parser {
             _ => self.ident("function name")?,
         };
         let mut generics = self.generic_params()?;
-        let params = self.params()?;
+        let mut params = self.params()?;
+        // `x: some P` is shorthand for a generic parameter `<T: P>`.
+        for p in &mut params {
+            if let TypeRefKind::Opaque(protos) = &p.ty.kind {
+                let mut name = format!("some {}", protos.iter().map(|p| p.0.as_str()).collect::<Vec<_>>().join(" & "));
+                while generics.iter().any(|g| g.name == name) {
+                    name.push(' '); // distinct, but printed the same
+                }
+                generics.push(GenericParam { name: name.clone(), span: p.ty.span, constraints: protos.clone() });
+                p.ty.kind = TypeRefKind::Name(name);
+            }
+        }
         let ret = if self.eat(&Tok::Arrow) { Some(self.type_ref()?) } else { None };
         self.where_clause(&mut generics)?;
         let body = self.func_body_block()?;
