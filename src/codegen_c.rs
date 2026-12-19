@@ -35,8 +35,11 @@ pub fn generate(checked: &Checked, module: &str) -> String {
         closure_defs: String::new(),
         boxes: HashMap::new(),
         done_helpers: HashSet::new(),
+        need_unicode: false,
+        need_props: false,
     };
     g.out.push_str(RUNTIME);
+    g.out.push_str("/*TS_UNICODE*/\n");
     g.out.push_str("/*TS_LITERALS*/\n");
 
     // Class instances are pointers to heap objects, declared up front.
@@ -354,6 +357,15 @@ pub fn generate(checked: &Checked, module: &str) -> String {
     g.line("return 0;");
     g.out.push_str("}\n");
     let closures = format!("{}\n{}", g.closure_decls, g.closure_defs);
+    let mut unicode = String::new();
+    if g.need_unicode || g.need_props {
+        unicode.push_str(&crate::unicode::c_grapheme_runtime());
+        unicode.push_str(UNICODE_STRINGS);
+    }
+    if g.need_props {
+        unicode.push_str(&crate::unicode::c_props_runtime());
+    }
+    g.out = g.out.replacen("/*TS_UNICODE*/\n", &unicode, 1);
     g.out.replace("/*TS_LITERALS*/\n", &g.lit_defs).replacen("/*TS_CLOSURES*/\n", &closures, 1)
 }
 
@@ -409,7 +421,7 @@ fn c_type(t: Type) -> String {
         Type::Float => "float".into(),
         Type::Double => "double".into(),
         Type::Bool => "bool".into(),
-        Type::String => "ts_str".into(),
+        Type::String | Type::Character => "ts_str".into(),
         Type::Void => "void".into(),
         Type::Struct(id) | Type::Enum(id) | Type::Class(id) => struct_c_name(id),
         Type::Optional(id) => format!("TO_{}", id.0),
@@ -431,8 +443,8 @@ fn print_call(t: Type, nested: bool, v: &str) -> String {
         Type::Float => format!("ts_print_float({v})"),
         Type::Double => format!("ts_print_double({v})"),
         Type::Bool => format!("ts_print_bool({v})"),
-        Type::String if nested => format!("ts_print_quoted({v})"),
-        Type::String => format!("ts_print_str({v})"),
+        Type::String | Type::Character if nested => format!("ts_print_quoted({v})"),
+        Type::String | Type::Character => format!("ts_print_str({v})"),
         Type::Func(_) => format!("((void)({v}), ts_print_cstr(\"(Function)\"))"),
         Type::Struct(_)
         | Type::Enum(_)
@@ -474,12 +486,12 @@ fn dict_desc(t: Type) -> String {
 
 /// True for counted references to heap objects.
 fn is_ref(t: Type) -> bool {
-    matches!(t, Type::String | Type::Array(_) | Type::Dict(_) | Type::Class(_))
+    matches!(t, Type::String | Type::Character | Type::Array(_) | Type::Dict(_) | Type::Class(_))
 }
 
 /// Element types that `sorted()`, `min()` and friends can compare.
 fn is_comparable(t: Type) -> bool {
-    t.is_numeric() || t == Type::String
+    t.is_numeric() || matches!(t, Type::String | Type::Character)
 }
 
 fn var(name: &str) -> String {
@@ -584,6 +596,10 @@ struct Gen<'a> {
     boxes: HashMap<Type, String>,
     /// Thunks and other helpers emitted on demand, by name.
     done_helpers: HashSet<String>,
+    /// The program uses grapheme clusters / `Character` properties, so the
+    /// Unicode tables are emitted.
+    need_unicode: bool,
+    need_props: bool,
 }
 
 impl<'a> Gen<'a> {
@@ -843,7 +859,7 @@ impl<'a> Gen<'a> {
     /// True if values of `t` hold references that need counting.
     fn managed(&self, t: Type) -> bool {
         match t {
-            Type::String | Type::Array(_) | Type::Dict(_) | Type::Class(_) | Type::Func(_) => true,
+            Type::String | Type::Character | Type::Array(_) | Type::Dict(_) | Type::Class(_) | Type::Func(_) => true,
             Type::Struct(id) => self.checked.structs[id.0 as usize].fields.iter().any(|f| self.managed(f.ty)),
             Type::Enum(id) => {
                 self.checked.structs[id.0 as usize].cases.iter().any(|c| c.payload.iter().any(|p| self.managed(p.1)))
@@ -1219,11 +1235,18 @@ impl<'a> Gen<'a> {
                 // variable copy the buffer instead of disturbing the iteration.
                 let v = self.expr(src);
                 let a = self.fresh();
-                let held = self.retain_e(src.ty, &v);
-                self.line(&format!("{} {a} = {held};", c_type(src.ty)));
-                self.register_local(a.clone(), src.ty);
+                let (held, src_ty) = if src.ty == Type::String {
+                    // A string's characters, split into grapheme clusters up front.
+                    self.need_unicode = true;
+                    let at = Type::array(Type::Character);
+                    (format!("ts_str_chars({v}, &{})", arr_desc(at)), at)
+                } else {
+                    (self.retain_e(src.ty, &v), src.ty)
+                };
+                self.line(&format!("{} {a} = {held};", c_type(src_ty)));
+                self.register_local(a.clone(), src_ty);
                 let (n, i) = (self.fresh(), self.fresh());
-                let is_dict = src.ty.dict_types().is_some();
+                let is_dict = src_ty.dict_types().is_some();
                 let count = if is_dict { format!("({a} ? {a}->used : 0)") } else { format!("ts_arr_count({a})") };
                 self.line(&format!("const int64_t {n} = {count};"));
                 self.line(&format!("for (int64_t {i} = 0; {i} < {n}; {i}++) {{"));
@@ -1234,7 +1257,7 @@ impl<'a> Gen<'a> {
                     self.line(&format!("if (!{ent}->d.live) continue;"));
                     format!("(({}){{ {ent}->k, {ent}->v }})", c_type(*elem))
                 } else {
-                    format!("(({} *){a}->items)[{i}]", c_type(src.ty.array_elem().unwrap()))
+                    format!("(({} *){a}->items)[{i}]", c_type(src_ty.array_elem().unwrap()))
                 };
                 if enumerated {
                     item = format!("(({}){{ {i}, {item} }})", c_type(*elem));
@@ -1566,8 +1589,59 @@ impl<'a> Gen<'a> {
             ExprKind::Member(base, name, _) if base.ty == Type::String => {
                 let b = self.expr(base);
                 match name.as_str() {
-                    "count" => format!("ts_str_count({b})"),
+                    "count" => {
+                        self.need_unicode = true;
+                        format!("ts_str_count({b})")
+                    }
+                    "first" | "last" => {
+                        self.need_unicode = true;
+                        let c = self.fresh();
+                        self.line(&format!("ts_str {c} = ts_autorelease(ts_str_{name}({b}));"));
+                        format!("(({}){{ .has = {c} != NULL, .val = {c} }})", c_type(e.ty))
+                    }
                     _ => format!("({b}->len == 0)"),
+                }
+            }
+            ExprKind::Member(base, name, _) if base.ty == Type::Character => {
+                let b = self.expr(base);
+                let b = self.hoist(Type::Character, b);
+                let first = format!("((unsigned char){b}->data[0])");
+                let ascii = format!("({b}->len == 1)");
+                match name.as_str() {
+                    "isASCII" => format!("({ascii} && {first} < 0x80)"),
+                    "asciiValue" => {
+                        let ascii_or_crlf =
+                            format!("(({ascii} && {first} < 0x80) || ({b}->len == 2 && {first} == 13))");
+                        let val = format!("({b}->len == 2 ? 10 : {first})");
+                        format!("(({}){{ .has = {ascii_or_crlf}, .val = (uint8_t){val} }})", c_type(e.ty))
+                    }
+                    "wholeNumberValue" => format!(
+                        "(({}){{ .has = {ascii} && {first} >= '0' && {first} <= '9', .val = {first} - '0' }})",
+                        c_type(e.ty)
+                    ),
+                    "isNewline" => {
+                        self.need_unicode = true;
+                        let cp = self.fresh();
+                        self.line(&format!(
+                            "int64_t {cp}_i = 0; uint32_t {cp} = ts_utf8_next({b}->data, {b}->len, &{cp}_i);"
+                        ));
+                        format!("(({cp} >= 10 && {cp} <= 13) || {cp} == 0x85 || {cp} == 0x2028 || {cp} == 0x2029)")
+                    }
+                    "isWhitespace" => {
+                        self.need_props = true;
+                        format!("ts_char_is_whitespace({b})")
+                    }
+                    _ => {
+                        self.need_props = true;
+                        let bit = match name.as_str() {
+                            "isLetter" => 1,
+                            "isNumber" => 2,
+                            "isUppercase" => 4,
+                            "isLowercase" => 8,
+                            _ => 16,
+                        };
+                        format!("((ts_cprops({b}) & {bit}) != 0)")
+                    }
                 }
             }
             ExprKind::Member(base, name, _) if base.ty.dict_types().is_some() => {
@@ -1882,12 +1956,34 @@ impl<'a> Gen<'a> {
     fn call(&mut self, e: &Expr, callee: &Callee, args: &[Arg], target: &CallTarget) -> String {
         let s = match target {
             CallTarget::Unresolved => unreachable!("unresolved call reached the backend"),
+            CallTarget::Builtin(name) if name == "String.append" => {
+                let Callee::Method(recv, _, _) = callee else { unreachable!() };
+                let vals = self.args(args);
+                let v = self.hoist(Type::String, vals[0].clone());
+                let p = self.place(recv);
+                self.line(&format!("{{ ts_str n = ts_str_concat({p}, {v}); ts_release({p}); {p} = n; }}"));
+                return "((void)0)".into();
+            }
             CallTarget::Builtin(name) if name.starts_with("String.") => {
                 let Callee::Method(recv, _, _) = callee else { unreachable!() };
                 let r = self.expr(recv);
                 let r = self.hoist(Type::String, r);
                 let vals = self.args(args);
+                let chars = Type::array(Type::Character);
                 return match name.as_str() {
+                    "String.contains" => {
+                        self.need_unicode = true;
+                        format!("ts_str_contains({r}, {})", vals[0])
+                    }
+                    "String.reversed" => {
+                        self.need_unicode = true;
+                        self.owned(chars, &format!("ts_str_reversed({r}, &{})", arr_desc(chars)))
+                    }
+                    "String.split" => {
+                        self.need_unicode = true;
+                        let at = Type::array(Type::String);
+                        self.owned(at, &format!("ts_str_split({r}, {}, &{})", vals[0], arr_desc(at)))
+                    }
                     "String.hasPrefix" => format!("ts_str_has_prefix({r}, {})", vals[0]),
                     "String.hasSuffix" => format!("ts_str_has_suffix({r}, {})", vals[0]),
                     "String.uppercased" => {
@@ -2058,6 +2154,12 @@ impl<'a> Gen<'a> {
             let td = arr_desc(e.ty);
             return match name {
                 "Array.empty" => format!("(({})NULL)", c_type(e.ty)),
+                "Array.from" if args[0].value.ty == Type::String => {
+                    self.need_unicode = true;
+                    let vals = self.args(args);
+                    self.owned(e.ty, &format!("ts_str_chars({}, &{td})", vals[0]))
+                }
+                "Array.from" => self.args(args)[0].clone(),
                 _ => {
                     let et = e.ty.array_elem().unwrap();
                     let vals = self.args(args);
@@ -2337,7 +2439,9 @@ impl<'a> Gen<'a> {
         let mut out = String::new();
         writeln!(out, "typedef struct {te} {{ ts_dent d; {kc} k; {vc} v; }} {te};\n").unwrap();
         let hash = match kt {
-            Type::String => "ts_hash_bytes((*(const ts_str *)p)->data, (*(const ts_str *)p)->len)".to_string(),
+            Type::String | Type::Character => {
+                "ts_hash_bytes((*(const ts_str *)p)->data, (*(const ts_str *)p)->len)".to_string()
+            }
             Type::Enum(_) => format!("ts_mix((uint64_t)((const {kc} *)p)->tag)"),
             _ => format!("ts_mix((uint64_t)*(const {kc} *)p)"),
         };
@@ -2410,7 +2514,8 @@ impl<'a> Gen<'a> {
                 .unwrap();
         }
         if is_comparable(et) {
-            let cmp = if et == Type::String { "ts_str_cmp(x, y)" } else { "(x < y ? -1 : x > y)" };
+            let cmp =
+                if matches!(et, Type::String | Type::Character) { "ts_str_cmp(x, y)" } else { "(x < y ? -1 : x > y)" };
             writeln!(
                 out,
                 "static int ts_cmp_{ta}(const void *a, const void *b) {{\n    {ct} x = *(const {ct} *)a, y = *(const {ct} *)b;\n    return {cmp};\n}}\n"
@@ -2757,6 +2862,30 @@ impl<'a> Gen<'a> {
         let vals = self.args(args);
         match name {
             "print" => unreachable!("print is a statement-level builtin"),
+            _ if Type::numeric_by_name(name).is_some() && args[0].value.ty == Type::String => {
+                // Parsing a number: nil unless the whole string is one.
+                let dst = Type::numeric_by_name(name).unwrap();
+                let (o, r) = (c_type(e.ty), self.fresh());
+                let v = &vals[0];
+                self.line(&format!("{o} {r} = {{ 0 }};"));
+                if dst.is_float() {
+                    let d = self.fresh();
+                    self.line(&format!(
+                        "{{ double {d}; if (ts_parse_double({v}, &{d})) {{ {r}.has = true; {r}.val = ({}){d}; }} }}",
+                        c_type(dst)
+                    ));
+                } else {
+                    let (lo, hi) = dst.int_range().unwrap();
+                    let x = self.fresh();
+                    let parse = if lo < 0 {
+                        format!("int64_t {x}; if (ts_parse_int({v}, INT64_C({lo}), INT64_C({hi}), &{x}))")
+                    } else {
+                        format!("uint64_t {x}; if (ts_parse_uint({v}, UINT64_C({hi}), &{x}))")
+                    };
+                    self.line(&format!("{{ {parse} {{ {r}.has = true; {r}.val = ({}){x}; }} }}", c_type(dst)));
+                }
+                r
+            }
             _ if Type::numeric_by_name(name).is_some() => {
                 let (src, dst, v) = (args[0].value.ty, e.ty, &vals[0]);
                 let ct = c_type(dst);
@@ -2794,11 +2923,24 @@ impl<'a> Gen<'a> {
                 let msg = vals.first().cloned().unwrap_or_else(|| "NULL".into());
                 format!("ts_fatal_str({msg})")
             }
+            "Character" if args[0].value.ty == Type::Character => vals[0].clone(),
+            "Character" => {
+                self.need_unicode = true;
+                let v = self.hoist(Type::String, vals[0].clone());
+                self.line(&format!(
+                    "if ({v}->len == 0 || ts_grapheme_end({v}->data, {v}->len, 0) != {v}->len) ts_fatal(\"Can't form a Character from a String containing more than one extended grapheme cluster\");"
+                ));
+                v
+            }
             "String" if args.len() == 2 => {
                 let v = self.autorelease_e(Type::String, &format!("ts_str_repeat({}, {})", vals[0], vals[1]));
                 self.hoist(Type::String, v)
             }
-            "String" if args[0].value.ty == Type::String => vals[0].clone(),
+            "String" if matches!(args[0].value.ty, Type::String | Type::Character) => vals[0].clone(),
+            "String" if args[0].label.is_none() && args[0].value.ty == Type::array(Type::Character) => {
+                self.need_unicode = true;
+                self.owned(Type::String, &format!("ts_str_from_chars({})", vals[0]))
+            }
             "String" => {
                 let v = self.hoist(args[0].value.ty, vals[0].clone());
                 let b = self.fresh();
@@ -2830,7 +2972,7 @@ fn pattern_binds(p: &Pattern, acc: &str, checked: &Checked, out: &mut Vec<(Strin
 
 fn is_equatable(checked: &Checked, t: Type) -> bool {
     match t {
-        Type::Bool | Type::String => true,
+        Type::Bool | Type::String | Type::Character => true,
         t if t.is_numeric() => true,
         Type::Enum(id) => checked.structs[id.0 as usize].is_simple_enum(),
         Type::Optional(_) => is_equatable(checked, t.optional_inner().unwrap()),
@@ -2941,15 +3083,89 @@ fn binary_c(op: BinOp, operand_ty: Type, rhs_ty: Type, l: &str, r: &str) -> Stri
         (BinOp::Add, Type::Array(_)) => {
             format!("(({})ts_autorelease(ts_arr_concat(&{}, {l}, {r})))", c_type(operand_ty), arr_desc(operand_ty))
         }
-        (BinOp::Eq, Type::String) => format!("ts_str_eq({l}, {r})"),
-        (BinOp::Ne, Type::String) => format!("(!ts_str_eq({l}, {r}))"),
-        (BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge, Type::String) => {
+        (BinOp::Eq, Type::String | Type::Character) => format!("ts_str_eq({l}, {r})"),
+        (BinOp::Ne, Type::String | Type::Character) => format!("(!ts_str_eq({l}, {r}))"),
+        (BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge, Type::String | Type::Character) => {
             format!("(ts_str_cmp({l}, {r}) {} 0)", op.symbol())
         }
         (BinOp::Add, Type::String) => format!("((ts_str)ts_autorelease(ts_str_concat({l}, {r})))"),
         _ => format!("({l} {} {r})", op.symbol()),
     }
 }
+
+/// String operations that work on grapheme clusters (emitted with the
+/// Unicode tables).
+const UNICODE_STRINGS: &str = r#"
+/* String(chars): the characters joined together. */
+static ts_str ts_str_from_chars(const ts_arr *a) {
+    ts_sb b = { 0 };
+    for (int64_t i = 0; i < ts_arr_count(a); i++) {
+        ts_str c = ((ts_str *)a->items)[i];
+        ts_sb_put(&b, c->data, (size_t)c->len);
+    }
+    return ts_sb_finish(&b);
+}
+
+static bool ts_str_contains(ts_str s, ts_str x) {
+    if (x->len == 0) return true;
+    for (int64_t i = 0; i + x->len <= s->len; i++) {
+        if (memcmp(s->data + i, x->data, (size_t)x->len) == 0) return true;
+    }
+    return false;
+}
+
+/* The characters of s, as an array of one-character strings. */
+static ts_arr *ts_str_chars(ts_str s, const ts_arr_type *t) {
+    ts_arr *a = NULL;
+    for (int64_t i = 0; i < s->len;) {
+        int64_t j = ts_grapheme_end(s->data, s->len, i);
+        ts_str c = ts_str_new(s->data + i, j - i);
+        ts_arr_append(&a, t, &c);
+        ts_release(c);
+        i = j;
+    }
+    return a;
+}
+
+/* s.first / s.last: a new one-character string, or NULL when s is empty. */
+static ts_str ts_str_first(ts_str s) {
+    return s->len ? ts_str_new(s->data, ts_grapheme_end(s->data, s->len, 0)) : NULL;
+}
+
+static ts_str ts_str_last(ts_str s) {
+    if (!s->len) return NULL;
+    int64_t i = ts_grapheme_last(s);
+    return ts_str_new(s->data + i, s->len - i);
+}
+
+/* The characters of s, last first. */
+static ts_arr *ts_str_reversed(ts_str s, const ts_arr_type *t) {
+    ts_arr *a = ts_str_chars(s, t);
+    int64_t n = ts_arr_count(a);
+    for (int64_t i = 0; i < n / 2; i++) ts_arr_swap(&a, t, i, n - 1 - i);
+    return a;
+}
+
+/* s.split(separator: c), dropping empty pieces like Swift. */
+static ts_arr *ts_str_split(ts_str s, ts_str sep, const ts_arr_type *t) {
+    ts_arr *a = NULL;
+    int64_t start = 0;
+    for (int64_t i = 0; i <= s->len;) {
+        int64_t j = i < s->len ? ts_grapheme_end(s->data, s->len, i) : i + 1;
+        bool at_sep = i < s->len && j - i == sep->len && memcmp(s->data + i, sep->data, (size_t)sep->len) == 0;
+        if (at_sep || i == s->len) {
+            if (i > start) {
+                ts_str piece = ts_str_new(s->data + start, i - start);
+                ts_arr_append(&a, t, &piece);
+                ts_release(piece);
+            }
+            start = j;
+        }
+        i = j;
+    }
+    return a;
+}
+"#;
 
 const CLASS_RUNTIME: &str = r#"static bool ts_is_a(const void *o, int64_t cid) {
     for (int64_t c = ((const ts_cls *)o)->cid; c >= 0; c = ts_class_parent[c]) {
@@ -3219,12 +3435,51 @@ static inline int ts_str_cmp(ts_str a, ts_str b) {
     return a->len < b->len ? -1 : a->len > b->len;
 }
 
-/* Number of Unicode scalars. (Swift counts grapheme clusters; the two agree
-   for text without combining sequences.) */
-static int64_t ts_str_count(ts_str s) {
-    int64_t n = 0;
-    for (int64_t i = 0; i < s->len; i++) n += ((unsigned char)s->data[i] & 0xC0) != 0x80;
-    return n;
+/* `Int("42")`: the whole string must be an integer in [lo, hi]. */
+static bool ts_parse_int(ts_str s, int64_t lo, int64_t hi, int64_t *out) {
+    const char *p = s->data, *end = s->data + s->len;
+    bool neg = false;
+    if (p < end && (*p == '+' || *p == '-')) neg = *p++ == '-';
+    if (p == end) return false;
+    uint64_t v = 0;
+    for (; p < end; p++) {
+        if (*p < '0' || *p > '9') return false;
+        if (v > (UINT64_MAX - (uint64_t)(*p - '0')) / 10) return false;
+        v = v * 10 + (uint64_t)(*p - '0');
+    }
+    if (neg) {
+        if (v > (uint64_t)INT64_MAX + 1 || -(int64_t)(v - 1) - 1 < lo) return false;
+        *out = -(int64_t)(v - 1) - 1;
+    } else {
+        if (v > (uint64_t)hi) return false;
+        *out = (int64_t)v;
+    }
+    return true;
+}
+
+static bool ts_parse_uint(ts_str s, uint64_t hi, uint64_t *out) {
+    const char *p = s->data, *end = s->data + s->len;
+    if (p < end && *p == '+') p++;
+    if (p == end) return false;
+    uint64_t v = 0;
+    for (; p < end; p++) {
+        if (*p < '0' || *p > '9') return false;
+        if (v > (UINT64_MAX - (uint64_t)(*p - '0')) / 10) return false;
+        v = v * 10 + (uint64_t)(*p - '0');
+    }
+    if (v > hi) return false;
+    *out = v;
+    return true;
+}
+
+static bool ts_parse_double(ts_str s, double *out) {
+    if (s->len == 0 || s->len > 400 || s->data[0] == ' ' || (s->data[0] >= 9 && s->data[0] <= 13)) return false;
+    char buf[401];
+    memcpy(buf, s->data, (size_t)s->len);
+    buf[s->len] = 0;
+    char *end;
+    *out = strtod(buf, &end);
+    return end == buf + s->len;
 }
 
 static inline bool ts_str_has_prefix(ts_str s, ts_str p) {
