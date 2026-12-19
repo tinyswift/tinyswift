@@ -35,6 +35,10 @@ impl Ctx<'_> {
     }
 }
 
+fn sort_name(kind: u32) -> String {
+    format!("$arr_sort{kind}")
+}
+
 fn alloc_name(kind: u32) -> String {
     format!("$arr_alloc{kind}")
 }
@@ -141,8 +145,139 @@ pub(super) fn functions(cx: &Ctx) -> Vec<Function> {
         b.emit_call(FREE, vec![p, size], &[]);
         b.terminate(Terminator::Return(vec![]));
         out.push(b.finish());
+
+        if cx.sorted.borrow().contains(&elem) {
+            out.push(sort_function(cx, elem, kind));
+        }
     }
     out
+}
+
+/// `$arr_sort(array)`: sorts a unique buffer in place with a stable,
+/// bottom-up merge sort (like the C runtime's), comparing with `<`.
+fn sort_function(cx: &Ctx, elem: Type, kind: u32) -> Function {
+    let at = Type::array(elem);
+    let mut b = FnBuilder::new(cx, sort_name(kind), vec![at], vec![]);
+    let p = b.f.blocks[0].params[0].0;
+    let n = b.array_count(p);
+    let two = b.int(2);
+    let small = b.emit(Type::Bool, Op::Binary(BinOp::Lt, n, two));
+    let (ret, go) = (b.new_block(), b.new_block());
+    b.branch(small, ret, go);
+    b.enter(ret);
+    b.terminate(Terminator::Return(vec![]));
+    b.enter(go);
+    let stride = b.int(cx.stride(elem));
+    let bytes = b.emit(Type::Int, Op::Binary(BinOp::WMul, n, stride));
+    let raw = b.emit_call(ALLOC, vec![bytes], &[Type::Int])[0];
+    // Addressed like an array's elements (which start ITEMS bytes in).
+    let header = b.int(ITEMS as i128);
+    let tmp = b.emit(Type::Int, Op::Binary(BinOp::WSub, raw, header));
+    let [w, lo, i, j, k] = ["w", "lo", "i", "j", "k"].map(|v| {
+        b.hidden += 1;
+        let name = format!("$sort{}{v}", b.hidden);
+        b.declare_ty(&name, Type::Int);
+        name
+    });
+    let zero = b.int(0);
+    for v in [&lo, &i, &j, &k] {
+        b.write_var(v, vec![zero]);
+    }
+    let one = b.int(1);
+    b.write_var(&w, vec![one]);
+    b.loop_while(
+        |b| {
+            let wv = b.read_var(&w)[0];
+            b.emit(Type::Bool, Op::Binary(BinOp::Lt, wv, n))
+        },
+        |b| {
+            let zero = b.int(0);
+            b.write_var(&lo, vec![zero]);
+            b.loop_while(
+                |b| {
+                    let (wv, lv) = (b.read_var(&w)[0], b.read_var(&lo)[0]);
+                    let limit = b.emit(Type::Int, Op::Binary(BinOp::WSub, n, wv));
+                    b.emit(Type::Bool, Op::Binary(BinOp::Lt, lv, limit))
+                },
+                |b| {
+                    let (wv, lv) = (b.read_var(&w)[0], b.read_var(&lo)[0]);
+                    let mid = b.emit(Type::Int, Op::Binary(BinOp::WAdd, lv, wv));
+                    let end = b.emit(Type::Int, Op::Binary(BinOp::WAdd, mid, wv));
+                    let past = b.emit(Type::Bool, Op::Binary(BinOp::Lt, n, end));
+                    let hi = b.select(past, n, end, Type::Int);
+                    let zero = b.int(0);
+                    b.write_var(&i, vec![lv]);
+                    b.write_var(&j, vec![mid]);
+                    b.write_var(&k, vec![zero]);
+                    // Merge while both runs have elements; ties take the left.
+                    b.loop_while(
+                        |b| {
+                            let (iv, jv) = (b.read_var(&i)[0], b.read_var(&j)[0]);
+                            let x = b.emit(Type::Bool, Op::Binary(BinOp::Lt, iv, mid));
+                            let y = b.emit(Type::Bool, Op::Binary(BinOp::Lt, jv, hi));
+                            b.emit(Type::Bool, Op::Binary(BinOp::And, x, y))
+                        },
+                        |b| {
+                            let (iv, jv, kv) = (b.read_var(&i)[0], b.read_var(&j)[0], b.read_var(&k)[0]);
+                            let x = b.load_element(p, jv, elem);
+                            let y = b.load_element(p, iv, elem);
+                            let right = b.less(elem, &x, &y).expect("checked comparable");
+                            let one = b.int(1);
+                            let (take_j, take_i, next) = (b.new_block(), b.new_block(), b.new_block());
+                            b.branch(right, take_j, take_i);
+                            b.enter(take_j);
+                            b.copy_element(p, jv, tmp, kv, elem);
+                            let j1 = b.emit(Type::Int, Op::Binary(BinOp::WAdd, jv, one));
+                            b.write_var(&j, vec![j1]);
+                            b.jump(next);
+                            b.enter(take_i);
+                            b.copy_element(p, iv, tmp, kv, elem);
+                            let i1 = b.emit(Type::Int, Op::Binary(BinOp::WAdd, iv, one));
+                            b.write_var(&i, vec![i1]);
+                            b.jump(next);
+                            b.enter(next);
+                            let k1 = b.emit(Type::Int, Op::Binary(BinOp::WAdd, kv, one));
+                            b.write_var(&k, vec![k1]);
+                        },
+                    );
+                    for (var, stop) in [(&i, mid), (&j, hi)] {
+                        b.loop_while(
+                            |b| {
+                                let v = b.read_var(var)[0];
+                                b.emit(Type::Bool, Op::Binary(BinOp::Lt, v, stop))
+                            },
+                            |b| {
+                                let (v, kv) = (b.read_var(var)[0], b.read_var(&k)[0]);
+                                b.copy_element(p, v, tmp, kv, elem);
+                                let one = b.int(1);
+                                let v1 = b.emit(Type::Int, Op::Binary(BinOp::WAdd, v, one));
+                                b.write_var(var, vec![v1]);
+                                let k1 = b.emit(Type::Int, Op::Binary(BinOp::WAdd, kv, one));
+                                b.write_var(&k, vec![k1]);
+                            },
+                        );
+                    }
+                    let kv = b.read_var(&k)[0];
+                    b.for_index(kv, |b, t| {
+                        let to = b.emit(Type::Int, Op::Binary(BinOp::WAdd, lv, t));
+                        b.copy_element(tmp, t, p, to, elem);
+                        Ok(())
+                    })
+                    .expect("copying cannot fail");
+                    let lo2 = b.emit(Type::Int, Op::Binary(BinOp::WAdd, lv, wv));
+                    let lo2 = b.emit(Type::Int, Op::Binary(BinOp::WAdd, lo2, wv));
+                    b.write_var(&lo, vec![lo2]);
+                },
+            );
+            let wv = b.read_var(&w)[0];
+            let two = b.int(2);
+            let w2 = b.emit(Type::Int, Op::Binary(BinOp::WMul, wv, two));
+            b.write_var(&w, vec![w2]);
+        },
+    );
+    b.emit_call(FREE, vec![raw, bytes], &[]);
+    b.terminate(Terminator::Return(vec![]));
+    b.finish()
 }
 
 impl<'a> FnBuilder<'a> {
@@ -193,6 +328,139 @@ impl<'a> FnBuilder<'a> {
         for (j, v) in vals.iter().enumerate() {
             self.emit_void(Op::Store(a, *v, ITEMS + 8 * j as u32));
         }
+    }
+
+    /// Copies element `i` of `from` over element `k` of `to`, without
+    /// reference counting (the element moves).
+    fn copy_element(&mut self, from: Value, i: Value, to: Value, k: Value, elem: Type) {
+        let v = self.load_element(from, i, elem);
+        self.store_element(to, k, elem, &v);
+    }
+
+    /// Runs `body` while `cond` holds.
+    fn loop_while(&mut self, mut cond: impl FnMut(&mut Self) -> Value, mut body: impl FnMut(&mut Self)) {
+        let (head, body_b, exit) = (self.new_block(), self.new_block(), self.new_block());
+        self.jump(head);
+        self.switch_to(head);
+        let c = cond(self);
+        self.branch(c, body_b, exit);
+        self.enter(body_b);
+        body(self);
+        self.jump(head);
+        self.seal(head);
+        self.enter(exit);
+    }
+
+    /// `a < b` for `Comparable` values of type `t` (borrowed).
+    pub(super) fn less(&mut self, t: Type, a: &[Value], b: &[Value]) -> Option<Value> {
+        if scalar(t) {
+            return Some(self.emit(Type::Bool, Op::Binary(BinOp::Lt, a[0], b[0])));
+        }
+        if t == Type::String {
+            return Some(self.emit_call("rt:_tsStrLess", vec![a[0], b[0]], &[Type::Bool])[0]);
+        }
+        if let Type::Struct(id) | Type::Enum(id) | Type::Class(id) = t
+            && let Some((_, Some(sym))) = self.cx.checked.operators.get(&id)
+        {
+            let mut args = a.to_vec();
+            args.extend_from_slice(b);
+            return Some(self.emit_call(sym, args, &[Type::Bool])[0]);
+        }
+        None
+    }
+
+    fn comparable(&self, t: Type) -> bool {
+        scalar(t)
+            || t == Type::String
+            || matches!(t, Type::Struct(id) | Type::Enum(id) | Type::Class(id)
+                if self.cx.checked.operators.get(&id).is_some_and(|o| o.1.is_some()))
+    }
+
+    /// A new array of `n` elements of kind `kind`, still to be filled in
+    /// (null when `n` is 0).
+    fn new_array(&mut self, t: Type, n: Value) -> Value {
+        let kind = self.cx.array_kind(t.array_elem().unwrap());
+        let zero = self.int(0);
+        let empty = self.emit(Type::Bool, Op::Binary(BinOp::Eq, n, zero));
+        let (join, ps) = self.join_block(&[t]);
+        let (yes, no) = (self.new_block(), self.new_block());
+        self.branch(empty, yes, no);
+        self.enter(yes);
+        let null = self.constant(t, Const::Int(0));
+        self.jump_with(join, vec![null]);
+        self.enter(no);
+        let p = self.emit_call(&alloc_name(kind), vec![n], &[t])[0];
+        self.emit_void(Op::Store(p, n, COUNT));
+        self.jump_with(join, vec![p]);
+        self.enter(join);
+        ps[0]
+    }
+
+    /// Appends the elements of `q` (borrowed) to the owned array `p`,
+    /// returning the result.
+    pub(super) fn append_all(&mut self, t: Type, p: Value, q: Value) -> Value {
+        let elem = t.array_elem().unwrap();
+        let kind = self.cx.array_kind(elem);
+        let (n, m) = (self.array_count(p), self.array_count(q));
+        // Appending nothing leaves the array as it is (null when empty).
+        let (join, ps) = self.join_block(&[t]);
+        let zero = self.int(0);
+        let nothing = self.emit(Type::Bool, Op::Binary(BinOp::Eq, m, zero));
+        let go = self.new_block();
+        self.terminate(Terminator::Branch(
+            nothing,
+            Target { block: join, args: vec![p] },
+            Target { block: go, args: vec![] },
+        ));
+        self.enter(go);
+        let need = self.emit(Type::Int, Op::Binary(BinOp::WAdd, n, m));
+        let p = self.emit_call(&reserve_name(kind), vec![p, need], &[t])[0];
+        self.for_index(m, |b, i| {
+            let v = b.load_element(q, i, elem);
+            b.retain(&v);
+            let at = b.emit(Type::Int, Op::Binary(BinOp::WAdd, n, i));
+            b.store_element(p, at, elem, &v);
+            Ok(())
+        })
+        .expect("copying cannot fail");
+        self.emit_void(Op::Store(p, need, COUNT));
+        self.jump_with(join, vec![p]);
+        self.enter(join);
+        ps[0]
+    }
+
+    /// Checks that arrays of `elem` can be sorted, and registers their
+    /// sort function.
+    fn need_sort(&mut self, elem: Type, span: Span) -> Result<()> {
+        if !self.comparable(elem) {
+            return Err(unsupported(span, &format!("sorting values of type '{elem}'")));
+        }
+        let mut all = self.cx.sorted.borrow_mut();
+        if !all.contains(&elem) {
+            all.push(elem);
+        }
+        Ok(())
+    }
+
+    /// Sorts the owned array `p` (copying it first when it is shared).
+    fn sorted_copy(&mut self, t: Type, p: Value) -> Value {
+        let kind = self.cx.array_kind(t.array_elem().unwrap());
+        let n = self.array_count(p);
+        let (join, ps) = self.join_block(&[t]);
+        let zero = self.int(0);
+        let empty = self.emit(Type::Bool, Op::Binary(BinOp::Eq, n, zero));
+        let go = self.new_block();
+        self.terminate(Terminator::Branch(
+            empty,
+            Target { block: join, args: vec![p] },
+            Target { block: go, args: vec![] },
+        ));
+        self.enter(go);
+        let q = self.emit_call(&reserve_name(kind), vec![p, zero], &[t])[0];
+        self.emit_call(&sort_name(kind), vec![q], &[]);
+        self.jump_with(join, vec![q]);
+        self.enter(join);
+        ps[0]
     }
 
     /// Runs `body` for `i` in `0..<n`.
@@ -403,6 +671,266 @@ impl<'a> FnBuilder<'a> {
                 self.assign(&pl, vec![empty]);
                 self.end_place(&pl);
                 Ok(vec![])
+            }
+            "Array.appendContentsOf" => {
+                let q = self.one(&args[0].value)?;
+                let pl = self.place(recv)?;
+                let p = self.read_place(&pl)[0];
+                let p = self.append_all(recv.ty, p, q);
+                self.write_place(&pl, vec![p]);
+                self.end_place(&pl);
+                self.release(&[q]);
+                Ok(vec![])
+            }
+            "Array.insert" => {
+                let x = self.expr(&args[0].value)?;
+                let i = self.one(&args[1].value)?;
+                let pl = self.place(recv)?;
+                let p = self.read_place(&pl)[0];
+                let n = self.array_count(p);
+                let zero = self.int(0);
+                let lo = self.emit(Type::Bool, Op::Binary(BinOp::Ge, i, zero));
+                let hi = self.emit(Type::Bool, Op::Binary(BinOp::Le, i, n));
+                let ok = self.emit(Type::Bool, Op::Binary(BinOp::And, lo, hi));
+                self.emit_void(Op::Check(ok, "Fatal error: Array index is out of range".into()));
+                let one = self.int(1);
+                let need = self.emit(Type::Int, Op::Binary(BinOp::WAdd, n, one));
+                let p = self.emit_call(&reserve_name(kind), vec![p, need], &[recv.ty])[0];
+                // Shift the tail up by one, from the end.
+                let moved = self.emit(Type::Int, Op::Binary(BinOp::WSub, n, i));
+                self.for_index(moved, |b, k| {
+                    let to = b.emit(Type::Int, Op::Binary(BinOp::WSub, n, k));
+                    let one = b.int(1);
+                    let from = b.emit(Type::Int, Op::Binary(BinOp::WSub, to, one));
+                    b.copy_element(p, from, p, to, elem);
+                    Ok(())
+                })?;
+                self.store_element(p, i, elem, &x);
+                self.emit_void(Op::Store(p, need, COUNT));
+                self.write_place(&pl, vec![p]);
+                self.end_place(&pl);
+                Ok(vec![])
+            }
+            "Array.remove" | "Array.removeFirst" => {
+                let i = match args.first() {
+                    Some(a) => Some(self.one(&a.value)?),
+                    None => None,
+                };
+                let pl = self.place(recv)?;
+                let p = self.read_place(&pl)[0];
+                let n = self.array_count(p);
+                let i = match i {
+                    Some(i) => {
+                        self.check_index(i, n);
+                        i
+                    }
+                    None => {
+                        let zero = self.int(0);
+                        let has = self.emit(Type::Bool, Op::Binary(BinOp::Gt, n, zero));
+                        let msg = "Fatal error: Can't remove first element from an empty collection";
+                        self.emit_void(Op::Check(has, msg.into()));
+                        zero
+                    }
+                };
+                let zero = self.int(0);
+                let p = self.emit_call(&reserve_name(kind), vec![p, zero], &[recv.ty])[0];
+                let v = self.load_element(p, i, elem);
+                let one = self.int(1);
+                let last = self.emit(Type::Int, Op::Binary(BinOp::WSub, n, one));
+                let moved = self.emit(Type::Int, Op::Binary(BinOp::WSub, last, i));
+                self.for_index(moved, |b, k| {
+                    let to = b.emit(Type::Int, Op::Binary(BinOp::WAdd, i, k));
+                    let one = b.int(1);
+                    let from = b.emit(Type::Int, Op::Binary(BinOp::WAdd, to, one));
+                    b.copy_element(p, from, p, to, elem);
+                    Ok(())
+                })?;
+                self.emit_void(Op::Store(p, last, COUNT));
+                self.write_place(&pl, vec![p]);
+                self.end_place(&pl);
+                Ok(v)
+            }
+            "Array.swapAt" => {
+                let i = self.one(&args[0].value)?;
+                let j = self.one(&args[1].value)?;
+                let pl = self.place(recv)?;
+                let p = self.read_place(&pl)[0];
+                let n = self.array_count(p);
+                self.check_index(i, n);
+                self.check_index(j, n);
+                let zero = self.int(0);
+                let p = self.emit_call(&reserve_name(kind), vec![p, zero], &[recv.ty])[0];
+                let x = self.load_element(p, i, elem);
+                let y = self.load_element(p, j, elem);
+                self.store_element(p, i, elem, &y);
+                self.store_element(p, j, elem, &x);
+                self.write_place(&pl, vec![p]);
+                self.end_place(&pl);
+                Ok(vec![])
+            }
+            "Array.sort" => {
+                self.need_sort(elem, e.span)?;
+                let pl = self.place(recv)?;
+                let p = self.read_place(&pl)[0];
+                let p = self.sorted_copy(recv.ty, p);
+                self.write_place(&pl, vec![p]);
+                self.end_place(&pl);
+                Ok(vec![])
+            }
+            "Array.sorted" => {
+                self.need_sort(elem, e.span)?;
+                let p = self.one(recv)?;
+                Ok(vec![self.sorted_copy(recv.ty, p)])
+            }
+            "Array.reversed" => {
+                let p = self.one(recv)?;
+                let n = self.array_count(p);
+                let q = self.new_array(recv.ty, n);
+                self.for_index(n, |b, i| {
+                    let one = b.int(1);
+                    let last = b.emit(Type::Int, Op::Binary(BinOp::WSub, n, one));
+                    let from = b.emit(Type::Int, Op::Binary(BinOp::WSub, last, i));
+                    let v = b.load_element(p, from, elem);
+                    b.retain(&v);
+                    b.store_element(q, i, elem, &v);
+                    Ok(())
+                })?;
+                self.release(&[p]);
+                Ok(vec![q])
+            }
+            "Array.enumerated" => {
+                let p = self.one(recv)?;
+                let n = self.array_count(p);
+                let q = self.new_array(e.ty, n);
+                let pair = e.ty.array_elem().unwrap();
+                self.for_index(n, |b, i| {
+                    let mut v = vec![i];
+                    let x = b.load_element(p, i, elem);
+                    b.retain(&x);
+                    v.extend(x);
+                    b.store_element(q, i, pair, &v);
+                    Ok(())
+                })?;
+                self.release(&[p]);
+                Ok(vec![q])
+            }
+            "Array.contains" | "Array.firstIndex" if args.len() == 1 && args[0].value.ty == elem => {
+                let p = self.one(recv)?;
+                let x = self.expr(&args[0].value)?;
+                let n = self.array_count(p);
+                self.hidden += 1;
+                let (iv, found) = (format!("$fi{}", self.hidden), format!("$ff{}", self.hidden));
+                self.declare_ty(&iv, Type::Int);
+                self.declare_ty(&found, Type::Bool);
+                let zero = self.int(0);
+                let no = self.boolean(false);
+                self.write_var(&iv, vec![zero]);
+                self.write_var(&found, vec![no]);
+                let mut failed = None;
+                self.loop_while(
+                    |b| {
+                        let (i, f) = (b.read_var(&iv)[0], b.read_var(&found)[0]);
+                        let more = b.emit(Type::Bool, Op::Binary(BinOp::Lt, i, n));
+                        let not = b.emit(Type::Bool, Op::Unary(UnaryOp::Not, f));
+                        b.emit(Type::Bool, Op::Binary(BinOp::And, more, not))
+                    },
+                    |b| {
+                        let i = b.read_var(&iv)[0];
+                        let y = b.load_element(p, i, elem);
+                        match b.equal(elem, &y, &x, e.span) {
+                            Ok(eq) => {
+                                b.write_var(&found, vec![eq]);
+                                let one = b.int(1);
+                                let next = b.emit(Type::Int, Op::Binary(BinOp::WAdd, i, one));
+                                let i = b.select(eq, i, next, Type::Int);
+                                b.write_var(&iv, vec![i]);
+                            }
+                            Err(d) => failed = Some(d),
+                        }
+                    },
+                );
+                if let Some(d) = failed {
+                    return Err(d);
+                }
+                self.release(&[p]);
+                self.release(&x);
+                let (i, f) = (self.read_var(&iv)[0], self.read_var(&found)[0]);
+                if name == "Array.contains" {
+                    return Ok(vec![f]);
+                }
+                let zero = self.int(0);
+                let i = self.select(f, i, zero, Type::Int);
+                Ok(vec![f, i])
+            }
+            "Array.min" | "Array.max" if args.is_empty() => {
+                if !self.comparable(elem) {
+                    return Err(unsupported(e.span, &format!("'{}' on '{}'", &name[6..], recv.ty)));
+                }
+                let p = self.one(recv)?;
+                let n = self.array_count(p);
+                self.hidden += 1;
+                let best = format!("$best{}", self.hidden);
+                self.declare_ty(&best, Type::Int);
+                let zero = self.int(0);
+                self.write_var(&best, vec![zero]);
+                self.for_index(n, |b, i| {
+                    let k = b.read_var(&best)[0];
+                    let x = b.load_element(p, i, elem);
+                    let y = b.load_element(p, k, elem);
+                    // The first of equal extremes wins, as in Swift.
+                    let better = if name == "Array.min" { b.less(elem, &x, &y) } else { b.less(elem, &y, &x) };
+                    let k = b.select(better.expect("comparable"), i, k, Type::Int);
+                    b.write_var(&best, vec![k]);
+                    Ok(())
+                })?;
+                let tys = self.cx.leaves_at(e.ty, e.span)?;
+                let (join, ps) = self.join_block(&tys);
+                let has = self.emit(Type::Bool, Op::Binary(BinOp::Gt, n, zero));
+                let (some, none) = (self.new_block(), self.new_block());
+                self.branch(has, some, none);
+                self.enter(some);
+                let k = self.read_var(&best)[0];
+                let mut v = vec![self.boolean(true)];
+                let x = self.load_element(p, k, elem);
+                self.retain(&x);
+                v.extend(x);
+                self.jump_with(join, v);
+                self.enter(none);
+                let z = self.zeros(&tys);
+                self.jump_with(join, z);
+                self.enter(join);
+                self.release(&[p]);
+                Ok(ps)
+            }
+            "Array.joined" if elem == Type::String => {
+                let p = self.one(recv)?;
+                let sep = match args.first() {
+                    Some(a) => Some(self.one(&a.value)?),
+                    None => None,
+                };
+                let n = self.array_count(p);
+                let s = self.build_string(|b| {
+                    b.for_index(n, |b, i| {
+                        if let Some(sep) = sep {
+                            let zero = b.int(0);
+                            let later = b.emit(Type::Bool, Op::Binary(BinOp::Gt, i, zero));
+                            let (yes, next) = (b.new_block(), b.new_block());
+                            b.branch(later, yes, next);
+                            b.enter(yes);
+                            b.append("rt:_tsStrAppend", vec![sep]);
+                            b.jump(next);
+                            b.enter(next);
+                        }
+                        let x = b.load_element(p, i, elem);
+                        b.append("rt:_tsStrAppend", x);
+                        Ok(())
+                    })
+                })?;
+                self.release(&[p]);
+                if let Some(sep) = sep {
+                    self.release(&[sep]);
+                }
+                Ok(vec![s])
             }
             _ => Err(unsupported(e.span, &format!("'{}'", name.trim_start_matches("Array.")))),
         }
