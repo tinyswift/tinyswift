@@ -15,8 +15,8 @@ Every tinyswift program is also a valid Swift program. See
 > code through C. Every test program is checked against the official Swift
 > toolchain in CI. M2 is under way: a reference-counting runtime, heap
 > `String`s, copy-on-write `Array`s and `Dictionary`s, and classes with
-> `deinit` and `weak`/`unowned` references are in; inheritance and closures
-> come next.
+> inheritance, dynamic dispatch, `is`/`as?` casts, `deinit` and
+> `weak`/`unowned` references are in; closures come next.
 
 ## Quick start
 

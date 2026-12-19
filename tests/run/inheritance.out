@@ -1,0 +1,29 @@
+rect with 4 sides and area 6.0
+square: rect with 4 sides and area 4.0
+circle with 0 sides and area 3.0
+blob with 0 sides and area 0.0
+13.0
+1
+rect 2.0 rect
+rect 2.0 rect
+2
+12.0
+5.0 true false
+inheritance.Square
+4
+false true
+true true
+5.0
+5
+7 d
+deinit Derived d
+deinit Base 7
+I have 4 legs and say ...
+I have 2 legs and say tweet
+I have 2 legs and say tweet hello
+I have 2 legs and say tweet bye
+3
+true 1
+10 200 0
+4
+11
