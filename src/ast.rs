@@ -708,6 +708,8 @@ pub struct Param {
     pub name: String,
     pub ty: TypeRef,
     pub span: Span,
+    /// `= value`: callers may leave the argument out.
+    pub default: Option<Expr>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

@@ -20,6 +20,8 @@ pub struct FuncSig {
     pub kind: FuncKind,
     /// Unique symbol name used by backends.
     pub symbol: String,
+    /// Default argument values, one entry per parameter.
+    pub defaults: Vec<Option<Expr>>,
 }
 
 impl FuncSig {
@@ -109,6 +111,8 @@ pub struct Checked {
 
 type FuncKey = (String, Vec<Option<String>>);
 /// A generic function's name and labels plus its type arguments.
+/// A function's argument labels and default argument values.
+type Overload = (Vec<Option<String>>, Vec<Option<Expr>>);
 type InstanceKey = (String, Vec<Option<String>>, Vec<Type>);
 /// A generic instance's function or method, its type arguments and its owner.
 type PendingBody = (FuncDecl, HashMap<String, Type>, Option<(StructId, bool)>);
@@ -1065,7 +1069,8 @@ impl Checker {
             symbol.push_str("__");
             symbol.push_str(l.as_deref().unwrap_or("_"));
         }
-        Ok(FuncSig { name: f.name.clone(), labels, params, ret, owner, kind: f.kind, symbol })
+        let defaults = f.params.iter().map(|p| p.default.clone()).collect();
+        Ok(FuncSig { name: f.name.clone(), labels, params, ret, owner, kind: f.kind, symbol, defaults })
     }
 
     fn declare(&mut self, name: &str, span: Span, ty: Type, mutable: bool) -> Result<String> {
@@ -1449,7 +1454,14 @@ impl Checker {
         let names: Vec<String> = s.generics.iter().map(|g| g.name.clone()).collect();
         // The parameter types of the matching initializer.
         let inits: Vec<&FuncDecl> = s.methods.iter().filter(|m| m.kind == FuncKind::Init).collect();
-        let param_types: Vec<Option<TypeRef>> = if let Some(init) = inits.iter().find(|f| param_labels(f) == labels) {
+        let mut filled = args.to_vec();
+        let init = inits.iter().find(|f| {
+            filled = args.to_vec();
+            let defaults: Vec<Option<Expr>> = f.params.iter().map(|p| p.default.clone()).collect();
+            fill_defaults(&param_labels(f), &defaults, &mut filled)
+        });
+        let args = if init.is_some() { &filled[..] } else { args };
+        let param_types: Vec<Option<TypeRef>> = if let Some(init) = init {
             init.params.iter().map(|p| Some(p.ty.clone())).collect()
         } else {
             labels
@@ -1480,6 +1492,44 @@ impl Checker {
             }
         }
         self.generic_type(name, types, span)
+    }
+
+    /// If no member `key` of type `id` takes exactly these argument labels
+    /// but one does once its default arguments are filled in, fills them in.
+    fn fill_member_defaults(&self, id: StructId, key: &str, args: &mut Vec<Arg>, labels: &mut Vec<Option<String>>) {
+        if self.methods.contains_key(&(id, key.to_string(), labels.clone())) {
+            return;
+        }
+        let mut cands: Vec<&FuncSig> =
+            self.methods.iter().filter(|((s, k, _), _)| *s == id && k == key).map(|(_, s)| s).collect();
+        cands.sort_by(|a, b| a.symbol.cmp(&b.symbol));
+        for c in cands {
+            if fill_defaults(&c.labels, &c.defaults, args) {
+                *labels = c.labels.clone();
+                return;
+            }
+        }
+    }
+
+    /// Like `fill_member_defaults`, for global (and generic) functions.
+    fn fill_func_defaults(&self, name: &str, args: &mut Vec<Arg>, labels: &mut Vec<Option<String>>) {
+        if self.funcs.contains_key(&(name.to_string(), labels.clone()))
+            || self.generic_funcs.get(name).is_some_and(|v| v.iter().any(|f| param_labels(f) == *labels))
+        {
+            return;
+        }
+        let mut cands: Vec<Overload> =
+            self.funcs.values().filter(|s| s.name == name).map(|s| (s.labels.clone(), s.defaults.clone())).collect();
+        cands.sort_by(|a, b| a.0.cmp(&b.0));
+        for f in self.generic_funcs.get(name).into_iter().flatten() {
+            cands.push((param_labels(f), f.params.iter().map(|p| p.default.clone()).collect()));
+        }
+        for (l, d) in cands {
+            if fill_defaults(&l, &d, args) {
+                *labels = l;
+                return;
+            }
+        }
     }
 
     /// `t` with the generic parameters bound so far substituted; unbound
@@ -1524,6 +1574,15 @@ impl Checker {
             f.body.stmts.push(Stmt { kind: StmtKind::Expr(Expr::new(call, span)), span });
         }
         self.scopes.push(HashMap::new());
+        // Default values are checked here once; each call that uses one
+        // gets its own copy.
+        for (p, ty) in f.params.iter().zip(&sig.params) {
+            if let Some(d) = &p.default {
+                let mut d = d.clone();
+                self.expr(&mut d, Some(*ty))?;
+                self.convert(&mut d, *ty)?;
+            }
+        }
         for (p, ty) in f.params.iter_mut().zip(&sig.params) {
             p.name = self.declare(&p.name, p.span, *ty, false)?;
         }
@@ -2934,7 +2993,7 @@ impl Checker {
         self.name_type_exprs(e)?;
         let span = e.span;
         let ExprKind::Call { callee, args, target } = &mut e.kind else { unreachable!() };
-        let labels: Vec<Option<String>> = args.iter().map(|a| a.label.clone()).collect();
+        let mut labels: Vec<Option<String>> = args.iter().map(|a| a.label.clone()).collect();
 
         let (name, name_span) = match callee {
             Callee::ImplicitMember(name, nspan) => {
@@ -2958,6 +3017,7 @@ impl Checker {
                             "'super.init' cannot be called outside of an initializer",
                         ));
                     }
+                    self.fill_member_defaults(pid, &name, args, &mut labels);
                     let Some(sig) = self.methods.get(&(pid, name.clone(), labels.clone())).cloned() else {
                         return Err(self.no_method(pid, &name, &labels, nspan, span));
                     };
@@ -2971,6 +3031,7 @@ impl Checker {
                 }
                 if let Some(id) = self.type_name_expr(recv) {
                     let (name, nspan) = (name.clone(), *name_span);
+                    self.fill_member_defaults(id, &member_key(FuncKind::Static, &name), args, &mut labels);
                     if let Some(sig) =
                         self.methods.get(&(id, member_key(FuncKind::Static, &name), labels.clone())).cloned()
                     {
@@ -3064,6 +3125,7 @@ impl Checker {
                 let (Type::Struct(id) | Type::Enum(id) | Type::Class(id)) = rt else {
                     return Err(Diagnostic::error(*name_span, format!("value of type '{rt}' has no member '{name}'")));
                 };
+                self.fill_member_defaults(id, name, args, &mut labels);
                 let key = (id, name.clone(), labels.clone());
                 // A stored property holding a closure: `obj.handler(x)`.
                 if !self.methods.contains_key(&key)
@@ -3199,6 +3261,12 @@ impl Checker {
         }
 
         // Unqualified static method inside a static context.
+        if let Some(id) = self.static_ctx {
+            self.fill_member_defaults(id, &member_key(FuncKind::Static, &name), args, &mut labels);
+        }
+        if let Some((id, _)) = self.self_ctx {
+            self.fill_member_defaults(id, &name, args, &mut labels);
+        }
         if let Some(id) = self.static_ctx
             && let Some(sig) = self.methods.get(&(id, member_key(FuncKind::Static, &name), labels.clone())).cloned()
         {
@@ -3264,6 +3332,7 @@ impl Checker {
                 .map(|(_, s)| s.clone())
                 .collect();
             if !inits.is_empty() {
+                self.fill_member_defaults(id, "init", args, &mut labels);
                 let Some(sig) = inits.iter().find(|s| s.labels == labels) else {
                     let mut d = Diagnostic::error(
                         span,
@@ -3339,6 +3408,7 @@ impl Checker {
             return Ok(t);
         }
 
+        self.fill_func_defaults(&name, args, &mut labels);
         let key = (name.clone(), labels.clone());
         if !self.funcs.contains_key(&key)
             && let Some(decl) =
@@ -4234,6 +4304,34 @@ fn compound_ok(op: BinOp, t: Type, span: Span) -> Result<()> {
         return Ok(());
     }
     Err(Diagnostic::error(span, format!("binary operator '{}=' cannot be applied to type '{t}'", op.symbol())))
+}
+
+/// Inserts default values for the parameters a call leaves out, if the
+/// call's labels then match `labels`. Returns whether it did.
+fn fill_defaults(labels: &[Option<String>], defaults: &[Option<Expr>], args: &mut Vec<Arg>) -> bool {
+    let mut plan = Vec::new();
+    let mut next = 0;
+    for (i, l) in labels.iter().enumerate() {
+        if next < args.len() && args[next].label == *l {
+            plan.push(Some(next));
+            next += 1;
+        } else if defaults[i].is_some() {
+            plan.push(None);
+        } else {
+            return false;
+        }
+    }
+    if next != args.len() {
+        return false;
+    }
+    let mut old: Vec<Option<Arg>> = std::mem::take(args).into_iter().map(Some).collect();
+    for (i, p) in plan.into_iter().enumerate() {
+        args.push(match p {
+            Some(k) => old[k].take().unwrap(),
+            None => Arg { label: labels[i].clone(), value: defaults[i].clone().unwrap() },
+        });
+    }
+    true
 }
 
 fn param_labels(f: &FuncDecl) -> Vec<Option<String>> {
