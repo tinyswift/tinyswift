@@ -72,6 +72,8 @@ struct Ctx<'a> {
     /// The element types of the arrays the program creates; `[T]` objects
     /// have the kind `structs.len()` plus `T`'s index here.
     arrays: std::cell::RefCell<Vec<Type>>,
+    /// Static stored properties: globals initialized on first use.
+    statics: HashSet<String>,
     /// Whether the program handles strings (and needs their destructor).
     uses_strings: std::cell::Cell<bool>,
 }
@@ -207,6 +209,7 @@ pub fn lower(checked: &Checked, module: &str) -> Result<Module> {
         globals: HashMap::new(),
         defaults: HashMap::new(),
         arrays: Default::default(),
+        statics: HashSet::new(),
         uses_strings: Default::default(),
     };
     let mut m = Module::default();
@@ -222,6 +225,7 @@ pub fn lower(checked: &Checked, module: &str) -> Result<Module> {
         checked.structs.iter().enumerate().map(|(i, s)| (s.name.as_str(), StructId(i as u32))).collect();
     let mut funcs: Vec<&FuncDecl> = Vec::new();
     let mut top = Vec::new();
+    let mut statics: Vec<&crate::ast::StaticDecl> = Vec::new();
     for item in &checked.program.items {
         match item {
             Item::Func(f) => funcs.push(f),
@@ -240,21 +244,26 @@ pub fn lower(checked: &Checked, module: &str) -> Result<Module> {
                 if let Some(id) = ids.get(s.name.as_str()) {
                     cx.defaults.insert(*id, s.fields.iter().map(|f| f.default.as_ref()).collect());
                 }
-                if let Some(st) = s.statics.first() {
-                    return Err(unsupported(st.name_span, "static properties"));
-                }
+                statics.extend(&s.statics);
                 funcs.extend(&s.methods);
             }
             Item::Enum(e) => {
-                if let Some(st) = e.statics.first() {
-                    return Err(unsupported(st.name_span, "static properties"));
-                }
+                statics.extend(&e.statics);
                 funcs.extend(&e.methods);
             }
             Item::TypeAlias { .. } | Item::Protocol(_) | Item::Extension(_) => {}
         }
     }
+    for st in &statics {
+        let done = static_done(&st.unique);
+        m.globals.push((done.clone(), Type::Bool));
+        cx.globals.insert(done, Type::Bool);
+        cx.statics.insert(st.unique.clone());
+    }
     let cx = cx;
+    for st in statics {
+        m.funcs.push(static_init(&cx, st)?);
+    }
     for f in funcs {
         m.funcs.push(lower_func(&cx, f)?);
     }
@@ -269,6 +278,38 @@ pub fn lower(checked: &Checked, module: &str) -> Result<Module> {
     // Last: lowering registers the array kinds these functions cover.
     m.funcs.extend(arc_functions(&cx));
     Ok(m)
+}
+
+/// The flag global saying whether static property `unique` is set.
+fn static_done(unique: &str) -> String {
+    format!("{unique}$done")
+}
+
+fn static_init_name(unique: &str) -> String {
+    format!("$init:{unique}")
+}
+
+/// The function that initializes a static stored property on first use,
+/// as Swift does.
+fn static_init<'a>(cx: &'a Ctx<'a>, st: &'a crate::ast::StaticDecl) -> Result<Function> {
+    let mut b = FnBuilder::new(cx, static_init_name(&st.unique), vec![], vec![]);
+    let done = static_done(&st.unique);
+    let set = b.emit(Type::Bool, Op::LoadGlobal(done.clone()));
+    let (ret, go) = (b.new_block(), b.new_block());
+    b.branch(set, ret, go);
+    b.enter(ret);
+    b.terminate(Terminator::Return(vec![]));
+    b.enter(go);
+    let t = b.boolean(true);
+    b.emit_void(Op::StoreGlobal(done, t));
+    b.push_scope();
+    let v = b.expr(&st.init)?;
+    for (i, v) in v.into_iter().enumerate() {
+        b.emit_void(Op::StoreGlobal(leaf_name(&st.unique, st.resolved, i), v));
+    }
+    b.pop_scope()?;
+    b.terminate(Terminator::Return(vec![]));
+    Ok(b.finish())
 }
 
 /// The reference counting functions, `$retain(object)` and
@@ -734,6 +775,7 @@ impl<'a> FnBuilder<'a> {
     fn read_var(&mut self, var: &str) -> Vec<Value> {
         let t = self.var_type(var).expect("declared variable");
         let leaves = self.cx.leaves(t).unwrap();
+        self.init_static(var);
         if self.is_global(var) {
             return leaves
                 .iter()
@@ -747,12 +789,20 @@ impl<'a> FnBuilder<'a> {
     fn write_var(&mut self, var: &str, vals: Vec<Value>) {
         let t = self.var_type(var).expect("declared variable");
         let global = self.is_global(var);
+        self.init_static(var);
         for (i, v) in vals.into_iter().enumerate() {
             if global {
                 self.emit_void(Op::StoreGlobal(leaf_name(var, t, i), v));
             } else {
                 self.defs.insert((leaf_name(var, t, i), self.cur), v);
             }
+        }
+    }
+
+    /// Makes sure static property `var` is initialized before it is used.
+    fn init_static(&mut self, var: &str) {
+        if self.is_global(var) && self.cx.statics.contains(var) {
+            self.emit_call(&static_init_name(var), vec![], &[]);
         }
     }
 
