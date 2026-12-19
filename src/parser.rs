@@ -5,7 +5,7 @@ use crate::diag::{Diagnostic, Result, Span};
 use crate::lexer::{StrPart, Tok, Token};
 
 pub fn parse(tokens: Vec<Token>) -> Result<Program> {
-    let mut p = Parser { toks: tokens, pos: 0, loop_depth: 0, switch_depth: 0, labels: Vec::new() };
+    let mut p = Parser { toks: tokens, pos: 0, loop_depth: 0, switch_depth: 0, labels: Vec::new(), no_trailing: false };
     p.program()
 }
 
@@ -16,9 +16,20 @@ struct Parser {
     switch_depth: usize,
     /// Enclosing statement labels, and whether each labels a loop.
     labels: Vec<(String, bool)>,
+    /// In a statement header (`if x {`), where `{` starts the body rather
+    /// than a trailing closure.
+    no_trailing: bool,
 }
 
 impl Parser {
+    /// Runs `f` with trailing closures allowed or not.
+    fn trailing<T>(&mut self, allowed: bool, f: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
+        let saved = std::mem::replace(&mut self.no_trailing, !allowed);
+        let r = f(self);
+        self.no_trailing = saved;
+        r
+    }
+
     fn peek(&self) -> &Tok {
         &self.toks[self.pos].tok
     }
@@ -126,6 +137,10 @@ impl Parser {
     }
 
     fn type_ref(&mut self) -> Result<TypeRef> {
+        // `@escaping` changes nothing: every closure may escape.
+        while matches!(self.peek(), Tok::Ident(a) if a.starts_with('@')) {
+            self.bump();
+        }
         let start = self.span();
         let mut t = if self.eat(&Tok::LParen) {
             let mut elems = Vec::new();
@@ -144,6 +159,13 @@ impl Parser {
                 }
             }
             let end = self.expect(&Tok::RParen, "to end tuple type")?;
+            if self.eat(&Tok::Arrow) {
+                // `(A, B) -> R`
+                let ret = self.type_ref()?;
+                let span = start.to(ret.span);
+                let params = elems.into_iter().map(|(_, t)| t).collect();
+                return Ok(TypeRef { kind: TypeRefKind::Func(params, Box::new(ret)), span });
+            }
             match elems.len() {
                 0 => TypeRef { kind: TypeRefKind::Name("Void".into()), span: start.to(end) },
                 1 if elems[0].0.is_none() => elems.pop().unwrap().1,
@@ -211,6 +233,10 @@ impl Parser {
 
     /// A condition list: `let x = y, x > 0`.
     fn conds(&mut self) -> Result<Vec<Cond>> {
+        self.trailing(false, Self::conds_inner)
+    }
+
+    fn conds_inner(&mut self) -> Result<Vec<Cond>> {
         let mut out = Vec::new();
         loop {
             match self.peek() {
@@ -591,7 +617,7 @@ impl Parser {
 
     fn switch_stmt(&mut self) -> Result<Stmt> {
         let start = self.expect(&Tok::Switch, "")?;
-        let subject = self.expr()?;
+        let subject = self.trailing(false, Self::expr)?;
         self.expect(&Tok::LBrace, "after 'switch' subject")?;
         let mut cases = Vec::new();
         self.switch_depth += 1;
@@ -839,6 +865,11 @@ impl Parser {
 
     fn block(&mut self) -> Result<Block> {
         self.expect(&Tok::LBrace, "to start block")?;
+        self.trailing(true, Self::block_rest)
+    }
+
+    /// Statements up to and including the closing `}`.
+    fn block_rest(&mut self) -> Result<Block> {
         let mut stmts = Vec::new();
         loop {
             match self.peek() {
@@ -982,7 +1013,10 @@ impl Parser {
                     (vec![loop_var(self)?], false)
                 };
                 self.expect(&Tok::In, "after for-in pattern")?;
-                let lo = self.binary(PREC_RANGE + 1)?;
+                let saved = std::mem::replace(&mut self.no_trailing, true);
+                let lo = self.binary(PREC_RANGE + 1);
+                self.no_trailing = saved;
+                let lo = lo?;
                 let range = match self.peek() {
                     Tok::HalfOpen => Some(false),
                     Tok::Closed => Some(true),
@@ -994,7 +1028,7 @@ impl Parser {
                             return Err(Diagnostic::error(var_span, "a range's elements are integers, not tuples"));
                         }
                         self.bump();
-                        Some(self.binary(PREC_RANGE + 1)?)
+                        Some(self.trailing(false, |p| p.binary(PREC_RANGE + 1))?)
                     }
                     None => None,
                 };
@@ -1296,6 +1330,53 @@ impl Parser {
                     e = Expr::new(ExprKind::Subscript(Box::new(e), Box::new(index)), span);
                     continue;
                 }
+                // `f(1)(2)`: calling the value of an expression.
+                Tok::LParen if !self.tok().newline_before && !matches!(e.kind, ExprKind::Name(_)) => {
+                    self.bump();
+                    let args = self.call_args()?;
+                    let end = self.expect(&Tok::RParen, "to end argument list")?;
+                    let span = e.span.to(end);
+                    e = Expr::new(
+                        ExprKind::Call { callee: Callee::Value(Box::new(e)), args, target: CallTarget::Unresolved },
+                        span,
+                    );
+                    continue;
+                }
+                // A trailing closure: `xs.map { $0 * 2 }`, `run { ... }`.
+                Tok::LBrace
+                    if !self.no_trailing
+                        && !self.tok().newline_before
+                        && matches!(e.kind, ExprKind::Call { .. } | ExprKind::Member(..) | ExprKind::Name(_)) =>
+                {
+                    let start = self.bump().span;
+                    let closure = self.trailing(true, |p| p.closure(start))?;
+                    let span = e.span.to(closure.span);
+                    let arg = Arg { label: None, value: closure };
+                    e = match e.kind {
+                        ExprKind::Call { callee, mut args, target } => {
+                            args.push(arg);
+                            Expr::new(ExprKind::Call { callee, args, target }, span)
+                        }
+                        ExprKind::Member(base, name, nspan) => Expr::new(
+                            ExprKind::Call {
+                                callee: Callee::Method(base, name, nspan),
+                                args: vec![arg],
+                                target: CallTarget::Unresolved,
+                            },
+                            span,
+                        ),
+                        ExprKind::Name(name) => Expr::new(
+                            ExprKind::Call {
+                                callee: Callee::Name(name, e.span),
+                                args: vec![arg],
+                                target: CallTarget::Unresolved,
+                            },
+                            span,
+                        ),
+                        _ => unreachable!(),
+                    };
+                    continue;
+                }
                 Tok::Dot => {}
                 _ => break,
             }
@@ -1342,6 +1423,107 @@ impl Parser {
     }
 
     fn primary(&mut self) -> Result<Expr> {
+        // Inside brackets and parentheses, `{` is a closure again.
+        if matches!(self.peek(), Tok::LParen | Tok::LBracket | Tok::LBrace) {
+            return self.trailing(true, Self::primary_inner);
+        }
+        self.primary_inner()
+    }
+
+    /// `{ params in body }`, after the `{`.
+    fn closure(&mut self, start: Span) -> Result<Expr> {
+        if *self.peek() == Tok::LBracket && self.is_capture_list() {
+            return Err(Diagnostic::error(self.span(), "closure capture lists are not supported yet")
+                .with_note("use a local constant (or a 'weak var') outside the closure instead"));
+        }
+        let save = self.pos;
+        let header = self.closure_header();
+        let (params, ret, implicit_params) = match header {
+            Some((params, ret)) => (params, ret, false),
+            None => {
+                self.pos = save;
+                (Vec::new(), None, true)
+            }
+        };
+        let saved = (self.loop_depth, self.switch_depth, std::mem::take(&mut self.labels));
+        (self.loop_depth, self.switch_depth) = (0, 0);
+        let body = self.trailing(true, Self::block_rest);
+        (self.loop_depth, self.switch_depth, self.labels) = saved;
+        let body = body?;
+        let c = Closure {
+            params,
+            implicit_params,
+            ret,
+            body,
+            symbol: String::new(),
+            captures: Vec::new(),
+            param_types: Vec::new(),
+            ret_type: Type::Unknown,
+        };
+        Ok(Expr::new(ExprKind::Closure(Box::new(c)), start.to(self.prev_span())))
+    }
+
+    /// Whether the `[` at the start of a closure begins a capture list
+    /// (`[weak self] in`) rather than an array literal.
+    fn is_capture_list(&self) -> bool {
+        if matches!(self.peek_at(1), Tok::Ident(w) if w == "weak" || w == "unowned") {
+            return true;
+        }
+        let mut depth = 0;
+        let mut i = 0;
+        loop {
+            match self.peek_at(i) {
+                Tok::LBracket => depth += 1,
+                Tok::RBracket => {
+                    depth -= 1;
+                    if depth == 0 {
+                        return *self.peek_at(i + 1) == Tok::In;
+                    }
+                }
+                Tok::Eof => return false,
+                _ => {}
+            }
+            i += 1;
+        }
+    }
+
+    /// `(a: Int, b) -> R in` or `a, b in`; `None` if there is no header.
+    #[allow(clippy::type_complexity)]
+    fn closure_header(&mut self) -> Option<(Vec<(String, Option<TypeRef>, Span)>, Option<TypeRef>)> {
+        let mut params = Vec::new();
+        let name = |p: &mut Self| -> Option<(String, Span)> {
+            match p.peek().clone() {
+                Tok::Ident(n) if !n.starts_with('$') => Some((n, p.bump().span)),
+                Tok::Underscore => Some(("_".into(), p.bump().span)),
+                _ => None,
+            }
+        };
+        if self.eat(&Tok::LParen) {
+            while *self.peek() != Tok::RParen {
+                let (n, sp) = name(self)?;
+                let ty = if self.eat(&Tok::Colon) { Some(self.type_ref().ok()?) } else { None };
+                params.push((n, ty, sp));
+                if !self.eat(&Tok::Comma) {
+                    break;
+                }
+            }
+            if !self.eat(&Tok::RParen) {
+                return None;
+            }
+        } else {
+            loop {
+                let (n, sp) = name(self)?;
+                params.push((n, None, sp));
+                if !self.eat(&Tok::Comma) {
+                    break;
+                }
+            }
+        }
+        let ret = if self.eat(&Tok::Arrow) { Some(self.type_ref().ok()?) } else { None };
+        self.eat(&Tok::In).then_some((params, ret))
+    }
+
+    fn primary_inner(&mut self) -> Result<Expr> {
         let t = self.bump();
         let kind = match t.tok {
             Tok::Int(v) => ExprKind::Int(v),
@@ -1380,7 +1562,14 @@ impl Parser {
                     match p {
                         StrPart::Lit(s) => out.push(InterpPart::Lit(s)),
                         StrPart::Interp(toks) => {
-                            let mut sub = Parser { toks, pos: 0, loop_depth: 0, switch_depth: 0, labels: Vec::new() };
+                            let mut sub = Parser {
+                                toks,
+                                pos: 0,
+                                loop_depth: 0,
+                                switch_depth: 0,
+                                labels: Vec::new(),
+                                no_trailing: false,
+                            };
                             if *sub.peek() == Tok::Eof {
                                 return Err(Diagnostic::error(sub.span(), "expected expression in interpolation"));
                             }
@@ -1398,6 +1587,7 @@ impl Parser {
                 ExprKind::Str(out)
             }
             Tok::Nil => ExprKind::Nil,
+            Tok::LBrace => return self.closure(t.span),
             Tok::LBracket => {
                 // `[T](...)` calls an array type's initializer.
                 let save = self.pos;
@@ -1489,11 +1679,21 @@ impl Parser {
     }
 
     fn call_args(&mut self) -> Result<Vec<Arg>> {
+        self.trailing(true, Self::call_args_inner)
+    }
+
+    fn call_args_inner(&mut self) -> Result<Vec<Arg>> {
         let mut args = Vec::new();
         while *self.peek() != Tok::RParen {
             let label = match (self.peek().clone(), self.peek_at(1)) {
                 (Tok::Ident(n), Tok::Colon) => {
                     self.bump();
+                    self.bump();
+                    Some(n)
+                }
+                // Keywords work as argument labels: `contains(where:)`.
+                (Tok::Where | Tok::In, Tok::Colon) => {
+                    let n = self.bump().tok.describe().trim_matches('\'').to_string();
                     self.bump();
                     Some(n)
                 }

@@ -21,6 +21,8 @@ pub enum Composite {
     Tuple(Vec<(Option<String>, Type)>),
     Array(Type),
     Dict(Type, Type),
+    /// A function type: parameter types and result type.
+    Func(Vec<Type>, Type),
 }
 
 fn intern(c: Composite) -> TyId {
@@ -72,6 +74,21 @@ impl Type {
         match self {
             Type::Dict(id) => COMPOSITES.with(|all| match &all.borrow()[id.0 as usize] {
                 Composite::Dict(k, v) => Some((*k, *v)),
+                _ => unreachable!(),
+            }),
+            _ => None,
+        }
+    }
+
+    pub fn func(params: Vec<Type>, ret: Type) -> Type {
+        Type::Func(intern(Composite::Func(params, ret)))
+    }
+
+    /// For a function type, returns its parameter and result types.
+    pub fn func_parts(self) -> Option<(Vec<Type>, Type)> {
+        match self {
+            Type::Func(id) => COMPOSITES.with(|all| match &all.borrow()[id.0 as usize] {
+                Composite::Func(p, r) => Some((p.clone(), *r)),
                 _ => unreachable!(),
             }),
             _ => None,
@@ -132,6 +149,9 @@ pub enum Type {
     Array(TyId),
     /// `[K: V]`: a copy-on-write hash table, stored as a counted reference.
     Dict(TyId),
+    /// `(A, B) -> R`: a closure, stored as a code pointer plus a counted
+    /// reference to its captured variables.
+    Func(TyId),
     /// The type of `nil` before it meets a contextual optional type.
     Nil,
     /// Placeholder before type checking.
@@ -222,6 +242,12 @@ impl fmt::Display for Type {
                 };
             }
             Type::Array(_) => return write!(f, "[{}]", self.array_elem().unwrap()),
+            Type::Func(_) => {
+                let (ps, r) = self.func_parts().unwrap();
+                let ps: Vec<String> = ps.iter().map(|p| p.to_string()).collect();
+                let r = if r == Type::Void { "()".to_string() } else { r.to_string() };
+                return write!(f, "({}) -> {r}", ps.join(", "));
+            }
             Type::Dict(_) => {
                 let (k, v) = self.dict_types().unwrap();
                 return write!(f, "[{k}: {v}]");
@@ -260,6 +286,8 @@ pub enum TypeRefKind {
     Tuple(Vec<(Option<String>, TypeRef)>),
     Array(Box<TypeRef>),
     Dict(Box<TypeRef>, Box<TypeRef>),
+    /// `(A, B) -> R`
+    Func(Vec<TypeRef>, Box<TypeRef>),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -365,6 +393,8 @@ pub enum CallTarget {
     /// `super.method(...)` or `super.init(...)`: a direct call of the
     /// superclass implementation on `self`.
     Super(String),
+    /// Calling a closure value (the callee is `Callee::Value`).
+    Closure,
 }
 
 #[derive(Clone, Debug)]
@@ -375,6 +405,8 @@ pub enum Callee {
     Method(Box<Expr>, String, Span),
     /// A type used as an initializer, such as `[Int](repeating: 0, count: 3)`.
     Type(TypeRef),
+    /// Any expression of function type, such as `f(1)(2)`.
+    Value(Box<Expr>),
 }
 
 #[derive(Clone, Debug)]
@@ -437,6 +469,36 @@ pub enum ExprKind {
     DictLit(Vec<(Expr, Expr)>),
     /// `dict[key, default: value]`
     DictDefault(Box<Expr>, Box<Expr>, Box<Expr>),
+    /// `{ (x: Int) -> Int in ... }`
+    Closure(Box<Closure>),
+    /// A named function used as a value (set by the type checker).
+    FuncRef(String),
+}
+
+/// A variable a closure captures.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Capture {
+    /// The variable's unique name, or `self`.
+    pub name: String,
+    pub ty: Type,
+    /// Captured by reference through a shared heap box (a `var`); otherwise
+    /// the closure holds its own copy.
+    pub boxed: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct Closure {
+    /// Parameters; `None` types are inferred from context.
+    pub params: Vec<(String, Option<TypeRef>, Span)>,
+    /// No `in` header: parameters are `$0`, `$1`, ...
+    pub implicit_params: bool,
+    pub ret: Option<TypeRef>,
+    pub body: Block,
+    /// Filled in by the type checker.
+    pub symbol: String,
+    pub captures: Vec<Capture>,
+    pub param_types: Vec<Type>,
+    pub ret_type: Type,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

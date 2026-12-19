@@ -129,8 +129,16 @@ Status: ✅ done · 🚧 in progress · ⏳ planned
   `values`, `count`, `isEmpty`, `==`, and `for (k, v) in d`. Keys may be
   integers, `Bool`, `String` or payload-free enums (until `Hashable` arrives
   with protocols in M3). `x == nil` now works for any optional.
-* Function types and closures (`{ x in x * 2 }`, `$0`, trailing closures)
-  with captures, sharing the ARC runtime below.
+* ✅ Function types and closures: `(Int) -> Int`, `{ (x: Int) -> Int in }`,
+  `{ x in x * 2 }`, `$0`, trailing closures, single-expression returns and
+  result inference, functions as values, closures in properties and arrays.
+  Captured `let`s are copied; captured `var`s live in a shared heap box, so
+  closures and their scope see each other's changes, like Swift. Closure
+  environments are reference counted. Arrays gained `map`, `compactMap`,
+  `filter`, `reduce`, `forEach`, `sorted(by:)`, `sort(by:)`,
+  `contains(where:)`, `first(where:)`, `firstIndex(where:)`, `allSatisfy`
+  and `removeAll(where:)`. (Capture lists and local functions that capture
+  come later.)
 * ✅ Reference-counting runtime: retain on store, release at scope exit
   (including `break`/`continue`/`return`/labeled jumps), +0 arguments and
   +1 returns like Swift, and a per-statement autorelease pool for
