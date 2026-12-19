@@ -611,3 +611,228 @@ func _tsStrLess(_ a: Int, _ b: Int) -> Bool {
     }
     return na < nb
 }
+
+// ---- grapheme clusters ------------------------------------------------------
+// Swift's `Character` is an extended grapheme cluster (UAX #29). The
+// Grapheme_Cluster_Break table (`rt::grapheme_table`) is at 16384: its
+// length, then one word per range: first scalar, last scalar << 21, and
+// the break value << 42 (Extended_Pictographic is its 0x80 bit).
+
+func _gcbTable() -> Int { 16384 }
+
+/// The Grapheme_Cluster_Break value of scalar `cp`.
+func _gcb(_ cp: Int) -> Int {
+    if cp >= 0xAC00 && cp <= 0xD7A3 {
+        return (cp - 0xAC00) % 28 == 0 ? 12 : 13
+    }
+    var lo = 0
+    var hi = Int(_tsLoad64(_gcbTable())) - 1
+    while lo <= hi {
+        let mid = (lo + hi) / 2
+        let w = Int(_tsLoad64(_gcbTable() + 8 + mid * 8))
+        let first = w & 0x1F_FFFF
+        let last = (w >> 21) & 0x1F_FFFF
+        if last < cp {
+            lo = mid + 1
+        } else if first > cp {
+            hi = mid - 1
+        } else {
+            return w >> 42
+        }
+    }
+    return 0
+}
+
+/// Decodes the UTF-8 scalar at `p` (with `end` the end of the text):
+/// the scalar and the address after it.
+func _utf8Next(_ p: Int, _ end: Int) -> (Int, Int) {
+    let c = Int(_tsLoad8(p))
+    var n = c < 0x80 ? 1 : c < 0xE0 ? 2 : c < 0xF0 ? 3 : 4
+    if p + n > end {
+        n = 1
+    }
+    if n == 1 {
+        return (c, p + 1)
+    }
+    let b1 = Int(_tsLoad8(p + 1)) & 0x3F
+    if n == 2 {
+        return (((c & 0x1F) << 6) | b1, p + 2)
+    }
+    let b2 = Int(_tsLoad8(p + 2)) & 0x3F
+    if n == 3 {
+        return (((c & 0x0F) << 12) | (b1 << 6) | b2, p + 3)
+    }
+    let b3 = Int(_tsLoad8(p + 3)) & 0x3F
+    return (((c & 0x07) << 18) | (b1 << 12) | (b2 << 6) | b3, p + 4)
+}
+
+/// Whether there is a grapheme cluster boundary between break values
+/// `prev` and `next`.
+func _gcBreak(_ prev: Int, _ next: Int, _ riOdd: Bool, _ pictZwj: Bool) -> Bool {
+    let p = prev & 0x7F
+    let n = next & 0x7F
+    if p == 1 && n == 2 { return false }
+    if p == 1 || p == 2 || p == 3 || n == 1 || n == 2 || n == 3 { return true }
+    if p == 9 && (n == 9 || n == 10 || n == 12 || n == 13) { return false }
+    if (p == 12 || p == 10) && (n == 10 || n == 11) { return false }
+    if (p == 13 || p == 11) && n == 11 { return false }
+    if n == 4 || n == 5 || n == 8 || p == 7 { return false }
+    if p == 5 && pictZwj && (next & 0x80) != 0 { return false }
+    if p == 6 && n == 6 { return !riOdd }
+    return true
+}
+
+/// The end (byte offset) of the grapheme cluster of string `s` that
+/// starts at byte offset `i`.
+func _tsGraphemeEnd(_ s: Int, _ i: Int) -> Int {
+    let base = s + 32
+    let end = base + _tsStrCount(s)
+    var at = base + i
+    let c = Int(_tsLoad8(at))
+    // Fast path: an ASCII character other than CR, followed by ASCII.
+    if c < 0x80 && c != 13 && (at + 1 >= end || _tsLoad8(at + 1) < 0x80) {
+        return i + 1
+    }
+    let (cp, next) = _utf8Next(at, end)
+    var prev = _gcb(cp)
+    at = next
+    var ri = (prev & 0x7F) == 6 ? 1 : 0
+    var inPict = (prev & 0x80) != 0
+    var pictZwj = false
+    while at < end {
+        let (cp2, after) = _utf8Next(at, end)
+        let g = _gcb(cp2)
+        if _gcBreak(prev, g, ri % 2 == 1, pictZwj) {
+            break
+        }
+        pictZwj = inPict && (g & 0x7F) == 5
+        inPict = (g & 0x80) != 0 || (inPict && (g & 0x7F) == 4)
+        ri = (g & 0x7F) == 6 ? ri + 1 : 0
+        prev = g
+        at = after
+    }
+    return at - base
+}
+
+/// The number of grapheme clusters in `s` (Swift's `String.count`).
+func _tsCharCount(_ s: Int) -> Int {
+    let n = _tsStrCount(s)
+    var i = 0
+    var k = 0
+    while i < n {
+        i = _tsGraphemeEnd(s, i)
+        k += 1
+    }
+    return k
+}
+
+/// The start (byte offset) of the last grapheme cluster of the non-empty
+/// string `s`.
+func _tsLastGrapheme(_ s: Int) -> Int {
+    let n = _tsStrCount(s)
+    var i = 0
+    var last = 0
+    while i < n {
+        last = i
+        i = _tsGraphemeEnd(s, i)
+    }
+    return last
+}
+
+/// A new string holding bytes `i..<j` of `s`.
+func _tsSubstring(_ s: Int, _ i: Int, _ j: Int) -> Int {
+    _tsStrAppendBytes(0, s + 32 + i, j - i)
+}
+
+// ---- string methods -----------------------------------------------------------
+
+/// Whether bytes `n` bytes at `a` and at `b` are equal.
+func _bytesEqual(_ a: Int, _ b: Int, _ n: Int) -> Bool {
+    var i = 0
+    while i < n {
+        if _tsLoad8(a + i) != _tsLoad8(b + i) {
+            return false
+        }
+        i += 1
+    }
+    return true
+}
+
+func _tsStrContains(_ s: Int, _ x: Int) -> Bool {
+    let n = _tsStrCount(s)
+    let m = _tsStrCount(x)
+    if m == 0 {
+        return true
+    }
+    var i = 0
+    while i + m <= n {
+        if _bytesEqual(s + 32 + i, x + 32, m) {
+            return true
+        }
+        i += 1
+    }
+    return false
+}
+
+func _tsStrHasPrefix(_ s: Int, _ x: Int) -> Bool {
+    let m = _tsStrCount(x)
+    return m == 0 || (m <= _tsStrCount(s) && _bytesEqual(s + 32, x + 32, m))
+}
+
+func _tsStrHasSuffix(_ s: Int, _ x: Int) -> Bool {
+    let n = _tsStrCount(s)
+    let m = _tsStrCount(x)
+    return m == 0 || (m <= n && _bytesEqual(s + 32 + n - m, x + 32, m))
+}
+
+/// A copy of `s` with ASCII letters in upper or lower case.
+func _tsStrMapCase(_ s: Int, _ upper: Bool) -> Int {
+    let n = _tsStrCount(s)
+    if n == 0 {
+        return 0
+    }
+    let r = _tsStrAppendBytes(0, s + 32, n)
+    var i = 0
+    while i < n {
+        let c = _tsLoad8(r + 32 + i)
+        if upper && c >= 97 && c <= 122 {
+            _tsStore8(r + 32 + i, c - 32)
+        } else if !upper && c >= 65 && c <= 90 {
+            _tsStore8(r + 32 + i, c + 32)
+        }
+        i += 1
+    }
+    return r
+}
+
+/// `String(repeating: s, count: n)`.
+func _tsStrRepeat(_ s: Int, _ n: Int) -> Int {
+    if n < 0 {
+        fatalError("Negative count not allowed")
+    }
+    var r = 0
+    var i = 0
+    while i < n {
+        r = _tsStrAppend(r, s)
+        i += 1
+    }
+    return r
+}
+
+/// Finds the next piece of `s` for `split(separator: sep)`, starting at
+/// byte offset `start`: where the piece ends (at the next separator
+/// character, or the end) and where the next piece starts (past that
+/// separator, or past the end).
+func _tsNextPiece(_ s: Int, _ start: Int, _ sep: Int) -> (Int, Int) {
+    let n = _tsStrCount(s)
+    let m = _tsStrCount(sep)
+    var i = start
+    while i < n {
+        let j = _tsGraphemeEnd(s, i)
+        if j - i == m && _bytesEqual(s + 32 + i, sep + 32, m) {
+            return (i, j)
+        }
+        i = j
+    }
+    return (n, n + 1)
+}

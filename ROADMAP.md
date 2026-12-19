@@ -280,7 +280,15 @@ Status: ✅ done · 🚧 in progress · ⏳ planned
   merge sort per element type, using `<` or a user `Comparable`
   conformance), `reversed`, `min`/`max`, `enumerated` and `joined`. The
   tinyIR verifier now checks SSA dominance.
-* tinyIR, next: `String.count` and `Character`, closure-taking array methods,
+* ✅ tinyIR characters: `Character` values, `String.count`, iteration,
+  `first`/`last`, `reversed()` and `Array(s)` by extended grapheme cluster
+  (UAX #29, segmented by the Swift runtime library from the same Unicode
+  table as the C backend, placed in memory only when a program needs it),
+  plus `contains`, `hasPrefix`/`hasSuffix`, `split(separator:)`,
+  `uppercased()`/`lowercased()`, `append`, `String(repeating:count:)` and
+  `init?(rawValue:)` for `String` raw values. The test suite now checks
+  that every program leaves as many objects alive as the C backend.
+* tinyIR, next: closures and function values, closure-taking array methods,
   class inheritance, then ARC optimization (retain/release pairing and
   elimination) and inlining.
 

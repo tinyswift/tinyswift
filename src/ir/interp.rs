@@ -36,6 +36,9 @@ pub fn run(m: &Module, out: &mut String) -> Result<u64, Trap> {
     let base = super::rt::STATIC_BASE as usize;
     it.memory[base..base + blob.len()].copy_from_slice(&blob);
     it.strings = strings;
+    let table = super::rt::grapheme_table();
+    let at = super::rt::GRAPHEME_TABLE as usize;
+    it.memory[at..at + table.len()].copy_from_slice(&table);
     for (g, t) in &m.globals {
         it.globals.insert(g.clone(), zero(*t));
     }

@@ -1,0 +1,17 @@
+5 0 false
+h|é|l|l|o|
+2 1 1 3 3 2
+🇯🇵 🇺🇸 
+x true true false ["x", "y"]
+h o true 🇺🇸
+["a", "b", "c", "d"] abcd 4
+olléh 🇺🇸🇯🇵
+true false true
+true false true true
+HELLO, WORLD hello, world
+["a", "b", "c"] [] ["no commas"]
+abcx?
+ababab true
+4
+["f", "i", "s", "t", "w"] fistw
+venus true earth

@@ -59,6 +59,33 @@ pub const STATIC_BASE: u32 = 32768;
 /// The kind of string objects (`_strKind()` in the Swift source).
 pub const STRING_KIND: u32 = 0x7FFF_FFFF;
 
+/// Where the Grapheme_Cluster_Break table is (`_gcbTable()` in the Swift
+/// source).
+pub const GRAPHEME_TABLE: u32 = 16384;
+
+/// The Grapheme_Cluster_Break table as the runtime reads it: the number of
+/// ranges, then a word per range.
+pub fn grapheme_table() -> Vec<u8> {
+    let t = crate::unicode_tables::GRAPHEME_BREAK;
+    let mut out = (t.len() as u64).to_le_bytes().to_vec();
+    for &(lo, hi, v) in t {
+        let w = lo as u64 | (hi as u64) << 21 | (v as u64) << 42;
+        out.extend_from_slice(&w.to_le_bytes());
+    }
+    out
+}
+
+/// Whether `m` (not counting the runtime library) segments text into
+/// grapheme clusters, and so needs the table.
+pub fn uses_graphemes(m: &Module) -> bool {
+    m.funcs.iter().filter(|f| !f.name.starts_with("rt:")).any(|f| {
+        f.blocks.iter().flat_map(|b| &b.insts).any(|i| {
+            matches!(&i.op, Op::Call(c, _) if matches!(c.as_str(),
+                "rt:_tsGraphemeEnd" | "rt:_tsCharCount" | "rt:_tsLastGrapheme" | "rt:_tsNextPiece"))
+        })
+    })
+}
+
 /// Lays out an object for every string literal in `m` from `STATIC_BASE`:
 /// the bytes, and each literal's address.
 pub fn string_objects(m: &Module) -> (Vec<u8>, std::collections::HashMap<String, u32>) {

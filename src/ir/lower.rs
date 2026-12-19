@@ -35,6 +35,7 @@ use crate::sema::{Checked, FuncSig};
 use std::collections::{HashMap, HashSet};
 
 mod array;
+mod string;
 
 type Result<T> = std::result::Result<T, Diagnostic>;
 
@@ -49,7 +50,7 @@ fn scalar(t: Type) -> bool {
 
 /// Whether values of type `t` are counted references to heap objects.
 fn is_ref(t: Type) -> bool {
-    matches!(t, Type::Class(_) | Type::Array(_) | Type::String)
+    matches!(t, Type::Class(_) | Type::Array(_) | Type::String | Type::Character)
 }
 
 /// Where the first stored property of a class instance is, after the
@@ -1298,7 +1299,7 @@ impl<'a> FnBuilder<'a> {
             }
             StmtKind::Defer(b) => self.defers.last_mut().expect("open scope").push(b),
             StmtKind::Switch { subject, cases } => self.switch(subject, cases)?,
-            StmtKind::ForEach { vars, tuple, seq, body, elem } if matches!(seq.ty, Type::Array(_)) => {
+            StmtKind::ForEach { vars, tuple, seq, body, elem } if matches!(seq.ty, Type::Array(_) | Type::String) => {
                 self.for_each(vars, *tuple, seq, body, *elem)?
             }
             StmtKind::ForEach { .. } => return Err(unsupported(s.span, "'for-in' over this kind of sequence")),
@@ -1733,7 +1734,7 @@ impl<'a> FnBuilder<'a> {
     fn print_leaves(&mut self, t: Type, v: &[Value], nested: bool, span: Span) -> Result<()> {
         match t {
             _ if scalar(t) => self.print_scalar(v[0]),
-            Type::String => self.print_string(v[0], nested),
+            Type::String | Type::Character => self.print_string(v[0], nested),
             Type::Struct(id) | Type::Enum(id) | Type::Class(id) if self.cx.checked.descriptions.contains_key(&id) => {
                 self.print_description(t, id, v);
             }
@@ -1897,7 +1898,9 @@ impl<'a> FnBuilder<'a> {
                 self.release(&[rv]);
                 s
             }
-            ExprKind::Binary(op @ (BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge), l, r) if l.ty == Type::String => {
+            ExprKind::Binary(op @ (BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge), l, r)
+                if matches!(l.ty, Type::String | Type::Character) =>
+            {
                 let lv = self.one(l)?;
                 let rv = self.one(r)?;
                 // Everything follows from `<`: a > b is b < a, a <= b is !(b < a).
@@ -1912,9 +1915,9 @@ impl<'a> FnBuilder<'a> {
             ExprKind::Str(parts) => {
                 if let Some(text) = literal(e) {
                     if text.is_empty() {
-                        vec![self.constant(Type::String, Const::Int(0))]
+                        vec![self.constant(e.ty, Const::Int(0))]
                     } else {
-                        vec![self.emit(Type::String, Op::StrConst(text))]
+                        vec![self.emit(e.ty, Op::StrConst(text))]
                     }
                 } else {
                     let s = self.build_string(|b| {
@@ -1937,6 +1940,37 @@ impl<'a> FnBuilder<'a> {
                     })?;
                     vec![s]
                 }
+            }
+            ExprKind::Member(base, name, _) if base.ty == Type::String && name == "count" => {
+                let s = self.one(base)?;
+                let n = self.emit_call("rt:_tsCharCount", vec![s], &[Type::Int]);
+                self.release(&[s]);
+                n
+            }
+            ExprKind::Member(base, name, _) if base.ty == Type::String && (name == "first" || name == "last") => {
+                let s = self.one(base)?;
+                let n = self.emit_call("rt:_tsStrCount", vec![s], &[Type::Int])[0];
+                let zero = self.int(0);
+                let has = self.emit(Type::Bool, Op::Binary(BinOp::Gt, n, zero));
+                let (join, ps) = self.join_block(&[Type::Bool, Type::Character]);
+                let (some, none) = (self.new_block(), self.new_block());
+                self.branch(has, some, none);
+                self.enter(some);
+                let (i, j) = if name == "first" {
+                    (zero, self.emit_call("rt:_tsGraphemeEnd", vec![s, zero], &[Type::Int])[0])
+                } else {
+                    (self.emit_call("rt:_tsLastGrapheme", vec![s], &[Type::Int])[0], n)
+                };
+                let c = self.emit_call("rt:_tsSubstring", vec![s, i, j], &[Type::Character])[0];
+                let yes = self.boolean(true);
+                self.jump_with(join, vec![yes, c]);
+                self.enter(none);
+                let no = self.boolean(false);
+                let null = self.constant(Type::Character, Const::Int(0));
+                self.jump_with(join, vec![no, null]);
+                self.enter(join);
+                self.release(&[s]);
+                ps
             }
             ExprKind::Member(base, name, _) if base.ty == Type::String && name == "isEmpty" => {
                 let s = self.one(base)?;
@@ -2119,7 +2153,7 @@ impl<'a> FnBuilder<'a> {
         match t {
             Type::Enum(_) => Ok(self.emit(Type::Bool, Op::Binary(BinOp::Eq, a[0], b[0]))),
             Type::Array(_) => self.arrays_equal(t, a[0], b[0], span),
-            Type::String => Ok(self.emit_call("rt:_tsStrEq", vec![a[0], b[0]], &[Type::Bool])[0]),
+            Type::String | Type::Character => Ok(self.emit_call("rt:_tsStrEq", vec![a[0], b[0]], &[Type::Bool])[0]),
             Type::Tuple(_) | Type::Optional(_) => {
                 // Component by component, stopping at the first difference;
                 // for optionals, payloads only matter when both have one.
@@ -2255,6 +2289,7 @@ impl<'a> FnBuilder<'a> {
             }
             CallTarget::RawInit(id) => self.raw_init(e, *id, &args[0].value),
             CallTarget::Builtin(name) if name.starts_with("Array.") => self.array_call(e, name, callee, args),
+            CallTarget::Builtin(name) if name.starts_with("String.") => self.string_call(e, name, callee, args),
             CallTarget::Builtin(name) => self.builtin(e, name, args).map(|v| v.into_iter().collect()),
             _ => Err(unsupported(e.span, "this kind of call")),
         }
@@ -2263,16 +2298,28 @@ impl<'a> FnBuilder<'a> {
     /// `E(rawValue: x)` for an enum with integer raw values.
     fn raw_init(&mut self, e: &Expr, id: StructId, arg: &'a Expr) -> Result<Vec<Value>> {
         let rt = arg.ty;
-        if !rt.is_integer() {
+        if !rt.is_integer() && rt != Type::String {
             return Err(unsupported(e.span, &format!("raw values of type '{rt}'")));
         }
         let raw = self.one(arg)?;
         let tys = self.cx.leaves_at(e.ty, e.span)?;
         let (join, ps) = self.join_block(&tys);
         for (i, c) in self.cx.info(id).cases.iter().enumerate() {
-            let Some(crate::sema::RawValue::Int(r)) = c.raw else { unreachable!() };
-            let rv = self.constant(rt, Const::Int(r as i128));
-            let is = self.emit(Type::Bool, Op::Binary(BinOp::Eq, raw, rv));
+            let is = match &c.raw {
+                Some(crate::sema::RawValue::Int(r)) => {
+                    let rv = self.constant(rt, Const::Int(*r as i128));
+                    self.emit(Type::Bool, Op::Binary(BinOp::Eq, raw, rv))
+                }
+                Some(crate::sema::RawValue::Str(t)) => {
+                    let rv = if t.is_empty() {
+                        self.constant(rt, Const::Int(0))
+                    } else {
+                        self.emit(rt, Op::StrConst(t.clone()))
+                    };
+                    self.emit_call("rt:_tsStrEq", vec![raw, rv], &[Type::Bool])[0]
+                }
+                None => unreachable!(),
+            };
             let (yes, no) = (self.new_block(), self.new_block());
             self.branch(is, yes, no);
             self.enter(yes);
@@ -2285,6 +2332,7 @@ impl<'a> FnBuilder<'a> {
         z.extend(self.zeros(&tys[1..]));
         self.jump_with(join, z);
         self.enter(join);
+        self.release(&[raw]);
         Ok(ps)
     }
 
@@ -2312,6 +2360,21 @@ impl<'a> FnBuilder<'a> {
                 let msg = message(0)?;
                 self.terminate(Terminator::Trap(format!("Fatal error: {msg}")));
                 return Ok(None);
+            }
+            "String" if args.len() == 2 => {
+                let s = self.one(&args[0].value)?;
+                let n = self.one(&args[1].value)?;
+                let r = self.emit_call("rt:_tsStrRepeat", vec![s, n], &[Type::String])[0];
+                self.release(&[s]);
+                return Ok(Some(r));
+            }
+            "String"
+                if args.len() == 1 && args[0].label.is_none() && args[0].value.ty == Type::array(Type::Character) =>
+            {
+                let p = self.one(&args[0].value)?;
+                let s = self.string_from_chars(p)?;
+                self.release(&[p]);
+                return Ok(Some(s));
             }
             "String" if args.len() == 1 && matches!(args[0].label.as_deref(), None | Some("describing")) => {
                 // What `print` would show.

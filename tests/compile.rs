@@ -104,15 +104,17 @@ fn ir_tests() {
         if stdout != expected {
             failures.push(format!("{name}: stdout mismatch\n--- expected\n{expected}--- actual\n{stdout}"));
         }
-        if src.contains("class ") && out.status.success() {
-            let live = live_objects(&stderr);
-            let c_live = c_live_objects(&file);
+        // Every program must leave as many heap objects alive as the C
+        // backend's (which reports nothing when there are none).
+        if out.status.success() {
+            let live = live_objects(&stderr).unwrap_or(0);
+            let c_live = c_live_objects(&file).unwrap_or(0);
             if live != c_live {
-                failures.push(format!("{name}: {live:?} objects alive at exit, the C backend has {c_live:?}"));
+                failures.push(format!("{name}: {live} objects alive at exit, the C backend has {c_live}"));
             }
         }
     }
-    assert!(covered >= 13, "only {covered} run tests are inside the tinyIR subset");
+    assert!(covered >= 30, "only {covered} run tests are inside the tinyIR subset");
     assert!(failures.is_empty(), "\n{}", failures.join("\n\n"));
 }
 
@@ -199,7 +201,7 @@ fn wasm_tests() {
         }
     }
     let _ = std::fs::remove_dir_all(&dir);
-    assert!(covered >= 13, "only {covered} run tests are inside the WebAssembly backend's subset");
+    assert!(covered >= 30, "only {covered} run tests are inside the WebAssembly backend's subset");
     assert!(failures.is_empty(), "\n{}", failures.join("\n\n"));
 }
 

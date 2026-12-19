@@ -315,6 +315,9 @@ pub fn compile(m: &ir::Module) -> Result<Vec<u8>, String> {
     }
     module.pages = ir::interp::INITIAL_PAGES as u32;
     module.data.push((DATA_START, data.bytes));
+    if ir::rt::uses_graphemes(m) {
+        module.data.push((ir::rt::GRAPHEME_TABLE, ir::rt::grapheme_table()));
+    }
     Ok(module.encode())
 }
 

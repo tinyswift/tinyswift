@@ -291,7 +291,7 @@ impl<'a> FnBuilder<'a> {
         self.select(null, zero, v, Type::Int)
     }
 
-    fn array_count(&mut self, p: Value) -> Value {
+    pub(super) fn array_count(&mut self, p: Value) -> Value {
         self.load_or_zero(p, COUNT)
     }
 
@@ -317,13 +317,13 @@ impl<'a> FnBuilder<'a> {
     }
 
     /// Element `i`'s leaves, not retained.
-    fn load_element(&mut self, p: Value, i: Value, elem: Type) -> Vec<Value> {
+    pub(super) fn load_element(&mut self, p: Value, i: Value, elem: Type) -> Vec<Value> {
         let a = self.element_addr(p, i, elem);
         let tys = self.cx.leaves(elem).unwrap_or_default();
         tys.iter().enumerate().map(|(j, t)| self.emit(*t, Op::Load(a, ITEMS + 8 * j as u32))).collect()
     }
 
-    fn store_element(&mut self, p: Value, i: Value, elem: Type, vals: &[Value]) {
+    pub(super) fn store_element(&mut self, p: Value, i: Value, elem: Type, vals: &[Value]) {
         let a = self.element_addr(p, i, elem);
         for (j, v) in vals.iter().enumerate() {
             self.emit_void(Op::Store(a, *v, ITEMS + 8 * j as u32));
@@ -338,7 +338,7 @@ impl<'a> FnBuilder<'a> {
     }
 
     /// Runs `body` while `cond` holds.
-    fn loop_while(&mut self, mut cond: impl FnMut(&mut Self) -> Value, mut body: impl FnMut(&mut Self)) {
+    pub(super) fn loop_while(&mut self, mut cond: impl FnMut(&mut Self) -> Value, mut body: impl FnMut(&mut Self)) {
         let (head, body_b, exit) = (self.new_block(), self.new_block(), self.new_block());
         self.jump(head);
         self.switch_to(head);
@@ -356,7 +356,7 @@ impl<'a> FnBuilder<'a> {
         if scalar(t) {
             return Some(self.emit(Type::Bool, Op::Binary(BinOp::Lt, a[0], b[0])));
         }
-        if t == Type::String {
+        if matches!(t, Type::String | Type::Character) {
             return Some(self.emit_call("rt:_tsStrLess", vec![a[0], b[0]], &[Type::Bool])[0]);
         }
         if let Type::Struct(id) | Type::Enum(id) | Type::Class(id) = t
@@ -371,7 +371,7 @@ impl<'a> FnBuilder<'a> {
 
     fn comparable(&self, t: Type) -> bool {
         scalar(t)
-            || t == Type::String
+            || matches!(t, Type::String | Type::Character)
             || matches!(t, Type::Struct(id) | Type::Enum(id) | Type::Class(id)
                 if self.cx.checked.operators.get(&id).is_some_and(|o| o.1.is_some()))
     }
@@ -429,6 +429,20 @@ impl<'a> FnBuilder<'a> {
         ps[0]
     }
 
+    /// Appends the owned leaves `x` to the owned array `p`, returning the
+    /// result.
+    pub(super) fn push(&mut self, t: Type, p: Value, x: &[Value]) -> Value {
+        let elem = t.array_elem().unwrap();
+        let kind = self.cx.array_kind(elem);
+        let n = self.array_count(p);
+        let one = self.int(1);
+        let need = self.emit(Type::Int, Op::Binary(BinOp::WAdd, n, one));
+        let p = self.emit_call(&reserve_name(kind), vec![p, need], &[t])[0];
+        self.store_element(p, n, elem, x);
+        self.emit_void(Op::Store(p, need, COUNT));
+        p
+    }
+
     /// Checks that arrays of `elem` can be sorted, and registers their
     /// sort function.
     fn need_sort(&mut self, elem: Type, span: Span) -> Result<()> {
@@ -464,7 +478,7 @@ impl<'a> FnBuilder<'a> {
     }
 
     /// Runs `body` for `i` in `0..<n`.
-    fn for_index(&mut self, n: Value, mut body: impl FnMut(&mut Self, Value) -> Result<()>) -> Result<()> {
+    pub(super) fn for_index(&mut self, n: Value, mut body: impl FnMut(&mut Self, Value) -> Result<()>) -> Result<()> {
         self.hidden += 1;
         let var = format!("$k{}", self.hidden);
         self.declare_ty(&var, Type::Int);
@@ -593,6 +607,13 @@ impl<'a> FnBuilder<'a> {
         let Callee::Method(recv, _, _) = callee else {
             return match name {
                 "Array.empty" => Ok(vec![self.constant(e.ty, Const::Int(0))]),
+                "Array.from" if args[0].value.ty == Type::String => {
+                    let s = self.one(&args[0].value)?;
+                    let chars = self.string_chars(s);
+                    self.release(&[s]);
+                    Ok(vec![chars])
+                }
+                "Array.from" => self.expr(&args[0].value),
                 "Array.repeating" => {
                     let elem = e.ty.array_elem().unwrap();
                     let kind = self.cx.array_kind(elem);
@@ -955,7 +976,13 @@ impl<'a> FnBuilder<'a> {
         self.write_var(&held, a.clone());
         self.own(&held);
         let p = a[0];
-        let n = self.array_count(p);
+        // A string's characters: grapheme clusters, by byte offset.
+        let text = seq.ty == Type::String;
+        let n = if text { self.emit_call("rt:_tsStrCount", vec![p], &[Type::Int])[0] } else { self.array_count(p) };
+        let end_var = format!("$e{}", self.hidden);
+        if text {
+            self.declare_ty(&end_var, Type::Int);
+        }
         let counter = format!("$i{}", self.hidden);
         self.declare_ty(&counter, Type::Int);
         let zero = self.int(0);
@@ -969,7 +996,13 @@ impl<'a> FnBuilder<'a> {
         self.branch(more, body_b, exit);
         self.enter(body_b);
         self.push_scope();
-        let v = self.load_element(p, i, elem);
+        let v = if text {
+            let end = self.emit_call("rt:_tsGraphemeEnd", vec![p, i], &[Type::Int])[0];
+            self.write_var(&end_var, vec![end]);
+            self.emit_call("rt:_tsSubstring", vec![p, i, end], &[elem])
+        } else {
+            self.load_element(p, i, elem)
+        };
         let parts: Vec<Type> =
             if tuple { elem.tuple_elems().unwrap().into_iter().map(|e| e.1).collect() } else { vec![elem] };
         let mut at = 0;
@@ -978,9 +1011,13 @@ impl<'a> FnBuilder<'a> {
             if let Some((name, span)) = var {
                 self.declare(name, t, *span)?;
                 let part = v[at..at + k].to_vec();
-                self.retain(&part);
+                if !text {
+                    self.retain(&part);
+                }
                 self.write_var(name, part);
                 self.own(name);
+            } else if text {
+                self.release(&v);
             }
             at += k;
         }
@@ -990,9 +1027,13 @@ impl<'a> FnBuilder<'a> {
         self.pop_scope()?;
         self.jump(next);
         self.enter(next);
-        let i = self.read_var(&counter)[0];
-        let one = self.int(1);
-        let i = self.emit(Type::Int, Op::Binary(BinOp::WAdd, i, one));
+        let i = if text {
+            self.read_var(&end_var)[0]
+        } else {
+            let i = self.read_var(&counter)[0];
+            let one = self.int(1);
+            self.emit(Type::Int, Op::Binary(BinOp::WAdd, i, one))
+        };
         self.write_var(&counter, vec![i]);
         self.jump(head);
         self.seal(head);
