@@ -7,6 +7,8 @@
 //!   `// expect-error: <line>:<col>: <message>` line gives the expected
 //!   diagnostic (the message is matched as a prefix).
 //! * A `// flags: <flags>` line passes extra flags to the compiler.
+//! * Every run test that tinyIR can express also runs through the tinyIR
+//!   interpreter (`run-ir`), which must produce the same output and traps.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -63,6 +65,42 @@ fn run_tests() {
             failures.push(format!("{name}: stdout mismatch\n--- expected\n{expected}--- actual\n{stdout}"));
         }
     }
+    assert!(failures.is_empty(), "\n{}", failures.join("\n\n"));
+}
+
+#[test]
+fn ir_tests() {
+    let mut failures = Vec::new();
+    let mut covered = 0;
+    for file in swift_files("tests/run") {
+        let src = std::fs::read_to_string(&file).unwrap();
+        if !flags(&src).is_empty() {
+            continue;
+        }
+        let expected = std::fs::read_to_string(file.with_extension("out")).unwrap_or_default();
+        let out = Command::new(bin()).arg("run-ir").arg(&file).output().unwrap();
+        if out.status.code() == Some(3) {
+            continue; // outside the subset tinyIR covers so far
+        }
+        covered += 1;
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        let name = file.file_name().unwrap().to_string_lossy();
+        match directive(&src, "// expect-trap:") {
+            Some(msg) if out.status.success() || !stderr.contains(msg) => {
+                failures.push(format!("{name}: expected trap '{msg}', got status {:?}, stderr:\n{stderr}", out.status));
+            }
+            None if !out.status.success() => {
+                failures.push(format!("{name}: failed with {:?}:\n{stderr}", out.status));
+                continue;
+            }
+            _ => {}
+        }
+        if stdout != expected {
+            failures.push(format!("{name}: stdout mismatch\n--- expected\n{expected}--- actual\n{stdout}"));
+        }
+    }
+    assert!(covered >= 7, "only {covered} run tests are inside the tinyIR subset");
     assert!(failures.is_empty(), "\n{}", failures.join("\n\n"));
 }
 

@@ -1,0 +1,386 @@
+//! A reference interpreter for tinyIR. It defines what each instruction
+//! means (Swift's trapping arithmetic, smart shifts, checked conversions,
+//! `print` formatting) and lets the test suite run lowered programs and
+//! compare them with the C backend before other backends exist.
+
+use super::*;
+use crate::ast::Type;
+use std::collections::HashMap;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Val {
+    Int(i128),
+    Float(f64),
+    Bool(bool),
+    Void,
+}
+
+/// A trap: the program stops with this message on stderr.
+#[derive(Debug, PartialEq)]
+pub struct Trap(pub String);
+
+/// Runs the module's `main`, appending its output to `out`.
+pub fn run(m: &Module, out: &mut String) -> Result<(), Trap> {
+    let mut it = Interp { m, out, globals: HashMap::new(), types: HashMap::new(), depth: 0 };
+    for (g, t) in &m.globals {
+        it.globals.insert(g.clone(), zero(*t));
+    }
+    it.call("main", vec![])?;
+    Ok(())
+}
+
+fn zero(t: Type) -> Val {
+    if t.is_float() {
+        Val::Float(0.0)
+    } else if t == Type::Bool {
+        Val::Bool(false)
+    } else {
+        Val::Int(0)
+    }
+}
+
+struct Interp<'a> {
+    m: &'a Module,
+    out: &'a mut String,
+    globals: HashMap<String, Val>,
+    /// The type of every value, per function.
+    types: HashMap<String, Vec<Type>>,
+    depth: usize,
+}
+
+fn fatal(msg: &str) -> Trap {
+    Trap(format!("Fatal error: {msg}"))
+}
+
+/// Reduces `v` to the width and signedness of integer type `t`.
+pub fn wrap(v: i128, t: Type) -> i128 {
+    let (bits, signed) = t.int_info().expect("integer type");
+    let mask = (1i128 << bits) - 1;
+    let u = v & mask;
+    if signed && u >> (bits - 1) == 1 { u - (1i128 << bits) } else { u }
+}
+
+fn in_range(v: i128, t: Type) -> bool {
+    let (lo, hi) = t.int_range().expect("integer type");
+    lo <= v && v <= hi
+}
+
+fn int(v: Val) -> i128 {
+    match v {
+        Val::Int(i) => i,
+        other => panic!("expected an integer, found {other:?}"),
+    }
+}
+
+fn float(v: Val) -> f64 {
+    match v {
+        Val::Float(f) => f,
+        other => panic!("expected a float, found {other:?}"),
+    }
+}
+
+fn boolean(v: Val) -> bool {
+    match v {
+        Val::Bool(b) => b,
+        other => panic!("expected a Bool, found {other:?}"),
+    }
+}
+
+/// Rounds to `Float` precision when `t` is `Float`.
+fn fp(v: f64, t: Type) -> f64 {
+    if t == Type::Float { v as f32 as f64 } else { v }
+}
+
+fn shl(a: i128, n: i128, t: Type) -> i128 {
+    let bits = t.int_info().unwrap().0 as i128;
+    if n < 0 {
+        return shr(a, -n, t);
+    }
+    if n >= bits { 0 } else { wrap(a << n, t) }
+}
+
+fn shr(a: i128, n: i128, t: Type) -> i128 {
+    let bits = t.int_info().unwrap().0 as i128;
+    if n < 0 {
+        return shl(a, -n, t);
+    }
+    if n >= bits { if a < 0 { -1 } else { 0 } } else { a >> n }
+}
+
+/// Evaluates a binary operation on operands of type `t`.
+pub fn binary(op: BinOp, a: Val, b: Val, t: Type) -> Result<Val, Trap> {
+    use BinOp::*;
+    if let (Val::Bool(x), Val::Bool(y)) = (a, b) {
+        return Ok(Val::Bool(match op {
+            Eq => x == y,
+            Ne => x != y,
+            And => x && y,
+            Or => x || y,
+            _ => panic!("bad Bool operation {op:?}"),
+        }));
+    }
+    if t.is_float() {
+        let (x, y) = (float(a), float(b));
+        return Ok(match op {
+            Add => Val::Float(fp(x + y, t)),
+            Sub => Val::Float(fp(x - y, t)),
+            Mul => Val::Float(fp(x * y, t)),
+            Div => Val::Float(fp(x / y, t)),
+            Eq => Val::Bool(x == y),
+            Ne => Val::Bool(x != y),
+            Lt => Val::Bool(x < y),
+            Le => Val::Bool(x <= y),
+            Gt => Val::Bool(x > y),
+            Ge => Val::Bool(x >= y),
+            _ => panic!("bad floating-point operation {op:?}"),
+        });
+    }
+    let (x, y) = (int(a), int(b));
+    let checked = |r: i128| if in_range(r, t) { Ok(Val::Int(r)) } else { Err(fatal("Arithmetic overflow")) };
+    let signed = t.int_info().unwrap().1;
+    let min = t.int_range().unwrap().0;
+    Ok(match op {
+        Add => checked(x + y)?,
+        Sub => checked(x - y)?,
+        Mul => checked(x.checked_mul(y).unwrap_or(i128::MAX))?,
+        Div => {
+            if y == 0 {
+                return Err(fatal("Division by zero"));
+            }
+            if signed && x == min && y == -1 {
+                return Err(fatal("Division results in an overflow"));
+            }
+            Val::Int(x / y)
+        }
+        Rem => {
+            if y == 0 {
+                return Err(fatal("Division by zero in remainder operation"));
+            }
+            if signed && y == -1 {
+                if x == min {
+                    return Err(fatal("Division results in an overflow in remainder operation"));
+                }
+                return Ok(Val::Int(0));
+            }
+            Val::Int(x % y)
+        }
+        WAdd => Val::Int(wrap(x.wrapping_add(y), t)),
+        WSub => Val::Int(wrap(x.wrapping_sub(y), t)),
+        WMul => Val::Int(wrap(x.wrapping_mul(y), t)),
+        BitAnd => Val::Int(x & y),
+        BitOr => Val::Int(x | y),
+        BitXor => Val::Int(wrap(x ^ y, t)),
+        Shl => Val::Int(shl(x, y, t)),
+        Shr => Val::Int(shr(x, y, t)),
+        MShl => {
+            let bits = t.int_info().unwrap().0 as i128;
+            Val::Int(wrap(x << (y & (bits - 1)), t))
+        }
+        MShr => {
+            let bits = t.int_info().unwrap().0 as i128;
+            Val::Int(x >> (y & (bits - 1)))
+        }
+        Eq => Val::Bool(x == y),
+        Ne => Val::Bool(x != y),
+        Lt => Val::Bool(x < y),
+        Le => Val::Bool(x <= y),
+        Gt => Val::Bool(x > y),
+        Ge => Val::Bool(x >= y),
+        And | Or | Identical | NotIdentical => panic!("bad integer operation {op:?}"),
+    })
+}
+
+/// Converts `v` of type `from` to numeric type `to`, trapping like Swift's
+/// `Int(_:)` initializers when the value does not fit.
+pub fn convert(v: Val, from: Type, to: Type) -> Result<Val, Trap> {
+    if to.is_float() {
+        return Ok(Val::Float(match v {
+            Val::Int(i) => fp(i as f64, to),
+            Val::Float(f) => fp(f, to),
+            _ => panic!("bad conversion"),
+        }));
+    }
+    let (bits, signed) = to.int_info().unwrap();
+    match v {
+        Val::Int(i) => {
+            if !signed && i < 0 {
+                return Err(fatal("Negative value is not representable"));
+            }
+            if !in_range(i, to) {
+                return Err(fatal("Not enough bits to represent the passed value"));
+            }
+            Ok(Val::Int(i))
+        }
+        Val::Float(f) => {
+            let why = |w: &str| fatal(&format!("{from} value cannot be converted to {to} because {w}"));
+            if f.is_nan() || f.is_infinite() {
+                return Err(why("it is either infinite or NaN"));
+            }
+            let t = f.trunc();
+            let low = if signed { t < -(2f64.powi(bits as i32 - 1)) } else { t < 0.0 };
+            if low {
+                return Err(why("the result would be less than the minimum"));
+            }
+            if t >= 2f64.powi(if signed { bits as i32 - 1 } else { bits as i32 }) {
+                return Err(why("the result would be greater than the maximum"));
+            }
+            Ok(Val::Int(t as i128))
+        }
+        _ => panic!("bad conversion"),
+    }
+}
+
+/// Swift's `description` of a floating-point value: the shortest digits
+/// that round-trip, in positional form unless very small or large.
+pub fn format_float(v: f64, is_float: bool) -> String {
+    if v.is_nan() {
+        return "nan".into();
+    }
+    if v.is_infinite() {
+        return if v < 0.0 { "-inf".into() } else { "inf".into() };
+    }
+    if v == 0.0 {
+        return if v.is_sign_negative() { "-0.0".into() } else { "0.0".into() };
+    }
+    let sci = if is_float { format!("{:e}", v as f32) } else { format!("{v:e}") };
+    let (mant, exp) = sci.split_once('e').unwrap();
+    let exp10: i32 = exp.parse().unwrap();
+    let neg = mant.starts_with('-');
+    let digits: String = mant.chars().filter(|c| c.is_ascii_digit()).collect();
+    let n = digits.len() as i32;
+    let mut s = String::new();
+    if neg {
+        s.push('-');
+    }
+    let limit = if is_float { 16777216.0 } else { 9007199254740992.0 };
+    if exp10 < -4 || v.abs() > limit {
+        s.push_str(&digits[..1]);
+        if n > 1 {
+            s.push('.');
+            s.push_str(&digits[1..]);
+        }
+        s.push_str(&format!("e{}{:02}", if exp10 < 0 { '-' } else { '+' }, exp10.abs()));
+    } else if exp10 < 0 {
+        s.push_str("0.");
+        for _ in 0..(-exp10 - 1) {
+            s.push('0');
+        }
+        s.push_str(&digits);
+    } else {
+        for i in 0..=exp10 {
+            s.push(digits.as_bytes().get(i as usize).map(|b| *b as char).unwrap_or('0'));
+        }
+        s.push('.');
+        if n > exp10 + 1 {
+            s.push_str(&digits[(exp10 + 1) as usize..]);
+        } else {
+            s.push('0');
+        }
+    }
+    s
+}
+
+impl Interp<'_> {
+    fn value_types(&mut self, f: &Function) -> Vec<Type> {
+        if let Some(t) = self.types.get(&f.name) {
+            return t.clone();
+        }
+        let mut types = vec![Type::Void; f.next_value as usize];
+        for b in &f.blocks {
+            for (v, t) in &b.params {
+                types[v.0 as usize] = *t;
+            }
+            for i in &b.insts {
+                if let Some(r) = i.result {
+                    types[r.0 as usize] = i.ty;
+                }
+            }
+        }
+        self.types.insert(f.name.clone(), types.clone());
+        types
+    }
+
+    fn call(&mut self, name: &str, args: Vec<Val>) -> Result<Val, Trap> {
+        let f = self.m.func(name).unwrap_or_else(|| panic!("unknown function @{name}"));
+        self.depth += 1;
+        if self.depth > 100_000 {
+            return Err(Trap("Fatal error: stack overflow".into()));
+        }
+        let types = self.value_types(f);
+        let mut vals = vec![Val::Void; f.next_value as usize];
+        let mut block = 0usize;
+        let mut incoming = args;
+        loop {
+            let b = &f.blocks[block];
+            for ((p, _), v) in b.params.iter().zip(incoming.drain(..)) {
+                vals[p.0 as usize] = v;
+            }
+            for inst in &b.insts {
+                let get = |v: &Value| vals[v.0 as usize];
+                let r = match &inst.op {
+                    Op::Const(Const::Int(i)) => Val::Int(*i),
+                    Op::Const(Const::Float(x)) => Val::Float(fp(*x, inst.ty)),
+                    Op::Const(Const::Bool(x)) => Val::Bool(*x),
+                    Op::Binary(op, a, b) => binary(*op, get(a), get(b), types[a.0 as usize])?,
+                    Op::Unary(op, a) => match (op, get(a)) {
+                        (UnaryOp::Neg, Val::Int(x)) => binary(BinOp::Sub, Val::Int(0), Val::Int(x), inst.ty)?,
+                        (UnaryOp::Neg, Val::Float(x)) => Val::Float(-x),
+                        (UnaryOp::Not, Val::Bool(x)) => Val::Bool(!x),
+                        (UnaryOp::BitNot, Val::Int(x)) => Val::Int(wrap(!x, inst.ty)),
+                        (op, v) => panic!("bad unary {op:?} on {v:?}"),
+                    },
+                    Op::Convert(a) => convert(get(a), types[a.0 as usize], inst.ty)?,
+                    Op::Truncate(a) => Val::Int(wrap(int(get(a)), inst.ty)),
+                    Op::Call(name, args) => {
+                        let args = args.iter().map(get).collect();
+                        self.call(name, args)?
+                    }
+                    Op::LoadGlobal(g) => self.globals[g],
+                    Op::StoreGlobal(g, v) => {
+                        self.globals.insert(g.clone(), get(v));
+                        Val::Void
+                    }
+                    Op::Print(v) => {
+                        let s = match get(v) {
+                            Val::Int(i) => i.to_string(),
+                            Val::Float(x) => format_float(x, types[v.0 as usize] == Type::Float),
+                            Val::Bool(b) => b.to_string(),
+                            Val::Void => "()".into(),
+                        };
+                        self.out.push_str(&s);
+                        Val::Void
+                    }
+                    Op::PrintStr(s) => {
+                        self.out.push_str(s);
+                        Val::Void
+                    }
+                    Op::Check(c, msg) => {
+                        if !boolean(get(c)) {
+                            return Err(Trap(msg.clone()));
+                        }
+                        Val::Void
+                    }
+                };
+                if let Some(res) = inst.result {
+                    vals[res.0 as usize] = r;
+                }
+            }
+            let take = |t: &Target, vals: &[Val]| -> (usize, Vec<Val>) {
+                (t.block.0 as usize, t.args.iter().map(|a| vals[a.0 as usize]).collect())
+            };
+            match &b.term {
+                Terminator::Jump(t) => (block, incoming) = take(t, &vals),
+                Terminator::Branch(c, a, e) => {
+                    let t = if boolean(vals[c.0 as usize]) { a } else { e };
+                    (block, incoming) = take(t, &vals);
+                }
+                Terminator::Return(v) => {
+                    self.depth -= 1;
+                    return Ok(v.map(|v| vals[v.0 as usize]).unwrap_or(Val::Void));
+                }
+                Terminator::Trap(msg) => return Err(Trap(msg.clone())),
+                Terminator::Unreachable => panic!("@{name}: reached an unreachable block"),
+            }
+        }
+    }
+}

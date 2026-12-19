@@ -11,6 +11,8 @@ USAGE:
     tinyswift build <file.swift> [-o <out>]    Compile to a native executable
     tinyswift check <file.swift>               Type-check only
     tinyswift emit-c <file.swift> [-o <out>]   Print the generated C
+    tinyswift emit-ir <file.swift>             Print the program in tinyIR
+    tinyswift run-ir <file.swift>              Run through the tinyIR interpreter
 
 OPTIONS:
     --diagnostics=json    Print errors as JSON lines (for editors and agents)
@@ -41,7 +43,7 @@ fn parse_args() -> Result<Opts, String> {
     if matches!(cmd.as_str(), "-V" | "--version" | "version") {
         return Err(format!("tinyswift {}", env!("CARGO_PKG_VERSION")));
     }
-    if !matches!(cmd.as_str(), "run" | "build" | "check" | "emit-c") {
+    if !matches!(cmd.as_str(), "run" | "build" | "check" | "emit-c" | "emit-ir" | "run-ir") {
         return Err(format!("error: unknown command '{cmd}'\n\n{USAGE}"));
     }
     let mut input = None;
@@ -102,6 +104,9 @@ fn main() -> ExitCode {
     if opts.cmd == "check" {
         return ExitCode::SUCCESS;
     }
+    if opts.cmd == "emit-ir" || opts.cmd == "run-ir" {
+        return ir_command(&opts, &file, &checked);
+    }
     let mut c_src = tinyswift::codegen_c::generate(&checked, &tinyswift::module_name(&opts.input));
     if opts.no_alloc {
         c_src.insert_str(0, "#define TS_NO_ALLOC 1\n");
@@ -143,6 +148,55 @@ fn main() -> ExitCode {
         Err(e) => {
             eprintln!("error: cannot run '{}': {e}", exe.display());
             ExitCode::FAILURE
+        }
+    }
+}
+
+/// `emit-ir` and `run-ir`. Programs outside the subset tinyIR covers so
+/// far fail with exit code 3 (so tools can tell that from a compile error).
+fn ir_command(opts: &Opts, file: &SourceFile, checked: &tinyswift::sema::Checked) -> ExitCode {
+    use tinyswift::ir;
+    let mut m = match ir::lower::lower(checked) {
+        Ok(m) => m,
+        Err(d) => {
+            eprintln!("{}", file.render(&d));
+            return ExitCode::from(3);
+        }
+    };
+    if let Err(e) = ir::verify(&m) {
+        eprintln!("internal error: invalid tinyIR after lowering: {e}\n{m}");
+        return ExitCode::FAILURE;
+    }
+    if opts.opt != "-O0" {
+        ir::opt::optimize(&mut m);
+        if let Err(e) = ir::verify(&m) {
+            eprintln!("internal error: invalid tinyIR after optimization: {e}\n{m}");
+            return ExitCode::FAILURE;
+        }
+    }
+    if opts.cmd == "emit-ir" {
+        print!("{m}");
+        return ExitCode::SUCCESS;
+    }
+    // Deeply recursive programs need more stack than the main thread has.
+    let result = std::thread::Builder::new()
+        .stack_size(1 << 30)
+        .spawn(move || {
+            let mut out = String::new();
+            let r = ir::interp::run(&m, &mut out);
+            (out, r)
+        })
+        .expect("interpreter thread")
+        .join()
+        .expect("interpreter panicked");
+    print!("{}", result.0);
+    match result.1 {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(ir::interp::Trap(msg)) => {
+            use std::io::Write;
+            let _ = std::io::stdout().flush();
+            eprintln!("{msg}");
+            ExitCode::from(134)
         }
     }
 }

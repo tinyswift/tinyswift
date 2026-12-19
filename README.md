@@ -49,6 +49,8 @@ for i in 0...10 {
 | `tinyswift build file.swift -o app` | Build a native executable |
 | `tinyswift check file.swift` | Type-check only |
 | `tinyswift emit-c file.swift` | Print the generated C |
+| `tinyswift emit-ir file.swift` | Print the program in tinyIR (SSA) |
+| `tinyswift run-ir file.swift` | Run through the tinyIR interpreter |
 
 Add `--diagnostics=json` to get errors as JSON lines, for editors and AI
 agents. Add `--no-alloc` to reject anything that would allocate on the heap,

@@ -237,9 +237,17 @@ Status: ✅ done · 🚧 in progress · ⏳ planned
 * ✅ `inout` parameters: `&x`, `&s.field`, `&array[i]` passed as pointers
   to the caller's storage, also for generic and method parameters, with
   Swift's static exclusivity check for overlapping arguments.
-* tinyIR: a typed SSA mid-level IR between the AST and backends, with
-  ARC optimization (retain/release elimination), inlining, constant folding
-  and dead code elimination.
+* ✅ tinyIR foundation (`src/ir/`): a typed SSA IR with block parameters
+  instead of phis, built directly from the AST with Braun et al.'s SSA
+  construction; a verifier; constant folding, branch folding, unreachable
+  block and trivial-parameter removal, dead code elimination; and a
+  reference interpreter (`tinyswift run-ir`) that the test suite runs on
+  every program inside the IR's subset and diffs against the C backend.
+  The subset is the scalar core: integers, floats, `Bool`, functions,
+  globals, loops, labeled jumps, traps and `print`.
+* tinyIR, next: structs, enums, tuples, optionals, strings and arrays, with
+  explicit retain/release so ARC optimization (retain/release elimination)
+  and inlining can run on it.
 
 ### M4 — WebAssembly ⏳
 
