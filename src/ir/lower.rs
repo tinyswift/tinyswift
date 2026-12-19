@@ -1613,6 +1613,9 @@ impl<'a> FnBuilder<'a> {
             }
             _ => {}
         }
+        if let Some(intrinsic) = self.intrinsic(e, name, args)? {
+            return Ok(intrinsic);
+        }
         let conv = Type::numeric_by_name(name).is_some();
         let mut vals = Vec::new();
         for a in args {
@@ -1664,6 +1667,30 @@ impl<'a> FnBuilder<'a> {
             }
             _ => Err(unsupported(e.span, &format!("'{name}'"))),
         }
+    }
+
+    /// The runtime library's memory intrinsics.
+    fn intrinsic(&mut self, e: &'a Expr, name: &str, args: &'a [Arg]) -> Result<Option<Option<Value>>> {
+        if !name.starts_with("_ts") {
+            return Ok(None);
+        }
+        let mut vals = Vec::new();
+        for a in args {
+            vals.push(self.one(&a.value)?);
+        }
+        Ok(Some(match name {
+            "_tsLoad8" | "_tsLoad32" | "_tsLoad64" => Some(self.emit(e.ty, Op::Load(vals[0]))),
+            "_tsStore8" | "_tsStore32" | "_tsStore64" => {
+                self.emit_void(Op::Store(vals[0], vals[1]));
+                None
+            }
+            "_tsWrite" => {
+                self.emit_void(Op::WriteMem(vals[0], vals[1]));
+                None
+            }
+            "_tsDoubleBits" | "_tsFloatBits" => Some(self.emit(e.ty, Op::Bitcast(vals[0]))),
+            _ => return Ok(None),
+        }))
     }
 
     /// `c ? a : b` for values already computed, through a join block.

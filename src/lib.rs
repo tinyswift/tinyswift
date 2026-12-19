@@ -22,6 +22,14 @@ pub fn check(src: &str) -> Result<sema::Checked, Diagnostic> {
     sema::check(program)
 }
 
+/// Runs the front end on the source of a runtime library, which may use
+/// the memory intrinsics.
+pub fn check_runtime(src: &str) -> Result<sema::Checked, Diagnostic> {
+    let tokens = lexer::lex(src)?;
+    let program = parser::parse(tokens)?;
+    sema::check_with(program, true)
+}
+
 /// Compiles Swift source to a self-contained C translation unit.
 /// `module` is the Swift module name (Swift uses the file name in script
 /// mode, or `main`).
