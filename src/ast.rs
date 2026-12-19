@@ -122,6 +122,8 @@ pub enum Type {
     String,
     Void,
     Struct(StructId),
+    /// A class instance: a counted reference to a heap object.
+    Class(StructId),
     /// Enums share the nominal-type table (and id space) with structs.
     Enum(StructId),
     Optional(TyId),
@@ -208,7 +210,9 @@ impl fmt::Display for Type {
             Type::Bool => "Bool",
             Type::String => "String",
             Type::Void => "Void",
-            Type::Struct(id) | Type::Enum(id) => return STRUCT_NAMES.with(|n| f.write_str(&n.borrow()[id.0 as usize])),
+            Type::Struct(id) | Type::Enum(id) | Type::Class(id) => {
+                return STRUCT_NAMES.with(|n| f.write_str(&n.borrow()[id.0 as usize]));
+            }
             Type::Optional(_) => {
                 let inner = self.optional_inner().unwrap();
                 return if matches!(inner, Type::Optional(_)) {
@@ -285,6 +289,9 @@ pub enum BinOp {
     /// Masking shifts: `&<<`, `&>>`.
     MShl,
     MShr,
+    /// `===` / `!==`: whether two class references point to the same object.
+    Identical,
+    NotIdentical,
 }
 
 impl BinOp {
@@ -313,6 +320,8 @@ impl BinOp {
             BinOp::WMul => "&*",
             BinOp::MShl => "&<<",
             BinOp::MShr => "&>>",
+            BinOp::Identical => "===",
+            BinOp::NotIdentical => "!==",
         }
     }
 }
@@ -602,6 +611,8 @@ pub enum FuncKind {
     StaticGetter,
     /// Setter of a computed property; its one parameter is the new value.
     Setter,
+    /// `deinit { }` of a class.
+    Deinit,
 }
 
 #[derive(Clone, Debug)]
@@ -618,9 +629,20 @@ pub struct FuncDecl {
     pub span: Span,
 }
 
+/// How a stored property holds a class reference.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Ownership {
+    Strong,
+    /// Does not keep the object alive; becomes `nil` when it is destroyed.
+    Weak,
+    /// Does not keep the object alive; must not outlive it.
+    Unowned,
+}
+
 #[derive(Clone, Debug)]
 pub struct FieldDecl {
     pub mutable: bool,
+    pub ownership: Ownership,
     pub name: String,
     pub ty: Option<TypeRef>,
     pub default: Option<Expr>,
@@ -629,6 +651,7 @@ pub struct FieldDecl {
 
 #[derive(Clone, Debug)]
 pub struct StructDecl {
+    pub is_class: bool,
     pub name: String,
     pub name_span: Span,
     pub fields: Vec<FieldDecl>,

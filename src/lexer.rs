@@ -330,6 +330,12 @@ impl<'a> Lexer<'a> {
             self.pos += 1;
             return Ok(Tok::Tilde);
         }
+        for (text, op) in [("===", BinOp::Identical), ("!==", BinOp::NotIdentical)] {
+            if rest.starts_with(text.as_bytes()) {
+                self.pos += 3;
+                return Ok(Tok::Op(op));
+            }
+        }
         if !rest.starts_with(b"&&") && !rest.starts_with(b"||") {
             for (text, op) in OPS {
                 if rest.starts_with(text.as_bytes()) {

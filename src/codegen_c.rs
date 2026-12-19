@@ -28,11 +28,22 @@ pub fn generate(checked: &Checked, module: &str) -> String {
         pending_continue: None,
         opt_labels: Vec::new(),
         top_level: false,
+        init_ret: String::new(),
         emitted: HashSet::new(),
         module: module.to_string(),
     };
     g.out.push_str(RUNTIME);
     g.out.push_str("/*TS_LITERALS*/\n");
+
+    // Class instances are pointers to heap objects, declared up front.
+    for (i, _) in checked.structs.iter().enumerate().filter(|(_, s)| s.is_class) {
+        let n = struct_c_name(StructId(i as u32));
+        writeln!(
+            g.out,
+            "typedef struct {n}_obj *{n};\nstatic void ts_print_{n}({n} v, bool qualified);\nstatic void ts_destroy_{n}(ts_obj *o);"
+        )
+        .unwrap();
+    }
 
     // Arrays are pointers to runtime buffers, so they can be declared up
     // front; their helper functions come after all other types.
@@ -64,7 +75,14 @@ pub fn generate(checked: &Checked, module: &str) -> String {
 
     // Type definitions, innermost first, each with a print function.
     for id in &checked.struct_order {
-        let t = if checked.structs[id.0 as usize].is_enum { Type::Enum(*id) } else { Type::Struct(*id) };
+        let info = &checked.structs[id.0 as usize];
+        let t = if info.is_enum {
+            Type::Enum(*id)
+        } else if info.is_class {
+            Type::Class(*id)
+        } else {
+            Type::Struct(*id)
+        };
         g.ensure_type(t);
     }
     for (id, c) in composites() {
@@ -152,6 +170,43 @@ pub fn generate(checked: &Checked, module: &str) -> String {
     }
     g.out.push('\n');
 
+    // Destroying a class instance runs its `deinit`, then releases its properties.
+    for (i, info) in checked.structs.iter().enumerate().filter(|(_, s)| s.is_class) {
+        let n = struct_c_name(StructId(i as u32));
+        writeln!(g.out, "static void ts_destroy_{n}(ts_obj *o) {{").unwrap();
+        writeln!(g.out, "    {n} v_self = ({n})o;").unwrap();
+        g.out.push_str(
+            "    o->rc = -1; /* retains and releases inside deinit do nothing */
+",
+        );
+        g.out.push_str(
+            "    ts_weak_clear((ts_cls *)o);
+",
+        );
+        let deinit =
+            checked.funcs.values().find(|f| f.kind == FuncKind::Deinit && f.owner.is_some_and(|o| o.0.0 == i as u32));
+        if let Some(d) = deinit {
+            writeln!(g.out, "    {}(v_self);", func(&d.symbol)).unwrap();
+        }
+        for f in &info.fields {
+            let acc = format!("v_self->{}", field(&f.name));
+            match f.ownership {
+                Ownership::Weak => writeln!(g.out, "    ts_release({acc});").unwrap(),
+                Ownership::Unowned => {}
+                Ownership::Strong => {
+                    if let Some(r) = g.release_s(f.ty, &acc) {
+                        writeln!(g.out, "    {r}").unwrap();
+                    }
+                }
+            }
+        }
+        g.out.push_str(
+            "}
+
+",
+        );
+    }
+
     // Static stored properties are initialized lazily, on first use, like Swift's.
     for st in &statics {
         let t = c_type(st.resolved);
@@ -182,7 +237,25 @@ pub fn generate(checked: &Checked, module: &str) -> String {
         g.in_mutating = sig.owner.is_some_and(|(_, m)| m);
         g.in_init = f.kind == FuncKind::Init;
         g.push_scope(ScopeKind::Function);
-        if g.in_init {
+        if g.in_init
+            && let Type::Class(id) = sig.ret
+        {
+            // A new object, with the stored property defaults (or zeroes).
+            let n = struct_c_name(id);
+            g.line(&format!("{n} v_self = ts_alloc(sizeof(struct {n}_obj), ts_destroy_{n});"));
+            g.line("memset((char *)v_self + sizeof(ts_obj), 0, sizeof(*v_self) - sizeof(ts_obj));");
+            let defaults = g.struct_defaults(id);
+            let fields = checked.structs[id.0 as usize].fields.clone();
+            for (fi, d) in fields.iter().zip(defaults) {
+                if let Some(d) = d {
+                    let v = g.expr(d);
+                    let place = format!("v_self->{}", field(&fi.name));
+                    g.assign_field(fi, &place, &v, true);
+                }
+            }
+            g.init_ret = "v_self".into();
+        } else if g.in_init {
+            g.init_ret = "self_storage".into();
             // `self` starts with the stored property defaults (or zeroes).
             let t = sig.ret;
             let init = match t {
@@ -209,7 +282,7 @@ pub fn generate(checked: &Checked, module: &str) -> String {
         }
         g.scopes.clear();
         if g.in_init {
-            g.line("return self_storage;");
+            g.line(&format!("return {};", g.init_ret));
             g.in_init = false;
         } else if sig.ret != Type::Void {
             g.line("__builtin_unreachable();");
@@ -291,7 +364,7 @@ fn c_type(t: Type) -> String {
         Type::Bool => "bool".into(),
         Type::String => "ts_str".into(),
         Type::Void => "void".into(),
-        Type::Struct(id) | Type::Enum(id) => struct_c_name(id),
+        Type::Struct(id) | Type::Enum(id) | Type::Class(id) => struct_c_name(id),
         Type::Optional(id) => format!("TO_{}", id.0),
         Type::Tuple(id) => format!("TT_{}", id.0),
         Type::Array(id) => format!("TA_{}", id.0),
@@ -312,7 +385,13 @@ fn print_call(t: Type, nested: bool, v: &str) -> String {
         Type::Bool => format!("ts_print_bool({v})"),
         Type::String if nested => format!("ts_print_quoted({v})"),
         Type::String => format!("ts_print_str({v})"),
-        Type::Struct(_) | Type::Enum(_) | Type::Optional(_) | Type::Tuple(_) | Type::Array(_) | Type::Dict(_) => {
+        Type::Struct(_)
+        | Type::Enum(_)
+        | Type::Class(_)
+        | Type::Optional(_)
+        | Type::Tuple(_)
+        | Type::Array(_)
+        | Type::Dict(_) => {
             format!("ts_print_{}({v}, {nested})", c_type(t))
         }
         Type::Void | Type::Nil | Type::Unknown => unreachable!(),
@@ -346,7 +425,7 @@ fn dict_desc(t: Type) -> String {
 
 /// True for counted references to heap objects.
 fn is_ref(t: Type) -> bool {
-    matches!(t, Type::String | Type::Array(_) | Type::Dict(_))
+    matches!(t, Type::String | Type::Array(_) | Type::Dict(_) | Type::Class(_))
 }
 
 /// Element types that `sorted()`, `min()` and friends can compare.
@@ -443,6 +522,8 @@ struct Gen<'a> {
     opt_labels: Vec<String>,
     /// Generating top-level code, where `let`s are globals.
     top_level: bool,
+    /// What an `init` returns: its `self`.
+    init_ret: String,
     /// Types whose C definitions have been emitted.
     emitted: HashSet<Type>,
     module: String,
@@ -476,7 +557,7 @@ impl<'a> Gen<'a> {
     fn proto(&self, f: &FuncDecl, sig: &FuncSig) -> String {
         let mut ps: Vec<String> = Vec::new();
         if let Some((id, mutating)) = sig.owner
-            && matches!(f.kind, FuncKind::Normal | FuncKind::Getter | FuncKind::Setter)
+            && matches!(f.kind, FuncKind::Normal | FuncKind::Getter | FuncKind::Setter | FuncKind::Deinit)
         {
             let star = if mutating { " *" } else { " " };
             ps.push(format!("{}{star}v_self", struct_c_name(id)));
@@ -506,7 +587,7 @@ impl<'a> Gen<'a> {
     /// True if values of `t` hold references that need counting.
     fn managed(&self, t: Type) -> bool {
         match t {
-            Type::String | Type::Array(_) | Type::Dict(_) => true,
+            Type::String | Type::Array(_) | Type::Dict(_) | Type::Class(_) => true,
             Type::Struct(id) => self.checked.structs[id.0 as usize].fields.iter().any(|f| self.managed(f.ty)),
             Type::Enum(id) => {
                 self.checked.structs[id.0 as usize].cases.iter().any(|c| c.payload.iter().any(|p| self.managed(p.1)))
@@ -700,6 +781,15 @@ impl<'a> Gen<'a> {
                     self.line(&format!(
                         "if ({v}.has) ts_dict_set(&{b}, &{td}, &{k}, &{v}.val); else ts_dict_remove(&{b}, &{td}, &{k}, NULL);"
                     ));
+                    return;
+                }
+                if let ExprKind::Member(base, name, _) = &target.kind
+                    && let Type::Class(id) = base.ty
+                    && *op == AssignOp::Assign
+                {
+                    let f = self.checked.structs[id.0 as usize].field(name).unwrap().1.clone();
+                    let t = self.place(target);
+                    self.assign_field(&f, &t, &v, false);
                     return;
                 }
                 if *op == AssignOp::Compound(BinOp::Add) && target.ty.array_elem().is_some() {
@@ -917,7 +1007,8 @@ impl<'a> Gen<'a> {
                     None => {
                         self.cleanup_from(fidx);
                         if self.in_init {
-                            self.line("return self_storage;");
+                            let r = format!("return {};", self.init_ret);
+                            self.line(&r);
                         } else {
                             self.line("return;");
                         }
@@ -1239,6 +1330,18 @@ impl<'a> Gen<'a> {
                     }
                 }
             }
+            ExprKind::Member(base, name, _) if matches!(base.ty, Type::Class(_)) => {
+                let b = self.expr(base);
+                let Type::Class(id) = base.ty else { unreachable!() };
+                let f = self.checked.structs[id.0 as usize].field(name).unwrap().1;
+                if f.ownership == Ownership::Weak {
+                    let inner = f.ty.optional_inner().unwrap();
+                    let t = self.fresh();
+                    self.line(&format!("{} {t} = ts_weak_get({b}->{});", c_type(inner), field(name)));
+                    return format!("(({}){{ .has = {t} != NULL, .val = {t} }})", c_type(e.ty));
+                }
+                format!("{b}->{}", field(name))
+            }
             ExprKind::Member(base, name, _) => {
                 let b = self.expr(base);
                 format!("{b}.{}", field(name))
@@ -1376,7 +1479,7 @@ impl<'a> Gen<'a> {
     /// Emits `ts_retain_T`, `ts_release_T` and `ts_autorelease_T` for a
     /// managed composite type.
     fn arc_helpers(&mut self, t: Type) {
-        if !self.managed(t) {
+        if !self.managed(t) || is_ref(t) {
             return;
         }
         let name = c_type(t);
@@ -1575,6 +1678,11 @@ impl<'a> Gen<'a> {
             }
             ExprKind::Member(base, name, _) if matches!(base.ty, Type::Struct(_)) => {
                 format!("{}.{}", self.place(base), field(name))
+            }
+            ExprKind::Member(base, name, _) if matches!(base.ty, Type::Class(_)) => {
+                let b = self.expr(base);
+                let b = if b.starts_with("v_") || b.starts_with("t_") { b } else { self.hoist(base.ty, b) };
+                format!("{b}->{}", field(name))
             }
             ExprKind::TupleField(base, i) => format!("{}.p{i}", self.place(base)),
             ExprKind::Paren(inner) => self.place(inner),
@@ -1830,11 +1938,19 @@ impl<'a> Gen<'a> {
             self.ensure_type(k);
             return self.ensure_type(v);
         }
-        if !matches!(t, Type::Struct(_) | Type::Enum(_) | Type::Optional(_) | Type::Tuple(_)) || !self.emitted.insert(t)
+        if !matches!(t, Type::Struct(_) | Type::Enum(_) | Type::Class(_) | Type::Optional(_) | Type::Tuple(_))
+            || !self.emitted.insert(t)
         {
             return;
         }
         let deps: Vec<Type> = match t {
+            // Other classes are only pointed to.
+            Type::Class(id) => self.checked.structs[id.0 as usize]
+                .fields
+                .iter()
+                .filter(|f| f.ownership == Ownership::Strong)
+                .map(|f| f.ty)
+                .collect(),
             Type::Struct(id) => self.checked.structs[id.0 as usize].fields.iter().map(|f| f.ty).collect(),
             Type::Enum(id) => {
                 self.checked.structs[id.0 as usize].cases.iter().flat_map(|c| c.payload.iter().map(|p| p.1)).collect()
@@ -1849,6 +1965,7 @@ impl<'a> Gen<'a> {
         let module = self.module.clone();
         match t {
             Type::Struct(id) => self.struct_def(id, &module),
+            Type::Class(id) => self.class_def(id, &module),
             Type::Enum(id) => self.enum_def(id, &module),
             Type::Optional(_) => self.optional_def(t),
             Type::Tuple(_) => self.tuple_def(t),
@@ -1886,6 +2003,43 @@ impl<'a> Gen<'a> {
         }
         out.push_str("    ts_print_cstr(\")\");\n}\n\n");
         self.out.push_str(&out);
+    }
+
+    fn class_def(&mut self, id: StructId, module: &str) {
+        let info = &self.checked.structs[id.0 as usize];
+        let name = struct_c_name(id);
+        let mut out = String::new();
+        writeln!(out, "struct {name}_obj {{\n    ts_obj h;\n    ts_wbox *wbox;").unwrap();
+        for f in &info.fields {
+            let ct = if f.ownership == Ownership::Weak { "ts_wbox *".to_string() } else { c_type(f.ty) + " " };
+            writeln!(out, "    {ct}{};", field(&f.name)).unwrap();
+        }
+        out.push_str("};\n\n");
+        // Swift prints an object as its module-qualified class name.
+        writeln!(
+            out,
+            "static void ts_print_{name}({name} v, bool qualified) {{\n    (void)v;\n    (void)qualified;\n    ts_print_cstr({});\n}}\n",
+            c_string(&format!("{module}.{}", info.name))
+        )
+        .unwrap();
+        self.out.push_str(&out);
+    }
+
+    /// Stores `v` (borrowed) into a stored property of a class, honoring
+    /// `weak` and `unowned`. `fresh` means the place holds nothing yet.
+    fn assign_field(&mut self, f: &crate::sema::FieldInfo, place: &str, v: &str, fresh: bool) {
+        match f.ownership {
+            Ownership::Weak => {
+                let t = self.hoist(f.ty, v.to_string());
+                self.line(&format!("ts_weak_assign(&{place}, {t}.has ? {t}.val : NULL);"));
+            }
+            Ownership::Unowned => self.line(&format!("{place} = {v};")),
+            Ownership::Strong if fresh => {
+                let r = self.retain_e(f.ty, v);
+                self.line(&format!("{place} = {r};"));
+            }
+            Ownership::Strong => self.store(f.ty, place, v),
+        }
     }
 
     fn optional_def(&mut self, t: Type) {
@@ -2269,6 +2423,8 @@ fn binary_c(op: BinOp, operand_ty: Type, rhs_ty: Type, l: &str, r: &str) -> Stri
         }
     }
     match (op, operand_ty) {
+        (BinOp::Identical, _) => format!("((void *)({l}) == (void *)({r}))"),
+        (BinOp::NotIdentical, _) => format!("((void *)({l}) != (void *)({r}))"),
         (BinOp::Eq, Type::Optional(_)) => format!("ts_eq_{}({l}, {r})", c_type(operand_ty)),
         (BinOp::Ne, Type::Optional(_)) => format!("(!ts_eq_{}({l}, {r}))", c_type(operand_ty)),
         (BinOp::Eq, Type::Enum(_)) => format!("(({l}).tag == ({r}).tag)"),
@@ -2442,6 +2598,45 @@ static void *ts_autorelease(void *p) {
 
 static inline void ts_drain(size_t mark) {
     while (ts_arp_len > mark) ts_release(ts_arp[--ts_arp_len]);
+}
+
+/* ---- classes ---------------------------------------------------------- */
+
+/* A weak reference points to a box shared by all weak references to one
+   object; the object clears it when it is destroyed. */
+typedef struct ts_wbox {
+    ts_obj h;
+    void *target;
+} ts_wbox;
+
+/* The header of every class instance. */
+typedef struct ts_cls {
+    ts_obj h;
+    ts_wbox *wbox;
+} ts_cls;
+
+static inline void *ts_weak_get(const ts_wbox *b) { return b ? b->target : NULL; }
+
+static void ts_weak_assign(ts_wbox **slot, void *obj) {
+    ts_wbox *nb = NULL;
+    if (obj) {
+        ts_cls *c = obj;
+        if (!c->wbox) {
+            c->wbox = ts_alloc(sizeof(ts_wbox), NULL);
+            c->wbox->target = obj;
+        }
+        nb = ts_retain(c->wbox);
+    }
+    ts_release(*slot);
+    *slot = nb;
+}
+
+static void ts_weak_clear(ts_cls *c) {
+    if (c->wbox) {
+        c->wbox->target = NULL;
+        ts_release(c->wbox);
+        c->wbox = NULL;
+    }
 }
 
 /* ---- strings ---------------------------------------------------------- */
