@@ -315,8 +315,17 @@ Status: ✅ done · 🚧 in progress · ⏳ planned
   plus the concrete type's id, with generated witness dispatchers) and
   casts from them. Every run test now goes through tinyIR and Wasm, and
   the test suite requires that.
-* tinyIR, next: ARC optimization (retain/release pairing and
-  elimination) and inlining.
+* ✅ tinyIR ARC optimization, first step: retain/release pairs that
+  cancel out within a block are removed when nothing between them can
+  observe the count (borrowed parameters and values an earlier retain
+  still holds stay alive across calls). About a quarter of the static
+  retains go away, and a list/dictionary benchmark runs ~27% faster as
+  Wasm.
+* ✅ tinyIR inlining of small functions (which exposes more ARC pairs),
+  merging of straight-line blocks, and removal of functions the program
+  never reaches, including unused parts of the runtime library: a hello
+  world is now an 876-byte Wasm module.
+* tinyIR, next: ARC optimization across blocks.
 
 ### M4 — WebAssembly ⏳
 

@@ -45,6 +45,7 @@ pub fn compile_to_ir(src: &str, module: &str) -> Result<ir::Module, Diagnostic> 
         panic!("tinyIR verification failed after lowering: {e}\n{m}");
     }
     ir::opt::optimize(&mut m);
+    ir::opt::remove_unused_functions(&mut m);
     if let Err(e) = ir::verify(&m) {
         panic!("tinyIR verification failed after optimization: {e}\n{m}");
     }

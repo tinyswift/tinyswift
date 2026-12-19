@@ -172,6 +172,7 @@ fn ir_command(opts: &Opts, file: &SourceFile, checked: &tinyswift::sema::Checked
     }
     if opts.opt != "-O0" {
         ir::opt::optimize(&mut m);
+        ir::opt::remove_unused_functions(&mut m);
         if let Err(e) = ir::verify(&m) {
             eprintln!("internal error: invalid tinyIR after optimization: {e}\n{m}");
             return ExitCode::FAILURE;

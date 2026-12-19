@@ -1,21 +1,65 @@
 //! tinyIR optimizations: constant folding (including branches on
 //! constants), removal of unreachable blocks, removal of block parameters
 //! that always receive the same value (the trivial phis that SSA
-//! construction leaves behind), and dead code elimination.
+//! construction leaves behind), dead code elimination, and removal of
+//! reference counting operations that cancel out (`arc_pairs`), and
+//! inlining of small functions.
 
 use super::interp::{self, Val};
 use super::*;
 use crate::ast::Type;
 use std::collections::{HashMap, HashSet};
 
-/// Optimizes every function until nothing changes.
+/// Optimizes every function until nothing changes, inlining small
+/// functions along the way.
 pub fn optimize(m: &mut Module) {
-    for f in &mut m.funcs {
+    for round in 0..3 {
+        if round > 0 {
+            inline(m);
+        }
+        for f in &mut m.funcs {
+            simplify(f);
+        }
+    }
+}
+
+/// Drops the functions that `main` cannot reach by calls or addresses
+/// (for a program; the runtime library has no meaningful `main`).
+pub fn remove_unused_functions(m: &mut Module) {
+    if !m.funcs.iter().any(|f| f.name == "main") {
+        return;
+    }
+    let index: HashMap<&str, &Function> = m.funcs.iter().map(|f| (f.name.as_str(), f)).collect();
+    let mut live: HashSet<String> = HashSet::new();
+    let mut work = vec!["main".to_string()];
+    while let Some(n) = work.pop() {
+        if !live.insert(n.clone()) {
+            continue;
+        }
+        let Some(f) = index.get(n.as_str()) else { continue };
+        let tys = types(f);
+        for inst in f.blocks.iter().flat_map(|b| &b.insts) {
+            match &inst.op {
+                Op::Call(c, _) | Op::FuncAddr(c) => work.push(c.clone()),
+                // The Wasm backend prints floating-point values with these.
+                Op::Print(v) if tys[v.0 as usize] == Type::Double => work.push("rt:_tsPrintDouble".into()),
+                Op::Print(v) if tys[v.0 as usize] == Type::Float => work.push("rt:_tsPrintFloat".into()),
+                _ => {}
+            }
+        }
+    }
+    m.funcs.retain(|f| live.contains(&f.name));
+}
+
+fn simplify(f: &mut Function) {
+    {
         for _ in 0..16 {
             let mut changed = fold(f);
             changed |= remove_unreachable(f);
             changed |= remove_trivial_params(f);
             changed |= remove_dead(f);
+            changed |= arc_pairs(f);
+            changed |= merge_blocks(f);
             if !changed {
                 break;
             }
@@ -242,5 +286,265 @@ fn remove_dead(f: &mut Function) -> bool {
             return changed;
         }
         changed = true;
+    }
+}
+
+/// The value a `$retain` (`true`) or `$release` (`false`) call counts.
+fn arc_op(inst: &Inst) -> Option<(bool, Value)> {
+    match &inst.op {
+        Op::Call(name, args) if args.len() == 1 && name == "$retain" => Some((true, args[0])),
+        Op::Call(name, args) if args.len() == 1 && name == "$release" => Some((false, args[0])),
+        _ => None,
+    }
+}
+
+/// Whether `inst` reads or writes a reference count directly (the
+/// uniqueness checks of copy-on-write do).
+fn touches_count(inst: &Inst) -> bool {
+    matches!(inst.op, Op::Load(_, 0) | Op::Store(_, _, 0))
+}
+
+/// Whether `inst` may release references (and so destroy objects).
+fn may_release(inst: &Inst) -> bool {
+    match &inst.op {
+        Op::Call(name, _) => name != "$retain",
+        Op::CallIndirect(..) => true,
+        _ => false,
+    }
+}
+
+/// Whether `inst` may take over (consume) the reference `v`: storing it,
+/// or passing it to a runtime or collection helper, which may keep or free
+/// it. User functions, dispatchers and thunks borrow their arguments; the
+/// runtime library's string functions may take over only their first one
+/// (the buffer they append to).
+fn consumes(inst: &Inst, v: Value) -> bool {
+    match &inst.op {
+        Op::Store(_, x, _) => *x == v,
+        Op::Call(name, args) if name.starts_with("rt:") => args.first() == Some(&v),
+        Op::Call(name, args) => {
+            args.contains(&v)
+                && (name.starts_with("$arr")
+                    || name.starts_with("$dict")
+                    || name.starts_with("$destroy")
+                    || name == "$release")
+        }
+        Op::CallIndirect(_, args) => args.contains(&v),
+        _ => false,
+    }
+}
+
+/// Whether an earlier `$retain` of `v` in `insts[..i]` still holds its
+/// reference at `i`: no release, consumption or count check since.
+fn retained_before(insts: &[Inst], i: usize, v: Value) -> bool {
+    for inst in insts[..i].iter().rev() {
+        match arc_op(inst) {
+            Some((true, w)) if w == v => return true,
+            Some((false, w)) if w == v => return false,
+            _ => {}
+        }
+        if touches_count(inst) || consumes(inst, v) {
+            return false;
+        }
+    }
+    false
+}
+
+/// Removes a `$retain` of a value and a later `$release` of the same value
+/// in the same block when nothing between them can tell the difference:
+/// nothing reads a reference count or takes the value over, and nothing
+/// can release objects unless something else keeps the value alive (it is
+/// a parameter of the function, which the caller keeps alive, or an
+/// earlier retain in the block still holds it).
+/// Likewise a `$release` followed by a `$retain` of the same value with
+/// nothing between that can release objects: the value was alive after the
+/// release, so it did not reach zero.
+fn arc_pairs(f: &mut Function) -> bool {
+    let params: HashSet<Value> = f.blocks[0].params.iter().map(|p| p.0).collect();
+    let mut changed = false;
+    for b in &mut f.blocks {
+        let mut i = 0;
+        while i < b.insts.len() {
+            let Some((first, v)) = arc_op(&b.insts[i]) else {
+                i += 1;
+                continue;
+            };
+            let pinned = first && (params.contains(&v) || retained_before(&b.insts, i, v));
+            let mut found = None;
+            for (j, inst) in b.insts.iter().enumerate().skip(i + 1) {
+                if let Some((kind, w)) = arc_op(inst)
+                    && w == v
+                {
+                    if kind != first {
+                        found = Some(j);
+                    }
+                    break;
+                }
+                if touches_count(inst) || consumes(inst, v) || (may_release(inst) && !pinned) {
+                    break;
+                }
+            }
+            match found {
+                Some(j) => {
+                    b.insts.remove(j);
+                    b.insts.remove(i);
+                    changed = true;
+                }
+                None => i += 1,
+            }
+        }
+    }
+    changed
+}
+
+/// Merges a block into its predecessor when that predecessor ends with an
+/// unconditional jump to it and nothing else jumps to it.
+fn merge_blocks(f: &mut Function) -> bool {
+    let mut preds = vec![0usize; f.blocks.len()];
+    for b in &f.blocks {
+        for t in b.term.targets() {
+            preds[t.block.0 as usize] += 1;
+        }
+    }
+    let mut map = HashMap::new();
+    let mut changed = false;
+    for x in 0..f.blocks.len() {
+        // Keep absorbing successors into `x` while it ends in a jump to a
+        // block that only `x` jumps to.
+        while let Terminator::Jump(t) = &f.blocks[x].term {
+            let y = t.block.0 as usize;
+            if y == 0 || y == x || preds[y] != 1 {
+                break;
+            }
+            let args = t.args.clone();
+            for (p, a) in f.blocks[y].params.iter().map(|p| p.0).zip(args) {
+                map.insert(p, a);
+            }
+            let insts = std::mem::take(&mut f.blocks[y].insts);
+            let term = std::mem::replace(&mut f.blocks[y].term, Terminator::Unreachable);
+            f.blocks[y].params.clear();
+            preds[y] = 0;
+            f.blocks[x].insts.extend(insts);
+            f.blocks[x].term = term;
+            changed = true;
+        }
+    }
+    if changed {
+        // Parameters may map to other merged parameters: resolve chains.
+        let keys: Vec<Value> = map.keys().copied().collect();
+        for k in keys {
+            let mut v = map[&k];
+            while let Some(&n) = map.get(&v) {
+                v = n;
+            }
+            map.insert(k, v);
+        }
+        replace_uses(f, &map);
+    }
+    // The absorbed blocks are now unreachable; `remove_unreachable` drops them.
+    changed
+}
+
+/// The most instructions a function may have to be inlined.
+const INLINE_LIMIT: usize = 24;
+/// Functions stop growing by inlining at this many instructions.
+const GROWTH_LIMIT: usize = 4000;
+
+/// Whether calls of `g` may be replaced by its body.
+fn inlinable(g: &Function) -> bool {
+    let size: usize = g.blocks.iter().map(|b| b.insts.len() + 1).sum();
+    !g.name.starts_with('$')
+        && !g.name.starts_with("rt:")
+        && g.name != "main"
+        && size <= INLINE_LIMIT
+        && g.blocks.len() <= 8
+        && !g.blocks.iter().flat_map(|b| &b.insts).any(|i| matches!(&i.op, Op::Call(c, _) if *c == g.name))
+}
+
+/// Replaces calls of small functions by their bodies.
+fn inline(m: &mut Module) {
+    let small: HashMap<String, Function> =
+        m.funcs.iter().filter(|g| inlinable(g)).map(|g| (g.name.clone(), g.clone())).collect();
+    if small.is_empty() {
+        return;
+    }
+    for f in &mut m.funcs {
+        if f.name.starts_with("rt:") {
+            continue;
+        }
+        // Blocks copied from callees are not searched again this round, so
+        // that (mutually) recursive functions do not unfold indefinitely.
+        let mut copied = HashSet::new();
+        let mut b = 0;
+        while b < f.blocks.len() {
+            let size: usize = f.blocks.iter().map(|b| b.insts.len()).sum();
+            if size > GROWTH_LIMIT {
+                break;
+            }
+            let at = if copied.contains(&b) {
+                None
+            } else {
+                f.blocks[b].insts.iter().position(|i| match &i.op {
+                    Op::Call(c, _) => *c != f.name && small.contains_key(c),
+                    _ => false,
+                })
+            };
+            match at {
+                Some(i) => {
+                    let n = f.blocks.len();
+                    inline_call(f, b, i, &small);
+                    // Block `n` holds the rest of `b`; the callee's follow.
+                    copied.extend(n + 1..f.blocks.len());
+                }
+                None => b += 1,
+            }
+        }
+    }
+}
+
+/// Inlines the call at instruction `i` of block `b`: the block ends with
+/// a jump into a copy of the callee, whose returns jump to a new block
+/// that holds the rest of `b` and takes the call's results.
+fn inline_call(f: &mut Function, b: usize, i: usize, small: &HashMap<String, Function>) {
+    let call = f.blocks[b].insts[i].clone();
+    let Op::Call(name, args) = &call.op else { unreachable!() };
+    let g = &small[name];
+    let base = f.next_value;
+    f.next_value += g.next_value;
+    let val = |v: Value| Value(v.0 + base);
+    let cont = f.blocks.len();
+    let first = cont + 1;
+    let blk = |id: BlockId| BlockId(id.0 + first as u32);
+    let rest = f.blocks[b].insts.split_off(i + 1);
+    f.blocks[b].insts.pop();
+    let term = std::mem::replace(
+        &mut f.blocks[b].term,
+        Terminator::Jump(Target { block: BlockId(first as u32), args: args.clone() }),
+    );
+    f.blocks.push(Block { params: call.results.clone(), insts: rest, term });
+    for gb in &g.blocks {
+        let params = gb.params.iter().map(|(v, t)| (val(*v), *t)).collect();
+        let mut insts = gb.insts.clone();
+        for inst in &mut insts {
+            for (v, _) in &mut inst.results {
+                *v = val(*v);
+            }
+            for v in inst.op.operands_mut() {
+                *v = val(*v);
+            }
+        }
+        let mut term = match &gb.term {
+            Terminator::Return(vs) => Terminator::Jump(Target { block: BlockId(cont as u32), args: vs.clone() }),
+            t => t.clone(),
+        };
+        for v in term.operands_mut() {
+            *v = val(*v);
+        }
+        if !matches!(gb.term, Terminator::Return(_)) {
+            for t in term.targets_mut() {
+                t.block = blk(t.block);
+            }
+        }
+        f.blocks.push(Block { params, insts, term });
     }
 }
