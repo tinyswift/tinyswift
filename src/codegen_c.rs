@@ -3313,6 +3313,9 @@ static void *ts_alloc(size_t size, void (*destroy)(ts_obj *)) {
     static bool registered;
     if (!registered) { registered = true; atexit(ts_report_live); }
 #endif
+#ifdef TS_NO_ALLOC
+    ts_fatal("heap allocation in a --no-alloc program");
+#endif
     TS_LIVE(1);
     ts_obj *o = malloc(size);
     if (!o) ts_fatal("out of memory");

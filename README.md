@@ -51,7 +51,8 @@ for i in 0...10 {
 | `tinyswift emit-c file.swift` | Print the generated C |
 
 Add `--diagnostics=json` to get errors as JSON lines, for editors and AI
-agents. Set `CC` to use a different C compiler, such as a cross compiler.
+agents. Add `--no-alloc` to reject anything that would allocate on the heap,
+for firmware and other heapless targets. Set `CC` to use a different C compiler, such as a cross compiler.
 
 ## Diagnostics
 

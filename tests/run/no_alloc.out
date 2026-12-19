@@ -1,0 +1,11 @@
+dot 10
+areas 12 12
+1 low
+2 mid
+3 high
+4 none
+apply 49
+tiny 4 false
+divmod 3 2
+true
+total 45

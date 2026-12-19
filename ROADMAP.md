@@ -110,7 +110,7 @@ Status: ✅ done · 🚧 in progress · ⏳ planned
 * ✅ Nested (local) functions, including recursion and overloads; capturing
   outer locals is rejected with a clear error until closures land in M2.
 
-### M2 — Collections, strings and memory 🚧
+### M2 — Collections, strings and memory ✅
 
 * ✅ `Array<T>` with copy-on-write value semantics: literals (element type
   inferred or from context), `[T]()`, `[T](repeating:count:)`, bounds-checked
@@ -167,8 +167,13 @@ Status: ✅ done · 🚧 in progress · ⏳ planned
   `super.method()`/`super.init(...)`/`super.property`, inherited initializers,
   deinit chains from subclass to root, implicit upcasts (also `T?` and in
   `===`), and `is`/`as`/`as?`/`as!` casts that check the runtime class.
-* Allocation-free mode (`--no-alloc`) that rejects heap-allocating constructs,
-  for embedded targets.
+* ✅ Allocation-free mode (`--no-alloc`): a check after type checking rejects
+  every construct that can reach the heap (array/dictionary literals, class
+  instances, capturing closures, string interpolation, concatenation and
+  string-building methods), each with a diagnostic at the offending
+  expression. What is left (structs, enums, tuples, optionals, string
+  literals, non-capturing closures) never calls `malloc`, and the runtime is
+  built with `TS_NO_ALLOC`, so any allocation that slipped through would trap.
 
 ### M3 — Generics, protocols and an IR ⏳
 
