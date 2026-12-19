@@ -223,7 +223,14 @@ Status: ✅ done · 🚧 in progress · ⏳ planned
   statements, which must agree on one underlying type; `some P` parameters
   as shorthand for generic parameters (`func draw(_ s: some Shape)`).
   Callers currently see the underlying type rather than an opaque one.
-* `any P` existentials, `associatedtype`.
+* ✅ `any P` existentials (also written as a bare protocol name): a counted
+  box plus a witness table per concrete type, so heterogeneous arrays,
+  optionals and stored properties work; protocol requirements are called
+  through the table, the value prints as its dynamic type, and `is`,
+  `as?`, `as!` inspect the dynamic type. Not yet: `any` for protocols with
+  `Self` requirements (`Equatable`, ...), mutating requirements, and
+  passing an `any P` to a generic parameter (implicit opening).
+* `associatedtype`.
 * tinyIR: a typed SSA mid-level IR between the AST and backends, with
   ARC optimization (retain/release elimination), inlining, constant folding
   and dead code elimination.

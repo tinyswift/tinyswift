@@ -1,0 +1,21 @@
+circle: 3.0 12.0
+sq: 4.0 8.0
+blob of 7.0: 7.0 14.0
+big dot: 4.0 4.0
+18.0
+31.0
+largest: blob of 20.0
+circle 12.0
+small dot 1.0
+5 32.0
+Circle(radius: 1.0)
+[existentials.Circle(radius: 1.0), existentials.Square(side: 2.0, name: "sq"), existentials.Blob, existentials.Dot.big, existentials.Dot.small]
+circle
+focus 1 0.75
+circle of radius 1.0
+a square
+blob sized 20.0
+something else: big dot
+something else: small dot
+2.0
+243.0

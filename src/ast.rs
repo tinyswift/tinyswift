@@ -23,6 +23,8 @@ pub enum Composite {
     Dict(Type, Type),
     /// A function type: parameter types and result type.
     Func(Vec<Type>, Type),
+    /// `any P & Q`: the protocols, sorted.
+    Existential(Vec<String>),
 }
 
 fn intern(c: Composite) -> TyId {
@@ -74,6 +76,24 @@ impl Type {
         match self {
             Type::Dict(id) => COMPOSITES.with(|all| match &all.borrow()[id.0 as usize] {
                 Composite::Dict(k, v) => Some((*k, *v)),
+                _ => unreachable!(),
+            }),
+            _ => None,
+        }
+    }
+
+    /// `any P & Q`.
+    pub fn existential(mut protos: Vec<String>) -> Type {
+        protos.sort();
+        protos.dedup();
+        Type::Existential(intern(Composite::Existential(protos)))
+    }
+
+    /// For `any P & Q`, returns its protocols.
+    pub fn existential_protos(self) -> Option<Vec<String>> {
+        match self {
+            Type::Existential(id) => COMPOSITES.with(|all| match &all.borrow()[id.0 as usize] {
+                Composite::Existential(ps) => Some(ps.clone()),
                 _ => unreachable!(),
             }),
             _ => None,
@@ -174,6 +194,9 @@ pub enum Type {
     /// `(A, B) -> R`: a closure, stored as a code pointer plus a counted
     /// reference to its captured variables.
     Func(TyId),
+    /// `any P`: a value of any type conforming to the protocols, stored as a
+    /// counted box plus a witness table.
+    Existential(TyId),
     /// The type of `nil` before it meets a contextual optional type.
     Nil,
     /// Placeholder before type checking.
@@ -265,6 +288,7 @@ impl fmt::Display for Type {
                 };
             }
             Type::Array(_) => return write!(f, "[{}]", self.array_elem().unwrap()),
+            Type::Existential(_) => return write!(f, "any {}", self.existential_protos().unwrap().join(" & ")),
             Type::Func(_) => {
                 let (ps, r) = self.func_parts().unwrap();
                 let ps: Vec<String> = ps.iter().map(|p| p.to_string()).collect();
@@ -316,6 +340,8 @@ pub enum TypeRefKind {
     /// `some P & Q`: an opaque result type (in parameter position the
     /// parser turns it into a generic parameter).
     Opaque(Vec<(String, Span)>),
+    /// `any P & Q`.
+    Existential(Vec<(String, Span)>),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -423,6 +449,8 @@ pub enum CallTarget {
     Super(String),
     /// Calling a closure value (the callee is `Callee::Value`).
     Closure,
+    /// A requirement called on an `any P` value: its witness table slot.
+    Witness(usize),
 }
 
 #[derive(Clone, Debug)]
@@ -493,6 +521,9 @@ pub enum ExprKind {
     /// A class reference (or optional one) viewed as a superclass type
     /// (inserted by the type checker).
     Upcast(Box<Expr>),
+    /// A concrete value wrapped as an `any P` value (inserted by the type
+    /// checker).
+    Erase(Box<Expr>),
     /// `[k: v, ...]` (`[:]` when empty)
     DictLit(Vec<(Expr, Expr)>),
     /// `dict[key, default: value]`

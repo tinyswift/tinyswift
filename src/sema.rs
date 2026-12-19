@@ -9,7 +9,9 @@ use crate::ast::*;
 use crate::diag::{Diagnostic, Result, Span};
 use std::collections::{HashMap, HashSet};
 
+mod existentials;
 mod protocols;
+pub use existentials::{Req, Witness};
 
 #[derive(Clone, Debug)]
 pub struct FuncSig {
@@ -128,6 +130,10 @@ pub struct Checked {
     pub hashable: HashSet<StructId>,
     /// `CustomStringConvertible` types: how to get their description.
     pub descriptions: HashMap<StructId, Description>,
+    /// Requirements of each `any P` type, in witness table order.
+    pub existentials: HashMap<TyId, Vec<Req>>,
+    /// Witness tables: how each concrete type satisfies an `any P` type.
+    pub witnesses: HashMap<(StructId, TyId), Vec<Witness>>,
 }
 
 type FuncKey = (String, Vec<Option<String>>);
@@ -151,6 +157,8 @@ pub fn check(mut program: Program) -> Result<Checked> {
         counter: 0,
         ret_ty: None,
         opaque: HashMap::new(),
+        existentials: HashMap::new(),
+        witnesses: HashMap::new(),
         opaque_pending: Vec::new(),
         infer_ret: None,
         self_ctx: None,
@@ -652,6 +660,8 @@ pub fn check(mut program: Program) -> Result<Checked> {
         operators,
         hashable,
         descriptions,
+        existentials: cx.existentials,
+        witnesses: cx.witnesses,
     })
 }
 
@@ -785,6 +795,9 @@ struct Checker {
     scopes: Vec<HashMap<String, VarInfo>>,
     counter: usize,
     ret_ty: Option<Type>,
+    /// Requirements of the `any P` types used so far.
+    existentials: HashMap<TyId, Vec<Req>>,
+    witnesses: HashMap<(StructId, TyId), Vec<Witness>>,
     /// Underlying types of `some P` results, by function symbol.
     opaque: HashMap<String, Type>,
     /// Functions whose `some P` result type is not inferred yet.
@@ -896,6 +909,7 @@ impl Checker {
                 }
                 return self.generic_type(name, types, t.span);
             }
+            TypeRefKind::Existential(protos) => return self.existential_type(protos),
             TypeRefKind::Opaque(_) => {
                 return Err(Diagnostic::error(
                     t.span,
@@ -926,13 +940,8 @@ impl Checker {
             other => match self.struct_ids.get(other) {
                 Some(id) => self.nominal_type(*id),
                 None if self.protocols.contains_key(other) || protocols::BUILTIN_PROTOCOLS.contains(&other) => {
-                    return Err(Diagnostic::error(
-                        t.span,
-                        format!("use of protocol '{other}' as a type must be written 'any {other}'"),
-                    )
-                    .with_note(format!(
-                        "'any' types are not supported yet; use a generic parameter such as '<T: {other}>'"
-                    )));
+                    // A bare protocol name is the existential `any P`.
+                    return self.existential_type(&[(other.to_string(), t.span)]);
                 }
                 None if self.generic_types.contains_key(other) => {
                     return Err(Diagnostic::error(
@@ -2368,12 +2377,19 @@ impl Checker {
             e.ty = want;
             return Ok(());
         }
+        if self.erasable(have, want) {
+            return self.erase(e, want);
+        }
         if let Some(inner) = want.optional_inner() {
             if have == Type::Nil {
                 e.ty = want;
                 return Ok(());
             }
-            if have == inner || inner.optional_inner().is_some() || self.upcastable(have, inner) {
+            if have == inner
+                || inner.optional_inner().is_some()
+                || self.upcastable(have, inner)
+                || self.erasable(have, inner)
+            {
                 if have != inner {
                     self.convert(e, inner)?;
                 }
@@ -2736,6 +2752,19 @@ impl Checker {
                     };
                     return Ok(e.ty);
                 }
+                if matches!(bt, Type::Existential(_)) {
+                    let (slot, r) = self.existential_member(bt, &field.clone(), FuncKind::Getter, &[], *fspan)?;
+                    let ExprKind::Member(base, name, nspan) = std::mem::replace(&mut e.kind, ExprKind::SelfRef) else {
+                        unreachable!()
+                    };
+                    e.kind = ExprKind::Call {
+                        callee: Callee::Method(base, name, nspan),
+                        args: vec![],
+                        target: CallTarget::Witness(slot),
+                    };
+                    e.ty = r.ret;
+                    return Ok(r.ret);
+                }
                 if bt.optional_inner().is_some() {
                     return Err(Diagnostic::error(
                         *fspan,
@@ -2798,7 +2827,11 @@ impl Checker {
                 return self.enum_case_ref(e, id, &name, nspan);
             }
             ExprKind::EnumLit(id, _) => Type::Enum(*id),
-            ExprKind::RawValue(_) | ExprKind::InjectOptional(_) | ExprKind::Upcast(_) | ExprKind::FuncRef(_) => e.ty,
+            ExprKind::RawValue(_)
+            | ExprKind::InjectOptional(_)
+            | ExprKind::Upcast(_)
+            | ExprKind::Erase(_)
+            | ExprKind::FuncRef(_) => e.ty,
             ExprKind::Closure(_) => return self.closure(e, expected),
             ExprKind::Cast { value, kind, ty, target } => {
                 let t = self.resolve_value_type(ty)?;
@@ -2826,6 +2859,22 @@ impl Checker {
                     return Ok(e.ty);
                 }
                 let vt = self.expr(value, None)?;
+                if let (Type::Existential(_), Type::Struct(_) | Type::Enum(_) | Type::Class(_)) = (vt, t) {
+                    // Inspecting the dynamic type of an `any P` value.
+                    if !self.erasable(t, vt) {
+                        return Err(Diagnostic::error(
+                            e.span,
+                            format!("cast from '{vt}' to unrelated type '{t}' always fails"),
+                        ));
+                    }
+                    *target = t;
+                    e.ty = match kind {
+                        CastKind::Is => Type::Bool,
+                        CastKind::AsOptional => Type::optional(t),
+                        _ => t,
+                    };
+                    return Ok(e.ty);
+                }
                 let (Type::Class(from), Type::Class(_)) = (vt.optional_inner().unwrap_or(vt), t) else {
                     return Err(Diagnostic::error(
                         e.span,
@@ -3353,6 +3402,24 @@ impl Checker {
                     return self.enum_case_call(e, id, &name, nspan);
                 }
                 let rt = self.expr(recv, None)?;
+                if matches!(rt, Type::Existential(_)) {
+                    let (name, nspan) = (name.clone(), *name_span);
+                    let (slot, r) = self.existential_member(rt, &name, FuncKind::Normal, &labels, nspan)?;
+                    let sig = FuncSig {
+                        name: name.clone(),
+                        labels: r.labels.clone(),
+                        params: r.params.clone(),
+                        ret: r.ret,
+                        owner: None,
+                        kind: FuncKind::Normal,
+                        symbol: String::new(),
+                        defaults: vec![None; r.params.len()],
+                    };
+                    self.check_args(args, &sig)?;
+                    *target = CallTarget::Witness(slot);
+                    e.ty = r.ret;
+                    return Ok(r.ret);
+                }
                 if rt == Type::Character {
                     let (name, nspan) = (name.clone(), *name_span);
                     if !matches!(name.as_str(), "uppercased" | "lowercased") {
@@ -3988,7 +4055,7 @@ impl Checker {
 
     /// Whether `convert` would accept a value of type `have` for `want`.
     fn convertible(&self, have: Type, want: Type) -> bool {
-        if have == want || self.upcastable(have, want) {
+        if have == want || self.upcastable(have, want) || self.erasable(have, want) {
             return true;
         }
         match want.optional_inner() {

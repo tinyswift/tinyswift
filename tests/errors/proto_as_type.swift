@@ -1,6 +1,3 @@
-// expect-error: 5:16: use of protocol 'Shape' as a type must be written 'any Shape'
-protocol Shape {
-    func area() -> Double
-}
-func show(_ s: Shape) {
+// expect-error: 2:16: 'any Hashable' is not supported yet
+func show(_ s: Hashable) {
 }
