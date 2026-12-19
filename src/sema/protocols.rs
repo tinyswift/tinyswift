@@ -140,6 +140,30 @@ impl Checker {
         // Check conformance lists, then give each conforming type the
         // protocol extension members it does not implement itself.
         for item in &mut program.items {
+            // Synthesize `==` for `Equatable` structs and enums with
+            // associated values that do not write their own.
+            let has_eq = |ms: &[FuncDecl]| {
+                ms.iter().any(|m| m.kind == FuncKind::Static && m.name == "==" && m.params.len() == 2)
+            };
+            let conforms = match item {
+                Item::Struct(s) => s.conforms.clone(),
+                Item::Enum(e) => e.conforms.clone(),
+                _ => continue,
+            };
+            let wants_eq = self.protocol_closure(conforms.into_iter().map(|(p, _)| p)).iter().any(|p| p == "Equatable");
+            match item {
+                Item::Struct(s) if wants_eq && !s.is_class && !has_eq(&s.methods) => {
+                    let f = synthesized_eq(&s.name, &s.fields, None, s.name_span);
+                    s.methods.push(f);
+                    self.synthesized_eq.insert(s.name.clone());
+                }
+                Item::Enum(e) if wants_eq && e.cases.iter().any(|c| !c.payload.is_empty()) && !has_eq(&e.methods) => {
+                    let f = synthesized_eq(&e.name, &[], Some(&e.cases), e.name_span);
+                    e.methods.push(f);
+                    self.synthesized_eq.insert(e.name.clone());
+                }
+                _ => {}
+            }
             let (name, methods, conforms) = match item {
                 Item::Struct(s) => (&s.name, &mut s.methods, &s.conforms),
                 Item::Enum(e) => (&e.name, &mut e.methods, &e.conforms),
@@ -198,28 +222,74 @@ impl Checker {
             if let Some(d) = self.protocols.get(&p) {
                 stack.extend(d.parents.iter().rev().map(|(n, _)| n.clone()));
             }
+            if p == "Hashable" || p == "Comparable" {
+                stack.push("Equatable".to_string());
+            }
             out.push(p);
         }
         out
     }
 
-    /// Records and checks the conformances type `id` declares.
+    /// Records the protocols type `id` conforms to (inherited ones too).
+    pub(super) fn register_conformances(&mut self, id: StructId, decl_name: &str) {
+        if let Some(declared) = self.declared_conforms.get(decl_name) {
+            let all = self.protocol_closure(declared.iter().map(|(p, _)| p.clone()));
+            self.conformances.insert(id, all);
+        }
+    }
+
+    /// Checks that type `id` meets the requirements of its protocols.
     pub(super) fn check_conformances(&mut self, id: StructId, decl_name: &str, span: Span) -> Result<()> {
-        let Some(declared) = self.declared_conforms.get(decl_name).cloned() else { return Ok(()) };
-        let all = self.protocol_closure(declared.iter().map(|(p, _)| p.clone()));
+        let Some(all) = self.conformances.get(&id).cloned() else { return Ok(()) };
         for p in &all {
             if BUILTIN_PROTOCOLS.contains(&p.as_str()) {
-                let t = self.nominal_type(id);
-                let span = declared.iter().find(|(n, _)| n == p).map_or(span, |d| d.1);
-                return Err(Diagnostic::error(span, format!("conformance of '{t}' to '{p}' is not supported yet"))
-                    .with_note("milestone 3 adds synthesized 'Equatable', 'Hashable' and 'Comparable' next"));
+                self.check_builtin_conformance(id, p, decl_name, span)?;
+            } else {
+                self.check_requirements(id, p, span)?;
             }
         }
-        self.conformances.insert(id, all.clone());
-        for p in &all {
-            self.check_requirements(id, p, span)?;
-        }
         Ok(())
+    }
+
+    fn check_builtin_conformance(&self, id: StructId, proto: &str, decl_name: &str, span: Span) -> Result<()> {
+        let info = self.struct_info(id);
+        let t = self.nominal_type(id);
+        let tname = &info.name;
+        let fail = |note: String| {
+            Diagnostic::error(span, format!("type '{tname}' does not conform to protocol '{proto}'")).with_note(note)
+        };
+        let member_types: Vec<Type> = if info.is_enum {
+            info.cases.iter().flat_map(|c| c.payload.iter().map(|p| p.1)).collect()
+        } else {
+            info.fields.iter().map(|f| f.ty).collect()
+        };
+        let synthesized = |what: &str, ok: &dyn Fn(Type) -> bool| -> Result<()> {
+            match member_types.iter().find(|t| !ok(**t)) {
+                Some(bad) => Err(fail(format!(
+                    "stored property type '{bad}' does not conform to protocol '{what}', preventing synthesized conformance of '{tname}' to '{what}'"
+                ))),
+                None => Ok(()),
+            }
+        };
+        match proto {
+            "Equatable" if info.is_simple_enum() => Ok(()),
+            "Equatable" if self.synthesized_eq.contains(decl_name) => {
+                synthesized("Equatable", &|t| self.is_equatable(t))
+            }
+            "Equatable" if self.operator_func("==", t).is_none() => {
+                Err(fail(format!("protocol requires function '==' with type '({tname}, {tname}) -> Bool'")))
+            }
+            "Hashable" if info.is_simple_enum() => Ok(()),
+            "Hashable" if info.is_class || info.is_enum => {
+                Err(Diagnostic::error(span, format!("conformance of '{tname}' to 'Hashable' is not supported yet"))
+                    .with_note("structs and enums without associated values can be 'Hashable' for now"))
+            }
+            "Hashable" => synthesized("Hashable", &|t| self.is_hashable(t)),
+            "Comparable" if self.operator_func("<", t).is_none() => {
+                Err(fail(format!("protocol requires function '<' with type '({tname}, {tname}) -> Bool'")))
+            }
+            _ => Ok(()),
+        }
     }
 
     fn check_requirements(&mut self, id: StructId, proto: &str, span: Span) -> Result<()> {
@@ -293,13 +363,17 @@ impl Checker {
 
     /// Whether `t` conforms to protocol `p` (built-in or declared).
     pub(super) fn conforms_to(&self, t: Type, p: &str) -> bool {
-        match p {
-            "Equatable" => return self.is_equatable(t),
-            "Hashable" => return self.is_hashable(t),
-            "Comparable" => return t.is_numeric() || matches!(t, Type::String | Type::Character),
-            _ => {}
+        let (Type::Struct(id) | Type::Enum(id) | Type::Class(id)) = t else {
+            return match p {
+                "Equatable" => self.is_equatable(t),
+                "Hashable" => self.is_hashable(t),
+                "Comparable" => t.is_numeric() || matches!(t, Type::String | Type::Character),
+                _ => false,
+            };
+        };
+        if matches!(p, "Equatable" | "Hashable") && self.struct_info(id).is_simple_enum() {
+            return true;
         }
-        let (Type::Struct(id) | Type::Enum(id) | Type::Class(id)) = t else { return false };
         let mut c = Some(id);
         while let Some(x) = c {
             if self.conformances.get(&x).is_some_and(|ps| ps.iter().any(|q| q == p)) {
@@ -309,6 +383,11 @@ impl Checker {
         }
         false
     }
+
+    /// Types `sorted()`, `min()` and `<` work on.
+    pub(super) fn is_comparable(&self, t: Type) -> bool {
+        self.conforms_to(t, "Comparable")
+    }
 }
 
 /// `(Int, String) -> Bool`, as Swift prints a function's type.
@@ -316,4 +395,150 @@ fn func_type(sig: &FuncSig) -> String {
     let ps: Vec<String> = sig.params.iter().map(|t| t.to_string()).collect();
     let ret = if sig.ret == Type::Void { "()".to_string() } else { sig.ret.to_string() };
     format!("({}) -> {ret}", ps.join(", "))
+}
+
+/// How a binary operator on a user type maps onto an operator function.
+pub(super) struct OperatorCall {
+    pub symbol: String,
+    pub name: String,
+    /// Call with the operands swapped (`a > b` as `b < a`).
+    pub swap: bool,
+    /// Negate the result (`a != b` as `!(a == b)`).
+    pub negate: bool,
+    pub ret: Type,
+}
+
+impl Checker {
+    /// The operator function named `name` taking two `t`s: a static method
+    /// of `t` (or of a superclass) or a global function.
+    pub(super) fn operator_func(&self, name: &str, t: Type) -> Option<FuncSig> {
+        let fits = |s: &FuncSig| s.params.len() == 2 && s.params.iter().all(|p| *p == t || self.upcastable(t, *p));
+        if let Type::Struct(id) | Type::Enum(id) | Type::Class(id) = t {
+            let key = member_key(FuncKind::Static, name);
+            let mut c = Some(id);
+            while let Some(x) = c {
+                let mut found: Vec<&FuncSig> = self
+                    .methods
+                    .iter()
+                    .filter(|((s, k, _), sig)| *s == x && *k == key && fits(sig))
+                    .map(|(_, s)| s)
+                    .collect();
+                found.sort_by(|a, b| a.symbol.cmp(&b.symbol));
+                if let Some(s) = found.first() {
+                    return Some((*s).clone());
+                }
+                c = self.struct_info(x).superclass;
+            }
+        }
+        let mut found: Vec<&FuncSig> = self.funcs.values().filter(|s| s.name == name && fits(s)).collect();
+        found.sort_by(|a, b| a.symbol.cmp(&b.symbol));
+        found.first().map(|s| (*s).clone())
+    }
+
+    /// Resolves `a op b` on a user type to an operator function, deriving
+    /// `!=`, `>`, `<=` and `>=` from `==` and `<` as Swift's protocols do.
+    pub(super) fn user_operator(&self, op: BinOp, t: Type) -> Option<OperatorCall> {
+        if !matches!(t, Type::Struct(_) | Type::Enum(_) | Type::Class(_)) {
+            return None;
+        }
+        let direct = op.symbol();
+        let derived = match op {
+            BinOp::Ne => Some(("==", false, true)),
+            BinOp::Gt => Some(("<", true, false)),
+            BinOp::Le => Some(("<", true, true)),
+            BinOp::Ge => Some(("<", false, true)),
+            _ => None,
+        };
+        let (sig, swap, negate) = match self.operator_func(direct, t) {
+            Some(s) => (s, false, false),
+            None => {
+                let (name, swap, negate) = derived?;
+                (self.operator_func(name, t)?, swap, negate)
+            }
+        };
+        Some(OperatorCall { symbol: sig.symbol.clone(), name: sig.name.clone(), swap, negate, ret: sig.ret })
+    }
+}
+
+/// `static func == (lhs: T, rhs: T) -> Bool` comparing every stored
+/// property (structs) or the case and its associated values (enums), as
+/// Swift synthesizes for `Equatable`.
+fn synthesized_eq(type_name: &str, fields: &[FieldDecl], cases: Option<&[EnumCaseDecl]>, span: Span) -> FuncDecl {
+    let name = |n: &str| Expr::new(ExprKind::Name(n.to_string()), span);
+    let member = |base: &str, f: &str| Expr::new(ExprKind::Member(Box::new(name(base)), f.to_string(), span), span);
+    let and_all = |pairs: Vec<(Expr, Expr)>| {
+        pairs
+            .into_iter()
+            .map(|(a, b)| Expr::new(ExprKind::Binary(BinOp::Eq, Box::new(a), Box::new(b)), span))
+            .reduce(|acc, x| Expr::new(ExprKind::Binary(BinOp::And, Box::new(acc), Box::new(x)), span))
+            .unwrap_or(Expr::new(ExprKind::Bool(true), span))
+    };
+    let ret = |e: Expr| Stmt { kind: StmtKind::Return(Some(e)), span };
+    let case_pattern = |case: &str, binds: &[String]| Pattern {
+        kind: PatternKind::EnumCase {
+            type_name: None,
+            case: case.to_string(),
+            subpatterns: binds
+                .iter()
+                .map(|b| {
+                    let kind = PatternKind::Bind { name: b.clone(), mutable: false, ty: Type::Unknown };
+                    (None, Pattern { kind, span })
+                })
+                .collect(),
+            resolved: None,
+        },
+        span,
+    };
+    let body = match cases {
+        None => vec![ret(and_all(fields.iter().map(|f| (member("lhs", &f.name), member("rhs", &f.name))).collect()))],
+        Some(cases) => {
+            // switch lhs { case .a(let l0): switch rhs { case .a(let r0): return l0 == r0; default: return false } }
+            let outer = cases
+                .iter()
+                .map(|c| {
+                    let ls: Vec<String> = (0..c.payload.len()).map(|i| format!("l{i}")).collect();
+                    let rs: Vec<String> = (0..c.payload.len()).map(|i| format!("r{i}")).collect();
+                    let same = and_all(ls.iter().zip(&rs).map(|(l, r)| (name(l), name(r))).collect());
+                    let mut inner_cases = vec![SwitchCase {
+                        patterns: vec![case_pattern(&c.name, &rs)],
+                        guard: None,
+                        body: Block { stmts: vec![ret(same)] },
+                        span,
+                    }];
+                    if cases.len() > 1 {
+                        inner_cases.push(SwitchCase {
+                            patterns: Vec::new(),
+                            guard: None,
+                            body: Block { stmts: vec![ret(Expr::new(ExprKind::Bool(false), span))] },
+                            span,
+                        });
+                    }
+                    let inner = Stmt { kind: StmtKind::Switch { subject: name("rhs"), cases: inner_cases }, span };
+                    SwitchCase {
+                        patterns: vec![case_pattern(&c.name, &ls)],
+                        guard: None,
+                        body: Block { stmts: vec![inner] },
+                        span,
+                    }
+                })
+                .collect();
+            vec![Stmt { kind: StmtKind::Switch { subject: name("lhs"), cases: outer }, span }]
+        }
+    };
+    let ty = TypeRef { kind: TypeRefKind::Name(type_name.to_string()), span };
+    let param =
+        |n: &str| Param { label: Some(n.to_string()), name: n.to_string(), ty: ty.clone(), span, default: None };
+    FuncDecl {
+        is_override: false,
+        mutating: false,
+        kind: FuncKind::Static,
+        symbol: String::new(),
+        name: "==".into(),
+        name_span: span,
+        generics: Vec::new(),
+        params: vec![param("lhs"), param("rhs")],
+        ret: Some(TypeRef { kind: TypeRefKind::Name("Bool".into()), span }),
+        body: Block { stmts: body },
+        span,
+    }
 }

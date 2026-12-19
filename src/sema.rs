@@ -92,6 +92,9 @@ impl StructInfo {
     }
 }
 
+/// The symbols of a type's `==` and `<` functions, if it has them.
+pub type OperatorSymbols = (Option<String>, Option<String>);
+
 /// Checked program plus the information backends need.
 pub struct Checked {
     pub program: Program,
@@ -109,6 +112,11 @@ pub struct Checked {
     /// Local variables that closures capture by reference: they live in a
     /// heap box shared with the closures.
     pub boxed: HashSet<String>,
+    /// For user types that are `Equatable` or `Comparable`: the symbols of
+    /// their `==` and `<` functions (used by collections).
+    pub operators: HashMap<StructId, OperatorSymbols>,
+    /// Structs usable as dictionary keys.
+    pub hashable: HashSet<StructId>,
 }
 
 type FuncKey = (String, Vec<Option<String>>);
@@ -157,6 +165,7 @@ pub fn check(mut program: Program) -> Result<Checked> {
         declared_conforms: HashMap::new(),
         own_init: HashSet::new(),
         user_types: HashSet::new(),
+        synthesized_eq: HashSet::new(),
     };
     cx.resolve_extensions(&mut program)?;
 
@@ -509,6 +518,11 @@ pub fn check(mut program: Program) -> Result<Checked> {
         info.fields.extend(own);
     }
     for item in &program.items {
+        if let Item::Struct(StructDecl { name, .. }) | Item::Enum(EnumDecl { name, .. }) = item {
+            cx.register_conformances(cx.struct_ids[name], name);
+        }
+    }
+    for item in &program.items {
         let (name, span) = match item {
             Item::Struct(s) => (&s.name, s.name_span),
             Item::Enum(e) => (&e.name, e.name_span),
@@ -565,6 +579,23 @@ pub fn check(mut program: Program) -> Result<Checked> {
         program.items.push(item);
     }
     let struct_order = cx.struct_order()?;
+    let mut operators = HashMap::new();
+    let mut hashable = HashSet::new();
+    for i in 0..cx.structs.len() {
+        let id = StructId(i as u32);
+        let t = cx.nominal_type(id);
+        if cx.struct_info(id).is_simple_enum() {
+            continue;
+        }
+        let eq = cx.conforms_to(t, "Equatable").then(|| cx.operator_func("==", t)).flatten().map(|s| s.symbol);
+        let lt = cx.conforms_to(t, "Comparable").then(|| cx.operator_func("<", t)).flatten().map(|s| s.symbol);
+        if eq.is_some() || lt.is_some() {
+            operators.insert(id, (eq, lt));
+        }
+        if matches!(t, Type::Struct(_)) && cx.conforms_to(t, "Hashable") {
+            hashable.insert(id);
+        }
+    }
 
     Ok(Checked {
         program,
@@ -574,6 +605,8 @@ pub fn check(mut program: Program) -> Result<Checked> {
         globals: cx.globals,
         overrides,
         boxed: cx.boxed,
+        operators,
+        hashable,
     })
 }
 
@@ -756,6 +789,8 @@ struct Checker {
     own_init: HashSet<String>,
     /// Names of all struct, class and enum declarations.
     user_types: HashSet<String>,
+    /// Types whose `==` the compiler wrote.
+    synthesized_eq: HashSet<String>,
 }
 
 struct InstanceItem {
@@ -1391,6 +1426,7 @@ impl Checker {
                     synthesize_class_inits(&mut s, Vec::new())?;
                 }
                 self.method_sigs(id, &mut s.methods, &mut declared)?;
+                self.register_conformances(id, template);
                 self.check_conformances(id, template, s.name_span)?;
                 Item::Struct(s)
             }
@@ -1405,6 +1441,7 @@ impl Checker {
                 e.generics.clear();
                 self.enum_cases(id, &e)?;
                 self.method_sigs(id, &mut e.methods, &mut declared)?;
+                self.register_conformances(id, template);
                 self.check_conformances(id, template, e.name_span)?;
                 Item::Enum(e)
             }
@@ -2849,6 +2886,31 @@ impl Checker {
                     )
                     .with_note("tinyswift never converts numbers implicitly; use Int(x) or Double(x)"));
                 }
+                // An operator function on a user type: `a == b` calls `T.==(a, b)`.
+                let simple_eq = matches!(lt, Type::Enum(id) if self.struct_info(id).is_simple_enum())
+                    && matches!(op, BinOp::Eq | BinOp::Ne);
+                if !simple_eq && let Some(oc) = self.user_operator(op, lt) {
+                    let dummy = || Expr::new(ExprKind::Nil, e.span);
+                    let (mut a, mut b) = (std::mem::replace(&mut **l, dummy()), std::mem::replace(&mut **r, dummy()));
+                    if oc.swap {
+                        std::mem::swap(&mut a, &mut b);
+                    }
+                    let args = vec![Arg { label: None, value: a }, Arg { label: None, value: b }];
+                    let call = ExprKind::Call {
+                        callee: Callee::Name(oc.name, e.span),
+                        args,
+                        target: CallTarget::Func(oc.symbol),
+                    };
+                    if oc.negate {
+                        let mut inner = Expr::new(call, e.span);
+                        inner.ty = oc.ret;
+                        e.kind = ExprKind::Unary(UnOp::Not, Box::new(inner));
+                    } else {
+                        e.kind = call;
+                    }
+                    e.ty = oc.ret;
+                    return Ok(oc.ret);
+                }
                 let ok = match op {
                     BinOp::Add => lt.is_numeric() || lt == Type::String || lt.array_elem().is_some(),
                     BinOp::Sub | BinOp::Mul | BinOp::Div => lt.is_numeric(),
@@ -2880,7 +2942,9 @@ impl Checker {
                             op.symbol()
                         ));
                     } else if matches!(lt, Type::Struct(_) | Type::Enum(_)) && matches!(op, BinOp::Eq | BinOp::Ne) {
-                        d = d.with_note("Equatable conformance arrives with protocols in milestone 3");
+                        d = d.with_note(format!(
+                            "declare the conformance, as in 'struct {lt}: Equatable', to get a synthesized '=='"
+                        ));
                     }
                     return Err(d);
                 }
@@ -3542,7 +3606,7 @@ impl Checker {
         };
         let ok = match needs {
             "Equatable" => self.is_equatable(elem),
-            "Comparable" => elem.is_numeric() || matches!(elem, Type::String | Type::Character),
+            "Comparable" => self.is_comparable(elem),
             _ => true,
         };
         if !ok {
@@ -3666,7 +3730,7 @@ impl Checker {
         match t {
             Type::Bool | Type::String | Type::Character => true,
             t if t.is_numeric() => true,
-            Type::Enum(id) => self.struct_info(id).is_simple_enum(),
+            Type::Enum(_) | Type::Struct(_) | Type::Class(_) => self.conforms_to(t, "Equatable"),
             Type::Optional(_) => self.is_equatable(t.optional_inner().unwrap()),
             Type::Array(_) => self.is_equatable(t.array_elem().unwrap()),
             Type::Dict(_) => self.is_equatable(t.dict_types().unwrap().1),
@@ -3679,7 +3743,7 @@ impl Checker {
         match t {
             Type::Bool | Type::String | Type::Character => true,
             t if t.is_integer() => true,
-            Type::Enum(id) => self.struct_info(id).is_simple_enum(),
+            Type::Enum(_) | Type::Struct(_) => self.conforms_to(t, "Hashable"),
             _ => false,
         }
     }
