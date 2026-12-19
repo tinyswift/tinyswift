@@ -1,0 +1,19 @@
+["Ada": 36] 1 36 -1
+["Bob": 7] false
+3 1 3
+["a", "b", "c"]
+5
+["x", "y"] ["z"] []
+3 100 false true
+100 -1 2
+1 9
+[:] 0
+666 -1 996004 221555889
+yes ["yes"] 1
+Score(points: 1, history: []) [5] true
+1 ["c"]
+2 ["go"]
+3 ["zig"]
+4 ["rust", "odin"]
+5 ["swift"]
+true true true

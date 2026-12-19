@@ -151,11 +151,27 @@ impl Parser {
             }
         } else if self.eat(&Tok::LBracket) {
             let elem = self.type_ref()?;
-            let end = self.expect(&Tok::RBracket, "to end array type")?;
-            TypeRef { kind: TypeRefKind::Array(Box::new(elem)), span: start.to(end) }
+            if self.eat(&Tok::Colon) {
+                let value = self.type_ref()?;
+                let end = self.expect(&Tok::RBracket, "to end dictionary type")?;
+                TypeRef { kind: TypeRefKind::Dict(Box::new(elem), Box::new(value)), span: start.to(end) }
+            } else {
+                let end = self.expect(&Tok::RBracket, "to end array type")?;
+                TypeRef { kind: TypeRefKind::Array(Box::new(elem)), span: start.to(end) }
+            }
         } else {
             let (name, span) = self.ident("type name")?;
-            if matches!(name.as_str(), "Array" | "Optional") && *self.peek() == Tok::Lt && !self.tok().space_before {
+            if name == "Dictionary" && *self.peek() == Tok::Lt && !self.tok().space_before {
+                self.bump();
+                let k = Box::new(self.type_ref()?);
+                self.expect(&Tok::Comma, "between dictionary key and value types")?;
+                let v = Box::new(self.type_ref()?);
+                let end = self.close_angle()?;
+                TypeRef { kind: TypeRefKind::Dict(k, v), span: span.to(end) }
+            } else if matches!(name.as_str(), "Array" | "Optional")
+                && *self.peek() == Tok::Lt
+                && !self.tok().space_before
+            {
                 self.bump();
                 let arg = Box::new(self.type_ref()?);
                 let end = self.close_angle()?;
@@ -1120,6 +1136,23 @@ impl Parser {
                 Tok::LBracket if !self.tok().newline_before => {
                     self.bump();
                     let index = self.expr()?;
+                    if self.eat(&Tok::Comma) {
+                        match self.bump() {
+                            Token { tok: Tok::Default, .. } => {}
+                            t => {
+                                return Err(Diagnostic::error(
+                                    t.span,
+                                    format!("expected 'default:' in subscript, found {}", t.tok.describe()),
+                                ));
+                            }
+                        }
+                        self.expect(&Tok::Colon, "after 'default'")?;
+                        let dflt = self.expr()?;
+                        let end = self.expect(&Tok::RBracket, "to end subscript")?;
+                        let span = e.span.to(end);
+                        e = Expr::new(ExprKind::DictDefault(Box::new(e), Box::new(index), Box::new(dflt)), span);
+                        continue;
+                    }
                     let end = self.expect(&Tok::RBracket, "to end subscript")?;
                     let span = e.span.to(end);
                     e = Expr::new(ExprKind::Subscript(Box::new(e), Box::new(index)), span);
@@ -1244,14 +1277,29 @@ impl Parser {
                     ));
                 }
                 self.pos = save;
+                if *self.peek() == Tok::Colon && *self.peek_at(1) == Tok::RBracket {
+                    self.bump();
+                    let end = self.bump().span;
+                    return Ok(Expr::new(ExprKind::DictLit(Vec::new()), t.span.to(end)));
+                }
                 let mut elems = Vec::new();
+                let mut pairs = Vec::new();
                 while *self.peek() != Tok::RBracket {
-                    elems.push(self.expr()?);
+                    let x = self.expr()?;
+                    if pairs.is_empty() && elems.is_empty() && *self.peek() == Tok::Colon || !pairs.is_empty() {
+                        self.expect(&Tok::Colon, "between dictionary key and value")?;
+                        pairs.push((x, self.expr()?));
+                    } else {
+                        elems.push(x);
+                    }
                     if !self.eat(&Tok::Comma) {
                         break;
                     }
                 }
-                let end = self.expect(&Tok::RBracket, "to end array literal")?;
+                let end = self.expect(&Tok::RBracket, "to end collection literal")?;
+                if !pairs.is_empty() {
+                    return Ok(Expr::new(ExprKind::DictLit(pairs), t.span.to(end)));
+                }
                 return Ok(Expr::new(ExprKind::ArrayLit(elems), t.span.to(end)));
             }
             Tok::LParen => {

@@ -14,7 +14,7 @@ Every tinyswift program is also a valid Swift program. See
 > arithmetic, bitwise operators, and labeled control flow, compiled to native
 > code through C. Every test program is checked against the official Swift
 > toolchain in CI. M2 is under way: a reference-counting runtime, heap
-> `String`s and copy-on-write `Array`s are in; dictionaries, classes and
+> `String`s and copy-on-write `Array`s and `Dictionary`s are in; classes and
 > closures come next.
 
 ## Quick start
