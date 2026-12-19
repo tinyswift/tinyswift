@@ -137,6 +137,8 @@ pub enum Type {
     Double,
     Bool,
     String,
+    /// One extended grapheme cluster, stored like a `String`.
+    Character,
     Void,
     Struct(StructId),
     /// A class instance: a counted reference to a heap object.
@@ -229,6 +231,7 @@ impl fmt::Display for Type {
             Type::Double => "Double",
             Type::Bool => "Bool",
             Type::String => "String",
+            Type::Character => "Character",
             Type::Void => "Void",
             Type::Struct(id) | Type::Enum(id) | Type::Class(id) => {
                 return STRUCT_NAMES.with(|n| f.write_str(&n.borrow()[id.0 as usize]));

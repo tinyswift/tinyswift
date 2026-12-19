@@ -625,11 +625,11 @@ fn walk_stmts(b: &Block, pred: &mut dyn FnMut(&Stmt) -> bool) -> bool {
 }
 
 fn is_builtin(name: &str) -> bool {
-    matches!(name, "print" | "abs" | "min" | "max" | "precondition" | "fatalError")
+    matches!(name, "print" | "abs" | "min" | "max" | "precondition" | "fatalError" | "Character")
 }
 
 fn is_builtin_type(name: &str) -> bool {
-    matches!(name, "Bool" | "String" | "Void" | "Array" | "Optional" | "Dictionary")
+    matches!(name, "Bool" | "String" | "Character" | "Void" | "Array" | "Optional" | "Dictionary")
         || Type::numeric_by_name(name).is_some()
 }
 
@@ -730,6 +730,7 @@ impl Checker {
         Ok(match name.as_str() {
             "Bool" => Type::Bool,
             "String" => Type::String,
+            "Character" => Type::Character,
             "Void" => Type::Void,
             other => match self.struct_ids.get(other) {
                 Some(id) => self.nominal_type(*id),
@@ -1332,7 +1333,12 @@ impl Checker {
         }
         let st = self.expr(seq, None)?;
         let pairs = st.dict_types().map(|(k, v)| Type::tuple(vec![(Some("key".into()), k), (Some("value".into()), v)]));
-        let Some(et) = st.array_elem().or(pairs) else {
+        // A string is iterated through an array of its characters.
+        let chars = (st == Type::String).then(|| {
+            Type::array(Type::Character);
+            Type::Character
+        });
+        let Some(et) = st.array_elem().or(pairs).or(chars) else {
             return Err(Diagnostic::error(seq.span, format!("for-in loop requires '{st}' to conform to 'Sequence'")));
         };
         *elem = et;
@@ -1638,6 +1644,22 @@ impl Checker {
                 _ => Type::Double,
             },
             ExprKind::Bool(_) => Type::Bool,
+            ExprKind::Str(parts)
+                if expected.map(|t| t.optional_inner().unwrap_or(t)) == Some(Type::Character)
+                    && parts.iter().all(|p| matches!(p, InterpPart::Lit(_))) =>
+            {
+                // A Character literal: exactly one grapheme cluster.
+                let text: String =
+                    parts.iter().map(|p| if let InterpPart::Lit(l) = p { l.as_str() } else { "" }).collect();
+                if crate::unicode::graphemes(&text).len() != 1 {
+                    return Err(Diagnostic::error(
+                        e.span,
+                        "cannot convert value of type 'String' to specified type 'Character'",
+                    )
+                    .with_note("a Character literal holds exactly one character"));
+                }
+                Type::Character
+            }
             ExprKind::Str(parts) => {
                 for p in parts {
                     if let InterpPart::Expr(x) = p {
@@ -1835,10 +1857,26 @@ impl Checker {
                     };
                     return Ok(e.ty);
                 }
+                if bt == Type::Character {
+                    e.ty = match field.as_str() {
+                        "isLetter" | "isNumber" | "isWhitespace" | "isUppercase" | "isLowercase" | "isPunctuation"
+                        | "isASCII" | "isNewline" => Type::Bool,
+                        "asciiValue" => Type::optional(Type::UInt8),
+                        "wholeNumberValue" => Type::optional(Type::Int),
+                        _ => {
+                            return Err(Diagnostic::error(
+                                *fspan,
+                                format!("value of type 'Character' has no member '{field}'"),
+                            ));
+                        }
+                    };
+                    return Ok(e.ty);
+                }
                 if bt == Type::String {
                     e.ty = match field.as_str() {
                         "count" => Type::Int,
                         "isEmpty" => Type::Bool,
+                        "first" | "last" => Type::optional(Type::Character),
                         _ => {
                             return Err(Diagnostic::error(
                                 *fspan,
@@ -2141,20 +2179,31 @@ impl Checker {
                 // An implicit member (`.north`) or a literal takes its type from the other side.
                 let (mut lt, mut rt) = if is_implicit_member(l)
                     || (is_literal_expr(l) && !is_literal_expr(r))
+                    || (is_str_lit(l) && !is_str_lit(r))
                     || (is_collection_lit(l) && !is_collection_lit(r))
                 {
                     let rt = self.expr(r, hint)?;
-                    let lhint =
-                        if is_implicit_member(l) || rt.is_numeric() || is_collection_lit(l) { Some(rt) } else { hint };
+                    let lhint = if is_implicit_member(l)
+                        || rt.is_numeric()
+                        || is_collection_lit(l)
+                        || (rt == Type::Character && is_str_lit(l))
+                    {
+                        Some(rt)
+                    } else {
+                        hint
+                    };
                     (self.expr(l, lhint)?, rt)
                 } else {
                     let lt = self.expr(l, hint)?;
-                    let rhint =
-                        if is_implicit_member(r) || (is_literal_expr(r) && lt.is_numeric()) || is_collection_lit(r) {
-                            Some(lt)
-                        } else {
-                            hint
-                        };
+                    let rhint = if is_implicit_member(r)
+                        || (is_literal_expr(r) && lt.is_numeric())
+                        || is_collection_lit(r)
+                        || (lt == Type::Character && is_str_lit(r))
+                    {
+                        Some(lt)
+                    } else {
+                        hint
+                    };
                     (lt, self.expr(r, rhint)?)
                 };
                 // Integer literals adapt to a floating-point type on the other side.
@@ -2202,7 +2251,9 @@ impl Checker {
                     BinOp::Eq | BinOp::Ne => {
                         self.is_equatable(lt) || (lt.optional_inner().is_some() && (is_nil_lit(l) || is_nil_lit(r)))
                     }
-                    BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => lt.is_numeric() || lt == Type::String,
+                    BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => {
+                        lt.is_numeric() || matches!(lt, Type::String | Type::Character)
+                    }
                     BinOp::And | BinOp::Or => lt == Type::Bool,
                     BinOp::Identical | BinOp::NotIdentical => {
                         matches!(lt.optional_inner().unwrap_or(lt), Type::Class(_))
@@ -2398,11 +2449,29 @@ impl Checker {
                     return self.enum_case_call(e, id, &name, nspan);
                 }
                 let rt = self.expr(recv, None)?;
+                if rt == Type::Character {
+                    let (name, nspan) = (name.clone(), *name_span);
+                    if !matches!(name.as_str(), "uppercased" | "lowercased") {
+                        return Err(Diagnostic::error(
+                            nspan,
+                            format!("value of type 'Character' has no member '{name}'"),
+                        ));
+                    }
+                    expect_args(&name, args, &[], span)?;
+                    *target = CallTarget::Builtin(format!("String.{name}"));
+                    e.ty = Type::String;
+                    return Ok(Type::String);
+                }
                 if rt == Type::String {
                     let (name, nspan) = (name.clone(), *name_span);
-                    let (want, ret): (&[Option<&str>], Type) = match name.as_str() {
-                        "hasPrefix" | "hasSuffix" => (&[None], Type::Bool),
-                        "uppercased" | "lowercased" => (&[], Type::String),
+                    let chars = Type::array(Type::Character);
+                    let (want, ret, arg): (&[Option<&str>], Type, Type) = match name.as_str() {
+                        "hasPrefix" | "hasSuffix" => (&[None], Type::Bool, Type::String),
+                        "uppercased" | "lowercased" => (&[], Type::String, Type::String),
+                        "contains" => (&[None], Type::Bool, Type::String),
+                        "append" => (&[None], Type::Void, Type::String),
+                        "reversed" => (&[], chars, Type::String),
+                        "split" => (&[Some("separator")], Type::array(Type::String), Type::Character),
                         _ => {
                             return Err(Diagnostic::error(
                                 nspan,
@@ -2411,9 +2480,15 @@ impl Checker {
                         }
                     };
                     expect_args(&name, args, want, span)?;
+                    if name == "append" {
+                        self.check_assignable(recv, "use mutating member on immutable")?;
+                    }
                     for a in args.iter_mut() {
-                        self.expr(&mut a.value, Some(Type::String))?;
-                        self.convert(&mut a.value, Type::String)?;
+                        // A Character argument is used as a one-character string.
+                        let t = self.expr(&mut a.value, Some(arg))?;
+                        if t != Type::Character {
+                            self.convert(&mut a.value, arg)?;
+                        }
                     }
                     *target = CallTarget::Builtin(format!("String.{name}"));
                     e.ty = ret;
@@ -2516,6 +2591,18 @@ impl Checker {
             Callee::Name(name, name_span) => (name.clone(), *name_span),
         };
 
+        // `Array("abc")` (the characters) or `Array(xs)` (a copy).
+        if name == "Array" && self.lookup(&name).is_none() && args.len() == 1 && args[0].label.is_none() {
+            let t = self.expr(&mut args[0].value, expected)?;
+            let r = match t {
+                Type::String => Type::array(Type::Character),
+                _ if t.array_elem().is_some() => t,
+                _ => return Err(Diagnostic::error(args[0].value.span, format!("cannot make an array from '{t}'"))),
+            };
+            *target = CallTarget::Builtin("Array.from".into());
+            e.ty = r;
+            return Ok(r);
+        }
         // `Array(repeating:count:)`, with the element type from context or the value.
         if name == "Array" && self.lookup(&name).is_none() {
             let hint = expected.map(|t| t.optional_inner().unwrap_or(t)).filter(|t| t.array_elem().is_some());
@@ -2786,7 +2873,7 @@ impl Checker {
         };
         let ok = match needs {
             "Equatable" => self.is_equatable(elem),
-            "Comparable" => elem.is_numeric() || elem == Type::String,
+            "Comparable" => elem.is_numeric() || matches!(elem, Type::String | Type::Character),
             _ => true,
         };
         if !ok {
@@ -2908,7 +2995,7 @@ impl Checker {
 
     fn is_equatable(&self, t: Type) -> bool {
         match t {
-            Type::Bool | Type::String => true,
+            Type::Bool | Type::String | Type::Character => true,
             t if t.is_numeric() => true,
             Type::Enum(id) => self.struct_info(id).is_simple_enum(),
             Type::Optional(_) => self.is_equatable(t.optional_inner().unwrap()),
@@ -2921,7 +3008,7 @@ impl Checker {
     /// Types usable as dictionary keys.
     fn is_hashable(&self, t: Type) -> bool {
         match t {
-            Type::Bool | Type::String => true,
+            Type::Bool | Type::String | Type::Character => true,
             t if t.is_integer() => true,
             Type::Enum(id) => self.struct_info(id).is_simple_enum(),
             _ => false,
@@ -3430,6 +3517,10 @@ impl Checker {
                         format!("'{name}(truncatingIfNeeded:)' requires an integer, found '{t}'"),
                     ));
                 }
+                if t == Type::String && !truncating {
+                    // Parsing: `Int("42")` is an optional.
+                    return Ok(Some(Type::optional(target)));
+                }
                 if !t.is_numeric() {
                     return Err(Diagnostic::error(
                         args[0].value.span,
@@ -3463,6 +3554,14 @@ impl Checker {
                     }
                 }
                 Type::String
+            }
+            "Character" => {
+                expect_args(name, args, &[None], span)?;
+                let t = self.expr(&mut args[0].value, Some(Type::Character))?;
+                if !matches!(t, Type::Character | Type::String) {
+                    return Err(mismatch(args[0].value.span, t, Type::Character));
+                }
+                Type::Character
             }
             "abs" => {
                 expect_args(name, args, &[None], span)?;
@@ -3542,6 +3641,10 @@ fn mismatch(span: Span, got: Type, want: Type) -> Diagnostic {
 }
 
 /// True for expressions built only from number literals, whose type comes from context.
+fn is_str_lit(e: &Expr) -> bool {
+    matches!(&e.kind, ExprKind::Str(parts) if parts.iter().all(|p| matches!(p, InterpPart::Lit(_))))
+}
+
 fn is_literal_expr(e: &Expr) -> bool {
     match &e.kind {
         ExprKind::Int(_) | ExprKind::Float(_) => true,

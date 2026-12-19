@@ -6,6 +6,9 @@ pub mod diag;
 pub mod lexer;
 pub mod parser;
 pub mod sema;
+pub mod unicode;
+#[rustfmt::skip]
+mod unicode_tables;
 
 use diag::Diagnostic;
 
