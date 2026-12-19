@@ -1025,7 +1025,24 @@ impl Parser {
 
     fn func(&mut self, mutating: bool) -> Result<FuncDecl> {
         let start = self.expect(&Tok::Func, "")?;
-        let (name, name_span) = self.ident("function name")?;
+        // `static func == (lhs: T, rhs: T) -> Bool` defines an operator.
+        let (name, name_span) = match self.peek() {
+            Tok::EqEq
+            | Tok::NotEq
+            | Tok::Lt
+            | Tok::Le
+            | Tok::Gt
+            | Tok::Ge
+            | Tok::Plus
+            | Tok::Minus
+            | Tok::Star
+            | Tok::Slash
+            | Tok::Percent => {
+                let name = self.peek().spelling().to_string();
+                (name, self.bump().span)
+            }
+            _ => self.ident("function name")?,
+        };
         let mut generics = self.generic_params()?;
         let params = self.params()?;
         let ret = if self.eat(&Tok::Arrow) { Some(self.type_ref()?) } else { None };

@@ -5,13 +5,41 @@
 //! microcontroller — can turn it into a native binary.
 
 use crate::ast::*;
-use crate::sema::{Checked, FuncSig, is_mutating_array_op, is_nil_lit};
+use crate::sema::{Checked, Description, FuncSig, OperatorSymbols, is_mutating_array_op, is_nil_lit};
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write;
+
+thread_local! {
+    /// `==` and `<` function symbols of user types (from `Checked::operators`).
+    static OPERATORS: std::cell::RefCell<HashMap<StructId, OperatorSymbols>> =
+        std::cell::RefCell::new(HashMap::new());
+}
+
+fn user_eq(t: Type) -> bool {
+    let (Type::Struct(id) | Type::Enum(id) | Type::Class(id)) = t else { return false };
+    OPERATORS.with(|o| o.borrow().get(&id).is_some_and(|x| x.0.is_some()))
+}
+
+fn user_lt(t: Type) -> bool {
+    let (Type::Struct(id) | Type::Enum(id) | Type::Class(id)) = t else { return false };
+    OPERATORS.with(|o| o.borrow().get(&id).is_some_and(|x| x.1.is_some()))
+}
+
+/// A hash of the value `v` (a C expression) of hashable type `t`.
+fn hash_c(t: Type, v: &str) -> String {
+    match t {
+        Type::String | Type::Character => format!("ts_hash_bytes(({v})->data, ({v})->len)"),
+        Type::Enum(_) => format!("ts_mix((uint64_t)({v}).tag)"),
+        Type::Struct(_) => format!("ts_hashv_{}({v})", c_type(t)),
+        Type::Float | Type::Double => format!("ts_hash_f64((double)({v}))"),
+        _ => format!("ts_mix((uint64_t)({v}))"),
+    }
+}
 
 /// Generates C for a checked program. `module` is the Swift module name,
 /// which Swift shows when printing nested values (`main.Point(x: 1)`).
 pub fn generate(checked: &Checked, module: &str) -> String {
+    OPERATORS.with(|o| *o.borrow_mut() = checked.operators.clone());
     let mut g = Gen {
         out: String::new(),
         indent: 0,
@@ -194,6 +222,33 @@ pub fn generate(checked: &Checked, module: &str) -> String {
         }
     }
     g.dispatchers();
+    for (id, d) in &checked.descriptions {
+        let n = struct_c_name(*id);
+        let info = &checked.structs[id.0 as usize];
+        let body = match d {
+            Description::Field => {
+                let acc = if info.is_class { "->" } else { "." };
+                format!("ts_str s = v{acc}{}; ts_retain(s); return s;", field("description"))
+            }
+            Description::Getter(sym) => {
+                let owner = checked.funcs[sym].owner.map(|o| o.0).unwrap_or(*id);
+                let f = if checked.overrides.contains_key(sym) { format!("d_{}", func(sym)) } else { func(sym) };
+                let cast =
+                    if owner != *id && info.is_class { format!("({})", struct_c_name(owner)) } else { String::new() };
+                format!("return {f}({cast}v);")
+            }
+        };
+        writeln!(g.out, "static ts_str ts_desc_{n}({n} v) {{ {body} }}").unwrap();
+    }
+    for (id, (eq, lt)) in &checked.operators {
+        let ct = struct_c_name(*id);
+        for (name, sym) in [("eq", eq), ("lt", lt)] {
+            if let Some(sym) = sym {
+                writeln!(g.out, "static bool ts_op{name}_{ct}({ct} a, {ct} b) {{ return {}(a, b); }}", func(sym))
+                    .unwrap();
+            }
+        }
+    }
     g.out.push_str("/*TS_CLOSURES*/\n");
     for st in &statics {
         g.statics.insert(st.unique.clone());
@@ -479,7 +534,6 @@ fn print_call(t: Type, nested: bool, v: &str) -> String {
     }
 }
 
-/// Mangles a (possibly Unicode) identifier into a valid C identifier.
 /// A type's name as Swift writes it with module qualifiers, such as
 /// `main.Pair<Swift.Int, Swift.String>`.
 fn qualified_name(checked: &Checked, module: &str, t: Type) -> String {
@@ -509,6 +563,7 @@ fn qualified_name(checked: &Checked, module: &str, t: Type) -> String {
     }
 }
 
+/// Mangles a (possibly Unicode) identifier into a valid C identifier.
 fn mangle(prefix: &str, name: &str) -> String {
     let mut s = String::from(prefix);
     for c in name.chars() {
@@ -540,7 +595,7 @@ fn is_ref(t: Type) -> bool {
 
 /// Element types that `sorted()`, `min()` and friends can compare.
 fn is_comparable(t: Type) -> bool {
-    t.is_numeric() || matches!(t, Type::String | Type::Character)
+    t.is_numeric() || matches!(t, Type::String | Type::Character) || user_lt(t)
 }
 
 fn var(name: &str) -> String {
@@ -2488,13 +2543,7 @@ impl<'a> Gen<'a> {
         let (kc, vc) = (c_type(kt), c_type(vt));
         let mut out = String::new();
         writeln!(out, "typedef struct {te} {{ ts_dent d; {kc} k; {vc} v; }} {te};\n").unwrap();
-        let hash = match kt {
-            Type::String | Type::Character => {
-                "ts_hash_bytes((*(const ts_str *)p)->data, (*(const ts_str *)p)->len)".to_string()
-            }
-            Type::Enum(_) => format!("ts_mix((uint64_t)((const {kc} *)p)->tag)"),
-            _ => format!("ts_mix((uint64_t)*(const {kc} *)p)"),
-        };
+        let hash = hash_c(kt, &format!("(*(const {kc} *)p)"));
         writeln!(out, "static uint64_t ts_khash_{tm}(const void *p) {{\n    return {hash};\n}}\n").unwrap();
         let eq = binary_c(BinOp::Eq, kt, kt, &format!("(*(const {kc} *)a)"), &format!("(*(const {kc} *)b)"));
         writeln!(out, "static bool ts_keq_{tm}(const void *a, const void *b) {{\n    return {eq};\n}}\n").unwrap();
@@ -2564,8 +2613,13 @@ impl<'a> Gen<'a> {
                 .unwrap();
         }
         if is_comparable(et) {
-            let cmp =
-                if matches!(et, Type::String | Type::Character) { "ts_str_cmp(x, y)" } else { "(x < y ? -1 : x > y)" };
+            let cmp = if matches!(et, Type::String | Type::Character) {
+                "ts_str_cmp(x, y)".to_string()
+            } else if user_lt(et) {
+                format!("(ts_oplt_{ct}(x, y) ? -1 : ts_oplt_{ct}(y, x))")
+            } else {
+                "(x < y ? -1 : x > y)".to_string()
+            };
             writeln!(
                 out,
                 "static int ts_cmp_{ta}(const void *a, const void *b) {{\n    {ct} x = *(const {ct} *)a, y = *(const {ct} *)b;\n    return {cmp};\n}}\n"
@@ -2576,6 +2630,25 @@ impl<'a> Gen<'a> {
     }
 
     /// Emits the C definition of `t` (and everything it contains) once.
+    /// The prototype of `ts_desc_T`, which returns a
+    /// `CustomStringConvertible` value's description (+1).
+    fn description_proto(&self, id: StructId) -> String {
+        if !self.checked.descriptions.contains_key(&id) {
+            return String::new();
+        }
+        let n = struct_c_name(id);
+        format!("static ts_str ts_desc_{n}({n} v);\n")
+    }
+
+    /// The start of a print function that prints the description instead.
+    fn description_print(&self, id: StructId) -> String {
+        if !self.checked.descriptions.contains_key(&id) {
+            return String::new();
+        }
+        let n = struct_c_name(id);
+        format!("    {{ ts_str d_ = ts_desc_{n}(v); ts_print_str(d_); ts_release(d_); return; }}\n")
+    }
+
     fn ensure_type(&mut self, t: Type) {
         if let Some(et) = t.array_elem() {
             // Declared up front; only the element type must be defined.
@@ -2619,6 +2692,24 @@ impl<'a> Gen<'a> {
             _ => unreachable!(),
         }
         self.arc_helpers(t);
+        if let Type::Struct(id) | Type::Enum(id) | Type::Class(id) = t {
+            let ct = c_type(t);
+            if user_eq(t) {
+                writeln!(self.out, "static bool ts_opeq_{ct}({ct} a, {ct} b);").unwrap();
+            }
+            if user_lt(t) {
+                writeln!(self.out, "static bool ts_oplt_{ct}({ct} a, {ct} b);").unwrap();
+            }
+            if self.checked.hashable.contains(&id) {
+                let info = &self.checked.structs[id.0 as usize];
+                let mut body = String::from("    uint64_t h = 0x9e3779b97f4a7c15ull;\n");
+                for f in &info.fields {
+                    let hv = hash_c(f.ty, &format!("v.{}", field(&f.name)));
+                    writeln!(body, "    h = ts_mix(h ^ {hv});").unwrap();
+                }
+                writeln!(self.out, "static uint64_t ts_hashv_{ct}({ct} v) {{\n{body}    return h;\n}}\n").unwrap();
+            }
+        }
     }
 
     fn emit_globals(&mut self) {
@@ -2640,7 +2731,9 @@ impl<'a> Gen<'a> {
             out.push_str("    char _empty;\n");
         }
         writeln!(out, "}} {name};\n").unwrap();
+        out.push_str(&self.description_proto(id));
         writeln!(out, "static void ts_print_{name}({name} v, bool qualified) {{").unwrap();
+        out.push_str(&self.description_print(id));
         let qname = qualified_name(self.checked, module, Type::Struct(id));
         writeln!(
             out,
@@ -2669,9 +2762,11 @@ impl<'a> Gen<'a> {
         }
         out.push_str("};\n\n");
         // Swift prints an object as the module-qualified name of its class.
+        out.push_str(&self.description_proto(id));
+        let desc = self.description_print(id);
         writeln!(
             out,
-            "static void ts_print_{name}({name} v, bool qualified) {{\n    (void)qualified;\n    ts_print_cstr(ts_class_names[v->cid]);\n}}\n"
+            "static void ts_print_{name}({name} v, bool qualified) {{\n    (void)qualified;\n{desc}    ts_print_cstr(ts_class_names[v->cid]);\n}}\n"
         )
         .unwrap();
         self.out.push_str(&out);
@@ -2759,7 +2854,9 @@ impl<'a> Gen<'a> {
             out.push_str("    } u;\n");
         }
         writeln!(out, "}} {name};\n").unwrap();
+        out.push_str(&self.description_proto(id));
         writeln!(out, "static void ts_print_{name}({name} v, bool qualified) {{").unwrap();
+        out.push_str(&self.description_print(id));
         let qname = qualified_name(self.checked, module, Type::Enum(id));
         writeln!(out, "    if (qualified) ts_print_cstr({});", c_string(&format!("{qname}."))).unwrap();
         out.push_str("    switch (v.tag) {\n");
@@ -3031,7 +3128,8 @@ fn is_equatable(checked: &Checked, t: Type) -> bool {
     match t {
         Type::Bool | Type::String | Type::Character => true,
         t if t.is_numeric() => true,
-        Type::Enum(id) => checked.structs[id.0 as usize].is_simple_enum(),
+        Type::Enum(id) if checked.structs[id.0 as usize].is_simple_enum() => true,
+        Type::Struct(_) | Type::Enum(_) | Type::Class(_) => user_eq(t),
         Type::Optional(_) => is_equatable(checked, t.optional_inner().unwrap()),
         Type::Array(_) => is_equatable(checked, t.array_elem().unwrap()),
         Type::Dict(_) => is_equatable(checked, t.dict_types().unwrap().1),
@@ -3131,6 +3229,12 @@ fn binary_c(op: BinOp, operand_ty: Type, rhs_ty: Type, l: &str, r: &str) -> Stri
         (BinOp::NotIdentical, _) => format!("((void *)({l}) != (void *)({r}))"),
         (BinOp::Eq, Type::Optional(_)) => format!("ts_eq_{}({l}, {r})", c_type(operand_ty)),
         (BinOp::Ne, Type::Optional(_)) => format!("(!ts_eq_{}({l}, {r}))", c_type(operand_ty)),
+        (BinOp::Eq, Type::Struct(_) | Type::Enum(_) | Type::Class(_)) if user_eq(operand_ty) => {
+            format!("ts_opeq_{}({l}, {r})", c_type(operand_ty))
+        }
+        (BinOp::Ne, Type::Struct(_) | Type::Enum(_) | Type::Class(_)) if user_eq(operand_ty) => {
+            format!("(!ts_opeq_{}({l}, {r}))", c_type(operand_ty))
+        }
         (BinOp::Eq, Type::Enum(_)) => format!("(({l}).tag == ({r}).tag)"),
         (BinOp::Ne, Type::Enum(_)) => format!("(({l}).tag != ({r}).tag)"),
         (BinOp::Eq, Type::Dict(_)) => format!("ts_dict_eq({l}, {r}, ts_veq_{})", c_type(operand_ty)),
@@ -4002,6 +4106,13 @@ static void ts_dict_destroy(ts_obj *o) {
 
 static inline int64_t ts_dict_count(const ts_dict *d) { return d ? d->count : 0; }
 
+static inline uint64_t ts_mix(uint64_t x);
+static uint64_t ts_hash_f64(double d) {
+    if (d == 0) d = 0; /* -0.0 hashes like 0.0 */
+    uint64_t u;
+    memcpy(&u, &d, sizeof u);
+    return ts_mix(u);
+}
 static inline uint64_t ts_mix(uint64_t x) {
     x += 0x9E3779B97F4A7C15u;
     x = (x ^ (x >> 30)) * 0xBF58476D1CE4E5B9u;
