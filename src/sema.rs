@@ -9,6 +9,8 @@ use crate::ast::*;
 use crate::diag::{Diagnostic, Result, Span};
 use std::collections::{HashMap, HashSet};
 
+mod protocols;
+
 #[derive(Clone, Debug)]
 pub struct FuncSig {
     pub name: String,
@@ -150,7 +152,13 @@ pub fn check(mut program: Program) -> Result<Checked> {
         struct_spans: Vec::new(),
         ready: false,
         instance_args: HashMap::new(),
+        protocols: HashMap::new(),
+        conformances: HashMap::new(),
+        declared_conforms: HashMap::new(),
+        own_init: HashSet::new(),
+        user_types: HashSet::new(),
     };
+    cx.resolve_extensions(&mut program)?;
 
     // Generic types are templates, instantiated per list of type arguments.
     let mut kept = Vec::new();
@@ -234,7 +242,7 @@ pub fn check(mut program: Program) -> Result<Checked> {
                 Some(&pid) if cx.struct_info(pid).is_class => pid,
                 Some(_) => {
                     return Err(Diagnostic::error(*sspan, format!("inheritance from non-class type '{sup}'"))
-                        .with_note("structs and enums cannot be inherited from; protocols arrive in milestone 3"));
+                        .with_note("structs and enums cannot be inherited from"));
                 }
                 None if is_builtin_type(sup) || cx.aliases.contains_key(sup) => {
                     return Err(Diagnostic::error(*sspan, format!("inheritance from non-class type '{sup}'")));
@@ -341,7 +349,7 @@ pub fn check(mut program: Program) -> Result<Checked> {
                 let id = cx.struct_ids[&*name];
                 cx.method_sigs(id, methods, &mut declared)?;
             }
-            Item::Stmt(_) | Item::TypeAlias { .. } => {}
+            Item::Stmt(_) | Item::TypeAlias { .. } | Item::Protocol(_) | Item::Extension(_) => {}
         }
     }
 
@@ -500,6 +508,14 @@ pub fn check(mut program: Program) -> Result<Checked> {
         info.fields = inherited;
         info.fields.extend(own);
     }
+    for item in &program.items {
+        let (name, span) = match item {
+            Item::Struct(s) => (&s.name, s.name_span),
+            Item::Enum(e) => (&e.name, e.name_span),
+            _ => continue,
+        };
+        cx.check_conformances(cx.struct_ids[name], name, span)?;
+    }
     cx.ready = true;
     cx.finish_instances()?;
 
@@ -520,7 +536,7 @@ pub fn check(mut program: Program) -> Result<Checked> {
                     cx.func_body(m, Some((id, m.mutating)))?;
                 }
             }
-            Item::Stmt(_) | Item::TypeAlias { .. } => {}
+            Item::Stmt(_) | Item::TypeAlias { .. } | Item::Protocol(_) | Item::Extension(_) => {}
         }
     }
 
@@ -730,6 +746,16 @@ struct Checker {
     /// values of new instances can be checked right away.
     ready: bool,
     instance_args: InstanceArgs,
+    /// Declared protocols by name.
+    protocols: HashMap<String, ProtocolDecl>,
+    /// Each type's protocols, inherited ones included.
+    conformances: HashMap<StructId, Vec<String>>,
+    /// The conformances each type declaration lists (by declaration name).
+    declared_conforms: HashMap<String, Vec<(String, Span)>>,
+    /// Types that declare an initializer in their own body.
+    own_init: HashSet<String>,
+    /// Names of all struct, class and enum declarations.
+    user_types: HashSet<String>,
 }
 
 struct InstanceItem {
@@ -807,6 +833,15 @@ impl Checker {
             "Void" => Type::Void,
             other => match self.struct_ids.get(other) {
                 Some(id) => self.nominal_type(*id),
+                None if self.protocols.contains_key(other) || protocols::BUILTIN_PROTOCOLS.contains(&other) => {
+                    return Err(Diagnostic::error(
+                        t.span,
+                        format!("use of protocol '{other}' as a type must be written 'any {other}'"),
+                    )
+                    .with_note(format!(
+                        "'any' types are not supported yet; use a generic parameter such as '<T: {other}>'"
+                    )));
+                }
                 None if self.generic_types.contains_key(other) => {
                     return Err(Diagnostic::error(
                         t.span,
@@ -1167,9 +1202,8 @@ impl Checker {
                 return Err(Diagnostic::error(g.span, format!("invalid redeclaration of '{}'", g.name)));
             }
             for (c, span) in &g.constraints {
-                if !matches!(c.as_str(), "Equatable" | "Hashable" | "Comparable") {
-                    return Err(Diagnostic::error(*span, format!("cannot find type '{c}' in scope"))
-                        .with_note("generic constraints can be 'Equatable', 'Hashable' or 'Comparable' for now"));
+                if !protocols::BUILTIN_PROTOCOLS.contains(&c.as_str()) && !self.protocols.contains_key(c) {
+                    return Err(Diagnostic::error(*span, format!("cannot find type '{c}' in scope")));
                 }
             }
         }
@@ -1217,12 +1251,7 @@ impl Checker {
                 return Err(Diagnostic::error(span, format!("generic parameter '{}' could not be inferred", g.name)));
             };
             for (c, _) in &g.constraints {
-                let ok = match c.as_str() {
-                    "Equatable" => self.is_equatable(t),
-                    "Hashable" => self.is_hashable(t),
-                    _ => t.is_numeric() || matches!(t, Type::String | Type::Character),
-                };
-                if !ok {
+                if !self.conforms_to(t, c) {
                     return Err(Diagnostic::error(
                         span,
                         format!("global function '{}' requires that '{t}' conform to '{c}'", decl.name),
@@ -1293,7 +1322,7 @@ impl Checker {
         }
         for (g, &t) in generics.iter().zip(&types) {
             for (c, _) in &g.constraints {
-                if !self.conforms(t, c) {
+                if !self.conforms_to(t, c) {
                     return Err(Diagnostic::error(span, format!("type '{t}' does not conform to protocol '{c}'")));
                 }
             }
@@ -1337,6 +1366,12 @@ impl Checker {
 
     /// Registers an instance's stored properties, cases and method signatures.
     fn instance_decls(&mut self, id: StructId, item: Item, inst_name: &str) -> Result<Item> {
+        let template = match &item {
+            Item::Struct(s) => s.name.clone(),
+            Item::Enum(e) => e.name.clone(),
+            _ => unreachable!(),
+        };
+        let template = template.as_str();
         let mut declared = Vec::new();
         Ok(match item {
             Item::Struct(mut s) => {
@@ -1356,6 +1391,7 @@ impl Checker {
                     synthesize_class_inits(&mut s, Vec::new())?;
                 }
                 self.method_sigs(id, &mut s.methods, &mut declared)?;
+                self.check_conformances(id, template, s.name_span)?;
                 Item::Struct(s)
             }
             Item::Enum(mut e) => {
@@ -1369,6 +1405,7 @@ impl Checker {
                 e.generics.clear();
                 self.enum_cases(id, &e)?;
                 self.method_sigs(id, &mut e.methods, &mut declared)?;
+                self.check_conformances(id, template, e.name_span)?;
                 Item::Enum(e)
             }
             _ => unreachable!(),
@@ -1420,15 +1457,6 @@ impl Checker {
         (self.self_ctx, self.static_ctx, self.in_init, self.ret_ty, self.opt_depth) = saved;
         self.scopes.extend(outer);
         r
-    }
-
-    /// Whether `t` satisfies one of the built-in protocols.
-    fn conforms(&self, t: Type, proto: &str) -> bool {
-        match proto {
-            "Equatable" => self.is_equatable(t),
-            "Hashable" => self.is_hashable(t),
-            _ => t.is_numeric() || matches!(t, Type::String | Type::Character),
-        }
     }
 
     /// The instance a call `Name(args)` of generic type `name` creates,
@@ -3331,8 +3359,12 @@ impl Checker {
                 .filter(|((sid, k, _), _)| *sid == id && k == "init")
                 .map(|(_, s)| s.clone())
                 .collect();
+            let base = info.type_args.as_ref().map_or(&info.name, |a| &a.0);
+            let keeps_memberwise = !info.is_class && !self.own_init.contains(base);
             if !inits.is_empty() {
                 self.fill_member_defaults(id, "init", args, &mut labels);
+            }
+            if !inits.is_empty() && !(keeps_memberwise && !inits.iter().any(|s| s.labels == labels)) {
                 let Some(sig) = inits.iter().find(|s| s.labels == labels) else {
                     let mut d = Diagnostic::error(
                         span,

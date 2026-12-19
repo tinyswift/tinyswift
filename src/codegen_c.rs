@@ -157,7 +157,7 @@ pub fn generate(checked: &Checked, module: &str) -> String {
             Item::Func(f) => vec![f],
             Item::Struct(s) => s.methods.iter().collect(),
             Item::Enum(e) => e.methods.iter().collect(),
-            Item::Stmt(_) | Item::TypeAlias { .. } => vec![],
+            Item::Stmt(_) | Item::TypeAlias { .. } | Item::Protocol(_) | Item::Extension(_) => vec![],
         })
         .collect();
     // Local functions become ordinary C functions.

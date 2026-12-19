@@ -36,7 +36,7 @@ pub fn check(checked: &Checked) -> Result<()> {
                     w.expr(&st.init)?;
                 }
             }
-            Item::TypeAlias { .. } => {}
+            Item::TypeAlias { .. } | Item::Protocol(_) | Item::Extension(_) => {}
             Item::Stmt(s) => w.stmt(s)?,
         }
     }
