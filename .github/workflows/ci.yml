@@ -22,9 +22,14 @@ jobs:
         with:
           components: clippy, rustfmt
       - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
       - run: cargo fmt --check
       - run: cargo clippy --all-targets -- -D warnings
       - run: cargo test
+        env:
+          TINYSWIFT_REQUIRE_NODE: 1
       - name: Test with clang
         if: runner.os == 'Linux'
         run: CC=clang cargo test --test compile

@@ -1,0 +1,951 @@
+//! WebAssembly backend: compiles tinyIR straight to a `.wasm` binary that
+//! runs under any WASI runtime (wasmtime, wasmer, Node.js, browsers with a
+//! WASI shim). No external tools are involved.
+//!
+//! * Values: integers of every width are `i64` (narrow ones kept sign- or
+//!   zero-extended), `Bool` is `i32`, `Float`/`Double` are `f32`/`f64`.
+//!   Swift's trapping arithmetic is spelled out with explicit checks.
+//! * Control flow: tinyIR's CFG becomes structured Wasm with the algorithm
+//!   from Norman Ramsey, "Beyond Relooper: Recursive Translation of
+//!   Unstructured Control Flow to Structured Control Flow" (ICFP 2022),
+//!   driven by the dominator tree. Block parameters become locals.
+//! * Functions with several results use Wasm multi-value.
+//! * A small runtime, assembled here, buffers stdout and reports traps on
+//!   stderr before exiting with status 134 (as a crashed process would).
+
+mod encode;
+
+use crate::ast::{BinOp, Type};
+use crate::ir::{self, Const, Op, Terminator, UnaryOp, Value};
+use encode::{Code, Func, Import, ValType, op};
+use std::collections::HashMap;
+
+// ---- memory layout ---------------------------------------------------------
+
+/// `iovec` for `fd_write` at 0, `nwritten` at 8.
+const IOVEC: i32 = 0;
+const NWRITTEN: i32 = 8;
+/// Scratch space for formatting numbers (digits are written backwards).
+const SCRATCH_END: i32 = 64;
+const OUT_BUF: i32 = 1024;
+const OUT_BUF_SIZE: i32 = 4096;
+const DATA_START: u32 = 8192;
+
+// ---- function indices --------------------------------------------------------
+
+const FD_WRITE: u32 = 0;
+const PROC_EXIT: u32 = 1;
+const RT_FLUSH: u32 = 2;
+const RT_WRITE: u32 = 3;
+const RT_WRITE_BYTE: u32 = 4;
+const RT_PRINT_U64: u32 = 5;
+const RT_PRINT_I64: u32 = 6;
+const RT_PRINT_BOOL: u32 = 7;
+const RT_TRAP: u32 = 8;
+const RT_WRAP: u32 = 9;
+const RT_SHL: u32 = 10;
+const RT_SHR: u32 = 11;
+const RT_MUL_S64: u32 = 12;
+const RT_MUL_U64: u32 = 13;
+const RT_START: u32 = 14;
+const FIRST_USER: u32 = 15;
+
+/// The global holding the number of buffered stdout bytes; user globals
+/// follow it.
+const G_OUTPOS: u32 = 0;
+
+const OVERFLOW: &str = "Fatal error: Arithmetic overflow";
+
+/// String constants, laid out in one data segment.
+#[derive(Default)]
+struct Data {
+    bytes: Vec<u8>,
+    offsets: HashMap<String, u32>,
+}
+
+impl Data {
+    fn add(&mut self, s: &str) -> (i32, i32) {
+        let off = *self.offsets.entry(s.to_string()).or_insert_with(|| {
+            let o = DATA_START + self.bytes.len() as u32;
+            self.bytes.extend_from_slice(s.as_bytes());
+            o
+        });
+        (off as i32, s.len() as i32)
+    }
+}
+
+fn valtype(t: Type) -> ValType {
+    match t {
+        Type::Bool => ValType::I32,
+        Type::Float => ValType::F32,
+        Type::Double => ValType::F64,
+        _ => ValType::I64,
+    }
+}
+
+/// Traps with `msg` (a line of text for stderr).
+fn trap(c: &mut Code, data: &mut Data, msg: &str) {
+    let (p, n) = data.add(&format!("{msg}\n"));
+    c.i32(p).i32(n).call(RT_TRAP);
+}
+
+/// Reduces the `i64` on the stack to the width and signedness of an
+/// integer type with `bits` bits.
+fn wrap(c: &mut Code, bits: u32, signed: bool) {
+    if bits >= 64 {
+        return;
+    }
+    if signed {
+        c.i64(64 - bits as i64).op(op::I64_SHL).i64(64 - bits as i64).op(op::I64_SHR_S);
+    } else {
+        c.i64((1i64 << bits) - 1).op(op::I64_AND);
+    }
+}
+
+/// The runtime functions, in index order from `RT_FLUSH`.
+fn runtime(data: &mut Data, main: u32) -> Vec<Func> {
+    use ValType::*;
+    let f = |params: Vec<ValType>, results: Vec<ValType>, locals: Vec<ValType>, code: Code| Func {
+        params,
+        results,
+        locals,
+        code,
+    };
+    let mut fs = Vec::new();
+
+    // flush()
+    let mut c = Code::default();
+    c.global_get(G_OUTPOS).op(op::I32_EQZ).if_().op(op::RETURN).end();
+    c.i32(IOVEC).i32(OUT_BUF).mem(op::I32_STORE, 2, 0);
+    c.i32(IOVEC).global_get(G_OUTPOS).mem(op::I32_STORE, 2, 4);
+    c.i32(1).i32(IOVEC).i32(1).i32(NWRITTEN).call(FD_WRITE).op(op::DROP);
+    c.i32(0).global_set(G_OUTPOS);
+    fs.push(f(vec![], vec![], vec![], c));
+
+    // write(ptr, len)
+    let mut c = Code::default();
+    let (ptr, len, i) = (0, 1, 2);
+    c.block().loop_();
+    c.get(i).get(len).op(op::I32_GE_U).br_if(1);
+    c.global_get(G_OUTPOS).i32(OUT_BUF_SIZE).op(op::I32_GE_U).if_().call(RT_FLUSH).end();
+    c.global_get(G_OUTPOS).i32(OUT_BUF).op(op::I32_ADD);
+    c.get(ptr).get(i).op(op::I32_ADD).mem(op::I32_LOAD8_U, 0, 0);
+    c.mem(op::I32_STORE8, 0, 0);
+    c.global_get(G_OUTPOS).i32(1).op(op::I32_ADD).global_set(G_OUTPOS);
+    c.get(i).i32(1).op(op::I32_ADD).set(i);
+    c.br(0).end().end();
+    fs.push(f(vec![I32, I32], vec![], vec![I32], c));
+
+    // write_byte(b)
+    let mut c = Code::default();
+    c.global_get(G_OUTPOS).i32(OUT_BUF_SIZE).op(op::I32_GE_U).if_().call(RT_FLUSH).end();
+    c.global_get(G_OUTPOS).i32(OUT_BUF).op(op::I32_ADD).get(0).mem(op::I32_STORE8, 0, 0);
+    c.global_get(G_OUTPOS).i32(1).op(op::I32_ADD).global_set(G_OUTPOS);
+    fs.push(f(vec![I32], vec![], vec![], c));
+
+    // print_u64(v)
+    let mut c = Code::default();
+    let (v, pos) = (0, 1);
+    c.i32(SCRATCH_END).set(pos);
+    c.loop_();
+    c.get(pos).i32(1).op(op::I32_SUB).tee(pos);
+    c.get(v).i64(10).op(op::I64_REM_U).op(op::I32_WRAP_I64).i32(48).op(op::I32_ADD);
+    c.mem(op::I32_STORE8, 0, 0);
+    c.get(v).i64(10).op(op::I64_DIV_U).tee(v).op(op::I64_EQZ).op(op::I32_EQZ).br_if(0);
+    c.end();
+    c.get(pos).i32(SCRATCH_END).get(pos).op(op::I32_SUB).call(RT_WRITE);
+    fs.push(f(vec![I64], vec![], vec![I32], c));
+
+    // print_i64(v)
+    let mut c = Code::default();
+    c.get(0).i64(0).op(op::I64_LT_S).if_();
+    c.i32(b'-' as i32).call(RT_WRITE_BYTE).i64(0).get(0).op(op::I64_SUB).set(0);
+    c.end();
+    c.get(0).call(RT_PRINT_U64);
+    fs.push(f(vec![I64], vec![], vec![], c));
+
+    // print_bool(b)
+    let mut c = Code::default();
+    let (t, tn) = data.add("true");
+    let (fa, fan) = data.add("false");
+    c.get(0).if_().i32(t).i32(tn).call(RT_WRITE).else_().i32(fa).i32(fan).call(RT_WRITE).end();
+    fs.push(f(vec![I32], vec![], vec![], c));
+
+    // trap(ptr, len): flush stdout, report on stderr, exit 134.
+    let mut c = Code::default();
+    c.call(RT_FLUSH);
+    c.i32(IOVEC).get(0).mem(op::I32_STORE, 2, 0);
+    c.i32(IOVEC).get(1).mem(op::I32_STORE, 2, 4);
+    c.i32(2).i32(IOVEC).i32(1).i32(NWRITTEN).call(FD_WRITE).op(op::DROP);
+    c.i32(134).call(PROC_EXIT).op(op::UNREACHABLE);
+    fs.push(f(vec![I32, I32], vec![], vec![], c));
+
+    // wrap(v, bits, signed) -> i64
+    let mut c = Code::default();
+    let (v, bits, signed) = (0, 1, 2);
+    c.get(bits).i64(64).op(op::I64_GE_U).if_().get(v).op(op::RETURN).end();
+    c.get(signed).if_value(I64);
+    c.get(v).i64(64).get(bits).op(op::I64_SUB).op(op::I64_SHL);
+    c.i64(64).get(bits).op(op::I64_SUB).op(op::I64_SHR_S);
+    c.else_();
+    c.get(v).i64(1).get(bits).op(op::I64_SHL).i64(1).op(op::I64_SUB).op(op::I64_AND);
+    c.end();
+    fs.push(f(vec![I64, I64, I32], vec![I64], vec![], c));
+
+    // Smart shifts: a negative amount shifts the other way, and amounts
+    // past the width give 0 (or -1 for a negative value shifted right).
+    let (a, n, bits, signed) = (0, 1, 2, 3);
+    let shr_by = |c: &mut Code, amount: &dyn Fn(&mut Code)| {
+        c.get(signed).if_value(I64);
+        c.get(a);
+        amount(c);
+        c.op(op::I64_SHR_S).else_().get(a);
+        amount(c);
+        c.op(op::I64_SHR_U).end();
+    };
+    let fill = |c: &mut Code| {
+        c.get(signed).if_value(I64).get(a).i64(63).op(op::I64_SHR_S).else_().i64(0).end();
+    };
+    // shl(a, n, bits, signed) -> i64
+    let mut c = Code::default();
+    c.get(n).get(bits).op(op::I64_GE_S).if_().i64(0).op(op::RETURN).end();
+    c.get(n).i64(0).op(op::I64_LT_S).if_();
+    c.get(n).i64(0).get(bits).op(op::I64_SUB).op(op::I64_LE_S).if_();
+    fill(&mut c);
+    c.op(op::RETURN).end();
+    shr_by(&mut c, &|c: &mut Code| {
+        c.i64(0).get(n).op(op::I64_SUB);
+    });
+    c.op(op::RETURN).end();
+    c.get(a).get(n).op(op::I64_SHL).get(bits).get(signed).call(RT_WRAP);
+    fs.push(f(vec![I64, I64, I64, I32], vec![I64], vec![], c));
+    // shr(a, n, bits, signed) -> i64
+    let mut c = Code::default();
+    c.get(n).get(bits).op(op::I64_GE_S).if_();
+    fill(&mut c);
+    c.op(op::RETURN).end();
+    c.get(n).i64(0).op(op::I64_LT_S).if_();
+    c.get(n).i64(0).get(bits).op(op::I64_SUB).op(op::I64_LE_S).if_().i64(0).op(op::RETURN).end();
+    c.get(a).i64(0).get(n).op(op::I64_SUB).op(op::I64_SHL).get(bits).get(signed).call(RT_WRAP);
+    c.op(op::RETURN).end();
+    shr_by(&mut c, &|c: &mut Code| {
+        c.get(n);
+    });
+    fs.push(f(vec![I64, I64, I64, I32], vec![I64], vec![], c));
+
+    // mul_s64(a, b) -> i64, trapping on overflow
+    let mut c = Code::default();
+    let (a, b, r) = (0, 1, 2);
+    c.get(a).get(b).op(op::I64_MUL).set(r);
+    c.get(a).i64(-1).op(op::I64_EQ).if_();
+    c.get(b).i64(i64::MIN).op(op::I64_EQ).if_();
+    trap(&mut c, data, OVERFLOW);
+    c.end();
+    c.else_();
+    c.get(a).op(op::I64_EQZ).op(op::I32_EQZ).if_();
+    c.get(r).get(a).op(op::I64_DIV_S).get(b).op(op::I64_NE).if_();
+    trap(&mut c, data, OVERFLOW);
+    c.end().end().end();
+    c.get(r);
+    fs.push(f(vec![I64, I64], vec![I64], vec![I64], c));
+
+    // mul_u64(a, b) -> i64
+    let mut c = Code::default();
+    c.get(a).get(b).op(op::I64_MUL).set(r);
+    c.get(a).op(op::I64_EQZ).op(op::I32_EQZ).if_();
+    c.get(r).get(a).op(op::I64_DIV_U).get(b).op(op::I64_NE).if_();
+    trap(&mut c, data, OVERFLOW);
+    c.end().end();
+    c.get(r);
+    fs.push(f(vec![I64, I64], vec![I64], vec![I64], c));
+
+    // _start
+    let mut c = Code::default();
+    c.call(main).call(RT_FLUSH);
+    fs.push(f(vec![], vec![], vec![], c));
+    fs
+}
+
+/// Compiles a tinyIR module to a WebAssembly binary. Fails with a
+/// description of the first construct the backend cannot handle yet.
+pub fn compile(m: &ir::Module) -> Result<Vec<u8>, String> {
+    let mut data = Data::default();
+    let index: HashMap<&str, u32> =
+        m.funcs.iter().enumerate().map(|(i, f)| (f.name.as_str(), FIRST_USER + i as u32)).collect();
+    let globals: HashMap<&str, u32> =
+        m.globals.iter().enumerate().map(|(i, (g, _))| (g.as_str(), G_OUTPOS + 1 + i as u32)).collect();
+    let main = *index.get("main").ok_or("no main function")?;
+    let mut module = encode::Module {
+        imports: vec![
+            Import {
+                module: "wasi_snapshot_preview1".into(),
+                name: "fd_write".into(),
+                params: vec![ValType::I32; 4],
+                results: vec![ValType::I32],
+            },
+            Import {
+                module: "wasi_snapshot_preview1".into(),
+                name: "proc_exit".into(),
+                params: vec![ValType::I32],
+                results: vec![],
+            },
+        ],
+        funcs: runtime(&mut data, main),
+        globals: std::iter::once(ValType::I32).chain(m.globals.iter().map(|g| valtype(g.1))).collect(),
+        pages: 1,
+        data: Vec::new(),
+        exports: vec![("_start".into(), RT_START)],
+    };
+    for f in &m.funcs {
+        let g = FnGen::new(f, &index, &globals, &mut data);
+        module.funcs.push(g.run()?);
+    }
+    let end = DATA_START as usize + data.bytes.len();
+    module.pages = end.div_ceil(65536) as u32;
+    module.data.push((DATA_START, data.bytes));
+    Ok(module.encode())
+}
+
+/// An enclosing Wasm construct, for computing branch depths.
+#[derive(Clone, Copy, PartialEq)]
+enum Frame {
+    If,
+    /// A `block` whose end leads to this IR block.
+    BlockFollowedBy(usize),
+    /// A `loop` headed by this IR block.
+    LoopHeadedBy(usize),
+}
+
+struct FnGen<'a> {
+    f: &'a ir::Function,
+    index: &'a HashMap<&'a str, u32>,
+    globals: &'a HashMap<&'a str, u32>,
+    data: &'a mut Data,
+    code: Code,
+    types: Vec<Type>,
+    local: Vec<u32>,
+    locals: Vec<ValType>,
+    /// Scratch locals.
+    s64: [u32; 2],
+    sf64: u32,
+    rpo: Vec<usize>,
+    children: Vec<Vec<usize>>,
+    merge: Vec<bool>,
+    loop_header: Vec<bool>,
+    frames: Vec<Frame>,
+}
+
+impl<'a> FnGen<'a> {
+    fn new(
+        f: &'a ir::Function,
+        index: &'a HashMap<&'a str, u32>,
+        globals: &'a HashMap<&'a str, u32>,
+        data: &'a mut Data,
+    ) -> Self {
+        let n = f.next_value as usize;
+        let mut types = vec![Type::Void; n];
+        for b in &f.blocks {
+            for (v, t) in &b.params {
+                types[v.0 as usize] = *t;
+            }
+            for i in &b.insts {
+                for (v, t) in &i.results {
+                    types[v.0 as usize] = *t;
+                }
+            }
+        }
+        let mut local = vec![u32::MAX; n];
+        for (i, (v, _)) in f.blocks[0].params.iter().enumerate() {
+            local[v.0 as usize] = i as u32;
+        }
+        let mut locals = Vec::new();
+        let base = f.params.len() as u32;
+        // Group locals by type so the encoding stays compact.
+        for vt in [ValType::I32, ValType::I64, ValType::F32, ValType::F64] {
+            for v in 0..n {
+                if local[v] == u32::MAX && types[v] != Type::Void && valtype(types[v]) == vt {
+                    local[v] = base + locals.len() as u32;
+                    locals.push(vt);
+                }
+            }
+        }
+        let s64 = [base + locals.len() as u32, base + locals.len() as u32 + 1];
+        locals.extend([ValType::I64, ValType::I64]);
+        let sf64 = base + locals.len() as u32;
+        locals.push(ValType::F64);
+        FnGen {
+            f,
+            index,
+            globals,
+            data,
+            code: Code::default(),
+            types,
+            local,
+            locals,
+            s64,
+            sf64,
+            rpo: Vec::new(),
+            children: Vec::new(),
+            merge: Vec::new(),
+            loop_header: Vec::new(),
+            frames: Vec::new(),
+        }
+    }
+
+    fn run(mut self) -> Result<Func, String> {
+        self.analyze();
+        self.tree(0)?;
+        self.code.op(op::UNREACHABLE);
+        Ok(Func {
+            params: self.f.params.iter().map(|t| valtype(*t)).collect(),
+            results: self.f.ret.iter().map(|t| valtype(*t)).collect(),
+            locals: self.locals,
+            code: self.code,
+        })
+    }
+
+    fn succs(&self, b: usize) -> Vec<usize> {
+        self.f.blocks[b].term.targets().iter().map(|t| t.block.0 as usize).collect()
+    }
+
+    /// Reverse postorder numbers, dominator tree, loop headers and merge
+    /// nodes (blocks with two or more forward edges into them).
+    fn analyze(&mut self) {
+        let nb = self.f.blocks.len();
+        let mut post = Vec::new();
+        let mut seen = vec![false; nb];
+        let mut stack = vec![(0usize, 0usize)];
+        seen[0] = true;
+        while let Some((b, i)) = stack.pop() {
+            let s = self.succs(b);
+            if i < s.len() {
+                stack.push((b, i + 1));
+                if !seen[s[i]] {
+                    seen[s[i]] = true;
+                    stack.push((s[i], 0));
+                }
+            } else {
+                post.push(b);
+            }
+        }
+        let order: Vec<usize> = post.into_iter().rev().collect();
+        let mut rpo = vec![usize::MAX; nb];
+        for (i, b) in order.iter().enumerate() {
+            rpo[*b] = i;
+        }
+        let mut preds = vec![Vec::new(); nb];
+        for &b in &order {
+            for s in self.succs(b) {
+                preds[s].push(b);
+            }
+        }
+        // Cooper, Harvey and Kennedy's iterative dominator algorithm.
+        let mut idom = vec![usize::MAX; nb];
+        idom[0] = 0;
+        let mut changed = true;
+        while changed {
+            changed = false;
+            for &b in order.iter().skip(1) {
+                let mut new = usize::MAX;
+                for &p in &preds[b] {
+                    if idom[p] == usize::MAX {
+                        continue;
+                    }
+                    new = if new == usize::MAX {
+                        p
+                    } else {
+                        let (mut x, mut y) = (p, new);
+                        while x != y {
+                            while rpo[x] > rpo[y] {
+                                x = idom[x];
+                            }
+                            while rpo[y] > rpo[x] {
+                                y = idom[y];
+                            }
+                        }
+                        x
+                    };
+                }
+                if idom[b] != new {
+                    idom[b] = new;
+                    changed = true;
+                }
+            }
+        }
+        let mut children = vec![Vec::new(); nb];
+        for &b in order.iter().skip(1) {
+            children[idom[b]].push(b);
+        }
+        let mut forward_in = vec![0; nb];
+        let mut loop_header = vec![false; nb];
+        for &b in &order {
+            for s in self.succs(b) {
+                if rpo[s] > rpo[b] {
+                    forward_in[s] += 1;
+                } else {
+                    loop_header[s] = true;
+                }
+            }
+        }
+        self.rpo = rpo;
+        self.children = children;
+        self.merge = forward_in.iter().map(|n| *n >= 2).collect();
+        self.loop_header = loop_header;
+    }
+
+    fn tree(&mut self, b: usize) -> Result<(), String> {
+        let mut merges: Vec<usize> = self.children[b].iter().copied().filter(|c| self.merge[*c]).collect();
+        merges.sort_by_key(|c| std::cmp::Reverse(self.rpo[*c]));
+        if self.loop_header[b] {
+            self.code.loop_();
+            self.frames.push(Frame::LoopHeadedBy(b));
+            self.within(b, &merges)?;
+            self.frames.pop();
+            self.code.end();
+        } else {
+            self.within(b, &merges)?;
+        }
+        Ok(())
+    }
+
+    fn within(&mut self, b: usize, merges: &[usize]) -> Result<(), String> {
+        match merges.split_first() {
+            None => {
+                for i in 0..self.f.blocks[b].insts.len() {
+                    self.inst(&self.f.blocks[b].insts[i])?;
+                }
+                self.terminator(b)
+            }
+            Some((&y, rest)) => {
+                self.code.block();
+                self.frames.push(Frame::BlockFollowedBy(y));
+                self.within(b, rest)?;
+                self.frames.pop();
+                self.code.end();
+                self.tree(y)
+            }
+        }
+    }
+
+    fn depth(&self, f: Frame) -> u32 {
+        let pos = self.frames.iter().rposition(|x| *x == f).expect("branch target in scope");
+        (self.frames.len() - 1 - pos) as u32
+    }
+
+    fn branch_to(&mut self, from: usize, t: &ir::Target) -> Result<(), String> {
+        let to = t.block.0 as usize;
+        // Parallel copy into the target's parameters.
+        for a in &t.args {
+            self.code.get(self.local[a.0 as usize]);
+        }
+        for (p, _) in self.f.blocks[to].params.iter().rev() {
+            self.code.set(self.local[p.0 as usize]);
+        }
+        if self.rpo[to] <= self.rpo[from] {
+            let d = self.depth(Frame::LoopHeadedBy(to));
+            self.code.br(d);
+        } else if self.merge[to] {
+            let d = self.depth(Frame::BlockFollowedBy(to));
+            self.code.br(d);
+        } else {
+            self.tree(to)?;
+        }
+        Ok(())
+    }
+
+    fn terminator(&mut self, b: usize) -> Result<(), String> {
+        match &self.f.blocks[b].term {
+            Terminator::Jump(t) => self.branch_to(b, t)?,
+            Terminator::Branch(c, yes, no) => {
+                self.code.get(self.local[c.0 as usize]).if_();
+                self.frames.push(Frame::If);
+                self.branch_to(b, yes)?;
+                self.code.else_();
+                self.branch_to(b, no)?;
+                self.frames.pop();
+                self.code.end();
+            }
+            Terminator::Return(vals) => {
+                for v in vals {
+                    self.code.get(self.local[v.0 as usize]);
+                }
+                self.code.op(op::RETURN);
+            }
+            Terminator::Trap(msg) => {
+                trap(&mut self.code, self.data, msg);
+                self.code.op(op::UNREACHABLE);
+            }
+            Terminator::Unreachable => {
+                self.code.op(op::UNREACHABLE);
+            }
+        }
+        Ok(())
+    }
+
+    fn get(&mut self, v: Value) -> &mut Code {
+        let l = self.local[v.0 as usize];
+        self.code.get(l)
+    }
+
+    fn ty(&self, v: Value) -> Type {
+        self.types[v.0 as usize]
+    }
+
+    fn trap(&mut self, msg: &str) {
+        trap(&mut self.code, self.data, msg);
+    }
+
+    fn inst(&mut self, inst: &ir::Inst) -> Result<(), String> {
+        let ty = inst.results.first().map_or(Type::Void, |r| r.1);
+        match &inst.op {
+            Op::Const(c) => match (c, valtype(ty)) {
+                (Const::Int(i), _) => {
+                    self.code.i64(*i as i64);
+                }
+                (Const::Bool(b), _) => {
+                    self.code.i32(*b as i32);
+                }
+                (Const::Float(x), ValType::F32) => {
+                    self.code.f32(*x as f32);
+                }
+                (Const::Float(x), _) => {
+                    self.code.f64(*x);
+                }
+            },
+            Op::Binary(bop, a, b) => self.binary(*bop, *a, *b)?,
+            Op::Unary(u, a) => self.unary(*u, *a, ty),
+            Op::Convert(a) => self.convert(*a, ty),
+            Op::Truncate(a) => {
+                let (bits, signed) = ty.int_info().unwrap();
+                self.get(*a);
+                wrap(&mut self.code, bits, signed);
+            }
+            Op::Call(name, args) => {
+                for a in args {
+                    self.get(*a);
+                }
+                let idx = *self.index.get(name.as_str()).ok_or_else(|| format!("unknown function {name}"))?;
+                self.code.call(idx);
+                for (r, _) in inst.results.iter().rev() {
+                    self.code.set(self.local[r.0 as usize]);
+                }
+                return Ok(());
+            }
+            Op::LoadGlobal(g) => {
+                let gi = self.globals[g.as_str()];
+                self.code.global_get(gi);
+            }
+            Op::StoreGlobal(g, v) => {
+                let gi = self.globals[g.as_str()];
+                self.get(*v).global_set(gi);
+            }
+            Op::Print(v) => {
+                let t = self.ty(*v);
+                let f = match t {
+                    Type::Bool => RT_PRINT_BOOL,
+                    _ if t.is_float() => return Err("printing floating-point values".into()),
+                    _ if t.int_info().unwrap().1 => RT_PRINT_I64,
+                    _ => RT_PRINT_U64,
+                };
+                self.get(*v).call(f);
+            }
+            Op::PrintStr(s) => {
+                if !s.is_empty() {
+                    let (p, n) = self.data.add(s);
+                    self.code.i32(p).i32(n).call(RT_WRITE);
+                }
+            }
+            Op::Check(c, msg) => {
+                self.get(*c).op(op::I32_EQZ).if_();
+                self.trap(msg);
+                self.code.end();
+            }
+        }
+        if let Some(r) = inst.result() {
+            self.code.set(self.local[r.0 as usize]);
+        }
+        Ok(())
+    }
+
+    /// Traps with `msg` when the `i32` on the stack is true.
+    fn trap_if(&mut self, msg: &str) {
+        self.code.if_();
+        self.trap(msg);
+        self.code.end();
+    }
+
+    /// Checks that scratch local `r` fits an integer type of `bits` bits.
+    fn check_range(&mut self, r: u32, bits: u32, signed: bool) {
+        if bits >= 64 {
+            return;
+        }
+        if signed {
+            let (lo, hi) = (-(1i64 << (bits - 1)), (1i64 << (bits - 1)) - 1);
+            self.code.get(r).i64(lo).op(op::I64_LT_S).get(r).i64(hi).op(op::I64_GT_S).op(op::I32_OR);
+        } else {
+            self.code.get(r).i64((1i64 << bits) - 1).op(op::I64_GT_U);
+        }
+        self.trap_if(OVERFLOW);
+    }
+
+    /// Trapping `+`, `-` or `*` of locals `a` and `b`, leaving the result
+    /// on the stack.
+    fn arith(&mut self, bop: BinOp, a: u32, b: u32, bits: u32, signed: bool) {
+        let r = self.s64[0];
+        let c = &mut self.code;
+        if bop == BinOp::Mul && bits >= 64 {
+            c.get(a).get(b).call(if signed { RT_MUL_S64 } else { RT_MUL_U64 });
+            return;
+        }
+        let o = match bop {
+            BinOp::Add => op::I64_ADD,
+            BinOp::Sub => op::I64_SUB,
+            _ => op::I64_MUL,
+        };
+        c.get(a).get(b).op(o).set(r);
+        if bits < 64 {
+            self.check_range(r, bits, signed);
+        } else {
+            match (bop, signed) {
+                // Overflow when both operands' signs differ from the result's.
+                (BinOp::Add, true) => {
+                    c.get(a).get(r).op(op::I64_XOR).get(b).get(r).op(op::I64_XOR).op(op::I64_AND);
+                    c.i64(0).op(op::I64_LT_S);
+                }
+                (BinOp::Sub, true) => {
+                    c.get(a).get(b).op(op::I64_XOR).get(a).get(r).op(op::I64_XOR).op(op::I64_AND);
+                    c.i64(0).op(op::I64_LT_S);
+                }
+                (BinOp::Add, false) => {
+                    c.get(r).get(a).op(op::I64_LT_U);
+                }
+                _ => {
+                    c.get(a).get(b).op(op::I64_LT_U);
+                }
+            }
+            self.trap_if(OVERFLOW);
+        }
+        self.code.get(r);
+    }
+
+    fn binary(&mut self, bop: BinOp, a: Value, b: Value) -> Result<(), String> {
+        let t = self.ty(a);
+        let (la, lb) = (self.local[a.0 as usize], self.local[b.0 as usize]);
+        if t == Type::Bool {
+            let o = match bop {
+                BinOp::Eq => op::I32_EQ,
+                BinOp::Ne => op::I32_NE,
+                BinOp::And => op::I32_AND,
+                BinOp::Or => op::I32_OR,
+                _ => return Err(format!("Bool operation {bop:?}")),
+            };
+            self.code.get(la).get(lb).op(o);
+            return Ok(());
+        }
+        if t.is_float() {
+            let (arith, cmp) = if t == Type::Float { (op::F32_ADD, op::F32_EQ) } else { (op::F64_ADD, op::F64_EQ) };
+            let o = match bop {
+                BinOp::Add => arith,
+                BinOp::Sub => arith + op::FSUB,
+                BinOp::Mul => arith + op::FMUL,
+                BinOp::Div => arith + op::FDIV,
+                BinOp::Eq => cmp,
+                BinOp::Ne => cmp + op::FNE,
+                BinOp::Lt => cmp + op::FLT,
+                BinOp::Gt => cmp + op::FGT,
+                BinOp::Le => cmp + op::FLE,
+                BinOp::Ge => cmp + op::FGE,
+                _ => return Err(format!("floating-point operation {bop:?}")),
+            };
+            self.code.get(la).get(lb).op(o);
+            return Ok(());
+        }
+        let (bits, signed) = t.int_info().ok_or_else(|| format!("operands of type {t}"))?;
+        let min = if signed { -(1i128 << (bits - 1)) as i64 } else { 0 };
+        let c = &mut self.code;
+        match bop {
+            BinOp::Add | BinOp::Sub | BinOp::Mul => self.arith(bop, la, lb, bits, signed),
+            BinOp::Div | BinOp::Rem => {
+                let rem = bop == BinOp::Rem;
+                c.get(lb).op(op::I64_EQZ);
+                self.trap_if(if rem {
+                    "Fatal error: Division by zero in remainder operation"
+                } else {
+                    "Fatal error: Division by zero"
+                });
+                if signed {
+                    self.code.get(la).i64(min).op(op::I64_EQ).get(lb).i64(-1).op(op::I64_EQ).op(op::I32_AND);
+                    self.trap_if(if rem {
+                        "Fatal error: Division results in an overflow in remainder operation"
+                    } else {
+                        "Fatal error: Division results in an overflow"
+                    });
+                }
+                let o = match (rem, signed) {
+                    (false, true) => op::I64_DIV_S,
+                    (false, false) => op::I64_DIV_U,
+                    (true, true) => op::I64_REM_S,
+                    (true, false) => op::I64_REM_U,
+                };
+                self.code.get(la).get(lb).op(o);
+            }
+            BinOp::WAdd | BinOp::WSub | BinOp::WMul => {
+                let o = match bop {
+                    BinOp::WAdd => op::I64_ADD,
+                    BinOp::WSub => op::I64_SUB,
+                    _ => op::I64_MUL,
+                };
+                c.get(la).get(lb).op(o);
+                wrap(c, bits, signed);
+            }
+            BinOp::BitAnd => {
+                c.get(la).get(lb).op(op::I64_AND);
+            }
+            BinOp::BitOr => {
+                c.get(la).get(lb).op(op::I64_OR);
+            }
+            BinOp::BitXor => {
+                c.get(la).get(lb).op(op::I64_XOR);
+            }
+            BinOp::Shl | BinOp::Shr => {
+                let f = if bop == BinOp::Shl { RT_SHL } else { RT_SHR };
+                c.get(la).get(lb).i64(bits as i64).i32(signed as i32).call(f);
+            }
+            BinOp::MShl => {
+                c.get(la).get(lb).i64(bits as i64 - 1).op(op::I64_AND).op(op::I64_SHL);
+                wrap(c, bits, signed);
+            }
+            BinOp::MShr => {
+                let o = if signed { op::I64_SHR_S } else { op::I64_SHR_U };
+                c.get(la).get(lb).i64(bits as i64 - 1).op(op::I64_AND).op(o);
+            }
+            BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => {
+                let o = match (bop, signed) {
+                    (BinOp::Eq, _) => op::I64_EQ,
+                    (BinOp::Ne, _) => op::I64_NE,
+                    (BinOp::Lt, true) => op::I64_LT_S,
+                    (BinOp::Lt, false) => op::I64_LT_U,
+                    (BinOp::Le, true) => op::I64_LE_S,
+                    (BinOp::Le, false) => op::I64_LE_U,
+                    (BinOp::Gt, true) => op::I64_GT_S,
+                    (BinOp::Gt, false) => op::I64_GT_U,
+                    (BinOp::Ge, true) => op::I64_GE_S,
+                    _ => op::I64_GE_U,
+                };
+                c.get(la).get(lb).op(o);
+            }
+            _ => return Err(format!("integer operation {bop:?}")),
+        }
+        Ok(())
+    }
+
+    fn unary(&mut self, u: UnaryOp, a: Value, ty: Type) {
+        let la = self.local[a.0 as usize];
+        match u {
+            UnaryOp::Not => {
+                self.code.get(la).op(op::I32_EQZ);
+            }
+            UnaryOp::Neg if ty == Type::Float => {
+                self.code.get(la).op(op::F32_NEG);
+            }
+            UnaryOp::Neg if ty == Type::Double => {
+                self.code.get(la).op(op::F64_NEG);
+            }
+            UnaryOp::Neg => {
+                let (bits, signed) = ty.int_info().unwrap();
+                let zero = self.s64[1];
+                self.code.i64(0).set(zero);
+                self.arith(BinOp::Sub, zero, la, bits, signed);
+            }
+            UnaryOp::BitNot => {
+                let (bits, signed) = ty.int_info().unwrap();
+                self.code.get(la).i64(-1).op(op::I64_XOR);
+                wrap(&mut self.code, bits, signed);
+            }
+        }
+    }
+
+    fn convert(&mut self, a: Value, to: Type) {
+        let from = self.ty(a);
+        let la = self.local[a.0 as usize];
+        if to.is_float() {
+            let c = &mut self.code;
+            c.get(la);
+            match (from, to) {
+                (Type::Float, Type::Double) => {
+                    c.op(op::F64_PROMOTE_F32);
+                }
+                (Type::Double, Type::Float) => {
+                    c.op(op::F32_DEMOTE_F64);
+                }
+                (f, t) if f == t => {}
+                (f, t) => {
+                    let signed = f.int_info().unwrap().1;
+                    c.op(match (t, signed) {
+                        (Type::Float, true) => op::F32_CONVERT_I64_S,
+                        (Type::Float, false) => op::F32_CONVERT_I64_U,
+                        (_, true) => op::F64_CONVERT_I64_S,
+                        (_, false) => op::F64_CONVERT_I64_U,
+                    });
+                }
+            }
+            return;
+        }
+        let (bits, signed) = to.int_info().unwrap();
+        if from.is_float() {
+            let x = self.sf64;
+            let why = |w: &str| format!("Fatal error: {from} value cannot be converted to {to} because {w}");
+            self.code.get(la);
+            if from == Type::Float {
+                self.code.op(op::F64_PROMOTE_F32);
+            }
+            self.code.set(x);
+            self.code.get(x).get(x).op(op::F64_NE).get(x).op(op::F64_ABS).f64(f64::INFINITY).op(op::F64_EQ);
+            self.code.op(op::I32_OR);
+            self.trap_if(&why("it is either infinite or NaN"));
+            self.code.get(x).op(op::F64_TRUNC).set(x);
+            let low = if signed { -(2f64.powi(bits as i32 - 1)) } else { 0.0 };
+            self.code.get(x).f64(low).op(op::F64_LT);
+            self.trap_if(&why("the result would be less than the minimum"));
+            let high = 2f64.powi(if signed { bits as i32 - 1 } else { bits as i32 });
+            self.code.get(x).f64(high).op(op::F64_GE);
+            self.trap_if(&why("the result would be greater than the maximum"));
+            self.code.get(x).op(if signed { op::I64_TRUNC_F64_S } else { op::I64_TRUNC_F64_U });
+            return;
+        }
+        let (fbits, fsigned) = from.int_info().unwrap();
+        let max = if bits >= 64 {
+            if signed { i64::MAX } else { -1 }
+        } else if signed {
+            (1i64 << (bits - 1)) - 1
+        } else {
+            (1i64 << bits) - 1
+        };
+        let bits_msg = "Fatal error: Not enough bits to represent the passed value";
+        match (fsigned, signed) {
+            (true, false) => {
+                self.code.get(la).i64(0).op(op::I64_LT_S);
+                self.trap_if("Fatal error: Negative value is not representable");
+                if bits < fbits {
+                    self.code.get(la).i64(max).op(op::I64_GT_U);
+                    self.trap_if(bits_msg);
+                }
+            }
+            (true, true) if bits < fbits => {
+                let min = -(1i64 << (bits - 1));
+                self.code.get(la).i64(min).op(op::I64_LT_S).get(la).i64(max).op(op::I64_GT_S).op(op::I32_OR);
+                self.trap_if(bits_msg);
+            }
+            (false, true) if bits <= fbits => {
+                self.code.get(la).i64(max).op(op::I64_GT_U);
+                self.trap_if(bits_msg);
+            }
+            (false, false) if bits < fbits => {
+                self.code.get(la).i64(max).op(op::I64_GT_U);
+                self.trap_if(bits_msg);
+            }
+            _ => {}
+        }
+        self.code.get(la);
+    }
+}

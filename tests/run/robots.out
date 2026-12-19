@@ -1,0 +1,8 @@
+Position(x: 2, y: 3) east 5
+Position(x: 3, y: 4) north 7
+Position(x: 10, y: -2) true east
+1 true
+10 -5 true true
+Position(x: 25, y: 20) 45 east
+4 (-8, 144, 4611686018427387904, -1, 0) -2147483648 0
+2882231356 312346097
