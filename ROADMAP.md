@@ -245,7 +245,15 @@ Status: ✅ done · 🚧 in progress · ⏳ planned
   every program inside the IR's subset and diffs against the C backend.
   The subset is the scalar core: integers, floats, `Bool`, functions,
   globals, loops, labeled jumps, traps and `print`.
-* tinyIR, next: structs, enums, tuples, optionals, strings and arrays, with
+* ✅ tinyIR value types: structs, tuples, enums (with payloads and integer
+  raw values) and optionals of scalars are split into scalar SSA values
+  (scalar replacement of aggregates), so they never touch memory.
+  Functions return several values; `inout` parameters and `mutating`
+  methods use Swift's copy-in/copy-out model, returning final values to
+  the caller. Also `switch` with patterns and guards, `if let`/`while
+  let`/`guard let`, optional chaining, `??`, `!`, `defer`, synthesized
+  and user `==`, and Swift's `print` formatting of nested values.
+* tinyIR, next: strings, arrays and classes (heap values), with
   explicit retain/release so ARC optimization (retain/release elimination)
   and inlining can run on it.
 

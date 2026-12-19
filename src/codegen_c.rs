@@ -553,7 +553,7 @@ fn print_call(t: Type, nested: bool, v: &str) -> String {
 
 /// A type's name as Swift writes it with module qualifiers, such as
 /// `main.Pair<Swift.Int, Swift.String>`.
-fn qualified_name(checked: &Checked, module: &str, t: Type) -> String {
+pub(crate) fn qualified_name(checked: &Checked, module: &str, t: Type) -> String {
     let q = |t: Type| qualified_name(checked, module, t);
     match t {
         Type::Struct(id) | Type::Enum(id) | Type::Class(id) => {
@@ -1610,34 +1610,41 @@ impl<'a> Gen<'a> {
                 _ => values.push(&a.value),
             }
         }
+        // Swift evaluates every argument (and builds interpolated strings)
+        // before printing anything.
+        let mut parts: Vec<PrintPart> = Vec::new();
         for (i, v) in values.iter().enumerate() {
             if i > 0 {
-                self.line(&format!("{sep};"));
+                parts.push(PrintPart::Raw(format!("{sep};")));
             }
-            self.print_value(v);
+            flatten_print(v, &mut parts);
         }
-        self.line(&format!("{term};"));
-    }
-
-    fn print_value(&mut self, e: &Expr) {
-        if let ExprKind::Str(parts) = &e.kind {
-            for p in parts {
-                match p {
-                    InterpPart::Lit(s) => {
-                        let l = self.str_lit(s);
-                        self.line(&format!("ts_print_str({l});"));
-                    }
-                    InterpPart::Expr(x) => self.print_value(x),
+        let exprs = parts.iter().filter(|p| matches!(p, PrintPart::Value(_))).count();
+        let hoist = exprs > 1 && parts.iter().any(|p| matches!(p, PrintPart::Value(e) if contains_call(e)));
+        let mut lines = Vec::new();
+        for p in parts {
+            match p {
+                PrintPart::Raw(l) => lines.push(l),
+                PrintPart::Lit(s) => {
+                    let l = self.str_lit(&s);
+                    lines.push(format!("ts_print_str({l});"));
+                }
+                PrintPart::Value(e) => {
+                    let v = self.expr(e);
+                    let v = if hoist { self.hoist(e.ty, v) } else { v };
+                    lines.push(format!("{};", print_call(e.ty, false, &v)));
                 }
             }
-            return;
+            if !hoist {
+                for l in lines.drain(..) {
+                    self.line(&l);
+                }
+            }
         }
-        if let ExprKind::Paren(inner) = &e.kind {
-            return self.print_value(inner);
+        for l in lines {
+            self.line(&l);
         }
-        let v = self.expr(e);
-        let call = print_call(e.ty, false, &v);
-        self.line(&format!("{call};"));
+        self.line(&format!("{term};"));
     }
 
     /// Returns a C expression. Calls are hoisted into temporaries where
@@ -3291,6 +3298,31 @@ impl<'a> Gen<'a> {
             }
             other => unreachable!("unknown builtin {other}"),
         }
+    }
+}
+
+/// A piece of a `print` call's output.
+enum PrintPart<'e> {
+    /// A C statement printing a separator.
+    Raw(String),
+    Lit(String),
+    Value(&'e Expr),
+}
+
+/// Splits a printed value into literal text and values, looking through
+/// string interpolation.
+fn flatten_print<'e>(e: &'e Expr, out: &mut Vec<PrintPart<'e>>) {
+    match &e.kind {
+        ExprKind::Str(parts) => {
+            for p in parts {
+                match p {
+                    InterpPart::Lit(s) => out.push(PrintPart::Lit(s.clone())),
+                    InterpPart::Expr(x) => flatten_print(x, out),
+                }
+            }
+        }
+        ExprKind::Paren(inner) => flatten_print(inner, out),
+        _ => out.push(PrintPart::Value(e)),
     }
 }
 

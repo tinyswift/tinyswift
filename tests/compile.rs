@@ -100,7 +100,7 @@ fn ir_tests() {
             failures.push(format!("{name}: stdout mismatch\n--- expected\n{expected}--- actual\n{stdout}"));
         }
     }
-    assert!(covered >= 7, "only {covered} run tests are inside the tinyIR subset");
+    assert!(covered >= 11, "only {covered} run tests are inside the tinyIR subset");
     assert!(failures.is_empty(), "\n{}", failures.join("\n\n"));
 }
 

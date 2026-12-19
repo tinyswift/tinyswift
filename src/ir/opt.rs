@@ -30,8 +30,8 @@ fn types(f: &Function) -> Vec<Type> {
             t[v.0 as usize] = *ty;
         }
         for i in &b.insts {
-            if let Some(r) = i.result {
-                t[r.0 as usize] = i.ty;
+            for (r, ty) in &i.results {
+                t[r.0 as usize] = *ty;
             }
         }
     }
@@ -64,6 +64,7 @@ fn fold(f: &mut Function) -> bool {
     let mut changed = false;
     for b in &mut f.blocks {
         for inst in &mut b.insts {
+            let ty = inst.results.first().map_or(Type::Void, |r| r.1);
             let get = |v: &Value| consts.get(v).map(to_val);
             let folded = match &inst.op {
                 Op::Binary(op, a, c) => match (get(a), get(c)) {
@@ -73,15 +74,13 @@ fn fold(f: &mut Function) -> bool {
                 Op::Unary(op, a) => match (op, get(a)) {
                     (UnaryOp::Not, Some(Val::Bool(x))) => Some(Val::Bool(!x)),
                     (UnaryOp::Neg, Some(Val::Float(x))) => Some(Val::Float(-x)),
-                    (UnaryOp::Neg, Some(Val::Int(x))) => {
-                        interp::binary(BinOp::Sub, Val::Int(0), Val::Int(x), inst.ty).ok()
-                    }
-                    (UnaryOp::BitNot, Some(Val::Int(x))) => Some(Val::Int(interp::wrap(!x, inst.ty))),
+                    (UnaryOp::Neg, Some(Val::Int(x))) => interp::binary(BinOp::Sub, Val::Int(0), Val::Int(x), ty).ok(),
+                    (UnaryOp::BitNot, Some(Val::Int(x))) => Some(Val::Int(interp::wrap(!x, ty))),
                     _ => None,
                 },
-                Op::Convert(a) => get(a).and_then(|x| interp::convert(x, types[a.0 as usize], inst.ty).ok()),
+                Op::Convert(a) => get(a).and_then(|x| interp::convert(x, types[a.0 as usize], ty).ok()),
                 Op::Truncate(a) => match get(a) {
-                    Some(Val::Int(x)) => Some(Val::Int(interp::wrap(x, inst.ty))),
+                    Some(Val::Int(x)) => Some(Val::Int(interp::wrap(x, ty))),
                     _ => None,
                 },
                 _ => None,
@@ -90,7 +89,7 @@ fn fold(f: &mut Function) -> bool {
                 inst.op = Op::Const(c);
                 changed = true;
             }
-            if let (Some(r), Op::Const(c)) = (inst.result, &inst.op) {
+            if let (Some(r), Op::Const(c)) = (inst.result(), &inst.op) {
                 consts.insert(r, c.clone());
             }
         }
@@ -213,7 +212,7 @@ fn remove_dead(f: &mut Function) -> bool {
         let mut removed = false;
         for b in &mut f.blocks {
             let before = b.insts.len();
-            b.insts.retain(|i| i.op.has_effects() || i.result.is_some_and(|r| used.contains(&r)));
+            b.insts.retain(|i| i.op.has_effects() || i.results.iter().any(|(r, _)| used.contains(r)));
             removed |= b.insts.len() != before;
         }
         // A parameter is dead if only jumps pass it along to itself.
@@ -225,7 +224,7 @@ fn remove_dead(f: &mut Function) -> bool {
                     blk.insts.iter().any(|inst| inst.op.operands().contains(&p))
                         || match &blk.term {
                             Terminator::Branch(c, ..) if *c == p => true,
-                            Terminator::Return(Some(v)) if *v == p => true,
+                            Terminator::Return(vs) if vs.contains(&p) => true,
                             t => t.targets().iter().any(|t| {
                                 t.args.iter().enumerate().any(|(j, a)| *a == p && !(t.block.0 as usize == b && j == k))
                             }),
