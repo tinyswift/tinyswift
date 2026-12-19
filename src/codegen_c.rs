@@ -5,7 +5,7 @@
 //! microcontroller — can turn it into a native binary.
 
 use crate::ast::*;
-use crate::sema::{Checked, FuncSig};
+use crate::sema::{Checked, FuncSig, is_mutating_array_op};
 use std::collections::HashSet;
 use std::fmt::Write;
 
@@ -34,6 +34,25 @@ pub fn generate(checked: &Checked, module: &str) -> String {
     g.out.push_str(RUNTIME);
     g.out.push_str("/*TS_LITERALS*/\n");
 
+    // Arrays are pointers to runtime buffers, so they can be declared up
+    // front; their helper functions come after all other types.
+    let arrays: Vec<Type> = composites()
+        .into_iter()
+        .filter_map(|(id, c)| matches!(c, Composite::Array(_)).then_some(Type::Array(id)))
+        .collect();
+    for t in &arrays {
+        let ta = c_type(*t);
+        let et = t.array_elem().unwrap();
+        writeln!(g.out, "typedef ts_arr *{ta};\nstatic void ts_print_{ta}({ta} v, bool qualified);").unwrap();
+        if is_equatable(checked, et) {
+            writeln!(g.out, "static bool ts_elemeq_{ta}(const void *a, const void *b);").unwrap();
+        }
+        if is_comparable(et) {
+            writeln!(g.out, "static int ts_cmp_{ta}(const void *a, const void *b);").unwrap();
+        }
+    }
+    g.out.push('\n');
+
     // Type definitions, innermost first, each with a print function.
     for id in &checked.struct_order {
         let t = if checked.structs[id.0 as usize].is_enum { Type::Enum(*id) } else { Type::Struct(*id) };
@@ -43,7 +62,11 @@ pub fn generate(checked: &Checked, module: &str) -> String {
         g.ensure_type(match c {
             Composite::Optional(_) => Type::Optional(id),
             Composite::Tuple(_) => Type::Tuple(id),
+            Composite::Array(_) => Type::Array(id),
         });
+    }
+    for t in &arrays {
+        g.array_helpers(*t);
     }
     // `Enum(rawValue:)` initializers, once their optional types exist.
     for (i, info) in checked.structs.iter().enumerate() {
@@ -222,6 +245,7 @@ fn collect_local_funcs_stmt(s: &Stmt, out: &mut Vec<FuncDecl>) {
         | StmtKind::While { body: b, .. }
         | StmtKind::RepeatWhile { body: b, .. }
         | StmtKind::ForRange { body: b, .. }
+        | StmtKind::ForEach { body: b, .. }
         | StmtKind::Block(b) => collect_local_funcs(b, out),
         StmtKind::Switch { cases, .. } => {
             for c in cases {
@@ -255,6 +279,7 @@ fn c_type(t: Type) -> String {
         Type::Struct(id) | Type::Enum(id) => struct_c_name(id),
         Type::Optional(id) => format!("TO_{}", id.0),
         Type::Tuple(id) => format!("TT_{}", id.0),
+        Type::Array(id) => format!("TA_{}", id.0),
         Type::Nil | Type::Unknown => unreachable!("unchecked type reached the backend"),
     }
 }
@@ -271,7 +296,7 @@ fn print_call(t: Type, nested: bool, v: &str) -> String {
         Type::Bool => format!("ts_print_bool({v})"),
         Type::String if nested => format!("ts_print_quoted({v})"),
         Type::String => format!("ts_print_str({v})"),
-        Type::Struct(_) | Type::Enum(_) | Type::Optional(_) | Type::Tuple(_) => {
+        Type::Struct(_) | Type::Enum(_) | Type::Optional(_) | Type::Tuple(_) | Type::Array(_) => {
             format!("ts_print_{}({v}, {nested})", c_type(t))
         }
         Type::Void | Type::Nil | Type::Unknown => unreachable!(),
@@ -289,6 +314,17 @@ fn mangle(prefix: &str, name: &str) -> String {
         }
     }
     s
+}
+
+/// The runtime descriptor of an array type's elements.
+fn arr_desc(t: Type) -> String {
+    let Type::Array(id) = t else { unreachable!() };
+    format!("TD_{}", id.0)
+}
+
+/// Element types that `sorted()`, `min()` and friends can compare.
+fn is_comparable(t: Type) -> bool {
+    t.is_numeric() || t == Type::String
 }
 
 fn var(name: &str) -> String {
@@ -443,7 +479,7 @@ impl<'a> Gen<'a> {
     /// True if values of `t` hold references that need counting.
     fn managed(&self, t: Type) -> bool {
         match t {
-            Type::String => true,
+            Type::String | Type::Array(_) => true,
             Type::Struct(id) => self.checked.structs[id.0 as usize].fields.iter().any(|f| self.managed(f.ty)),
             Type::Enum(id) => {
                 self.checked.structs[id.0 as usize].cases.iter().any(|c| c.payload.iter().any(|p| self.managed(p.1)))
@@ -457,7 +493,7 @@ impl<'a> Gen<'a> {
     /// `v` with one more reference (for storing a borrowed value).
     fn retain_e(&self, t: Type, v: &str) -> String {
         match t {
-            Type::String => format!("((ts_str)ts_retain({v}))"),
+            Type::String | Type::Array(_) => format!("(({})ts_retain({v}))", c_type(t)),
             _ if self.managed(t) => format!("ts_retain_{}({v})", c_type(t)),
             _ => v.to_string(),
         }
@@ -466,7 +502,7 @@ impl<'a> Gen<'a> {
     /// Hands an owned value to the autorelease pool, making it borrowed.
     fn autorelease_e(&self, t: Type, v: &str) -> String {
         match t {
-            Type::String => format!("((ts_str)ts_autorelease({v}))"),
+            Type::String | Type::Array(_) => format!("(({})ts_autorelease({v}))", c_type(t)),
             _ if self.managed(t) => format!("ts_autorelease_{}({v})", c_type(t)),
             _ => v.to_string(),
         }
@@ -474,7 +510,7 @@ impl<'a> Gen<'a> {
 
     fn release_s(&self, t: Type, v: &str) -> Option<String> {
         match t {
-            Type::String => Some(format!("ts_release({v});")),
+            Type::String | Type::Array(_) => Some(format!("ts_release({v});")),
             _ if self.managed(t) => Some(format!("ts_release_{}({v});", c_type(t))),
             _ => None,
         }
@@ -625,7 +661,13 @@ impl<'a> Gen<'a> {
             }
             StmtKind::Assign { target, op, value } => {
                 let v = self.expr(value);
-                let t = self.expr(target);
+                if *op == AssignOp::Compound(BinOp::Add) && target.ty.array_elem().is_some() {
+                    // `a += b` appends in place.
+                    let t = self.place(target);
+                    self.line(&format!("ts_arr_append_all(&{t}, &{}, {v});", arr_desc(target.ty)));
+                    return;
+                }
+                let t = self.place(target);
                 match op {
                     AssignOp::Assign => self.store(target.ty, &t, &v),
                     AssignOp::Compound(bop) => {
@@ -761,6 +803,55 @@ impl<'a> Gen<'a> {
                 self.indent -= 1;
                 self.line("}");
             }
+            StmtKind::ForEach { vars, tuple, seq, body, elem } => {
+                // `for (i, x) in a.enumerated()` walks `a` without building pairs.
+                let (src, enumerated) = match &seq.kind {
+                    ExprKind::Call { callee: Callee::Method(recv, ..), target: CallTarget::Builtin(b), .. }
+                        if b == "Array.enumerated" =>
+                    {
+                        (&**recv, true)
+                    }
+                    _ => (seq, false),
+                };
+                let top = std::mem::replace(&mut self.top_level, false);
+                self.line("{");
+                self.indent += 1;
+                self.push_scope(ScopeKind::Block);
+                // The loop holds its own reference, so changes to the original
+                // variable copy the buffer instead of disturbing the iteration.
+                let v = self.expr(src);
+                let a = self.fresh();
+                let held = self.retain_e(src.ty, &v);
+                self.line(&format!("{} {a} = {held};", c_type(src.ty)));
+                self.register_local(a.clone(), src.ty);
+                let (n, i) = (self.fresh(), self.fresh());
+                self.line(&format!("const int64_t {n} = ts_arr_count({a});"));
+                self.line(&format!("for (int64_t {i} = 0; {i} < {n}; {i}++) {{"));
+                self.indent += 1;
+                let mut item = format!("(({} *){a}->items)[{i}]", c_type(src.ty.array_elem().unwrap()));
+                if enumerated {
+                    item = format!("(({}){{ {i}, {item} }})", c_type(*elem));
+                }
+                if *tuple {
+                    let x = self.fresh();
+                    self.line(&format!("const {} {x} = {item};", c_type(*elem)));
+                    let elems = elem.tuple_elems().unwrap();
+                    for (k, v) in vars.iter().enumerate() {
+                        if let Some((name, _)) = v {
+                            self.line(&format!("const {} {} = {x}.p{k};", c_type(elems[k].1), var(name)));
+                        }
+                    }
+                } else if let Some((name, _)) = &vars[0] {
+                    self.line(&format!("const {} {} = {item};", c_type(*elem), var(name)));
+                }
+                self.indent -= 1;
+                self.loop_iteration(None, body);
+                self.line("}");
+                self.pop_scope(true);
+                self.indent -= 1;
+                self.line("}");
+                self.top_level = top;
+            }
             StmtKind::Return(v) => {
                 let fidx = self.scope_index(|k| matches!(k, ScopeKind::Function));
                 match v {
@@ -790,8 +881,11 @@ impl<'a> Gen<'a> {
                 self.line(&format!("goto {target};"));
             }
             StmtKind::Continue(Some(l)) => {
-                // The labeled loop's iteration scope comes right after its label.
-                let idx = self.scope_index(|k| matches!(k, ScopeKind::Label(x) if x == l)) + 1;
+                // Leave the labeled loop's current iteration: its first loop scope.
+                let lidx = self.scope_index(|k| matches!(k, ScopeKind::Label(x) if x == l));
+                let idx = (lidx + 1..self.scopes.len())
+                    .find(|&k| matches!(self.scopes[k].kind, ScopeKind::Loop))
+                    .expect("labeled loop scope");
                 self.cleanup_from(idx);
                 let target = self.labels.iter().rev().find(|x| x.0 == *l).expect("checked label").2.clone();
                 self.line(&format!("goto {target};"));
@@ -803,7 +897,10 @@ impl<'a> Gen<'a> {
                 self.labels.push((label.clone(), brk.clone(), cont.clone()));
                 if matches!(
                     body.kind,
-                    StmtKind::While { .. } | StmtKind::RepeatWhile { .. } | StmtKind::ForRange { .. }
+                    StmtKind::While { .. }
+                        | StmtKind::RepeatWhile { .. }
+                        | StmtKind::ForRange { .. }
+                        | StmtKind::ForEach { .. }
                 ) {
                     self.pending_continue = Some(cont);
                 }
@@ -1064,9 +1161,51 @@ impl<'a> Gen<'a> {
                     _ => format!("({b}->len == 0)"),
                 }
             }
+            ExprKind::Member(base, name, _) if base.ty.array_elem().is_some() => {
+                let b = self.expr(base);
+                match name.as_str() {
+                    "count" => format!("ts_arr_count({b})"),
+                    "isEmpty" => format!("(ts_arr_count({b}) == 0)"),
+                    _ => {
+                        let b = self.hoist(base.ty, b);
+                        let (ot, ct) = (c_type(e.ty), c_type(base.ty.array_elem().unwrap()));
+                        let idx = if name == "first" { "0".to_string() } else { format!("ts_arr_count({b}) - 1") };
+                        format!(
+                            "(ts_arr_count({b}) ? ({ot}){{ .has = true, .val = *({ct} *)ts_arr_at({b}, {idx}) }} : ({ot}){{ 0 }})"
+                        )
+                    }
+                }
+            }
             ExprKind::Member(base, name, _) => {
                 let b = self.expr(base);
                 format!("{b}.{}", field(name))
+            }
+            ExprKind::ArrayLit(elems) => {
+                if elems.is_empty() {
+                    return format!("(({})NULL)", c_type(e.ty));
+                }
+                let et = e.ty.array_elem().unwrap();
+                let any_call = elems.iter().any(contains_call);
+                let mut vals = Vec::new();
+                for x in elems {
+                    let v = self.expr(x);
+                    vals.push(if any_call { self.hoist(et, v) } else { v });
+                }
+                let a = self.fresh();
+                let n = elems.len();
+                self.line(&format!("{} {a} = ts_autorelease(ts_arr_new(&{}, {n}));", c_type(e.ty), arr_desc(e.ty)));
+                for (i, v) in vals.iter().enumerate() {
+                    let v = self.retain_e(et, v);
+                    self.line(&format!("(({} *){a}->items)[{i}] = {v};", c_type(et)));
+                }
+                self.line(&format!("{a}->count = {n};"));
+                a
+            }
+            ExprKind::Subscript(base, index) => {
+                let b = self.expr(base);
+                let b = if contains_call(index) { self.hoist(base.ty, b) } else { b };
+                let i = self.expr(index);
+                format!("(*({} *)ts_arr_at({b}, {i}))", c_type(e.ty))
             }
             ExprKind::Paren(i) => self.expr(i),
             ExprKind::Unary(op, i) => {
@@ -1122,7 +1261,7 @@ impl<'a> Gen<'a> {
         let name = c_type(t);
         let component = |g: &Self, op: &str, ty: Type, acc: String| -> Option<String> {
             match ty {
-                Type::String => Some(format!("ts_{op}({acc});")),
+                Type::String | Type::Array(_) => Some(format!("ts_{op}({acc});")),
                 _ if g.managed(ty) => Some(format!("ts_{op}_{}({acc});", c_type(ty))),
                 _ => None,
             }
@@ -1220,6 +1359,7 @@ impl<'a> Gen<'a> {
                     }
                 };
             }
+            CallTarget::Builtin(name) if name.starts_with("Array.") => return self.array_call(e, name, callee, args),
             CallTarget::Builtin(name) => return self.builtin(e, name, args),
             CallTarget::Func(symbol) => {
                 let vals = self.args(args);
@@ -1256,14 +1396,22 @@ impl<'a> Gen<'a> {
             }
             CallTarget::Method { symbol, mutating } => {
                 let Callee::Method(recv, _, _) = callee else { unreachable!() };
+                if *mutating {
+                    // Arguments first, then the in-place access to the receiver.
+                    let vals = self.args(args);
+                    let r = self.place(recv);
+                    let mut all = vec![format!("&{r}")];
+                    all.extend(vals);
+                    let s = format!("{}({})", func(symbol), all.join(", "));
+                    return if e.ty == Type::Void {
+                        s
+                    } else {
+                        let s = self.autorelease_e(e.ty, &s);
+                        self.hoist(e.ty, s)
+                    };
+                }
                 let r = self.expr(recv);
-                let r = if *mutating {
-                    format!("&{r}")
-                } else if contains_call(recv) && contains_call_any(args) {
-                    self.hoist(recv.ty, r)
-                } else {
-                    r
-                };
+                let r = if contains_call(recv) && contains_call_any(args) { self.hoist(recv.ty, r) } else { r };
                 let mut vals = vec![r];
                 vals.extend(self.args(args));
                 format!("{}({})", func(symbol), vals.join(", "))
@@ -1281,8 +1429,187 @@ impl<'a> Gen<'a> {
         }
     }
 
+    /// An lvalue for `e`, for assignment or in-place mutation. Array elements
+    /// are made unique first (copy-on-write).
+    fn place(&mut self, e: &Expr) -> String {
+        match &e.kind {
+            ExprKind::Subscript(base, index) => {
+                let i = self.expr(index);
+                let i = if contains_call(base) { self.hoist(Type::Int, i) } else { i };
+                let b = self.place(base);
+                let p = self.fresh();
+                self.line(&format!("{} *{p} = ts_arr_mut(&{b}, &{}, {i});", c_type(e.ty), arr_desc(base.ty)));
+                format!("(*{p})")
+            }
+            ExprKind::Member(base, name, _) if matches!(base.ty, Type::Struct(_)) => {
+                format!("{}.{}", self.place(base), field(name))
+            }
+            ExprKind::TupleField(base, i) => format!("{}.p{i}", self.place(base)),
+            ExprKind::Paren(inner) => self.place(inner),
+            _ => self.expr(e),
+        }
+    }
+
+    /// Hands a newly created (+1) value to the pool and names it.
+    fn owned(&mut self, t: Type, v: &str) -> String {
+        let v = self.autorelease_e(t, v);
+        self.hoist(t, v)
+    }
+
+    /// Built-in array initializers and methods.
+    fn array_call(&mut self, e: &Expr, name: &str, callee: &Callee, args: &[Arg]) -> String {
+        let Callee::Method(recv, ..) = callee else {
+            let td = arr_desc(e.ty);
+            return match name {
+                "Array.empty" => format!("(({})NULL)", c_type(e.ty)),
+                _ => {
+                    let et = e.ty.array_elem().unwrap();
+                    let vals = self.args(args);
+                    let x = self.hoist(et, vals[0].clone());
+                    self.owned(e.ty, &format!("ts_arr_repeat(&{td}, &{x}, {})", vals[1]))
+                }
+            };
+        };
+        let at = recv.ty;
+        let et = at.array_elem().unwrap();
+        let (ta, td, ct) = (c_type(at), arr_desc(at), c_type(et));
+        if is_mutating_array_op(name) {
+            let vals = self.args(args);
+            let p = self.place(recv);
+            let taken = |what: &str| format!("\"Can't remove {what} element from an empty collection\"");
+            match name {
+                "Array.append" | "Array.insert" => {
+                    let x = self.fresh();
+                    let call = match name {
+                        "Array.append" => format!("ts_arr_append(&{p}, &{td}, &{x})"),
+                        _ => format!("ts_arr_insert(&{p}, &{td}, &{x}, {})", vals[1]),
+                    };
+                    self.line(&format!("{{ {ct} {x} = {}; {call}; }}", vals[0]));
+                }
+                "Array.appendContentsOf" => self.line(&format!("ts_arr_append_all(&{p}, &{td}, {});", vals[0])),
+                "Array.remove" | "Array.removeFirst" | "Array.removeLast" => {
+                    let (idx, empty) = match name {
+                        "Array.remove" => (vals[0].clone(), "NULL".to_string()),
+                        "Array.removeFirst" => ("0".to_string(), taken("first")),
+                        _ => (format!("ts_arr_count({p}) - 1"), taken("last")),
+                    };
+                    let r = self.fresh();
+                    self.line(&format!("{ct} {r}; ts_arr_remove(&{p}, &{td}, {idx}, &{r}, {empty});"));
+                    return self.owned(et, &r);
+                }
+                "Array.popLast" => {
+                    let (r, ot) = (self.fresh(), c_type(e.ty));
+                    self.line(&format!(
+                        "{ot} {r} = {{ 0 }}; if (ts_arr_count({p})) {{ ts_arr_remove(&{p}, &{td}, ts_arr_count({p}) - 1, &{r}.val, NULL); {r}.has = true; }}"
+                    ));
+                    return self.owned(e.ty, &r);
+                }
+                "Array.removeAll" => self.line(&format!("ts_arr_clear(&{p});")),
+                "Array.sort" => self.line(&format!("ts_arr_sort(&{p}, &{td}, ts_cmp_{ta});")),
+                "Array.swapAt" => self.line(&format!("ts_arr_swap(&{p}, &{td}, {}, {});", vals[0], vals[1])),
+                other => unreachable!("unknown array method {other}"),
+            }
+            return "((void)0)".into();
+        }
+        let r = self.expr(recv);
+        let r = self.hoist(at, r);
+        let vals = self.args(args);
+        match name {
+            "Array.contains" | "Array.firstIndex" => {
+                let x = self.hoist(et, vals[0].clone());
+                let k = self.fresh();
+                self.line(&format!("const int64_t {k} = ts_arr_index_of({r}, &{x}, ts_elemeq_{ta});"));
+                if name == "Array.contains" {
+                    format!("({k} >= 0)")
+                } else {
+                    format!("(({}){{ .has = {k} >= 0, .val = {k} }})", c_type(e.ty))
+                }
+            }
+            "Array.min" | "Array.max" => {
+                let k = self.fresh();
+                let sign = if name == "Array.min" { 1 } else { -1 };
+                self.line(&format!("const int64_t {k} = ts_arr_extreme({r}, ts_cmp_{ta}, {sign});"));
+                let ot = c_type(e.ty);
+                format!("({k} >= 0 ? ({ot}){{ .has = true, .val = *({ct} *)ts_arr_at({r}, {k}) }} : ({ot}){{ 0 }})")
+            }
+            "Array.reversed" => self.owned(at, &format!("ts_arr_reversed(&{td}, {r})")),
+            "Array.sorted" => self.owned(at, &format!("ts_arr_sorted(&{td}, {r}, ts_cmp_{ta})")),
+            "Array.joined" => {
+                let sep = match vals.first() {
+                    Some(v) => v.clone(),
+                    None => self.str_lit(""),
+                };
+                self.owned(Type::String, &format!("ts_arr_join({r}, {sep})"))
+            }
+            "Array.enumerated" => {
+                let rt = e.ty;
+                let pt = rt.array_elem().unwrap();
+                let (res, n, i) = (self.fresh(), self.fresh(), self.fresh());
+                self.line(&format!("const int64_t {n} = ts_arr_count({r});"));
+                self.line(&format!("{} {res} = ts_autorelease(ts_arr_new(&{}, {n}));", c_type(rt), arr_desc(rt)));
+                let item = self.retain_e(et, &format!("(({ct} *){r}->items)[{i}]"));
+                self.line(&format!(
+                    "for (int64_t {i} = 0; {i} < {n}; {i}++) (({pt} *){res}->items)[{i}] = ({pt}){{ {i}, {item} }};",
+                    pt = c_type(pt)
+                ));
+                self.line(&format!("{res}->count = {n};"));
+                res
+            }
+            other => unreachable!("unknown array method {other}"),
+        }
+    }
+
+    /// Emits the runtime descriptor and the print, equality and ordering
+    /// functions of an array type.
+    fn array_helpers(&mut self, t: Type) {
+        let et = t.array_elem().unwrap();
+        let (ta, td, ct) = (c_type(t), arr_desc(t), c_type(et));
+        let mut out = String::new();
+        let (retain, release) = if self.managed(et) {
+            for op in ["retain", "release"] {
+                let each = match et {
+                    Type::String | Type::Array(_) => format!("ts_{op}(e[i]);"),
+                    _ => format!("ts_{op}_{ct}(e[i]);"),
+                };
+                writeln!(
+                    out,
+                    "static void ts_items_{op}_{ta}(void *p, int64_t n) {{\n    {ct} *e = p;\n    for (int64_t i = 0; i < n; i++) {each}\n}}\n"
+                )
+                .unwrap();
+            }
+            (format!("ts_items_retain_{ta}"), format!("ts_items_release_{ta}"))
+        } else {
+            ("NULL".to_string(), "NULL".to_string())
+        };
+        writeln!(out, "static const ts_arr_type {td} = {{ sizeof({ct}), {retain}, {release} }};\n").unwrap();
+        let each = print_call(et, true, &format!("(({ct} *)v->items)[i]"));
+        writeln!(
+            out,
+            "static void ts_print_{ta}({ta} v, bool qualified) {{\n    (void)qualified;\n    ts_putc('[');\n    for (int64_t i = 0; i < ts_arr_count(v); i++) {{\n        if (i) ts_print_cstr(\", \");\n        {each};\n    }}\n    ts_putc(']');\n}}\n"
+        )
+        .unwrap();
+        if is_equatable(self.checked, et) {
+            let eq = binary_c(BinOp::Eq, et, et, &format!("(*(const {ct} *)a)"), &format!("(*(const {ct} *)b)"));
+            writeln!(out, "static bool ts_elemeq_{ta}(const void *a, const void *b) {{\n    return {eq};\n}}\n")
+                .unwrap();
+        }
+        if is_comparable(et) {
+            let cmp = if et == Type::String { "ts_str_cmp(x, y)" } else { "(x < y ? -1 : x > y)" };
+            writeln!(
+                out,
+                "static int ts_cmp_{ta}(const void *a, const void *b) {{\n    {ct} x = *(const {ct} *)a, y = *(const {ct} *)b;\n    return {cmp};\n}}\n"
+            )
+            .unwrap();
+        }
+        self.out.push_str(&out);
+    }
+
     /// Emits the C definition of `t` (and everything it contains) once.
     fn ensure_type(&mut self, t: Type) {
+        if let Some(et) = t.array_elem() {
+            // Declared up front; only the element type must be defined.
+            return self.ensure_type(et);
+        }
         if !matches!(t, Type::Struct(_) | Type::Enum(_) | Type::Optional(_) | Type::Tuple(_)) || !self.emitted.insert(t)
         {
             return;
@@ -1642,6 +1969,7 @@ fn is_equatable(checked: &Checked, t: Type) -> bool {
         t if t.is_numeric() => true,
         Type::Enum(id) => checked.structs[id.0 as usize].is_simple_enum(),
         Type::Optional(_) => is_equatable(checked, t.optional_inner().unwrap()),
+        Type::Array(_) => is_equatable(checked, t.array_elem().unwrap()),
         _ => false,
     }
 }
@@ -1663,8 +1991,12 @@ fn contains_call(e: &Expr) -> bool {
         ExprKind::TupleField(i, _) | ExprKind::InjectOptional(i) | ExprKind::RawValue(i) => contains_call(i),
         ExprKind::Paren(i) | ExprKind::Unary(_, i) | ExprKind::Member(i, _, _) => contains_call(i),
         ExprKind::Binary(op, l, r) => {
-            (*op == BinOp::Add && l.ty == Type::String) || contains_call(l) || contains_call(r)
+            (*op == BinOp::Add && (l.ty == Type::String || l.ty.array_elem().is_some()))
+                || contains_call(l)
+                || contains_call(r)
         }
+        ExprKind::ArrayLit(_) => true,
+        ExprKind::Subscript(b, i) => contains_call(b) || contains_call(i),
         ExprKind::Str(parts) => parts.iter().any(|p| matches!(p, InterpPart::Expr(_))),
         _ => false,
     }
@@ -1720,6 +2052,11 @@ fn binary_c(op: BinOp, operand_ty: Type, rhs_ty: Type, l: &str, r: &str) -> Stri
         (BinOp::Ne, Type::Optional(_)) => format!("(!ts_eq_{}({l}, {r}))", c_type(operand_ty)),
         (BinOp::Eq, Type::Enum(_)) => format!("(({l}).tag == ({r}).tag)"),
         (BinOp::Ne, Type::Enum(_)) => format!("(({l}).tag != ({r}).tag)"),
+        (BinOp::Eq, Type::Array(_)) => format!("ts_arr_eq({l}, {r}, ts_elemeq_{})", c_type(operand_ty)),
+        (BinOp::Ne, Type::Array(_)) => format!("(!ts_arr_eq({l}, {r}, ts_elemeq_{}))", c_type(operand_ty)),
+        (BinOp::Add, Type::Array(_)) => {
+            format!("(({})ts_autorelease(ts_arr_concat(&{}, {l}, {r})))", c_type(operand_ty), arr_desc(operand_ty))
+        }
         (BinOp::Eq, Type::String) => format!("ts_str_eq({l}, {r})"),
         (BinOp::Ne, Type::String) => format!("(!ts_str_eq({l}, {r}))"),
         (BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge, Type::String) => {
@@ -2088,6 +2425,244 @@ static void ts_print_fp(double v, bool is_float) {
 }
 static inline void ts_print_double(double v) { ts_print_fp(v, false); }
 static inline void ts_print_float(float v) { ts_print_fp(v, true); }
+
+/* ---- arrays ----------------------------------------------------------- */
+
+/* What the runtime needs to know about an element type. `retain` and
+   `release` are NULL for plain data. */
+typedef struct ts_arr_type {
+    int64_t size;
+    void (*retain)(void *items, int64_t n);
+    void (*release)(void *items, int64_t n);
+} ts_arr_type;
+
+/* An array buffer. NULL is the empty array, so zeroed storage is valid. A
+   buffer shared by several values is copied before it is changed. */
+typedef struct ts_arr {
+    ts_obj h;
+    const ts_arr_type *t;
+    int64_t count, cap;
+    char *items;
+} ts_arr;
+
+static void ts_arr_destroy(ts_obj *o) {
+    ts_arr *a = (ts_arr *)o;
+    if (a->t->release) a->t->release(a->items, a->count);
+    free(a->items);
+}
+
+static ts_arr *ts_arr_new(const ts_arr_type *t, int64_t cap) {
+    ts_arr *a = ts_alloc(sizeof(ts_arr), ts_arr_destroy);
+    a->t = t;
+    a->count = 0;
+    a->cap = cap;
+    a->items = NULL;
+    if (cap > 0) {
+        a->items = malloc((size_t)(cap * t->size));
+        if (!a->items) ts_fatal("out of memory");
+    }
+    return a;
+}
+
+static inline int64_t ts_arr_count(const ts_arr *a) { return a ? a->count : 0; }
+
+static inline void *ts_arr_at(const ts_arr *a, int64_t i) {
+    if (i < 0 || i >= ts_arr_count(a)) ts_fatal("Index out of range");
+    return a->items + i * a->t->size;
+}
+
+/* Makes `*p` uniquely referenced, with room for `need` elements. */
+static void ts_arr_reserve(ts_arr **p, const ts_arr_type *t, int64_t need) {
+    ts_arr *a = *p;
+    if (a && a->h.rc == 1) {
+        if (a->cap < need) {
+            int64_t cap = a->cap ? a->cap * 2 : 4;
+            while (cap < need) cap *= 2;
+            a->items = realloc(a->items, (size_t)(cap * t->size));
+            if (!a->items) ts_fatal("out of memory");
+            a->cap = cap;
+        }
+        return;
+    }
+    int64_t n = ts_arr_count(a);
+    ts_arr *b = ts_arr_new(t, need > n ? need : n);
+    if (n) {
+        memcpy(b->items, a->items, (size_t)(n * t->size));
+        if (t->retain) t->retain(b->items, n);
+    }
+    b->count = n;
+    ts_release(a);
+    *p = b;
+}
+
+/* The address of element `i`, for changing it in place. */
+static void *ts_arr_mut(ts_arr **p, const ts_arr_type *t, int64_t i) {
+    if (i < 0 || i >= ts_arr_count(*p)) ts_fatal("Index out of range");
+    ts_arr_reserve(p, t, 0);
+    return (*p)->items + i * t->size;
+}
+
+static void ts_arr_insert(ts_arr **p, const ts_arr_type *t, const void *elem, int64_t i) {
+    int64_t n = ts_arr_count(*p);
+    if (i < 0 || i > n) ts_fatal("Array index is out of range");
+    ts_arr_reserve(p, t, n + 1);
+    char *at = (*p)->items + i * t->size;
+    memmove(at + t->size, at, (size_t)((n - i) * t->size));
+    memcpy(at, elem, (size_t)t->size);
+    if (t->retain) t->retain(at, 1);
+    (*p)->count = n + 1;
+}
+
+static inline void ts_arr_append(ts_arr **p, const ts_arr_type *t, const void *elem) {
+    ts_arr_insert(p, t, elem, ts_arr_count(*p));
+}
+
+static void ts_arr_append_all(ts_arr **p, const ts_arr_type *t, ts_arr *b) {
+    int64_t m = ts_arr_count(b);
+    if (!m) return;
+    ts_retain(b); /* `b` may be `*p` */
+    int64_t n = ts_arr_count(*p);
+    ts_arr_reserve(p, t, n + m);
+    memcpy((*p)->items + n * t->size, b->items, (size_t)(m * t->size));
+    if (t->retain) t->retain((*p)->items + n * t->size, m);
+    (*p)->count = n + m;
+    ts_release(b);
+}
+
+/* Moves element `i` out into `out` (which takes over its reference). */
+static void ts_arr_remove(ts_arr **p, const ts_arr_type *t, int64_t i, void *out, const char *empty) {
+    int64_t n = ts_arr_count(*p);
+    if (n == 0 && empty) ts_fatal(empty);
+    if (i < 0 || i >= n) ts_fatal("Index out of range");
+    ts_arr_reserve(p, t, 0);
+    char *at = (*p)->items + i * t->size;
+    memcpy(out, at, (size_t)t->size);
+    memmove(at, at + t->size, (size_t)((n - i - 1) * t->size));
+    (*p)->count = n - 1;
+}
+
+static inline void ts_arr_clear(ts_arr **p) {
+    ts_release(*p);
+    *p = NULL;
+}
+
+static void ts_arr_swap(ts_arr **p, const ts_arr_type *t, int64_t i, int64_t j) {
+    int64_t n = ts_arr_count(*p);
+    if (i < 0 || i >= n || j < 0 || j >= n) ts_fatal("Index out of range");
+    if (i == j) return;
+    ts_arr_reserve(p, t, 0);
+    char tmp[64], *a = (*p)->items + i * t->size, *b = (*p)->items + j * t->size;
+    for (int64_t k = 0; k < t->size; k += (int64_t)sizeof tmp) {
+        size_t m = (size_t)(t->size - k) < sizeof tmp ? (size_t)(t->size - k) : sizeof tmp;
+        memcpy(tmp, a + k, m);
+        memcpy(a + k, b + k, m);
+        memcpy(b + k, tmp, m);
+    }
+}
+
+/* A new array (+1) holding `n` copies of `elem`. */
+static ts_arr *ts_arr_repeat(const ts_arr_type *t, const void *elem, int64_t n) {
+    if (n < 0) ts_fatal("Can't construct Array with count < 0");
+    if (n == 0) return NULL;
+    ts_arr *a = ts_arr_new(t, n);
+    for (int64_t i = 0; i < n; i++) memcpy(a->items + i * t->size, elem, (size_t)t->size);
+    if (t->retain) t->retain(a->items, n);
+    a->count = n;
+    return a;
+}
+
+/* A new array (+1) with the elements of `a` and then `b`. */
+static ts_arr *ts_arr_concat(const ts_arr_type *t, const ts_arr *a, const ts_arr *b) {
+    int64_t n = ts_arr_count(a), m = ts_arr_count(b);
+    if (n + m == 0) return NULL;
+    ts_arr *r = ts_arr_new(t, n + m);
+    if (n) memcpy(r->items, a->items, (size_t)(n * t->size));
+    if (m) memcpy(r->items + n * t->size, b->items, (size_t)(m * t->size));
+    if (t->retain) t->retain(r->items, n + m);
+    r->count = n + m;
+    return r;
+}
+
+static ts_arr *ts_arr_reversed(const ts_arr_type *t, const ts_arr *a) {
+    int64_t n = ts_arr_count(a);
+    if (!n) return NULL;
+    ts_arr *r = ts_arr_new(t, n);
+    for (int64_t i = 0; i < n; i++) memcpy(r->items + i * t->size, a->items + (n - 1 - i) * t->size, (size_t)t->size);
+    if (t->retain) t->retain(r->items, n);
+    r->count = n;
+    return r;
+}
+
+typedef bool (*ts_eq_fn)(const void *, const void *);
+typedef int (*ts_cmp_fn)(const void *, const void *);
+
+static int64_t ts_arr_index_of(const ts_arr *a, const void *x, ts_eq_fn eq) {
+    for (int64_t i = 0; i < ts_arr_count(a); i++) {
+        if (eq(a->items + i * a->t->size, x)) return i;
+    }
+    return -1;
+}
+
+static bool ts_arr_eq(const ts_arr *a, const ts_arr *b, ts_eq_fn eq) {
+    int64_t n = ts_arr_count(a);
+    if (n != ts_arr_count(b)) return false;
+    if (a == b) return true;
+    for (int64_t i = 0; i < n; i++) {
+        if (!eq(a->items + i * a->t->size, b->items + i * b->t->size)) return false;
+    }
+    return true;
+}
+
+/* Index of the smallest (`sign` 1) or largest (`sign` -1) element, or -1. */
+static int64_t ts_arr_extreme(const ts_arr *a, ts_cmp_fn cmp, int sign) {
+    int64_t best = -1;
+    for (int64_t i = 0; i < ts_arr_count(a); i++) {
+        if (best < 0 || sign * cmp(a->items + i * a->t->size, a->items + best * a->t->size) < 0) best = i;
+    }
+    return best;
+}
+
+/* A stable merge sort, like Swift's. */
+static void ts_sort_items(char *items, int64_t n, int64_t size, ts_cmp_fn cmp) {
+    if (n < 2) return;
+    char *tmp = malloc((size_t)(n * size));
+    if (!tmp) ts_fatal("out of memory");
+    for (int64_t w = 1; w < n; w *= 2) {
+        for (int64_t lo = 0; lo < n - w; lo += 2 * w) {
+            int64_t mid = lo + w, hi = lo + 2 * w < n ? lo + 2 * w : n, i = lo, j = mid, k = 0;
+            while (i < mid && j < hi) {
+                if (cmp(items + j * size, items + i * size) < 0) memcpy(tmp + (k++) * size, items + (j++) * size, (size_t)size);
+                else memcpy(tmp + (k++) * size, items + (i++) * size, (size_t)size);
+            }
+            while (i < mid) memcpy(tmp + (k++) * size, items + (i++) * size, (size_t)size);
+            while (j < hi) memcpy(tmp + (k++) * size, items + (j++) * size, (size_t)size);
+            memcpy(items + lo * size, tmp, (size_t)(k * size));
+        }
+    }
+    free(tmp);
+}
+
+static void ts_arr_sort(ts_arr **p, const ts_arr_type *t, ts_cmp_fn cmp) {
+    if (ts_arr_count(*p) < 2) return;
+    ts_arr_reserve(p, t, 0);
+    ts_sort_items((*p)->items, (*p)->count, t->size, cmp);
+}
+
+static ts_arr *ts_arr_sorted(const ts_arr_type *t, ts_arr *a, ts_cmp_fn cmp) {
+    ts_arr *r = ts_retain(a);
+    ts_arr_sort(&r, t, cmp);
+    return r;
+}
+
+static ts_str ts_arr_join(const ts_arr *a, ts_str sep) {
+    ts_sb b = { 0 };
+    for (int64_t i = 0; i < ts_arr_count(a); i++) {
+        ts_str s = ((ts_str *)a->items)[i];
+        if (i) ts_sb_put(&b, sep->data, (size_t)sep->len);
+        ts_sb_put(&b, s->data, (size_t)s->len);
+    }
+    return ts_sb_finish(&b);
+}
 
 /* ---- program ---------------------------------------------------------- */
 
