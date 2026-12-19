@@ -581,7 +581,7 @@ impl Parser {
                         "static computed properties with a setter are not supported yet",
                     ));
                 }
-                let param = Param { label: None, name: pname, ty, span };
+                let param = Param { label: None, name: pname, ty, span, default: None };
                 body.methods.push(self.accessor(
                     &name,
                     name_span,
@@ -870,7 +870,9 @@ impl Parser {
             };
             self.expect(&Tok::Colon, "after parameter name")?;
             let ty = self.type_ref()?;
-            params.push(Param { label, name, span: pstart.to(ty.span), ty });
+            let span = pstart.to(ty.span);
+            let default = if self.eat(&Tok::Assign) { Some(self.expr()?) } else { None };
+            params.push(Param { label, name, span, ty, default });
             if !self.eat(&Tok::Comma) {
                 break;
             }
