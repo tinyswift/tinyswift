@@ -9,6 +9,7 @@ use crate::ast::*;
 use crate::diag::{Diagnostic, Result, Span};
 use std::collections::{HashMap, HashSet};
 
+mod assoc;
 mod existentials;
 mod protocols;
 pub use existentials::{Req, Witness};
@@ -159,6 +160,11 @@ pub fn check(mut program: Program) -> Result<Checked> {
         opaque: HashMap::new(),
         existentials: HashMap::new(),
         witnesses: HashMap::new(),
+        type_decls: HashMap::new(),
+        assoc_bindings: HashMap::new(),
+        assoc_inferring: HashSet::new(),
+        sig_owner: None,
+        placeholders: HashMap::new(),
         opaque_pending: Vec::new(),
         infer_ret: None,
         self_ctx: None,
@@ -352,6 +358,16 @@ pub fn check(mut program: Program) -> Result<Checked> {
         }
     }
     program.items = kept;
+
+    for item in &program.items {
+        let (name, methods, fields) = match item {
+            Item::Struct(s) => (&s.name, &s.methods, s.fields.clone()),
+            Item::Enum(e) => (&e.name, &e.methods, Vec::new()),
+            _ => continue,
+        };
+        let decls = assoc::TypeDecls { methods: methods.clone(), fields, params: HashMap::new() };
+        cx.type_decls.insert(cx.struct_ids[name.as_str()], decls);
+    }
 
     // Pass 1c: function and method signatures.
     let mut declared: Vec<(MethodKey, bool, Span, FuncKind, String)> = Vec::new();
@@ -795,6 +811,16 @@ struct Checker {
     scopes: Vec<HashMap<String, VarInfo>>,
     counter: usize,
     ret_ty: Option<Type>,
+    /// Member declarations of nominal types (for associated types).
+    type_decls: HashMap<StructId, assoc::TypeDecls>,
+    /// Associated types bound by each conforming type.
+    assoc_bindings: HashMap<(StructId, String), Type>,
+    assoc_inferring: HashSet<(StructId, String)>,
+    /// The type whose member signature is being resolved.
+    sig_owner: Option<StructId>,
+    /// While checking a generic signature with stand-in types: each
+    /// parameter's protocols.
+    placeholders: HashMap<String, Vec<String>>,
     /// Requirements of the `any P` types used so far.
     existentials: HashMap<TyId, Vec<Req>>,
     witnesses: HashMap<(StructId, TyId), Vec<Witness>>,
@@ -923,6 +949,24 @@ impl Checker {
         if let Some(t) = self.aliases.get(name) {
             return Ok(*t);
         }
+        if let Some((base, member)) = name.rsplit_once('.')
+            && let Some(protos) = self.placeholders.get(base).cloned()
+        {
+            // A generic parameter checked with a stand-in type: the member
+            // must be an associated type of one of its protocols.
+            let has = self.protocol_closure(protos).iter().any(|p| {
+                self.protocols.get(p).is_some_and(|d| d.assoc.iter().any(|a| a.name == member))
+                    || (member == "Element" && matches!(p.as_str(), "Sequence" | "IteratorProtocol"))
+            });
+            if !has {
+                return Err(Diagnostic::error(t.span, format!("'{member}' is not a member type of type '{base}'")));
+            }
+            return Ok(Type::Int);
+        }
+        if let Some((base, member)) = name.rsplit_once('.') {
+            let bt = self.resolve_type(&TypeRef { kind: TypeRefKind::Name(base.to_string()), span: t.span })?;
+            return self.member_type(bt, member, t.span);
+        }
         if name == "Self" {
             if let Some(id) = self.self_ctx.map(|c| c.0).or(self.static_ctx) {
                 return Ok(self.nominal_type(id));
@@ -949,7 +993,15 @@ impl Checker {
                         format!("reference to generic type '{other}' requires arguments in <...>"),
                     ));
                 }
-                None => return Err(Diagnostic::error(t.span, format!("cannot find type '{other}' in scope"))),
+                None => {
+                    // Inside a type, its associated types and nested aliases.
+                    if let Some(id) = self.sig_owner.or(self.self_ctx.map(|c| c.0)).or(self.static_ctx)
+                        && let Some(at) = self.assoc_binding(id, other)?
+                    {
+                        return Ok(at);
+                    }
+                    return Err(Diagnostic::error(t.span, format!("cannot find type '{other}' in scope")));
+                }
             },
         })
     }
@@ -1181,6 +1233,13 @@ impl Checker {
     }
 
     fn signature(&mut self, f: &FuncDecl, owner: Option<(StructId, bool)>) -> Result<FuncSig> {
+        let saved = std::mem::replace(&mut self.sig_owner, owner.map(|o| o.0));
+        let r = self.signature_inner(f, owner);
+        self.sig_owner = saved;
+        r
+    }
+
+    fn signature_inner(&mut self, f: &FuncDecl, owner: Option<(StructId, bool)>) -> Result<FuncSig> {
         // Class members never mutate `self` itself, only the object it refers to.
         let owner = owner.map(|(id, m)| (id, m && !self.struct_info(id).is_class));
         let mut params = Vec::new();
@@ -1333,7 +1392,10 @@ impl Checker {
         }
         // Check the signature's type names now, with stand-in type arguments.
         let saved = std::mem::replace(&mut self.type_params, placeholder);
+        self.placeholders =
+            f.generics.iter().map(|g| (g.name.clone(), g.constraints.iter().map(|c| c.0.clone()).collect())).collect();
         let r = self.signature(&f, None);
+        self.placeholders.clear();
         self.type_params = saved;
         let sig = r?;
         let same = self.generic_funcs.get(&f.name).is_some_and(|v| v.iter().any(|g| param_labels(g) == sig.labels));
@@ -1384,6 +1446,7 @@ impl Checker {
             }
             types.push(t);
         }
+        self.check_assoc_reqs(&decl.name, &decl.generics, &bound, span)?;
         let labels = param_labels(decl);
         let key = (decl.name.clone(), labels, types);
         if let Some(sym) = self.instances.get(&key) {
@@ -1510,6 +1573,12 @@ impl Checker {
                 }
                 s.name = inst_name.to_string();
                 s.generics.clear();
+                let decls = assoc::TypeDecls {
+                    methods: s.methods.clone(),
+                    fields: s.fields.clone(),
+                    params: self.type_params.clone(),
+                };
+                self.type_decls.insert(id, decls);
                 self.struct_fields(id, &mut s)?;
                 if s.is_class {
                     synthesize_class_inits(&mut s, Vec::new())?;
@@ -1528,6 +1597,12 @@ impl Checker {
                 }
                 e.name = inst_name.to_string();
                 e.generics.clear();
+                let decls = assoc::TypeDecls {
+                    methods: e.methods.clone(),
+                    fields: Vec::new(),
+                    params: self.type_params.clone(),
+                };
+                self.type_decls.insert(id, decls);
                 self.enum_cases(id, &e)?;
                 self.method_sigs(id, &mut e.methods, &mut declared)?;
                 self.register_conformances(id, template);

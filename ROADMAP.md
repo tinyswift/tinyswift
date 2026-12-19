@@ -230,7 +230,12 @@ Status: ✅ done · 🚧 in progress · ⏳ planned
   `as?`, `as!` inspect the dynamic type. Not yet: `any` for protocols with
   `Self` requirements (`Equatable`, ...), mutating requirements, and
   passing an `any P` to a generic parameter (implicit opening).
-* `associatedtype`.
+* ✅ `associatedtype` (with protocol constraints): bound by a nested
+  `typealias` or inferred from the members that satisfy requirements;
+  `C.Item` in generic signatures and bodies, `where C.Item == T` and
+  `where C.Item: P`, and associated types used in protocol extensions.
+* `inout` parameters (missing so far; generic algorithms return modified
+  copies instead).
 * tinyIR: a typed SSA mid-level IR between the AST and backends, with
   ARC optimization (retain/release elimination), inlining, constant folding
   and dead code elimination.

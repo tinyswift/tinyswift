@@ -789,6 +789,8 @@ pub struct GenericParam {
     pub name: String,
     pub span: Span,
     pub constraints: Vec<(String, Span)>,
+    /// `where` requirements on this parameter's associated types.
+    pub assoc_reqs: Vec<AssocReq>,
 }
 
 /// How a stored property holds a class reference.
@@ -869,6 +871,24 @@ pub struct ProtocolDecl {
     /// Method, static method and initializer requirements (empty bodies).
     pub funcs: Vec<FuncDecl>,
     pub props: Vec<PropReq>,
+    /// `associatedtype Name: P & Q`
+    pub assoc: Vec<AssocType>,
+}
+
+/// An associated type requirement of a protocol.
+#[derive(Clone, Debug)]
+pub struct AssocType {
+    pub name: String,
+    pub span: Span,
+    pub constraints: Vec<(String, Span)>,
+}
+
+/// A `where` requirement on an associated type of a generic parameter:
+/// `C.Item: Equatable` or `C.Item == Int`.
+#[derive(Clone, Debug)]
+pub enum AssocReq {
+    Conforms(String, Span, Vec<(String, Span)>),
+    Same(String, Span, TypeRef),
 }
 
 /// `var name: T { get }` or `{ get set }` in a protocol.

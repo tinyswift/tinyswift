@@ -13,6 +13,8 @@ pub fn parse(tokens: Vec<Token>) -> Result<Program> {
         labels: Vec::new(),
         no_trailing: false,
         in_defer: false,
+        alias_owner: None,
+        nested_aliases: Vec::new(),
     };
     p.program()
 }
@@ -29,6 +31,10 @@ struct Parser {
     no_trailing: bool,
     /// Inside a `defer` body, which control flow may not leave.
     in_defer: bool,
+    /// The type whose body is being parsed, and whether it is generic.
+    alias_owner: Option<(String, bool)>,
+    /// `typealias` members of types, as top-level aliases named `Type.Name`.
+    nested_aliases: Vec<Item>,
 }
 
 impl Parser {
@@ -112,6 +118,7 @@ impl Parser {
     fn program(&mut self) -> Result<Program> {
         let mut items = Vec::new();
         while *self.peek() != Tok::Eof {
+            items.append(&mut self.nested_aliases);
             if self.eat(&Tok::Semi) {
                 continue;
             }
@@ -149,6 +156,7 @@ impl Parser {
                 items.push(Item::Stmt(self.stmt()?));
             }
         }
+        items.append(&mut self.nested_aliases);
         Ok(Program { items })
     }
 
@@ -246,6 +254,18 @@ impl Parser {
                 let end = self.close_angle()?;
                 TypeRef { kind: TypeRefKind::Generic(name, args), span: span.to(end) }
             } else {
+                // `C.Item`: an associated type (or a type's nested alias).
+                let mut name = name;
+                let mut span = span;
+                while *self.peek() == Tok::Dot
+                    && !self.tok().space_before
+                    && matches!(self.peek_at(1), Tok::Ident(n) if n.starts_with(|c: char| c.is_uppercase()))
+                {
+                    self.bump();
+                    let (m, mspan) = self.ident("member type name")?;
+                    name = format!("{name}.{m}");
+                    span = span.to(mspan);
+                }
                 TypeRef { kind: TypeRefKind::Name(name), span }
             }
         };
@@ -329,6 +349,7 @@ impl Parser {
                 conforms.push(self.ident("protocol name")?);
             }
         }
+        self.alias_owner = Some((name.clone(), !generics.is_empty()));
         let body = self.type_body(Kind::Enum)?;
         Ok(EnumDecl {
             name,
@@ -372,6 +393,23 @@ impl Parser {
             }
             if is_override {
                 overriding = Some(body.methods.len());
+            }
+            if matches!(self.peek(), Tok::Ident(n) if n == "typealias") {
+                let start = self.bump().span;
+                let (name, name_span) = self.ident("type alias name")?;
+                self.expect(&Tok::Assign, "in type alias")?;
+                let ty = self.type_ref()?;
+                let span = start.to(self.prev_span());
+                match &self.alias_owner {
+                    Some((owner, false)) => {
+                        let name = format!("{owner}.{name}");
+                        self.nested_aliases.push(Item::TypeAlias { name, name_span, ty, span });
+                    }
+                    _ => {
+                        return Err(Diagnostic::error(span, "type aliases inside generic types are not supported yet"));
+                    }
+                }
+                continue;
             }
             let is_static = matches!(self.peek(), Tok::Ident(n) if n == "static");
             if is_static {
@@ -818,6 +856,7 @@ impl Parser {
         let (name, name_span) = self.ident("struct name")?;
         let generics = self.generic_params()?;
         let conforms = if self.eat(&Tok::Colon) { self.name_list()? } else { Vec::new() };
+        self.alias_owner = Some((name.clone(), !generics.is_empty()));
         let body = self.type_body(Kind::Struct)?;
         Ok(StructDecl {
             is_class: false,
@@ -854,6 +893,7 @@ impl Parser {
         if *self.peek() == Tok::Where {
             return Err(Diagnostic::error(self.span(), "constrained extensions are not supported yet"));
         }
+        self.alias_owner = Some((target.clone(), false));
         let body = self.type_body(Kind::Extension)?;
         Ok(ExtensionDecl {
             target,
@@ -872,12 +912,23 @@ impl Parser {
         self.expect(&Tok::LBrace, "to start protocol body")?;
         let mut funcs = Vec::new();
         let mut props = Vec::new();
+        let mut assoc = Vec::new();
         loop {
             if self.eat(&Tok::Semi) {
                 continue;
             }
             if self.eat(&Tok::RBrace) {
                 break;
+            }
+            if matches!(self.peek(), Tok::Ident(n) if n == "associatedtype") {
+                self.bump();
+                let (aname, aspan) = self.ident("associated type name")?;
+                let constraints = if self.eat(&Tok::Colon) { self.protocol_list()? } else { Vec::new() };
+                if *self.peek() == Tok::Assign {
+                    return Err(Diagnostic::error(self.span(), "default associated types are not supported yet"));
+                }
+                assoc.push(AssocType { name: aname, span: aspan, constraints });
+                continue;
             }
             let start = self.span();
             let is_static = matches!(self.peek(), Tok::Ident(n) if n == "static");
@@ -969,7 +1020,7 @@ impl Parser {
             }
             self.end_of_stmt()?;
         }
-        Ok(ProtocolDecl { name, name_span, parents, funcs, props })
+        Ok(ProtocolDecl { name, name_span, parents, funcs, props, assoc })
     }
 
     fn class_decl(&mut self) -> Result<StructDecl> {
@@ -982,6 +1033,7 @@ impl Parser {
         // `class C: Base, P`: the type checker tells a superclass from a protocol.
         let mut conforms = if self.eat(&Tok::Colon) { self.name_list()? } else { Vec::new() };
         let superclass = if conforms.is_empty() { None } else { Some(conforms.remove(0)) };
+        self.alias_owner = Some((name.clone(), !generics.is_empty()));
         let body = self.type_body(Kind::Class)?;
         Ok(StructDecl {
             is_class: true,
@@ -1077,7 +1129,12 @@ impl Parser {
                 while generics.iter().any(|g| g.name == name) {
                     name.push(' '); // distinct, but printed the same
                 }
-                generics.push(GenericParam { name: name.clone(), span: p.ty.span, constraints: protos.clone() });
+                generics.push(GenericParam {
+                    name: name.clone(),
+                    span: p.ty.span,
+                    constraints: protos.clone(),
+                    assoc_reqs: Vec::new(),
+                });
                 p.ty.kind = TypeRefKind::Name(name);
             }
         }
@@ -1111,7 +1168,7 @@ impl Parser {
             if self.eat(&Tok::Colon) {
                 constraints = self.protocol_list()?;
             }
-            out.push(GenericParam { name, span, constraints });
+            out.push(GenericParam { name, span, constraints, assoc_reqs: Vec::new() });
             if !self.eat(&Tok::Comma) {
                 break;
             }
@@ -1136,11 +1193,31 @@ impl Parser {
         }
         loop {
             let (name, span) = self.ident("generic parameter name")?;
-            self.expect(&Tok::Colon, "in 'where' requirement")?;
-            let protos = self.protocol_list()?;
-            match generics.iter_mut().find(|g| g.name == name) {
-                Some(g) => g.constraints.extend(protos),
-                None => return Err(Diagnostic::error(span, format!("cannot find type '{name}' in scope"))),
+            // `C.Item: P` / `C.Item == T` constrain an associated type.
+            let member = if *self.peek() == Tok::Dot {
+                self.bump();
+                Some(self.ident("associated type name")?)
+            } else {
+                None
+            };
+            let Some(g) = generics.iter_mut().find(|g| g.name == name) else {
+                return Err(Diagnostic::error(span, format!("cannot find type '{name}' in scope")));
+            };
+            match member {
+                None => {
+                    self.expect(&Tok::Colon, "in 'where' requirement")?;
+                    g.constraints.extend(self.protocol_list()?);
+                }
+                Some((m, mspan)) => {
+                    if self.eat(&Tok::EqEq) {
+                        let t = self.type_ref()?;
+                        g.assoc_reqs.push(AssocReq::Same(m, mspan, t));
+                    } else {
+                        self.expect(&Tok::Colon, "in 'where' requirement")?;
+                        let protos = self.protocol_list()?;
+                        g.assoc_reqs.push(AssocReq::Conforms(m, mspan, protos));
+                    }
+                }
             }
             if !self.eat(&Tok::Comma) {
                 return Ok(());
@@ -1876,6 +1953,8 @@ impl Parser {
                                 labels: Vec::new(),
                                 no_trailing: false,
                                 in_defer: false,
+                                alias_owner: None,
+                                nested_aliases: Vec::new(),
                             };
                             if *sub.peek() == Tok::Eof {
                                 return Err(Diagnostic::error(sub.span(), "expected expression in interpolation"));

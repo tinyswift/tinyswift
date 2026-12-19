@@ -84,6 +84,10 @@ impl Checker {
                 continue;
             }
             let Some(decl) = self.protocols.get(&p).cloned() else { continue };
+            if let Some(a) = decl.assoc.first() {
+                return Err(Diagnostic::error(span, format!("'any {p}' is not supported yet"))
+                    .with_note(format!("protocol '{p}' has associated type '{}'", a.name)));
+            }
             let uses_self = |what: &str| {
                 Diagnostic::error(span, format!("'any {p}' is not supported yet"))
                     .with_note(format!("protocol '{p}' {what} uses 'Self'"))
