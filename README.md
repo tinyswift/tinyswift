@@ -7,17 +7,14 @@ WebAssembly.
 Every tinyswift program is also a valid Swift program. See
 [ROADMAP.md](ROADMAP.md) for the vision and milestones.
 
-> **Status:** early. Milestones 0 and 1 are done: functions (including nested
-> functions), structs, enums with associated values and exhaustive `switch`,
-> optionals, tuples, computed and static properties, custom initializers, the
-> full set of sized integer types with Swift's trapping and wrapping
-> arithmetic, bitwise operators, and labeled control flow, compiled to native
-> code through C. Every test program is checked against the official Swift
-> toolchain in CI. M2 is under way: a reference-counting runtime, heap
-> `String`s, copy-on-write `Array`s and `Dictionary`s, and classes with
-> inheritance, dynamic dispatch, `is`/`as?` casts, `deinit` and
-> `weak`/`unowned` references, closures with captures (`map`, `filter`,
-> `reduce`), and Unicode-correct `Character`s are in.
+> **Status:** early. Milestones 0–3 are done: sized integers with Swift's
+> trapping arithmetic, structs, enums with payloads, optionals, tuples,
+> classes with inheritance and ARC (`weak`/`unowned`, `deinit`), `String`,
+> `Character`, `Array`, `Dictionary`, closures, generics, protocols with
+> extensions and associated types, `some P`/`any P`, `inout` and `defer`,
+> compiled to native code through C. Every test program is checked against
+> the official Swift toolchain in CI. M4 is under way: tinyswift's own SSA
+> IR (tinyIR) and a WebAssembly backend that needs no external tools.
 
 ## Quick start
 
@@ -51,10 +48,24 @@ for i in 0...10 {
 | `tinyswift emit-c file.swift` | Print the generated C |
 | `tinyswift emit-ir file.swift` | Print the program in tinyIR (SSA) |
 | `tinyswift run-ir file.swift` | Run through the tinyIR interpreter |
+| `tinyswift emit-wasm file.swift -o file.wasm` | Compile to a WebAssembly (WASI) module |
 
 Add `--diagnostics=json` to get errors as JSON lines, for editors and AI
 agents. Add `--no-alloc` to reject anything that would allocate on the heap,
 for firmware and other heapless targets. Set `CC` to use a different C compiler, such as a cross compiler.
+
+## WebAssembly
+
+`tinyswift emit-wasm` compiles straight to a `.wasm` module for WASI, with
+no C compiler or other tools involved. It covers the parts of the language
+tinyIR handles so far (numbers, `Bool`, structs, enums, tuples, optionals,
+`inout`, `switch`, `defer`); printing floating-point values and heap types
+are next.
+
+```
+tinyswift emit-wasm robots.swift -o robots.wasm
+wasmtime robots.wasm
+```
 
 ## Diagnostics
 

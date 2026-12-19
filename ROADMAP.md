@@ -259,7 +259,16 @@ Status: ✅ done · 🚧 in progress · ⏳ planned
 
 ### M4 — WebAssembly ⏳
 
-* Direct Wasm binary emission from tinyIR (no external tools needed).
+* ✅ Direct Wasm binary emission from tinyIR (`tinyswift emit-wasm`), no
+  external tools: our own encoder, structured control flow from the CFG
+  with Ramsey's "Beyond Relooper" algorithm (dominator tree, no relooper
+  fallback needed), multi-value returns, Swift's trapping arithmetic and
+  conversions spelled out, and a small built-in WASI runtime (buffered
+  stdout, traps reported on stderr with exit status 134). The test suite
+  runs every supported program under Node.js's WASI and diffs it against
+  the C backend.
+* Next: floating-point printing (shortest round-trip digits) and heap
+  values (strings, arrays, classes) in the Wasm runtime.
 * WASI 0.2 / component model output, so tinyswift modules can be called from
   Rust, Go, JS and Python hosts.
 * Optional Wasm GC lowering for classes in browser targets.

@@ -13,6 +13,8 @@ USAGE:
     tinyswift emit-c <file.swift> [-o <out>]   Print the generated C
     tinyswift emit-ir <file.swift>             Print the program in tinyIR
     tinyswift run-ir <file.swift>              Run through the tinyIR interpreter
+    tinyswift emit-wasm <file.swift> [-o <out>]
+                                               Compile to a WebAssembly (WASI) module
 
 OPTIONS:
     --diagnostics=json    Print errors as JSON lines (for editors and agents)
@@ -43,7 +45,7 @@ fn parse_args() -> Result<Opts, String> {
     if matches!(cmd.as_str(), "-V" | "--version" | "version") {
         return Err(format!("tinyswift {}", env!("CARGO_PKG_VERSION")));
     }
-    if !matches!(cmd.as_str(), "run" | "build" | "check" | "emit-c" | "emit-ir" | "run-ir") {
+    if !matches!(cmd.as_str(), "run" | "build" | "check" | "emit-c" | "emit-ir" | "run-ir" | "emit-wasm") {
         return Err(format!("error: unknown command '{cmd}'\n\n{USAGE}"));
     }
     let mut input = None;
@@ -104,7 +106,7 @@ fn main() -> ExitCode {
     if opts.cmd == "check" {
         return ExitCode::SUCCESS;
     }
-    if opts.cmd == "emit-ir" || opts.cmd == "run-ir" {
+    if matches!(opts.cmd.as_str(), "emit-ir" | "run-ir" | "emit-wasm") {
         return ir_command(&opts, &file, &checked);
     }
     let mut c_src = tinyswift::codegen_c::generate(&checked, &tinyswift::module_name(&opts.input));
@@ -176,6 +178,21 @@ fn ir_command(opts: &Opts, file: &SourceFile, checked: &tinyswift::sema::Checked
     }
     if opts.cmd == "emit-ir" {
         print!("{m}");
+        return ExitCode::SUCCESS;
+    }
+    if opts.cmd == "emit-wasm" {
+        let bytes = match tinyswift::wasm::compile(&m) {
+            Ok(b) => b,
+            Err(what) => {
+                eprintln!("{}: error: the WebAssembly backend does not support {what} yet", file.name);
+                return ExitCode::from(3);
+            }
+        };
+        let out = opts.output.clone().unwrap_or_else(|| opts.input.with_extension("wasm"));
+        if let Err(e) = std::fs::write(&out, bytes) {
+            eprintln!("error: cannot write '{}': {e}", out.display());
+            return ExitCode::FAILURE;
+        }
         return ExitCode::SUCCESS;
     }
     // Deeply recursive programs need more stack than the main thread has.

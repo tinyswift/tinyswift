@@ -9,6 +9,7 @@ pub mod noalloc;
 pub mod parser;
 pub mod sema;
 pub mod unicode;
+pub mod wasm;
 #[rustfmt::skip]
 mod unicode_tables;
 

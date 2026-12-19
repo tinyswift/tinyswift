@@ -2658,6 +2658,16 @@ impl Checker {
                         )
                         .with_note("pass it as a parameter instead"));
                     }
+                    // `rawValue` inside an enum with raw values means `self.rawValue`.
+                    if n == "rawValue"
+                        && let Some((id, _)) = self.self_ctx
+                        && self.struct_info(id).raw_type.is_some()
+                    {
+                        let span = e.span;
+                        let base = Expr::new(ExprKind::SelfRef, span);
+                        e.kind = ExprKind::Member(Box::new(base), n.clone(), span);
+                        return self.expr(e, expected);
+                    }
                     // A function used as a value.
                     let want = expected.map(|t| t.optional_inner().unwrap_or(t)).and_then(Type::func_parts);
                     let cands: Vec<&FuncSig> = self.funcs.values().filter(|s| s.name == *n).collect();
