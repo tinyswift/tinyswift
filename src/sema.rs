@@ -352,7 +352,7 @@ fn is_builtin(name: &str) -> bool {
 }
 
 fn is_builtin_type(name: &str) -> bool {
-    matches!(name, "Int" | "Double" | "Bool" | "String" | "Void")
+    matches!(name, "Bool" | "String" | "Void") || Type::numeric_by_name(name).is_some()
 }
 
 #[derive(Clone, Debug)]
@@ -415,9 +415,10 @@ impl Checker {
             }
             return Err(Diagnostic::error(t.span, "'Self' is only available in a type"));
         }
+        if let Some(t) = Type::numeric_by_name(name) {
+            return Ok(t);
+        }
         Ok(match name.as_str() {
-            "Int" => Type::Int,
-            "Double" => Type::Double,
             "Bool" => Type::Bool,
             "String" => Type::String,
             "Void" => Type::Void,
@@ -479,7 +480,7 @@ impl Checker {
             let raw = match (raw_type, &c.raw) {
                 (None, _) => None,
                 (Some(Type::Int), None) => Some(RawValue::Int(next_int)),
-                (Some(Type::Int), Some(Expr { kind: ExprKind::Int(v), .. })) => Some(RawValue::Int(*v)),
+                (Some(Type::Int), Some(Expr { kind: ExprKind::Int(v), .. })) => Some(RawValue::Int(*v as i64)),
                 (Some(Type::String), None) => Some(RawValue::Str(c.name.clone())),
                 (Some(Type::String), Some(Expr { kind: ExprKind::Str(parts), .. })) => match parts.as_slice() {
                     [InterpPart::Lit(s)] => Some(RawValue::Str(s.clone())),
@@ -753,20 +754,20 @@ impl Checker {
                     return Ok(());
                 }
                 self.check_assignable(target, "assign to")?;
-                let vt = self.expr(value, Some(tt))?;
                 if let AssignOp::Compound(bop) = op {
-                    let ok = match bop {
-                        BinOp::Rem => tt == Type::Int,
-                        _ => matches!(tt, Type::Int | Type::Double),
-                    };
-                    if !ok {
-                        return Err(Diagnostic::error(
-                            target.span,
-                            format!("binary operator '{}=' cannot be applied to type '{tt}'", bop.symbol()),
-                        ));
+                    compound_ok(*bop, tt, target.span)?;
+                    if is_shift(*bop) {
+                        let vt = self.expr(value, None)?;
+                        if !vt.is_integer() {
+                            return Err(Diagnostic::error(
+                                value.span,
+                                format!("shift amount must be an integer, found '{vt}'"),
+                            ));
+                        }
+                        return Ok(());
                     }
                 }
-                let _ = vt;
+                self.expr(value, Some(tt))?;
                 self.convert(value, tt)?;
                 if tt == Type::String && is_interpolated(value) {
                     return Err(interp_unsupported(value.span));
@@ -859,18 +860,31 @@ impl Checker {
                 self.cond(cond)?;
             }
             StmtKind::ForRange { var, var_span, lo, hi, body, .. } => {
-                for e in [&mut *lo, &mut *hi] {
-                    let t = self.expr(e, Some(Type::Int))?;
-                    if t != Type::Int {
+                // A literal bound takes its type from the other bound.
+                let (lt, ht) = if is_literal_expr(lo) && !is_literal_expr(hi) {
+                    let ht = self.expr(hi, None)?;
+                    (self.expr(lo, Some(ht))?, ht)
+                } else {
+                    let lt = self.expr(lo, None)?;
+                    (lt, self.expr(hi, Some(lt))?)
+                };
+                for (e, t) in [(&*lo, lt), (&*hi, ht)] {
+                    if !t.is_integer() {
                         return Err(Diagnostic::error(
                             e.span,
-                            format!("only 'Int' ranges can be iterated for now; this bound has type '{t}'"),
+                            format!("only integer ranges can be iterated for now; this bound has type '{t}'"),
                         ));
                     }
                 }
+                if lt != ht {
+                    return Err(Diagnostic::error(
+                        s.span,
+                        format!("range bounds have different types '{lt}' and '{ht}'"),
+                    ));
+                }
                 self.scopes.push(HashMap::new());
                 if let Some(v) = var {
-                    *v = self.declare(v, *var_span, Type::Int, false)?;
+                    *v = self.declare(v, *var_span, lt, false)?;
                 }
                 let r = self.block(body);
                 self.scopes.pop();
@@ -940,23 +954,22 @@ impl Checker {
             }
             (Err(d), _) => return Err(d),
         }
-        self.expr(value, Some(ty))?;
-        self.convert(value, ty)?;
+        if let AssignOp::Compound(bop) = op {
+            compound_ok(bop, ty, getter.span)?;
+        }
+        let shift = matches!(op, AssignOp::Compound(b) if is_shift(b));
+        let vt = self.expr(value, if shift { None } else { Some(ty) })?;
+        if shift && !vt.is_integer() {
+            return Err(Diagnostic::error(value.span, format!("shift amount must be an integer, found '{vt}'")));
+        }
+        if !shift {
+            self.convert(value, ty)?;
+        }
         if ty == Type::String && is_interpolated(value) {
             return Err(interp_unsupported(value.span));
         }
         let mut new_value = value.clone();
         if let AssignOp::Compound(bop) = op {
-            let ok = match bop {
-                BinOp::Rem => ty == Type::Int,
-                _ => matches!(ty, Type::Int | Type::Double),
-            };
-            if !ok {
-                return Err(Diagnostic::error(
-                    getter.span,
-                    format!("binary operator '{}=' cannot be applied to type '{ty}'", bop.symbol()),
-                ));
-            }
             new_value = Expr::new(ExprKind::Binary(bop, Box::new(getter.clone()), Box::new(new_value)), value.span);
             new_value.ty = ty;
         }
@@ -1095,14 +1108,27 @@ impl Checker {
     /// to give integer literals the type `Double` where needed.
     fn expr(&mut self, e: &mut Expr, expected: Option<Type>) -> Result<Type> {
         let ty = match &mut e.kind {
-            ExprKind::Int(_) => {
-                if expected == Some(Type::Double) {
-                    Type::Double
-                } else {
-                    Type::Int
+            ExprKind::Int(v) => {
+                let t = match expected.map(|t| t.optional_inner().unwrap_or(t)) {
+                    Some(t) if t.is_numeric() => t,
+                    _ => Type::Int,
+                };
+                if let Some((lo, hi)) = t.int_range()
+                    && (*v < lo || *v > hi)
+                {
+                    let msg = if *v < 0 && lo == 0 {
+                        format!("negative integer '{v}' overflows when stored into unsigned type '{t}'")
+                    } else {
+                        format!("integer literal '{v}' overflows when stored into '{t}'")
+                    };
+                    return Err(Diagnostic::error(e.span, msg));
                 }
+                t
             }
-            ExprKind::Float(_) => Type::Double,
+            ExprKind::Float(_) => match expected.map(|t| t.optional_inner().unwrap_or(t)) {
+                Some(Type::Float) => Type::Float,
+                _ => Type::Double,
+            },
             ExprKind::Bool(_) => Type::Bool,
             ExprKind::Str(parts) => {
                 for p in parts {
@@ -1155,6 +1181,30 @@ impl Checker {
                 }
             },
             ExprKind::Member(base, field, fspan) => {
+                // `Int.max`, `Double.pi`, ...
+                if let ExprKind::Name(tn) = &base.kind
+                    && self.lookup(tn).is_none()
+                    && let Some(nt) = Type::numeric_by_name(tn)
+                {
+                    let (field, fspan) = (field.clone(), *fspan);
+                    let kind = match (field.as_str(), nt.int_range()) {
+                        ("max", Some((_, hi))) => ExprKind::Int(hi),
+                        ("min", Some((lo, _))) => ExprKind::Int(lo),
+                        ("bitWidth", Some(_)) => ExprKind::Int(nt.int_info().unwrap().0 as i128),
+                        ("pi", None) if nt == Type::Double => ExprKind::Float(std::f64::consts::PI),
+                        // Swift rounds `.pi` toward zero.
+                        ("pi", None) => ExprKind::Float(f32::from_bits(0x4049_0FDA) as f64),
+                        ("infinity", None) => ExprKind::Float(f64::INFINITY),
+                        ("greatestFiniteMagnitude", None) if nt == Type::Double => ExprKind::Float(f64::MAX),
+                        ("greatestFiniteMagnitude", None) => ExprKind::Float(f32::MAX as f64),
+                        _ => {
+                            return Err(Diagnostic::error(fspan, format!("type '{nt}' has no member '{field}'")));
+                        }
+                    };
+                    e.kind = kind;
+                    e.ty = if field == "bitWidth" { Type::Int } else { nt };
+                    return Ok(e.ty);
+                }
                 // `Type.staticMember` or `EnumType.case`
                 if let Some(id) = self.type_name_expr(base) {
                     let (field, fspan) = (field.clone(), *fspan);
@@ -1373,11 +1423,19 @@ impl Checker {
             ExprKind::Unary(op, inner) => {
                 let op = *op;
                 let t = self.expr(inner, expected)?;
-                match (op, t) {
-                    (UnOp::Neg, Type::Int | Type::Double) => t,
-                    (UnOp::Not, Type::Bool) => t,
-                    _ => {
-                        let sym = if op == UnOp::Neg { "-" } else { "!" };
+                let ok = match op {
+                    UnOp::Neg => t.is_float() || t.int_info().is_some_and(|(_, signed)| signed),
+                    UnOp::Not => t == Type::Bool,
+                    UnOp::BitNot => t.is_integer(),
+                };
+                match ok {
+                    true => t,
+                    false => {
+                        let sym = match op {
+                            UnOp::Neg => "-",
+                            UnOp::Not => "!",
+                            UnOp::BitNot => "~",
+                        };
                         return Err(Diagnostic::error(
                             e.span,
                             format!("unary operator '{sym}' cannot be applied to an operand of type '{t}'"),
@@ -1387,25 +1445,43 @@ impl Checker {
             }
             ExprKind::Binary(op, l, r) => {
                 let op = *op;
+                if is_shift(op) {
+                    // `x << n`: `n` may be any integer type; the result has the type of `x`.
+                    let lt = self.expr(l, expected.filter(|t| t.is_integer()))?;
+                    let rt = self.expr(r, None)?;
+                    if !lt.is_integer() || !rt.is_integer() {
+                        return Err(Diagnostic::error(
+                            e.span,
+                            format!(
+                                "binary operator '{}' cannot be applied to operands of type '{lt}' and '{rt}'",
+                                op.symbol()
+                            ),
+                        ));
+                    }
+                    e.ty = lt;
+                    return Ok(lt);
+                }
                 let hint = match op {
-                    BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Rem => expected,
                     BinOp::And | BinOp::Or => Some(Type::Bool),
-                    _ => None,
+                    BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => None,
+                    _ => expected,
                 };
-                // An implicit member (`.north`) takes its type from the other side.
-                let (mut lt, mut rt) = if is_implicit_member(l) {
+                // An implicit member (`.north`) or a literal takes its type from the other side.
+                let (mut lt, mut rt) = if is_implicit_member(l) || (is_literal_expr(l) && !is_literal_expr(r)) {
                     let rt = self.expr(r, hint)?;
-                    (self.expr(l, Some(rt))?, rt)
+                    let lhint = if is_implicit_member(l) || rt.is_numeric() { Some(rt) } else { hint };
+                    (self.expr(l, lhint)?, rt)
                 } else {
                     let lt = self.expr(l, hint)?;
-                    let rhint = if is_implicit_member(r) { Some(lt) } else { hint };
+                    let rhint =
+                        if is_implicit_member(r) || (is_literal_expr(r) && lt.is_numeric()) { Some(lt) } else { hint };
                     (lt, self.expr(r, rhint)?)
                 };
-                // Integer literals adapt to a Double on the other side.
-                if lt == Type::Int && rt == Type::Double && is_int_literal_expr(l) {
-                    lt = self.expr(l, Some(Type::Double))?;
-                } else if rt == Type::Int && lt == Type::Double && is_int_literal_expr(r) {
-                    rt = self.expr(r, Some(Type::Double))?;
+                // Integer literals adapt to a floating-point type on the other side.
+                if lt == Type::Int && rt.is_float() && is_literal_expr(l) {
+                    lt = self.expr(l, Some(rt))?;
+                } else if rt == Type::Int && lt.is_float() && is_literal_expr(r) {
+                    rt = self.expr(r, Some(lt))?;
                 }
                 // `opt == nil`, `opt == value`: convert the other side to the optional type.
                 if lt != rt && matches!(op, BinOp::Eq | BinOp::Ne) {
@@ -1434,20 +1510,18 @@ impl Checker {
                     return Err(interp_unsupported(e.span));
                 }
                 let ok = match op {
-                    BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div => matches!(lt, Type::Int | Type::Double),
-                    BinOp::Rem => lt == Type::Int,
+                    BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div => lt.is_numeric(),
                     BinOp::Eq | BinOp::Ne => self.is_equatable(lt),
-                    BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => {
-                        matches!(lt, Type::Int | Type::Double | Type::String)
-                    }
+                    BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => lt.is_numeric() || lt == Type::String,
                     BinOp::And | BinOp::Or => lt == Type::Bool,
+                    _ => lt.is_integer(),
                 };
                 if !ok {
                     let mut d = Diagnostic::error(
                         e.span,
                         format!("binary operator '{}' cannot be applied to two '{lt}' operands", op.symbol()),
                     );
-                    if op == BinOp::Rem && lt == Type::Double {
+                    if op == BinOp::Rem && lt.is_float() {
                         d = d.with_note(
                             "'%' is unavailable for Double; use truncatingRemainder(dividingBy:) (not yet supported)",
                         );
@@ -1458,8 +1532,10 @@ impl Checker {
                     return Err(d);
                 }
                 match op {
-                    BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Rem => lt,
-                    _ => Type::Bool,
+                    BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge | BinOp::And | BinOp::Or => {
+                        Type::Bool
+                    }
+                    _ => lt,
                 }
             }
             ExprKind::Call { .. } => return self.call(e, expected),
@@ -1707,7 +1783,8 @@ impl Checker {
 
     fn is_equatable(&self, t: Type) -> bool {
         match t {
-            Type::Int | Type::Double | Type::Bool | Type::String => true,
+            Type::Bool | Type::String => true,
+            t if t.is_numeric() => true,
             Type::Enum(id) => self.struct_info(id).is_simple_enum(),
             Type::Optional(_) => self.is_equatable(t.optional_inner().unwrap()),
             _ => false,
@@ -1890,7 +1967,7 @@ impl Checker {
                 }
             }
             PatternKind::Range { lo, hi, .. } => {
-                if !matches!(ty, Type::Int | Type::Double) {
+                if !ty.is_numeric() {
                     return Err(Diagnostic::error(
                         p.span,
                         format!("range patterns cannot match values of type '{ty}'"),
@@ -2011,13 +2088,26 @@ impl Checker {
                 }
                 Type::Void
             }
-            "Int" | "Double" => {
-                let target = if name == "Int" { Type::Int } else { Type::Double };
-                if args.len() != 1 || args[0].label.is_some() {
+            _ if Type::numeric_by_name(name).is_some() => {
+                let target = Type::numeric_by_name(name).unwrap();
+                let truncating = args.len() == 1 && args[0].label.as_deref() == Some("truncatingIfNeeded");
+                if args.len() != 1 || (args[0].label.is_some() && !truncating) {
                     return Err(Diagnostic::error(span, format!("'{name}(_:)' takes exactly one unlabeled argument")));
                 }
-                let t = self.expr(&mut args[0].value, Some(target))?;
-                if !matches!(t, Type::Int | Type::Double) {
+                if truncating && !target.is_integer() {
+                    return Err(Diagnostic::error(
+                        span,
+                        format!("'{name}' has no initializer 'init(truncatingIfNeeded:)'"),
+                    ));
+                }
+                let t = self.expr(&mut args[0].value, if truncating { None } else { Some(target) })?;
+                if truncating && !t.is_integer() {
+                    return Err(Diagnostic::error(
+                        args[0].value.span,
+                        format!("'{name}(truncatingIfNeeded:)' requires an integer, found '{t}'"),
+                    ));
+                }
+                if !t.is_numeric() {
                     return Err(Diagnostic::error(
                         args[0].value.span,
                         format!("no exact matches in call to initializer '{name}(_:)' for type '{t}'"),
@@ -2028,8 +2118,11 @@ impl Checker {
             "abs" => {
                 expect_args(name, args, &[None], span)?;
                 let t = self.expr(&mut args[0].value, expected)?;
-                if !matches!(t, Type::Int | Type::Double) {
-                    return Err(Diagnostic::error(args[0].value.span, format!("'abs' requires a number, found '{t}'")));
+                if !(t.is_float() || t.int_info().is_some_and(|i| i.1)) {
+                    return Err(Diagnostic::error(
+                        args[0].value.span,
+                        format!("'abs' requires a signed number, found '{t}'"),
+                    ));
                 }
                 t
             }
@@ -2038,12 +2131,13 @@ impl Checker {
                 let (a, b) = args.split_at_mut(1);
                 let mut ta = self.expr(&mut a[0].value, expected)?;
                 let mut tb = self.expr(&mut b[0].value, expected)?;
-                if ta == Type::Int && tb == Type::Double && is_int_literal_expr(&a[0].value) {
-                    ta = self.expr(&mut a[0].value, Some(Type::Double))?;
-                } else if tb == Type::Int && ta == Type::Double && is_int_literal_expr(&b[0].value) {
-                    tb = self.expr(&mut b[0].value, Some(Type::Double))?;
+                let (la, lb) = (is_literal_expr(&a[0].value), is_literal_expr(&b[0].value));
+                if ta != tb && tb.is_numeric() && la && (!lb || (ta == Type::Int && tb.is_float())) {
+                    ta = self.expr(&mut a[0].value, Some(tb))?;
+                } else if ta != tb && ta.is_numeric() && lb && (!la || (tb == Type::Int && ta.is_float())) {
+                    tb = self.expr(&mut b[0].value, Some(ta))?;
                 }
-                if ta != tb || !matches!(ta, Type::Int | Type::Double) {
+                if ta != tb || !ta.is_numeric() {
                     return Err(Diagnostic::error(
                         span,
                         format!("'{name}' requires two numbers of the same type, found '{ta}' and '{tb}'"),
@@ -2111,16 +2205,36 @@ fn is_interpolated(e: &Expr) -> bool {
     }
 }
 
-/// True for expressions built only from integer literals, e.g. `-(1 + 2)`.
-fn is_int_literal_expr(e: &Expr) -> bool {
+/// True for expressions built only from number literals, whose type comes from context.
+fn is_literal_expr(e: &Expr) -> bool {
     match &e.kind {
-        ExprKind::Int(_) => true,
-        ExprKind::Paren(i) | ExprKind::Unary(UnOp::Neg, i) => is_int_literal_expr(i),
-        ExprKind::Binary(BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div, l, r) => {
-            is_int_literal_expr(l) && is_int_literal_expr(r)
+        ExprKind::Int(_) | ExprKind::Float(_) => true,
+        ExprKind::Paren(i) | ExprKind::Unary(UnOp::Neg | UnOp::BitNot, i) => is_literal_expr(i),
+        ExprKind::Binary(op, l, r) if !is_comparison(*op) => {
+            is_literal_expr(l) && (is_shift(*op) || is_literal_expr(r))
         }
         _ => false,
     }
+}
+
+/// Checks that `op=` applies to a target of type `t`.
+fn compound_ok(op: BinOp, t: Type, span: Span) -> Result<()> {
+    let ok = match op {
+        BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div => t.is_numeric(),
+        _ => t.is_integer(),
+    };
+    if ok {
+        return Ok(());
+    }
+    Err(Diagnostic::error(span, format!("binary operator '{}=' cannot be applied to type '{t}'", op.symbol())))
+}
+
+fn is_shift(op: BinOp) -> bool {
+    matches!(op, BinOp::Shl | BinOp::Shr | BinOp::MShl | BinOp::MShr)
+}
+
+fn is_comparison(op: BinOp) -> bool {
+    matches!(op, BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge | BinOp::And | BinOp::Or)
 }
 
 /// True if an optional chain ends in an assignment target or a mutating call,

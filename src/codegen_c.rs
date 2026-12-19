@@ -50,7 +50,7 @@ pub fn generate(checked: &Checked, module: &str) -> String {
             let name = struct_c_name(id);
             let o = c_type(opt);
             let n = info.cases.len();
-            let cmp = binary_c(BinOp::Eq, rt, "ts_raw_X(c)", "raw").replace("ts_raw_X", &format!("ts_raw_{name}"));
+            let cmp = binary_c(BinOp::Eq, rt, rt, "ts_raw_X(c)", "raw").replace("ts_raw_X", &format!("ts_raw_{name}"));
             writeln!(
                 g.out,
                 "static {o} ts_rawinit_{name}({} raw) {{\n    for (int64_t i = 0; i < {n}; i++) {{\n        {name} c = {{ .tag = i }};\n        if ({cmp}) return ({o}){{ .has = true, .val = c }};\n    }}\n    return ({o}){{ 0 }};\n}}\n",
@@ -172,7 +172,15 @@ fn struct_c_name(id: StructId) -> String {
 
 fn c_type(t: Type) -> String {
     match t {
-        Type::Int => "int64_t".into(),
+        Type::Int | Type::Int64 => "int64_t".into(),
+        Type::Int8 => "int8_t".into(),
+        Type::Int16 => "int16_t".into(),
+        Type::Int32 => "int32_t".into(),
+        Type::UInt | Type::UInt64 => "uint64_t".into(),
+        Type::UInt8 => "uint8_t".into(),
+        Type::UInt16 => "uint16_t".into(),
+        Type::UInt32 => "uint32_t".into(),
+        Type::Float => "float".into(),
         Type::Double => "double".into(),
         Type::Bool => "bool".into(),
         Type::String => "const char *".into(),
@@ -189,7 +197,9 @@ fn c_type(t: Type) -> String {
 /// qualified with the module name.
 fn print_call(t: Type, nested: bool, v: &str) -> String {
     match t {
-        Type::Int => format!("ts_print_int({v})"),
+        Type::Int | Type::Int8 | Type::Int16 | Type::Int32 | Type::Int64 => format!("ts_print_int({v})"),
+        Type::UInt | Type::UInt8 | Type::UInt16 | Type::UInt32 | Type::UInt64 => format!("ts_print_uint({v})"),
+        Type::Float => format!("ts_print_float({v})"),
         Type::Double => format!("ts_print_double({v})"),
         Type::Bool => format!("ts_print_bool({v})"),
         Type::String if nested => format!("ts_print_quoted({v})"),
@@ -393,7 +403,7 @@ impl<'a> Gen<'a> {
                 match op {
                     AssignOp::Assign => self.line(&format!("{t} = {v};")),
                     AssignOp::Compound(bop) => {
-                        let rhs = binary_c(*bop, value.ty, &t, &v);
+                        let rhs = binary_c(*bop, target.ty, value.ty, &t, &v);
                         self.line(&format!("{t} = {rhs};"));
                     }
                 }
@@ -494,24 +504,25 @@ impl<'a> Gen<'a> {
             }
             StmtKind::ForRange { var: v, lo, hi, inclusive, body, .. } => {
                 let (l, h, i) = (self.fresh(), self.fresh(), self.fresh());
+                let ct = c_type(lo.ty);
                 let lv = self.expr(lo);
-                let lv = if contains_call(hi) { self.hoist(Type::Int, lv) } else { lv };
+                let lv = if contains_call(hi) { self.hoist(lo.ty, lv) } else { lv };
                 let hv = self.expr(hi);
                 self.line("{");
                 self.indent += 1;
-                self.line(&format!("const int64_t {l} = {lv}, {h} = {hv};"));
+                self.line(&format!("const {ct} {l} = {lv}, {h} = {hv};"));
                 self.line(&format!("if ({l} > {h}) ts_fatal(\"Range requires lowerBound <= upperBound\");"));
                 if *inclusive {
                     // Written so that `hi == Int.max` cannot overflow, and so
                     // that `continue` still advances the loop.
                     let d = self.fresh();
-                    self.line(&format!("for (int64_t {i} = {l}, {d} = 0; !{d}; {d} = ({i} == {h}), {i} += !{d}) {{"));
+                    self.line(&format!("for ({ct} {i} = {l}, {d} = 0; !{d}; {d} = ({i} == {h}), {i} += !{d}) {{"));
                 } else {
-                    self.line(&format!("for (int64_t {i} = {l}; {i} < {h}; {i}++) {{"));
+                    self.line(&format!("for ({ct} {i} = {l}; {i} < {h}; {i}++) {{"));
                 }
                 if let Some(v) = v {
                     self.indent += 1;
-                    self.line(&format!("const int64_t {} = {i};", var(v)));
+                    self.line(&format!("const {ct} {} = {i};", var(v)));
                     self.indent -= 1;
                 }
                 self.loop_body(body);
@@ -584,14 +595,21 @@ impl<'a> Gen<'a> {
     fn expr(&mut self, e: &Expr) -> String {
         match &e.kind {
             ExprKind::Int(v) => {
-                if e.ty == Type::Double {
+                let lit = if e.ty.is_float() {
                     c_double(*v as f64)
-                } else if *v == i64::MIN {
+                } else if *v == i64::MIN as i128 {
                     "INT64_MIN".into()
+                } else if *v > i64::MAX as i128 {
+                    format!("UINT64_C({v})")
                 } else {
                     format!("INT64_C({v})")
+                };
+                match e.ty {
+                    Type::Int | Type::Int64 | Type::Double => lit,
+                    t => format!("(({}){lit})", c_type(t)),
                 }
             }
+            ExprKind::Float(v) if e.ty == Type::Float => format!("((float){})", c_double(*v)),
             ExprKind::Float(v) => c_double(*v),
             ExprKind::Bool(b) => b.to_string(),
             ExprKind::Str(parts) => {
@@ -719,10 +737,11 @@ impl<'a> Gen<'a> {
             ExprKind::Paren(i) => self.expr(i),
             ExprKind::Unary(op, i) => {
                 let v = self.expr(i);
-                match (op, i.ty) {
-                    (UnOp::Neg, Type::Int) => format!("ts_neg({v})"),
-                    (UnOp::Neg, _) => format!("(-{v})"),
-                    (UnOp::Not, _) => format!("(!{v})"),
+                match op {
+                    UnOp::Neg if i.ty.is_integer() => format!("ts_neg_{}({v})", int_suffix(i.ty)),
+                    UnOp::Neg => format!("(-{v})"),
+                    UnOp::Not => format!("(!{v})"),
+                    UnOp::BitNot => format!("(({})~{v})", c_type(i.ty)),
                 }
             }
             ExprKind::Binary(op, l, r) => {
@@ -743,7 +762,7 @@ impl<'a> Gen<'a> {
                 let lv = self.expr(l);
                 let lv = if contains_call(r) { self.hoist(l.ty, lv) } else { lv };
                 let rv = self.expr(r);
-                binary_c(*op, l.ty, &lv, &rv)
+                binary_c(*op, l.ty, r.ty, &lv, &rv)
             }
             ExprKind::Call { callee, args, target } => self.call(e, callee, args, target),
         }
@@ -891,7 +910,7 @@ impl<'a> Gen<'a> {
         writeln!(out, "    {};", print_call(inner, true, "v.val")).unwrap();
         out.push_str("    ts_print_str(\")\");\n}\n\n");
         if is_equatable(self.checked, inner) {
-            let eq = binary_c(BinOp::Eq, inner, "a.val", "b.val");
+            let eq = binary_c(BinOp::Eq, inner, inner, "a.val", "b.val");
             writeln!(
                 out,
                 "static inline bool ts_eq_{name}({name} a, {name} b) {{\n    return a.has == b.has && (!a.has || {eq});\n}}\n"
@@ -1053,7 +1072,7 @@ impl<'a> Gen<'a> {
                 } else {
                     format!("({{ {} {v}; }})", pre.lines().map(str::trim).collect::<Vec<_>>().join(" "))
                 };
-                binary_c(BinOp::Eq, ty, acc, &v)
+                binary_c(BinOp::Eq, ty, ty, acc, &v)
             }
             PatternKind::Range { lo, hi, inclusive } => {
                 let l = self.expr(lo);
@@ -1095,15 +1114,35 @@ impl<'a> Gen<'a> {
         let vals = self.args(args);
         match name {
             "print" => unreachable!("print is a statement-level builtin"),
-            "Int" => match args[0].value.ty {
-                Type::Double => format!("ts_double_to_int({})", vals[0]),
-                _ => vals[0].clone(),
-            },
-            "Double" => format!("((double)({}))", vals[0]),
-            "abs" if e.ty == Type::Int => format!("ts_abs({})", vals[0]),
+            _ if Type::numeric_by_name(name).is_some() => {
+                let (src, dst, v) = (args[0].value.ty, e.ty, &vals[0]);
+                let ct = c_type(dst);
+                if dst.is_float() || args[0].label.is_some() || src == dst {
+                    return format!("(({ct})({v}))");
+                }
+                let sfx = int_suffix(dst);
+                if src.is_float() {
+                    return format!("ts_from_double_{sfx}((double)({v}), \"{src}\", \"{dst}\")");
+                }
+                let (slo, shi) = src.int_range().unwrap();
+                let (dlo, dhi) = dst.int_range().unwrap();
+                if slo >= dlo && shi <= dhi {
+                    format!("(({ct})({v}))")
+                } else if slo < 0 {
+                    format!("ts_from_i64_{sfx}((int64_t)({v}))")
+                } else {
+                    format!("ts_from_u64_{sfx}((uint64_t)({v}))")
+                }
+            }
+            "abs" if e.ty.is_integer() => format!("ts_abs_{}({})", int_suffix(e.ty), vals[0]),
+            "abs" if e.ty == Type::Float => format!("fabsf({})", vals[0]),
             "abs" => format!("fabs({})", vals[0]),
-            "min" | "max" if e.ty == Type::Int => format!("ts_{name}_int({}, {})", vals[0], vals[1]),
-            "min" | "max" => format!("ts_{name}_double({}, {})", vals[0], vals[1]),
+            "min" | "max" => {
+                let a = self.hoist(e.ty, vals[0].clone());
+                let b = self.hoist(e.ty, vals[1].clone());
+                let cmp = if name == "min" { "<" } else { ">" };
+                format!("({b} {cmp} {a} ? {b} : {a})")
+            }
             "precondition" => {
                 let msg = vals.get(1).cloned().unwrap_or_else(|| "\"\"".into());
                 format!("ts_precondition({}, {msg})", vals[0])
@@ -1133,7 +1172,8 @@ fn pattern_binds(p: &Pattern, acc: &str, checked: &Checked, out: &mut Vec<(Strin
 
 fn is_equatable(checked: &Checked, t: Type) -> bool {
     match t {
-        Type::Int | Type::Double | Type::Bool | Type::String => true,
+        Type::Bool | Type::String => true,
+        t if t.is_numeric() => true,
         Type::Enum(id) => checked.structs[id.0 as usize].is_simple_enum(),
         Type::Optional(_) => is_equatable(checked, t.optional_inner().unwrap()),
         _ => false,
@@ -1161,13 +1201,52 @@ fn contains_call(e: &Expr) -> bool {
     }
 }
 
-fn binary_c(op: BinOp, operand_ty: Type, l: &str, r: &str) -> String {
+/// Runtime function suffix for an integer type.
+fn int_suffix(t: Type) -> &'static str {
+    match t.int_info().expect("integer type") {
+        (8, true) => "i8",
+        (16, true) => "i16",
+        (32, true) => "i32",
+        (64, true) => "i64",
+        (8, false) => "u8",
+        (16, false) => "u16",
+        (32, false) => "u32",
+        _ => "u64",
+    }
+}
+
+/// A shift amount of integer type `t` as an `int64_t`.
+fn shift_amount(t: Type, v: &str) -> String {
+    if t.int_info() == Some((64, false)) { format!("ts_clamp_u64({v})") } else { format!("((int64_t)({v}))") }
+}
+
+/// `operand_ty` is the type of the left operand; `rhs_ty` matters only for shifts.
+fn binary_c(op: BinOp, operand_ty: Type, rhs_ty: Type, l: &str, r: &str) -> String {
+    if operand_ty.is_integer() {
+        let sfx = int_suffix(operand_ty);
+        let f = match op {
+            BinOp::Add => "add",
+            BinOp::Sub => "sub",
+            BinOp::Mul => "mul",
+            BinOp::Div => "div",
+            BinOp::Rem => "rem",
+            BinOp::WAdd => "wadd",
+            BinOp::WSub => "wsub",
+            BinOp::WMul => "wmul",
+            BinOp::Shl => return format!("ts_shl_{sfx}({l}, {})", shift_amount(rhs_ty, r)),
+            BinOp::Shr => return format!("ts_shr_{sfx}({l}, {})", shift_amount(rhs_ty, r)),
+            BinOp::MShl => return format!("ts_mshl_{sfx}({l}, ((int64_t)({r})))"),
+            BinOp::MShr => return format!("ts_mshr_{sfx}({l}, ((int64_t)({r})))"),
+            BinOp::BitAnd | BinOp::BitOr | BinOp::BitXor => {
+                return format!("(({})({l} {} {r}))", c_type(operand_ty), op.symbol());
+            }
+            _ => "",
+        };
+        if !f.is_empty() {
+            return format!("ts_{f}_{sfx}({l}, {r})");
+        }
+    }
     match (op, operand_ty) {
-        (BinOp::Add, Type::Int) => format!("ts_add({l}, {r})"),
-        (BinOp::Sub, Type::Int) => format!("ts_sub({l}, {r})"),
-        (BinOp::Mul, Type::Int) => format!("ts_mul({l}, {r})"),
-        (BinOp::Div, Type::Int) => format!("ts_div({l}, {r})"),
-        (BinOp::Rem, Type::Int) => format!("ts_rem({l}, {r})"),
         (BinOp::Eq, Type::Optional(_)) => format!("ts_eq_{}({l}, {r})", c_type(operand_ty)),
         (BinOp::Ne, Type::Optional(_)) => format!("(!ts_eq_{}({l}, {r}))", c_type(operand_ty)),
         (BinOp::Eq, Type::Enum(_)) => format!("(({l}).tag == ({r}).tag)"),
@@ -1205,43 +1284,76 @@ static inline void ts_precondition(bool cond, const char *msg) {
     }
 }
 
-static inline int64_t ts_add(int64_t a, int64_t b) {
-    int64_t r;
-    if (__builtin_add_overflow(a, b, &r)) ts_fatal("Arithmetic overflow");
-    return r;
+__attribute__((noreturn, cold)) static void ts_fatal_conv(const char *src, const char *dst, const char *why) {
+    fflush(stdout);
+    fprintf(stderr, "Fatal error: %s value cannot be converted to %s because %s\n", src, dst, why);
+    abort();
 }
-static inline int64_t ts_sub(int64_t a, int64_t b) {
-    int64_t r;
-    if (__builtin_sub_overflow(a, b, &r)) ts_fatal("Arithmetic overflow");
-    return r;
+
+static inline int64_t ts_clamp_u64(uint64_t n) { return n > INT64_MAX ? INT64_MAX : (int64_t)n; }
+
+/* Checked, wrapping and shift operations for every integer type. */
+#define TS_INT_OPS(S, T, BITS, SIGNED, MIN, MAX) \
+static inline T ts_add_##S(T a, T b) { T r; if (__builtin_add_overflow(a, b, &r)) ts_fatal("Arithmetic overflow"); return r; } \
+static inline T ts_sub_##S(T a, T b) { T r; if (__builtin_sub_overflow(a, b, &r)) ts_fatal("Arithmetic overflow"); return r; } \
+static inline T ts_mul_##S(T a, T b) { T r; if (__builtin_mul_overflow(a, b, &r)) ts_fatal("Arithmetic overflow"); return r; } \
+static inline T ts_div_##S(T a, T b) { \
+    if (b == 0) ts_fatal("Division by zero"); \
+    if (SIGNED && a == MIN && b == (T)-1) ts_fatal("Division results in an overflow"); \
+    return a / b; \
+} \
+static inline T ts_rem_##S(T a, T b) { \
+    if (b == 0) ts_fatal("Division by zero in remainder operation"); \
+    if (SIGNED && b == (T)-1) { \
+        if (a == MIN) ts_fatal("Division results in an overflow in remainder operation"); \
+        return 0; \
+    } \
+    return a % b; \
+} \
+static inline T ts_neg_##S(T a) { return ts_sub_##S(0, a); } \
+static inline T ts_abs_##S(T a) { return a < 0 ? ts_neg_##S(a) : a; } \
+static inline T ts_wadd_##S(T a, T b) { return (T)((uint64_t)a + (uint64_t)b); } \
+static inline T ts_wsub_##S(T a, T b) { return (T)((uint64_t)a - (uint64_t)b); } \
+static inline T ts_wmul_##S(T a, T b) { return (T)((uint64_t)a * (uint64_t)b); } \
+static inline T ts_shr_##S(T a, int64_t n); \
+static inline T ts_shl_##S(T a, int64_t n) { \
+    if (n < 0) return ts_shr_##S(a, n == INT64_MIN ? INT64_MAX : -n); \
+    if (n >= BITS) return 0; \
+    return (T)((uint64_t)a << n); \
+} \
+static inline T ts_shr_##S(T a, int64_t n) { \
+    if (n < 0) return ts_shl_##S(a, n == INT64_MIN ? INT64_MAX : -n); \
+    if (n >= BITS) return (SIGNED && a < 0) ? (T)-1 : 0; \
+    return (T)(a >> n); \
+} \
+static inline T ts_mshl_##S(T a, int64_t n) { return (T)((uint64_t)a << (n & (BITS - 1))); } \
+static inline T ts_mshr_##S(T a, int64_t n) { return (T)(a >> (n & (BITS - 1))); } \
+static inline T ts_from_i64_##S(int64_t v) { \
+    if (!SIGNED && v < 0) ts_fatal("Negative value is not representable"); \
+    if (SIGNED ? (v < (int64_t)MIN || v > (int64_t)MAX) : ((uint64_t)v > (uint64_t)MAX)) \
+        ts_fatal("Not enough bits to represent the passed value"); \
+    return (T)v; \
+} \
+static inline T ts_from_u64_##S(uint64_t v) { \
+    if (v > (uint64_t)MAX) ts_fatal("Not enough bits to represent the passed value"); \
+    return (T)v; \
+} \
+static inline T ts_from_double_##S(double d, const char *src, const char *dst) { \
+    if (isnan(d) || isinf(d)) ts_fatal_conv(src, dst, "it is either infinite or NaN"); \
+    double t = trunc(d); \
+    if (SIGNED ? t < -ldexp(1.0, BITS - 1) : t < 0) ts_fatal_conv(src, dst, "the result would be less than the minimum"); \
+    if (t >= ldexp(1.0, SIGNED ? BITS - 1 : BITS)) ts_fatal_conv(src, dst, "the result would be greater than the maximum"); \
+    return (T)t; \
 }
-static inline int64_t ts_mul(int64_t a, int64_t b) {
-    int64_t r;
-    if (__builtin_mul_overflow(a, b, &r)) ts_fatal("Arithmetic overflow");
-    return r;
-}
-static inline int64_t ts_div(int64_t a, int64_t b) {
-    if (b == 0) ts_fatal("Division by zero");
-    if (a == INT64_MIN && b == -1) ts_fatal("Division results in an overflow");
-    return a / b;
-}
-static inline int64_t ts_rem(int64_t a, int64_t b) {
-    if (b == 0) ts_fatal("Division by zero in remainder operation");
-    if (b == -1) return 0;
-    return a % b;
-}
-static inline int64_t ts_neg(int64_t a) { return ts_sub(0, a); }
-static inline int64_t ts_abs(int64_t a) { return a < 0 ? ts_neg(a) : a; }
-static inline int64_t ts_min_int(int64_t a, int64_t b) { return b < a ? b : a; }
-static inline int64_t ts_max_int(int64_t a, int64_t b) { return b > a ? b : a; }
-static inline double ts_min_double(double a, double b) { return b < a ? b : a; }
-static inline double ts_max_double(double a, double b) { return b > a ? b : a; }
-static inline int64_t ts_double_to_int(double d) {
-    if (isnan(d) || isinf(d)) ts_fatal("Double value cannot be converted to Int because it is either infinite or NaN");
-    if (d <= -9223372036854775809.0 || d >= 9223372036854775808.0)
-        ts_fatal("Double value cannot be converted to Int because the result would be greater than Int.max");
-    return (int64_t)d;
-}
+
+TS_INT_OPS(i8, int8_t, 8, 1, INT8_MIN, INT8_MAX)
+TS_INT_OPS(i16, int16_t, 16, 1, INT16_MIN, INT16_MAX)
+TS_INT_OPS(i32, int32_t, 32, 1, INT32_MIN, INT32_MAX)
+TS_INT_OPS(i64, int64_t, 64, 1, INT64_MIN, INT64_MAX)
+TS_INT_OPS(u8, uint8_t, 8, 0, 0, UINT8_MAX)
+TS_INT_OPS(u16, uint16_t, 16, 0, 0, UINT16_MAX)
+TS_INT_OPS(u32, uint32_t, 32, 0, 0, UINT32_MAX)
+TS_INT_OPS(u64, uint64_t, 64, 0, 0, UINT64_MAX)
 
 static inline void ts_print_str(const char *s) { fputs(s, stdout); }
 /* Strings nested inside other values print quoted, as in Swift. */
@@ -1260,9 +1372,11 @@ static inline void ts_print_quoted(const char *s) {
     putchar('"');
 }
 static inline void ts_print_int(int64_t v) { printf("%lld", (long long)v); }
+static inline void ts_print_uint(uint64_t v) { printf("%llu", (unsigned long long)v); }
 static inline void ts_print_bool(bool b) { fputs(b ? "true" : "false", stdout); }
-/* Shortest round-trip formatting, matching Swift's Double.description. */
-static inline void ts_print_double(double v) {
+/* Shortest round-trip formatting, matching Swift's Double/Float description:
+   exponential notation below 1e-4 and above 2^53 (2^24 for Float). */
+static void ts_print_fp(double v, bool is_float) {
     if (isnan(v)) { fputs("nan", stdout); return; }
     if (isinf(v)) { fputs(v < 0 ? "-inf" : "inf", stdout); return; }
     if (v == 0) { fputs(signbit(v) ? "-0.0" : "0.0", stdout); return; }
@@ -1270,7 +1384,7 @@ static inline void ts_print_double(double v) {
     int prec;
     for (prec = 1; prec <= 17; prec++) {
         snprintf(buf, sizeof buf, "%.*e", prec - 1, v);
-        if (strtod(buf, NULL) == v) break;
+        if (is_float ? (float)strtod(buf, NULL) == (float)v : strtod(buf, NULL) == v) break;
     }
     /* buf is "[-]d.ddde[+-]XX": split digits and exponent. */
     char digits[32];
@@ -1282,7 +1396,7 @@ static inline void ts_print_double(double v) {
     digits[n] = 0;
     int exp10 = atoi(p + 1);
     if (neg) putchar('-');
-    if (exp10 < -4 || exp10 >= 16) {
+    if (exp10 < -4 || fabs(v) > (is_float ? 0x1.0p24 : 0x1.0p53)) {
         putchar(digits[0]);
         if (n > 1) printf(".%s", digits + 1);
         printf("e%c%02d", exp10 < 0 ? '-' : '+', exp10 < 0 ? -exp10 : exp10);
@@ -1296,6 +1410,8 @@ static inline void ts_print_double(double v) {
         if (n > exp10 + 1) fputs(digits + exp10 + 1, stdout); else putchar('0');
     }
 }
+static inline void ts_print_double(double v) { ts_print_fp(v, false); }
+static inline void ts_print_float(float v) { ts_print_fp(v, true); }
 
 /* ---- program ---------------------------------------------------------- */
 

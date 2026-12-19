@@ -847,6 +847,7 @@ impl Parser {
                     Tok::StarEq => Some(AssignOp::Compound(BinOp::Mul)),
                     Tok::SlashEq => Some(AssignOp::Compound(BinOp::Div)),
                     Tok::PercentEq => Some(AssignOp::Compound(BinOp::Rem)),
+                    Tok::OpEq(op) => Some(AssignOp::Compound(*op)),
                     _ => None,
                 };
                 match op {
@@ -910,6 +911,9 @@ impl Parser {
             Tok::Star => (BinOp::Mul, PREC_MUL),
             Tok::Slash => (BinOp::Div, PREC_MUL),
             Tok::Percent => (BinOp::Rem, PREC_MUL),
+            Tok::Op(op @ (BinOp::Shl | BinOp::Shr | BinOp::MShl | BinOp::MShr)) => (*op, PREC_SHIFT),
+            Tok::Op(op @ (BinOp::BitAnd | BinOp::WMul)) => (*op, PREC_MUL),
+            Tok::Op(op) => (*op, PREC_ADD),
             _ => return None,
         })
     }
@@ -954,6 +958,7 @@ impl Parser {
         let op = match self.peek() {
             Tok::Minus => UnOp::Neg,
             Tok::Bang => UnOp::Not,
+            Tok::Tilde => UnOp::BitNot,
             Tok::Plus => {
                 self.bump();
                 return self.unary();
@@ -1187,6 +1192,7 @@ const PREC_COALESCE: u8 = 4;
 const PREC_RANGE: u8 = 5;
 const PREC_ADD: u8 = 6;
 const PREC_MUL: u8 = 7;
+const PREC_SHIFT: u8 = 8;
 
 #[cfg(test)]
 mod tests {
