@@ -18,6 +18,8 @@ pub fn generate(checked: &Checked, module: &str) -> String {
         tmp: 0,
         checked,
         in_mutating: false,
+        in_init: false,
+        statics: HashSet::new(),
         breaks: Vec::new(),
         opt_labels: Vec::new(),
         top_level: false,
@@ -68,15 +70,47 @@ pub fn generate(checked: &Checked, module: &str) -> String {
             Item::Func(f) => vec![f],
             Item::Struct(s) => s.methods.iter().collect(),
             Item::Enum(e) => e.methods.iter().collect(),
-            Item::Stmt(_) => vec![],
+            Item::Stmt(_) | Item::TypeAlias { .. } => vec![],
         })
         .collect();
 
+    let statics: Vec<&StaticDecl> = checked
+        .program
+        .items
+        .iter()
+        .flat_map(|item| match item {
+            Item::Struct(s) => s.statics.iter().collect(),
+            Item::Enum(e) => e.statics.iter().collect(),
+            _ => vec![],
+        })
+        .collect();
     for f in &funcs {
         let proto = g.proto(f, &checked.funcs[&f.symbol]);
         writeln!(g.out, "{proto};").unwrap();
     }
+    for st in &statics {
+        g.statics.insert(st.unique.clone());
+        writeln!(g.out, "static {} *{}(void);", c_type(st.resolved), static_accessor(&st.unique)).unwrap();
+    }
     g.out.push('\n');
+
+    // Static stored properties are initialized lazily, on first use, like Swift's.
+    for st in &statics {
+        let t = c_type(st.resolved);
+        writeln!(g.out, "static {t} *{}(void) {{", static_accessor(&st.unique)).unwrap();
+        g.indent = 1;
+        g.line("static bool done = false;");
+        g.line("if (!done) {");
+        g.indent = 2;
+        g.line("done = true;");
+        let v = g.expr(&st.init);
+        g.line(&format!("{} = {v};", var(&st.unique)));
+        g.indent = 1;
+        g.line("}");
+        g.line(&format!("return &{};", var(&st.unique)));
+        g.indent = 0;
+        g.out.push_str("}\n\n");
+    }
 
     for f in &funcs {
         let sig = &checked.funcs[&f.symbol];
@@ -84,10 +118,35 @@ pub fn generate(checked: &Checked, module: &str) -> String {
         writeln!(g.out, "{proto} {{").unwrap();
         g.indent = 1;
         g.in_mutating = sig.owner.is_some_and(|(_, m)| m);
+        g.in_init = f.kind == FuncKind::Init;
+        if g.in_init {
+            // `self` starts with the stored property defaults (or zeroes).
+            let t = sig.ret;
+            let init = match t {
+                Type::Struct(id) => {
+                    let defaults = g.struct_defaults(id);
+                    let fields = checked.structs[id.0 as usize].fields.clone();
+                    let mut parts = Vec::new();
+                    for (fi, d) in fields.iter().zip(defaults) {
+                        if let Some(d) = d {
+                            let v = g.expr(d);
+                            parts.push(format!(".{} = {v}", field(&fi.name)));
+                        }
+                    }
+                    if parts.is_empty() { "{ 0 }".to_string() } else { format!("{{ {} }}", parts.join(", ")) }
+                }
+                _ => "{ 0 }".to_string(),
+            };
+            g.line(&format!("{} self_storage = {init};", c_type(t)));
+            g.line(&format!("{} *v_self = &self_storage;", c_type(t)));
+        }
         for s in &f.body.stmts {
             g.stmt(s);
         }
-        if sig.ret != Type::Void {
+        if g.in_init {
+            g.line("return self_storage;");
+            g.in_init = false;
+        } else if sig.ret != Type::Void {
             g.line("__builtin_unreachable();");
         }
         g.in_mutating = false;
@@ -159,6 +218,10 @@ fn var(name: &str) -> String {
     mangle("v_", name)
 }
 
+fn static_accessor(unique: &str) -> String {
+    mangle("ts_static_", unique)
+}
+
 fn field(name: &str) -> String {
     mangle("m_", name)
 }
@@ -204,6 +267,10 @@ struct Gen<'a> {
     checked: &'a Checked,
     /// Inside a `mutating` method, `self` is a pointer.
     in_mutating: bool,
+    /// Inside an `init`, which returns `self`.
+    in_init: bool,
+    /// Unique names of static stored properties, read through accessors.
+    statics: HashSet<String>,
     /// Innermost-last: `None` for a loop, `Some(label)` for a switch.
     breaks: Vec<Option<String>>,
     /// Exit labels of the enclosing optional chains.
@@ -242,7 +309,9 @@ impl<'a> Gen<'a> {
 
     fn proto(&self, f: &FuncDecl, sig: &FuncSig) -> String {
         let mut ps: Vec<String> = Vec::new();
-        if let Some((id, mutating)) = sig.owner {
+        if let Some((id, mutating)) = sig.owner
+            && matches!(f.kind, FuncKind::Normal | FuncKind::Getter | FuncKind::Setter)
+        {
             let star = if mutating { " *" } else { " " };
             ps.push(format!("{}{star}v_self", struct_c_name(id)));
         }
@@ -455,6 +524,7 @@ impl<'a> Gen<'a> {
                     let v = self.expr(e);
                     self.line(&format!("return {v};"));
                 }
+                None if self.in_init => self.line("return self_storage;"),
                 None => self.line("return;"),
             },
             StmtKind::Break => match self.breaks.last().cloned().flatten() {
@@ -534,6 +604,7 @@ impl<'a> Gen<'a> {
                     .collect();
                 c_string(&s)
             }
+            ExprKind::Name(n) if self.statics.contains(n) => format!("(*{}())", static_accessor(n)),
             ExprKind::Name(n) => var(n),
             ExprKind::SelfRef => {
                 if self.in_mutating {

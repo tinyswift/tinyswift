@@ -421,9 +421,25 @@ pub struct Param {
     pub span: Span,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FuncKind {
+    Normal,
+    /// `static func`
+    Static,
+    /// `init(...)`: a mutating method on a fresh value, returning it.
+    Init,
+    /// Getter of a computed property named `name`.
+    Getter,
+    /// Getter of a static computed property.
+    StaticGetter,
+    /// Setter of a computed property; its one parameter is the new value.
+    Setter,
+}
+
 #[derive(Clone, Debug)]
 pub struct FuncDecl {
     pub mutating: bool,
+    pub kind: FuncKind,
     /// Unique symbol, filled in by the type checker.
     pub symbol: String,
     pub name: String,
@@ -449,6 +465,20 @@ pub struct StructDecl {
     pub name_span: Span,
     pub fields: Vec<FieldDecl>,
     pub methods: Vec<FuncDecl>,
+    pub statics: Vec<StaticDecl>,
+}
+
+/// `static let` / `static var`: a global scoped to its type.
+#[derive(Clone, Debug)]
+pub struct StaticDecl {
+    pub mutable: bool,
+    pub name: String,
+    pub name_span: Span,
+    pub ty: Option<TypeRef>,
+    pub init: Expr,
+    /// Global symbol and type, filled in by the type checker.
+    pub unique: String,
+    pub resolved: Type,
 }
 
 #[derive(Clone, Debug)]
@@ -466,11 +496,18 @@ pub struct EnumDecl {
     pub raw_type: Option<TypeRef>,
     pub cases: Vec<EnumCaseDecl>,
     pub methods: Vec<FuncDecl>,
+    pub statics: Vec<StaticDecl>,
 }
 
 #[derive(Clone, Debug)]
 pub enum Item {
     Enum(EnumDecl),
+    TypeAlias {
+        name: String,
+        name_span: Span,
+        ty: TypeRef,
+        span: Span,
+    },
     Func(FuncDecl),
     Struct(StructDecl),
     /// A top-level statement (Swift "script mode" / main.swift semantics).

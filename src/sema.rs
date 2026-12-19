@@ -15,8 +15,9 @@ pub struct FuncSig {
     pub labels: Vec<Option<String>>,
     pub params: Vec<Type>,
     pub ret: Type,
-    /// For methods: the struct and whether the method is `mutating`.
+    /// For members of a type: the type and whether `self` is mutable.
     pub owner: Option<(StructId, bool)>,
+    pub kind: FuncKind,
     /// Unique symbol name used by backends.
     pub symbol: String,
 }
@@ -102,6 +103,10 @@ pub fn check(mut program: Program) -> Result<Checked> {
         counter: 0,
         ret_ty: None,
         self_ctx: None,
+        static_ctx: None,
+        in_init: false,
+        statics: HashMap::new(),
+        aliases: HashMap::new(),
         opt_depth: 0,
         globals: Vec::new(),
         all_sigs: HashMap::new(),
@@ -128,6 +133,17 @@ pub fn check(mut program: Program) -> Result<Checked> {
         });
     }
     STRUCT_NAMES.with(|n| *n.borrow_mut() = cx.structs.iter().map(|s| s.name.clone()).collect());
+
+    // Pass 1a': type aliases, in order.
+    for item in &program.items {
+        if let Item::TypeAlias { name, name_span, ty, .. } = item {
+            if cx.struct_ids.contains_key(name) || cx.aliases.contains_key(name) || is_builtin_type(name) {
+                return Err(Diagnostic::error(*name_span, format!("invalid redeclaration of '{name}'")));
+            }
+            let t = cx.resolve_type(ty)?;
+            cx.aliases.insert(name.clone(), t);
+        }
+    }
 
     // Pass 1b: annotated field types.
     for item in &program.items {
@@ -187,19 +203,58 @@ pub fn check(mut program: Program) -> Result<Checked> {
                 let id = cx.struct_ids[&*name];
                 for m in methods {
                     let sig = cx.signature(m, Some((id, m.mutating)))?;
-                    let key = (id, sig.name.clone(), sig.labels.clone());
+                    let key = (id, member_key(m.kind, &sig.name), sig.labels.clone());
                     if cx.methods.contains_key(&key) {
                         return Err(Diagnostic::error(
                             m.name_span,
                             format!("invalid redeclaration of '{}'", sig.display()),
                         ));
                     }
+                    let info = cx.struct_info(id);
+                    if matches!(m.kind, FuncKind::Getter) && info.field(&m.name).is_some() {
+                        return Err(Diagnostic::error(m.name_span, format!("invalid redeclaration of '{}'", m.name)));
+                    }
                     m.symbol = sig.symbol.clone();
                     cx.all_sigs.insert(sig.symbol.clone(), sig.clone());
                     cx.methods.insert(key, sig);
                 }
             }
-            Item::Stmt(_) => {}
+            Item::Stmt(_) | Item::TypeAlias { .. } => {}
+        }
+    }
+
+    // Pass 1c': static stored properties (globals scoped to their type).
+    for item in &mut program.items {
+        let (name, statics) = match item {
+            Item::Struct(s) => (&s.name, &mut s.statics),
+            Item::Enum(e) => (&e.name, &mut e.statics),
+            _ => continue,
+        };
+        let id = cx.struct_ids[name];
+        for st in statics.iter_mut() {
+            if cx.statics.contains_key(&(id, st.name.clone())) {
+                return Err(Diagnostic::error(st.name_span, format!("invalid redeclaration of '{}'", st.name)));
+            }
+            cx.static_ctx = Some(id);
+            let annotated = match &st.ty {
+                Some(t) => Some(cx.resolve_value_type(t)?),
+                None => None,
+            };
+            let r = cx.expr(&mut st.init, annotated);
+            cx.static_ctx = None;
+            let mut t = r?;
+            if let Some(want) = annotated {
+                cx.convert(&mut st.init, want)?;
+                t = want;
+            }
+            if matches!(t, Type::Void | Type::Nil) || is_interpolated(&st.init) {
+                return Err(Diagnostic::error(st.init.span, "invalid initial value for a static property"));
+            }
+            let unique = format!("{}.{}", cx.struct_info(id).name, st.name);
+            st.unique = unique.clone();
+            st.resolved = t;
+            cx.globals.push((unique.clone(), t));
+            cx.statics.insert((id, st.name.clone()), VarInfo { ty: t, mutable: st.mutable, unique });
         }
     }
 
@@ -243,11 +298,53 @@ pub fn check(mut program: Program) -> Result<Checked> {
                     cx.func_body(m, Some((id, m.mutating)))?;
                 }
             }
-            Item::Stmt(_) => {}
+            Item::Stmt(_) | Item::TypeAlias { .. } => {}
         }
     }
 
     Ok(Checked { program, funcs: cx.all_sigs, structs: cx.structs, struct_order, globals: cx.globals })
+}
+
+/// Key under which a type member is stored in the method table.
+fn member_key(kind: FuncKind, name: &str) -> String {
+    match kind {
+        FuncKind::Normal => name.to_string(),
+        FuncKind::Static => format!("static {name}"),
+        FuncKind::Init => "init".to_string(),
+        FuncKind::Getter => format!("get {name}"),
+        FuncKind::StaticGetter => format!("sget {name}"),
+        FuncKind::Setter => format!("set {name}"),
+    }
+}
+
+fn assigns_self(b: &Block) -> bool {
+    walk_stmts(b, &mut |s| matches!(&s.kind, StmtKind::Assign { target: Expr { kind: ExprKind::SelfRef, .. }, .. }))
+}
+
+fn assigns_field(b: &Block, field: &str) -> bool {
+    walk_stmts(b, &mut |s| {
+        matches!(&s.kind, StmtKind::Assign { target: Expr { kind: ExprKind::Member(base, f, _), .. }, op: AssignOp::Assign, .. }
+            if f == field && matches!(base.kind, ExprKind::SelfRef))
+    })
+}
+
+/// True if `pred` holds for any statement in `b`, recursively.
+fn walk_stmts(b: &Block, pred: &mut dyn FnMut(&Stmt) -> bool) -> bool {
+    b.stmts.iter().any(|s| {
+        pred(s)
+            || match &s.kind {
+                StmtKind::If { then, els, .. } => {
+                    walk_stmts(then, pred) || els.as_ref().is_some_and(|e| walk_stmts(e, pred))
+                }
+                StmtKind::Guard { els, .. } => walk_stmts(els, pred),
+                StmtKind::While { body, .. } | StmtKind::RepeatWhile { body, .. } | StmtKind::ForRange { body, .. } => {
+                    walk_stmts(body, pred)
+                }
+                StmtKind::Switch { cases, .. } => cases.iter().any(|c| walk_stmts(&c.body, pred)),
+                StmtKind::Block(b) => walk_stmts(b, pred),
+                _ => false,
+            }
+    })
 }
 
 fn is_builtin(name: &str) -> bool {
@@ -267,7 +364,10 @@ struct VarInfo {
 
 enum Resolved {
     Var(VarInfo),
+    /// A stored or computed property of `self`.
     SelfField,
+    /// A static computed property of the current type.
+    StaticGetter(StructId),
 }
 
 struct Checker {
@@ -283,6 +383,13 @@ struct Checker {
     self_ctx: Option<(StructId, bool)>,
     /// Nesting depth of optional chains (`a?.b`).
     opt_depth: usize,
+    /// Inside a static method or static initializer: its type.
+    static_ctx: Option<StructId>,
+    /// Inside an `init`.
+    in_init: bool,
+    /// `static let/var` members, by type and name.
+    statics: HashMap<(StructId, String), VarInfo>,
+    aliases: HashMap<String, Type>,
     globals: Vec<(String, Type)>,
 }
 
@@ -299,6 +406,15 @@ impl Checker {
                 return Ok(Type::tuple(out));
             }
         };
+        if let Some(t) = self.aliases.get(name) {
+            return Ok(*t);
+        }
+        if name == "Self" {
+            if let Some(id) = self.self_ctx.map(|c| c.0).or(self.static_ctx) {
+                return Ok(self.nominal_type(id));
+            }
+            return Err(Diagnostic::error(t.span, "'Self' is only available in a type"));
+        }
         Ok(match name.as_str() {
             "Int" => Type::Int,
             "Double" => Type::Double,
@@ -456,20 +572,21 @@ impl Checker {
             }
             params.push(self.resolve_value_type(&p.ty)?);
         }
-        let ret = match &f.ret {
-            Some(t) => self.resolve_type(t)?,
-            None => Type::Void,
+        let ret = match (&f.ret, owner) {
+            (_, Some((id, _))) if f.kind == FuncKind::Init => self.nominal_type(id),
+            (Some(t), _) => self.resolve_type(t)?,
+            (None, _) => Type::Void,
         };
         let labels: Vec<Option<String>> = f.params.iter().map(|p| p.label.clone()).collect();
         let mut symbol = match owner {
-            Some((id, _)) => format!("{}.{}", self.struct_info(id).name, f.name),
+            Some((id, _)) => format!("{}.{}", self.struct_info(id).name, member_key(f.kind, &f.name).replace(' ', ".")),
             None => f.name.clone(),
         };
         for l in &labels {
             symbol.push_str("__");
             symbol.push_str(l.as_deref().unwrap_or("_"));
         }
-        Ok(FuncSig { name: f.name.clone(), labels, params, ret, owner, symbol })
+        Ok(FuncSig { name: f.name.clone(), labels, params, ret, owner, kind: f.kind, symbol })
     }
 
     fn declare(&mut self, name: &str, span: Span, ty: Type, mutable: bool) -> Result<String> {
@@ -491,12 +608,28 @@ impl Checker {
         if let Some(v) = self.scopes[1..].iter().rev().find_map(|s| s.get(name)) {
             return Some(Resolved::Var(v.clone()));
         }
-        if let Some((id, _)) = self.self_ctx
-            && self.struct_info(id).field(name).is_some()
-        {
-            return Some(Resolved::SelfField);
+        if let Some((id, _)) = self.self_ctx {
+            if self.struct_info(id).field(name).is_some() {
+                return Some(Resolved::SelfField);
+            }
+            if self.methods.contains_key(&(id, member_key(FuncKind::Getter, name), vec![])) {
+                return Some(Resolved::SelfField);
+            }
+        }
+        if let Some(id) = self.static_ctx {
+            if let Some(v) = self.statics.get(&(id, name.to_string())) {
+                return Some(Resolved::Var(v.clone()));
+            }
+            if self.methods.contains_key(&(id, member_key(FuncKind::StaticGetter, name), vec![])) {
+                return Some(Resolved::StaticGetter(id));
+            }
         }
         self.scopes[0].get(name).map(|v| Resolved::Var(v.clone()))
+    }
+
+    /// The variable info for a static stored property's global symbol.
+    fn static_by_unique(&self, unique: &str) -> Option<&VarInfo> {
+        self.statics.values().find(|v| v.unique == unique)
     }
 
     fn func_body(&mut self, f: &mut FuncDecl, owner: Option<(StructId, bool)>) -> Result<()> {
@@ -505,16 +638,53 @@ impl Checker {
         for (p, ty) in f.params.iter_mut().zip(&sig.params) {
             p.name = self.declare(&p.name, p.span, *ty, false)?;
         }
-        self.ret_ty = Some(sig.ret);
-        self.self_ctx = owner;
+        self.ret_ty = Some(if f.kind == FuncKind::Init { Type::Void } else { sig.ret });
+        // A single-expression body returns its value implicitly.
+        if sig.ret != Type::Void
+            && f.kind != FuncKind::Init
+            && f.body.stmts.len() == 1
+            && let StmtKind::Expr(_) = &f.body.stmts[0].kind
+        {
+            let st = f.body.stmts.pop().unwrap();
+            let StmtKind::Expr(e) = st.kind else { unreachable!() };
+            f.body.stmts.push(Stmt { kind: StmtKind::Return(Some(e)), span: st.span });
+        }
+        match f.kind {
+            FuncKind::Static | FuncKind::StaticGetter => self.static_ctx = owner.map(|o| o.0),
+            _ => self.self_ctx = owner,
+        }
+        self.in_init = f.kind == FuncKind::Init;
         // Parameters live in their own scope, so the body may shadow them
         // (`guard let x = x`).
         let r = self.block(&mut f.body);
         self.self_ctx = None;
+        self.static_ctx = None;
+        self.in_init = false;
         self.ret_ty = None;
         self.scopes.pop();
         r?;
-        if sig.ret != Type::Void && !block_returns(&f.body) {
+        if f.kind == FuncKind::Init {
+            let id = owner.unwrap().0;
+            let info = self.struct_info(id);
+            if !assigns_self(&f.body) {
+                let missing: Vec<&FieldInfo> =
+                    info.fields.iter().filter(|fi| !fi.has_default && !assigns_field(&f.body, &fi.name)).collect();
+                if info.is_enum || !missing.is_empty() {
+                    let mut d = Diagnostic::error(
+                        f.name_span,
+                        "return from initializer without initializing all stored properties",
+                    );
+                    for m in missing {
+                        d = d.with_note(format!("'self.{}' not initialized", m.name));
+                    }
+                    if info.is_enum {
+                        d = d.with_note("assign 'self' to a case");
+                    }
+                    return Err(d);
+                }
+            }
+        }
+        if sig.ret != Type::Void && f.kind != FuncKind::Init && !block_returns(&f.body) {
             let what = if owner.is_some() { "instance method" } else { "global function" };
             return Err(Diagnostic::error(
                 Span::new(f.span.end.saturating_sub(1), f.span.end),
@@ -573,6 +743,15 @@ impl Checker {
             }
             StmtKind::Assign { target, op, value } => {
                 let tt = self.expr(target, None)?;
+                if let ExprKind::Call { target: CallTarget::Func(sym) | CallTarget::Method { symbol: sym, .. }, .. } =
+                    &target.kind
+                    && let Some(sig) = self.all_sigs.get(sym).cloned()
+                    && matches!(sig.kind, FuncKind::Getter | FuncKind::StaticGetter)
+                {
+                    let call = self.setter_call(target, &sig, *op, value, tt)?;
+                    s.kind = StmtKind::Expr(call);
+                    return Ok(());
+                }
                 self.check_assignable(target, "assign to")?;
                 let vt = self.expr(value, Some(tt))?;
                 if let AssignOp::Compound(bop) = op {
@@ -594,6 +773,23 @@ impl Checker {
                 }
             }
             StmtKind::Expr(e) => {
+                // `self.init(...)` delegates to another initializer: `self = T(...)`.
+                if let ExprKind::Call { callee: Callee::Method(recv, name, nspan), args, .. } = &mut e.kind
+                    && name == "init"
+                    && matches!(recv.kind, ExprKind::SelfRef)
+                {
+                    let Some((id, _)) = self.self_ctx.filter(|_| self.in_init) else {
+                        return Err(Diagnostic::error(*nspan, "'self.init' can only be called inside an initializer"));
+                    };
+                    let callee = Callee::Name(self.struct_info(id).name.clone(), *nspan);
+                    let value = Expr::new(
+                        ExprKind::Call { callee, args: std::mem::take(args), target: CallTarget::Unresolved },
+                        e.span,
+                    );
+                    let target = Expr::new(ExprKind::SelfRef, recv.span);
+                    s.kind = StmtKind::Assign { target, op: AssignOp::Assign, value };
+                    return self.stmt(s);
+                }
                 let t = self.expr(e, None)?;
                 if t == Type::String && is_interpolated(e) {
                     return Err(interp_unsupported(e.span));
@@ -712,7 +908,68 @@ impl Checker {
     }
 
     fn var_by_unique(&self, unique: &str) -> &VarInfo {
-        self.scopes.iter().rev().find_map(|s| s.values().find(|v| v.unique == unique)).expect("resolved name")
+        self.scopes
+            .iter()
+            .rev()
+            .find_map(|s| s.values().find(|v| v.unique == unique))
+            .or_else(|| self.static_by_unique(unique))
+            .expect("resolved name")
+    }
+
+    /// Lowers an assignment to a computed property (`getter` is the already
+    /// checked read of it) into a call of its setter.
+    fn setter_call(&mut self, getter: &Expr, sig: &FuncSig, op: AssignOp, value: &mut Expr, ty: Type) -> Result<Expr> {
+        let ExprKind::Call { callee: Callee::Method(recv, name, nspan), .. } = &getter.kind else {
+            return Err(Diagnostic::error(
+                getter.span,
+                format!("cannot assign to property: '{}' is a get-only property", sig.name),
+            ));
+        };
+        let (id, _) = sig.owner.unwrap();
+        let Some(setter) = self.methods.get(&(id, member_key(FuncKind::Setter, name), vec![None])).cloned() else {
+            return Err(Diagnostic::error(
+                *nspan,
+                format!("cannot assign to property: '{name}' is a get-only property"),
+            ));
+        };
+        match (self.check_assignable(recv, "assign to"), &recv.kind) {
+            (Ok(()), _) => {}
+            (Err(_), ExprKind::SelfRef) => {
+                return Err(Diagnostic::error(getter.span, "cannot assign to property: 'self' is immutable")
+                    .with_note("mark method 'mutating' to make 'self' mutable"));
+            }
+            (Err(d), _) => return Err(d),
+        }
+        self.expr(value, Some(ty))?;
+        self.convert(value, ty)?;
+        if ty == Type::String && is_interpolated(value) {
+            return Err(interp_unsupported(value.span));
+        }
+        let mut new_value = value.clone();
+        if let AssignOp::Compound(bop) = op {
+            let ok = match bop {
+                BinOp::Rem => ty == Type::Int,
+                _ => matches!(ty, Type::Int | Type::Double),
+            };
+            if !ok {
+                return Err(Diagnostic::error(
+                    getter.span,
+                    format!("binary operator '{}=' cannot be applied to type '{ty}'", bop.symbol()),
+                ));
+            }
+            new_value = Expr::new(ExprKind::Binary(bop, Box::new(getter.clone()), Box::new(new_value)), value.span);
+            new_value.ty = ty;
+        }
+        let mut call = Expr::new(
+            ExprKind::Call {
+                callee: Callee::Method(recv.clone(), name.clone(), *nspan),
+                args: vec![Arg { label: None, value: new_value }],
+                target: CallTarget::Method { symbol: setter.symbol.clone(), mutating: true },
+            },
+            getter.span,
+        );
+        call.ty = Type::Void;
+        Ok(call)
     }
 
     /// Checks that an already type-checked expression is a mutable place.
@@ -737,7 +994,7 @@ impl Checker {
             ExprKind::Member(base, field, fspan) => {
                 let Type::Struct(id) = base.ty else { unreachable!() };
                 let (_, info) = self.struct_info(id).field(field).expect("checked member");
-                if !info.mutable {
+                if !info.mutable && !(self.in_init && matches!(base.kind, ExprKind::SelfRef)) {
                     return Err(Diagnostic::error(
                         *fspan,
                         format!("cannot {verb} property: '{field}' is a 'let' constant"),
@@ -874,6 +1131,10 @@ impl Checker {
                     e.kind = ExprKind::Member(Box::new(base), name, span);
                     return self.expr(e, expected);
                 }
+                Some(Resolved::StaticGetter(id)) => {
+                    let name = n.clone();
+                    return Ok(self.static_getter_call(e, id, &name));
+                }
                 None => {
                     let mut d = Diagnostic::error(e.span, format!("cannot find '{n}' in scope"));
                     if self.funcs.keys().any(|(f, _)| f == n) {
@@ -894,9 +1155,17 @@ impl Checker {
                 }
             },
             ExprKind::Member(base, field, fspan) => {
-                // `EnumType.case`
+                // `Type.staticMember` or `EnumType.case`
                 if let Some(id) = self.type_name_expr(base) {
                     let (field, fspan) = (field.clone(), *fspan);
+                    if let Some(v) = self.statics.get(&(id, field.clone())) {
+                        e.kind = ExprKind::Name(v.unique.clone());
+                        e.ty = v.ty;
+                        return Ok(v.ty);
+                    }
+                    if self.methods.contains_key(&(id, member_key(FuncKind::StaticGetter, &field), vec![])) {
+                        return Ok(self.static_getter_call(e, id, &field));
+                    }
                     return self.enum_case_ref(e, id, &field, fspan);
                 }
                 let bt = self.expr(base, None)?;
@@ -920,6 +1189,21 @@ impl Checker {
                         format!("value of optional type '{bt}' must be unwrapped to refer to member '{field}'"),
                     )
                     .with_note("use '?.' to access the member only when the value is not nil"));
+                }
+                if let Type::Struct(id) | Type::Enum(id) = bt
+                    && let Some(sig) = self.methods.get(&(id, member_key(FuncKind::Getter, field), vec![])).cloned()
+                {
+                    // A computed property: call its getter.
+                    let ExprKind::Member(base, name, nspan) = std::mem::replace(&mut e.kind, ExprKind::SelfRef) else {
+                        unreachable!()
+                    };
+                    e.kind = ExprKind::Call {
+                        callee: Callee::Method(base, name, nspan),
+                        args: vec![],
+                        target: CallTarget::Method { symbol: sig.symbol.clone(), mutating: false },
+                    };
+                    e.ty = sig.ret;
+                    return Ok(sig.ret);
                 }
                 if let Type::Enum(id) = bt {
                     let info = self.struct_info(id);
@@ -1204,6 +1488,18 @@ impl Checker {
             Callee::Method(recv, name, name_span) => {
                 if let Some(id) = self.type_name_expr(recv) {
                     let (name, nspan) = (name.clone(), *name_span);
+                    if let Some(sig) =
+                        self.methods.get(&(id, member_key(FuncKind::Static, &name), labels.clone())).cloned()
+                    {
+                        self.check_args(args, &sig)?;
+                        *target = CallTarget::Func(sig.symbol.clone());
+                        e.ty = sig.ret;
+                        return Ok(sig.ret);
+                    }
+                    if name == "init" {
+                        *callee = Callee::Name(self.struct_info(id).name.clone(), nspan);
+                        return self.call(e, expected);
+                    }
                     return self.enum_case_call(e, id, &name, nspan);
                 }
                 let rt = self.expr(recv, None)?;
@@ -1225,6 +1521,22 @@ impl Checker {
             }
             Callee::Name(name, name_span) => (name.clone(), *name_span),
         };
+
+        // `Self(...)` inside a type.
+        let name = match self.self_ctx.map(|c| c.0).or(self.static_ctx) {
+            Some(id) if name == "Self" && self.lookup(&name).is_none() => self.struct_info(id).name.clone(),
+            _ => name,
+        };
+
+        // Unqualified static method inside a static context.
+        if let Some(id) = self.static_ctx
+            && let Some(sig) = self.methods.get(&(id, member_key(FuncKind::Static, &name), labels.clone())).cloned()
+        {
+            self.check_args(args, &sig)?;
+            *target = CallTarget::Func(sig.symbol.clone());
+            e.ty = sig.ret;
+            return Ok(sig.ret);
+        }
 
         // Implicit `self.method(...)` inside a method.
         if let Some((id, in_mutating)) = self.self_ctx
@@ -1259,6 +1571,32 @@ impl Checker {
                 self.convert(&mut args[0].value, rt)?;
                 *target = CallTarget::RawInit(id);
                 e.ty = Type::optional(Type::Enum(id));
+                return Ok(e.ty);
+            }
+            // Custom initializers replace the memberwise one.
+            let inits: Vec<FuncSig> = self
+                .methods
+                .iter()
+                .filter(|((sid, k, _), _)| *sid == id && k == "init")
+                .map(|(_, s)| s.clone())
+                .collect();
+            if !inits.is_empty() {
+                let Some(sig) = inits.iter().find(|s| s.labels == labels) else {
+                    let mut d = Diagnostic::error(
+                        span,
+                        format!("no '{name}' initializer accepts the argument labels '({})'", labels_str(&labels)),
+                    );
+                    let mut cands: Vec<String> =
+                        inits.iter().map(|s| format!("{name}({})", labels_str(&s.labels))).collect();
+                    cands.sort();
+                    for c in cands {
+                        d = d.with_note(format!("found candidate '{c}'"));
+                    }
+                    return Err(d);
+                };
+                self.check_args(args, sig)?;
+                *target = CallTarget::Func(sig.symbol.clone());
+                e.ty = sig.ret;
                 return Ok(e.ty);
             }
             if info.is_enum {
@@ -1343,11 +1681,26 @@ impl Checker {
         Ok(sig.ret)
     }
 
+    /// Rewrites `e` into a call of the static computed property `name` of `id`.
+    fn static_getter_call(&mut self, e: &mut Expr, id: StructId, name: &str) -> Type {
+        let sig = self.methods[&(id, member_key(FuncKind::StaticGetter, name), vec![])].clone();
+        e.kind = ExprKind::Call {
+            callee: Callee::Name(name.to_string(), e.span),
+            args: vec![],
+            target: CallTarget::Func(sig.symbol.clone()),
+        };
+        e.ty = sig.ret;
+        sig.ret
+    }
+
     /// If `e` names a nominal type (and no variable shadows it), its id.
     fn type_name_expr(&self, e: &Expr) -> Option<StructId> {
         let ExprKind::Name(n) = &e.kind else { return None };
         if self.lookup(n).is_some() {
             return None;
+        }
+        if n == "Self" {
+            return self.self_ctx.map(|c| c.0).or(self.static_ctx);
         }
         self.struct_ids.get(n).copied()
     }
