@@ -14,6 +14,7 @@
 pub mod interp;
 pub mod lower;
 pub mod opt;
+pub mod rt;
 
 use crate::ast::{BinOp, Type};
 use std::fmt::{self, Write};
@@ -62,11 +63,18 @@ pub enum Op {
     PrintStr(String),
     /// Traps with `message` when the condition is false.
     Check(Value, String),
-    /// Runtime-library intrinsics: an unsigned integer of the result's
-    /// width read from linear memory at an address, ...
-    Load(Value),
-    /// ... a value stored there (its type gives the width), ...
-    Store(Value, Value),
+    /// A scalar of the result's type read from linear memory at an
+    /// address (an integer or class reference) plus a constant offset.
+    /// Integers take their width in bytes, `Bool` one byte, class
+    /// references eight.
+    Load(Value, u32),
+    /// A scalar stored there (its type gives the width).
+    Store(Value, Value, u32),
+    /// The size of linear memory in 64 KiB pages, ...
+    MemorySize,
+    /// ... and growing it by a number of pages: the old size, or -1.
+    MemoryGrow(Value),
+    /// Runtime-library intrinsics: ...
     /// ... a float's bits as an unsigned integer of the same width, ...
     Bitcast(Value),
     /// ... and `len` bytes of memory at an address written to stdout.
@@ -77,7 +85,9 @@ impl Op {
     /// Whether the instruction does anything besides computing its value.
     pub fn has_effects(&self) -> bool {
         match self {
-            Op::Const(_) | Op::LoadGlobal(_) | Op::Truncate(_) | Op::Load(_) | Op::Bitcast(_) => false,
+            Op::Const(_) | Op::LoadGlobal(_) | Op::Truncate(_) | Op::Load(..) | Op::Bitcast(_) | Op::MemorySize => {
+                false
+            }
             Op::Binary(op, ..) => {
                 matches!(op, BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Rem)
             }
@@ -89,22 +99,22 @@ impl Op {
 
     pub fn operands(&self) -> Vec<Value> {
         match self {
-            Op::Const(_) | Op::LoadGlobal(_) | Op::PrintStr(_) => vec![],
+            Op::Const(_) | Op::LoadGlobal(_) | Op::PrintStr(_) | Op::MemorySize => vec![],
             Op::Binary(_, a, b) => vec![*a, *b],
             Op::Unary(_, a) | Op::Convert(a) | Op::Truncate(a) | Op::Print(a) | Op::Check(a, _) => vec![*a],
-            Op::StoreGlobal(_, a) | Op::Load(a) | Op::Bitcast(a) => vec![*a],
-            Op::Store(a, b) | Op::WriteMem(a, b) => vec![*a, *b],
+            Op::StoreGlobal(_, a) | Op::Load(a, _) | Op::Bitcast(a) | Op::MemoryGrow(a) => vec![*a],
+            Op::Store(a, b, _) | Op::WriteMem(a, b) => vec![*a, *b],
             Op::Call(_, args) => args.clone(),
         }
     }
 
     pub fn operands_mut(&mut self) -> Vec<&mut Value> {
         match self {
-            Op::Const(_) | Op::LoadGlobal(_) | Op::PrintStr(_) => vec![],
+            Op::Const(_) | Op::LoadGlobal(_) | Op::PrintStr(_) | Op::MemorySize => vec![],
             Op::Binary(_, a, b) => vec![a, b],
             Op::Unary(_, a) | Op::Convert(a) | Op::Truncate(a) | Op::Print(a) | Op::Check(a, _) => vec![a],
-            Op::StoreGlobal(_, a) | Op::Load(a) | Op::Bitcast(a) => vec![a],
-            Op::Store(a, b) | Op::WriteMem(a, b) => vec![a, b],
+            Op::StoreGlobal(_, a) | Op::Load(a, _) | Op::Bitcast(a) | Op::MemoryGrow(a) => vec![a],
+            Op::Store(a, b, _) | Op::WriteMem(a, b) => vec![a, b],
             Op::Call(_, args) => args.iter_mut().collect(),
         }
     }
@@ -256,8 +266,12 @@ impl fmt::Display for Op {
             Op::Print(v) => write!(f, "print {v}"),
             Op::PrintStr(s) => write!(f, "print {s:?}"),
             Op::Check(v, msg) => write!(f, "check {v}, {msg:?}"),
-            Op::Load(a) => write!(f, "load [{a}]"),
-            Op::Store(a, v) => write!(f, "store [{a}], {v}"),
+            Op::Load(a, 0) => write!(f, "load [{a}]"),
+            Op::Load(a, o) => write!(f, "load [{a} + {o}]"),
+            Op::Store(a, v, 0) => write!(f, "store [{a}], {v}"),
+            Op::Store(a, v, o) => write!(f, "store [{a} + {o}], {v}"),
+            Op::MemorySize => write!(f, "memory.size"),
+            Op::MemoryGrow(n) => write!(f, "memory.grow {n}"),
             Op::Bitcast(v) => write!(f, "bitcast {v}"),
             Op::WriteMem(a, n) => write!(f, "write [{a}], {n}"),
         }
@@ -390,6 +404,8 @@ pub fn verify(m: &Module) -> Result<(), String> {
                         Some(callee) if callee.params.len() == args.len() && callee.ret.len() == inst.results.len() => {
                         }
                         Some(_) => return Err(format!("@{}: call @{name} does not match its signature", f.name)),
+                        // The runtime library's functions are linked in later.
+                        None if name.starts_with("rt:") => {}
                         None => return Err(format!("@{}: call of unknown function @{name}", f.name)),
                     }
                 }

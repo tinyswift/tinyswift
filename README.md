@@ -59,9 +59,9 @@ for firmware and other heapless targets. Set `CC` to use a different C compiler,
 `tinyswift emit-wasm` compiles straight to a `.wasm` module for WASI, with
 no C compiler or other tools involved. It covers the parts of the language
 tinyIR handles so far (numbers, `Bool`, structs, enums, tuples, optionals,
-`inout`, `switch`, `defer`); heap types (strings, arrays, classes) are
-next. Part of its runtime is written in Swift and compiled by tinyswift
-itself.
+`inout`, `switch`, `defer`, and classes with reference counting and
+`deinit`); strings and arrays are next. Part of its runtime, including the
+heap allocator, is written in Swift and compiled by tinyswift itself.
 
 ```
 tinyswift emit-wasm robots.swift -o robots.wasm

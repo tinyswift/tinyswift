@@ -253,9 +253,16 @@ Status: ✅ done · 🚧 in progress · ⏳ planned
   the caller. Also `switch` with patterns and guards, `if let`/`while
   let`/`guard let`, optional chaining, `??`, `!`, `defer`, synthesized
   and user `==`, and Swift's `print` formatting of nested values.
-* tinyIR, next: strings, arrays and classes (heap values), with
-  explicit retain/release so ARC optimization (retain/release elimination)
-  and inlining can run on it.
+* ✅ tinyIR classes with ARC: objects in linear memory (reference count,
+  class id, 8-byte property slots), `deinit`, `===`, and explicit
+  `$retain`/`$release` calls placed by an "owned values" discipline
+  (borrowed parameters, `inout` moved in and out, scopes releasing their
+  variables after `defer`, bindings released on failing `if let`/`case`
+  paths). The test suite checks that the interpreter leaves exactly as many
+  objects alive at exit as the C backend. Not yet: inheritance, `weak` and
+  `unowned`.
+* tinyIR, next: strings and arrays (copy-on-write heap values), then ARC
+  optimization (retain/release pairing and elimination) and inlining.
 
 ### M4 — WebAssembly ⏳
 
@@ -267,13 +274,15 @@ Status: ✅ done · 🚧 in progress · ⏳ planned
   stdout, traps reported on stderr with exit status 134). The test suite
   runs every supported program under Node.js's WASI and diffs it against
   the C backend.
-* ✅ A runtime library written in Swift (`src/wasm/runtime.swift`) and
+* ✅ A runtime library written in Swift (`src/ir/runtime.swift`) and
   compiled by tinyswift itself, using memory intrinsics only the runtime
-  may call. First user: printing `Float`/`Double` with the shortest
-  round-trip digits (Steele & White / Burger & Dybvig with exact bignums),
-  identical to Swift's output on thousands of random values.
-* Next: heap values (strings, arrays, classes) in tinyIR and the Wasm
-  runtime.
+  may call, linked into both the interpreter and Wasm. It prints
+  `Float`/`Double` with the shortest round-trip digits (Steele & White /
+  Burger & Dybvig with exact bignums), identical to Swift's output on
+  thousands of random values, and holds the heap allocator: size classes
+  with free lists, growing linear memory on demand.
+* ✅ Classes with ARC in Wasm (through tinyIR).
+* Next: strings and arrays in tinyIR and the Wasm runtime.
 * WASI 0.2 / component model output, so tinyswift modules can be called from
   Rust, Go, JS and Python hosts.
 * Optional Wasm GC lowering for classes in browser targets.

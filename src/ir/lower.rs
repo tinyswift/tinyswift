@@ -16,6 +16,17 @@
 //! parameters and `mutating` methods follow Swift's copy-in/copy-out model:
 //! the final values are returned after the function's result, and the
 //! caller writes them back.
+//!
+//! Class instances live on the heap: a reference count, the class's id,
+//! then the leaves of the stored properties in 8-byte slots. References
+//! are counted with "owned" values throughout: every expression produces
+//! a +1 value that its consumer takes over (a variable, an aggregate, a
+//! call's caller) or releases. Parameters and `self` are borrowed (the
+//! caller keeps its references alive across the call); `inout` values are
+//! moved in and back out. Each scope releases its variables when control
+//! leaves it, after its `defer` blocks. Payloads of inactive enum cases
+//! and of `nil` are zero, so releasing every reference leaf of a value is
+//! always right (releasing a null reference does nothing).
 
 use super::*;
 use crate::ast::*;
@@ -33,6 +44,18 @@ fn unsupported(span: Span, what: &str) -> Diagnostic {
 fn scalar(t: Type) -> bool {
     t.is_numeric() || t == Type::Bool
 }
+
+fn is_ref(t: Type) -> bool {
+    matches!(t, Type::Class(_))
+}
+
+/// Where the first stored property of a class instance is, after the
+/// reference count and the class id.
+const OBJ_HEADER: u32 = 16;
+
+/// The reference count objects get while their `deinit` runs, so that
+/// retains and releases of `self` there cannot free them again.
+const DYING: i128 = 1 << 40;
 
 const NIL_MSG: &str = "Fatal error: Unexpectedly found nil while unwrapping an Optional value";
 
@@ -61,7 +84,7 @@ impl<'a> Ctx<'a> {
             return false;
         }
         match t {
-            _ if scalar(t) => out.push(t),
+            _ if scalar(t) || is_ref(t) => out.push(t),
             Type::Void => {}
             Type::Tuple(_) => {
                 for (_, e) in t.tuple_elems().unwrap() {
@@ -119,17 +142,26 @@ impl<'a> Ctx<'a> {
     }
 
     /// The type of `self` in members of `id`.
-    fn self_type(&self, id: StructId, span: Span) -> Result<Type> {
+    fn self_type(&self, id: StructId) -> Type {
         let info = self.info(id);
         if info.is_class {
-            return Err(unsupported(span, "classes"));
+            Type::Class(id)
+        } else if info.is_enum {
+            Type::Enum(id)
+        } else {
+            Type::Struct(id)
         }
-        Ok(if info.is_enum { Type::Enum(id) } else { Type::Struct(id) })
     }
 
     /// Whether a function with this signature takes `self` first.
     fn takes_self(sig: &FuncSig) -> bool {
-        sig.owner.is_some() && matches!(sig.kind, FuncKind::Normal | FuncKind::Getter | FuncKind::Setter)
+        sig.owner.is_some()
+            && matches!(sig.kind, FuncKind::Normal | FuncKind::Getter | FuncKind::Setter | FuncKind::Deinit)
+    }
+
+    /// The size of an instance of class `id` in bytes.
+    fn object_size(&self, id: StructId) -> i128 {
+        OBJ_HEADER as i128 + 8 * self.count(Type::Struct(id)) as i128
     }
 
     /// The leaves a function takes and returns: `self`, then the
@@ -140,7 +172,7 @@ impl<'a> Ctx<'a> {
         let mut rets = self.leaves_at(sig.ret, span)?;
         if Self::takes_self(sig) {
             let (id, mutating) = sig.owner.unwrap();
-            let st = self.leaves_at(self.self_type(id, span)?, span)?;
+            let st = self.leaves_at(self.self_type(id), span)?;
             params.extend(st.iter().copied());
             if mutating {
                 rets.extend(st);
@@ -179,8 +211,17 @@ pub fn lower(checked: &Checked, module: &str) -> Result<Module> {
         match item {
             Item::Func(f) => funcs.push(f),
             Item::Stmt(s) => top.push(s),
-            Item::Struct(s) if s.is_class => return Err(unsupported(s.name_span, "classes")),
             Item::Struct(s) => {
+                if s.is_class {
+                    let id = ids[s.name.as_str()];
+                    if s.superclass.is_some() || checked.structs.iter().any(|o| o.superclass == Some(id)) {
+                        return Err(unsupported(s.name_span, "class inheritance"));
+                    }
+                    if let Some(f) = cx.info(id).fields.iter().find(|f| f.ownership != Ownership::Strong) {
+                        let what = if f.ownership == Ownership::Weak { "'weak'" } else { "'unowned'" };
+                        return Err(unsupported(s.name_span, &format!("{what} references")));
+                    }
+                }
                 if let Some(id) = ids.get(s.name.as_str()) {
                     cx.defaults.insert(*id, s.fields.iter().map(|f| f.default.as_ref()).collect());
                 }
@@ -202,6 +243,7 @@ pub fn lower(checked: &Checked, module: &str) -> Result<Module> {
     for f in funcs {
         m.funcs.push(lower_func(&cx, f)?);
     }
+    m.funcs.extend(arc_functions(&cx));
     let mut b = FnBuilder::new(&cx, "main".into(), vec![], vec![]);
     b.push_scope();
     for s in top {
@@ -211,6 +253,90 @@ pub fn lower(checked: &Checked, module: &str) -> Result<Module> {
     b.terminate(Terminator::Return(vec![]));
     m.funcs.push(b.finish());
     Ok(m)
+}
+
+/// The reference counting functions, `$retain(object)` and
+/// `$release(object)`, which destroys an object when its last reference
+/// goes away: it runs the class's `deinit`, releases the references among
+/// its stored properties and frees its memory.
+fn arc_functions(cx: &Ctx) -> Vec<Function> {
+    let classes: Vec<StructId> =
+        (0..cx.checked.structs.len() as u32).map(StructId).filter(|id| cx.info(*id).is_class).collect();
+    if classes.is_empty() {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+
+    let mut b = FnBuilder::new(cx, RETAIN.into(), vec![Type::Int], vec![]);
+    let p = b.f.blocks[0].params[0].0;
+    b.if_nonnull(p);
+    let rc = b.emit(Type::Int, Op::Load(p, 0));
+    let one = b.int(1);
+    let n = b.emit(Type::Int, Op::Binary(BinOp::WAdd, rc, one));
+    b.emit_void(Op::Store(p, n, 0));
+    b.terminate(Terminator::Return(vec![]));
+    out.push(b.finish());
+
+    let mut b = FnBuilder::new(cx, RELEASE.into(), vec![Type::Int], vec![]);
+    let p = b.f.blocks[0].params[0].0;
+    b.if_nonnull(p);
+    let rc = b.emit(Type::Int, Op::Load(p, 0));
+    let one = b.int(1);
+    let last = b.emit(Type::Bool, Op::Binary(BinOp::Eq, rc, one));
+    let (dec, destroy) = (b.new_block(), b.new_block());
+    b.branch(last, destroy, dec);
+    b.enter(dec);
+    let n = b.emit(Type::Int, Op::Binary(BinOp::WSub, rc, one));
+    b.emit_void(Op::Store(p, n, 0));
+    b.terminate(Terminator::Return(vec![]));
+    b.enter(destroy);
+    let dying = b.int(DYING);
+    b.emit_void(Op::Store(p, dying, 0));
+    let class = b.emit(Type::Int, Op::Load(p, 8));
+    for id in &classes {
+        let k = b.int(id.0 as i128);
+        let is = b.emit(Type::Bool, Op::Binary(BinOp::Eq, class, k));
+        let (yes, no) = (b.new_block(), b.new_block());
+        b.branch(is, yes, no);
+        b.enter(yes);
+        b.emit_call(&destroy_name(*id), vec![p], &[]);
+        b.terminate(Terminator::Return(vec![]));
+        b.enter(no);
+    }
+    b.terminate(Terminator::Unreachable);
+    out.push(b.finish());
+
+    for id in classes {
+        let t = Type::Class(id);
+        let mut b = FnBuilder::new(cx, destroy_name(id), vec![t], vec![]);
+        let p = b.f.blocks[0].params[0].0;
+        let deinit =
+            cx.checked.funcs.values().find(|f| f.kind == FuncKind::Deinit && f.owner.is_some_and(|o| o.0 == id));
+        if let Some(d) = deinit {
+            b.emit_call(&d.symbol, vec![p], &[]);
+        }
+        for (i, lt) in cx.leaves(Type::Struct(id)).unwrap_or_default().into_iter().enumerate() {
+            if is_ref(lt) {
+                let v = b.emit(lt, Op::Load(p, OBJ_HEADER + 8 * i as u32));
+                b.release(&[v]);
+            }
+        }
+        let size = b.int(cx.object_size(id));
+        b.emit_call(FREE, vec![p, size], &[]);
+        b.terminate(Terminator::Return(vec![]));
+        out.push(b.finish());
+    }
+    out
+}
+
+const RETAIN: &str = "$retain";
+const RELEASE: &str = "$release";
+/// The runtime library's allocator (see `rt`).
+const ALLOC: &str = "rt:_tsAlloc";
+const FREE: &str = "rt:_tsFree";
+
+fn destroy_name(id: StructId) -> String {
+    format!("$destroy{}", id.0)
 }
 
 /// The name of leaf `i` of variable `name` (just the name for scalars).
@@ -232,7 +358,7 @@ fn lower_func<'a>(cx: &'a Ctx<'a>, f: &'a FuncDecl) -> Result<Function> {
     };
     if Ctx::takes_self(sig) {
         let (id, mutating) = sig.owner.unwrap();
-        let st = cx.self_type(id, f.name_span)?;
+        let st = cx.self_type(id);
         take(&mut b, "self", st);
         if mutating {
             b.self_out = true;
@@ -245,14 +371,15 @@ fn lower_func<'a>(cx: &'a Ctx<'a>, f: &'a FuncDecl) -> Result<Function> {
         }
     }
     if f.kind == FuncKind::Init {
-        // `self` starts out with the stored property defaults.
-        let (Type::Struct(id) | Type::Enum(id)) = sig.ret else {
-            return Err(unsupported(f.name_span, "class initializers"));
+        // `self` starts out with the stored property defaults (a new
+        // object holding them, for a class).
+        let (Type::Struct(id) | Type::Enum(id) | Type::Class(id)) = sig.ret else {
+            return Err(unsupported(f.name_span, "failable initializers"));
         };
         let st = sig.ret;
         b.declare_ty("self", st);
         let mut vals = Vec::new();
-        if let Type::Struct(_) = st {
+        if let Type::Struct(_) | Type::Class(_) = st {
             let fields = &cx.info(id).fields;
             let defaults = cx.defaults.get(&id).cloned().unwrap_or_default();
             for (i, fi) in fields.iter().enumerate() {
@@ -267,6 +394,9 @@ fn lower_func<'a>(cx: &'a Ctx<'a>, f: &'a FuncDecl) -> Result<Function> {
         } else {
             let l = cx.leaves_at(st, f.name_span)?;
             vals = b.zeros(&l);
+        }
+        if let Type::Class(_) = st {
+            vals = vec![b.new_object(id, vals)];
         }
         b.write_var("self", vals);
         b.is_init = true;
@@ -294,12 +424,38 @@ struct LoopCtx {
     depth: usize,
 }
 
-/// A place that can be assigned: a range of leaves of a variable.
+/// A place that can be assigned: a range of leaves of a variable or of a
+/// class instance's stored properties.
 #[derive(Clone)]
 struct Place {
-    var: String,
+    root: Root,
     offset: usize,
-    len: usize,
+    /// The types of the leaves.
+    tys: Vec<Type>,
+}
+
+#[derive(Clone)]
+enum Root {
+    Var(String),
+    /// An object, kept alive (+1) until `end_place`.
+    Obj(Value),
+}
+
+impl Place {
+    fn len(&self) -> usize {
+        self.tys.len()
+    }
+}
+
+/// A call's argument leaves, with the storage of the receiver of a
+/// `mutating` method and of `inout` arguments (written back after the
+/// call), and the owned arguments to release after it.
+#[derive(Default)]
+struct CallArgs {
+    vals: Vec<Value>,
+    recv: Option<Place>,
+    places: Vec<Place>,
+    temps: Vec<Value>,
 }
 
 /// Text to print, then a value (already evaluated) to print.
@@ -332,16 +488,21 @@ struct FnBuilder<'a> {
     /// Whether this is a `mutating` member (which returns `self` at the end).
     self_out: bool,
     inouts: Vec<String>,
+    /// The type of every value, by number.
+    types: Vec<Type>,
+    /// The variables each open scope owns references in (parallel to
+    /// `defers`): released when the scope ends.
+    owned: Vec<Vec<String>>,
 }
 
 impl<'a> FnBuilder<'a> {
     fn new(cx: &'a Ctx<'a>, name: String, params: Vec<Type>, ret: Vec<Type>) -> Self {
         let mut f = Function { name, params: params.clone(), ret, blocks: Vec::new(), next_value: 0 };
         f.blocks.push(super::Block { params: Vec::new(), insts: Vec::new(), term: Terminator::Unreachable });
-        for t in params {
+        for t in &params {
             let v = Value(f.next_value);
             f.next_value += 1;
-            f.blocks[0].params.push((v, t));
+            f.blocks[0].params.push((v, *t));
         }
         FnBuilder {
             cx,
@@ -362,6 +523,8 @@ impl<'a> FnBuilder<'a> {
             is_init: false,
             self_out: false,
             inouts: Vec::new(),
+            types: params,
+            owned: Vec::new(),
         }
     }
 
@@ -383,14 +546,15 @@ impl<'a> FnBuilder<'a> {
         self.done = false;
     }
 
-    fn new_value(&mut self) -> Value {
+    fn new_value(&mut self, t: Type) -> Value {
         let v = Value(self.f.next_value);
         self.f.next_value += 1;
+        self.types.push(t);
         v
     }
 
     fn emit(&mut self, ty: Type, op: Op) -> Value {
-        let v = self.new_value();
+        let v = self.new_value(ty);
         self.f.blocks[self.cur.0 as usize].insts.push(Inst { results: vec![(v, ty)], op });
         v
     }
@@ -400,7 +564,7 @@ impl<'a> FnBuilder<'a> {
     }
 
     fn emit_call(&mut self, name: &str, args: Vec<Value>, rets: &[Type]) -> Vec<Value> {
-        let results: Vec<(Value, Type)> = rets.iter().map(|t| (self.new_value(), *t)).collect();
+        let results: Vec<(Value, Type)> = rets.iter().map(|t| (self.new_value(*t), *t)).collect();
         let vals = results.iter().map(|r| r.0).collect();
         self.f.blocks[self.cur.0 as usize].insts.push(Inst { results, op: Op::Call(name.to_string(), args) });
         vals
@@ -548,7 +712,7 @@ impl<'a> FnBuilder<'a> {
             self.read_leaf(var, pred)
         } else if b.0 == 0 || self.preds[b.0 as usize].is_empty() {
             // Unreachable code (or a read the front end proved never runs).
-            let v = self.new_value();
+            let v = self.new_value(ty);
             let op = Op::Const(Self::zero_const(ty));
             self.f.blocks[b.0 as usize].insts.insert(0, Inst { results: vec![(v, ty)], op });
             v
@@ -563,7 +727,7 @@ impl<'a> FnBuilder<'a> {
     }
 
     fn add_param(&mut self, b: BlockId, ty: Type) -> Value {
-        let v = self.new_value();
+        let v = self.new_value(ty);
         self.f.blocks[b.0 as usize].params.push((v, ty));
         v
     }
@@ -585,63 +749,196 @@ impl<'a> FnBuilder<'a> {
         }
     }
 
+    // ---- reference counting ---------------------------------------------
+
+    /// Retains the class references among `vals`.
+    fn retain(&mut self, vals: &[Value]) {
+        for v in vals {
+            if is_ref(self.types[v.0 as usize]) {
+                self.emit_call(RETAIN, vec![*v], &[]);
+            }
+        }
+    }
+
+    /// Releases the class references among `vals`.
+    fn release(&mut self, vals: &[Value]) {
+        for v in vals {
+            if is_ref(self.types[v.0 as usize]) {
+                self.emit_call(RELEASE, vec![*v], &[]);
+            }
+        }
+    }
+
+    /// Returns from the function when the reference `p` is null.
+    fn if_nonnull(&mut self, p: Value) {
+        let zero = self.int(0);
+        let null = self.emit(Type::Bool, Op::Binary(BinOp::Eq, p, zero));
+        let (ret, go) = (self.new_block(), self.new_block());
+        self.branch(null, ret, go);
+        self.enter(ret);
+        self.terminate(Terminator::Return(vec![]));
+        self.enter(go);
+    }
+
+    fn has_refs(&self, t: Type) -> bool {
+        self.cx.leaves(t).is_some_and(|l| l.into_iter().any(is_ref))
+    }
+
+    /// Allocates an instance of class `id` holding the (owned) leaves of
+    /// its stored properties.
+    fn new_object(&mut self, id: StructId, fields: Vec<Value>) -> Value {
+        let size = self.int(self.cx.object_size(id));
+        let obj = self.emit_call(ALLOC, vec![size], &[Type::Class(id)])[0];
+        let one = self.int(1);
+        self.emit_void(Op::Store(obj, one, 0));
+        let class = self.int(id.0 as i128);
+        self.emit_void(Op::Store(obj, class, 8));
+        let tys = self.cx.leaves(Type::Struct(id)).unwrap_or_default();
+        self.write_place(&Place { root: Root::Obj(obj), offset: 0, tys }, fields);
+        obj
+    }
+
+    /// Makes the innermost scope own the references `var` holds.
+    fn own(&mut self, var: &str) {
+        if self.var_types.get(var).is_some_and(|t| self.has_refs(*t)) {
+            self.owned.last_mut().expect("open scope").push(var.to_string());
+        }
+    }
+
+    /// Releases the variables the scope at `depth` owns.
+    fn release_owned(&mut self, depth: usize) {
+        for var in self.owned[depth].clone().iter().rev() {
+            let v = self.read_var(var);
+            self.release(&v);
+        }
+    }
+
+    /// A variable's value as an owned (+1) value.
+    fn load_var(&mut self, var: &str) -> Vec<Value> {
+        let v = self.read_var(var);
+        self.retain(&v);
+        v
+    }
+
     // ---- places ---------------------------------------------------------
 
-    fn place(&mut self, e: &Expr) -> Result<Place> {
+    /// Whether `e` names storage (`place` succeeds on it).
+    fn is_place(&self, e: &Expr) -> bool {
         match &e.kind {
-            ExprKind::Name(n) if self.var_type(n).is_some() => {
-                Ok(Place { var: n.clone(), offset: 0, len: self.cx.count(e.ty) })
-            }
-            ExprKind::SelfRef => Ok(Place { var: "self".into(), offset: 0, len: self.cx.count(e.ty) }),
+            ExprKind::Name(n) => self.var_type(n).is_some(),
+            ExprKind::SelfRef => true,
+            ExprKind::Paren(x) | ExprKind::InOut(x) | ExprKind::TupleField(x, _) => self.is_place(x),
+            ExprKind::Member(base, _, _) => match base.ty {
+                Type::Class(_) => true,
+                Type::Struct(_) => self.is_place(base),
+                _ => false,
+            },
+            _ => false,
+        }
+    }
+
+    /// The storage `e` names. A class instance's property evaluates the
+    /// instance; call `end_place` when done with the place.
+    fn place(&mut self, e: &'a Expr) -> Result<Place> {
+        let tys = self.cx.leaves_at(e.ty, e.span)?;
+        match &e.kind {
+            ExprKind::Name(n) if self.var_type(n).is_some() => Ok(Place { root: Root::Var(n.clone()), offset: 0, tys }),
+            ExprKind::SelfRef => Ok(Place { root: Root::Var("self".into()), offset: 0, tys }),
             ExprKind::Paren(x) | ExprKind::InOut(x) => self.place(x),
-            ExprKind::Member(base, name, _) if matches!(base.ty, Type::Struct(_)) => {
-                let Type::Struct(id) = base.ty else { unreachable!() };
-                let p = self.place(base)?;
+            ExprKind::Member(base, name, _) if matches!(base.ty, Type::Struct(_) | Type::Class(_)) => {
+                let (Type::Struct(id) | Type::Class(id)) = base.ty else { unreachable!() };
                 let (idx, _) = self.cx.info(id).field(name).expect("checked field");
                 let off = self.cx.field_offset(id, idx);
-                Ok(Place { var: p.var, offset: p.offset + off, len: self.cx.count(e.ty) })
+                if let Type::Class(_) = base.ty {
+                    let obj = self.one(base)?;
+                    return Ok(Place { root: Root::Obj(obj), offset: off, tys });
+                }
+                let p = self.place(base)?;
+                Ok(Place { root: p.root, offset: p.offset + off, tys })
             }
             ExprKind::TupleField(base, i) => {
                 let p = self.place(base)?;
                 let off = self.cx.tuple_offset(base.ty, *i);
-                Ok(Place { var: p.var, offset: p.offset + off, len: self.cx.count(e.ty) })
+                Ok(Place { root: p.root, offset: p.offset + off, tys })
             }
             _ => Err(unsupported(e.span, "assignment to this kind of target")),
         }
     }
 
+    /// The leaves stored in a place, not retained.
     fn read_place(&mut self, p: &Place) -> Vec<Value> {
-        let all = self.read_var(&p.var);
-        all[p.offset..p.offset + p.len].to_vec()
+        match &p.root {
+            Root::Var(var) => {
+                let all = self.read_var(var);
+                all[p.offset..p.offset + p.len()].to_vec()
+            }
+            Root::Obj(obj) => {
+                let obj = *obj;
+                p.tys
+                    .iter()
+                    .enumerate()
+                    .map(|(i, t)| self.emit(*t, Op::Load(obj, OBJ_HEADER + 8 * (p.offset + i) as u32)))
+                    .collect()
+            }
+        }
     }
 
+    /// Stores into a place without releasing what it held.
     fn write_place(&mut self, p: &Place, vals: Vec<Value>) {
-        if self.is_global(&p.var) {
-            let t = self.var_type(&p.var).unwrap();
-            for (i, v) in vals.into_iter().enumerate() {
-                self.emit_void(Op::StoreGlobal(leaf_name(&p.var, t, p.offset + i), v));
+        match &p.root {
+            Root::Var(var) if self.is_global(var) => {
+                let t = self.var_type(var).unwrap();
+                for (i, v) in vals.into_iter().enumerate() {
+                    self.emit_void(Op::StoreGlobal(leaf_name(var, t, p.offset + i), v));
+                }
             }
-            return;
+            Root::Var(var) => {
+                let var = var.clone();
+                let mut all = self.read_var(&var);
+                all.splice(p.offset..p.offset + p.len(), vals);
+                self.write_var(&var, all);
+            }
+            Root::Obj(obj) => {
+                let obj = *obj;
+                for (i, v) in vals.into_iter().enumerate() {
+                    self.emit_void(Op::Store(obj, v, OBJ_HEADER + 8 * (p.offset + i) as u32));
+                }
+            }
         }
-        let mut all = self.read_var(&p.var);
-        all.splice(p.offset..p.offset + p.len, vals);
-        self.write_var(&p.var, all);
+    }
+
+    /// Assigns an owned value to a place, releasing the old value.
+    fn assign(&mut self, p: &Place, vals: Vec<Value>) {
+        let old = self.read_place(p);
+        self.write_place(p, vals);
+        self.release(&old);
+    }
+
+    fn end_place(&mut self, p: &Place) {
+        if let Root::Obj(obj) = p.root {
+            self.release(&[obj]);
+        }
     }
 
     // ---- scopes and defer -----------------------------------------------
 
     fn push_scope(&mut self) {
         self.defers.push(Vec::new());
+        self.owned.push(Vec::new());
     }
 
-    /// Closes a scope that ends normally, running its `defer` blocks.
+    /// Closes a scope that ends normally, running its `defer` blocks and
+    /// releasing its variables.
     fn pop_scope(&mut self) -> Result<()> {
-        let d = self.defers.pop().expect("open scope");
+        let d = self.defers.last().cloned().expect("open scope");
         if !self.done {
             for b in d.iter().rev() {
                 self.run_defer(b)?;
             }
+            self.release_owned(self.owned.len() - 1);
         }
+        self.defers.pop();
+        self.owned.pop();
         Ok(())
     }
 
@@ -652,13 +949,14 @@ impl<'a> FnBuilder<'a> {
         self.pop_scope()
     }
 
-    /// Runs the `defer` blocks of every scope from the innermost down to
-    /// `depth`, for a jump out of them.
+    /// Leaves every scope from the innermost down to `depth`, for a jump
+    /// out of them: runs their `defer` blocks and releases their variables.
     fn unwind(&mut self, depth: usize) -> Result<()> {
-        let pending: Vec<&'a crate::ast::Block> =
-            self.defers[depth..].iter().rev().flat_map(|s| s.iter().rev().copied()).collect();
-        for b in pending {
-            self.run_defer(b)?;
+        for d in (depth..self.defers.len()).rev() {
+            for b in self.defers[d].clone().iter().rev() {
+                self.run_defer(b)?;
+            }
+            self.release_owned(d);
         }
         Ok(())
     }
@@ -695,12 +993,25 @@ impl<'a> FnBuilder<'a> {
         }
         match &s.kind {
             StmtKind::VarDecl { name, init, resolved, name_span, .. } => {
-                if !self.cx.globals.contains_key(name) {
+                let local = !self.cx.globals.contains_key(name);
+                if local {
                     self.declare(name, *resolved, *name_span)?;
                 }
-                if let Some(init) = init {
-                    let v = self.expr(init)?;
+                let v = match init {
+                    Some(init) => self.expr(init)?,
+                    // Null until assigned, so that a scope exit before the
+                    // assignment releases nothing.
+                    None if local => {
+                        let l = self.cx.leaves_at(*resolved, *name_span)?;
+                        self.zeros(&l)
+                    }
+                    None => vec![],
+                };
+                if !v.is_empty() {
                     self.write_var(name, v);
+                }
+                if local {
+                    self.own(name);
                 }
             }
             StmtKind::TupleDecl { names, init, types, .. } => {
@@ -708,30 +1019,40 @@ impl<'a> FnBuilder<'a> {
                 let mut at = 0;
                 for (n, t) in names.iter().zip(types) {
                     let k = self.cx.count(*t);
-                    if let Some((name, span)) = n {
-                        if !self.cx.globals.contains_key(name) {
-                            self.declare(name, *t, *span)?;
+                    match n {
+                        Some((name, span)) => {
+                            let local = !self.cx.globals.contains_key(name);
+                            if local {
+                                self.declare(name, *t, *span)?;
+                            }
+                            self.write_var(name, v[at..at + k].to_vec());
+                            if local {
+                                self.own(name);
+                            }
                         }
-                        self.write_var(name, v[at..at + k].to_vec());
+                        None => self.release(&v[at..at + k]),
                     }
                     at += k;
                 }
             }
             StmtKind::Assign { target, op, value } => {
-                let v = match op {
-                    AssignOp::Assign => self.expr(value)?,
+                let p = self.place(target)?;
+                match op {
+                    AssignOp::Assign => {
+                        let v = self.expr(value)?;
+                        self.assign(&p, v);
+                    }
                     AssignOp::Compound(bop) => {
-                        let p = self.place(target)?;
-                        let cur = self.read_place(&p);
-                        let r = self.one(value)?;
-                        if cur.len() != 1 {
+                        if p.len() != 1 || !scalar(target.ty) {
                             return Err(unsupported(target.span, "compound assignment to this type"));
                         }
-                        vec![self.emit(target.ty, Op::Binary(*bop, cur[0], r))]
+                        let r = self.one(value)?;
+                        let cur = self.read_place(&p);
+                        let v = self.emit(target.ty, Op::Binary(*bop, cur[0], r));
+                        self.write_place(&p, vec![v]);
                     }
-                };
-                let p = self.place(target)?;
-                self.write_place(&p, v);
+                }
+                self.end_place(&p);
             }
             StmtKind::Expr(e) => {
                 if let ExprKind::Call { target: CallTarget::Builtin(b), args, .. } = &e.kind
@@ -739,14 +1060,18 @@ impl<'a> FnBuilder<'a> {
                 {
                     return self.print(args);
                 }
-                self.expr(e)?;
+                let v = self.expr(e)?;
+                self.release(&v);
             }
             StmtKind::If { conds, then, els } => {
                 let (t, f, j) = (self.new_block(), self.new_block(), self.new_block());
+                // `if let` bindings belong to a scope around the `then` block.
+                self.push_scope();
                 self.conds(conds, t, f)?;
                 self.seal(f);
                 self.enter(t);
                 self.block(then)?;
+                self.pop_scope()?;
                 self.jump(j);
                 self.switch_to(f);
                 if let Some(e) = els {
@@ -769,12 +1094,14 @@ impl<'a> FnBuilder<'a> {
                 let (head, body_b, exit) = (self.new_block(), self.new_block(), self.new_block());
                 self.jump(head);
                 self.switch_to(head);
+                let depth = self.defers.len();
+                self.push_scope();
                 self.conds(conds, body_b, exit)?;
                 self.enter(body_b);
-                let depth = self.defers.len();
                 self.loops.push(LoopCtx { label, brk: exit, cont: Some(head), breakable: true, depth });
                 self.block(body)?;
                 self.loops.pop();
+                self.pop_scope()?;
                 self.jump(head);
                 self.seal(head);
                 self.enter(exit);
@@ -849,22 +1176,40 @@ impl<'a> FnBuilder<'a> {
     }
 
     /// Branches to `yes` when every condition holds, else to `no`, binding
-    /// `if let` names on the way.
+    /// `if let` names on the way. The innermost scope owns the bindings;
+    /// the way to `no` releases those already made.
     fn conds(&mut self, conds: &'a [Cond], yes: BlockId, no: BlockId) -> Result<()> {
+        let mut bound: Vec<String> = Vec::new();
         for c in conds {
             let next = self.new_block();
-            match c {
+            let fail = if bound.is_empty() { no } else { self.new_block() };
+            let payload = match c {
                 Cond::Expr(e) => {
                     let v = self.one(e)?;
-                    self.branch(v, next, no);
-                    self.enter(next);
+                    self.branch(v, next, fail);
+                    None
                 }
-                Cond::Let { name, name_span, value, ty, .. } => {
+                Cond::Let { value, .. } => {
                     let v = self.expr(value)?;
-                    self.branch(v[0], next, no);
-                    self.enter(next);
-                    self.declare(name, *ty, *name_span)?;
-                    self.write_var(name, v[1..].to_vec());
+                    self.branch(v[0], next, fail);
+                    Some(v[1..].to_vec())
+                }
+            };
+            if fail != no {
+                self.enter(fail);
+                for var in bound.iter().rev() {
+                    let v = self.read_var(var);
+                    self.release(&v);
+                }
+                self.jump(no);
+            }
+            self.enter(next);
+            if let (Cond::Let { name, name_span, ty, .. }, Some(v)) = (c, payload) {
+                self.declare(name, *ty, *name_span)?;
+                self.write_var(name, v);
+                self.own(name);
+                if self.has_refs(*ty) {
+                    bound.push(name.clone());
                 }
             }
         }
@@ -942,12 +1287,20 @@ impl<'a> FnBuilder<'a> {
     }
 
     fn switch(&mut self, subject: &'a Expr, cases: &'a [SwitchCase]) -> Result<()> {
+        // The subject lives in a hidden variable until the switch ends.
         let sv = self.expr(subject)?;
+        self.push_scope();
+        self.hidden += 1;
+        let hidden = format!("$s{}", self.hidden);
+        self.declare_ty(&hidden, subject.ty);
+        self.write_var(&hidden, sv.clone());
+        self.own(&hidden);
         let end = self.new_block();
         let depth = self.defers.len();
         let label = self.pending_label.take();
         for case in cases {
             let (body, next) = (self.new_block(), self.new_block());
+            let mut bound = Vec::new();
             if case.patterns.is_empty() {
                 self.jump(body);
             } else {
@@ -956,7 +1309,7 @@ impl<'a> FnBuilder<'a> {
                     let fail = if i + 1 == case.patterns.len() { next } else { self.new_block() };
                     self.pattern(p, &sv, subject.ty, fail)?;
                     if case.patterns.len() == 1 {
-                        self.bind_pattern(p, &sv)?;
+                        self.bind_pattern(p, &sv, &mut bound)?;
                     }
                     self.jump(body);
                     if fail != next {
@@ -965,10 +1318,20 @@ impl<'a> FnBuilder<'a> {
                 }
             }
             self.enter(body);
+            // The case's bindings are copies the case owns.
+            self.push_scope();
+            for var in &bound {
+                let v = self.load_var(var);
+                self.write_var(var, v);
+                self.own(var);
+            }
             if let Some(g) = &case.guard {
                 let c = self.one(g)?;
-                let ok = self.new_block();
-                self.branch(c, ok, next);
+                let (ok, fail) = (self.new_block(), self.new_block());
+                self.branch(c, ok, fail);
+                self.enter(fail);
+                self.release_owned(self.owned.len() - 1);
+                self.jump(next);
                 self.enter(ok);
             }
             self.seal(next);
@@ -976,13 +1339,14 @@ impl<'a> FnBuilder<'a> {
             self.loops.push(ctx);
             self.block(&case.body)?;
             self.loops.pop();
+            self.pop_scope()?;
             self.jump(end);
             self.switch_to(next);
         }
         // The front end checked that the cases are exhaustive.
         self.terminate(Terminator::Unreachable);
         self.enter(end);
-        Ok(())
+        self.pop_scope()
     }
 
     /// Continues in a fresh block when `vals` (of type `t`) match `p`;
@@ -992,7 +1356,9 @@ impl<'a> FnBuilder<'a> {
             PatternKind::Wildcard | PatternKind::Bind { .. } => return Ok(()),
             PatternKind::Expr(e) => {
                 let v = self.expr(e)?;
-                self.equal(t, vals, &v, p.span)?
+                let eq = self.equal(t, vals, &v, p.span)?;
+                self.release(&v);
+                eq
             }
             PatternKind::Range { lo, hi, inclusive } => {
                 let l = self.one(lo)?;
@@ -1026,18 +1392,21 @@ impl<'a> FnBuilder<'a> {
         Ok(())
     }
 
-    fn bind_pattern(&mut self, p: &'a Pattern, vals: &[Value]) -> Result<()> {
+    /// Binds the names in `p` to (borrowed) parts of `vals`, adding them
+    /// to `bound`.
+    fn bind_pattern(&mut self, p: &'a Pattern, vals: &[Value], bound: &mut Vec<String>) -> Result<()> {
         match &p.kind {
             PatternKind::Bind { name, ty, .. } => {
                 self.declare(name, *ty, p.span)?;
                 self.write_var(name, vals.to_vec());
+                bound.push(name.clone());
             }
             PatternKind::EnumCase { subpatterns, resolved: Some((id, idx)), .. } => {
                 let mut at = self.cx.case_offset(*id, *idx);
                 let payload = &self.cx.info(*id).cases[*idx].payload;
                 for (k, (_, sp)) in subpatterns.iter().enumerate() {
                     let n = self.cx.count(payload[k].1);
-                    self.bind_pattern(sp, &vals[at..at + n])?;
+                    self.bind_pattern(sp, &vals[at..at + n], bound)?;
                     at += n;
                 }
             }
@@ -1074,15 +1443,20 @@ impl<'a> FnBuilder<'a> {
             }
             self.flatten_print(v, &mut parts)?;
         }
-        for (text, value) in parts {
+        for (text, value) in &parts {
             if let Some(t) = text {
-                self.text(&t);
+                self.text(t);
             }
             if let Some((e, v)) = value {
-                self.print_leaves(e.ty, &v, false, e.span)?;
+                self.print_leaves(e.ty, v, false, e.span)?;
             }
         }
         self.text(&term);
+        for (_, value) in &parts {
+            if let Some((_, v)) = value {
+                self.release(v);
+            }
+        }
         Ok(())
     }
 
@@ -1135,6 +1509,10 @@ impl<'a> FnBuilder<'a> {
     fn print_leaves(&mut self, t: Type, v: &[Value], nested: bool, span: Span) -> Result<()> {
         match t {
             _ if scalar(t) => self.emit_void(Op::Print(v[0])),
+            Type::Class(_) => {
+                let q = crate::codegen_c::qualified_name(self.cx.checked, &self.cx.module, t);
+                self.text(&q);
+            }
             Type::Struct(id) | Type::Enum(id) if self.cx.checked.descriptions.contains_key(&id) => {
                 return Err(unsupported(span, "'CustomStringConvertible'"));
             }
@@ -1222,8 +1600,8 @@ impl<'a> FnBuilder<'a> {
             ExprKind::Int(v) => vec![self.constant(e.ty, Const::Int(*v))],
             ExprKind::Float(v) => vec![self.constant(e.ty, Const::Float(*v))],
             ExprKind::Bool(v) => vec![self.constant(e.ty, Const::Bool(*v))],
-            ExprKind::Name(n) if self.var_type(n).is_some() => self.read_var(n),
-            ExprKind::SelfRef => self.read_var("self"),
+            ExprKind::Name(n) if self.var_type(n).is_some() => self.load_var(n),
+            ExprKind::SelfRef => self.load_var("self"),
             ExprKind::Paren(inner) => self.expr(inner)?,
             ExprKind::Unary(op, x) => {
                 let v = self.one(x)?;
@@ -1263,12 +1641,23 @@ impl<'a> FnBuilder<'a> {
                 } else {
                     self.equal(l.ty, &lv, &rv, e.span)?
                 };
+                self.release(&lv);
+                self.release(&rv);
                 if *op == BinOp::Ne { vec![self.emit(Type::Bool, Op::Unary(UnaryOp::Not, eq))] } else { vec![eq] }
             }
+            ExprKind::Binary(op @ (BinOp::Identical | BinOp::NotIdentical), l, r) => {
+                // Class references (or optional ones, whose payload is
+                // null when they are `nil`) compare as addresses.
+                let lv = self.expr(l)?;
+                let rv = self.expr(r)?;
+                let (a, b) = (*lv.last().expect("reference"), *rv.last().expect("reference"));
+                let cmp = if *op == BinOp::Identical { BinOp::Eq } else { BinOp::Ne };
+                let res = self.emit(Type::Bool, Op::Binary(cmp, a, b));
+                self.release(&lv);
+                self.release(&rv);
+                vec![res]
+            }
             ExprKind::Binary(op, l, r) => {
-                if matches!(op, BinOp::Identical | BinOp::NotIdentical) {
-                    return Err(unsupported(e.span, "identity comparison"));
-                }
                 if !scalar(l.ty) || !scalar(r.ty) {
                     return Err(unsupported(e.span, &format!("operands of type '{}'", l.ty)));
                 }
@@ -1291,17 +1680,25 @@ impl<'a> FnBuilder<'a> {
                 ps
             }
             ExprKind::Call { .. } => self.call(e)?,
+            ExprKind::Member(..) | ExprKind::TupleField(..) if self.is_place(e) => {
+                // Straight from storage, copying only this part.
+                let p = self.place(e)?;
+                let v = self.read_place(&p);
+                self.retain(&v);
+                self.end_place(&p);
+                v
+            }
             ExprKind::Member(base, name, _) if matches!(base.ty, Type::Struct(_)) => {
                 let Type::Struct(id) = base.ty else { unreachable!() };
                 let b = self.expr(base)?;
                 let (idx, _) = self.cx.info(id).field(name).expect("checked field");
                 let off = self.cx.field_offset(id, idx);
-                b[off..off + tys.len()].to_vec()
+                self.project(&b, off, tys.len())
             }
             ExprKind::TupleField(base, i) => {
                 let b = self.expr(base)?;
                 let off = self.cx.tuple_offset(base.ty, *i);
-                b[off..off + tys.len()].to_vec()
+                self.project(&b, off, tys.len())
             }
             ExprKind::Tuple(elems) => {
                 let mut out = Vec::new();
@@ -1393,6 +1790,13 @@ impl<'a> FnBuilder<'a> {
         })
     }
 
+    /// Leaves `at..at + n` of an owned value, releasing the rest.
+    fn project(&mut self, vals: &[Value], at: usize, n: usize) -> Vec<Value> {
+        self.release(&vals[..at]);
+        self.release(&vals[at + n..]);
+        vals[at..at + n].to_vec()
+    }
+
     /// The leaves of case `idx` of enum `id` with the given payload.
     fn enum_value(&mut self, id: StructId, idx: usize, payload: Vec<Value>) -> Vec<Value> {
         let all = self.cx.leaves(Type::Enum(id)).unwrap();
@@ -1410,7 +1814,7 @@ impl<'a> FnBuilder<'a> {
         if scalar(t) {
             return Ok(self.emit(Type::Bool, Op::Binary(BinOp::Eq, a[0], b[0])));
         }
-        if let Type::Struct(id) | Type::Enum(id) = t
+        if let Type::Struct(id) | Type::Enum(id) | Type::Class(id) = t
             && let Some((Some(sym), _)) = self.cx.checked.operators.get(&id)
         {
             let mut args = a.to_vec();
@@ -1461,46 +1865,37 @@ impl<'a> FnBuilder<'a> {
         }
     }
 
-    /// Arguments of a user function call: the leaves of each, and the
-    /// places of `inout` arguments to write back.
-    fn user_args(&mut self, args: &'a [Arg]) -> Result<(Vec<Value>, Vec<Place>)> {
-        let mut vals = Vec::new();
-        let mut places = Vec::new();
+    /// Evaluates the arguments of a user function call into `call`.
+    fn user_args(&mut self, args: &'a [Arg], call: &mut CallArgs) -> Result<()> {
         for a in args {
             if let ExprKind::InOut(x) = &a.value.kind {
+                // Moved out of its storage, and back in after the call.
                 let p = self.place(x)?;
-                vals.extend(self.read_place(&p));
-                places.push(p);
+                call.vals.extend(self.read_place(&p));
+                call.places.push(p);
             } else {
-                vals.extend(self.expr(&a.value)?);
+                let v = self.expr(&a.value)?;
+                call.vals.extend(&v);
+                call.temps.extend(v);
             }
         }
-        Ok((vals, places))
+        Ok(())
     }
 
-    /// Calls `sym` and writes back `self` and `inout` arguments; returns
-    /// the call's result leaves.
-    fn call_user(
-        &mut self,
-        sym: &str,
-        args: Vec<Value>,
-        recv: Option<&Place>,
-        places: Vec<Place>,
-        span: Span,
-    ) -> Result<Vec<Value>> {
+    /// Calls `sym`, writes back `self` and `inout` arguments and releases
+    /// the arguments; returns the call's result leaves.
+    fn call_user(&mut self, sym: &str, call: CallArgs, span: Span) -> Result<Vec<Value>> {
         let sig = &self.cx.checked.funcs[sym];
         let (_, rets) = self.cx.shape(sig, span)?;
-        let res = self.emit_call(sym, args, &rets);
+        let res = self.emit_call(sym, call.vals, &rets);
         let n = self.cx.count(sig.ret);
         let mut at = n;
-        if let Some(p) = recv {
-            self.write_place(p, res[at..at + p.len].to_vec());
-            at += p.len;
+        for p in call.recv.iter().chain(&call.places) {
+            self.write_place(p, res[at..at + p.len()].to_vec());
+            at += p.len();
+            self.end_place(p);
         }
-        for p in places {
-            self.write_place(&p, res[at..at + p.len].to_vec());
-            at += p.len;
-        }
+        self.release(&call.temps);
         Ok(res[..n].to_vec())
     }
 
@@ -1508,24 +1903,30 @@ impl<'a> FnBuilder<'a> {
         let ExprKind::Call { target, args, callee } = &e.kind else { unreachable!() };
         match target {
             CallTarget::Func(sym) => {
-                let (vals, places) = self.user_args(args)?;
-                self.call_user(sym, vals, None, places, e.span)
+                let mut call = CallArgs::default();
+                self.user_args(args, &mut call)?;
+                self.call_user(sym, call, e.span)
             }
             CallTarget::Method { symbol, mutating } => {
                 let Callee::Method(recv, _, _) = callee else { unreachable!() };
+                let mut call = CallArgs::default();
                 if *mutating {
                     // Arguments first, then the in-place access to the receiver.
-                    let (args, places) = self.user_args(args)?;
+                    let mut args_call = CallArgs::default();
+                    self.user_args(args, &mut args_call)?;
                     let p = self.place(recv)?;
-                    let mut vals = self.read_place(&p);
-                    vals.extend(args);
-                    self.call_user(symbol, vals, Some(&p), places, e.span)
+                    call.vals = self.read_place(&p);
+                    call.recv = Some(p);
+                    call.vals.extend(args_call.vals);
+                    call.temps = args_call.temps;
+                    call.places = args_call.places;
                 } else {
-                    let mut vals = self.expr(recv)?;
-                    let (args, places) = self.user_args(args)?;
-                    vals.extend(args);
-                    self.call_user(symbol, vals, None, places, e.span)
+                    let v = self.expr(recv)?;
+                    call.vals.extend(&v);
+                    call.temps.extend(v);
+                    self.user_args(args, &mut call)?;
                 }
+                self.call_user(symbol, call, e.span)
             }
             CallTarget::Init(id, mapping) => {
                 let mut vals = Vec::new();
@@ -1542,6 +1943,9 @@ impl<'a> FnBuilder<'a> {
                             out.extend(self.expr(d)?);
                         }
                     }
+                }
+                if self.cx.info(*id).is_class {
+                    return Ok(vec![self.new_object(*id, out)]);
                 }
                 Ok(out)
             }
@@ -1679,9 +2083,9 @@ impl<'a> FnBuilder<'a> {
             vals.push(self.one(&a.value)?);
         }
         Ok(Some(match name {
-            "_tsLoad8" | "_tsLoad32" | "_tsLoad64" => Some(self.emit(e.ty, Op::Load(vals[0]))),
+            "_tsLoad8" | "_tsLoad32" | "_tsLoad64" => Some(self.emit(e.ty, Op::Load(vals[0], 0))),
             "_tsStore8" | "_tsStore32" | "_tsStore64" => {
-                self.emit_void(Op::Store(vals[0], vals[1]));
+                self.emit_void(Op::Store(vals[0], vals[1], 0));
                 None
             }
             "_tsWrite" => {
@@ -1689,6 +2093,8 @@ impl<'a> FnBuilder<'a> {
                 None
             }
             "_tsDoubleBits" | "_tsFloatBits" => Some(self.emit(e.ty, Op::Bitcast(vals[0]))),
+            "_tsMemorySize" => Some(self.emit(Type::Int, Op::MemorySize)),
+            "_tsMemoryGrow" => Some(self.emit(Type::Int, Op::MemoryGrow(vals[0]))),
             _ => return Ok(None),
         }))
     }

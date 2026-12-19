@@ -1,0 +1,55 @@
+-- scopes
+inner done
+deinit 2
+outer 1
+deinit 1
+-- loops
+kept 10
+deinit 10
+deinit 11
+kept 12
+deinit 12
+deinit 13
+defer 20
+deinit 20
+defer 21
+deinit 21
+deinit 30
+deinit 31
+deinit 30
+-1 61
+-- aggregates
+41 40
+deinit 40
+right cleared
+49
+89
+deinit 44
+deinit 45
+-146
+deinit 146
+0
+deinit 42
+deinit 41
+-- objects
+52 51
+deinit 51
+true 1 2
+deinit 53
+replaced 54
+boxed 55
+deinit 52
+deinit 50
+one left
+deinit 54
+deinit 55
+-- optionals
+bound 60
+either 61
+chain 1
+deinit 60
+nil now true
+same true
+deinit 62
+deinit 61
+end 99

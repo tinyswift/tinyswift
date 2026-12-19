@@ -23,7 +23,8 @@ OPTIONS:
                           firmware, kernels and other heapless targets)
 
 ENVIRONMENT:
-    CC    C compiler to use (default: cc)
+    CC                   C compiler to use (default: cc)
+    TINYSWIFT_DEBUG_ARC  With run-ir: report objects still alive at exit
 ";
 
 struct Opts {
@@ -180,6 +181,7 @@ fn ir_command(opts: &Opts, file: &SourceFile, checked: &tinyswift::sema::Checked
         print!("{m}");
         return ExitCode::SUCCESS;
     }
+    ir::rt::link(&mut m);
     if opts.cmd == "emit-wasm" {
         let bytes = match tinyswift::wasm::compile(&m) {
             Ok(b) => b,
@@ -208,7 +210,12 @@ fn ir_command(opts: &Opts, file: &SourceFile, checked: &tinyswift::sema::Checked
         .expect("interpreter panicked");
     print!("{}", result.0);
     match result.1 {
-        Ok(()) => ExitCode::SUCCESS,
+        Ok(live) => {
+            if std::env::var_os("TINYSWIFT_DEBUG_ARC").is_some() {
+                eprintln!("tinyswift: {live} live objects at exit");
+            }
+            ExitCode::SUCCESS
+        }
         Err(ir::interp::Trap(msg)) => {
             use std::io::Write;
             let _ = std::io::stdout().flush();

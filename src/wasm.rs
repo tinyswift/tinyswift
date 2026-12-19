@@ -268,51 +268,15 @@ fn runtime(data: &mut Data, main: u32) -> Vec<Func> {
     fs
 }
 
-/// The part of the runtime written in Swift, compiled with the memory
-/// intrinsics enabled.
-const RUNTIME_SWIFT: &str = include_str!("wasm/runtime.swift");
-
-/// The Swift runtime's functions, renamed so they cannot clash with the
-/// program's, and the new names of its `_ts...` entry points.
-fn swift_runtime() -> (Vec<ir::Function>, HashMap<String, String>) {
-    let checked = crate::check_runtime(RUNTIME_SWIFT).unwrap_or_else(|d| panic!("runtime: {}", d.message));
-    let mut m = ir::lower::lower(&checked, "tinyswift").unwrap_or_else(|d| panic!("runtime: {}", d.message));
-    ir::opt::optimize(&mut m);
-    assert!(m.globals.is_empty(), "the Swift runtime cannot have global variables");
-    let rename = |s: &str| format!("rt:{s}");
-    let hooks = checked
-        .funcs
-        .values()
-        .filter(|s| s.name.starts_with("_ts"))
-        .map(|s| (s.name.clone(), rename(&s.symbol)))
-        .collect();
-    let mut funcs = Vec::new();
-    for mut f in m.funcs {
-        if f.name == "main" {
-            continue;
-        }
-        f.name = rename(&f.name);
-        for b in &mut f.blocks {
-            for i in &mut b.insts {
-                if let Op::Call(callee, _) = &mut i.op {
-                    *callee = rename(callee);
-                }
-            }
-        }
-        funcs.push(f);
-    }
-    (funcs, hooks)
-}
-
-/// Compiles a tinyIR module to a WebAssembly binary. Fails with a
-/// description of the first construct the backend cannot handle yet.
+/// Compiles a tinyIR module, with the runtime library linked in
+/// (`ir::rt::link`), to a WebAssembly binary. Fails with a description of
+/// the first construct the backend cannot handle yet.
 pub fn compile(m: &ir::Module) -> Result<Vec<u8>, String> {
-    let (rt_funcs, hooks) = swift_runtime();
-    let all: Vec<&ir::Function> = m.funcs.iter().chain(rt_funcs.iter()).collect();
+    let all: Vec<&ir::Function> = m.funcs.iter().collect();
     let mut data = Data::default();
     let index: HashMap<&str, u32> =
         all.iter().enumerate().map(|(i, f)| (f.name.as_str(), FIRST_USER + i as u32)).collect();
-    let hook = |n: &str| index[hooks[n].as_str()];
+    let hook = |n: &str| *index.get(format!("rt:{n}").as_str()).expect("the runtime library is linked");
     let hooks = Hooks { print_double: hook("_tsPrintDouble"), print_float: hook("_tsPrintFloat") };
     let globals: HashMap<&str, u32> =
         m.globals.iter().enumerate().map(|(i, (g, _))| (g.as_str(), G_OUTPOS + 1 + i as u32)).collect();
@@ -343,7 +307,10 @@ pub fn compile(m: &ir::Module) -> Result<Vec<u8>, String> {
         module.funcs.push(g.run()?);
     }
     let end = DATA_START as usize + data.bytes.len();
-    module.pages = end.div_ceil(65536) as u32;
+    if end > ir::rt::HEAP_START as usize {
+        return Err("this much constant data".into());
+    }
+    module.pages = ir::interp::INITIAL_PAGES as u32;
     module.data.push((DATA_START, data.bytes));
     Ok(module.encode())
 }
@@ -712,22 +679,41 @@ impl<'a> FnGen<'a> {
                 self.trap(msg);
                 self.code.end();
             }
-            Op::Load(a) => {
-                let o = match ty.int_info().unwrap().0 {
-                    8 => op::I64_LOAD8_U,
-                    32 => op::I64_LOAD32_U,
-                    _ => op::I64_LOAD,
+            Op::Load(a, off) => {
+                let (o, align) = match ty {
+                    Type::Bool => (op::I32_LOAD8_U, 0),
+                    Type::Float => (op::F32_LOAD, 2),
+                    Type::Double => (op::F64_LOAD, 3),
+                    _ => match ty.int_info() {
+                        Some((8, s)) => (if s { op::I64_LOAD8_S } else { op::I64_LOAD8_U }, 0),
+                        Some((16, s)) => (if s { op::I64_LOAD16_S } else { op::I64_LOAD16_U }, 1),
+                        Some((32, s)) => (if s { op::I64_LOAD32_S } else { op::I64_LOAD32_U }, 2),
+                        _ => (op::I64_LOAD, 3),
+                    },
                 };
-                self.get(*a).op(op::I32_WRAP_I64).mem(o, 0, 0);
+                self.get(*a).op(op::I32_WRAP_I64).mem(o, align, *off);
             }
-            Op::Store(a, v) => {
-                let o = match self.ty(*v).int_info().unwrap().0 {
-                    8 => op::I64_STORE8,
-                    32 => op::I64_STORE32,
-                    _ => op::I64_STORE,
+            Op::Store(a, v, off) => {
+                let vt = self.ty(*v);
+                let (o, align) = match vt {
+                    Type::Bool => (op::I32_STORE8, 0),
+                    Type::Float => (op::F32_STORE, 2),
+                    Type::Double => (op::F64_STORE, 3),
+                    _ => match vt.int_info() {
+                        Some((8, _)) => (op::I64_STORE8, 0),
+                        Some((16, _)) => (op::I64_STORE16, 1),
+                        Some((32, _)) => (op::I64_STORE32, 2),
+                        _ => (op::I64_STORE, 3),
+                    },
                 };
                 self.get(*a).op(op::I32_WRAP_I64);
-                self.get(*v).mem(o, 0, 0);
+                self.get(*v).mem(o, align, *off);
+            }
+            Op::MemorySize => {
+                self.code.op(op::MEMORY_SIZE).op(0).op(op::I64_EXTEND_I32_U);
+            }
+            Op::MemoryGrow(n) => {
+                self.get(*n).op(op::I32_WRAP_I64).op(op::MEMORY_GROW).op(0).op(op::I64_EXTEND_I32_S);
             }
             Op::Bitcast(v) => {
                 if self.ty(*v) == Type::Float {
@@ -809,7 +795,11 @@ impl<'a> FnGen<'a> {
     }
 
     fn binary(&mut self, bop: BinOp, a: Value, b: Value) -> Result<(), String> {
-        let t = self.ty(a);
+        // Class references compare as addresses.
+        let t = match self.ty(a) {
+            Type::Class(_) => Type::UInt64,
+            t => t,
+        };
         let (la, lb) = (self.local[a.0 as usize], self.local[b.0 as usize]);
         if t == Type::Bool {
             let o = match bop {
