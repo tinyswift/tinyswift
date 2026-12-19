@@ -264,7 +264,8 @@ func _put(_ at: Int, _ c: Int) -> Int {
 /// Prints a float given its fields, in Swift's `description` format.
 /// `big` tells whether the value is beyond the range where every integer
 /// is exact (Swift switches to exponential notation there).
-func _tsFormatFloat(_ neg: Bool, _ exp: Int, _ frac: UInt64, _ mantBits: Int, _ bias: Int, _ maxExp: Int, _ big: Bool) {
+/// Writes the text to `_outText()` and returns its length.
+func _formatFloat(_ neg: Bool, _ exp: Int, _ frac: UInt64, _ mantBits: Int, _ bias: Int, _ maxExp: Int, _ big: Bool) -> Int {
     let start = _outText()
     var o = start
     if exp == maxExp {
@@ -280,8 +281,7 @@ func _tsFormatFloat(_ neg: Bool, _ exp: Int, _ frac: UInt64, _ mantBits: Int, _ 
             o = _put(o, 110)
             o = _put(o, 102)
         }
-        _tsWrite(start, o - start)
-        return
+        return o - start
     }
     if neg {
         o = _put(o, 45)
@@ -290,8 +290,7 @@ func _tsFormatFloat(_ neg: Bool, _ exp: Int, _ frac: UInt64, _ mantBits: Int, _ 
         o = _put(o, 48)
         o = _put(o, 46)
         o = _put(o, 48)
-        _tsWrite(start, o - start)
-        return
+        return o - start
     }
     let f = exp == 0 ? frac : frac | (UInt64(1) << UInt64(mantBits))
     let e = (exp == 0 ? 1 : exp) - bias
@@ -339,19 +338,27 @@ func _tsFormatFloat(_ neg: Bool, _ exp: Int, _ frac: UInt64, _ mantBits: Int, _ 
             o = _put(o, 48)
         }
     }
-    _tsWrite(start, o - start)
+    return o - start
+}
+
+func _formatDouble(_ v: Double) -> Int {
+    let bits = _tsDoubleBits(v)
+    let big = abs(v) > 9007199254740992.0
+    return _formatFloat(bits >> 63 == 1, Int((bits >> 52) & 0x7FF), bits & 0xF_FFFF_FFFF_FFFF, 52, 1075, 2047, big)
+}
+
+func _formatFloatValue(_ v: Float) -> Int {
+    let bits = UInt64(_tsFloatBits(v))
+    let big = abs(v) > 16777216.0
+    return _formatFloat(bits >> 31 == 1, Int((bits >> 23) & 0xFF), bits & 0x7F_FFFF, 23, 150, 255, big)
 }
 
 func _tsPrintDouble(_ v: Double) {
-    let bits = _tsDoubleBits(v)
-    let big = abs(v) > 9007199254740992.0
-    _tsFormatFloat(bits >> 63 == 1, Int((bits >> 52) & 0x7FF), bits & 0xF_FFFF_FFFF_FFFF, 52, 1075, 2047, big)
+    _tsWrite(_outText(), _formatDouble(v))
 }
 
 func _tsPrintFloat(_ v: Float) {
-    let bits = UInt64(_tsFloatBits(v))
-    let big = abs(v) > 16777216.0
-    _tsFormatFloat(bits >> 31 == 1, Int((bits >> 23) & 0xFF), bits & 0x7F_FFFF, 23, 150, 255, big)
+    _tsWrite(_outText(), _formatFloatValue(v))
 }
 
 // ---- the heap ---------------------------------------------------------------
@@ -407,3 +414,200 @@ func _tsFree(_ p: Int, _ size: Int) {
 
 /// The number of blocks allocated and not yet freed.
 func _tsLiveBlocks() -> Int { Int(_tsLoad64(_heapLive())) }
+
+// ---- strings ----------------------------------------------------------------
+// A string is null (the empty string) or an object: reference count, kind,
+// byte count, capacity, then the UTF-8 bytes. Literals are objects in the
+// data segment with a reference count that never reaches zero. Functions
+// that take a string to append to consume it and return the result.
+
+/// The kind of string objects (`lower::STRING_KIND`).
+func _strKind() -> UInt64 { 0x7FFF_FFFF }
+func _intText() -> Int { 11776 }
+
+func _tsStrCount(_ s: Int) -> Int { s == 0 ? 0 : Int(_tsLoad64(s + 16)) }
+
+func _copyBytes(_ dst: Int, _ src: Int, _ n: Int) {
+    var i = 0
+    while i + 8 <= n {
+        _tsStore64(dst + i, _tsLoad64(src + i))
+        i += 8
+    }
+    while i < n {
+        _tsStore8(dst + i, _tsLoad8(src + i))
+        i += 1
+    }
+}
+
+/// Appends `n` bytes at `src` to `b`. A shared or full string is copied
+/// first (giving up this reference to the original).
+func _tsStrAppendBytes(_ b: Int, _ src: Int, _ n: Int) -> Int {
+    if n == 0 {
+        return b
+    }
+    let have = _tsStrCount(b)
+    let need = have + n
+    if b != 0 && _tsLoad64(b) == 1 && Int(_tsLoad64(b + 24)) >= need {
+        _copyBytes(b + 32 + have, src, n)
+        _tsStore64(b + 16, UInt64(need))
+        return b
+    }
+    var cap = b == 0 ? 0 : Int(_tsLoad64(b + 24)) * 2
+    if cap < need {
+        cap = need
+    }
+    if cap < 16 {
+        cap = 16
+    }
+    let out = _tsAlloc(32 + cap)
+    _tsStore64(out, 1)
+    _tsStore64(out + 8, _strKind())
+    _tsStore64(out + 16, UInt64(need))
+    _tsStore64(out + 24, UInt64(cap))
+    if b != 0 {
+        _copyBytes(out + 32, b + 32, have)
+    }
+    _copyBytes(out + 32 + have, src, n)
+    if b != 0 {
+        let rc = _tsLoad64(b)
+        if rc == 1 {
+            _tsFree(b, 32 + Int(_tsLoad64(b + 24)))
+        } else {
+            _tsStore64(b, rc - 1)
+        }
+    }
+    return out
+}
+
+func _tsStrAppend(_ b: Int, _ s: Int) -> Int {
+    s == 0 ? b : _tsStrAppendBytes(b, s + 32, _tsStrCount(s))
+}
+
+func _tsStrAppendUInt(_ b: Int, _ v: UInt64) -> Int {
+    let end = _intText() + 32
+    var at = end
+    var x = v
+    repeat {
+        at -= 1
+        _tsStore8(at, UInt8(48 + x % 10))
+        x /= 10
+    } while x != 0
+    return _tsStrAppendBytes(b, at, end - at)
+}
+
+func _tsStrAppendInt(_ b: Int, _ v: Int) -> Int {
+    if v >= 0 {
+        return _tsStrAppendUInt(b, UInt64(v))
+    }
+    _tsStore8(_intText(), 45)
+    let minus = _tsStrAppendBytes(b, _intText(), 1)
+    return _tsStrAppendUInt(minus, UInt64(0) &- UInt64(truncatingIfNeeded: v))
+}
+
+func _tsStrAppendDouble(_ b: Int, _ v: Double) -> Int {
+    _tsStrAppendBytes(b, _outText(), _formatDouble(v))
+}
+
+func _tsStrAppendFloat(_ b: Int, _ v: Float) -> Int {
+    _tsStrAppendBytes(b, _outText(), _formatFloatValue(v))
+}
+
+/// The escape sequence Swift's debug description uses for byte `c` (its
+/// length at `_intText()`), or 0 when the byte stands for itself.
+func _escape(_ c: Int) -> Int {
+    let t = _intText()
+    var e = 0
+    if c == 34 { e = 34 } else if c == 92 { e = 92 } else if c == 10 { e = 110 } else if c == 9 { e = 116 } else if c == 13 { e = 114 } else if c == 0 { e = 48 }
+    if e != 0 {
+        _tsStore8(t, 92)
+        _tsStore8(t + 1, UInt8(e))
+        return 2
+    }
+    if c < 32 || c == 127 {
+        // \u{1b}
+        let hex = 48
+        _tsStore8(t, 92)
+        _tsStore8(t + 1, 117)
+        _tsStore8(t + 2, 123)
+        var n = 3
+        if c >= 16 {
+            let d = c / 16
+            _tsStore8(t + n, UInt8(d < 10 ? hex + d : 87 + d))
+            n += 1
+        }
+        let d = c % 16
+        _tsStore8(t + n, UInt8(d < 10 ? hex + d : 87 + d))
+        _tsStore8(t + n + 1, 125)
+        return n + 2
+    }
+    return 0
+}
+
+/// Appends `s` quoted and escaped, as Swift shows strings nested in
+/// other values.
+func _tsStrAppendEscaped(_ b: Int, _ s: Int) -> Int {
+    _tsStore8(_intText() + 16, 34)
+    var out = _tsStrAppendBytes(b, _intText() + 16, 1)
+    let n = _tsStrCount(s)
+    var start = 0
+    var i = 0
+    while i < n {
+        let k = _escape(Int(_tsLoad8(s + 32 + i)))
+        if k != 0 {
+            out = _tsStrAppendBytes(out, s + 32 + start, i - start)
+            _copyBytes(_intText() + 16, _intText(), k)
+            out = _tsStrAppendBytes(out, _intText() + 16, k)
+            start = i + 1
+        }
+        i += 1
+    }
+    if n > start {
+        out = _tsStrAppendBytes(out, s + 32 + start, n - start)
+    }
+    _tsStore8(_intText() + 16, 34)
+    return _tsStrAppendBytes(out, _intText() + 16, 1)
+}
+
+func _tsWriteString(_ s: Int) {
+    if s != 0 {
+        _tsWrite(s + 32, _tsStrCount(s))
+    }
+}
+
+func _tsWriteEscaped(_ s: Int) {
+    let e = _tsStrAppendEscaped(0, s)
+    _tsWriteString(e)
+    _tsFree(e, 32 + Int(_tsLoad64(e + 24)))
+}
+
+func _tsStrEq(_ a: Int, _ b: Int) -> Bool {
+    let n = _tsStrCount(a)
+    if n != _tsStrCount(b) {
+        return false
+    }
+    var i = 0
+    while i < n {
+        if _tsLoad8(a + 32 + i) != _tsLoad8(b + 32 + i) {
+            return false
+        }
+        i += 1
+    }
+    return true
+}
+
+/// Swift orders strings by their Unicode scalars, which is the order of
+/// their UTF-8 bytes.
+func _tsStrLess(_ a: Int, _ b: Int) -> Bool {
+    let na = _tsStrCount(a)
+    let nb = _tsStrCount(b)
+    var i = 0
+    while i < na && i < nb {
+        let x = _tsLoad8(a + 32 + i)
+        let y = _tsLoad8(b + 32 + i)
+        if x != y {
+            return x < y
+        }
+        i += 1
+    }
+    return na < nb
+}

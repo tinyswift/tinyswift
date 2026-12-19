@@ -1,5 +1,5 @@
-//! The runtime library written in Swift (`runtime.swift`): float printing
-//! and the heap allocator. It is compiled with tinyswift itself, with the
+//! The runtime library written in Swift (`runtime.swift`): float printing,
+//! the heap allocator and strings. It is compiled with tinyswift itself, with the
 //! memory intrinsics enabled, and linked into every module that runs
 //! (through the interpreter or as WebAssembly).
 
@@ -51,6 +51,39 @@ fn functions() -> &'static [Function] {
         }
         funcs
     })
+}
+
+/// Where static data starts: string literals' objects first.
+pub const STATIC_BASE: u32 = 32768;
+
+/// The kind of string objects (`_strKind()` in the Swift source).
+pub const STRING_KIND: u32 = 0x7FFF_FFFF;
+
+/// Lays out an object for every string literal in `m` from `STATIC_BASE`:
+/// the bytes, and each literal's address.
+pub fn string_objects(m: &Module) -> (Vec<u8>, std::collections::HashMap<String, u32>) {
+    let mut bytes = Vec::new();
+    let mut at = std::collections::HashMap::new();
+    for f in &m.funcs {
+        for b in &f.blocks {
+            for i in &b.insts {
+                if let Op::StrConst(s) = &i.op
+                    && !at.contains_key(s)
+                {
+                    at.insert(s.clone(), STATIC_BASE + bytes.len() as u32);
+                    let n = s.len() as u64;
+                    for word in [1u64 << 40, STRING_KIND as u64, n, n] {
+                        bytes.extend_from_slice(&word.to_le_bytes());
+                    }
+                    bytes.extend_from_slice(s.as_bytes());
+                    while bytes.len() % 8 != 0 {
+                        bytes.push(0);
+                    }
+                }
+            }
+        }
+    }
+    (bytes, at)
 }
 
 /// Adds the runtime library's functions to `m`.

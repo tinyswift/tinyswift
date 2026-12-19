@@ -273,7 +273,10 @@ fn runtime(data: &mut Data, main: u32) -> Vec<Func> {
 /// the first construct the backend cannot handle yet.
 pub fn compile(m: &ir::Module) -> Result<Vec<u8>, String> {
     let all: Vec<&ir::Function> = m.funcs.iter().collect();
-    let mut data = Data::default();
+    // String literals' objects come first in the data segment.
+    let (blob, strings) = ir::rt::string_objects(m);
+    debug_assert_eq!(DATA_START, ir::rt::STATIC_BASE);
+    let mut data = Data { bytes: blob, offsets: HashMap::new() };
     let index: HashMap<&str, u32> =
         all.iter().enumerate().map(|(i, f)| (f.name.as_str(), FIRST_USER + i as u32)).collect();
     let hook = |n: &str| *index.get(format!("rt:{n}").as_str()).expect("the runtime library is linked");
@@ -303,7 +306,7 @@ pub fn compile(m: &ir::Module) -> Result<Vec<u8>, String> {
         exports: vec![("_start".into(), RT_START)],
     };
     for f in all {
-        let g = FnGen::new(f, &index, &globals, &hooks, &mut data);
+        let g = FnGen::new(f, &index, &globals, &hooks, &strings, &mut data);
         module.funcs.push(g.run()?);
     }
     let end = DATA_START as usize + data.bytes.len();
@@ -336,6 +339,7 @@ struct FnGen<'a> {
     index: &'a HashMap<&'a str, u32>,
     hooks: &'a Hooks,
     globals: &'a HashMap<&'a str, u32>,
+    strings: &'a HashMap<String, u32>,
     data: &'a mut Data,
     code: Code,
     types: Vec<Type>,
@@ -357,6 +361,7 @@ impl<'a> FnGen<'a> {
         index: &'a HashMap<&'a str, u32>,
         globals: &'a HashMap<&'a str, u32>,
         hooks: &'a Hooks,
+        strings: &'a HashMap<String, u32>,
         data: &'a mut Data,
     ) -> Self {
         let n = f.next_value as usize;
@@ -395,6 +400,7 @@ impl<'a> FnGen<'a> {
             index,
             hooks,
             globals,
+            strings,
             data,
             code: Code::default(),
             types,
@@ -709,6 +715,9 @@ impl<'a> FnGen<'a> {
                 self.get(*a).op(op::I32_WRAP_I64);
                 self.get(*v).mem(o, align, *off);
             }
+            Op::StrConst(t) => {
+                self.code.i64(self.strings[t] as i64);
+            }
             Op::MemorySize => {
                 self.code.op(op::MEMORY_SIZE).op(0).op(op::I64_EXTEND_I32_U);
             }
@@ -797,7 +806,7 @@ impl<'a> FnGen<'a> {
     fn binary(&mut self, bop: BinOp, a: Value, b: Value) -> Result<(), String> {
         // Class references compare as addresses.
         let t = match self.ty(a) {
-            Type::Class(_) | Type::Array(_) => Type::UInt64,
+            Type::Class(_) | Type::Array(_) | Type::String => Type::UInt64,
             t => t,
         };
         let (la, lb) = (self.local[a.0 as usize], self.local[b.0 as usize]);

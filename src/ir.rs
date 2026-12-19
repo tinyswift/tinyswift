@@ -58,6 +58,9 @@ pub enum Op {
     Call(String, Vec<Value>),
     LoadGlobal(String),
     StoreGlobal(String, Value),
+    /// The address of a string literal's object (`String`): a static
+    /// object whose reference count never reaches zero.
+    StrConst(String),
     /// Writes a value (in Swift's `print` format) or text to stdout.
     Print(Value),
     PrintStr(String),
@@ -85,9 +88,13 @@ impl Op {
     /// Whether the instruction does anything besides computing its value.
     pub fn has_effects(&self) -> bool {
         match self {
-            Op::Const(_) | Op::LoadGlobal(_) | Op::Truncate(_) | Op::Load(..) | Op::Bitcast(_) | Op::MemorySize => {
-                false
-            }
+            Op::Const(_)
+            | Op::LoadGlobal(_)
+            | Op::Truncate(_)
+            | Op::Load(..)
+            | Op::Bitcast(_)
+            | Op::MemorySize
+            | Op::StrConst(_) => false,
             Op::Binary(op, ..) => {
                 matches!(op, BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Rem)
             }
@@ -99,7 +106,7 @@ impl Op {
 
     pub fn operands(&self) -> Vec<Value> {
         match self {
-            Op::Const(_) | Op::LoadGlobal(_) | Op::PrintStr(_) | Op::MemorySize => vec![],
+            Op::Const(_) | Op::LoadGlobal(_) | Op::PrintStr(_) | Op::MemorySize | Op::StrConst(_) => vec![],
             Op::Binary(_, a, b) => vec![*a, *b],
             Op::Unary(_, a) | Op::Convert(a) | Op::Truncate(a) | Op::Print(a) | Op::Check(a, _) => vec![*a],
             Op::StoreGlobal(_, a) | Op::Load(a, _) | Op::Bitcast(a) | Op::MemoryGrow(a) => vec![*a],
@@ -110,7 +117,7 @@ impl Op {
 
     pub fn operands_mut(&mut self) -> Vec<&mut Value> {
         match self {
-            Op::Const(_) | Op::LoadGlobal(_) | Op::PrintStr(_) | Op::MemorySize => vec![],
+            Op::Const(_) | Op::LoadGlobal(_) | Op::PrintStr(_) | Op::MemorySize | Op::StrConst(_) => vec![],
             Op::Binary(_, a, b) => vec![a, b],
             Op::Unary(_, a) | Op::Convert(a) | Op::Truncate(a) | Op::Print(a) | Op::Check(a, _) => vec![a],
             Op::StoreGlobal(_, a) | Op::Load(a, _) | Op::Bitcast(a) | Op::MemoryGrow(a) => vec![a],
@@ -271,6 +278,7 @@ impl fmt::Display for Op {
             Op::Store(a, v, 0) => write!(f, "store [{a}], {v}"),
             Op::Store(a, v, o) => write!(f, "store [{a} + {o}], {v}"),
             Op::MemorySize => write!(f, "memory.size"),
+            Op::StrConst(t) => write!(f, "string {t:?}"),
             Op::MemoryGrow(n) => write!(f, "memory.grow {n}"),
             Op::Bitcast(v) => write!(f, "bitcast {v}"),
             Op::WriteMem(a, n) => write!(f, "write [{a}], {n}"),

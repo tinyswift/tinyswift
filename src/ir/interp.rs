@@ -30,7 +30,12 @@ pub fn run(m: &Module, out: &mut String) -> Result<u64, Trap> {
         types: HashMap::new(),
         depth: 0,
         memory: vec![0; INITIAL_PAGES * PAGE],
+        strings: HashMap::new(),
     };
+    let (blob, strings) = super::rt::string_objects(m);
+    let base = super::rt::STATIC_BASE as usize;
+    it.memory[base..base + blob.len()].copy_from_slice(&blob);
+    it.strings = strings;
     for (g, t) in &m.globals {
         it.globals.insert(g.clone(), zero(*t));
     }
@@ -42,7 +47,7 @@ pub fn run(m: &Module, out: &mut String) -> Result<u64, Trap> {
 
 /// Class references are compared as unsigned addresses.
 fn address_as_int(t: Type) -> Type {
-    if let Type::Class(_) | Type::Array(_) = t { Type::UInt64 } else { t }
+    if let Type::Class(_) | Type::Array(_) | Type::String = t { Type::UInt64 } else { t }
 }
 
 /// Linear memory grows in pages of 64 KiB, like WebAssembly's.
@@ -82,6 +87,8 @@ struct Interp<'a> {
     depth: usize,
     /// Linear memory for the runtime library's intrinsics.
     memory: Vec<u8>,
+    /// The address of each string literal's static object.
+    strings: HashMap<String, u32>,
 }
 
 fn fatal(msg: &str) -> Trap {
@@ -425,6 +432,7 @@ impl Interp<'_> {
                         self.memory[at..at + n].copy_from_slice(&bits.to_le_bytes()[..n]);
                         Val::Void
                     }
+                    Op::StrConst(t) => Val::Int(self.strings[t] as i128),
                     Op::MemorySize => Val::Int((self.memory.len() / PAGE) as i128),
                     Op::MemoryGrow(n) => {
                         let old = self.memory.len() / PAGE;

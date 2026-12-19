@@ -49,7 +49,7 @@ fn scalar(t: Type) -> bool {
 
 /// Whether values of type `t` are counted references to heap objects.
 fn is_ref(t: Type) -> bool {
-    matches!(t, Type::Class(_) | Type::Array(_))
+    matches!(t, Type::Class(_) | Type::Array(_) | Type::String)
 }
 
 /// Where the first stored property of a class instance is, after the
@@ -72,6 +72,8 @@ struct Ctx<'a> {
     /// The element types of the arrays the program creates; `[T]` objects
     /// have the kind `structs.len()` plus `T`'s index here.
     arrays: std::cell::RefCell<Vec<Type>>,
+    /// Whether the program handles strings (and needs their destructor).
+    uses_strings: std::cell::Cell<bool>,
 }
 
 impl<'a> Ctx<'a> {
@@ -205,6 +207,7 @@ pub fn lower(checked: &Checked, module: &str) -> Result<Module> {
         globals: HashMap::new(),
         defaults: HashMap::new(),
         arrays: Default::default(),
+        uses_strings: Default::default(),
     };
     let mut m = Module::default();
     for (g, t) in &checked.globals {
@@ -276,11 +279,15 @@ fn arc_functions(cx: &Ctx) -> Vec<Function> {
     let classes: Vec<StructId> =
         (0..cx.checked.structs.len() as u32).map(StructId).filter(|id| cx.info(*id).is_class).collect();
     let arrays = cx.arrays.borrow().len() as u32;
-    if classes.is_empty() && arrays == 0 {
+    let strings = cx.uses_strings.get();
+    if classes.is_empty() && arrays == 0 && !strings {
         return Vec::new();
     }
     let first_array = cx.checked.structs.len() as u32;
-    let kinds: Vec<u32> = classes.iter().map(|c| c.0).chain(first_array..first_array + arrays).collect();
+    let mut kinds: Vec<u32> = classes.iter().map(|c| c.0).chain(first_array..first_array + arrays).collect();
+    if strings {
+        kinds.push(super::rt::STRING_KIND);
+    }
     let mut out = Vec::new();
 
     let mut b = FnBuilder::new(cx, RETAIN.into(), vec![Type::Int], vec![]);
@@ -343,6 +350,17 @@ fn arc_functions(cx: &Ctx) -> Vec<Function> {
         out.push(b.finish());
     }
     out.extend(array::functions(cx));
+    if strings {
+        // A string's buffer: the header, then `capacity` bytes.
+        let mut b = FnBuilder::new(cx, destroy_name(super::rt::STRING_KIND), vec![Type::Int], vec![]);
+        let p = b.f.blocks[0].params[0].0;
+        let cap = b.emit(Type::Int, Op::Load(p, 24));
+        let header = b.int(32);
+        let size = b.emit(Type::Int, Op::Binary(BinOp::WAdd, cap, header));
+        b.emit_call(FREE, vec![p, size], &[]);
+        b.terminate(Terminator::Return(vec![]));
+        out.push(b.finish());
+    }
     out
 }
 
@@ -523,10 +541,16 @@ struct FnBuilder<'a> {
     /// The variables each open scope owns references in (parallel to
     /// `defers`): released when the scope ends.
     owned: Vec<Vec<String>>,
+    /// The hidden variable a string being built is in, while printing
+    /// appends to it instead of writing to stdout.
+    sink: Option<String>,
 }
 
 impl<'a> FnBuilder<'a> {
     fn new(cx: &'a Ctx<'a>, name: String, params: Vec<Type>, ret: Vec<Type>) -> Self {
+        if params.contains(&Type::String) {
+            cx.uses_strings.set(true);
+        }
         let mut f = Function { name, params: params.clone(), ret, blocks: Vec::new(), next_value: 0 };
         f.blocks.push(super::Block { params: Vec::new(), insts: Vec::new(), term: Terminator::Unreachable });
         for t in &params {
@@ -555,6 +579,7 @@ impl<'a> FnBuilder<'a> {
             inouts: Vec::new(),
             types: params,
             owned: Vec::new(),
+            sink: None,
         }
     }
 
@@ -577,6 +602,9 @@ impl<'a> FnBuilder<'a> {
     }
 
     fn new_value(&mut self, t: Type) -> Value {
+        if t == Type::String {
+            self.cx.uses_strings.set(true);
+        }
         let v = Value(self.f.next_value);
         self.f.next_value += 1;
         self.types.push(t);
@@ -1075,6 +1103,13 @@ impl<'a> FnBuilder<'a> {
                         let v = self.expr(value)?;
                         self.assign(&p, v);
                     }
+                    AssignOp::Compound(BinOp::Add) if target.ty == Type::String => {
+                        let r = self.one(value)?;
+                        let cur = self.read_place(&p);
+                        let v = self.emit_call("rt:_tsStrAppend", vec![cur[0], r], &[Type::String]);
+                        self.write_place(&p, v);
+                        self.release(&[r]);
+                    }
                     AssignOp::Compound(bop) => {
                         if p.len() != 1 || !scalar(target.ty) {
                             return Err(unsupported(target.span, "compound assignment to this type"));
@@ -1518,7 +1553,99 @@ impl<'a> FnBuilder<'a> {
     }
 
     fn text(&mut self, s: &str) {
-        self.emit_void(Op::PrintStr(s.to_string()));
+        if self.sink.is_none() {
+            self.emit_void(Op::PrintStr(s.to_string()));
+        } else if !s.is_empty() {
+            let c = self.emit(Type::String, Op::StrConst(s.to_string()));
+            self.append("rt:_tsStrAppend", vec![c]);
+        }
+    }
+
+    /// Appends to the string being built with runtime function `f`, which
+    /// takes the string and `args` and returns the new string.
+    fn append(&mut self, f: &str, args: Vec<Value>) {
+        let var = self.sink.clone().expect("a string being built");
+        let mut all = self.read_var(&var);
+        all.extend(args);
+        let r = self.emit_call(f, all, &[Type::String]);
+        self.write_var(&var, r);
+    }
+
+    /// Prints scalar `v`, to stdout or to the string being built.
+    fn print_scalar(&mut self, v: Value) {
+        if self.sink.is_none() {
+            return self.emit_void(Op::Print(v));
+        }
+        let t = self.types[v.0 as usize];
+        match t {
+            Type::Bool => {
+                let (yes, no) = (
+                    self.emit(Type::String, Op::StrConst("true".into())),
+                    self.emit(Type::String, Op::StrConst("false".into())),
+                );
+                let s = self.select(v, yes, no, Type::String);
+                self.append("rt:_tsStrAppend", vec![s]);
+            }
+            Type::Double => self.append("rt:_tsStrAppendDouble", vec![v]),
+            Type::Float => self.append("rt:_tsStrAppendFloat", vec![v]),
+            _ if t.int_info().is_some_and(|(_, signed)| signed) => {
+                let w = if t == Type::Int { v } else { self.emit(Type::Int, Op::Convert(v)) };
+                self.append("rt:_tsStrAppendInt", vec![w]);
+            }
+            _ => {
+                let w = if t == Type::UInt64 { v } else { self.emit(Type::UInt64, Op::Convert(v)) };
+                self.append("rt:_tsStrAppendUInt", vec![w]);
+            }
+        }
+    }
+
+    /// Builds a string by printing to it: `body` prints the parts.
+    fn build_string(&mut self, body: impl FnOnce(&mut Self) -> Result<()>) -> Result<Value> {
+        let var = format!("$str{}", self.hidden);
+        self.hidden += 1;
+        self.declare_ty(&var, Type::String);
+        let empty = self.constant(Type::String, Const::Int(0));
+        self.write_var(&var, vec![empty]);
+        let saved = self.sink.replace(var.clone());
+        let r = body(self);
+        self.sink = saved;
+        r?;
+        Ok(self.read_var(&var)[0])
+    }
+
+    /// Prints the description of a `CustomStringConvertible` value.
+    fn print_description(&mut self, t: Type, id: StructId, v: &[Value]) {
+        let s = match &self.cx.checked.descriptions[&id] {
+            crate::sema::Description::Getter(sym) => self.emit_call(sym, v.to_vec(), &[Type::String])[0],
+            crate::sema::Description::Field => {
+                let info = self.cx.info(id);
+                let (idx, _) = info.field("description").expect("checked description");
+                let off = self.cx.field_offset(id, idx);
+                let s = if matches!(t, Type::Class(_)) {
+                    self.emit(Type::String, Op::Load(v[0], OBJ_HEADER + 8 * off as u32))
+                } else {
+                    v[off]
+                };
+                self.retain(&[s]);
+                s
+            }
+        };
+        self.print_string(s, false);
+        self.release(&[s]);
+    }
+
+    /// Prints string `s` (quoted and escaped when `nested`).
+    fn print_string(&mut self, s: Value, nested: bool) {
+        match (self.sink.is_some(), nested) {
+            (false, false) => {
+                self.emit_call("rt:_tsWriteString", vec![s], &[]);
+            }
+            (false, true) => {
+                self.emit_call("rt:_tsWriteEscaped", vec![s], &[]);
+            }
+            (true, false) => self.append("rt:_tsStrAppend", vec![s]),
+            (true, true) => self.append("rt:_tsStrAppendEscaped", vec![s]),
+        }
     }
 
     /// Prints the members of an aggregate, `label: value` separated by
@@ -1544,13 +1671,14 @@ impl<'a> FnBuilder<'a> {
     /// aggregates show their type's module-qualified name.
     fn print_leaves(&mut self, t: Type, v: &[Value], nested: bool, span: Span) -> Result<()> {
         match t {
-            _ if scalar(t) => self.emit_void(Op::Print(v[0])),
+            _ if scalar(t) => self.print_scalar(v[0]),
+            Type::String => self.print_string(v[0], nested),
+            Type::Struct(id) | Type::Enum(id) | Type::Class(id) if self.cx.checked.descriptions.contains_key(&id) => {
+                self.print_description(t, id, v);
+            }
             Type::Class(_) => {
                 let q = crate::codegen_c::qualified_name(self.cx.checked, &self.cx.module, t);
                 self.text(&q);
-            }
-            Type::Struct(id) | Type::Enum(id) if self.cx.checked.descriptions.contains_key(&id) => {
-                return Err(unsupported(span, "'CustomStringConvertible'"));
             }
             Type::Struct(id) => {
                 let info = self.cx.info(id);
@@ -1694,6 +1822,61 @@ impl<'a> FnBuilder<'a> {
                 self.release(&rv);
                 vec![res]
             }
+            ExprKind::Binary(BinOp::Add, l, r) if l.ty == Type::String => {
+                let lv = self.one(l)?;
+                let rv = self.one(r)?;
+                let s = self.emit_call("rt:_tsStrAppend", vec![lv, rv], &[Type::String]);
+                self.release(&[rv]);
+                s
+            }
+            ExprKind::Binary(op @ (BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge), l, r) if l.ty == Type::String => {
+                let lv = self.one(l)?;
+                let rv = self.one(r)?;
+                // Everything follows from `<`: a > b is b < a, a <= b is !(b < a).
+                let (a, b) = if matches!(op, BinOp::Lt | BinOp::Ge) { (lv, rv) } else { (rv, lv) };
+                let mut res = self.emit_call("rt:_tsStrLess", vec![a, b], &[Type::Bool])[0];
+                if matches!(op, BinOp::Le | BinOp::Ge) {
+                    res = self.emit(Type::Bool, Op::Unary(UnaryOp::Not, res));
+                }
+                self.release(&[lv, rv]);
+                vec![res]
+            }
+            ExprKind::Str(parts) => {
+                if let Some(text) = literal(e) {
+                    if text.is_empty() {
+                        vec![self.constant(Type::String, Const::Int(0))]
+                    } else {
+                        vec![self.emit(Type::String, Op::StrConst(text))]
+                    }
+                } else {
+                    let s = self.build_string(|b| {
+                        for p in parts {
+                            match p {
+                                InterpPart::Lit(text) => b.text(text),
+                                InterpPart::Expr(x) => {
+                                    // Evaluated with output going to stdout as
+                                    // usual, then appended.
+                                    let sink = b.sink.take();
+                                    let v = b.expr(x);
+                                    b.sink = sink;
+                                    let v = v?;
+                                    b.print_leaves(x.ty, &v, false, x.span)?;
+                                    b.release(&v);
+                                }
+                            }
+                        }
+                        Ok(())
+                    })?;
+                    vec![s]
+                }
+            }
+            ExprKind::Member(base, name, _) if base.ty == Type::String && name == "isEmpty" => {
+                let s = self.one(base)?;
+                let n = self.emit_call("rt:_tsStrCount", vec![s], &[Type::Int])[0];
+                self.release(&[s]);
+                let zero = self.int(0);
+                vec![self.emit(Type::Bool, Op::Binary(BinOp::Eq, n, zero))]
+            }
             ExprKind::Binary(op, l, r) => {
                 if !scalar(l.ty) || !scalar(r.ty) {
                     return Err(unsupported(e.span, &format!("operands of type '{}'", l.ty)));
@@ -1806,19 +1989,23 @@ impl<'a> FnBuilder<'a> {
             }
             ExprKind::RawValue(x) => {
                 let Type::Enum(id) = x.ty else { unreachable!() };
-                if !e.ty.is_integer() {
+                if !e.ty.is_integer() && e.ty != Type::String {
                     return Err(unsupported(e.span, &format!("raw values of type '{}'", e.ty)));
                 }
                 let v = self.expr(x)?;
                 let (join, ps) = self.join_block(&[e.ty]);
                 for (i, c) in self.cx.info(id).cases.iter().enumerate() {
-                    let Some(crate::sema::RawValue::Int(raw)) = c.raw else { unreachable!() };
                     let tag = self.int(i as i128);
                     let is = self.emit(Type::Bool, Op::Binary(BinOp::Eq, v[0], tag));
                     let (yes, no) = (self.new_block(), self.new_block());
                     self.branch(is, yes, no);
                     self.enter(yes);
-                    let r = self.constant(e.ty, Const::Int(raw as i128));
+                    let r = match &c.raw {
+                        Some(crate::sema::RawValue::Int(raw)) => self.constant(e.ty, Const::Int(*raw as i128)),
+                        Some(crate::sema::RawValue::Str(t)) if t.is_empty() => self.constant(e.ty, Const::Int(0)),
+                        Some(crate::sema::RawValue::Str(t)) => self.emit(e.ty, Op::StrConst(t.clone())),
+                        None => unreachable!(),
+                    };
                     self.jump_with(join, vec![r]);
                     self.enter(no);
                 }
@@ -1864,6 +2051,7 @@ impl<'a> FnBuilder<'a> {
         match t {
             Type::Enum(_) => Ok(self.emit(Type::Bool, Op::Binary(BinOp::Eq, a[0], b[0]))),
             Type::Array(_) => self.arrays_equal(t, a[0], b[0], span),
+            Type::String => Ok(self.emit_call("rt:_tsStrEq", vec![a[0], b[0]], &[Type::Bool])[0]),
             Type::Tuple(_) | Type::Optional(_) => {
                 // Component by component, stopping at the first difference;
                 // for optionals, payloads only matter when both have one.
@@ -2056,6 +2244,14 @@ impl<'a> FnBuilder<'a> {
                 let msg = message(0)?;
                 self.terminate(Terminator::Trap(format!("Fatal error: {msg}")));
                 return Ok(None);
+            }
+            "String" if args.len() == 1 && matches!(args[0].label.as_deref(), None | Some("describing")) => {
+                // What `print` would show.
+                let x = &args[0].value;
+                let v = self.expr(x)?;
+                let s = self.build_string(|b| b.print_leaves(x.ty, &v, false, x.span))?;
+                self.release(&v);
+                return Ok(Some(s));
             }
             _ => {}
         }
