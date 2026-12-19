@@ -156,7 +156,7 @@ fn main() -> ExitCode {
 /// far fail with exit code 3 (so tools can tell that from a compile error).
 fn ir_command(opts: &Opts, file: &SourceFile, checked: &tinyswift::sema::Checked) -> ExitCode {
     use tinyswift::ir;
-    let mut m = match ir::lower::lower(checked) {
+    let mut m = match ir::lower::lower(checked, &tinyswift::module_name(&opts.input)) {
         Ok(m) => m,
         Err(d) => {
             eprintln!("{}", file.render(&d));

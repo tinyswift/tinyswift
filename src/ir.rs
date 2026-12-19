@@ -101,11 +101,20 @@ impl Op {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Inst {
-    /// The defined value; `None` for instructions used only for effects.
-    pub result: Option<Value>,
-    /// The result type (`Void` when there is no result).
-    pub ty: Type,
+    /// The defined values and their types: none for instructions used only
+    /// for effects, several for calls of functions with several results.
+    pub results: Vec<(Value, Type)>,
     pub op: Op,
+}
+
+impl Inst {
+    /// The single result of an instruction that has exactly one.
+    pub fn result(&self) -> Option<Value> {
+        match self.results.as_slice() {
+            [(v, _)] => Some(*v),
+            _ => None,
+        }
+    }
 }
 
 /// A jump target with the arguments for its block parameters.
@@ -119,7 +128,9 @@ pub struct Target {
 pub enum Terminator {
     Jump(Target),
     Branch(Value, Target, Target),
-    Return(Option<Value>),
+    /// Returns the function's results (aggregates are passed as their
+    /// scalar leaves, so a function can have any number of results).
+    Return(Vec<Value>),
     Trap(String),
     /// Control never reaches the end of the block (checked by the front end).
     Unreachable,
@@ -151,7 +162,7 @@ impl Terminator {
                 out.extend(a.args.iter_mut());
                 out.extend(b.args.iter_mut());
             }
-            Terminator::Return(Some(v)) => out.push(v),
+            Terminator::Return(vs) => out.extend(vs.iter_mut()),
             _ => {}
         }
         out
@@ -170,7 +181,7 @@ pub struct Function {
     /// The symbol the front end assigned (`main` for top-level code).
     pub name: String,
     pub params: Vec<Type>,
-    pub ret: Type,
+    pub ret: Vec<Type>,
     /// `blocks[0]` is the entry; its parameters are the function's.
     pub blocks: Vec<Block>,
     /// Values are numbered `0..next_value`.
@@ -271,7 +282,8 @@ fn bin_name(op: BinOp) -> &'static str {
 impl fmt::Display for Function {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let ps: Vec<String> = self.params.iter().map(|t| t.to_string()).collect();
-        writeln!(f, "func @{}({}) -> {} {{", self.name, ps.join(", "), self.ret)?;
+        let rs: Vec<String> = self.ret.iter().map(|t| t.to_string()).collect();
+        writeln!(f, "func @{}({}) -> ({}) {{", self.name, ps.join(", "), rs.join(", "))?;
         for (i, b) in self.blocks.iter().enumerate() {
             let params: Vec<String> = b.params.iter().map(|(v, t)| format!("{v}: {t}")).collect();
             if params.is_empty() {
@@ -281,8 +293,9 @@ impl fmt::Display for Function {
             }
             for inst in &b.insts {
                 let mut line = String::new();
-                if let Some(r) = inst.result {
-                    write!(line, "{r}: {} = ", inst.ty)?;
+                if !inst.results.is_empty() {
+                    let rs: Vec<String> = inst.results.iter().map(|(v, t)| format!("{v}: {t}")).collect();
+                    write!(line, "{} = ", rs.join(", "))?;
                 }
                 write!(line, "{}", inst.op)?;
                 writeln!(f, "    {line}")?;
@@ -290,8 +303,8 @@ impl fmt::Display for Function {
             let term = match &b.term {
                 Terminator::Jump(t) => format!("jump {t}"),
                 Terminator::Branch(c, a, b) => format!("branch {c}, {a}, {b}"),
-                Terminator::Return(Some(v)) => format!("return {v}"),
-                Terminator::Return(None) => "return".to_string(),
+                Terminator::Return(vs) if vs.is_empty() => "return".to_string(),
+                Terminator::Return(vs) => format!("return {}", list(vs)),
                 Terminator::Trap(m) => format!("trap {m:?}"),
                 Terminator::Unreachable => "unreachable".to_string(),
             };
@@ -342,8 +355,8 @@ pub fn verify(m: &Module) -> Result<(), String> {
                 def(*v, "block parameter")?;
             }
             for inst in &b.insts {
-                if let Some(r) = inst.result {
-                    def(r, "instruction")?;
+                for (r, _) in &inst.results {
+                    def(*r, "instruction")?;
                 }
             }
         }
@@ -359,8 +372,9 @@ pub fn verify(m: &Module) -> Result<(), String> {
                 }
                 if let Op::Call(name, args) = &inst.op {
                     match m.func(name) {
-                        Some(callee) if callee.params.len() == args.len() => {}
-                        Some(_) => return Err(format!("@{}: call @{name} has the wrong number of arguments", f.name)),
+                        Some(callee) if callee.params.len() == args.len() && callee.ret.len() == inst.results.len() => {
+                        }
+                        Some(_) => return Err(format!("@{}: call @{name} does not match its signature", f.name)),
                         None => return Err(format!("@{}: call of unknown function @{name}", f.name)),
                     }
                 }

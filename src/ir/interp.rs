@@ -291,8 +291,8 @@ impl Interp<'_> {
                 types[v.0 as usize] = *t;
             }
             for i in &b.insts {
-                if let Some(r) = i.result {
-                    types[r.0 as usize] = i.ty;
+                for (r, t) in &i.results {
+                    types[r.0 as usize] = *t;
                 }
             }
         }
@@ -300,7 +300,7 @@ impl Interp<'_> {
         types
     }
 
-    fn call(&mut self, name: &str, args: Vec<Val>) -> Result<Val, Trap> {
+    fn call(&mut self, name: &str, args: Vec<Val>) -> Result<Vec<Val>, Trap> {
         let f = self.m.func(name).unwrap_or_else(|| panic!("unknown function @{name}"));
         self.depth += 1;
         if self.depth > 100_000 {
@@ -317,24 +317,30 @@ impl Interp<'_> {
             }
             for inst in &b.insts {
                 let get = |v: &Value| vals[v.0 as usize];
+                let ty = inst.results.first().map_or(Type::Void, |r| r.1);
+                if let Op::Call(name, args) = &inst.op {
+                    let args = args.iter().map(get).collect();
+                    let rs = self.call(name, args)?;
+                    for ((res, _), r) in inst.results.iter().zip(rs) {
+                        vals[res.0 as usize] = r;
+                    }
+                    continue;
+                }
                 let r = match &inst.op {
                     Op::Const(Const::Int(i)) => Val::Int(*i),
-                    Op::Const(Const::Float(x)) => Val::Float(fp(*x, inst.ty)),
+                    Op::Const(Const::Float(x)) => Val::Float(fp(*x, ty)),
                     Op::Const(Const::Bool(x)) => Val::Bool(*x),
                     Op::Binary(op, a, b) => binary(*op, get(a), get(b), types[a.0 as usize])?,
                     Op::Unary(op, a) => match (op, get(a)) {
-                        (UnaryOp::Neg, Val::Int(x)) => binary(BinOp::Sub, Val::Int(0), Val::Int(x), inst.ty)?,
+                        (UnaryOp::Neg, Val::Int(x)) => binary(BinOp::Sub, Val::Int(0), Val::Int(x), ty)?,
                         (UnaryOp::Neg, Val::Float(x)) => Val::Float(-x),
                         (UnaryOp::Not, Val::Bool(x)) => Val::Bool(!x),
-                        (UnaryOp::BitNot, Val::Int(x)) => Val::Int(wrap(!x, inst.ty)),
+                        (UnaryOp::BitNot, Val::Int(x)) => Val::Int(wrap(!x, ty)),
                         (op, v) => panic!("bad unary {op:?} on {v:?}"),
                     },
-                    Op::Convert(a) => convert(get(a), types[a.0 as usize], inst.ty)?,
-                    Op::Truncate(a) => Val::Int(wrap(int(get(a)), inst.ty)),
-                    Op::Call(name, args) => {
-                        let args = args.iter().map(get).collect();
-                        self.call(name, args)?
-                    }
+                    Op::Convert(a) => convert(get(a), types[a.0 as usize], ty)?,
+                    Op::Truncate(a) => Val::Int(wrap(int(get(a)), ty)),
+                    Op::Call(..) => unreachable!(),
                     Op::LoadGlobal(g) => self.globals[g],
                     Op::StoreGlobal(g, v) => {
                         self.globals.insert(g.clone(), get(v));
@@ -361,7 +367,7 @@ impl Interp<'_> {
                         Val::Void
                     }
                 };
-                if let Some(res) = inst.result {
+                if let Some(res) = inst.result() {
                     vals[res.0 as usize] = r;
                 }
             }
@@ -376,7 +382,7 @@ impl Interp<'_> {
                 }
                 Terminator::Return(v) => {
                     self.depth -= 1;
-                    return Ok(v.map(|v| vals[v.0 as usize]).unwrap_or(Val::Void));
+                    return Ok(v.iter().map(|v| vals[v.0 as usize]).collect());
                 }
                 Terminator::Trap(msg) => return Err(Trap(msg.clone())),
                 Terminator::Unreachable => panic!("@{name}: reached an unreachable block"),

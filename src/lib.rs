@@ -29,8 +29,9 @@ pub fn compile_to_c(src: &str, module: &str) -> Result<String, Diagnostic> {
 }
 
 /// Lowers Swift source to optimized tinyIR (the subset it covers so far).
-pub fn compile_to_ir(src: &str) -> Result<ir::Module, Diagnostic> {
-    let mut m = ir::lower::lower(&check(src)?)?;
+/// `module` is the Swift module name, as for `compile_to_c`.
+pub fn compile_to_ir(src: &str, module: &str) -> Result<ir::Module, Diagnostic> {
+    let mut m = ir::lower::lower(&check(src)?, module)?;
     if let Err(e) = ir::verify(&m) {
         panic!("tinyIR verification failed after lowering: {e}\n{m}");
     }
