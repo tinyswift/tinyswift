@@ -261,8 +261,13 @@ Status: ✅ done · 🚧 in progress · ⏳ planned
   paths). The test suite checks that the interpreter leaves exactly as many
   objects alive at exit as the C backend. Not yet: inheritance, `weak` and
   `unowned`.
-* tinyIR, next: strings and arrays (copy-on-write heap values), then ARC
-  optimization (retain/release pairing and elimination) and inlining.
+* ✅ tinyIR arrays: copy-on-write buffers (count, capacity, elements in
+  8-byte slots; the empty array is null), literals, `append`,
+  `removeLast`/`popLast`/`removeAll`, subscripts as values and as storage
+  (nested `a[i][j] = x`, `a[i].field += 1`, `&a[i]`), `for-in`, `==`,
+  `count`/`isEmpty`/`first`/`last`, `[T](repeating:count:)` and printing.
+* tinyIR, next: strings, the rest of the array API, then ARC optimization
+  (retain/release pairing and elimination) and inlining.
 
 ### M4 — WebAssembly ⏳
 
@@ -281,8 +286,8 @@ Status: ✅ done · 🚧 in progress · ⏳ planned
   Burger & Dybvig with exact bignums), identical to Swift's output on
   thousands of random values, and holds the heap allocator: size classes
   with free lists, growing linear memory on demand.
-* ✅ Classes with ARC in Wasm (through tinyIR).
-* Next: strings and arrays in tinyIR and the Wasm runtime.
+* ✅ Classes and arrays with ARC in Wasm (through tinyIR).
+* Next: strings in tinyIR and the Wasm runtime.
 * WASI 0.2 / component model output, so tinyswift modules can be called from
   Rust, Go, JS and Python hosts.
 * Optional Wasm GC lowering for classes in browser targets.

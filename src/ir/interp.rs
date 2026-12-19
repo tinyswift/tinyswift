@@ -42,7 +42,7 @@ pub fn run(m: &Module, out: &mut String) -> Result<u64, Trap> {
 
 /// Class references are compared as unsigned addresses.
 fn address_as_int(t: Type) -> Type {
-    if let Type::Class(_) = t { Type::UInt64 } else { t }
+    if let Type::Class(_) | Type::Array(_) = t { Type::UInt64 } else { t }
 }
 
 /// Linear memory grows in pages of 64 KiB, like WebAssembly's.
@@ -146,6 +146,7 @@ fn shr(a: i128, n: i128, t: Type) -> i128 {
 /// Evaluates a binary operation on operands of type `t`.
 pub fn binary(op: BinOp, a: Val, b: Val, t: Type) -> Result<Val, Trap> {
     use BinOp::*;
+    let t = address_as_int(t);
     if let (Val::Bool(x), Val::Bool(y)) = (a, b) {
         return Ok(Val::Bool(match op {
             Eq => x == y,
@@ -366,7 +367,7 @@ impl Interp<'_> {
                     Op::Const(Const::Int(i)) => Val::Int(*i),
                     Op::Const(Const::Float(x)) => Val::Float(fp(*x, ty)),
                     Op::Const(Const::Bool(x)) => Val::Bool(*x),
-                    Op::Binary(op, a, b) => binary(*op, get(a), get(b), address_as_int(types[a.0 as usize]))?,
+                    Op::Binary(op, a, b) => binary(*op, get(a), get(b), types[a.0 as usize])?,
                     Op::Unary(op, a) => match (op, get(a)) {
                         (UnaryOp::Neg, Val::Int(x)) => binary(BinOp::Sub, Val::Int(0), Val::Int(x), ty)?,
                         (UnaryOp::Neg, Val::Float(x)) => Val::Float(-x),
