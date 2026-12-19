@@ -310,6 +310,25 @@ impl Checker {
             Diagnostic::error(span, format!("type '{tname}' does not conform to protocol '{proto}'"))
                 .with_note(format!("protocol requires {what}"))
         };
+        // Each associated type must be bound (by a nested alias or by
+        // inference from the members) to a type meeting its constraints.
+        let mut assoc_saved = Vec::new();
+        for a in &decl.assoc {
+            let Some(at) = self.assoc_binding(id, &a.name)? else {
+                return Err(fail(format!("nested type '{}'", a.name))
+                    .with_note(format!("add 'typealias {} = ...' to '{tname}'", a.name)));
+            };
+            for (c, _) in &a.constraints {
+                if !self.conforms_to(at, c) {
+                    return Err(Diagnostic::error(
+                        span,
+                        format!("type '{tname}' does not conform to protocol '{proto}'"),
+                    )
+                    .with_note(format!("associated type '{}' ('{at}') must conform to '{c}'", a.name)));
+                }
+            }
+            assoc_saved.push((a.name.clone(), self.type_params.insert(a.name.clone(), at)));
+        }
         let saved = self.type_params.insert("Self".to_string(), t);
         let r = (|| -> Result<()> {
             for f in &decl.funcs {
@@ -368,6 +387,12 @@ impl Checker {
             Some(s) => self.type_params.insert("Self".to_string(), s),
             None => self.type_params.remove("Self"),
         };
+        for (name, old) in assoc_saved.into_iter().rev() {
+            match old {
+                Some(o) => self.type_params.insert(name, o),
+                None => self.type_params.remove(&name),
+            };
+        }
         r
     }
 
