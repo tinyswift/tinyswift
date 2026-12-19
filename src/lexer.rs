@@ -1,0 +1,564 @@
+//! Lexer: turns source text into tokens.
+
+use crate::diag::{Diagnostic, Result, Span};
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum StrPart {
+    Lit(String),
+    /// An interpolated expression `\( ... )`: its tokens, already lexed.
+    Interp(Vec<Token>),
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Tok {
+    Ident(String),
+    Int(i64),
+    Float(f64),
+    Str(Vec<StrPart>),
+    // keywords
+    Func,
+    Let,
+    Var,
+    If,
+    Else,
+    While,
+    For,
+    In,
+    Return,
+    Break,
+    Continue,
+    True,
+    False,
+    Underscore,
+    // punctuation
+    LParen,
+    RParen,
+    LBrace,
+    RBrace,
+    Comma,
+    Colon,
+    Semi,
+    Arrow,
+    Assign,
+    // operators
+    Plus,
+    Minus,
+    Star,
+    Slash,
+    Percent,
+    PlusEq,
+    MinusEq,
+    StarEq,
+    SlashEq,
+    PercentEq,
+    EqEq,
+    NotEq,
+    Lt,
+    Le,
+    Gt,
+    Ge,
+    AndAnd,
+    OrOr,
+    Bang,
+    HalfOpen, // ..<
+    Closed,   // ...
+    Eof,
+}
+
+impl Tok {
+    pub fn describe(&self) -> String {
+        match self {
+            Tok::Ident(n) => format!("identifier '{n}'"),
+            Tok::Int(v) => format!("integer literal '{v}'"),
+            Tok::Float(v) => format!("floating-point literal '{v}'"),
+            Tok::Str(_) => "string literal".into(),
+            Tok::Eof => "end of file".into(),
+            other => format!("'{}'", other.spelling()),
+        }
+    }
+
+    pub fn spelling(&self) -> &'static str {
+        match self {
+            Tok::Func => "func",
+            Tok::Let => "let",
+            Tok::Var => "var",
+            Tok::If => "if",
+            Tok::Else => "else",
+            Tok::While => "while",
+            Tok::For => "for",
+            Tok::In => "in",
+            Tok::Return => "return",
+            Tok::Break => "break",
+            Tok::Continue => "continue",
+            Tok::True => "true",
+            Tok::False => "false",
+            Tok::Underscore => "_",
+            Tok::LParen => "(",
+            Tok::RParen => ")",
+            Tok::LBrace => "{",
+            Tok::RBrace => "}",
+            Tok::Comma => ",",
+            Tok::Colon => ":",
+            Tok::Semi => ";",
+            Tok::Arrow => "->",
+            Tok::Assign => "=",
+            Tok::Plus => "+",
+            Tok::Minus => "-",
+            Tok::Star => "*",
+            Tok::Slash => "/",
+            Tok::Percent => "%",
+            Tok::PlusEq => "+=",
+            Tok::MinusEq => "-=",
+            Tok::StarEq => "*=",
+            Tok::SlashEq => "/=",
+            Tok::PercentEq => "%=",
+            Tok::EqEq => "==",
+            Tok::NotEq => "!=",
+            Tok::Lt => "<",
+            Tok::Le => "<=",
+            Tok::Gt => ">",
+            Tok::Ge => ">=",
+            Tok::AndAnd => "&&",
+            Tok::OrOr => "||",
+            Tok::Bang => "!",
+            Tok::HalfOpen => "..<",
+            Tok::Closed => "...",
+            Tok::Ident(_) | Tok::Int(_) | Tok::Float(_) | Tok::Str(_) | Tok::Eof => "",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Token {
+    pub tok: Tok,
+    pub span: Span,
+    /// True if a newline appears between the previous token and this one.
+    pub newline_before: bool,
+}
+
+pub fn lex(src: &str) -> Result<Vec<Token>> {
+    Lexer {
+        src: src.as_bytes(),
+        text: src,
+        pos: 0,
+        base: 0,
+    }
+    .run()
+}
+
+struct Lexer<'a> {
+    src: &'a [u8],
+    text: &'a str,
+    pos: usize,
+    /// Offset of `text` within the original file (for interpolations).
+    base: usize,
+}
+
+impl<'a> Lexer<'a> {
+    fn peek(&self) -> u8 {
+        self.src.get(self.pos).copied().unwrap_or(0)
+    }
+
+    fn peek_at(&self, n: usize) -> u8 {
+        self.src.get(self.pos + n).copied().unwrap_or(0)
+    }
+
+    fn span(&self, start: usize) -> Span {
+        Span::new(self.base + start, self.base + self.pos)
+    }
+
+    fn err(&self, start: usize, msg: impl Into<String>) -> Diagnostic {
+        Diagnostic::error(
+            Span::new(self.base + start, self.base + self.pos.max(start + 1)),
+            msg,
+        )
+    }
+
+    /// Skips whitespace and comments; returns whether a newline was seen.
+    fn skip_trivia(&mut self) -> Result<bool> {
+        let mut newline = false;
+        loop {
+            match self.peek() {
+                b'\n' => {
+                    newline = true;
+                    self.pos += 1;
+                }
+                b' ' | b'\t' | b'\r' => self.pos += 1,
+                b'/' if self.peek_at(1) == b'/' => {
+                    while self.pos < self.src.len() && self.peek() != b'\n' {
+                        self.pos += 1;
+                    }
+                }
+                b'/' if self.peek_at(1) == b'*' => {
+                    // Swift block comments nest.
+                    let start = self.pos;
+                    self.pos += 2;
+                    let mut depth = 1;
+                    while depth > 0 {
+                        if self.pos >= self.src.len() {
+                            return Err(self.err(start, "unterminated '/*' comment"));
+                        }
+                        if self.peek() == b'/' && self.peek_at(1) == b'*' {
+                            depth += 1;
+                            self.pos += 2;
+                        } else if self.peek() == b'*' && self.peek_at(1) == b'/' {
+                            depth -= 1;
+                            self.pos += 2;
+                        } else {
+                            if self.peek() == b'\n' {
+                                newline = true;
+                            }
+                            self.pos += 1;
+                        }
+                    }
+                }
+                _ => return Ok(newline),
+            }
+        }
+    }
+
+    fn run(mut self) -> Result<Vec<Token>> {
+        let mut out = Vec::new();
+        loop {
+            let newline_before = self.skip_trivia()? || out.is_empty();
+            let start = self.pos;
+            if self.pos >= self.src.len() {
+                out.push(Token {
+                    tok: Tok::Eof,
+                    span: self.span(start),
+                    newline_before: true,
+                });
+                return Ok(out);
+            }
+            let tok = self.next_tok(start)?;
+            out.push(Token {
+                tok,
+                span: self.span(start),
+                newline_before,
+            });
+        }
+    }
+
+    fn next_tok(&mut self, start: usize) -> Result<Tok> {
+        let c = self.peek();
+        if c.is_ascii_alphabetic() || c == b'_' || c >= 0x80 {
+            return Ok(self.ident());
+        }
+        if c == b'`' {
+            // Escaped identifier: `func`
+            self.pos += 1;
+            let s = self.pos;
+            while self.pos < self.src.len() && self.peek() != b'`' && self.peek() != b'\n' {
+                self.pos += 1;
+            }
+            if self.peek() != b'`' || self.pos == s {
+                return Err(self.err(start, "malformed escaped identifier"));
+            }
+            let name = self.text[s..self.pos].to_string();
+            self.pos += 1;
+            return Ok(Tok::Ident(name));
+        }
+        if c.is_ascii_digit() {
+            return self.number(start);
+        }
+        if c == b'"' {
+            return self.string(start);
+        }
+        let three = [c, self.peek_at(1), self.peek_at(2)];
+        let (tok, len) = match three {
+            [b'.', b'.', b'<'] => (Tok::HalfOpen, 3),
+            [b'.', b'.', b'.'] => (Tok::Closed, 3),
+            [b'-', b'>', _] => (Tok::Arrow, 2),
+            [b'+', b'=', _] => (Tok::PlusEq, 2),
+            [b'-', b'=', _] => (Tok::MinusEq, 2),
+            [b'*', b'=', _] => (Tok::StarEq, 2),
+            [b'/', b'=', _] => (Tok::SlashEq, 2),
+            [b'%', b'=', _] => (Tok::PercentEq, 2),
+            [b'=', b'=', _] => (Tok::EqEq, 2),
+            [b'!', b'=', _] => (Tok::NotEq, 2),
+            [b'<', b'=', _] => (Tok::Le, 2),
+            [b'>', b'=', _] => (Tok::Ge, 2),
+            [b'&', b'&', _] => (Tok::AndAnd, 2),
+            [b'|', b'|', _] => (Tok::OrOr, 2),
+            [b'(', ..] => (Tok::LParen, 1),
+            [b')', ..] => (Tok::RParen, 1),
+            [b'{', ..] => (Tok::LBrace, 1),
+            [b'}', ..] => (Tok::RBrace, 1),
+            [b',', ..] => (Tok::Comma, 1),
+            [b':', ..] => (Tok::Colon, 1),
+            [b';', ..] => (Tok::Semi, 1),
+            [b'=', ..] => (Tok::Assign, 1),
+            [b'+', ..] => (Tok::Plus, 1),
+            [b'-', ..] => (Tok::Minus, 1),
+            [b'*', ..] => (Tok::Star, 1),
+            [b'/', ..] => (Tok::Slash, 1),
+            [b'%', ..] => (Tok::Percent, 1),
+            [b'<', ..] => (Tok::Lt, 1),
+            [b'>', ..] => (Tok::Gt, 1),
+            [b'!', ..] => (Tok::Bang, 1),
+            _ => {
+                let ch = self.text[self.pos..].chars().next().unwrap();
+                self.pos += ch.len_utf8();
+                return Err(self.err(start, format!("unexpected character '{ch}'")));
+            }
+        };
+        self.pos += len;
+        Ok(tok)
+    }
+
+    fn ident(&mut self) -> Tok {
+        let start = self.pos;
+        while self.pos < self.src.len() {
+            let c = self.peek();
+            if c.is_ascii_alphanumeric() || c == b'_' || c >= 0x80 {
+                self.pos += 1;
+            } else {
+                break;
+            }
+        }
+        match &self.text[start..self.pos] {
+            "func" => Tok::Func,
+            "let" => Tok::Let,
+            "var" => Tok::Var,
+            "if" => Tok::If,
+            "else" => Tok::Else,
+            "while" => Tok::While,
+            "for" => Tok::For,
+            "in" => Tok::In,
+            "return" => Tok::Return,
+            "break" => Tok::Break,
+            "continue" => Tok::Continue,
+            "true" => Tok::True,
+            "false" => Tok::False,
+            "_" => Tok::Underscore,
+            s => Tok::Ident(s.to_string()),
+        }
+    }
+
+    fn number(&mut self, start: usize) -> Result<Tok> {
+        let radix = match (self.peek(), self.peek_at(1)) {
+            (b'0', b'x') => 16,
+            (b'0', b'o') => 8,
+            (b'0', b'b') => 2,
+            _ => 10,
+        };
+        if radix != 10 {
+            self.pos += 2;
+            let s = self.pos;
+            while self.peek().is_ascii_alphanumeric() || self.peek() == b'_' {
+                self.pos += 1;
+            }
+            let digits: String = self.text[s..self.pos]
+                .chars()
+                .filter(|&c| c != '_')
+                .collect();
+            return i64::from_str_radix(&digits, radix)
+                .map(Tok::Int)
+                .map_err(|_| self.err(start, "invalid integer literal"));
+        }
+        while self.peek().is_ascii_digit() || self.peek() == b'_' {
+            self.pos += 1;
+        }
+        let mut is_float = false;
+        // A '.' followed by a digit is a fraction; `1..<3` is a range.
+        if self.peek() == b'.' && self.peek_at(1).is_ascii_digit() {
+            is_float = true;
+            self.pos += 1;
+            while self.peek().is_ascii_digit() || self.peek() == b'_' {
+                self.pos += 1;
+            }
+        }
+        if matches!(self.peek(), b'e' | b'E') {
+            let save = self.pos;
+            self.pos += 1;
+            if matches!(self.peek(), b'+' | b'-') {
+                self.pos += 1;
+            }
+            if self.peek().is_ascii_digit() {
+                is_float = true;
+                while self.peek().is_ascii_digit() {
+                    self.pos += 1;
+                }
+            } else {
+                self.pos = save;
+            }
+        }
+        if self.peek().is_ascii_alphabetic() {
+            while self.peek().is_ascii_alphanumeric() {
+                self.pos += 1;
+            }
+            return Err(self.err(start, "invalid character in numeric literal"));
+        }
+        let text: String = self.text[start..self.pos]
+            .chars()
+            .filter(|&c| c != '_')
+            .collect();
+        if is_float {
+            text.parse()
+                .map(Tok::Float)
+                .map_err(|_| self.err(start, "invalid floating-point literal"))
+        } else {
+            text.parse()
+                .map(Tok::Int)
+                .map_err(|_| self.err(start, "integer literal overflows when stored into 'Int'"))
+        }
+    }
+
+    fn string(&mut self, start: usize) -> Result<Tok> {
+        self.pos += 1; // opening quote
+        let mut parts = Vec::new();
+        let mut cur = String::new();
+        loop {
+            if self.pos >= self.src.len() || self.peek() == b'\n' {
+                return Err(self.err(start, "unterminated string literal"));
+            }
+            match self.peek() {
+                b'"' => {
+                    self.pos += 1;
+                    break;
+                }
+                b'\\' => {
+                    let esc_start = self.pos;
+                    self.pos += 1;
+                    let e = self.peek();
+                    self.pos += 1;
+                    match e {
+                        b'n' => cur.push('\n'),
+                        b't' => cur.push('\t'),
+                        b'r' => cur.push('\r'),
+                        b'0' => cur.push('\0'),
+                        b'\\' => cur.push('\\'),
+                        b'"' => cur.push('"'),
+                        b'\'' => cur.push('\''),
+                        b'(' => {
+                            if !cur.is_empty() {
+                                parts.push(StrPart::Lit(std::mem::take(&mut cur)));
+                            }
+                            let inner_start = self.pos;
+                            let inner_end = self.find_interp_end(esc_start)?;
+                            let mut sub = Lexer {
+                                src: &self.src[..inner_end],
+                                text: &self.text[..inner_end],
+                                pos: inner_start,
+                                base: self.base,
+                            };
+                            let mut toks = Vec::new();
+                            loop {
+                                let nl = sub.skip_trivia()?;
+                                let s = sub.pos;
+                                if sub.pos >= inner_end {
+                                    toks.push(Token {
+                                        tok: Tok::Eof,
+                                        span: sub.span(s),
+                                        newline_before: true,
+                                    });
+                                    break;
+                                }
+                                let t = sub.next_tok(s)?;
+                                toks.push(Token {
+                                    tok: t,
+                                    span: sub.span(s),
+                                    newline_before: nl,
+                                });
+                            }
+                            parts.push(StrPart::Interp(toks));
+                            self.pos = inner_end + 1; // skip ')'
+                        }
+                        b'u' if self.peek() == b'{' => {
+                            self.pos += 1;
+                            let s = self.pos;
+                            while self.peek().is_ascii_hexdigit() {
+                                self.pos += 1;
+                            }
+                            let ch = u32::from_str_radix(&self.text[s..self.pos], 16)
+                                .ok()
+                                .and_then(char::from_u32);
+                            if self.peek() != b'}' || ch.is_none() {
+                                return Err(self.err(esc_start, "invalid unicode scalar escape"));
+                            }
+                            self.pos += 1;
+                            cur.push(ch.unwrap());
+                        }
+                        _ => return Err(self.err(esc_start, "invalid escape sequence in literal")),
+                    }
+                }
+                _ => {
+                    let ch = self.text[self.pos..].chars().next().unwrap();
+                    cur.push(ch);
+                    self.pos += ch.len_utf8();
+                }
+            }
+        }
+        if !cur.is_empty() || parts.is_empty() {
+            parts.push(StrPart::Lit(cur));
+        }
+        Ok(Tok::Str(parts))
+    }
+
+    /// Finds the ')' that closes an interpolation, skipping nested parens and strings.
+    fn find_interp_end(&self, esc_start: usize) -> Result<usize> {
+        let mut depth = 1;
+        let mut i = self.pos;
+        let mut in_str = false;
+        while i < self.src.len() && self.src[i] != b'\n' {
+            let c = self.src[i];
+            if in_str {
+                if c == b'\\' {
+                    i += 1;
+                } else if c == b'"' {
+                    in_str = false;
+                }
+            } else if c == b'"' {
+                in_str = true;
+            } else if c == b'(' {
+                depth += 1;
+            } else if c == b')' {
+                depth -= 1;
+                if depth == 0 {
+                    return Ok(i);
+                }
+            }
+            i += 1;
+        }
+        Err(self.err(esc_start, "unterminated string interpolation"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn toks(s: &str) -> Vec<Tok> {
+        lex(s).unwrap().into_iter().map(|t| t.tok).collect()
+    }
+
+    #[test]
+    fn ranges_and_floats() {
+        assert_eq!(
+            toks("1..<3"),
+            vec![Tok::Int(1), Tok::HalfOpen, Tok::Int(3), Tok::Eof]
+        );
+        assert_eq!(toks("1.5e3"), vec![Tok::Float(1500.0), Tok::Eof]);
+        assert_eq!(toks("0xff_ff"), vec![Tok::Int(0xffff), Tok::Eof]);
+    }
+
+    #[test]
+    fn nested_comments() {
+        assert_eq!(
+            toks("/* a /* b */ c */ x"),
+            vec![Tok::Ident("x".into()), Tok::Eof]
+        );
+    }
+
+    #[test]
+    fn interpolation() {
+        let t = toks(r#""a\(f(1) + 2)b""#);
+        match &t[0] {
+            Tok::Str(parts) => {
+                assert_eq!(parts.len(), 3);
+                assert!(matches!(&parts[1], StrPart::Interp(ts) if ts.len() == 7));
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+}

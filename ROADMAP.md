@@ -1,0 +1,168 @@
+# tinyswift roadmap
+
+## Vision
+
+tinyswift is a compiled language that is a **strict subset of Swift**, aimed at
+the space where people reach for Go or Rust today: command-line tools, network
+services, systems code and embedded devices.
+
+Every tinyswift program is a valid Swift program with the same meaning, so
+code, knowledge and editors carry over both ways. What tinyswift adds is a
+different set of trade-offs from the full Swift toolchain:
+
+| Goal | What it means in practice |
+| --- | --- |
+| **Fast builds, like Go** | A single small compiler binary written in Rust, no LLVM required for debug builds. Target: 100k lines/second for a full debug build. |
+| **Memory safety without a GC, like Rust** | Value types by default, automatic reference counting for classes, Swift 6 ownership (`~Copyable`, `borrowing`, `consuming`) and exclusivity checks. No garbage collector, no undefined behavior in safe code, overflow and bounds checks on by default. |
+| **One static binary, easy cross-compilation** | `tinyswift build --target aarch64-linux` should just work, like `GOOS=linux go build`. |
+| **Small enough for microcontrollers** | A no-allocation mode in the spirit of Embedded Swift, for MCUs with kilobytes of RAM. |
+| **Runs on the web** | WebAssembly 3.0 (GC, tail calls, exceptions) and WASI 0.2 components as first-class targets. The compiler itself compiles to Wasm for a browser playground. |
+| **Built for humans and AI agents** | Swift-quality diagnostics with fix-its, also as machine-readable JSON; a language server from day one; one formatter; a deterministic, reproducible build. |
+
+### Why a subset of Swift?
+
+Swift already has a modern design that sits between Go and Rust: value
+semantics, optionals instead of null, enums with payloads, protocols with
+generics, `async`/`await` with structured concurrency and data-race safety
+checks, and (since Swift 5.9/6) ownership control. What holds it back outside
+Apple platforms is mostly the toolchain: large downloads, slow builds, heavy
+runtime and a big standard library. tinyswift keeps the language and replaces
+the toolchain.
+
+### Non-goals (for now)
+
+* Objective-C interop, `@objc`, dynamic `Any` casting, key paths, result
+  builders, macros, reflection (`Mirror`).
+* Source compatibility with Apple frameworks (Foundation, SwiftUI).
+* Full ABI compatibility with `swiftc`-compiled libraries.
+
+## Architecture
+
+```
+source ─▶ lexer ─▶ parser ─▶ AST ─▶ type checker ─▶ (M3) tinyIR ─▶ backends
+                                                       │
+                     ┌───────────────┬─────────────────┼────────────────┐
+                     ▼               ▼                 ▼                ▼
+                 C (today)     Cranelift (M5)    WebAssembly (M4)   LLVM (M8,
+                 any C cc,     fast native        direct binary      release
+                 MCUs          debug builds       emission           builds)
+```
+
+The C backend exists first because it gives working native binaries on every
+platform, including microcontrollers, with almost no code. It stays as the
+portability backend once the others land.
+
+## Milestones
+
+Status: ✅ done · 🚧 in progress · ⏳ planned
+
+### M0 — Foundations ✅
+
+* Lexer with nested comments, string interpolation, unicode escapes, numeric
+  literals (hex, octal, binary, `_` separators, exponents).
+* Recursive-descent parser with Swift operator precedence (non-associative
+  comparisons) and newline-sensitive statement separation.
+* Type checker: `Int`, `Double`, `Bool`, `String` literals, `let`/`var`,
+  argument labels, overloading by label, literal type inference
+  (`let d: Double = 1`), no implicit numeric conversions, missing-return
+  checks.
+* Control flow: `if`/`else if`/`else`, `while`, `for i in a..<b` / `a...b`,
+  `break`, `continue`, `do { }` scopes, early `return`.
+* Built-ins: `print` (with `separator:`/`terminator:`), `Int(_:)`,
+  `Double(_:)`, `abs`, `min`, `max`, `precondition`, `fatalError`.
+* Swift runtime semantics: trapping integer overflow, division by zero, range
+  checks; Swift-compatible `Double` printing.
+* C backend, `tinyswift run/build/check/emit-c`, JSON diagnostics.
+* Test suite (run tests with golden output, trap tests, diagnostic tests) and CI.
+
+### M1 — Values and types ⏳
+
+* `struct` with stored properties, memberwise initializers, methods,
+  `mutating` methods, computed properties.
+* `enum` with raw values and associated values; `switch` with exhaustive
+  pattern matching, `case let`, `where` clauses, `default`.
+* Tuples, `typealias`.
+* Optionals: `T?`, `nil`, `if let`, `guard let`, `??`, optional chaining.
+* `guard ... else`, `repeat ... while`, labeled statements.
+* Integer types `Int8`…`UInt64`, `Float`, explicit conversions, `&+` wrapping
+  operators, bitwise operators.
+* Nested functions and closures without captures.
+
+### M2 — Collections, strings and memory ⏳
+
+* `Array<T>` and `Dictionary<K, V>` with copy-on-write value semantics.
+* Real `String` values: UTF-8 storage, interpolation anywhere, concatenation,
+  `count`, iteration over characters (grapheme clusters later).
+* Automatic reference counting runtime shared by arrays, strings and classes.
+* `class` with single inheritance, `deinit`, `weak`/`unowned` references.
+* Bounds-checked subscripts; `for x in array`.
+* Allocation-free mode (`--no-alloc`) that rejects heap-allocating constructs,
+  for embedded targets.
+
+### M3 — Generics, protocols and an IR ⏳
+
+* Generic functions and types, compiled by **monomorphization** (like Rust
+  and Embedded Swift: no runtime generics metadata, no boxing).
+* Protocols with requirements, extensions, protocol extensions with default
+  implementations, `some P` opaque types. `any P` existentials later.
+* Standard protocols: `Equatable`, `Hashable`, `Comparable`,
+  `CustomStringConvertible`, `Sequence`/`IteratorProtocol`.
+* tinyIR: a typed SSA mid-level IR between the AST and backends, with
+  ARC optimization (retain/release elimination), inlining, constant folding
+  and dead code elimination.
+
+### M4 — WebAssembly ⏳
+
+* Direct Wasm binary emission from tinyIR (no external tools needed).
+* WASI 0.2 / component model output, so tinyswift modules can be called from
+  Rust, Go, JS and Python hosts.
+* Optional Wasm GC lowering for classes in browser targets.
+* Browser playground: the tinyswift compiler built for Wasm, compiling and
+  running code client-side.
+
+### M5 — Fast native builds ⏳
+
+* Cranelift backend for debug builds (the approach `rustc_codegen_cranelift`
+  uses to cut debug build times).
+* Built-in cross-compilation and static linking (musl on Linux).
+* Incremental, parallel compilation driven by a query-based front end.
+
+### M6 — Ownership and safety ⏳
+
+* Swift 6 ownership: `~Copyable` types, `borrowing`/`consuming` parameters,
+  `consume` operator, non-copyable resources (files, sockets, locks).
+* Exclusivity enforcement (static where possible, dynamic otherwise).
+* `Span`/`InlineArray`-style safe views over contiguous memory.
+* `unsafe` constructs behind an explicit opt-in, for FFI and drivers.
+
+### M7 — Concurrency and the ecosystem ⏳
+
+* Typed throws and `do`/`catch`/`try`.
+* `async`/`await`, `Task`, task groups and actors on a small work-stealing
+  executor (or a single-threaded one on MCUs), with Swift 6 `Sendable`
+  data-race checking.
+* C interop: call C functions and use C structs through a header importer.
+* Package manager and build tool (`tinyswift.toml`, lock file, reproducible
+  builds, SBOM output), `tinyswift test`, `tinyswift fmt`.
+* Language server (diagnostics, go-to-definition, completion, fix-its) and an
+  MCP server exposing the same features to AI coding agents.
+
+### M8 — Production ⏳
+
+* LLVM backend for optimized release builds.
+* Standard library: files, networking (HTTP client/server), JSON, time.
+* Embedded HAL examples for RP2040, ESP32-C6 and STM32 boards.
+* Differential testing against `swiftc` and continuous fuzzing of the front
+  end.
+* Self-hosting study: rewriting the compiler in tinyswift once the language is
+  large enough.
+
+## How we keep it honest
+
+* **Swift compatibility test:** every program in `tests/run` and `examples`
+  must also compile and produce the same output with the official `swiftc`.
+  CI will check this once Swift is added to the CI image.
+* **Benchmarks:** build-time and run-time benchmarks against Go and Rust
+  versions of the same programs, tracked per release.
+* **Diagnostics are a feature:** every user-facing error has a test in
+  `tests/errors`.
