@@ -36,6 +36,7 @@ use std::collections::{HashMap, HashSet};
 
 mod array;
 mod closure;
+mod dict;
 mod string;
 
 type Result<T> = std::result::Result<T, Diagnostic>;
@@ -51,7 +52,7 @@ fn scalar(t: Type) -> bool {
 
 /// Whether values of type `t` are counted references to heap objects.
 fn is_ref(t: Type) -> bool {
-    matches!(t, Type::Class(_) | Type::Array(_) | Type::String | Type::Character | Type::Object)
+    matches!(t, Type::Class(_) | Type::Array(_) | Type::Dict(_) | Type::String | Type::Character | Type::Object)
 }
 
 /// Where the first stored property of a class instance is, after the
@@ -78,6 +79,8 @@ struct Ctx<'a> {
     closures: std::cell::RefCell<Vec<&'a crate::ast::Closure>>,
     /// Functions used as values, which need a thunk.
     thunks: std::cell::RefCell<Vec<String>>,
+    /// The dictionary types the program uses (their index gives their kind).
+    dicts: std::cell::RefCell<Vec<Type>>,
     /// Types held in boxes (captured variables).
     boxes: std::cell::RefCell<Vec<Type>>,
     /// The element types of the arrays the program sorts.
@@ -230,6 +233,7 @@ pub fn lower(checked: &Checked, module: &str) -> Result<Module> {
         closures: Default::default(),
         thunks: Default::default(),
         boxes: Default::default(),
+        dicts: Default::default(),
     };
     let mut m = Module::default();
     for (g, t) in &checked.globals {
@@ -341,7 +345,8 @@ fn arc_functions<'a>(cx: &'a Ctx<'a>) -> Vec<Function> {
         (0..cx.checked.structs.len() as u32).map(StructId).filter(|id| cx.info(*id).is_class).collect();
     let arrays = cx.arrays.borrow().len() as u32;
     let strings = cx.uses_strings.get();
-    let closure_kinds = closure::kinds(cx);
+    let mut closure_kinds = closure::kinds(cx);
+    closure_kinds.extend(dict::kinds(cx));
     if classes.is_empty() && arrays == 0 && !strings && closure_kinds.is_empty() {
         return Vec::new();
     }
@@ -414,6 +419,7 @@ fn arc_functions<'a>(cx: &'a Ctx<'a>) -> Vec<Function> {
     }
     out.extend(array::functions(cx));
     out.extend(closure::destructors(cx));
+    out.extend(dict::functions(cx));
     if strings {
         // A string's buffer: the header, then `capacity` bytes.
         let mut b = FnBuilder::new(cx, destroy_name(super::rt::STRING_KIND), vec![Type::Int], vec![]);
@@ -1018,6 +1024,7 @@ impl<'a> FnBuilder<'a> {
             ExprKind::Subscript(base, index) if matches!(base.ty, Type::Array(_)) => {
                 self.element_place(base, index, tys)
             }
+            ExprKind::DictDefault(base, key, dflt) => self.dict_default_place(base, key, dflt, tys),
             _ => Err(unsupported(e.span, "assignment to this kind of target")),
         }
     }
@@ -1192,6 +1199,11 @@ impl<'a> FnBuilder<'a> {
                     at += k;
                 }
             }
+            StmtKind::Assign { target, op: AssignOp::Assign, value } if matches!(&target.kind, ExprKind::Subscript(b, _) if matches!(b.ty, Type::Dict(_))) =>
+            {
+                let ExprKind::Subscript(base, key) = &target.kind else { unreachable!() };
+                self.dict_assign(base, key, value)?;
+            }
             StmtKind::Assign { target, op, value } => {
                 let p = self.place(target)?;
                 match op {
@@ -1341,6 +1353,9 @@ impl<'a> FnBuilder<'a> {
             }
             StmtKind::Defer(b) => self.defers.last_mut().expect("open scope").push(b),
             StmtKind::Switch { subject, cases } => self.switch(subject, cases)?,
+            StmtKind::ForEach { vars, tuple, seq, body, elem } if matches!(seq.ty, Type::Dict(_)) => {
+                self.dict_for_each(vars, *tuple, seq, body, *elem)?;
+            }
             StmtKind::ForEach { vars, tuple, seq, body, elem } if matches!(seq.ty, Type::Array(_) | Type::String) => {
                 self.for_each(vars, *tuple, seq, body, *elem)?
             }
@@ -1847,6 +1862,7 @@ impl<'a> FnBuilder<'a> {
             Type::Void => self.text("()"),
             Type::Func(_) => self.text("(Function)"),
             Type::Array(_) => self.print_array(t, v[0], span)?,
+            Type::Dict(_) => self.print_dict(t, v[0], span)?,
             _ => return Err(unsupported(span, &format!("printing values of type '{t}'"))),
         }
         Ok(())
@@ -2047,6 +2063,10 @@ impl<'a> FnBuilder<'a> {
             }
             ExprKind::Call { .. } => self.call(e)?,
             ExprKind::ArrayLit(elems) => self.array_literal(e.ty, elems)?,
+            ExprKind::DictLit(pairs) => self.dict_literal(e.ty, pairs)?,
+            ExprKind::Subscript(base, key) if matches!(base.ty, Type::Dict(_)) => self.dict_get(e, base, key, None)?,
+            ExprKind::DictDefault(base, key, dflt) => self.dict_get(e, base, key, Some(dflt))?,
+            ExprKind::Member(base, name, _) if matches!(base.ty, Type::Dict(_)) => self.dict_member(e, base, name)?,
             ExprKind::Closure(c) => self.closure_value(c)?,
             ExprKind::FuncRef(symbol) => self.func_ref(symbol),
             ExprKind::Subscript(base, index) if matches!(base.ty, Type::Array(_)) => self.subscript(base, index)?,
@@ -2199,6 +2219,7 @@ impl<'a> FnBuilder<'a> {
         match t {
             Type::Enum(_) => Ok(self.emit(Type::Bool, Op::Binary(BinOp::Eq, a[0], b[0]))),
             Type::Array(_) => self.arrays_equal(t, a[0], b[0], span),
+            Type::Dict(_) => self.dicts_equal(t, a[0], b[0], span),
             Type::String | Type::Character => Ok(self.emit_call("rt:_tsStrEq", vec![a[0], b[0]], &[Type::Bool])[0]),
             Type::Tuple(_) | Type::Optional(_) => {
                 // Component by component, stopping at the first difference;
@@ -2340,6 +2361,7 @@ impl<'a> FnBuilder<'a> {
             }
             CallTarget::Builtin(name) if name.starts_with("Array.") => self.array_call(e, name, callee, args),
             CallTarget::Builtin(name) if name.starts_with("String.") => self.string_call(e, name, callee, args),
+            CallTarget::Builtin(name) if name.starts_with("Dict.") => self.dict_call(e, name, callee, args),
             CallTarget::Builtin(name) => self.builtin(e, name, args).map(|v| v.into_iter().collect()),
             _ => Err(unsupported(e.span, "this kind of call")),
         }
