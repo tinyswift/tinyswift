@@ -1,9 +1,11 @@
-// The part of the WebAssembly runtime written in Swift. It is compiled
-// with tinyswift itself (through tinyIR) and linked into every module.
+// The runtime library written in Swift. It is compiled with tinyswift
+// itself (through tinyIR) and linked into every module that runs, in the
+// interpreter or as WebAssembly.
 //
 // It may use the memory intrinsics `_tsLoad8/32/64`, `_tsStore8/32/64`,
-// `_tsWrite(address, count)` and `_tsDoubleBits`/`_tsFloatBits`, but no
-// global variables. Memory from 8192 to 32768 is its scratch space.
+// `_tsWrite(address, count)`, `_tsDoubleBits`/`_tsFloatBits` and
+// `_tsMemorySize()`/`_tsMemoryGrow(pages)`, but no global variables.
+// Memory from 8192 to 32768 is its scratch space; the heap starts at 65536.
 //
 // Floating-point printing: Swift prints the shortest decimal digits that
 // read back as the same value (and, among those, the closest). The digits
@@ -351,3 +353,57 @@ func _tsPrintFloat(_ v: Float) {
     let big = abs(v) > 16777216.0
     _tsFormatFloat(bits >> 31 == 1, Int((bits >> 23) & 0xFF), bits & 0x7F_FFFF, 23, 150, 255, big)
 }
+
+// ---- the heap ---------------------------------------------------------------
+// A size-class allocator: blocks of up to 1024 bytes are kept, once freed,
+// on one free list per multiple of 8 bytes and reused first; others come
+// from a bump pointer that grows memory as needed (large blocks are not
+// reused yet). Memory from the bump pointer is zero; reused blocks are
+// zeroed again. State: the bump pointer at 12288, the number of live blocks
+// at 12296, the free list heads from 12304.
+
+func _heapTop() -> Int { 12288 }
+func _heapLive() -> Int { 12296 }
+func _freeList(_ size: Int) -> Int { 12296 + size }
+
+func _tsAlloc(_ size: Int) -> Int {
+    let n = (size + 7) / 8 * 8
+    _tsStore64(_heapLive(), _tsLoad64(_heapLive()) &+ 1)
+    if n <= 1024 {
+        let head = Int(_tsLoad64(_freeList(n)))
+        if head != 0 {
+            _tsStore64(_freeList(n), _tsLoad64(head))
+            var i = 0
+            while i < n {
+                _tsStore64(head + i, 0)
+                i += 8
+            }
+            return head
+        }
+    }
+    var top = Int(_tsLoad64(_heapTop()))
+    if top == 0 {
+        top = 65536
+    }
+    let end = top + n
+    let have = _tsMemorySize() * 65536
+    if end > have {
+        if _tsMemoryGrow((end - have + 65535) / 65536) < 0 {
+            fatalError("out of memory")
+        }
+    }
+    _tsStore64(_heapTop(), UInt64(end))
+    return top
+}
+
+func _tsFree(_ p: Int, _ size: Int) {
+    let n = (size + 7) / 8 * 8
+    _tsStore64(_heapLive(), _tsLoad64(_heapLive()) &- 1)
+    if n <= 1024 {
+        _tsStore64(p, _tsLoad64(_freeList(n)))
+        _tsStore64(_freeList(n), UInt64(p))
+    }
+}
+
+/// The number of blocks allocated and not yet freed.
+func _tsLiveBlocks() -> Int { Int(_tsLoad64(_heapLive())) }

@@ -9,6 +9,8 @@
 //! * A `// flags: <flags>` line passes extra flags to the compiler.
 //! * Every run test that tinyIR can express also runs through the tinyIR
 //!   interpreter (`run-ir`), which must produce the same output and traps.
+//!   For programs with classes, the number of objects still alive at exit
+//!   must match the C backend's (built with `TS_DEBUG_ARC`).
 //! * Every run test the WebAssembly backend supports is compiled to Wasm
 //!   and run with Node.js's WASI support (skipped when `node` is missing,
 //!   unless `TINYSWIFT_REQUIRE_NODE` is set, as in CI).
@@ -81,7 +83,7 @@ fn ir_tests() {
             continue;
         }
         let expected = std::fs::read_to_string(file.with_extension("out")).unwrap_or_default();
-        let out = Command::new(bin()).arg("run-ir").arg(&file).output().unwrap();
+        let out = Command::new(bin()).arg("run-ir").arg(&file).env("TINYSWIFT_DEBUG_ARC", "1").output().unwrap();
         if out.status.code() == Some(3) {
             continue; // outside the subset tinyIR covers so far
         }
@@ -102,9 +104,45 @@ fn ir_tests() {
         if stdout != expected {
             failures.push(format!("{name}: stdout mismatch\n--- expected\n{expected}--- actual\n{stdout}"));
         }
+        if src.contains("class ") && out.status.success() {
+            let live = live_objects(&stderr);
+            let c_live = c_live_objects(&file);
+            if live != c_live {
+                failures.push(format!("{name}: {live:?} objects alive at exit, the C backend has {c_live:?}"));
+            }
+        }
     }
     assert!(covered >= 13, "only {covered} run tests are inside the tinyIR subset");
     assert!(failures.is_empty(), "\n{}", failures.join("\n\n"));
+}
+
+/// The count in a "tinyswift: N live objects at exit" report.
+fn live_objects(stderr: &str) -> Option<u64> {
+    stderr.lines().find_map(|l| l.strip_prefix("tinyswift: ")?.strip_suffix(" live objects at exit")?.parse().ok())
+}
+
+/// Builds `file` with the C backend and `TS_DEBUG_ARC`, runs it and
+/// returns the number of objects alive at exit.
+fn c_live_objects(file: &Path) -> Option<u64> {
+    let dir = std::env::temp_dir().join(format!("tinyswift-arc-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let stem = file.file_stem().unwrap().to_string_lossy().to_string();
+    let c = dir.join(format!("{stem}.c"));
+    let exe = dir.join(&stem);
+    let ok = Command::new(bin()).arg("emit-c").arg(file).arg("-o").arg(&c).status().unwrap().success();
+    assert!(ok, "emit-c failed for {}", file.display());
+    let cc = std::env::var("CC").unwrap_or_else(|_| "cc".into());
+    let ok = Command::new(cc)
+        .args(["-O1", "-std=c11", "-w", "-DTS_DEBUG_ARC", "-o"])
+        .arg(&exe)
+        .arg(&c)
+        .arg("-lm")
+        .status()
+        .unwrap()
+        .success();
+    assert!(ok, "cc failed for {}", file.display());
+    let out = Command::new(&exe).output().unwrap();
+    live_objects(&String::from_utf8_lossy(&out.stderr))
 }
 
 fn node_available() -> bool {

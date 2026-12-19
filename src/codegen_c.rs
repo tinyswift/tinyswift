@@ -78,6 +78,14 @@ pub fn generate(checked: &Checked, module: &str) -> String {
             "typedef struct {n}_obj *{n};\nstatic void ts_print_{n}({n} v, bool qualified);\nstatic void ts_destroy_{n}(ts_obj *o);"
         )
         .unwrap();
+        // A class's own properties may compare instances (through `T?`).
+        let t = Type::Class(StructId(i as u32));
+        if user_eq(t) {
+            writeln!(g.out, "static bool ts_opeq_{n}({n} a, {n} b);").unwrap();
+        }
+        if user_lt(t) {
+            writeln!(g.out, "static bool ts_oplt_{n}({n} a, {n} b);").unwrap();
+        }
     }
 
     // Class names and superclasses, indexed by an object's `cid`.
@@ -2880,10 +2888,11 @@ impl<'a> Gen<'a> {
         self.arc_helpers(t);
         if let Type::Struct(id) | Type::Enum(id) | Type::Class(id) = t {
             let ct = c_type(t);
-            if user_eq(t) {
+            let is_class = matches!(t, Type::Class(_));
+            if user_eq(t) && !is_class {
                 writeln!(self.out, "static bool ts_opeq_{ct}({ct} a, {ct} b);").unwrap();
             }
-            if user_lt(t) {
+            if user_lt(t) && !is_class {
                 writeln!(self.out, "static bool ts_oplt_{ct}({ct} a, {ct} b);").unwrap();
             }
             if self.checked.hashable.contains(&id) {

@@ -19,14 +19,48 @@ pub enum Val {
 #[derive(Debug, PartialEq)]
 pub struct Trap(pub String);
 
-/// Runs the module's `main`, appending its output to `out`.
-pub fn run(m: &Module, out: &mut String) -> Result<(), Trap> {
-    let mut it = Interp { m, out, globals: HashMap::new(), types: HashMap::new(), depth: 0, memory: vec![0; 1 << 20] };
+/// Runs the module's `main` (linked with the runtime library), appending
+/// its output to `out`. Returns how many heap blocks are still allocated
+/// at the end.
+pub fn run(m: &Module, out: &mut String) -> Result<u64, Trap> {
+    let mut it = Interp {
+        m,
+        out,
+        globals: HashMap::new(),
+        types: HashMap::new(),
+        depth: 0,
+        memory: vec![0; INITIAL_PAGES * PAGE],
+    };
     for (g, t) in &m.globals {
         it.globals.insert(g.clone(), zero(*t));
     }
     it.call("main", vec![])?;
-    Ok(())
+    let at = super::rt::LIVE_BLOCKS as usize;
+    let live = &it.memory[at..at + 8];
+    Ok(u64::from_le_bytes(live.try_into().unwrap()))
+}
+
+/// Class references are compared as unsigned addresses.
+fn address_as_int(t: Type) -> Type {
+    if let Type::Class(_) = t { Type::UInt64 } else { t }
+}
+
+/// Linear memory grows in pages of 64 KiB, like WebAssembly's.
+const PAGE: usize = 1 << 16;
+/// The memory a program starts with: the runtime's data and scratch space
+/// in the first page, the heap from the second.
+pub const INITIAL_PAGES: usize = 2;
+/// 4 GiB, the most a 32-bit WebAssembly memory can have.
+const MAX_PAGES: i128 = 1 << 16;
+
+/// The width in memory of a scalar of type `t`, in bytes.
+fn width(t: Type) -> usize {
+    match t {
+        Type::Bool => 1,
+        Type::Float => 4,
+        Type::Double => 8,
+        _ => t.int_info().map_or(8, |(bits, _)| bits as usize / 8),
+    }
 }
 
 fn zero(t: Type) -> Val {
@@ -332,7 +366,7 @@ impl Interp<'_> {
                     Op::Const(Const::Int(i)) => Val::Int(*i),
                     Op::Const(Const::Float(x)) => Val::Float(fp(*x, ty)),
                     Op::Const(Const::Bool(x)) => Val::Bool(*x),
-                    Op::Binary(op, a, b) => binary(*op, get(a), get(b), types[a.0 as usize])?,
+                    Op::Binary(op, a, b) => binary(*op, get(a), get(b), address_as_int(types[a.0 as usize]))?,
                     Op::Unary(op, a) => match (op, get(a)) {
                         (UnaryOp::Neg, Val::Int(x)) => binary(BinOp::Sub, Val::Int(0), Val::Int(x), ty)?,
                         (UnaryOp::Neg, Val::Float(x)) => Val::Float(-x),
@@ -362,19 +396,44 @@ impl Interp<'_> {
                         self.out.push_str(s);
                         Val::Void
                     }
-                    Op::Load(a) => {
-                        let at = int(get(a)) as usize;
-                        let n = ty.int_info().unwrap().0 as usize / 8;
+                    Op::Load(a, off) => {
+                        let at = int(get(a)) as usize + *off as usize;
+                        let n = width(ty);
                         let mut b = [0u8; 16];
                         b[..n].copy_from_slice(&self.memory[at..at + n]);
-                        Val::Int(u128::from_le_bytes(b) as i128)
+                        let bits = u128::from_le_bytes(b);
+                        match ty {
+                            Type::Bool => Val::Bool(bits != 0),
+                            Type::Float => Val::Float(f32::from_bits(bits as u32) as f64),
+                            Type::Double => Val::Float(f64::from_bits(bits as u64)),
+                            _ if ty.is_integer() => Val::Int(wrap(bits as i128, ty)),
+                            _ => Val::Int(bits as i128),
+                        }
                     }
-                    Op::Store(a, v) => {
-                        let at = int(get(a)) as usize;
-                        let n = types[v.0 as usize].int_info().unwrap().0 as usize / 8;
-                        let b = (int(get(v)) as u128).to_le_bytes();
-                        self.memory[at..at + n].copy_from_slice(&b[..n]);
+                    Op::Store(a, v, off) => {
+                        let at = int(get(a)) as usize + *off as usize;
+                        let vt = types[v.0 as usize];
+                        let n = width(vt);
+                        let bits: u128 = match get(v) {
+                            Val::Bool(b) => b as u128,
+                            Val::Float(x) if vt == Type::Float => (x as f32).to_bits() as u128,
+                            Val::Float(x) => x.to_bits() as u128,
+                            Val::Int(i) => i as u128,
+                            Val::Void => panic!("storing a Void value"),
+                        };
+                        self.memory[at..at + n].copy_from_slice(&bits.to_le_bytes()[..n]);
                         Val::Void
+                    }
+                    Op::MemorySize => Val::Int((self.memory.len() / PAGE) as i128),
+                    Op::MemoryGrow(n) => {
+                        let old = self.memory.len() / PAGE;
+                        let n = int(get(n));
+                        if n < 0 || old as i128 + n > MAX_PAGES {
+                            Val::Int(-1)
+                        } else {
+                            self.memory.resize((old + n as usize) * PAGE, 0);
+                            Val::Int(old as i128)
+                        }
                     }
                     Op::Bitcast(v) => match types[v.0 as usize] {
                         Type::Float => Val::Int((float(get(v)) as f32).to_bits() as i128),
