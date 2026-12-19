@@ -524,6 +524,8 @@ pub enum ExprKind {
     /// A concrete value wrapped as an `any P` value (inserted by the type
     /// checker).
     Erase(Box<Expr>),
+    /// `&x`: an argument for an `inout` parameter.
+    InOut(Box<Expr>),
     /// `[k: v, ...]` (`[:]` when empty)
     DictLit(Vec<(Expr, Expr)>),
     /// `dict[key, default: value]`
@@ -746,6 +748,8 @@ pub struct Param {
     pub span: Span,
     /// `= value`: callers may leave the argument out.
     pub default: Option<Expr>,
+    /// `inout T`: the argument is passed by reference (`&x`).
+    pub inout: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

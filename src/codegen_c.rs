@@ -759,7 +759,8 @@ impl<'a> Gen<'a> {
             ps.push(format!("{}{star}v_self", struct_c_name(id)));
         }
         for (p, t) in f.params.iter().zip(&sig.params) {
-            ps.push(format!("{} {}", c_type(*t), var(&p.name)));
+            let star = if p.inout { " *" } else { " " };
+            ps.push(format!("{}{star}{}", c_type(*t), var(&p.name)));
         }
         let ps = if ps.is_empty() { "void".to_string() } else { ps.join(", ") };
         format!("static {} {}({})", c_type(sig.ret), func(&sig.symbol), ps)
@@ -1018,7 +1019,8 @@ impl<'a> Gen<'a> {
             let mut ps = vec![format!("{n}{star}v_self")];
             let mut args = Vec::new();
             for (i, t) in sig.params.iter().enumerate() {
-                ps.push(format!("{} a{i}", c_type(*t)));
+                let star = if sig.inouts[i] { " *" } else { " " };
+                ps.push(format!("{}{star}a{i}", c_type(*t)));
                 args.push(format!("a{i}"));
             }
             let obj = if mutating { "*v_self" } else { "v_self" };
@@ -1698,6 +1700,7 @@ impl<'a> Gen<'a> {
             }
             ExprKind::Name(n) if self.statics.contains(n) => format!("(*{}())", static_accessor(n)),
             ExprKind::Name(n) if self.checked.boxed.contains(n) => format!("(*{})", mangle("p_", n)),
+            ExprKind::Name(n) if self.checked.inout_vars.contains(n) => format!("(*{})", var(n)),
             ExprKind::Name(n) => var(n),
             ExprKind::SelfRef => {
                 if self.in_mutating {
@@ -2036,6 +2039,7 @@ impl<'a> Gen<'a> {
                 let thunk = self.thunk(symbol);
                 format!("((ts_fn){{ (void *){thunk}, NULL }})")
             }
+            ExprKind::InOut(_) => unreachable!("'&' outside an argument list"),
             ExprKind::Erase(inner) => {
                 let v = self.expr(inner);
                 let Type::Existential(tid) = e.ty else { unreachable!() };
@@ -2203,6 +2207,11 @@ impl<'a> Gen<'a> {
     fn args(&mut self, args: &[Arg]) -> Vec<String> {
         let mut vals = Vec::new();
         for a in args {
+            if let ExprKind::InOut(inner) = &a.value.kind {
+                let p = self.place(inner);
+                vals.push(format!("&{p}"));
+                continue;
+            }
             let mut v = self.expr(&a.value);
             // A borrowed argument could be released by the callee (through a
             // global or `self`), so keep it alive until the statement ends.

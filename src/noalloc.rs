@@ -204,6 +204,7 @@ impl Walker<'_> {
             | ExprKind::Paren(a)
             | ExprKind::Upcast(a) => self.expr(a),
             ExprKind::Cast { value, .. } => self.expr(value),
+            ExprKind::InOut(a) => self.expr(a),
             ExprKind::Erase(a) => {
                 if !matches!(a.ty, Type::Class(_)) {
                     return Err(err(e.span, "wrapping a value in an 'any' type"));

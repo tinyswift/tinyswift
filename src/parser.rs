@@ -653,7 +653,7 @@ impl Parser {
                         "static computed properties with a setter are not supported yet",
                     ));
                 }
-                let param = Param { label: None, name: pname, ty, span, default: None };
+                let param = Param { label: None, name: pname, ty, span, default: None, inout: false };
                 body.methods.push(self.accessor(
                     &name,
                     name_span,
@@ -1088,10 +1088,14 @@ impl Parser {
                 }
             };
             self.expect(&Tok::Colon, "after parameter name")?;
+            let inout = matches!(self.peek(), Tok::Ident(n) if n == "inout");
+            if inout {
+                self.bump();
+            }
             let ty = self.type_ref()?;
             let span = pstart.to(ty.span);
             let default = if self.eat(&Tok::Assign) { Some(self.expr()?) } else { None };
-            params.push(Param { label, name, span, ty, default });
+            params.push(Param { label, name, span, ty, default, inout });
             if !self.eat(&Tok::Comma) {
                 break;
             }
@@ -1644,6 +1648,12 @@ impl Parser {
             Tok::Plus => {
                 self.bump();
                 return self.unary();
+            }
+            Tok::Amp | Tok::Op(BinOp::BitAnd) => {
+                self.bump();
+                let operand = self.unary()?;
+                let span = start.to(operand.span);
+                return Ok(Expr::new(ExprKind::InOut(Box::new(operand)), span));
             }
             _ => return self.postfix(),
         };

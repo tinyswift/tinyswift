@@ -27,6 +27,8 @@ pub struct FuncSig {
     pub symbol: String,
     /// Default argument values, one entry per parameter.
     pub defaults: Vec<Option<Expr>>,
+    /// Which parameters are `inout`.
+    pub inouts: Vec<bool>,
 }
 
 impl FuncSig {
@@ -131,6 +133,8 @@ pub struct Checked {
     pub hashable: HashSet<StructId>,
     /// `CustomStringConvertible` types: how to get their description.
     pub descriptions: HashMap<StructId, Description>,
+    /// Unique names of `inout` parameters (pointers to the caller's storage).
+    pub inout_vars: HashSet<String>,
     /// Requirements of each `any P` type, in witness table order.
     pub existentials: HashMap<TyId, Vec<Req>>,
     /// Witness tables: how each concrete type satisfies an `any P` type.
@@ -161,6 +165,7 @@ pub fn check(mut program: Program) -> Result<Checked> {
         existentials: HashMap::new(),
         witnesses: HashMap::new(),
         type_decls: HashMap::new(),
+        inout_vars: HashSet::new(),
         assoc_bindings: HashMap::new(),
         assoc_inferring: HashSet::new(),
         sig_owner: None,
@@ -678,6 +683,7 @@ pub fn check(mut program: Program) -> Result<Checked> {
         descriptions,
         existentials: cx.existentials,
         witnesses: cx.witnesses,
+        inout_vars: cx.inout_vars,
     })
 }
 
@@ -811,6 +817,7 @@ struct Checker {
     scopes: Vec<HashMap<String, VarInfo>>,
     counter: usize,
     ret_ty: Option<Type>,
+    inout_vars: HashSet<String>,
     /// Member declarations of nominal types (for associated types).
     type_decls: HashMap<StructId, assoc::TypeDecls>,
     /// Associated types bound by each conforming type.
@@ -1285,7 +1292,11 @@ impl Checker {
             (None, _) => Type::Void,
         };
         let defaults = f.params.iter().map(|p| p.default.clone()).collect();
-        Ok(FuncSig { name: f.name.clone(), labels, params, ret, owner, kind: f.kind, symbol, defaults })
+        if let Some(p) = f.params.iter().find(|p| p.inout && p.default.is_some()) {
+            return Err(Diagnostic::error(p.span, "cannot provide default value to inout parameter"));
+        }
+        let inouts = f.params.iter().map(|p| p.inout).collect();
+        Ok(FuncSig { name: f.name.clone(), labels, params, ret, owner, kind: f.kind, symbol, defaults, inouts })
     }
 
     fn declare(&mut self, name: &str, span: Span, ty: Type, mutable: bool) -> Result<String> {
@@ -1419,7 +1430,10 @@ impl Checker {
                     continue;
                 }
                 let hint = self.partial_type(&p.ty, &names, &bound).filter(|t| closures || !has_unknown(*t));
-                let mut probe = a.value.clone();
+                let mut probe = match &a.value.kind {
+                    ExprKind::InOut(inner) => (**inner).clone(),
+                    _ => a.value.clone(),
+                };
                 let saved_boxed = self.boxed.clone();
                 let t = self.expr(&mut probe, hint);
                 self.boxed = saved_boxed;
@@ -1884,7 +1898,10 @@ impl Checker {
             }
         }
         for (p, ty) in f.params.iter_mut().zip(&sig.params) {
-            p.name = self.declare(&p.name, p.span, *ty, false)?;
+            p.name = self.declare(&p.name, p.span, *ty, p.inout)?;
+            if p.inout {
+                self.inout_vars.insert(p.name.clone());
+            }
         }
         self.ret_ty = Some(if f.kind == FuncKind::Init { Type::Void } else { sig.ret });
         // A single-expression body returns its value implicitly.
@@ -2562,6 +2579,9 @@ impl Checker {
     fn expr(&mut self, e: &mut Expr, expected: Option<Type>) -> Result<Type> {
         self.name_type_exprs(e)?;
         let ty = match &mut e.kind {
+            ExprKind::InOut(_) => {
+                return Err(Diagnostic::error(e.span, "'&' may only be used to pass an argument to inout parameter"));
+            }
             ExprKind::TypeExpr(_) => unreachable!("named by name_type_exprs"),
             ExprKind::Int(v) => {
                 let t = match expected.map(|t| t.optional_inner().unwrap_or(t)) {
@@ -2614,7 +2634,7 @@ impl Checker {
             }
             ExprKind::Name(n) => match self.lookup(n) {
                 Some(Resolved::Var(info)) => {
-                    self.note_capture(n, &info);
+                    self.note_capture(n, &info, e.span)?;
                     *n = info.unique;
                     info.ty
                 }
@@ -2647,6 +2667,12 @@ impl Checker {
                         _ => None,
                     };
                     if let Some(sig) = pick {
+                        if sig.inouts.contains(&true) {
+                            return Err(Diagnostic::error(
+                                e.span,
+                                format!("functions with 'inout' parameters cannot be used as values yet ('{n}')"),
+                            ));
+                        }
                         let t = Type::func(sig.params.clone(), sig.ret);
                         e.kind = ExprKind::FuncRef(sig.symbol.clone());
                         e.ty = t;
@@ -3489,6 +3515,7 @@ impl Checker {
                         kind: FuncKind::Normal,
                         symbol: String::new(),
                         defaults: vec![None; r.params.len()],
+                        inouts: vec![false; r.params.len()],
                     };
                     self.check_args(args, &sig)?;
                     *target = CallTarget::Witness(slot);
@@ -4358,15 +4385,19 @@ impl Checker {
     }
 
     /// Records that the closures being checked capture variable `name`.
-    fn note_capture(&mut self, name: &str, info: &VarInfo) {
+    fn note_capture(&mut self, name: &str, info: &VarInfo, span: Span) -> Result<()> {
         if self.closures.is_empty() {
-            return;
+            return Ok(());
         }
         let Some(idx) =
             (1..self.scopes.len()).rev().find(|&i| self.scopes[i].get(name).is_some_and(|v| v.unique == info.unique))
         else {
-            return; // a global
+            return Ok(()); // a global
         };
+        if self.inout_vars.contains(&info.unique) && self.closures.iter().any(|c| c.base > idx) {
+            return Err(Diagnostic::error(span, format!("escaping closure captures 'inout' parameter '{name}'"))
+                .with_note("closures cannot capture 'inout' parameters yet; copy the value into a local first"));
+        }
         for c in self.closures.iter_mut().filter(|c| c.base > idx) {
             if !c.captures.iter().any(|x| x.name == info.unique) {
                 c.captures.push(Capture { name: info.unique.clone(), ty: info.ty, boxed: info.mutable });
@@ -4375,6 +4406,7 @@ impl Checker {
         if info.mutable && self.closures.iter().any(|c| c.base > idx) {
             self.boxed.insert(info.unique.clone());
         }
+        Ok(())
     }
 
     /// `{ (x: T) -> R in ... }`, typed from its annotations and context.
@@ -4552,10 +4584,59 @@ impl Checker {
     }
 
     fn check_args(&mut self, args: &mut [Arg], sig: &FuncSig) -> Result<()> {
-        for (a, want) in args.iter_mut().zip(&sig.params) {
+        // Two `inout` arguments may not overlap (Swift's exclusivity rule):
+        // distinct stored properties are fine, array elements are not.
+        let paths: Vec<(Vec<String>, Span)> = args
+            .iter()
+            .filter_map(|a| match &a.value.kind {
+                ExprKind::InOut(inner) => Some((access_path(inner), a.value.span)),
+                _ => None,
+            })
+            .collect();
+        for (i, (p, _)) in paths.iter().enumerate() {
+            for (q, span) in &paths[i + 1..] {
+                let n = p.len().min(q.len());
+                if n > 0 && p[..n] == q[..n] {
+                    return Err(Diagnostic::error(*span, format!("overlapping accesses to '{}'", p[0]))
+                        .with_note("pass a copy, or use a single inout argument"));
+                }
+            }
+        }
+        for (i, (a, want)) in args.iter_mut().zip(&sig.params).enumerate() {
+            let inout = sig.inouts.get(i).copied().unwrap_or(false);
+            if inout || matches!(a.value.kind, ExprKind::InOut(_)) {
+                self.inout_arg(a, *want, inout)?;
+                continue;
+            }
             self.expr(&mut a.value, Some(*want))?;
             self.convert(&mut a.value, *want).map_err(|d| d.with_note(format!("in call to '{}'", sig.display())))?;
         }
+        Ok(())
+    }
+
+    /// An argument for parameter type `want`: `&place` exactly when the
+    /// parameter is `inout`.
+    fn inout_arg(&mut self, a: &mut Arg, want: Type, inout: bool) -> Result<()> {
+        let ExprKind::InOut(inner) = &mut a.value.kind else {
+            return Err(Diagnostic::error(
+                a.value.span,
+                format!("passing value of type '{want}' to an inout parameter requires explicit '&'"),
+            ));
+        };
+        let t = self.expr(inner, Some(want))?;
+        if !inout {
+            return Err(Diagnostic::error(a.value.span, format!("'&' used with non-inout argument of type '{t}'")));
+        }
+        if t != want {
+            return Err(Diagnostic::error(
+                inner.span,
+                format!(
+                    "inout argument could be set to a value with a type other than '{t}'; use a value declared as type '{want}' instead"
+                ),
+            ));
+        }
+        self.check_assignable(inner, "pass immutable")?;
+        a.value.ty = t;
         Ok(())
     }
 
@@ -4988,6 +5069,22 @@ fn pattern_binds(p: &Pattern) -> bool {
 
 fn is_fatal_call(e: &Expr) -> bool {
     matches!(&e.kind, ExprKind::Call { target: CallTarget::Builtin(n), .. } if n == "fatalError")
+}
+
+/// The variable and stored-property path an `inout` argument accesses;
+/// a subscript ends the path (any two elements may overlap).
+fn access_path(e: &Expr) -> Vec<String> {
+    match &e.kind {
+        ExprKind::Name(n) => vec![n.clone()],
+        ExprKind::Paren(i) => access_path(i),
+        ExprKind::Member(b, f, _) => {
+            let mut p = access_path(b);
+            p.push(f.clone());
+            p
+        }
+        ExprKind::Subscript(b, _) | ExprKind::DictDefault(b, _, _) => access_path(b),
+        _ => vec![],
+    }
 }
 
 /// True if `f` returns `some P`.
