@@ -5,7 +5,7 @@
 //! microcontroller — can turn it into a native binary.
 
 use crate::ast::*;
-use crate::sema::{Checked, Description, FuncSig, OperatorSymbols, is_mutating_array_op, is_nil_lit};
+use crate::sema::{Checked, Description, FuncSig, OperatorSymbols, Witness, is_mutating_array_op, is_nil_lit};
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write;
 
@@ -144,6 +144,7 @@ pub fn generate(checked: &Checked, module: &str) -> String {
             Composite::Array(_) => Type::Array(id),
             Composite::Dict(..) => Type::Dict(id),
             Composite::Func(..) => Type::Func(id),
+            Composite::Existential(_) => Type::Existential(id),
         });
     }
     for t in &arrays {
@@ -419,7 +420,8 @@ pub fn generate(checked: &Checked, module: &str) -> String {
     }
     g.line("return 0;");
     g.out.push_str("}\n");
-    let closures = format!("{}\n{}", g.closure_decls, g.closure_defs);
+    let existentials = g.existential_tables();
+    let closures = format!("{}\n{existentials}\n{}", g.closure_decls, g.closure_defs);
     let mut unicode = String::new();
     if g.need_unicode || g.need_props {
         unicode.push_str(&crate::unicode::c_grapheme_runtime());
@@ -430,6 +432,11 @@ pub fn generate(checked: &Checked, module: &str) -> String {
     }
     g.out = g.out.replacen("/*TS_UNICODE*/\n", &unicode, 1);
     g.out.replace("/*TS_LITERALS*/\n", &g.lit_defs).replacen("/*TS_CLOSURES*/\n", &closures, 1)
+}
+
+/// The witness table of concrete type `t` for the existential `tid`.
+fn witness_table_name(tid: TyId, t: Type) -> String {
+    format!("ts_wt_{}_{}", tid.0, c_type(t))
 }
 
 /// Collects every function declared inside `b`, including nested ones.
@@ -484,6 +491,7 @@ fn concrete_composites() -> Vec<(TyId, Composite)> {
                 Composite::Array(_) => Type::Array(*id),
                 Composite::Dict(..) => Type::Dict(*id),
                 Composite::Func(..) => Type::Func(*id),
+                Composite::Existential(_) => Type::Existential(*id),
             };
             !t.mentions(Type::Unknown) && !t.mentions(Type::Nil)
         })
@@ -511,6 +519,7 @@ fn c_type(t: Type) -> String {
         Type::Array(id) => format!("TA_{}", id.0),
         Type::Dict(id) => format!("TM_{}", id.0),
         Type::Func(_) => "ts_fn".into(),
+        Type::Existential(_) => "ts_any".into(),
         Type::Nil | Type::Unknown => unreachable!("unchecked type reached the backend"),
     }
 }
@@ -528,6 +537,7 @@ fn print_call(t: Type, nested: bool, v: &str) -> String {
         Type::String | Type::Character if nested => format!("ts_print_quoted({v})"),
         Type::String | Type::Character => format!("ts_print_str({v})"),
         Type::Func(_) => format!("((void)({v}), ts_print_cstr(\"(Function)\"))"),
+        Type::Existential(_) => format!("ts_any_print({v}, {nested})"),
         Type::Struct(_)
         | Type::Enum(_)
         | Type::Class(_)
@@ -772,6 +782,82 @@ impl<'a> Gen<'a> {
         n
     }
 
+    /// Witness table layouts for every `any P` type, then each concrete
+    /// type's table: thunks that unbox the value and call its members.
+    fn existential_tables(&mut self) -> String {
+        let mut out = String::new();
+        let mut tids: Vec<&TyId> = self.checked.existentials.keys().collect();
+        tids.sort_by_key(|t| t.0);
+        for tid in tids {
+            let mut fields = String::new();
+            for (i, r) in self.checked.existentials[tid].iter().enumerate() {
+                let mut ps = vec!["ts_obj *".to_string()];
+                ps.extend(r.params.iter().map(|p| c_type(*p)));
+                writeln!(fields, "    {} (*m{i})({});", c_type(r.ret), ps.join(", ")).unwrap();
+            }
+            writeln!(out, "typedef struct TW_{} {{\n    ts_wt_head h;\n{fields}}} TW_{};", tid.0, tid.0).unwrap();
+        }
+        let mut tables: Vec<(&(StructId, TyId), &Vec<Witness>)> = self.checked.witnesses.iter().collect();
+        tables.sort_by_key(|((id, tid), _)| (tid.0, id.0));
+        for ((id, tid), witnesses) in tables {
+            let info = &self.checked.structs[id.0 as usize];
+            let t = if info.is_enum {
+                Type::Enum(*id)
+            } else if info.is_class {
+                Type::Class(*id)
+            } else {
+                Type::Struct(*id)
+            };
+            let name = witness_table_name(*tid, t);
+            // The concrete value inside the box.
+            let val =
+                if info.is_class { format!("(({})b)", c_type(t)) } else { format!("(({} *)b)->v", self.box_type(t)) };
+            let mut entries = vec![format!("{{ {}, {}, {name}_print }}", id.0, info.is_class)];
+            writeln!(
+                out,
+                "static void {name}_print(ts_obj *b, bool nested) {{ if (nested) {}; else {}; }}",
+                print_call(t, true, &val),
+                print_call(t, false, &val)
+            )
+            .unwrap();
+            for (i, (w, r)) in witnesses.iter().zip(&self.checked.existentials[tid]).enumerate() {
+                let mut ps = vec!["ts_obj *b".to_string()];
+                let mut args = Vec::new();
+                for (k, p) in r.params.iter().enumerate() {
+                    ps.push(format!("{} a{k}", c_type(*p)));
+                    args.push(format!("a{k}"));
+                }
+                let call = match w {
+                    Witness::Field(f) => {
+                        let acc = if info.is_class { "->" } else { "." };
+                        self.retain_e(r.ret, &format!("{val}{acc}{}", field(f)))
+                    }
+                    Witness::Method(sym) => {
+                        let owner = self.checked.funcs[sym].owner.map(|o| o.0).unwrap_or(*id);
+                        let (fname, recv) = if info.is_class {
+                            let f = if self.checked.overrides.contains_key(sym) {
+                                format!("d_{}", func(sym))
+                            } else {
+                                func(sym)
+                            };
+                            (f, format!("({})b", struct_c_name(owner)))
+                        } else {
+                            (func(sym), val.clone())
+                        };
+                        let mut all = vec![recv];
+                        all.extend(args);
+                        format!("{fname}({})", all.join(", "))
+                    }
+                };
+                let body = if r.ret == Type::Void { format!("{call};") } else { format!("return {call};") };
+                writeln!(out, "static {} {name}_m{i}({}) {{ {body} }}", c_type(r.ret), ps.join(", ")).unwrap();
+                entries.push(format!("{name}_m{i}"));
+            }
+            writeln!(out, "static const TW_{} {name} = {{ {} }};\n", tid.0, entries.join(", ")).unwrap();
+        }
+        out
+    }
+
     /// A function with a closure's calling convention that calls `symbol`.
     fn thunk(&mut self, symbol: &str) -> String {
         let name = mangle("t_", symbol);
@@ -972,7 +1058,13 @@ impl<'a> Gen<'a> {
     /// True if values of `t` hold references that need counting.
     fn managed(&self, t: Type) -> bool {
         match t {
-            Type::String | Type::Character | Type::Array(_) | Type::Dict(_) | Type::Class(_) | Type::Func(_) => true,
+            Type::String
+            | Type::Character
+            | Type::Array(_)
+            | Type::Dict(_)
+            | Type::Class(_)
+            | Type::Func(_)
+            | Type::Existential(_) => true,
             Type::Struct(id) => self.checked.structs[id.0 as usize].fields.iter().any(|f| self.managed(f.ty)),
             Type::Enum(id) => {
                 self.checked.structs[id.0 as usize].cases.iter().any(|c| c.payload.iter().any(|p| self.managed(p.1)))
@@ -1944,6 +2036,22 @@ impl<'a> Gen<'a> {
                 let thunk = self.thunk(symbol);
                 format!("((ts_fn){{ (void *){thunk}, NULL }})")
             }
+            ExprKind::Erase(inner) => {
+                let v = self.expr(inner);
+                let Type::Existential(tid) = e.ty else { unreachable!() };
+                let wt = format!("&{}", witness_table_name(tid, inner.ty));
+                let bx = if matches!(inner.ty, Type::Class(_)) {
+                    format!("(ts_obj *){}", self.retain_e(inner.ty, &v))
+                } else {
+                    let tb = self.box_type(inner.ty);
+                    let bx = self.fresh();
+                    let rv = self.retain_e(inner.ty, &v);
+                    self.line(&format!("{tb} *{bx} = ts_alloc(sizeof({tb}), ts_boxdestroy_{tb});"));
+                    self.line(&format!("{bx}->v = {rv};"));
+                    format!("(ts_obj *){bx}")
+                };
+                self.owned(e.ty, &format!("((ts_any){{ {bx}, {wt} }})"))
+            }
             ExprKind::Upcast(inner) => {
                 let v = self.expr(inner);
                 match e.ty.optional_inner() {
@@ -1951,6 +2059,32 @@ impl<'a> Gen<'a> {
                     Some(t) => {
                         let o = self.hoist(inner.ty, v);
                         format!("(({}){{ .has = {o}.has, .val = ({}){o}.val }})", c_type(e.ty), c_type(t))
+                    }
+                }
+            }
+            ExprKind::Cast { value, kind, target, .. } if matches!(value.ty, Type::Existential(_)) => {
+                let v = self.expr(value);
+                let v = self.hoist(value.ty, v);
+                let (Type::Struct(to) | Type::Enum(to) | Type::Class(to)) = *target else { unreachable!() };
+                let tc = c_type(*target);
+                // A class instance is its own box; values sit in a box type.
+                let (test, val) = if matches!(target, Type::Class(_)) {
+                    let test = format!("(((const ts_wt_head *){v}.wt)->is_class && ts_is_a({v}.box, {}))", to.0);
+                    (test, format!("(({tc}){v}.box)"))
+                } else {
+                    let tb = self.box_type(*target);
+                    (format!("(((const ts_wt_head *){v}.wt)->tid == {})", to.0), format!("(({tb} *){v}.box)->v"))
+                };
+                match kind {
+                    CastKind::Is => test,
+                    CastKind::AsOptional => {
+                        let o = c_type(e.ty);
+                        format!("({test} ? ({o}){{ .has = true, .val = {val} }} : ({o}){{ 0 }})")
+                    }
+                    _ => {
+                        let msg = c_string(&format!("Could not cast value of type '{}' to '{}'", value.ty, target));
+                        self.line(&format!("if (!{test}) ts_fatal({msg});"));
+                        val
                     }
                 }
             }
@@ -1998,7 +2132,7 @@ impl<'a> Gen<'a> {
     /// Emits `ts_retain_T`, `ts_release_T` and `ts_autorelease_T` for a
     /// managed composite type.
     fn arc_helpers(&mut self, t: Type) {
-        if !self.managed(t) || is_ref(t) || matches!(t, Type::Func(_)) {
+        if !self.managed(t) || is_ref(t) || matches!(t, Type::Func(_) | Type::Existential(_)) {
             return;
         }
         let name = c_type(t);
@@ -2160,6 +2294,15 @@ impl<'a> Gen<'a> {
                     vals.join(", ")
                 )
             }
+            CallTarget::Witness(slot) => {
+                let Callee::Method(recv, _, _) = callee else { unreachable!() };
+                let Type::Existential(tid) = recv.ty else { unreachable!() };
+                let r = self.expr(recv);
+                let r = self.hoist(recv.ty, r);
+                let mut vals = vec![format!("{r}.box")];
+                vals.extend(self.args(args));
+                format!("((const TW_{} *){r}.wt)->m{slot}({})", tid.0, vals.join(", "))
+            }
             CallTarget::Closure => {
                 let Callee::Value(f) = callee else { unreachable!() };
                 let fv = self.expr(f);
@@ -2223,7 +2366,11 @@ impl<'a> Gen<'a> {
             s
         } else if matches!(
             target,
-            CallTarget::Func(_) | CallTarget::Method { .. } | CallTarget::Super(_) | CallTarget::Closure
+            CallTarget::Func(_)
+                | CallTarget::Method { .. }
+                | CallTarget::Super(_)
+                | CallTarget::Closure
+                | CallTarget::Witness(_)
         ) {
             // Functions return owned (+1) values; the pool takes them over.
             let s = self.autorelease_e(e.ty, &s);
@@ -3184,6 +3331,7 @@ fn contains_call(e: &Expr) -> bool {
         // Creating a capturing closure allocates its environment first.
         ExprKind::Closure(c) => !c.captures.is_empty(),
         ExprKind::Upcast(i) => e.ty.optional_inner().is_some() || contains_call(i),
+        ExprKind::Erase(_) => true,
         ExprKind::Paren(i) | ExprKind::Unary(_, i) | ExprKind::Member(i, _, _) => contains_call(i),
         ExprKind::Binary(op, l, r) => {
             (*op == BinOp::Add && (l.ty == Type::String || l.ty.array_elem().is_some()))
@@ -3528,6 +3676,22 @@ static void *ts_autorelease(void *p);
 static inline ts_fn ts_retain_ts_fn(ts_fn f) { ts_retain(f.env); return f; }
 static inline void ts_release_ts_fn(ts_fn f) { ts_release(f.env); }
 static inline ts_fn ts_autorelease_ts_fn(ts_fn f) { ts_autorelease(f.env); return f; }
+
+/* An `any P` value: a counted box (or class instance) plus a witness
+   table, which starts with the concrete type's id and print function. */
+typedef struct ts_any {
+    ts_obj *box;
+    const void *wt;
+} ts_any;
+typedef struct ts_wt_head {
+    int64_t tid;
+    bool is_class;
+    void (*print)(ts_obj *, bool);
+} ts_wt_head;
+static inline ts_any ts_retain_ts_any(ts_any a) { ts_retain(a.box); return a; }
+static inline void ts_release_ts_any(ts_any a) { ts_release(a.box); }
+static inline ts_any ts_autorelease_ts_any(ts_any a) { ts_autorelease(a.box); return a; }
+static void ts_any_print(ts_any a, bool nested) { ((const ts_wt_head *)a.wt)->print(a.box, nested); }
 
 static void *ts_autorelease(void *p) {
     if (!p || ((ts_obj *)p)->rc < 0) return p;

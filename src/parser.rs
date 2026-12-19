@@ -203,6 +203,14 @@ impl Parser {
                 let end = self.expect(&Tok::RBracket, "to end array type")?;
                 TypeRef { kind: TypeRefKind::Array(Box::new(elem)), span: start.to(end) }
             }
+        } else if matches!(self.peek(), Tok::Ident(n) if n == "any")
+            && matches!(self.peek_at(1), Tok::Ident(_))
+            && !self.toks[self.pos + 1].newline_before
+        {
+            self.bump();
+            let protos = self.protocol_list()?;
+            let end = protos.last().unwrap().1;
+            TypeRef { kind: TypeRefKind::Existential(protos), span: start.to(end) }
         } else if matches!(self.peek(), Tok::Ident(n) if n == "some")
             && matches!(self.peek_at(1), Tok::Ident(_))
             && !self.toks[self.pos + 1].newline_before
