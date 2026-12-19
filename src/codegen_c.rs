@@ -45,6 +45,21 @@ pub fn generate(checked: &Checked, module: &str) -> String {
         .unwrap();
     }
 
+    // Class names and superclasses, indexed by an object's `cid`.
+    if checked.structs.iter().any(|s| s.is_class) {
+        let names: Vec<String> = checked.structs.iter().map(|s| c_string(&format!("{module}.{}", s.name))).collect();
+        let parents: Vec<String> =
+            checked.structs.iter().map(|s| s.superclass.map_or("-1".to_string(), |p| p.0.to_string())).collect();
+        writeln!(
+            g.out,
+            "static const char *const ts_class_names[] = {{ {} }};\nstatic const int64_t ts_class_parent[] = {{ {} }};",
+            names.join(", "),
+            parents.join(", ")
+        )
+        .unwrap();
+        g.out.push_str(CLASS_RUNTIME);
+    }
+
     // Arrays are pointers to runtime buffers, so they can be declared up
     // front; their helper functions come after all other types.
     let arrays: Vec<Type> = composites()
@@ -161,9 +176,14 @@ pub fn generate(checked: &Checked, module: &str) -> String {
         })
         .collect();
     for f in &funcs {
-        let proto = g.proto(f, &checked.funcs[&f.symbol]);
+        let sig = &checked.funcs[&f.symbol];
+        let proto = g.proto(f, sig);
         writeln!(g.out, "{proto};").unwrap();
+        if let Some(p) = g.class_init_proto(f, sig) {
+            writeln!(g.out, "{p};").unwrap();
+        }
     }
+    g.dispatchers();
     for st in &statics {
         g.statics.insert(st.unique.clone());
         writeln!(g.out, "static {} *{}(void);", c_type(st.resolved), static_accessor(&st.unique)).unwrap();
@@ -183,10 +203,15 @@ pub fn generate(checked: &Checked, module: &str) -> String {
             "    ts_weak_clear((ts_cls *)o);
 ",
         );
-        let deinit =
-            checked.funcs.values().find(|f| f.kind == FuncKind::Deinit && f.owner.is_some_and(|o| o.0.0 == i as u32));
-        if let Some(d) = deinit {
-            writeln!(g.out, "    {}(v_self);", func(&d.symbol)).unwrap();
+        // Each `deinit` runs, from the class up to its root superclass.
+        let mut c = Some(StructId(i as u32));
+        while let Some(cid) = c {
+            let deinit =
+                checked.funcs.values().find(|f| f.kind == FuncKind::Deinit && f.owner.is_some_and(|o| o.0 == cid));
+            if let Some(d) = deinit {
+                writeln!(g.out, "    {}(({})v_self);", func(&d.symbol), struct_c_name(cid)).unwrap();
+            }
+            c = checked.structs[cid.0 as usize].superclass;
         }
         for f in &info.fields {
             let acc = format!("v_self->{}", field(&f.name));
@@ -231,7 +256,23 @@ pub fn generate(checked: &Checked, module: &str) -> String {
 
     for f in &funcs {
         let sig = &checked.funcs[&f.symbol];
-        let proto = g.proto(f, sig);
+        let mut proto = g.proto(f, sig);
+        if let Some(body_proto) = g.class_init_proto(f, sig) {
+            // `T(args)` allocates the object, then runs the initializer body,
+            // which `super.init` reuses for a subclass object.
+            let Type::Class(id) = sig.ret else { unreachable!() };
+            let n = struct_c_name(id);
+            let args: Vec<String> = f.params.iter().map(|p| var(&p.name)).collect();
+            writeln!(
+                g.out,
+                "{proto} {{\n    {n} v_self = ts_alloc(sizeof(struct {n}_obj), ts_destroy_{n});\n    memset((char *)v_self + sizeof(ts_obj), 0, sizeof(*v_self) - sizeof(ts_obj));\n    v_self->cid = {};\n    return {}__i({});\n}}\n",
+                id.0,
+                func(&sig.symbol),
+                std::iter::once("v_self".to_string()).chain(args).collect::<Vec<_>>().join(", ")
+            )
+            .unwrap();
+            proto = body_proto;
+        }
         writeln!(g.out, "{proto} {{").unwrap();
         g.indent = 1;
         g.in_mutating = sig.owner.is_some_and(|(_, m)| m);
@@ -240,12 +281,11 @@ pub fn generate(checked: &Checked, module: &str) -> String {
         if g.in_init
             && let Type::Class(id) = sig.ret
         {
-            // A new object, with the stored property defaults (or zeroes).
-            let n = struct_c_name(id);
-            g.line(&format!("{n} v_self = ts_alloc(sizeof(struct {n}_obj), ts_destroy_{n});"));
-            g.line("memset((char *)v_self + sizeof(ts_obj), 0, sizeof(*v_self) - sizeof(ts_obj));");
+            // The class's own stored property defaults; the superclass
+            // initializer sets the inherited ones.
             let defaults = g.struct_defaults(id);
-            let fields = checked.structs[id.0 as usize].fields.clone();
+            let info = &checked.structs[id.0 as usize];
+            let fields = info.fields[info.own_start..].to_vec();
             for (fi, d) in fields.iter().zip(defaults) {
                 if let Some(d) = d {
                     let v = g.expr(d);
@@ -567,6 +607,56 @@ impl<'a> Gen<'a> {
         }
         let ps = if ps.is_empty() { "void".to_string() } else { ps.join(", ") };
         format!("static {} {}({})", c_type(sig.ret), func(&sig.symbol), ps)
+    }
+
+    /// For a class initializer: the prototype of its body, which takes the
+    /// (already allocated) object.
+    fn class_init_proto(&self, f: &FuncDecl, sig: &FuncSig) -> Option<String> {
+        let Type::Class(id) = sig.ret else { return None };
+        if f.kind != FuncKind::Init {
+            return None;
+        }
+        let n = struct_c_name(id);
+        let mut ps = vec![format!("{n} v_self")];
+        for (p, t) in f.params.iter().zip(&sig.params) {
+            ps.push(format!("{} {}", c_type(*t), var(&p.name)));
+        }
+        Some(format!("static {n} {}__i({})", func(&sig.symbol), ps.join(", ")))
+    }
+
+    /// One function per overridden method that calls the implementation
+    /// for the object's class.
+    fn dispatchers(&mut self) {
+        let mut syms: Vec<&String> = self.checked.overrides.keys().collect();
+        syms.sort();
+        for sym in syms {
+            let sig = &self.checked.funcs[sym];
+            let (owner, mutating) = sig.owner.unwrap();
+            let n = struct_c_name(owner);
+            let star = if mutating { " *" } else { " " };
+            let mut ps = vec![format!("{n}{star}v_self")];
+            let mut args = Vec::new();
+            for (i, t) in sig.params.iter().enumerate() {
+                ps.push(format!("{} a{i}", c_type(*t)));
+                args.push(format!("a{i}"));
+            }
+            let obj = if mutating { "*v_self" } else { "v_self" };
+            let ret = if sig.ret == Type::Void { "" } else { "return " };
+            writeln!(self.out, "static {} d_{}({}) {{", c_type(sig.ret), func(sym), ps.join(", ")).unwrap();
+            writeln!(self.out, "    switch (((ts_cls *){obj})->cid) {{").unwrap();
+            for (cid, imp) in &self.checked.overrides[sym] {
+                let isig = &self.checked.funcs[imp];
+                let ic = struct_c_name(isig.owner.unwrap().0);
+                let mut all = vec![format!("({ic}{star})v_self")];
+                all.extend(args.iter().cloned());
+                let call = format!("{}({})", func(imp), all.join(", "));
+                let tail = if sig.ret == Type::Void { format!("{call}; return;") } else { format!("return {call};") };
+                writeln!(self.out, "    case {}: {tail}", cid.0).unwrap();
+            }
+            let mut all = vec!["v_self".to_string()];
+            all.extend(args);
+            writeln!(self.out, "    default: {ret}{}({});\n    }}\n}}\n", func(sym), all.join(", ")).unwrap();
+        }
     }
 
     /// Top-level statements: global variable declarations become assignments.
@@ -1457,9 +1547,53 @@ impl<'a> Gen<'a> {
                     return format!("({not}({v}).has)");
                 }
                 let lv = self.expr(l);
+                if matches!(op, BinOp::Identical | BinOp::NotIdentical) && l.ty.optional_inner().is_some() {
+                    // Optional references: nil is the null pointer.
+                    let lt = self.hoist(l.ty, lv);
+                    let rv = self.expr(r);
+                    let rt = self.hoist(r.ty, rv);
+                    let eq = if *op == BinOp::Identical { "==" } else { "!=" };
+                    return format!("(({lt}.has ? (void *){lt}.val : NULL) {eq} ({rt}.has ? (void *){rt}.val : NULL))");
+                }
                 let lv = if contains_call(r) { self.hoist(l.ty, lv) } else { lv };
                 let rv = self.expr(r);
                 binary_c(*op, l.ty, r.ty, &lv, &rv)
+            }
+            ExprKind::Upcast(inner) => {
+                let v = self.expr(inner);
+                match e.ty.optional_inner() {
+                    None => format!("(({}){v})", c_type(e.ty)),
+                    Some(t) => {
+                        let o = self.hoist(inner.ty, v);
+                        format!("(({}){{ .has = {o}.has, .val = ({}){o}.val }})", c_type(e.ty), c_type(t))
+                    }
+                }
+            }
+            ExprKind::Cast { value, kind, target, .. } => {
+                let Type::Class(to) = *target else { unreachable!() };
+                let v = self.expr(value);
+                let v = self.hoist(value.ty, v);
+                let optional = value.ty.optional_inner().is_some();
+                let (has, obj) = if optional { (format!("{v}.has"), format!("{v}.val")) } else { ("true".into(), v) };
+                let tc = c_type(*target);
+                match kind {
+                    CastKind::Is => format!("({has} && ts_is_a({obj}, {}))", to.0),
+                    CastKind::AsOptional => {
+                        let o = c_type(e.ty);
+                        format!(
+                            "(({has} && ts_is_a({obj}, {})) ? ({o}){{ .has = true, .val = ({tc}){obj} }} : ({o}){{ 0 }})",
+                            to.0
+                        )
+                    }
+                    _ => {
+                        if optional {
+                            self.line(&format!(
+                                "if (!{has}) ts_fatal(\"Unexpectedly found nil while unwrapping an Optional value\");"
+                            ));
+                        }
+                        format!("(({tc})ts_cast({obj}, {}))", to.0)
+                    }
+                }
             }
             ExprKind::Call { callee, args, target } => self.call(e, callee, args, target),
         }
@@ -1619,15 +1753,44 @@ impl<'a> Gen<'a> {
                     vals.join(", ")
                 )
             }
+            CallTarget::Super(symbol) => {
+                // A direct (not dynamically dispatched) call on `self`.
+                let sig = &self.checked.funcs[symbol];
+                let owner = struct_c_name(sig.owner.unwrap().0);
+                let me = if self.in_mutating { "(*v_self)" } else { "v_self" };
+                let mut all = vec![format!("({owner}){me}")];
+                all.extend(self.args(args));
+                if sig.kind == FuncKind::Init {
+                    format!("(void){}__i({})", func(symbol), all.join(", "))
+                } else {
+                    format!("{}({})", func(symbol), all.join(", "))
+                }
+            }
             CallTarget::Method { symbol, mutating } => {
                 let Callee::Method(recv, _, _) = callee else { unreachable!() };
+                // A class method may be overridden: call its dispatcher, with
+                // the receiver viewed as the class that declares the method.
+                let (fname, cast) = match self.checked.funcs[symbol].owner {
+                    Some((o, _)) if self.checked.structs[o.0 as usize].is_class => {
+                        let name = if self.checked.overrides.contains_key(symbol) {
+                            format!("d_{}", func(symbol))
+                        } else {
+                            func(symbol)
+                        };
+                        let cast =
+                            if recv.ty == Type::Class(o) { String::new() } else { format!("({})", struct_c_name(o)) };
+                        (name, cast)
+                    }
+                    _ => (func(symbol), String::new()),
+                };
                 if *mutating {
                     // Arguments first, then the in-place access to the receiver.
                     let vals = self.args(args);
                     let r = self.place(recv);
-                    let mut all = vec![format!("&{r}")];
+                    let cast = if cast.is_empty() { cast } else { format!("{}*)", &cast[..cast.len() - 1]) };
+                    let mut all = vec![format!("{cast}&{r}")];
                     all.extend(vals);
-                    let s = format!("{}({})", func(symbol), all.join(", "));
+                    let s = format!("{fname}({})", all.join(", "));
                     return if e.ty == Type::Void {
                         s
                     } else {
@@ -1637,14 +1800,14 @@ impl<'a> Gen<'a> {
                 }
                 let r = self.expr(recv);
                 let r = if contains_call(recv) && contains_call_any(args) { self.hoist(recv.ty, r) } else { r };
-                let mut vals = vec![r];
+                let mut vals = vec![format!("{cast}{r}")];
                 vals.extend(self.args(args));
-                format!("{}({})", func(symbol), vals.join(", "))
+                format!("{fname}({})", vals.join(", "))
             }
         };
         if e.ty == Type::Void {
             s
-        } else if matches!(target, CallTarget::Func(_) | CallTarget::Method { .. }) {
+        } else if matches!(target, CallTarget::Func(_) | CallTarget::Method { .. } | CallTarget::Super(_)) {
             // Functions return owned (+1) values; the pool takes them over.
             let s = self.autorelease_e(e.ty, &s);
             self.hoist(e.ty, s)
@@ -1965,7 +2128,7 @@ impl<'a> Gen<'a> {
         let module = self.module.clone();
         match t {
             Type::Struct(id) => self.struct_def(id, &module),
-            Type::Class(id) => self.class_def(id, &module),
+            Type::Class(id) => self.class_def(id),
             Type::Enum(id) => self.enum_def(id, &module),
             Type::Optional(_) => self.optional_def(t),
             Type::Tuple(_) => self.tuple_def(t),
@@ -2005,21 +2168,20 @@ impl<'a> Gen<'a> {
         self.out.push_str(&out);
     }
 
-    fn class_def(&mut self, id: StructId, module: &str) {
+    fn class_def(&mut self, id: StructId) {
         let info = &self.checked.structs[id.0 as usize];
         let name = struct_c_name(id);
         let mut out = String::new();
-        writeln!(out, "struct {name}_obj {{\n    ts_obj h;\n    ts_wbox *wbox;").unwrap();
+        writeln!(out, "struct {name}_obj {{\n    ts_obj h;\n    ts_wbox *wbox;\n    int64_t cid;").unwrap();
         for f in &info.fields {
             let ct = if f.ownership == Ownership::Weak { "ts_wbox *".to_string() } else { c_type(f.ty) + " " };
             writeln!(out, "    {ct}{};", field(&f.name)).unwrap();
         }
         out.push_str("};\n\n");
-        // Swift prints an object as its module-qualified class name.
+        // Swift prints an object as the module-qualified name of its class.
         writeln!(
             out,
-            "static void ts_print_{name}({name} v, bool qualified) {{\n    (void)v;\n    (void)qualified;\n    ts_print_cstr({});\n}}\n",
-            c_string(&format!("{module}.{}", info.name))
+            "static void ts_print_{name}({name} v, bool qualified) {{\n    (void)qualified;\n    ts_print_cstr(ts_class_names[v->cid]);\n}}\n"
         )
         .unwrap();
         self.out.push_str(&out);
@@ -2364,6 +2526,8 @@ fn contains_call(e: &Expr) -> bool {
         ExprKind::Ternary(c, a, b) => contains_call(c) || contains_call(a) || contains_call(b),
         ExprKind::Tuple(elems) => elems.iter().any(|(_, x)| contains_call(x)),
         ExprKind::TupleField(i, _) | ExprKind::InjectOptional(i) | ExprKind::RawValue(i) => contains_call(i),
+        ExprKind::Cast { .. } => true,
+        ExprKind::Upcast(i) => e.ty.optional_inner().is_some() || contains_call(i),
         ExprKind::Paren(i) | ExprKind::Unary(_, i) | ExprKind::Member(i, _, _) => contains_call(i),
         ExprKind::Binary(op, l, r) => {
             (*op == BinOp::Add && (l.ty == Type::String || l.ty.array_elem().is_some()))
@@ -2445,6 +2609,26 @@ fn binary_c(op: BinOp, operand_ty: Type, rhs_ty: Type, l: &str, r: &str) -> Stri
         _ => format!("({l} {} {r})", op.symbol()),
     }
 }
+
+const CLASS_RUNTIME: &str = r#"static bool ts_is_a(const void *o, int64_t cid) {
+    for (int64_t c = ((const ts_cls *)o)->cid; c >= 0; c = ts_class_parent[c]) {
+        if (c == cid) return true;
+    }
+    return false;
+}
+
+__attribute__((noreturn, cold)) static void ts_cast_fail(const void *o, int64_t cid) {
+    fflush(stdout);
+    fprintf(stderr, "Fatal error: Could not cast value of type '%s' to '%s'\n",
+            ts_class_names[((const ts_cls *)o)->cid], ts_class_names[cid]);
+    abort();
+}
+
+static inline void *ts_cast(void *o, int64_t cid) {
+    if (!ts_is_a(o, cid)) ts_cast_fail(o, cid);
+    return o;
+}
+"#;
 
 const RUNTIME: &str = r#"/* Generated by tinyswift. Do not edit. */
 #include <stdbool.h>
@@ -2613,6 +2797,7 @@ typedef struct ts_wbox {
 typedef struct ts_cls {
     ts_obj h;
     ts_wbox *wbox;
+    int64_t cid; /* the object's dynamic class */
 } ts_cls;
 
 static inline void *ts_weak_get(const ts_wbox *b) { return b ? b->target : NULL; }

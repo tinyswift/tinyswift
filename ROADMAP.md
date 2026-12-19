@@ -145,7 +145,11 @@ Status: ✅ done · 🚧 in progress · ⏳ planned
   zeroing `weak var` properties (through a per-object side box), `unowned`
   properties, a synthesized `init()` when every property has a default, and
   `var x: T?` properties that start as `nil` (in structs too).
-* Single inheritance with `override` and dynamic dispatch.
+* ✅ Single inheritance: `override` (checked like Swift), dynamic dispatch
+  through per-method dispatch functions that switch on the object's class,
+  `super.method()`/`super.init(...)`/`super.property`, inherited initializers,
+  deinit chains from subclass to root, implicit upcasts (also `T?` and in
+  `===`), and `is`/`as`/`as?`/`as!` casts that check the runtime class.
 * Allocation-free mode (`--no-alloc`) that rejects heap-allocating constructs,
   for embedded targets.
 

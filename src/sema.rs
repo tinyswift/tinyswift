@@ -63,6 +63,11 @@ pub struct StructInfo {
     pub fields: Vec<FieldInfo>,
     pub cases: Vec<CaseInfo>,
     pub raw_type: Option<Type>,
+    /// For a subclass: its direct superclass.
+    pub superclass: Option<StructId>,
+    /// Inherited stored properties come first in `fields`; the class's own
+    /// start at this index.
+    pub own_start: usize,
 }
 
 impl StructInfo {
@@ -90,6 +95,10 @@ pub struct Checked {
     pub struct_order: Vec<StructId>,
     /// Global variables (top-level `let`/`var`), by unique name.
     pub globals: Vec<(String, Type)>,
+    /// Dynamic dispatch: for each class method symbol that some subclass
+    /// overrides, the subclasses whose implementation differs and that
+    /// implementation's symbol.
+    pub overrides: HashMap<String, Vec<(StructId, String)>>,
 }
 
 type FuncKey = (String, Vec<Option<String>>);
@@ -134,6 +143,8 @@ pub fn check(mut program: Program) -> Result<Checked> {
             fields: Vec::new(),
             cases: Vec::new(),
             raw_type: None,
+            superclass: None,
+            own_start: 0,
         });
     }
     STRUCT_NAMES.with(|n| *n.borrow_mut() = cx.structs.iter().map(|s| s.name.clone()).collect());
@@ -148,6 +159,54 @@ pub fn check(mut program: Program) -> Result<Checked> {
             cx.aliases.insert(name.clone(), t);
         }
     }
+
+    // Pass 1a'': superclasses, and the classes in parent-first order.
+    let mut item_of: HashMap<StructId, usize> = HashMap::new();
+    for (i, item) in program.items.iter().enumerate() {
+        match item {
+            Item::Struct(s) => item_of.insert(cx.struct_ids[&s.name], i),
+            Item::Enum(e) => item_of.insert(cx.struct_ids[&e.name], i),
+            _ => None,
+        };
+    }
+    for item in &program.items {
+        if let Item::Struct(s) = item
+            && let Some((sup, sspan)) = &s.superclass
+        {
+            let id = cx.struct_ids[&s.name];
+            let pid = match cx.struct_ids.get(sup) {
+                Some(&pid) if cx.struct_info(pid).is_class => pid,
+                Some(_) => {
+                    return Err(Diagnostic::error(*sspan, format!("inheritance from non-class type '{sup}'"))
+                        .with_note("structs and enums cannot be inherited from; protocols arrive in milestone 3"));
+                }
+                None if is_builtin_type(sup) || cx.aliases.contains_key(sup) => {
+                    return Err(Diagnostic::error(*sspan, format!("inheritance from non-class type '{sup}'")));
+                }
+                None => return Err(Diagnostic::error(*sspan, format!("cannot find type '{sup}' in scope"))),
+            };
+            cx.structs[id.0 as usize].superclass = Some(pid);
+        }
+    }
+    let mut class_order: Vec<(usize, StructId)> = Vec::new();
+    for i in 0..cx.structs.len() {
+        if !cx.structs[i].is_class {
+            continue;
+        }
+        let mut depth = 0;
+        let mut c = cx.structs[i].superclass;
+        while let Some(p) = c {
+            depth += 1;
+            if p.0 as usize == i || depth > cx.structs.len() {
+                let Item::Struct(s) = &program.items[item_of[&StructId(i as u32)]] else { unreachable!() };
+                return Err(Diagnostic::error(s.name_span, format!("'{}' inherits from itself", s.name)));
+            }
+            c = cx.structs[p.0 as usize].superclass;
+        }
+        class_order.push((depth, StructId(i as u32)));
+    }
+    class_order.sort_by_key(|(d, id)| (*d, id.0));
+    let class_order: Vec<StructId> = class_order.into_iter().map(|(_, id)| id).collect();
 
     // Pass 1b: annotated field types.
     for item in &mut program.items {
@@ -197,30 +256,54 @@ pub fn check(mut program: Program) -> Result<Checked> {
     }
 
     // Pass 1b'': a class without an initializer gets `init()` if every
-    // stored property has a default value.
-    for item in &mut program.items {
-        if let Item::Struct(s) = item
-            && s.is_class
-            && !s.methods.iter().any(|m| m.kind == FuncKind::Init)
-        {
-            if let Some(f) = s.fields.iter().find(|f| f.default.is_none() && f.ownership != Ownership::Weak) {
-                return Err(Diagnostic::error(s.name_span, format!("class '{}' has no initializers", s.name))
-                    .with_note(format!(
-                        "stored property '{}' has no default value; add one or write an 'init'",
-                        f.name
-                    )));
+    // stored property has a default value; a subclass instead inherits its
+    // superclass's initializers.
+    for &id in &class_order {
+        let parent_inits: Vec<FuncDecl> = match cx.struct_info(id).superclass {
+            Some(pid) => {
+                let Item::Struct(p) = &program.items[item_of[&pid]] else { unreachable!() };
+                p.methods.iter().filter(|m| m.kind == FuncKind::Init).cloned().collect()
             }
-            s.methods.push(FuncDecl {
-                mutating: false,
-                kind: FuncKind::Init,
-                symbol: String::new(),
-                name: "init".into(),
-                name_span: s.name_span,
-                params: Vec::new(),
-                ret: None,
-                body: Block::default(),
-                span: s.name_span,
-            });
+            None => Vec::new(),
+        };
+        let Item::Struct(s) = &mut program.items[item_of[&id]] else { unreachable!() };
+        if s.methods.iter().any(|m| m.kind == FuncKind::Init) {
+            continue;
+        }
+        if let Some(f) = s.fields.iter().find(|f| f.default.is_none() && f.ownership != Ownership::Weak) {
+            return Err(Diagnostic::error(s.name_span, format!("class '{}' has no initializers", s.name))
+                .with_note(format!("stored property '{}' has no default value; add one or write an 'init'", f.name)));
+        }
+        let span = s.name_span;
+        let synthesized = |params: Vec<Param>, body: Block, is_override: bool| FuncDecl {
+            is_override,
+            mutating: false,
+            kind: FuncKind::Init,
+            symbol: String::new(),
+            name: "init".into(),
+            name_span: span,
+            params,
+            ret: None,
+            body,
+            span,
+        };
+        if parent_inits.is_empty() {
+            s.methods.push(synthesized(Vec::new(), Block::default(), false));
+        }
+        for p in parent_inits {
+            // `init(a: A, b: B) { super.init(a: a, b: b) }`
+            let args = p
+                .params
+                .iter()
+                .map(|q| Arg { label: q.label.clone(), value: Expr::new(ExprKind::Name(q.name.clone()), span) })
+                .collect();
+            let call = ExprKind::Call {
+                callee: Callee::Method(Box::new(Expr::new(ExprKind::Name("super".into()), span)), "init".into(), span),
+                args,
+                target: CallTarget::Unresolved,
+            };
+            let body = Block { stmts: vec![Stmt { kind: StmtKind::Expr(Expr::new(call, span)), span }] };
+            s.methods.push(synthesized(p.params.clone(), body, true));
         }
     }
 
@@ -233,6 +316,7 @@ pub fn check(mut program: Program) -> Result<Checked> {
     }
 
     // Pass 1c: function and method signatures.
+    let mut declared: Vec<(MethodKey, bool, Span, FuncKind, String)> = Vec::new();
     for item in &mut program.items {
         match item {
             Item::Func(f) => {
@@ -271,11 +355,102 @@ pub fn check(mut program: Program) -> Result<Checked> {
                     }
                     m.symbol = sig.symbol.clone();
                     cx.all_sigs.insert(sig.symbol.clone(), sig.clone());
+                    if cx.struct_info(id).is_class {
+                        declared.push((key.clone(), m.is_override, m.name_span, m.kind, m.name.clone()));
+                    }
                     cx.methods.insert(key, sig);
                 }
             }
             Item::Stmt(_) | Item::TypeAlias { .. } => {}
         }
+    }
+
+    // Pass 1c'': inheritance. Each subclass checks its overrides against
+    // its superclass, then inherits the members it does not override.
+    for &id in &class_order {
+        let pid = cx.struct_info(id).superclass;
+        for (key, is_override, span, kind, name) in declared.iter().filter(|d| d.0.0 == id) {
+            if *kind == FuncKind::Deinit {
+                continue;
+            }
+            let parent = pid.and_then(|p| cx.methods.get(&(p, key.1.clone(), key.2.clone())));
+            let what = match kind {
+                FuncKind::Init => "initializer",
+                FuncKind::Getter | FuncKind::Setter => "property",
+                _ => "method",
+            };
+            match parent {
+                Some(_) if matches!(kind, FuncKind::Static | FuncKind::StaticGetter) => {
+                    return Err(Diagnostic::error(*span, format!("cannot override static {what} '{name}'")));
+                }
+                Some(_) if !is_override => {
+                    return Err(Diagnostic::error(*span, "overriding declaration requires an 'override' keyword"));
+                }
+                Some(psig) => {
+                    let sig = &cx.methods[key];
+                    if *kind != FuncKind::Init && (sig.params != psig.params || sig.ret != psig.ret) {
+                        let d = if what == "property" {
+                            Diagnostic::error(
+                                *span,
+                                format!(
+                                    "property '{name}' with type '{}' cannot override a property with type '{}'",
+                                    sig.ret, psig.ret
+                                ),
+                            )
+                        } else {
+                            Diagnostic::error(*span, "method does not override any method from its superclass")
+                                .with_note(format!("the superclass declares '{}' with different types", psig.display()))
+                        };
+                        return Err(d);
+                    }
+                }
+                None if *is_override => {
+                    let msg = match kind {
+                        FuncKind::Init => "initializer does not override a designated initializer from its superclass",
+                        FuncKind::Getter | FuncKind::Setter => {
+                            "property does not override any property from its superclass"
+                        }
+                        _ => "method does not override any method from its superclass",
+                    };
+                    return Err(Diagnostic::error(*span, msg));
+                }
+                None => {}
+            }
+        }
+        if let Some(pid) = pid {
+            let inherited: Vec<(MethodKey, FuncSig)> = cx
+                .methods
+                .iter()
+                .filter(|((sid, k, _), _)| *sid == pid && k != "init" && k != "~deinit")
+                .map(|((_, k, l), sig)| ((id, k.clone(), l.clone()), sig.clone()))
+                .collect();
+            for (key, sig) in inherited {
+                cx.methods.entry(key).or_insert(sig);
+            }
+        }
+    }
+    // Methods that some subclass overrides are called through a dispatch
+    // function that switches on the object's class.
+    let mut overrides: HashMap<String, Vec<(StructId, String)>> = HashMap::new();
+    for &id in &class_order {
+        let mut anc = cx.struct_info(id).superclass;
+        while let Some(pid) = anc {
+            for ((sid, k, l), psig) in &cx.methods {
+                if *sid != pid || !matches!(psig.kind, FuncKind::Normal | FuncKind::Getter | FuncKind::Setter) {
+                    continue;
+                }
+                let own = &cx.methods[&(id, k.clone(), l.clone())];
+                let entry = overrides.entry(psig.symbol.clone()).or_default();
+                if own.symbol != psig.symbol && !entry.iter().any(|(c, _)| *c == id) {
+                    entry.push((id, own.symbol.clone()));
+                }
+            }
+            anc = cx.struct_info(pid).superclass;
+        }
+    }
+    overrides.retain(|_, v| !v.is_empty());
+    for v in overrides.values_mut() {
+        v.sort_by_key(|(id, _)| id.0);
     }
 
     // Pass 1c': static stored properties (globals scoped to their type).
@@ -334,6 +509,31 @@ pub fn check(mut program: Program) -> Result<Checked> {
             }
         }
     }
+    // Pass 1e: a subclass's stored properties follow its superclass's, so a
+    // subclass object starts with the layout of its superclass.
+    for &id in &class_order {
+        let Some(pid) = cx.struct_info(id).superclass else { continue };
+        let inherited = cx.struct_info(pid).fields.clone();
+        let Item::Struct(s) = &program.items[item_of[&id]] else { unreachable!() };
+        for f in &s.fields {
+            if inherited.iter().any(|p| p.name == f.name) {
+                return Err(Diagnostic::error(f.span, format!("cannot override with a stored property '{}'", f.name)));
+            }
+        }
+        for m in &s.methods {
+            if matches!(m.kind, FuncKind::Getter | FuncKind::Setter) && inherited.iter().any(|p| p.name == m.name) {
+                return Err(Diagnostic::error(
+                    m.name_span,
+                    format!("overriding the stored property '{}' is not supported", m.name),
+                ));
+            }
+        }
+        let own = std::mem::take(&mut cx.structs[id.0 as usize].fields);
+        let info = &mut cx.structs[id.0 as usize];
+        info.own_start = inherited.len();
+        info.fields = inherited;
+        info.fields.extend(own);
+    }
     let struct_order = cx.struct_order(&program)?;
 
     // Pass 2: top-level statements (their variables are globals).
@@ -357,7 +557,7 @@ pub fn check(mut program: Program) -> Result<Checked> {
         }
     }
 
-    Ok(Checked { program, funcs: cx.all_sigs, structs: cx.structs, struct_order, globals: cx.globals })
+    Ok(Checked { program, funcs: cx.all_sigs, structs: cx.structs, struct_order, globals: cx.globals, overrides })
 }
 
 /// Key under which a type member is stored in the method table.
@@ -371,6 +571,13 @@ fn member_key(kind: FuncKind, name: &str) -> String {
         FuncKind::Setter => format!("set {name}"),
         FuncKind::Deinit => "~deinit".to_string(),
     }
+}
+
+fn calls_super_init(b: &Block) -> bool {
+    walk_stmts(b, &mut |s| {
+        matches!(&s.kind, StmtKind::Expr(Expr { kind: ExprKind::Call { callee: Callee::Method(recv, name, _), .. }, .. })
+            if name == "init" && matches!(&recv.kind, ExprKind::Name(n) if n == "super"))
+    })
 }
 
 fn assigns_self(b: &Block) -> bool {
@@ -645,6 +852,8 @@ impl Checker {
     }
 
     fn signature(&self, f: &FuncDecl, owner: Option<(StructId, bool)>) -> Result<FuncSig> {
+        // Class members never mutate `self` itself, only the object it refers to.
+        let owner = owner.map(|(id, m)| (id, m && !self.struct_info(id).is_class));
         let mut params = Vec::new();
         let mut seen: HashMap<&str, Span> = HashMap::new();
         for p in &f.params {
@@ -755,6 +964,26 @@ impl Checker {
 
     fn func_body(&mut self, f: &mut FuncDecl, owner: Option<(StructId, bool)>) -> Result<()> {
         let sig = self.signature(f, owner)?;
+        // A subclass initializer must call `super.init`; Swift calls a
+        // superclass `init()` implicitly at the end.
+        if f.kind == FuncKind::Init
+            && let Some(pid) = owner.and_then(|o| self.struct_info(o.0).superclass)
+            && !calls_super_init(&f.body)
+        {
+            if !self.methods.contains_key(&(pid, "init".into(), vec![])) {
+                return Err(Diagnostic::error(
+                    f.name_span,
+                    "'super.init' isn't called on all paths before returning from initializer",
+                ));
+            }
+            let span = Span::new(f.span.end.saturating_sub(1), f.span.end);
+            let call = ExprKind::Call {
+                callee: Callee::Method(Box::new(Expr::new(ExprKind::Name("super".into()), span)), "init".into(), span),
+                args: Vec::new(),
+                target: CallTarget::Unresolved,
+            };
+            f.body.stmts.push(Stmt { kind: StmtKind::Expr(Expr::new(call, span)), span });
+        }
         self.scopes.push(HashMap::new());
         for (p, ty) in f.params.iter_mut().zip(&sig.params) {
             p.name = self.declare(&p.name, p.span, *ty, false)?;
@@ -788,8 +1017,7 @@ impl Checker {
             let id = owner.unwrap().0;
             let info = self.struct_info(id);
             if !assigns_self(&f.body) {
-                let missing: Vec<&FieldInfo> = info
-                    .fields
+                let missing: Vec<&FieldInfo> = info.fields[info.own_start..]
                     .iter()
                     .filter(|fi| {
                         !fi.has_default && fi.ownership != Ownership::Weak && !assigns_field(&f.body, &fi.name)
@@ -1128,7 +1356,8 @@ impl Checker {
                 format!("cannot assign to property: '{name}' is a get-only property"),
             ));
         };
-        match (self.check_assignable(recv, "assign to"), &recv.kind) {
+        let in_place = setter.owner.unwrap().1;
+        match (if in_place { self.check_assignable(recv, "assign to") } else { Ok(()) }, &recv.kind) {
             (Ok(()), _) => {}
             (Err(_), ExprKind::SelfRef) => {
                 return Err(Diagnostic::error(getter.span, "cannot assign to property: 'self' is immutable")
@@ -1156,7 +1385,7 @@ impl Checker {
             ExprKind::Call {
                 callee: Callee::Method(recv.clone(), name.clone(), *nspan),
                 args: vec![Arg { label: None, value: new_value }],
-                target: CallTarget::Method { symbol: setter.symbol.clone(), mutating: true },
+                target: CallTarget::Method { symbol: setter.symbol.clone(), mutating: in_place },
             },
             getter.span,
         );
@@ -1246,12 +1475,20 @@ impl Checker {
         if have == want {
             return Ok(());
         }
+        // A subclass reference (or optional one) is usable as its superclass.
+        if self.upcastable(have, want) {
+            let span = e.span;
+            let old = std::mem::replace(e, Expr::new(ExprKind::Nil, span));
+            *e = Expr::new(ExprKind::Upcast(Box::new(old)), span);
+            e.ty = want;
+            return Ok(());
+        }
         if let Some(inner) = want.optional_inner() {
             if have == Type::Nil {
                 e.ty = want;
                 return Ok(());
             }
-            if have == inner || inner.optional_inner().is_some() {
+            if have == inner || inner.optional_inner().is_some() || self.upcastable(have, inner) {
                 if have != inner {
                     self.convert(e, inner)?;
                 }
@@ -1424,6 +1661,33 @@ impl Checker {
                     ));
                 }
             },
+            ExprKind::Member(base, field, fspan)
+                if matches!(&base.kind, ExprKind::Name(n) if n == "super") && self.lookup("super").is_none() =>
+            {
+                let (id, pid) = self.super_ctx(base.span)?;
+                if self.struct_info(pid).field(field).is_some() {
+                    // An inherited stored property is the same as `self.x`.
+                    base.kind = ExprKind::SelfRef;
+                    base.ty = Type::Class(id);
+                    return self.expr(e, expected);
+                }
+                let Some(sig) = self.methods.get(&(pid, member_key(FuncKind::Getter, field), vec![])).cloned() else {
+                    let sname = &self.struct_info(pid).name;
+                    return Err(Diagnostic::error(*fspan, format!("value of type '{sname}' has no member '{field}'")));
+                };
+                let ExprKind::Member(mut base, name, nspan) = std::mem::replace(&mut e.kind, ExprKind::SelfRef) else {
+                    unreachable!()
+                };
+                base.kind = ExprKind::SelfRef;
+                base.ty = Type::Class(id);
+                e.kind = ExprKind::Call {
+                    callee: Callee::Method(base, name, nspan),
+                    args: vec![],
+                    target: CallTarget::Super(sig.symbol.clone()),
+                };
+                e.ty = sig.ret;
+                return Ok(sig.ret);
+            }
             ExprKind::Member(base, field, fspan) => {
                 // `Int.max`, `Double.pi`, ...
                 if let ExprKind::Name(tn) = &base.kind
@@ -1583,7 +1847,53 @@ impl Checker {
                 return self.enum_case_ref(e, id, &name, nspan);
             }
             ExprKind::EnumLit(id, _) => Type::Enum(*id),
-            ExprKind::RawValue(_) | ExprKind::InjectOptional(_) => e.ty,
+            ExprKind::RawValue(_) | ExprKind::InjectOptional(_) | ExprKind::Upcast(_) => e.ty,
+            ExprKind::Cast { value, kind, ty, target } => {
+                let t = self.resolve_value_type(ty)?;
+                let kind = *kind;
+                if kind == CastKind::As {
+                    // `x as T` only converts: literals, upcasts, optional wrapping.
+                    self.expr(value, Some(t))?;
+                    let vt = value.ty;
+                    if self.convert(value, t).is_err() {
+                        let mut d = Diagnostic::error(
+                            e.span,
+                            format!("cannot convert value of type '{vt}' to type '{t}' in coercion"),
+                        );
+                        if let (Type::Class(a), Type::Class(b)) = (vt.optional_inner().unwrap_or(vt), t)
+                            && self.is_subclass(b, a)
+                        {
+                            d = d.with_note("use 'as!' to force a downcast, or 'as?' to try one");
+                        }
+                        return Err(d);
+                    }
+                    let ExprKind::Cast { value, .. } = std::mem::replace(&mut e.kind, ExprKind::Nil) else {
+                        unreachable!()
+                    };
+                    *e = *value;
+                    return Ok(e.ty);
+                }
+                let vt = self.expr(value, None)?;
+                let (Type::Class(from), Type::Class(_)) = (vt.optional_inner().unwrap_or(vt), t) else {
+                    return Err(Diagnostic::error(
+                        e.span,
+                        format!("cannot cast from '{vt}' to '{t}': only class types can be cast for now"),
+                    ));
+                };
+                let Type::Class(to) = t else { unreachable!() };
+                if !self.is_subclass(from, to) && !self.is_subclass(to, from) {
+                    return Err(Diagnostic::error(
+                        e.span,
+                        format!("cast from '{vt}' to unrelated type '{t}' always fails"),
+                    ));
+                }
+                *target = t;
+                match kind {
+                    CastKind::Is => Type::Bool,
+                    CastKind::AsOptional => Type::optional(t),
+                    _ => t,
+                }
+            }
             ExprKind::Nil => match expected {
                 Some(t) if t.optional_inner().is_some() => t,
                 _ => Type::Nil,
@@ -1799,6 +2109,16 @@ impl Checker {
                         lt = rt;
                     }
                 }
+                // `a === b` compares references of related classes (or optionals).
+                if lt != rt && matches!(op, BinOp::Identical | BinOp::NotIdentical) {
+                    if self.convertible(rt, lt) {
+                        self.convert(r, lt)?;
+                        rt = lt;
+                    } else if self.convertible(lt, rt) {
+                        self.convert(l, rt)?;
+                        lt = rt;
+                    }
+                }
                 if lt == Type::Nil && rt == Type::Nil {
                     return Err(Diagnostic::error(e.span, "'nil' requires a contextual type"));
                 }
@@ -1820,7 +2140,9 @@ impl Checker {
                     }
                     BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => lt.is_numeric() || lt == Type::String,
                     BinOp::And | BinOp::Or => lt == Type::Bool,
-                    BinOp::Identical | BinOp::NotIdentical => matches!(lt, Type::Class(_)),
+                    BinOp::Identical | BinOp::NotIdentical => {
+                        matches!(lt.optional_inner().unwrap_or(lt), Type::Class(_))
+                    }
                     _ => lt.is_integer(),
                 };
                 if !ok {
@@ -1975,6 +2297,26 @@ impl Checker {
                 return self.enum_case_call(e, id, &name, nspan);
             }
             Callee::Method(recv, name, name_span) => {
+                if matches!(&recv.kind, ExprKind::Name(n) if n == "super") && self.lookup("super").is_none() {
+                    let (name, nspan) = (name.clone(), *name_span);
+                    let (id, pid) = self.super_ctx(recv.span)?;
+                    if name == "init" && !self.in_init {
+                        return Err(Diagnostic::error(
+                            nspan,
+                            "'super.init' cannot be called outside of an initializer",
+                        ));
+                    }
+                    let Some(sig) = self.methods.get(&(pid, name.clone(), labels.clone())).cloned() else {
+                        return Err(self.no_method(pid, &name, &labels, nspan, span));
+                    };
+                    self.check_args(args, &sig)?;
+                    let mut r = Expr::new(ExprKind::SelfRef, recv.span);
+                    r.ty = Type::Class(id);
+                    **recv = r;
+                    *target = CallTarget::Super(sig.symbol.clone());
+                    e.ty = if name == "init" { Type::Void } else { sig.ret };
+                    return Ok(e.ty);
+                }
                 if let Some(id) = self.type_name_expr(recv) {
                     let (name, nspan) = (name.clone(), *name_span);
                     if let Some(sig) =
@@ -2400,9 +2742,33 @@ impl Checker {
         }
     }
 
+    /// Whether class `a` is `b` or inherits from it.
+    fn is_subclass(&self, a: StructId, b: StructId) -> bool {
+        let mut c = Some(a);
+        while let Some(x) = c {
+            if x == b {
+                return true;
+            }
+            c = self.struct_info(x).superclass;
+        }
+        false
+    }
+
+    /// `B` to `A` or `B?` to `A?`, where class `B` inherits from `A`.
+    fn upcastable(&self, have: Type, want: Type) -> bool {
+        match (have, want) {
+            (Type::Class(a), Type::Class(b)) => a != b && self.is_subclass(a, b),
+            (Type::Optional(_), Type::Optional(_)) => {
+                matches!((have.optional_inner(), want.optional_inner()),
+                    (Some(Type::Class(a)), Some(Type::Class(b))) if a != b && self.is_subclass(a, b))
+            }
+            _ => false,
+        }
+    }
+
     /// Whether `convert` would accept a value of type `have` for `want`.
     fn convertible(&self, have: Type, want: Type) -> bool {
-        if have == want {
+        if have == want || self.upcastable(have, want) {
             return true;
         }
         match want.optional_inner() {
@@ -2627,6 +2993,17 @@ impl Checker {
             }
         }
         Ok(())
+    }
+
+    /// Inside a subclass member: the class and its superclass, for `super`.
+    fn super_ctx(&self, span: Span) -> Result<(StructId, StructId)> {
+        let Some((id, _)) = self.self_ctx.filter(|c| self.struct_info(c.0).is_class) else {
+            return Err(Diagnostic::error(span, "'super' cannot be used outside of class members"));
+        };
+        match self.struct_info(id).superclass {
+            Some(pid) => Ok((id, pid)),
+            None => Err(Diagnostic::error(span, "'super' members cannot be referenced in a root class")),
+        }
     }
 
     fn no_method(

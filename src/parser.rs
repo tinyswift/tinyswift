@@ -270,7 +270,26 @@ impl Parser {
         };
         self.expect(&Tok::LBrace, &format!("to start {what} body"))?;
         let mut body = TypeBody::default();
+        let mut overriding: Option<usize> = None;
         loop {
+            // Mark what the previous member (if it had `override`) declared.
+            if let Some(start) = overriding.take() {
+                for m in &mut body.methods[start..] {
+                    m.is_override = true;
+                }
+            }
+            // `final` changes nothing yet; `override` is checked by the type checker.
+            let mut is_override = false;
+            while let Tok::Ident(n) = self.peek()
+                && (n == "final" || n == "override")
+                && kind == Kind::Class
+            {
+                is_override |= n == "override";
+                self.bump();
+            }
+            if is_override {
+                overriding = Some(body.methods.len());
+            }
             let is_static = matches!(self.peek(), Tok::Ident(n) if n == "static");
             if is_static {
                 self.bump();
@@ -306,6 +325,7 @@ impl Parser {
                     }
                     let body_block = self.func_body_block()?;
                     body.methods.push(FuncDecl {
+                        is_override: false,
                         mutating: false,
                         kind: FuncKind::Deinit,
                         symbol: String::new(),
@@ -428,6 +448,7 @@ impl Parser {
                     let params = self.params()?;
                     let body_block = self.func_body_block()?;
                     body.methods.push(FuncDecl {
+                        is_override: false,
                         mutating: kind != Kind::Class,
                         kind: FuncKind::Init,
                         symbol: String::new(),
@@ -545,6 +566,7 @@ impl Parser {
             (k, _) => k,
         };
         FuncDecl {
+            is_override: false,
             mutating: kind == FuncKind::Setter,
             kind,
             symbol: String::new(),
@@ -715,6 +737,7 @@ impl Parser {
         let body = self.type_body(Kind::Struct)?;
         Ok(StructDecl {
             is_class: false,
+            superclass: None,
             name,
             name_span,
             fields: body.fields,
@@ -729,15 +752,19 @@ impl Parser {
         }
         self.bump(); // class
         let (name, name_span) = self.ident("class name")?;
-        if *self.peek() == Tok::Colon {
-            return Err(Diagnostic::error(
-                self.span(),
-                "class inheritance and protocol conformances are not supported yet",
-            ));
-        }
+        let superclass = if self.eat(&Tok::Colon) {
+            let sup = self.ident("superclass name")?;
+            if *self.peek() == Tok::Comma {
+                return Err(Diagnostic::error(self.span(), "protocol conformances are not supported yet"));
+            }
+            Some(sup)
+        } else {
+            None
+        };
         let body = self.type_body(Kind::Class)?;
         Ok(StructDecl {
             is_class: true,
+            superclass,
             name,
             name_span,
             fields: body.fields,
@@ -797,6 +824,7 @@ impl Parser {
         let ret = if self.eat(&Tok::Arrow) { Some(self.type_ref()?) } else { None };
         let body = self.func_body_block()?;
         Ok(FuncDecl {
+            is_override: false,
             mutating,
             kind: FuncKind::Normal,
             symbol: String::new(),
@@ -1137,6 +1165,29 @@ impl Parser {
     fn binary(&mut self, min_prec: u8) -> Result<Expr> {
         let mut lhs = self.unary()?;
         loop {
+            // `x is T` / `x as? T` bind tighter than `??` and comparisons.
+            if min_prec <= PREC_COALESCE
+                && let Tok::Ident(w) = self.peek()
+                && (w == "is" || w == "as")
+            {
+                let is = w == "is";
+                self.bump();
+                let kind = if is {
+                    CastKind::Is
+                } else if *self.peek() == Tok::Question && !self.tok().space_before {
+                    self.bump();
+                    CastKind::AsOptional
+                } else if *self.peek() == Tok::Bang && !self.tok().space_before {
+                    self.bump();
+                    CastKind::AsForced
+                } else {
+                    CastKind::As
+                };
+                let ty = self.type_ref()?;
+                let span = lhs.span.to(ty.span);
+                lhs = Expr::new(ExprKind::Cast { value: Box::new(lhs), kind, ty, target: Type::Unknown }, span);
+                continue;
+            }
             // `??` is right-associative.
             if *self.peek() == Tok::QuestionQuestion && PREC_COALESCE >= min_prec {
                 self.bump();

@@ -362,6 +362,9 @@ pub enum CallTarget {
     EnumCase(StructId, usize),
     /// `Enum(rawValue:)`, which returns an optional.
     RawInit(StructId),
+    /// `super.method(...)` or `super.init(...)`: a direct call of the
+    /// superclass implementation on `self`.
+    Super(String),
 }
 
 #[derive(Clone, Debug)]
@@ -419,10 +422,29 @@ pub enum ExprKind {
     ArrayLit(Vec<Expr>),
     /// `base[index]`
     Subscript(Box<Expr>, Box<Expr>),
+    /// `x is T`, `x as T`, `x as? T`, `x as! T`; `target` is filled in by
+    /// the type checker.
+    Cast {
+        value: Box<Expr>,
+        kind: CastKind,
+        ty: TypeRef,
+        target: Type,
+    },
+    /// A class reference (or optional one) viewed as a superclass type
+    /// (inserted by the type checker).
+    Upcast(Box<Expr>),
     /// `[k: v, ...]` (`[:]` when empty)
     DictLit(Vec<(Expr, Expr)>),
     /// `dict[key, default: value]`
     DictDefault(Box<Expr>, Box<Expr>, Box<Expr>),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CastKind {
+    Is,
+    As,
+    AsOptional,
+    AsForced,
 }
 
 #[derive(Clone, Debug)]
@@ -617,6 +639,8 @@ pub enum FuncKind {
 
 #[derive(Clone, Debug)]
 pub struct FuncDecl {
+    /// Declared with `override`.
+    pub is_override: bool,
     pub mutating: bool,
     pub kind: FuncKind,
     /// Unique symbol, filled in by the type checker.
@@ -652,6 +676,8 @@ pub struct FieldDecl {
 #[derive(Clone, Debug)]
 pub struct StructDecl {
     pub is_class: bool,
+    /// `class B: A`
+    pub superclass: Option<(String, Span)>,
     pub name: String,
     pub name_span: Span,
     pub fields: Vec<FieldDecl>,
