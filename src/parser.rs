@@ -112,6 +112,12 @@ impl Parser {
             } else if *self.peek() == Tok::Struct {
                 items.push(Item::Struct(self.struct_decl()?));
                 self.end_of_stmt()?;
+            } else if matches!(self.peek(), Tok::Ident(n) if n == "class")
+                || matches!(self.peek(), Tok::Ident(n) if n == "final")
+                    && matches!(self.peek_at(1), Tok::Ident(n) if n == "class")
+            {
+                items.push(Item::Struct(self.class_decl()?));
+                self.end_of_stmt()?;
             } else {
                 items.push(Item::Stmt(self.stmt()?));
             }
@@ -250,13 +256,18 @@ impl Parser {
         } else {
             None
         };
-        let body = self.type_body(true)?;
+        let body = self.type_body(Kind::Enum)?;
         Ok(EnumDecl { name, name_span, raw_type, cases: body.cases, methods: body.methods, statics: body.statics })
     }
 
     /// Parses `{ members }` of a struct or enum.
-    fn type_body(&mut self, is_enum: bool) -> Result<TypeBody> {
-        let what = if is_enum { "enum" } else { "struct" };
+    fn type_body(&mut self, kind: Kind) -> Result<TypeBody> {
+        let is_enum = kind == Kind::Enum;
+        let what = match kind {
+            Kind::Enum => "enum",
+            Kind::Struct => "struct",
+            Kind::Class => "class",
+        };
         self.expect(&Tok::LBrace, &format!("to start {what} body"))?;
         let mut body = TypeBody::default();
         loop {
@@ -264,7 +275,49 @@ impl Parser {
             if is_static {
                 self.bump();
             }
+            // `weak var` / `unowned let` (class properties only).
+            let mut ownership = Ownership::Strong;
+            if !is_static
+                && let Tok::Ident(n) = self.peek()
+                && (n == "weak" || n == "unowned")
+                && matches!(self.peek_at(1), Tok::Var | Tok::Let)
+            {
+                let word = n.clone();
+                ownership = if word == "weak" { Ownership::Weak } else { Ownership::Unowned };
+                let t = self.bump();
+                if kind != Kind::Class {
+                    return Err(Diagnostic::error(
+                        t.span,
+                        format!("'{word}' properties are only supported in classes for now"),
+                    ));
+                }
+                if ownership == Ownership::Weak && *self.peek() == Tok::Let {
+                    return Err(Diagnostic::error(
+                        self.span(),
+                        "'weak' must be a mutable variable, because it may change at runtime",
+                    ));
+                }
+            }
             match self.peek().clone() {
+                Tok::Ident(n) if n == "deinit" && !is_static => {
+                    let start = self.bump().span;
+                    if kind != Kind::Class {
+                        return Err(Diagnostic::error(start, "deinitializers may only be declared within a class"));
+                    }
+                    let body_block = self.func_body_block()?;
+                    body.methods.push(FuncDecl {
+                        mutating: false,
+                        kind: FuncKind::Deinit,
+                        symbol: String::new(),
+                        name: "deinit".into(),
+                        name_span: start,
+                        params: Vec::new(),
+                        ret: None,
+                        body: body_block,
+                        span: start.to(self.prev_span()),
+                    });
+                    self.end_of_stmt()?;
+                }
                 Tok::RBrace if !is_static => {
                     self.bump();
                     return Ok(body);
@@ -344,7 +397,7 @@ impl Parser {
                     } else if is_enum {
                         return Err(Diagnostic::error(start, "enums must not contain stored properties"));
                     } else {
-                        body.fields.push(FieldDecl { mutable, name: fname, ty, default, span });
+                        body.fields.push(FieldDecl { mutable, ownership, name: fname, ty, default, span });
                     }
                     self.end_of_stmt()?;
                 }
@@ -357,7 +410,10 @@ impl Parser {
                     self.end_of_stmt()?;
                 }
                 Tok::Mutating if !is_static => {
-                    self.bump();
+                    let t = self.bump();
+                    if kind == Kind::Class {
+                        return Err(Diagnostic::error(t.span, "'mutating' is not valid on methods in classes"));
+                    }
                     if *self.peek() != Tok::Func {
                         return Err(Diagnostic::error(self.span(), "expected 'func' after 'mutating'"));
                     }
@@ -372,7 +428,7 @@ impl Parser {
                     let params = self.params()?;
                     let body_block = self.func_body_block()?;
                     body.methods.push(FuncDecl {
-                        mutating: true,
+                        mutating: kind != Kind::Class,
                         kind: FuncKind::Init,
                         symbol: String::new(),
                         name: "init".into(),
@@ -656,8 +712,38 @@ impl Parser {
         if *self.peek() == Tok::Colon {
             return Err(Diagnostic::error(self.span(), "protocol conformances are not supported yet"));
         }
-        let body = self.type_body(false)?;
-        Ok(StructDecl { name, name_span, fields: body.fields, methods: body.methods, statics: body.statics })
+        let body = self.type_body(Kind::Struct)?;
+        Ok(StructDecl {
+            is_class: false,
+            name,
+            name_span,
+            fields: body.fields,
+            methods: body.methods,
+            statics: body.statics,
+        })
+    }
+
+    fn class_decl(&mut self) -> Result<StructDecl> {
+        if matches!(self.peek(), Tok::Ident(n) if n == "final") {
+            self.bump();
+        }
+        self.bump(); // class
+        let (name, name_span) = self.ident("class name")?;
+        if *self.peek() == Tok::Colon {
+            return Err(Diagnostic::error(
+                self.span(),
+                "class inheritance and protocol conformances are not supported yet",
+            ));
+        }
+        let body = self.type_body(Kind::Class)?;
+        Ok(StructDecl {
+            is_class: true,
+            name,
+            name_span,
+            fields: body.fields,
+            methods: body.methods,
+            statics: body.statics,
+        })
     }
 
     fn params(&mut self) -> Result<Vec<Param>> {
@@ -1040,6 +1126,7 @@ impl Parser {
             Tok::Percent => (BinOp::Rem, PREC_MUL),
             Tok::Op(op @ (BinOp::Shl | BinOp::Shr | BinOp::MShl | BinOp::MShr)) => (*op, PREC_SHIFT),
             Tok::Op(op @ (BinOp::BitAnd | BinOp::WMul)) => (*op, PREC_MUL),
+            Tok::Op(op @ (BinOp::Identical | BinOp::NotIdentical)) => (*op, PREC_CMP),
             Tok::Op(op) => (*op, PREC_ADD),
             _ => return None,
         })
@@ -1369,6 +1456,13 @@ impl Parser {
         }
         Ok(args)
     }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    Struct,
+    Enum,
+    Class,
 }
 
 #[derive(Default)]

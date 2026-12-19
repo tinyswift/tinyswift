@@ -1,0 +1,22 @@
+5 5 true
+still alive: a
+sum 6 1
+free node 1
+free node 2
+free node 3
+list freed
+Rex belongs to Sam
+Tom belongs to Sam
+owner Sam gone
+pet Rex gone
+pet Tom gone
+done
+[1, 2, 3] box! classes.Box
+100 true true
+7 false
+target 7 deinit
+[7, -1] true
+2 7
+true 5
+1
+target 1 deinit

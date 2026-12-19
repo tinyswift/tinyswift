@@ -140,7 +140,12 @@ Status: ✅ done · 🚧 in progress · ⏳ planned
   `uppercased()`/`lowercased()`, `String(x)`, `String(describing:)`,
   `String(repeating:count:)`. (Character iteration and grapheme-cluster
   `count` come with arrays.)
-* `class` with single inheritance, `deinit`, `weak`/`unowned` references.
+* ✅ `class`: reference semantics on the ARC runtime, `init`/`deinit`
+  (`deinit` runs before the properties are released, like Swift), `===`/`!==`,
+  zeroing `weak var` properties (through a per-object side box), `unowned`
+  properties, a synthesized `init()` when every property has a default, and
+  `var x: T?` properties that start as `nil` (in structs too).
+* Single inheritance with `override` and dynamic dispatch.
 * Allocation-free mode (`--no-alloc`) that rejects heap-allocating constructs,
   for embedded targets.
 

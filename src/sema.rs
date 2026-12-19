@@ -38,6 +38,7 @@ pub struct FieldInfo {
     pub ty: Type,
     pub mutable: bool,
     pub has_default: bool,
+    pub ownership: Ownership,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -58,6 +59,7 @@ pub struct CaseInfo {
 pub struct StructInfo {
     pub name: String,
     pub is_enum: bool,
+    pub is_class: bool,
     pub fields: Vec<FieldInfo>,
     pub cases: Vec<CaseInfo>,
     pub raw_type: Option<Type>,
@@ -115,9 +117,9 @@ pub fn check(mut program: Program) -> Result<Checked> {
 
     // Pass 1a: nominal type names.
     for item in &program.items {
-        let (name, span, is_enum) = match item {
-            Item::Struct(s) => (&s.name, s.name_span, false),
-            Item::Enum(e) => (&e.name, e.name_span, true),
+        let (name, span, is_enum, is_class) = match item {
+            Item::Struct(s) => (&s.name, s.name_span, false, s.is_class),
+            Item::Enum(e) => (&e.name, e.name_span, true, false),
             _ => continue,
         };
         if cx.struct_ids.contains_key(name) || is_builtin(name) || is_builtin_type(name) {
@@ -128,6 +130,7 @@ pub fn check(mut program: Program) -> Result<Checked> {
         cx.structs.push(StructInfo {
             name: name.clone(),
             is_enum,
+            is_class,
             fields: Vec::new(),
             cases: Vec::new(),
             raw_type: None,
@@ -147,11 +150,11 @@ pub fn check(mut program: Program) -> Result<Checked> {
     }
 
     // Pass 1b: annotated field types.
-    for item in &program.items {
+    for item in &mut program.items {
         if let Item::Struct(s) = item {
             let id = cx.struct_ids[&s.name];
             let mut fields: Vec<FieldInfo> = Vec::new();
-            for f in &s.fields {
+            for f in &mut s.fields {
                 if fields.iter().any(|x| x.name == f.name) {
                     return Err(Diagnostic::error(f.span, format!("invalid redeclaration of '{}'", f.name)));
                 }
@@ -159,14 +162,65 @@ pub fn check(mut program: Program) -> Result<Checked> {
                     Some(t) => cx.resolve_value_type(t)?,
                     None => Type::Unknown,
                 };
+                // `var x: T?` starts out `nil`.
+                if f.mutable && f.default.is_none() && ty.optional_inner().is_some() {
+                    f.default = Some(Expr::new(ExprKind::Nil, f.span));
+                }
+                match f.ownership {
+                    Ownership::Strong => {}
+                    Ownership::Weak if ty.optional_inner().is_some_and(|t| matches!(t, Type::Class(_))) => {}
+                    Ownership::Unowned if matches!(ty, Type::Class(_)) => {}
+                    Ownership::Weak if matches!(ty, Type::Class(_)) => {
+                        return Err(Diagnostic::error(
+                            f.span,
+                            format!("'weak' variable should have optional type '{ty}?'"),
+                        ));
+                    }
+                    o => {
+                        let word = if o == Ownership::Weak { "weak" } else { "unowned" };
+                        return Err(Diagnostic::error(
+                            f.span,
+                            format!("'{word}' may only be applied to class types, not '{ty}'"),
+                        ));
+                    }
+                }
                 fields.push(FieldInfo {
                     name: f.name.clone(),
                     ty,
                     mutable: f.mutable,
                     has_default: f.default.is_some(),
+                    ownership: f.ownership,
                 });
             }
             cx.structs[id.0 as usize].fields = fields;
+        }
+    }
+
+    // Pass 1b'': a class without an initializer gets `init()` if every
+    // stored property has a default value.
+    for item in &mut program.items {
+        if let Item::Struct(s) = item
+            && s.is_class
+            && !s.methods.iter().any(|m| m.kind == FuncKind::Init)
+        {
+            if let Some(f) = s.fields.iter().find(|f| f.default.is_none() && f.ownership != Ownership::Weak) {
+                return Err(Diagnostic::error(s.name_span, format!("class '{}' has no initializers", s.name))
+                    .with_note(format!(
+                        "stored property '{}' has no default value; add one or write an 'init'",
+                        f.name
+                    )));
+            }
+            s.methods.push(FuncDecl {
+                mutating: false,
+                kind: FuncKind::Init,
+                symbol: String::new(),
+                name: "init".into(),
+                name_span: s.name_span,
+                params: Vec::new(),
+                ret: None,
+                body: Block::default(),
+                span: s.name_span,
+            });
         }
     }
 
@@ -315,6 +369,7 @@ fn member_key(kind: FuncKind, name: &str) -> String {
         FuncKind::Getter => format!("get {name}"),
         FuncKind::StaticGetter => format!("sget {name}"),
         FuncKind::Setter => format!("set {name}"),
+        FuncKind::Deinit => "~deinit".to_string(),
     }
 }
 
@@ -460,7 +515,14 @@ impl Checker {
     }
 
     fn nominal_type(&self, id: StructId) -> Type {
-        if self.struct_info(id).is_enum { Type::Enum(id) } else { Type::Struct(id) }
+        let info = self.struct_info(id);
+        if info.is_enum {
+            Type::Enum(id)
+        } else if info.is_class {
+            Type::Class(id)
+        } else {
+            Type::Struct(id)
+        }
     }
 
     fn enum_cases(&mut self, id: StructId, e: &EnumDecl) -> Result<()> {
@@ -726,8 +788,13 @@ impl Checker {
             let id = owner.unwrap().0;
             let info = self.struct_info(id);
             if !assigns_self(&f.body) {
-                let missing: Vec<&FieldInfo> =
-                    info.fields.iter().filter(|fi| !fi.has_default && !assigns_field(&f.body, &fi.name)).collect();
+                let missing: Vec<&FieldInfo> = info
+                    .fields
+                    .iter()
+                    .filter(|fi| {
+                        !fi.has_default && fi.ownership != Ownership::Weak && !assigns_field(&f.body, &fi.name)
+                    })
+                    .collect();
                 if info.is_enum || !missing.is_empty() {
                     let mut d = Diagnostic::error(
                         f.name_span,
@@ -1116,6 +1183,18 @@ impl Checker {
                 _ => Err(Diagnostic::error(e.span, format!("cannot {verb} value: 'self' is immutable"))
                     .with_note("mark method 'mutating' to make 'self' mutable")),
             },
+            ExprKind::Member(base, field, fspan) if matches!(base.ty, Type::Class(_)) => {
+                // A class property can change through any reference to the object.
+                let Type::Class(id) = base.ty else { unreachable!() };
+                let (_, info) = self.struct_info(id).field(field).expect("checked member");
+                if !info.mutable && !(self.in_init && matches!(base.kind, ExprKind::SelfRef)) {
+                    return Err(Diagnostic::error(
+                        *fspan,
+                        format!("cannot {verb} property: '{field}' is a 'let' constant"),
+                    ));
+                }
+                Ok(())
+            }
             ExprKind::Member(base, field, fspan) => {
                 let Type::Struct(id) = base.ty else {
                     return Err(Diagnostic::error(
@@ -1449,7 +1528,7 @@ impl Checker {
                     )
                     .with_note("use '?.' to access the member only when the value is not nil"));
                 }
-                if let Type::Struct(id) | Type::Enum(id) = bt
+                if let Type::Struct(id) | Type::Enum(id) | Type::Class(id) = bt
                     && let Some(sig) = self.methods.get(&(id, member_key(FuncKind::Getter, field), vec![])).cloned()
                 {
                     // A computed property: call its getter.
@@ -1478,7 +1557,7 @@ impl Checker {
                     }
                     return Err(Diagnostic::error(*fspan, format!("value of type '{bt}' has no member '{field}'")));
                 }
-                let Type::Struct(id) = bt else {
+                let (Type::Struct(id) | Type::Class(id)) = bt else {
                     return Err(Diagnostic::error(*fspan, format!("value of type '{bt}' has no member '{field}'")));
                 };
                 match self.struct_info(id).field(field) {
@@ -1675,7 +1754,14 @@ impl Checker {
                 }
                 let hint = match op {
                     BinOp::And | BinOp::Or => Some(Type::Bool),
-                    BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => None,
+                    BinOp::Eq
+                    | BinOp::Ne
+                    | BinOp::Lt
+                    | BinOp::Le
+                    | BinOp::Gt
+                    | BinOp::Ge
+                    | BinOp::Identical
+                    | BinOp::NotIdentical => None,
                     _ => expected,
                 };
                 // An implicit member (`.north`) or a literal takes its type from the other side.
@@ -1734,6 +1820,7 @@ impl Checker {
                     }
                     BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => lt.is_numeric() || lt == Type::String,
                     BinOp::And | BinOp::Or => lt == Type::Bool,
+                    BinOp::Identical | BinOp::NotIdentical => matches!(lt, Type::Class(_)),
                     _ => lt.is_integer(),
                 };
                 if !ok {
@@ -1746,15 +1833,27 @@ impl Checker {
                             "'%' is unavailable for Double; use truncatingRemainder(dividingBy:) (not yet supported)",
                         );
                     }
-                    if matches!(lt, Type::Struct(_) | Type::Enum(_)) && matches!(op, BinOp::Eq | BinOp::Ne) {
+                    if matches!(lt, Type::Class(_)) && matches!(op, BinOp::Eq | BinOp::Ne) {
+                        d = d.with_note(format!(
+                            "use '{}=' to test whether two references point to the same object",
+                            op.symbol()
+                        ));
+                    } else if matches!(lt, Type::Struct(_) | Type::Enum(_)) && matches!(op, BinOp::Eq | BinOp::Ne) {
                         d = d.with_note("Equatable conformance arrives with protocols in milestone 3");
                     }
                     return Err(d);
                 }
                 match op {
-                    BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge | BinOp::And | BinOp::Or => {
-                        Type::Bool
-                    }
+                    BinOp::Eq
+                    | BinOp::Ne
+                    | BinOp::Lt
+                    | BinOp::Le
+                    | BinOp::Gt
+                    | BinOp::Ge
+                    | BinOp::And
+                    | BinOp::Or
+                    | BinOp::Identical
+                    | BinOp::NotIdentical => Type::Bool,
                     _ => lt,
                 }
             }
@@ -1944,7 +2043,7 @@ impl Checker {
                     e.ty = ret;
                     return Ok(ret);
                 }
-                let (Type::Struct(id) | Type::Enum(id)) = rt else {
+                let (Type::Struct(id) | Type::Enum(id) | Type::Class(id)) = rt else {
                     return Err(Diagnostic::error(*name_span, format!("value of type '{rt}' has no member '{name}'")));
                 };
                 let key = (id, name.clone(), labels.clone());
@@ -2756,7 +2855,19 @@ fn is_shift(op: BinOp) -> bool {
 }
 
 fn is_comparison(op: BinOp) -> bool {
-    matches!(op, BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge | BinOp::And | BinOp::Or)
+    matches!(
+        op,
+        BinOp::Eq
+            | BinOp::Ne
+            | BinOp::Lt
+            | BinOp::Le
+            | BinOp::Gt
+            | BinOp::Ge
+            | BinOp::And
+            | BinOp::Or
+            | BinOp::Identical
+            | BinOp::NotIdentical
+    )
 }
 
 /// True if an optional chain ends in an assignment target or a mutating call,
