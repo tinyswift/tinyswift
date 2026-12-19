@@ -1,0 +1,11 @@
+start
+init Counter.step
+init Counter.count
+12
+14
+0 2
+["a", "b"]
+2 [statics.Level.low, statics.Level.high]
+hi there!
+["x", "y"]
+true

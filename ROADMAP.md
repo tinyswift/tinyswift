@@ -272,6 +272,8 @@ Status: ✅ done · 🚧 in progress · ⏳ planned
   `isEmpty`, `String(x)`/`String(describing:)`, `switch` on strings,
   `String` raw values, `CustomStringConvertible` and escaped printing
   inside collections. The string runtime is written in Swift.
+* ✅ tinyIR static stored properties, initialized lazily on first use like
+  Swift's (a flag per property and an initializer function).
 * tinyIR, next: `String.count` and `Character`, the rest of the array API,
   class inheritance, then ARC optimization (retain/release pairing and
   elimination) and inlining.
