@@ -1,7 +1,17 @@
 //! Abstract syntax tree.
 
 use crate::diag::Span;
+use std::cell::RefCell;
 use std::fmt;
+
+thread_local! {
+    /// Struct names by id, so `Type` can stay `Copy` and still print nicely.
+    pub static STRUCT_NAMES: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Index into the program's struct table (`Checked::structs`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct StructId(pub u32);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Type {
@@ -10,6 +20,7 @@ pub enum Type {
     Bool,
     String,
     Void,
+    Struct(StructId),
     /// Placeholder before type checking.
     Unknown,
 }
@@ -22,6 +33,7 @@ impl fmt::Display for Type {
             Type::Bool => "Bool",
             Type::String => "String",
             Type::Void => "Void",
+            Type::Struct(id) => return STRUCT_NAMES.with(|n| f.write_str(&n.borrow()[id.0 as usize])),
             Type::Unknown => "<unknown>",
         };
         f.write_str(s)
@@ -89,6 +101,27 @@ pub struct Arg {
     pub value: Expr,
 }
 
+/// What a call resolves to; filled in by the type checker.
+#[derive(Clone, Debug, PartialEq)]
+pub enum CallTarget {
+    Unresolved,
+    Builtin(String),
+    Func(String),
+    /// Memberwise initializer. One entry per stored property: the index of
+    /// the argument that sets it, or `None` to use its default value.
+    Init(StructId, Vec<Option<usize>>),
+    Method {
+        symbol: String,
+        mutating: bool,
+    },
+}
+
+#[derive(Clone, Debug)]
+pub enum Callee {
+    Name(String, Span),
+    Method(Box<Expr>, String, Span),
+}
+
 #[derive(Clone, Debug)]
 pub enum ExprKind {
     Int(i64),
@@ -98,11 +131,9 @@ pub enum ExprKind {
     Name(String),
     Unary(UnOp, Box<Expr>),
     Binary(BinOp, Box<Expr>, Box<Expr>),
-    Call {
-        callee: String,
-        callee_span: Span,
-        args: Vec<Arg>,
-    },
+    Call { callee: Callee, args: Vec<Arg>, target: CallTarget },
+    Member(Box<Expr>, String, Span),
+    SelfRef,
     Paren(Box<Expr>),
 }
 
@@ -116,11 +147,7 @@ pub struct Expr {
 
 impl Expr {
     pub fn new(kind: ExprKind, span: Span) -> Self {
-        Expr {
-            kind,
-            span,
-            ty: Type::Unknown,
-        }
+        Expr { kind, span, ty: Type::Unknown }
     }
 }
 
@@ -142,8 +169,7 @@ pub enum StmtKind {
         resolved: Type,
     },
     Assign {
-        target: String,
-        target_span: Span,
+        target: Expr,
         op: AssignOp,
         value: Expr,
     },
@@ -152,6 +178,14 @@ pub enum StmtKind {
         cond: Expr,
         then: Block,
         els: Option<Block>,
+    },
+    Guard {
+        cond: Expr,
+        els: Block,
+    },
+    RepeatWhile {
+        body: Block,
+        cond: Expr,
     },
     While {
         cond: Expr,
@@ -193,6 +227,9 @@ pub struct Param {
 
 #[derive(Clone, Debug)]
 pub struct FuncDecl {
+    pub mutating: bool,
+    /// Unique symbol, filled in by the type checker.
+    pub symbol: String,
     pub name: String,
     pub name_span: Span,
     pub params: Vec<Param>,
@@ -202,8 +239,26 @@ pub struct FuncDecl {
 }
 
 #[derive(Clone, Debug)]
+pub struct FieldDecl {
+    pub mutable: bool,
+    pub name: String,
+    pub ty: Option<TypeRef>,
+    pub default: Option<Expr>,
+    pub span: Span,
+}
+
+#[derive(Clone, Debug)]
+pub struct StructDecl {
+    pub name: String,
+    pub name_span: Span,
+    pub fields: Vec<FieldDecl>,
+    pub methods: Vec<FuncDecl>,
+}
+
+#[derive(Clone, Debug)]
 pub enum Item {
     Func(FuncDecl),
+    Struct(StructDecl),
     /// A top-level statement (Swift "script mode" / main.swift semantics).
     Stmt(Stmt),
 }

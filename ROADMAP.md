@@ -75,15 +75,18 @@ Status: ✅ done · 🚧 in progress · ⏳ planned
 * C backend, `tinyswift run/build/check/emit-c`, JSON diagnostics.
 * Test suite (run tests with golden output, trap tests, diagnostic tests) and CI.
 
-### M1 — Values and types ⏳
+### M1 — Values and types 🚧
 
-* `struct` with stored properties, memberwise initializers, methods,
-  `mutating` methods, computed properties.
+* ✅ `struct` with stored properties (with defaults), memberwise
+  initializers, methods, `mutating` methods, implicit `self`, value
+  semantics, Swift-style printing (`Point(x: 1.0, y: 2.0)`).
+* ✅ `guard ... else`, `repeat ... while`.
+* Computed properties, custom `init`, `static` members.
 * `enum` with raw values and associated values; `switch` with exhaustive
   pattern matching, `case let`, `where` clauses, `default`.
 * Tuples, `typealias`.
 * Optionals: `T?`, `nil`, `if let`, `guard let`, `??`, optional chaining.
-* `guard ... else`, `repeat ... while`, labeled statements.
+* Labeled statements.
 * Integer types `Int8`…`UInt64`, `Float`, explicit conversions, `&+` wrapping
   operators, bitwise operators.
 * Nested functions and closures without captures.

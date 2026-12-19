@@ -5,16 +5,34 @@
 //! microcontroller — can turn it into a native binary.
 
 use crate::ast::*;
-use crate::sema::Checked;
+use crate::sema::{Checked, FuncSig};
 use std::fmt::Write;
 
 pub fn generate(checked: &Checked) -> String {
-    let mut g = Gen {
-        out: String::new(),
-        indent: 0,
-        tmp: 0,
-    };
+    let mut g = Gen { out: String::new(), indent: 0, tmp: 0, checked, in_mutating: false };
     g.out.push_str(RUNTIME);
+
+    // Struct definitions, innermost first, each with a print function.
+    for id in &checked.struct_order {
+        let info = &checked.structs[id.0 as usize];
+        let name = struct_c_name(*id);
+        writeln!(g.out, "typedef struct {name} {{").unwrap();
+        for f in &info.fields {
+            writeln!(g.out, "    {} {};", c_type(f.ty), field(&f.name)).unwrap();
+        }
+        if info.fields.is_empty() {
+            g.out.push_str("    char _empty;\n");
+        }
+        writeln!(g.out, "}} {name};\n").unwrap();
+        writeln!(g.out, "static void ts_print_{name}({name} v) {{").unwrap();
+        writeln!(g.out, "    ts_print_str({});", c_string(&format!("{}(", info.name))).unwrap();
+        for (i, f) in info.fields.iter().enumerate() {
+            let sep = if i == 0 { "" } else { ", " };
+            writeln!(g.out, "    ts_print_str({});", c_string(&format!("{sep}{}: ", f.name))).unwrap();
+            writeln!(g.out, "    {}(v.{});", print_fn(f.ty, true), field(&f.name)).unwrap();
+        }
+        g.out.push_str("    ts_print_str(\")\");\n}\n\n");
+    }
 
     for (name, ty) in &checked.globals {
         writeln!(g.out, "static {} {};", c_type(*ty), var(name)).unwrap();
@@ -23,38 +41,38 @@ pub fn generate(checked: &Checked) -> String {
         g.out.push('\n');
     }
 
-    // Prototypes.
-    for item in &checked.program.items {
-        if let Item::Func(f) = item {
-            let sig = checked
-                .funcs
-                .iter()
-                .find(|s| s.name == f.name && s.labels == labels(f))
-                .unwrap();
-            writeln!(g.out, "{};", g.proto(f, sig.ret, &sig.symbol, &sig.params)).unwrap();
-        }
+    let funcs: Vec<&FuncDecl> = checked
+        .program
+        .items
+        .iter()
+        .flat_map(|item| match item {
+            Item::Func(f) => vec![f],
+            Item::Struct(s) => s.methods.iter().collect(),
+            Item::Stmt(_) => vec![],
+        })
+        .collect();
+
+    for f in &funcs {
+        let proto = g.proto(f, &checked.funcs[&f.symbol]);
+        writeln!(g.out, "{proto};").unwrap();
     }
     g.out.push('\n');
 
-    for item in &checked.program.items {
-        if let Item::Func(f) = item {
-            let sig = checked
-                .funcs
-                .iter()
-                .find(|s| s.name == f.name && s.labels == labels(f))
-                .unwrap();
-            let proto = g.proto(f, sig.ret, &sig.symbol, &sig.params);
-            writeln!(g.out, "{proto} {{").unwrap();
-            g.indent = 1;
-            for s in &f.body.stmts {
-                g.stmt(s);
-            }
-            if sig.ret != Type::Void {
-                g.line("__builtin_unreachable();");
-            }
-            g.indent = 0;
-            g.out.push_str("}\n\n");
+    for f in &funcs {
+        let sig = &checked.funcs[&f.symbol];
+        let proto = g.proto(f, sig);
+        writeln!(g.out, "{proto} {{").unwrap();
+        g.indent = 1;
+        g.in_mutating = sig.owner.is_some_and(|(_, m)| m);
+        for s in &f.body.stmts {
+            g.stmt(s);
         }
+        if sig.ret != Type::Void {
+            g.line("__builtin_unreachable();");
+        }
+        g.in_mutating = false;
+        g.indent = 0;
+        g.out.push_str("}\n\n");
     }
 
     g.out.push_str("int main(void) {\n");
@@ -69,18 +87,33 @@ pub fn generate(checked: &Checked) -> String {
     g.out
 }
 
-fn labels(f: &FuncDecl) -> Vec<Option<String>> {
-    f.params.iter().map(|p| p.label.clone()).collect()
+fn struct_c_name(id: StructId) -> String {
+    STRUCT_NAMES.with(|n| mangle("S_", &n.borrow()[id.0 as usize]))
 }
 
-fn c_type(t: Type) -> &'static str {
+fn c_type(t: Type) -> String {
     match t {
-        Type::Int => "int64_t",
-        Type::Double => "double",
-        Type::Bool => "bool",
-        Type::String => "const char *",
-        Type::Void => "void",
+        Type::Int => "int64_t".into(),
+        Type::Double => "double".into(),
+        Type::Bool => "bool".into(),
+        Type::String => "const char *".into(),
+        Type::Void => "void".into(),
+        Type::Struct(id) => struct_c_name(id),
         Type::Unknown => unreachable!("unchecked type reached the backend"),
+    }
+}
+
+/// The runtime function that prints a value of type `t`. Strings nested in
+/// other values are printed quoted, like Swift's `debugDescription`.
+fn print_fn(t: Type, nested: bool) -> String {
+    match t {
+        Type::Int => "ts_print_int".into(),
+        Type::Double => "ts_print_double".into(),
+        Type::Bool => "ts_print_bool".into(),
+        Type::String if nested => "ts_print_quoted".into(),
+        Type::String => "ts_print_str".into(),
+        Type::Struct(id) => format!("ts_print_{}", struct_c_name(id)),
+        Type::Void | Type::Unknown => unreachable!(),
     }
 }
 
@@ -99,6 +132,10 @@ fn mangle(prefix: &str, name: &str) -> String {
 
 fn var(name: &str) -> String {
     mangle("v_", name)
+}
+
+fn field(name: &str) -> String {
+    mangle("m_", name)
 }
 
 fn func(symbol: &str) -> String {
@@ -125,27 +162,22 @@ fn c_string(s: &str) -> String {
 
 fn c_double(v: f64) -> String {
     if v.is_infinite() {
-        return if v > 0.0 {
-            "(1.0/0.0)".into()
-        } else {
-            "(-1.0/0.0)".into()
-        };
+        return if v > 0.0 { "(1.0/0.0)".into() } else { "(-1.0/0.0)".into() };
     }
     let s = format!("{v:?}");
-    if s.contains('.') || s.contains('e') {
-        s
-    } else {
-        format!("{s}.0")
-    }
+    if s.contains('.') || s.contains('e') { s } else { format!("{s}.0") }
 }
 
-struct Gen {
+struct Gen<'a> {
     out: String,
     indent: usize,
     tmp: usize,
+    checked: &'a Checked,
+    /// Inside a `mutating` method, `self` is a pointer.
+    in_mutating: bool,
 }
 
-impl Gen {
+impl<'a> Gen<'a> {
     fn line(&mut self, s: &str) {
         for _ in 0..self.indent {
             self.out.push_str("    ");
@@ -159,29 +191,33 @@ impl Gen {
         format!("t_{}", self.tmp)
     }
 
-    fn proto(&self, f: &FuncDecl, ret: Type, symbol: &str, params: &[Type]) -> String {
-        let ps: Vec<String> = f
-            .params
-            .iter()
-            .zip(params)
-            .map(|(p, t)| format!("{} {}", c_type(*t), var(&p.name)))
-            .collect();
-        let ps = if ps.is_empty() {
-            "void".to_string()
-        } else {
-            ps.join(", ")
-        };
-        format!("static {} {}({})", c_type(ret), func(symbol), ps)
+    /// Runs `f` and returns the statements it emitted instead of keeping them.
+    fn capture(&mut self, f: impl FnOnce(&mut Self) -> String) -> (String, String) {
+        let saved = std::mem::take(&mut self.out);
+        let indent = self.indent;
+        self.indent = 0;
+        let v = f(self);
+        self.indent = indent;
+        let emitted = std::mem::replace(&mut self.out, saved);
+        (emitted, v)
+    }
+
+    fn proto(&self, f: &FuncDecl, sig: &FuncSig) -> String {
+        let mut ps: Vec<String> = Vec::new();
+        if let Some((id, mutating)) = sig.owner {
+            let star = if mutating { " *" } else { " " };
+            ps.push(format!("{}{star}v_self", struct_c_name(id)));
+        }
+        for (p, t) in f.params.iter().zip(&sig.params) {
+            ps.push(format!("{} {}", c_type(*t), var(&p.name)));
+        }
+        let ps = if ps.is_empty() { "void".to_string() } else { ps.join(", ") };
+        format!("static {} {}({})", c_type(sig.ret), func(&sig.symbol), ps)
     }
 
     /// Top-level statements: global variable declarations become assignments.
     fn stmt_top(&mut self, s: &Stmt) {
-        if let StmtKind::VarDecl {
-            name,
-            init: Some(init),
-            ..
-        } = &s.kind
-        {
+        if let StmtKind::VarDecl { name, init: Some(init), .. } = &s.kind {
             let v = self.expr(init);
             self.line(&format!("{} = {};", var(name), v));
         } else {
@@ -199,27 +235,14 @@ impl Gen {
 
     fn stmt(&mut self, s: &Stmt) {
         match &s.kind {
-            StmtKind::VarDecl {
-                name,
-                init,
-                resolved,
-                mutable,
-                ..
-            } => {
+            StmtKind::VarDecl { name, init, resolved, mutable, .. } => {
                 let v = self.expr(init.as_ref().unwrap());
                 let konst = if *mutable { "" } else { "const " };
-                self.line(&format!(
-                    "{konst}{} {} = {};",
-                    c_type(*resolved),
-                    var(name),
-                    v
-                ));
+                self.line(&format!("{konst}{} {} = {};", c_type(*resolved), var(name), v));
             }
-            StmtKind::Assign {
-                target, op, value, ..
-            } => {
+            StmtKind::Assign { target, op, value } => {
                 let v = self.expr(value);
-                let t = var(target);
+                let t = self.expr(target);
                 match op {
                     AssignOp::Assign => self.line(&format!("{t} = {v};")),
                     AssignOp::Compound(bop) => {
@@ -229,8 +252,8 @@ impl Gen {
                 }
             }
             StmtKind::Expr(e) => {
-                if let ExprKind::Call { callee, args, .. } = &e.kind
-                    && callee == "print"
+                if let ExprKind::Call { target: CallTarget::Builtin(b), args, .. } = &e.kind
+                    && b == "print"
                 {
                     self.print(args);
                     return;
@@ -246,6 +269,12 @@ impl Gen {
                     self.line("} else {");
                     self.block(els);
                 }
+                self.line("}");
+            }
+            StmtKind::Guard { cond, els } => {
+                let c = self.expr(cond);
+                self.line(&format!("if (!({c})) {{"));
+                self.block(els);
                 self.line("}");
             }
             StmtKind::While { cond, body } if contains_call(cond) => {
@@ -265,30 +294,32 @@ impl Gen {
                 self.block(body);
                 self.line("}");
             }
-            StmtKind::ForRange {
-                var: v,
-                lo,
-                hi,
-                inclusive,
-                body,
-                ..
-            } => {
+            StmtKind::RepeatWhile { body, cond } => {
+                self.line("do {");
+                self.block(body);
+                let (pre, c) = self.capture(|g| g.expr(cond));
+                if pre.is_empty() {
+                    self.line(&format!("}} while ({c});"));
+                } else {
+                    // GNU statement expression keeps `continue` semantics.
+                    let pre = pre.lines().map(str::trim).collect::<Vec<_>>().join(" ");
+                    self.line(&format!("}} while (({{ {pre} {c}; }}));"));
+                }
+            }
+            StmtKind::ForRange { var: v, lo, hi, inclusive, body, .. } => {
                 let (l, h, i) = (self.fresh(), self.fresh(), self.fresh());
                 let lv = self.expr(lo);
+                let lv = if contains_call(hi) { self.hoist(Type::Int, lv) } else { lv };
                 let hv = self.expr(hi);
                 self.line("{");
                 self.indent += 1;
                 self.line(&format!("const int64_t {l} = {lv}, {h} = {hv};"));
-                self.line(&format!(
-                    "if ({l} > {h}) ts_fatal(\"Range requires lowerBound <= upperBound\");"
-                ));
+                self.line(&format!("if ({l} > {h}) ts_fatal(\"Range requires lowerBound <= upperBound\");"));
                 if *inclusive {
                     // Written so that `hi == Int.max` cannot overflow, and so
                     // that `continue` still advances the loop.
                     let d = self.fresh();
-                    self.line(&format!(
-                        "for (int64_t {i} = {l}, {d} = 0; !{d}; {d} = ({i} == {h}), {i} += !{d}) {{"
-                    ));
+                    self.line(&format!("for (int64_t {i} = {l}, {d} = 0; !{d}; {d} = ({i} == {h}), {i} += !{d}) {{"));
                 } else {
                     self.line(&format!("for (int64_t {i} = {l}; {i} < {h}; {i}++) {{"));
                 }
@@ -353,19 +384,12 @@ impl Gen {
             return self.print_value(inner);
         }
         let v = self.expr(e);
-        let f = match e.ty {
-            Type::Int => "ts_print_int",
-            Type::Double => "ts_print_double",
-            Type::Bool => "ts_print_bool",
-            Type::String => "ts_print_str",
-            _ => unreachable!(),
-        };
+        let f = print_fn(e.ty, false);
         self.line(&format!("{f}({v});"));
     }
 
-    /// Returns a C expression. Expressions are side-effect-ordered left to
-    /// right by C's sequencing rules only where Swift's are equivalent; calls
-    /// are hoisted into temporaries to keep evaluation order well-defined.
+    /// Returns a C expression. Calls are hoisted into temporaries where
+    /// needed so that evaluation order matches Swift's left-to-right order.
     fn expr(&mut self, e: &Expr) -> String {
         match &e.kind {
             ExprKind::Int(v) => {
@@ -390,6 +414,17 @@ impl Gen {
                 c_string(&s)
             }
             ExprKind::Name(n) => var(n),
+            ExprKind::SelfRef => {
+                if self.in_mutating {
+                    "(*v_self)".into()
+                } else {
+                    "v_self".into()
+                }
+            }
+            ExprKind::Member(base, name, _) => {
+                let b = self.expr(base);
+                format!("{b}.{}", field(name))
+            }
             ExprKind::Paren(i) => self.expr(i),
             ExprKind::Unary(op, i) => {
                 let v = self.expr(i);
@@ -405,11 +440,7 @@ impl Gen {
                     let t = self.fresh();
                     let lv = self.expr(l);
                     self.line(&format!("bool {t} = {lv};"));
-                    let guard = if *op == BinOp::And {
-                        t.clone()
-                    } else {
-                        format!("!{t}")
-                    };
+                    let guard = if *op == BinOp::And { t.clone() } else { format!("!{t}") };
                     self.line(&format!("if ({guard}) {{"));
                     self.indent += 1;
                     let rv = self.expr(r);
@@ -419,15 +450,11 @@ impl Gen {
                     return t;
                 }
                 let lv = self.expr(l);
-                let lv = if contains_call(r) {
-                    self.hoist(l.ty, lv)
-                } else {
-                    lv
-                };
+                let lv = if contains_call(r) { self.hoist(l.ty, lv) } else { lv };
                 let rv = self.expr(r);
                 binary_c(*op, l.ty, &lv, &rv)
             }
-            ExprKind::Call { callee, args, .. } => self.call(e, callee, args),
+            ExprKind::Call { callee, args, target } => self.call(e, callee, args, target),
         }
     }
 
@@ -437,18 +464,73 @@ impl Gen {
         t
     }
 
-    fn call(&mut self, e: &Expr, callee: &str, args: &[Arg]) -> String {
+    /// Evaluates arguments left to right, hoisting where order matters.
+    fn args(&mut self, args: &[Arg]) -> Vec<String> {
         let mut vals = Vec::new();
         for a in args {
             let v = self.expr(&a.value);
-            // Evaluate arguments left to right, as Swift does.
-            vals.push(if args.len() > 1 {
-                self.hoist(a.value.ty, v)
-            } else {
-                v
-            });
+            vals.push(if args.len() > 1 && contains_call_any(args) { self.hoist(a.value.ty, v) } else { v });
         }
-        let s = match callee {
+        vals
+    }
+
+    fn call(&mut self, e: &Expr, callee: &Callee, args: &[Arg], target: &CallTarget) -> String {
+        let s = match target {
+            CallTarget::Unresolved => unreachable!("unresolved call reached the backend"),
+            CallTarget::Builtin(name) => return self.builtin(e, name, args),
+            CallTarget::Func(symbol) => {
+                let vals = self.args(args);
+                format!("{}({})", func(symbol), vals.join(", "))
+            }
+            CallTarget::Init(id, mapping) => {
+                let vals = self.args(args);
+                let info = &self.checked.structs[id.0 as usize];
+                let defaults = self.struct_defaults(*id);
+                let mut inits = Vec::new();
+                for (i, f) in info.fields.iter().enumerate() {
+                    let v = match mapping[i] {
+                        Some(a) => vals[a].clone(),
+                        None => self.expr(defaults[i].expect("field default")),
+                    };
+                    inits.push(format!(".{} = {v}", field(&f.name)));
+                }
+                let body = if inits.is_empty() { "0".to_string() } else { inits.join(", ") };
+                format!("(({}){{ {body} }})", struct_c_name(*id))
+            }
+            CallTarget::Method { symbol, mutating } => {
+                let Callee::Method(recv, _, _) = callee else { unreachable!() };
+                let r = self.expr(recv);
+                let r = if *mutating {
+                    format!("&{r}")
+                } else if contains_call(recv) && contains_call_any(args) {
+                    self.hoist(recv.ty, r)
+                } else {
+                    r
+                };
+                let mut vals = vec![r];
+                vals.extend(self.args(args));
+                format!("{}({})", func(symbol), vals.join(", "))
+            }
+        };
+        if e.ty == Type::Void { s } else { self.hoist(e.ty, s) }
+    }
+
+    fn struct_defaults(&self, id: StructId) -> Vec<Option<&'a Expr>> {
+        let checked: &'a Checked = self.checked;
+        let name = &checked.structs[id.0 as usize].name;
+        for item in &checked.program.items {
+            if let Item::Struct(s) = item
+                && &s.name == name
+            {
+                return s.fields.iter().map(|f| f.default.as_ref()).collect();
+            }
+        }
+        unreachable!()
+    }
+
+    fn builtin(&mut self, e: &Expr, name: &str, args: &[Arg]) -> String {
+        let vals = self.args(args);
+        match name {
             "print" => unreachable!("print is a statement-level builtin"),
             "Int" => match args[0].value.ty {
                 Type::Double => format!("ts_double_to_int({})", vals[0]),
@@ -457,10 +539,8 @@ impl Gen {
             "Double" => format!("((double)({}))", vals[0]),
             "abs" if e.ty == Type::Int => format!("ts_abs({})", vals[0]),
             "abs" => format!("fabs({})", vals[0]),
-            "min" | "max" if e.ty == Type::Int => {
-                format!("ts_{callee}_int({}, {})", vals[0], vals[1])
-            }
-            "min" | "max" => format!("ts_{callee}_double({}, {})", vals[0], vals[1]),
+            "min" | "max" if e.ty == Type::Int => format!("ts_{name}_int({}, {})", vals[0], vals[1]),
+            "min" | "max" => format!("ts_{name}_double({}, {})", vals[0], vals[1]),
             "precondition" => {
                 let msg = vals.get(1).cloned().unwrap_or_else(|| "\"\"".into());
                 format!("ts_precondition({}, {msg})", vals[0])
@@ -469,20 +549,19 @@ impl Gen {
                 let msg = vals.first().cloned().unwrap_or_else(|| "\"\"".into());
                 format!("ts_fatal({msg})")
             }
-            _ => format!("{}({})", func(callee), vals.join(", ")),
-        };
-        if e.ty == Type::Void || args.len() <= 1 || callee == "precondition" {
-            s
-        } else {
-            self.hoist(e.ty, s)
+            other => unreachable!("unknown builtin {other}"),
         }
     }
+}
+
+fn contains_call_any(args: &[Arg]) -> bool {
+    args.iter().any(|a| contains_call(&a.value))
 }
 
 fn contains_call(e: &Expr) -> bool {
     match &e.kind {
         ExprKind::Call { .. } => true,
-        ExprKind::Paren(i) | ExprKind::Unary(_, i) => contains_call(i),
+        ExprKind::Paren(i) | ExprKind::Unary(_, i) | ExprKind::Member(i, _, _) => contains_call(i),
         ExprKind::Binary(_, l, r) => contains_call(l) || contains_call(r),
         _ => false,
     }
@@ -567,6 +646,21 @@ static inline int64_t ts_double_to_int(double d) {
 }
 
 static inline void ts_print_str(const char *s) { fputs(s, stdout); }
+/* Strings nested inside other values print quoted, as in Swift. */
+static inline void ts_print_quoted(const char *s) {
+    putchar('"');
+    for (; *s; s++) {
+        switch (*s) {
+        case '"': fputs("\\\"", stdout); break;
+        case '\\': fputs("\\\\", stdout); break;
+        case '\n': fputs("\\n", stdout); break;
+        case '\t': fputs("\\t", stdout); break;
+        case '\r': fputs("\\r", stdout); break;
+        default: putchar(*s);
+        }
+    }
+    putchar('"');
+}
 static inline void ts_print_int(int64_t v) { printf("%lld", (long long)v); }
 static inline void ts_print_bool(bool b) { fputs(b ? "true" : "false", stdout); }
 /* Shortest round-trip formatting, matching Swift's Double.description. */

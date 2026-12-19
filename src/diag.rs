@@ -28,11 +28,7 @@ pub struct Diagnostic {
 
 impl Diagnostic {
     pub fn error(span: Span, message: impl Into<String>) -> Self {
-        Diagnostic {
-            message: message.into(),
-            span,
-            notes: Vec::new(),
-        }
+        Diagnostic { message: message.into(), span, notes: Vec::new() }
     }
 
     pub fn with_note(mut self, note: impl Into<String>) -> Self {
@@ -59,11 +55,7 @@ impl SourceFile {
                 line_starts.push(i + 1);
             }
         }
-        SourceFile {
-            name: name.into(),
-            text,
-            line_starts,
-        }
+        SourceFile { name: name.into(), text, line_starts }
     }
 
     /// 1-based line and column for a byte offset.
@@ -72,28 +64,18 @@ impl SourceFile {
             Ok(l) => l,
             Err(l) => l - 1,
         };
-        let col = self.text[self.line_starts[line]..offset.min(self.text.len())]
-            .chars()
-            .count();
+        let col = self.text[self.line_starts[line]..offset.min(self.text.len())].chars().count();
         (line + 1, col + 1)
     }
 
     fn line_text(&self, line: usize) -> &str {
         let start = self.line_starts[line - 1];
-        let end = self
-            .line_starts
-            .get(line)
-            .map(|e| e - 1)
-            .unwrap_or(self.text.len());
+        let end = self.line_starts.get(line).map(|e| e - 1).unwrap_or(self.text.len());
         self.text[start..end.max(start)].trim_end_matches('\r')
     }
 
     pub fn render(&self, d: &Diagnostic) -> String {
-        RenderedDiagnostic {
-            file: self,
-            diag: d,
-        }
-        .to_string()
+        RenderedDiagnostic { file: self, diag: d }.to_string()
     }
 
     /// Render as a single-line JSON object (for editors and AI agents).
@@ -138,29 +120,14 @@ struct RenderedDiagnostic<'a> {
 impl fmt::Display for RenderedDiagnostic<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let (line, col) = self.file.line_col(self.diag.span.start);
-        writeln!(
-            f,
-            "{}:{}:{}: error: {}",
-            self.file.name, line, col, self.diag.message
-        )?;
+        writeln!(f, "{}:{}:{}: error: {}", self.file.name, line, col, self.diag.message)?;
         let text = self.file.line_text(line);
         let gutter = line.to_string().len();
         writeln!(f, "{:>w$} |", "", w = gutter)?;
         writeln!(f, "{} | {}", line, text)?;
         let (end_line, end_col) = self.file.line_col(self.diag.span.end);
-        let width = if end_line == line && end_col > col {
-            end_col - col
-        } else {
-            1
-        };
-        write!(
-            f,
-            "{:>w$} | {}{}",
-            "",
-            " ".repeat(col - 1),
-            "^".repeat(width),
-            w = gutter
-        )?;
+        let width = if end_line == line && end_col > col { end_col - col } else { 1 };
+        write!(f, "{:>w$} | {}{}", "", " ".repeat(col - 1), "^".repeat(width), w = gutter)?;
         for note in &self.diag.notes {
             write!(f, "\n{:>w$} = note: {}", "", note, w = gutter)?;
         }
