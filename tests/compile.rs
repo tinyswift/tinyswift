@@ -6,6 +6,7 @@
 //! * `tests/errors/*.swift` must fail to compile. A
 //!   `// expect-error: <line>:<col>: <message>` line gives the expected
 //!   diagnostic (the message is matched as a prefix).
+//! * A `// flags: <flags>` line passes extra flags to the compiler.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -30,13 +31,18 @@ fn directive<'a>(src: &'a str, key: &str) -> Option<&'a str> {
     src.lines().find_map(|l| l.trim().strip_prefix(key)).map(str::trim)
 }
 
+/// Extra compiler flags from a `// flags: ...` line.
+fn flags(src: &str) -> Vec<&str> {
+    directive(src, "// flags:").map(|f| f.split_whitespace().collect()).unwrap_or_default()
+}
+
 #[test]
 fn run_tests() {
     let mut failures = Vec::new();
     for file in swift_files("tests/run") {
         let src = std::fs::read_to_string(&file).unwrap();
         let expected = std::fs::read_to_string(file.with_extension("out")).unwrap_or_default();
-        let out = Command::new(bin()).arg("run").arg(&file).output().unwrap();
+        let out = Command::new(bin()).arg("run").args(flags(&src)).arg(&file).output().unwrap();
         let stdout = String::from_utf8_lossy(&out.stdout);
         let stderr = String::from_utf8_lossy(&out.stderr);
         let name = file.file_name().unwrap().to_string_lossy();
@@ -67,7 +73,7 @@ fn error_tests() {
         let src = std::fs::read_to_string(&file).unwrap();
         let name = file.file_name().unwrap().to_string_lossy().to_string();
         let want = directive(&src, "// expect-error:").unwrap_or_else(|| panic!("{name}: missing expect-error"));
-        let out = Command::new(bin()).arg("check").arg(&file).output().unwrap();
+        let out = Command::new(bin()).arg("check").args(flags(&src)).arg(&file).output().unwrap();
         let stderr = String::from_utf8_lossy(&out.stderr);
         if out.status.success() {
             failures.push(format!("{name}: compiled successfully but should have failed"));

@@ -15,6 +15,8 @@ USAGE:
 OPTIONS:
     --diagnostics=json    Print errors as JSON lines (for editors and agents)
     -O0 / -O2             Optimization level for the C compiler (default -O2)
+    --no-alloc            Reject anything that allocates on the heap (for
+                          firmware, kernels and other heapless targets)
 
 ENVIRONMENT:
     CC    C compiler to use (default: cc)
@@ -26,6 +28,7 @@ struct Opts {
     output: Option<PathBuf>,
     json: bool,
     opt: String,
+    no_alloc: bool,
     run_args: Vec<String>,
 }
 
@@ -45,6 +48,7 @@ fn parse_args() -> Result<Opts, String> {
     let mut output = None;
     let mut json = false;
     let mut opt = "-O2".to_string();
+    let mut no_alloc = false;
     let mut run_args = Vec::new();
     while let Some(a) = args.next() {
         match a.as_str() {
@@ -52,6 +56,7 @@ fn parse_args() -> Result<Opts, String> {
             "--diagnostics=json" => json = true,
             "--diagnostics=text" => json = false,
             "-O0" | "-O1" | "-O2" | "-O3" | "-Os" => opt = a,
+            "--no-alloc" => no_alloc = true,
             "--" => {
                 run_args.extend(args.by_ref());
             }
@@ -61,7 +66,7 @@ fn parse_args() -> Result<Opts, String> {
         }
     }
     let input = input.ok_or_else(|| format!("error: no input file\n\n{USAGE}"))?;
-    Ok(Opts { cmd, input, output, json, opt, run_args })
+    Ok(Opts { cmd, input, output, json, opt, no_alloc, run_args })
 }
 
 fn main() -> ExitCode {
@@ -81,7 +86,9 @@ fn main() -> ExitCode {
     };
     let file = SourceFile::new(opts.input.display().to_string(), text);
 
-    let checked = match tinyswift::check(&file.text) {
+    let checked = match tinyswift::check(&file.text)
+        .and_then(|c| if opts.no_alloc { tinyswift::noalloc::check(&c).map(|_| c) } else { Ok(c) })
+    {
         Ok(c) => c,
         Err(d) => {
             if opts.json {
@@ -95,7 +102,10 @@ fn main() -> ExitCode {
     if opts.cmd == "check" {
         return ExitCode::SUCCESS;
     }
-    let c_src = tinyswift::codegen_c::generate(&checked, &tinyswift::module_name(&opts.input));
+    let mut c_src = tinyswift::codegen_c::generate(&checked, &tinyswift::module_name(&opts.input));
+    if opts.no_alloc {
+        c_src.insert_str(0, "#define TS_NO_ALLOC 1\n");
+    }
     if opts.cmd == "emit-c" {
         match &opts.output {
             Some(p) => {

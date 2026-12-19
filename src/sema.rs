@@ -2088,7 +2088,12 @@ impl Checker {
                 t
             }
             ExprKind::Tuple(elems) => {
-                let hints = expected.and_then(|t| t.tuple_elems()).filter(|h| h.len() == elems.len());
+                // Look through optionals: `(1, 2)` for a `(q: Int, r: Int)?`.
+                let mut want = expected;
+                while let Some(inner) = want.and_then(|t| t.optional_inner()) {
+                    want = Some(inner);
+                }
+                let hints = want.and_then(|t| t.tuple_elems()).filter(|h| h.len() == elems.len());
                 let mut types = Vec::new();
                 for (i, (label, x)) in elems.iter_mut().enumerate() {
                     let hint = hints.as_ref().map(|h| h[i].1);

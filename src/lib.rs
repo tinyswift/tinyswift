@@ -4,6 +4,7 @@ pub mod ast;
 pub mod codegen_c;
 pub mod diag;
 pub mod lexer;
+pub mod noalloc;
 pub mod parser;
 pub mod sema;
 pub mod unicode;
