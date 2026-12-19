@@ -48,11 +48,7 @@ fn parse_args() -> Result<Opts, String> {
     let mut run_args = Vec::new();
     while let Some(a) = args.next() {
         match a.as_str() {
-            "-o" => {
-                output = Some(PathBuf::from(
-                    args.next().ok_or("error: '-o' needs a path")?,
-                ))
-            }
+            "-o" => output = Some(PathBuf::from(args.next().ok_or("error: '-o' needs a path")?)),
             "--diagnostics=json" => json = true,
             "--diagnostics=text" => json = false,
             "-O0" | "-O1" | "-O2" | "-O3" | "-Os" => opt = a,
@@ -65,14 +61,7 @@ fn parse_args() -> Result<Opts, String> {
         }
     }
     let input = input.ok_or_else(|| format!("error: no input file\n\n{USAGE}"))?;
-    Ok(Opts {
-        cmd,
-        input,
-        output,
-        json,
-        opt,
-        run_args,
-    })
+    Ok(Opts { cmd, input, output, json, opt, run_args })
 }
 
 fn main() -> ExitCode {
@@ -80,11 +69,7 @@ fn main() -> ExitCode {
         Ok(o) => o,
         Err(msg) => {
             eprintln!("{msg}");
-            return if msg.starts_with("error") {
-                ExitCode::from(2)
-            } else {
-                ExitCode::SUCCESS
-            };
+            return if msg.starts_with("error") { ExitCode::from(2) } else { ExitCode::SUCCESS };
         }
     };
     let text = match std::fs::read_to_string(&opts.input) {
@@ -110,7 +95,7 @@ fn main() -> ExitCode {
     if opts.cmd == "check" {
         return ExitCode::SUCCESS;
     }
-    let c_src = tinyswift::codegen_c::generate(&checked);
+    let c_src = tinyswift::codegen_c::generate(&checked, &tinyswift::module_name(&opts.input));
     if opts.cmd == "emit-c" {
         match &opts.output {
             Some(p) => {
@@ -162,17 +147,14 @@ impl Drop for TempDir {
 fn cc(c_src: &str, exe: &Path, opt: &str) -> Result<(), String> {
     let compiler = std::env::var("CC").unwrap_or_else(|_| "cc".into());
     let c_path = exe.with_extension("c");
-    std::fs::write(&c_path, c_src)
-        .map_err(|e| format!("error: cannot write '{}': {e}", c_path.display()))?;
+    std::fs::write(&c_path, c_src).map_err(|e| format!("error: cannot write '{}': {e}", c_path.display()))?;
     let out = Command::new(&compiler)
         .args([opt, "-std=c11", "-w", "-o"])
         .arg(exe)
         .arg(&c_path)
         .arg("-lm")
         .output()
-        .map_err(|e| {
-            format!("error: cannot run C compiler '{compiler}': {e} (set CC to choose one)")
-        })?;
+        .map_err(|e| format!("error: cannot run C compiler '{compiler}': {e} (set CC to choose one)"))?;
     let _ = std::fs::remove_file(&c_path);
     if !out.status.success() {
         return Err(format!(

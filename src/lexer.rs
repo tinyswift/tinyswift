@@ -30,7 +30,19 @@ pub enum Tok {
     True,
     False,
     Underscore,
+    Struct,
+    SelfKw,
+    Mutating,
+    Guard,
+    Repeat,
+    Init,
+    Enum,
+    Case,
+    Switch,
+    Default,
+    Where,
     // punctuation
+    Dot,
     LParen,
     RParen,
     LBrace,
@@ -93,6 +105,18 @@ impl Tok {
             Tok::True => "true",
             Tok::False => "false",
             Tok::Underscore => "_",
+            Tok::Struct => "struct",
+            Tok::SelfKw => "self",
+            Tok::Mutating => "mutating",
+            Tok::Guard => "guard",
+            Tok::Repeat => "repeat",
+            Tok::Init => "init",
+            Tok::Enum => "enum",
+            Tok::Case => "case",
+            Tok::Switch => "switch",
+            Tok::Default => "default",
+            Tok::Where => "where",
+            Tok::Dot => ".",
             Tok::LParen => "(",
             Tok::RParen => ")",
             Tok::LBrace => "{",
@@ -137,13 +161,7 @@ pub struct Token {
 }
 
 pub fn lex(src: &str) -> Result<Vec<Token>> {
-    Lexer {
-        src: src.as_bytes(),
-        text: src,
-        pos: 0,
-        base: 0,
-    }
-    .run()
+    Lexer { src: src.as_bytes(), text: src, pos: 0, base: 0 }.run()
 }
 
 struct Lexer<'a> {
@@ -168,10 +186,7 @@ impl<'a> Lexer<'a> {
     }
 
     fn err(&self, start: usize, msg: impl Into<String>) -> Diagnostic {
-        Diagnostic::error(
-            Span::new(self.base + start, self.base + self.pos.max(start + 1)),
-            msg,
-        )
+        Diagnostic::error(Span::new(self.base + start, self.base + self.pos.max(start + 1)), msg)
     }
 
     /// Skips whitespace and comments; returns whether a newline was seen.
@@ -223,19 +238,11 @@ impl<'a> Lexer<'a> {
             let newline_before = self.skip_trivia()? || out.is_empty();
             let start = self.pos;
             if self.pos >= self.src.len() {
-                out.push(Token {
-                    tok: Tok::Eof,
-                    span: self.span(start),
-                    newline_before: true,
-                });
+                out.push(Token { tok: Tok::Eof, span: self.span(start), newline_before: true });
                 return Ok(out);
             }
             let tok = self.next_tok(start)?;
-            out.push(Token {
-                tok,
-                span: self.span(start),
-                newline_before,
-            });
+            out.push(Token { tok, span: self.span(start), newline_before });
         }
     }
 
@@ -280,6 +287,7 @@ impl<'a> Lexer<'a> {
             [b'>', b'=', _] => (Tok::Ge, 2),
             [b'&', b'&', _] => (Tok::AndAnd, 2),
             [b'|', b'|', _] => (Tok::OrOr, 2),
+            [b'.', ..] => (Tok::Dot, 1),
             [b'(', ..] => (Tok::LParen, 1),
             [b')', ..] => (Tok::RParen, 1),
             [b'{', ..] => (Tok::LBrace, 1),
@@ -331,6 +339,17 @@ impl<'a> Lexer<'a> {
             "true" => Tok::True,
             "false" => Tok::False,
             "_" => Tok::Underscore,
+            "struct" => Tok::Struct,
+            "self" => Tok::SelfKw,
+            "mutating" => Tok::Mutating,
+            "guard" => Tok::Guard,
+            "repeat" => Tok::Repeat,
+            "init" => Tok::Init,
+            "enum" => Tok::Enum,
+            "case" => Tok::Case,
+            "switch" => Tok::Switch,
+            "default" => Tok::Default,
+            "where" => Tok::Where,
             s => Tok::Ident(s.to_string()),
         }
     }
@@ -348,10 +367,7 @@ impl<'a> Lexer<'a> {
             while self.peek().is_ascii_alphanumeric() || self.peek() == b'_' {
                 self.pos += 1;
             }
-            let digits: String = self.text[s..self.pos]
-                .chars()
-                .filter(|&c| c != '_')
-                .collect();
+            let digits: String = self.text[s..self.pos].chars().filter(|&c| c != '_').collect();
             return i64::from_str_radix(&digits, radix)
                 .map(Tok::Int)
                 .map_err(|_| self.err(start, "invalid integer literal"));
@@ -389,18 +405,11 @@ impl<'a> Lexer<'a> {
             }
             return Err(self.err(start, "invalid character in numeric literal"));
         }
-        let text: String = self.text[start..self.pos]
-            .chars()
-            .filter(|&c| c != '_')
-            .collect();
+        let text: String = self.text[start..self.pos].chars().filter(|&c| c != '_').collect();
         if is_float {
-            text.parse()
-                .map(Tok::Float)
-                .map_err(|_| self.err(start, "invalid floating-point literal"))
+            text.parse().map(Tok::Float).map_err(|_| self.err(start, "invalid floating-point literal"))
         } else {
-            text.parse()
-                .map(Tok::Int)
-                .map_err(|_| self.err(start, "integer literal overflows when stored into 'Int'"))
+            text.parse().map(Tok::Int).map_err(|_| self.err(start, "integer literal overflows when stored into 'Int'"))
         }
     }
 
@@ -447,19 +456,11 @@ impl<'a> Lexer<'a> {
                                 let nl = sub.skip_trivia()?;
                                 let s = sub.pos;
                                 if sub.pos >= inner_end {
-                                    toks.push(Token {
-                                        tok: Tok::Eof,
-                                        span: sub.span(s),
-                                        newline_before: true,
-                                    });
+                                    toks.push(Token { tok: Tok::Eof, span: sub.span(s), newline_before: true });
                                     break;
                                 }
                                 let t = sub.next_tok(s)?;
-                                toks.push(Token {
-                                    tok: t,
-                                    span: sub.span(s),
-                                    newline_before: nl,
-                                });
+                                toks.push(Token { tok: t, span: sub.span(s), newline_before: nl });
                             }
                             parts.push(StrPart::Interp(toks));
                             self.pos = inner_end + 1; // skip ')'
@@ -470,9 +471,7 @@ impl<'a> Lexer<'a> {
                             while self.peek().is_ascii_hexdigit() {
                                 self.pos += 1;
                             }
-                            let ch = u32::from_str_radix(&self.text[s..self.pos], 16)
-                                .ok()
-                                .and_then(char::from_u32);
+                            let ch = u32::from_str_radix(&self.text[s..self.pos], 16).ok().and_then(char::from_u32);
                             if self.peek() != b'}' || ch.is_none() {
                                 return Err(self.err(esc_start, "invalid unicode scalar escape"));
                             }
@@ -534,20 +533,14 @@ mod tests {
 
     #[test]
     fn ranges_and_floats() {
-        assert_eq!(
-            toks("1..<3"),
-            vec![Tok::Int(1), Tok::HalfOpen, Tok::Int(3), Tok::Eof]
-        );
+        assert_eq!(toks("1..<3"), vec![Tok::Int(1), Tok::HalfOpen, Tok::Int(3), Tok::Eof]);
         assert_eq!(toks("1.5e3"), vec![Tok::Float(1500.0), Tok::Eof]);
         assert_eq!(toks("0xff_ff"), vec![Tok::Int(0xffff), Tok::Eof]);
     }
 
     #[test]
     fn nested_comments() {
-        assert_eq!(
-            toks("/* a /* b */ c */ x"),
-            vec![Tok::Ident("x".into()), Tok::Eof]
-        );
+        assert_eq!(toks("/* a /* b */ c */ x"), vec![Tok::Ident("x".into()), Tok::Eof]);
     }
 
     #[test]

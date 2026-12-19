@@ -5,11 +5,7 @@ use crate::diag::{Diagnostic, Result, Span};
 use crate::lexer::{StrPart, Tok, Token};
 
 pub fn parse(tokens: Vec<Token>) -> Result<Program> {
-    let mut p = Parser {
-        toks: tokens,
-        pos: 0,
-        loop_depth: 0,
-    };
+    let mut p = Parser { toks: tokens, pos: 0, loop_depth: 0, switch_depth: 0 };
     p.program()
 }
 
@@ -17,6 +13,7 @@ struct Parser {
     toks: Vec<Token>,
     pos: usize,
     loop_depth: usize,
+    switch_depth: usize,
 }
 
 impl Parser {
@@ -64,12 +61,7 @@ impl Parser {
         } else {
             Err(Diagnostic::error(
                 self.span(),
-                format!(
-                    "expected '{}' {}, found {}",
-                    t.spelling(),
-                    what,
-                    self.peek().describe()
-                ),
+                format!("expected '{}' {}, found {}", t.spelling(), what, self.peek().describe()),
             ))
         }
     }
@@ -77,10 +69,7 @@ impl Parser {
     fn ident(&mut self, what: &str) -> Result<(String, Span)> {
         match self.peek().clone() {
             Tok::Ident(n) => Ok((n, self.bump().span)),
-            other => Err(Diagnostic::error(
-                self.span(),
-                format!("expected {what}, found {}", other.describe()),
-            )),
+            other => Err(Diagnostic::error(self.span(), format!("expected {what}, found {}", other.describe()))),
         }
     }
 
@@ -93,10 +82,7 @@ impl Parser {
         if t.newline_before || matches!(t.tok, Tok::RBrace | Tok::Eof) {
             Ok(())
         } else {
-            Err(Diagnostic::error(
-                t.span,
-                "consecutive statements on a line must be separated by ';'",
-            ))
+            Err(Diagnostic::error(t.span, "consecutive statements on a line must be separated by ';'"))
         }
     }
 
@@ -107,7 +93,15 @@ impl Parser {
                 continue;
             }
             if *self.peek() == Tok::Func {
-                items.push(Item::Func(self.func()?));
+                items.push(Item::Func(self.func(false)?));
+                self.end_of_stmt()?;
+            } else if *self.peek() == Tok::Mutating {
+                return Err(Diagnostic::error(self.span(), "'mutating' is only valid on methods"));
+            } else if *self.peek() == Tok::Enum {
+                items.push(Item::Enum(self.enum_decl()?));
+                self.end_of_stmt()?;
+            } else if *self.peek() == Tok::Struct {
+                items.push(Item::Struct(self.struct_decl()?));
                 self.end_of_stmt()?;
             } else {
                 items.push(Item::Stmt(self.stmt()?));
@@ -121,7 +115,291 @@ impl Parser {
         Ok(TypeRef { name, span })
     }
 
-    fn func(&mut self) -> Result<FuncDecl> {
+    fn enum_decl(&mut self) -> Result<EnumDecl> {
+        self.expect(&Tok::Enum, "")?;
+        let (name, name_span) = self.ident("enum name")?;
+        let raw_type = if self.eat(&Tok::Colon) {
+            let t = self.type_ref()?;
+            if *self.peek() == Tok::Comma {
+                return Err(Diagnostic::error(self.span(), "protocol conformances are not supported yet"));
+            }
+            Some(t)
+        } else {
+            None
+        };
+        self.expect(&Tok::LBrace, "to start enum body")?;
+        let mut cases = Vec::new();
+        let mut methods = Vec::new();
+        loop {
+            match self.peek().clone() {
+                Tok::RBrace => {
+                    self.bump();
+                    break;
+                }
+                Tok::Semi => {
+                    self.bump();
+                }
+                Tok::Case => {
+                    self.bump();
+                    loop {
+                        let (cname, span) = self.ident("enum case name")?;
+                        let mut payload = Vec::new();
+                        if *self.peek() == Tok::LParen && !self.tok().newline_before {
+                            self.bump();
+                            while *self.peek() != Tok::RParen {
+                                let label = match (self.peek().clone(), self.peek_at(1)) {
+                                    (Tok::Ident(l), Tok::Colon) => {
+                                        self.bump();
+                                        self.bump();
+                                        Some(l)
+                                    }
+                                    _ => None,
+                                };
+                                payload.push((label, self.type_ref()?));
+                                if !self.eat(&Tok::Comma) {
+                                    break;
+                                }
+                            }
+                            self.expect(&Tok::RParen, "to end associated values")?;
+                        }
+                        let raw = if self.eat(&Tok::Assign) { Some(self.unary()?) } else { None };
+                        cases.push(EnumCaseDecl { name: cname, span, payload, raw });
+                        if !self.eat(&Tok::Comma) {
+                            break;
+                        }
+                    }
+                    self.end_of_stmt()?;
+                }
+                Tok::Func => {
+                    methods.push(self.func(false)?);
+                    self.end_of_stmt()?;
+                }
+                Tok::Mutating => {
+                    self.bump();
+                    if *self.peek() != Tok::Func {
+                        return Err(Diagnostic::error(self.span(), "expected 'func' after 'mutating'"));
+                    }
+                    methods.push(self.func(true)?);
+                    self.end_of_stmt()?;
+                }
+                Tok::Let | Tok::Var => {
+                    return Err(Diagnostic::error(self.span(), "enums must not contain stored properties"));
+                }
+                Tok::Eof => return Err(Diagnostic::error(self.span(), "expected '}' at end of enum")),
+                other => {
+                    return Err(Diagnostic::error(
+                        self.span(),
+                        format!("expected a 'case' or method declaration in enum, found {}", other.describe()),
+                    ));
+                }
+            }
+        }
+        Ok(EnumDecl { name, name_span, raw_type, cases, methods })
+    }
+
+    fn switch_stmt(&mut self) -> Result<Stmt> {
+        let start = self.expect(&Tok::Switch, "")?;
+        let subject = self.expr()?;
+        self.expect(&Tok::LBrace, "after 'switch' subject")?;
+        let mut cases = Vec::new();
+        self.switch_depth += 1;
+        while *self.peek() != Tok::RBrace {
+            let cstart = self.span();
+            let mut patterns = Vec::new();
+            let mut guard = None;
+            match self.peek() {
+                Tok::Default => {
+                    self.bump();
+                }
+                Tok::Case => {
+                    self.bump();
+                    loop {
+                        patterns.push(self.pattern(None)?);
+                        if !self.eat(&Tok::Comma) {
+                            break;
+                        }
+                    }
+                    if self.eat(&Tok::Where) {
+                        guard = Some(self.expr()?);
+                    }
+                }
+                Tok::Eof => return Err(Diagnostic::error(self.span(), "expected '}' at end of 'switch'")),
+                other => {
+                    return Err(Diagnostic::error(
+                        self.span(),
+                        format!(
+                            "all statements inside a switch must be covered by a 'case' or 'default', found {}",
+                            other.describe()
+                        ),
+                    ));
+                }
+            }
+            let colon = self.expect(&Tok::Colon, "after case pattern")?;
+            let mut stmts = Vec::new();
+            while !matches!(self.peek(), Tok::Case | Tok::Default | Tok::RBrace | Tok::Eof) {
+                if self.eat(&Tok::Semi) {
+                    continue;
+                }
+                stmts.push(self.stmt()?);
+            }
+            if stmts.is_empty() {
+                let label = if patterns.is_empty() { "default" } else { "case" };
+                return Err(Diagnostic::error(
+                    cstart.to(colon),
+                    format!("'{label}' label in a 'switch' must have at least one executable statement"),
+                )
+                .with_note("add 'break' to do nothing"));
+            }
+            cases.push(SwitchCase { patterns, guard, body: Block { stmts }, span: cstart.to(colon) });
+        }
+        self.switch_depth -= 1;
+        self.bump();
+        if cases.is_empty() {
+            return Err(Diagnostic::error(
+                start,
+                "'switch' statement body must have at least one 'case' or 'default' block",
+            ));
+        }
+        Ok(Stmt { kind: StmtKind::Switch { subject, cases }, span: start.to(self.prev_span()) })
+    }
+
+    /// Parses a pattern. `bind` is `Some(mutable)` inside `let`/`var`,
+    /// where bare identifiers introduce new variables.
+    fn pattern(&mut self, bind: Option<bool>) -> Result<Pattern> {
+        let start = self.span();
+        let kind = match self.peek().clone() {
+            Tok::Underscore => {
+                self.bump();
+                PatternKind::Wildcard
+            }
+            Tok::Let | Tok::Var if bind.is_none() => {
+                let mutable = self.bump().tok == Tok::Var;
+                return self.pattern(Some(mutable));
+            }
+            Tok::Dot => {
+                self.bump();
+                let (case, _) = self.ident("enum case name")?;
+                let subpatterns = self.subpatterns(bind)?;
+                PatternKind::EnumCase { type_name: None, case, subpatterns, resolved: None }
+            }
+            Tok::Ident(n)
+                if n.starts_with(|c: char| c.is_ascii_uppercase())
+                    && *self.peek_at(1) == Tok::Dot
+                    && matches!(self.peek_at(2), Tok::Ident(_)) =>
+            {
+                self.bump();
+                self.bump();
+                let (case, _) = self.ident("enum case name")?;
+                let subpatterns = self.subpatterns(bind)?;
+                PatternKind::EnumCase { type_name: Some(n), case, subpatterns, resolved: None }
+            }
+            Tok::Ident(n) if bind.is_some() => {
+                self.bump();
+                PatternKind::Bind { name: n, mutable: bind.unwrap(), ty: Type::Unknown }
+            }
+            _ => {
+                let lo = self.binary(PREC_RANGE + 1)?;
+                match self.peek() {
+                    Tok::HalfOpen | Tok::Closed => {
+                        let inclusive = self.bump().tok == Tok::Closed;
+                        let hi = self.binary(PREC_RANGE + 1)?;
+                        PatternKind::Range { lo, hi, inclusive }
+                    }
+                    _ => PatternKind::Expr(lo),
+                }
+            }
+        };
+        Ok(Pattern { kind, span: start.to(self.prev_span()) })
+    }
+
+    fn subpatterns(&mut self, bind: Option<bool>) -> Result<Vec<(Option<String>, Pattern)>> {
+        let mut subs = Vec::new();
+        if *self.peek() != Tok::LParen || self.tok().newline_before {
+            return Ok(subs);
+        }
+        self.bump();
+        while *self.peek() != Tok::RParen {
+            let label = match (self.peek().clone(), self.peek_at(1)) {
+                (Tok::Ident(l), Tok::Colon) => {
+                    self.bump();
+                    self.bump();
+                    Some(l)
+                }
+                _ => None,
+            };
+            subs.push((label, self.pattern(bind)?));
+            if !self.eat(&Tok::Comma) {
+                break;
+            }
+        }
+        self.expect(&Tok::RParen, "to end pattern")?;
+        Ok(subs)
+    }
+
+    fn struct_decl(&mut self) -> Result<StructDecl> {
+        self.expect(&Tok::Struct, "")?;
+        let (name, name_span) = self.ident("struct name")?;
+        if *self.peek() == Tok::Colon {
+            return Err(Diagnostic::error(self.span(), "protocol conformances are not supported yet"));
+        }
+        self.expect(&Tok::LBrace, "to start struct body")?;
+        let mut fields = Vec::new();
+        let mut methods = Vec::new();
+        loop {
+            match self.peek().clone() {
+                Tok::RBrace => {
+                    self.bump();
+                    break;
+                }
+                Tok::Semi => {
+                    self.bump();
+                }
+                Tok::Let | Tok::Var => {
+                    let start = self.span();
+                    let mutable = self.bump().tok == Tok::Var;
+                    let (fname, fspan) = self.ident("property name")?;
+                    let ty = if self.eat(&Tok::Colon) { Some(self.type_ref()?) } else { None };
+                    let default = if self.eat(&Tok::Assign) { Some(self.expr()?) } else { None };
+                    if ty.is_none() && default.is_none() {
+                        return Err(Diagnostic::error(fspan, "type annotation missing in pattern"));
+                    }
+                    if *self.peek() == Tok::LBrace {
+                        return Err(Diagnostic::error(self.span(), "computed properties are not supported yet"));
+                    }
+                    fields.push(FieldDecl { mutable, name: fname, ty, default, span: start.to(self.prev_span()) });
+                    self.end_of_stmt()?;
+                }
+                Tok::Func => {
+                    methods.push(self.func(false)?);
+                    self.end_of_stmt()?;
+                }
+                Tok::Mutating => {
+                    self.bump();
+                    if *self.peek() != Tok::Func {
+                        return Err(Diagnostic::error(self.span(), "expected 'func' after 'mutating'"));
+                    }
+                    methods.push(self.func(true)?);
+                    self.end_of_stmt()?;
+                }
+                Tok::Init => {
+                    return Err(Diagnostic::error(
+                        self.span(),
+                        "custom initializers are not supported yet; the memberwise initializer is generated automatically",
+                    ));
+                }
+                Tok::Eof => return Err(Diagnostic::error(self.span(), "expected '}' at end of struct")),
+                other => {
+                    return Err(Diagnostic::error(
+                        self.span(),
+                        format!("expected a property or method declaration in struct, found {}", other.describe()),
+                    ));
+                }
+            }
+        }
+        Ok(StructDecl { name, name_span, fields, methods })
+    }
+
+    fn func(&mut self, mutating: bool) -> Result<FuncDecl> {
         let start = self.expect(&Tok::Func, "")?;
         let (name, name_span) = self.ident("function name")?;
         self.expect(&Tok::LParen, "to start parameter list")?;
@@ -152,36 +430,27 @@ impl Parser {
                 match first {
                     Some(n) => (Some(n.clone()), n),
                     None => {
-                        return Err(Diagnostic::error(
-                            self.span(),
-                            "expected parameter name after '_'",
-                        ));
+                        return Err(Diagnostic::error(self.span(), "expected parameter name after '_'"));
                     }
                 }
             };
             self.expect(&Tok::Colon, "after parameter name")?;
             let ty = self.type_ref()?;
-            params.push(Param {
-                label,
-                name,
-                span: pstart.to(ty.span),
-                ty,
-            });
+            params.push(Param { label, name, span: pstart.to(ty.span), ty });
             if !self.eat(&Tok::Comma) {
                 break;
             }
         }
         self.expect(&Tok::RParen, "to end parameter list")?;
-        let ret = if self.eat(&Tok::Arrow) {
-            Some(self.type_ref()?)
-        } else {
-            None
-        };
-        let saved = self.loop_depth;
+        let ret = if self.eat(&Tok::Arrow) { Some(self.type_ref()?) } else { None };
+        let saved = (self.loop_depth, self.switch_depth);
         self.loop_depth = 0;
+        self.switch_depth = 0;
         let body = self.block()?;
-        self.loop_depth = saved;
+        (self.loop_depth, self.switch_depth) = saved;
         Ok(FuncDecl {
+            mutating,
+            symbol: String::new(),
             name,
             name_span,
             params,
@@ -201,19 +470,13 @@ impl Parser {
                     return Ok(Block { stmts });
                 }
                 Tok::Eof => {
-                    return Err(Diagnostic::error(
-                        self.span(),
-                        "expected '}' at end of block",
-                    ));
+                    return Err(Diagnostic::error(self.span(), "expected '}' at end of block"));
                 }
                 Tok::Semi => {
                     self.bump();
                 }
                 Tok::Func => {
-                    return Err(Diagnostic::error(
-                        self.span(),
-                        "nested functions are not supported yet",
-                    ));
+                    return Err(Diagnostic::error(self.span(), "nested functions are not supported yet"));
                 }
                 _ => stmts.push(self.stmt()?),
             }
@@ -226,42 +489,38 @@ impl Parser {
             Tok::Let | Tok::Var => {
                 let mutable = self.bump().tok == Tok::Var;
                 let (name, name_span) = self.ident("variable name")?;
-                let ty = if self.eat(&Tok::Colon) {
-                    Some(self.type_ref()?)
-                } else {
-                    None
-                };
-                let init = if self.eat(&Tok::Assign) {
-                    Some(self.expr()?)
-                } else {
-                    None
-                };
+                let ty = if self.eat(&Tok::Colon) { Some(self.type_ref()?) } else { None };
+                let init = if self.eat(&Tok::Assign) { Some(self.expr()?) } else { None };
                 if ty.is_none() && init.is_none() {
-                    return Err(Diagnostic::error(
-                        name_span,
-                        "type annotation missing in pattern",
-                    ));
+                    return Err(Diagnostic::error(name_span, "type annotation missing in pattern"));
                 }
-                StmtKind::VarDecl {
-                    mutable,
-                    name,
-                    name_span,
-                    ty,
-                    init,
-                    resolved: Type::Unknown,
-                }
+                StmtKind::VarDecl { mutable, name, name_span, ty, init, resolved: Type::Unknown }
             }
             Tok::If => return self.if_stmt(),
+            Tok::Switch => return self.switch_stmt(),
+            Tok::Guard => {
+                self.bump();
+                let cond = self.expr()?;
+                self.expect(&Tok::Else, "after 'guard' condition")?;
+                let els = self.block()?;
+                StmtKind::Guard { cond, els }
+            }
+            Tok::Repeat => {
+                self.bump();
+                self.loop_depth += 1;
+                let body = self.block()?;
+                self.loop_depth -= 1;
+                self.expect(&Tok::While, "after 'repeat' body")?;
+                let cond = self.expr()?;
+                StmtKind::RepeatWhile { body, cond }
+            }
             Tok::While => {
                 self.bump();
                 let cond = self.expr()?;
                 self.loop_depth += 1;
                 let body = self.block()?;
                 self.loop_depth -= 1;
-                return Ok(Stmt {
-                    kind: StmtKind::While { cond, body },
-                    span: start.to(self.prev_span()),
-                });
+                return Ok(Stmt { kind: StmtKind::While { cond, body }, span: start.to(self.prev_span()) });
             }
             Tok::For => {
                 self.bump();
@@ -293,41 +552,29 @@ impl Parser {
                 let body = self.block()?;
                 self.loop_depth -= 1;
                 return Ok(Stmt {
-                    kind: StmtKind::ForRange {
-                        var,
-                        var_span,
-                        lo,
-                        hi,
-                        inclusive,
-                        body,
-                    },
+                    kind: StmtKind::ForRange { var, var_span, lo, hi, inclusive, body },
                     span: start.to(self.prev_span()),
                 });
             }
             Tok::Return => {
                 self.bump();
                 let t = self.tok();
-                let value =
-                    if t.newline_before || matches!(t.tok, Tok::RBrace | Tok::Semi | Tok::Eof) {
-                        None
-                    } else {
-                        Some(self.expr()?)
-                    };
+                let value = if t.newline_before || matches!(t.tok, Tok::RBrace | Tok::Semi | Tok::Eof) {
+                    None
+                } else {
+                    Some(self.expr()?)
+                };
                 StmtKind::Return(value)
             }
             Tok::Break | Tok::Continue => {
                 let t = self.bump();
-                if self.loop_depth == 0 {
+                if self.loop_depth == 0 && (t.tok == Tok::Continue || self.switch_depth == 0) {
                     return Err(Diagnostic::error(
                         t.span,
                         format!("'{}' is only allowed inside a loop", t.tok.spelling()),
                     ));
                 }
-                if t.tok == Tok::Break {
-                    StmtKind::Break
-                } else {
-                    StmtKind::Continue
-                }
+                if t.tok == Tok::Break { StmtKind::Break } else { StmtKind::Continue }
             }
             Tok::LBrace => {
                 return Err(Diagnostic::error(
@@ -338,10 +585,7 @@ impl Parser {
             Tok::Ident(ref n) if n == "do" && *self.peek_at(1) == Tok::LBrace => {
                 self.bump();
                 let b = self.block()?;
-                return Ok(Stmt {
-                    kind: StmtKind::Block(b),
-                    span: start.to(self.prev_span()),
-                });
+                return Ok(Stmt { kind: StmtKind::Block(b), span: start.to(self.prev_span()) });
             }
             Tok::Underscore if *self.peek_at(1) == Tok::Assign => {
                 self.bump();
@@ -361,20 +605,9 @@ impl Parser {
                 };
                 match op {
                     Some(op) => {
-                        let ExprKind::Name(target) = e.kind else {
-                            return Err(Diagnostic::error(
-                                e.span,
-                                "cannot assign to this expression",
-                            ));
-                        };
                         self.bump();
                         let value = self.expr()?;
-                        StmtKind::Assign {
-                            target,
-                            target_span: e.span,
-                            op,
-                            value,
-                        }
+                        StmtKind::Assign { target: e, op, value }
                     }
                     None => StmtKind::Expr(e),
                 }
@@ -392,19 +625,14 @@ impl Parser {
         let els = if self.eat(&Tok::Else) {
             if *self.peek() == Tok::If {
                 let nested = self.if_stmt()?;
-                Some(Block {
-                    stmts: vec![nested],
-                })
+                Some(Block { stmts: vec![nested] })
             } else {
                 Some(self.block()?)
             }
         } else {
             None
         };
-        Ok(Stmt {
-            kind: StmtKind::If { cond, then, els },
-            span: start.to(self.prev_span()),
-        })
+        Ok(Stmt { kind: StmtKind::If { cond, then, els }, span: start.to(self.prev_span()) })
     }
 
     pub fn expr(&mut self) -> Result<Expr> {
@@ -465,7 +693,7 @@ impl Parser {
                 self.bump();
                 return self.unary();
             }
-            _ => return self.primary(),
+            _ => return self.postfix(),
         };
         self.bump();
         let operand = self.unary()?;
@@ -485,12 +713,73 @@ impl Parser {
         Ok(Expr::new(ExprKind::Unary(op, Box::new(operand)), span))
     }
 
+    fn postfix(&mut self) -> Result<Expr> {
+        let mut e = self.primary()?;
+        while *self.peek() == Tok::Dot {
+            self.bump();
+            let (name, name_span) = match self.peek().clone() {
+                Tok::Ident(n) => (n, self.bump().span),
+                Tok::Init => (String::from("init"), self.bump().span),
+                other => {
+                    return Err(Diagnostic::error(
+                        self.span(),
+                        format!("expected member name following '.', found {}", other.describe()),
+                    ));
+                }
+            };
+            if *self.peek() == Tok::LParen && !self.tok().newline_before {
+                self.bump();
+                let args = self.call_args()?;
+                let end = self.expect(&Tok::RParen, "to end argument list")?;
+                let span = e.span.to(end);
+                e = Expr::new(
+                    ExprKind::Call {
+                        callee: Callee::Method(Box::new(e), name, name_span),
+                        args,
+                        target: CallTarget::Unresolved,
+                    },
+                    span,
+                );
+            } else {
+                let span = e.span.to(name_span);
+                e = Expr::new(ExprKind::Member(Box::new(e), name, name_span), span);
+            }
+        }
+        Ok(e)
+    }
+
     fn primary(&mut self) -> Result<Expr> {
         let t = self.bump();
         let kind = match t.tok {
             Tok::Int(v) => ExprKind::Int(v),
             Tok::Float(v) => ExprKind::Float(v),
             Tok::True => ExprKind::Bool(true),
+            Tok::SelfKw => ExprKind::SelfRef,
+            Tok::Dot => {
+                let (name, nspan) = match self.peek().clone() {
+                    Tok::Ident(n) => (n, self.bump().span),
+                    other => {
+                        return Err(Diagnostic::error(
+                            self.span(),
+                            format!("expected member name following '.', found {}", other.describe()),
+                        ));
+                    }
+                };
+                if *self.peek() == Tok::LParen && !self.tok().newline_before {
+                    self.bump();
+                    let args = self.call_args()?;
+                    let end = self.expect(&Tok::RParen, "to end argument list")?;
+                    return Ok(Expr::new(
+                        ExprKind::Call {
+                            callee: Callee::ImplicitMember(name, nspan),
+                            args,
+                            target: CallTarget::Unresolved,
+                        },
+                        t.span.to(end),
+                    ));
+                }
+                return Ok(Expr::new(ExprKind::ImplicitMember(name, nspan), t.span.to(nspan)));
+            }
             Tok::False => ExprKind::Bool(false),
             Tok::Str(parts) => {
                 let mut out = Vec::new();
@@ -498,25 +787,15 @@ impl Parser {
                     match p {
                         StrPart::Lit(s) => out.push(InterpPart::Lit(s)),
                         StrPart::Interp(toks) => {
-                            let mut sub = Parser {
-                                toks,
-                                pos: 0,
-                                loop_depth: 0,
-                            };
+                            let mut sub = Parser { toks, pos: 0, loop_depth: 0, switch_depth: 0 };
                             if *sub.peek() == Tok::Eof {
-                                return Err(Diagnostic::error(
-                                    sub.span(),
-                                    "expected expression in interpolation",
-                                ));
+                                return Err(Diagnostic::error(sub.span(), "expected expression in interpolation"));
                             }
                             let e = sub.expr()?;
                             if *sub.peek() != Tok::Eof {
                                 return Err(Diagnostic::error(
                                     sub.span(),
-                                    format!(
-                                        "expected ')' in interpolation, found {}",
-                                        sub.peek().describe()
-                                    ),
+                                    format!("expected ')' in interpolation, found {}", sub.peek().describe()),
                                 ));
                             }
                             out.push(InterpPart::Expr(e));
@@ -536,21 +815,14 @@ impl Parser {
                     let args = self.call_args()?;
                     let end = self.expect(&Tok::RParen, "to end argument list")?;
                     return Ok(Expr::new(
-                        ExprKind::Call {
-                            callee: name,
-                            callee_span: t.span,
-                            args,
-                        },
+                        ExprKind::Call { callee: Callee::Name(name, t.span), args, target: CallTarget::Unresolved },
                         t.span.to(end),
                     ));
                 }
                 ExprKind::Name(name)
             }
             other => {
-                return Err(Diagnostic::error(
-                    t.span,
-                    format!("expected expression, found {}", other.describe()),
-                ));
+                return Err(Diagnostic::error(t.span, format!("expected expression, found {}", other.describe())));
             }
         };
         Ok(Expr::new(kind, t.span))
@@ -596,13 +868,7 @@ mod tests {
     #[test]
     fn precedence() {
         let p = parse_src("let x = 1 + 2 * 3").unwrap();
-        let Item::Stmt(Stmt {
-            kind: StmtKind::VarDecl { init: Some(e), .. },
-            ..
-        }) = &p.items[0]
-        else {
-            panic!()
-        };
+        let Item::Stmt(Stmt { kind: StmtKind::VarDecl { init: Some(e), .. }, .. }) = &p.items[0] else { panic!() };
         assert!(
             matches!(&e.kind, ExprKind::Binary(BinOp::Add, _, r) if matches!(r.kind, ExprKind::Binary(BinOp::Mul, ..)))
         );

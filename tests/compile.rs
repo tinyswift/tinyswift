@@ -27,9 +27,7 @@ fn swift_files(dir: &str) -> Vec<PathBuf> {
 }
 
 fn directive<'a>(src: &'a str, key: &str) -> Option<&'a str> {
-    src.lines()
-        .find_map(|l| l.trim().strip_prefix(key))
-        .map(str::trim)
+    src.lines().find_map(|l| l.trim().strip_prefix(key)).map(str::trim)
 }
 
 #[test]
@@ -45,10 +43,8 @@ fn run_tests() {
         match directive(&src, "// expect-trap:") {
             Some(msg) => {
                 if out.status.success() || !stderr.contains(msg) {
-                    failures.push(format!(
-                        "{name}: expected trap '{msg}', got status {:?}, stderr:\n{stderr}",
-                        out.status
-                    ));
+                    failures
+                        .push(format!("{name}: expected trap '{msg}', got status {:?}, stderr:\n{stderr}", out.status));
                 }
             }
             None if !out.status.success() => {
@@ -58,9 +54,7 @@ fn run_tests() {
             None => {}
         }
         if stdout != expected {
-            failures.push(format!(
-                "{name}: stdout mismatch\n--- expected\n{expected}--- actual\n{stdout}"
-            ));
+            failures.push(format!("{name}: stdout mismatch\n--- expected\n{expected}--- actual\n{stdout}"));
         }
     }
     assert!(failures.is_empty(), "\n{}", failures.join("\n\n"));
@@ -72,26 +66,16 @@ fn error_tests() {
     for file in swift_files("tests/errors") {
         let src = std::fs::read_to_string(&file).unwrap();
         let name = file.file_name().unwrap().to_string_lossy().to_string();
-        let want = directive(&src, "// expect-error:")
-            .unwrap_or_else(|| panic!("{name}: missing expect-error"));
-        let out = Command::new(bin())
-            .arg("check")
-            .arg(&file)
-            .output()
-            .unwrap();
+        let want = directive(&src, "// expect-error:").unwrap_or_else(|| panic!("{name}: missing expect-error"));
+        let out = Command::new(bin()).arg("check").arg(&file).output().unwrap();
         let stderr = String::from_utf8_lossy(&out.stderr);
         if out.status.success() {
-            failures.push(format!(
-                "{name}: compiled successfully but should have failed"
-            ));
+            failures.push(format!("{name}: compiled successfully but should have failed"));
             continue;
         }
         let first = stderr.lines().next().unwrap_or("");
         // "<path>:<line>:<col>: error: <message>"
-        let got = first
-            .split_once(".swift:")
-            .map(|(_, r)| r.replacen(" error: ", " ", 1))
-            .unwrap_or_default();
+        let got = first.split_once(".swift:").map(|(_, r)| r.replacen(" error: ", " ", 1)).unwrap_or_default();
         if !got.starts_with(want) {
             failures.push(format!("{name}:\n  expected: {want}\n  actual:   {got}"));
         }
@@ -102,33 +86,17 @@ fn error_tests() {
 #[test]
 fn json_diagnostics() {
     let file = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/errors/undefined.swift");
-    let out = Command::new(bin())
-        .args(["check", "--diagnostics=json"])
-        .arg(&file)
-        .output()
-        .unwrap();
+    let out = Command::new(bin()).args(["check", "--diagnostics=json"]).arg(&file).output().unwrap();
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(!out.status.success());
     assert!(stdout.contains("\"line\":1,\"column\":7"), "{stdout}");
-    assert!(
-        stdout.contains("\"message\":\"cannot find 'y' in scope\""),
-        "{stdout}"
-    );
+    assert!(stdout.contains("\"message\":\"cannot find 'y' in scope\""), "{stdout}");
 }
 
 #[test]
 fn examples_compile() {
     for file in swift_files("examples") {
-        let out = Command::new(bin())
-            .arg("check")
-            .arg(&file)
-            .output()
-            .unwrap();
-        assert!(
-            out.status.success(),
-            "{}: {}",
-            file.display(),
-            String::from_utf8_lossy(&out.stderr)
-        );
+        let out = Command::new(bin()).arg("check").arg(&file).output().unwrap();
+        assert!(out.status.success(), "{}: {}", file.display(), String::from_utf8_lossy(&out.stderr));
     }
 }

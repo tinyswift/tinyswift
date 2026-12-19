@@ -1,0 +1,11 @@
+Point(x: 3.0, y: 4.0)
+25.0
+6.0 8.0
+Point(x: 7.0, y: 9.0)
+Point(x: 0.0, y: 0.0)
+clicks: 3
+Counter(name: "clicks", count: 3, step: 1)
+7
+6.0 30.0 1.5 0.0
+Rect(origin: structs.Point(x: 0.0, y: 1.5), size: structs.Point(x: 2.0, y: 3.0))
+16.0 2.0
