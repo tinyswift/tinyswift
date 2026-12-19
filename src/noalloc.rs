@@ -186,7 +186,8 @@ impl Walker<'_> {
             | ExprKind::EnumLit(..)
             | ExprKind::SelfRef
             | ExprKind::Nil
-            | ExprKind::FuncRef(_) => Ok(()),
+            | ExprKind::FuncRef(_)
+            | ExprKind::TypeExpr(_) => Ok(()),
             ExprKind::Str(parts) => {
                 if parts.iter().any(|p| matches!(p, InterpPart::Expr(_))) {
                     return Err(err(e.span, "string interpolation"));

@@ -311,6 +311,8 @@ pub enum TypeRefKind {
     Dict(Box<TypeRef>, Box<TypeRef>),
     /// `(A, B) -> R`
     Func(Vec<TypeRef>, Box<TypeRef>),
+    /// `Stack<Int>`: a generic type with its arguments.
+    Generic(String, Vec<TypeRef>),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -496,6 +498,9 @@ pub enum ExprKind {
     Closure(Box<Closure>),
     /// A named function used as a value (set by the type checker).
     FuncRef(String),
+    /// A specialized generic type used as a value, as in
+    /// `Either<Int, String>.left(1)`; the type checker turns it into a name.
+    TypeExpr(TypeRef),
 }
 
 /// A variable a closure captures.
@@ -775,6 +780,7 @@ pub struct StructDecl {
     pub superclass: Option<(String, Span)>,
     pub name: String,
     pub name_span: Span,
+    pub generics: Vec<GenericParam>,
     pub fields: Vec<FieldDecl>,
     pub methods: Vec<FuncDecl>,
     pub statics: Vec<StaticDecl>,
@@ -805,6 +811,7 @@ pub struct EnumCaseDecl {
 pub struct EnumDecl {
     pub name: String,
     pub name_span: Span,
+    pub generics: Vec<GenericParam>,
     pub raw_type: Option<TypeRef>,
     pub cases: Vec<EnumCaseDecl>,
     pub methods: Vec<FuncDecl>,
