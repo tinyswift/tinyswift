@@ -7,9 +7,14 @@ WebAssembly.
 Every tinyswift program is also a valid Swift program. See
 [ROADMAP.md](ROADMAP.md) for the vision and milestones.
 
-> **Status:** early. Milestone 0 is done: functions, `Int`/`Double`/`Bool`,
-> string literals and interpolation in `print`, control flow and ranges,
-> compiled to native code through C.
+> **Status:** early. Milestones 0 and 1 are done: functions (including nested
+> functions), structs, enums with associated values and exhaustive `switch`,
+> optionals, tuples, computed and static properties, custom initializers, the
+> full set of sized integer types with Swift's trapping and wrapping
+> arithmetic, bitwise operators, and labeled control flow, compiled to native
+> code through C. Every test program is checked against the official Swift
+> toolchain in CI. Next up (M2): arrays, dictionaries, real strings, classes
+> and closures on a reference-counting runtime.
 
 ## Quick start
 

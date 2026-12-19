@@ -75,7 +75,7 @@ Status: ✅ done · 🚧 in progress · ⏳ planned
 * C backend, `tinyswift run/build/check/emit-c`, JSON diagnostics.
 * Test suite (run tests with golden output, trap tests, diagnostic tests) and CI.
 
-### M1 — Values and types 🚧
+### M1 — Values and types ✅
 
 * ✅ `struct` with stored properties (with defaults), memberwise
   initializers, methods, `mutating` methods, implicit `self`, value
@@ -99,18 +99,22 @@ Status: ✅ done · 🚧 in progress · ⏳ planned
   assigning `self`), `static` stored properties (lazily initialized like
   Swift's), `static` methods and computed properties, `Self`, `typealias`,
   implicit returns from single-expression bodies.
-* Labeled statements.
+* ✅ Labeled statements (`outer: for`, `break outer`, `continue outer`, labeled
+  `if`/`switch`/`do`), `for ... where`.
 * ✅ Integer types `Int8`…`Int64`, `UInt`, `UInt8`…`UInt64`, and `Float`, with
   contextual literal typing and compile-time literal range checks; trapping
   conversions (`Int8(x)`), `init(truncatingIfNeeded:)`; `&+ &- &*` wrapping
   operators; `& | ^ ~` and Swift's smart shifts `<< >>` plus masking shifts
   `&<< &>>`; compound forms; `.min`, `.max`, `.bitWidth`, `.pi`,
   `.infinity`; Swift-exact `Float` printing.
-* Nested functions and closures without captures.
+* ✅ Nested (local) functions, including recursion and overloads; capturing
+  outer locals is rejected with a clear error until closures land in M2.
 
 ### M2 — Collections, strings and memory ⏳
 
 * `Array<T>` and `Dictionary<K, V>` with copy-on-write value semantics.
+* Function types and closures (`{ x in x * 2 }`, `$0`, trailing closures)
+  with captures, sharing the ARC runtime below.
 * Real `String` values: UTF-8 storage, interpolation anywhere, concatenation,
   `count`, iteration over characters (grapheme clusters later).
 * Automatic reference counting runtime shared by arrays, strings and classes.

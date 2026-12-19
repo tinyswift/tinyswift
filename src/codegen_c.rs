@@ -21,6 +21,8 @@ pub fn generate(checked: &Checked, module: &str) -> String {
         in_init: false,
         statics: HashSet::new(),
         breaks: Vec::new(),
+        labels: Vec::new(),
+        pending_continue: None,
         opt_labels: Vec::new(),
         top_level: false,
         emitted: HashSet::new(),
@@ -73,6 +75,20 @@ pub fn generate(checked: &Checked, module: &str) -> String {
             Item::Stmt(_) | Item::TypeAlias { .. } => vec![],
         })
         .collect();
+    // Local functions become ordinary C functions.
+    let mut funcs = funcs;
+    let mut local = Vec::new();
+    for f in &funcs {
+        collect_local_funcs(&f.body, &mut local);
+    }
+    for item in &checked.program.items {
+        if let Item::Stmt(s) = item {
+            collect_local_funcs(&Block { stmts: vec![s.clone()] }, &mut local);
+        }
+    }
+    let local: Vec<FuncDecl> = local;
+    let local_refs: Vec<&FuncDecl> = local.iter().collect();
+    funcs.extend(local_refs);
 
     let statics: Vec<&StaticDecl> = checked
         .program
@@ -164,6 +180,40 @@ pub fn generate(checked: &Checked, module: &str) -> String {
     g.line("return 0;");
     g.out.push_str("}\n");
     g.out
+}
+
+/// Collects every function declared inside `b`, including nested ones.
+fn collect_local_funcs(b: &Block, out: &mut Vec<FuncDecl>) {
+    for s in &b.stmts {
+        collect_local_funcs_stmt(s, out);
+    }
+}
+
+fn collect_local_funcs_stmt(s: &Stmt, out: &mut Vec<FuncDecl>) {
+    match &s.kind {
+        StmtKind::LocalFunc(f) => {
+            out.push((**f).clone());
+            collect_local_funcs(&f.body, out);
+        }
+        StmtKind::If { then, els, .. } => {
+            collect_local_funcs(then, out);
+            if let Some(e) = els {
+                collect_local_funcs(e, out);
+            }
+        }
+        StmtKind::Guard { els: b, .. }
+        | StmtKind::While { body: b, .. }
+        | StmtKind::RepeatWhile { body: b, .. }
+        | StmtKind::ForRange { body: b, .. }
+        | StmtKind::Block(b) => collect_local_funcs(b, out),
+        StmtKind::Switch { cases, .. } => {
+            for c in cases {
+                collect_local_funcs(&c.body, out);
+            }
+        }
+        StmtKind::Labeled { body, .. } => collect_local_funcs_stmt(body, out),
+        _ => {}
+    }
 }
 
 fn struct_c_name(id: StructId) -> String {
@@ -283,6 +333,10 @@ struct Gen<'a> {
     statics: HashSet<String>,
     /// Innermost-last: `None` for a loop, `Some(label)` for a switch.
     breaks: Vec<Option<String>>,
+    /// Statement labels in scope: (Swift label, C break label, C continue label).
+    labels: Vec<(String, String, String)>,
+    /// The continue label for the loop about to be emitted, if it is labeled.
+    pending_continue: Option<String>,
     /// Exit labels of the enclosing optional chains.
     opt_labels: Vec<String>,
     /// Generating top-level code, where `let`s are globals.
@@ -345,8 +399,15 @@ impl<'a> Gen<'a> {
     }
 
     fn loop_body(&mut self, b: &Block) {
+        let cont = self.pending_continue.take();
         self.breaks.push(None);
         self.block(b);
+        if let Some(cont) = cont {
+            // `continue label` jumps here, then the loop advances as usual.
+            self.indent += 1;
+            self.line(&format!("{cont}: ;"));
+            self.indent -= 1;
+        }
         self.breaks.pop();
     }
 
@@ -538,12 +599,36 @@ impl<'a> Gen<'a> {
                 None if self.in_init => self.line("return self_storage;"),
                 None => self.line("return;"),
             },
-            StmtKind::Break => match self.breaks.last().cloned().flatten() {
+            StmtKind::Break(Some(l)) => {
+                let target = self.labels.iter().rev().find(|x| x.0 == *l).expect("checked label").1.clone();
+                self.line(&format!("goto {target};"));
+            }
+            StmtKind::Continue(Some(l)) => {
+                let target = self.labels.iter().rev().find(|x| x.0 == *l).expect("checked label").2.clone();
+                self.line(&format!("goto {target};"));
+            }
+            StmtKind::LocalFunc(_) => {}
+            StmtKind::Labeled { label, body } => {
+                let n = self.fresh();
+                let (brk, cont) = (format!("{n}_break"), format!("{n}_continue"));
+                self.labels.push((label.clone(), brk.clone(), cont.clone()));
+                if matches!(
+                    body.kind,
+                    StmtKind::While { .. } | StmtKind::RepeatWhile { .. } | StmtKind::ForRange { .. }
+                ) {
+                    self.pending_continue = Some(cont);
+                }
+                self.stmt(body);
+                self.pending_continue = None;
+                self.labels.pop();
+                self.line(&format!("{brk}: ;"));
+            }
+            StmtKind::Break(None) => match self.breaks.last().cloned().flatten() {
                 Some(label) => self.line(&format!("goto {label};")),
                 None => self.line("break;"),
             },
             StmtKind::Switch { subject, cases } => self.switch(subject, cases),
-            StmtKind::Continue => self.line("continue;"),
+            StmtKind::Continue(None) => self.line("continue;"),
             StmtKind::Block(b) => {
                 self.line("{");
                 self.block(b);
@@ -770,7 +855,9 @@ impl<'a> Gen<'a> {
 
     fn hoist(&mut self, ty: Type, v: String) -> String {
         let t = self.fresh();
-        self.line(&format!("const {} {t} = {v};", c_type(ty)));
+        let ct = c_type(ty);
+        let q = if ct.starts_with("const ") { "" } else { "const " };
+        self.line(&format!("{q}{ct} {t} = {v};"));
         t
     }
 
