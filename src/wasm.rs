@@ -279,7 +279,8 @@ pub fn compile(m: &ir::Module) -> Result<Vec<u8>, String> {
     let mut data = Data { bytes: blob, offsets: HashMap::new() };
     let index: HashMap<&str, u32> =
         all.iter().enumerate().map(|(i, f)| (f.name.as_str(), FIRST_USER + i as u32)).collect();
-    let hook = |n: &str| *index.get(format!("rt:{n}").as_str()).expect("the runtime library is linked");
+    // Absent when the program prints no such values.
+    let hook = |n: &str| index.get(format!("rt:{n}").as_str()).copied().unwrap_or(u32::MAX);
     let hooks = Hooks { print_double: hook("_tsPrintDouble"), print_float: hook("_tsPrintFloat") };
     let globals: HashMap<&str, u32> =
         m.globals.iter().enumerate().map(|(i, (g, _))| (g.as_str(), G_OUTPOS + 1 + i as u32)).collect();

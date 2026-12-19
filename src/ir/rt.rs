@@ -144,4 +144,6 @@ pub fn string_objects(m: &Module) -> (Vec<u8>, std::collections::HashMap<String,
 /// Adds the runtime library's functions to `m`.
 pub fn link(m: &mut Module) {
     m.funcs.extend(functions().iter().cloned());
+    // Only what the program uses.
+    opt::remove_unused_functions(m);
 }

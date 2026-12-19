@@ -321,8 +321,11 @@ Status: ✅ done · 🚧 in progress · ⏳ planned
   still holds stay alive across calls). About a quarter of the static
   retains go away, and a list/dictionary benchmark runs ~27% faster as
   Wasm.
-* tinyIR, next: inlining small functions (which exposes more ARC pairs
-  across calls), then ARC optimization across blocks.
+* ✅ tinyIR inlining of small functions (which exposes more ARC pairs),
+  merging of straight-line blocks, and removal of functions the program
+  never reaches, including unused parts of the runtime library: a hello
+  world is now an 876-byte Wasm module.
+* tinyIR, next: ARC optimization across blocks.
 
 ### M4 — WebAssembly ⏳
 
