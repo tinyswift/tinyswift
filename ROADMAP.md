@@ -110,14 +110,20 @@ Status: ✅ done · 🚧 in progress · ⏳ planned
 * ✅ Nested (local) functions, including recursion and overloads; capturing
   outer locals is rejected with a clear error until closures land in M2.
 
-### M2 — Collections, strings and memory ⏳
+### M2 — Collections, strings and memory 🚧
 
 * `Array<T>` and `Dictionary<K, V>` with copy-on-write value semantics.
 * Function types and closures (`{ x in x * 2 }`, `$0`, trailing closures)
   with captures, sharing the ARC runtime below.
-* Real `String` values: UTF-8 storage, interpolation anywhere, concatenation,
-  `count`, iteration over characters (grapheme clusters later).
-* Automatic reference counting runtime shared by arrays, strings and classes.
+* ✅ Reference-counting runtime: retain on store, release at scope exit
+  (including `break`/`continue`/`return`/labeled jumps), +0 arguments and
+  +1 returns like Swift, and a per-statement autorelease pool for
+  temporaries. Every test runs under ASan/UBSan in CI.
+* ✅ Real `String` values: heap UTF-8 storage, `+`/`+=`, interpolation
+  anywhere, `==`/`<`, `count`, `isEmpty`, `hasPrefix`/`hasSuffix`,
+  `uppercased()`/`lowercased()`, `String(x)`, `String(describing:)`,
+  `String(repeating:count:)`. (Character iteration and grapheme-cluster
+  `count` come with arrays.)
 * `class` with single inheritance, `deinit`, `weak`/`unowned` references.
 * Bounds-checked subscripts; `for x in array`.
 * Allocation-free mode (`--no-alloc`) that rejects heap-allocating constructs,
