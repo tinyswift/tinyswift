@@ -212,12 +212,11 @@ Status: ✅ done · 🚧 in progress · ⏳ planned
 * ✅ Default argument values (`func f(x: Int, scale: Int = 1)`) for
   functions, methods, initializers and generic functions; each call that
   leaves an argument out gets its own copy of the default.
-* Generic functions and types, compiled by **monomorphization** (like Rust
-  and Embedded Swift: no runtime generics metadata, no boxing).
-* Protocols with requirements, extensions, protocol extensions with default
-  implementations, `some P` opaque types. `any P` existentials later.
-* Standard protocols: `Equatable`, `Hashable`, `Comparable`,
-  `CustomStringConvertible`, `Sequence`/`IteratorProtocol`.
+* ✅ `Sequence`/`IteratorProtocol`: `for x in seq` over user types through
+  `makeIterator()` and `next()` (or a type that is its own iterator).
+* ✅ Tuple assignment (`(a, b) = (b, a + b)`).
+* `some P` opaque result types, `any P` existentials, `associatedtype`,
+  `defer`.
 * tinyIR: a typed SSA mid-level IR between the AST and backends, with
   ARC optimization (retain/release elimination), inlining, constant folding
   and dead code elimination.

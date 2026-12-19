@@ -1776,6 +1776,35 @@ impl Checker {
                 *resolved = actual;
                 *name = self.declare(name, *name_span, actual, *mutable)?;
             }
+            // `(a, b) = (b, a)`: evaluate the value, then assign each element.
+            StmtKind::Assign { target: Expr { kind: ExprKind::Tuple(elems), .. }, op: AssignOp::Assign, value } => {
+                let span = s.span;
+                self.counter += 1;
+                let tmp = format!("tuple {}", self.counter);
+                let value = std::mem::replace(value, Expr::new(ExprKind::Nil, span));
+                let mut stmts = vec![Stmt {
+                    kind: StmtKind::VarDecl {
+                        mutable: false,
+                        name: tmp.clone(),
+                        name_span: span,
+                        ty: None,
+                        init: Some(value),
+                        resolved: Type::Unknown,
+                    },
+                    span,
+                }];
+                for (i, (_, t)) in std::mem::take(elems).into_iter().enumerate() {
+                    let field = Expr::new(
+                        ExprKind::TupleField(Box::new(Expr::new(ExprKind::Name(tmp.clone()), span)), i),
+                        span,
+                    );
+                    stmts.push(Stmt { kind: StmtKind::Assign { target: t, op: AssignOp::Assign, value: field }, span });
+                }
+                // The element assignments run in the enclosing scope; only
+                // the temporary is new.
+                s.kind = StmtKind::Block(Block { stmts });
+                return self.stmt(s);
+            }
             StmtKind::Assign { target, op, value } => {
                 let tt = self.expr(target, None)?;
                 if let ExprKind::Call { target: CallTarget::Func(sym) | CallTarget::Method { symbol: sym, .. }, .. } =
@@ -1953,7 +1982,7 @@ impl Checker {
     }
 
     fn for_each(&mut self, s: &mut Stmt) -> Result<()> {
-        let StmtKind::ForEach { vars, tuple, seq, body, elem } = &mut s.kind else { unreachable!() };
+        let StmtKind::ForEach { vars, tuple, seq, body, .. } = &mut s.kind else { unreachable!() };
         // `for i in a.indices` iterates over `0..<a.count`.
         if let ExprKind::Member(base, field, fspan) = &mut seq.kind
             && field == "indices"
@@ -1986,6 +2015,15 @@ impl Checker {
             s.kind = StmtKind::ForRange { var: var.map(|v| v.0), var_span, lo, hi, inclusive: false, body };
             return Ok(());
         }
+        // A user type conforming to `Sequence`.
+        let mut probe = seq.clone();
+        let saved_boxed = self.boxed.clone();
+        let pt = self.expr(&mut probe, None);
+        self.boxed = saved_boxed;
+        if let Type::Struct(id) | Type::Class(id) | Type::Enum(id) = pt? {
+            return self.sequence_loop(s, id);
+        }
+        let StmtKind::ForEach { vars, tuple, seq, body, elem } = &mut s.kind else { unreachable!() };
         let st = self.expr(seq, None)?;
         let pairs = st.dict_types().map(|(k, v)| Type::tuple(vec![(Some("key".into()), k), (Some("value".into()), v)]));
         // A string is iterated through an array of its characters.

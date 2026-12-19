@@ -10,7 +10,8 @@
 use super::*;
 
 /// Protocols the compiler knows without a declaration.
-pub(super) const BUILTIN_PROTOCOLS: [&str; 4] = ["Equatable", "Hashable", "Comparable", "CustomStringConvertible"];
+pub(super) const BUILTIN_PROTOCOLS: [&str; 6] =
+    ["Equatable", "Hashable", "Comparable", "CustomStringConvertible", "Sequence", "IteratorProtocol"];
 
 impl Checker {
     /// Collects protocols, merges extensions into their types and copies
@@ -285,6 +286,12 @@ impl Checker {
                     .with_note("structs and enums without associated values can be 'Hashable' for now"))
             }
             "Hashable" => synthesized("Hashable", &|t| self.is_hashable(t)),
+            "IteratorProtocol" if self.iterator_element(id).is_none() => {
+                Err(fail("protocol requires function 'next()' with type '() -> Element?'".to_string()))
+            }
+            "Sequence" if self.sequence_iterator(id).is_none() => Err(fail(
+                "protocol requires function 'makeIterator()' returning an 'IteratorProtocol' type".to_string(),
+            )),
             "CustomStringConvertible" if self.description_of(id).is_none() => {
                 Err(fail("protocol requires property 'description' with type 'String'".to_string()))
             }
@@ -386,6 +393,72 @@ impl Checker {
             c = self.struct_info(x).superclass;
         }
         false
+    }
+
+    /// The element type of iterator type `id`: what its `next()` returns.
+    pub(super) fn iterator_element(&self, id: StructId) -> Option<Type> {
+        let sig = self.methods.get(&(id, "next".to_string(), vec![]))?;
+        sig.ret.optional_inner()
+    }
+
+    /// The iterator type of sequence type `id`: what `makeIterator()`
+    /// returns, or the type itself if it is its own iterator.
+    pub(super) fn sequence_iterator(&self, id: StructId) -> Option<Type> {
+        if let Some(sig) = self.methods.get(&(id, "makeIterator".to_string(), vec![])) {
+            let (Type::Struct(it) | Type::Class(it) | Type::Enum(it)) = sig.ret else { return None };
+            return self.iterator_element(it).map(|_| sig.ret);
+        }
+        self.iterator_element(id).map(|_| self.nominal_type(id))
+    }
+
+    /// Lowers `for x in seq` over a user `Sequence` into
+    /// `var it = seq.makeIterator(); while let x = it.next() { ... }`.
+    pub(super) fn sequence_loop(&mut self, s: &mut Stmt, id: StructId) -> Result<()> {
+        let span = s.span;
+        let StmtKind::ForEach { vars, tuple, seq, body, .. } = &mut s.kind else { unreachable!() };
+        let t = self.nominal_type(id);
+        let Some(it_ty) = self.sequence_iterator(id) else {
+            return Err(Diagnostic::error(seq.span, format!("for-in loop requires '{t}' to conform to 'Sequence'")));
+        };
+        if *tuple {
+            return Err(Diagnostic::error(span, "tuple patterns over a custom sequence are not supported yet"));
+        }
+        self.counter += 1;
+        let it = format!("iterator {}", self.counter);
+        let seq = std::mem::replace(seq, Expr::new(ExprKind::Nil, span));
+        let init = if it_ty == t {
+            seq
+        } else {
+            let call = ExprKind::Call {
+                callee: Callee::Method(Box::new(seq), "makeIterator".into(), span),
+                args: Vec::new(),
+                target: CallTarget::Unresolved,
+            };
+            Expr::new(call, span)
+        };
+        let decl = Stmt {
+            kind: StmtKind::VarDecl {
+                mutable: true,
+                name: it.clone(),
+                name_span: span,
+                ty: None,
+                init: Some(init),
+                resolved: Type::Unknown,
+            },
+            span,
+        };
+        let next = ExprKind::Call {
+            callee: Callee::Method(Box::new(Expr::new(ExprKind::Name(it), span)), "next".into(), span),
+            args: Vec::new(),
+            target: CallTarget::Unresolved,
+        };
+        self.counter += 1;
+        let (name, name_span) = vars[0].clone().unwrap_or((format!("_unused {}", self.counter), span));
+        let cond = Cond::Let { mutable: false, name, name_span, value: Expr::new(next, span), ty: Type::Unknown };
+        let body = std::mem::take(body);
+        let lp = Stmt { kind: StmtKind::While { conds: vec![cond], body }, span };
+        *s = Stmt { kind: StmtKind::Block(Block { stmts: vec![decl, lp] }), span };
+        self.stmt(s)
     }
 
     /// How a value of type `id` produces its `description`, if it has one.
