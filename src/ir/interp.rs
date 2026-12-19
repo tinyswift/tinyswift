@@ -50,7 +50,7 @@ pub fn run(m: &Module, out: &mut String) -> Result<u64, Trap> {
 
 /// Class references are compared as unsigned addresses.
 fn address_as_int(t: Type) -> Type {
-    if let Type::Class(_) | Type::Array(_) | Type::String | Type::Character | Type::Object = t {
+    if let Type::Class(_) | Type::Array(_) | Type::Dict(_) | Type::String | Type::Character | Type::Object = t {
         Type::UInt64
     } else {
         t

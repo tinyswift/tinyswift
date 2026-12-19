@@ -295,7 +295,12 @@ Status: ✅ done · 🚧 in progress · ⏳ planned
   `reduce`, `compactMap`, `forEach`, `contains(where:)`,
   `firstIndex(where:)`, `first(where:)`, `allSatisfy`, `sorted(by:)`,
   `sort(by:)` and `removeAll(where:)`.
-* tinyIR, next: dictionaries, class inheritance and `weak`, local
+* ✅ tinyIR dictionaries: open-addressing hash tables that keep insertion
+  order (entries array plus an index of slots), copy-on-write, hashing
+  written in Swift in the runtime. Literals, subscripts (with `default:`),
+  `removeValue`, `updateValue`, `keys`, `values`, iteration, `==` and
+  printing. Struct and enum keys hash through their fields.
+* tinyIR, next: `Character` properties and number parsing, class inheritance and `weak`, local
   functions and existentials, then ARC optimization (retain/release
   pairing and elimination) and inlining.
 

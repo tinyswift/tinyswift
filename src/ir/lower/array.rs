@@ -299,7 +299,7 @@ fn sort_function<'a>(cx: &'a Ctx<'a>, elem: Type, kind: u32, by: bool) -> Functi
 
 impl<'a> FnBuilder<'a> {
     /// A header field of an array, or 0 for the empty (null) array.
-    fn load_or_zero(&mut self, p: Value, off: u32) -> Value {
+    pub(super) fn load_or_zero(&mut self, p: Value, off: u32) -> Value {
         // Reading the first page through a null reference is harmless; the
         // value is then discarded.
         let v = self.emit(Type::Int, Op::Load(p, off));
@@ -312,7 +312,7 @@ impl<'a> FnBuilder<'a> {
         self.load_or_zero(p, COUNT)
     }
 
-    fn max_int(&mut self, a: Value, b: Value) -> Value {
+    pub(super) fn max_int(&mut self, a: Value, b: Value) -> Value {
         let gt = self.emit(Type::Bool, Op::Binary(BinOp::Gt, a, b));
         self.select(gt, a, b, Type::Int)
     }

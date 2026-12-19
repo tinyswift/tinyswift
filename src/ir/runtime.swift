@@ -836,3 +836,30 @@ func _tsNextPiece(_ s: Int, _ start: Int, _ sep: Int) -> (Int, Int) {
     }
     return (n, n + 1)
 }
+
+// ---- hashing ------------------------------------------------------------------
+// Dictionary keys hash like the C backend's: SplitMix64's finalizer over
+// the value's bits, FNV-1a over a string's bytes.
+
+func _tsMix(_ v: Int) -> Int {
+    var x = UInt64(truncatingIfNeeded: v) &+ 0x9E37_79B9_7F4A_7C15
+    x = (x ^ (x >> 30)) &* 0xBF58_476D_1CE4_E5B9
+    x = (x ^ (x >> 27)) &* 0x94D0_49BB_1331_11EB
+    return Int(truncatingIfNeeded: x ^ (x >> 31))
+}
+
+func _tsStrHash(_ s: Int) -> Int {
+    var h: UInt64 = 0xCBF2_9CE4_8422_2325
+    let n = _tsStrCount(s)
+    var i = 0
+    while i < n {
+        h = (h ^ UInt64(_tsLoad8(s + 32 + i))) &* 0x100_0000_01B3
+        i += 1
+    }
+    return _tsMix(Int(truncatingIfNeeded: h))
+}
+
+/// Folds hash `x` into `h` (for structs, field by field).
+func _tsHashCombine(_ h: Int, _ x: Int) -> Int {
+    _tsMix(h &* 31 &+ x)
+}
