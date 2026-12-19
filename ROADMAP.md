@@ -215,8 +215,10 @@ Status: ✅ done · 🚧 in progress · ⏳ planned
 * ✅ `Sequence`/`IteratorProtocol`: `for x in seq` over user types through
   `makeIterator()` and `next()` (or a type that is its own iterator).
 * ✅ Tuple assignment (`(a, b) = (b, a + b)`).
-* `some P` opaque result types, `any P` existentials, `associatedtype`,
-  `defer`.
+* ✅ `defer`: runs on every exit from its scope (end of block, `return`,
+  `break`, `continue`), in reverse order, before the scope's locals are
+  released; control flow may not leave a `defer` body.
+* `some P` opaque result types, `any P` existentials, `associatedtype`.
 * tinyIR: a typed SSA mid-level IR between the AST and backends, with
   ARC optimization (retain/release elimination), inlining, constant folding
   and dead code elimination.

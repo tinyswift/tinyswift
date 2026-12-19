@@ -5,7 +5,15 @@ use crate::diag::{Diagnostic, Result, Span};
 use crate::lexer::{StrPart, Tok, Token};
 
 pub fn parse(tokens: Vec<Token>) -> Result<Program> {
-    let mut p = Parser { toks: tokens, pos: 0, loop_depth: 0, switch_depth: 0, labels: Vec::new(), no_trailing: false };
+    let mut p = Parser {
+        toks: tokens,
+        pos: 0,
+        loop_depth: 0,
+        switch_depth: 0,
+        labels: Vec::new(),
+        no_trailing: false,
+        in_defer: false,
+    };
     p.program()
 }
 
@@ -19,6 +27,8 @@ struct Parser {
     /// In a statement header (`if x {`), where `{` starts the body rather
     /// than a trailing closure.
     no_trailing: bool,
+    /// Inside a `defer` body, which control flow may not leave.
+    in_defer: bool,
 }
 
 impl Parser {
@@ -641,11 +651,10 @@ impl Parser {
 
     /// A function body, with loop/switch context reset.
     fn func_body_block(&mut self) -> Result<Block> {
-        let saved = (self.loop_depth, self.switch_depth, std::mem::take(&mut self.labels));
-        self.loop_depth = 0;
-        self.switch_depth = 0;
+        let saved = (self.loop_depth, self.switch_depth, std::mem::take(&mut self.labels), self.in_defer);
+        (self.loop_depth, self.switch_depth, self.in_defer) = (0, 0, false);
         let body = self.block();
-        (self.loop_depth, self.switch_depth, self.labels) = saved;
+        (self.loop_depth, self.switch_depth, self.labels, self.in_defer) = saved;
         body
     }
 
@@ -1308,7 +1317,10 @@ impl Parser {
                 return Ok(Stmt { kind, span: start.to(self.prev_span()) });
             }
             Tok::Return => {
-                self.bump();
+                let kw = self.bump().span;
+                if self.in_defer {
+                    return Err(Diagnostic::error(kw, "'return' cannot transfer control out of a defer statement"));
+                }
                 let t = self.tok();
                 let value = if t.newline_before || matches!(t.tok, Tok::RBrace | Tok::Semi | Tok::Eof) {
                     None
@@ -1324,6 +1336,16 @@ impl Parser {
                     Token { tok: Tok::Ident(l), newline_before: false, .. } => Some((l.clone(), self.bump().span)),
                     _ => None,
                 };
+                let out_of_defer = match &label {
+                    Some((l, _)) => self.in_defer && !self.labels.iter().any(|(x, _)| x == l),
+                    None => self.in_defer && self.loop_depth == 0 && (!is_break || self.switch_depth == 0),
+                };
+                if out_of_defer {
+                    return Err(Diagnostic::error(
+                        t.span,
+                        format!("'{}' cannot transfer control out of a defer statement", t.tok.spelling()),
+                    ));
+                }
                 if let Some((l, span)) = &label {
                     match self.labels.iter().find(|(x, _)| x == l) {
                         None => return Err(Diagnostic::error(*span, format!("cannot find label '{l}' in scope"))),
@@ -1351,6 +1373,14 @@ impl Parser {
                     self.span(),
                     "closure expression is unused; use 'do { ... }' for a nested scope",
                 ));
+            }
+            Tok::Ident(ref n) if n == "defer" && *self.peek_at(1) == Tok::LBrace => {
+                self.bump();
+                let saved = (self.loop_depth, self.switch_depth, std::mem::take(&mut self.labels), self.in_defer);
+                (self.loop_depth, self.switch_depth, self.in_defer) = (0, 0, true);
+                let b = self.block();
+                (self.loop_depth, self.switch_depth, self.labels, self.in_defer) = saved;
+                return Ok(Stmt { kind: StmtKind::Defer(b?), span: start.to(self.prev_span()) });
             }
             Tok::Ident(ref n) if n == "do" && *self.peek_at(1) == Tok::LBrace => {
                 self.bump();
@@ -1694,10 +1724,10 @@ impl Parser {
                 (Vec::new(), None, true)
             }
         };
-        let saved = (self.loop_depth, self.switch_depth, std::mem::take(&mut self.labels));
-        (self.loop_depth, self.switch_depth) = (0, 0);
+        let saved = (self.loop_depth, self.switch_depth, std::mem::take(&mut self.labels), self.in_defer);
+        (self.loop_depth, self.switch_depth, self.in_defer) = (0, 0, false);
         let body = self.trailing(true, Self::block_rest);
-        (self.loop_depth, self.switch_depth, self.labels) = saved;
+        (self.loop_depth, self.switch_depth, self.labels, self.in_defer) = saved;
         let body = body?;
         let c = Closure {
             params,
@@ -1818,6 +1848,7 @@ impl Parser {
                                 switch_depth: 0,
                                 labels: Vec::new(),
                                 no_trailing: false,
+                                in_defer: false,
                             };
                             if *sub.peek() == Tok::Eof {
                                 return Err(Diagnostic::error(sub.span(), "expected expression in interpolation"));
