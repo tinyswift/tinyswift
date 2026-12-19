@@ -234,8 +234,9 @@ Status: ✅ done · 🚧 in progress · ⏳ planned
   `typealias` or inferred from the members that satisfy requirements;
   `C.Item` in generic signatures and bodies, `where C.Item == T` and
   `where C.Item: P`, and associated types used in protocol extensions.
-* `inout` parameters (missing so far; generic algorithms return modified
-  copies instead).
+* ✅ `inout` parameters: `&x`, `&s.field`, `&array[i]` passed as pointers
+  to the caller's storage, also for generic and method parameters, with
+  Swift's static exclusivity check for overlapping arguments.
 * tinyIR: a typed SSA mid-level IR between the AST and backends, with
   ARC optimization (retain/release elimination), inlining, constant folding
   and dead code elimination.

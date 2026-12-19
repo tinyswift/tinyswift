@@ -646,8 +646,14 @@ fn synthesized_eq(type_name: &str, fields: &[FieldDecl], cases: Option<&[EnumCas
         }
     };
     let ty = TypeRef { kind: TypeRefKind::Name(type_name.to_string()), span };
-    let param =
-        |n: &str| Param { label: Some(n.to_string()), name: n.to_string(), ty: ty.clone(), span, default: None };
+    let param = |n: &str| Param {
+        label: Some(n.to_string()),
+        name: n.to_string(),
+        ty: ty.clone(),
+        span,
+        default: None,
+        inout: false,
+    };
     FuncDecl {
         is_override: false,
         mutating: false,
