@@ -1,0 +1,35 @@
+[3, 1, 4, 1, 5] 5 false
+[3, 1, 4, 1, 5, 9, 2, 6]
+3 6 4
+3 100
+[4, 2, 5, 2, 6, 10, 3, 7] [3, 1, 4, 1, 5, 9, 2, 6]
+[] [] none true
+["tiny", "swift", "is", "small"] tiny swift is small tinyswiftissmall
+is ["tiny", "swift", "small"]
+[1, 1, 2, 3, 4, 5, 6, 9] [9, 6, 5, 4, 3, 2, 1, 1]
+true false
+4 -1
+1 9 0
+["Ada", "Grace", "Linus"] true
+["Linus", "Grace", "Ada"]
+3 1 [2]
+2 0 []
+[] 0
+0 Linus
+1 Grace
+2 Ada
+0 x (offset: 0, element: "x")
+1 y (offset: 1, element: "y")
+odd total: 19
+[1, 2, 3, 10, 20, 30]
+[[1, 0, 0], [0, 1, 0], [0, 0, 1, 7]] 4
+true true
+[1.0, 2.5, -3.0] [Optional(1), nil, Optional(3)] [(1, "one"), (2, "two")]
+["ab", "ab"] []
+[1, 2, 3] [1, 2, 3]
+apple=5, pear=1
+Inventory(items: ["apple", "pear"], counts: [5, 1])
+28 2 4
+[arrays.Suit.hearts, arrays.Suit.spades, arrays.Suit.hearts] true 0
+1 4 5 6 7 
+-2 0

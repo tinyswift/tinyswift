@@ -112,7 +112,16 @@ Status: ✅ done · 🚧 in progress · ⏳ planned
 
 ### M2 — Collections, strings and memory 🚧
 
-* `Array<T>` and `Dictionary<K, V>` with copy-on-write value semantics.
+* ✅ `Array<T>` with copy-on-write value semantics: literals (element type
+  inferred or from context), `[T]()`, `[T](repeating:count:)`, bounds-checked
+  subscripts that update nested elements in place (`grid[r][c] = 1`,
+  `items[i].count += 1`), `append`/`insert`/`remove(at:)`/`removeFirst`/
+  `removeLast`/`popLast`/`removeAll`/`swapAt`, `+`/`+=`, `==`, `contains`,
+  `firstIndex(of:)`, `sorted()`/`sort()` (stable), `min()`/`max()`,
+  `reversed()`, `joined(separator:)`, `first`/`last`/`count`/`isEmpty`, and
+  `for x in a`, `for (i, x) in a.enumerated()`, `for i in a.indices`.
+  Structs may contain arrays of themselves.
+* `Dictionary<K, V>` with copy-on-write value semantics.
 * Function types and closures (`{ x in x * 2 }`, `$0`, trailing closures)
   with captures, sharing the ARC runtime below.
 * ✅ Reference-counting runtime: retain on store, release at scope exit
@@ -125,7 +134,6 @@ Status: ✅ done · 🚧 in progress · ⏳ planned
   `String(repeating:count:)`. (Character iteration and grapheme-cluster
   `count` come with arrays.)
 * `class` with single inheritance, `deinit`, `weak`/`unowned` references.
-* Bounds-checked subscripts; `for x in array`.
 * Allocation-free mode (`--no-alloc`) that rejects heap-allocating constructs,
   for embedded targets.
 

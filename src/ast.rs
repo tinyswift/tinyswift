@@ -19,6 +19,7 @@ pub struct TyId(pub u32);
 pub enum Composite {
     Optional(Type),
     Tuple(Vec<(Option<String>, Type)>),
+    Array(Type),
 }
 
 fn intern(c: Composite) -> TyId {
@@ -44,6 +45,21 @@ impl Type {
 
     pub fn tuple(elems: Vec<(Option<String>, Type)>) -> Type {
         Type::Tuple(intern(Composite::Tuple(elems)))
+    }
+
+    pub fn array(elem: Type) -> Type {
+        Type::Array(intern(Composite::Array(elem)))
+    }
+
+    /// For `[T]`, returns `T`.
+    pub fn array_elem(self) -> Option<Type> {
+        match self {
+            Type::Array(id) => COMPOSITES.with(|all| match &all.borrow()[id.0 as usize] {
+                Composite::Array(t) => Some(*t),
+                _ => unreachable!(),
+            }),
+            _ => None,
+        }
     }
 
     /// For `T?`, returns `T`.
@@ -94,6 +110,8 @@ pub enum Type {
     Enum(StructId),
     Optional(TyId),
     Tuple(TyId),
+    /// `[T]`: a copy-on-write array, stored as a counted reference.
+    Array(TyId),
     /// The type of `nil` before it meets a contextual optional type.
     Nil,
     /// Placeholder before type checking.
@@ -181,6 +199,7 @@ impl fmt::Display for Type {
                     write!(f, "{inner}?")
                 };
             }
+            Type::Array(_) => return write!(f, "[{}]", self.array_elem().unwrap()),
             Type::Tuple(_) => {
                 let elems = self.tuple_elems().unwrap();
                 f.write_str("(")?;
@@ -213,6 +232,7 @@ pub enum TypeRefKind {
     Name(String),
     Optional(Box<TypeRef>),
     Tuple(Vec<(Option<String>, TypeRef)>),
+    Array(Box<TypeRef>),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -318,6 +338,8 @@ pub enum Callee {
     /// `.name(...)`, resolved from the contextual type.
     ImplicitMember(String, Span),
     Method(Box<Expr>, String, Span),
+    /// A type used as an initializer, such as `[Int](repeating: 0, count: 3)`.
+    Type(TypeRef),
 }
 
 #[derive(Clone, Debug)]
@@ -361,6 +383,10 @@ pub enum ExprKind {
     /// Wraps a value into an optional (inserted by the type checker).
     InjectOptional(Box<Expr>),
     Paren(Box<Expr>),
+    /// `[a, b, c]`
+    ArrayLit(Vec<Expr>),
+    /// `base[index]`
+    Subscript(Box<Expr>, Box<Expr>),
 }
 
 #[derive(Clone, Debug)]
@@ -436,6 +462,16 @@ pub enum StmtKind {
         hi: Expr,
         inclusive: bool,
         body: Block,
+    },
+    /// `for x in seq` or `for (a, b) in seq` over an array.
+    ForEach {
+        /// The bound names (`None` for `_`); more than one for a tuple pattern.
+        vars: Vec<Option<(String, Span)>>,
+        tuple: bool,
+        seq: Expr,
+        body: Block,
+        /// Element type, filled in by the type checker.
+        elem: Type,
     },
     Return(Option<Expr>),
     /// `break` / `continue`, optionally with a statement label.

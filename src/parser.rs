@@ -149,9 +149,21 @@ impl Parser {
                 }
                 _ => TypeRef { kind: TypeRefKind::Tuple(elems), span: start.to(end) },
             }
+        } else if self.eat(&Tok::LBracket) {
+            let elem = self.type_ref()?;
+            let end = self.expect(&Tok::RBracket, "to end array type")?;
+            TypeRef { kind: TypeRefKind::Array(Box::new(elem)), span: start.to(end) }
         } else {
             let (name, span) = self.ident("type name")?;
-            TypeRef { kind: TypeRefKind::Name(name), span }
+            if matches!(name.as_str(), "Array" | "Optional") && *self.peek() == Tok::Lt && !self.tok().space_before {
+                self.bump();
+                let arg = Box::new(self.type_ref()?);
+                let end = self.close_angle()?;
+                let kind = if name == "Array" { TypeRefKind::Array(arg) } else { TypeRefKind::Optional(arg) };
+                TypeRef { kind, span: span.to(end) }
+            } else {
+                TypeRef { kind: TypeRefKind::Name(name), span }
+            }
         };
         while *self.peek() == Tok::Question && !self.tok().space_before {
             let end = self.bump().span;
@@ -159,6 +171,20 @@ impl Parser {
             t = TypeRef { kind: TypeRefKind::Optional(Box::new(t)), span };
         }
         Ok(t)
+    }
+
+    /// Expects the `>` closing a generic argument list, splitting a `>>` token.
+    fn close_angle(&mut self) -> Result<Span> {
+        if *self.peek() == Tok::Op(BinOp::Shr) {
+            let t = &mut self.toks[self.pos];
+            t.tok = Tok::Gt;
+            let mut first = t.span;
+            first.end = first.start + 1;
+            t.span.start += 1;
+            t.space_before = false;
+            return Ok(first);
+        }
+        self.expect(&Tok::Gt, "to end generic argument list")
     }
 
     /// A condition list: `let x = y, x > 0`.
@@ -801,30 +827,47 @@ impl Parser {
             }
             Tok::For => {
                 self.bump();
-                let (var, var_span) = match self.peek().clone() {
-                    Tok::Underscore => (None, self.bump().span),
-                    Tok::Ident(n) => (Some(n), self.bump().span),
-                    other => {
-                        return Err(Diagnostic::error(
-                            self.span(),
+                let loop_var = |p: &mut Self| -> Result<Option<(String, Span)>> {
+                    match p.peek().clone() {
+                        Tok::Underscore => {
+                            p.bump();
+                            Ok(None)
+                        }
+                        Tok::Ident(n) => Ok(Some((n, p.bump().span))),
+                        other => Err(Diagnostic::error(
+                            p.span(),
                             format!("expected loop variable, found {}", other.describe()),
-                        ));
+                        )),
                     }
+                };
+                let var_span = self.span();
+                let (vars, tuple) = if self.eat(&Tok::LParen) {
+                    let mut vars = vec![loop_var(self)?];
+                    while self.eat(&Tok::Comma) {
+                        vars.push(loop_var(self)?);
+                    }
+                    self.expect(&Tok::RParen, "to end tuple pattern")?;
+                    (vars, true)
+                } else {
+                    (vec![loop_var(self)?], false)
                 };
                 self.expect(&Tok::In, "after for-in pattern")?;
                 let lo = self.binary(PREC_RANGE + 1)?;
-                let inclusive = match self.peek() {
-                    Tok::HalfOpen => false,
-                    Tok::Closed => true,
-                    _ => {
-                        return Err(Diagnostic::error(
-                            self.span(),
-                            "only integer ranges ('a..<b' or 'a...b') can be iterated for now",
-                        ));
-                    }
+                let range = match self.peek() {
+                    Tok::HalfOpen => Some(false),
+                    Tok::Closed => Some(true),
+                    _ => None,
                 };
-                self.bump();
-                let hi = self.binary(PREC_RANGE + 1)?;
+                let hi = match range {
+                    Some(_) => {
+                        if tuple {
+                            return Err(Diagnostic::error(var_span, "a range's elements are integers, not tuples"));
+                        }
+                        self.bump();
+                        Some(self.binary(PREC_RANGE + 1)?)
+                    }
+                    None => None,
+                };
                 let filter = if self.eat(&Tok::Where) { Some(self.expr()?) } else { None };
                 self.loop_depth += 1;
                 let mut body = self.block()?;
@@ -842,10 +885,14 @@ impl Parser {
                         Stmt { kind: StmtKind::If { conds: vec![Cond::Expr(not)], then: skip, els: None }, span },
                     );
                 }
-                return Ok(Stmt {
-                    kind: StmtKind::ForRange { var, var_span, lo, hi, inclusive, body },
-                    span: start.to(self.prev_span()),
-                });
+                let kind = match (range, hi) {
+                    (Some(inclusive), Some(hi)) => {
+                        let var = vars.into_iter().next().unwrap().map(|v| v.0);
+                        StmtKind::ForRange { var, var_span, lo, hi, inclusive, body }
+                    }
+                    _ => StmtKind::ForEach { vars, tuple, seq: lo, body, elem: Type::Unknown },
+                };
+                return Ok(Stmt { kind, span: start.to(self.prev_span()) });
             }
             Tok::Return => {
                 self.bump();
@@ -1070,6 +1117,14 @@ impl Parser {
                     }
                     continue;
                 }
+                Tok::LBracket if !self.tok().newline_before => {
+                    self.bump();
+                    let index = self.expr()?;
+                    let end = self.expect(&Tok::RBracket, "to end subscript")?;
+                    let span = e.span.to(end);
+                    e = Expr::new(ExprKind::Subscript(Box::new(e), Box::new(index)), span);
+                    continue;
+                }
                 Tok::Dot => {}
                 _ => break,
             }
@@ -1172,6 +1227,33 @@ impl Parser {
                 ExprKind::Str(out)
             }
             Tok::Nil => ExprKind::Nil,
+            Tok::LBracket => {
+                // `[T](...)` calls an array type's initializer.
+                let save = self.pos;
+                self.pos -= 1;
+                if let Ok(ty) = self.type_ref()
+                    && *self.peek() == Tok::LParen
+                    && !self.tok().space_before
+                {
+                    self.bump();
+                    let args = self.call_args()?;
+                    let end = self.expect(&Tok::RParen, "to end argument list")?;
+                    return Ok(Expr::new(
+                        ExprKind::Call { callee: Callee::Type(ty), args, target: CallTarget::Unresolved },
+                        t.span.to(end),
+                    ));
+                }
+                self.pos = save;
+                let mut elems = Vec::new();
+                while *self.peek() != Tok::RBracket {
+                    elems.push(self.expr()?);
+                    if !self.eat(&Tok::Comma) {
+                        break;
+                    }
+                }
+                let end = self.expect(&Tok::RBracket, "to end array literal")?;
+                return Ok(Expr::new(ExprKind::ArrayLit(elems), t.span.to(end)));
+            }
             Tok::LParen => {
                 let mut elems = Vec::new();
                 loop {

@@ -13,8 +13,9 @@ Every tinyswift program is also a valid Swift program. See
 > full set of sized integer types with Swift's trapping and wrapping
 > arithmetic, bitwise operators, and labeled control flow, compiled to native
 > code through C. Every test program is checked against the official Swift
-> toolchain in CI. Next up (M2): arrays, dictionaries, real strings, classes
-> and closures on a reference-counting runtime.
+> toolchain in CI. M2 is under way: a reference-counting runtime, heap
+> `String`s and copy-on-write `Array`s are in; dictionaries, classes and
+> closures come next.
 
 ## Quick start
 

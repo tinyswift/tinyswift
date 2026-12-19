@@ -338,9 +338,10 @@ fn walk_stmts(b: &Block, pred: &mut dyn FnMut(&Stmt) -> bool) -> bool {
                     walk_stmts(then, pred) || els.as_ref().is_some_and(|e| walk_stmts(e, pred))
                 }
                 StmtKind::Guard { els, .. } => walk_stmts(els, pred),
-                StmtKind::While { body, .. } | StmtKind::RepeatWhile { body, .. } | StmtKind::ForRange { body, .. } => {
-                    walk_stmts(body, pred)
-                }
+                StmtKind::While { body, .. }
+                | StmtKind::RepeatWhile { body, .. }
+                | StmtKind::ForRange { body, .. }
+                | StmtKind::ForEach { body, .. } => walk_stmts(body, pred),
                 StmtKind::Switch { cases, .. } => cases.iter().any(|c| walk_stmts(&c.body, pred)),
                 StmtKind::Block(b) => walk_stmts(b, pred),
                 _ => false,
@@ -353,7 +354,7 @@ fn is_builtin(name: &str) -> bool {
 }
 
 fn is_builtin_type(name: &str) -> bool {
-    matches!(name, "Bool" | "String" | "Void") || Type::numeric_by_name(name).is_some()
+    matches!(name, "Bool" | "String" | "Void" | "Array" | "Optional") || Type::numeric_by_name(name).is_some()
 }
 
 #[derive(Clone, Debug)]
@@ -402,6 +403,7 @@ impl Checker {
         let name = match &t.kind {
             TypeRefKind::Name(n) => n,
             TypeRefKind::Optional(inner) => return Ok(Type::optional(self.resolve_value_type(inner)?)),
+            TypeRefKind::Array(elem) => return Ok(Type::array(self.resolve_value_type(elem)?)),
             TypeRefKind::Tuple(elems) => {
                 let mut out = Vec::new();
                 for (l, et) in elems {
@@ -947,12 +949,78 @@ impl Checker {
                 }
             }
             StmtKind::Switch { subject, cases } => self.switch(subject, cases, s.span)?,
+            StmtKind::ForEach { .. } => self.for_each(s)?,
             StmtKind::Break(_) | StmtKind::Continue(_) => {}
             StmtKind::Labeled { body, .. } => self.stmt(body)?,
             StmtKind::LocalFunc(f) => self.local_func(f)?,
             StmtKind::Block(b) => self.block(b)?,
         }
         Ok(())
+    }
+
+    fn for_each(&mut self, s: &mut Stmt) -> Result<()> {
+        let StmtKind::ForEach { vars, tuple, seq, body, elem } = &mut s.kind else { unreachable!() };
+        // `for i in a.indices` iterates over `0..<a.count`.
+        if let ExprKind::Member(base, field, fspan) = &mut seq.kind
+            && field == "indices"
+        {
+            let bt = self.expr(base, None)?;
+            if bt.array_elem().is_none() {
+                return Err(Diagnostic::error(*fspan, format!("value of type '{bt}' has no member 'indices'")));
+            }
+            if *tuple {
+                return Err(Diagnostic::error(s.span, "a range's elements are integers, not tuples"));
+            }
+            let span = seq.span;
+            let base = std::mem::replace(base, Box::new(Expr::new(ExprKind::Nil, span)));
+            let mut lo = Expr::new(ExprKind::Int(0), span);
+            lo.ty = Type::Int;
+            let mut hi = Expr::new(ExprKind::Member(base, "count".into(), span), span);
+            hi.ty = Type::Int;
+            let mut var = vars[0].clone();
+            let mut body = std::mem::take(body);
+            self.scopes.push(HashMap::new());
+            let r = (|| {
+                if let Some((v, vspan)) = &mut var {
+                    *v = self.declare(v, *vspan, Type::Int, false)?;
+                }
+                self.block(&mut body)
+            })();
+            self.scopes.pop();
+            r?;
+            let var_span = var.as_ref().map_or(span, |v| v.1);
+            s.kind = StmtKind::ForRange { var: var.map(|v| v.0), var_span, lo, hi, inclusive: false, body };
+            return Ok(());
+        }
+        let st = self.expr(seq, None)?;
+        let Some(et) = st.array_elem() else {
+            return Err(Diagnostic::error(seq.span, format!("for-in loop requires '{st}' to conform to 'Sequence'")));
+        };
+        *elem = et;
+        let types = if *tuple {
+            match et.tuple_elems() {
+                Some(elems) if elems.len() == vars.len() => elems.into_iter().map(|e| e.1).collect(),
+                _ => {
+                    return Err(Diagnostic::error(
+                        s.span,
+                        format!("tuple pattern cannot match values of non-tuple type '{et}'"),
+                    ));
+                }
+            }
+        } else {
+            vec![et]
+        };
+        self.scopes.push(HashMap::new());
+        let r = (|| {
+            for (v, t) in vars.iter_mut().zip(types) {
+                if let Some((name, span)) = v {
+                    *name = self.declare(name, *span, t, false)?;
+                }
+            }
+            self.block(body)
+        })();
+        self.scopes.pop();
+        r
     }
 
     fn var_by_unique(&self, unique: &str) -> &VarInfo {
@@ -1064,6 +1132,15 @@ impl Checker {
                 }
             }
             ExprKind::Paren(inner) | ExprKind::TupleField(inner, _) => self.check_assignable(inner, verb),
+            ExprKind::Subscript(base, _) => match (self.check_assignable(base, verb), &base.kind) {
+                (Ok(()), _) => Ok(()),
+                (Err(_), ExprKind::Name(u)) if verb == "assign to" => Err(Diagnostic::error(
+                    e.span,
+                    format!("cannot assign through subscript: '{}' is a 'let' constant", source_name(u)),
+                )
+                .with_note("change 'let' to 'var' to make it mutable")),
+                (Err(d), _) => Err(d),
+            },
             _ => Err(Diagnostic::error(e.span, format!("cannot {verb} this expression: it is not a variable"))),
         }
     }
@@ -1106,6 +1183,39 @@ impl Checker {
             .with_note("use 'if let', 'guard let', '??' or '!' to unwrap it");
         }
         Err(d)
+    }
+
+    /// The element type of a non-empty array literal without context.
+    fn unify_elements(&mut self, elems: &mut [Expr], span: Span) -> Result<Type> {
+        let mut types = Vec::new();
+        for x in elems.iter_mut() {
+            types.push(self.expr(x, None)?);
+        }
+        let Some(mut t) = types.iter().copied().find(|t| *t != Type::Nil) else {
+            return Err(Diagnostic::error(span, "'nil' requires a contextual type"));
+        };
+        // Integer literals join a floating-point type, as in `[1, 2.5]`.
+        if t == Type::Int
+            && let Some(f) = types.iter().copied().find(|t| t.is_float())
+        {
+            t = f;
+        }
+        if types.contains(&Type::Nil) && t.optional_inner().is_none() {
+            t = Type::optional(t);
+        }
+        for (x, have) in elems.iter_mut().zip(types) {
+            if have != t && is_literal_expr(x) {
+                self.expr(x, Some(t))?;
+            }
+            if !self.convertible(x.ty, t) {
+                return Err(Diagnostic::error(
+                    span,
+                    "heterogeneous collection literal could only be inferred to '[Any]'; add explicit type annotation if this is intentional",
+                ));
+            }
+            self.convert(x, t)?;
+        }
+        Ok(t)
     }
 
     /// Checks a condition list, declaring `let` bindings in the current scope.
@@ -1271,6 +1381,22 @@ impl Checker {
                     };
                     e.kind = ExprKind::TupleField(base, i);
                     e.ty = elems[i].1;
+                    return Ok(e.ty);
+                }
+                if let Some(elem) = bt.array_elem() {
+                    e.ty = match field.as_str() {
+                        "count" => Type::Int,
+                        "isEmpty" => Type::Bool,
+                        "first" | "last" => Type::optional(elem),
+                        _ => {
+                            let mut d =
+                                Diagnostic::error(*fspan, format!("value of type '{bt}' has no member '{field}'"));
+                            if ARRAY_METHODS.contains(&field.as_str()) {
+                                d = d.with_note(format!("'{field}' is a method; call it with '{field}(...)'"));
+                            }
+                            return Err(d);
+                        }
+                    };
                     return Ok(e.ty);
                 }
                 if bt == Type::String {
@@ -1523,14 +1649,21 @@ impl Checker {
                     _ => expected,
                 };
                 // An implicit member (`.north`) or a literal takes its type from the other side.
-                let (mut lt, mut rt) = if is_implicit_member(l) || (is_literal_expr(l) && !is_literal_expr(r)) {
+                let (mut lt, mut rt) = if is_implicit_member(l)
+                    || (is_literal_expr(l) && !is_literal_expr(r))
+                    || (is_array_lit(l) && !is_array_lit(r))
+                {
                     let rt = self.expr(r, hint)?;
-                    let lhint = if is_implicit_member(l) || rt.is_numeric() { Some(rt) } else { hint };
+                    let lhint =
+                        if is_implicit_member(l) || rt.is_numeric() || is_array_lit(l) { Some(rt) } else { hint };
                     (self.expr(l, lhint)?, rt)
                 } else {
                     let lt = self.expr(l, hint)?;
-                    let rhint =
-                        if is_implicit_member(r) || (is_literal_expr(r) && lt.is_numeric()) { Some(lt) } else { hint };
+                    let rhint = if is_implicit_member(r) || (is_literal_expr(r) && lt.is_numeric()) || is_array_lit(r) {
+                        Some(lt)
+                    } else {
+                        hint
+                    };
                     (lt, self.expr(r, rhint)?)
                 };
                 // Integer literals adapt to a floating-point type on the other side.
@@ -1563,7 +1696,7 @@ impl Checker {
                     .with_note("tinyswift never converts numbers implicitly; use Int(x) or Double(x)"));
                 }
                 let ok = match op {
-                    BinOp::Add => lt.is_numeric() || lt == Type::String,
+                    BinOp::Add => lt.is_numeric() || lt == Type::String || lt.array_elem().is_some(),
                     BinOp::Sub | BinOp::Mul | BinOp::Div => lt.is_numeric(),
                     BinOp::Eq | BinOp::Ne => self.is_equatable(lt),
                     BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => lt.is_numeric() || lt == Type::String,
@@ -1591,6 +1724,45 @@ impl Checker {
                     }
                     _ => lt,
                 }
+            }
+            ExprKind::ArrayLit(elems) => {
+                let hint = expected.map(|t| t.optional_inner().unwrap_or(t)).and_then(Type::array_elem);
+                let elem = match hint {
+                    Some(h) => {
+                        for x in elems.iter_mut() {
+                            self.expr(x, Some(h))?;
+                            self.convert(x, h)?;
+                        }
+                        h
+                    }
+                    None if elems.is_empty() => {
+                        return Err(Diagnostic::error(e.span, "empty collection literal requires an explicit type"));
+                    }
+                    None => self.unify_elements(elems, e.span)?,
+                };
+                if elem == Type::Void {
+                    return Err(Diagnostic::error(e.span, "array elements cannot have type 'Void'"));
+                }
+                Type::array(elem)
+            }
+            ExprKind::Subscript(base, index) => {
+                let bt = self.expr(base, None)?;
+                let Some(elem) = bt.array_elem() else {
+                    let msg = if bt == Type::String {
+                        "'subscript(_:)' is unavailable: cannot subscript String with an Int".to_string()
+                    } else {
+                        format!("value of type '{bt}' has no subscripts")
+                    };
+                    return Err(Diagnostic::error(e.span, msg));
+                };
+                let it = self.expr(index, Some(Type::Int))?;
+                if it != Type::Int {
+                    return Err(Diagnostic::error(
+                        index.span,
+                        format!("cannot convert value of type '{it}' to expected argument type 'Int'"),
+                    ));
+                }
+                elem
             }
             ExprKind::Call { .. } => return self.call(e, expected),
         };
@@ -1654,6 +1826,13 @@ impl Checker {
                     e.ty = ret;
                     return Ok(ret);
                 }
+                if rt.array_elem().is_some() {
+                    let (name, nspan) = (name.clone(), *name_span);
+                    let (op, ret) = self.array_method(recv, &name, nspan, args, span, rt)?;
+                    *target = CallTarget::Builtin(op);
+                    e.ty = ret;
+                    return Ok(ret);
+                }
                 let (Type::Struct(id) | Type::Enum(id)) = rt else {
                     return Err(Diagnostic::error(*name_span, format!("value of type '{rt}' has no member '{name}'")));
                 };
@@ -1670,8 +1849,41 @@ impl Checker {
                 e.ty = sig.ret;
                 return Ok(sig.ret);
             }
+            Callee::Type(tr) => {
+                let t = self.resolve_value_type(tr)?;
+                if t.array_elem().is_none() {
+                    return Err(Diagnostic::error(tr.span, format!("type '{t}' has no initializers here")));
+                }
+                let op = self.array_init(args, t, span)?;
+                *target = CallTarget::Builtin(op);
+                e.ty = t;
+                return Ok(t);
+            }
             Callee::Name(name, name_span) => (name.clone(), *name_span),
         };
+
+        // `Array(repeating:count:)`, with the element type from context or the value.
+        if name == "Array" && self.lookup(&name).is_none() {
+            let hint = expected.map(|t| t.optional_inner().unwrap_or(t)).filter(|t| t.array_elem().is_some());
+            let t = match (hint, args.first_mut()) {
+                (Some(t), _) => t,
+                (None, Some(a)) if a.label.as_deref() == Some("repeating") => {
+                    let et = self.expr(&mut a.value, None)?;
+                    if matches!(et, Type::Nil | Type::Void) {
+                        return Err(Diagnostic::error(a.value.span, "'nil' requires a contextual type"));
+                    }
+                    Type::array(et)
+                }
+                _ => {
+                    return Err(Diagnostic::error(name_span, "generic parameter 'Element' could not be inferred")
+                        .with_note("write the element type, as in '[Int]()'"));
+                }
+            };
+            let op = self.array_init(args, t, span)?;
+            *target = CallTarget::Builtin(op);
+            e.ty = t;
+            return Ok(t);
+        }
 
         // `Self(...)` inside a type.
         let name = match self.self_ctx.map(|c| c.0).or(self.static_ctx) {
@@ -1838,6 +2050,91 @@ impl Checker {
         Ok(sig.ret)
     }
 
+    /// Checks the arguments of an array initializer; returns the builtin's name.
+    fn array_init(&mut self, args: &mut [Arg], t: Type, span: Span) -> Result<String> {
+        let elem = t.array_elem().unwrap();
+        match args {
+            [] => Ok("Array.empty".into()),
+            [a, b] if a.label.as_deref() == Some("repeating") && b.label.as_deref() == Some("count") => {
+                self.expr(&mut a.value, Some(elem))?;
+                self.convert(&mut a.value, elem)?;
+                self.expr(&mut b.value, Some(Type::Int))?;
+                self.convert(&mut b.value, Type::Int)?;
+                Ok("Array.repeating".into())
+            }
+            _ => Err(Diagnostic::error(span, format!("no '{t}' initializer matches this call"))
+                .with_note("arrays are created with '[]', '[T]()' or '[T](repeating:count:)'")),
+        }
+    }
+
+    /// Type-checks a call of a built-in array method; returns the builtin's
+    /// name and the result type.
+    fn array_method(
+        &mut self,
+        recv: &Expr,
+        name: &str,
+        nspan: Span,
+        args: &mut [Arg],
+        span: Span,
+        at: Type,
+    ) -> Result<(String, Type)> {
+        let elem = at.array_elem().unwrap();
+        let labels: Vec<Option<&str>> = args.iter().map(|a| a.label.as_deref()).collect();
+        let opt = Type::optional(elem);
+        let int = Type::Int;
+        // (builtin, parameter types, result, requirement)
+        let (op, params, ret, needs): (&str, Vec<Type>, Type, &str) = match (name, labels.as_slice()) {
+            ("append", [None]) => ("append", vec![elem], Type::Void, ""),
+            ("append", [Some("contentsOf")]) => ("appendContentsOf", vec![at], Type::Void, ""),
+            ("insert", [None, Some("at")]) => ("insert", vec![elem, int], Type::Void, ""),
+            ("remove", [Some("at")]) => ("remove", vec![int], elem, ""),
+            ("removeFirst", []) => ("removeFirst", vec![], elem, ""),
+            ("removeLast", []) => ("removeLast", vec![], elem, ""),
+            ("removeAll", []) => ("removeAll", vec![], Type::Void, ""),
+            ("popLast", []) => ("popLast", vec![], opt, ""),
+            ("swapAt", [None, None]) => ("swapAt", vec![int, int], Type::Void, ""),
+            ("contains", [None]) => ("contains", vec![elem], Type::Bool, "Equatable"),
+            ("firstIndex", [Some("of")]) => ("firstIndex", vec![elem], Type::optional(int), "Equatable"),
+            ("reversed", []) => ("reversed", vec![], at, ""),
+            ("sorted", []) => ("sorted", vec![], at, "Comparable"),
+            ("sort", []) => ("sort", vec![], Type::Void, "Comparable"),
+            ("min", []) => ("min", vec![], opt, "Comparable"),
+            ("max", []) => ("max", vec![], opt, "Comparable"),
+            ("joined", []) | ("joined", [Some("separator")]) if elem == Type::String => {
+                ("joined", vec![Type::String], Type::String, "")
+            }
+            ("enumerated", []) => {
+                let pair = Type::tuple(vec![(Some("offset".into()), int), (Some("element".into()), elem)]);
+                ("enumerated", vec![], Type::array(pair), "")
+            }
+            (m, _) if ARRAY_METHODS.contains(&m) => {
+                let have: String = labels.iter().map(|l| format!("{}:", l.unwrap_or("_"))).collect();
+                return Err(Diagnostic::error(span, format!("no '{name}' accepts the argument labels '({have})'")));
+            }
+            _ => return Err(Diagnostic::error(nspan, format!("value of type '{at}' has no member '{name}'"))),
+        };
+        let ok = match needs {
+            "Equatable" => self.is_equatable(elem),
+            "Comparable" => elem.is_numeric() || elem == Type::String,
+            _ => true,
+        };
+        if !ok {
+            return Err(Diagnostic::error(
+                nspan,
+                format!("referencing instance method '{name}' on 'Array' requires that '{elem}' conform to '{needs}'"),
+            ));
+        }
+        let op = format!("Array.{op}");
+        if is_mutating_array_op(&op) {
+            self.check_assignable(recv, "use mutating member on immutable")?;
+        }
+        for (a, want) in args.iter_mut().zip(params) {
+            self.expr(&mut a.value, Some(want))?;
+            self.convert(&mut a.value, want)?;
+        }
+        Ok((op, ret))
+    }
+
     /// Rewrites `e` into a call of the static computed property `name` of `id`.
     fn static_getter_call(&mut self, e: &mut Expr, id: StructId, name: &str) -> Type {
         let sig = self.methods[&(id, member_key(FuncKind::StaticGetter, name), vec![])].clone();
@@ -1868,6 +2165,7 @@ impl Checker {
             t if t.is_numeric() => true,
             Type::Enum(id) => self.struct_info(id).is_simple_enum(),
             Type::Optional(_) => self.is_equatable(t.optional_inner().unwrap()),
+            Type::Array(_) => self.is_equatable(t.array_elem().unwrap()),
             _ => false,
         }
     }
@@ -2308,7 +2606,7 @@ fn is_literal_expr(e: &Expr) -> bool {
 /// Checks that `op=` applies to a target of type `t`.
 fn compound_ok(op: BinOp, t: Type, span: Span) -> Result<()> {
     let ok = match op {
-        BinOp::Add => t.is_numeric() || t == Type::String,
+        BinOp::Add => t.is_numeric() || t == Type::String || t.array_elem().is_some(),
         BinOp::Sub | BinOp::Mul | BinOp::Div => t.is_numeric(),
         _ => t.is_integer(),
     };
@@ -2333,7 +2631,57 @@ fn is_comparison(op: BinOp) -> bool {
 /// True if an optional chain ends in an assignment target or a mutating call,
 /// which would need to write back through the optional.
 fn contains_mutation_through_chain(e: &Expr) -> bool {
-    matches!(&e.kind, ExprKind::Call { target: CallTarget::Method { mutating: true, .. }, .. })
+    match &e.kind {
+        ExprKind::Call { target: CallTarget::Method { mutating: true, .. }, .. } => true,
+        ExprKind::Call { target: CallTarget::Builtin(b), .. } => is_mutating_array_op(b),
+        _ => false,
+    }
+}
+
+/// The built-in array methods.
+const ARRAY_METHODS: [&str; 17] = [
+    "append",
+    "insert",
+    "remove",
+    "removeFirst",
+    "removeLast",
+    "removeAll",
+    "popLast",
+    "swapAt",
+    "contains",
+    "firstIndex",
+    "reversed",
+    "sorted",
+    "sort",
+    "min",
+    "max",
+    "joined",
+    "enumerated",
+];
+
+/// Array methods that change their receiver in place.
+pub fn is_mutating_array_op(name: &str) -> bool {
+    matches!(
+        name,
+        "Array.append"
+            | "Array.appendContentsOf"
+            | "Array.insert"
+            | "Array.remove"
+            | "Array.removeFirst"
+            | "Array.removeLast"
+            | "Array.removeAll"
+            | "Array.popLast"
+            | "Array.sort"
+            | "Array.swapAt"
+    )
+}
+
+fn is_array_lit(e: &Expr) -> bool {
+    match &e.kind {
+        ExprKind::ArrayLit(_) => true,
+        ExprKind::Paren(i) => is_array_lit(i),
+        _ => false,
+    }
 }
 
 fn is_implicit_member(e: &Expr) -> bool {
@@ -2416,9 +2764,10 @@ fn breaks_out(b: &Block, label: Option<&str>, unlabeled: bool) -> bool {
         StmtKind::Block(b) => breaks_out(b, label, unlabeled),
         StmtKind::Labeled { body, .. } => breaks_out(&Block { stmts: vec![(**body).clone()] }, label, unlabeled),
         // Inside a nested loop or switch, an unlabeled `break` targets that statement.
-        StmtKind::While { body, .. } | StmtKind::RepeatWhile { body, .. } | StmtKind::ForRange { body, .. } => {
-            breaks_out(body, label, false)
-        }
+        StmtKind::While { body, .. }
+        | StmtKind::RepeatWhile { body, .. }
+        | StmtKind::ForRange { body, .. }
+        | StmtKind::ForEach { body, .. } => breaks_out(body, label, false),
         StmtKind::Switch { cases, .. } => cases.iter().any(|c| breaks_out(&c.body, label, false)),
         _ => false,
     })
