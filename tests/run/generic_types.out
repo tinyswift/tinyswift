@@ -1,0 +1,13 @@
+3 3 3 2
+Stack<Int>(items: [1, 2])
+hi ["hi"]
+Pair<Int, String>(first: 1, second: "one") Pair<String, Int>(first: "one", second: 1)
+one
+true false
+60
+5
+Stack<Array<Int>>(items: [[1], [2, 3]])
+2 Pair<Pair<Int, Int>, Bool>(first: generic_types.Pair<Swift.Int, Swift.Int>(first: 1, second: 2), second: true)
+generic_types.Node<Swift.Int>
+left(5) right("x")
+Pair<Int, Bool>(first: 3, second: false)

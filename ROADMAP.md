@@ -184,6 +184,13 @@ Status: ✅ done · 🚧 in progress · ⏳ planned
   and gets a specialized copy, shared by all calls with the same types.
   Generic bodies are checked per instance for now; checking them once
   against their constraints comes with protocols.
+* ✅ Generic structs, classes and enums (`Stack<Element>`, `Pair<A, B>`,
+  `Either<L, R>`, `final class Node<T>` with `Node<T>?` links): one concrete
+  type per argument list, created on first use from a type annotation,
+  `Stack<Int>()`, `Either<Int, String>.left(1)`, or inferred from
+  initializer arguments (`Pair(first: 1, second: "one")`). Instances print
+  like Swift (`Stack<Array<Int>>(...)`, `main.Node<Swift.Int>`), and
+  `Array<T>`/`Optional<T>`/`Dictionary<K, V>` spellings work.
 * Generic functions and types, compiled by **monomorphization** (like Rust
   and Embedded Swift: no runtime generics metadata, no boxing).
 * Protocols with requirements, extensions, protocol extensions with default

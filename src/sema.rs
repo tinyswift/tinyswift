@@ -68,6 +68,9 @@ pub struct StructInfo {
     /// Inherited stored properties come first in `fields`; the class's own
     /// start at this index.
     pub own_start: usize,
+    /// For an instance of a generic type: the template's name and the type
+    /// arguments.
+    pub type_args: Option<(String, Vec<Type>)>,
 }
 
 impl StructInfo {
@@ -107,6 +110,10 @@ pub struct Checked {
 type FuncKey = (String, Vec<Option<String>>);
 /// A generic function's name and labels plus its type arguments.
 type InstanceKey = (String, Vec<Option<String>>, Vec<Type>);
+/// A generic instance's function or method, its type arguments and its owner.
+type PendingBody = (FuncDecl, HashMap<String, Type>, Option<(StructId, bool)>);
+/// For each generic type instance: the template's name and the type arguments.
+type InstanceArgs = HashMap<StructId, (String, Vec<Type>)>;
 type MethodKey = (StructId, String, Vec<Option<String>>);
 
 pub fn check(mut program: Program) -> Result<Checked> {
@@ -133,7 +140,35 @@ pub fn check(mut program: Program) -> Result<Checked> {
         type_params: HashMap::new(),
         instances: HashMap::new(),
         pending: Vec::new(),
+        generic_types: HashMap::new(),
+        type_instances: HashMap::new(),
+        instance_items: Vec::new(),
+        struct_spans: Vec::new(),
+        ready: false,
+        instance_args: HashMap::new(),
     };
+
+    // Generic types are templates, instantiated per list of type arguments.
+    let mut kept = Vec::new();
+    for item in std::mem::take(&mut program.items) {
+        let (name, span, generic) = match &item {
+            Item::Struct(s) => (s.name.clone(), s.name_span, !s.generics.is_empty()),
+            Item::Enum(e) => (e.name.clone(), e.name_span, !e.generics.is_empty()),
+            _ => {
+                kept.push(item);
+                continue;
+            }
+        };
+        if !generic {
+            kept.push(item);
+            continue;
+        }
+        if cx.generic_types.contains_key(&name) || is_builtin(&name) || is_builtin_type(&name) {
+            return Err(Diagnostic::error(span, format!("invalid redeclaration of '{name}'")));
+        }
+        cx.generic_types.insert(name, item);
+    }
+    program.items = kept;
 
     // Pass 1a: nominal type names.
     for item in &program.items {
@@ -142,10 +177,15 @@ pub fn check(mut program: Program) -> Result<Checked> {
             Item::Enum(e) => (&e.name, e.name_span, true, false),
             _ => continue,
         };
-        if cx.struct_ids.contains_key(name) || is_builtin(name) || is_builtin_type(name) {
+        if cx.struct_ids.contains_key(name)
+            || cx.generic_types.contains_key(name)
+            || is_builtin(name)
+            || is_builtin_type(name)
+        {
             return Err(Diagnostic::error(span, format!("invalid redeclaration of '{name}'")));
         }
         let id = StructId(cx.structs.len() as u32);
+        cx.struct_spans.push(span);
         cx.struct_ids.insert(name.clone(), id);
         cx.structs.push(StructInfo {
             name: name.clone(),
@@ -156,6 +196,7 @@ pub fn check(mut program: Program) -> Result<Checked> {
             raw_type: None,
             superclass: None,
             own_start: 0,
+            type_args: None,
         });
     }
     STRUCT_NAMES.with(|n| *n.borrow_mut() = cx.structs.iter().map(|s| s.name.clone()).collect());
@@ -223,46 +264,7 @@ pub fn check(mut program: Program) -> Result<Checked> {
     for item in &mut program.items {
         if let Item::Struct(s) = item {
             let id = cx.struct_ids[&s.name];
-            let mut fields: Vec<FieldInfo> = Vec::new();
-            for f in &mut s.fields {
-                if fields.iter().any(|x| x.name == f.name) {
-                    return Err(Diagnostic::error(f.span, format!("invalid redeclaration of '{}'", f.name)));
-                }
-                let ty = match &f.ty {
-                    Some(t) => cx.resolve_value_type(t)?,
-                    None => Type::Unknown,
-                };
-                // `var x: T?` starts out `nil`.
-                if f.mutable && f.default.is_none() && ty.optional_inner().is_some() {
-                    f.default = Some(Expr::new(ExprKind::Nil, f.span));
-                }
-                match f.ownership {
-                    Ownership::Strong => {}
-                    Ownership::Weak if ty.optional_inner().is_some_and(|t| matches!(t, Type::Class(_))) => {}
-                    Ownership::Unowned if matches!(ty, Type::Class(_)) => {}
-                    Ownership::Weak if matches!(ty, Type::Class(_)) => {
-                        return Err(Diagnostic::error(
-                            f.span,
-                            format!("'weak' variable should have optional type '{ty}?'"),
-                        ));
-                    }
-                    o => {
-                        let word = if o == Ownership::Weak { "weak" } else { "unowned" };
-                        return Err(Diagnostic::error(
-                            f.span,
-                            format!("'{word}' may only be applied to class types, not '{ty}'"),
-                        ));
-                    }
-                }
-                fields.push(FieldInfo {
-                    name: f.name.clone(),
-                    ty,
-                    mutable: f.mutable,
-                    has_default: f.default.is_some(),
-                    ownership: f.ownership,
-                });
-            }
-            cx.structs[id.0 as usize].fields = fields;
+            cx.struct_fields(id, s)?;
         }
     }
 
@@ -278,45 +280,7 @@ pub fn check(mut program: Program) -> Result<Checked> {
             None => Vec::new(),
         };
         let Item::Struct(s) = &mut program.items[item_of[&id]] else { unreachable!() };
-        if s.methods.iter().any(|m| m.kind == FuncKind::Init) {
-            continue;
-        }
-        if let Some(f) = s.fields.iter().find(|f| f.default.is_none() && f.ownership != Ownership::Weak) {
-            return Err(Diagnostic::error(s.name_span, format!("class '{}' has no initializers", s.name))
-                .with_note(format!("stored property '{}' has no default value; add one or write an 'init'", f.name)));
-        }
-        let span = s.name_span;
-        let synthesized = |params: Vec<Param>, body: Block, is_override: bool| FuncDecl {
-            is_override,
-            mutating: false,
-            kind: FuncKind::Init,
-            symbol: String::new(),
-            name: "init".into(),
-            name_span: span,
-            generics: Vec::new(),
-            params,
-            ret: None,
-            body,
-            span,
-        };
-        if parent_inits.is_empty() {
-            s.methods.push(synthesized(Vec::new(), Block::default(), false));
-        }
-        for p in parent_inits {
-            // `init(a: A, b: B) { super.init(a: a, b: b) }`
-            let args = p
-                .params
-                .iter()
-                .map(|q| Arg { label: q.label.clone(), value: Expr::new(ExprKind::Name(q.name.clone()), span) })
-                .collect();
-            let call = ExprKind::Call {
-                callee: Callee::Method(Box::new(Expr::new(ExprKind::Name("super".into()), span)), "init".into(), span),
-                args,
-                target: CallTarget::Unresolved,
-            };
-            let body = Block { stmts: vec![Stmt { kind: StmtKind::Expr(Expr::new(call, span)), span }] };
-            s.methods.push(synthesized(p.params.clone(), body, true));
-        }
+        synthesize_class_inits(s, parent_inits)?;
     }
 
     // Pass 1b': enum cases and raw values.
@@ -371,26 +335,7 @@ pub fn check(mut program: Program) -> Result<Checked> {
             }
             Item::Struct(StructDecl { name, methods, .. }) | Item::Enum(EnumDecl { name, methods, .. }) => {
                 let id = cx.struct_ids[&*name];
-                for m in methods {
-                    let sig = cx.signature(m, Some((id, m.mutating)))?;
-                    let key = (id, member_key(m.kind, &sig.name), sig.labels.clone());
-                    if cx.methods.contains_key(&key) {
-                        return Err(Diagnostic::error(
-                            m.name_span,
-                            format!("invalid redeclaration of '{}'", sig.display()),
-                        ));
-                    }
-                    let info = cx.struct_info(id);
-                    if matches!(m.kind, FuncKind::Getter) && info.field(&m.name).is_some() {
-                        return Err(Diagnostic::error(m.name_span, format!("invalid redeclaration of '{}'", m.name)));
-                    }
-                    m.symbol = sig.symbol.clone();
-                    cx.all_sigs.insert(sig.symbol.clone(), sig.clone());
-                    if cx.struct_info(id).is_class {
-                        declared.push((key.clone(), m.is_override, m.name_span, m.kind, m.name.clone()));
-                    }
-                    cx.methods.insert(key, sig);
-                }
+                cx.method_sigs(id, methods, &mut declared)?;
             }
             Item::Stmt(_) | Item::TypeAlias { .. } => {}
         }
@@ -523,21 +468,7 @@ pub fn check(mut program: Program) -> Result<Checked> {
     for item in &mut program.items {
         if let Item::Struct(s) = item {
             let id = cx.struct_ids[&s.name];
-            for (i, f) in s.fields.iter_mut().enumerate() {
-                if let Some(d) = &mut f.default {
-                    let want = cx.structs[id.0 as usize].fields[i].ty;
-                    let hint = if want == Type::Unknown { None } else { Some(want) };
-                    let mut t = cx.expr(d, hint)?;
-                    if want != Type::Unknown {
-                        cx.convert(d, want)?;
-                        t = want;
-                    }
-                    if t == Type::Void {
-                        return Err(Diagnostic::error(d.span, "invalid default value for a stored property"));
-                    }
-                    cx.structs[id.0 as usize].fields[i].ty = t;
-                }
-            }
+            cx.field_defaults(id, s)?;
         }
     }
     // Pass 1e: a subclass's stored properties follow its superclass's, so a
@@ -565,7 +496,8 @@ pub fn check(mut program: Program) -> Result<Checked> {
         info.fields = inherited;
         info.fields.extend(own);
     }
-    let struct_order = cx.struct_order(&program)?;
+    cx.ready = true;
+    cx.finish_instances()?;
 
     // Pass 2: top-level statements (their variables are globals).
     for item in &mut program.items {
@@ -589,12 +521,30 @@ pub fn check(mut program: Program) -> Result<Checked> {
     }
 
     // Pass 4: bodies of generic instances (which may instantiate more).
-    while let Some((mut f, params)) = cx.pending.pop() {
+    // Methods of generic type instances go back into their type.
+    let mut checked_methods: HashMap<StructId, Vec<FuncDecl>> = HashMap::new();
+    loop {
+        cx.finish_instances()?;
+        let Some((mut f, params, owner)) = cx.pending.pop() else { break };
         cx.type_params = params;
-        cx.func_body(&mut f, None)?;
+        cx.func_body(&mut f, owner)?;
         cx.type_params.clear();
-        program.items.push(Item::Func(f));
+        match owner {
+            Some((id, _)) => checked_methods.entry(id).or_default().push(f),
+            None => program.items.push(Item::Func(f)),
+        }
     }
+    for inst in std::mem::take(&mut cx.instance_items) {
+        let mut item = inst.item;
+        let methods = checked_methods.remove(&inst.id).unwrap_or_default();
+        match &mut item {
+            Item::Struct(s) => s.methods = methods,
+            Item::Enum(e) => e.methods = methods,
+            _ => unreachable!(),
+        }
+        program.items.push(item);
+    }
+    let struct_order = cx.struct_order()?;
 
     Ok(Checked {
         program,
@@ -605,6 +555,52 @@ pub fn check(mut program: Program) -> Result<Checked> {
         overrides,
         boxed: cx.boxed,
     })
+}
+
+/// A class without an initializer gets `init()` if every stored property
+/// has a default value; a subclass instead inherits its superclass's
+/// initializers (`parent_inits`).
+fn synthesize_class_inits(s: &mut StructDecl, parent_inits: Vec<FuncDecl>) -> Result<()> {
+    if s.methods.iter().any(|m| m.kind == FuncKind::Init) {
+        return Ok(());
+    }
+    if let Some(f) = s.fields.iter().find(|f| f.default.is_none() && f.ownership != Ownership::Weak) {
+        return Err(Diagnostic::error(s.name_span, format!("class '{}' has no initializers", s.name))
+            .with_note(format!("stored property '{}' has no default value; add one or write an 'init'", f.name)));
+    }
+    let span = s.name_span;
+    let synthesized = |params: Vec<Param>, body: Block, is_override: bool| FuncDecl {
+        is_override,
+        mutating: false,
+        kind: FuncKind::Init,
+        symbol: String::new(),
+        name: "init".into(),
+        name_span: span,
+        generics: Vec::new(),
+        params,
+        ret: None,
+        body,
+        span,
+    };
+    if parent_inits.is_empty() {
+        s.methods.push(synthesized(Vec::new(), Block::default(), false));
+    }
+    for p in parent_inits {
+        // `init(a: A, b: B) { super.init(a: a, b: b) }`
+        let args = p
+            .params
+            .iter()
+            .map(|q| Arg { label: q.label.clone(), value: Expr::new(ExprKind::Name(q.name.clone()), span) })
+            .collect();
+        let call = ExprKind::Call {
+            callee: Callee::Method(Box::new(Expr::new(ExprKind::Name("super".into()), span)), "init".into(), span),
+            args,
+            target: CallTarget::Unresolved,
+        };
+        let body = Block { stmts: vec![Stmt { kind: StmtKind::Expr(Expr::new(call, span)), span }] };
+        s.methods.push(synthesized(p.params.clone(), body, true));
+    }
+    Ok(())
 }
 
 /// Key under which a type member is stored in the method table.
@@ -717,7 +713,27 @@ struct Checker {
     /// Instances made so far: (name, labels, type arguments) to symbol.
     instances: HashMap<InstanceKey, String>,
     /// Instances whose bodies are still to be checked.
-    pending: Vec<(FuncDecl, HashMap<String, Type>)>,
+    pending: Vec<PendingBody>,
+    /// Generic structs, classes and enums by name.
+    generic_types: HashMap<String, Item>,
+    /// Instances of generic types: (name, type arguments) to the instance.
+    type_instances: HashMap<(String, Vec<Type>), StructId>,
+    /// Declarations of generic type instances, in creation order.
+    instance_items: Vec<InstanceItem>,
+    /// Where each nominal type is declared.
+    struct_spans: Vec<Span>,
+    /// All declarations have been registered (pass 1 is done), so default
+    /// values of new instances can be checked right away.
+    ready: bool,
+    instance_args: InstanceArgs,
+}
+
+struct InstanceItem {
+    id: StructId,
+    item: Item,
+    params: HashMap<String, Type>,
+    /// Field defaults checked and methods queued.
+    finished: bool,
 }
 
 struct ClosureCtx {
@@ -727,7 +743,7 @@ struct ClosureCtx {
 }
 
 impl Checker {
-    fn resolve_type(&self, t: &TypeRef) -> Result<Type> {
+    fn resolve_type(&mut self, t: &TypeRef) -> Result<Type> {
         let name = match &t.kind {
             TypeRefKind::Name(n) => n,
             TypeRefKind::Optional(inner) => return Ok(Type::optional(self.resolve_value_type(inner)?)),
@@ -757,6 +773,13 @@ impl Checker {
                 }
                 return Ok(Type::tuple(out));
             }
+            TypeRefKind::Generic(name, args) => {
+                let mut types = Vec::new();
+                for a in args {
+                    types.push(self.resolve_value_type(a)?);
+                }
+                return self.generic_type(name, types, t.span);
+            }
         };
         if let Some(t) = self.type_params.get(name) {
             return Ok(*t);
@@ -780,12 +803,18 @@ impl Checker {
             "Void" => Type::Void,
             other => match self.struct_ids.get(other) {
                 Some(id) => self.nominal_type(*id),
+                None if self.generic_types.contains_key(other) => {
+                    return Err(Diagnostic::error(
+                        t.span,
+                        format!("reference to generic type '{other}' requires arguments in <...>"),
+                    ));
+                }
                 None => return Err(Diagnostic::error(t.span, format!("cannot find type '{other}' in scope"))),
             },
         })
     }
 
-    fn resolve_value_type(&self, t: &TypeRef) -> Result<Type> {
+    fn resolve_value_type(&mut self, t: &TypeRef) -> Result<Type> {
         let ty = self.resolve_type(t)?;
         if ty == Type::Void {
             return Err(Diagnostic::error(t.span, "values of type 'Void' are not supported here"));
@@ -806,6 +835,98 @@ impl Checker {
         } else {
             Type::Struct(id)
         }
+    }
+
+    /// A struct's or class's stored properties with their annotated types.
+    fn struct_fields(&mut self, id: StructId, s: &mut StructDecl) -> Result<()> {
+        let mut fields: Vec<FieldInfo> = Vec::new();
+        for f in &mut s.fields {
+            if fields.iter().any(|x| x.name == f.name) {
+                return Err(Diagnostic::error(f.span, format!("invalid redeclaration of '{}'", f.name)));
+            }
+            let ty = match &f.ty {
+                Some(t) => self.resolve_value_type(t)?,
+                None => Type::Unknown,
+            };
+            // `var x: T?` starts out `nil`.
+            if f.mutable && f.default.is_none() && ty.optional_inner().is_some() {
+                f.default = Some(Expr::new(ExprKind::Nil, f.span));
+            }
+            match f.ownership {
+                Ownership::Strong => {}
+                Ownership::Weak if ty.optional_inner().is_some_and(|t| matches!(t, Type::Class(_))) => {}
+                Ownership::Unowned if matches!(ty, Type::Class(_)) => {}
+                Ownership::Weak if matches!(ty, Type::Class(_)) => {
+                    return Err(Diagnostic::error(
+                        f.span,
+                        format!("'weak' variable should have optional type '{ty}?'"),
+                    ));
+                }
+                o => {
+                    let word = if o == Ownership::Weak { "weak" } else { "unowned" };
+                    return Err(Diagnostic::error(
+                        f.span,
+                        format!("'{word}' may only be applied to class types, not '{ty}'"),
+                    ));
+                }
+            }
+            fields.push(FieldInfo {
+                name: f.name.clone(),
+                ty,
+                mutable: f.mutable,
+                has_default: f.default.is_some(),
+                ownership: f.ownership,
+            });
+        }
+        self.structs[id.0 as usize].fields = fields;
+        Ok(())
+    }
+
+    /// Checks default values of stored properties, inferring unannotated types.
+    fn field_defaults(&mut self, id: StructId, s: &mut StructDecl) -> Result<()> {
+        for (i, f) in s.fields.iter_mut().enumerate() {
+            if let Some(d) = &mut f.default {
+                let want = self.structs[id.0 as usize].fields[i].ty;
+                let hint = if want == Type::Unknown { None } else { Some(want) };
+                let mut t = self.expr(d, hint)?;
+                if want != Type::Unknown {
+                    self.convert(d, want)?;
+                    t = want;
+                }
+                if t == Type::Void {
+                    return Err(Diagnostic::error(d.span, "invalid default value for a stored property"));
+                }
+                self.structs[id.0 as usize].fields[i].ty = t;
+            }
+        }
+        Ok(())
+    }
+
+    /// Registers the signatures of a type's methods.
+    fn method_sigs(
+        &mut self,
+        id: StructId,
+        methods: &mut [FuncDecl],
+        declared: &mut Vec<(MethodKey, bool, Span, FuncKind, String)>,
+    ) -> Result<()> {
+        for m in methods {
+            let sig = self.signature(m, Some((id, m.mutating)))?;
+            let key = (id, member_key(m.kind, &sig.name), sig.labels.clone());
+            if self.methods.contains_key(&key) {
+                return Err(Diagnostic::error(m.name_span, format!("invalid redeclaration of '{}'", sig.display())));
+            }
+            let info = self.struct_info(id);
+            if matches!(m.kind, FuncKind::Getter) && info.field(&m.name).is_some() {
+                return Err(Diagnostic::error(m.name_span, format!("invalid redeclaration of '{}'", m.name)));
+            }
+            m.symbol = sig.symbol.clone();
+            self.all_sigs.insert(sig.symbol.clone(), sig.clone());
+            if self.struct_info(id).is_class {
+                declared.push((key.clone(), m.is_override, m.name_span, m.kind, m.name.clone()));
+            }
+            self.methods.insert(key, sig);
+        }
+        Ok(())
     }
 
     fn enum_cases(&mut self, id: StructId, e: &EnumDecl) -> Result<()> {
@@ -869,7 +990,7 @@ impl Checker {
     }
 
     /// Topologically orders structs by containment, rejecting cycles.
-    fn struct_order(&self, program: &Program) -> Result<Vec<StructId>> {
+    fn struct_order(&self) -> Result<Vec<StructId>> {
         fn visit(
             cx: &Checker,
             id: StructId,
@@ -912,22 +1033,14 @@ impl Checker {
         }
         let mut state = vec![0u8; self.structs.len()]; // 0 new, 1 visiting, 2 done
         let mut order = Vec::new();
-        let spans: Vec<Span> = program
-            .items
-            .iter()
-            .filter_map(|i| match i {
-                Item::Struct(s) => Some(s.name_span),
-                Item::Enum(e) => Some(e.name_span),
-                _ => None,
-            })
-            .collect();
+        let spans = &self.struct_spans;
         for i in 0..self.structs.len() {
-            visit(self, StructId(i as u32), &mut state, &mut order, &spans)?;
+            visit(self, StructId(i as u32), &mut state, &mut order, spans)?;
         }
         Ok(order)
     }
 
-    fn signature(&self, f: &FuncDecl, owner: Option<(StructId, bool)>) -> Result<FuncSig> {
+    fn signature(&mut self, f: &FuncDecl, owner: Option<(StructId, bool)>) -> Result<FuncSig> {
         // Class members never mutate `self` itself, only the object it refers to.
         let owner = owner.map(|(id, m)| (id, m && !self.struct_info(id).is_class));
         let mut params = Vec::new();
@@ -1085,13 +1198,13 @@ impl Checker {
                 let saved_boxed = self.boxed.clone();
                 let t = self.expr(&mut probe, hint);
                 self.boxed = saved_boxed;
-                unify(&p.ty, t?, &names, &mut bound, a.value.span)?;
+                unify(&p.ty, t?, &names, &mut bound, a.value.span, &self.instance_args)?;
             }
         }
         if let (Some(r), Some(want)) = (&decl.ret, expected)
             && names.iter().any(|n| !bound.contains_key(n))
         {
-            unify(r, want, &names, &mut bound, span)?;
+            unify(r, want, &names, &mut bound, span, &self.instance_args)?;
         }
         let mut types = Vec::new();
         for g in &decl.generics {
@@ -1135,8 +1248,238 @@ impl Checker {
         inst.symbol = sig.symbol.clone();
         self.all_sigs.insert(sig.symbol.clone(), sig.clone());
         self.instances.insert(key, sig.symbol.clone());
-        self.pending.push((inst, bound));
+        self.pending.push((inst, bound, None));
         Ok(sig.symbol)
+    }
+
+    /// The instance of generic type `name` for `types`, created on first use.
+    fn generic_type(&mut self, name: &str, types: Vec<Type>, span: Span) -> Result<Type> {
+        match (name, types.as_slice()) {
+            ("Array", [t]) => return Ok(Type::array(*t)),
+            ("Optional", [t]) => return Ok(Type::optional(*t)),
+            ("Dictionary", [k, v]) => return Ok(Type::dict(*k, *v)),
+            _ => {}
+        }
+        // While inferring, a type argument may still be unknown.
+        if types.iter().any(|t| has_unknown(*t)) && self.generic_types.contains_key(name) {
+            return Ok(Type::Unknown);
+        }
+        let Some(item) = self.generic_types.get(name).cloned() else {
+            if self.struct_ids.contains_key(name) || is_builtin_type(name) {
+                return Err(Diagnostic::error(span, format!("cannot specialize non-generic type '{name}'")));
+            }
+            return Err(Diagnostic::error(span, format!("cannot find type '{name}' in scope")));
+        };
+        let (generics, decl_span, is_enum, is_class) = match &item {
+            Item::Struct(s) => (s.generics.clone(), s.name_span, false, s.is_class),
+            Item::Enum(e) => (e.generics.clone(), e.name_span, true, false),
+            _ => unreachable!(),
+        };
+        if generics.len() != types.len() {
+            let how = if types.len() > generics.len() { "many" } else { "few" };
+            return Err(Diagnostic::error(
+                span,
+                format!(
+                    "generic type '{name}' specialized with too {how} type parameters (got {}, but expected {})",
+                    types.len(),
+                    generics.len()
+                ),
+            ));
+        }
+        for (g, &t) in generics.iter().zip(&types) {
+            for (c, _) in &g.constraints {
+                if !self.conforms(t, c) {
+                    return Err(Diagnostic::error(span, format!("type '{t}' does not conform to protocol '{c}'")));
+                }
+            }
+        }
+        let key = (name.to_string(), types.clone());
+        if let Some(&id) = self.type_instances.get(&key) {
+            return Ok(self.nominal_type(id));
+        }
+        let inst_name = format!("{name}<{}>", types.iter().map(|t| swift_type_name(*t)).collect::<Vec<_>>().join(", "));
+        let id = StructId(self.structs.len() as u32);
+        self.structs.push(StructInfo {
+            name: inst_name.clone(),
+            is_enum,
+            is_class,
+            fields: Vec::new(),
+            cases: Vec::new(),
+            raw_type: None,
+            superclass: None,
+            own_start: 0,
+            type_args: Some((name.to_string(), types.clone())),
+        });
+        self.struct_ids.insert(inst_name.clone(), id);
+        self.struct_spans.push(decl_span);
+        STRUCT_NAMES.with(|n| n.borrow_mut().push(inst_name.clone()));
+        self.type_instances.insert(key, id);
+        self.instance_args.insert(id, (name.to_string(), types.clone()));
+
+        let mut params: HashMap<String, Type> = generics.iter().map(|g| g.name.clone()).zip(types).collect();
+        // Inside its own declaration, the bare name means this instance.
+        params.insert(name.to_string(), self.nominal_type(id));
+        let saved = std::mem::replace(&mut self.type_params, params.clone());
+        let r = self.instance_decls(id, item, &inst_name);
+        self.type_params = saved;
+        let item = r?;
+        self.instance_items.push(InstanceItem { id, item, params, finished: false });
+        if self.ready {
+            self.finish_instances()?;
+        }
+        Ok(self.nominal_type(id))
+    }
+
+    /// Registers an instance's stored properties, cases and method signatures.
+    fn instance_decls(&mut self, id: StructId, item: Item, inst_name: &str) -> Result<Item> {
+        let mut declared = Vec::new();
+        Ok(match item {
+            Item::Struct(mut s) => {
+                if let Some((_, sp)) = &s.superclass {
+                    return Err(Diagnostic::error(*sp, "generic classes cannot have a superclass yet"));
+                }
+                if let Some(st) = s.statics.first() {
+                    return Err(Diagnostic::error(
+                        st.name_span,
+                        "static stored properties not supported in generic types",
+                    ));
+                }
+                s.name = inst_name.to_string();
+                s.generics.clear();
+                self.struct_fields(id, &mut s)?;
+                if s.is_class {
+                    synthesize_class_inits(&mut s, Vec::new())?;
+                }
+                self.method_sigs(id, &mut s.methods, &mut declared)?;
+                Item::Struct(s)
+            }
+            Item::Enum(mut e) => {
+                if let Some(st) = e.statics.first() {
+                    return Err(Diagnostic::error(
+                        st.name_span,
+                        "static stored properties not supported in generic types",
+                    ));
+                }
+                e.name = inst_name.to_string();
+                e.generics.clear();
+                self.enum_cases(id, &e)?;
+                self.method_sigs(id, &mut e.methods, &mut declared)?;
+                Item::Enum(e)
+            }
+            _ => unreachable!(),
+        })
+    }
+
+    /// Checks field defaults of new generic instances and queues their
+    /// method bodies. Runs with only globals in scope, since it may be
+    /// reached from the middle of a function body.
+    fn finish_instances(&mut self) -> Result<()> {
+        if !self.ready || self.instance_items.iter().all(|i| i.finished) {
+            return Ok(());
+        }
+        let outer = self.scopes.split_off(1);
+        let saved = (self.self_ctx, self.static_ctx, self.in_init, self.ret_ty, self.opt_depth);
+        (self.self_ctx, self.static_ctx, self.in_init, self.ret_ty, self.opt_depth) = (None, None, false, None, 0);
+        let closures = std::mem::take(&mut self.closures);
+        let saved_params = std::mem::take(&mut self.type_params);
+        let r = (|| -> Result<()> {
+            while let Some(i) = self.instance_items.iter().position(|i| !i.finished) {
+                self.instance_items[i].finished = true;
+                let id = self.instance_items[i].id;
+                self.type_params = self.instance_items[i].params.clone();
+                let mut item = std::mem::replace(
+                    &mut self.instance_items[i].item,
+                    Item::Stmt(Stmt { kind: StmtKind::Block(Block::default()), span: Span::default() }),
+                );
+                let r = match &mut item {
+                    Item::Struct(s) => self.field_defaults(id, s),
+                    _ => Ok(()),
+                };
+                let methods = match &mut item {
+                    Item::Struct(s) => std::mem::take(&mut s.methods),
+                    Item::Enum(e) => std::mem::take(&mut e.methods),
+                    _ => unreachable!(),
+                };
+                let params = self.instance_items[i].params.clone();
+                for m in methods {
+                    let mutating = m.mutating;
+                    self.pending.push((m, params.clone(), Some((id, mutating))));
+                }
+                self.instance_items[i].item = item;
+                r?;
+            }
+            Ok(())
+        })();
+        self.type_params = saved_params;
+        self.closures = closures;
+        (self.self_ctx, self.static_ctx, self.in_init, self.ret_ty, self.opt_depth) = saved;
+        self.scopes.extend(outer);
+        r
+    }
+
+    /// Whether `t` satisfies one of the built-in protocols.
+    fn conforms(&self, t: Type, proto: &str) -> bool {
+        match proto {
+            "Equatable" => self.is_equatable(t),
+            "Hashable" => self.is_hashable(t),
+            _ => t.is_numeric() || matches!(t, Type::String | Type::Character),
+        }
+    }
+
+    /// The instance a call `Name(args)` of generic type `name` creates,
+    /// with type arguments from the expected type or from the arguments.
+    fn infer_generic_init(
+        &mut self,
+        name: &str,
+        args: &[Arg],
+        labels: &[Option<String>],
+        expected: Option<Type>,
+        span: Span,
+    ) -> Result<Type> {
+        if let Some(t) = expected.map(|t| t.optional_inner().unwrap_or(t))
+            && let Type::Struct(id) | Type::Class(id) | Type::Enum(id) = t
+            && self.type_instances.iter().any(|((n, _), &i)| i == id && n == name)
+        {
+            return Ok(t);
+        }
+        let item = self.generic_types[name].clone();
+        let Item::Struct(s) = &item else {
+            return Err(Diagnostic::error(span, format!("generic parameter could not be inferred in '{name}'")));
+        };
+        let names: Vec<String> = s.generics.iter().map(|g| g.name.clone()).collect();
+        // The parameter types of the matching initializer.
+        let inits: Vec<&FuncDecl> = s.methods.iter().filter(|m| m.kind == FuncKind::Init).collect();
+        let param_types: Vec<Option<TypeRef>> = if let Some(init) = inits.iter().find(|f| param_labels(f) == labels) {
+            init.params.iter().map(|p| Some(p.ty.clone())).collect()
+        } else {
+            labels
+                .iter()
+                .map(|l| s.fields.iter().find(|f| Some(&f.name) == l.as_ref()).and_then(|f| f.ty.clone()))
+                .collect()
+        };
+        let mut bound = HashMap::new();
+        for (a, pt) in args.iter().zip(&param_types) {
+            let Some(pt) = pt else { continue };
+            let mut probe = a.value.clone();
+            let saved_boxed = self.boxed.clone();
+            let t = self.expr(&mut probe, None);
+            self.boxed = saved_boxed;
+            unify(pt, t?, &names, &mut bound, a.value.span, &self.instance_args)?;
+        }
+        let mut types = Vec::new();
+        for g in &s.generics {
+            match bound.get(&g.name) {
+                Some(&t) => types.push(t),
+                None => {
+                    return Err(Diagnostic::error(
+                        span,
+                        format!("generic parameter '{}' could not be inferred", g.name),
+                    )
+                    .with_note(format!("write the type arguments, as in '{name}<Int>(...)'")));
+                }
+            }
+        }
+        self.generic_type(name, types, span)
     }
 
     /// `t` with the generic parameters bound so far substituted; unbound
@@ -1788,7 +2131,9 @@ impl Checker {
     /// Type-checks an expression. `expected` is a contextual type hint used
     /// to give integer literals the type `Double` where needed.
     fn expr(&mut self, e: &mut Expr, expected: Option<Type>) -> Result<Type> {
+        self.name_type_exprs(e)?;
         let ty = match &mut e.kind {
+            ExprKind::TypeExpr(_) => unreachable!("named by name_type_exprs"),
             ExprKind::Int(v) => {
                 let t = match expected.map(|t| t.optional_inner().unwrap_or(t)) {
                     Some(t) if t.is_numeric() => t,
@@ -2566,7 +2911,27 @@ impl Checker {
         Ok(ty)
     }
 
+    /// Replaces `Stack<Int>` in `Stack<Int>.make()` with the instance's name.
+    fn name_type_exprs(&mut self, e: &mut Expr) -> Result<()> {
+        let base = match &mut e.kind {
+            ExprKind::Member(base, ..) | ExprKind::Call { callee: Callee::Method(base, ..), .. } => base,
+            ExprKind::TypeExpr(_) => e,
+            _ => return Ok(()),
+        };
+        if let ExprKind::TypeExpr(tr) = &base.kind {
+            let t = self.resolve_value_type(&tr.clone())?;
+            match t {
+                Type::Struct(id) | Type::Class(id) | Type::Enum(id) => {
+                    base.kind = ExprKind::Name(self.struct_info(id).name.clone());
+                }
+                _ => return Err(Diagnostic::error(base.span, format!("type '{t}' cannot be used as a value here"))),
+            }
+        }
+        Ok(())
+    }
+
     fn call(&mut self, e: &mut Expr, expected: Option<Type>) -> Result<Type> {
+        self.name_type_exprs(e)?;
         let span = e.span;
         let ExprKind::Call { callee, args, target } = &mut e.kind else { unreachable!() };
         let labels: Vec<Option<String>> = args.iter().map(|a| a.label.clone()).collect();
@@ -2743,6 +3108,12 @@ impl Checker {
             }
             Callee::Type(tr) => {
                 let t = self.resolve_value_type(tr)?;
+                if let Type::Struct(id) | Type::Class(id) | Type::Enum(id) = t {
+                    let n = self.struct_info(id).name.clone();
+                    let sp = tr.span;
+                    *callee = Callee::Name(n, sp);
+                    return self.call(e, expected);
+                }
                 if t.dict_types().is_some() {
                     if !args.is_empty() {
                         return Err(Diagnostic::error(span, format!("no '{t}' initializer matches this call"))
@@ -2857,6 +3228,19 @@ impl Checker {
             e.ty = sig.ret;
             return Ok(sig.ret);
         }
+
+        // `Stack(items: [1])`: a generic type's arguments come from context
+        // or from the initializer's arguments.
+        let name = if self.generic_types.contains_key(&name) && self.lookup(&name).is_none() {
+            let t = self.infer_generic_init(&name, args, &labels, expected, name_span)?;
+            let id = match t {
+                Type::Struct(id) | Type::Class(id) | Type::Enum(id) => id,
+                _ => unreachable!(),
+            };
+            self.struct_info(id).name.clone()
+        } else {
+            name
+        };
 
         // Memberwise initializer.
         if let Some(&id) = self.struct_ids.get(&name) {
@@ -3856,13 +4240,34 @@ fn param_labels(f: &FuncDecl) -> Vec<Option<String>> {
     f.params.iter().map(|p| p.label.clone()).collect()
 }
 
+/// A type as Swift spells it inside generic arguments: `Array<Int>`.
+fn swift_type_name(t: Type) -> String {
+    if let Some(e) = t.array_elem() {
+        return format!("Array<{}>", swift_type_name(e));
+    }
+    if let Some(i) = t.optional_inner() {
+        return format!("Optional<{}>", swift_type_name(i));
+    }
+    if let Some((k, v)) = t.dict_types() {
+        return format!("Dictionary<{}, {}>", swift_type_name(k), swift_type_name(v));
+    }
+    t.to_string()
+}
+
 fn has_unknown(t: Type) -> bool {
     t.mentions(Type::Unknown)
 }
 
 /// Matches a parameter's written type against an argument's type, binding
 /// the generic parameters it mentions.
-fn unify(tr: &TypeRef, t: Type, names: &[String], bound: &mut HashMap<String, Type>, span: Span) -> Result<()> {
+fn unify(
+    tr: &TypeRef,
+    t: Type,
+    names: &[String],
+    bound: &mut HashMap<String, Type>,
+    span: Span,
+    inst: &InstanceArgs,
+) -> Result<()> {
     match &tr.kind {
         TypeRefKind::Name(n) if names.contains(n) => {
             if matches!(t, Type::Nil | Type::Void) || has_unknown(t) {
@@ -3881,31 +4286,40 @@ fn unify(tr: &TypeRef, t: Type, names: &[String], bound: &mut HashMap<String, Ty
             }
         }
         TypeRefKind::Optional(inner) => match t.optional_inner() {
-            Some(ti) => unify(inner, ti, names, bound, span),
-            None => unify(inner, t, names, bound, span),
+            Some(ti) => unify(inner, ti, names, bound, span, inst),
+            None => unify(inner, t, names, bound, span, inst),
         },
         TypeRefKind::Array(el) => match t.array_elem() {
-            Some(te) => unify(el, te, names, bound, span),
+            Some(te) => unify(el, te, names, bound, span, inst),
             None => Ok(()),
         },
         TypeRefKind::Dict(k, v) => match t.dict_types() {
             Some((tk, tv)) => {
-                unify(k, tk, names, bound, span)?;
-                unify(v, tv, names, bound, span)
+                unify(k, tk, names, bound, span, inst)?;
+                unify(v, tv, names, bound, span, inst)
             }
             None => Ok(()),
         },
         TypeRefKind::Tuple(es) => match t.tuple_elems() {
             Some(ts) if ts.len() == es.len() => {
-                es.iter().zip(ts).try_for_each(|((_, r), (_, t))| unify(r, t, names, bound, span))
+                es.iter().zip(ts).try_for_each(|((_, r), (_, t))| unify(r, t, names, bound, span, inst))
             }
             _ => Ok(()),
         },
         TypeRefKind::Func(ps, r) => match t.func_parts() {
             Some((tps, tr)) if tps.len() == ps.len() => {
-                ps.iter().zip(tps).try_for_each(|(p, t)| unify(p, t, names, bound, span))?;
-                unify(r, tr, names, bound, span)
+                ps.iter().zip(tps).try_for_each(|(p, t)| unify(p, t, names, bound, span, inst))?;
+                unify(r, tr, names, bound, span, inst)
             }
+            _ => Ok(()),
+        },
+        TypeRefKind::Generic(name, args) => match t {
+            Type::Struct(id) | Type::Class(id) | Type::Enum(id) => match inst.get(&id) {
+                Some((n, ts)) if n == name && ts.len() == args.len() => {
+                    args.iter().zip(ts.clone()).try_for_each(|(a, t)| unify(a, t, names, bound, span, inst))
+                }
+                _ => Ok(()),
+            },
             _ => Ok(()),
         },
         _ => Ok(()),

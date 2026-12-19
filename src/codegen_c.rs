@@ -54,7 +54,9 @@ pub fn generate(checked: &Checked, module: &str) -> String {
 
     // Class names and superclasses, indexed by an object's `cid`.
     if checked.structs.iter().any(|s| s.is_class) {
-        let names: Vec<String> = checked.structs.iter().map(|s| c_string(&format!("{module}.{}", s.name))).collect();
+        let names: Vec<String> = (0..checked.structs.len())
+            .map(|i| c_string(&qualified_name(checked, module, Type::Class(StructId(i as u32)))))
+            .collect();
         let parents: Vec<String> =
             checked.structs.iter().map(|s| s.superclass.map_or("-1".to_string(), |p| p.0.to_string())).collect();
         writeln!(
@@ -478,6 +480,35 @@ fn print_call(t: Type, nested: bool, v: &str) -> String {
 }
 
 /// Mangles a (possibly Unicode) identifier into a valid C identifier.
+/// A type's name as Swift writes it with module qualifiers, such as
+/// `main.Pair<Swift.Int, Swift.String>`.
+fn qualified_name(checked: &Checked, module: &str, t: Type) -> String {
+    let q = |t: Type| qualified_name(checked, module, t);
+    match t {
+        Type::Struct(id) | Type::Enum(id) | Type::Class(id) => {
+            let info = &checked.structs[id.0 as usize];
+            match &info.type_args {
+                Some((base, args)) => {
+                    let args: Vec<String> = args.iter().map(|a| q(*a)).collect();
+                    format!("{module}.{base}<{}>", args.join(", "))
+                }
+                None => format!("{module}.{}", info.name),
+            }
+        }
+        Type::Array(_) => format!("Swift.Array<{}>", q(t.array_elem().unwrap())),
+        Type::Optional(_) => format!("Swift.Optional<{}>", q(t.optional_inner().unwrap())),
+        Type::Dict(_) => {
+            let (k, v) = t.dict_types().unwrap();
+            format!("Swift.Dictionary<{}, {}>", q(k), q(v))
+        }
+        Type::Tuple(_) => {
+            let es: Vec<String> = t.tuple_elems().unwrap().into_iter().map(|(_, e)| q(e)).collect();
+            format!("({})", es.join(", "))
+        }
+        _ => format!("Swift.{t}"),
+    }
+}
+
 fn mangle(prefix: &str, name: &str) -> String {
     let mut s = String::from(prefix);
     for c in name.chars() {
@@ -1830,6 +1861,7 @@ impl<'a> Gen<'a> {
                 binary_c(*op, l.ty, r.ty, &lv, &rv)
             }
             ExprKind::Closure(c) => self.closure(c),
+            ExprKind::TypeExpr(_) => unreachable!("type expression reached the backend"),
             ExprKind::FuncRef(symbol) => {
                 let thunk = self.thunk(symbol);
                 format!("((ts_fn){{ (void *){thunk}, NULL }})")
@@ -2609,8 +2641,14 @@ impl<'a> Gen<'a> {
         }
         writeln!(out, "}} {name};\n").unwrap();
         writeln!(out, "static void ts_print_{name}({name} v, bool qualified) {{").unwrap();
-        writeln!(out, "    if (qualified) ts_print_cstr({});", c_string(&format!("{module}."))).unwrap();
-        writeln!(out, "    ts_print_cstr({});", c_string(&format!("{}(", info.name))).unwrap();
+        let qname = qualified_name(self.checked, module, Type::Struct(id));
+        writeln!(
+            out,
+            "    ts_print_cstr(qualified ? {} : {});",
+            c_string(&format!("{qname}(")),
+            c_string(&format!("{}(", info.name))
+        )
+        .unwrap();
         for (i, f) in info.fields.iter().enumerate() {
             let sep = if i == 0 { "" } else { ", " };
             writeln!(out, "    ts_print_cstr({});", c_string(&format!("{sep}{}: ", f.name))).unwrap();
@@ -2722,7 +2760,8 @@ impl<'a> Gen<'a> {
         }
         writeln!(out, "}} {name};\n").unwrap();
         writeln!(out, "static void ts_print_{name}({name} v, bool qualified) {{").unwrap();
-        writeln!(out, "    if (qualified) ts_print_cstr({});", c_string(&format!("{module}.{}.", info.name))).unwrap();
+        let qname = qualified_name(self.checked, module, Type::Enum(id));
+        writeln!(out, "    if (qualified) ts_print_cstr({});", c_string(&format!("{qname}."))).unwrap();
         out.push_str("    switch (v.tag) {\n");
         for (i, c) in info.cases.iter().enumerate() {
             writeln!(out, "    case {i}:").unwrap();

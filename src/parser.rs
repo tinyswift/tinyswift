@@ -205,6 +205,14 @@ impl Parser {
                 let end = self.close_angle()?;
                 let kind = if name == "Array" { TypeRefKind::Array(arg) } else { TypeRefKind::Optional(arg) };
                 TypeRef { kind, span: span.to(end) }
+            } else if *self.peek() == Tok::Lt && !self.tok().space_before {
+                self.bump();
+                let mut args = vec![self.type_ref()?];
+                while self.eat(&Tok::Comma) {
+                    args.push(self.type_ref()?);
+                }
+                let end = self.close_angle()?;
+                TypeRef { kind: TypeRefKind::Generic(name, args), span: span.to(end) }
             } else {
                 TypeRef { kind: TypeRefKind::Name(name), span }
             }
@@ -218,6 +226,12 @@ impl Parser {
     }
 
     /// Expects the `>` closing a generic argument list, splitting a `>>` token.
+    /// Parses a type again from the token before `save` (an identifier).
+    fn reparse_type(&mut self, save: usize) -> Result<TypeRef> {
+        self.pos = save - 1;
+        self.type_ref()
+    }
+
     fn close_angle(&mut self) -> Result<Span> {
         if *self.peek() == Tok::Op(BinOp::Shr) {
             let t = &mut self.toks[self.pos];
@@ -273,6 +287,7 @@ impl Parser {
     fn enum_decl(&mut self) -> Result<EnumDecl> {
         self.expect(&Tok::Enum, "")?;
         let (name, name_span) = self.ident("enum name")?;
+        let generics = self.generic_params()?;
         let raw_type = if self.eat(&Tok::Colon) {
             let t = self.type_ref()?;
             if *self.peek() == Tok::Comma {
@@ -283,7 +298,15 @@ impl Parser {
             None
         };
         let body = self.type_body(Kind::Enum)?;
-        Ok(EnumDecl { name, name_span, raw_type, cases: body.cases, methods: body.methods, statics: body.statics })
+        Ok(EnumDecl {
+            name,
+            name_span,
+            generics,
+            raw_type,
+            cases: body.cases,
+            methods: body.methods,
+            statics: body.statics,
+        })
     }
 
     /// Parses `{ members }` of a struct or enum.
@@ -760,6 +783,7 @@ impl Parser {
     fn struct_decl(&mut self) -> Result<StructDecl> {
         self.expect(&Tok::Struct, "")?;
         let (name, name_span) = self.ident("struct name")?;
+        let generics = self.generic_params()?;
         if *self.peek() == Tok::Colon {
             return Err(Diagnostic::error(self.span(), "protocol conformances are not supported yet"));
         }
@@ -769,6 +793,7 @@ impl Parser {
             superclass: None,
             name,
             name_span,
+            generics,
             fields: body.fields,
             methods: body.methods,
             statics: body.statics,
@@ -781,6 +806,7 @@ impl Parser {
         }
         self.bump(); // class
         let (name, name_span) = self.ident("class name")?;
+        let generics = self.generic_params()?;
         let superclass = if self.eat(&Tok::Colon) {
             let sup = self.ident("superclass name")?;
             if *self.peek() == Tok::Comma {
@@ -796,6 +822,7 @@ impl Parser {
             superclass,
             name,
             name_span,
+            generics,
             fields: body.fields,
             methods: body.methods,
             statics: body.statics,
@@ -1721,6 +1748,30 @@ impl Parser {
                 return Ok(Expr::new(ExprKind::Tuple(elems), t.span.to(end)));
             }
             Tok::Ident(name) => {
+                // `Stack<Int>(...)` calls a generic type's initializer.
+                if *self.peek() == Tok::Lt && !self.tok().space_before && name.starts_with(char::is_uppercase) {
+                    let save = self.pos;
+                    self.pos -= 1;
+                    if let Ok(ty) = self.type_ref()
+                        && *self.peek() == Tok::LParen
+                        && !self.tok().space_before
+                    {
+                        self.bump();
+                        let args = self.call_args()?;
+                        let end = self.expect(&Tok::RParen, "to end argument list")?;
+                        return Ok(Expr::new(
+                            ExprKind::Call { callee: Callee::Type(ty), args, target: CallTarget::Unresolved },
+                            t.span.to(end),
+                        ));
+                    }
+                    if let Ok(ty) = &self.reparse_type(save)
+                        && *self.peek() == Tok::Dot
+                    {
+                        let span = ty.span;
+                        return Ok(Expr::new(ExprKind::TypeExpr(ty.clone()), span));
+                    }
+                    self.pos = save;
+                }
                 if *self.peek() == Tok::LParen && !self.tok().newline_before {
                     self.bump();
                     let args = self.call_args()?;
