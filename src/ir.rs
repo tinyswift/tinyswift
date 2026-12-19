@@ -62,13 +62,22 @@ pub enum Op {
     PrintStr(String),
     /// Traps with `message` when the condition is false.
     Check(Value, String),
+    /// Runtime-library intrinsics: an unsigned integer of the result's
+    /// width read from linear memory at an address, ...
+    Load(Value),
+    /// ... a value stored there (its type gives the width), ...
+    Store(Value, Value),
+    /// ... a float's bits as an unsigned integer of the same width, ...
+    Bitcast(Value),
+    /// ... and `len` bytes of memory at an address written to stdout.
+    WriteMem(Value, Value),
 }
 
 impl Op {
     /// Whether the instruction does anything besides computing its value.
     pub fn has_effects(&self) -> bool {
         match self {
-            Op::Const(_) | Op::LoadGlobal(_) | Op::Truncate(_) => false,
+            Op::Const(_) | Op::LoadGlobal(_) | Op::Truncate(_) | Op::Load(_) | Op::Bitcast(_) => false,
             Op::Binary(op, ..) => {
                 matches!(op, BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Rem)
             }
@@ -83,7 +92,8 @@ impl Op {
             Op::Const(_) | Op::LoadGlobal(_) | Op::PrintStr(_) => vec![],
             Op::Binary(_, a, b) => vec![*a, *b],
             Op::Unary(_, a) | Op::Convert(a) | Op::Truncate(a) | Op::Print(a) | Op::Check(a, _) => vec![*a],
-            Op::StoreGlobal(_, a) => vec![*a],
+            Op::StoreGlobal(_, a) | Op::Load(a) | Op::Bitcast(a) => vec![*a],
+            Op::Store(a, b) | Op::WriteMem(a, b) => vec![*a, *b],
             Op::Call(_, args) => args.clone(),
         }
     }
@@ -93,7 +103,8 @@ impl Op {
             Op::Const(_) | Op::LoadGlobal(_) | Op::PrintStr(_) => vec![],
             Op::Binary(_, a, b) => vec![a, b],
             Op::Unary(_, a) | Op::Convert(a) | Op::Truncate(a) | Op::Print(a) | Op::Check(a, _) => vec![a],
-            Op::StoreGlobal(_, a) => vec![a],
+            Op::StoreGlobal(_, a) | Op::Load(a) | Op::Bitcast(a) => vec![a],
+            Op::Store(a, b) | Op::WriteMem(a, b) => vec![a, b],
             Op::Call(_, args) => args.iter_mut().collect(),
         }
     }
@@ -245,6 +256,10 @@ impl fmt::Display for Op {
             Op::Print(v) => write!(f, "print {v}"),
             Op::PrintStr(s) => write!(f, "print {s:?}"),
             Op::Check(v, msg) => write!(f, "check {v}, {msg:?}"),
+            Op::Load(a) => write!(f, "load [{a}]"),
+            Op::Store(a, v) => write!(f, "store [{a}], {v}"),
+            Op::Bitcast(v) => write!(f, "bitcast {v}"),
+            Op::WriteMem(a, n) => write!(f, "write [{a}], {n}"),
         }
     }
 }

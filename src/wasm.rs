@@ -29,7 +29,9 @@ const NWRITTEN: i32 = 8;
 const SCRATCH_END: i32 = 64;
 const OUT_BUF: i32 = 1024;
 const OUT_BUF_SIZE: i32 = 4096;
-const DATA_START: u32 = 8192;
+// 8192..32768 is scratch memory for the Swift part of the runtime
+// (`src/wasm/runtime.swift`).
+const DATA_START: u32 = 32768;
 
 // ---- function indices --------------------------------------------------------
 
@@ -266,12 +268,52 @@ fn runtime(data: &mut Data, main: u32) -> Vec<Func> {
     fs
 }
 
+/// The part of the runtime written in Swift, compiled with the memory
+/// intrinsics enabled.
+const RUNTIME_SWIFT: &str = include_str!("wasm/runtime.swift");
+
+/// The Swift runtime's functions, renamed so they cannot clash with the
+/// program's, and the new names of its `_ts...` entry points.
+fn swift_runtime() -> (Vec<ir::Function>, HashMap<String, String>) {
+    let checked = crate::check_runtime(RUNTIME_SWIFT).unwrap_or_else(|d| panic!("runtime: {}", d.message));
+    let mut m = ir::lower::lower(&checked, "tinyswift").unwrap_or_else(|d| panic!("runtime: {}", d.message));
+    ir::opt::optimize(&mut m);
+    assert!(m.globals.is_empty(), "the Swift runtime cannot have global variables");
+    let rename = |s: &str| format!("rt:{s}");
+    let hooks = checked
+        .funcs
+        .values()
+        .filter(|s| s.name.starts_with("_ts"))
+        .map(|s| (s.name.clone(), rename(&s.symbol)))
+        .collect();
+    let mut funcs = Vec::new();
+    for mut f in m.funcs {
+        if f.name == "main" {
+            continue;
+        }
+        f.name = rename(&f.name);
+        for b in &mut f.blocks {
+            for i in &mut b.insts {
+                if let Op::Call(callee, _) = &mut i.op {
+                    *callee = rename(callee);
+                }
+            }
+        }
+        funcs.push(f);
+    }
+    (funcs, hooks)
+}
+
 /// Compiles a tinyIR module to a WebAssembly binary. Fails with a
 /// description of the first construct the backend cannot handle yet.
 pub fn compile(m: &ir::Module) -> Result<Vec<u8>, String> {
+    let (rt_funcs, hooks) = swift_runtime();
+    let all: Vec<&ir::Function> = m.funcs.iter().chain(rt_funcs.iter()).collect();
     let mut data = Data::default();
     let index: HashMap<&str, u32> =
-        m.funcs.iter().enumerate().map(|(i, f)| (f.name.as_str(), FIRST_USER + i as u32)).collect();
+        all.iter().enumerate().map(|(i, f)| (f.name.as_str(), FIRST_USER + i as u32)).collect();
+    let hook = |n: &str| index[hooks[n].as_str()];
+    let hooks = Hooks { print_double: hook("_tsPrintDouble"), print_float: hook("_tsPrintFloat") };
     let globals: HashMap<&str, u32> =
         m.globals.iter().enumerate().map(|(i, (g, _))| (g.as_str(), G_OUTPOS + 1 + i as u32)).collect();
     let main = *index.get("main").ok_or("no main function")?;
@@ -296,8 +338,8 @@ pub fn compile(m: &ir::Module) -> Result<Vec<u8>, String> {
         data: Vec::new(),
         exports: vec![("_start".into(), RT_START)],
     };
-    for f in &m.funcs {
-        let g = FnGen::new(f, &index, &globals, &mut data);
+    for f in all {
+        let g = FnGen::new(f, &index, &globals, &hooks, &mut data);
         module.funcs.push(g.run()?);
     }
     let end = DATA_START as usize + data.bytes.len();
@@ -316,9 +358,16 @@ enum Frame {
     LoopHeadedBy(usize),
 }
 
+/// Functions of the Swift runtime that generated code calls.
+struct Hooks {
+    print_double: u32,
+    print_float: u32,
+}
+
 struct FnGen<'a> {
     f: &'a ir::Function,
     index: &'a HashMap<&'a str, u32>,
+    hooks: &'a Hooks,
     globals: &'a HashMap<&'a str, u32>,
     data: &'a mut Data,
     code: Code,
@@ -340,6 +389,7 @@ impl<'a> FnGen<'a> {
         f: &'a ir::Function,
         index: &'a HashMap<&'a str, u32>,
         globals: &'a HashMap<&'a str, u32>,
+        hooks: &'a Hooks,
         data: &'a mut Data,
     ) -> Self {
         let n = f.next_value as usize;
@@ -376,6 +426,7 @@ impl<'a> FnGen<'a> {
         FnGen {
             f,
             index,
+            hooks,
             globals,
             data,
             code: Code::default(),
@@ -643,7 +694,8 @@ impl<'a> FnGen<'a> {
                 let t = self.ty(*v);
                 let f = match t {
                     Type::Bool => RT_PRINT_BOOL,
-                    _ if t.is_float() => return Err("printing floating-point values".into()),
+                    Type::Float => self.hooks.print_float,
+                    Type::Double => self.hooks.print_double,
                     _ if t.int_info().unwrap().1 => RT_PRINT_I64,
                     _ => RT_PRINT_U64,
                 };
@@ -659,6 +711,34 @@ impl<'a> FnGen<'a> {
                 self.get(*c).op(op::I32_EQZ).if_();
                 self.trap(msg);
                 self.code.end();
+            }
+            Op::Load(a) => {
+                let o = match ty.int_info().unwrap().0 {
+                    8 => op::I64_LOAD8_U,
+                    32 => op::I64_LOAD32_U,
+                    _ => op::I64_LOAD,
+                };
+                self.get(*a).op(op::I32_WRAP_I64).mem(o, 0, 0);
+            }
+            Op::Store(a, v) => {
+                let o = match self.ty(*v).int_info().unwrap().0 {
+                    8 => op::I64_STORE8,
+                    32 => op::I64_STORE32,
+                    _ => op::I64_STORE,
+                };
+                self.get(*a).op(op::I32_WRAP_I64);
+                self.get(*v).mem(o, 0, 0);
+            }
+            Op::Bitcast(v) => {
+                if self.ty(*v) == Type::Float {
+                    self.get(*v).op(op::I32_REINTERPRET_F32).op(op::I64_EXTEND_I32_U);
+                } else {
+                    self.get(*v).op(op::I64_REINTERPRET_F64);
+                }
+            }
+            Op::WriteMem(a, n) => {
+                self.get(*a).op(op::I32_WRAP_I64);
+                self.get(*n).op(op::I32_WRAP_I64).call(RT_WRITE);
             }
         }
         if let Some(r) = inst.result() {

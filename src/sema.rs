@@ -152,8 +152,15 @@ type PendingBody = (FuncDecl, HashMap<String, Type>, Option<(StructId, bool)>);
 type InstanceArgs = HashMap<StructId, (String, Vec<Type>)>;
 type MethodKey = (StructId, String, Vec<Option<String>>);
 
-pub fn check(mut program: Program) -> Result<Checked> {
+pub fn check(program: Program) -> Result<Checked> {
+    check_with(program, false)
+}
+
+/// Type-checks a program; `intrinsics` enables the low-level built-ins the
+/// runtime library is written with (`_tsLoad8`, `_tsStore64`, ...).
+pub fn check_with(mut program: Program, intrinsics: bool) -> Result<Checked> {
     let mut cx = Checker {
+        intrinsics,
         funcs: HashMap::new(),
         methods: HashMap::new(),
         structs: Vec::new(),
@@ -886,6 +893,8 @@ struct Checker {
     own_init: HashSet<String>,
     /// Names of all struct, class and enum declarations.
     user_types: HashSet<String>,
+    /// Whether the runtime library's memory intrinsics are available.
+    intrinsics: bool,
     /// Types whose `==` the compiler wrote.
     synthesized_eq: HashSet<String>,
 }
@@ -4772,6 +4781,38 @@ impl Checker {
                     ));
                 }
                 ta
+            }
+            "_tsLoad8" | "_tsLoad32" | "_tsLoad64" if self.intrinsics => {
+                expect_args(name, args, &[None], span)?;
+                self.expr(&mut args[0].value, Some(Type::Int))?;
+                self.convert(&mut args[0].value, Type::Int)?;
+                match name {
+                    "_tsLoad8" => Type::UInt8,
+                    "_tsLoad32" => Type::UInt32,
+                    _ => Type::UInt64,
+                }
+            }
+            "_tsStore8" | "_tsStore32" | "_tsStore64" | "_tsWrite" if self.intrinsics => {
+                expect_args(name, args, &[None, None], span)?;
+                let vt = match name {
+                    "_tsStore8" => Type::UInt8,
+                    "_tsStore32" => Type::UInt32,
+                    "_tsStore64" => Type::UInt64,
+                    _ => Type::Int,
+                };
+                let (a, b) = args.split_at_mut(1);
+                self.expr(&mut a[0].value, Some(Type::Int))?;
+                self.convert(&mut a[0].value, Type::Int)?;
+                self.expr(&mut b[0].value, Some(vt))?;
+                self.convert(&mut b[0].value, vt)?;
+                Type::Void
+            }
+            "_tsDoubleBits" | "_tsFloatBits" if self.intrinsics => {
+                expect_args(name, args, &[None], span)?;
+                let ft = if name == "_tsDoubleBits" { Type::Double } else { Type::Float };
+                self.expr(&mut args[0].value, Some(ft))?;
+                self.convert(&mut args[0].value, ft)?;
+                if ft == Type::Double { Type::UInt64 } else { Type::UInt32 }
             }
             "precondition" => {
                 if args.is_empty() || args.len() > 2 || args.iter().any(|a| a.label.is_some()) {

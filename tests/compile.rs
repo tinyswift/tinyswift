@@ -103,7 +103,7 @@ fn ir_tests() {
             failures.push(format!("{name}: stdout mismatch\n--- expected\n{expected}--- actual\n{stdout}"));
         }
     }
-    assert!(covered >= 12, "only {covered} run tests are inside the tinyIR subset");
+    assert!(covered >= 13, "only {covered} run tests are inside the tinyIR subset");
     assert!(failures.is_empty(), "\n{}", failures.join("\n\n"));
 }
 
@@ -161,7 +161,7 @@ fn wasm_tests() {
         }
     }
     let _ = std::fs::remove_dir_all(&dir);
-    assert!(covered >= 10, "only {covered} run tests are inside the WebAssembly backend's subset");
+    assert!(covered >= 13, "only {covered} run tests are inside the WebAssembly backend's subset");
     assert!(failures.is_empty(), "\n{}", failures.join("\n\n"));
 }
 

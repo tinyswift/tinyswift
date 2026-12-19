@@ -21,7 +21,7 @@ pub struct Trap(pub String);
 
 /// Runs the module's `main`, appending its output to `out`.
 pub fn run(m: &Module, out: &mut String) -> Result<(), Trap> {
-    let mut it = Interp { m, out, globals: HashMap::new(), types: HashMap::new(), depth: 0 };
+    let mut it = Interp { m, out, globals: HashMap::new(), types: HashMap::new(), depth: 0, memory: vec![0; 1 << 20] };
     for (g, t) in &m.globals {
         it.globals.insert(g.clone(), zero(*t));
     }
@@ -46,6 +46,8 @@ struct Interp<'a> {
     /// The type of every value, per function.
     types: HashMap<String, Vec<Type>>,
     depth: usize,
+    /// Linear memory for the runtime library's intrinsics.
+    memory: Vec<u8>,
 }
 
 fn fatal(msg: &str) -> Trap {
@@ -358,6 +360,29 @@ impl Interp<'_> {
                     }
                     Op::PrintStr(s) => {
                         self.out.push_str(s);
+                        Val::Void
+                    }
+                    Op::Load(a) => {
+                        let at = int(get(a)) as usize;
+                        let n = ty.int_info().unwrap().0 as usize / 8;
+                        let mut b = [0u8; 16];
+                        b[..n].copy_from_slice(&self.memory[at..at + n]);
+                        Val::Int(u128::from_le_bytes(b) as i128)
+                    }
+                    Op::Store(a, v) => {
+                        let at = int(get(a)) as usize;
+                        let n = types[v.0 as usize].int_info().unwrap().0 as usize / 8;
+                        let b = (int(get(v)) as u128).to_le_bytes();
+                        self.memory[at..at + n].copy_from_slice(&b[..n]);
+                        Val::Void
+                    }
+                    Op::Bitcast(v) => match types[v.0 as usize] {
+                        Type::Float => Val::Int((float(get(v)) as f32).to_bits() as i128),
+                        _ => Val::Int(float(get(v)).to_bits() as i128),
+                    },
+                    Op::WriteMem(a, n) => {
+                        let (at, n) = (int(get(a)) as usize, int(get(n)) as usize);
+                        self.out.push_str(&String::from_utf8_lossy(&self.memory[at..at + n]));
                         Val::Void
                     }
                     Op::Check(c, msg) => {

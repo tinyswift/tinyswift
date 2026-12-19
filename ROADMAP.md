@@ -267,8 +267,13 @@ Status: ✅ done · 🚧 in progress · ⏳ planned
   stdout, traps reported on stderr with exit status 134). The test suite
   runs every supported program under Node.js's WASI and diffs it against
   the C backend.
-* Next: floating-point printing (shortest round-trip digits) and heap
-  values (strings, arrays, classes) in the Wasm runtime.
+* ✅ A runtime library written in Swift (`src/wasm/runtime.swift`) and
+  compiled by tinyswift itself, using memory intrinsics only the runtime
+  may call. First user: printing `Float`/`Double` with the shortest
+  round-trip digits (Steele & White / Burger & Dybvig with exact bignums),
+  identical to Swift's output on thousands of random values.
+* Next: heap values (strings, arrays, classes) in tinyIR and the Wasm
+  runtime.
 * WASI 0.2 / component model output, so tinyswift modules can be called from
   Rust, Go, JS and Python hosts.
 * Optional Wasm GC lowering for classes in browser targets.

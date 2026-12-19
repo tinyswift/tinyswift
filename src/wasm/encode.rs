@@ -68,7 +68,13 @@ pub mod op {
     pub const LOCAL_TEE: u8 = 0x22;
     pub const GLOBAL_GET: u8 = 0x23;
     pub const GLOBAL_SET: u8 = 0x24;
+    pub const I64_LOAD: u8 = 0x29;
     pub const I32_LOAD8_U: u8 = 0x2d;
+    pub const I64_LOAD8_U: u8 = 0x31;
+    pub const I64_LOAD32_U: u8 = 0x35;
+    pub const I64_STORE: u8 = 0x37;
+    pub const I64_STORE8: u8 = 0x3c;
+    pub const I64_STORE32: u8 = 0x3e;
     pub const I32_STORE: u8 = 0x36;
     pub const I32_STORE8: u8 = 0x3a;
     pub const I32_CONST: u8 = 0x41;
@@ -119,6 +125,7 @@ pub mod op {
     pub const F64_TRUNC: u8 = 0x9d;
     pub const F64_ADD: u8 = 0xa0;
     pub const I32_WRAP_I64: u8 = 0xa7;
+    pub const I64_EXTEND_I32_U: u8 = 0xad;
     pub const I64_TRUNC_F64_S: u8 = 0xb0;
     pub const I64_TRUNC_F64_U: u8 = 0xb1;
     pub const F32_CONVERT_I64_S: u8 = 0xb4;
@@ -127,6 +134,8 @@ pub mod op {
     pub const F64_CONVERT_I64_S: u8 = 0xb9;
     pub const F64_CONVERT_I64_U: u8 = 0xba;
     pub const F64_PROMOTE_F32: u8 = 0xbb;
+    pub const I32_REINTERPRET_F32: u8 = 0xbc;
+    pub const I64_REINTERPRET_F64: u8 = 0xbd;
     /// Offsets from `F32_ADD`/`F64_ADD` and `F32_EQ`/`F64_EQ`.
     pub const FSUB: u8 = 1;
     pub const FMUL: u8 = 2;
