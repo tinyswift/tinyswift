@@ -153,7 +153,7 @@ impl Walker<'_> {
                 }
             }
             StmtKind::Break(_) | StmtKind::Continue(_) => {}
-            StmtKind::Block(b) => self.block(b)?,
+            StmtKind::Block(b) | StmtKind::Defer(b) => self.block(b)?,
             StmtKind::LocalFunc(f) => self.func(f)?,
             StmtKind::Labeled { body, .. } => self.stmt(body)?,
         }

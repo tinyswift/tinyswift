@@ -626,6 +626,8 @@ pub enum StmtKind {
     Break(Option<String>),
     Continue(Option<String>),
     Block(Block),
+    /// `defer { ... }`: runs when the enclosing scope exits.
+    Defer(Block),
     /// A function declared inside a function body.
     LocalFunc(Box<FuncDecl>),
     /// `label: while ...` (also `for`, `repeat`, `switch`, `if`, `do`).

@@ -722,7 +722,7 @@ fn walk_stmts(b: &Block, pred: &mut dyn FnMut(&Stmt) -> bool) -> bool {
                 | StmtKind::ForRange { body, .. }
                 | StmtKind::ForEach { body, .. } => walk_stmts(body, pred),
                 StmtKind::Switch { cases, .. } => cases.iter().any(|c| walk_stmts(&c.body, pred)),
-                StmtKind::Block(b) => walk_stmts(b, pred),
+                StmtKind::Block(b) | StmtKind::Defer(b) => walk_stmts(b, pred),
                 _ => false,
             }
     })
@@ -1976,7 +1976,7 @@ impl Checker {
                 return Err(Diagnostic::error(f.generics[0].span, "generic local functions are not supported yet"));
             }
             StmtKind::LocalFunc(f) => self.local_func(f)?,
-            StmtKind::Block(b) => self.block(b)?,
+            StmtKind::Block(b) | StmtKind::Defer(b) => self.block(b)?,
         }
         Ok(())
     }

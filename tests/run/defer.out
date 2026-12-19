@@ -1,0 +1,41 @@
+start
+end
+deferred 2
+deferred 1
+open early3
+using early3 before release
+log: small
+3
+open early20
+using early20 before release
+log: big
+40
+body 0
+after iteration 0
+after iteration 1
+body 2
+after iteration 2
+after iteration 3
+inner exit with n = 0
+inner exit with n = 1
+inner exit with n = 2
+n = 3
+in block
+block defer
+after block
+defer loop 0
+defer loop 1
+outer defer
+0 1 2
+3
+zero
+case 0 cleanup
+big 7
+cleanup big 7
+other
+nil
+guarded done
+got x
+guarded done
+script end
+top-level defer runs last

@@ -411,6 +411,12 @@ pub fn generate(checked: &Checked, module: &str) -> String {
             }
         }
     }
+    // Top-level `defer`s run when the script's code finishes.
+    for b in std::mem::take(&mut g.scopes[0].defers).iter().rev() {
+        g.line("{");
+        g.block(b);
+        g.line("}");
+    }
     g.line("return 0;");
     g.out.push_str("}\n");
     let closures = format!("{}\n{}", g.closure_decls, g.closure_defs);
@@ -450,7 +456,8 @@ fn collect_local_funcs_stmt(s: &Stmt, out: &mut Vec<FuncDecl>) {
         | StmtKind::RepeatWhile { body: b, .. }
         | StmtKind::ForRange { body: b, .. }
         | StmtKind::ForEach { body: b, .. }
-        | StmtKind::Block(b) => collect_local_funcs(b, out),
+        | StmtKind::Block(b)
+        | StmtKind::Defer(b) => collect_local_funcs(b, out),
         StmtKind::Switch { cases, .. } => {
             for c in cases {
                 collect_local_funcs(&c.body, out);
@@ -659,6 +666,8 @@ struct Scope {
     kind: ScopeKind,
     mark: String,
     locals: Vec<(String, Type)>,
+    /// `defer` bodies registered so far, run in reverse on exit.
+    defers: Vec<Block>,
 }
 
 struct Gen<'a> {
@@ -1016,22 +1025,31 @@ impl<'a> Gen<'a> {
         self.tmp += 1;
         let mark = format!("arp_{}", self.tmp);
         self.line(&format!("size_t {mark} = ts_arp_len;"));
-        self.scopes.push(Scope { kind, mark, locals: Vec::new() });
+        self.scopes.push(Scope { kind, mark, locals: Vec::new(), defers: Vec::new() });
     }
 
     /// Releases the locals of scopes `idx..` (innermost first) and drains
     /// the temporaries created since scope `idx` began.
+    /// Pending `defer` bodies of those scopes run first, before each scope's
+    /// locals are released.
     fn cleanup_from(&mut self, idx: usize) {
-        let mut lines = Vec::new();
-        for sc in self.scopes[idx..].iter().rev() {
-            for (n, t) in sc.locals.iter().rev() {
+        for k in (idx..self.scopes.len()).rev() {
+            let defers = self.scopes[k].defers.clone();
+            for b in defers.iter().rev() {
+                self.line("{");
+                self.block(b);
+                self.line("}");
+            }
+            let mut lines = Vec::new();
+            for (n, t) in self.scopes[k].locals.iter().rev() {
                 lines.extend(self.release_s(*t, n));
             }
+            for l in lines {
+                self.line(&l);
+            }
         }
-        lines.push(format!("ts_drain({});", self.scopes[idx].mark));
-        for l in lines {
-            self.line(&l);
-        }
+        let mark = self.scopes[idx].mark.clone();
+        self.line(&format!("ts_drain({mark});"));
     }
 
     fn pop_scope(&mut self, emit_cleanup: bool) {
@@ -1472,6 +1490,11 @@ impl<'a> Gen<'a> {
                 self.line("{");
                 self.block(b);
                 self.line("}");
+            }
+            StmtKind::Defer(b) => {
+                if let Some(sc) = self.scopes.last_mut() {
+                    sc.defers.push(b.clone());
+                }
             }
         }
     }
@@ -2938,12 +2961,17 @@ impl<'a> Gen<'a> {
             } else {
                 false
             };
+            if guarded {
+                // The body's locals and defers live inside the guard's `if`.
+                self.push_scope(ScopeKind::Block);
+            }
             self.breaks.push(Some(end.clone()));
             self.stmts(&case.body.stmts);
             self.breaks.pop();
             self.cleanup_from(case_scope);
             self.line(&format!("goto {end};"));
             if guarded {
+                self.pop_scope(false);
                 self.indent -= 1;
                 self.line("}");
                 // The guard failed: undo the bindings and try the next case.
