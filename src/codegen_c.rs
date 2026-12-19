@@ -1375,7 +1375,7 @@ static inline void ts_print_int(int64_t v) { printf("%lld", (long long)v); }
 static inline void ts_print_uint(uint64_t v) { printf("%llu", (unsigned long long)v); }
 static inline void ts_print_bool(bool b) { fputs(b ? "true" : "false", stdout); }
 /* Shortest round-trip formatting, matching Swift's Double/Float description:
-   exponential notation below 1e-4 and above 2^54 (2^25 for Float). */
+   exponential notation below 1e-4 and above 2^53 (2^24 for Float). */
 static void ts_print_fp(double v, bool is_float) {
     if (isnan(v)) { fputs("nan", stdout); return; }
     if (isinf(v)) { fputs(v < 0 ? "-inf" : "inf", stdout); return; }
@@ -1396,7 +1396,7 @@ static void ts_print_fp(double v, bool is_float) {
     digits[n] = 0;
     int exp10 = atoi(p + 1);
     if (neg) putchar('-');
-    if (exp10 < -4 || fabs(v) > (is_float ? 0x1.0p25 : 0x1.0p54)) {
+    if (exp10 < -4 || fabs(v) > (is_float ? 0x1.0p24 : 0x1.0p53)) {
         putchar(digits[0]);
         if (n > 1) printf(".%s", digits + 1);
         printf("e%c%02d", exp10 < 0 ? '-' : '+', exp10 < 0 ? -exp10 : exp10);
