@@ -117,6 +117,12 @@ impl Parser {
                 let ty = self.type_ref()?;
                 items.push(Item::TypeAlias { name, name_span, ty, span: start.to(self.prev_span()) });
                 self.end_of_stmt()?;
+            } else if matches!(self.peek(), Tok::Ident(n) if n == "protocol") {
+                items.push(Item::Protocol(self.protocol_decl()?));
+                self.end_of_stmt()?;
+            } else if matches!(self.peek(), Tok::Ident(n) if n == "extension") {
+                items.push(Item::Extension(self.extension_decl()?));
+                self.end_of_stmt()?;
             } else if *self.peek() == Tok::Enum {
                 items.push(Item::Enum(self.enum_decl()?));
                 self.end_of_stmt()?;
@@ -288,20 +294,21 @@ impl Parser {
         self.expect(&Tok::Enum, "")?;
         let (name, name_span) = self.ident("enum name")?;
         let generics = self.generic_params()?;
-        let raw_type = if self.eat(&Tok::Colon) {
-            let t = self.type_ref()?;
-            if *self.peek() == Tok::Comma {
-                return Err(Diagnostic::error(self.span(), "protocol conformances are not supported yet"));
+        // `enum E: Int, P`: the type checker tells a raw type from a protocol.
+        let mut raw_type = None;
+        let mut conforms = Vec::new();
+        if self.eat(&Tok::Colon) {
+            raw_type = Some(self.type_ref()?);
+            while self.eat(&Tok::Comma) {
+                conforms.push(self.ident("protocol name")?);
             }
-            Some(t)
-        } else {
-            None
-        };
+        }
         let body = self.type_body(Kind::Enum)?;
         Ok(EnumDecl {
             name,
             name_span,
             generics,
+            conforms,
             raw_type,
             cases: body.cases,
             methods: body.methods,
@@ -316,6 +323,7 @@ impl Parser {
             Kind::Enum => "enum",
             Kind::Struct => "struct",
             Kind::Class => "class",
+            Kind::Extension => "extension",
         };
         self.expect(&Tok::LBrace, &format!("to start {what} body"))?;
         let mut body = TypeBody::default();
@@ -784,13 +792,12 @@ impl Parser {
         self.expect(&Tok::Struct, "")?;
         let (name, name_span) = self.ident("struct name")?;
         let generics = self.generic_params()?;
-        if *self.peek() == Tok::Colon {
-            return Err(Diagnostic::error(self.span(), "protocol conformances are not supported yet"));
-        }
+        let conforms = if self.eat(&Tok::Colon) { self.name_list()? } else { Vec::new() };
         let body = self.type_body(Kind::Struct)?;
         Ok(StructDecl {
             is_class: false,
             superclass: None,
+            conforms,
             name,
             name_span,
             generics,
@@ -800,6 +807,146 @@ impl Parser {
         })
     }
 
+    /// `A, B, C`
+    fn name_list(&mut self) -> Result<Vec<(String, Span)>> {
+        let mut out = vec![self.ident("type name")?];
+        while self.eat(&Tok::Comma) {
+            out.push(self.ident("type name")?);
+        }
+        Ok(out)
+    }
+
+    fn extension_decl(&mut self) -> Result<ExtensionDecl> {
+        self.bump(); // extension
+        let (target, target_span) = self.ident("type name")?;
+        if *self.peek() == Tok::Lt {
+            return Err(Diagnostic::error(
+                self.span(),
+                "extensions of a specialized generic type are not supported yet",
+            ));
+        }
+        let conforms = if self.eat(&Tok::Colon) { self.name_list()? } else { Vec::new() };
+        if *self.peek() == Tok::Where {
+            return Err(Diagnostic::error(self.span(), "constrained extensions are not supported yet"));
+        }
+        let body = self.type_body(Kind::Extension)?;
+        Ok(ExtensionDecl {
+            target,
+            target_span,
+            conforms,
+            fields: body.fields,
+            methods: body.methods,
+            statics: body.statics,
+        })
+    }
+
+    fn protocol_decl(&mut self) -> Result<ProtocolDecl> {
+        self.bump(); // protocol
+        let (name, name_span) = self.ident("protocol name")?;
+        let parents = if self.eat(&Tok::Colon) { self.name_list()? } else { Vec::new() };
+        self.expect(&Tok::LBrace, "to start protocol body")?;
+        let mut funcs = Vec::new();
+        let mut props = Vec::new();
+        loop {
+            if self.eat(&Tok::Semi) {
+                continue;
+            }
+            if self.eat(&Tok::RBrace) {
+                break;
+            }
+            let start = self.span();
+            let is_static = matches!(self.peek(), Tok::Ident(n) if n == "static");
+            if is_static {
+                self.bump();
+            }
+            let mutating = self.eat(&Tok::Mutating);
+            match self.peek().clone() {
+                Tok::Func => {
+                    self.bump();
+                    let (fname, fspan) = self.ident("function name")?;
+                    if *self.peek() == Tok::Lt {
+                        return Err(Diagnostic::error(
+                            self.span(),
+                            "generic protocol requirements are not supported yet",
+                        ));
+                    }
+                    let params = self.params()?;
+                    let ret = if self.eat(&Tok::Arrow) { Some(self.type_ref()?) } else { None };
+                    if *self.peek() == Tok::LBrace {
+                        return Err(Diagnostic::error(self.span(), "protocol methods must not have bodies"));
+                    }
+                    funcs.push(FuncDecl {
+                        is_override: false,
+                        mutating,
+                        kind: if is_static { FuncKind::Static } else { FuncKind::Normal },
+                        symbol: String::new(),
+                        name: fname,
+                        name_span: fspan,
+                        generics: Vec::new(),
+                        params,
+                        ret,
+                        body: Block::default(),
+                        span: start.to(self.prev_span()),
+                    });
+                }
+                Tok::Init if !is_static => {
+                    let ispan = self.bump().span;
+                    let params = self.params()?;
+                    funcs.push(FuncDecl {
+                        is_override: false,
+                        mutating: true,
+                        kind: FuncKind::Init,
+                        symbol: String::new(),
+                        name: "init".into(),
+                        name_span: ispan,
+                        generics: Vec::new(),
+                        params,
+                        ret: None,
+                        body: Block::default(),
+                        span: start.to(self.prev_span()),
+                    });
+                }
+                Tok::Var => {
+                    self.bump();
+                    let (pname, pspan) = self.ident("property name")?;
+                    self.expect(&Tok::Colon, "after property name")?;
+                    let ty = self.type_ref()?;
+                    self.expect(&Tok::LBrace, "for property requirement ('{ get }' or '{ get set }')")?;
+                    let mut settable = false;
+                    while let Tok::Ident(w) = self.peek().clone() {
+                        match w.as_str() {
+                            "get" => {}
+                            "set" => settable = true,
+                            _ => {
+                                return Err(Diagnostic::error(
+                                    self.span(),
+                                    "expected 'get' or 'set' in property requirement",
+                                ));
+                            }
+                        }
+                        self.bump();
+                    }
+                    self.expect(&Tok::RBrace, "to end property requirement")?;
+                    props.push(PropReq { name: pname, name_span: pspan, ty, settable, is_static });
+                }
+                Tok::Let => {
+                    return Err(Diagnostic::error(
+                        self.span(),
+                        "protocols cannot require properties to be immutable; declare read-only properties by using 'var' with a '{ get }' specifier",
+                    ));
+                }
+                other => {
+                    return Err(Diagnostic::error(
+                        self.span(),
+                        format!("expected a requirement in protocol body, found {}", other.describe()),
+                    ));
+                }
+            }
+            self.end_of_stmt()?;
+        }
+        Ok(ProtocolDecl { name, name_span, parents, funcs, props })
+    }
+
     fn class_decl(&mut self) -> Result<StructDecl> {
         if matches!(self.peek(), Tok::Ident(n) if n == "final") {
             self.bump();
@@ -807,19 +954,14 @@ impl Parser {
         self.bump(); // class
         let (name, name_span) = self.ident("class name")?;
         let generics = self.generic_params()?;
-        let superclass = if self.eat(&Tok::Colon) {
-            let sup = self.ident("superclass name")?;
-            if *self.peek() == Tok::Comma {
-                return Err(Diagnostic::error(self.span(), "protocol conformances are not supported yet"));
-            }
-            Some(sup)
-        } else {
-            None
-        };
+        // `class C: Base, P`: the type checker tells a superclass from a protocol.
+        let mut conforms = if self.eat(&Tok::Colon) { self.name_list()? } else { Vec::new() };
+        let superclass = if conforms.is_empty() { None } else { Some(conforms.remove(0)) };
         let body = self.type_body(Kind::Class)?;
         Ok(StructDecl {
             is_class: true,
             superclass,
+            conforms,
             name,
             name_span,
             generics,
@@ -1828,6 +1970,7 @@ enum Kind {
     Struct,
     Enum,
     Class,
+    Extension,
 }
 
 #[derive(Default)]

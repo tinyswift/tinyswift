@@ -191,6 +191,16 @@ Status: ✅ done · 🚧 in progress · ⏳ planned
   initializer arguments (`Pair(first: 1, second: "one")`). Instances print
   like Swift (`Stack<Array<Int>>(...)`, `main.Node<Swift.Int>`), and
   `Array<T>`/`Optional<T>`/`Dictionary<K, V>` spellings work.
+* ✅ Protocols, resolved statically: method, static method, initializer
+  and `{ get }`/`{ get set }` property requirements, protocol inheritance,
+  conformance in the declaration or in an extension, protocol extensions
+  whose members are copied into every conforming type (default
+  implementations and extra methods, checked with the concrete `Self`),
+  user protocols as generic constraints (`<S: Shape>`, `where T: P`), and
+  Swift's "does not conform" errors with the missing requirement.
+* ✅ Extensions of structs, classes, enums and generic types: methods,
+  computed properties, static members and initializers (a struct keeps its
+  memberwise initializer when the extra ones come from an extension).
 * ✅ Default argument values (`func f(x: Int, scale: Int = 1)`) for
   functions, methods, initializers and generic functions; each call that
   leaves an argument out gets its own copy of the default.

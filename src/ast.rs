@@ -780,6 +780,8 @@ pub struct StructDecl {
     pub is_class: bool,
     /// `class B: A`
     pub superclass: Option<(String, Span)>,
+    /// Protocols the type conforms to.
+    pub conforms: Vec<(String, Span)>,
     pub name: String,
     pub name_span: Span,
     pub generics: Vec<GenericParam>,
@@ -814,14 +816,50 @@ pub struct EnumDecl {
     pub name: String,
     pub name_span: Span,
     pub generics: Vec<GenericParam>,
+    pub conforms: Vec<(String, Span)>,
     pub raw_type: Option<TypeRef>,
     pub cases: Vec<EnumCaseDecl>,
     pub methods: Vec<FuncDecl>,
     pub statics: Vec<StaticDecl>,
 }
 
+/// `protocol P: Q { requirements }`
+#[derive(Clone, Debug)]
+pub struct ProtocolDecl {
+    pub name: String,
+    pub name_span: Span,
+    /// Inherited protocols.
+    pub parents: Vec<(String, Span)>,
+    /// Method, static method and initializer requirements (empty bodies).
+    pub funcs: Vec<FuncDecl>,
+    pub props: Vec<PropReq>,
+}
+
+/// `var name: T { get }` or `{ get set }` in a protocol.
+#[derive(Clone, Debug)]
+pub struct PropReq {
+    pub name: String,
+    pub name_span: Span,
+    pub ty: TypeRef,
+    pub settable: bool,
+    pub is_static: bool,
+}
+
+/// `extension T: P { members }`
+#[derive(Clone, Debug)]
+pub struct ExtensionDecl {
+    pub target: String,
+    pub target_span: Span,
+    pub conforms: Vec<(String, Span)>,
+    pub fields: Vec<FieldDecl>,
+    pub methods: Vec<FuncDecl>,
+    pub statics: Vec<StaticDecl>,
+}
+
 #[derive(Clone, Debug)]
 pub enum Item {
+    Protocol(ProtocolDecl),
+    Extension(ExtensionDecl),
     Enum(EnumDecl),
     TypeAlias {
         name: String,
