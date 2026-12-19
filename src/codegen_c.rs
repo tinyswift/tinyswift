@@ -5,7 +5,7 @@
 //! microcontroller — can turn it into a native binary.
 
 use crate::ast::*;
-use crate::sema::{Checked, FuncSig, is_mutating_array_op};
+use crate::sema::{Checked, FuncSig, is_mutating_array_op, is_nil_lit};
 use std::collections::HashSet;
 use std::fmt::Write;
 
@@ -51,6 +51,15 @@ pub fn generate(checked: &Checked, module: &str) -> String {
             writeln!(g.out, "static int ts_cmp_{ta}(const void *a, const void *b);").unwrap();
         }
     }
+    for (id, c) in composites() {
+        if let Composite::Dict(_, v) = c {
+            let tm = c_type(Type::Dict(id));
+            writeln!(g.out, "typedef ts_dict *{tm};\nstatic void ts_print_{tm}({tm} v, bool qualified);").unwrap();
+            if is_equatable(checked, v) {
+                writeln!(g.out, "static bool ts_veq_{tm}(const void *a, const void *b);").unwrap();
+            }
+        }
+    }
     g.out.push('\n');
 
     // Type definitions, innermost first, each with a print function.
@@ -63,10 +72,16 @@ pub fn generate(checked: &Checked, module: &str) -> String {
             Composite::Optional(_) => Type::Optional(id),
             Composite::Tuple(_) => Type::Tuple(id),
             Composite::Array(_) => Type::Array(id),
+            Composite::Dict(..) => Type::Dict(id),
         });
     }
     for t in &arrays {
         g.array_helpers(*t);
+    }
+    for (id, c) in composites() {
+        if matches!(c, Composite::Dict(..)) {
+            g.dict_helpers(Type::Dict(id));
+        }
     }
     // `Enum(rawValue:)` initializers, once their optional types exist.
     for (i, info) in checked.structs.iter().enumerate() {
@@ -280,6 +295,7 @@ fn c_type(t: Type) -> String {
         Type::Optional(id) => format!("TO_{}", id.0),
         Type::Tuple(id) => format!("TT_{}", id.0),
         Type::Array(id) => format!("TA_{}", id.0),
+        Type::Dict(id) => format!("TM_{}", id.0),
         Type::Nil | Type::Unknown => unreachable!("unchecked type reached the backend"),
     }
 }
@@ -296,7 +312,7 @@ fn print_call(t: Type, nested: bool, v: &str) -> String {
         Type::Bool => format!("ts_print_bool({v})"),
         Type::String if nested => format!("ts_print_quoted({v})"),
         Type::String => format!("ts_print_str({v})"),
-        Type::Struct(_) | Type::Enum(_) | Type::Optional(_) | Type::Tuple(_) | Type::Array(_) => {
+        Type::Struct(_) | Type::Enum(_) | Type::Optional(_) | Type::Tuple(_) | Type::Array(_) | Type::Dict(_) => {
             format!("ts_print_{}({v}, {nested})", c_type(t))
         }
         Type::Void | Type::Nil | Type::Unknown => unreachable!(),
@@ -320,6 +336,17 @@ fn mangle(prefix: &str, name: &str) -> String {
 fn arr_desc(t: Type) -> String {
     let Type::Array(id) = t else { unreachable!() };
     format!("TD_{}", id.0)
+}
+
+/// The runtime descriptor of a dictionary type.
+fn dict_desc(t: Type) -> String {
+    let Type::Dict(id) = t else { unreachable!() };
+    format!("TDM_{}", id.0)
+}
+
+/// True for counted references to heap objects.
+fn is_ref(t: Type) -> bool {
+    matches!(t, Type::String | Type::Array(_) | Type::Dict(_))
 }
 
 /// Element types that `sorted()`, `min()` and friends can compare.
@@ -479,7 +506,7 @@ impl<'a> Gen<'a> {
     /// True if values of `t` hold references that need counting.
     fn managed(&self, t: Type) -> bool {
         match t {
-            Type::String | Type::Array(_) => true,
+            Type::String | Type::Array(_) | Type::Dict(_) => true,
             Type::Struct(id) => self.checked.structs[id.0 as usize].fields.iter().any(|f| self.managed(f.ty)),
             Type::Enum(id) => {
                 self.checked.structs[id.0 as usize].cases.iter().any(|c| c.payload.iter().any(|p| self.managed(p.1)))
@@ -493,7 +520,7 @@ impl<'a> Gen<'a> {
     /// `v` with one more reference (for storing a borrowed value).
     fn retain_e(&self, t: Type, v: &str) -> String {
         match t {
-            Type::String | Type::Array(_) => format!("(({})ts_retain({v}))", c_type(t)),
+            _ if is_ref(t) => format!("(({})ts_retain({v}))", c_type(t)),
             _ if self.managed(t) => format!("ts_retain_{}({v})", c_type(t)),
             _ => v.to_string(),
         }
@@ -502,7 +529,7 @@ impl<'a> Gen<'a> {
     /// Hands an owned value to the autorelease pool, making it borrowed.
     fn autorelease_e(&self, t: Type, v: &str) -> String {
         match t {
-            Type::String | Type::Array(_) => format!("(({})ts_autorelease({v}))", c_type(t)),
+            _ if is_ref(t) => format!("(({})ts_autorelease({v}))", c_type(t)),
             _ if self.managed(t) => format!("ts_autorelease_{}({v})", c_type(t)),
             _ => v.to_string(),
         }
@@ -510,7 +537,7 @@ impl<'a> Gen<'a> {
 
     fn release_s(&self, t: Type, v: &str) -> Option<String> {
         match t {
-            Type::String | Type::Array(_) => Some(format!("ts_release({v});")),
+            _ if is_ref(t) => Some(format!("ts_release({v});")),
             _ if self.managed(t) => Some(format!("ts_release_{}({v});", c_type(t))),
             _ => None,
         }
@@ -661,6 +688,20 @@ impl<'a> Gen<'a> {
             }
             StmtKind::Assign { target, op, value } => {
                 let v = self.expr(value);
+                if let ExprKind::Subscript(base, index) = &target.kind
+                    && base.ty.dict_types().is_some()
+                {
+                    // `d[k] = v` stores, `d[k] = nil` removes.
+                    let v = self.hoist(target.ty, v);
+                    let kv = self.expr(index);
+                    let k = self.hoist(index.ty, kv);
+                    let b = self.place(base);
+                    let td = dict_desc(base.ty);
+                    self.line(&format!(
+                        "if ({v}.has) ts_dict_set(&{b}, &{td}, &{k}, &{v}.val); else ts_dict_remove(&{b}, &{td}, &{k}, NULL);"
+                    ));
+                    return;
+                }
                 if *op == AssignOp::Compound(BinOp::Add) && target.ty.array_elem().is_some() {
                     // `a += b` appends in place.
                     let t = self.place(target);
@@ -825,10 +866,19 @@ impl<'a> Gen<'a> {
                 self.line(&format!("{} {a} = {held};", c_type(src.ty)));
                 self.register_local(a.clone(), src.ty);
                 let (n, i) = (self.fresh(), self.fresh());
-                self.line(&format!("const int64_t {n} = ts_arr_count({a});"));
+                let is_dict = src.ty.dict_types().is_some();
+                let count = if is_dict { format!("({a} ? {a}->used : 0)") } else { format!("ts_arr_count({a})") };
+                self.line(&format!("const int64_t {n} = {count};"));
                 self.line(&format!("for (int64_t {i} = 0; {i} < {n}; {i}++) {{"));
                 self.indent += 1;
-                let mut item = format!("(({} *){a}->items)[{i}]", c_type(src.ty.array_elem().unwrap()));
+                let mut item = if let Type::Dict(id) = src.ty {
+                    let ent = self.fresh();
+                    self.line(&format!("const TE_{} *{ent} = (const TE_{} *)TS_DENT({a}, {i});", id.0, id.0));
+                    self.line(&format!("if (!{ent}->d.live) continue;"));
+                    format!("(({}){{ {ent}->k, {ent}->v }})", c_type(*elem))
+                } else {
+                    format!("(({} *){a}->items)[{i}]", c_type(src.ty.array_elem().unwrap()))
+                };
                 if enumerated {
                     item = format!("(({}){{ {i}, {item} }})", c_type(*elem));
                 }
@@ -1161,6 +1211,19 @@ impl<'a> Gen<'a> {
                     _ => format!("({b}->len == 0)"),
                 }
             }
+            ExprKind::Member(base, name, _) if base.ty.dict_types().is_some() => {
+                let b = self.expr(base);
+                let (kt, vt) = base.ty.dict_types().unwrap();
+                match name.as_str() {
+                    "count" => format!("ts_dict_count({b})"),
+                    "isEmpty" => format!("(ts_dict_count({b}) == 0)"),
+                    _ => {
+                        let keys = name == "keys";
+                        let at = Type::array(if keys { kt } else { vt });
+                        self.owned(at, &format!("ts_dict_column({b}, &{}, {keys})", arr_desc(at)))
+                    }
+                }
+            }
             ExprKind::Member(base, name, _) if base.ty.array_elem().is_some() => {
                 let b = self.expr(base);
                 match name.as_str() {
@@ -1201,6 +1264,57 @@ impl<'a> Gen<'a> {
                 self.line(&format!("{a}->count = {n};"));
                 a
             }
+            ExprKind::Subscript(base, index) if base.ty.dict_types().is_some() => {
+                let (kt, vt) = base.ty.dict_types().unwrap();
+                let b = self.expr(base);
+                let b = self.hoist(base.ty, b);
+                let kv = self.expr(index);
+                let k = self.hoist(kt, kv);
+                let q = self.fresh();
+                self.line(&format!("const void *{q} = ts_dict_get({b}, &{k});"));
+                let ot = c_type(e.ty);
+                format!("({q} ? ({ot}){{ .has = true, .val = *(const {} *){q} }} : ({ot}){{ 0 }})", c_type(vt))
+            }
+            ExprKind::DictDefault(base, index, dflt) => {
+                let kt = index.ty;
+                let b = self.expr(base);
+                let b = self.hoist(base.ty, b);
+                let kv = self.expr(index);
+                let k = self.hoist(kt, kv);
+                let (q, r) = (self.fresh(), self.fresh());
+                let vt = c_type(e.ty);
+                self.line(&format!("const void *{q} = ts_dict_get({b}, &{k});"));
+                self.line(&format!("{vt} {r};"));
+                self.line(&format!("if ({q}) {{ {r} = *(const {vt} *){q}; }} else {{"));
+                self.indent += 1;
+                let d = self.expr(dflt);
+                self.line(&format!("{r} = {d};"));
+                self.indent -= 1;
+                self.line("}");
+                r
+            }
+            ExprKind::DictLit(pairs) => {
+                let td = dict_desc(e.ty);
+                if pairs.is_empty() {
+                    return format!("(({})NULL)", c_type(e.ty));
+                }
+                let (kt, vt) = e.ty.dict_types().unwrap();
+                let mut vals = Vec::new();
+                for (kx, vx) in pairs {
+                    let k = self.expr(kx);
+                    let k = self.hoist(kt, k);
+                    let v = self.expr(vx);
+                    let v = self.hoist(vt, v);
+                    vals.push((k, v));
+                }
+                let d = self.fresh();
+                self.line(&format!("{} {d} = NULL;", c_type(e.ty)));
+                for (k, v) in vals {
+                    self.line(&format!("ts_dict_lit(&{d}, &{td}, &{k}, &{v});"));
+                }
+                self.line(&format!("ts_autorelease({d});"));
+                d
+            }
             ExprKind::Subscript(base, index) => {
                 let b = self.expr(base);
                 let b = if contains_call(index) { self.hoist(base.ty, b) } else { b };
@@ -1232,6 +1346,13 @@ impl<'a> Gen<'a> {
                     self.line("}");
                     return t;
                 }
+                // `x == nil` needs no `Equatable` value type.
+                if matches!(op, BinOp::Eq | BinOp::Ne) && (is_nil_lit(l) || is_nil_lit(r)) {
+                    let x = if is_nil_lit(l) { r } else { l };
+                    let v = self.expr(x);
+                    let not = if *op == BinOp::Eq { "!" } else { "" };
+                    return format!("({not}({v}).has)");
+                }
                 let lv = self.expr(l);
                 let lv = if contains_call(r) { self.hoist(l.ty, lv) } else { lv };
                 let rv = self.expr(r);
@@ -1261,7 +1382,7 @@ impl<'a> Gen<'a> {
         let name = c_type(t);
         let component = |g: &Self, op: &str, ty: Type, acc: String| -> Option<String> {
             match ty {
-                Type::String | Type::Array(_) => Some(format!("ts_{op}({acc});")),
+                _ if is_ref(ty) => Some(format!("ts_{op}({acc});")),
                 _ if g.managed(ty) => Some(format!("ts_{op}_{}({acc});", c_type(ty))),
                 _ => None,
             }
@@ -1359,6 +1480,7 @@ impl<'a> Gen<'a> {
                     }
                 };
             }
+            CallTarget::Builtin(name) if name.starts_with("Dict.") => return self.dict_call(e, name, callee, args),
             CallTarget::Builtin(name) if name.starts_with("Array.") => return self.array_call(e, name, callee, args),
             CallTarget::Builtin(name) => return self.builtin(e, name, args),
             CallTarget::Func(symbol) => {
@@ -1439,6 +1561,16 @@ impl<'a> Gen<'a> {
                 let b = self.place(base);
                 let p = self.fresh();
                 self.line(&format!("{} *{p} = ts_arr_mut(&{b}, &{}, {i});", c_type(e.ty), arr_desc(base.ty)));
+                format!("(*{p})")
+            }
+            ExprKind::DictDefault(base, index, dflt) => {
+                let kv = self.expr(index);
+                let k = self.hoist(index.ty, kv);
+                let dv = self.expr(dflt);
+                let d = self.hoist(e.ty, dv);
+                let b = self.place(base);
+                let p = self.fresh();
+                self.line(&format!("{} *{p} = ts_dict_slot(&{b}, &{}, &{k}, &{d});", c_type(e.ty), dict_desc(base.ty)));
                 format!("(*{p})")
             }
             ExprKind::Member(base, name, _) if matches!(base.ty, Type::Struct(_)) => {
@@ -1559,6 +1691,90 @@ impl<'a> Gen<'a> {
         }
     }
 
+    /// Built-in dictionary initializers and methods.
+    fn dict_call(&mut self, e: &Expr, name: &str, callee: &Callee, args: &[Arg]) -> String {
+        let Callee::Method(recv, ..) = callee else {
+            return format!("(({})NULL)", c_type(e.ty));
+        };
+        let td = dict_desc(recv.ty);
+        let vals = self.args(args);
+        let p = self.place(recv);
+        match name {
+            "Dict.removeAll" => {
+                self.line(&format!("ts_dict_clear(&{p});"));
+                "((void)0)".into()
+            }
+            "Dict.removeValue" => {
+                let k = self.hoist(args[0].value.ty, vals[0].clone());
+                let r = self.fresh();
+                self.line(&format!("{} {r} = {{ 0 }};", c_type(e.ty)));
+                self.line(&format!("{r}.has = ts_dict_remove(&{p}, &{td}, &{k}, &{r}.val);"));
+                self.owned(e.ty, &r)
+            }
+            _ => {
+                let (_, vt) = recv.ty.dict_types().unwrap();
+                let v = self.hoist(vt, vals[0].clone());
+                let k = self.hoist(args[1].value.ty, vals[1].clone());
+                let (r, q) = (self.fresh(), self.fresh());
+                self.line(&format!("{} {r} = {{ 0 }};", c_type(e.ty)));
+                self.line(&format!("const void *{q} = ts_dict_get({p}, &{k});"));
+                let old = self.retain_e(vt, &format!("*(const {} *){q}", c_type(vt)));
+                self.line(&format!("if ({q}) {{ {r}.has = true; {r}.val = {old}; }}"));
+                self.line(&format!("ts_dict_set(&{p}, &{td}, &{k}, &{v});"));
+                self.owned(e.ty, &r)
+            }
+        }
+    }
+
+    /// Emits the entry layout, runtime descriptor and print and equality
+    /// functions of a dictionary type.
+    fn dict_helpers(&mut self, t: Type) {
+        let (kt, vt) = t.dict_types().unwrap();
+        let (tm, td) = (c_type(t), dict_desc(t));
+        let Type::Dict(id) = t else { unreachable!() };
+        let te = format!("TE_{}", id.0);
+        let (kc, vc) = (c_type(kt), c_type(vt));
+        let mut out = String::new();
+        writeln!(out, "typedef struct {te} {{ ts_dent d; {kc} k; {vc} v; }} {te};\n").unwrap();
+        let hash = match kt {
+            Type::String => "ts_hash_bytes((*(const ts_str *)p)->data, (*(const ts_str *)p)->len)".to_string(),
+            Type::Enum(_) => format!("ts_mix((uint64_t)((const {kc} *)p)->tag)"),
+            _ => format!("ts_mix((uint64_t)*(const {kc} *)p)"),
+        };
+        writeln!(out, "static uint64_t ts_khash_{tm}(const void *p) {{\n    return {hash};\n}}\n").unwrap();
+        let eq = binary_c(BinOp::Eq, kt, kt, &format!("(*(const {kc} *)a)"), &format!("(*(const {kc} *)b)"));
+        writeln!(out, "static bool ts_keq_{tm}(const void *a, const void *b) {{\n    return {eq};\n}}\n").unwrap();
+        let mut fns = Vec::new();
+        for (which, ty, c) in [("k", kt, &kc), ("v", vt, &vc)] {
+            if !self.managed(ty) {
+                fns.extend(["NULL".to_string(), "NULL".to_string()]);
+                continue;
+            }
+            for op in ["retain", "release"] {
+                let each = if is_ref(ty) { format!("ts_{op}(*({c} *)p);") } else { format!("ts_{op}_{c}(*({c} *)p);") };
+                writeln!(out, "static void ts_{which}{op}_{tm}(void *p) {{ {each} }}").unwrap();
+                fns.push(format!("ts_{which}{op}_{tm}"));
+            }
+        }
+        writeln!(
+            out,
+            "static const ts_dict_type {td} = {{ sizeof({te}), offsetof({te}, k), sizeof({kc}), offsetof({te}, v), sizeof({vc}), ts_khash_{tm}, ts_keq_{tm}, {} }};\n",
+            fns.join(", ")
+        )
+        .unwrap();
+        let (pk, pv) = (print_call(kt, true, "e->k"), print_call(vt, true, "e->v"));
+        writeln!(
+            out,
+            "static void ts_print_{tm}({tm} v, bool qualified) {{\n    (void)qualified;\n    if (!ts_dict_count(v)) {{ ts_print_cstr(\"[:]\"); return; }}\n    ts_putc('[');\n    bool first = true;\n    for (int64_t i = 0; i < v->used; i++) {{\n        const {te} *e = (const {te} *)TS_DENT(v, i);\n        if (!e->d.live) continue;\n        if (!first) ts_print_cstr(\", \");\n        first = false;\n        {pk};\n        ts_print_cstr(\": \");\n        {pv};\n    }}\n    ts_putc(']');\n}}\n"
+        )
+        .unwrap();
+        if is_equatable(self.checked, vt) {
+            let eq = binary_c(BinOp::Eq, vt, vt, &format!("(*(const {vc} *)a)"), &format!("(*(const {vc} *)b)"));
+            writeln!(out, "static bool ts_veq_{tm}(const void *a, const void *b) {{\n    return {eq};\n}}\n").unwrap();
+        }
+        self.out.push_str(&out);
+    }
+
     /// Emits the runtime descriptor and the print, equality and ordering
     /// functions of an array type.
     fn array_helpers(&mut self, t: Type) {
@@ -1568,7 +1784,7 @@ impl<'a> Gen<'a> {
         let (retain, release) = if self.managed(et) {
             for op in ["retain", "release"] {
                 let each = match et {
-                    Type::String | Type::Array(_) => format!("ts_{op}(e[i]);"),
+                    _ if is_ref(et) => format!("ts_{op}(e[i]);"),
                     _ => format!("ts_{op}_{ct}(e[i]);"),
                 };
                 writeln!(
@@ -1609,6 +1825,10 @@ impl<'a> Gen<'a> {
         if let Some(et) = t.array_elem() {
             // Declared up front; only the element type must be defined.
             return self.ensure_type(et);
+        }
+        if let Some((k, v)) = t.dict_types() {
+            self.ensure_type(k);
+            return self.ensure_type(v);
         }
         if !matches!(t, Type::Struct(_) | Type::Enum(_) | Type::Optional(_) | Type::Tuple(_)) || !self.emitted.insert(t)
         {
@@ -1970,6 +2190,7 @@ fn is_equatable(checked: &Checked, t: Type) -> bool {
         Type::Enum(id) => checked.structs[id.0 as usize].is_simple_enum(),
         Type::Optional(_) => is_equatable(checked, t.optional_inner().unwrap()),
         Type::Array(_) => is_equatable(checked, t.array_elem().unwrap()),
+        Type::Dict(_) => is_equatable(checked, t.dict_types().unwrap().1),
         _ => false,
     }
 }
@@ -1995,8 +2216,8 @@ fn contains_call(e: &Expr) -> bool {
                 || contains_call(l)
                 || contains_call(r)
         }
-        ExprKind::ArrayLit(_) => true,
-        ExprKind::Subscript(b, i) => contains_call(b) || contains_call(i),
+        ExprKind::ArrayLit(_) | ExprKind::DictLit(_) | ExprKind::DictDefault(..) => true,
+        ExprKind::Subscript(b, i) => b.ty.dict_types().is_some() || contains_call(b) || contains_call(i),
         ExprKind::Str(parts) => parts.iter().any(|p| matches!(p, InterpPart::Expr(_))),
         _ => false,
     }
@@ -2052,6 +2273,8 @@ fn binary_c(op: BinOp, operand_ty: Type, rhs_ty: Type, l: &str, r: &str) -> Stri
         (BinOp::Ne, Type::Optional(_)) => format!("(!ts_eq_{}({l}, {r}))", c_type(operand_ty)),
         (BinOp::Eq, Type::Enum(_)) => format!("(({l}).tag == ({r}).tag)"),
         (BinOp::Ne, Type::Enum(_)) => format!("(({l}).tag != ({r}).tag)"),
+        (BinOp::Eq, Type::Dict(_)) => format!("ts_dict_eq({l}, {r}, ts_veq_{})", c_type(operand_ty)),
+        (BinOp::Ne, Type::Dict(_)) => format!("(!ts_dict_eq({l}, {r}, ts_veq_{}))", c_type(operand_ty)),
         (BinOp::Eq, Type::Array(_)) => format!("ts_arr_eq({l}, {r}, ts_elemeq_{})", c_type(operand_ty)),
         (BinOp::Ne, Type::Array(_)) => format!("(!ts_arr_eq({l}, {r}, ts_elemeq_{}))", c_type(operand_ty)),
         (BinOp::Add, Type::Array(_)) => {
@@ -2073,6 +2296,7 @@ const RUNTIME: &str = r#"/* Generated by tinyswift. Do not edit. */
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <stddef.h>
 #include <math.h>
 
 /* ---- tinyswift runtime ------------------------------------------------ */
@@ -2662,6 +2886,233 @@ static ts_str ts_arr_join(const ts_arr *a, ts_str sep) {
         ts_sb_put(&b, s->data, (size_t)s->len);
     }
     return ts_sb_finish(&b);
+}
+
+/* ---- dictionaries ----------------------------------------------------- */
+
+/* Every entry starts with this header; key and value follow at the offsets
+   in the type descriptor. A removed entry stays as a tombstone (`live` 0)
+   until the table is rebuilt. */
+typedef struct ts_dent {
+    uint64_t hash;
+    int64_t live;
+} ts_dent;
+
+typedef struct ts_dict_type {
+    int64_t esize, koff, ksize, voff, vsize;
+    uint64_t (*hash)(const void *key);
+    bool (*eq)(const void *a, const void *b);
+    /* Reference counting of one key or value; NULL for plain data. */
+    void (*kretain)(void *key);
+    void (*krelease)(void *key);
+    void (*vretain)(void *val);
+    void (*vrelease)(void *val);
+} ts_dict_type;
+
+static void ts_dent_retain(const ts_dict_type *t, ts_dent *e) {
+    if (t->kretain) t->kretain((char *)e + t->koff);
+    if (t->vretain) t->vretain((char *)e + t->voff);
+}
+
+/* Entries are kept in insertion order; `slots` is an open-addressing index
+   into them (-1 for an empty slot). NULL is the empty dictionary. */
+typedef struct ts_dict {
+    ts_obj h;
+    const ts_dict_type *t;
+    int64_t count, used, cap, nslots;
+    char *entries;
+    int64_t *slots;
+} ts_dict;
+
+#define TS_DENT(d, i) ((ts_dent *)((d)->entries + (i) * (d)->t->esize))
+
+static void ts_dict_destroy(ts_obj *o) {
+    ts_dict *d = (ts_dict *)o;
+    for (int64_t i = 0; i < d->used; i++) {
+        char *e = (char *)TS_DENT(d, i);
+        if (!((ts_dent *)e)->live) continue;
+        if (d->t->krelease) d->t->krelease(e + d->t->koff);
+        if (d->t->vrelease) d->t->vrelease(e + d->t->voff);
+    }
+    free(d->entries);
+    free(d->slots);
+}
+
+static inline int64_t ts_dict_count(const ts_dict *d) { return d ? d->count : 0; }
+
+static inline uint64_t ts_mix(uint64_t x) {
+    x += 0x9E3779B97F4A7C15u;
+    x = (x ^ (x >> 30)) * 0xBF58476D1CE4E5B9u;
+    x = (x ^ (x >> 27)) * 0x94D049BB133111EBu;
+    return x ^ (x >> 31);
+}
+
+static uint64_t ts_hash_bytes(const char *p, int64_t n) {
+    uint64_t h = 0xCBF29CE484222325u;
+    for (int64_t i = 0; i < n; i++) h = (h ^ (unsigned char)p[i]) * 0x100000001B3u;
+    return ts_mix(h);
+}
+
+/* A table with room for `cap` entries, holding the live entries of `src`
+   (whose references it takes over unless `share`, which retains them). */
+static ts_dict *ts_dict_build(const ts_dict_type *t, int64_t cap, const ts_dict *src, bool share) {
+    ts_dict *d = ts_alloc(sizeof(ts_dict), ts_dict_destroy);
+    if (cap < 4) cap = 4;
+    int64_t nslots = 8;
+    while (nslots < cap * 2) nslots *= 2;
+    d->t = t;
+    d->count = d->used = 0;
+    d->cap = cap;
+    d->nslots = nslots;
+    d->entries = malloc((size_t)(cap * t->esize));
+    d->slots = malloc((size_t)nslots * sizeof(int64_t));
+    if (!d->entries || !d->slots) ts_fatal("out of memory");
+    for (int64_t i = 0; i < nslots; i++) d->slots[i] = -1;
+    for (int64_t i = 0; src && i < src->used; i++) {
+        ts_dent *e = TS_DENT(src, i);
+        if (!e->live) continue;
+        int64_t k = d->used++;
+        memcpy(TS_DENT(d, k), e, (size_t)t->esize);
+        if (share) ts_dent_retain(t, TS_DENT(d, k));
+        uint64_t s = e->hash & (uint64_t)(nslots - 1);
+        while (d->slots[s] >= 0) s = (s + 1) & (uint64_t)(nslots - 1);
+        d->slots[s] = k;
+    }
+    d->count = d->used;
+    return d;
+}
+
+/* Index of the live entry for `key`, or -1. */
+static int64_t ts_dict_find(const ts_dict *d, const void *key, uint64_t h) {
+    if (!d || !d->count) return -1;
+    uint64_t mask = (uint64_t)(d->nslots - 1);
+    for (uint64_t s = h & mask;; s = (s + 1) & mask) {
+        int64_t k = d->slots[s];
+        if (k < 0) return -1;
+        ts_dent *e = TS_DENT(d, k);
+        if (e->live && e->hash == h && d->t->eq((char *)e + d->t->koff, key)) return k;
+    }
+}
+
+/* Makes `*p` uniquely referenced with room to add one entry. */
+static void ts_dict_unique(ts_dict **p, const ts_dict_type *t, bool adding) {
+    ts_dict *d = *p;
+    if (d && d->h.rc == 1) {
+        if (!adding || d->used < d->cap) return;
+        /* Full: rebuild without tombstones, growing if mostly live. */
+        ts_dict *n = ts_dict_build(t, d->count * 2 > d->cap ? d->cap * 2 : d->cap, d, false);
+        d->used = 0; /* the entries moved */
+        ts_release(d);
+        *p = n;
+        return;
+    }
+    int64_t n = ts_dict_count(d);
+    ts_dict *c = ts_dict_build(t, adding ? n + 1 : n, d, true);
+    ts_release(d);
+    *p = c;
+}
+
+static void ts_dict_add(ts_dict *d, const void *key, const void *val, uint64_t h) {
+    const ts_dict_type *t = d->t;
+    int64_t k = d->used++;
+    ts_dent *e = TS_DENT(d, k);
+    e->hash = h;
+    e->live = 1;
+    memcpy((char *)e + t->koff, key, (size_t)t->ksize);
+    memcpy((char *)e + t->voff, val, (size_t)t->vsize);
+    ts_dent_retain(t, e);
+    uint64_t mask = (uint64_t)(d->nslots - 1), s = h & mask;
+    while (d->slots[s] >= 0) s = (s + 1) & mask;
+    d->slots[s] = k;
+    d->count++;
+}
+
+/* `d[key] = val`. */
+static void ts_dict_set(ts_dict **p, const ts_dict_type *t, const void *key, const void *val) {
+    uint64_t h = t->hash(key);
+    ts_dict_unique(p, t, true);
+    int64_t k = ts_dict_find(*p, key, h);
+    if (k < 0) {
+        ts_dict_add(*p, key, val, h);
+        return;
+    }
+    char *v = (char *)TS_DENT(*p, k) + t->voff;
+    if (t->vretain) t->vretain((void *)val);
+    if (t->vrelease) t->vrelease(v);
+    memcpy(v, val, (size_t)t->vsize);
+}
+
+/* Adds a literal's entry, trapping on a repeated key. */
+static void ts_dict_lit(ts_dict **p, const ts_dict_type *t, const void *key, const void *val) {
+    if (ts_dict_find(*p, key, t->hash(key)) >= 0) ts_fatal("Dictionary literal contains duplicate keys");
+    ts_dict_set(p, t, key, val);
+}
+
+/* Removes `key`, moving its value into `out` (which takes over the
+   reference). Returns whether it was present. */
+static bool ts_dict_remove(ts_dict **p, const ts_dict_type *t, const void *key, void *out) {
+    uint64_t h = t->hash(key);
+    if (ts_dict_find(*p, key, h) < 0) return false;
+    ts_dict_unique(p, t, false);
+    int64_t k = ts_dict_find(*p, key, h);
+    char *e = (char *)TS_DENT(*p, k);
+    if (out) memcpy(out, e + t->voff, (size_t)t->vsize);
+    else if (t->vrelease) t->vrelease(e + t->voff);
+    if (t->krelease) t->krelease(e + t->koff);
+    ((ts_dent *)e)->live = 0;
+    (*p)->count--;
+    return true;
+}
+
+/* The address of the value for `key`, inserting `dflt` first if missing. */
+static void *ts_dict_slot(ts_dict **p, const ts_dict_type *t, const void *key, const void *dflt) {
+    uint64_t h = t->hash(key);
+    ts_dict_unique(p, t, true);
+    int64_t k = ts_dict_find(*p, key, h);
+    if (k < 0) {
+        ts_dict_add(*p, key, dflt, h);
+        k = (*p)->used - 1;
+    }
+    return (char *)TS_DENT(*p, k) + t->voff;
+}
+
+/* The value for `key` (borrowed), or NULL. */
+static inline void *ts_dict_get(const ts_dict *d, const void *key) {
+    if (!d) return NULL;
+    int64_t k = ts_dict_find(d, key, d->t->hash(key));
+    return k < 0 ? NULL : (char *)TS_DENT(d, k) + d->t->voff;
+}
+
+static inline void ts_dict_clear(ts_dict **p) {
+    ts_release(*p);
+    *p = NULL;
+}
+
+/* A new array (+1) of the keys (`off` = koff) or values (`off` = voff). */
+static ts_arr *ts_dict_column(const ts_dict *d, const ts_arr_type *at, bool keys) {
+    int64_t n = ts_dict_count(d);
+    if (!n) return NULL;
+    ts_arr *a = ts_arr_new(at, n);
+    int64_t off = keys ? d->t->koff : d->t->voff;
+    for (int64_t i = 0, j = 0; i < d->used; i++) {
+        ts_dent *e = TS_DENT(d, i);
+        if (e->live) memcpy(a->items + (j++) * at->size, (char *)e + off, (size_t)at->size);
+    }
+    if (at->retain) at->retain(a->items, n);
+    a->count = n;
+    return a;
+}
+
+static bool ts_dict_eq(const ts_dict *a, const ts_dict *b, ts_eq_fn veq) {
+    if (ts_dict_count(a) != ts_dict_count(b)) return false;
+    if (a == b || !ts_dict_count(a)) return true;
+    for (int64_t i = 0; i < a->used; i++) {
+        ts_dent *e = TS_DENT(a, i);
+        if (!e->live) continue;
+        void *v = ts_dict_get(b, (char *)e + a->t->koff);
+        if (!v || !veq((char *)e + a->t->voff, v)) return false;
+    }
+    return true;
 }
 
 /* ---- program ---------------------------------------------------------- */

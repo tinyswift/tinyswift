@@ -20,6 +20,7 @@ pub enum Composite {
     Optional(Type),
     Tuple(Vec<(Option<String>, Type)>),
     Array(Type),
+    Dict(Type, Type),
 }
 
 fn intern(c: Composite) -> TyId {
@@ -56,6 +57,21 @@ impl Type {
         match self {
             Type::Array(id) => COMPOSITES.with(|all| match &all.borrow()[id.0 as usize] {
                 Composite::Array(t) => Some(*t),
+                _ => unreachable!(),
+            }),
+            _ => None,
+        }
+    }
+
+    pub fn dict(key: Type, value: Type) -> Type {
+        Type::Dict(intern(Composite::Dict(key, value)))
+    }
+
+    /// For `[K: V]`, returns `(K, V)`.
+    pub fn dict_types(self) -> Option<(Type, Type)> {
+        match self {
+            Type::Dict(id) => COMPOSITES.with(|all| match &all.borrow()[id.0 as usize] {
+                Composite::Dict(k, v) => Some((*k, *v)),
                 _ => unreachable!(),
             }),
             _ => None,
@@ -112,6 +128,8 @@ pub enum Type {
     Tuple(TyId),
     /// `[T]`: a copy-on-write array, stored as a counted reference.
     Array(TyId),
+    /// `[K: V]`: a copy-on-write hash table, stored as a counted reference.
+    Dict(TyId),
     /// The type of `nil` before it meets a contextual optional type.
     Nil,
     /// Placeholder before type checking.
@@ -200,6 +218,10 @@ impl fmt::Display for Type {
                 };
             }
             Type::Array(_) => return write!(f, "[{}]", self.array_elem().unwrap()),
+            Type::Dict(_) => {
+                let (k, v) = self.dict_types().unwrap();
+                return write!(f, "[{k}: {v}]");
+            }
             Type::Tuple(_) => {
                 let elems = self.tuple_elems().unwrap();
                 f.write_str("(")?;
@@ -233,6 +255,7 @@ pub enum TypeRefKind {
     Optional(Box<TypeRef>),
     Tuple(Vec<(Option<String>, TypeRef)>),
     Array(Box<TypeRef>),
+    Dict(Box<TypeRef>, Box<TypeRef>),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -387,6 +410,10 @@ pub enum ExprKind {
     ArrayLit(Vec<Expr>),
     /// `base[index]`
     Subscript(Box<Expr>, Box<Expr>),
+    /// `[k: v, ...]` (`[:]` when empty)
+    DictLit(Vec<(Expr, Expr)>),
+    /// `dict[key, default: value]`
+    DictDefault(Box<Expr>, Box<Expr>, Box<Expr>),
 }
 
 #[derive(Clone, Debug)]

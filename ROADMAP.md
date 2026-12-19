@@ -121,7 +121,14 @@ Status: ✅ done · 🚧 in progress · ⏳ planned
   `reversed()`, `joined(separator:)`, `first`/`last`/`count`/`isEmpty`, and
   `for x in a`, `for (i, x) in a.enumerated()`, `for i in a.indices`.
   Structs may contain arrays of themselves.
-* `Dictionary<K, V>` with copy-on-write value semantics.
+* ✅ `Dictionary<K, V>` with copy-on-write value semantics: an
+  insertion-ordered open-addressing hash table. Literals (`[:]` with
+  context), `[K: V]()`, `d[k]` (optional), `d[k] = v` / `d[k] = nil`,
+  `d[k, default: x] += 1` and `d[k, default: []].append(x)` updated in place,
+  `removeValue(forKey:)`, `updateValue(_:forKey:)`, `removeAll()`, `keys`,
+  `values`, `count`, `isEmpty`, `==`, and `for (k, v) in d`. Keys may be
+  integers, `Bool`, `String` or payload-free enums (until `Hashable` arrives
+  with protocols in M3). `x == nil` now works for any optional.
 * Function types and closures (`{ x in x * 2 }`, `$0`, trailing closures)
   with captures, sharing the ARC runtime below.
 * ✅ Reference-counting runtime: retain on store, release at scope exit

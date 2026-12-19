@@ -354,7 +354,8 @@ fn is_builtin(name: &str) -> bool {
 }
 
 fn is_builtin_type(name: &str) -> bool {
-    matches!(name, "Bool" | "String" | "Void" | "Array" | "Optional") || Type::numeric_by_name(name).is_some()
+    matches!(name, "Bool" | "String" | "Void" | "Array" | "Optional" | "Dictionary")
+        || Type::numeric_by_name(name).is_some()
 }
 
 #[derive(Clone, Debug)]
@@ -404,6 +405,17 @@ impl Checker {
             TypeRefKind::Name(n) => n,
             TypeRefKind::Optional(inner) => return Ok(Type::optional(self.resolve_value_type(inner)?)),
             TypeRefKind::Array(elem) => return Ok(Type::array(self.resolve_value_type(elem)?)),
+            TypeRefKind::Dict(k, v) => {
+                let kt = self.resolve_value_type(k)?;
+                if !self.is_hashable(kt) {
+                    return Err(Diagnostic::error(
+                        k.span,
+                        format!("type '{kt}' does not conform to protocol 'Hashable'"),
+                    )
+                    .with_note("dictionary keys can be integers, 'Bool', 'String' or enums without payloads"));
+                }
+                return Ok(Type::dict(kt, self.resolve_value_type(v)?));
+            }
             TypeRefKind::Tuple(elems) => {
                 let mut out = Vec::new();
                 for (l, et) in elems {
@@ -993,7 +1005,8 @@ impl Checker {
             return Ok(());
         }
         let st = self.expr(seq, None)?;
-        let Some(et) = st.array_elem() else {
+        let pairs = st.dict_types().map(|(k, v)| Type::tuple(vec![(Some("key".into()), k), (Some("value".into()), v)]));
+        let Some(et) = st.array_elem().or(pairs) else {
             return Err(Diagnostic::error(seq.span, format!("for-in loop requires '{st}' to conform to 'Sequence'")));
         };
         *elem = et;
@@ -1132,15 +1145,17 @@ impl Checker {
                 }
             }
             ExprKind::Paren(inner) | ExprKind::TupleField(inner, _) => self.check_assignable(inner, verb),
-            ExprKind::Subscript(base, _) => match (self.check_assignable(base, verb), &base.kind) {
-                (Ok(()), _) => Ok(()),
-                (Err(_), ExprKind::Name(u)) if verb == "assign to" => Err(Diagnostic::error(
-                    e.span,
-                    format!("cannot assign through subscript: '{}' is a 'let' constant", source_name(u)),
-                )
-                .with_note("change 'let' to 'var' to make it mutable")),
-                (Err(d), _) => Err(d),
-            },
+            ExprKind::Subscript(base, _) | ExprKind::DictDefault(base, ..) => {
+                match (self.check_assignable(base, verb), &base.kind) {
+                    (Ok(()), _) => Ok(()),
+                    (Err(_), ExprKind::Name(u)) if verb == "assign to" => Err(Diagnostic::error(
+                        e.span,
+                        format!("cannot assign through subscript: '{}' is a 'let' constant", source_name(u)),
+                    )
+                    .with_note("change 'let' to 'var' to make it mutable")),
+                    (Err(d), _) => Err(d),
+                }
+            }
             _ => Err(Diagnostic::error(e.span, format!("cannot {verb} this expression: it is not a variable"))),
         }
     }
@@ -1381,6 +1396,21 @@ impl Checker {
                     };
                     e.kind = ExprKind::TupleField(base, i);
                     e.ty = elems[i].1;
+                    return Ok(e.ty);
+                }
+                if let Some((k, v)) = bt.dict_types() {
+                    e.ty = match field.as_str() {
+                        "count" => Type::Int,
+                        "isEmpty" => Type::Bool,
+                        "keys" => Type::array(k),
+                        "values" => Type::array(v),
+                        _ => {
+                            return Err(Diagnostic::error(
+                                *fspan,
+                                format!("value of type '{bt}' has no member '{field}'"),
+                            ));
+                        }
+                    };
                     return Ok(e.ty);
                 }
                 if let Some(elem) = bt.array_elem() {
@@ -1651,19 +1681,20 @@ impl Checker {
                 // An implicit member (`.north`) or a literal takes its type from the other side.
                 let (mut lt, mut rt) = if is_implicit_member(l)
                     || (is_literal_expr(l) && !is_literal_expr(r))
-                    || (is_array_lit(l) && !is_array_lit(r))
+                    || (is_collection_lit(l) && !is_collection_lit(r))
                 {
                     let rt = self.expr(r, hint)?;
                     let lhint =
-                        if is_implicit_member(l) || rt.is_numeric() || is_array_lit(l) { Some(rt) } else { hint };
+                        if is_implicit_member(l) || rt.is_numeric() || is_collection_lit(l) { Some(rt) } else { hint };
                     (self.expr(l, lhint)?, rt)
                 } else {
                     let lt = self.expr(l, hint)?;
-                    let rhint = if is_implicit_member(r) || (is_literal_expr(r) && lt.is_numeric()) || is_array_lit(r) {
-                        Some(lt)
-                    } else {
-                        hint
-                    };
+                    let rhint =
+                        if is_implicit_member(r) || (is_literal_expr(r) && lt.is_numeric()) || is_collection_lit(r) {
+                            Some(lt)
+                        } else {
+                            hint
+                        };
                     (lt, self.expr(r, rhint)?)
                 };
                 // Integer literals adapt to a floating-point type on the other side.
@@ -1698,7 +1729,9 @@ impl Checker {
                 let ok = match op {
                     BinOp::Add => lt.is_numeric() || lt == Type::String || lt.array_elem().is_some(),
                     BinOp::Sub | BinOp::Mul | BinOp::Div => lt.is_numeric(),
-                    BinOp::Eq | BinOp::Ne => self.is_equatable(lt),
+                    BinOp::Eq | BinOp::Ne => {
+                        self.is_equatable(lt) || (lt.optional_inner().is_some() && (is_nil_lit(l) || is_nil_lit(r)))
+                    }
                     BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => lt.is_numeric() || lt == Type::String,
                     BinOp::And | BinOp::Or => lt == Type::Bool,
                     _ => lt.is_integer(),
@@ -1745,8 +1778,63 @@ impl Checker {
                 }
                 Type::array(elem)
             }
+            ExprKind::DictDefault(base, key, dflt) => {
+                let bt = self.expr(base, None)?;
+                let Some((k, v)) = bt.dict_types() else {
+                    return Err(Diagnostic::error(
+                        e.span,
+                        format!("value of type '{bt}' has no subscript with 'default:'"),
+                    ));
+                };
+                self.expr(key, Some(k))?;
+                self.convert(key, k)?;
+                self.expr(dflt, Some(v))?;
+                self.convert(dflt, v)?;
+                v
+            }
+            ExprKind::DictLit(pairs) => {
+                let hint = expected.map(|t| t.optional_inner().unwrap_or(t)).and_then(Type::dict_types);
+                let (k, v) = match hint {
+                    Some((k, v)) => {
+                        for (kx, vx) in pairs.iter_mut() {
+                            self.expr(kx, Some(k))?;
+                            self.convert(kx, k)?;
+                            self.expr(vx, Some(v))?;
+                            self.convert(vx, v)?;
+                        }
+                        (k, v)
+                    }
+                    None if pairs.is_empty() => {
+                        return Err(Diagnostic::error(e.span, "empty collection literal requires an explicit type"));
+                    }
+                    None => {
+                        let (mut keys, mut values): (Vec<Expr>, Vec<Expr>) = std::mem::take(pairs).into_iter().unzip();
+                        let r = self
+                            .unify_elements(&mut keys, e.span)
+                            .and_then(|k| Ok((k, self.unify_elements(&mut values, e.span)?)));
+                        *pairs = keys.into_iter().zip(values).collect();
+                        r?
+                    }
+                };
+                if !self.is_hashable(k) {
+                    return Err(Diagnostic::error(
+                        e.span,
+                        format!("type '{k}' does not conform to protocol 'Hashable'"),
+                    ));
+                }
+                if v == Type::Void {
+                    return Err(Diagnostic::error(e.span, "dictionary values cannot have type 'Void'"));
+                }
+                Type::dict(k, v)
+            }
             ExprKind::Subscript(base, index) => {
                 let bt = self.expr(base, None)?;
+                if let Some((k, v)) = bt.dict_types() {
+                    self.expr(index, Some(k))?;
+                    self.convert(index, k)?;
+                    e.ty = Type::optional(v);
+                    return Ok(e.ty);
+                }
                 let Some(elem) = bt.array_elem() else {
                     let msg = if bt == Type::String {
                         "'subscript(_:)' is unavailable: cannot subscript String with an Int".to_string()
@@ -1826,6 +1914,29 @@ impl Checker {
                     e.ty = ret;
                     return Ok(ret);
                 }
+                if let Some((k, v)) = rt.dict_types() {
+                    let (name, nspan) = (name.clone(), *name_span);
+                    let labels: Vec<Option<&str>> = args.iter().map(|a| a.label.as_deref()).collect();
+                    let (op, params, ret): (&str, Vec<Type>, Type) = match (name.as_str(), labels.as_slice()) {
+                        ("removeValue", [Some("forKey")]) => ("removeValue", vec![k], Type::optional(v)),
+                        ("updateValue", [None, Some("forKey")]) => ("updateValue", vec![v, k], Type::optional(v)),
+                        ("removeAll", []) => ("removeAll", vec![], Type::Void),
+                        _ => {
+                            return Err(Diagnostic::error(
+                                nspan,
+                                format!("value of type '{rt}' has no member '{name}'"),
+                            ));
+                        }
+                    };
+                    self.check_assignable(recv, "use mutating member on immutable")?;
+                    for (a, want) in args.iter_mut().zip(params) {
+                        self.expr(&mut a.value, Some(want))?;
+                        self.convert(&mut a.value, want)?;
+                    }
+                    *target = CallTarget::Builtin(format!("Dict.{op}"));
+                    e.ty = ret;
+                    return Ok(ret);
+                }
                 if rt.array_elem().is_some() {
                     let (name, nspan) = (name.clone(), *name_span);
                     let (op, ret) = self.array_method(recv, &name, nspan, args, span, rt)?;
@@ -1851,6 +1962,15 @@ impl Checker {
             }
             Callee::Type(tr) => {
                 let t = self.resolve_value_type(tr)?;
+                if t.dict_types().is_some() {
+                    if !args.is_empty() {
+                        return Err(Diagnostic::error(span, format!("no '{t}' initializer matches this call"))
+                            .with_note("dictionaries are created with '[:]' or '[K: V]()'"));
+                    }
+                    *target = CallTarget::Builtin("Dict.empty".into());
+                    e.ty = t;
+                    return Ok(t);
+                }
                 if t.array_elem().is_none() {
                     return Err(Diagnostic::error(tr.span, format!("type '{t}' has no initializers here")));
                 }
@@ -2166,6 +2286,17 @@ impl Checker {
             Type::Enum(id) => self.struct_info(id).is_simple_enum(),
             Type::Optional(_) => self.is_equatable(t.optional_inner().unwrap()),
             Type::Array(_) => self.is_equatable(t.array_elem().unwrap()),
+            Type::Dict(_) => self.is_equatable(t.dict_types().unwrap().1),
+            _ => false,
+        }
+    }
+
+    /// Types usable as dictionary keys.
+    fn is_hashable(&self, t: Type) -> bool {
+        match t {
+            Type::Bool | Type::String => true,
+            t if t.is_integer() => true,
+            Type::Enum(id) => self.struct_info(id).is_simple_enum(),
             _ => false,
         }
     }
@@ -2633,7 +2764,7 @@ fn is_comparison(op: BinOp) -> bool {
 fn contains_mutation_through_chain(e: &Expr) -> bool {
     match &e.kind {
         ExprKind::Call { target: CallTarget::Method { mutating: true, .. }, .. } => true,
-        ExprKind::Call { target: CallTarget::Builtin(b), .. } => is_mutating_array_op(b),
+        ExprKind::Call { target: CallTarget::Builtin(b), .. } => is_mutating_array_op(b) || b.starts_with("Dict."),
         _ => false,
     }
 }
@@ -2676,10 +2807,18 @@ pub fn is_mutating_array_op(name: &str) -> bool {
     )
 }
 
-fn is_array_lit(e: &Expr) -> bool {
+pub fn is_nil_lit(e: &Expr) -> bool {
     match &e.kind {
-        ExprKind::ArrayLit(_) => true,
-        ExprKind::Paren(i) => is_array_lit(i),
+        ExprKind::Nil => true,
+        ExprKind::Paren(i) => is_nil_lit(i),
+        _ => false,
+    }
+}
+
+fn is_collection_lit(e: &Expr) -> bool {
+    match &e.kind {
+        ExprKind::ArrayLit(_) | ExprKind::DictLit(_) => true,
+        ExprKind::Paren(i) => is_collection_lit(i),
         _ => false,
     }
 }
