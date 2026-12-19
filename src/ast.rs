@@ -21,6 +21,8 @@ pub enum Type {
     String,
     Void,
     Struct(StructId),
+    /// Enums share the nominal-type table (and id space) with structs.
+    Enum(StructId),
     /// Placeholder before type checking.
     Unknown,
 }
@@ -33,7 +35,7 @@ impl fmt::Display for Type {
             Type::Bool => "Bool",
             Type::String => "String",
             Type::Void => "Void",
-            Type::Struct(id) => return STRUCT_NAMES.with(|n| f.write_str(&n.borrow()[id.0 as usize])),
+            Type::Struct(id) | Type::Enum(id) => return STRUCT_NAMES.with(|n| f.write_str(&n.borrow()[id.0 as usize])),
             Type::Unknown => "<unknown>",
         };
         f.write_str(s)
@@ -114,11 +116,15 @@ pub enum CallTarget {
         symbol: String,
         mutating: bool,
     },
+    /// Constructing an enum case with associated values.
+    EnumCase(StructId, usize),
 }
 
 #[derive(Clone, Debug)]
 pub enum Callee {
     Name(String, Span),
+    /// `.name(...)`, resolved from the contextual type.
+    ImplicitMember(String, Span),
     Method(Box<Expr>, String, Span),
 }
 
@@ -131,8 +137,18 @@ pub enum ExprKind {
     Name(String),
     Unary(UnOp, Box<Expr>),
     Binary(BinOp, Box<Expr>, Box<Expr>),
-    Call { callee: Callee, args: Vec<Arg>, target: CallTarget },
+    Call {
+        callee: Callee,
+        args: Vec<Arg>,
+        target: CallTarget,
+    },
     Member(Box<Expr>, String, Span),
+    /// `.name`, resolved from the contextual type.
+    ImplicitMember(String, Span),
+    /// An enum case without associated values (set by the type checker).
+    EnumLit(StructId, usize),
+    /// `x.rawValue` on an enum with raw values (set by the type checker).
+    RawValue(Box<Expr>),
     SelfRef,
     Paren(Box<Expr>),
 }
@@ -183,6 +199,10 @@ pub enum StmtKind {
         cond: Expr,
         els: Block,
     },
+    Switch {
+        subject: Expr,
+        cases: Vec<SwitchCase>,
+    },
     RepeatWhile {
         body: Block,
         cond: Expr,
@@ -203,6 +223,47 @@ pub enum StmtKind {
     Break,
     Continue,
     Block(Block),
+}
+
+#[derive(Clone, Debug)]
+pub struct SwitchCase {
+    /// Empty for `default:`.
+    pub patterns: Vec<Pattern>,
+    pub guard: Option<Expr>,
+    pub body: Block,
+    pub span: Span,
+}
+
+#[derive(Clone, Debug)]
+pub struct Pattern {
+    pub kind: PatternKind,
+    pub span: Span,
+}
+
+#[derive(Clone, Debug)]
+pub enum PatternKind {
+    Wildcard,
+    /// `let x` / `var x`. The name is uniqued by the type checker.
+    Bind {
+        name: String,
+        mutable: bool,
+        ty: Type,
+    },
+    /// An expression compared with `==`.
+    Expr(Expr),
+    Range {
+        lo: Expr,
+        hi: Expr,
+        inclusive: bool,
+    },
+    /// `.case(sub, ...)` or `Type.case(...)`.
+    EnumCase {
+        type_name: Option<String>,
+        case: String,
+        subpatterns: Vec<(Option<String>, Pattern)>,
+        /// Filled in by the type checker.
+        resolved: Option<(StructId, usize)>,
+    },
 }
 
 #[derive(Clone, Debug)]
@@ -256,7 +317,25 @@ pub struct StructDecl {
 }
 
 #[derive(Clone, Debug)]
+pub struct EnumCaseDecl {
+    pub name: String,
+    pub span: Span,
+    pub payload: Vec<(Option<String>, TypeRef)>,
+    pub raw: Option<Expr>,
+}
+
+#[derive(Clone, Debug)]
+pub struct EnumDecl {
+    pub name: String,
+    pub name_span: Span,
+    pub raw_type: Option<TypeRef>,
+    pub cases: Vec<EnumCaseDecl>,
+    pub methods: Vec<FuncDecl>,
+}
+
+#[derive(Clone, Debug)]
 pub enum Item {
+    Enum(EnumDecl),
     Func(FuncDecl),
     Struct(StructDecl),
     /// A top-level statement (Swift "script mode" / main.swift semantics).

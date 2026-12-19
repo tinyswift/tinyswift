@@ -95,7 +95,7 @@ fn main() -> ExitCode {
     if opts.cmd == "check" {
         return ExitCode::SUCCESS;
     }
-    let c_src = tinyswift::codegen_c::generate(&checked);
+    let c_src = tinyswift::codegen_c::generate(&checked, &tinyswift::module_name(&opts.input));
     if opts.cmd == "emit-c" {
         match &opts.output {
             Some(p) => {

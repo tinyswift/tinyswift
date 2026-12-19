@@ -39,15 +39,41 @@ pub struct FieldInfo {
     pub has_default: bool,
 }
 
+#[derive(Clone, Debug, PartialEq)]
+pub enum RawValue {
+    Int(i64),
+    Str(String),
+}
+
+#[derive(Clone, Debug)]
+pub struct CaseInfo {
+    pub name: String,
+    pub payload: Vec<(Option<String>, Type)>,
+    pub raw: Option<RawValue>,
+}
+
+/// A nominal type: a struct (with fields) or an enum (with cases).
 #[derive(Clone, Debug)]
 pub struct StructInfo {
     pub name: String,
+    pub is_enum: bool,
     pub fields: Vec<FieldInfo>,
+    pub cases: Vec<CaseInfo>,
+    pub raw_type: Option<Type>,
 }
 
 impl StructInfo {
     pub fn field(&self, name: &str) -> Option<(usize, &FieldInfo)> {
         self.fields.iter().enumerate().find(|(_, f)| f.name == name)
+    }
+
+    pub fn case(&self, name: &str) -> Option<(usize, &CaseInfo)> {
+        self.cases.iter().enumerate().find(|(_, c)| c.name == name)
+    }
+
+    /// Enums without associated values get `==` automatically.
+    pub fn is_simple_enum(&self) -> bool {
+        self.is_enum && self.cases.iter().all(|c| c.payload.is_empty())
     }
 }
 
@@ -80,16 +106,25 @@ pub fn check(mut program: Program) -> Result<Checked> {
         all_sigs: HashMap::new(),
     };
 
-    // Pass 1a: struct names.
+    // Pass 1a: nominal type names.
     for item in &program.items {
-        if let Item::Struct(s) = item {
-            if cx.struct_ids.contains_key(&s.name) || is_builtin(&s.name) || is_builtin_type(&s.name) {
-                return Err(Diagnostic::error(s.name_span, format!("invalid redeclaration of '{}'", s.name)));
-            }
-            let id = StructId(cx.structs.len() as u32);
-            cx.struct_ids.insert(s.name.clone(), id);
-            cx.structs.push(StructInfo { name: s.name.clone(), fields: Vec::new() });
+        let (name, span, is_enum) = match item {
+            Item::Struct(s) => (&s.name, s.name_span, false),
+            Item::Enum(e) => (&e.name, e.name_span, true),
+            _ => continue,
+        };
+        if cx.struct_ids.contains_key(name) || is_builtin(name) || is_builtin_type(name) {
+            return Err(Diagnostic::error(span, format!("invalid redeclaration of '{name}'")));
         }
+        let id = StructId(cx.structs.len() as u32);
+        cx.struct_ids.insert(name.clone(), id);
+        cx.structs.push(StructInfo {
+            name: name.clone(),
+            is_enum,
+            fields: Vec::new(),
+            cases: Vec::new(),
+            raw_type: None,
+        });
     }
     STRUCT_NAMES.with(|n| *n.borrow_mut() = cx.structs.iter().map(|s| s.name.clone()).collect());
 
@@ -117,6 +152,14 @@ pub fn check(mut program: Program) -> Result<Checked> {
         }
     }
 
+    // Pass 1b': enum cases and raw values.
+    for item in &mut program.items {
+        if let Item::Enum(e) = item {
+            let id = cx.struct_ids[&e.name];
+            cx.enum_cases(id, e)?;
+        }
+    }
+
     // Pass 1c: function and method signatures.
     for item in &mut program.items {
         match item {
@@ -139,9 +182,9 @@ pub fn check(mut program: Program) -> Result<Checked> {
                 cx.all_sigs.insert(sig.symbol.clone(), sig.clone());
                 cx.funcs.insert(key, sig);
             }
-            Item::Struct(s) => {
-                let id = cx.struct_ids[&s.name];
-                for m in &mut s.methods {
+            Item::Struct(StructDecl { name, methods, .. }) | Item::Enum(EnumDecl { name, methods, .. }) => {
+                let id = cx.struct_ids[&*name];
+                for m in methods {
                     let sig = cx.signature(m, Some((id, m.mutating)))?;
                     let key = (id, sig.name.clone(), sig.labels.clone());
                     if cx.methods.contains_key(&key) {
@@ -192,9 +235,9 @@ pub fn check(mut program: Program) -> Result<Checked> {
     for item in &mut program.items {
         match item {
             Item::Func(f) => cx.func_body(f, None)?,
-            Item::Struct(s) => {
-                let id = cx.struct_ids[&s.name];
-                for m in &mut s.methods {
+            Item::Struct(StructDecl { name, methods, .. }) | Item::Enum(EnumDecl { name, methods, .. }) => {
+                let id = cx.struct_ids[&*name];
+                for m in methods {
                     cx.func_body(m, Some((id, m.mutating)))?;
                 }
             }
@@ -248,7 +291,7 @@ impl Checker {
             "String" => Type::String,
             "Void" => Type::Void,
             other => match self.struct_ids.get(other) {
-                Some(id) => Type::Struct(*id),
+                Some(id) => self.nominal_type(*id),
                 None => return Err(Diagnostic::error(t.span, format!("cannot find type '{other}' in scope"))),
             },
         })
@@ -266,6 +309,70 @@ impl Checker {
         &self.structs[id.0 as usize]
     }
 
+    fn nominal_type(&self, id: StructId) -> Type {
+        if self.struct_info(id).is_enum { Type::Enum(id) } else { Type::Struct(id) }
+    }
+
+    fn enum_cases(&mut self, id: StructId, e: &EnumDecl) -> Result<()> {
+        let raw_type = match &e.raw_type {
+            None => None,
+            Some(t) => match self.resolve_type(t)? {
+                ty @ (Type::Int | Type::String) => Some(ty),
+                other => {
+                    return Err(Diagnostic::error(
+                        t.span,
+                        format!("'{other}' is not supported as a raw type; use 'Int' or 'String'"),
+                    ));
+                }
+            },
+        };
+        let mut cases: Vec<CaseInfo> = Vec::new();
+        let mut next_int = 0i64;
+        for c in &e.cases {
+            if cases.iter().any(|x| x.name == c.name) {
+                return Err(Diagnostic::error(c.span, format!("invalid redeclaration of '{}'", c.name)));
+            }
+            let mut payload = Vec::new();
+            for (label, t) in &c.payload {
+                payload.push((label.clone(), self.resolve_value_type(t)?));
+            }
+            if raw_type.is_some() && !payload.is_empty() {
+                return Err(Diagnostic::error(c.span, "enum with raw type cannot have cases with arguments"));
+            }
+            if raw_type.is_none() && c.raw.is_some() {
+                return Err(Diagnostic::error(
+                    c.span,
+                    "enum case cannot have a raw value if the enum does not have a raw type",
+                ));
+            }
+            let raw = match (raw_type, &c.raw) {
+                (None, _) => None,
+                (Some(Type::Int), None) => Some(RawValue::Int(next_int)),
+                (Some(Type::Int), Some(Expr { kind: ExprKind::Int(v), .. })) => Some(RawValue::Int(*v)),
+                (Some(Type::String), None) => Some(RawValue::Str(c.name.clone())),
+                (Some(Type::String), Some(Expr { kind: ExprKind::Str(parts), .. })) => match parts.as_slice() {
+                    [InterpPart::Lit(s)] => Some(RawValue::Str(s.clone())),
+                    _ => return Err(Diagnostic::error(c.span, "raw value for enum case must be a literal")),
+                },
+                _ => return Err(Diagnostic::error(c.span, "raw value for enum case must be a literal")),
+            };
+            if let Some(RawValue::Int(v)) = raw {
+                next_int = v.wrapping_add(1);
+            }
+            if raw.is_some() && cases.iter().any(|x| x.raw == raw) {
+                return Err(Diagnostic::error(c.span, "raw value for enum case is not unique"));
+            }
+            cases.push(CaseInfo { name: c.name.clone(), payload, raw });
+        }
+        if cases.is_empty() && raw_type.is_some() {
+            return Err(Diagnostic::error(e.name_span, "an enum with no cases cannot declare a raw type"));
+        }
+        let info = &mut self.structs[id.0 as usize];
+        info.cases = cases;
+        info.raw_type = raw_type;
+        Ok(())
+    }
+
     /// Topologically orders structs by containment, rejecting cycles.
     fn struct_order(&self, program: &Program) -> Result<Vec<StructId>> {
         fn visit(
@@ -278,17 +385,25 @@ impl Checker {
             match state[id.0 as usize] {
                 2 => return Ok(()),
                 1 => {
-                    let name = &cx.struct_info(id).name;
-                    return Err(Diagnostic::error(
-                        spans[id.0 as usize],
-                        format!("value type '{name}' cannot have a stored property that recursively contains it"),
-                    ));
+                    let info = cx.struct_info(id);
+                    let msg = if info.is_enum {
+                        format!(
+                            "recursive enum '{}' is not supported yet ('indirect' arrives with ARC in milestone 2)",
+                            info.name
+                        )
+                    } else {
+                        format!("value type '{}' cannot have a stored property that recursively contains it", info.name)
+                    };
+                    return Err(Diagnostic::error(spans[id.0 as usize], msg));
                 }
                 _ => {}
             }
             state[id.0 as usize] = 1;
-            for f in &cx.struct_info(id).fields {
-                if let Type::Struct(inner) = f.ty {
+            let info = cx.struct_info(id);
+            let contained =
+                info.fields.iter().map(|f| f.ty).chain(info.cases.iter().flat_map(|c| c.payload.iter().map(|p| p.1)));
+            for t in contained {
+                if let Type::Struct(inner) | Type::Enum(inner) = t {
                     visit(cx, inner, state, order, spans)?;
                 }
             }
@@ -301,7 +416,11 @@ impl Checker {
         let spans: Vec<Span> = program
             .items
             .iter()
-            .filter_map(|i| if let Item::Struct(s) = i { Some(s.name_span) } else { None })
+            .filter_map(|i| match i {
+                Item::Struct(s) => Some(s.name_span),
+                Item::Enum(e) => Some(e.name_span),
+                _ => None,
+            })
             .collect();
         for i in 0..self.structs.len() {
             visit(self, StructId(i as u32), &mut state, &mut order, &spans)?;
@@ -527,6 +646,7 @@ impl Checker {
                     }
                 }
             }
+            StmtKind::Switch { subject, cases } => self.switch(subject, cases, s.span)?,
             StmtKind::Break | StmtKind::Continue => {}
             StmtKind::Block(b) => self.block(b)?,
         }
@@ -646,7 +766,7 @@ impl Checker {
                 }
             },
             ExprKind::SelfRef => match self.self_ctx {
-                Some((id, _)) => Type::Struct(id),
+                Some((id, _)) => self.nominal_type(id),
                 None => {
                     return Err(Diagnostic::error(
                         e.span,
@@ -655,7 +775,26 @@ impl Checker {
                 }
             },
             ExprKind::Member(base, field, fspan) => {
+                // `EnumType.case`
+                if let Some(id) = self.type_name_expr(base) {
+                    let (field, fspan) = (field.clone(), *fspan);
+                    return self.enum_case_ref(e, id, &field, fspan);
+                }
                 let bt = self.expr(base, None)?;
+                if let Type::Enum(id) = bt {
+                    let info = self.struct_info(id);
+                    if field == "rawValue"
+                        && let Some(rt) = info.raw_type
+                    {
+                        let ExprKind::Member(base, ..) = std::mem::replace(&mut e.kind, ExprKind::SelfRef) else {
+                            unreachable!()
+                        };
+                        e.kind = ExprKind::RawValue(base);
+                        e.ty = rt;
+                        return Ok(rt);
+                    }
+                    return Err(Diagnostic::error(*fspan, format!("value of type '{bt}' has no member '{field}'")));
+                }
                 let Type::Struct(id) = bt else {
                     return Err(Diagnostic::error(*fspan, format!("value of type '{bt}' has no member '{field}'")));
                 };
@@ -670,6 +809,18 @@ impl Checker {
                     }
                 }
             }
+            ExprKind::ImplicitMember(name, nspan) => {
+                let (name, nspan) = (name.clone(), *nspan);
+                let Some(Type::Enum(id)) = expected else {
+                    return Err(Diagnostic::error(
+                        nspan,
+                        format!("cannot infer contextual base in reference to member '{name}'"),
+                    ));
+                };
+                return self.enum_case_ref(e, id, &name, nspan);
+            }
+            ExprKind::EnumLit(id, _) => Type::Enum(*id),
+            ExprKind::RawValue(_) => e.ty,
             ExprKind::Paren(inner) => self.expr(inner, expected)?,
             ExprKind::Unary(op, inner) => {
                 let op = *op;
@@ -693,8 +844,15 @@ impl Checker {
                     BinOp::And | BinOp::Or => Some(Type::Bool),
                     _ => None,
                 };
-                let mut lt = self.expr(l, hint)?;
-                let mut rt = self.expr(r, hint)?;
+                // An implicit member (`.north`) takes its type from the other side.
+                let (mut lt, mut rt) = if is_implicit_member(l) {
+                    let rt = self.expr(r, hint)?;
+                    (self.expr(l, Some(rt))?, rt)
+                } else {
+                    let lt = self.expr(l, hint)?;
+                    let rhint = if is_implicit_member(r) { Some(lt) } else { hint };
+                    (lt, self.expr(r, rhint)?)
+                };
                 // Integer literals adapt to a Double on the other side.
                 if lt == Type::Int && rt == Type::Double && is_int_literal_expr(l) {
                     lt = self.expr(l, Some(Type::Double))?;
@@ -717,7 +875,7 @@ impl Checker {
                 let ok = match op {
                     BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div => matches!(lt, Type::Int | Type::Double),
                     BinOp::Rem => lt == Type::Int,
-                    BinOp::Eq | BinOp::Ne => matches!(lt, Type::Int | Type::Double | Type::Bool | Type::String),
+                    BinOp::Eq | BinOp::Ne => self.is_equatable(lt),
                     BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => {
                         matches!(lt, Type::Int | Type::Double | Type::String)
                     }
@@ -733,7 +891,7 @@ impl Checker {
                             "'%' is unavailable for Double; use truncatingRemainder(dividingBy:) (not yet supported)",
                         );
                     }
-                    if matches!(lt, Type::Struct(_)) && matches!(op, BinOp::Eq | BinOp::Ne) {
+                    if matches!(lt, Type::Struct(_) | Type::Enum(_)) && matches!(op, BinOp::Eq | BinOp::Ne) {
                         d = d.with_note("Equatable conformance arrives with protocols in milestone 3");
                     }
                     return Err(d);
@@ -755,9 +913,23 @@ impl Checker {
         let labels: Vec<Option<String>> = args.iter().map(|a| a.label.clone()).collect();
 
         let (name, name_span) = match callee {
+            Callee::ImplicitMember(name, nspan) => {
+                let Some(Type::Enum(id)) = expected else {
+                    return Err(Diagnostic::error(
+                        *nspan,
+                        format!("cannot infer contextual base in reference to member '{name}'"),
+                    ));
+                };
+                let (name, nspan) = (name.clone(), *nspan);
+                return self.enum_case_call(e, id, &name, nspan);
+            }
             Callee::Method(recv, name, name_span) => {
+                if let Some(id) = self.type_name_expr(recv) {
+                    let (name, nspan) = (name.clone(), *name_span);
+                    return self.enum_case_call(e, id, &name, nspan);
+                }
                 let rt = self.expr(recv, None)?;
-                let Type::Struct(id) = rt else {
+                let (Type::Struct(id) | Type::Enum(id)) = rt else {
                     return Err(Diagnostic::error(*name_span, format!("value of type '{rt}' has no member '{name}'")));
                 };
                 let key = (id, name.clone(), labels.clone());
@@ -790,7 +962,7 @@ impl Checker {
             }
             self.check_args(args, &sig)?;
             let mut recv = Expr::new(ExprKind::SelfRef, name_span);
-            recv.ty = Type::Struct(id);
+            recv.ty = self.nominal_type(id);
             *callee = Callee::Method(Box::new(recv), name, name_span);
             *target = CallTarget::Method { symbol: sig.symbol.clone(), mutating };
             e.ty = sig.ret;
@@ -800,6 +972,13 @@ impl Checker {
         // Memberwise initializer.
         if let Some(&id) = self.struct_ids.get(&name) {
             let info = self.struct_info(id).clone();
+            if info.is_enum {
+                return Err(Diagnostic::error(
+                    name_span,
+                    format!("'{name}' cannot be constructed because it has no accessible initializers"),
+                )
+                .with_note(format!("create a value with a case, like '{name}.someCase'")));
+            }
             let mut mapping = Vec::new();
             let mut next = 0;
             for f in &info.fields {
@@ -875,6 +1054,246 @@ impl Checker {
         *target = CallTarget::Func(sig.symbol.clone());
         e.ty = sig.ret;
         Ok(sig.ret)
+    }
+
+    /// If `e` names a nominal type (and no variable shadows it), its id.
+    fn type_name_expr(&self, e: &Expr) -> Option<StructId> {
+        let ExprKind::Name(n) = &e.kind else { return None };
+        if self.lookup(n).is_some() {
+            return None;
+        }
+        self.struct_ids.get(n).copied()
+    }
+
+    fn is_equatable(&self, t: Type) -> bool {
+        match t {
+            Type::Int | Type::Double | Type::Bool | Type::String => true,
+            Type::Enum(id) => self.struct_info(id).is_simple_enum(),
+            _ => false,
+        }
+    }
+
+    fn lookup_case(&self, id: StructId, name: &str, span: Span) -> Result<(usize, CaseInfo)> {
+        let info = self.struct_info(id);
+        if !info.is_enum {
+            return Err(Diagnostic::error(span, format!("type '{}' has no member '{name}'", info.name)));
+        }
+        match info.case(name) {
+            Some((i, c)) => Ok((i, c.clone())),
+            None => Err(Diagnostic::error(span, format!("type '{}' has no member '{name}'", info.name))),
+        }
+    }
+
+    /// `.case` / `Enum.case` without arguments.
+    fn enum_case_ref(&mut self, e: &mut Expr, id: StructId, name: &str, span: Span) -> Result<Type> {
+        let (idx, case) = self.lookup_case(id, name, span)?;
+        if !case.payload.is_empty() {
+            return Err(Diagnostic::error(
+                span,
+                format!("enum case '{name}' has associated values; construct it with '.{name}(...)'"),
+            ));
+        }
+        e.kind = ExprKind::EnumLit(id, idx);
+        e.ty = Type::Enum(id);
+        Ok(e.ty)
+    }
+
+    /// `.case(args)` / `Enum.case(args)`.
+    fn enum_case_call(&mut self, e: &mut Expr, id: StructId, name: &str, span: Span) -> Result<Type> {
+        let (idx, case) = self.lookup_case(id, name, span)?;
+        let ExprKind::Call { args, target, .. } = &mut e.kind else { unreachable!() };
+        let want: Vec<Option<String>> = case.payload.iter().map(|p| p.0.clone()).collect();
+        let have: Vec<Option<String>> = args.iter().map(|a| a.label.clone()).collect();
+        if case.payload.is_empty() {
+            return Err(Diagnostic::error(span, format!("enum case '{name}' has no associated values")));
+        }
+        if want != have {
+            return Err(Diagnostic::error(
+                e.span,
+                format!(
+                    "enum case '{name}' expects arguments '({})', got '({})'",
+                    labels_str(&want),
+                    labels_str(&have)
+                ),
+            ));
+        }
+        for (a, (_, t)) in args.iter_mut().zip(&case.payload) {
+            let got = self.expr(&mut a.value, Some(*t))?;
+            if got != *t {
+                return Err(mismatch(a.value.span, got, *t));
+            }
+            if got == Type::String && is_interpolated(&a.value) {
+                return Err(interp_unsupported(a.value.span));
+            }
+        }
+        *target = CallTarget::EnumCase(id, idx);
+        e.ty = Type::Enum(id);
+        Ok(e.ty)
+    }
+
+    fn switch(&mut self, subject: &mut Expr, cases: &mut [SwitchCase], span: Span) -> Result<()> {
+        let st = self.expr(subject, None)?;
+        if st == Type::Void {
+            return Err(Diagnostic::error(subject.span, "cannot switch over a value of type 'Void'"));
+        }
+        let mut seen_default = false;
+        let mut covered: Vec<bool> = match st {
+            Type::Enum(id) => vec![false; self.struct_info(id).cases.len()],
+            Type::Bool => vec![false; 2],
+            _ => Vec::new(),
+        };
+        let mut exhaustive = false;
+        for case in cases.iter_mut() {
+            if seen_default {
+                return Err(Diagnostic::error(
+                    case.span,
+                    "additional 'case' blocks cannot appear after the 'default' block of a 'switch'",
+                ));
+            }
+            self.scopes.push(HashMap::new());
+            let r = (|| -> Result<()> {
+                for p in case.patterns.iter_mut() {
+                    self.pattern(p, st)?;
+                }
+                if case.patterns.len() > 1 && case.patterns.iter().any(pattern_binds) {
+                    return Err(Diagnostic::error(
+                        case.span,
+                        "a case with several patterns cannot bind variables yet; split it into separate cases",
+                    ));
+                }
+                if let Some(g) = &mut case.guard {
+                    self.cond(g)?;
+                }
+                self.block_in_current_scope(&mut case.body)
+            })();
+            self.scopes.pop();
+            r?;
+            if case.patterns.is_empty() {
+                seen_default = true;
+                exhaustive = true;
+                continue;
+            }
+            if case.guard.is_some() {
+                continue;
+            }
+            for p in &case.patterns {
+                if irrefutable(p) {
+                    exhaustive = true;
+                }
+                match &p.kind {
+                    PatternKind::EnumCase { resolved: Some((_, idx)), subpatterns, .. }
+                        if subpatterns.iter().all(|(_, sp)| irrefutable(sp)) =>
+                    {
+                        covered[*idx] = true;
+                    }
+                    PatternKind::Expr(Expr { kind: ExprKind::EnumLit(_, idx), .. }) => covered[*idx] = true,
+                    PatternKind::Expr(Expr { kind: ExprKind::Bool(b), .. }) => covered[*b as usize] = true,
+                    _ => {}
+                }
+            }
+        }
+        if !exhaustive && (covered.is_empty() || covered.iter().any(|c| !c)) {
+            let mut d = Diagnostic::error(span, "switch must be exhaustive");
+            match st {
+                Type::Enum(id) => {
+                    for (i, c) in covered.iter().enumerate() {
+                        if !c {
+                            let name = &self.struct_info(id).cases[i].name;
+                            d = d.with_note(format!("add missing case: '.{name}'"));
+                        }
+                    }
+                }
+                Type::Bool => {
+                    for (i, c) in covered.iter().enumerate() {
+                        if !c {
+                            d = d.with_note(format!("add missing case: '{}'", i == 1));
+                        }
+                    }
+                }
+                _ => d = d.with_note("add a default clause"),
+            }
+            return Err(d);
+        }
+        Ok(())
+    }
+
+    fn pattern(&mut self, p: &mut Pattern, ty: Type) -> Result<()> {
+        match &mut p.kind {
+            PatternKind::Wildcard => {}
+            PatternKind::Bind { name, mutable, ty: bty } => {
+                *bty = ty;
+                *name = self.declare(name, p.span, ty, *mutable)?;
+            }
+            PatternKind::Expr(e) => {
+                let t = self.expr(e, Some(ty))?;
+                if t != ty {
+                    return Err(Diagnostic::error(
+                        e.span,
+                        format!("expression pattern of type '{t}' cannot match values of type '{ty}'"),
+                    ));
+                }
+                if !self.is_equatable(t) || is_interpolated(e) {
+                    return Err(Diagnostic::error(
+                        e.span,
+                        format!("cannot match values of type '{t}' with an expression pattern"),
+                    ));
+                }
+            }
+            PatternKind::Range { lo, hi, .. } => {
+                if !matches!(ty, Type::Int | Type::Double) {
+                    return Err(Diagnostic::error(
+                        p.span,
+                        format!("range patterns cannot match values of type '{ty}'"),
+                    ));
+                }
+                for b in [lo, hi] {
+                    let t = self.expr(b, Some(ty))?;
+                    if t != ty {
+                        return Err(mismatch(b.span, t, ty));
+                    }
+                }
+            }
+            PatternKind::EnumCase { type_name, case, subpatterns, resolved } => {
+                let Type::Enum(id) = ty else {
+                    return Err(Diagnostic::error(
+                        p.span,
+                        format!("enum case pattern cannot match values of non-enum type '{ty}'"),
+                    ));
+                };
+                if let Some(tn) = type_name
+                    && self.struct_ids.get(tn.as_str()) != Some(&id)
+                {
+                    return Err(Diagnostic::error(
+                        p.span,
+                        format!("pattern of type '{tn}' cannot match values of type '{ty}'"),
+                    ));
+                }
+                let (idx, info) = self.lookup_case(id, case, p.span)?;
+                if !subpatterns.is_empty() {
+                    if subpatterns.len() != info.payload.len() {
+                        return Err(Diagnostic::error(
+                            p.span,
+                            format!(
+                                "enum case '{case}' has {} associated value(s), but the pattern has {}",
+                                info.payload.len(),
+                                subpatterns.len()
+                            ),
+                        ));
+                    }
+                    for ((label, sp), (want, t)) in subpatterns.iter_mut().zip(&info.payload) {
+                        if label.is_some() && label != want {
+                            return Err(Diagnostic::error(
+                                sp.span,
+                                format!("pattern label '{}:' does not match case label", label.as_deref().unwrap()),
+                            ));
+                        }
+                        self.pattern(sp, *t)?;
+                    }
+                }
+                *resolved = Some((id, idx));
+            }
+        }
+        Ok(())
     }
 
     fn no_method(
@@ -1056,6 +1475,26 @@ fn is_int_literal_expr(e: &Expr) -> bool {
     }
 }
 
+fn is_implicit_member(e: &Expr) -> bool {
+    match &e.kind {
+        ExprKind::ImplicitMember(..) | ExprKind::Call { callee: Callee::ImplicitMember(..), .. } => true,
+        ExprKind::Paren(i) => is_implicit_member(i),
+        _ => false,
+    }
+}
+
+fn irrefutable(p: &Pattern) -> bool {
+    matches!(p.kind, PatternKind::Wildcard | PatternKind::Bind { .. })
+}
+
+fn pattern_binds(p: &Pattern) -> bool {
+    match &p.kind {
+        PatternKind::Bind { .. } => true,
+        PatternKind::EnumCase { subpatterns, .. } => subpatterns.iter().any(|(_, sp)| pattern_binds(sp)),
+        _ => false,
+    }
+}
+
 fn is_fatal_call(e: &Expr) -> bool {
     matches!(&e.kind, ExprKind::Call { target: CallTarget::Builtin(n), .. } if n == "fatalError")
 }
@@ -1071,6 +1510,7 @@ fn stmt_returns(s: &Stmt) -> bool {
         StmtKind::Expr(e) => is_fatal_call(e),
         StmtKind::If { then, els: Some(els), .. } => block_returns(then) && block_returns(els),
         StmtKind::Block(b) => block_returns(b),
+        StmtKind::Switch { cases, .. } => cases.iter().all(|c| block_returns(&c.body)),
         StmtKind::While { cond: Expr { kind: ExprKind::Bool(true), .. }, body } => !contains_break(body),
         _ => false,
     }
@@ -1091,6 +1531,7 @@ fn contains_break(b: &Block) -> bool {
         StmtKind::Break => true,
         StmtKind::If { then, els, .. } => contains_break(then) || els.as_ref().is_some_and(contains_break),
         StmtKind::Guard { els, .. } => contains_break(els),
+        // `break` inside a switch targets the switch.
         StmtKind::Block(b) => contains_break(b),
         // `break` inside a nested loop targets that loop.
         _ => false,

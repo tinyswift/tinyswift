@@ -17,6 +17,18 @@ pub fn check(src: &str) -> Result<sema::Checked, Diagnostic> {
 }
 
 /// Compiles Swift source to a self-contained C translation unit.
-pub fn compile_to_c(src: &str) -> Result<String, Diagnostic> {
-    Ok(codegen_c::generate(&check(src)?))
+/// `module` is the Swift module name (Swift uses the file name in script
+/// mode, or `main`).
+pub fn compile_to_c(src: &str, module: &str) -> Result<String, Diagnostic> {
+    Ok(codegen_c::generate(&check(src)?, module))
+}
+
+/// The module name Swift derives from a source file name.
+pub fn module_name(path: &std::path::Path) -> String {
+    let stem = path.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
+    let mut m: String = stem.chars().map(|c| if c.is_alphanumeric() || c == '_' { c } else { '_' }).collect();
+    if m.is_empty() || m.starts_with(|c: char| c.is_ascii_digit()) {
+        m.insert(0, '_');
+    }
+    m
 }

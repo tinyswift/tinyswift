@@ -81,9 +81,12 @@ Status: ✅ done · 🚧 in progress · ⏳ planned
   initializers, methods, `mutating` methods, implicit `self`, value
   semantics, Swift-style printing (`Point(x: 1.0, y: 2.0)`).
 * ✅ `guard ... else`, `repeat ... while`.
+* ✅ `enum` with `Int`/`String` raw values (`rawValue`) and associated
+  values; `switch` with exhaustiveness checking, enum case patterns,
+  `let`/`var` bindings, value and range patterns, multiple patterns per
+  case, `where` clauses, `default`; implicit member expressions (`.north`);
+  methods on enums; automatic `==` for enums without associated values.
 * Computed properties, custom `init`, `static` members.
-* `enum` with raw values and associated values; `switch` with exhaustive
-  pattern matching, `case let`, `where` clauses, `default`.
 * Tuples, `typealias`.
 * Optionals: `T?`, `nil`, `if let`, `guard let`, `??`, optional chaining.
 * Labeled statements.

@@ -8,14 +8,20 @@ use crate::ast::*;
 use crate::sema::{Checked, FuncSig};
 use std::fmt::Write;
 
-pub fn generate(checked: &Checked) -> String {
-    let mut g = Gen { out: String::new(), indent: 0, tmp: 0, checked, in_mutating: false };
+/// Generates C for a checked program. `module` is the Swift module name,
+/// which Swift shows when printing nested values (`main.Point(x: 1)`).
+pub fn generate(checked: &Checked, module: &str) -> String {
+    let mut g = Gen { out: String::new(), indent: 0, tmp: 0, checked, in_mutating: false, breaks: Vec::new() };
     g.out.push_str(RUNTIME);
 
-    // Struct definitions, innermost first, each with a print function.
+    // Type definitions, innermost first, each with a print function.
     for id in &checked.struct_order {
         let info = &checked.structs[id.0 as usize];
         let name = struct_c_name(*id);
+        if info.is_enum {
+            g.enum_def(*id, module);
+            continue;
+        }
         writeln!(g.out, "typedef struct {name} {{").unwrap();
         for f in &info.fields {
             writeln!(g.out, "    {} {};", c_type(f.ty), field(&f.name)).unwrap();
@@ -24,12 +30,13 @@ pub fn generate(checked: &Checked) -> String {
             g.out.push_str("    char _empty;\n");
         }
         writeln!(g.out, "}} {name};\n").unwrap();
-        writeln!(g.out, "static void ts_print_{name}({name} v) {{").unwrap();
+        writeln!(g.out, "static void ts_print_{name}({name} v, bool qualified) {{").unwrap();
+        writeln!(g.out, "    if (qualified) ts_print_str({});", c_string(&format!("{module}."))).unwrap();
         writeln!(g.out, "    ts_print_str({});", c_string(&format!("{}(", info.name))).unwrap();
         for (i, f) in info.fields.iter().enumerate() {
             let sep = if i == 0 { "" } else { ", " };
             writeln!(g.out, "    ts_print_str({});", c_string(&format!("{sep}{}: ", f.name))).unwrap();
-            writeln!(g.out, "    {}(v.{});", print_fn(f.ty, true), field(&f.name)).unwrap();
+            writeln!(g.out, "    {};", print_call(f.ty, true, &format!("v.{}", field(&f.name)))).unwrap();
         }
         g.out.push_str("    ts_print_str(\")\");\n}\n\n");
     }
@@ -48,6 +55,7 @@ pub fn generate(checked: &Checked) -> String {
         .flat_map(|item| match item {
             Item::Func(f) => vec![f],
             Item::Struct(s) => s.methods.iter().collect(),
+            Item::Enum(e) => e.methods.iter().collect(),
             Item::Stmt(_) => vec![],
         })
         .collect();
@@ -98,21 +106,22 @@ fn c_type(t: Type) -> String {
         Type::Bool => "bool".into(),
         Type::String => "const char *".into(),
         Type::Void => "void".into(),
-        Type::Struct(id) => struct_c_name(id),
+        Type::Struct(id) | Type::Enum(id) => struct_c_name(id),
         Type::Unknown => unreachable!("unchecked type reached the backend"),
     }
 }
 
-/// The runtime function that prints a value of type `t`. Strings nested in
-/// other values are printed quoted, like Swift's `debugDescription`.
-fn print_fn(t: Type, nested: bool) -> String {
+/// A C call that prints `v` of type `t`. Values nested inside other values
+/// print like Swift's `debugDescription`: strings quoted, and user types
+/// qualified with the module name.
+fn print_call(t: Type, nested: bool, v: &str) -> String {
     match t {
-        Type::Int => "ts_print_int".into(),
-        Type::Double => "ts_print_double".into(),
-        Type::Bool => "ts_print_bool".into(),
-        Type::String if nested => "ts_print_quoted".into(),
-        Type::String => "ts_print_str".into(),
-        Type::Struct(id) => format!("ts_print_{}", struct_c_name(id)),
+        Type::Int => format!("ts_print_int({v})"),
+        Type::Double => format!("ts_print_double({v})"),
+        Type::Bool => format!("ts_print_bool({v})"),
+        Type::String if nested => format!("ts_print_quoted({v})"),
+        Type::String => format!("ts_print_str({v})"),
+        Type::Struct(id) | Type::Enum(id) => format!("ts_print_{}({v}, {nested})", struct_c_name(id)),
         Type::Void | Type::Unknown => unreachable!(),
     }
 }
@@ -136,6 +145,10 @@ fn var(name: &str) -> String {
 
 fn field(name: &str) -> String {
     mangle("m_", name)
+}
+
+fn case_field(name: &str) -> String {
+    mangle("c_", name)
 }
 
 fn func(symbol: &str) -> String {
@@ -175,6 +188,8 @@ struct Gen<'a> {
     checked: &'a Checked,
     /// Inside a `mutating` method, `self` is a pointer.
     in_mutating: bool,
+    /// Innermost-last: `None` for a loop, `Some(label)` for a switch.
+    breaks: Vec<Option<String>>,
 }
 
 impl<'a> Gen<'a> {
@@ -223,6 +238,12 @@ impl<'a> Gen<'a> {
         } else {
             self.stmt(s);
         }
+    }
+
+    fn loop_body(&mut self, b: &Block) {
+        self.breaks.push(None);
+        self.block(b);
+        self.breaks.pop();
     }
 
     fn block(&mut self, b: &Block) {
@@ -285,18 +306,18 @@ impl<'a> Gen<'a> {
                 let c = self.expr(cond);
                 self.line(&format!("if (!({c})) break;"));
                 self.indent -= 1;
-                self.block(body);
+                self.loop_body(body);
                 self.line("}");
             }
             StmtKind::While { cond, body } => {
                 let c = self.expr(cond);
                 self.line(&format!("while ({c}) {{"));
-                self.block(body);
+                self.loop_body(body);
                 self.line("}");
             }
             StmtKind::RepeatWhile { body, cond } => {
                 self.line("do {");
-                self.block(body);
+                self.loop_body(body);
                 let (pre, c) = self.capture(|g| g.expr(cond));
                 if pre.is_empty() {
                     self.line(&format!("}} while ({c});"));
@@ -328,7 +349,7 @@ impl<'a> Gen<'a> {
                     self.line(&format!("const int64_t {} = {i};", var(v)));
                     self.indent -= 1;
                 }
-                self.block(body);
+                self.loop_body(body);
                 self.line("}");
                 self.indent -= 1;
                 self.line("}");
@@ -340,7 +361,11 @@ impl<'a> Gen<'a> {
                 }
                 None => self.line("return;"),
             },
-            StmtKind::Break => self.line("break;"),
+            StmtKind::Break => match self.breaks.last().cloned().flatten() {
+                Some(label) => self.line(&format!("goto {label};")),
+                None => self.line("break;"),
+            },
+            StmtKind::Switch { subject, cases } => self.switch(subject, cases),
             StmtKind::Continue => self.line("continue;"),
             StmtKind::Block(b) => {
                 self.line("{");
@@ -384,8 +409,8 @@ impl<'a> Gen<'a> {
             return self.print_value(inner);
         }
         let v = self.expr(e);
-        let f = print_fn(e.ty, false);
-        self.line(&format!("{f}({v});"));
+        let call = print_call(e.ty, false, &v);
+        self.line(&format!("{call};"));
     }
 
     /// Returns a C expression. Calls are hoisted into temporaries where
@@ -420,6 +445,13 @@ impl<'a> Gen<'a> {
                 } else {
                     "v_self".into()
                 }
+            }
+            ExprKind::ImplicitMember(..) => unreachable!("implicit member reached the backend"),
+            ExprKind::EnumLit(id, idx) => format!("(({}){{ .tag = {idx} }})", struct_c_name(*id)),
+            ExprKind::RawValue(base) => {
+                let Type::Enum(id) = base.ty else { unreachable!() };
+                let b = self.expr(base);
+                format!("ts_raw_{}({b})", struct_c_name(id))
             }
             ExprKind::Member(base, name, _) => {
                 let b = self.expr(base);
@@ -497,6 +529,16 @@ impl<'a> Gen<'a> {
                 let body = if inits.is_empty() { "0".to_string() } else { inits.join(", ") };
                 format!("(({}){{ {body} }})", struct_c_name(*id))
             }
+            CallTarget::EnumCase(id, idx) => {
+                let vals = self.args(args);
+                let case = &self.checked.structs[id.0 as usize].cases[*idx];
+                format!(
+                    "(({}){{ .tag = {idx}, .u.{} = {{ {} }} }})",
+                    struct_c_name(*id),
+                    case_field(&case.name),
+                    vals.join(", ")
+                )
+            }
             CallTarget::Method { symbol, mutating } => {
                 let Callee::Method(recv, _, _) = callee else { unreachable!() };
                 let r = self.expr(recv);
@@ -513,6 +555,158 @@ impl<'a> Gen<'a> {
             }
         };
         if e.ty == Type::Void { s } else { self.hoist(e.ty, s) }
+    }
+
+    fn enum_def(&mut self, id: StructId, module: &str) {
+        let info = &self.checked.structs[id.0 as usize];
+        let name = struct_c_name(id);
+        let mut out = String::new();
+        writeln!(out, "typedef struct {name} {{\n    int64_t tag;").unwrap();
+        if info.cases.iter().any(|c| !c.payload.is_empty()) {
+            out.push_str("    union {\n");
+            for c in info.cases.iter().filter(|c| !c.payload.is_empty()) {
+                out.push_str("        struct {");
+                for (i, (_, t)) in c.payload.iter().enumerate() {
+                    write!(out, " {} p{i};", c_type(*t)).unwrap();
+                }
+                writeln!(out, " }} {};", case_field(&c.name)).unwrap();
+            }
+            out.push_str("    } u;\n");
+        }
+        writeln!(out, "}} {name};\n").unwrap();
+        writeln!(out, "static void ts_print_{name}({name} v, bool qualified) {{").unwrap();
+        writeln!(out, "    if (qualified) ts_print_str({});", c_string(&format!("{module}.{}.", info.name))).unwrap();
+        out.push_str("    switch (v.tag) {\n");
+        for (i, c) in info.cases.iter().enumerate() {
+            writeln!(out, "    case {i}:").unwrap();
+            writeln!(out, "        ts_print_str({});", c_string(&c.name)).unwrap();
+            if !c.payload.is_empty() {
+                out.push_str("        ts_print_str(\"(\");\n");
+                for (k, (label, t)) in c.payload.iter().enumerate() {
+                    let mut prefix = if k == 0 { String::new() } else { ", ".into() };
+                    if let Some(l) = label {
+                        prefix.push_str(&format!("{l}: "));
+                    }
+                    if !prefix.is_empty() {
+                        writeln!(out, "        ts_print_str({});", c_string(&prefix)).unwrap();
+                    }
+                    let access = format!("v.u.{}.p{k}", case_field(&c.name));
+                    writeln!(out, "        {};", print_call(*t, true, &access)).unwrap();
+                }
+                out.push_str("        ts_print_str(\")\");\n");
+            }
+            out.push_str("        break;\n");
+        }
+        out.push_str("    }\n}\n\n");
+        if let Some(rt) = info.raw_type {
+            let vals: Vec<String> = info
+                .cases
+                .iter()
+                .map(|c| match c.raw.as_ref().unwrap() {
+                    crate::sema::RawValue::Int(v) => format!("INT64_C({v})"),
+                    crate::sema::RawValue::Str(s) => c_string(s),
+                })
+                .collect();
+            writeln!(
+                out,
+                "static inline {} ts_raw_{name}({name} v) {{\n    static const {} table[] = {{ {} }};\n    return table[v.tag];\n}}\n",
+                c_type(rt),
+                c_type(rt),
+                vals.join(", ")
+            )
+            .unwrap();
+        }
+        self.out.push_str(&out);
+    }
+
+    fn switch(&mut self, subject: &Expr, cases: &[SwitchCase]) {
+        let sv = self.expr(subject);
+        let sw = self.fresh();
+        let end = format!("{sw}_end");
+        self.line("{");
+        self.indent += 1;
+        self.line(&format!("const {} {sw} = {sv};", c_type(subject.ty)));
+        let mut has_default = false;
+        for case in cases {
+            if case.patterns.is_empty() {
+                has_default = true;
+                self.line("{");
+            } else {
+                let conds: Vec<String> = case.patterns.iter().map(|p| self.pattern_cond(p, &sw, subject.ty)).collect();
+                self.line(&format!("if ({}) {{", conds.join(" || ")));
+            }
+            self.indent += 1;
+            if let [p] = case.patterns.as_slice() {
+                let mut binds = Vec::new();
+                pattern_binds(p, &sw, self.checked, &mut binds);
+                for (name, ty, mutable, access) in binds {
+                    let konst = if mutable { "" } else { "const " };
+                    self.line(&format!("{konst}{} {} = {access};", c_type(ty), var(&name)));
+                }
+            }
+            let guarded = if let Some(g) = &case.guard {
+                let c = self.expr(g);
+                self.line(&format!("if ({c}) {{"));
+                self.indent += 1;
+                true
+            } else {
+                false
+            };
+            self.breaks.push(Some(end.clone()));
+            for s in &case.body.stmts {
+                self.stmt(s);
+            }
+            self.breaks.pop();
+            self.line(&format!("goto {end};"));
+            if guarded {
+                self.indent -= 1;
+                self.line("}");
+            }
+            self.indent -= 1;
+            self.line("}");
+        }
+        if !has_default {
+            self.line("ts_fatal(\"unreachable: switch is exhaustive\");");
+        }
+        self.indent -= 1;
+        self.line(&format!("{end}:;"));
+        self.line("}");
+    }
+
+    /// A C condition testing whether `acc` (of type `ty`) matches `p`.
+    fn pattern_cond(&mut self, p: &Pattern, acc: &str, ty: Type) -> String {
+        match &p.kind {
+            PatternKind::Wildcard | PatternKind::Bind { .. } => "1".into(),
+            PatternKind::Expr(e) => {
+                let (pre, v) = self.capture(|g| g.expr(e));
+                let v = if pre.is_empty() {
+                    v
+                } else {
+                    format!("({{ {} {v}; }})", pre.lines().map(str::trim).collect::<Vec<_>>().join(" "))
+                };
+                binary_c(BinOp::Eq, ty, acc, &v)
+            }
+            PatternKind::Range { lo, hi, inclusive } => {
+                let l = self.expr(lo);
+                let h = self.expr(hi);
+                let op = if *inclusive { "<=" } else { "<" };
+                format!("({acc} >= {l} && {acc} {op} {h})")
+            }
+            PatternKind::EnumCase { subpatterns, resolved: Some((id, idx)), .. } => {
+                let case = &self.checked.structs[id.0 as usize].cases[*idx];
+                let mut conds = vec![format!("{acc}.tag == {idx}")];
+                let cf = case_field(&case.name);
+                let payload = case.payload.clone();
+                for (k, (_, sp)) in subpatterns.iter().enumerate() {
+                    let c = self.pattern_cond(sp, &format!("{acc}.u.{cf}.p{k}"), payload[k].1);
+                    if c != "1" {
+                        conds.push(c);
+                    }
+                }
+                format!("({})", conds.join(" && "))
+            }
+            PatternKind::EnumCase { resolved: None, .. } => unreachable!(),
+        }
     }
 
     fn struct_defaults(&self, id: StructId) -> Vec<Option<&'a Expr>> {
@@ -554,6 +748,20 @@ impl<'a> Gen<'a> {
     }
 }
 
+/// Collects `(name, type, mutable, access path)` for each variable a pattern binds.
+fn pattern_binds(p: &Pattern, acc: &str, checked: &Checked, out: &mut Vec<(String, Type, bool, String)>) {
+    match &p.kind {
+        PatternKind::Bind { name, mutable, ty } => out.push((name.clone(), *ty, *mutable, acc.to_string())),
+        PatternKind::EnumCase { subpatterns, resolved: Some((id, idx)), .. } => {
+            let case = &checked.structs[id.0 as usize].cases[*idx];
+            for (k, (_, sp)) in subpatterns.iter().enumerate() {
+                pattern_binds(sp, &format!("{acc}.u.{}.p{k}", case_field(&case.name)), checked, out);
+            }
+        }
+        _ => {}
+    }
+}
+
 fn contains_call_any(args: &[Arg]) -> bool {
     args.iter().any(|a| contains_call(&a.value))
 }
@@ -574,6 +782,8 @@ fn binary_c(op: BinOp, operand_ty: Type, l: &str, r: &str) -> String {
         (BinOp::Mul, Type::Int) => format!("ts_mul({l}, {r})"),
         (BinOp::Div, Type::Int) => format!("ts_div({l}, {r})"),
         (BinOp::Rem, Type::Int) => format!("ts_rem({l}, {r})"),
+        (BinOp::Eq, Type::Enum(_)) => format!("(({l}).tag == ({r}).tag)"),
+        (BinOp::Ne, Type::Enum(_)) => format!("(({l}).tag != ({r}).tag)"),
         (BinOp::Eq, Type::String) => format!("(strcmp({l}, {r}) == 0)"),
         (BinOp::Ne, Type::String) => format!("(strcmp({l}, {r}) != 0)"),
         (BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge, Type::String) => {
