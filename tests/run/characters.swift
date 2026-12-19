@@ -12,7 +12,9 @@ var chars = Array("abc")
 chars.append("d")
 print(chars, String(chars))
 print(String(word.reversed()))
-print(word.first ?? "?", word.last ?? "?", "".first == nil)
+let firstCh: Character = word.first ?? "?"
+let lastCh: Character = word.last ?? "?"
+print(firstCh, lastCh, "".first == nil)
 print(word.contains("ll"), word.contains("z"))
 let csv = "a,b,,c"
 print(csv.split(separator: ","))
