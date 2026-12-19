@@ -248,7 +248,7 @@ pub fn check(mut program: Program) -> Result<Checked> {
                 cx.convert(&mut st.init, want)?;
                 t = want;
             }
-            if matches!(t, Type::Void | Type::Nil) || is_interpolated(&st.init) {
+            if matches!(t, Type::Void | Type::Nil) {
                 return Err(Diagnostic::error(st.init.span, "invalid initial value for a static property"));
             }
             let unique = format!("{}.{}", cx.struct_info(id).name, st.name);
@@ -272,7 +272,7 @@ pub fn check(mut program: Program) -> Result<Checked> {
                         cx.convert(d, want)?;
                         t = want;
                     }
-                    if t == Type::Void || is_interpolated(d) {
+                    if t == Type::Void {
                         return Err(Diagnostic::error(d.span, "invalid default value for a stored property"));
                     }
                     cx.structs[id.0 as usize].fields[i].ty = t;
@@ -780,9 +780,6 @@ impl Checker {
                         format!("constant '{name}' inferred to have type 'Void'"),
                     ));
                 }
-                if actual == Type::String && is_interpolated(init) {
-                    return Err(interp_unsupported(init.span));
-                }
                 *resolved = actual;
                 *name = self.declare(name, *name_span, actual, *mutable)?;
             }
@@ -813,9 +810,6 @@ impl Checker {
                 }
                 self.expr(value, Some(tt))?;
                 self.convert(value, tt)?;
-                if tt == Type::String && is_interpolated(value) {
-                    return Err(interp_unsupported(value.span));
-                }
             }
             StmtKind::Expr(e) => {
                 // `self.init(...)` delegates to another initializer: `self = T(...)`.
@@ -835,10 +829,7 @@ impl Checker {
                     s.kind = StmtKind::Assign { target, op: AssignOp::Assign, value };
                     return self.stmt(s);
                 }
-                let t = self.expr(e, None)?;
-                if t == Type::String && is_interpolated(e) {
-                    return Err(interp_unsupported(e.span));
-                }
+                self.expr(e, None)?;
             }
             StmtKind::If { conds, then, els } => {
                 self.scopes.push(HashMap::new());
@@ -947,14 +938,11 @@ impl Checker {
                     }
                     None => {}
                     Some(e) => {
-                        let t = self.expr(e, Some(want))?;
+                        self.expr(e, Some(want))?;
                         if want == Type::Void {
                             return Err(Diagnostic::error(e.span, "unexpected non-void return value in void function"));
                         }
                         self.convert(e, want).map_err(|d| d.with_note("in return statement"))?;
-                        if t == Type::String && is_interpolated(e) {
-                            return Err(interp_unsupported(e.span));
-                        }
                     }
                 }
             }
@@ -1011,9 +999,6 @@ impl Checker {
         if !shift {
             self.convert(value, ty)?;
         }
-        if ty == Type::String && is_interpolated(value) {
-            return Err(interp_unsupported(value.span));
-        }
         let mut new_value = value.clone();
         if let AssignOp::Compound(bop) = op {
             new_value = Expr::new(ExprKind::Binary(bop, Box::new(getter.clone()), Box::new(new_value)), value.span);
@@ -1051,7 +1036,12 @@ impl Checker {
                     .with_note("mark method 'mutating' to make 'self' mutable")),
             },
             ExprKind::Member(base, field, fspan) => {
-                let Type::Struct(id) = base.ty else { unreachable!() };
+                let Type::Struct(id) = base.ty else {
+                    return Err(Diagnostic::error(
+                        *fspan,
+                        format!("cannot {verb} property: '{field}' is a get-only property"),
+                    ));
+                };
                 let (_, info) = self.struct_info(id).field(field).expect("checked member");
                 if !info.mutable && !(self.in_init && matches!(base.kind, ExprKind::SelfRef)) {
                     return Err(Diagnostic::error(
@@ -1183,9 +1173,6 @@ impl Checker {
                         if t == Type::Void {
                             return Err(Diagnostic::error(x.span, "cannot interpolate a value of type 'Void'"));
                         }
-                        if t == Type::String && is_interpolated(x) {
-                            return Err(interp_unsupported(x.span));
-                        }
                     }
                 }
                 Type::String
@@ -1284,6 +1271,19 @@ impl Checker {
                     };
                     e.kind = ExprKind::TupleField(base, i);
                     e.ty = elems[i].1;
+                    return Ok(e.ty);
+                }
+                if bt == Type::String {
+                    e.ty = match field.as_str() {
+                        "count" => Type::Int,
+                        "isEmpty" => Type::Bool,
+                        _ => {
+                            return Err(Diagnostic::error(
+                                *fspan,
+                                format!("value of type 'String' has no member '{field}'"),
+                            ));
+                        }
+                    };
                     return Ok(e.ty);
                 }
                 if bt.optional_inner().is_some() {
@@ -1421,6 +1421,12 @@ impl Checker {
                 let t = match want {
                     Some(w) => w,
                     None if at == bt => at,
+                    None if bt == Type::Nil && at != Type::Nil => {
+                        at.optional_inner().map_or(Type::optional(at), |_| at)
+                    }
+                    None if at == Type::Nil && bt != Type::Nil => {
+                        bt.optional_inner().map_or(Type::optional(bt), |_| bt)
+                    }
                     None if self.convertible(bt, at) => at,
                     None if self.convertible(at, bt) => bt,
                     None => {
@@ -1448,9 +1454,6 @@ impl Checker {
                     }
                     if t == Type::Void || t == Type::Nil {
                         return Err(Diagnostic::error(x.span, format!("tuple element cannot have type '{t}'")));
-                    }
-                    if t == Type::String && is_interpolated(x) {
-                        return Err(interp_unsupported(x.span));
                     }
                     let label = label.clone().or_else(|| hints.as_ref().and_then(|h| h[i].0.clone()));
                     types.push((label, t));
@@ -1559,11 +1562,9 @@ impl Checker {
                     )
                     .with_note("tinyswift never converts numbers implicitly; use Int(x) or Double(x)"));
                 }
-                if lt == Type::String && (is_interpolated(l) || is_interpolated(r)) {
-                    return Err(interp_unsupported(e.span));
-                }
                 let ok = match op {
-                    BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div => lt.is_numeric(),
+                    BinOp::Add => lt.is_numeric() || lt == Type::String,
+                    BinOp::Sub | BinOp::Mul | BinOp::Div => lt.is_numeric(),
                     BinOp::Eq | BinOp::Ne => self.is_equatable(lt),
                     BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => lt.is_numeric() || lt == Type::String,
                     BinOp::And | BinOp::Or => lt == Type::Bool,
@@ -1632,6 +1633,27 @@ impl Checker {
                     return self.enum_case_call(e, id, &name, nspan);
                 }
                 let rt = self.expr(recv, None)?;
+                if rt == Type::String {
+                    let (name, nspan) = (name.clone(), *name_span);
+                    let (want, ret): (&[Option<&str>], Type) = match name.as_str() {
+                        "hasPrefix" | "hasSuffix" => (&[None], Type::Bool),
+                        "uppercased" | "lowercased" => (&[], Type::String),
+                        _ => {
+                            return Err(Diagnostic::error(
+                                nspan,
+                                format!("value of type 'String' has no member '{name}'"),
+                            ));
+                        }
+                    };
+                    expect_args(&name, args, want, span)?;
+                    for a in args.iter_mut() {
+                        self.expr(&mut a.value, Some(Type::String))?;
+                        self.convert(&mut a.value, Type::String)?;
+                    }
+                    *target = CallTarget::Builtin(format!("String.{name}"));
+                    e.ty = ret;
+                    return Ok(ret);
+                }
                 let (Type::Struct(id) | Type::Enum(id)) = rt else {
                     return Err(Diagnostic::error(*name_span, format!("value of type '{rt}' has no member '{name}'")));
                 };
@@ -1752,11 +1774,8 @@ impl Checker {
                     continue;
                 }
                 if next < args.len() && args[next].label.as_deref() == Some(f.name.as_str()) {
-                    let t = self.expr(&mut args[next].value, Some(f.ty))?;
+                    self.expr(&mut args[next].value, Some(f.ty))?;
                     self.convert(&mut args[next].value, f.ty)?;
-                    if t == Type::String && is_interpolated(&args[next].value) {
-                        return Err(interp_unsupported(args[next].value.span));
-                    }
                     mapping.push(Some(next));
                     next += 1;
                 } else if f.has_default {
@@ -1909,11 +1928,8 @@ impl Checker {
             ));
         }
         for (a, (_, t)) in args.iter_mut().zip(&case.payload) {
-            let got = self.expr(&mut a.value, Some(*t))?;
+            self.expr(&mut a.value, Some(*t))?;
             self.convert(&mut a.value, *t)?;
-            if got == Type::String && is_interpolated(&a.value) {
-                return Err(interp_unsupported(a.value.span));
-            }
         }
         *target = CallTarget::EnumCase(id, idx);
         e.ty = Type::Enum(id);
@@ -2021,7 +2037,7 @@ impl Checker {
                         format!("expression pattern of type '{t}' cannot match values of type '{ty}'"),
                     ));
                 }
-                if !self.is_equatable(t) || is_interpolated(e) {
+                if !self.is_equatable(t) {
                     return Err(Diagnostic::error(
                         e.span,
                         format!("cannot match values of type '{t}' with an expression pattern"),
@@ -2113,11 +2129,8 @@ impl Checker {
 
     fn check_args(&mut self, args: &mut [Arg], sig: &FuncSig) -> Result<()> {
         for (a, want) in args.iter_mut().zip(&sig.params) {
-            let t = self.expr(&mut a.value, Some(*want))?;
+            self.expr(&mut a.value, Some(*want))?;
             self.convert(&mut a.value, *want).map_err(|d| d.with_note(format!("in call to '{}'", sig.display())))?;
-            if t == Type::String && is_interpolated(&a.value) {
-                return Err(interp_unsupported(a.value.span));
-            }
         }
         Ok(())
     }
@@ -2176,6 +2189,32 @@ impl Checker {
                     ));
                 }
                 target
+            }
+            "String" => {
+                match args {
+                    [a] if a.label.is_none() || a.label.as_deref() == Some("describing") => {
+                        let t = self.expr(&mut a.value, None)?;
+                        if matches!(t, Type::Void | Type::Nil) {
+                            return Err(Diagnostic::error(
+                                a.value.span,
+                                format!("cannot convert a value of type '{t}' to 'String'"),
+                            ));
+                        }
+                    }
+                    [a, b] if a.label.as_deref() == Some("repeating") && b.label.as_deref() == Some("count") => {
+                        self.expr(&mut a.value, Some(Type::String))?;
+                        self.convert(&mut a.value, Type::String)?;
+                        self.expr(&mut b.value, Some(Type::Int))?;
+                        self.convert(&mut b.value, Type::Int)?;
+                    }
+                    _ => {
+                        return Err(Diagnostic::error(
+                            span,
+                            "'String' initializers take one value, 'describing:', or 'repeating:count:'",
+                        ));
+                    }
+                }
+                Type::String
             }
             "abs" => {
                 expect_args(name, args, &[None], span)?;
@@ -2254,19 +2293,6 @@ fn mismatch(span: Span, got: Type, want: Type) -> Diagnostic {
     Diagnostic::error(span, format!("cannot convert value of type '{got}' to specified type '{want}'"))
 }
 
-fn interp_unsupported(span: Span) -> Diagnostic {
-    Diagnostic::error(span, "interpolated strings can only be passed directly to print() for now")
-        .with_note("full String values are planned in milestone 2 of the roadmap")
-}
-
-fn is_interpolated(e: &Expr) -> bool {
-    match &e.kind {
-        ExprKind::Str(parts) => parts.iter().any(|p| matches!(p, InterpPart::Expr(_))),
-        ExprKind::Paren(i) => is_interpolated(i),
-        _ => false,
-    }
-}
-
 /// True for expressions built only from number literals, whose type comes from context.
 fn is_literal_expr(e: &Expr) -> bool {
     match &e.kind {
@@ -2282,7 +2308,8 @@ fn is_literal_expr(e: &Expr) -> bool {
 /// Checks that `op=` applies to a target of type `t`.
 fn compound_ok(op: BinOp, t: Type, span: Span) -> Result<()> {
     let ok = match op {
-        BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div => t.is_numeric(),
+        BinOp::Add => t.is_numeric() || t == Type::String,
+        BinOp::Sub | BinOp::Mul | BinOp::Div => t.is_numeric(),
         _ => t.is_integer(),
     };
     if ok {

@@ -1,0 +1,8 @@
+p0p1p2p3x none none
+v0v2v3v4.............n1_n2n3_n4m4A1b2v0v2v3v4.............n1_n2n3_n4m4A1b2
+Box(label: "xy", tag: "xy!") shared!
+Box(label: "q!box", tag: "q!box")
+p0p1p2p3x none none
+v0v2v3v4.............n1_n2n3_n4m4A1b2v0v2v3v4.............n1_n2n3_n4m4A1b2
+Box(label: "xy", tag: "xy!") shared!
+Box(label: "q!box", tag: "q!box")
