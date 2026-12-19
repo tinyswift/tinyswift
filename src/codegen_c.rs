@@ -5,7 +5,7 @@
 //! microcontroller — can turn it into a native binary.
 
 use crate::ast::*;
-use crate::sema::{Checked, FuncSig, OperatorSymbols, is_mutating_array_op, is_nil_lit};
+use crate::sema::{Checked, Description, FuncSig, OperatorSymbols, is_mutating_array_op, is_nil_lit};
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write;
 
@@ -222,6 +222,24 @@ pub fn generate(checked: &Checked, module: &str) -> String {
         }
     }
     g.dispatchers();
+    for (id, d) in &checked.descriptions {
+        let n = struct_c_name(*id);
+        let info = &checked.structs[id.0 as usize];
+        let body = match d {
+            Description::Field => {
+                let acc = if info.is_class { "->" } else { "." };
+                format!("ts_str s = v{acc}{}; ts_retain(s); return s;", field("description"))
+            }
+            Description::Getter(sym) => {
+                let owner = checked.funcs[sym].owner.map(|o| o.0).unwrap_or(*id);
+                let f = if checked.overrides.contains_key(sym) { format!("d_{}", func(sym)) } else { func(sym) };
+                let cast =
+                    if owner != *id && info.is_class { format!("({})", struct_c_name(owner)) } else { String::new() };
+                format!("return {f}({cast}v);")
+            }
+        };
+        writeln!(g.out, "static ts_str ts_desc_{n}({n} v) {{ {body} }}").unwrap();
+    }
     for (id, (eq, lt)) in &checked.operators {
         let ct = struct_c_name(*id);
         for (name, sym) in [("eq", eq), ("lt", lt)] {
@@ -516,7 +534,6 @@ fn print_call(t: Type, nested: bool, v: &str) -> String {
     }
 }
 
-/// Mangles a (possibly Unicode) identifier into a valid C identifier.
 /// A type's name as Swift writes it with module qualifiers, such as
 /// `main.Pair<Swift.Int, Swift.String>`.
 fn qualified_name(checked: &Checked, module: &str, t: Type) -> String {
@@ -546,6 +563,7 @@ fn qualified_name(checked: &Checked, module: &str, t: Type) -> String {
     }
 }
 
+/// Mangles a (possibly Unicode) identifier into a valid C identifier.
 fn mangle(prefix: &str, name: &str) -> String {
     let mut s = String::from(prefix);
     for c in name.chars() {
@@ -2612,6 +2630,25 @@ impl<'a> Gen<'a> {
     }
 
     /// Emits the C definition of `t` (and everything it contains) once.
+    /// The prototype of `ts_desc_T`, which returns a
+    /// `CustomStringConvertible` value's description (+1).
+    fn description_proto(&self, id: StructId) -> String {
+        if !self.checked.descriptions.contains_key(&id) {
+            return String::new();
+        }
+        let n = struct_c_name(id);
+        format!("static ts_str ts_desc_{n}({n} v);\n")
+    }
+
+    /// The start of a print function that prints the description instead.
+    fn description_print(&self, id: StructId) -> String {
+        if !self.checked.descriptions.contains_key(&id) {
+            return String::new();
+        }
+        let n = struct_c_name(id);
+        format!("    {{ ts_str d_ = ts_desc_{n}(v); ts_print_str(d_); ts_release(d_); return; }}\n")
+    }
+
     fn ensure_type(&mut self, t: Type) {
         if let Some(et) = t.array_elem() {
             // Declared up front; only the element type must be defined.
@@ -2694,7 +2731,9 @@ impl<'a> Gen<'a> {
             out.push_str("    char _empty;\n");
         }
         writeln!(out, "}} {name};\n").unwrap();
+        out.push_str(&self.description_proto(id));
         writeln!(out, "static void ts_print_{name}({name} v, bool qualified) {{").unwrap();
+        out.push_str(&self.description_print(id));
         let qname = qualified_name(self.checked, module, Type::Struct(id));
         writeln!(
             out,
@@ -2723,9 +2762,11 @@ impl<'a> Gen<'a> {
         }
         out.push_str("};\n\n");
         // Swift prints an object as the module-qualified name of its class.
+        out.push_str(&self.description_proto(id));
+        let desc = self.description_print(id);
         writeln!(
             out,
-            "static void ts_print_{name}({name} v, bool qualified) {{\n    (void)qualified;\n    ts_print_cstr(ts_class_names[v->cid]);\n}}\n"
+            "static void ts_print_{name}({name} v, bool qualified) {{\n    (void)qualified;\n{desc}    ts_print_cstr(ts_class_names[v->cid]);\n}}\n"
         )
         .unwrap();
         self.out.push_str(&out);
@@ -2813,7 +2854,9 @@ impl<'a> Gen<'a> {
             out.push_str("    } u;\n");
         }
         writeln!(out, "}} {name};\n").unwrap();
+        out.push_str(&self.description_proto(id));
         writeln!(out, "static void ts_print_{name}({name} v, bool qualified) {{").unwrap();
+        out.push_str(&self.description_print(id));
         let qname = qualified_name(self.checked, module, Type::Enum(id));
         writeln!(out, "    if (qualified) ts_print_cstr({});", c_string(&format!("{qname}."))).unwrap();
         out.push_str("    switch (v.tag) {\n");

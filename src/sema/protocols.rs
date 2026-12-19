@@ -10,7 +10,7 @@
 use super::*;
 
 /// Protocols the compiler knows without a declaration.
-pub(super) const BUILTIN_PROTOCOLS: [&str; 3] = ["Equatable", "Hashable", "Comparable"];
+pub(super) const BUILTIN_PROTOCOLS: [&str; 4] = ["Equatable", "Hashable", "Comparable", "CustomStringConvertible"];
 
 impl Checker {
     /// Collects protocols, merges extensions into their types and copies
@@ -285,6 +285,9 @@ impl Checker {
                     .with_note("structs and enums without associated values can be 'Hashable' for now"))
             }
             "Hashable" => synthesized("Hashable", &|t| self.is_hashable(t)),
+            "CustomStringConvertible" if self.description_of(id).is_none() => {
+                Err(fail("protocol requires property 'description' with type 'String'".to_string()))
+            }
             "Comparable" if self.operator_func("<", t).is_none() => {
                 Err(fail(format!("protocol requires function '<' with type '({tname}, {tname}) -> Bool'")))
             }
@@ -368,6 +371,7 @@ impl Checker {
                 "Equatable" => self.is_equatable(t),
                 "Hashable" => self.is_hashable(t),
                 "Comparable" => t.is_numeric() || matches!(t, Type::String | Type::Character),
+                "CustomStringConvertible" => t.is_numeric() || matches!(t, Type::String | Type::Character | Type::Bool),
                 _ => false,
             };
         };
@@ -382,6 +386,19 @@ impl Checker {
             c = self.struct_info(x).superclass;
         }
         false
+    }
+
+    /// How a value of type `id` produces its `description`, if it has one.
+    pub(super) fn description_of(&self, id: StructId) -> Option<Description> {
+        if let Some(g) = self.methods.get(&(id, member_key(FuncKind::Getter, "description"), vec![]))
+            && g.ret == Type::String
+        {
+            return Some(Description::Getter(g.symbol.clone()));
+        }
+        match self.struct_info(id).field("description") {
+            Some((_, f)) if f.ty == Type::String => Some(Description::Field),
+            _ => None,
+        }
     }
 
     /// Types `sorted()`, `min()` and `<` work on.
@@ -452,7 +469,12 @@ impl Checker {
         let (sig, swap, negate) = match self.operator_func(direct, t) {
             Some(s) => (s, false, false),
             None => {
+                // Only the protocols provide the derived operators.
                 let (name, swap, negate) = derived?;
+                let proto = if name == "==" { "Equatable" } else { "Comparable" };
+                if !self.conforms_to(t, proto) {
+                    return None;
+                }
                 (self.operator_func(name, t)?, swap, negate)
             }
         };

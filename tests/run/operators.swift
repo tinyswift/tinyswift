@@ -1,4 +1,4 @@
-struct V {
+struct V: Comparable {
     var x: Int
     var y: Int
 

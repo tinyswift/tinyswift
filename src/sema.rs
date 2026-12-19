@@ -92,6 +92,15 @@ impl StructInfo {
     }
 }
 
+/// How `print` gets a `CustomStringConvertible` value's text.
+#[derive(Clone, Debug)]
+pub enum Description {
+    /// A stored `description` property.
+    Field,
+    /// A computed `description` property: its getter's symbol.
+    Getter(String),
+}
+
 /// The symbols of a type's `==` and `<` functions, if it has them.
 pub type OperatorSymbols = (Option<String>, Option<String>);
 
@@ -117,6 +126,8 @@ pub struct Checked {
     pub operators: HashMap<StructId, OperatorSymbols>,
     /// Structs usable as dictionary keys.
     pub hashable: HashSet<StructId>,
+    /// `CustomStringConvertible` types: how to get their description.
+    pub descriptions: HashMap<StructId, Description>,
 }
 
 type FuncKey = (String, Vec<Option<String>>);
@@ -596,6 +607,15 @@ pub fn check(mut program: Program) -> Result<Checked> {
             hashable.insert(id);
         }
     }
+    let mut descriptions = HashMap::new();
+    for i in 0..cx.structs.len() {
+        let id = StructId(i as u32);
+        if cx.conforms_to(cx.nominal_type(id), "CustomStringConvertible")
+            && let Some(d) = cx.description_of(id)
+        {
+            descriptions.insert(id, d);
+        }
+    }
 
     Ok(Checked {
         program,
@@ -607,6 +627,7 @@ pub fn check(mut program: Program) -> Result<Checked> {
         boxed: cx.boxed,
         operators,
         hashable,
+        descriptions,
     })
 }
 

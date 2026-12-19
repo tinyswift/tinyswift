@@ -203,6 +203,9 @@ Status: ✅ done · 🚧 in progress · ⏳ planned
   and enums with associated values, `!=` derived), `Comparable` (from `<`:
   `>`, `<=`, `>=`, `sorted()`, `max()`), `Hashable` structs as dictionary
   keys, with Swift's "preventing synthesized conformance" diagnostics.
+* ✅ `CustomStringConvertible`: `print`, string interpolation and nested
+  printing use a stored or computed `description` (dispatched dynamically
+  for class hierarchies).
 * ✅ Extensions of structs, classes, enums and generic types: methods,
   computed properties, static members and initializers (a struct keeps its
   memberwise initializer when the extra ones come from an extension).
