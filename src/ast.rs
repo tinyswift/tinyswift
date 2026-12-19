@@ -75,6 +75,16 @@ pub struct StructId(pub u32);
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Type {
     Int,
+    Int8,
+    Int16,
+    Int32,
+    Int64,
+    UInt,
+    UInt8,
+    UInt16,
+    UInt32,
+    UInt64,
+    Float,
     Double,
     Bool,
     String,
@@ -90,10 +100,74 @@ pub enum Type {
     Unknown,
 }
 
+/// The integer types, in a fixed order.
+pub const INTEGER_TYPES: [Type; 10] = [
+    Type::Int,
+    Type::Int8,
+    Type::Int16,
+    Type::Int32,
+    Type::Int64,
+    Type::UInt,
+    Type::UInt8,
+    Type::UInt16,
+    Type::UInt32,
+    Type::UInt64,
+];
+
+impl Type {
+    /// Bit width and signedness of an integer type.
+    pub fn int_info(self) -> Option<(u32, bool)> {
+        Some(match self {
+            Type::Int | Type::Int64 => (64, true),
+            Type::Int8 => (8, true),
+            Type::Int16 => (16, true),
+            Type::Int32 => (32, true),
+            Type::UInt | Type::UInt64 => (64, false),
+            Type::UInt8 => (8, false),
+            Type::UInt16 => (16, false),
+            Type::UInt32 => (32, false),
+            _ => return None,
+        })
+    }
+
+    pub fn is_integer(self) -> bool {
+        self.int_info().is_some()
+    }
+
+    pub fn is_float(self) -> bool {
+        matches!(self, Type::Float | Type::Double)
+    }
+
+    pub fn is_numeric(self) -> bool {
+        self.is_integer() || self.is_float()
+    }
+
+    /// The range of values of an integer type.
+    pub fn int_range(self) -> Option<(i128, i128)> {
+        let (bits, signed) = self.int_info()?;
+        Some(if signed { (-(1i128 << (bits - 1)), (1i128 << (bits - 1)) - 1) } else { (0, (1i128 << bits) - 1) })
+    }
+
+    /// Looks up a builtin numeric type by name.
+    pub fn numeric_by_name(name: &str) -> Option<Type> {
+        INTEGER_TYPES.into_iter().chain([Type::Float, Type::Double]).find(|t| t.to_string() == name)
+    }
+}
+
 impl fmt::Display for Type {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let s = match self {
             Type::Int => "Int",
+            Type::Int8 => "Int8",
+            Type::Int16 => "Int16",
+            Type::Int32 => "Int32",
+            Type::Int64 => "Int64",
+            Type::UInt => "UInt",
+            Type::UInt8 => "UInt8",
+            Type::UInt16 => "UInt16",
+            Type::UInt32 => "UInt32",
+            Type::UInt64 => "UInt64",
+            Type::Float => "Float",
             Type::Double => "Double",
             Type::Bool => "Bool",
             Type::String => "String",
@@ -156,6 +230,18 @@ pub enum BinOp {
     Ge,
     And,
     Or,
+    BitAnd,
+    BitOr,
+    BitXor,
+    Shl,
+    Shr,
+    /// Wrapping arithmetic: `&+`, `&-`, `&*`.
+    WAdd,
+    WSub,
+    WMul,
+    /// Masking shifts: `&<<`, `&>>`.
+    MShl,
+    MShr,
 }
 
 impl BinOp {
@@ -174,6 +260,16 @@ impl BinOp {
             BinOp::Ge => ">=",
             BinOp::And => "&&",
             BinOp::Or => "||",
+            BinOp::BitAnd => "&",
+            BinOp::BitOr => "|",
+            BinOp::BitXor => "^",
+            BinOp::Shl => "<<",
+            BinOp::Shr => ">>",
+            BinOp::WAdd => "&+",
+            BinOp::WSub => "&-",
+            BinOp::WMul => "&*",
+            BinOp::MShl => "&<<",
+            BinOp::MShr => "&>>",
         }
     }
 }
@@ -182,6 +278,7 @@ impl BinOp {
 pub enum UnOp {
     Neg,
     Not,
+    BitNot,
 }
 
 #[derive(Clone, Debug)]
@@ -225,7 +322,7 @@ pub enum Callee {
 
 #[derive(Clone, Debug)]
 pub enum ExprKind {
-    Int(i64),
+    Int(i128),
     Float(f64),
     Bool(bool),
     Str(Vec<InterpPart>),

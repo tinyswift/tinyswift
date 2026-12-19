@@ -1,5 +1,6 @@
 //! Lexer: turns source text into tokens.
 
+use crate::ast::BinOp;
 use crate::diag::{Diagnostic, Result, Span};
 
 #[derive(Clone, Debug, PartialEq)]
@@ -12,7 +13,7 @@ pub enum StrPart {
 #[derive(Clone, Debug, PartialEq)]
 pub enum Tok {
     Ident(String),
-    Int(i64),
+    Int(i128),
     Float(f64),
     Str(Vec<StrPart>),
     // keywords
@@ -75,6 +76,11 @@ pub enum Tok {
     Bang,
     Question,
     QuestionQuestion,
+    /// Bitwise, shift and wrapping operators.
+    Op(BinOp),
+    /// Their compound assignments (`&=`, `<<=`, `&+=`, ...).
+    OpEq(BinOp),
+    Tilde,
     HalfOpen, // ..<
     Closed,   // ...
     Eof,
@@ -151,6 +157,21 @@ impl Tok {
             Tok::Bang => "!",
             Tok::Question => "?",
             Tok::QuestionQuestion => "??",
+            Tok::Op(op) => op.symbol(),
+            Tok::OpEq(op) => match op {
+                BinOp::BitAnd => "&=",
+                BinOp::BitOr => "|=",
+                BinOp::BitXor => "^=",
+                BinOp::Shl => "<<=",
+                BinOp::Shr => ">>=",
+                BinOp::WAdd => "&+=",
+                BinOp::WSub => "&-=",
+                BinOp::WMul => "&*=",
+                BinOp::MShl => "&<<=",
+                BinOp::MShr => "&>>=",
+                _ => unreachable!(),
+            },
+            Tok::Tilde => "~",
             Tok::HalfOpen => "..<",
             Tok::Closed => "...",
             Tok::Ident(_) | Tok::Int(_) | Tok::Float(_) | Tok::Str(_) | Tok::Eof => "",
@@ -287,6 +308,36 @@ impl<'a> Lexer<'a> {
         if c == b'"' {
             return self.string(start);
         }
+        // Bitwise, shift and wrapping operators, longest first.
+        const OPS: [(&str, BinOp); 10] = [
+            ("&<<", BinOp::MShl),
+            ("&>>", BinOp::MShr),
+            ("<<", BinOp::Shl),
+            (">>", BinOp::Shr),
+            ("&+", BinOp::WAdd),
+            ("&-", BinOp::WSub),
+            ("&*", BinOp::WMul),
+            ("&", BinOp::BitAnd),
+            ("|", BinOp::BitOr),
+            ("^", BinOp::BitXor),
+        ];
+        let rest = &self.text.as_bytes()[self.pos..];
+        if c == b'~' {
+            self.pos += 1;
+            return Ok(Tok::Tilde);
+        }
+        if !rest.starts_with(b"&&") && !rest.starts_with(b"||") {
+            for (text, op) in OPS {
+                if rest.starts_with(text.as_bytes()) {
+                    self.pos += text.len();
+                    if self.peek() == b'=' {
+                        self.pos += 1;
+                        return Ok(Tok::OpEq(op));
+                    }
+                    return Ok(Tok::Op(op));
+                }
+            }
+        }
         let three = [c, self.peek_at(1), self.peek_at(2)];
         let (tok, len) = match three {
             [b'.', b'.', b'<'] => (Tok::HalfOpen, 3),
@@ -395,9 +446,11 @@ impl<'a> Lexer<'a> {
                 self.pos += 1;
             }
             let digits: String = self.text[s..self.pos].chars().filter(|&c| c != '_').collect();
-            return i64::from_str_radix(&digits, radix)
+            return i128::from_str_radix(&digits, radix)
+                .ok()
+                .filter(|v| *v <= u64::MAX as i128)
                 .map(Tok::Int)
-                .map_err(|_| self.err(start, "invalid integer literal"));
+                .ok_or_else(|| self.err(start, "invalid integer literal"));
         }
         while self.peek().is_ascii_digit() || self.peek() == b'_' {
             self.pos += 1;
@@ -436,7 +489,11 @@ impl<'a> Lexer<'a> {
         if is_float {
             text.parse().map(Tok::Float).map_err(|_| self.err(start, "invalid floating-point literal"))
         } else {
-            text.parse().map(Tok::Int).map_err(|_| self.err(start, "integer literal overflows when stored into 'Int'"))
+            text.parse::<i128>()
+                .ok()
+                .filter(|v| *v <= u64::MAX as i128)
+                .map(Tok::Int)
+                .ok_or_else(|| self.err(start, "integer literal is too large"))
         }
     }
 

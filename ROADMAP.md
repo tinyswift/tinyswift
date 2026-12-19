@@ -100,8 +100,12 @@ Status: ✅ done · 🚧 in progress · ⏳ planned
   Swift's), `static` methods and computed properties, `Self`, `typealias`,
   implicit returns from single-expression bodies.
 * Labeled statements.
-* Integer types `Int8`…`UInt64`, `Float`, explicit conversions, `&+` wrapping
-  operators, bitwise operators.
+* ✅ Integer types `Int8`…`Int64`, `UInt`, `UInt8`…`UInt64`, and `Float`, with
+  contextual literal typing and compile-time literal range checks; trapping
+  conversions (`Int8(x)`), `init(truncatingIfNeeded:)`; `&+ &- &*` wrapping
+  operators; `& | ^ ~` and Swift's smart shifts `<< >>` plus masking shifts
+  `&<< &>>`; compound forms; `.min`, `.max`, `.bitWidth`, `.pi`,
+  `.infinity`; Swift-exact `Float` printing.
 * Nested functions and closures without captures.
 
 ### M2 — Collections, strings and memory ⏳
