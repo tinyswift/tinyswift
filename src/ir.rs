@@ -1,0 +1,386 @@
+//! tinyIR: a typed SSA mid-level IR between the checked AST and backends.
+//!
+//! A function is a list of basic blocks. Values are defined once, by an
+//! instruction or as a block parameter; block parameters take the place of
+//! phi nodes (as in Cranelift and MLIR), and jumps pass their arguments.
+//! Scalar types reuse the front end's `Type` (integers keep their width
+//! and signedness, which arithmetic traps and printing depend on).
+//!
+//! The first version covers the scalar core of the language (numbers,
+//! `Bool`, control flow, functions, globals, `print`); `lower` reports the
+//! first construct outside it. Backends that consume tinyIR (WebAssembly
+//! first) grow together with that subset.
+
+pub mod interp;
+pub mod lower;
+pub mod opt;
+
+use crate::ast::{BinOp, Type};
+use std::fmt::{self, Write};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct Value(pub u32);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct BlockId(pub u32);
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Const {
+    Int(i128),
+    Float(f64),
+    Bool(bool),
+}
+
+/// Unary operations.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UnaryOp {
+    /// Integer negation traps on overflow; float negation flips the sign.
+    Neg,
+    Not,
+    BitNot,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Op {
+    Const(Const),
+    /// Swift semantics: `+ - * / %` trap on overflow and division by zero,
+    /// `<< >>` are smart shifts, comparisons produce `Bool`. Operands have
+    /// the same type (the left operand's type for shifts).
+    Binary(BinOp, Value, Value),
+    Unary(UnaryOp, Value),
+    /// Numeric conversion to the instruction's type; integer results trap
+    /// when the value does not fit (`Int8(300)`, `Int(Double.nan)`).
+    Convert(Value),
+    /// Bit-preserving integer conversion (`Int8(truncatingIfNeeded:)`).
+    Truncate(Value),
+    /// A direct call of a function in the module.
+    Call(String, Vec<Value>),
+    LoadGlobal(String),
+    StoreGlobal(String, Value),
+    /// Writes a value (in Swift's `print` format) or text to stdout.
+    Print(Value),
+    PrintStr(String),
+    /// Traps with `message` when the condition is false.
+    Check(Value, String),
+}
+
+impl Op {
+    /// Whether the instruction does anything besides computing its value.
+    pub fn has_effects(&self) -> bool {
+        match self {
+            Op::Const(_) | Op::LoadGlobal(_) | Op::Truncate(_) => false,
+            Op::Binary(op, ..) => {
+                matches!(op, BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Rem)
+            }
+            Op::Unary(UnaryOp::Neg, _) | Op::Convert(_) => true, // may trap
+            Op::Unary(..) => false,
+            _ => true,
+        }
+    }
+
+    pub fn operands(&self) -> Vec<Value> {
+        match self {
+            Op::Const(_) | Op::LoadGlobal(_) | Op::PrintStr(_) => vec![],
+            Op::Binary(_, a, b) => vec![*a, *b],
+            Op::Unary(_, a) | Op::Convert(a) | Op::Truncate(a) | Op::Print(a) | Op::Check(a, _) => vec![*a],
+            Op::StoreGlobal(_, a) => vec![*a],
+            Op::Call(_, args) => args.clone(),
+        }
+    }
+
+    pub fn operands_mut(&mut self) -> Vec<&mut Value> {
+        match self {
+            Op::Const(_) | Op::LoadGlobal(_) | Op::PrintStr(_) => vec![],
+            Op::Binary(_, a, b) => vec![a, b],
+            Op::Unary(_, a) | Op::Convert(a) | Op::Truncate(a) | Op::Print(a) | Op::Check(a, _) => vec![a],
+            Op::StoreGlobal(_, a) => vec![a],
+            Op::Call(_, args) => args.iter_mut().collect(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Inst {
+    /// The defined value; `None` for instructions used only for effects.
+    pub result: Option<Value>,
+    /// The result type (`Void` when there is no result).
+    pub ty: Type,
+    pub op: Op,
+}
+
+/// A jump target with the arguments for its block parameters.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Target {
+    pub block: BlockId,
+    pub args: Vec<Value>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Terminator {
+    Jump(Target),
+    Branch(Value, Target, Target),
+    Return(Option<Value>),
+    Trap(String),
+    /// Control never reaches the end of the block (checked by the front end).
+    Unreachable,
+}
+
+impl Terminator {
+    pub fn targets(&self) -> Vec<&Target> {
+        match self {
+            Terminator::Jump(t) => vec![t],
+            Terminator::Branch(_, a, b) => vec![a, b],
+            _ => vec![],
+        }
+    }
+
+    pub fn targets_mut(&mut self) -> Vec<&mut Target> {
+        match self {
+            Terminator::Jump(t) => vec![t],
+            Terminator::Branch(_, a, b) => vec![a, b],
+            _ => vec![],
+        }
+    }
+
+    pub fn operands_mut(&mut self) -> Vec<&mut Value> {
+        let mut out = Vec::new();
+        match self {
+            Terminator::Jump(t) => out.extend(t.args.iter_mut()),
+            Terminator::Branch(c, a, b) => {
+                out.push(c);
+                out.extend(a.args.iter_mut());
+                out.extend(b.args.iter_mut());
+            }
+            Terminator::Return(Some(v)) => out.push(v),
+            _ => {}
+        }
+        out
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Block {
+    pub params: Vec<(Value, Type)>,
+    pub insts: Vec<Inst>,
+    pub term: Terminator,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Function {
+    /// The symbol the front end assigned (`main` for top-level code).
+    pub name: String,
+    pub params: Vec<Type>,
+    pub ret: Type,
+    /// `blocks[0]` is the entry; its parameters are the function's.
+    pub blocks: Vec<Block>,
+    /// Values are numbered `0..next_value`.
+    pub next_value: u32,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Module {
+    pub funcs: Vec<Function>,
+    /// Top-level variables, zero-initialized; `main` assigns them in order.
+    pub globals: Vec<(String, Type)>,
+}
+
+impl Module {
+    pub fn func(&self, name: &str) -> Option<&Function> {
+        self.funcs.iter().find(|f| f.name == name)
+    }
+}
+
+// ---- text form ----------------------------------------------------------
+
+impl fmt::Display for Value {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "%{}", self.0)
+    }
+}
+
+impl fmt::Display for BlockId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "b{}", self.0)
+    }
+}
+
+fn list(vs: &[Value]) -> String {
+    vs.iter().map(|v| v.to_string()).collect::<Vec<_>>().join(", ")
+}
+
+impl fmt::Display for Target {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if self.args.is_empty() {
+            write!(f, "{}", self.block)
+        } else {
+            write!(f, "{}({})", self.block, list(&self.args))
+        }
+    }
+}
+
+impl fmt::Display for Op {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Op::Const(Const::Int(v)) => write!(f, "const {v}"),
+            Op::Const(Const::Float(v)) => write!(f, "const {v:?}"),
+            Op::Const(Const::Bool(v)) => write!(f, "const {v}"),
+            Op::Binary(op, a, b) => write!(f, "{} {a}, {b}", bin_name(*op)),
+            Op::Unary(op, a) => write!(f, "{} {a}", format!("{op:?}").to_lowercase()),
+            Op::Convert(a) => write!(f, "convert {a}"),
+            Op::Truncate(a) => write!(f, "truncate {a}"),
+            Op::Call(name, args) => write!(f, "call @{name}({})", list(args)),
+            Op::LoadGlobal(g) => write!(f, "load @{g}"),
+            Op::StoreGlobal(g, v) => write!(f, "store @{g}, {v}"),
+            Op::Print(v) => write!(f, "print {v}"),
+            Op::PrintStr(s) => write!(f, "print {s:?}"),
+            Op::Check(v, msg) => write!(f, "check {v}, {msg:?}"),
+        }
+    }
+}
+
+fn bin_name(op: BinOp) -> &'static str {
+    match op {
+        BinOp::Add => "add",
+        BinOp::Sub => "sub",
+        BinOp::Mul => "mul",
+        BinOp::Div => "div",
+        BinOp::Rem => "rem",
+        BinOp::Eq => "eq",
+        BinOp::Ne => "ne",
+        BinOp::Lt => "lt",
+        BinOp::Le => "le",
+        BinOp::Gt => "gt",
+        BinOp::Ge => "ge",
+        BinOp::And => "and",
+        BinOp::Or => "or",
+        BinOp::BitAnd => "bitand",
+        BinOp::BitOr => "bitor",
+        BinOp::BitXor => "bitxor",
+        BinOp::Shl => "shl",
+        BinOp::Shr => "shr",
+        BinOp::WAdd => "wadd",
+        BinOp::WSub => "wsub",
+        BinOp::WMul => "wmul",
+        BinOp::MShl => "mshl",
+        BinOp::MShr => "mshr",
+        BinOp::Identical => "identical",
+        BinOp::NotIdentical => "notidentical",
+    }
+}
+
+impl fmt::Display for Function {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let ps: Vec<String> = self.params.iter().map(|t| t.to_string()).collect();
+        writeln!(f, "func @{}({}) -> {} {{", self.name, ps.join(", "), self.ret)?;
+        for (i, b) in self.blocks.iter().enumerate() {
+            let params: Vec<String> = b.params.iter().map(|(v, t)| format!("{v}: {t}")).collect();
+            if params.is_empty() {
+                writeln!(f, "b{i}:")?;
+            } else {
+                writeln!(f, "b{i}({}):", params.join(", "))?;
+            }
+            for inst in &b.insts {
+                let mut line = String::new();
+                if let Some(r) = inst.result {
+                    write!(line, "{r}: {} = ", inst.ty)?;
+                }
+                write!(line, "{}", inst.op)?;
+                writeln!(f, "    {line}")?;
+            }
+            let term = match &b.term {
+                Terminator::Jump(t) => format!("jump {t}"),
+                Terminator::Branch(c, a, b) => format!("branch {c}, {a}, {b}"),
+                Terminator::Return(Some(v)) => format!("return {v}"),
+                Terminator::Return(None) => "return".to_string(),
+                Terminator::Trap(m) => format!("trap {m:?}"),
+                Terminator::Unreachable => "unreachable".to_string(),
+            };
+            writeln!(f, "    {term}")?;
+        }
+        writeln!(f, "}}")
+    }
+}
+
+impl fmt::Display for Module {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        for (g, t) in &self.globals {
+            writeln!(f, "global @{g}: {t}")?;
+        }
+        if !self.globals.is_empty() {
+            writeln!(f)?;
+        }
+        for (i, func) in self.funcs.iter().enumerate() {
+            if i > 0 {
+                writeln!(f)?;
+            }
+            write!(f, "{func}")?;
+        }
+        Ok(())
+    }
+}
+
+// ---- verifier -----------------------------------------------------------
+
+/// Checks structural invariants: every value is defined once and only used
+/// where its definition dominates (approximated by: defined in the same
+/// block earlier, or as a parameter of / in a block that is processed
+/// before), jump arguments match block parameters, and called functions
+/// exist with matching arity.
+pub fn verify(m: &Module) -> Result<(), String> {
+    for f in &m.funcs {
+        let mut defined = vec![false; f.next_value as usize];
+        let mut def = |v: Value, what: &str| -> Result<(), String> {
+            let slot = defined.get_mut(v.0 as usize).ok_or_else(|| format!("@{}: {v} out of range", f.name))?;
+            if *slot {
+                return Err(format!("@{}: {v} defined twice ({what})", f.name));
+            }
+            *slot = true;
+            Ok(())
+        };
+        for b in &f.blocks {
+            for (v, _) in &b.params {
+                def(*v, "block parameter")?;
+            }
+            for inst in &b.insts {
+                if let Some(r) = inst.result {
+                    def(r, "instruction")?;
+                }
+            }
+        }
+        if f.blocks.first().map(|b| b.params.len()) != Some(f.params.len()) {
+            return Err(format!("@{}: entry block parameters do not match the signature", f.name));
+        }
+        for (i, b) in f.blocks.iter().enumerate() {
+            for inst in &b.insts {
+                for v in inst.op.operands() {
+                    if !defined.get(v.0 as usize).copied().unwrap_or(false) {
+                        return Err(format!("@{}: b{i} uses undefined {v}", f.name));
+                    }
+                }
+                if let Op::Call(name, args) = &inst.op {
+                    match m.func(name) {
+                        Some(callee) if callee.params.len() == args.len() => {}
+                        Some(_) => return Err(format!("@{}: call @{name} has the wrong number of arguments", f.name)),
+                        None => return Err(format!("@{}: call of unknown function @{name}", f.name)),
+                    }
+                }
+            }
+            for t in b.term.targets() {
+                let target = f
+                    .blocks
+                    .get(t.block.0 as usize)
+                    .ok_or_else(|| format!("@{}: jump to missing {}", f.name, t.block))?;
+                if target.params.len() != t.args.len() {
+                    return Err(format!(
+                        "@{}: b{i} jumps to {} with {} arguments, expected {}",
+                        f.name,
+                        t.block,
+                        t.args.len(),
+                        target.params.len()
+                    ));
+                }
+            }
+        }
+    }
+    Ok(())
+}

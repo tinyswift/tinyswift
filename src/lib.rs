@@ -3,6 +3,7 @@
 pub mod ast;
 pub mod codegen_c;
 pub mod diag;
+pub mod ir;
 pub mod lexer;
 pub mod noalloc;
 pub mod parser;
@@ -25,6 +26,19 @@ pub fn check(src: &str) -> Result<sema::Checked, Diagnostic> {
 /// mode, or `main`).
 pub fn compile_to_c(src: &str, module: &str) -> Result<String, Diagnostic> {
     Ok(codegen_c::generate(&check(src)?, module))
+}
+
+/// Lowers Swift source to optimized tinyIR (the subset it covers so far).
+pub fn compile_to_ir(src: &str) -> Result<ir::Module, Diagnostic> {
+    let mut m = ir::lower::lower(&check(src)?)?;
+    if let Err(e) = ir::verify(&m) {
+        panic!("tinyIR verification failed after lowering: {e}\n{m}");
+    }
+    ir::opt::optimize(&mut m);
+    if let Err(e) = ir::verify(&m) {
+        panic!("tinyIR verification failed after optimization: {e}\n{m}");
+    }
+    Ok(m)
 }
 
 /// The module name Swift derives from a source file name.
