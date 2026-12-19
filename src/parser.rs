@@ -5,7 +5,7 @@ use crate::diag::{Diagnostic, Result, Span};
 use crate::lexer::{StrPart, Tok, Token};
 
 pub fn parse(tokens: Vec<Token>) -> Result<Program> {
-    let mut p = Parser { toks: tokens, pos: 0, loop_depth: 0, switch_depth: 0 };
+    let mut p = Parser { toks: tokens, pos: 0, loop_depth: 0, switch_depth: 0, labels: Vec::new() };
     p.program()
 }
 
@@ -14,6 +14,8 @@ struct Parser {
     pos: usize,
     loop_depth: usize,
     switch_depth: usize,
+    /// Enclosing statement labels, and whether each labels a loop.
+    labels: Vec<(String, bool)>,
 }
 
 impl Parser {
@@ -459,11 +461,11 @@ impl Parser {
 
     /// A function body, with loop/switch context reset.
     fn func_body_block(&mut self) -> Result<Block> {
-        let saved = (self.loop_depth, self.switch_depth);
+        let saved = (self.loop_depth, self.switch_depth, std::mem::take(&mut self.labels));
         self.loop_depth = 0;
         self.switch_depth = 0;
         let body = self.block();
-        (self.loop_depth, self.switch_depth) = saved;
+        (self.loop_depth, self.switch_depth, self.labels) = saved;
         body
     }
 
@@ -695,7 +697,9 @@ impl Parser {
                     self.bump();
                 }
                 Tok::Func => {
-                    return Err(Diagnostic::error(self.span(), "nested functions are not supported yet"));
+                    let start = self.span();
+                    let f = self.func(false)?;
+                    stmts.push(Stmt { kind: StmtKind::LocalFunc(Box::new(f)), span: start.to(self.prev_span()) });
                 }
                 _ => stmts.push(self.stmt()?),
             }
@@ -704,6 +708,33 @@ impl Parser {
 
     fn stmt(&mut self) -> Result<Stmt> {
         let start = self.span();
+        if let Tok::Ident(label) = self.peek().clone()
+            && *self.peek_at(1) == Tok::Colon
+        {
+            let is_loop = matches!(self.peek_at(2), Tok::While | Tok::For | Tok::Repeat);
+            let ok = is_loop
+                || matches!(self.peek_at(2), Tok::Switch | Tok::If)
+                || matches!(self.peek_at(2), Tok::Ident(n) if n == "do");
+            if !ok {
+                return Err(Diagnostic::error(
+                    start,
+                    "labels are only valid on loops, 'if', 'switch' and 'do' statements",
+                ));
+            }
+            if self.labels.iter().any(|(l, _)| *l == label) {
+                return Err(Diagnostic::error(
+                    start,
+                    format!("label '{label}' cannot be reused on an inner statement"),
+                ));
+            }
+            self.bump();
+            self.bump();
+            self.labels.push((label.clone(), is_loop));
+            let body = self.stmt();
+            self.labels.pop();
+            let body = Box::new(body?);
+            return Ok(Stmt { kind: StmtKind::Labeled { label, body }, span: start.to(self.prev_span()) });
+        }
         let kind = match self.peek().clone() {
             Tok::Let | Tok::Var if *self.peek_at(1) == Tok::LParen => {
                 let mutable = self.bump().tok == Tok::Var;
@@ -794,9 +825,23 @@ impl Parser {
                 };
                 self.bump();
                 let hi = self.binary(PREC_RANGE + 1)?;
+                let filter = if self.eat(&Tok::Where) { Some(self.expr()?) } else { None };
                 self.loop_depth += 1;
-                let body = self.block()?;
+                let mut body = self.block()?;
                 self.loop_depth -= 1;
+                // `for x in r where c { ... }` runs the body only when `c` holds.
+                if let Some(c) = filter {
+                    let span = c.span;
+                    let not = Expr::new(
+                        ExprKind::Unary(UnOp::Not, Box::new(Expr::new(ExprKind::Paren(Box::new(c)), span))),
+                        span,
+                    );
+                    let skip = Block { stmts: vec![Stmt { kind: StmtKind::Continue(None), span }] };
+                    body.stmts.insert(
+                        0,
+                        Stmt { kind: StmtKind::If { conds: vec![Cond::Expr(not)], then: skip, els: None }, span },
+                    );
+                }
                 return Ok(Stmt {
                     kind: StmtKind::ForRange { var, var_span, lo, hi, inclusive, body },
                     span: start.to(self.prev_span()),
@@ -814,13 +859,32 @@ impl Parser {
             }
             Tok::Break | Tok::Continue => {
                 let t = self.bump();
-                if self.loop_depth == 0 && (t.tok == Tok::Continue || self.switch_depth == 0) {
-                    return Err(Diagnostic::error(
-                        t.span,
-                        format!("'{}' is only allowed inside a loop", t.tok.spelling()),
-                    ));
+                let is_break = t.tok == Tok::Break;
+                let label = match self.tok() {
+                    Token { tok: Tok::Ident(l), newline_before: false, .. } => Some((l.clone(), self.bump().span)),
+                    _ => None,
+                };
+                if let Some((l, span)) = &label {
+                    match self.labels.iter().find(|(x, _)| x == l) {
+                        None => return Err(Diagnostic::error(*span, format!("cannot find label '{l}' in scope"))),
+                        Some((_, false)) if !is_break => {
+                            return Err(Diagnostic::error(
+                                *span,
+                                format!("'continue' label '{l}' does not refer to a loop"),
+                            ));
+                        }
+                        _ => {}
+                    }
+                } else if self.loop_depth == 0 && (!is_break || self.switch_depth == 0) {
+                    let mut d =
+                        Diagnostic::error(t.span, format!("'{}' is only allowed inside a loop", t.tok.spelling()));
+                    if is_break && !self.labels.is_empty() {
+                        d = d.with_note("use a labeled 'break' to leave an 'if' or 'do' statement");
+                    }
+                    return Err(d);
                 }
-                if t.tok == Tok::Break { StmtKind::Break } else { StmtKind::Continue }
+                let label = label.map(|l| l.0);
+                if is_break { StmtKind::Break(label) } else { StmtKind::Continue(label) }
             }
             Tok::LBrace => {
                 return Err(Diagnostic::error(
@@ -1090,7 +1154,7 @@ impl Parser {
                     match p {
                         StrPart::Lit(s) => out.push(InterpPart::Lit(s)),
                         StrPart::Interp(toks) => {
-                            let mut sub = Parser { toks, pos: 0, loop_depth: 0, switch_depth: 0 };
+                            let mut sub = Parser { toks, pos: 0, loop_depth: 0, switch_depth: 0, labels: Vec::new() };
                             if *sub.peek() == Tok::Eof {
                                 return Err(Diagnostic::error(sub.span(), "expected expression in interpolation"));
                             }

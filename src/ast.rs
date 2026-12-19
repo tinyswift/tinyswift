@@ -438,9 +438,17 @@ pub enum StmtKind {
         body: Block,
     },
     Return(Option<Expr>),
-    Break,
-    Continue,
+    /// `break` / `continue`, optionally with a statement label.
+    Break(Option<String>),
+    Continue(Option<String>),
     Block(Block),
+    /// A function declared inside a function body.
+    LocalFunc(Box<FuncDecl>),
+    /// `label: while ...` (also `for`, `repeat`, `switch`, `if`, `do`).
+    Labeled {
+        label: String,
+        body: Box<Stmt>,
+    },
 }
 
 /// One element of a condition list: `if let x = y, x > 0 { ... }`.

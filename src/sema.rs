@@ -105,6 +105,7 @@ pub fn check(mut program: Program) -> Result<Checked> {
         self_ctx: None,
         static_ctx: None,
         in_init: false,
+        hidden: Vec::new(),
         statics: HashMap::new(),
         aliases: HashMap::new(),
         opt_depth: 0,
@@ -387,6 +388,9 @@ struct Checker {
     static_ctx: Option<StructId>,
     /// Inside an `init`.
     in_init: bool,
+    /// Local scopes hidden while checking a nested function's body, which
+    /// cannot capture them yet.
+    hidden: Vec<Vec<HashMap<String, VarInfo>>>,
     /// `static let/var` members, by type and name.
     statics: HashMap<(StructId, String), VarInfo>,
     aliases: HashMap<String, Type>,
@@ -631,6 +635,46 @@ impl Checker {
     /// The variable info for a static stored property's global symbol.
     fn static_by_unique(&self, unique: &str) -> Option<&VarInfo> {
         self.statics.values().find(|v| v.unique == unique)
+    }
+
+    /// A function declared inside a function body. It is visible in the
+    /// rest of the enclosing scope (and to itself, for recursion).
+    fn local_func(&mut self, f: &mut FuncDecl) -> Result<()> {
+        let mut sig = self.signature(f, None)?;
+        let key = local_func_key(&sig.name, &sig.labels);
+        if self.scopes.last().unwrap().contains_key(&key) {
+            return Err(Diagnostic::error(f.name_span, format!("invalid redeclaration of '{}'", sig.display())));
+        }
+        self.counter += 1;
+        sig.symbol = format!("{}_{}", sig.symbol, self.counter);
+        f.symbol = sig.symbol.clone();
+        self.all_sigs.insert(sig.symbol.clone(), sig.clone());
+        let info = VarInfo { ty: Type::Void, mutable: false, unique: sig.symbol.clone() };
+        self.scopes.last_mut().unwrap().insert(key, info);
+
+        // Check the body with only globals and local functions in scope.
+        let visible: HashMap<String, VarInfo> = self.scopes[1..]
+            .iter()
+            .flat_map(|s| s.iter().filter(|(k, _)| k.starts_with("func ")))
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        let outer = self.scopes.split_off(1);
+        self.scopes.push(visible);
+        self.hidden.push(outer);
+        let saved = (self.self_ctx, self.static_ctx, self.in_init, self.ret_ty, self.opt_depth);
+        (self.self_ctx, self.static_ctx, self.in_init, self.opt_depth) = (None, None, false, 0);
+        let r = self.func_body(f, None);
+        (self.self_ctx, self.static_ctx, self.in_init, self.ret_ty, self.opt_depth) = saved;
+        self.scopes.truncate(1);
+        let outer = self.hidden.pop().unwrap();
+        self.scopes.extend(outer);
+        r
+    }
+
+    /// The symbol of a local function `name(labels)` in scope, if any.
+    fn local_func_symbol(&self, name: &str, labels: &[Option<String>]) -> Option<String> {
+        let key = local_func_key(name, labels);
+        self.scopes[1..].iter().rev().find_map(|s| s.get(&key)).map(|v| v.unique.clone())
     }
 
     fn func_body(&mut self, f: &mut FuncDecl, owner: Option<(StructId, bool)>) -> Result<()> {
@@ -915,7 +959,9 @@ impl Checker {
                 }
             }
             StmtKind::Switch { subject, cases } => self.switch(subject, cases, s.span)?,
-            StmtKind::Break | StmtKind::Continue => {}
+            StmtKind::Break(_) | StmtKind::Continue(_) => {}
+            StmtKind::Labeled { body, .. } => self.stmt(body)?,
+            StmtKind::LocalFunc(f) => self.local_func(f)?,
             StmtKind::Block(b) => self.block(b)?,
         }
         Ok(())
@@ -1162,6 +1208,13 @@ impl Checker {
                     return Ok(self.static_getter_call(e, id, &name));
                 }
                 None => {
+                    if self.hidden.iter().flatten().any(|s| s.contains_key(n.as_str())) {
+                        return Err(Diagnostic::error(
+                            e.span,
+                            format!("nested functions cannot capture local variable '{n}' yet"),
+                        )
+                        .with_note("pass it as a parameter instead"));
+                    }
                     let mut d = Diagnostic::error(e.span, format!("cannot find '{n}' in scope"));
                     if self.funcs.keys().any(|(f, _)| f == n) {
                         d = d.with_note(format!("'{n}' is a function; call it with '{n}(...)'"));
@@ -1603,6 +1656,15 @@ impl Checker {
             Some(id) if name == "Self" && self.lookup(&name).is_none() => self.struct_info(id).name.clone(),
             _ => name,
         };
+
+        // A local function shadows everything else.
+        if let Some(symbol) = self.local_func_symbol(&name, &labels) {
+            let sig = self.all_sigs[&symbol].clone();
+            self.check_args(args, &sig)?;
+            *target = CallTarget::Func(symbol);
+            e.ty = sig.ret;
+            return Ok(sig.ret);
+        }
 
         // Unqualified static method inside a static context.
         if let Some(id) = self.static_ctx
@@ -2229,6 +2291,10 @@ fn compound_ok(op: BinOp, t: Type, span: Span) -> Result<()> {
     Err(Diagnostic::error(span, format!("binary operator '{}=' cannot be applied to type '{t}'", op.symbol())))
 }
 
+fn local_func_key(name: &str, labels: &[Option<String>]) -> String {
+    format!("func {name}({})", labels_str(labels))
+}
+
 fn is_shift(op: BinOp) -> bool {
     matches!(op, BinOp::Shl | BinOp::Shr | BinOp::MShl | BinOp::MShr)
 }
@@ -2282,8 +2348,19 @@ fn stmt_returns(s: &Stmt) -> bool {
         StmtKind::While { conds, body }
             if matches!(conds.as_slice(), [Cond::Expr(Expr { kind: ExprKind::Bool(true), .. })]) =>
         {
-            !contains_break(body)
+            !breaks_out(body, None, true)
         }
+        StmtKind::Labeled { label, body } => match &body.kind {
+            StmtKind::While { conds, body: b }
+                if matches!(conds.as_slice(), [Cond::Expr(Expr { kind: ExprKind::Bool(true), .. })]) =>
+            {
+                !breaks_out(b, Some(label), true)
+            }
+            StmtKind::Switch { .. } | StmtKind::If { .. } | StmtKind::Block(_) => {
+                stmt_returns(body) && !breaks_out(&Block { stmts: vec![(**body).clone()] }, Some(label), false)
+            }
+            _ => false,
+        },
         _ => false,
     }
 }
@@ -2291,21 +2368,31 @@ fn stmt_returns(s: &Stmt) -> bool {
 /// True if control cannot fall off the end of the block (for `guard`).
 fn block_exits(b: &Block) -> bool {
     b.stmts.iter().any(|s| match &s.kind {
-        StmtKind::Break | StmtKind::Continue => true,
+        StmtKind::Break(_) | StmtKind::Continue(_) => true,
+        StmtKind::Labeled { body, .. } => block_exits(&Block { stmts: vec![(**body).clone()] }),
         StmtKind::If { then, els: Some(els), .. } => block_exits(then) && block_exits(els),
         StmtKind::Block(b) => block_exits(b),
         _ => stmt_returns(s),
     })
 }
 
-fn contains_break(b: &Block) -> bool {
+/// True if `b` can break out of the enclosing statement: with an unlabeled
+/// `break` (when `unlabeled` holds at this level) or a `break label`.
+fn breaks_out(b: &Block, label: Option<&str>, unlabeled: bool) -> bool {
     b.stmts.iter().any(|s| match &s.kind {
-        StmtKind::Break => true,
-        StmtKind::If { then, els, .. } => contains_break(then) || els.as_ref().is_some_and(contains_break),
-        StmtKind::Guard { els, .. } => contains_break(els),
-        // `break` inside a switch targets the switch.
-        StmtKind::Block(b) => contains_break(b),
-        // `break` inside a nested loop targets that loop.
+        StmtKind::Break(None) => unlabeled,
+        StmtKind::Break(Some(l)) => Some(l.as_str()) == label,
+        StmtKind::If { then, els, .. } => {
+            breaks_out(then, label, unlabeled) || els.as_ref().is_some_and(|e| breaks_out(e, label, unlabeled))
+        }
+        StmtKind::Guard { els, .. } => breaks_out(els, label, unlabeled),
+        StmtKind::Block(b) => breaks_out(b, label, unlabeled),
+        StmtKind::Labeled { body, .. } => breaks_out(&Block { stmts: vec![(**body).clone()] }, label, unlabeled),
+        // Inside a nested loop or switch, an unlabeled `break` targets that statement.
+        StmtKind::While { body, .. } | StmtKind::RepeatWhile { body, .. } | StmtKind::ForRange { body, .. } => {
+            breaks_out(body, label, false)
+        }
+        StmtKind::Switch { cases, .. } => cases.iter().any(|c| breaks_out(&c.body, label, false)),
         _ => false,
     })
 }
