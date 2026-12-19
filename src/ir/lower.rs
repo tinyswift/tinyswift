@@ -35,8 +35,10 @@ use crate::sema::{Checked, FuncSig};
 use std::collections::{HashMap, HashSet};
 
 mod array;
+mod class;
 mod closure;
 mod dict;
+mod existential;
 mod string;
 
 type Result<T> = std::result::Result<T, Diagnostic>;
@@ -58,6 +60,9 @@ fn is_ref(t: Type) -> bool {
 /// Where the first stored property of a class instance is, after the
 /// reference count and the class id.
 const OBJ_HEADER: u32 = 16;
+/// The header of a class instance: the reference count, the class id and
+/// the weak reference box (see `class`).
+const CLASS_HEADER: u32 = 24;
 
 /// The reference count objects get while their `deinit` runs, so that
 /// retains and releases of `self` there cannot free them again.
@@ -81,6 +86,10 @@ struct Ctx<'a> {
     thunks: std::cell::RefCell<Vec<String>>,
     /// The dictionary types the program uses (their index gives their kind).
     dicts: std::cell::RefCell<Vec<Type>>,
+    /// Struct and enum types boxed as `any P` values.
+    eboxes: std::cell::RefCell<HashSet<StructId>>,
+    /// Requirements called on `any P` values: (existential, slot).
+    witness_calls: std::cell::RefCell<HashSet<(TyId, usize)>>,
     /// Types held in boxes (captured variables).
     boxes: std::cell::RefCell<Vec<Type>>,
     /// The element types of the arrays the program sorts.
@@ -112,6 +121,8 @@ impl<'a> Ctx<'a> {
             _ if scalar(t) || is_ref(t) => out.push(t),
             // The code's address and the environment.
             Type::Func(_) => out.extend([Type::Int, Type::Object]),
+            // The box and the concrete type's id.
+            Type::Existential(_) => out.extend([Type::Object, Type::Int]),
             Type::Void => {}
             Type::Tuple(_) => {
                 for (_, e) in t.tuple_elems().unwrap() {
@@ -188,7 +199,7 @@ impl<'a> Ctx<'a> {
 
     /// The size of an instance of class `id` in bytes.
     fn object_size(&self, id: StructId) -> i128 {
-        OBJ_HEADER as i128 + 8 * self.count(Type::Struct(id)) as i128
+        CLASS_HEADER as i128 + 8 * self.count(Type::Struct(id)) as i128
     }
 
     /// The leaves a function takes and returns: `self`, then the
@@ -234,6 +245,8 @@ pub fn lower(checked: &Checked, module: &str) -> Result<Module> {
         thunks: Default::default(),
         boxes: Default::default(),
         dicts: Default::default(),
+        eboxes: Default::default(),
+        witness_calls: Default::default(),
     };
     let mut m = Module::default();
     for (g, t) in &checked.globals {
@@ -254,16 +267,6 @@ pub fn lower(checked: &Checked, module: &str) -> Result<Module> {
             Item::Func(f) => funcs.push(f),
             Item::Stmt(s) => top.push(s),
             Item::Struct(s) => {
-                if s.is_class {
-                    let id = ids[s.name.as_str()];
-                    if s.superclass.is_some() || checked.structs.iter().any(|o| o.superclass == Some(id)) {
-                        return Err(unsupported(s.name_span, "class inheritance"));
-                    }
-                    if let Some(f) = cx.info(id).fields.iter().find(|f| f.ownership != Ownership::Strong) {
-                        let what = if f.ownership == Ownership::Weak { "'weak'" } else { "'unowned'" };
-                        return Err(unsupported(s.name_span, &format!("{what} references")));
-                    }
-                }
                 if let Some(id) = ids.get(s.name.as_str()) {
                     cx.defaults.insert(*id, s.fields.iter().map(|f| f.default.as_ref()).collect());
                 }
@@ -283,12 +286,27 @@ pub fn lower(checked: &Checked, module: &str) -> Result<Module> {
         cx.globals.insert(done, Type::Bool);
         cx.statics.insert(st.unique.clone());
     }
+    cx.inherit_defaults();
+    // Local functions capture nothing, so they are lowered like top-level
+    // ones.
+    let mut local = Vec::new();
+    for f in &funcs {
+        local_funcs(&f.body.stmts, &mut local);
+    }
+    local_funcs_in(top.iter().copied(), &mut local);
+    funcs.extend(local);
     let cx = cx;
     for st in statics {
         m.funcs.push(static_init(&cx, st)?);
     }
     for f in funcs {
-        m.funcs.push(lower_func(&cx, f)?);
+        m.funcs.push(lower_func(&cx, f, false)?);
+        if f.kind == FuncKind::Init
+            && let Some(Type::Class(id)) = cx.checked.funcs.get(&f.symbol).map(|s| s.ret)
+            && cx.has_subclasses(id)
+        {
+            m.funcs.push(lower_func(&cx, f, true)?);
+        }
     }
     let mut b = FnBuilder::new(&cx, "main".into(), vec![], vec![]);
     b.push_scope();
@@ -299,9 +317,47 @@ pub fn lower(checked: &Checked, module: &str) -> Result<Module> {
     b.terminate(Terminator::Return(vec![]));
     m.funcs.push(b.finish());
     m.funcs.extend(closure::functions(&cx)?);
+    m.funcs.extend(class::dispatchers(&cx)?);
+    m.funcs.extend(existential::functions(&cx)?);
     // Last: lowering registers the object kinds these functions cover.
     m.funcs.extend(arc_functions(&cx));
     Ok(m)
+}
+
+/// Collects the functions declared in `stmts`, including nested ones.
+fn local_funcs<'a>(stmts: &'a [Stmt], out: &mut Vec<&'a FuncDecl>) {
+    local_funcs_in(stmts.iter(), out);
+}
+
+fn local_funcs_in<'a>(stmts: impl Iterator<Item = &'a Stmt>, out: &mut Vec<&'a FuncDecl>) {
+    for s in stmts {
+        match &s.kind {
+            StmtKind::LocalFunc(f) => {
+                out.push(f);
+                local_funcs(&f.body.stmts, out);
+            }
+            StmtKind::If { then, els, .. } => {
+                local_funcs(&then.stmts, out);
+                if let Some(e) = els {
+                    local_funcs(&e.stmts, out);
+                }
+            }
+            StmtKind::Guard { els: b, .. }
+            | StmtKind::While { body: b, .. }
+            | StmtKind::RepeatWhile { body: b, .. }
+            | StmtKind::ForRange { body: b, .. }
+            | StmtKind::ForEach { body: b, .. }
+            | StmtKind::Block(b)
+            | StmtKind::Defer(b) => local_funcs(&b.stmts, out),
+            StmtKind::Switch { cases, .. } => {
+                for c in cases {
+                    local_funcs(&c.body.stmts, out);
+                }
+            }
+            StmtKind::Labeled { body, .. } => local_funcs_in(std::iter::once(&**body), out),
+            _ => {}
+        }
+    }
 }
 
 /// The flag global saying whether static property `unique` is set.
@@ -347,6 +403,10 @@ fn arc_functions<'a>(cx: &'a Ctx<'a>) -> Vec<Function> {
     let strings = cx.uses_strings.get();
     let mut closure_kinds = closure::kinds(cx);
     closure_kinds.extend(dict::kinds(cx));
+    if cx.uses_weak() {
+        closure_kinds.push(class::WBOX_KIND);
+    }
+    closure_kinds.extend(cx.ebox_kinds());
     if classes.is_empty() && arrays == 0 && !strings && closure_kinds.is_empty() {
         return Vec::new();
     }
@@ -401,15 +461,29 @@ fn arc_functions<'a>(cx: &'a Ctx<'a>) -> Vec<Function> {
         let t = Type::Class(id);
         let mut b = FnBuilder::new(cx, destroy_name(id.0), vec![t], vec![]);
         let p = b.f.blocks[0].params[0].0;
-        let deinit =
-            cx.checked.funcs.values().find(|f| f.kind == FuncKind::Deinit && f.owner.is_some_and(|o| o.0 == id));
-        if let Some(d) = deinit {
-            b.emit_call(&d.symbol, vec![p], &[]);
+        if cx.uses_weak() {
+            b.clear_weak(p);
         }
-        for (i, lt) in cx.leaves(Type::Struct(id)).unwrap_or_default().into_iter().enumerate() {
-            if is_ref(lt) {
-                let v = b.emit(lt, Op::Load(p, OBJ_HEADER + 8 * i as u32));
-                b.release(&[v]);
+        // Deinitializers run from the class up to the root class.
+        let mut at = Some(id);
+        while let Some(c) = at {
+            let deinit =
+                cx.checked.funcs.values().find(|f| f.kind == FuncKind::Deinit && f.owner.is_some_and(|o| o.0 == c));
+            if let Some(d) = deinit {
+                b.emit_call(&d.symbol, vec![p], &[]);
+            }
+            at = cx.info(c).superclass;
+        }
+        // Unowned references are not counted; a weak one holds a box.
+        let mut i = 0;
+        for f in &cx.info(id).fields {
+            let leaves = cx.leaves(f.ty).unwrap_or_default();
+            for lt in &leaves {
+                if is_ref(*lt) && f.ownership != Ownership::Unowned {
+                    let v = b.emit(*lt, Op::Load(p, CLASS_HEADER + 8 * i as u32));
+                    b.release(&[v]);
+                }
+                i += 1;
             }
         }
         let size = b.int(cx.object_size(id));
@@ -420,6 +494,7 @@ fn arc_functions<'a>(cx: &'a Ctx<'a>) -> Vec<Function> {
     out.extend(array::functions(cx));
     out.extend(closure::destructors(cx));
     out.extend(dict::functions(cx));
+    out.extend(class::weak_box_destructor(cx));
     if strings {
         // A string's buffer: the header, then `capacity` bytes.
         let mut b = FnBuilder::new(cx, destroy_name(super::rt::STRING_KIND), vec![Type::Int], vec![]);
@@ -451,10 +526,18 @@ fn leaf_name(name: &str, t: Type, i: usize) -> String {
     if scalar(t) { name.to_string() } else { format!("{name}#{i}") }
 }
 
-fn lower_func<'a>(cx: &'a Ctx<'a>, f: &'a FuncDecl) -> Result<Function> {
+/// Lowers a function. `body_only`, for a class initializer: the variant
+/// that `super.init` calls, which runs the body on an existing object.
+fn lower_func<'a>(cx: &'a Ctx<'a>, f: &'a FuncDecl, body_only: bool) -> Result<Function> {
     let sig = &cx.checked.funcs[&f.symbol];
-    let (params, rets) = cx.shape(sig, f.name_span)?;
-    let mut b = FnBuilder::new(cx, f.symbol.clone(), params, rets);
+    let (mut params, mut rets) = cx.shape(sig, f.name_span)?;
+    let mut name = f.symbol.clone();
+    if body_only {
+        params.insert(0, sig.ret);
+        rets.clear();
+        name = class::init_body_name(&f.symbol);
+    }
+    let mut b = FnBuilder::new(cx, name, params, rets);
     let mut next = 0;
     let mut take = |b: &mut FnBuilder, name: &str, t: Type| {
         let n = cx.count(t);
@@ -463,7 +546,9 @@ fn lower_func<'a>(cx: &'a Ctx<'a>, f: &'a FuncDecl) -> Result<Function> {
         b.declare_ty(name, t);
         b.write_var(name, vals);
     };
-    if Ctx::takes_self(sig) {
+    if body_only {
+        take(&mut b, "self", sig.ret);
+    } else if Ctx::takes_self(sig) {
         let (id, mutating) = sig.owner.unwrap();
         let st = cx.self_type(id);
         take(&mut b, "self", st);
@@ -477,7 +562,7 @@ fn lower_func<'a>(cx: &'a Ctx<'a>, f: &'a FuncDecl) -> Result<Function> {
             b.inouts.push(p.name.clone());
         }
     }
-    if f.kind == FuncKind::Init {
+    if f.kind == FuncKind::Init && !body_only {
         // `self` starts out with the stored property defaults (a new
         // object holding them, for a class).
         let (Type::Struct(id) | Type::Enum(id) | Type::Class(id)) = sig.ret else {
@@ -511,7 +596,7 @@ fn lower_func<'a>(cx: &'a Ctx<'a>, f: &'a FuncDecl) -> Result<Function> {
     b.push_scope();
     b.stmts(&f.body.stmts)?;
     b.pop_scope()?;
-    if sig.ret == Type::Void || b.is_init {
+    if sig.ret == Type::Void || b.is_init || body_only {
         let vals = b.epilogue(vec![]);
         b.terminate(Terminator::Return(vals));
     } else {
@@ -555,7 +640,7 @@ enum Root {
 
 impl Root {
     fn obj(obj: Value) -> Root {
-        Root::Mem { addr: obj, header: OBJ_HEADER, keep: Some(obj) }
+        Root::Mem { addr: obj, header: CLASS_HEADER, keep: Some(obj) }
     }
 }
 
@@ -948,6 +1033,8 @@ impl<'a> FnBuilder<'a> {
         self.emit_void(Op::Store(obj, one, 0));
         let class = self.int(id.0 as i128);
         self.emit_void(Op::Store(obj, class, 8));
+        let zero = self.int(0);
+        self.emit_void(Op::Store(obj, zero, class::WBOX_SLOT));
         let tys = self.cx.leaves(Type::Struct(id)).unwrap_or_default();
         self.write_place(&Place { root: Root::obj(obj), offset: 0, tys }, fields);
         obj
@@ -1209,7 +1296,15 @@ impl<'a> FnBuilder<'a> {
                 match op {
                     AssignOp::Assign => {
                         let v = self.expr(value)?;
-                        self.assign(&p, v);
+                        let own = match &target.kind {
+                            ExprKind::Member(base, name, _) => self.cx.field_ownership(base.ty, name),
+                            _ => Ownership::Strong,
+                        };
+                        match own {
+                            Ownership::Weak => self.weak_assign(&p, v),
+                            Ownership::Unowned => self.unowned_assign(&p, v),
+                            Ownership::Strong => self.assign(&p, v),
+                        }
                     }
                     AssignOp::Compound(BinOp::Add) if matches!(target.ty, Type::Array(_)) => {
                         let r = self.one(value)?;
@@ -1360,7 +1455,8 @@ impl<'a> FnBuilder<'a> {
                 self.for_each(vars, *tuple, seq, body, *elem)?
             }
             StmtKind::ForEach { .. } => return Err(unsupported(s.span, "'for-in' over this kind of sequence")),
-            StmtKind::LocalFunc(f) => return Err(unsupported(f.name_span, "local functions")),
+            // Lowered with the top-level functions (they capture nothing).
+            StmtKind::LocalFunc(_) => {}
         }
         Ok(())
     }
@@ -1736,13 +1832,16 @@ impl<'a> FnBuilder<'a> {
     /// Prints the description of a `CustomStringConvertible` value.
     fn print_description(&mut self, t: Type, id: StructId, v: &[Value]) {
         let s = match &self.cx.checked.descriptions[&id] {
-            crate::sema::Description::Getter(sym) => self.emit_call(sym, v.to_vec(), &[Type::String])[0],
+            crate::sema::Description::Getter(sym) => {
+                let name = self.cx.callee_name(sym);
+                self.emit_call(&name, v.to_vec(), &[Type::String])[0]
+            }
             crate::sema::Description::Field => {
                 let info = self.cx.info(id);
                 let (idx, _) = info.field("description").expect("checked description");
                 let off = self.cx.field_offset(id, idx);
                 let s = if matches!(t, Type::Class(_)) {
-                    self.emit(Type::String, Op::Load(v[0], OBJ_HEADER + 8 * off as u32))
+                    self.emit(Type::String, Op::Load(v[0], CLASS_HEADER + 8 * off as u32))
                 } else {
                     v[off]
                 };
@@ -1796,10 +1895,8 @@ impl<'a> FnBuilder<'a> {
             Type::Struct(id) | Type::Enum(id) | Type::Class(id) if self.cx.checked.descriptions.contains_key(&id) => {
                 self.print_description(t, id, v);
             }
-            Type::Class(_) => {
-                let q = crate::codegen_c::qualified_name(self.cx.checked, &self.cx.module, t);
-                self.text(&q);
-            }
+            Type::Class(id) => self.print_class_name(id, v[0]),
+            Type::Existential(_) => self.print_existential(t, v, nested, span)?,
             Type::Struct(id) => {
                 let info = self.cx.info(id);
                 let name = if nested {
@@ -2071,9 +2168,18 @@ impl<'a> FnBuilder<'a> {
             ExprKind::DictDefault(base, key, dflt) => self.dict_get(e, base, key, Some(dflt))?,
             ExprKind::Member(base, name, _) if matches!(base.ty, Type::Dict(_)) => self.dict_member(e, base, name)?,
             ExprKind::Closure(c) => self.closure_value(c)?,
+            ExprKind::Upcast(x) => self.expr(x)?,
+            ExprKind::Cast { value, kind, target, .. } if matches!(value.ty, Type::Existential(_)) => {
+                self.existential_cast(e, value, *kind, *target)?
+            }
+            ExprKind::Cast { value, kind, target, .. } => self.class_cast(e, value, *kind, *target)?,
+            ExprKind::Erase(x) => self.erase(e, x)?,
             ExprKind::FuncRef(symbol) => self.func_ref(symbol),
             ExprKind::Subscript(base, index) if matches!(base.ty, Type::Array(_)) => self.subscript(base, index)?,
             ExprKind::Member(base, name, _) if matches!(base.ty, Type::Array(_)) => self.array_member(e, base, name)?,
+            ExprKind::Member(base, name, _) if self.cx.field_ownership(base.ty, name) == Ownership::Weak => {
+                self.weak_read(base, name, e.ty)?
+            }
             ExprKind::Member(..) | ExprKind::TupleField(..) if self.is_place(e) => {
                 // Straight from storage, copying only this part.
                 let p = self.place(e)?;
@@ -2286,9 +2392,14 @@ impl<'a> FnBuilder<'a> {
     /// Calls `sym`, writes back `self` and `inout` arguments and releases
     /// the arguments; returns the call's result leaves.
     fn call_user(&mut self, sym: &str, call: CallArgs, span: Span) -> Result<Vec<Value>> {
+        self.call_user_as(sym, sym, call, span)
+    }
+
+    /// Calls the function named `name` with the signature of `sym`.
+    fn call_user_as(&mut self, sym: &str, name: &str, call: CallArgs, span: Span) -> Result<Vec<Value>> {
         let sig = &self.cx.checked.funcs[sym];
         let (_, rets) = self.cx.shape(sig, span)?;
-        let res = self.emit_call(sym, call.vals, &rets);
+        let res = self.emit_call(name, call.vals, &rets);
         let n = self.cx.count(sig.ret);
         let mut at = n;
         for p in call.recv.iter().chain(&call.places) {
@@ -2327,7 +2438,8 @@ impl<'a> FnBuilder<'a> {
                     call.temps.extend(v);
                     self.user_args(args, &mut call)?;
                 }
-                self.call_user(symbol, call, e.span)
+                let name = self.cx.callee_name(symbol);
+                self.call_user_as(symbol, &name, call, e.span)
             }
             CallTarget::Init(id, mapping) => {
                 let mut vals = Vec::new();
@@ -2362,6 +2474,8 @@ impl<'a> FnBuilder<'a> {
                 let Callee::Value(f) = callee else { unreachable!() };
                 self.call_value(e, f, args)
             }
+            CallTarget::Super(sym) => self.super_call(e, sym, callee, args),
+            CallTarget::Witness(slot) => self.witness_call(e, *slot, callee, args),
             CallTarget::Builtin(name) if name.starts_with("Array.") => self.array_call(e, name, callee, args),
             CallTarget::Builtin(name) if name.starts_with("String.") => self.string_call(e, name, callee, args),
             CallTarget::Builtin(name) if name.starts_with("Dict.") => self.dict_call(e, name, callee, args),

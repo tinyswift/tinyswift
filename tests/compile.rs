@@ -76,7 +76,6 @@ fn run_tests() {
 #[test]
 fn ir_tests() {
     let mut failures = Vec::new();
-    let mut covered = 0;
     for file in swift_files("tests/run") {
         let src = std::fs::read_to_string(&file).unwrap();
         if !flags(&src).is_empty() {
@@ -84,13 +83,14 @@ fn ir_tests() {
         }
         let expected = std::fs::read_to_string(file.with_extension("out")).unwrap_or_default();
         let out = Command::new(bin()).arg("run-ir").arg(&file).env("TINYSWIFT_DEBUG_ARC", "1").output().unwrap();
+        let name = file.file_name().unwrap().to_string_lossy();
         if out.status.code() == Some(3) {
-            continue; // outside the subset tinyIR covers so far
+            // Every run test must stay inside what tinyIR covers.
+            failures.push(format!("{name}: outside tinyIR:\n{}", String::from_utf8_lossy(&out.stderr)));
+            continue;
         }
-        covered += 1;
         let stdout = String::from_utf8_lossy(&out.stdout);
         let stderr = String::from_utf8_lossy(&out.stderr);
-        let name = file.file_name().unwrap().to_string_lossy();
         match directive(&src, "// expect-trap:") {
             Some(msg) if out.status.success() || !stderr.contains(msg) => {
                 failures.push(format!("{name}: expected trap '{msg}', got status {:?}, stderr:\n{stderr}", out.status));
@@ -114,7 +114,6 @@ fn ir_tests() {
             }
         }
     }
-    assert!(covered >= 30, "only {covered} run tests are inside the tinyIR subset");
     assert!(failures.is_empty(), "\n{}", failures.join("\n\n"));
 }
 
@@ -165,7 +164,6 @@ fn wasm_tests() {
     let dir = std::env::temp_dir().join(format!("tinyswift-wasm-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let mut failures = Vec::new();
-    let mut covered = 0;
     for file in swift_files("tests/run") {
         let src = std::fs::read_to_string(&file).unwrap();
         if !flags(&src).is_empty() {
@@ -174,14 +172,10 @@ fn wasm_tests() {
         let name = file.file_name().unwrap().to_string_lossy().to_string();
         let wasm = dir.join(&name).with_extension("wasm");
         let out = Command::new(bin()).arg("emit-wasm").arg(&file).arg("-o").arg(&wasm).output().unwrap();
-        if out.status.code() == Some(3) {
-            continue; // outside what tinyIR or the Wasm backend covers so far
-        }
         if !out.status.success() {
             failures.push(format!("{name}: emit-wasm failed:\n{}", String::from_utf8_lossy(&out.stderr)));
             continue;
         }
-        covered += 1;
         let expected = std::fs::read_to_string(file.with_extension("out")).unwrap_or_default();
         let out = Command::new("node").arg("--no-warnings").arg(&runner).arg(&wasm).output().unwrap();
         let stdout = String::from_utf8_lossy(&out.stdout);
@@ -201,7 +195,6 @@ fn wasm_tests() {
         }
     }
     let _ = std::fs::remove_dir_all(&dir);
-    assert!(covered >= 30, "only {covered} run tests are inside the WebAssembly backend's subset");
     assert!(failures.is_empty(), "\n{}", failures.join("\n\n"));
 }
 

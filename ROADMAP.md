@@ -306,9 +306,17 @@ Status: ✅ done · 🚧 in progress · ⏳ planned
   `Double("2.5")`). Double parsing is correctly rounded: an exact fast
   path, then big-integer arithmetic in the Swift runtime (checked against
   `strtod` on random and halfway inputs).
-* tinyIR, next: class inheritance and `weak`, local
-  functions and existentials, then ARC optimization (retain/release
-  pairing and elimination) and inlining.
+* ✅ tinyIR class inheritance: subclass instances extend their
+  superclass's layout; overridden members dispatch on the object's class
+  id; `super` calls; `is`/`as?`/`as!` with Swift's trap messages;
+  deinitializers from subclass to root; printing by dynamic type.
+* ✅ tinyIR `weak` references (a shared box the object clears when it is
+  destroyed) and `unowned` ones; local functions; `any P` values (a box
+  plus the concrete type's id, with generated witness dispatchers) and
+  casts from them. Every run test now goes through tinyIR and Wasm, and
+  the test suite requires that.
+* tinyIR, next: ARC optimization (retain/release pairing and
+  elimination) and inlining.
 
 ### M4 — WebAssembly ⏳
 
