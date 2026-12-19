@@ -111,8 +111,80 @@ impl Parser {
     }
 
     fn type_ref(&mut self) -> Result<TypeRef> {
-        let (name, span) = self.ident("type name")?;
-        Ok(TypeRef { name, span })
+        let start = self.span();
+        let mut t = if self.eat(&Tok::LParen) {
+            let mut elems = Vec::new();
+            while *self.peek() != Tok::RParen {
+                let label = match (self.peek().clone(), self.peek_at(1)) {
+                    (Tok::Ident(l), Tok::Colon) => {
+                        self.bump();
+                        self.bump();
+                        Some(l)
+                    }
+                    _ => None,
+                };
+                elems.push((label, self.type_ref()?));
+                if !self.eat(&Tok::Comma) {
+                    break;
+                }
+            }
+            let end = self.expect(&Tok::RParen, "to end tuple type")?;
+            match elems.len() {
+                0 => TypeRef { kind: TypeRefKind::Name("Void".into()), span: start.to(end) },
+                1 if elems[0].0.is_none() => elems.pop().unwrap().1,
+                1 => {
+                    return Err(Diagnostic::error(
+                        start.to(end),
+                        "cannot create a single-element tuple with an element label",
+                    ));
+                }
+                _ => TypeRef { kind: TypeRefKind::Tuple(elems), span: start.to(end) },
+            }
+        } else {
+            let (name, span) = self.ident("type name")?;
+            TypeRef { kind: TypeRefKind::Name(name), span }
+        };
+        while *self.peek() == Tok::Question && !self.tok().space_before {
+            let end = self.bump().span;
+            let span = t.span.to(end);
+            t = TypeRef { kind: TypeRefKind::Optional(Box::new(t)), span };
+        }
+        Ok(t)
+    }
+
+    /// A condition list: `let x = y, x > 0`.
+    fn conds(&mut self) -> Result<Vec<Cond>> {
+        let mut out = Vec::new();
+        loop {
+            match self.peek() {
+                Tok::Let | Tok::Var => {
+                    let mutable = self.bump().tok == Tok::Var;
+                    let (name, name_span) = self.ident("variable name")?;
+                    if *self.peek() == Tok::Colon {
+                        return Err(Diagnostic::error(
+                            self.span(),
+                            "type annotations in conditions are not supported yet",
+                        ));
+                    }
+                    let value = if self.eat(&Tok::Assign) {
+                        self.expr()?
+                    } else {
+                        Expr::new(ExprKind::Name(name.clone()), name_span)
+                    };
+                    out.push(Cond::Let { mutable, name, name_span, value, ty: Type::Unknown });
+                }
+                Tok::Case => {
+                    return Err(Diagnostic::error(
+                        self.span(),
+                        "'if case' patterns are not supported yet; use 'switch'",
+                    ));
+                }
+                _ => out.push(Cond::Expr(self.expr()?)),
+            }
+            if !self.eat(&Tok::Comma) {
+                return Ok(out);
+            }
+        }
     }
 
     fn enum_decl(&mut self) -> Result<EnumDecl> {
@@ -486,6 +558,33 @@ impl Parser {
     fn stmt(&mut self) -> Result<Stmt> {
         let start = self.span();
         let kind = match self.peek().clone() {
+            Tok::Let | Tok::Var if *self.peek_at(1) == Tok::LParen => {
+                let mutable = self.bump().tok == Tok::Var;
+                self.bump();
+                let mut names = Vec::new();
+                while *self.peek() != Tok::RParen {
+                    names.push(match self.peek().clone() {
+                        Tok::Underscore => {
+                            self.bump();
+                            None
+                        }
+                        Tok::Ident(n) => Some((n, self.bump().span)),
+                        other => {
+                            return Err(Diagnostic::error(
+                                self.span(),
+                                format!("expected a name in tuple pattern, found {}", other.describe()),
+                            ));
+                        }
+                    });
+                    if !self.eat(&Tok::Comma) {
+                        break;
+                    }
+                }
+                self.expect(&Tok::RParen, "to end tuple pattern")?;
+                self.expect(&Tok::Assign, "after tuple pattern")?;
+                let init = self.expr()?;
+                StmtKind::TupleDecl { mutable, names, init, types: Vec::new() }
+            }
             Tok::Let | Tok::Var => {
                 let mutable = self.bump().tok == Tok::Var;
                 let (name, name_span) = self.ident("variable name")?;
@@ -500,10 +599,10 @@ impl Parser {
             Tok::Switch => return self.switch_stmt(),
             Tok::Guard => {
                 self.bump();
-                let cond = self.expr()?;
+                let conds = self.conds()?;
                 self.expect(&Tok::Else, "after 'guard' condition")?;
                 let els = self.block()?;
-                StmtKind::Guard { cond, els }
+                StmtKind::Guard { conds, els }
             }
             Tok::Repeat => {
                 self.bump();
@@ -516,11 +615,11 @@ impl Parser {
             }
             Tok::While => {
                 self.bump();
-                let cond = self.expr()?;
+                let conds = self.conds()?;
                 self.loop_depth += 1;
                 let body = self.block()?;
                 self.loop_depth -= 1;
-                return Ok(Stmt { kind: StmtKind::While { cond, body }, span: start.to(self.prev_span()) });
+                return Ok(Stmt { kind: StmtKind::While { conds, body }, span: start.to(self.prev_span()) });
             }
             Tok::For => {
                 self.bump();
@@ -620,7 +719,7 @@ impl Parser {
 
     fn if_stmt(&mut self) -> Result<Stmt> {
         let start = self.expect(&Tok::If, "")?;
-        let cond = self.expr()?;
+        let conds = self.conds()?;
         let then = self.block()?;
         let els = if self.eat(&Tok::Else) {
             if *self.peek() == Tok::If {
@@ -632,11 +731,21 @@ impl Parser {
         } else {
             None
         };
-        Ok(Stmt { kind: StmtKind::If { cond, then, els }, span: start.to(self.prev_span()) })
+        Ok(Stmt { kind: StmtKind::If { conds, then, els }, span: start.to(self.prev_span()) })
     }
 
     pub fn expr(&mut self) -> Result<Expr> {
-        self.binary(PREC_OR)
+        let cond = self.binary(PREC_OR)?;
+        // Ternary `c ? a : b` (a `?` with space before; `x?` is optional binding).
+        if *self.peek() == Tok::Question && self.tok().space_before {
+            self.bump();
+            let a = self.expr()?;
+            self.expect(&Tok::Colon, "in ternary expression")?;
+            let b = self.expr()?;
+            let span = cond.span.to(b.span);
+            return Ok(Expr::new(ExprKind::Ternary(Box::new(cond), Box::new(a), Box::new(b)), span));
+        }
+        Ok(cond)
     }
 
     fn binop_info(t: &Tok) -> Option<(BinOp, u8)> {
@@ -662,7 +771,16 @@ impl Parser {
     /// left-associative except comparisons, which are non-associative.
     fn binary(&mut self, min_prec: u8) -> Result<Expr> {
         let mut lhs = self.unary()?;
-        while let Some((op, prec)) = Self::binop_info(self.peek()) {
+        loop {
+            // `??` is right-associative.
+            if *self.peek() == Tok::QuestionQuestion && PREC_COALESCE >= min_prec {
+                self.bump();
+                let rhs = self.binary(PREC_COALESCE)?;
+                let span = lhs.span.to(rhs.span);
+                lhs = Expr::new(ExprKind::Coalesce(Box::new(lhs), Box::new(rhs)), span);
+                continue;
+            }
+            let Some((op, prec)) = Self::binop_info(self.peek()) else { break };
             if prec < min_prec {
                 break;
             }
@@ -715,9 +833,38 @@ impl Parser {
 
     fn postfix(&mut self) -> Result<Expr> {
         let mut e = self.primary()?;
-        while *self.peek() == Tok::Dot {
+        let mut chained = false;
+        loop {
+            // Postfix `!` and `?` must directly follow their operand.
+            let tight = !self.tok().space_before;
+            match self.peek() {
+                Tok::Bang if tight => {
+                    let end = self.bump().span;
+                    let span = e.span.to(end);
+                    e = Expr::new(ExprKind::ForceUnwrap(Box::new(e)), span);
+                    continue;
+                }
+                Tok::Question if tight => {
+                    let end = self.bump().span;
+                    let span = e.span.to(end);
+                    e = Expr::new(ExprKind::BindOptional(Box::new(e)), span);
+                    chained = true;
+                    if *self.peek() != Tok::Dot {
+                        return Err(Diagnostic::error(self.span(), "expected '.' after '?' in optional chain"));
+                    }
+                    continue;
+                }
+                Tok::Dot => {}
+                _ => break,
+            }
             self.bump();
             let (name, name_span) = match self.peek().clone() {
+                Tok::Int(i) => {
+                    let sp = self.bump().span;
+                    let span = e.span.to(sp);
+                    e = Expr::new(ExprKind::TupleField(Box::new(e), i as usize), span);
+                    continue;
+                }
                 Tok::Ident(n) => (n, self.bump().span),
                 Tok::Init => (String::from("init"), self.bump().span),
                 other => {
@@ -744,6 +891,10 @@ impl Parser {
                 let span = e.span.to(name_span);
                 e = Expr::new(ExprKind::Member(Box::new(e), name, name_span), span);
             }
+        }
+        if chained {
+            let span = e.span;
+            e = Expr::new(ExprKind::OptionalEval(Box::new(e)), span);
         }
         Ok(e)
     }
@@ -804,10 +955,35 @@ impl Parser {
                 }
                 ExprKind::Str(out)
             }
+            Tok::Nil => ExprKind::Nil,
             Tok::LParen => {
-                let inner = self.expr()?;
+                let mut elems = Vec::new();
+                loop {
+                    let label = match (self.peek().clone(), self.peek_at(1)) {
+                        (Tok::Ident(l), Tok::Colon) => {
+                            self.bump();
+                            self.bump();
+                            Some(l)
+                        }
+                        _ => None,
+                    };
+                    elems.push((label, self.expr()?));
+                    if !self.eat(&Tok::Comma) {
+                        break;
+                    }
+                }
                 let end = self.expect(&Tok::RParen, "to match '('")?;
-                return Ok(Expr::new(ExprKind::Paren(Box::new(inner)), t.span.to(end)));
+                if elems.len() == 1 && elems[0].0.is_none() {
+                    let inner = elems.pop().unwrap().1;
+                    return Ok(Expr::new(ExprKind::Paren(Box::new(inner)), t.span.to(end)));
+                }
+                if elems.len() == 1 {
+                    return Err(Diagnostic::error(
+                        t.span.to(end),
+                        "cannot create a single-element tuple with an element label",
+                    ));
+                }
+                return Ok(Expr::new(ExprKind::Tuple(elems), t.span.to(end)));
             }
             Tok::Ident(name) => {
                 if *self.peek() == Tok::LParen && !self.tok().newline_before {
@@ -852,9 +1028,10 @@ impl Parser {
 const PREC_OR: u8 = 1;
 const PREC_AND: u8 = 2;
 const PREC_CMP: u8 = 3;
-const PREC_RANGE: u8 = 4;
-const PREC_ADD: u8 = 5;
-const PREC_MUL: u8 = 6;
+const PREC_COALESCE: u8 = 4;
+const PREC_RANGE: u8 = 5;
+const PREC_ADD: u8 = 6;
+const PREC_MUL: u8 = 7;
 
 #[cfg(test)]
 mod tests {

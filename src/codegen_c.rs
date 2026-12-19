@@ -6,47 +6,59 @@
 
 use crate::ast::*;
 use crate::sema::{Checked, FuncSig};
+use std::collections::HashSet;
 use std::fmt::Write;
 
 /// Generates C for a checked program. `module` is the Swift module name,
 /// which Swift shows when printing nested values (`main.Point(x: 1)`).
 pub fn generate(checked: &Checked, module: &str) -> String {
-    let mut g = Gen { out: String::new(), indent: 0, tmp: 0, checked, in_mutating: false, breaks: Vec::new() };
+    let mut g = Gen {
+        out: String::new(),
+        indent: 0,
+        tmp: 0,
+        checked,
+        in_mutating: false,
+        breaks: Vec::new(),
+        opt_labels: Vec::new(),
+        top_level: false,
+        emitted: HashSet::new(),
+        module: module.to_string(),
+    };
     g.out.push_str(RUNTIME);
 
     // Type definitions, innermost first, each with a print function.
     for id in &checked.struct_order {
-        let info = &checked.structs[id.0 as usize];
-        let name = struct_c_name(*id);
-        if info.is_enum {
-            g.enum_def(*id, module);
-            continue;
+        let t = if checked.structs[id.0 as usize].is_enum { Type::Enum(*id) } else { Type::Struct(*id) };
+        g.ensure_type(t);
+    }
+    for (id, c) in composites() {
+        g.ensure_type(match c {
+            Composite::Optional(_) => Type::Optional(id),
+            Composite::Tuple(_) => Type::Tuple(id),
+        });
+    }
+    // `Enum(rawValue:)` initializers, once their optional types exist.
+    for (i, info) in checked.structs.iter().enumerate() {
+        if let Some(rt) = info.raw_type {
+            let id = StructId(i as u32);
+            let opt = Type::optional(Type::Enum(id));
+            if !g.emitted.contains(&opt) {
+                continue;
+            }
+            let name = struct_c_name(id);
+            let o = c_type(opt);
+            let n = info.cases.len();
+            let cmp = binary_c(BinOp::Eq, rt, "ts_raw_X(c)", "raw").replace("ts_raw_X", &format!("ts_raw_{name}"));
+            writeln!(
+                g.out,
+                "static {o} ts_rawinit_{name}({} raw) {{\n    for (int64_t i = 0; i < {n}; i++) {{\n        {name} c = {{ .tag = i }};\n        if ({cmp}) return ({o}){{ .has = true, .val = c }};\n    }}\n    return ({o}){{ 0 }};\n}}\n",
+                c_type(rt)
+            )
+            .unwrap();
         }
-        writeln!(g.out, "typedef struct {name} {{").unwrap();
-        for f in &info.fields {
-            writeln!(g.out, "    {} {};", c_type(f.ty), field(&f.name)).unwrap();
-        }
-        if info.fields.is_empty() {
-            g.out.push_str("    char _empty;\n");
-        }
-        writeln!(g.out, "}} {name};\n").unwrap();
-        writeln!(g.out, "static void ts_print_{name}({name} v, bool qualified) {{").unwrap();
-        writeln!(g.out, "    if (qualified) ts_print_str({});", c_string(&format!("{module}."))).unwrap();
-        writeln!(g.out, "    ts_print_str({});", c_string(&format!("{}(", info.name))).unwrap();
-        for (i, f) in info.fields.iter().enumerate() {
-            let sep = if i == 0 { "" } else { ", " };
-            writeln!(g.out, "    ts_print_str({});", c_string(&format!("{sep}{}: ", f.name))).unwrap();
-            writeln!(g.out, "    {};", print_call(f.ty, true, &format!("v.{}", field(&f.name)))).unwrap();
-        }
-        g.out.push_str("    ts_print_str(\")\");\n}\n\n");
     }
 
-    for (name, ty) in &checked.globals {
-        writeln!(g.out, "static {} {};", c_type(*ty), var(name)).unwrap();
-    }
-    if !checked.globals.is_empty() {
-        g.out.push('\n');
-    }
+    g.emit_globals();
 
     let funcs: Vec<&FuncDecl> = checked
         .program
@@ -107,7 +119,9 @@ fn c_type(t: Type) -> String {
         Type::String => "const char *".into(),
         Type::Void => "void".into(),
         Type::Struct(id) | Type::Enum(id) => struct_c_name(id),
-        Type::Unknown => unreachable!("unchecked type reached the backend"),
+        Type::Optional(id) => format!("TO_{}", id.0),
+        Type::Tuple(id) => format!("TT_{}", id.0),
+        Type::Nil | Type::Unknown => unreachable!("unchecked type reached the backend"),
     }
 }
 
@@ -121,8 +135,10 @@ fn print_call(t: Type, nested: bool, v: &str) -> String {
         Type::Bool => format!("ts_print_bool({v})"),
         Type::String if nested => format!("ts_print_quoted({v})"),
         Type::String => format!("ts_print_str({v})"),
-        Type::Struct(id) | Type::Enum(id) => format!("ts_print_{}({v}, {nested})", struct_c_name(id)),
-        Type::Void | Type::Unknown => unreachable!(),
+        Type::Struct(_) | Type::Enum(_) | Type::Optional(_) | Type::Tuple(_) => {
+            format!("ts_print_{}({v}, {nested})", c_type(t))
+        }
+        Type::Void | Type::Nil | Type::Unknown => unreachable!(),
     }
 }
 
@@ -190,6 +206,13 @@ struct Gen<'a> {
     in_mutating: bool,
     /// Innermost-last: `None` for a loop, `Some(label)` for a switch.
     breaks: Vec<Option<String>>,
+    /// Exit labels of the enclosing optional chains.
+    opt_labels: Vec<String>,
+    /// Generating top-level code, where `let`s are globals.
+    top_level: bool,
+    /// Types whose C definitions have been emitted.
+    emitted: HashSet<Type>,
+    module: String,
 }
 
 impl<'a> Gen<'a> {
@@ -236,7 +259,9 @@ impl<'a> Gen<'a> {
             let v = self.expr(init);
             self.line(&format!("{} = {};", var(name), v));
         } else {
+            self.top_level = true;
             self.stmt(s);
+            self.top_level = false;
         }
     }
 
@@ -246,12 +271,44 @@ impl<'a> Gen<'a> {
         self.breaks.pop();
     }
 
+    /// Declares a local, or assigns the global of that name at top level.
+    fn bind(&mut self, ty: Type, name: &str, mutable: bool, value: &str) {
+        if self.top_level {
+            self.line(&format!("{} = {value};", var(name)));
+        } else {
+            let konst = if mutable { "" } else { "const " };
+            self.line(&format!("{konst}{} {} = {value};", c_type(ty), var(name)));
+        }
+    }
+
+    /// Emits a condition list. Each failing condition runs `fail` (a C
+    /// statement such as `goto x;` or `break;`); bindings are declared in
+    /// the current C block.
+    fn conds(&mut self, conds: &[Cond], fail: &str) {
+        for c in conds {
+            match c {
+                Cond::Expr(e) => {
+                    let v = self.expr(e);
+                    self.line(&format!("if (!({v})) {fail}"));
+                }
+                Cond::Let { mutable, name, value, ty, .. } => {
+                    let v = self.expr(value);
+                    let t = self.hoist(value.ty, v);
+                    self.line(&format!("if (!{t}.has) {fail}"));
+                    self.bind(*ty, name, *mutable, &format!("{t}.val"));
+                }
+            }
+        }
+    }
+
     fn block(&mut self, b: &Block) {
+        let top = std::mem::replace(&mut self.top_level, false);
         self.indent += 1;
         for s in &b.stmts {
             self.stmt(s);
         }
         self.indent -= 1;
+        self.top_level = top;
     }
 
     fn stmt(&mut self, s: &Stmt) {
@@ -282,36 +339,75 @@ impl<'a> Gen<'a> {
                 let v = self.expr(e);
                 self.line(&format!("(void)({v});"));
             }
-            StmtKind::If { cond, then, els } => {
-                let c = self.expr(cond);
-                self.line(&format!("if ({c}) {{"));
-                self.block(then);
-                if let Some(els) = els {
-                    self.line("} else {");
-                    self.block(els);
+            StmtKind::If { conds, then, els } => match conds.as_slice() {
+                [Cond::Expr(cond)] => {
+                    let c = self.expr(cond);
+                    self.line(&format!("if ({c}) {{"));
+                    self.block(then);
+                    if let Some(els) = els {
+                        self.line("} else {");
+                        self.block(els);
+                    }
+                    self.line("}");
                 }
-                self.line("}");
-            }
-            StmtKind::Guard { cond, els } => {
-                let c = self.expr(cond);
-                self.line(&format!("if (!({c})) {{"));
+                _ => {
+                    // if let a = x, cond { ... } else { ... }
+                    let label = format!("{}_else", self.fresh());
+                    let top = std::mem::replace(&mut self.top_level, false);
+                    self.line("{");
+                    self.indent += 1;
+                    self.conds(conds, &format!("goto {label};"));
+                    self.top_level = top;
+                    self.line("{");
+                    self.block(then);
+                    self.line("}");
+                    let done = format!("{label}_done");
+                    self.line(&format!("goto {done};"));
+                    self.indent -= 1;
+                    self.line("}");
+                    self.line(&format!("{label}:;"));
+                    if let Some(els) = els {
+                        self.line("{");
+                        self.block(els);
+                        self.line("}");
+                    }
+                    self.line(&format!("{done}:;"));
+                }
+            },
+            StmtKind::Guard { conds, els } => {
+                let label = format!("{}_guard", self.fresh());
+                self.conds(conds, &format!("goto {label};"));
+                self.line(&format!("goto {label}_ok;"));
+                self.line(&format!("{label}: {{"));
                 self.block(els);
                 self.line("}");
+                self.line(&format!("{label}_ok:;"));
             }
-            StmtKind::While { cond, body } if contains_call(cond) => {
-                // The condition may need hoisted temporaries, so re-evaluate
-                // it at the top of every iteration.
-                self.line("for (;;) {");
-                self.indent += 1;
+            StmtKind::TupleDecl { mutable, names, init, types } => {
+                let v = self.expr(init);
+                let t = self.hoist(init.ty, v);
+                for (i, n) in names.iter().enumerate() {
+                    if let Some((name, _)) = n {
+                        self.bind(types[i], name, *mutable, &format!("{t}.p{i}"));
+                    }
+                }
+            }
+            StmtKind::While { conds, body } if matches!(conds.as_slice(), [Cond::Expr(c)] if !contains_call(c)) => {
+                let [Cond::Expr(cond)] = conds.as_slice() else { unreachable!() };
                 let c = self.expr(cond);
-                self.line(&format!("if (!({c})) break;"));
-                self.indent -= 1;
+                self.line(&format!("while ({c}) {{"));
                 self.loop_body(body);
                 self.line("}");
             }
-            StmtKind::While { cond, body } => {
-                let c = self.expr(cond);
-                self.line(&format!("while ({c}) {{"));
+            StmtKind::While { conds, body } => {
+                // Conditions may need hoisted temporaries or bindings, so
+                // evaluate them at the top of every iteration.
+                self.line("for (;;) {");
+                self.indent += 1;
+                let top = std::mem::replace(&mut self.top_level, false);
+                self.conds(conds, "break;");
+                self.top_level = top;
+                self.indent -= 1;
                 self.loop_body(body);
                 self.line("}");
             }
@@ -447,6 +543,98 @@ impl<'a> Gen<'a> {
                 }
             }
             ExprKind::ImplicitMember(..) => unreachable!("implicit member reached the backend"),
+            ExprKind::Nil => format!("(({}){{ 0 }})", c_type(e.ty)),
+            ExprKind::InjectOptional(x) => {
+                let v = self.expr(x);
+                format!("(({}){{ .has = true, .val = {v} }})", c_type(e.ty))
+            }
+            ExprKind::ForceUnwrap(x) => {
+                let v = self.expr(x);
+                let t = self.hoist(x.ty, v);
+                self.line(&format!(
+                    "if (!{t}.has) ts_fatal(\"Unexpectedly found nil while unwrapping an Optional value\");"
+                ));
+                format!("{t}.val")
+            }
+            ExprKind::BindOptional(x) => {
+                let v = self.expr(x);
+                let t = self.hoist(x.ty, v);
+                let label = self.opt_labels.last().expect("optional chain label").clone();
+                self.line(&format!("if (!{t}.has) goto {label};"));
+                format!("{t}.val")
+            }
+            ExprKind::OptionalEval(inner) => {
+                let res = self.fresh();
+                let label = format!("{res}_nil");
+                if e.ty != Type::Void {
+                    self.line(&format!("{} {res} = {{ 0 }};", c_type(e.ty)));
+                }
+                self.line("{");
+                self.indent += 1;
+                self.opt_labels.push(label.clone());
+                let v = self.expr(inner);
+                self.opt_labels.pop();
+                if e.ty == Type::Void {
+                    self.line(&format!("(void)({v});"));
+                } else if inner.ty == e.ty {
+                    self.line(&format!("{res} = {v};"));
+                } else {
+                    self.line(&format!("{res} = ({}){{ .has = true, .val = {v} }};", c_type(e.ty)));
+                }
+                self.indent -= 1;
+                self.line("}");
+                self.line(&format!("{label}:;"));
+                if e.ty == Type::Void { "(void)0".into() } else { res }
+            }
+            ExprKind::Coalesce(l, r) => {
+                let lv = self.expr(l);
+                let t = self.hoist(l.ty, lv);
+                let res = self.fresh();
+                self.line(&format!("{} {res};", c_type(e.ty)));
+                let take = if e.ty == l.ty { t.clone() } else { format!("{t}.val") };
+                self.line(&format!("if ({t}.has) {{ {res} = {take}; }} else {{"));
+                self.indent += 1;
+                let rv = self.expr(r);
+                self.line(&format!("{res} = {rv};"));
+                self.indent -= 1;
+                self.line("}");
+                res
+            }
+            ExprKind::Ternary(c, a, b) => {
+                let cv = self.expr(c);
+                if !contains_call(a) && !contains_call(b) {
+                    let av = self.expr(a);
+                    let bv = self.expr(b);
+                    return format!("({cv} ? {av} : {bv})");
+                }
+                let res = self.fresh();
+                self.line(&format!("{} {res};", c_type(e.ty)));
+                self.line(&format!("if ({cv}) {{"));
+                self.indent += 1;
+                let av = self.expr(a);
+                self.line(&format!("{res} = {av};"));
+                self.indent -= 1;
+                self.line("} else {");
+                self.indent += 1;
+                let bv = self.expr(b);
+                self.line(&format!("{res} = {bv};"));
+                self.indent -= 1;
+                self.line("}");
+                res
+            }
+            ExprKind::Tuple(elems) => {
+                let any_call = elems.iter().any(|(_, x)| contains_call(x));
+                let mut vals = Vec::new();
+                for (_, x) in elems {
+                    let v = self.expr(x);
+                    vals.push(if any_call { self.hoist(x.ty, v) } else { v });
+                }
+                format!("(({}){{ {} }})", c_type(e.ty), vals.join(", "))
+            }
+            ExprKind::TupleField(base, i) => {
+                let b = self.expr(base);
+                format!("{b}.p{i}")
+            }
             ExprKind::EnumLit(id, idx) => format!("(({}){{ .tag = {idx} }})", struct_c_name(*id)),
             ExprKind::RawValue(base) => {
                 let Type::Enum(id) = base.ty else { unreachable!() };
@@ -529,6 +717,10 @@ impl<'a> Gen<'a> {
                 let body = if inits.is_empty() { "0".to_string() } else { inits.join(", ") };
                 format!("(({}){{ {body} }})", struct_c_name(*id))
             }
+            CallTarget::RawInit(id) => {
+                let vals = self.args(args);
+                format!("ts_rawinit_{}({})", struct_c_name(*id), vals[0])
+            }
             CallTarget::EnumCase(id, idx) => {
                 let vals = self.args(args);
                 let case = &self.checked.structs[id.0 as usize].cases[*idx];
@@ -555,6 +747,112 @@ impl<'a> Gen<'a> {
             }
         };
         if e.ty == Type::Void { s } else { self.hoist(e.ty, s) }
+    }
+
+    /// Emits the C definition of `t` (and everything it contains) once.
+    fn ensure_type(&mut self, t: Type) {
+        if !matches!(t, Type::Struct(_) | Type::Enum(_) | Type::Optional(_) | Type::Tuple(_)) || !self.emitted.insert(t)
+        {
+            return;
+        }
+        let deps: Vec<Type> = match t {
+            Type::Struct(id) => self.checked.structs[id.0 as usize].fields.iter().map(|f| f.ty).collect(),
+            Type::Enum(id) => {
+                self.checked.structs[id.0 as usize].cases.iter().flat_map(|c| c.payload.iter().map(|p| p.1)).collect()
+            }
+            Type::Optional(_) => vec![t.optional_inner().unwrap()],
+            Type::Tuple(_) => t.tuple_elems().unwrap().into_iter().map(|e| e.1).collect(),
+            _ => unreachable!(),
+        };
+        for d in deps {
+            self.ensure_type(d);
+        }
+        let module = self.module.clone();
+        match t {
+            Type::Struct(id) => self.struct_def(id, &module),
+            Type::Enum(id) => self.enum_def(id, &module),
+            Type::Optional(_) => self.optional_def(t),
+            Type::Tuple(_) => self.tuple_def(t),
+            _ => unreachable!(),
+        }
+    }
+
+    fn emit_globals(&mut self) {
+        for (name, ty) in &self.checked.globals {
+            writeln!(self.out, "static {} {};", c_type(*ty), var(name)).unwrap();
+        }
+        self.out.push('\n');
+    }
+
+    fn struct_def(&mut self, id: StructId, module: &str) {
+        let info = &self.checked.structs[id.0 as usize];
+        let name = struct_c_name(id);
+        let mut out = String::new();
+        writeln!(out, "typedef struct {name} {{").unwrap();
+        for f in &info.fields {
+            writeln!(out, "    {} {};", c_type(f.ty), field(&f.name)).unwrap();
+        }
+        if info.fields.is_empty() {
+            out.push_str("    char _empty;\n");
+        }
+        writeln!(out, "}} {name};\n").unwrap();
+        writeln!(out, "static void ts_print_{name}({name} v, bool qualified) {{").unwrap();
+        writeln!(out, "    if (qualified) ts_print_str({});", c_string(&format!("{module}."))).unwrap();
+        writeln!(out, "    ts_print_str({});", c_string(&format!("{}(", info.name))).unwrap();
+        for (i, f) in info.fields.iter().enumerate() {
+            let sep = if i == 0 { "" } else { ", " };
+            writeln!(out, "    ts_print_str({});", c_string(&format!("{sep}{}: ", f.name))).unwrap();
+            writeln!(out, "    {};", print_call(f.ty, true, &format!("v.{}", field(&f.name)))).unwrap();
+        }
+        out.push_str("    ts_print_str(\")\");\n}\n\n");
+        self.out.push_str(&out);
+    }
+
+    fn optional_def(&mut self, t: Type) {
+        let inner = t.optional_inner().unwrap();
+        let name = c_type(t);
+        let mut out = String::new();
+        writeln!(out, "typedef struct {name} {{ bool has; {} val; }} {name};\n", c_type(inner)).unwrap();
+        writeln!(out, "static void ts_print_{name}({name} v, bool qualified) {{").unwrap();
+        out.push_str("    (void)qualified;\n");
+        out.push_str("    if (!v.has) { ts_print_str(\"nil\"); return; }\n");
+        out.push_str("    ts_print_str(\"Optional(\");\n");
+        writeln!(out, "    {};", print_call(inner, true, "v.val")).unwrap();
+        out.push_str("    ts_print_str(\")\");\n}\n\n");
+        if is_equatable(self.checked, inner) {
+            let eq = binary_c(BinOp::Eq, inner, "a.val", "b.val");
+            writeln!(
+                out,
+                "static inline bool ts_eq_{name}({name} a, {name} b) {{\n    return a.has == b.has && (!a.has || {eq});\n}}\n"
+            )
+            .unwrap();
+        }
+        self.out.push_str(&out);
+    }
+
+    fn tuple_def(&mut self, t: Type) {
+        let elems = t.tuple_elems().unwrap();
+        let name = c_type(t);
+        let mut out = String::new();
+        write!(out, "typedef struct {name} {{").unwrap();
+        for (i, (_, et)) in elems.iter().enumerate() {
+            write!(out, " {} p{i};", c_type(*et)).unwrap();
+        }
+        writeln!(out, " }} {name};\n").unwrap();
+        writeln!(out, "static void ts_print_{name}({name} v, bool qualified) {{").unwrap();
+        out.push_str("    (void)qualified;\n    ts_print_str(\"(\");\n");
+        for (i, (label, et)) in elems.iter().enumerate() {
+            let mut prefix = if i == 0 { String::new() } else { ", ".into() };
+            if let Some(l) = label {
+                prefix.push_str(&format!("{l}: "));
+            }
+            if !prefix.is_empty() {
+                writeln!(out, "    ts_print_str({});", c_string(&prefix)).unwrap();
+            }
+            writeln!(out, "    {};", print_call(*et, true, &format!("v.p{i}"))).unwrap();
+        }
+        out.push_str("    ts_print_str(\")\");\n}\n\n");
+        self.out.push_str(&out);
     }
 
     fn enum_def(&mut self, id: StructId, module: &str) {
@@ -762,13 +1060,30 @@ fn pattern_binds(p: &Pattern, acc: &str, checked: &Checked, out: &mut Vec<(Strin
     }
 }
 
+fn is_equatable(checked: &Checked, t: Type) -> bool {
+    match t {
+        Type::Int | Type::Double | Type::Bool | Type::String => true,
+        Type::Enum(id) => checked.structs[id.0 as usize].is_simple_enum(),
+        Type::Optional(_) => is_equatable(checked, t.optional_inner().unwrap()),
+        _ => false,
+    }
+}
+
 fn contains_call_any(args: &[Arg]) -> bool {
     args.iter().any(|a| contains_call(&a.value))
 }
 
 fn contains_call(e: &Expr) -> bool {
     match &e.kind {
-        ExprKind::Call { .. } => true,
+        // These lower to statements, so they count as calls for ordering.
+        ExprKind::Call { .. }
+        | ExprKind::ForceUnwrap(_)
+        | ExprKind::OptionalEval(_)
+        | ExprKind::BindOptional(_)
+        | ExprKind::Coalesce(..) => true,
+        ExprKind::Ternary(c, a, b) => contains_call(c) || contains_call(a) || contains_call(b),
+        ExprKind::Tuple(elems) => elems.iter().any(|(_, x)| contains_call(x)),
+        ExprKind::TupleField(i, _) | ExprKind::InjectOptional(i) | ExprKind::RawValue(i) => contains_call(i),
         ExprKind::Paren(i) | ExprKind::Unary(_, i) | ExprKind::Member(i, _, _) => contains_call(i),
         ExprKind::Binary(_, l, r) => contains_call(l) || contains_call(r),
         _ => false,
@@ -782,6 +1097,8 @@ fn binary_c(op: BinOp, operand_ty: Type, l: &str, r: &str) -> String {
         (BinOp::Mul, Type::Int) => format!("ts_mul({l}, {r})"),
         (BinOp::Div, Type::Int) => format!("ts_div({l}, {r})"),
         (BinOp::Rem, Type::Int) => format!("ts_rem({l}, {r})"),
+        (BinOp::Eq, Type::Optional(_)) => format!("ts_eq_{}({l}, {r})", c_type(operand_ty)),
+        (BinOp::Ne, Type::Optional(_)) => format!("(!ts_eq_{}({l}, {r}))", c_type(operand_ty)),
         (BinOp::Eq, Type::Enum(_)) => format!("(({l}).tag == ({r}).tag)"),
         (BinOp::Ne, Type::Enum(_)) => format!("(({l}).tag != ({r}).tag)"),
         (BinOp::Eq, Type::String) => format!("(strcmp({l}, {r}) == 0)"),

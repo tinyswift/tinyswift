@@ -86,9 +86,14 @@ Status: ✅ done · 🚧 in progress · ⏳ planned
   `let`/`var` bindings, value and range patterns, multiple patterns per
   case, `where` clauses, `default`; implicit member expressions (`.north`);
   methods on enums; automatic `==` for enums without associated values.
-* Computed properties, custom `init`, `static` members.
-* Tuples, `typealias`.
-* Optionals: `T?`, `nil`, `if let`, `guard let`, `??`, optional chaining.
+* ✅ Optionals: `T?`, `nil`, implicit wrapping, `if let` / `guard let` /
+  `while let` (including the `if let x` shorthand and mixed condition
+  lists), `??`, `!`, optional chaining with flattening, `==` with `nil`,
+  `Enum(rawValue:)`, Swift-style printing (`Optional(5)`, `nil`).
+* ✅ Tuples: labeled and unlabeled tuple types and literals, `.0` / `.label`
+  access and assignment, `let (a, b) = t` destructuring, tuple returns.
+* ✅ Ternary `c ? a : b`.
+* Computed properties, custom `init`, `static` members, `typealias`.
 * Labeled statements.
 * Integer types `Int8`…`UInt64`, `Float`, explicit conversions, `&+` wrapping
   operators, bitwise operators.
