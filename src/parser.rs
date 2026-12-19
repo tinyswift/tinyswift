@@ -357,6 +357,7 @@ impl Parser {
                         symbol: String::new(),
                         name: "deinit".into(),
                         name_span: start,
+                        generics: Vec::new(),
                         params: Vec::new(),
                         ret: None,
                         body: body_block,
@@ -480,6 +481,7 @@ impl Parser {
                         symbol: String::new(),
                         name: "init".into(),
                         name_span: start,
+                        generics: Vec::new(),
                         params,
                         ret: None,
                         body: body_block,
@@ -598,6 +600,7 @@ impl Parser {
             symbol: String::new(),
             name: name.to_string(),
             name_span,
+            generics: Vec::new(),
             params,
             ret,
             body,
@@ -814,6 +817,12 @@ impl Parser {
                     self.bump();
                     Some(n)
                 }
+                // Keywords work as argument labels: `in xs: [T]`.
+                Tok::In | Tok::Where | Tok::For if matches!(self.peek_at(1), Tok::Ident(_)) => {
+                    let label = self.peek().describe().trim_matches('\'').to_string();
+                    self.bump();
+                    Some(label)
+                }
                 other => {
                     return Err(Diagnostic::error(
                         self.span(),
@@ -846,8 +855,10 @@ impl Parser {
     fn func(&mut self, mutating: bool) -> Result<FuncDecl> {
         let start = self.expect(&Tok::Func, "")?;
         let (name, name_span) = self.ident("function name")?;
+        let mut generics = self.generic_params()?;
         let params = self.params()?;
         let ret = if self.eat(&Tok::Arrow) { Some(self.type_ref()?) } else { None };
+        self.where_clause(&mut generics)?;
         let body = self.func_body_block()?;
         Ok(FuncDecl {
             is_override: false,
@@ -856,11 +867,61 @@ impl Parser {
             symbol: String::new(),
             name,
             name_span,
+            generics,
             params,
             ret,
             body,
             span: start.to(self.prev_span()),
         })
+    }
+
+    /// `<T, U: P & Q>` after a declaration's name, if present.
+    fn generic_params(&mut self) -> Result<Vec<GenericParam>> {
+        let mut out = Vec::new();
+        if !self.eat(&Tok::Lt) {
+            return Ok(out);
+        }
+        loop {
+            let (name, span) = self.ident("generic parameter name")?;
+            let mut constraints = Vec::new();
+            if self.eat(&Tok::Colon) {
+                constraints = self.protocol_list()?;
+            }
+            out.push(GenericParam { name, span, constraints });
+            if !self.eat(&Tok::Comma) {
+                break;
+            }
+        }
+        self.expect(&Tok::Gt, "to end generic parameter list")?;
+        Ok(out)
+    }
+
+    /// `P & Q & R`
+    fn protocol_list(&mut self) -> Result<Vec<(String, Span)>> {
+        let mut out = vec![self.ident("protocol name")?];
+        while self.eat(&Tok::Amp) {
+            out.push(self.ident("protocol name")?);
+        }
+        Ok(out)
+    }
+
+    /// `where T: P, U: Q & R`, adding the requirements to `generics`.
+    fn where_clause(&mut self, generics: &mut [GenericParam]) -> Result<()> {
+        if !self.eat(&Tok::Where) {
+            return Ok(());
+        }
+        loop {
+            let (name, span) = self.ident("generic parameter name")?;
+            self.expect(&Tok::Colon, "in 'where' requirement")?;
+            let protos = self.protocol_list()?;
+            match generics.iter_mut().find(|g| g.name == name) {
+                Some(g) => g.constraints.extend(protos),
+                None => return Err(Diagnostic::error(span, format!("cannot find type '{name}' in scope"))),
+            }
+            if !self.eat(&Tok::Comma) {
+                return Ok(());
+            }
+        }
     }
 
     fn block(&mut self) -> Result<Block> {
@@ -1032,7 +1093,7 @@ impl Parser {
                     }
                     None => None,
                 };
-                let filter = if self.eat(&Tok::Where) { Some(self.expr()?) } else { None };
+                let filter = if self.eat(&Tok::Where) { Some(self.trailing(false, Self::expr)?) } else { None };
                 self.loop_depth += 1;
                 let mut body = self.block()?;
                 self.loop_depth -= 1;

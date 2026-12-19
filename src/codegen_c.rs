@@ -69,7 +69,7 @@ pub fn generate(checked: &Checked, module: &str) -> String {
 
     // Arrays are pointers to runtime buffers, so they can be declared up
     // front; their helper functions come after all other types.
-    let arrays: Vec<Type> = composites()
+    let arrays: Vec<Type> = concrete_composites()
         .into_iter()
         .filter_map(|(id, c)| matches!(c, Composite::Array(_)).then_some(Type::Array(id)))
         .collect();
@@ -84,7 +84,7 @@ pub fn generate(checked: &Checked, module: &str) -> String {
             writeln!(g.out, "static int ts_cmp_{ta}(const void *a, const void *b);").unwrap();
         }
     }
-    for (id, c) in composites() {
+    for (id, c) in concrete_composites() {
         if let Composite::Dict(_, v) = c {
             let tm = c_type(Type::Dict(id));
             writeln!(g.out, "typedef ts_dict *{tm};\nstatic void ts_print_{tm}({tm} v, bool qualified);").unwrap();
@@ -107,7 +107,7 @@ pub fn generate(checked: &Checked, module: &str) -> String {
         };
         g.ensure_type(t);
     }
-    for (id, c) in composites() {
+    for (id, c) in concrete_composites() {
         g.ensure_type(match c {
             Composite::Optional(_) => Type::Optional(id),
             Composite::Tuple(_) => Type::Tuple(id),
@@ -119,7 +119,7 @@ pub fn generate(checked: &Checked, module: &str) -> String {
     for t in &arrays {
         g.array_helpers(*t);
     }
-    for (id, c) in composites() {
+    for (id, c) in concrete_composites() {
         if matches!(c, Composite::Dict(..)) {
             g.dict_helpers(Type::Dict(id));
         }
@@ -406,6 +406,24 @@ fn collect_local_funcs_stmt(s: &Stmt, out: &mut Vec<FuncDecl>) {
 
 fn struct_c_name(id: StructId) -> String {
     STRUCT_NAMES.with(|n| mangle("S_", &n.borrow()[id.0 as usize]))
+}
+
+/// The interned composite types, minus those the type checker built only
+/// while inferring (which still contain unresolved parts).
+fn concrete_composites() -> Vec<(TyId, Composite)> {
+    composites()
+        .into_iter()
+        .filter(|(id, c)| {
+            let t = match c {
+                Composite::Optional(_) => Type::Optional(*id),
+                Composite::Tuple(_) => Type::Tuple(*id),
+                Composite::Array(_) => Type::Array(*id),
+                Composite::Dict(..) => Type::Dict(*id),
+                Composite::Func(..) => Type::Func(*id),
+            };
+            !t.mentions(Type::Unknown) && !t.mentions(Type::Nil)
+        })
+        .collect()
 }
 
 fn c_type(t: Type) -> String {
