@@ -1,0 +1,9 @@
+[package]
+name = "tinyswift"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+description = "A small, fast compiler for a subset of Swift"
+repository = "https://github.com/tinyswift/tinyswift"
+
+[dependencies]

@@ -1,0 +1,134 @@
+//! End-to-end tests.
+//!
+//! * `tests/run/*.swift` are compiled and run; stdout must match the sibling
+//!   `.out` file. A `// expect-trap: <msg>` line means the program must abort
+//!   with `<msg>` on stderr.
+//! * `tests/errors/*.swift` must fail to compile. A
+//!   `// expect-error: <line>:<col>: <message>` line gives the expected
+//!   diagnostic (the message is matched as a prefix).
+
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+fn bin() -> &'static str {
+    env!("CARGO_BIN_EXE_tinyswift")
+}
+
+fn swift_files(dir: &str) -> Vec<PathBuf> {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join(dir);
+    let mut files: Vec<PathBuf> = std::fs::read_dir(&dir)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .filter(|p| p.extension().is_some_and(|e| e == "swift"))
+        .collect();
+    files.sort();
+    assert!(!files.is_empty(), "no tests in {}", dir.display());
+    files
+}
+
+fn directive<'a>(src: &'a str, key: &str) -> Option<&'a str> {
+    src.lines()
+        .find_map(|l| l.trim().strip_prefix(key))
+        .map(str::trim)
+}
+
+#[test]
+fn run_tests() {
+    let mut failures = Vec::new();
+    for file in swift_files("tests/run") {
+        let src = std::fs::read_to_string(&file).unwrap();
+        let expected = std::fs::read_to_string(file.with_extension("out")).unwrap_or_default();
+        let out = Command::new(bin()).arg("run").arg(&file).output().unwrap();
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        let name = file.file_name().unwrap().to_string_lossy();
+        match directive(&src, "// expect-trap:") {
+            Some(msg) => {
+                if out.status.success() || !stderr.contains(msg) {
+                    failures.push(format!(
+                        "{name}: expected trap '{msg}', got status {:?}, stderr:\n{stderr}",
+                        out.status
+                    ));
+                }
+            }
+            None if !out.status.success() => {
+                failures.push(format!("{name}: failed with {:?}:\n{stderr}", out.status));
+                continue;
+            }
+            None => {}
+        }
+        if stdout != expected {
+            failures.push(format!(
+                "{name}: stdout mismatch\n--- expected\n{expected}--- actual\n{stdout}"
+            ));
+        }
+    }
+    assert!(failures.is_empty(), "\n{}", failures.join("\n\n"));
+}
+
+#[test]
+fn error_tests() {
+    let mut failures = Vec::new();
+    for file in swift_files("tests/errors") {
+        let src = std::fs::read_to_string(&file).unwrap();
+        let name = file.file_name().unwrap().to_string_lossy().to_string();
+        let want = directive(&src, "// expect-error:")
+            .unwrap_or_else(|| panic!("{name}: missing expect-error"));
+        let out = Command::new(bin())
+            .arg("check")
+            .arg(&file)
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        if out.status.success() {
+            failures.push(format!(
+                "{name}: compiled successfully but should have failed"
+            ));
+            continue;
+        }
+        let first = stderr.lines().next().unwrap_or("");
+        // "<path>:<line>:<col>: error: <message>"
+        let got = first
+            .split_once(".swift:")
+            .map(|(_, r)| r.replacen(" error: ", " ", 1))
+            .unwrap_or_default();
+        if !got.starts_with(want) {
+            failures.push(format!("{name}:\n  expected: {want}\n  actual:   {got}"));
+        }
+    }
+    assert!(failures.is_empty(), "\n{}", failures.join("\n"));
+}
+
+#[test]
+fn json_diagnostics() {
+    let file = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/errors/undefined.swift");
+    let out = Command::new(bin())
+        .args(["check", "--diagnostics=json"])
+        .arg(&file)
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(!out.status.success());
+    assert!(stdout.contains("\"line\":1,\"column\":7"), "{stdout}");
+    assert!(
+        stdout.contains("\"message\":\"cannot find 'y' in scope\""),
+        "{stdout}"
+    );
+}
+
+#[test]
+fn examples_compile() {
+    for file in swift_files("examples") {
+        let out = Command::new(bin())
+            .arg("check")
+            .arg(&file)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}: {}",
+            file.display(),
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+}

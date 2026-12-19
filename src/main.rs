@@ -1,0 +1,184 @@
+use std::path::{Path, PathBuf};
+use std::process::{Command, ExitCode};
+
+use tinyswift::diag::SourceFile;
+
+const USAGE: &str = "\
+tinyswift — a small, fast compiler for a subset of Swift
+
+USAGE:
+    tinyswift run <file.swift> [-- args...]    Compile and run
+    tinyswift build <file.swift> [-o <out>]    Compile to a native executable
+    tinyswift check <file.swift>               Type-check only
+    tinyswift emit-c <file.swift> [-o <out>]   Print the generated C
+
+OPTIONS:
+    --diagnostics=json    Print errors as JSON lines (for editors and agents)
+    -O0 / -O2             Optimization level for the C compiler (default -O2)
+
+ENVIRONMENT:
+    CC    C compiler to use (default: cc)
+";
+
+struct Opts {
+    cmd: String,
+    input: PathBuf,
+    output: Option<PathBuf>,
+    json: bool,
+    opt: String,
+    run_args: Vec<String>,
+}
+
+fn parse_args() -> Result<Opts, String> {
+    let mut args = std::env::args().skip(1);
+    let cmd = args.next().ok_or_else(|| USAGE.to_string())?;
+    if matches!(cmd.as_str(), "-h" | "--help" | "help") {
+        return Err(USAGE.to_string());
+    }
+    if matches!(cmd.as_str(), "-V" | "--version" | "version") {
+        return Err(format!("tinyswift {}", env!("CARGO_PKG_VERSION")));
+    }
+    if !matches!(cmd.as_str(), "run" | "build" | "check" | "emit-c") {
+        return Err(format!("error: unknown command '{cmd}'\n\n{USAGE}"));
+    }
+    let mut input = None;
+    let mut output = None;
+    let mut json = false;
+    let mut opt = "-O2".to_string();
+    let mut run_args = Vec::new();
+    while let Some(a) = args.next() {
+        match a.as_str() {
+            "-o" => {
+                output = Some(PathBuf::from(
+                    args.next().ok_or("error: '-o' needs a path")?,
+                ))
+            }
+            "--diagnostics=json" => json = true,
+            "--diagnostics=text" => json = false,
+            "-O0" | "-O1" | "-O2" | "-O3" | "-Os" => opt = a,
+            "--" => {
+                run_args.extend(args.by_ref());
+            }
+            s if s.starts_with('-') => return Err(format!("error: unknown option '{s}'")),
+            _ if input.is_none() => input = Some(PathBuf::from(a)),
+            _ => return Err(format!("error: unexpected argument '{a}'")),
+        }
+    }
+    let input = input.ok_or_else(|| format!("error: no input file\n\n{USAGE}"))?;
+    Ok(Opts {
+        cmd,
+        input,
+        output,
+        json,
+        opt,
+        run_args,
+    })
+}
+
+fn main() -> ExitCode {
+    let opts = match parse_args() {
+        Ok(o) => o,
+        Err(msg) => {
+            eprintln!("{msg}");
+            return if msg.starts_with("error") {
+                ExitCode::from(2)
+            } else {
+                ExitCode::SUCCESS
+            };
+        }
+    };
+    let text = match std::fs::read_to_string(&opts.input) {
+        Ok(t) => t,
+        Err(e) => {
+            eprintln!("error: cannot read '{}': {e}", opts.input.display());
+            return ExitCode::from(2);
+        }
+    };
+    let file = SourceFile::new(opts.input.display().to_string(), text);
+
+    let checked = match tinyswift::check(&file.text) {
+        Ok(c) => c,
+        Err(d) => {
+            if opts.json {
+                println!("{}", file.render_json(&d));
+            } else {
+                eprintln!("{}", file.render(&d));
+            }
+            return ExitCode::FAILURE;
+        }
+    };
+    if opts.cmd == "check" {
+        return ExitCode::SUCCESS;
+    }
+    let c_src = tinyswift::codegen_c::generate(&checked);
+    if opts.cmd == "emit-c" {
+        match &opts.output {
+            Some(p) => {
+                if let Err(e) = std::fs::write(p, c_src) {
+                    eprintln!("error: cannot write '{}': {e}", p.display());
+                    return ExitCode::FAILURE;
+                }
+            }
+            None => print!("{c_src}"),
+        }
+        return ExitCode::SUCCESS;
+    }
+
+    let (exe, _tmp) = match (&opts.cmd[..], &opts.output) {
+        ("build", Some(p)) => (p.clone(), None),
+        ("build", None) => (PathBuf::from(opts.input.file_stem().unwrap()), None),
+        _ => {
+            let dir = std::env::temp_dir().join(format!("tinyswift-{}", std::process::id()));
+            let _ = std::fs::create_dir_all(&dir);
+            (dir.join("main"), Some(TempDir(dir)))
+        }
+    };
+    if let Err(e) = cc(&c_src, &exe, &opts.opt) {
+        eprintln!("{e}");
+        return ExitCode::FAILURE;
+    }
+    if opts.cmd == "build" {
+        return ExitCode::SUCCESS;
+    }
+    match Command::new(&exe).args(&opts.run_args).status() {
+        Ok(s) => match s.code() {
+            Some(c) => ExitCode::from(c as u8),
+            None => ExitCode::from(134), // killed by a signal (e.g. a runtime trap)
+        },
+        Err(e) => {
+            eprintln!("error: cannot run '{}': {e}", exe.display());
+            ExitCode::FAILURE
+        }
+    }
+}
+
+struct TempDir(PathBuf);
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn cc(c_src: &str, exe: &Path, opt: &str) -> Result<(), String> {
+    let compiler = std::env::var("CC").unwrap_or_else(|_| "cc".into());
+    let c_path = exe.with_extension("c");
+    std::fs::write(&c_path, c_src)
+        .map_err(|e| format!("error: cannot write '{}': {e}", c_path.display()))?;
+    let out = Command::new(&compiler)
+        .args([opt, "-std=c11", "-w", "-o"])
+        .arg(exe)
+        .arg(&c_path)
+        .arg("-lm")
+        .output()
+        .map_err(|e| {
+            format!("error: cannot run C compiler '{compiler}': {e} (set CC to choose one)")
+        })?;
+    let _ = std::fs::remove_file(&c_path);
+    if !out.status.success() {
+        return Err(format!(
+            "internal error: the C compiler rejected generated code; please report this\n{}",
+            String::from_utf8_lossy(&out.stderr)
+        ));
+    }
+    Ok(())
+}
