@@ -141,3 +141,101 @@ impl<'a> FnBuilder<'a> {
         })
     }
 }
+
+impl<'a> FnBuilder<'a> {
+    /// `Character` properties: `isLetter`, `asciiValue` and so on.
+    pub(super) fn character_member(&mut self, base: &'a Expr, name: &str, span: Span) -> Result<Vec<Value>> {
+        let c = self.one(base)?;
+        let out = match name {
+            "isASCII" | "asciiValue" => {
+                let a = self.emit_call("rt:_tsCharAscii", vec![c], &[Type::Int])[0];
+                let zero = self.int(0);
+                let has = self.emit(Type::Bool, Op::Binary(BinOp::Ge, a, zero));
+                if name == "isASCII" {
+                    // A CR LF pair has an ASCII value but is not ASCII.
+                    let n = self.emit_call("rt:_tsStrCount", vec![c], &[Type::Int])[0];
+                    let one = self.int(1);
+                    let single = self.emit(Type::Bool, Op::Binary(BinOp::Eq, n, one));
+                    vec![self.emit(Type::Bool, Op::Binary(BinOp::And, has, single))]
+                } else {
+                    let v = self.select(has, a, zero, Type::Int);
+                    vec![has, self.emit(Type::UInt8, Op::Truncate(v))]
+                }
+            }
+            "wholeNumberValue" => {
+                let a = self.emit_call("rt:_tsCharAscii", vec![c], &[Type::Int])[0];
+                let n = self.emit_call("rt:_tsStrCount", vec![c], &[Type::Int])[0];
+                let one = self.int(1);
+                let single = self.emit(Type::Bool, Op::Binary(BinOp::Eq, n, one));
+                let d0 = self.int(48);
+                let d = self.emit(Type::Int, Op::Binary(BinOp::WSub, a, d0));
+                let zero = self.int(0);
+                let nine = self.int(9);
+                let ge = self.emit(Type::Bool, Op::Binary(BinOp::Ge, d, zero));
+                let le = self.emit(Type::Bool, Op::Binary(BinOp::Le, d, nine));
+                let digit = self.emit(Type::Bool, Op::Binary(BinOp::And, ge, le));
+                let has = self.emit(Type::Bool, Op::Binary(BinOp::And, digit, single));
+                vec![has, self.select(has, d, zero, Type::Int)]
+            }
+            _ => {
+                let bit = match name {
+                    "isLetter" => 1,
+                    "isNumber" => 2,
+                    "isUppercase" => 4,
+                    "isLowercase" => 8,
+                    "isPunctuation" => 16,
+                    "isWhitespace" => 32,
+                    "isNewline" => 64,
+                    _ => return Err(unsupported(span, &format!("'Character.{name}'"))),
+                };
+                let p = self.emit_call("rt:_tsCharProps", vec![c], &[Type::Int])[0];
+                let mask = self.int(bit);
+                let m = self.emit(Type::Int, Op::Binary(BinOp::BitAnd, p, mask));
+                let zero = self.int(0);
+                vec![self.emit(Type::Bool, Op::Binary(BinOp::Ne, m, zero))]
+            }
+        };
+        self.release(&[c]);
+        Ok(out)
+    }
+
+    /// `Int("42")`, `Double("2.5")` and so on: nil unless all of the
+    /// string is a number that fits.
+    pub(super) fn parse_number(&mut self, ty: Type, arg: &'a Expr) -> Result<Vec<Value>> {
+        let s = self.one(arg)?;
+        let r = if ty.is_float() {
+            let r = self.emit_call("rt:_tsParseDouble", vec![s], &[Type::Bool, Type::Double]);
+            let v = if ty == Type::Double { r[1] } else { self.emit(ty, Op::Convert(r[1])) };
+            vec![r[0], v]
+        } else {
+            let (lo, hi) = ty.int_range().unwrap();
+            let r = if lo < 0 {
+                let (lo, hi) = (self.int(lo), self.int(hi));
+                self.emit_call("rt:_tsParseInt", vec![s, lo, hi], &[Type::Bool, Type::Int])
+            } else {
+                let hi = self.constant(Type::UInt64, Const::Int(hi));
+                self.emit_call("rt:_tsParseUInt", vec![s, hi], &[Type::Bool, Type::UInt64])
+            };
+            let v = if matches!(ty, Type::Int | Type::UInt64) { r[1] } else { self.emit(ty, Op::Truncate(r[1])) };
+            vec![r[0], v]
+        };
+        self.release(&[s]);
+        Ok(r)
+    }
+
+    /// `Character(s)`: traps unless `s` is exactly one grapheme cluster.
+    pub(super) fn character_from(&mut self, arg: &'a Expr) -> Result<Vec<Value>> {
+        let s = self.one(arg)?;
+        if arg.ty == Type::Character {
+            return Ok(vec![s]);
+        }
+        let n = self.emit_call("rt:_tsCharCount", vec![s], &[Type::Int])[0];
+        let one = self.int(1);
+        let ok = self.emit(Type::Bool, Op::Binary(BinOp::Eq, n, one));
+        self.emit_void(Op::Check(
+            ok,
+            "Can't form a Character from a String containing more than one extended grapheme cluster".into(),
+        ));
+        Ok(vec![s])
+    }
+}

@@ -2001,6 +2001,9 @@ impl<'a> FnBuilder<'a> {
                     vec![s]
                 }
             }
+            ExprKind::Member(base, name, _) if base.ty == Type::Character => {
+                self.character_member(base, name, e.span)?
+            }
             ExprKind::Member(base, name, _) if base.ty == Type::String && name == "count" => {
                 let s = self.one(base)?;
                 let n = self.emit_call("rt:_tsCharCount", vec![s], &[Type::Int]);
@@ -2362,6 +2365,12 @@ impl<'a> FnBuilder<'a> {
             CallTarget::Builtin(name) if name.starts_with("Array.") => self.array_call(e, name, callee, args),
             CallTarget::Builtin(name) if name.starts_with("String.") => self.string_call(e, name, callee, args),
             CallTarget::Builtin(name) if name.starts_with("Dict.") => self.dict_call(e, name, callee, args),
+            CallTarget::Builtin(name)
+                if Type::numeric_by_name(name).is_some() && args.len() == 1 && args[0].value.ty == Type::String =>
+            {
+                self.parse_number(Type::numeric_by_name(name).unwrap(), &args[0].value)
+            }
+            CallTarget::Builtin(name) if name == "Character" => self.character_from(&args[0].value),
             CallTarget::Builtin(name) => self.builtin(e, name, args).map(|v| v.into_iter().collect()),
             _ => Err(unsupported(e.span, "this kind of call")),
         }
@@ -2533,7 +2542,7 @@ impl<'a> FnBuilder<'a> {
                 self.emit_void(Op::WriteMem(vals[0], vals[1]));
                 None
             }
-            "_tsDoubleBits" | "_tsFloatBits" => Some(self.emit(e.ty, Op::Bitcast(vals[0]))),
+            "_tsDoubleBits" | "_tsFloatBits" | "_tsDoubleFromBits" => Some(self.emit(e.ty, Op::Bitcast(vals[0]))),
             "_tsMemorySize" => Some(self.emit(Type::Int, Op::MemorySize)),
             "_tsMemoryGrow" => Some(self.emit(Type::Int, Op::MemoryGrow(vals[0]))),
             _ => return Ok(None),

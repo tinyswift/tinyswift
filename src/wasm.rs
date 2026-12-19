@@ -326,9 +326,7 @@ pub fn compile(m: &ir::Module) -> Result<Vec<u8>, String> {
     module.types = sigs;
     module.pages = ir::interp::INITIAL_PAGES as u32;
     module.data.push((DATA_START, data.bytes));
-    if ir::rt::uses_graphemes(m) {
-        module.data.push((ir::rt::GRAPHEME_TABLE, ir::rt::grapheme_table()));
-    }
+    module.data.extend(ir::rt::tables(m));
     Ok(module.encode())
 }
 
@@ -768,7 +766,9 @@ impl<'a> FnGen<'a> {
                 self.get(*n).op(op::I32_WRAP_I64).op(op::MEMORY_GROW).op(0).op(op::I64_EXTEND_I32_S);
             }
             Op::Bitcast(v) => {
-                if self.ty(*v) == Type::Float {
+                if inst.results[0].1 == Type::Double {
+                    self.get(*v).op(op::F64_REINTERPRET_I64);
+                } else if self.ty(*v) == Type::Float {
                     self.get(*v).op(op::I32_REINTERPRET_F32).op(op::I64_EXTEND_I32_U);
                 } else {
                     self.get(*v).op(op::I64_REINTERPRET_F64);

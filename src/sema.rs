@@ -4817,6 +4817,12 @@ impl Checker {
                 self.convert(&mut args[0].value, Type::Int)?;
                 Type::Int
             }
+            "_tsDoubleFromBits" if self.intrinsics => {
+                expect_args(name, args, &[None], span)?;
+                self.expr(&mut args[0].value, Some(Type::UInt64))?;
+                self.convert(&mut args[0].value, Type::UInt64)?;
+                Type::Double
+            }
             "_tsDoubleBits" | "_tsFloatBits" if self.intrinsics => {
                 expect_args(name, args, &[None], span)?;
                 let ft = if name == "_tsDoubleBits" { Type::Double } else { Type::Float };
