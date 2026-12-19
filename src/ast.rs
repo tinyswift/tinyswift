@@ -85,6 +85,26 @@ impl Type {
     }
 
     /// For a function type, returns its parameter and result types.
+    /// Whether `t` is `self` or appears anywhere inside it.
+    pub fn mentions(self, t: Type) -> bool {
+        if self == t {
+            return true;
+        }
+        if let Some(i) = self.optional_inner().or(self.array_elem()) {
+            return i.mentions(t);
+        }
+        if let Some((k, v)) = self.dict_types() {
+            return k.mentions(t) || v.mentions(t);
+        }
+        if let Some(es) = self.tuple_elems() {
+            return es.iter().any(|(_, e)| e.mentions(t));
+        }
+        if let Some((ps, r)) = self.func_parts() {
+            return ps.into_iter().any(|p| p.mentions(t)) || r.mentions(t);
+        }
+        false
+    }
+
     pub fn func_parts(self) -> Option<(Vec<Type>, Type)> {
         match self {
             Type::Func(id) => COMPOSITES.with(|all| match &all.borrow()[id.0 as usize] {
@@ -712,10 +732,20 @@ pub struct FuncDecl {
     pub symbol: String,
     pub name: String,
     pub name_span: Span,
+    /// `<T, U: Comparable>` plus any `where` requirements.
+    pub generics: Vec<GenericParam>,
     pub params: Vec<Param>,
     pub ret: Option<TypeRef>,
     pub body: Block,
     pub span: Span,
+}
+
+/// A generic parameter and the protocols it must conform to.
+#[derive(Clone, Debug)]
+pub struct GenericParam {
+    pub name: String,
+    pub span: Span,
+    pub constraints: Vec<(String, Span)>,
 }
 
 /// How a stored property holds a class reference.

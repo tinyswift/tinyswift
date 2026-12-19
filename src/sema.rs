@@ -105,6 +105,8 @@ pub struct Checked {
 }
 
 type FuncKey = (String, Vec<Option<String>>);
+/// A generic function's name and labels plus its type arguments.
+type InstanceKey = (String, Vec<Option<String>>, Vec<Type>);
 type MethodKey = (StructId, String, Vec<Option<String>>);
 
 pub fn check(mut program: Program) -> Result<Checked> {
@@ -127,6 +129,10 @@ pub fn check(mut program: Program) -> Result<Checked> {
         opt_depth: 0,
         globals: Vec::new(),
         all_sigs: HashMap::new(),
+        generic_funcs: HashMap::new(),
+        type_params: HashMap::new(),
+        instances: HashMap::new(),
+        pending: Vec::new(),
     };
 
     // Pass 1a: nominal type names.
@@ -287,6 +293,7 @@ pub fn check(mut program: Program) -> Result<Checked> {
             symbol: String::new(),
             name: "init".into(),
             name_span: span,
+            generics: Vec::new(),
             params,
             ret: None,
             body,
@@ -319,6 +326,25 @@ pub fn check(mut program: Program) -> Result<Checked> {
             cx.enum_cases(id, e)?;
         }
     }
+
+    // Pass 1c': generic functions are templates: they leave the program and
+    // come back as one instance per set of type arguments.
+    let mut kept = Vec::new();
+    for item in std::mem::take(&mut program.items) {
+        match item {
+            Item::Func(f) if !f.generics.is_empty() => cx.declare_generic(f)?,
+            Item::Struct(s) if s.methods.iter().any(|m| !m.generics.is_empty()) => {
+                let m = s.methods.iter().find(|m| !m.generics.is_empty()).unwrap();
+                return Err(Diagnostic::error(m.generics[0].span, "generic methods are not supported yet"));
+            }
+            Item::Enum(e) if e.methods.iter().any(|m| !m.generics.is_empty()) => {
+                let m = e.methods.iter().find(|m| !m.generics.is_empty()).unwrap();
+                return Err(Diagnostic::error(m.generics[0].span, "generic methods are not supported yet"));
+            }
+            other => kept.push(other),
+        }
+    }
+    program.items = kept;
 
     // Pass 1c: function and method signatures.
     let mut declared: Vec<(MethodKey, bool, Span, FuncKind, String)> = Vec::new();
@@ -562,6 +588,14 @@ pub fn check(mut program: Program) -> Result<Checked> {
         }
     }
 
+    // Pass 4: bodies of generic instances (which may instantiate more).
+    while let Some((mut f, params)) = cx.pending.pop() {
+        cx.type_params = params;
+        cx.func_body(&mut f, None)?;
+        cx.type_params.clear();
+        program.items.push(Item::Func(f));
+    }
+
     Ok(Checked {
         program,
         funcs: cx.all_sigs,
@@ -675,6 +709,15 @@ struct Checker {
     /// Closures being checked, outermost first.
     closures: Vec<ClosureCtx>,
     boxed: HashSet<String>,
+    /// Generic functions by name; each call instantiates a copy for its
+    /// concrete type arguments (monomorphization).
+    generic_funcs: HashMap<String, Vec<FuncDecl>>,
+    /// While resolving types of a generic instance: its type arguments.
+    type_params: HashMap<String, Type>,
+    /// Instances made so far: (name, labels, type arguments) to symbol.
+    instances: HashMap<InstanceKey, String>,
+    /// Instances whose bodies are still to be checked.
+    pending: Vec<(FuncDecl, HashMap<String, Type>)>,
 }
 
 struct ClosureCtx {
@@ -715,6 +758,9 @@ impl Checker {
                 return Ok(Type::tuple(out));
             }
         };
+        if let Some(t) = self.type_params.get(name) {
+            return Ok(*t);
+        }
         if let Some(t) = self.aliases.get(name) {
             return Ok(*t);
         }
@@ -985,6 +1031,124 @@ impl Checker {
         self.scopes.truncate(1);
         let outer = self.hidden.pop().unwrap();
         self.scopes.extend(outer);
+        r
+    }
+
+    /// Records a generic function template after checking what can be
+    /// checked without type arguments.
+    fn declare_generic(&mut self, f: FuncDecl) -> Result<()> {
+        if is_builtin(&f.name) || is_builtin_type(&f.name) || self.struct_ids.contains_key(&f.name) {
+            return Err(Diagnostic::error(
+                f.name_span,
+                format!("'{}' is already declared and cannot be redeclared as a function", f.name),
+            ));
+        }
+        let mut placeholder = HashMap::new();
+        for g in &f.generics {
+            if placeholder.insert(g.name.clone(), Type::Int).is_some() {
+                return Err(Diagnostic::error(g.span, format!("invalid redeclaration of '{}'", g.name)));
+            }
+            for (c, span) in &g.constraints {
+                if !matches!(c.as_str(), "Equatable" | "Hashable" | "Comparable") {
+                    return Err(Diagnostic::error(*span, format!("cannot find type '{c}' in scope"))
+                        .with_note("generic constraints can be 'Equatable', 'Hashable' or 'Comparable' for now"));
+                }
+            }
+        }
+        // Check the signature's type names now, with stand-in type arguments.
+        let saved = std::mem::replace(&mut self.type_params, placeholder);
+        let r = self.signature(&f, None);
+        self.type_params = saved;
+        let sig = r?;
+        let same = self.generic_funcs.get(&f.name).is_some_and(|v| v.iter().any(|g| param_labels(g) == sig.labels));
+        if same {
+            return Err(Diagnostic::error(f.name_span, format!("invalid redeclaration of '{}'", sig.display())));
+        }
+        self.generic_funcs.entry(f.name.clone()).or_default().push(f);
+        Ok(())
+    }
+
+    /// Infers the type arguments of a call to generic function `decl` and
+    /// returns the symbol of the matching instance, creating it if needed.
+    fn instantiate(&mut self, decl: &FuncDecl, args: &[Arg], expected: Option<Type>, span: Span) -> Result<String> {
+        let names: Vec<String> = decl.generics.iter().map(|g| g.name.clone()).collect();
+        let mut bound: HashMap<String, Type> = HashMap::new();
+        // Plain arguments first; closures then see the parameter types
+        // those fixed, as in `map(xs) { $0 * 2 }`.
+        for closures in [false, true] {
+            for (a, p) in args.iter().zip(&decl.params) {
+                if matches!(a.value.kind, ExprKind::Closure(_)) != closures {
+                    continue;
+                }
+                let hint = self.partial_type(&p.ty, &names, &bound).filter(|t| closures || !has_unknown(*t));
+                let mut probe = a.value.clone();
+                let saved_boxed = self.boxed.clone();
+                let t = self.expr(&mut probe, hint);
+                self.boxed = saved_boxed;
+                unify(&p.ty, t?, &names, &mut bound, a.value.span)?;
+            }
+        }
+        if let (Some(r), Some(want)) = (&decl.ret, expected)
+            && names.iter().any(|n| !bound.contains_key(n))
+        {
+            unify(r, want, &names, &mut bound, span)?;
+        }
+        let mut types = Vec::new();
+        for g in &decl.generics {
+            let Some(&t) = bound.get(&g.name) else {
+                return Err(Diagnostic::error(span, format!("generic parameter '{}' could not be inferred", g.name)));
+            };
+            for (c, _) in &g.constraints {
+                let ok = match c.as_str() {
+                    "Equatable" => self.is_equatable(t),
+                    "Hashable" => self.is_hashable(t),
+                    _ => t.is_numeric() || matches!(t, Type::String | Type::Character),
+                };
+                if !ok {
+                    return Err(Diagnostic::error(
+                        span,
+                        format!("global function '{}' requires that '{t}' conform to '{c}'", decl.name),
+                    ));
+                }
+            }
+            types.push(t);
+        }
+        let labels = param_labels(decl);
+        let key = (decl.name.clone(), labels, types);
+        if let Some(sym) = self.instances.get(&key) {
+            return Ok(sym.clone());
+        }
+        if self.instances.len() >= 10_000 {
+            return Err(Diagnostic::error(
+                span,
+                "too many generic instantiations (is a generic function recursive on ever larger types?)",
+            ));
+        }
+        let mut inst = decl.clone();
+        inst.generics.clear();
+        let saved = std::mem::replace(&mut self.type_params, bound.clone());
+        let r = self.signature(&inst, None);
+        self.type_params = saved;
+        let mut sig = r?;
+        self.counter += 1;
+        sig.symbol = format!("{}__G{}", sig.symbol, self.counter);
+        inst.symbol = sig.symbol.clone();
+        self.all_sigs.insert(sig.symbol.clone(), sig.clone());
+        self.instances.insert(key, sig.symbol.clone());
+        self.pending.push((inst, bound));
+        Ok(sig.symbol)
+    }
+
+    /// `t` with the generic parameters bound so far substituted; unbound
+    /// ones become `Unknown`.
+    fn partial_type(&mut self, t: &TypeRef, names: &[String], bound: &HashMap<String, Type>) -> Option<Type> {
+        let mut params = self.type_params.clone();
+        for n in names {
+            params.insert(n.clone(), bound.get(n).copied().unwrap_or(Type::Unknown));
+        }
+        let saved = std::mem::replace(&mut self.type_params, params);
+        let r = self.resolve_type(t).ok();
+        self.type_params = saved;
         r
     }
 
@@ -1291,6 +1455,9 @@ impl Checker {
             StmtKind::ForEach { .. } => self.for_each(s)?,
             StmtKind::Break(_) | StmtKind::Continue(_) => {}
             StmtKind::Labeled { body, .. } => self.stmt(body)?,
+            StmtKind::LocalFunc(f) if !f.generics.is_empty() => {
+                return Err(Diagnostic::error(f.generics[0].span, "generic local functions are not supported yet"));
+            }
             StmtKind::LocalFunc(f) => self.local_func(f)?,
             StmtKind::Block(b) => self.block(b)?,
         }
@@ -2789,6 +2956,17 @@ impl Checker {
         }
 
         let key = (name.clone(), labels.clone());
+        if !self.funcs.contains_key(&key)
+            && let Some(decl) =
+                self.generic_funcs.get(&name).and_then(|v| v.iter().find(|f| param_labels(f) == labels)).cloned()
+        {
+            let symbol = self.instantiate(&decl, args, expected, name_span)?;
+            let sig = self.all_sigs[&symbol].clone();
+            self.check_args(args, &sig)?;
+            *target = CallTarget::Func(symbol);
+            e.ty = sig.ret;
+            return Ok(sig.ret);
+        }
         let Some(sig) = self.funcs.get(&key).cloned() else {
             if let Some(Resolved::Var(v)) = self.lookup(&name) {
                 return Err(Diagnostic::error(name_span, format!("cannot call value of non-function type '{}'", v.ty)));
@@ -3672,6 +3850,66 @@ fn compound_ok(op: BinOp, t: Type, span: Span) -> Result<()> {
         return Ok(());
     }
     Err(Diagnostic::error(span, format!("binary operator '{}=' cannot be applied to type '{t}'", op.symbol())))
+}
+
+fn param_labels(f: &FuncDecl) -> Vec<Option<String>> {
+    f.params.iter().map(|p| p.label.clone()).collect()
+}
+
+fn has_unknown(t: Type) -> bool {
+    t.mentions(Type::Unknown)
+}
+
+/// Matches a parameter's written type against an argument's type, binding
+/// the generic parameters it mentions.
+fn unify(tr: &TypeRef, t: Type, names: &[String], bound: &mut HashMap<String, Type>, span: Span) -> Result<()> {
+    match &tr.kind {
+        TypeRefKind::Name(n) if names.contains(n) => {
+            if matches!(t, Type::Nil | Type::Void) || has_unknown(t) {
+                return Ok(());
+            }
+            match bound.get(n) {
+                Some(&old) if old != t => Err(Diagnostic::error(
+                    span,
+                    format!("conflicting arguments to generic parameter '{n}' ('{old}' vs. '{t}')"),
+                )),
+                Some(_) => Ok(()),
+                None => {
+                    bound.insert(n.clone(), t);
+                    Ok(())
+                }
+            }
+        }
+        TypeRefKind::Optional(inner) => match t.optional_inner() {
+            Some(ti) => unify(inner, ti, names, bound, span),
+            None => unify(inner, t, names, bound, span),
+        },
+        TypeRefKind::Array(el) => match t.array_elem() {
+            Some(te) => unify(el, te, names, bound, span),
+            None => Ok(()),
+        },
+        TypeRefKind::Dict(k, v) => match t.dict_types() {
+            Some((tk, tv)) => {
+                unify(k, tk, names, bound, span)?;
+                unify(v, tv, names, bound, span)
+            }
+            None => Ok(()),
+        },
+        TypeRefKind::Tuple(es) => match t.tuple_elems() {
+            Some(ts) if ts.len() == es.len() => {
+                es.iter().zip(ts).try_for_each(|((_, r), (_, t))| unify(r, t, names, bound, span))
+            }
+            _ => Ok(()),
+        },
+        TypeRefKind::Func(ps, r) => match t.func_parts() {
+            Some((tps, tr)) if tps.len() == ps.len() => {
+                ps.iter().zip(tps).try_for_each(|(p, t)| unify(p, t, names, bound, span))?;
+                unify(r, tr, names, bound, span)
+            }
+            _ => Ok(()),
+        },
+        _ => Ok(()),
+    }
 }
 
 fn local_func_key(name: &str, labels: &[Option<String>]) -> String {

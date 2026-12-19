@@ -175,8 +175,15 @@ Status: ✅ done · 🚧 in progress · ⏳ planned
   literals, non-capturing closures) never calls `malloc`, and the runtime is
   built with `TS_NO_ALLOC`, so any allocation that slipped through would trap.
 
-### M3 — Generics, protocols and an IR ⏳
+### M3 — Generics, protocols and an IR 🚧
 
+* ✅ Generic functions (`func f<T: Comparable>(...)`, `where` clauses),
+  compiled by monomorphization: each call infers its type arguments from the
+  arguments (closures last, so `map(xs) { $0 * 2 }` works) or the expected
+  result type, checks the `Equatable`/`Hashable`/`Comparable` constraints,
+  and gets a specialized copy, shared by all calls with the same types.
+  Generic bodies are checked per instance for now; checking them once
+  against their constraints comes with protocols.
 * Generic functions and types, compiled by **monomorphization** (like Rust
   and Embedded Swift: no runtime generics metadata, no boxing).
 * Protocols with requirements, extensions, protocol extensions with default
