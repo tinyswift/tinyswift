@@ -56,6 +56,11 @@ pub enum Op {
     Truncate(Value),
     /// A direct call of a function in the module.
     Call(String, Vec<Value>),
+    /// A function's address (`Int`): a value `CallIndirect` can call.
+    FuncAddr(String),
+    /// A call through a function address. The arguments' and results'
+    /// types must match the function's.
+    CallIndirect(Value, Vec<Value>),
     LoadGlobal(String),
     StoreGlobal(String, Value),
     /// The address of a string literal's object (`String`): a static
@@ -94,6 +99,7 @@ impl Op {
             | Op::Load(..)
             | Op::Bitcast(_)
             | Op::MemorySize
+            | Op::FuncAddr(_)
             | Op::StrConst(_) => false,
             Op::Binary(op, ..) => {
                 matches!(op, BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Rem)
@@ -106,23 +112,29 @@ impl Op {
 
     pub fn operands(&self) -> Vec<Value> {
         match self {
-            Op::Const(_) | Op::LoadGlobal(_) | Op::PrintStr(_) | Op::MemorySize | Op::StrConst(_) => vec![],
+            Op::Const(_) | Op::LoadGlobal(_) | Op::PrintStr(_) | Op::MemorySize | Op::StrConst(_) | Op::FuncAddr(_) => {
+                vec![]
+            }
             Op::Binary(_, a, b) => vec![*a, *b],
             Op::Unary(_, a) | Op::Convert(a) | Op::Truncate(a) | Op::Print(a) | Op::Check(a, _) => vec![*a],
             Op::StoreGlobal(_, a) | Op::Load(a, _) | Op::Bitcast(a) | Op::MemoryGrow(a) => vec![*a],
             Op::Store(a, b, _) | Op::WriteMem(a, b) => vec![*a, *b],
             Op::Call(_, args) => args.clone(),
+            Op::CallIndirect(f, args) => std::iter::once(*f).chain(args.iter().copied()).collect(),
         }
     }
 
     pub fn operands_mut(&mut self) -> Vec<&mut Value> {
         match self {
-            Op::Const(_) | Op::LoadGlobal(_) | Op::PrintStr(_) | Op::MemorySize | Op::StrConst(_) => vec![],
+            Op::Const(_) | Op::LoadGlobal(_) | Op::PrintStr(_) | Op::MemorySize | Op::StrConst(_) | Op::FuncAddr(_) => {
+                vec![]
+            }
             Op::Binary(_, a, b) => vec![a, b],
             Op::Unary(_, a) | Op::Convert(a) | Op::Truncate(a) | Op::Print(a) | Op::Check(a, _) => vec![a],
             Op::StoreGlobal(_, a) | Op::Load(a, _) | Op::Bitcast(a) | Op::MemoryGrow(a) => vec![a],
             Op::Store(a, b, _) | Op::WriteMem(a, b) => vec![a, b],
             Op::Call(_, args) => args.iter_mut().collect(),
+            Op::CallIndirect(f, args) => std::iter::once(f).chain(args.iter_mut()).collect(),
         }
     }
 }
@@ -268,6 +280,8 @@ impl fmt::Display for Op {
             Op::Convert(a) => write!(f, "convert {a}"),
             Op::Truncate(a) => write!(f, "truncate {a}"),
             Op::Call(name, args) => write!(f, "call @{name}({})", list(args)),
+            Op::FuncAddr(name) => write!(f, "addr @{name}"),
+            Op::CallIndirect(callee, args) => write!(f, "call_indirect {callee}({})", list(args)),
             Op::LoadGlobal(g) => write!(f, "load @{g}"),
             Op::StoreGlobal(g, v) => write!(f, "store @{g}, {v}"),
             Op::Print(v) => write!(f, "print {v}"),
@@ -404,6 +418,11 @@ pub fn verify(m: &Module) -> Result<(), String> {
                     if !defined.get(v.0 as usize).copied().unwrap_or(false) {
                         return Err(format!("@{}: b{i} uses undefined {v}", f.name));
                     }
+                }
+                if let Op::FuncAddr(name) = &inst.op
+                    && m.func(name).is_none()
+                {
+                    return Err(format!("@{}: address of unknown function @{name}", f.name));
                 }
                 if let Op::Call(name, args) = &inst.op {
                     match m.func(name) {

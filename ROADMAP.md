@@ -288,9 +288,16 @@ Status: ✅ done · 🚧 in progress · ⏳ planned
   `uppercased()`/`lowercased()`, `append`, `String(repeating:count:)` and
   `init?(rawValue:)` for `String` raw values. The test suite now checks
   that every program leaves as many objects alive as the C backend.
-* tinyIR, next: closures and function values, closure-taking array methods,
-  class inheritance, then ARC optimization (retain/release pairing and
-  elimination) and inlining.
+* ✅ tinyIR closures and function values: a value is a code address plus
+  a counted environment of captured values; captured `var`s live in shared
+  boxes; named functions become values through thunks. In Wasm, calls go
+  through `call_indirect` and a function table. Also `map`, `filter`,
+  `reduce`, `compactMap`, `forEach`, `contains(where:)`,
+  `firstIndex(where:)`, `first(where:)`, `allSatisfy`, `sorted(by:)`,
+  `sort(by:)` and `removeAll(where:)`.
+* tinyIR, next: dictionaries, class inheritance and `weak`, local
+  functions and existentials, then ARC optimization (retain/release
+  pairing and elimination) and inlining.
 
 ### M4 — WebAssembly ⏳
 

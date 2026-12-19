@@ -62,6 +62,7 @@ pub mod op {
     pub const BR_IF: u8 = 0x0d;
     pub const RETURN: u8 = 0x0f;
     pub const CALL: u8 = 0x10;
+    pub const CALL_INDIRECT: u8 = 0x11;
     pub const DROP: u8 = 0x1a;
     pub const LOCAL_GET: u8 = 0x20;
     pub const LOCAL_SET: u8 = 0x21;
@@ -208,6 +209,13 @@ impl Code {
         self.idx(op::CALL, f)
     }
 
+    /// Calls the function at the table index on the stack, of type `ty`.
+    pub fn call_indirect(&mut self, ty: u32) -> &mut Self {
+        self.idx(op::CALL_INDIRECT, ty);
+        self.bytes.push(0);
+        self
+    }
+
     pub fn br(&mut self, depth: u32) -> &mut Self {
         self.idx(op::BR, depth)
     }
@@ -307,12 +315,18 @@ pub struct Module {
     pub data: Vec<(u32, Vec<u8>)>,
     /// Exported functions (by index, counting imports first).
     pub exports: Vec<(String, u32)>,
+    /// Function types registered ahead of the rest, for `call_indirect`
+    /// (whose type indices are these positions).
+    pub types: Vec<(Vec<ValType>, Vec<ValType>)>,
+    /// The function table's entries (function indices); no table when
+    /// empty.
+    pub table: Vec<u32>,
 }
 
 impl Module {
     pub fn encode(&self) -> Vec<u8> {
         let mut out = b"\0asm\x01\0\0\0".to_vec();
-        let mut types: Vec<(Vec<ValType>, Vec<ValType>)> = Vec::new();
+        let mut types = self.types.clone();
         let mut type_of = |p: &[ValType], r: &[ValType]| -> u32 {
             let key = (p.to_vec(), r.to_vec());
             match types.iter().position(|t| *t == key) {
@@ -361,6 +375,15 @@ impl Module {
         }
         section(&mut out, 3, s);
 
+        if !self.table.is_empty() {
+            let mut s = Vec::new();
+            vec_of(1, &mut s);
+            s.push(0x70); // funcref
+            s.push(0x00);
+            uleb(&mut s, self.table.len() as u64);
+            section(&mut out, 4, s);
+        }
+
         let mut s = Vec::new();
         vec_of(1, &mut s);
         s.push(0x00);
@@ -395,6 +418,21 @@ impl Module {
             uleb(&mut s, *f as u64);
         }
         section(&mut out, 7, s);
+
+        if !self.table.is_empty() {
+            // One active segment filling the table from 0.
+            let mut s = Vec::new();
+            vec_of(1, &mut s);
+            s.push(0x00);
+            let mut c = Code::default();
+            c.i32(0).end();
+            s.extend(c.bytes);
+            vec_of(self.table.len(), &mut s);
+            for f in &self.table {
+                uleb(&mut s, *f as u64);
+            }
+            section(&mut out, 9, s);
+        }
 
         let mut s = Vec::new();
         vec_of(self.funcs.len(), &mut s);

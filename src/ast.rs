@@ -197,6 +197,9 @@ pub enum Type {
     /// `any P`: a value of any type conforming to the protocols, stored as a
     /// counted box plus a witness table.
     Existential(TyId),
+    /// A counted reference to a heap object that has no Swift type, such as
+    /// a closure's captured variables (only tinyIR uses it).
+    Object,
     /// The type of `nil` before it meets a contextual optional type.
     Nil,
     /// Placeholder before type checking.
@@ -275,6 +278,7 @@ impl fmt::Display for Type {
             Type::Bool => "Bool",
             Type::String => "String",
             Type::Character => "Character",
+            Type::Object => "Builtin.Object",
             Type::Void => "Void",
             Type::Struct(id) | Type::Enum(id) | Type::Class(id) => {
                 return STRUCT_NAMES.with(|n| f.write_str(&n.borrow()[id.0 as usize]));

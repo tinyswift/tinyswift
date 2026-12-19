@@ -35,6 +35,7 @@ use crate::sema::{Checked, FuncSig};
 use std::collections::{HashMap, HashSet};
 
 mod array;
+mod closure;
 mod string;
 
 type Result<T> = std::result::Result<T, Diagnostic>;
@@ -50,7 +51,7 @@ fn scalar(t: Type) -> bool {
 
 /// Whether values of type `t` are counted references to heap objects.
 fn is_ref(t: Type) -> bool {
-    matches!(t, Type::Class(_) | Type::Array(_) | Type::String | Type::Character)
+    matches!(t, Type::Class(_) | Type::Array(_) | Type::String | Type::Character | Type::Object)
 }
 
 /// Where the first stored property of a class instance is, after the
@@ -73,8 +74,16 @@ struct Ctx<'a> {
     /// The element types of the arrays the program creates; `[T]` objects
     /// have the kind `structs.len()` plus `T`'s index here.
     arrays: std::cell::RefCell<Vec<Type>>,
+    /// Closures to lower (their index gives their environments' kind).
+    closures: std::cell::RefCell<Vec<&'a crate::ast::Closure>>,
+    /// Functions used as values, which need a thunk.
+    thunks: std::cell::RefCell<Vec<String>>,
+    /// Types held in boxes (captured variables).
+    boxes: std::cell::RefCell<Vec<Type>>,
     /// The element types of the arrays the program sorts.
     sorted: std::cell::RefCell<Vec<Type>>,
+    /// ... and of those it sorts with a comparison function.
+    sorted_by: std::cell::RefCell<Vec<Type>>,
     /// Static stored properties: globals initialized on first use.
     statics: HashSet<String>,
     /// Whether the program handles strings (and needs their destructor).
@@ -98,6 +107,8 @@ impl<'a> Ctx<'a> {
         }
         match t {
             _ if scalar(t) || is_ref(t) => out.push(t),
+            // The code's address and the environment.
+            Type::Func(_) => out.extend([Type::Int, Type::Object]),
             Type::Void => {}
             Type::Tuple(_) => {
                 for (_, e) in t.tuple_elems().unwrap() {
@@ -215,6 +226,10 @@ pub fn lower(checked: &Checked, module: &str) -> Result<Module> {
         statics: HashSet::new(),
         uses_strings: Default::default(),
         sorted: Default::default(),
+        sorted_by: Default::default(),
+        closures: Default::default(),
+        thunks: Default::default(),
+        boxes: Default::default(),
     };
     let mut m = Module::default();
     for (g, t) in &checked.globals {
@@ -279,7 +294,8 @@ pub fn lower(checked: &Checked, module: &str) -> Result<Module> {
     b.pop_scope()?;
     b.terminate(Terminator::Return(vec![]));
     m.funcs.push(b.finish());
-    // Last: lowering registers the array kinds these functions cover.
+    m.funcs.extend(closure::functions(&cx)?);
+    // Last: lowering registers the object kinds these functions cover.
     m.funcs.extend(arc_functions(&cx));
     Ok(m)
 }
@@ -320,12 +336,13 @@ fn static_init<'a>(cx: &'a Ctx<'a>, st: &'a crate::ast::StaticDecl) -> Result<Fu
 /// `$release(object)`, which destroys an object when its last reference
 /// goes away: it runs the class's `deinit`, releases the references among
 /// its stored properties and frees its memory.
-fn arc_functions(cx: &Ctx) -> Vec<Function> {
+fn arc_functions<'a>(cx: &'a Ctx<'a>) -> Vec<Function> {
     let classes: Vec<StructId> =
         (0..cx.checked.structs.len() as u32).map(StructId).filter(|id| cx.info(*id).is_class).collect();
     let arrays = cx.arrays.borrow().len() as u32;
     let strings = cx.uses_strings.get();
-    if classes.is_empty() && arrays == 0 && !strings {
+    let closure_kinds = closure::kinds(cx);
+    if classes.is_empty() && arrays == 0 && !strings && closure_kinds.is_empty() {
         return Vec::new();
     }
     let first_array = cx.checked.structs.len() as u32;
@@ -333,6 +350,7 @@ fn arc_functions(cx: &Ctx) -> Vec<Function> {
     if strings {
         kinds.push(super::rt::STRING_KIND);
     }
+    kinds.extend(&closure_kinds);
     let mut out = Vec::new();
 
     let mut b = FnBuilder::new(cx, RETAIN.into(), vec![Type::Int], vec![]);
@@ -395,6 +413,7 @@ fn arc_functions(cx: &Ctx) -> Vec<Function> {
         out.push(b.finish());
     }
     out.extend(array::functions(cx));
+    out.extend(closure::destructors(cx));
     if strings {
         // A string's buffer: the header, then `capacity` bytes.
         let mut b = FnBuilder::new(cx, destroy_name(super::rt::STRING_KIND), vec![Type::Int], vec![]);
@@ -765,6 +784,9 @@ impl<'a> FnBuilder<'a> {
             return Err(unsupported(span, &format!("variables of type '{t}'")));
         }
         self.declare_ty(var, t);
+        if self.is_boxed(var) {
+            self.new_box(var, t);
+        }
         Ok(())
     }
 
@@ -779,6 +801,14 @@ impl<'a> FnBuilder<'a> {
     fn read_var(&mut self, var: &str) -> Vec<Value> {
         let t = self.var_type(var).expect("declared variable");
         let leaves = self.cx.leaves(t).unwrap();
+        if self.is_boxed(var) {
+            let bx = self.read_var(&closure::box_var(var))[0];
+            return leaves
+                .iter()
+                .enumerate()
+                .map(|(i, lt)| self.emit(*lt, Op::Load(bx, OBJ_HEADER + 8 * i as u32)))
+                .collect();
+        }
         self.init_static(var);
         if self.is_global(var) {
             return leaves
@@ -792,6 +822,13 @@ impl<'a> FnBuilder<'a> {
 
     fn write_var(&mut self, var: &str, vals: Vec<Value>) {
         let t = self.var_type(var).expect("declared variable");
+        if self.is_boxed(var) {
+            let bx = self.read_var(&closure::box_var(var))[0];
+            for (i, v) in vals.into_iter().enumerate() {
+                self.emit_void(Op::Store(bx, v, OBJ_HEADER + 8 * i as u32));
+            }
+            return;
+        }
         let global = self.is_global(var);
         self.init_static(var);
         for (i, v) in vals.into_iter().enumerate() {
@@ -912,6 +949,11 @@ impl<'a> FnBuilder<'a> {
 
     /// Makes the innermost scope own the references `var` holds.
     fn own(&mut self, var: &str) {
+        if self.is_boxed(var) {
+            let bx = closure::box_var(var);
+            self.owned.last_mut().expect("open scope").push(bx);
+            return;
+        }
         if self.var_types.get(var).is_some_and(|t| self.has_refs(*t)) {
             self.owned.last_mut().expect("open scope").push(var.to_string());
         }
@@ -1331,7 +1373,8 @@ impl<'a> FnBuilder<'a> {
             if fail != no {
                 self.enter(fail);
                 for var in bound.iter().rev() {
-                    let v = self.read_var(var);
+                    let var = if self.is_boxed(var) { closure::box_var(var) } else { var.clone() };
+                    let v = self.read_var(&var);
                     self.release(&v);
                 }
                 self.jump(no);
@@ -1341,7 +1384,7 @@ impl<'a> FnBuilder<'a> {
                 self.declare(name, *ty, *name_span)?;
                 self.write_var(name, v);
                 self.own(name);
-                if self.has_refs(*ty) {
+                if self.has_refs(*ty) || self.is_boxed(name) {
                     bound.push(name.clone());
                 }
             }
@@ -1802,6 +1845,7 @@ impl<'a> FnBuilder<'a> {
                 self.enter(end);
             }
             Type::Void => self.text("()"),
+            Type::Func(_) => self.text("(Function)"),
             Type::Array(_) => self.print_array(t, v[0], span)?,
             _ => return Err(unsupported(span, &format!("printing values of type '{t}'"))),
         }
@@ -2003,6 +2047,8 @@ impl<'a> FnBuilder<'a> {
             }
             ExprKind::Call { .. } => self.call(e)?,
             ExprKind::ArrayLit(elems) => self.array_literal(e.ty, elems)?,
+            ExprKind::Closure(c) => self.closure_value(c)?,
+            ExprKind::FuncRef(symbol) => self.func_ref(symbol),
             ExprKind::Subscript(base, index) if matches!(base.ty, Type::Array(_)) => self.subscript(base, index)?,
             ExprKind::Member(base, name, _) if matches!(base.ty, Type::Array(_)) => self.array_member(e, base, name)?,
             ExprKind::Member(..) | ExprKind::TupleField(..) if self.is_place(e) => {
@@ -2288,6 +2334,10 @@ impl<'a> FnBuilder<'a> {
                 Ok(self.enum_value(*id, *idx, payload))
             }
             CallTarget::RawInit(id) => self.raw_init(e, *id, &args[0].value),
+            CallTarget::Closure => {
+                let Callee::Value(f) = callee else { unreachable!() };
+                self.call_value(e, f, args)
+            }
             CallTarget::Builtin(name) if name.starts_with("Array.") => self.array_call(e, name, callee, args),
             CallTarget::Builtin(name) if name.starts_with("String.") => self.string_call(e, name, callee, args),
             CallTarget::Builtin(name) => self.builtin(e, name, args).map(|v| v.into_iter().collect()),
