@@ -280,3 +280,15 @@ fn arc_pairs_removed() {
         assert!(!text.contains("$retain"), "{text}");
     }
 }
+
+#[test]
+fn arc_pairs_removed_across_blocks() {
+    let src = "final class Box {\n    var n = 0\n}\n\
+               func bump(_ b: Box, _ c: Bool) -> Int {\n    let other = b\n    if c {\n        other.n += 1\n    } else {\n        other.n -= 1\n    }\n    return other.n\n}\n\
+               let box = Box()\nfor i in 0..<4 {\n    print(bump(box, i % 2 == 0))\n}\n";
+    let m = tinyswift::compile_to_ir(src, "main").unwrap();
+    for f in m.funcs.iter().filter(|f| !f.name.starts_with('$')) {
+        let text = f.to_string();
+        assert!(!text.contains("$retain"), "{text}");
+    }
+}
