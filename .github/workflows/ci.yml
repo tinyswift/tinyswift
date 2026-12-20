@@ -36,6 +36,22 @@ jobs:
         if: runner.os == 'Linux'
         run: CC=clang cargo test --test compile
 
+  fuzz:
+    name: Fuzz the front end
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      # A new seed on every run, so CI keeps exploring new mutants. A failure
+      # prints the program that crashed; rerun it with the seed shown here.
+      - run: |
+          echo "TINYSWIFT_FUZZ_SEED=$GITHUB_RUN_NUMBER"
+          cargo test --release --test fuzz
+        env:
+          TINYSWIFT_FUZZ_SEED: ${{ github.run_number }}
+          TINYSWIFT_FUZZ_ITERS: 500
+
   swift-compat:
     name: Swift compatibility
     runs-on: ubuntu-latest

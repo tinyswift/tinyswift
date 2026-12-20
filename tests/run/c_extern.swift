@@ -20,3 +20,5 @@ for i in -3...3 {
     total += cAbs(Int32(i))
 }
 print("total \(total)")
+let absFn: (Int32) -> Int32 = cAbs
+print(absFn(-5))

@@ -60,6 +60,11 @@ impl Checker {
             }
         }
         let t = Type::existential(protos.iter().map(|p| p.0.clone()).collect());
+        if let Type::Existential(tid) = t
+            && self.existentials_pending.contains(&tid)
+        {
+            return Ok(t);
+        }
         self.existential_reqs(t, protos[0].1)?;
         Ok(t)
     }
@@ -70,6 +75,15 @@ impl Checker {
         if let Some(r) = self.existentials.get(&tid) {
             return Ok(r.clone());
         }
+        self.existentials_pending.insert(tid);
+        let reqs = self.collect_reqs(t, span);
+        self.existentials_pending.remove(&tid);
+        let reqs = reqs?;
+        self.existentials.insert(tid, reqs.clone());
+        Ok(reqs)
+    }
+
+    fn collect_reqs(&mut self, t: Type, span: Span) -> Result<Vec<Req>> {
         let mut reqs: Vec<Req> = Vec::new();
         for p in self.protocol_closure(t.existential_protos().unwrap()) {
             if p == "CustomStringConvertible" {
@@ -123,7 +137,6 @@ impl Checker {
         }
         let mut seen = HashSet::new();
         reqs.retain(|r| seen.insert((r.kind == FuncKind::Getter, r.name.clone(), r.labels.clone())));
-        self.existentials.insert(tid, reqs.clone());
         Ok(reqs)
     }
 

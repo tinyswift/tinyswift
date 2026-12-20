@@ -443,8 +443,11 @@ Status: ✅ done · 🚧 in progress · ⏳ planned
 * LLVM backend for optimized release builds.
 * Standard library: files, networking (HTTP client/server), JSON, time.
 * Embedded HAL examples for RP2040, ESP32-C6 and STM32 boards.
-* Differential testing against `swiftc` and continuous fuzzing of the front
-  end.
+* Differential testing against `swiftc`.
+* ✅ Continuous fuzzing of the front end: `tests/fuzz.rs` mutates every test
+  program and example (deleting, duplicating, swapping tokens, cutting the
+  program off) and requires the compiler never to panic; CI runs 500 mutants
+  per file with a new seed each time.
 * Self-hosting study: rewriting the compiler in tinyswift once the language is
   large enough.
 
