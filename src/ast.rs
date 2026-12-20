@@ -484,6 +484,8 @@ pub enum ExprKind {
         target: CallTarget,
     },
     Member(Box<Expr>, String, Span),
+    /// `consume x`: ends the local binding `x`, moving its value out.
+    Consume(Box<Expr>),
     /// `.name`, resolved from the contextual type.
     ImplicitMember(String, Span),
     /// An enum case without associated values (set by the type checker).
@@ -754,6 +756,18 @@ pub struct Param {
     pub default: Option<Expr>,
     /// `inout T`: the argument is passed by reference (`&x`).
     pub inout: bool,
+    /// `borrowing T` / `consuming T` (required for noncopyable types).
+    pub convention: ParamConvention,
+}
+
+/// How a parameter receives its argument.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ParamConvention {
+    /// No modifier: borrowed, and only allowed for copyable types.
+    Default,
+    Borrowing,
+    /// The callee takes ownership; the argument is consumed.
+    Consuming,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -777,6 +791,8 @@ pub enum FuncKind {
 pub struct FuncDecl {
     /// Declared with `override`.
     pub is_override: bool,
+    /// A `consuming func`: the method takes ownership of `self`.
+    pub consuming: bool,
     pub mutating: bool,
     pub kind: FuncKind,
     /// Unique symbol, filled in by the type checker.
@@ -824,6 +840,9 @@ pub struct FieldDecl {
 #[derive(Clone, Debug)]
 pub struct StructDecl {
     pub is_class: bool,
+    /// `struct S: ~Copyable`: values are moved, never copied, and may have
+    /// a `deinit`.
+    pub noncopyable: bool,
     /// `class B: A`
     pub superclass: Option<(String, Span)>,
     /// Protocols the type conforms to.

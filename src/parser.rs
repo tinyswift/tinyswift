@@ -13,11 +13,15 @@ pub fn parse(tokens: Vec<Token>) -> Result<Program> {
         labels: Vec::new(),
         no_trailing: false,
         in_defer: false,
+        saw_discard: false,
         alias_owner: None,
         nested_aliases: Vec::new(),
     };
     p.program()
 }
+
+/// The hidden field `discard self` sets.
+pub const DISCARDED: &str = "$discarded";
 
 struct Parser {
     toks: Vec<Token>,
@@ -35,6 +39,8 @@ struct Parser {
     alias_owner: Option<(String, bool)>,
     /// `typealias` members of types, as top-level aliases named `Type.Name`.
     nested_aliases: Vec<Item>,
+    /// Whether `discard self` appeared in the type being parsed.
+    saw_discard: bool,
 }
 
 impl Parser {
@@ -441,12 +447,13 @@ impl Parser {
             match self.peek().clone() {
                 Tok::Ident(n) if n == "deinit" && !is_static => {
                     let start = self.bump().span;
-                    if kind != Kind::Class {
+                    if !matches!(kind, Kind::Class | Kind::Struct) {
                         return Err(Diagnostic::error(start, "deinitializers may only be declared within a class"));
                     }
                     let body_block = self.func_body_block()?;
                     body.methods.push(FuncDecl {
                         is_override: false,
+                        consuming: false,
                         mutating: false,
                         kind: FuncKind::Deinit,
                         symbol: String::new(),
@@ -551,6 +558,21 @@ impl Parser {
                     body.methods.push(f);
                     self.end_of_stmt()?;
                 }
+                Tok::Ident(n)
+                    if (n == "consuming" || n == "borrowing") && !is_static && *self.peek_at(1) == Tok::Func =>
+                {
+                    let t = self.bump();
+                    if kind != Kind::Struct {
+                        return Err(Diagnostic::error(
+                            t.span,
+                            format!("'{n}' methods are only supported in noncopyable structs"),
+                        ));
+                    }
+                    let mut f = self.func(false)?;
+                    f.consuming = n == "consuming";
+                    body.methods.push(f);
+                    self.end_of_stmt()?;
+                }
                 Tok::Mutating if !is_static => {
                     let t = self.bump();
                     if kind == Kind::Class {
@@ -571,6 +593,7 @@ impl Parser {
                     let body_block = self.func_body_block()?;
                     body.methods.push(FuncDecl {
                         is_override: false,
+                        consuming: false,
                         mutating: kind != Kind::Class,
                         kind: FuncKind::Init,
                         symbol: String::new(),
@@ -653,7 +676,15 @@ impl Parser {
                         "static computed properties with a setter are not supported yet",
                     ));
                 }
-                let param = Param { label: None, name: pname, ty, span, default: None, inout: false };
+                let param = Param {
+                    label: None,
+                    name: pname,
+                    ty,
+                    span,
+                    default: None,
+                    inout: false,
+                    convention: ParamConvention::Default,
+                };
                 body.methods.push(self.accessor(
                     &name,
                     name_span,
@@ -690,6 +721,7 @@ impl Parser {
         };
         FuncDecl {
             is_override: false,
+            consuming: false,
             mutating: kind == FuncKind::Setter,
             kind,
             symbol: String::new(),
@@ -855,11 +887,89 @@ impl Parser {
         self.expect(&Tok::Struct, "")?;
         let (name, name_span) = self.ident("struct name")?;
         let generics = self.generic_params()?;
-        let conforms = if self.eat(&Tok::Colon) { self.name_list()? } else { Vec::new() };
+        let mut conforms = Vec::new();
+        let mut noncopyable = false;
+        if self.eat(&Tok::Colon) {
+            loop {
+                if *self.peek() == Tok::Tilde {
+                    let t = self.bump();
+                    let (p, span) = self.ident("protocol name")?;
+                    if p != "Copyable" {
+                        return Err(Diagnostic::error(
+                            t.span.to(span),
+                            format!("'~{p}' is not supported; only '~Copyable' is"),
+                        ));
+                    }
+                    noncopyable = true;
+                } else {
+                    conforms.push(self.ident("protocol name")?);
+                }
+                if !self.eat(&Tok::Comma) {
+                    break;
+                }
+            }
+        }
         self.alias_owner = Some((name.clone(), !generics.is_empty()));
-        let body = self.type_body(Kind::Struct)?;
+        self.saw_discard = false;
+        let mut body = self.type_body(Kind::Struct)?;
+        let deinit = body.methods.iter().position(|m| m.kind == FuncKind::Deinit);
+        if let Some(i) = deinit
+            && !noncopyable
+        {
+            return Err(Diagnostic::error(
+                body.methods[i].name_span,
+                format!("deinitializer cannot be declared in struct '{name}' that conforms to 'Copyable'"),
+            ));
+        }
+        if let Some(m) = body.methods.iter().find(|m| m.consuming)
+            && !noncopyable
+        {
+            return Err(Diagnostic::error(
+                m.name_span,
+                "'consuming' methods are only supported in noncopyable structs",
+            ));
+        }
+        if std::mem::take(&mut self.saw_discard) {
+            // `discard self` sets a hidden flag that the deinitializer
+            // checks first.
+            let Some(i) = deinit else {
+                return Err(Diagnostic::error(name_span, format!("'discard' requires a deinitializer in '{name}'")));
+            };
+            let span = body.methods[i].span;
+            body.fields.push(FieldDecl {
+                mutable: true,
+                ownership: Ownership::Strong,
+                name: DISCARDED.into(),
+                ty: Some(TypeRef { kind: TypeRefKind::Name("Bool".into()), span }),
+                default: Some(Expr::new(ExprKind::Bool(false), span)),
+                span,
+            });
+            let flag =
+                Expr::new(ExprKind::Member(Box::new(Expr::new(ExprKind::SelfRef, span)), DISCARDED.into(), span), span);
+            let not = Expr::new(ExprKind::Unary(UnOp::Not, Box::new(flag)), span);
+            let old = std::mem::take(&mut body.methods[i].body.stmts);
+            body.methods[i].body.stmts = vec![Stmt {
+                kind: StmtKind::If { conds: vec![Cond::Expr(not)], then: Block { stmts: old }, els: None },
+                span,
+            }];
+        }
+        if noncopyable {
+            if let Some((p, span)) = conforms.first() {
+                return Err(Diagnostic::error(
+                    *span,
+                    format!("noncopyable struct '{name}' cannot conform to '{p}' yet"),
+                ));
+            }
+            if !generics.is_empty() {
+                return Err(Diagnostic::error(name_span, "generic noncopyable structs are not supported yet"));
+            }
+            if !body.methods.iter().any(|m| m.kind == FuncKind::Init) {
+                body.methods.push(memberwise_init(&body.fields, name_span));
+            }
+        }
         Ok(StructDecl {
             is_class: false,
+            noncopyable,
             superclass: None,
             conforms,
             name,
@@ -953,6 +1063,7 @@ impl Parser {
                     }
                     funcs.push(FuncDecl {
                         is_override: false,
+                        consuming: false,
                         mutating,
                         kind: if is_static { FuncKind::Static } else { FuncKind::Normal },
                         symbol: String::new(),
@@ -970,6 +1081,7 @@ impl Parser {
                     let params = self.params()?;
                     funcs.push(FuncDecl {
                         is_override: false,
+                        consuming: false,
                         mutating: true,
                         kind: FuncKind::Init,
                         symbol: String::new(),
@@ -1036,6 +1148,7 @@ impl Parser {
         self.alias_owner = Some((name.clone(), !generics.is_empty()));
         let body = self.type_body(Kind::Class)?;
         Ok(StructDecl {
+            noncopyable: false,
             is_class: true,
             superclass,
             conforms,
@@ -1092,10 +1205,18 @@ impl Parser {
             if inout {
                 self.bump();
             }
+            let mut convention = ParamConvention::Default;
+            if let Tok::Ident(n) = self.peek()
+                && (n == "borrowing" || n == "consuming")
+                && !inout
+            {
+                convention = if n == "borrowing" { ParamConvention::Borrowing } else { ParamConvention::Consuming };
+                self.bump();
+            }
             let ty = self.type_ref()?;
             let span = pstart.to(ty.span);
             let default = if self.eat(&Tok::Assign) { Some(self.expr()?) } else { None };
-            params.push(Param { label, name, span, ty, default, inout });
+            params.push(Param { label, name, span, ty, default, inout, convention });
             if !self.eat(&Tok::Comma) {
                 break;
             }
@@ -1147,6 +1268,7 @@ impl Parser {
         let body = self.func_body_block()?;
         Ok(FuncDecl {
             is_override: false,
+            consuming: false,
             mutating,
             kind: FuncKind::Normal,
             symbol: String::new(),
@@ -1261,6 +1383,17 @@ impl Parser {
 
     fn stmt(&mut self) -> Result<Stmt> {
         let start = self.span();
+        if matches!(self.peek(), Tok::Ident(n) if n == "discard") && *self.peek_at(1) == Tok::SelfKw {
+            self.bump();
+            self.bump();
+            let span = start.to(self.prev_span());
+            self.saw_discard = true;
+            // Becomes `self.<flag> = true` (see `struct_decl`).
+            let flag =
+                Expr::new(ExprKind::Member(Box::new(Expr::new(ExprKind::SelfRef, span)), DISCARDED.into(), span), span);
+            let value = Expr::new(ExprKind::Bool(true), span);
+            return Ok(Stmt { kind: StmtKind::Assign { target: flag, op: AssignOp::Assign, value }, span });
+        }
         if let Tok::Ident(label) = self.peek().clone()
             && *self.peek_at(1) == Tok::Colon
         {
@@ -1655,6 +1788,12 @@ impl Parser {
                 let span = start.to(operand.span);
                 return Ok(Expr::new(ExprKind::InOut(Box::new(operand)), span));
             }
+            Tok::Ident(n) if n == "consume" && matches!(self.peek_at(1), Tok::Ident(_)) => {
+                self.bump();
+                let operand = self.postfix()?;
+                let span = start.to(operand.span);
+                return Ok(Expr::new(ExprKind::Consume(Box::new(operand)), span));
+            }
             _ => return self.postfix(),
         };
         self.bump();
@@ -1963,6 +2102,7 @@ impl Parser {
                                 labels: Vec::new(),
                                 no_trailing: false,
                                 in_defer: false,
+                                saw_discard: false,
                                 alias_owner: None,
                                 nested_aliases: Vec::new(),
                             };
@@ -2153,6 +2293,46 @@ const PREC_RANGE: u8 = 5;
 const PREC_ADD: u8 = 6;
 const PREC_MUL: u8 = 7;
 const PREC_SHIFT: u8 = 8;
+
+/// The memberwise initializer of a noncopyable struct, written out (the
+/// type is represented like a class, which has none).
+fn memberwise_init(fields: &[FieldDecl], span: Span) -> FuncDecl {
+    let mut params = Vec::new();
+    let mut stmts = Vec::new();
+    for f in fields {
+        if f.name == DISCARDED || (f.default.is_some() && !f.mutable) {
+            continue;
+        }
+        let Some(ty) = f.ty.clone() else { continue };
+        params.push(Param {
+            label: Some(f.name.clone()),
+            name: f.name.clone(),
+            ty,
+            span: f.span,
+            default: f.default.clone(),
+            inout: false,
+            convention: ParamConvention::Default,
+        });
+        let target =
+            Expr::new(ExprKind::Member(Box::new(Expr::new(ExprKind::SelfRef, f.span)), f.name.clone(), f.span), f.span);
+        let value = Expr::new(ExprKind::Name(f.name.clone()), f.span);
+        stmts.push(Stmt { kind: StmtKind::Assign { target, op: AssignOp::Assign, value }, span: f.span });
+    }
+    FuncDecl {
+        is_override: false,
+        consuming: false,
+        mutating: true,
+        kind: FuncKind::Init,
+        symbol: String::new(),
+        name: "init".into(),
+        name_span: span,
+        generics: Vec::new(),
+        params,
+        ret: None,
+        body: Block { stmts },
+        span,
+    }
+}
 
 #[cfg(test)]
 mod tests {

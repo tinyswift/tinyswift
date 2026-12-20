@@ -11,6 +11,7 @@ use std::collections::{HashMap, HashSet};
 
 mod assoc;
 mod existentials;
+mod moves;
 mod protocols;
 pub use existentials::{Req, Witness};
 
@@ -29,6 +30,11 @@ pub struct FuncSig {
     pub defaults: Vec<Option<Expr>>,
     /// Which parameters are `inout`.
     pub inouts: Vec<bool>,
+    /// Which parameters the callee owns (`consuming` parameters of
+    /// noncopyable type): the caller hands over its reference.
+    pub owned: Vec<bool>,
+    /// A `consuming` method: the callee owns `self`.
+    pub consuming_self: bool,
 }
 
 impl FuncSig {
@@ -69,6 +75,10 @@ pub struct StructInfo {
     pub name: String,
     pub is_enum: bool,
     pub is_class: bool,
+    /// `struct S: ~Copyable`. Represented like a class (a counted object,
+    /// so that it can have a `deinit`), but with value-type rules: it is
+    /// never copied, only moved.
+    pub noncopyable: bool,
     pub fields: Vec<FieldInfo>,
     pub cases: Vec<CaseInfo>,
     pub raw_type: Option<Type>,
@@ -135,6 +145,9 @@ pub struct Checked {
     pub descriptions: HashMap<StructId, Description>,
     /// Unique names of `inout` parameters (pointers to the caller's storage).
     pub inout_vars: HashSet<String>,
+    /// Variables some `consume` moves out of (`self` for a consuming
+    /// method's receiver).
+    pub moved: HashSet<String>,
     /// Requirements of each `any P` type, in witness table order.
     pub existentials: HashMap<TyId, Vec<Req>>,
     /// Witness tables: how each concrete type satisfies an `any P` type.
@@ -173,6 +186,7 @@ pub fn check_with(mut program: Program, intrinsics: bool) -> Result<Checked> {
         witnesses: HashMap::new(),
         type_decls: HashMap::new(),
         inout_vars: HashSet::new(),
+        nc_mutating: HashSet::new(),
         assoc_bindings: HashMap::new(),
         assoc_inferring: HashSet::new(),
         sig_owner: None,
@@ -233,9 +247,9 @@ pub fn check_with(mut program: Program, intrinsics: bool) -> Result<Checked> {
 
     // Pass 1a: nominal type names.
     for item in &program.items {
-        let (name, span, is_enum, is_class) = match item {
-            Item::Struct(s) => (&s.name, s.name_span, false, s.is_class),
-            Item::Enum(e) => (&e.name, e.name_span, true, false),
+        let (name, span, is_enum, is_class, noncopyable) = match item {
+            Item::Struct(s) => (&s.name, s.name_span, false, s.is_class || s.noncopyable, s.noncopyable),
+            Item::Enum(e) => (&e.name, e.name_span, true, false, false),
             _ => continue,
         };
         if cx.struct_ids.contains_key(name)
@@ -252,6 +266,7 @@ pub fn check_with(mut program: Program, intrinsics: bool) -> Result<Checked> {
             name: name.clone(),
             is_enum,
             is_class,
+            noncopyable,
             fields: Vec::new(),
             cases: Vec::new(),
             raw_type: None,
@@ -288,7 +303,7 @@ pub fn check_with(mut program: Program, intrinsics: bool) -> Result<Checked> {
         {
             let id = cx.struct_ids[&s.name];
             let pid = match cx.struct_ids.get(sup) {
-                Some(&pid) if cx.struct_info(pid).is_class => pid,
+                Some(&pid) if cx.struct_info(pid).is_class && !cx.struct_info(pid).noncopyable => pid,
                 Some(_) => {
                     return Err(Diagnostic::error(*sspan, format!("inheritance from non-class type '{sup}'"))
                         .with_note("structs and enums cannot be inherited from"));
@@ -677,7 +692,9 @@ pub fn check_with(mut program: Program, intrinsics: bool) -> Result<Checked> {
         }
     }
 
+    let moved = moves::check(&mut program, &cx.structs, &cx.all_sigs)?;
     Ok(Checked {
+        moved,
         program,
         funcs: cx.all_sigs,
         structs: cx.structs,
@@ -708,6 +725,7 @@ fn synthesize_class_inits(s: &mut StructDecl, parent_inits: Vec<FuncDecl>) -> Re
     let span = s.name_span;
     let synthesized = |params: Vec<Param>, body: Block, is_override: bool| FuncDecl {
         is_override,
+        consuming: false,
         mutating: false,
         kind: FuncKind::Init,
         symbol: String::new(),
@@ -825,6 +843,10 @@ struct Checker {
     counter: usize,
     ret_ty: Option<Type>,
     inout_vars: HashSet<String>,
+    /// `mutating` methods of noncopyable structs. Their `self` is an object
+    /// reference that backends never write back, so `FuncSig::owner` says
+    /// non-mutating; the type checker still requires a mutable receiver.
+    nc_mutating: HashSet<String>,
     /// Member declarations of nominal types (for associated types).
     type_decls: HashMap<StructId, assoc::TypeDecls>,
     /// Associated types bound by each conforming type.
@@ -1032,6 +1054,11 @@ impl Checker {
 
     fn struct_info(&self, id: StructId) -> &StructInfo {
         &self.structs[id.0 as usize]
+    }
+
+    /// Whether `t` is a noncopyable struct.
+    fn is_noncopyable(&self, t: Type) -> bool {
+        matches!(t, Type::Class(id) if self.struct_info(id).noncopyable)
     }
 
     fn nominal_type(&self, id: StructId) -> Type {
@@ -1305,7 +1332,44 @@ impl Checker {
             return Err(Diagnostic::error(p.span, "cannot provide default value to inout parameter"));
         }
         let inouts = f.params.iter().map(|p| p.inout).collect();
-        Ok(FuncSig { name: f.name.clone(), labels, params, ret, owner, kind: f.kind, symbol, defaults, inouts })
+        let mut owned = Vec::new();
+        for (p, &t) in f.params.iter().zip(&params) {
+            let nc = self.is_noncopyable(t);
+            if nc
+                && !p.inout
+                && p.convention == ParamConvention::Default
+                && !matches!(f.kind, FuncKind::Init | FuncKind::Setter)
+            {
+                return Err(Diagnostic::error(
+                    p.ty.span,
+                    format!("parameter of noncopyable type '{t}' must specify ownership"),
+                )
+                .with_note("add 'borrowing' for an immutable reference, or 'consuming' to take ownership"));
+            }
+            owned.push(
+                nc && !p.inout
+                    && (p.convention == ParamConvention::Consuming
+                        || (p.convention == ParamConvention::Default && f.kind == FuncKind::Init)),
+            );
+        }
+        let nc_owner = owner.is_some_and(|(id, _)| self.struct_info(id).noncopyable);
+        let consuming_self = f.consuming && nc_owner;
+        if f.mutating && nc_owner && f.kind != FuncKind::Init {
+            self.nc_mutating.insert(symbol.clone());
+        }
+        Ok(FuncSig {
+            name: f.name.clone(),
+            labels,
+            params,
+            ret,
+            owner,
+            kind: f.kind,
+            symbol,
+            defaults,
+            inouts,
+            owned,
+            consuming_self,
+        })
     }
 
     fn declare(&mut self, name: &str, span: Span, ty: Type, mutable: bool) -> Result<String> {
@@ -1547,6 +1611,7 @@ impl Checker {
             name: inst_name.clone(),
             is_enum,
             is_class,
+            noncopyable: false,
             fields: Vec::new(),
             cases: Vec::new(),
             raw_type: None,
@@ -1925,7 +1990,12 @@ impl Checker {
         }
         match f.kind {
             FuncKind::Static | FuncKind::StaticGetter => self.static_ctx = owner.map(|o| o.0),
-            _ => self.self_ctx = sig.owner,
+            _ => {
+                self.self_ctx = sig.owner.map(|(id, m)| {
+                    let nc_init = sig.kind == FuncKind::Init && self.struct_info(id).noncopyable;
+                    (id, m || nc_init || sig.consuming_self || self.nc_mutating.contains(&sig.symbol))
+                })
+            }
         }
         self.in_init = f.kind == FuncKind::Init;
         // Parameters live in their own scope, so the body may shadow them
@@ -2055,6 +2125,19 @@ impl Checker {
                     let call = self.setter_call(target, &sig, *op, value, tt)?;
                     s.kind = StmtKind::Expr(call);
                     return Ok(());
+                }
+                if let ExprKind::Member(base, f, _) = &target.kind
+                    && f == crate::parser::DISCARDED
+                    && matches!(base.kind, ExprKind::SelfRef)
+                    && !self.self_ctx.is_some_and(|c| c.1)
+                {
+                    return Err(Diagnostic::error(s.span, "'discard self' can only appear in a consuming method"));
+                }
+                if matches!(target.kind, ExprKind::SelfRef) && self.is_noncopyable(tt) {
+                    return Err(Diagnostic::error(
+                        target.span,
+                        "assigning to 'self' of a noncopyable struct is not supported yet",
+                    ));
                 }
                 self.check_assignable(target, "assign to")?;
                 if let AssignOp::Compound(bop) = op {
@@ -2407,7 +2490,9 @@ impl Checker {
                 _ => Err(Diagnostic::error(e.span, format!("cannot {verb} value: 'self' is immutable"))
                     .with_note("mark method 'mutating' to make 'self' mutable")),
             },
-            ExprKind::Member(base, field, fspan) if matches!(base.ty, Type::Class(_)) => {
+            ExprKind::Member(base, field, fspan)
+                if matches!(base.ty, Type::Class(_)) && !self.is_noncopyable(base.ty) =>
+            {
                 // A class property can change through any reference to the object.
                 let Type::Class(id) = base.ty else { unreachable!() };
                 let (_, info) = self.struct_info(id).field(field).expect("checked member");
@@ -2420,7 +2505,7 @@ impl Checker {
                 Ok(())
             }
             ExprKind::Member(base, field, fspan) => {
-                let Type::Struct(id) = base.ty else {
+                let (Type::Struct(id) | Type::Class(id)) = base.ty else {
                     return Err(Diagnostic::error(
                         *fspan,
                         format!("cannot {verb} property: '{field}' is a get-only property"),
@@ -2588,6 +2673,23 @@ impl Checker {
     fn expr(&mut self, e: &mut Expr, expected: Option<Type>) -> Result<Type> {
         self.name_type_exprs(e)?;
         let ty = match &mut e.kind {
+            ExprKind::Consume(x) => {
+                let t = self.expr(x, expected)?;
+                let ok = match &x.kind {
+                    ExprKind::Name(u) => {
+                        !self.globals.iter().any(|(g, _)| g == u) && self.static_by_unique(u).is_none()
+                    }
+                    ExprKind::SelfRef => true,
+                    _ => false,
+                };
+                if !ok {
+                    return Err(Diagnostic::error(
+                        e.span,
+                        "'consume' can only be applied to a local variable or parameter",
+                    ));
+                }
+                t
+            }
             ExprKind::InOut(_) => {
                 return Err(Diagnostic::error(e.span, "'&' may only be used to pass an argument to inout parameter"));
             }
@@ -3535,6 +3637,8 @@ impl Checker {
                         symbol: String::new(),
                         defaults: vec![None; r.params.len()],
                         inouts: vec![false; r.params.len()],
+                        owned: vec![false; r.params.len()],
+                        consuming_self: false,
                     };
                     self.check_args(args, &sig)?;
                     *target = CallTarget::Witness(slot);
@@ -3644,7 +3748,7 @@ impl Checker {
                     return Err(self.no_method(id, name, &labels, *name_span, span));
                 };
                 let mutating = sig.owner.unwrap().1;
-                if mutating {
+                if mutating || self.nc_mutating.contains(&sig.symbol) {
                     self.check_assignable(recv, "use mutating member on immutable")?;
                 }
                 self.check_args(args, &sig)?;
@@ -3775,7 +3879,7 @@ impl Checker {
             && let Some(sig) = self.methods.get(&(id, name.clone(), labels.clone())).cloned()
         {
             let mutating = sig.owner.unwrap().1;
-            if mutating && !in_mutating {
+            if (mutating || self.nc_mutating.contains(&sig.symbol)) && !in_mutating {
                 return Err(Diagnostic::error(
                     name_span,
                     "cannot use mutating member on immutable value: 'self' is immutable",

@@ -353,6 +353,17 @@ pub fn generate(checked: &Checked, module: &str) -> String {
         g.in_mutating = sig.owner.is_some_and(|(_, m)| m);
         g.in_init = f.kind == FuncKind::Init;
         g.push_scope(ScopeKind::Function);
+        // Parameters the callee owns are released when it returns.
+        for ((p, &o), &t) in f.params.iter().zip(&sig.owned).zip(&sig.params) {
+            if o {
+                g.register_local(var(&p.name), t);
+            }
+        }
+        if sig.consuming_self
+            && let Some((id, _)) = sig.owner
+        {
+            g.register_local("v_self".into(), Type::Class(id));
+        }
         if g.in_init
             && let Type::Class(id) = sig.ret
         {
@@ -1227,7 +1238,7 @@ impl<'a> Gen<'a> {
                 sc.locals.push((bx, Type::String));
             }
         } else {
-            let konst = if mutable { "" } else { "const " };
+            let konst = if mutable || self.checked.moved.contains(name) { "" } else { "const " };
             self.line(&format!("{konst}{} {} = {v};", c_type(ty), var(name)));
             self.register_local(var(name), ty);
         }
@@ -1713,6 +1724,12 @@ impl<'a> Gen<'a> {
                 let r = self.autorelease_e(Type::String, &format!("ts_sb_finish(&{b})"));
                 self.hoist(Type::String, r)
             }
+            ExprKind::Consume(x) => match self.take_owned(x) {
+                // Released when the statement ends, unless the consumer
+                // keeps it.
+                Some(t) => self.autorelease_e(x.ty, &t),
+                None => self.expr(x),
+            },
             ExprKind::Name(n) if self.statics.contains(n) => format!("(*{}())", static_accessor(n)),
             ExprKind::Name(n) if self.checked.boxed.contains(n) => format!("(*{})", mangle("p_", n)),
             ExprKind::Name(n) if self.checked.inout_vars.contains(n) => format!("(*{})", var(n)),
@@ -2221,11 +2238,21 @@ impl<'a> Gen<'a> {
 
     /// Evaluates arguments left to right, hoisting where order matters.
     fn args(&mut self, args: &[Arg]) -> Vec<String> {
+        self.args_owned(args, &[])
+    }
+
+    /// Like `args`; `owned` marks parameters the callee owns.
+    fn args_owned(&mut self, args: &[Arg], owned: &[bool]) -> Vec<String> {
         let mut vals = Vec::new();
-        for a in args {
+        for (i, a) in args.iter().enumerate() {
             if let ExprKind::InOut(inner) = &a.value.kind {
                 let p = self.place(inner);
                 vals.push(format!("&{p}"));
+                continue;
+            }
+            if owned.get(i).copied().unwrap_or(false) {
+                let v = self.owned_arg(&a.value);
+                vals.push(if args.len() > 1 && contains_call_any(args) { self.hoist(a.value.ty, v) } else { v });
                 continue;
             }
             let mut v = self.expr(&a.value);
@@ -2238,6 +2265,33 @@ impl<'a> Gen<'a> {
             vals.push(if args.len() > 1 && contains_call_any(args) { self.hoist(a.value.ty, v) } else { v });
         }
         vals
+    }
+
+    /// For `consume x` of storage this scope owns: moves the value into a
+    /// temporary (an owned reference) and clears the storage.
+    fn take_owned(&mut self, x: &Expr) -> Option<String> {
+        let c = match &x.kind {
+            ExprKind::Name(n) if !self.checked.boxed.contains(n) && !self.checked.inout_vars.contains(n) => var(n),
+            ExprKind::SelfRef if !self.in_mutating => "v_self".to_string(),
+            _ => return None,
+        };
+        if !self.managed(x.ty) || !self.scopes.iter().any(|s| s.locals.iter().any(|(l, _)| *l == c)) {
+            return None;
+        }
+        let t = self.fresh();
+        self.line(&format!("{} {t} = {c}; memset(&{c}, 0, sizeof {c});", c_type(x.ty)));
+        Some(t)
+    }
+
+    /// An owned (+1) reference to `e`, for a parameter the callee owns.
+    fn owned_arg(&mut self, e: &Expr) -> String {
+        if let ExprKind::Consume(x) = &e.kind
+            && let Some(t) = self.take_owned(x)
+        {
+            return t;
+        }
+        let v = self.expr(e);
+        self.retain_e(e.ty, &v)
     }
 
     fn call(&mut self, e: &Expr, callee: &Callee, args: &[Arg], target: &CallTarget) -> String {
@@ -2287,7 +2341,8 @@ impl<'a> Gen<'a> {
             CallTarget::Builtin(name) if name.starts_with("Array.") => return self.array_call(e, name, callee, args),
             CallTarget::Builtin(name) => return self.builtin(e, name, args),
             CallTarget::Func(symbol) => {
-                let vals = self.args(args);
+                let owned = self.checked.funcs[symbol].owned.clone();
+                let vals = self.args_owned(args, &owned);
                 format!("{}({})", func(symbol), vals.join(", "))
             }
             CallTarget::Init(id, mapping) => {
@@ -2380,10 +2435,13 @@ impl<'a> Gen<'a> {
                         self.hoist(e.ty, s)
                     };
                 }
-                let r = self.expr(recv);
+                let sig = &self.checked.funcs[symbol];
+                let (consuming, owned) = (sig.consuming_self, sig.owned.clone());
+                let r = if consuming { self.owned_arg(recv) } else { self.expr(recv) };
                 let r = if contains_call(recv) && contains_call_any(args) { self.hoist(recv.ty, r) } else { r };
+                let rest = self.args_owned(args, &owned);
                 let mut vals = vec![format!("{cast}{r}")];
-                vals.extend(self.args(args));
+                vals.extend(rest);
                 format!("{fname}({})", vals.join(", "))
             }
         };
@@ -3382,7 +3440,7 @@ fn contains_call(e: &Expr) -> bool {
         // Creating a capturing closure allocates its environment first.
         ExprKind::Closure(c) => !c.captures.is_empty(),
         ExprKind::Upcast(i) => e.ty.optional_inner().is_some() || contains_call(i),
-        ExprKind::Erase(_) => true,
+        ExprKind::Erase(_) | ExprKind::Consume(_) => true,
         ExprKind::Paren(i) | ExprKind::Unary(_, i) | ExprKind::Member(i, _, _) => contains_call(i),
         ExprKind::Binary(op, l, r) => {
             (*op == BinOp::Add && (l.ty == Type::String || l.ty.array_elem().is_some()))

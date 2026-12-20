@@ -252,7 +252,7 @@ impl<'a> FnBuilder<'a> {
     pub(super) fn call_value(&mut self, e: &'a Expr, f: &'a Expr, args: &'a [Arg]) -> Result<Vec<Value>> {
         let fv = self.expr(f)?;
         let mut call = CallArgs::default();
-        self.user_args(args, &mut call)?;
+        self.user_args("", args, &mut call)?;
         if !call.places.is_empty() {
             return Err(unsupported(e.span, "'inout' parameters of function values"));
         }
