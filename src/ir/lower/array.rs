@@ -160,6 +160,15 @@ pub(super) fn functions<'a>(cx: &'a Ctx<'a>) -> Vec<Function> {
     out
 }
 
+/// `$print_arr<index>(array)`: prints an array of type `t` (borrowed).
+pub(super) fn print_function<'a>(cx: &'a Ctx<'a>, index: usize, t: Type, span: Span) -> Result<Function> {
+    let mut b = FnBuilder::new(cx, format!("$print_arr{index}"), vec![t], vec![]);
+    let p = b.f.blocks[0].params[0].0;
+    b.print_array_inline(t, p, span)?;
+    b.terminate(Terminator::Return(vec![]));
+    Ok(b.finish())
+}
+
 /// `$arr_sort(array)`: sorts a unique buffer in place with a stable,
 /// bottom-up merge sort (like the C runtime's), comparing with `<`.
 fn sort_function<'a>(cx: &'a Ctx<'a>, elem: Type, kind: u32, by: bool) -> Function {
@@ -1293,7 +1302,23 @@ impl<'a> FnBuilder<'a> {
     }
 
     /// Prints `[a, b, c]` with the elements in their nested form.
+    /// Prints an array, with a call of its type's print function.
     pub(super) fn print_array(&mut self, t: Type, p: Value, span: Span) -> Result<()> {
+        let index = {
+            let mut all = self.cx.printed.borrow_mut();
+            match all.iter().position(|(u, _)| *u == t) {
+                Some(i) => i,
+                None => {
+                    all.push((t, span));
+                    all.len() - 1
+                }
+            }
+        };
+        self.emit_call(&format!("$print_arr{index}"), vec![p], &[]);
+        Ok(())
+    }
+
+    fn print_array_inline(&mut self, t: Type, p: Value, span: Span) -> Result<()> {
         let elem = t.array_elem().unwrap();
         self.text("[");
         let n = self.array_count(p);
