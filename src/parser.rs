@@ -350,8 +350,9 @@ impl Parser {
         self.bump();
         let (name, span) = self.ident("module name")?;
         let dependency = self.source.as_ref().is_some_and(|f| f.modules.contains(&name));
-        if name == "Foundation" {
-            // The part of Foundation tinyswift provides (see sema/stdlib.rs).
+        if name == "Foundation" || name == "_Volatile" {
+            // The part of Foundation tinyswift provides, and Swift's
+            // memory-mapped registers (see sema/stdlib.rs).
             self.imports.push(name.clone());
         } else if !testable && name != "Testing" && !dependency {
             return Err(Diagnostic::error(span, format!("no such module '{name}'")));

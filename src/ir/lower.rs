@@ -2929,6 +2929,9 @@ impl<'a> FnBuilder<'a> {
             }
         };
         match name {
+            "__tsVolatileLoad" | "__tsVolatileStore" => {
+                return Err(unsupported(e.span, "memory-mapped registers (they need the C backend)"));
+            }
             "__tsArgCount" => return Ok(Some(self.emit_call("rt:_tsArgCount", vec![], &[Type::Int])[0])),
             "__tsWallNanos" => return Ok(Some(self.emit(Type::Int, Op::Now(crate::ir::CLOCK_WALL)))),
             "__tsMonotonicNanos" => return Ok(Some(self.emit(Type::Int, Op::Now(crate::ir::CLOCK_MONOTONIC)))),

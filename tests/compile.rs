@@ -409,6 +409,24 @@ fn examples_compile() {
     }
 }
 
+/// The firmware examples compile without allocating, to C whose register
+/// accesses are volatile (`scripts/embedded.sh` builds and runs them).
+/// Backends without physical addresses reject them.
+#[test]
+fn embedded_examples() {
+    for board in ["qemu-mps2", "rp2040", "stm32f4", "esp32c6"] {
+        let file = Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/embedded").join(board).join("main.swift");
+        let out = Command::new(bin()).args(["emit-c", "--no-alloc"]).arg(&file).output().unwrap();
+        assert!(out.status.success(), "{board}: {}", String::from_utf8_lossy(&out.stderr));
+        let c = String::from_utf8_lossy(&out.stdout);
+        assert!(c.contains("*(volatile uint32_t *)(uintptr_t)("), "{board}: no volatile access");
+    }
+    let file = Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/embedded/rp2040/main.swift");
+    let out = Command::new(bin()).arg("run-ir").arg(&file).output().unwrap();
+    assert_eq!(out.status.code(), Some(3));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("memory-mapped registers"));
+}
+
 /// Retains and releases that cancel out are removed: here every count
 /// operation on the borrowed parameter goes away.
 #[test]

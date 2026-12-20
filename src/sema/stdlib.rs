@@ -587,6 +587,22 @@ fn uses_codable(program: &Program) -> bool {
 /// that its declarations can be told apart (see [`is_library`]).
 const LIBRARY_BASE: usize = usize::MAX / 2;
 
+/// Swift's `_Volatile` module: memory-mapped hardware registers, for
+/// firmware (the C backend; other backends have no physical addresses).
+const VOLATILE: &str = r#"struct VolatileMappedRegister<Pointee> {
+    let _rawAddress: UInt
+    init(unsafeBitPattern: UInt) {
+        _rawAddress = unsafeBitPattern
+    }
+    func load() -> Pointee {
+        return __tsVolatileLoad(_rawAddress)
+    }
+    func store(_ value: Pointee) {
+        __tsVolatileStore(_rawAddress, value)
+    }
+}
+"#;
+
 /// Whether a declaration at `span` is part of the library.
 pub fn is_library(span: crate::diag::Span) -> bool {
     span.start >= LIBRARY_BASE
@@ -594,7 +610,7 @@ pub fn is_library(span: crate::diag::Span) -> bool {
 
 /// Appends the standard library's declarations the program does not
 /// declare itself (and Foundation's, when it imports Foundation).
-pub(super) fn add_prelude(program: &mut Program, foundation: bool) {
+pub(super) fn add_prelude(program: &mut Program, foundation: bool, volatile: bool) {
     let own: std::collections::HashSet<String> =
         program.items.iter().filter_map(item_name).map(str::to_string).collect();
     let mut sources = vec![PRELUDE];
@@ -602,6 +618,9 @@ pub(super) fn add_prelude(program: &mut Program, foundation: bool) {
         sources.extend([FOUNDATION, JSON, FOUNDATION_JSON]);
     } else if uses_codable(program) {
         sources.push(JSON);
+    }
+    if volatile {
+        sources.push(VOLATILE);
     }
     for src in sources {
         let mut tokens = crate::lexer::lex(src).expect("the standard library lexes");

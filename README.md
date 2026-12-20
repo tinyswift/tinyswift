@@ -193,6 +193,14 @@ tinyswift build --backend=cranelift -O0 robots.swift -o robots
 To build tinyswift without it (and without its dependencies), use
 `cargo build --no-default-features`.
 
+## Firmware
+
+With `--no-alloc` and Swift's `_Volatile` module for hardware registers,
+tinyswift programs run on microcontrollers.
+[`examples/embedded`](examples/embedded) has firmware for an emulated
+Cortex-M3 (run under QEMU in CI, about 9 KB) and blink examples for the
+RP2040, STM32F4 and ESP32-C6.
+
 ## Optimized builds with LLVM
 
 `--backend=llvm` turns tinyIR into LLVM IR and lets clang optimize it

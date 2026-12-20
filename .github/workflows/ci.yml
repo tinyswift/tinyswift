@@ -37,6 +37,19 @@ jobs:
         if: runner.os == 'Linux'
         run: CC=clang cargo test --test compile
 
+  embedded:
+    name: Embedded
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: |
+          sudo apt-get update
+          sudo apt-get install -y gcc-arm-none-eabi libnewlib-arm-none-eabi qemu-system-arm \
+              gcc-riscv64-unknown-elf picolibc-riscv64-unknown-elf
+      - run: scripts/embedded.sh
+
   fuzz:
     name: Fuzz the front end
     runs-on: ubuntu-latest
