@@ -71,6 +71,26 @@ tinyswift build --backend=cranelift -O0 robots.swift -o robots
 To build tinyswift without it (and without its dependencies), use
 `cargo build --no-default-features`.
 
+### Cross-compilation and static executables
+
+The Cranelift backend cross-compiles from any host to x86-64, AArch64 and
+RISC-V 64 Linux and to x86-64 and AArch64 macOS. `emit-obj` writes the
+object file, and `build` also links it with `$CC`. That can be a GCC cross
+toolchain, or clang or `zig cc`, which get `-target <triple>`. `--static`
+links a static executable.
+
+```
+tinyswift emit-obj --target=aarch64-apple-darwin robots.swift -o robots.o
+CC=aarch64-linux-gnu-gcc tinyswift build --backend=cranelift --static \
+    --target=aarch64-unknown-linux-gnu robots.swift -o robots-arm64
+CC=musl-gcc tinyswift build --backend=cranelift --static \
+    --target=x86_64-unknown-linux-musl robots.swift -o robots-musl
+```
+
+CI cross-compiles every test program to AArch64 and RISC-V and runs them
+under qemu, and builds them as static musl executables
+(`scripts/cross.sh`).
+
 ## WebAssembly
 
 `tinyswift emit-wasm` compiles straight to a `.wasm` module for WASI, with

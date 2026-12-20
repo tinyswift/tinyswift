@@ -363,7 +363,11 @@ Status: ✅ done · 🚧 in progress · ⏳ planned
   an object file, keeping the Wasm backend's linear-memory model, and links
   it with `cc`. Every run test passes through it in CI; builds take about
   half the time of the C backend at `-O0`.
-* Built-in cross-compilation and static linking (musl on Linux).
+* ✅ Built-in cross-compilation and static linking: `--target=<triple>`
+  (x86-64, AArch64 and RISC-V 64 Linux; x86-64 and AArch64 macOS),
+  `emit-obj`, and `--static`. The linker is `$CC` (a GCC cross toolchain,
+  clang, or `zig cc` for musl). CI runs every test program cross-compiled to
+  AArch64 and RISC-V under qemu.
 * Incremental, parallel compilation driven by a query-based front end.
 
 ### M6 — Ownership and safety ⏳

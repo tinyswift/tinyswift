@@ -13,6 +13,7 @@ USAGE:
     tinyswift emit-c <file.swift> [-o <out>]   Print the generated C
     tinyswift emit-ir <file.swift>             Print the program in tinyIR
     tinyswift run-ir <file.swift>              Run through the tinyIR interpreter
+    tinyswift emit-obj <file.swift> [-o <out>]  Compile to an object file with Cranelift
     tinyswift emit-wasm <file.swift> [-o <out>]
                                                Compile to a WebAssembly (WASI) module
 
@@ -26,6 +27,12 @@ OPTIONS:
                           the C compiler (default), or generate machine code
                           directly with Cranelift (much faster to compile;
                           the C compiler is only used to link)
+    --target=<triple>     Cross-compile (with --backend=cranelift and emit-obj):
+                          x86_64, aarch64 or riscv64 Linux, x86_64 or
+                          aarch64 macOS. The linker gets `-target <triple>`,
+                          so set CC to a cross linker such as `zig cc` or
+                          clang
+    --static              Link a static executable
     --component           With emit-wasm: emit a WASI 0.2 component (exports
                           wasi:cli/run) instead of a WASI preview 1 module
 
@@ -43,6 +50,8 @@ struct Opts {
     no_alloc: bool,
     component: bool,
     backend: String,
+    target: Option<String>,
+    static_link: bool,
     run_args: Vec<String>,
 }
 
@@ -55,7 +64,7 @@ fn parse_args() -> Result<Opts, String> {
     if matches!(cmd.as_str(), "-V" | "--version" | "version") {
         return Err(format!("tinyswift {}", env!("CARGO_PKG_VERSION")));
     }
-    if !matches!(cmd.as_str(), "run" | "build" | "check" | "emit-c" | "emit-ir" | "run-ir" | "emit-wasm") {
+    if !matches!(cmd.as_str(), "run" | "build" | "check" | "emit-c" | "emit-ir" | "run-ir" | "emit-wasm" | "emit-obj") {
         return Err(format!("error: unknown command '{cmd}'\n\n{USAGE}"));
     }
     let mut input = None;
@@ -65,6 +74,8 @@ fn parse_args() -> Result<Opts, String> {
     let mut no_alloc = false;
     let mut component = false;
     let mut backend = "c".to_string();
+    let mut target = None;
+    let mut static_link = false;
     let mut run_args = Vec::new();
     while let Some(a) = args.next() {
         match a.as_str() {
@@ -74,6 +85,8 @@ fn parse_args() -> Result<Opts, String> {
             "-O0" | "-O1" | "-O2" | "-O3" | "-Os" => opt = a,
             "--no-alloc" => no_alloc = true,
             "--component" => component = true,
+            "--static" => static_link = true,
+            s if s.starts_with("--target=") => target = Some(s["--target=".len()..].to_string()),
             s if s.starts_with("--backend=") => {
                 backend = s["--backend=".len()..].to_string();
                 if !matches!(backend.as_str(), "c" | "cranelift") {
@@ -89,7 +102,10 @@ fn parse_args() -> Result<Opts, String> {
         }
     }
     let input = input.ok_or_else(|| format!("error: no input file\n\n{USAGE}"))?;
-    Ok(Opts { cmd, input, output, json, opt, no_alloc, component, backend, run_args })
+    if cmd == "run" && target.is_some() {
+        return Err("error: 'run' cannot run a cross-compiled program; use 'build'".into());
+    }
+    Ok(Opts { cmd, input, output, json, opt, no_alloc, component, backend, target, static_link, run_args })
 }
 
 fn main() -> ExitCode {
@@ -125,7 +141,7 @@ fn main() -> ExitCode {
     if opts.cmd == "check" {
         return ExitCode::SUCCESS;
     }
-    if matches!(opts.cmd.as_str(), "emit-ir" | "run-ir" | "emit-wasm")
+    if matches!(opts.cmd.as_str(), "emit-ir" | "run-ir" | "emit-wasm" | "emit-obj")
         || (opts.backend == "cranelift" && matches!(opts.cmd.as_str(), "build" | "run"))
     {
         return ir_command(&opts, &file, &checked);
@@ -148,7 +164,7 @@ fn main() -> ExitCode {
     }
 
     let (exe, _tmp) = exe_path(&opts);
-    if let Err(e) = cc(&c_src, &exe, &opts.opt) {
+    if let Err(e) = cc(&c_src, &exe, &opts) {
         eprintln!("{e}");
         return ExitCode::FAILURE;
     }
@@ -214,7 +230,7 @@ fn ir_command(opts: &Opts, file: &SourceFile, checked: &tinyswift::sema::Checked
         return ExitCode::SUCCESS;
     }
     ir::rt::link(&mut m);
-    if matches!(opts.cmd.as_str(), "build" | "run") {
+    if matches!(opts.cmd.as_str(), "build" | "run" | "emit-obj") {
         return native(opts, file, &m);
     }
     if opts.cmd == "emit-wasm" {
@@ -266,15 +282,23 @@ fn ir_command(opts: &Opts, file: &SourceFile, checked: &tinyswift::sema::Checked
 fn native(opts: &Opts, file: &SourceFile, m: &tinyswift::ir::Module) -> ExitCode {
     use tinyswift::native::{OptLevel, compile};
     let level = if opts.opt == "-O0" { OptLevel::None } else { OptLevel::Speed };
-    let obj = match compile(m, level) {
+    let obj = match compile(m, level, opts.target.as_deref()) {
         Ok(o) => o,
         Err(what) => {
             eprintln!("{}: error: the Cranelift backend does not support {what} yet", file.name);
             return ExitCode::from(3);
         }
     };
+    if opts.cmd == "emit-obj" {
+        let out = opts.output.clone().unwrap_or_else(|| opts.input.with_extension("o"));
+        if let Err(e) = std::fs::write(&out, obj) {
+            eprintln!("error: cannot write '{}': {e}", out.display());
+            return ExitCode::FAILURE;
+        }
+        return ExitCode::SUCCESS;
+    }
     let (exe, _tmp) = exe_path(opts);
-    if let Err(e) = link(&obj, &exe) {
+    if let Err(e) = link(&obj, &exe, opts) {
         eprintln!("{e}");
         return ExitCode::FAILURE;
     }
@@ -289,11 +313,11 @@ fn native(_: &Opts, _: &SourceFile, _: &tinyswift::ir::Module) -> ExitCode {
 
 /// Links an object file into an executable with the C compiler driver.
 #[cfg(feature = "cranelift")]
-fn link(obj: &[u8], exe: &Path) -> Result<(), String> {
-    let compiler = std::env::var("CC").unwrap_or_else(|_| "cc".into());
+fn link(obj: &[u8], exe: &Path, opts: &Opts) -> Result<(), String> {
     let o_path = exe.with_extension("o");
     std::fs::write(&o_path, obj).map_err(|e| format!("error: cannot write '{}': {e}", o_path.display()))?;
-    let out = Command::new(&compiler)
+    let (compiler, mut cmd) = c_compiler(opts);
+    let out = cmd
         .arg("-o")
         .arg(exe)
         .arg(&o_path)
@@ -313,12 +337,32 @@ impl Drop for TempDir {
     }
 }
 
-fn cc(c_src: &str, exe: &Path, opt: &str) -> Result<(), String> {
+/// The C compiler driver (`$CC`, which may include arguments, such as
+/// `zig cc`), with the target and static-linking options.
+fn c_compiler(opts: &Opts) -> (String, Command) {
     let compiler = std::env::var("CC").unwrap_or_else(|_| "cc".into());
+    let mut words = compiler.split_whitespace();
+    let mut cmd = Command::new(words.next().unwrap_or("cc"));
+    cmd.args(words);
+    // clang and `zig cc` take the target as an option; a GCC is built for
+    // one target, so CC names the cross compiler itself.
+    if let Some(t) = &opts.target
+        && !compiler.contains("gcc")
+    {
+        cmd.args(["-target", t]);
+    }
+    if opts.static_link {
+        cmd.arg("-static");
+    }
+    (compiler, cmd)
+}
+
+fn cc(c_src: &str, exe: &Path, opts: &Opts) -> Result<(), String> {
     let c_path = exe.with_extension("c");
     std::fs::write(&c_path, c_src).map_err(|e| format!("error: cannot write '{}': {e}", c_path.display()))?;
-    let out = Command::new(&compiler)
-        .args([opt, "-std=c11", "-w", "-o"])
+    let (compiler, mut cmd) = c_compiler(opts);
+    let out = cmd
+        .args([opts.opt.as_str(), "-std=c11", "-w", "-o"])
         .arg(exe)
         .arg(&c_path)
         .arg("-lm")

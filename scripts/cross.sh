@@ -1,0 +1,44 @@
+#!/bin/sh
+# Cross-compiles every run test with the Cranelift backend to AArch64 and
+# RISC-V 64 Linux (statically linked, with the GCC cross toolchains as
+# linkers) and runs them under qemu-user, and builds them as static musl
+# executables for x86-64. Needs, on x86-64 Debian/Ubuntu:
+#   apt-get install qemu-user gcc-aarch64-linux-gnu gcc-riscv64-linux-gnu musl-tools
+set -eu
+cd "$(dirname "$0")/.."
+cargo build --release
+bin=target/release/tinyswift
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+fail=0
+for spec in "aarch64-unknown-linux-gnu aarch64-linux-gnu-gcc qemu-aarch64" \
+    "riscv64gc-unknown-linux-gnu riscv64-linux-gnu-gcc qemu-riscv64" \
+    "x86_64-unknown-linux-musl musl-gcc env"; do
+    set -- $spec
+    count=0
+    for f in tests/run/*.swift; do
+        grep -q "// flags:" "$f" && continue
+        n=$(basename "$f" .swift)
+        count=$((count + 1))
+        if ! CC=$2 $bin build --backend=cranelift --static --target="$1" "$f" -o "$tmp/$n" 2>"$tmp/err"; then
+            echo "FAIL $1 $n: build"; cat "$tmp/err"; fail=1; continue
+        fi
+        code=0
+        "$3" "$tmp/$n" >"$tmp/out" 2>"$tmp/err" || code=$?
+        msg=$(sed -n 's|.*// expect-trap: ||p' "$f")
+        if [ -n "$msg" ]; then
+            if [ $code = 0 ] || ! grep -qF "$msg" "$tmp/err"; then
+                echo "FAIL $1 $n: expected trap '$msg' (status $code)"; fail=1
+            fi
+        elif [ $code != 0 ]; then
+            echo "FAIL $1 $n: status $code"; cat "$tmp/err"; fail=1
+        fi
+        expected=tests/run/$n.out
+        [ -f "$expected" ] || expected=/dev/null
+        if ! cmp -s "$tmp/out" "$expected"; then
+            echo "FAIL $1 $n: stdout differs"; diff "$expected" "$tmp/out" | head -20; fail=1
+        fi
+    done
+    echo "$1: $count programs"
+done
+exit $fail

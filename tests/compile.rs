@@ -58,6 +58,48 @@ fn native_tests() {
     run_suite(&["--backend=cranelift"], true);
 }
 
+/// `emit-obj --target` produces an object file for each supported target
+/// (`scripts/cross.sh` links and runs them under qemu).
+#[test]
+#[cfg(feature = "cranelift")]
+fn cross_objects() {
+    let file = Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/fib.swift");
+    let dir = std::env::temp_dir().join(format!("tinyswift-cross-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    // ELF e_machine, or Mach-O cputype.
+    let targets: [(&str, &[u8]); 5] = [
+        ("x86_64-unknown-linux-gnu", b"\x7fELF"),
+        ("aarch64-unknown-linux-gnu", b"\x7fELF"),
+        ("riscv64gc-unknown-linux-gnu", b"\x7fELF"),
+        ("x86_64-apple-darwin", b"\xcf\xfa\xed\xfe"),
+        ("aarch64-apple-darwin", b"\xcf\xfa\xed\xfe"),
+    ];
+    let machine = |o: &[u8]| -> u32 {
+        if o.starts_with(b"\x7fELF") {
+            u16::from_le_bytes([o[18], o[19]]) as u32
+        } else {
+            u32::from_le_bytes([o[4], o[5], o[6], o[7]])
+        }
+    };
+    let expected = [0x3e, 0xb7, 0xf3, 0x0100_0007, 0x0100_000c];
+    for ((t, magic), want) in targets.iter().zip(expected) {
+        let out = dir.join(format!("{t}.o"));
+        let st = Command::new(bin())
+            .arg("emit-obj")
+            .arg(format!("--target={t}"))
+            .arg(&file)
+            .arg("-o")
+            .arg(&out)
+            .output()
+            .unwrap();
+        assert!(st.status.success(), "{t}: {}", String::from_utf8_lossy(&st.stderr));
+        let o = std::fs::read(&out).unwrap();
+        assert!(o.starts_with(magic), "{t}: wrong format");
+        assert_eq!(machine(&o), want, "{t}: wrong architecture");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// Compiles and runs every run test with `run <extra>`; tests with
 /// `// flags:` are skipped when `ir_only` (their flags only apply to the C
 /// backend).
