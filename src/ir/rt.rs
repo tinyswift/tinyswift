@@ -82,6 +82,10 @@ fn range_table(t: &[(u32, u32, u8)]) -> Vec<u8> {
 /// at the start of the heap, which then begins after it.
 pub const PROPS_TABLE: u32 = HEAP_START;
 
+/// Where a thrown error waits for its handler: the `any Error` box (zero
+/// when no error is in flight), then its type id.
+pub const ERROR_SLOT: u32 = 5120;
+
 /// Where the allocator keeps the top of the heap (`_heapTop()`).
 pub const HEAP_TOP: u32 = 12288;
 

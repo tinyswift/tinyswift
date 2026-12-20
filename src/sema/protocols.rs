@@ -658,6 +658,7 @@ fn synthesized_eq(type_name: &str, fields: &[FieldDecl], cases: Option<&[EnumCas
     FuncDecl {
         is_override: false,
         consuming: false,
+        throws: None,
         mutating: false,
         kind: FuncKind::Static,
         symbol: String::new(),

@@ -392,7 +392,13 @@ Status: ✅ done · 🚧 in progress · ⏳ planned
 
 ### M7 — Concurrency and the ecosystem ⏳
 
-* Typed throws and `do`/`catch`/`try`.
+* ✅ Error handling: `throws`, typed throws (`throws(E)`), `throw`,
+  `try`/`try?`/`try!`, and `do`/`catch` with patterns, `as`, `is`, `where`
+  and non-exhaustive catches that rethrow. Errors are `any Error`
+  existentials passed back through an error slot checked after each call,
+  in every backend; the type checker enforces `try` marking, handling and
+  typed-throws conversions. Still to come: `rethrows`, throwing
+  initializers, closures and protocol requirements.
 * `async`/`await`, `Task`, task groups and actors on a small work-stealing
   executor (or a single-threaded one on MCUs), with Swift 6 `Sendable`
   data-race checking.

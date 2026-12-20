@@ -494,6 +494,34 @@ impl Mover<'_> {
                 return Ok(false);
             }
             StmtKind::Continue(_) => return Ok(false),
+            StmtKind::Throw(e) => {
+                self.expr(e, Ctx::Copy)?;
+                return Ok(false);
+            }
+            StmtKind::DoCatch { body, catches, .. } => {
+                let before = self.consumed.clone();
+                let end = self.branch(|m| m.block(body))?;
+                // An error may come from anywhere in the body.
+                let start = join([before, end.clone().unwrap_or_default()]);
+                let mut states = vec![end];
+                for c in catches.iter_mut() {
+                    self.consumed = start.clone();
+                    let st = self.branch(|m| {
+                        if let Some(x) = &mut c.cast {
+                            m.expr(x, Ctx::Copy)?;
+                        }
+                        if let Some(p) = &mut c.pattern {
+                            m.pattern(p)?;
+                        }
+                        if let Some(g) = &mut c.guard {
+                            m.expr(g, Ctx::Copy)?;
+                        }
+                        m.block(&mut c.body)
+                    })?;
+                    states.push(st);
+                }
+                return Ok(self.merge(states));
+            }
             StmtKind::Block(b) => return self.block(b),
             StmtKind::Defer(b) => {
                 let before = self.consumed.clone();
@@ -690,7 +718,7 @@ impl Mover<'_> {
                 inner.block(&mut c.body)?;
                 return Ok(());
             }
-            ExprKind::Paren(x) => return self.expr(x, ctx),
+            ExprKind::Paren(x) | ExprKind::Try(_, x) => return self.expr(x, ctx),
             ExprKind::InOut(x) => return self.expr(x, Ctx::Borrow),
             _ => {}
         }
@@ -731,6 +759,7 @@ fn for_each_child(e: &mut Expr, f: &mut impl FnMut(&mut Expr)) {
         ExprKind::Unary(_, a)
         | ExprKind::Member(a, _, _)
         | ExprKind::Consume(a)
+        | ExprKind::Try(_, a)
         | ExprKind::RawValue(a)
         | ExprKind::ForceUnwrap(a)
         | ExprKind::BindOptional(a)

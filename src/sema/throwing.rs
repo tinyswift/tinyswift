@@ -1,0 +1,672 @@
+//! Error handling: `throws`/`throws(E)` functions, `throw`, `try`,
+//! `try?`, `try!` and `do`/`catch`. Errors are `any Error` values; a typed
+//! `throws(E)` restricts what a function may throw but uses the same
+//! representation.
+
+use super::*;
+
+impl Checker {
+    /// The type `any Error`.
+    pub(super) fn error_type(&mut self, span: Span) -> Result<Type> {
+        self.existential_type(&[("Error".to_string(), span)])
+    }
+
+    /// Whether values of `t` can be thrown.
+    pub(super) fn is_error_type(&self, t: Type) -> bool {
+        if t.existential_protos().is_some_and(|ps| ps == ["Error"]) || self.conforms_to(t, "Error") {
+            return true;
+        }
+        // Signatures are resolved before conformances are registered.
+        let (Type::Struct(id) | Type::Enum(id) | Type::Class(id)) = t else { return false };
+        let name = &self.struct_info(id).name;
+        self.declared_conforms
+            .get(name)
+            .is_some_and(|d| self.protocol_closure(d.iter().map(|(p, _)| p.clone())).iter().any(|p| p == "Error"))
+    }
+
+    /// Checks that an error of type `t` thrown at `span` is handled or may
+    /// propagate. `call` tells a throwing call from a `throw` statement.
+    pub(super) fn thrown_ok(&mut self, mut t: Type, span: Span, call: bool) -> Result<()> {
+        let any = self.error_type(span)?;
+        let mut via_catch = false;
+        for c in self.throw_ctx.iter().rev() {
+            match *c {
+                ThrowCtx::Do(true) | ThrowCtx::TopLevel => return Ok(()),
+                // The catch clauses rethrow what they do not handle.
+                ThrowCtx::Do(false) => {
+                    t = any;
+                    via_catch = true;
+                }
+                ThrowCtx::Func(None) => {
+                    let msg = if via_catch {
+                        "errors thrown from here are not handled because the enclosing catch is not exhaustive"
+                    } else if call {
+                        "errors thrown from here are not handled"
+                    } else {
+                        "error is not handled because the enclosing function is not declared 'throws'"
+                    };
+                    return Err(Diagnostic::error(span, msg));
+                }
+                ThrowCtx::Func(Some(ft)) if ft == any || ft == t => return Ok(()),
+                ThrowCtx::Func(Some(ft)) => {
+                    return Err(Diagnostic::error(
+                        span,
+                        format!("thrown expression type '{t}' cannot be converted to error type '{ft}'"),
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// After checking `e`: a call of a throwing function must be marked
+    /// with `try` and its errors handled.
+    pub(super) fn check_effects(&mut self, e: &Expr) -> Result<()> {
+        let sym = match &e.kind {
+            ExprKind::Call {
+                target: CallTarget::Func(s) | CallTarget::Method { symbol: s, .. } | CallTarget::Super(s),
+                ..
+            } => s,
+            ExprKind::FuncRef(s) => {
+                if self.all_sigs.get(s).is_some_and(|sig| sig.throws.is_some()) {
+                    return Err(Diagnostic::error(e.span, "throwing functions cannot be used as values yet"));
+                }
+                return Ok(());
+            }
+            _ => return Ok(()),
+        };
+        let Some(t) = self.all_sigs.get(sym).and_then(|s| s.throws) else { return Ok(()) };
+        if self.try_depth == 0 {
+            return Err(Diagnostic::error(e.span, "call can throw but is not marked with 'try'")
+                .with_note("mark the call with 'try', or use 'try?' or 'try!'"));
+        }
+        self.thrown_ok(t, e.span, true)
+    }
+
+    /// `try x`, `try? x`, `try! x`.
+    pub(super) fn try_expr(&mut self, kind: TryKind, inner: &mut Expr, expected: Option<Type>) -> Result<Type> {
+        self.try_depth += 1;
+        if kind != TryKind::Plain {
+            self.throw_ctx.push(ThrowCtx::Do(true));
+        }
+        let want = if kind == TryKind::Optional { expected.and_then(|t| t.optional_inner()) } else { expected };
+        let r = self.expr(inner, want);
+        if kind != TryKind::Plain {
+            self.throw_ctx.pop();
+        }
+        self.try_depth -= 1;
+        let t = r?;
+        Ok(match kind {
+            // `try?` on an optional does not add another level.
+            TryKind::Optional if t.optional_inner().is_some() => t,
+            TryKind::Optional => {
+                if t == Type::Void {
+                    return Err(Diagnostic::error(
+                        inner.span,
+                        "'try?' on a call without a result is not supported yet",
+                    )
+                    .with_note("use 'do' with an empty 'catch' instead"));
+                }
+                Type::optional(t)
+            }
+            _ => t,
+        })
+    }
+
+    /// `throw value`.
+    pub(super) fn throw_stmt(&mut self, e: &mut Expr, span: Span) -> Result<()> {
+        let t = self.expr(e, None)?;
+        if !self.is_error_type(t) {
+            return Err(Diagnostic::error(e.span, format!("thrown expression type '{t}' does not conform to 'Error'")));
+        }
+        self.thrown_ok(t, span, false)?;
+        let any = self.error_type(span)?;
+        self.convert(e, any)
+    }
+
+    /// `do { ... } catch ... { ... }`.
+    pub(super) fn do_catch(
+        &mut self,
+        body: &mut Block,
+        catches: &mut Vec<CatchClause>,
+        error_var: &mut String,
+        span: Span,
+    ) -> Result<()> {
+        let any = self.error_type(span)?;
+        let catch_all = |c: &CatchClause| {
+            c.ty.is_none()
+                && c.guard.is_none()
+                && c.pattern.as_ref().is_none_or(|p| matches!(p.kind, PatternKind::Bind { .. } | PatternKind::Wildcard))
+        };
+        let exhaustive = catches.last().is_some_and(catch_all);
+        self.throw_ctx.push(ThrowCtx::Do(exhaustive));
+        let r = self.block(body);
+        self.throw_ctx.pop();
+        r?;
+        self.scopes.push(HashMap::new());
+        let r = (|| -> Result<()> {
+            *error_var = self.declare("$error", span, any, false)?;
+            for c in catches.iter_mut() {
+                self.scopes.push(HashMap::new());
+                let r = self.catch_clause(c, any, error_var);
+                self.scopes.pop();
+                r?;
+            }
+            Ok(())
+        })();
+        self.scopes.pop();
+        r?;
+        if !exhaustive {
+            if self.thrown_ok(any, span, false).is_err() {
+                return Err(Diagnostic::error(
+                    span,
+                    "errors thrown from here are not handled because the enclosing catch is not exhaustive",
+                )
+                .with_note("add a 'catch' clause without a pattern"));
+            }
+            // What the clauses do not handle goes further out.
+            let mut v = Expr::new(ExprKind::Name(error_var.clone()), span);
+            v.ty = any;
+            catches.push(CatchClause {
+                ty: None,
+                pattern: Some(Pattern { kind: PatternKind::Wildcard, span }),
+                guard: None,
+                body: Block { stmts: vec![Stmt { kind: StmtKind::Throw(v), span }] },
+                span,
+                cast: None,
+            });
+        }
+        Ok(())
+    }
+
+    fn catch_clause(&mut self, c: &mut CatchClause, any: Type, error_var: &str) -> Result<()> {
+        if let Some(tr) = &c.ty {
+            let et = self.resolve_value_type(tr)?;
+            if !self.is_error_type(et) {
+                return Err(Diagnostic::error(
+                    tr.span,
+                    format!("type '{et}' does not conform to the 'Error' protocol"),
+                ));
+            }
+            let mut value = Expr::new(ExprKind::Name("$error".into()), c.span);
+            value.ty = any;
+            let mut cast = Expr::new(
+                ExprKind::Cast {
+                    value: Box::new(value),
+                    kind: CastKind::AsOptional,
+                    ty: tr.clone(),
+                    target: Type::Unknown,
+                },
+                tr.span,
+            );
+            self.expr(&mut cast, None)?;
+            c.cast = Some(cast);
+            if let Some(p) = &mut c.pattern {
+                self.pattern(p, et)?;
+            }
+        } else {
+            let p = c.pattern.get_or_insert_with(|| Pattern {
+                kind: PatternKind::Bind { name: "error".into(), mutable: false, ty: Type::Unknown },
+                span: c.span,
+            });
+            self.pattern(p, any)?;
+        }
+        let _ = error_var;
+        if let Some(g) = &mut c.guard {
+            self.cond(g)?;
+        }
+        self.block_in_current_scope(&mut c.body)
+    }
+}
+
+/// Puts every throwing call at the root of a statement, as the initializer
+/// of a `let` or an expression statement, so that backends can leave for
+/// the error handler right after the call with no temporaries in flight.
+/// Values evaluated before a throwing call in the same statement move into
+/// `let`s first, keeping Swift's left-to-right order. `try?` and `try!`
+/// become `do`/`catch` statements.
+/// Returns the hidden variables it declared at top level, which are globals.
+pub(super) fn normalize(
+    program: &mut Program,
+    sigs: &HashMap<String, FuncSig>,
+    any: Type,
+) -> Result<Vec<(String, Type)>> {
+    let mut globals = Vec::new();
+    let mut n = Normalizer { sigs, counter: 0, any };
+    let items = std::mem::take(&mut program.items);
+    for mut item in items {
+        match &mut item {
+            Item::Stmt(s) => {
+                let mut out = Vec::new();
+                n.stmt(s.clone(), &mut out)?;
+                for s in &out {
+                    if let StmtKind::VarDecl { name, resolved, .. } = &s.kind
+                        && name.starts_with('$')
+                    {
+                        globals.push((name.clone(), *resolved));
+                    }
+                }
+                program.items.extend(out.into_iter().map(Item::Stmt));
+                continue;
+            }
+            Item::Func(f) => n.block(&mut f.body)?,
+            Item::Struct(StructDecl { methods, .. }) | Item::Enum(EnumDecl { methods, .. }) => {
+                for f in methods {
+                    n.block(&mut f.body)?;
+                }
+            }
+            _ => {}
+        }
+        program.items.push(item);
+    }
+    Ok(globals)
+}
+
+struct Normalizer<'a> {
+    sigs: &'a HashMap<String, FuncSig>,
+    counter: usize,
+    any: Type,
+}
+
+/// How a subexpression is evaluated relative to its siblings.
+#[derive(Clone, Copy, PartialEq)]
+enum Eval {
+    Always,
+    /// Only sometimes (`&&`, `??`, ternary branches): cannot be hoisted.
+    Maybe,
+    /// Storage accessed in place (`&x`, a mutating receiver): left alone.
+    Place,
+}
+
+fn unsupported_try(span: Span) -> Diagnostic {
+    Diagnostic::error(span, "'try' is not supported in this position yet")
+        .with_note("move the throwing call into its own 'let' first")
+}
+
+impl Normalizer<'_> {
+    fn throwing_call(&self, e: &Expr) -> bool {
+        matches!(&e.kind, ExprKind::Call { target: CallTarget::Func(s) | CallTarget::Method { symbol: s, .. } | CallTarget::Super(s), .. }
+            if self.sigs.get(s).is_some_and(|sig| sig.throws.is_some()))
+    }
+
+    /// Whether evaluating `e` may throw or contains `try?`/`try!` (closure
+    /// bodies aside).
+    fn effect(&self, e: &mut Expr) -> bool {
+        if self.throwing_call(e) || matches!(e.kind, ExprKind::Try(TryKind::Optional | TryKind::Forced, _)) {
+            return true;
+        }
+        if matches!(e.kind, ExprKind::Closure(_)) {
+            return false;
+        }
+        children(e).into_iter().any(|(c, _)| self.effect(c))
+    }
+
+    fn fresh(&mut self) -> String {
+        self.counter += 1;
+        format!("$try{}", self.counter)
+    }
+
+    fn name(&self, n: &str, ty: Type, span: Span) -> Expr {
+        let mut e = Expr::new(ExprKind::Name(n.to_string()), span);
+        e.ty = ty;
+        e
+    }
+
+    /// Moves `e` into a new `let`, leaving a reference to it.
+    fn hoist(&mut self, e: &mut Expr, out: &mut Vec<Stmt>) {
+        let n = self.fresh();
+        let (span, ty) = (e.span, e.ty);
+        let init = std::mem::replace(e, self.name(&n, ty, span));
+        out.push(Stmt {
+            kind: StmtKind::VarDecl {
+                mutable: false,
+                name: n,
+                name_span: span,
+                ty: None,
+                init: Some(init),
+                resolved: ty,
+            },
+            span,
+        });
+    }
+
+    fn block(&mut self, b: &mut Block) -> Result<()> {
+        let mut out = Vec::new();
+        for s in std::mem::take(&mut b.stmts) {
+            self.stmt(s, &mut out)?;
+        }
+        b.stmts = out;
+        Ok(())
+    }
+
+    /// Normalizes closure bodies inside `e`.
+    fn closures(&mut self, e: &mut Expr) -> Result<()> {
+        if let ExprKind::Closure(c) = &mut e.kind {
+            return self.block(&mut c.body);
+        }
+        for (c, _) in children(e) {
+            self.closures(c)?;
+        }
+        Ok(())
+    }
+
+    /// An expression that must not throw (a loop condition, a guard).
+    fn plain(&mut self, e: &mut Expr) -> Result<()> {
+        if self.effect(e) {
+            return Err(unsupported_try(e.span));
+        }
+        self.closures(e)
+    }
+
+    /// Makes `e` free of throwing calls; statements to run first go to `out`.
+    fn value(&mut self, e: &mut Expr, out: &mut Vec<Stmt>) -> Result<()> {
+        self.closures(e)?;
+        self.anf(e, out, false)
+    }
+
+    /// Like `value`, but `e` itself may stay a throwing call.
+    fn root(&mut self, e: &mut Expr, out: &mut Vec<Stmt>) -> Result<()> {
+        self.closures(e)?;
+        self.anf(e, out, true)
+    }
+
+    fn anf(&mut self, e: &mut Expr, out: &mut Vec<Stmt>, at_root: bool) -> Result<()> {
+        if let ExprKind::Try(TryKind::Plain, _) | ExprKind::Paren(_) = &e.kind {
+            let (ExprKind::Try(_, inner) | ExprKind::Paren(inner)) = std::mem::replace(&mut e.kind, ExprKind::Nil)
+            else {
+                unreachable!()
+            };
+            *e = *inner;
+            return self.anf(e, out, at_root);
+        }
+        if !self.effect(e) {
+            return Ok(());
+        }
+        if let ExprKind::Try(kind, _) = &e.kind {
+            let kind = *kind;
+            return self.try_value(e, kind, out);
+        }
+        self.kids(e, out)?;
+        if self.throwing_call(e) && !at_root {
+            if e.ty == Type::Void {
+                return Err(unsupported_try(e.span));
+            }
+            self.hoist(e, out);
+        }
+        Ok(())
+    }
+
+    /// The subexpressions of `e`: those evaluated before the last one that
+    /// throws move into `let`s, in order.
+    fn kids(&mut self, e: &mut Expr, out: &mut Vec<Stmt>) -> Result<()> {
+        if matches!(e.kind, ExprKind::OptionalEval(_)) {
+            return Err(unsupported_try(e.span));
+        }
+        let mut ks = children(e);
+        let Some(last) = (0..ks.len()).rev().find(|&i| self.effect(ks[i].0)) else { return Ok(()) };
+        if ks[last].1 != Eval::Always {
+            return Err(unsupported_try(ks[last].0.span));
+        }
+        for (i, (k, how)) in ks.iter_mut().enumerate().take(last + 1) {
+            if *how == Eval::Place {
+                if self.effect(k) {
+                    return Err(unsupported_try(k.span));
+                }
+                continue;
+            }
+            self.anf(k, out, false)?;
+            if i < last && !trivial(k) {
+                self.hoist(k, out);
+            }
+        }
+        Ok(())
+    }
+
+    /// `try? x` / `try! x` as a `do`/`catch` setting a new variable.
+    fn try_value(&mut self, e: &mut Expr, kind: TryKind, out: &mut Vec<Stmt>) -> Result<()> {
+        let ExprKind::Try(_, inner) = std::mem::replace(&mut e.kind, ExprKind::Nil) else { unreachable!() };
+        let (span, ty) = (e.span, e.ty);
+        let t = self.fresh();
+        let mut inner = *inner;
+        let init = if kind == TryKind::Optional {
+            if inner.ty != ty {
+                let it = inner.ty;
+                let mut wrapped = Expr::new(ExprKind::InjectOptional(Box::new(inner)), span);
+                wrapped.ty = ty;
+                let _ = it;
+                inner = wrapped;
+            }
+            let mut nil = Expr::new(ExprKind::Nil, span);
+            nil.ty = ty;
+            Some(nil)
+        } else {
+            None
+        };
+        out.push(Stmt {
+            kind: StmtKind::VarDecl { mutable: true, name: t.clone(), name_span: span, ty: None, init, resolved: ty },
+            span,
+        });
+        let assign = Stmt {
+            kind: StmtKind::Assign { target: self.name(&t, ty, span), op: AssignOp::Assign, value: inner },
+            span,
+        };
+        let mut body = Vec::new();
+        self.stmt(assign, &mut body)?;
+        let handler = if kind == TryKind::Forced {
+            let msg = Expr {
+                kind: ExprKind::Str(vec![InterpPart::Lit("'try!' expression unexpectedly raised an error".into())]),
+                span,
+                ty: Type::String,
+            };
+            let call = Expr {
+                kind: ExprKind::Call {
+                    callee: Callee::Name("fatalError".into(), span),
+                    args: vec![Arg { label: None, value: msg }],
+                    target: CallTarget::Builtin("fatalError".into()),
+                },
+                span,
+                ty: Type::Void,
+            };
+            vec![Stmt { kind: StmtKind::Expr(call), span }]
+        } else {
+            Vec::new()
+        };
+        let error_var = self.fresh();
+        out.push(Stmt {
+            kind: StmtKind::DoCatch {
+                body: Block { stmts: body },
+                catches: vec![CatchClause {
+                    ty: None,
+                    pattern: Some(Pattern { kind: PatternKind::Wildcard, span }),
+                    guard: None,
+                    body: Block { stmts: handler },
+                    span,
+                    cast: None,
+                }],
+                error_var,
+            },
+            span,
+        });
+        let _ = self.any;
+        *e = self.name(&t, ty, span);
+        Ok(())
+    }
+
+    fn conds(&mut self, conds: &mut [Cond], out: &mut Vec<Stmt>) -> Result<()> {
+        for (i, c) in conds.iter_mut().enumerate() {
+            let e = match c {
+                Cond::Expr(e) => e,
+                Cond::Let { value, .. } => value,
+            };
+            if i == 0 { self.value(e, out)? } else { self.plain(e)? }
+        }
+        Ok(())
+    }
+
+    fn stmt(&mut self, mut s: Stmt, out: &mut Vec<Stmt>) -> Result<()> {
+        match &mut s.kind {
+            StmtKind::VarDecl { init: Some(e), .. } | StmtKind::Expr(e) => self.root(e, out)?,
+            StmtKind::VarDecl { init: None, .. } => {}
+            StmtKind::Assign { target, value, .. } => {
+                self.value(value, out)?;
+                self.plain(target)?;
+            }
+            StmtKind::Return(e) => {
+                if let Some(e) = e {
+                    self.value(e, out)?;
+                }
+            }
+            StmtKind::Throw(e) => self.value(e, out)?,
+            StmtKind::TupleDecl { init, .. } => self.value(init, out)?,
+            StmtKind::If { conds, then, els } => {
+                self.conds(conds, out)?;
+                self.block(then)?;
+                if let Some(b) = els {
+                    self.block(b)?;
+                }
+            }
+            StmtKind::Guard { conds, els } => {
+                self.conds(conds, out)?;
+                self.block(els)?;
+            }
+            StmtKind::Switch { subject, cases } => {
+                self.value(subject, out)?;
+                for c in cases {
+                    if let Some(g) = &mut c.guard {
+                        self.plain(g)?;
+                    }
+                    self.block(&mut c.body)?;
+                }
+            }
+            StmtKind::While { conds, body } => {
+                for c in conds.iter_mut() {
+                    match c {
+                        Cond::Expr(e) | Cond::Let { value: e, .. } => self.plain(e)?,
+                    }
+                }
+                self.block(body)?;
+            }
+            StmtKind::RepeatWhile { body, cond } => {
+                self.plain(cond)?;
+                self.block(body)?;
+            }
+            StmtKind::ForRange { lo, hi, body, .. } => {
+                self.value(lo, out)?;
+                if self.effect(hi) {
+                    self.hoist(lo, out);
+                }
+                self.value(hi, out)?;
+                self.block(body)?;
+            }
+            StmtKind::ForEach { seq, body, .. } => {
+                self.value(seq, out)?;
+                self.block(body)?;
+            }
+            StmtKind::Block(b) | StmtKind::Defer(b) => self.block(b)?,
+            StmtKind::DoCatch { body, catches, .. } => {
+                self.block(body)?;
+                for c in catches {
+                    if let Some(g) = &mut c.guard {
+                        self.plain(g)?;
+                    }
+                    self.block(&mut c.body)?;
+                }
+            }
+            StmtKind::LocalFunc(f) => self.block(&mut f.body)?,
+            StmtKind::Labeled { body, .. } => {
+                let mut inner = Vec::new();
+                self.stmt((**body).clone(), &mut inner)?;
+                let last = inner.pop().expect("statement");
+                out.extend(inner);
+                **body = last;
+            }
+            StmtKind::Break(_) | StmtKind::Continue(_) => {}
+        }
+        out.push(s);
+        Ok(())
+    }
+}
+
+/// Literals and other values that cannot change.
+fn trivial(e: &Expr) -> bool {
+    match &e.kind {
+        ExprKind::Int(_)
+        | ExprKind::Float(_)
+        | ExprKind::Bool(_)
+        | ExprKind::Nil
+        | ExprKind::EnumLit(..)
+        | ExprKind::FuncRef(_)
+        | ExprKind::TypeExpr(_) => true,
+        ExprKind::Str(parts) => parts.iter().all(|p| matches!(p, InterpPart::Lit(_))),
+        _ => false,
+    }
+}
+
+/// The direct subexpressions of `e` in evaluation order (closure bodies
+/// aside).
+fn children(e: &mut Expr) -> Vec<(&mut Expr, Eval)> {
+    use Eval::*;
+    match &mut e.kind {
+        ExprKind::Int(_)
+        | ExprKind::Float(_)
+        | ExprKind::Bool(_)
+        | ExprKind::Name(_)
+        | ExprKind::ImplicitMember(..)
+        | ExprKind::EnumLit(..)
+        | ExprKind::SelfRef
+        | ExprKind::Nil
+        | ExprKind::FuncRef(_)
+        | ExprKind::TypeExpr(_)
+        | ExprKind::Closure(_) => vec![],
+        ExprKind::Str(parts) => parts
+            .iter_mut()
+            .filter_map(|p| match p {
+                InterpPart::Expr(x) => Some((x, Always)),
+                InterpPart::Lit(_) => None,
+            })
+            .collect(),
+        ExprKind::Unary(_, a)
+        | ExprKind::Member(a, _, _)
+        | ExprKind::RawValue(a)
+        | ExprKind::ForceUnwrap(a)
+        | ExprKind::BindOptional(a)
+        | ExprKind::TupleField(a, _)
+        | ExprKind::InjectOptional(a)
+        | ExprKind::Paren(a)
+        | ExprKind::Upcast(a)
+        | ExprKind::Erase(a)
+        | ExprKind::Try(_, a) => vec![(a, Always)],
+        ExprKind::OptionalEval(a) => vec![(a, Maybe)],
+        ExprKind::Consume(a) | ExprKind::InOut(a) => vec![(a, Place)],
+        ExprKind::Cast { value, .. } => vec![(value, Always)],
+        ExprKind::Binary(op, a, b) => {
+            let second = if matches!(op, BinOp::And | BinOp::Or) { Maybe } else { Always };
+            vec![(a, Always), (b, second)]
+        }
+        ExprKind::Coalesce(a, b) => vec![(a, Always), (b, Maybe)],
+        ExprKind::Subscript(a, b) => vec![(a, Always), (b, Always)],
+        ExprKind::Ternary(a, b, c) => vec![(a, Always), (b, Maybe), (c, Maybe)],
+        ExprKind::DictDefault(a, b, c) => vec![(a, Always), (b, Always), (c, Maybe)],
+        ExprKind::Tuple(es) => es.iter_mut().map(|(_, x)| (x, Always)).collect(),
+        ExprKind::ArrayLit(es) => es.iter_mut().map(|x| (x, Always)).collect(),
+        ExprKind::DictLit(es) => es.iter_mut().flat_map(|(k, v)| [(k, Always), (v, Always)]).collect(),
+        ExprKind::Call { callee, args, target } => {
+            let recv_place = match target {
+                CallTarget::Method { mutating, .. } => *mutating,
+                CallTarget::Builtin(_) => true,
+                _ => false,
+            };
+            let mut v = Vec::new();
+            match callee {
+                Callee::Method(r, _, _) => v.push((&mut **r, if recv_place { Place } else { Always })),
+                Callee::Value(f) => v.push((&mut **f, Always)),
+                _ => {}
+            }
+            for a in args.iter_mut() {
+                let how = if matches!(a.value.kind, ExprKind::InOut(_)) { Place } else { Always };
+                v.push((&mut a.value, how));
+            }
+            v
+        }
+    }
+}

@@ -349,6 +349,12 @@ fn local_funcs_in<'a>(stmts: impl Iterator<Item = &'a Stmt>, out: &mut Vec<&'a F
             | StmtKind::ForEach { body: b, .. }
             | StmtKind::Block(b)
             | StmtKind::Defer(b) => local_funcs(&b.stmts, out),
+            StmtKind::DoCatch { body, catches, .. } => {
+                local_funcs(&body.stmts, out);
+                for c in catches {
+                    local_funcs(&c.body.stmts, out);
+                }
+            }
             StmtKind::Switch { cases, .. } => {
                 for c in cases {
                     local_funcs(&c.body.stmts, out);
@@ -538,6 +544,9 @@ fn lower_func<'a>(cx: &'a Ctx<'a>, f: &'a FuncDecl, body_only: bool) -> Result<F
         name = class::init_body_name(&f.symbol);
     }
     let mut b = FnBuilder::new(cx, name, params, rets);
+    if sig.throws.is_some() {
+        b.throws = Some(cx.leaves_at(sig.ret, f.name_span)?);
+    }
     let mut next = 0;
     let mut take = |b: &mut FnBuilder, name: &str, t: Type| {
         let n = cx.count(t);
@@ -710,6 +719,12 @@ struct FnBuilder<'a> {
     /// The hidden variable a string being built is in, while printing
     /// appends to it instead of writing to stdout.
     sink: Option<String>,
+    /// For a throwing function: the leaf types of its result (returned as
+    /// zeros when an error propagates).
+    throws: Option<Vec<Type>>,
+    /// The `catch` dispatch blocks of the enclosing `do` statements, with
+    /// the scope depth each one continues at.
+    handlers: Vec<(BlockId, usize)>,
 }
 
 impl<'a> FnBuilder<'a> {
@@ -746,6 +761,8 @@ impl<'a> FnBuilder<'a> {
             types: params,
             owned: Vec::new(),
             sink: None,
+            throws: None,
+            handlers: Vec::new(),
         }
     }
 
@@ -1223,6 +1240,127 @@ impl<'a> FnBuilder<'a> {
         Ok(())
     }
 
+    // ---- errors ---------------------------------------------------------
+
+    /// After a call of a throwing function: leaves for the handler if an
+    /// error is in flight.
+    fn check_error(&mut self) -> Result<()> {
+        let slot = self.int(super::rt::ERROR_SLOT as i128);
+        let bx = self.emit(Type::Int, Op::Load(slot, 0));
+        let zero = self.int(0);
+        let failed = self.emit(Type::Bool, Op::Binary(BinOp::Ne, bx, zero));
+        let (err, ok) = (self.new_block(), self.new_block());
+        self.branch(failed, err, ok);
+        self.enter(err);
+        self.raise()?;
+        self.enter(ok);
+        Ok(())
+    }
+
+    /// With an error in the error slot: continues at the innermost `catch`
+    /// dispatch, returns it to the caller of a throwing function, or stops
+    /// the program.
+    fn raise(&mut self) -> Result<()> {
+        if let Some(&(h, depth)) = self.handlers.last() {
+            self.unwind(depth)?;
+            self.jump(h);
+        } else if let Some(tys) = self.throws.clone() {
+            self.unwind(0)?;
+            let zeros = self.zeros(&tys);
+            let vals = self.epilogue(zeros);
+            self.terminate(Terminator::Return(vals));
+        } else {
+            self.terminate(Terminator::Trap("Fatal error: Error raised at top level".into()));
+        }
+        Ok(())
+    }
+
+    fn do_catch(&mut self, body: &'a crate::ast::Block, catches: &'a [CatchClause], error_var: &str) -> Result<()> {
+        let (handler, end) = (self.new_block(), self.new_block());
+        self.handlers.push((handler, self.defers.len()));
+        let r = self.block(body);
+        self.handlers.pop();
+        r?;
+        self.jump(end);
+        self.enter(handler);
+        // The scope owns the error, taken out of the slot.
+        self.push_scope();
+        let slot = self.int(super::rt::ERROR_SLOT as i128);
+        let bx = self.emit(Type::Object, Op::Load(slot, 0));
+        let id = self.emit(Type::Int, Op::Load(slot, 8));
+        let zero = self.int(0);
+        self.emit_void(Op::Store(slot, zero, 0));
+        let err = vec![bx, id];
+        let any = Type::existential(vec!["Error".to_string()]);
+        self.declare_ty(error_var, any);
+        self.write_var(error_var, err.clone());
+        self.own(error_var);
+        let handler_scope = self.owned.len() - 1;
+        for c in catches {
+            let next = self.new_block();
+            self.push_scope();
+            let (vals, ty) = match &c.cast {
+                Some(cast) => {
+                    let cv = self.expr(cast)?;
+                    let inner = cast.ty.optional_inner().expect("optional cast");
+                    self.hidden += 1;
+                    let hidden = format!("$c{}", self.hidden);
+                    self.declare_ty(&hidden, cast.ty);
+                    self.write_var(&hidden, cv.clone());
+                    self.own(&hidden);
+                    let (ok, fail) = (self.new_block(), self.new_block());
+                    self.branch(cv[0], ok, fail);
+                    self.enter(fail);
+                    self.release(&cv);
+                    self.jump(next);
+                    self.enter(ok);
+                    (cv[1..].to_vec(), inner)
+                }
+                None => (err.clone(), any),
+            };
+            let fail = self.new_block();
+            let mut bound = Vec::new();
+            if let Some(p) = &c.pattern {
+                self.pattern(p, &vals, ty, fail)?;
+                self.bind_pattern(p, &vals, &mut bound)?;
+            }
+            self.push_scope();
+            for var in &bound {
+                let v = self.load_var(var);
+                self.write_var(var, v);
+                self.own(var);
+            }
+            let (ok, guard_fail) = (self.new_block(), self.new_block());
+            match &c.guard {
+                Some(g) => {
+                    let gv = self.one(g)?;
+                    self.branch(gv, ok, guard_fail);
+                }
+                None => self.jump(ok),
+            }
+            self.enter(guard_fail);
+            self.release_owned(self.owned.len() - 1);
+            self.jump(fail);
+            self.enter(fail);
+            self.release_owned(self.owned.len() - 2);
+            self.jump(next);
+            self.enter(ok);
+            self.stmts(&c.body.stmts)?;
+            self.pop_scope()?;
+            self.pop_scope()?;
+            if !self.done {
+                self.release_owned(handler_scope);
+            }
+            self.jump(end);
+            self.enter(next);
+        }
+        // The type checker made the last clause catch everything.
+        self.terminate(Terminator::Unreachable);
+        self.pop_scope()?;
+        self.enter(end);
+        Ok(())
+    }
+
     /// The values a function returns after its result.
     fn epilogue(&mut self, mut vals: Vec<Value>) -> Vec<Value> {
         if self.is_init || self.self_out {
@@ -1435,6 +1573,14 @@ impl<'a> FnBuilder<'a> {
                 self.jump(to);
             }
             StmtKind::Block(b) => self.block(b)?,
+            StmtKind::Throw(e) => {
+                let v = self.expr(e)?;
+                let slot = self.int(super::rt::ERROR_SLOT as i128);
+                self.emit_void(Op::Store(slot, v[0], 0));
+                self.emit_void(Op::Store(slot, v[1], 8));
+                self.raise()?;
+            }
+            StmtKind::DoCatch { body, catches, error_var } => self.do_catch(body, catches, error_var)?,
             StmtKind::Labeled { label, body } => {
                 if matches!(
                     body.kind,
@@ -2014,7 +2160,7 @@ impl<'a> FnBuilder<'a> {
             }
             ExprKind::Name(n) if self.var_type(n).is_some() => self.load_var(n),
             ExprKind::SelfRef => self.load_var("self"),
-            ExprKind::Paren(inner) => self.expr(inner)?,
+            ExprKind::Paren(inner) | ExprKind::Try(_, inner) => self.expr(inner)?,
             ExprKind::Unary(op, x) => {
                 let v = self.one(x)?;
                 let op = match op {
@@ -2440,6 +2586,9 @@ impl<'a> FnBuilder<'a> {
             self.end_place(p);
         }
         self.release(&call.temps);
+        if sig.throws.is_some() {
+            self.check_error()?;
+        }
         Ok(res[..n].to_vec())
     }
 

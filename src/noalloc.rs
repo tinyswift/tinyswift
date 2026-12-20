@@ -103,6 +103,14 @@ impl Walker<'_> {
                 self.expr(value)?;
             }
             StmtKind::Expr(e) => self.expr(e)?,
+            // Errors are boxed `any Error` values.
+            StmtKind::Throw(_) => return Err(err(s.span, "throwing errors")),
+            StmtKind::DoCatch { body, catches, .. } => {
+                self.block(body)?;
+                for c in catches {
+                    self.block(&c.body)?;
+                }
+            }
             StmtKind::If { conds, then, els } => {
                 self.conds(conds)?;
                 self.block(then)?;
@@ -203,6 +211,7 @@ impl Walker<'_> {
             | ExprKind::InjectOptional(a)
             | ExprKind::Paren(a)
             | ExprKind::Consume(a)
+            | ExprKind::Try(_, a)
             | ExprKind::Upcast(a) => self.expr(a),
             ExprKind::Cast { value, .. } => self.expr(value),
             ExprKind::InOut(a) => self.expr(a),

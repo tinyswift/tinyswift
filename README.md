@@ -163,6 +163,18 @@ error: 'h' used after consume
 A move costs nothing at run time: backends hand the reference over instead
 of retaining it. See `tests/run/noncopyable.swift`.
 
+## Error handling
+
+Errors work as in Swift 6: functions are `throws` or use typed throws
+(`throws(ParseError)`), calls are marked with `try`, `try?` or `try!`, and
+`do`/`catch` clauses match with patterns, `as`, `is` and `where`. The type
+checker requires `try` on throwing calls, checks that errors are handled (and
+that a typed-throws function only throws its error type), and reports catch
+lists that are not exhaustive. An error propagates through an error
+slot checked after each throwing call, like Swift's own calling convention,
+so `throw` costs no stack unwinding and `defer` blocks and references are
+cleaned up on the way out. See `tests/run/throws.swift`.
+
 ## Safety
 
 Like Swift, tinyswift traps instead of continuing with a wrong value: integer

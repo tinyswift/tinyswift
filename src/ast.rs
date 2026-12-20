@@ -486,6 +486,10 @@ pub enum ExprKind {
     Member(Box<Expr>, String, Span),
     /// `consume x`: ends the local binding `x`, moving its value out.
     Consume(Box<Expr>),
+    /// `try x`, `try? x`, `try! x`. After type checking, a plain `try`
+    /// wraps exactly one call of a throwing function, at the root of a
+    /// statement (see `sema::throws`).
+    Try(TryKind, Box<Expr>),
     /// `.name`, resolved from the contextual type.
     ImplicitMember(String, Span),
     /// An enum case without associated values (set by the type checker).
@@ -569,6 +573,15 @@ pub struct Closure {
     pub captures: Vec<Capture>,
     pub param_types: Vec<Type>,
     pub ret_type: Type,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TryKind {
+    Plain,
+    /// `try?`: `nil` on error.
+    Optional,
+    /// `try!`: traps on error.
+    Forced,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -670,6 +683,16 @@ pub enum StmtKind {
     Block(Block),
     /// `defer { ... }`: runs when the enclosing scope exits.
     Defer(Block),
+    /// `throw value` (converted to `any Error` by the type checker).
+    Throw(Expr),
+    /// `do { ... } catch ... { ... }`.
+    DoCatch {
+        body: Block,
+        catches: Vec<CatchClause>,
+        /// The hidden variable holding the caught error (set by the type
+        /// checker).
+        error_var: String,
+    },
     /// A function declared inside a function body.
     LocalFunc(Box<FuncDecl>),
     /// `label: while ...` (also `for`, `repeat`, `switch`, `if`, `do`).
@@ -691,6 +714,22 @@ pub enum Cond {
         value: Expr,
         ty: Type,
     },
+}
+
+/// `catch pattern where guard { body }`.
+#[derive(Clone, Debug)]
+pub struct CatchClause {
+    /// `catch E.case(...)` / `catch let e as E` / `catch is E`: the type the
+    /// error must have.
+    pub ty: Option<TypeRef>,
+    /// Matched against the error (of type `ty`, or `any Error`); `None` for
+    /// a bare `catch`, which binds `error`.
+    pub pattern: Option<Pattern>,
+    pub guard: Option<Expr>,
+    pub body: Block,
+    pub span: Span,
+    /// Set by the type checker: `error as? ty`.
+    pub cast: Option<Expr>,
 }
 
 #[derive(Clone, Debug)]
@@ -793,6 +832,8 @@ pub struct FuncDecl {
     pub is_override: bool,
     /// A `consuming func`: the method takes ownership of `self`.
     pub consuming: bool,
+    /// `throws` (`Some(None)`) or `throws(E)` (`Some(Some(E))`).
+    pub throws: Option<Option<TypeRef>>,
     pub mutating: bool,
     pub kind: FuncKind,
     /// Unique symbol, filled in by the type checker.
