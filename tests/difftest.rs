@@ -1,7 +1,7 @@
 //! Differential testing: random, well-typed programs (integer arithmetic,
 //! control flow, functions, structs, arrays, optionals, strings, closures)
 //! must print the same on every backend: C, the tinyIR interpreter,
-//! Cranelift and WebAssembly. The generated programs are valid Swift that
+//! Cranelift, LLVM and WebAssembly. The generated programs are valid Swift that
 //! never traps (wrapping arithmetic, safe divisors and indices), so
 //! `scripts/swift-diff.sh` also checks them against the Swift toolchain.
 //!
@@ -375,6 +375,7 @@ fn backends_agree() {
         keep.clone().unwrap_or_else(|| std::env::temp_dir().join(format!("tinyswift-difftest-{}", std::process::id())));
     std::fs::create_dir_all(&dir).unwrap();
     let wasmtime = Command::new("wasmtime").arg("--version").output().is_ok_and(|o| o.status.success());
+    let clang = Command::new("clang").arg("--version").output().is_ok_and(|o| o.status.success());
     for i in 0..iters {
         let s = seed.wrapping_mul(1_000_003).wrapping_add(i);
         let src = Gen::program(s);
@@ -391,6 +392,9 @@ fn backends_agree() {
         check("tinyIR", run(&["run-ir"], &file));
         if cfg!(feature = "cranelift") {
             check("Cranelift", run(&["run", "--backend=cranelift"], &file));
+        }
+        if clang {
+            check("LLVM", run(&["run", "--backend=llvm"], &file));
         }
         if wasmtime {
             let wasm = dir.join(format!("{i:03}.wasm"));

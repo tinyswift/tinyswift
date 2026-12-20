@@ -6,3 +6,4 @@ Node(value: 5) Node(name: "top") Graph(root: nested_types.Graph.Node(id: 1, labe
 green true
 9
 1
+4

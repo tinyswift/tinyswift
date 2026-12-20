@@ -1135,7 +1135,16 @@ impl Checker {
             return Ok(*t);
         }
         if let Some(full) = self.nested_type_name(name) {
-            return self.resolve_type(&TypeRef { kind: TypeRefKind::Name(full), span: t.span });
+            // The full name of a nested type (resolved directly: resolving
+            // its dotted form again would look `Outer` up from inside
+            // `Outer.Inner.Outer`, and so on forever).
+            return match self.struct_ids.get(&full) {
+                Some(id) => Ok(self.nominal_type(*id)),
+                None => Err(Diagnostic::error(
+                    t.span,
+                    format!("reference to generic type '{full}' requires arguments in <...>"),
+                )),
+            };
         }
         if let Some((base, member)) = name.rsplit_once('.')
             && let Some(protos) = self.placeholders.get(base).cloned()

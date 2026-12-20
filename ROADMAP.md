@@ -445,7 +445,14 @@ Status: ✅ done · 🚧 in progress · ⏳ planned
 
 ### M8 — Production ⏳
 
-* LLVM backend for optimized release builds.
+* ✅ LLVM backend for optimized release builds (`--backend=llvm`,
+  `emit-llvm`): textual LLVM IR from tinyIR (block parameters as phis,
+  overflow intrinsics, struct returns, TBAA separating linear memory from
+  globals), optimized and compiled by clang with a small C runtime. Every
+  run test and the differential tests run on it. On the benchmarks it is up to
+  5× faster than Cranelift and matches or beats the C backend, except where tinyIR's
+  8-byte array elements cost cache space (`[Bool]` sieve): packing array
+  elements is next.
 * Standard library: files, networking (HTTP client/server), JSON, time.
   * ✅ Standard input and arguments: `readLine()`, `CommandLine.arguments`
     on every backend (tinyIR intrinsics `read`, `args.sizes`, `args.get`;
