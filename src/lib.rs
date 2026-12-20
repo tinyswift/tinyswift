@@ -8,6 +8,7 @@ pub mod lexer;
 #[cfg(feature = "cranelift")]
 pub mod native;
 pub mod noalloc;
+pub mod package;
 pub mod parser;
 pub mod sema;
 pub mod unicode;
@@ -21,6 +22,33 @@ use diag::Diagnostic;
 pub fn check(src: &str) -> Result<sema::Checked, Diagnostic> {
     let tokens = lexer::lex(src)?;
     let program = parser::parse(tokens)?;
+    sema::check(program)
+}
+
+/// Runs the front end on a module of one or more files. With several
+/// files, only the one named `main.swift` may contain top-level code, as
+/// in Swift.
+pub fn check_module(file: &diag::SourceFile) -> Result<sema::Checked, Diagnostic> {
+    let tokens = lexer::lex(&file.text)?;
+    let program = parser::parse(tokens)?;
+    if file.file_count() > 1 {
+        let is_main = |i: usize| std::path::Path::new(file.file_name(i)).file_name().is_some_and(|n| n == "main.swift");
+        let main = (0..file.file_count()).find(|&i| is_main(i));
+        for item in &program.items {
+            let ast::Item::Stmt(s) = item else { continue };
+            if Some(file.file_of(s.span.start)) == main {
+                continue;
+            }
+            let msg = match (&s.kind, main) {
+                (_, None) => "top-level code in a module of several files must be in 'main.swift'",
+                (ast::StmtKind::VarDecl { .. } | ast::StmtKind::TupleDecl { .. }, _) => {
+                    "global variables outside 'main.swift' are not supported yet"
+                }
+                _ => "expressions are not allowed at the top level",
+            };
+            return Err(Diagnostic::error(s.span, msg));
+        }
+    }
     sema::check(program)
 }
 

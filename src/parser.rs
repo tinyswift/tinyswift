@@ -1182,10 +1182,9 @@ impl Parser {
                     Some(n)
                 }
                 // Keywords work as argument labels: `in xs: [T]`.
-                Tok::In | Tok::Where | Tok::For if matches!(self.peek_at(1), Tok::Ident(_)) => {
-                    let label = self.peek().describe().trim_matches('\'').to_string();
+                t if matches!(self.peek_at(1), Tok::Ident(_)) && keyword_label(&t).is_some() => {
                     self.bump();
-                    Some(label)
+                    keyword_label(&t)
                 }
                 other => {
                     return Err(Diagnostic::error(
@@ -2340,10 +2339,10 @@ impl Parser {
                     Some(n)
                 }
                 // Keywords work as argument labels: `contains(where:)`.
-                (Tok::Where | Tok::In, Tok::Colon) => {
-                    let n = self.bump().tok.describe().trim_matches('\'').to_string();
+                (t, Tok::Colon) if keyword_label(&t).is_some() => {
                     self.bump();
-                    Some(n)
+                    self.bump();
+                    keyword_label(&t)
                 }
                 _ => None,
             };
@@ -2355,6 +2354,18 @@ impl Parser {
         }
         Ok(args)
     }
+}
+
+/// A keyword used as an argument label (`for:`, `in:`, `where:`), which
+/// Swift allows for every keyword but `inout`, `var` and `let`.
+fn keyword_label(t: &Tok) -> Option<String> {
+    if matches!(t, Tok::Ident(_) | Tok::Underscore) {
+        return None;
+    }
+    let d = t.describe();
+    let w = d.strip_prefix('\'')?.strip_suffix('\'')?;
+    let word = !w.is_empty() && w.chars().all(|c| c.is_ascii_alphabetic());
+    (word && !matches!(w, "inout" | "var" | "let")).then(|| w.to_string())
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]

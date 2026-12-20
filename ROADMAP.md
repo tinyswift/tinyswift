@@ -371,8 +371,8 @@ Status: ✅ done · 🚧 in progress · ⏳ planned
 * ✅ Parallel code generation: Cranelift compiles functions on all cores.
   The tinyIR optimizer's passes are linear per round (the test suite runs
   2.7× faster), so a whole build of a test program takes ~60 ms.
-* Incremental compilation driven by a query-based front end (with
-  multi-file modules).
+* Incremental compilation driven by a query-based front end (multi-file
+  modules are in, see M7).
 
 ### M6 — Ownership and safety ⏳
 
@@ -403,8 +403,11 @@ Status: ✅ done · 🚧 in progress · ⏳ planned
   executor (or a single-threaded one on MCUs), with Swift 6 `Sendable`
   data-race checking.
 * C interop: call C functions and use C structs through a header importer.
-* Package manager and build tool (`tinyswift.toml`, lock file, reproducible
-  builds, SBOM output), `tinyswift test`, `tinyswift fmt`.
+* ✅ Modules of several files, and packages: `tinyswift new`, a
+  `tinyswift.toml` manifest, sources under `Sources/`, and `run`/`build`/
+  `check` without file names inside a package (output in `.build/`).
+* Package manager: dependencies, lock file, reproducible builds, SBOM
+  output; `tinyswift test`, `tinyswift fmt`.
 * Language server (diagnostics, go-to-definition, completion, fix-its) and an
   MCP server exposing the same features to AI coding agents.
 
