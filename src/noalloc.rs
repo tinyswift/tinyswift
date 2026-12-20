@@ -263,6 +263,9 @@ impl Walker<'_> {
                         if grows {
                             return Err(err(e.span, "appending to a string"));
                         }
+                        if b == "Ptr.allocate" {
+                            return Err(err(e.span, "allocating memory for a pointer"));
+                        }
                         if b != "Character" && heap(e.ty) {
                             let what = match callee {
                                 Callee::Method(_, m, _) => format!("'{m}'"),

@@ -1153,7 +1153,8 @@ impl FnGen<'_, '_, '_> {
 
     fn call(&mut self, name: &str, args: &[Value], results: &[(Value, Type)]) -> Result<Vec<cl::Value>, String> {
         if let Some(c) = name.strip_prefix("c:") {
-            return self.c_call(c, args, results);
+            let (c, mask) = c.split_once('#').unwrap_or((c, ""));
+            return self.c_call(c, mask.as_bytes(), args, results);
         }
         let id = *self.user.get(name).ok_or_else(|| format!("unknown function {name}"))?;
         let mut vals: Vec<cl::Value> = args.iter().map(|a| self.v(*a)).collect();
@@ -1170,7 +1171,15 @@ impl FnGen<'_, '_, '_> {
     /// narrower than 64 bits are passed and returned at their own width.
     /// Output is flushed around calls that may write to stdout (anything
     /// but the math functions), so that it stays in order.
-    fn c_call(&mut self, name: &str, args: &[Value], results: &[(Value, Type)]) -> Result<Vec<cl::Value>, String> {
+    /// `mask` marks pointer parameters, then the result, with `p`: linear
+    /// memory addresses become real addresses and back.
+    fn c_call(
+        &mut self,
+        name: &str,
+        mask: &[u8],
+        args: &[Value],
+        results: &[(Value, Type)],
+    ) -> Result<Vec<cl::Value>, String> {
         let ctype = |t: Type| match t.int_info() {
             Some((bits, signed)) if bits < 64 => {
                 let p = AbiParam::new(cl::Type::int(bits as u16).unwrap());
@@ -1187,7 +1196,11 @@ impl FnGen<'_, '_, '_> {
             self.h.call(self.h.funcs.flush, &[]);
         }
         let mut vals = Vec::new();
-        for (a, p) in args.iter().zip(&sig.params) {
+        for (k, (a, p)) in args.iter().zip(&sig.params).enumerate() {
+            if mask.get(k) == Some(&b'p') {
+                vals.push(self.addr(*a));
+                continue;
+            }
             let v = self.v(*a);
             vals.push(if self.ty(*a).int_info().is_some_and(|(b, _)| b < 64) {
                 self.h.fb.ins().ireduce(p.value_type, v)
@@ -1199,6 +1212,10 @@ impl FnGen<'_, '_, '_> {
         if !pure {
             let null = self.h.fb.ins().iconst(types::I64, 0);
             self.h.call(self.h.funcs.fflush, &[null]);
+        }
+        if mask.last() == Some(&b'p') && !results.is_empty() {
+            let base = self.base.expect("base loaded");
+            return Ok(vec![self.h.fb.ins().isub(rs[0], base)]);
         }
         Ok(rs
             .into_iter()

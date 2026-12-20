@@ -148,6 +148,10 @@ pub fn generate(checked: &Checked, module: &str) -> String {
         g.ensure_type(t);
     }
     for (id, c) in concrete_composites() {
+        if let Composite::Pointer(t, _) = c {
+            writeln!(g.out, "typedef {} *TP_{};", c_type(t), id.0).unwrap();
+            continue;
+        }
         g.ensure_type(match c {
             Composite::Optional(_) => Type::Optional(id),
             Composite::Tuple(_) => Type::Tuple(id),
@@ -155,6 +159,7 @@ pub fn generate(checked: &Checked, module: &str) -> String {
             Composite::Dict(..) => Type::Dict(id),
             Composite::Func(..) => Type::Func(id),
             Composite::Existential(_) => Type::Existential(id),
+            Composite::Pointer(..) => unreachable!(),
         });
     }
     for t in &arrays {
@@ -538,6 +543,7 @@ fn concrete_composites() -> Vec<(TyId, Composite)> {
                 Composite::Dict(..) => Type::Dict(*id),
                 Composite::Func(..) => Type::Func(*id),
                 Composite::Existential(_) => Type::Existential(*id),
+                Composite::Pointer(..) => Type::Pointer(*id),
             };
             !t.mentions(Type::Unknown) && !t.mentions(Type::Nil)
         })
@@ -566,6 +572,7 @@ fn c_type(t: Type) -> String {
         Type::Dict(id) => format!("TM_{}", id.0),
         Type::Func(_) => "ts_fn".into(),
         Type::Existential(_) => "ts_any".into(),
+        Type::Pointer(id) => format!("TP_{}", id.0),
         Type::Nil | Type::Unknown | Type::Object => unreachable!("unchecked type reached the backend"),
     }
 }
@@ -584,6 +591,7 @@ fn print_call(t: Type, nested: bool, v: &str) -> String {
         Type::String | Type::Character => format!("ts_print_str({v})"),
         Type::Func(_) => format!("((void)({v}), ts_print_cstr(\"(Function)\"))"),
         Type::Existential(_) => format!("ts_any_print({v}, {nested})"),
+        Type::Pointer(_) => format!("ts_print_ptr((const void *)({v}))"),
         Type::Struct(_)
         | Type::Enum(_)
         | Type::Class(_)
@@ -1890,6 +1898,15 @@ impl<'a> Gen<'a> {
                 let b = self.expr(base);
                 format!("ts_raw_{}({b})", struct_c_name(id))
             }
+            ExprKind::Member(base, _, _) | ExprKind::Subscript(base, _) if base.ty.pointer_info().is_some() => {
+                format!("({})", self.place(e))
+            }
+            ExprKind::Binary(op, l, r) if l.ty.pointer_info().is_some() => {
+                let lv = self.expr(l);
+                let lv = if contains_call(r) { self.hoist(l.ty, lv) } else { lv };
+                let rv = self.expr(r);
+                format!("({lv} {} {rv})", op.symbol())
+            }
             ExprKind::Member(base, name, _) if base.ty == Type::String => {
                 let b = self.expr(base);
                 match name.as_str() {
@@ -2512,6 +2529,7 @@ impl<'a> Gen<'a> {
                     }
                 };
             }
+            CallTarget::Builtin(name) if name.starts_with("Ptr.") => return self.pointer_call(e, name, callee, args),
             CallTarget::Builtin(name) if name.starts_with("Dict.") => return self.dict_call(e, name, callee, args),
             CallTarget::Builtin(name) if name.starts_with("Array.") => return self.array_call(e, name, callee, args),
             CallTarget::Builtin(name) => return self.builtin(e, name, args),
@@ -2643,6 +2661,12 @@ impl<'a> Gen<'a> {
     /// are made unique first (copy-on-write).
     fn place(&mut self, e: &Expr) -> String {
         match &e.kind {
+            ExprKind::Subscript(base, index) if base.ty.pointer_info().is_some() => {
+                let b = self.expr(base);
+                let b = if contains_call(index) { self.hoist(base.ty, b) } else { b };
+                let i = self.expr(index);
+                format!("{b}[{i}]")
+            }
             ExprKind::Subscript(base, index) => {
                 let i = self.expr(index);
                 let i = if contains_call(base) { self.hoist(Type::Int, i) } else { i };
@@ -2660,6 +2684,10 @@ impl<'a> Gen<'a> {
                 let p = self.fresh();
                 self.line(&format!("{} *{p} = ts_dict_slot(&{b}, &{}, &{k}, &{d});", c_type(e.ty), dict_desc(base.ty)));
                 format!("(*{p})")
+            }
+            ExprKind::Member(base, _, _) if base.ty.pointer_info().is_some() => {
+                let b = self.expr(base);
+                format!("(*{b})")
             }
             ExprKind::Member(base, name, _) if matches!(base.ty, Type::Struct(_)) => {
                 format!("{}.{}", self.place(base), field(name))
@@ -2679,6 +2707,52 @@ impl<'a> Gen<'a> {
     fn owned(&mut self, t: Type, v: &str) -> String {
         let v = self.autorelease_e(t, v);
         self.hoist(t, v)
+    }
+
+    /// Pointer operations: `allocate`, conversions and the methods.
+    fn pointer_call(&mut self, e: &Expr, name: &str, callee: &Callee, args: &[Arg]) -> String {
+        let Callee::Method(recv, ..) = callee else {
+            let vals = self.args(args);
+            let pt = c_type(e.ty.pointer_info().unwrap().0);
+            return match name {
+                "Ptr.allocate" => {
+                    let p = self.fresh();
+                    self.line(&format!("{pt} *{p} = ts_ptr_alloc({}, sizeof({pt}));", vals[0]));
+                    p
+                }
+                _ => format!("(({pt} *){})", vals[0]),
+            };
+        };
+        if matches!(recv.kind, ExprKind::TypeExpr(_)) {
+            // `UnsafeMutablePointer<T>.allocate(capacity:)`
+            let vals = self.args(args);
+            let pt = c_type(e.ty.pointer_info().unwrap().0);
+            let p = self.fresh();
+            self.line(&format!("{pt} *{p} = ts_ptr_alloc({}, sizeof({pt}));", vals[0]));
+            return p;
+        }
+        let r = self.expr(recv);
+        let r = self.hoist(recv.ty, r);
+        let vals = self.args(args);
+        match name {
+            "Ptr.deallocate" => {
+                self.line(&format!("free((void *){r});"));
+                "((void)0)".into()
+            }
+            "Ptr.advanced" => format!("({r} + {})", vals[0]),
+            "Ptr.initializeTo" => {
+                self.line(&format!("*{r} = {};", vals[0]));
+                "((void)0)".into()
+            }
+            _ => {
+                // initialize(repeating:count:)
+                let (v, n) = (vals[0].clone(), vals[1].clone());
+                self.line(&format!(
+                    "{{ int64_t n_ = {n}; if (n_ < 0) ts_fatal(\"UnsafeMutablePointer.initialize(repeating:count:): negative count\"); for (int64_t i_ = 0; i_ < n_; i_++) {r}[i_] = {v}; }}"
+                ));
+                "((void)0)".into()
+            }
+        }
     }
 
     /// Built-in array initializers and methods.
@@ -3972,6 +4046,13 @@ typedef struct ts_any {
     const void *wt;
 } ts_any;
 static ts_any ts_error;
+static void *ts_ptr_alloc(int64_t n, size_t size) {
+    if (n < 0) ts_fatal("UnsafeMutablePointer.allocate with negative capacity");
+    void *p = malloc(n ? (size_t)n * size : 1);
+    if (!p) ts_fatal("out of memory");
+    return p;
+}
+static void ts_print_ptr(const void *p) { printf("0x%016llx", (unsigned long long)(uintptr_t)p); }
 typedef struct ts_wt_head {
     int64_t tid;
     bool is_class;

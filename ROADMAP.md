@@ -406,8 +406,11 @@ Status: ✅ done · 🚧 in progress · ⏳ planned
   with the C ABI by the C and Cranelift backends, and C sources, objects
   and libraries on the command line. The interpreter and Wasm provide the
   C math functions.
-* C interop, step 2: pointers (`UnsafePointer`, `UnsafeMutableRawPointer`),
-  C structs, and a header importer; `@c` exports for libraries.
+* ✅ C interop, step 2: `UnsafeMutablePointer<T>`/`UnsafePointer<T>` for
+  scalar pointees in every backend, passed to C as C pointers (the native
+  backend translates linear-memory addresses).
+* C interop, step 3: C structs, raw pointers, a header importer; `@c`
+  exports for libraries.
 * ✅ Modules of several files, and packages: `tinyswift new`, a
   `tinyswift.toml` manifest, sources under `Sources/`, and `run`/`build`/
   `check` without file names inside a package (output in `.build/`).

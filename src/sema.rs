@@ -175,6 +175,11 @@ pub fn check(program: Program) -> Result<Checked> {
     check_with(program, false)
 }
 
+/// A type C has too: integers, floating point and `Bool`.
+pub fn is_c_scalar(t: Type) -> bool {
+    t.is_numeric() || t == Type::Bool
+}
+
 /// Type-checks a program; `intrinsics` enables the low-level built-ins the
 /// runtime library is written with (`_tsLoad8`, `_tsStore64`, ...).
 pub fn check_with(mut program: Program, intrinsics: bool) -> Result<Checked> {
@@ -846,8 +851,18 @@ fn is_builtin(name: &str) -> bool {
 }
 
 fn is_builtin_type(name: &str) -> bool {
-    matches!(name, "Bool" | "String" | "Character" | "Void" | "Array" | "Optional" | "Dictionary")
-        || Type::numeric_by_name(name).is_some()
+    matches!(
+        name,
+        "Bool"
+            | "String"
+            | "Character"
+            | "Void"
+            | "Array"
+            | "Optional"
+            | "Dictionary"
+            | "UnsafeMutablePointer"
+            | "UnsafePointer"
+    ) || Type::numeric_by_name(name).is_some()
 }
 
 /// What happens to an error thrown at some point of the program.
@@ -1428,7 +1443,7 @@ impl Checker {
             if !f.generics.is_empty() || throws.is_some() {
                 return Err(Diagnostic::error(f.name_span, "an '@_extern(c)' function cannot be generic or throw"));
             }
-            let c_type = |t: Type| t.is_numeric() || t == Type::Bool;
+            let c_type = |t: Type| is_c_scalar(t) || t.pointer_info().is_some();
             for (i, p) in f.params.iter().enumerate() {
                 let (t, io) = (params[i], inouts[i]);
                 if io || !c_type(t) {
@@ -1436,7 +1451,7 @@ impl Checker {
                         p.ty.span,
                         format!("'@_extern(c)' function parameter of type '{t}' cannot be represented in C"),
                     )
-                    .with_note("C functions take integers, floating-point numbers and Bool"));
+                    .with_note("C functions take integers, floating-point numbers, Bool and pointers"));
                 }
             }
             if !c_type(ret) && ret != Type::Void {
@@ -1658,6 +1673,15 @@ impl Checker {
             ("Array", [t]) => return Ok(Type::array(*t)),
             ("Optional", [t]) => return Ok(Type::optional(*t)),
             ("Dictionary", [k, v]) => return Ok(Type::dict(*k, *v)),
+            ("UnsafeMutablePointer" | "UnsafePointer", [t]) => {
+                if !is_c_scalar(*t) && !has_unknown(*t) {
+                    return Err(Diagnostic::error(
+                        span,
+                        format!("pointers to '{t}' are not supported yet (only to integers, floating point and Bool)"),
+                    ));
+                }
+                return Ok(Type::pointer(*t, name == "UnsafeMutablePointer"));
+            }
             _ => {}
         }
         // While inferring, a type argument may still be unknown.
@@ -2602,6 +2626,21 @@ impl Checker {
                 _ => Err(Diagnostic::error(e.span, format!("cannot {verb} value: 'self' is immutable"))
                     .with_note("mark method 'mutating' to make 'self' mutable")),
             },
+            // Memory a pointer points to is not part of the pointer's value.
+            ExprKind::Member(base, _, _) | ExprKind::Subscript(base, _) if base.ty.pointer_info().is_some() => {
+                if base.ty.pointer_info().is_some_and(|(_, m)| m) {
+                    Ok(())
+                } else {
+                    let msg = match &e.kind {
+                        ExprKind::Subscript(..) => format!("cannot {verb} through subscript: subscript is get-only"),
+                        _ => format!("cannot {verb} property: 'pointee' is a get-only property"),
+                    };
+                    Err(Diagnostic::error(e.span, msg).with_note(format!(
+                        "'{}' is read-only; use UnsafeMutablePointer to write through a pointer",
+                        base.ty
+                    )))
+                }
+            }
             ExprKind::Member(base, field, fspan)
                 if matches!(base.ty, Type::Class(_)) && !self.is_noncopyable(base.ty) =>
             {
@@ -3019,6 +3058,13 @@ impl Checker {
                     return self.enum_case_ref(e, id, &field, fspan);
                 }
                 let bt = self.expr(base, None)?;
+                if let Some((pt, _)) = bt.pointer_info() {
+                    if field != "pointee" {
+                        return Err(Diagnostic::error(*fspan, format!("value of type '{bt}' has no member '{field}'")));
+                    }
+                    e.ty = pt;
+                    return Ok(pt);
+                }
                 if let Some(elems) = bt.tuple_elems() {
                     let Some(i) = elems.iter().position(|(l, _)| l.as_deref() == Some(field.as_str())) else {
                         return Err(Diagnostic::error(
@@ -3451,6 +3497,24 @@ impl Checker {
                     };
                     (lt, self.expr(r, rhint)?)
                 };
+                // Pointer arithmetic and identity.
+                if lt.pointer_info().is_some() {
+                    let t = match op {
+                        BinOp::Add | BinOp::Sub if rt == Type::Int => lt,
+                        BinOp::Eq | BinOp::Ne if rt == lt => Type::Bool,
+                        _ => {
+                            return Err(Diagnostic::error(
+                                e.span,
+                                format!(
+                                    "binary operator '{}' cannot be applied to operands of type '{lt}' and '{rt}'",
+                                    op.symbol()
+                                ),
+                            ));
+                        }
+                    };
+                    e.ty = t;
+                    return Ok(t);
+                }
                 // Integer literals adapt to a floating-point type on the other side.
                 if lt == Type::Int && rt.is_float() && is_literal_expr(l) {
                     lt = self.expr(l, Some(rt))?;
@@ -3637,6 +3701,12 @@ impl Checker {
             }
             ExprKind::Subscript(base, index) => {
                 let bt = self.expr(base, None)?;
+                if let Some((pt, _)) = bt.pointer_info() {
+                    self.expr(index, Some(Type::Int))?;
+                    self.convert(index, Type::Int)?;
+                    e.ty = pt;
+                    return Ok(pt);
+                }
                 if let Some((k, v)) = bt.dict_types() {
                     self.expr(index, Some(k))?;
                     self.convert(index, k)?;
@@ -3666,8 +3736,65 @@ impl Checker {
         Ok(ty)
     }
 
+    /// `UnsafeMutablePointer<T>.allocate(capacity: n)` (also as
+    /// `.allocate(capacity:)` with a pointer type expected),
+    /// `UnsafePointer(p)` and `UnsafeMutablePointer(mutating: p)`.
+    fn pointer_static_call(&mut self, e: &mut Expr, expected: Option<Type>) -> Result<Option<Type>> {
+        let span = e.span;
+        let ExprKind::Call { callee, args, target } = &mut e.kind else { unreachable!() };
+        let (pt, name) = match callee {
+            Callee::Method(recv, name, _) => {
+                let ExprKind::TypeExpr(tr) = &recv.kind else { return Ok(None) };
+                let TypeRefKind::Generic(n, _) = &tr.kind else { return Ok(None) };
+                if !matches!(n.as_str(), "UnsafeMutablePointer" | "UnsafePointer") {
+                    return Ok(None);
+                }
+                (self.resolve_value_type(&tr.clone())?, name.clone())
+            }
+            Callee::ImplicitMember(name, _) => match expected.map(|t| t.optional_inner().unwrap_or(t)) {
+                Some(t @ Type::Pointer(_)) => (t, name.clone()),
+                _ => return Ok(None),
+            },
+            Callee::Name(n, _) if matches!(n.as_str(), "UnsafeMutablePointer" | "UnsafePointer") => {
+                let mutable = n == "UnsafeMutablePointer";
+                let label = if mutable { Some("mutating") } else { None };
+                expect_args(n, args, &[label], span)?;
+                let at = self.expr(&mut args[0].value, None)?;
+                let Some((p, m)) = at.pointer_info() else {
+                    return Err(Diagnostic::error(
+                        args[0].value.span,
+                        format!("cannot convert value of type '{at}' to a pointer"),
+                    ));
+                };
+                if mutable && m {
+                    return Err(Diagnostic::error(span, "'UnsafeMutablePointer(mutating:)' takes an 'UnsafePointer'"));
+                }
+                *target = CallTarget::Builtin("Ptr.cast".into());
+                return Ok(Some(Type::pointer(p, mutable)));
+            }
+            _ => return Ok(None),
+        };
+        let Some((elem, mutable)) = pt.pointer_info() else { unreachable!() };
+        if name != "allocate" || !mutable {
+            return Err(Diagnostic::error(span, format!("type '{pt}' has no member '{name}'")));
+        }
+        expect_args("allocate", args, &[Some("capacity")], span)?;
+        self.expr(&mut args[0].value, Some(Type::Int))?;
+        self.convert(&mut args[0].value, Type::Int)?;
+        *target = CallTarget::Builtin("Ptr.allocate".into());
+        let _ = elem;
+        Ok(Some(pt))
+    }
+
     /// Replaces `Stack<Int>` in `Stack<Int>.make()` with the instance's name.
     fn name_type_exprs(&mut self, e: &mut Expr) -> Result<()> {
+        // `UnsafeMutablePointer<T>.allocate(...)` is a built-in call.
+        if let ExprKind::Call { callee: Callee::Method(recv, ..), .. } = &e.kind
+            && matches!(&recv.kind, ExprKind::TypeExpr(TypeRef { kind: TypeRefKind::Generic(n, _), .. })
+                if n == "UnsafeMutablePointer" || n == "UnsafePointer")
+        {
+            return Ok(());
+        }
         let base = match &mut e.kind {
             ExprKind::Member(base, ..) | ExprKind::Call { callee: Callee::Method(base, ..), .. } => base,
             ExprKind::TypeExpr(_) => e,
@@ -3686,6 +3813,10 @@ impl Checker {
     }
 
     fn call(&mut self, e: &mut Expr, expected: Option<Type>) -> Result<Type> {
+        if let Some(t) = self.pointer_static_call(e, expected)? {
+            e.ty = t;
+            return Ok(t);
+        }
         self.name_type_exprs(e)?;
         let span = e.span;
         let ExprKind::Call { callee, args, target } = &mut e.kind else { unreachable!() };
@@ -3765,6 +3896,32 @@ impl Checker {
                     *target = CallTarget::Witness(slot);
                     e.ty = r.ret;
                     return Ok(r.ret);
+                }
+                if let Some((pt, mutable)) = rt.pointer_info() {
+                    let (name, nspan) = (name.clone(), *name_span);
+                    let (want, params, ret): (&[Option<&str>], Vec<Type>, Type) = match name.as_str() {
+                        "deallocate" => (&[], vec![], Type::Void),
+                        "advanced" => (&[Some("by")], vec![Type::Int], rt),
+                        "initialize" if mutable && args.len() == 2 => {
+                            (&[Some("repeating"), Some("count")], vec![pt, Type::Int], Type::Void)
+                        }
+                        "initialize" if mutable => (&[Some("to")], vec![pt], Type::Void),
+                        _ => {
+                            return Err(Diagnostic::error(
+                                nspan,
+                                format!("value of type '{rt}' has no member '{name}'"),
+                            ));
+                        }
+                    };
+                    expect_args(&name, args, want, span)?;
+                    for (a, t) in args.iter_mut().zip(params) {
+                        self.expr(&mut a.value, Some(t))?;
+                        self.convert(&mut a.value, t)?;
+                    }
+                    let op = if name == "initialize" && args.len() == 1 { "initializeTo" } else { name.as_str() };
+                    *target = CallTarget::Builtin(format!("Ptr.{op}"));
+                    e.ty = ret;
+                    return Ok(ret);
                 }
                 if rt == Type::Character {
                     let (name, nspan) = (name.clone(), *name_span);

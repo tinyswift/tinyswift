@@ -238,10 +238,28 @@ command line.
 tinyswift run main.swift crc.c        # or: main.swift libcrc.a, -lcrc -L./lib
 ```
 
-Parameters and results are integers of any width, `Float`, `Double` and
-`Bool`. Both native backends call any C function; the tinyIR interpreter
-and the WebAssembly backend provide the C math functions (`sqrt`, `floor`,
-`abs` and so on). Pointers and C structs come with the header importer.
+Parameters and results are integers of any width, `Float`, `Double`,
+`Bool` and pointers. Both native backends call any C function; the tinyIR
+interpreter and the WebAssembly backend provide the C math functions
+(`sqrt`, `floor`, `abs` and so on). C structs come with the header importer.
+
+### Pointers
+
+`UnsafeMutablePointer<T>` and `UnsafePointer<T>` work as in Swift, for
+integer, floating-point and `Bool` pointees: `allocate(capacity:)`,
+`deallocate()`, `initialize(repeating:count:)`, `initialize(to:)`,
+`pointee`, subscripts, `advanced(by:)`, `p + n` and `==`. They are passed
+to C functions as C pointers. As in Swift, nothing is checked: they are the
+explicit escape hatch for buffers shared with C and for low-level code.
+
+```swift
+@_extern(c) func fill(_ p: UnsafeMutablePointer<Int32>, _ n: Int, _ v: Int32)
+
+let buf = UnsafeMutablePointer<Int32>.allocate(capacity: 16)
+fill(buf, 16, 7)
+print(buf[15])
+buf.deallocate()
+```
 
 ## Safety
 
