@@ -72,7 +72,9 @@ wasmtime robots.wasm
 ## Browser playground
 
 `playground/` builds the compiler itself to WebAssembly and runs programs in
-the browser, with no server:
+the browser, with no server. It is live at
+<https://tinyswift.github.io/tinyswift/>, deployed from `main`. To build it
+locally:
 
 ```sh
 rustup target add wasm32-unknown-unknown
