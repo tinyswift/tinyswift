@@ -103,6 +103,18 @@ struct Ctx<'a> {
 }
 
 impl<'a> Ctx<'a> {
+    /// The name to call the function `sym` by: a C function is called by
+    /// its symbol name, as `c:name`.
+    fn call_name(&self, sym: &str) -> String {
+        let sig = &self.checked.funcs[sym];
+        let Some(c) = &sig.extern_c else { return sym.to_string() };
+        // `c:name#mask` marks pointer parameters and results ('p'), which
+        // native code translates to and from real addresses.
+        let ptr = |t: &Type| if t.pointer_info().is_some() { 'p' } else { '.' };
+        let mask: String = sig.params.iter().chain(std::iter::once(&sig.ret)).map(ptr).collect();
+        if mask.contains('p') { format!("c:{c}#{mask}") } else { format!("c:{c}") }
+    }
+
     fn info(&self, id: StructId) -> &'a crate::sema::StructInfo {
         &self.checked.structs[id.0 as usize]
     }
@@ -448,9 +460,8 @@ fn arc_functions<'a>(cx: &'a Ctx<'a>) -> Vec<Function> {
         closure_kinds.push(class::WBOX_KIND);
     }
     closure_kinds.extend(cx.ebox_kinds());
-    if classes.is_empty() && arrays == 0 && !strings && closure_kinds.is_empty() {
-        return Vec::new();
-    }
+    // Even a program without objects may release a function value's empty
+    // context, so these always exist; unused ones are removed later.
     let first_array = cx.checked.structs.len() as u32;
     let mut kinds: Vec<u32> = classes.iter().map(|c| c.0).chain(first_array..first_array + arrays).collect();
     if strings {
@@ -2750,19 +2761,8 @@ impl<'a> FnBuilder<'a> {
     /// Calls `sym`, writes back `self` and `inout` arguments and releases
     /// the arguments; returns the call's result leaves.
     fn call_user(&mut self, sym: &str, call: CallArgs, span: Span) -> Result<Vec<Value>> {
-        // A C function is called by its symbol name, as `c:name`.
-        match &self.cx.checked.funcs[sym].extern_c {
-            Some(c) => {
-                // `c:name#mask` marks pointer parameters and results ('p'),
-                // which native code translates to and from real addresses.
-                let sig = &self.cx.checked.funcs[sym];
-                let ptr = |t: &Type| if t.pointer_info().is_some() { 'p' } else { '.' };
-                let mask: String = sig.params.iter().chain(std::iter::once(&sig.ret)).map(ptr).collect();
-                let name = if mask.contains('p') { format!("c:{c}#{mask}") } else { format!("c:{c}") };
-                self.call_user_as(sym, &name, call, span)
-            }
-            None => self.call_user_as(sym, sym, call, span),
-        }
+        let name = self.cx.call_name(sym);
+        self.call_user_as(sym, &name, call, span)
     }
 
     /// Calls the function named `name` with the signature of `sym`.

@@ -213,6 +213,7 @@ pub fn check_with(mut program: Program, intrinsics: bool) -> Result<Checked> {
         ret_ty: None,
         opaque: HashMap::new(),
         existentials: HashMap::new(),
+        existentials_pending: HashSet::new(),
         witnesses: HashMap::new(),
         type_decls: HashMap::new(),
         inout_vars: HashSet::new(),
@@ -970,6 +971,9 @@ struct Checker {
     placeholders: HashMap<String, Vec<String>>,
     /// Requirements of the `any P` types used so far.
     existentials: HashMap<TyId, Vec<Req>>,
+    /// `any P` types whose requirements are being collected (a requirement
+    /// may mention `any P` itself).
+    existentials_pending: HashSet<TyId>,
     witnesses: HashMap<(StructId, TyId), Vec<Witness>>,
     /// Underlying types of `some P` results, by function symbol.
     opaque: HashMap<String, Type>,
@@ -2361,6 +2365,10 @@ impl Checker {
                 self.convert(value, tt)?;
             }
             StmtKind::Expr(e) => {
+                // `(print(x))` is `print(x)`: builtins like print are statements.
+                while let ExprKind::Paren(inner) = &mut e.kind {
+                    *e = std::mem::replace(&mut **inner, Expr::new(ExprKind::Nil, e.span));
+                }
                 // `self.init(...)` delegates to another initializer: `self = T(...)`.
                 if let ExprKind::Call { callee: Callee::Method(recv, name, nspan), args, .. } = &mut e.kind
                     && name == "init"
@@ -2378,7 +2386,9 @@ impl Checker {
                     s.kind = StmtKind::Assign { target, op: AssignOp::Assign, value };
                     return self.stmt(s);
                 }
-                self.expr(e, None)?;
+                if self.expr(e, None)? == Type::Nil {
+                    return Err(Diagnostic::error(e.span, "'nil' requires a contextual type"));
+                }
             }
             StmtKind::If { conds, then, els } => {
                 self.scopes.push(HashMap::new());
@@ -5156,6 +5166,12 @@ impl Checker {
                             let t = self.expr(&mut a.value, None)?;
                             if t == Type::Void {
                                 return Err(Diagnostic::error(a.value.span, "cannot print a value of type 'Void'"));
+                            }
+                            if t == Type::Nil {
+                                return Err(Diagnostic::error(
+                                    a.value.span,
+                                    "'nil' is not compatible with expected argument type 'Any'",
+                                ));
                             }
                         }
                         Some("separator") | Some("terminator") => {

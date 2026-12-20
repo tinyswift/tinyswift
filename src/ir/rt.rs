@@ -36,7 +36,8 @@ fn functions() -> &'static [Function] {
             .collect();
         let mut funcs = Vec::new();
         for mut f in m.funcs {
-            if f.name == "main" {
+            // The runtime has no objects, so it never retains or releases.
+            if f.name == "main" || f.name == "$retain" || f.name == "$release" {
                 continue;
             }
             f.name = names[f.name.as_str()].clone();

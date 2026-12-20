@@ -81,7 +81,7 @@ pub(super) fn functions<'a>(cx: &'a Ctx<'a>) -> Result<Vec<Function>> {
         all.extend(params);
         let mut b = FnBuilder::new(cx, thunk_name(&sym), all, rets.clone());
         let args: Vec<Value> = b.f.blocks[0].params[1..].iter().map(|p| p.0).collect();
-        let r = b.emit_call(&sym, args, &rets);
+        let r = b.emit_call(&cx.call_name(&sym), args, &rets);
         b.terminate(Terminator::Return(r));
         out.push(b.finish());
     }
