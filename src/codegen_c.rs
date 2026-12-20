@@ -1727,7 +1727,7 @@ impl<'a> Gen<'a> {
     /// needed so that evaluation order matches Swift's left-to-right order.
     fn expr(&mut self, e: &Expr) -> String {
         match &e.kind {
-            ExprKind::Try(_, x) => self.expr(x),
+            ExprKind::Try(_, x) | ExprKind::Await(x) => self.expr(x),
             ExprKind::Int(v) => {
                 let lit = if e.ty.is_float() {
                     c_double(*v as f64)
@@ -3683,7 +3683,7 @@ fn contains_call(e: &Expr) -> bool {
         | ExprKind::BindOptional(_)
         | ExprKind::Coalesce(..) => true,
         ExprKind::Ternary(c, a, b) => contains_call(c) || contains_call(a) || contains_call(b),
-        ExprKind::Try(_, x) => contains_call(x),
+        ExprKind::Try(_, x) | ExprKind::Await(x) => contains_call(x),
         ExprKind::Tuple(elems) => elems.iter().any(|(_, x)| contains_call(x)),
         ExprKind::TupleField(i, _) | ExprKind::InjectOptional(i) | ExprKind::RawValue(i) => contains_call(i),
         ExprKind::Cast { .. } => true,

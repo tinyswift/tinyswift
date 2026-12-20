@@ -10,6 +10,7 @@ use crate::diag::{Diagnostic, Result, Span};
 use std::collections::{HashMap, HashSet};
 
 mod assoc;
+mod concurrency;
 mod existentials;
 mod moves;
 mod protocols;
@@ -41,6 +42,7 @@ pub struct FuncSig {
     pub throws: Option<Type>,
     /// `@_extern(c)`: the C function's symbol name.
     pub extern_c: Option<String>,
+    pub is_async: bool,
 }
 
 impl FuncSig {
@@ -85,6 +87,7 @@ pub struct StructInfo {
     /// so that it can have a `deinit`), but with value-type rules: it is
     /// never copied, only moved.
     pub noncopyable: bool,
+    pub is_actor: bool,
     pub fields: Vec<FieldInfo>,
     pub cases: Vec<CaseInfo>,
     pub raw_type: Option<Type>,
@@ -250,6 +253,11 @@ pub fn check_with(mut program: Program, intrinsics: bool) -> Result<Checked> {
         user_types: HashSet::new(),
         synthesized_eq: HashSet::new(),
         pointer_structs: Vec::new(),
+        await_depth: 0,
+        async_ctx: vec![true],
+        assign_target: false,
+        task_closures: HashSet::new(),
+        user_task: false,
     };
     if !program.items.iter().any(|i| matches!(i, Item::Protocol(p) if p.name == "Error")) {
         // `Error` is an ordinary protocol without requirements.
@@ -264,6 +272,15 @@ pub fn check_with(mut program: Program, intrinsics: bool) -> Result<Checked> {
                 assoc: Vec::new(),
             }),
         );
+    }
+    cx.user_task = program.items.iter().any(|i| match i {
+        Item::Struct(s) => s.name == "Task",
+        Item::Enum(e) => e.name == "Task",
+        _ => false,
+    });
+    if !cx.user_task {
+        let prelude = crate::lexer::lex(concurrency::PRELUDE).and_then(crate::parser::parse).expect("prelude parses");
+        program.items.extend(prelude.items);
     }
     cx.resolve_extensions(&mut program)?;
 
@@ -291,9 +308,9 @@ pub fn check_with(mut program: Program, intrinsics: bool) -> Result<Checked> {
 
     // Pass 1a: nominal type names.
     for item in &program.items {
-        let (name, span, is_enum, is_class, noncopyable) = match item {
-            Item::Struct(s) => (&s.name, s.name_span, false, s.is_class || s.noncopyable, s.noncopyable),
-            Item::Enum(e) => (&e.name, e.name_span, true, false, false),
+        let (name, span, is_enum, is_class, noncopyable, is_actor) = match item {
+            Item::Struct(s) => (&s.name, s.name_span, false, s.is_class || s.noncopyable, s.noncopyable, s.is_actor),
+            Item::Enum(e) => (&e.name, e.name_span, true, false, false, false),
             _ => continue,
         };
         if cx.struct_ids.contains_key(name)
@@ -311,6 +328,7 @@ pub fn check_with(mut program: Program, intrinsics: bool) -> Result<Checked> {
             is_enum,
             is_class,
             noncopyable,
+            is_actor,
             fields: Vec::new(),
             cases: Vec::new(),
             raw_type: None,
@@ -788,6 +806,7 @@ fn synthesize_class_inits(s: &mut StructDecl, parent_inits: Vec<FuncDecl>) -> Re
         consuming: false,
         throws: None,
         extern_c: None,
+        is_async: false,
         mutating: false,
         kind: FuncKind::Init,
         symbol: String::new(),
@@ -1014,6 +1033,17 @@ struct Checker {
     /// Struct pointee types of pointer types, with where they were named:
     /// checked to have a C layout once every struct is resolved.
     pointer_structs: Vec<(Type, Span)>,
+    /// Inside how many `await` expressions.
+    await_depth: usize,
+    /// Whether each enclosing function or closure supports concurrency
+    /// (top-level code does).
+    async_ctx: Vec<bool>,
+    /// While checking the target of an assignment.
+    assign_target: bool,
+    /// The spans of closures that are tasks' bodies.
+    task_closures: HashSet<(usize, usize)>,
+    /// The program declares its own `Task`.
+    user_task: bool,
 }
 
 struct InstanceItem {
@@ -1495,6 +1525,7 @@ impl Checker {
         }
         Ok(FuncSig {
             extern_c: f.extern_c.clone(),
+            is_async: f.is_async,
             throws,
             name: f.name.clone(),
             labels,
@@ -1704,6 +1735,8 @@ impl Checker {
             ("Array", [t]) => return Ok(Type::array(*t)),
             ("Optional", [t]) => return Ok(Type::optional(*t)),
             ("Dictionary", [k, v]) => return Ok(Type::dict(*k, *v)),
+            // `Task<Success, Failure>`: tasks cannot throw yet.
+            ("Task", [s, _]) if !self.user_task => return self.generic_type("Task", vec![*s], span),
             ("UnsafeMutablePointer" | "UnsafePointer", [t]) => {
                 if matches!(t, Type::Struct(_)) {
                     self.pointer_structs.push((*t, span));
@@ -1764,6 +1797,7 @@ impl Checker {
             is_enum,
             is_class,
             noncopyable: false,
+            is_actor: false,
             fields: Vec::new(),
             cases: Vec::new(),
             raw_type: None,
@@ -2098,7 +2132,11 @@ impl Checker {
         }
         let saved = (std::mem::replace(&mut self.throw_ctx, vec![ThrowCtx::Func(sig.throws)]), self.try_depth);
         self.try_depth = 0;
+        let saved_await = std::mem::replace(&mut self.await_depth, 0);
+        self.async_ctx.push(sig.is_async);
         let r = self.func_body_inner(f, owner, sig);
+        self.async_ctx.pop();
+        self.await_depth = saved_await;
         (self.throw_ctx, self.try_depth) = saved;
         r
     }
@@ -2279,7 +2317,10 @@ impl Checker {
                 return self.stmt(s);
             }
             StmtKind::Assign { target, op, value } => {
-                let tt = self.expr(target, None)?;
+                self.assign_target = true;
+                let tt = self.expr(target, None);
+                self.assign_target = false;
+                let tt = tt?;
                 if let ExprKind::Call { target: CallTarget::Func(sym) | CallTarget::Method { symbol: sym, .. }, .. } =
                     &target.kind
                     && let Some(sig) = self.all_sigs.get(sym).cloned()
@@ -2865,8 +2906,10 @@ impl Checker {
 
     fn expr_inner(&mut self, e: &mut Expr, expected: Option<Type>) -> Result<Type> {
         self.name_type_exprs(e)?;
+        self.rewrite_task(e);
         let ty = match &mut e.kind {
             ExprKind::Try(kind, x) => self.try_expr(*kind, x, expected)?,
+            ExprKind::Await(x) => self.await_expr(x, expected)?,
             ExprKind::Consume(x) => {
                 let t = self.expr(x, expected)?;
                 let ok = match &x.kind {
@@ -3927,6 +3970,7 @@ impl Checker {
                         consuming_self: false,
                         throws: None,
                         extern_c: None,
+                        is_async: false,
                     };
                     self.check_args(args, &sig)?;
                     *target = CallTarget::Witness(slot);
@@ -4915,6 +4959,8 @@ impl Checker {
         let saved = (self.ret_ty, self.in_init, self.opt_depth);
         let saved_throws = (std::mem::replace(&mut self.throw_ctx, vec![ThrowCtx::Func(None)]), self.try_depth);
         self.try_depth = 0;
+        let saved_await = std::mem::replace(&mut self.await_depth, 0);
+        self.async_ctx.push(self.task_closures.contains(&(e.span.start, e.span.end)));
         let r = (|| -> Result<()> {
             for (i, &pty) in ptys.iter().enumerate() {
                 let (name, sp) = match c.params.get(i) {
@@ -4968,6 +5014,8 @@ impl Checker {
         })();
         (self.ret_ty, self.in_init, self.opt_depth) = saved;
         (self.throw_ctx, self.try_depth) = saved_throws;
+        self.async_ctx.pop();
+        self.await_depth = saved_await;
         self.scopes.pop();
         let ctx = self.closures.pop().unwrap();
         r?;

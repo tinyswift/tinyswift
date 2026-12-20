@@ -62,6 +62,7 @@ impl Checker {
     /// After checking `e`: a call of a throwing function must be marked
     /// with `try` and its errors handled.
     pub(super) fn check_effects(&mut self, e: &Expr) -> Result<()> {
+        self.check_async(e)?;
         let sym = match &e.kind {
             ExprKind::Call {
                 target: CallTarget::Func(s) | CallTarget::Method { symbol: s, .. } | CallTarget::Super(s),
@@ -635,7 +636,8 @@ fn children(e: &mut Expr) -> Vec<(&mut Expr, Eval)> {
         | ExprKind::Paren(a)
         | ExprKind::Upcast(a)
         | ExprKind::Erase(a)
-        | ExprKind::Try(_, a) => vec![(a, Always)],
+        | ExprKind::Try(_, a)
+        | ExprKind::Await(a) => vec![(a, Always)],
         ExprKind::OptionalEval(a) => vec![(a, Maybe)],
         ExprKind::Consume(a) | ExprKind::InOut(a) => vec![(a, Place)],
         ExprKind::Cast { value, .. } => vec![(value, Always)],

@@ -292,6 +292,7 @@ impl Parser {
                 items.push(Item::Struct(self.struct_decl()?));
                 self.end_of_stmt()?;
             } else if matches!(self.peek(), Tok::Ident(n) if n == "class")
+                || matches!(self.peek(), Tok::Ident(n) if n == "actor") && matches!(self.peek_at(1), Tok::Ident(_))
                 || matches!(self.peek(), Tok::Ident(n) if n == "final")
                     && matches!(self.peek_at(1), Tok::Ident(n) if n == "class")
             {
@@ -638,6 +639,7 @@ impl Parser {
                         consuming: false,
                         throws: None,
                         extern_c: None,
+                        is_async: false,
                         mutating: false,
                         kind: FuncKind::Deinit,
                         symbol: String::new(),
@@ -780,6 +782,7 @@ impl Parser {
                         consuming: false,
                         throws: None,
                         extern_c: None,
+                        is_async: false,
                         mutating: kind != Kind::Class,
                         kind: FuncKind::Init,
                         symbol: String::new(),
@@ -910,6 +913,7 @@ impl Parser {
             consuming: false,
             throws: None,
             extern_c: None,
+            is_async: false,
             mutating: kind == FuncKind::Setter,
             kind,
             symbol: String::new(),
@@ -1158,6 +1162,7 @@ impl Parser {
         Ok(StructDecl {
             is_class: false,
             noncopyable,
+            is_actor: false,
             superclass: None,
             conforms,
             name,
@@ -1254,6 +1259,7 @@ impl Parser {
                         consuming: false,
                         throws: None,
                         extern_c: None,
+                        is_async: false,
                         mutating,
                         kind: if is_static { FuncKind::Static } else { FuncKind::Normal },
                         symbol: String::new(),
@@ -1274,6 +1280,7 @@ impl Parser {
                         consuming: false,
                         throws: None,
                         extern_c: None,
+                        is_async: false,
                         mutating: true,
                         kind: FuncKind::Init,
                         symbol: String::new(),
@@ -1331,7 +1338,8 @@ impl Parser {
         if matches!(self.peek(), Tok::Ident(n) if n == "final") {
             self.bump();
         }
-        self.bump(); // class
+        let is_actor = matches!(self.peek(), Tok::Ident(n) if n == "actor");
+        self.bump(); // class / actor
         let (name, name_span) = self.ident("class name")?;
         let generics = self.generic_params()?;
         // `class C: Base, P`: the type checker tells a superclass from a protocol.
@@ -1341,6 +1349,7 @@ impl Parser {
         let body = self.type_body(Kind::Class)?;
         Ok(StructDecl {
             noncopyable: false,
+            is_actor,
             is_class: true,
             superclass,
             conforms,
@@ -1416,6 +1425,26 @@ impl Parser {
         Ok(params)
     }
 
+    /// Whether the `await` at hand is used as a plain name (`await = 1`,
+    /// `f(await)`), not as the operator.
+    fn await_is_name(&self) -> bool {
+        let next = self.peek_at(1);
+        self.toks[(self.pos + 1).min(self.toks.len() - 1)].newline_before
+            || matches!(
+                next,
+                Tok::Assign | Tok::RParen | Tok::Comma | Tok::Colon | Tok::Dot | Tok::RBracket | Tok::RBrace | Tok::Eof
+            )
+    }
+
+    /// Skips the contextual keyword `word` if it is next.
+    fn eat_word(&mut self, word: &str) -> bool {
+        let found = matches!(self.peek(), Tok::Ident(n) if n == word);
+        if found {
+            self.bump();
+        }
+        found
+    }
+
     /// `throws`, `throws(E)` or nothing.
     fn throws_clause(&mut self) -> Result<Option<Option<TypeRef>>> {
         match self.peek() {
@@ -1472,6 +1501,7 @@ impl Parser {
                 p.ty.kind = TypeRefKind::Name(name);
             }
         }
+        let is_async = self.eat_word("async");
         let throws = self.throws_clause()?;
         let ret = if self.eat(&Tok::Arrow) { Some(self.type_ref()?) } else { None };
         self.where_clause(&mut generics)?;
@@ -1489,6 +1519,7 @@ impl Parser {
             consuming: false,
             throws,
             extern_c,
+            is_async,
             mutating,
             kind: FuncKind::Normal,
             symbol: String::new(),
@@ -1637,6 +1668,18 @@ impl Parser {
 
     fn stmt(&mut self) -> Result<Stmt> {
         let start = self.span();
+        // `async let x = f()`: the work runs right away (tasks run eagerly),
+        // so it is an ordinary `let`.
+        if matches!(self.peek(), Tok::Ident(n) if n == "async") && *self.peek_at(1) == Tok::Let {
+            self.bump();
+            let mut s = self.stmt()?;
+            if let StmtKind::VarDecl { init: Some(init), .. } = &mut s.kind {
+                let span = init.span;
+                let e = std::mem::replace(init, Expr::new(ExprKind::Nil, span));
+                *init = Expr::new(ExprKind::Await(Box::new(e)), span);
+            }
+            return Ok(s);
+        }
         if matches!(self.peek(), Tok::Ident(n) if n == "discard") && *self.peek_at(1) == Tok::SelfKw {
             self.bump();
             self.bump();
@@ -1945,6 +1988,13 @@ impl Parser {
     }
 
     pub fn expr(&mut self) -> Result<Expr> {
+        if matches!(self.peek(), Tok::Ident(n) if n == "await") && !self.await_is_name() {
+            // `await` covers everything to its right.
+            let start = self.bump().span;
+            let inner = self.expr()?;
+            let span = start.to(inner.span);
+            return Ok(Expr::new(ExprKind::Await(Box::new(inner)), span));
+        }
         if matches!(self.peek(), Tok::Ident(n) if n == "try") {
             // `try` covers everything to its right.
             let start = self.bump().span;
@@ -2623,6 +2673,7 @@ fn memberwise_init(fields: &[FieldDecl], span: Span) -> FuncDecl {
         consuming: false,
         throws: None,
         extern_c: None,
+        is_async: false,
         mutating: true,
         kind: FuncKind::Init,
         symbol: String::new(),

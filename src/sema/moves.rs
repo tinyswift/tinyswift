@@ -718,7 +718,7 @@ impl Mover<'_> {
                 inner.block(&mut c.body)?;
                 return Ok(());
             }
-            ExprKind::Paren(x) | ExprKind::Try(_, x) => return self.expr(x, ctx),
+            ExprKind::Paren(x) | ExprKind::Try(_, x) | ExprKind::Await(x) => return self.expr(x, ctx),
             ExprKind::InOut(x) => return self.expr(x, Ctx::Borrow),
             _ => {}
         }
@@ -760,6 +760,7 @@ fn for_each_child(e: &mut Expr, f: &mut impl FnMut(&mut Expr)) {
         | ExprKind::Member(a, _, _)
         | ExprKind::Consume(a)
         | ExprKind::Try(_, a)
+        | ExprKind::Await(a)
         | ExprKind::RawValue(a)
         | ExprKind::ForceUnwrap(a)
         | ExprKind::BindOptional(a)
