@@ -12,7 +12,7 @@ let measured = clock.measure {
     total += 1
 }
 print(total, measured >= Duration.zero)
-let later = start.advanced(by: .seconds(1))
+let later: ContinuousClock.Instant = start.advanced(by: .seconds(1))
 print(start.duration(to: later), later > start, later - start == .milliseconds(1000))
 let a: Duration = .milliseconds(1500)
 let b = Duration.seconds(2) + .milliseconds(250)

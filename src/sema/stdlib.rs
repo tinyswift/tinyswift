@@ -58,31 +58,31 @@ struct Duration: Comparable, CustomStringConvertible {
         return "\(Double(_nanoseconds) / 1_000_000_000) seconds"
     }
 }
-struct __ContinuousInstant: Comparable {
-    let _nanoseconds: Int
-    func duration(to other: __ContinuousInstant) -> Duration {
-        return Duration(_nanoseconds: other._nanoseconds - _nanoseconds)
-    }
-    func advanced(by duration: Duration) -> __ContinuousInstant {
-        return __ContinuousInstant(_nanoseconds: _nanoseconds + duration._nanoseconds)
-    }
-    static func - (a: __ContinuousInstant, b: __ContinuousInstant) -> Duration {
-        return Duration(_nanoseconds: a._nanoseconds - b._nanoseconds)
-    }
-    static func + (a: __ContinuousInstant, b: Duration) -> __ContinuousInstant {
-        return __ContinuousInstant(_nanoseconds: a._nanoseconds + b._nanoseconds)
-    }
-    static func == (a: __ContinuousInstant, b: __ContinuousInstant) -> Bool {
-        return a._nanoseconds == b._nanoseconds
-    }
-    static func < (a: __ContinuousInstant, b: __ContinuousInstant) -> Bool {
-        return a._nanoseconds < b._nanoseconds
-    }
-}
 struct ContinuousClock {
+    struct Instant: Comparable {
+        let _nanoseconds: Int
+        func duration(to other: ContinuousClock.Instant) -> Duration {
+            return Duration(_nanoseconds: other._nanoseconds - _nanoseconds)
+        }
+        func advanced(by duration: Duration) -> ContinuousClock.Instant {
+            return ContinuousClock.Instant(_nanoseconds: _nanoseconds + duration._nanoseconds)
+        }
+        static func - (a: ContinuousClock.Instant, b: ContinuousClock.Instant) -> Duration {
+            return Duration(_nanoseconds: a._nanoseconds - b._nanoseconds)
+        }
+        static func + (a: ContinuousClock.Instant, b: Duration) -> ContinuousClock.Instant {
+            return ContinuousClock.Instant(_nanoseconds: a._nanoseconds + b._nanoseconds)
+        }
+        static func == (a: ContinuousClock.Instant, b: ContinuousClock.Instant) -> Bool {
+            return a._nanoseconds == b._nanoseconds
+        }
+        static func < (a: ContinuousClock.Instant, b: ContinuousClock.Instant) -> Bool {
+            return a._nanoseconds < b._nanoseconds
+        }
+    }
     init() {}
-    var now: __ContinuousInstant {
-        return __ContinuousInstant(_nanoseconds: __tsMonotonicNanos())
+    var now: ContinuousClock.Instant {
+        return ContinuousClock.Instant(_nanoseconds: __tsMonotonicNanos())
     }
     func measure(_ work: () -> Void) -> Duration {
         let start = now
@@ -206,7 +206,11 @@ pub(super) fn add_prelude(program: &mut Program, foundation: bool) {
             t.span.end += LIBRARY_BASE;
         }
         let lib = crate::parser::parse(tokens).expect("the standard library parses");
-        program.items.extend(lib.items.into_iter().filter(|i| item_name(i).is_none_or(|n| !own.contains(n))));
+        program.items.extend(
+            lib.items
+                .into_iter()
+                .filter(|i| item_name(i).is_none_or(|n| !own.contains(n.split('.').next().unwrap_or(n)))),
+        );
     }
 }
 

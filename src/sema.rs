@@ -244,6 +244,7 @@ pub fn check_with(mut program: Program, intrinsics: bool) -> Result<Checked> {
         instances: HashMap::new(),
         pending: Vec::new(),
         generic_types: HashMap::new(),
+        has_nested: false,
         type_instances: HashMap::new(),
         instance_items: Vec::new(),
         struct_spans: Vec::new(),
@@ -345,6 +346,7 @@ pub fn check_with(mut program: Program, intrinsics: bool) -> Result<Checked> {
         });
     }
     STRUCT_NAMES.with(|n| *n.borrow_mut() = cx.structs.iter().map(|s| s.name.clone()).collect());
+    cx.has_nested = cx.structs.iter().any(|s| s.name.contains('.'));
 
     // Pass 1a': type aliases, in order.
     for item in &program.items {
@@ -1016,6 +1018,8 @@ struct Checker {
     pending: Vec<PendingBody>,
     /// Generic structs, classes and enums by name.
     generic_types: HashMap<String, Item>,
+    /// Whether the program declares nested types (`Outer.Inner`).
+    has_nested: bool,
     /// Instances of generic types: (name, type arguments) to the instance.
     type_instances: HashMap<(String, Vec<Type>), StructId>,
     /// Declarations of generic type instances, in creation order.
@@ -1124,6 +1128,9 @@ impl Checker {
         if let Some(t) = self.aliases.get(name) {
             return Ok(*t);
         }
+        if let Some(full) = self.nested_type_name(name) {
+            return self.resolve_type(&TypeRef { kind: TypeRefKind::Name(full), span: t.span });
+        }
         if let Some((base, member)) = name.rsplit_once('.')
             && let Some(protos) = self.placeholders.get(base).cloned()
         {
@@ -1211,6 +1218,13 @@ impl Checker {
 
     /// A struct's or class's stored properties with their annotated types.
     fn struct_fields(&mut self, id: StructId, s: &mut StructDecl) -> Result<()> {
+        let saved = self.sig_owner.replace(id);
+        let r = self.struct_fields_inner(id, s);
+        self.sig_owner = saved;
+        r
+    }
+
+    fn struct_fields_inner(&mut self, id: StructId, s: &mut StructDecl) -> Result<()> {
         let mut fields: Vec<FieldInfo> = Vec::new();
         for f in &mut s.fields {
             if fields.iter().any(|x| x.name == f.name) {
@@ -1302,6 +1316,13 @@ impl Checker {
     }
 
     fn enum_cases(&mut self, id: StructId, e: &EnumDecl) -> Result<()> {
+        let saved = self.sig_owner.replace(id);
+        let r = self.enum_cases_inner(id, e);
+        self.sig_owner = saved;
+        r
+    }
+
+    fn enum_cases_inner(&mut self, id: StructId, e: &EnumDecl) -> Result<()> {
         let raw_type = match &e.raw_type {
             None => None,
             Some(t) => match self.resolve_type(t)? {
@@ -2921,6 +2942,9 @@ impl Checker {
     /// Type-checks an expression. `expected` is a contextual type hint used
     /// to give integer literals the type `Double` where needed.
     fn expr(&mut self, e: &mut Expr, expected: Option<Type>) -> Result<Type> {
+        if self.has_nested {
+            self.qualify_nested(e);
+        }
         let t = self.expr_inner(e, expected)?;
         self.check_effects(e)?;
         Ok(t)
@@ -4640,6 +4664,70 @@ impl Checker {
             return None;
         }
         Some(Expr::new(ExprKind::Name(info.name.clone()), span))
+    }
+
+    /// The full name of the nested type `n` refers to here: `n` declared
+    /// in the type whose code is being checked (`Outer.n`), or in a type
+    /// enclosing it.
+    fn nested_type_name(&self, n: &str) -> Option<String> {
+        let id = self.sig_owner.or(self.self_ctx.map(|c| c.0)).or(self.static_ctx)?;
+        let mut scope = self.struct_info(id).name.as_str();
+        loop {
+            let full = format!("{scope}.{n}");
+            if self.struct_ids.contains_key(&full) || self.generic_types.contains_key(&full) {
+                return Some(full);
+            }
+            scope = scope.rsplit_once('.')?.0;
+        }
+    }
+
+    /// Spells out nested type names in `e`: `Inner` (inside `Outer`) and
+    /// `Outer.Inner` both become the name `Outer.Inner`.
+    fn qualify_nested(&self, e: &mut Expr) {
+        match &mut e.kind {
+            ExprKind::Name(n) => {
+                if self.lookup(n).is_none()
+                    && let Some(full) = self.nested_type_name(n)
+                {
+                    *n = full;
+                }
+            }
+            ExprKind::Member(base, m, _) => {
+                self.qualify_nested(base);
+                if let ExprKind::Name(b) = &base.kind
+                    && self.lookup(b).is_none()
+                    && self.struct_ids.contains_key(b.as_str())
+                {
+                    let full = format!("{b}.{m}");
+                    if self.struct_ids.contains_key(&full) || self.generic_types.contains_key(&full) {
+                        e.kind = ExprKind::Name(full);
+                    }
+                }
+            }
+            ExprKind::Call { callee, .. } => match callee {
+                Callee::Name(n, _) => {
+                    if self.lookup(n).is_none()
+                        && let Some(full) = self.nested_type_name(n)
+                    {
+                        *n = full;
+                    }
+                }
+                Callee::Method(recv, m, span) => {
+                    self.qualify_nested(recv);
+                    if let ExprKind::Name(b) = &recv.kind
+                        && self.lookup(b).is_none()
+                        && self.struct_ids.contains_key(b.as_str())
+                    {
+                        let full = format!("{b}.{m}");
+                        if self.struct_ids.contains_key(&full) || self.generic_types.contains_key(&full) {
+                            *callee = Callee::Name(full, *span);
+                        }
+                    }
+                }
+                _ => {}
+            },
+            _ => {}
+        }
     }
 
     /// If `e` names a nominal type (and no variable shadows it), its id.

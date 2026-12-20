@@ -439,9 +439,6 @@ if elapsed > .milliseconds(100) {
 }
 ```
 
-`ContinuousClock.Instant` is not spelled out as a type yet (tinyswift has no
-nested types): write `let start = clock.now` and let it be inferred.
-
 These are the first parts of the standard library, written in Swift
 (`src/sema/stdlib.rs`); a program's own declaration of the same name takes
 precedence.

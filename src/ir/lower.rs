@@ -2151,7 +2151,7 @@ impl<'a> FnBuilder<'a> {
                 let name = if nested {
                     crate::codegen_c::qualified_name(self.cx.checked, &self.cx.module, t)
                 } else {
-                    info.name.clone()
+                    crate::codegen_c::unqualified(&info.name).to_string()
                 };
                 self.text(&format!("{name}("));
                 let members: Vec<(Option<String>, Type)> =
