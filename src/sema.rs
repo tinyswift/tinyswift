@@ -3752,6 +3752,24 @@ impl Checker {
                     self.check_assignable(recv, "use mutating member on immutable")?;
                 }
                 self.check_args(args, &sig)?;
+                if mutating || self.nc_mutating.contains(&sig.symbol) {
+                    // The receiver is accessed for the whole call, like an
+                    // `inout` argument.
+                    let p = access_path(recv);
+                    for a in args.iter() {
+                        if let ExprKind::InOut(inner) = &a.value.kind {
+                            let q = access_path(inner);
+                            let n = p.len().min(q.len());
+                            if n > 0 && p[..n] == q[..n] {
+                                return Err(Diagnostic::error(
+                                    a.value.span,
+                                    format!("overlapping accesses to '{}'", source_name(&p[0])),
+                                )
+                                .with_note("a mutating method has exclusive access to its receiver"));
+                            }
+                        }
+                    }
+                }
                 *target = CallTarget::Method { symbol: sig.symbol.clone(), mutating };
                 e.ty = sig.ret;
                 return Ok(sig.ret);
@@ -4720,7 +4738,7 @@ impl Checker {
             for (q, span) in &paths[i + 1..] {
                 let n = p.len().min(q.len());
                 if n > 0 && p[..n] == q[..n] {
-                    return Err(Diagnostic::error(*span, format!("overlapping accesses to '{}'", p[0]))
+                    return Err(Diagnostic::error(*span, format!("overlapping accesses to '{}'", source_name(&p[0])))
                         .with_note("pass a copy, or use a single inout argument"));
                 }
             }
@@ -5247,6 +5265,7 @@ fn is_fatal_call(e: &Expr) -> bool {
 fn access_path(e: &Expr) -> Vec<String> {
     match &e.kind {
         ExprKind::Name(n) => vec![n.clone()],
+        ExprKind::SelfRef => vec!["self".into()],
         ExprKind::Paren(i) => access_path(i),
         ExprKind::Member(b, f, _) => {
             let mut p = access_path(b);
