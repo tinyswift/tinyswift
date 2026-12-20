@@ -383,7 +383,10 @@ Status: ✅ done · 🚧 in progress · ⏳ planned
   Moves hand over references without retain/release in every backend.
   Still to come: noncopyable enums and generics (`T: ~Copyable`),
   optionals of noncopyable types, borrowing captures, partial consumption.
-* Exclusivity enforcement (static where possible, dynamic otherwise).
+* ✅ Static exclusivity enforcement: overlapping `inout` arguments, and an
+  `inout` argument overlapping a `mutating` method's receiver, are compile
+  errors (distinct stored properties may be accessed at once; array
+  elements may not). Dynamic checks for class properties are still to come.
 * `Span`/`InlineArray`-style safe views over contiguous memory.
 * `unsafe` constructs behind an explicit opt-in, for FFI and drivers.
 
