@@ -156,6 +156,26 @@ name = "swift"
 language-servers = ["tinyswift"]
 ```
 
+### AI agents
+
+`tinyswift mcp` is a [Model Context Protocol](https://modelcontextprotocol.io)
+server, so coding agents get the compiler as tools: `check` (the compiler
+error, with file, line and the source line), `run` (in the tinyIR
+interpreter: no file, network or process access, and a step limit, so a
+runaway program cannot hang the agent), `test` (a package's `@Test`
+functions) and `format`. Each takes either `source` text or a `path` to a
+file or package. For example, with Claude Code:
+
+```sh
+claude mcp add tinyswift -- tinyswift mcp
+```
+
+or in any client's JSON configuration:
+
+```json
+{ "mcpServers": { "tinyswift": { "command": "tinyswift", "args": ["mcp"] } } }
+```
+
 ## Native code without C: the Cranelift backend
 
 `--backend=cranelift` compiles tinyIR straight to machine code with

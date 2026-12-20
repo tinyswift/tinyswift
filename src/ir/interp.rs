@@ -23,9 +23,16 @@ pub struct Trap(pub String);
 /// its output to `out`. Returns how many heap blocks are still allocated
 /// at the end.
 pub fn run(m: &Module, out: &mut String) -> Result<u64, Trap> {
+    run_limited(m, out, u64::MAX)
+}
+
+/// Like `run`, but traps after executing `steps` basic blocks (for running
+/// untrusted programs, such as from an AI agent, without hanging).
+pub fn run_limited(m: &Module, out: &mut String, steps: u64) -> Result<u64, Trap> {
     let mut it = Interp {
         m,
         out,
+        fuel: steps,
         globals: HashMap::new(),
         types: HashMap::new(),
         depth: 0,
@@ -93,6 +100,8 @@ struct Interp<'a> {
     /// The type of every value, per function.
     types: HashMap<String, Vec<Type>>,
     depth: usize,
+    /// Basic blocks left to run.
+    fuel: u64,
     /// Linear memory for the runtime library's intrinsics.
     memory: Vec<u8>,
     /// The address of each string literal's static object.
@@ -369,6 +378,10 @@ impl Interp<'_> {
         let mut block = 0usize;
         let mut incoming = args;
         loop {
+            if self.fuel == 0 {
+                return Err(Trap("Fatal error: the program ran too long (step limit reached)".into()));
+            }
+            self.fuel -= 1;
             let b = &f.blocks[block];
             for ((p, _), v) in b.params.iter().zip(incoming.drain(..)) {
                 vals[p.0 as usize] = v;

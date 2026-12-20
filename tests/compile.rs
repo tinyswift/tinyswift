@@ -806,3 +806,69 @@ fn language_server() {
     assert!(child.wait().unwrap().success());
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// The MCP server gives agents check, run, test and format as tools.
+#[test]
+fn mcp_server() {
+    use std::io::Write;
+    use tinyswift::json::Json;
+    let dir = temp_dir("mcp");
+    std::fs::create_dir_all(dir.join("Sources")).unwrap();
+    std::fs::create_dir_all(dir.join("Tests")).unwrap();
+    std::fs::write(dir.join("tinyswift.toml"), "[package]\nname = \"calc\"\n").unwrap();
+    std::fs::write(dir.join("Sources/main.swift"), "print(double(21))\n").unwrap();
+    std::fs::write(dir.join("Sources/double.swift"), "func double(_ x: Int) -> Int {\n    return x * 2\n}\n").unwrap();
+    std::fs::write(
+        dir.join("Tests/double_tests.swift"),
+        "import Testing\n\n@Test func doubles() {\n    #expect(double(2) == 4)\n}\n",
+    )
+    .unwrap();
+    let calls = [
+        r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"t","version":"1"}}}"#.to_string(),
+        r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#.to_string(),
+        r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#.to_string(),
+        r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"run","arguments":{"source":"for i in 1...3 { print(i * i) }"}}}"#.to_string(),
+        r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"check","arguments":{"source":"let x: Int = \"a\"\n"}}}"#.to_string(),
+        format!(r#"{{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{{"name":"run","arguments":{{"path":{}}}}}}}"#, Json::str(dir.display().to_string())),
+        format!(r#"{{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{{"name":"test","arguments":{{"path":{}}}}}}}"#, Json::str(dir.display().to_string())),
+        r#"{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"run","arguments":{"source":"while true {}","max_steps":1000}}}"#.to_string(),
+        r#"{"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"format","arguments":{"source":"let x=1+2"}}}"#.to_string(),
+        r#"{"jsonrpc":"2.0","id":9,"method":"nope"}"#.to_string(),
+    ];
+    let mut child = Command::new(bin())
+        .arg("mcp")
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    child.stdin.take().unwrap().write_all((calls.join("\n") + "\n").as_bytes()).unwrap();
+    let out = child.wait_with_output().unwrap();
+    let replies: Vec<Json> = String::from_utf8_lossy(&out.stdout).lines().map(|l| Json::parse(l).unwrap()).collect();
+    assert_eq!(replies.len(), 9, "the notification gets no reply");
+    assert_eq!(replies[0].at(&["result", "protocolVersion"]).and_then(Json::as_str), Some("2025-06-18"));
+    let tools: Vec<&str> = replies[1]
+        .at(&["result", "tools"])
+        .and_then(Json::as_array)
+        .unwrap()
+        .iter()
+        .filter_map(|t| t.get("name").and_then(Json::as_str))
+        .collect();
+    assert_eq!(tools, ["check", "run", "test", "format"]);
+    let text = |i: usize| -> (String, bool) {
+        let r = &replies[i];
+        let t = r.at(&["result", "content"]).and_then(Json::as_array).unwrap()[0].get("text").and_then(Json::as_str);
+        (t.unwrap().to_string(), r.at(&["result", "isError"]) == Some(&Json::Bool(true)))
+    };
+    assert_eq!(text(2), ("1\n4\n9\n[exit status 0]".to_string(), false));
+    assert!(text(3).0.contains("main.swift:1:14: error: cannot convert value of type 'String'"));
+    assert_eq!(text(4), ("42\n[exit status 0]".to_string(), false));
+    assert!(text(5).0.contains("✔ Test run with 1 test passed."), "{}", text(5).0);
+    assert!(!text(5).1);
+    assert_eq!(
+        text(6),
+        ("Fatal error: the program ran too long (step limit reached)\n[exit status 134]".to_string(), true)
+    );
+    assert_eq!(text(7), ("let x = 1 + 2\n".to_string(), false));
+    assert_eq!(replies[8].at(&["error", "code"]).and_then(Json::as_i64), Some(-32601));
+    let _ = std::fs::remove_dir_all(&dir);
+}

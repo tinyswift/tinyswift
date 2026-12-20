@@ -17,6 +17,8 @@ USAGE:
                                                (and tinyswift.lock)
     tinyswift lsp                              Run the language server (LSP over
                                                stdin/stdout) for editors
+    tinyswift mcp                              Run the MCP server: check, run, test
+                                               and format as tools for AI agents
     tinyswift fmt [--check] [files or dirs...] Format source files in place (all
                                                of the package without arguments;
                                                `-` formats stdin to stdout)
@@ -293,6 +295,15 @@ fn main() -> ExitCode {
     }
     if args.len() == 1 && args[0] == "update" {
         return update();
+    }
+    if args.len() == 1 && args[0] == "mcp" {
+        return match tinyswift::mcp::serve(std::io::stdin().lock(), std::io::stdout().lock()) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("error: {e}");
+                ExitCode::FAILURE
+            }
+        };
     }
     if args.len() == 1 && args[0] == "lsp" {
         return match tinyswift::lsp::serve(std::io::stdin().lock(), std::io::stdout().lock()) {

@@ -429,8 +429,10 @@ Status: ✅ done · 🚧 in progress · ⏳ planned
 * ✅ Language server, step 1 (`tinyswift lsp`): diagnostics for the whole
   package as you type, formatting, document symbols, go-to-definition and
   hover by name.
+* ✅ MCP server (`tinyswift mcp`): check, run (sandboxed interpreter with a
+  step limit), test and format as tools for AI coding agents.
 * Language server, next: completion, fix-its, type-aware hover and
-  references; an MCP server exposing the same features to AI coding agents.
+  references (and the same through MCP).
 
 ### M8 — Production ⏳
 
