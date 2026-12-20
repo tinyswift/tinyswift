@@ -95,7 +95,28 @@ import Testing
 ✔ Test run with 1 test passed.
 ```
 
-Dependencies and `tinyswift fmt` are next.
+`tinyswift fmt` formats code in place (the whole package without
+arguments; `--check` only lists the files it would change, for CI). It
+works on tokens, so it keeps every comment and also formats code that does
+not type-check: it fixes indentation and spacing, but leaves line breaks
+where they are. The playground has a Format button that runs the same
+formatter.
+
+```swift
+func area(w:Int,h:Int)->Int{
+return w*h   // pixels
+}
+```
+
+becomes
+
+```swift
+func area(w: Int, h: Int) -> Int {
+    return w * h // pixels
+}
+```
+
+Dependencies are next.
 
 Add `--diagnostics=json` to get errors as JSON lines, for editors and AI
 agents. Add `--no-alloc` to reject anything that would allocate on the heap,

@@ -13,6 +13,9 @@ USAGE:
     tinyswift test [files...]                  Run the @Test functions (of the
                                                package, Sources/ and Tests/)
     tinyswift check <file.swift>               Type-check only
+    tinyswift fmt [--check] [files or dirs...] Format source files in place (all
+                                               of the package without arguments;
+                                               `-` formats stdin to stdout)
     tinyswift emit-c <file.swift> [-o <out>]   Print the generated C
     tinyswift emit-ir <file.swift>             Print the program in tinyIR
     tinyswift run-ir <file.swift>              Run through the tinyIR interpreter
@@ -183,7 +186,73 @@ fn package_inputs(dir: &Path, with_tests: bool) -> Result<(Vec<PathBuf>, String,
     Ok((sources, module, build.join(&pkg.manifest.name)))
 }
 
+/// `tinyswift fmt [--check] [paths...]`.
+fn fmt(args: &[String]) -> ExitCode {
+    let check = args.iter().any(|a| a == "--check");
+    let mut paths: Vec<PathBuf> = args.iter().filter(|a| *a != "--check").map(PathBuf::from).collect();
+    if let Some(bad) = paths.iter().find(|p| p.to_string_lossy().starts_with('-') && p.as_os_str() != "-") {
+        eprintln!("error: unknown option '{}'", bad.display());
+        return ExitCode::from(2);
+    }
+    if paths.is_empty() {
+        if !Path::new(tinyswift::package::MANIFEST).exists() {
+            eprintln!("error: no input files, and no {} here", tinyswift::package::MANIFEST);
+            return ExitCode::from(2);
+        }
+        paths = ["Sources", "Tests"].iter().map(PathBuf::from).filter(|p| p.is_dir()).collect();
+    }
+    let mut files = Vec::new();
+    for p in paths {
+        if p.is_dir() {
+            if let Err(e) = tinyswift::package::collect_swift(&p, &mut files) {
+                eprintln!("error: cannot read '{}': {e}", p.display());
+                return ExitCode::from(2);
+            }
+        } else {
+            files.push(p);
+        }
+    }
+    files.sort();
+    let mut code = ExitCode::SUCCESS;
+    for path in files {
+        let stdin = path.as_os_str() == "-";
+        let name = if stdin { "<stdin>".to_string() } else { path.display().to_string() };
+        let text = if stdin { std::io::read_to_string(std::io::stdin()) } else { std::fs::read_to_string(&path) };
+        let text = match text {
+            Ok(t) => t,
+            Err(e) => {
+                eprintln!("error: cannot read '{name}': {e}");
+                return ExitCode::from(2);
+            }
+        };
+        let formatted = match tinyswift::fmt::format(&text) {
+            Ok(f) => f,
+            Err(d) => {
+                eprint!("{}", SourceFile::new(&name, text.as_str()).render(&d));
+                code = ExitCode::FAILURE;
+                continue;
+            }
+        };
+        if stdin {
+            print!("{formatted}");
+        } else if formatted != text {
+            if check {
+                println!("{name}");
+                code = ExitCode::FAILURE;
+            } else if let Err(e) = std::fs::write(&path, formatted) {
+                eprintln!("error: cannot write '{name}': {e}");
+                return ExitCode::from(2);
+            }
+        }
+    }
+    code
+}
+
 fn main() -> ExitCode {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.first().is_some_and(|a| a == "fmt") {
+        return fmt(&args[1..]);
+    }
     let opts = match parse_args() {
         Ok(o) => o,
         Err(msg) => {

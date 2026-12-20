@@ -28,8 +28,23 @@ export class Compiler {
         } catch (e) {
             return { ok: false, error: `internal compiler error: ${e.message}` };
         }
-        const out = new Uint8Array(this.x.memory.buffer, this.x.ts_result_ptr(), this.x.ts_result_len()).slice();
+        const out = this.result();
         return status === 0 ? { ok: true, wasm: out } : { ok: false, error: new TextDecoder().decode(out) };
+    }
+
+    // Returns { ok: true, text: string } (the source run through
+    // `tinyswift fmt`) or { ok: false, error: string }.
+    format(source) {
+        const src = new TextEncoder().encode(source);
+        const ptr = this.x.ts_buffer(src.length);
+        new Uint8Array(this.x.memory.buffer, ptr, src.length).set(src);
+        const status = this.x.ts_format(src.length);
+        const out = new TextDecoder().decode(this.result());
+        return status === 0 ? { ok: true, text: out } : { ok: false, error: out };
+    }
+
+    result() {
+        return new Uint8Array(this.x.memory.buffer, this.x.ts_result_ptr(), this.x.ts_result_len()).slice();
     }
 }
 

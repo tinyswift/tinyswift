@@ -510,3 +510,57 @@ fn c_interop() {
     assert!(String::from_utf8_lossy(&out.stderr).contains("cannot call the C function 'hello'"));
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Every Swift file in the repository is already formatted, so `fmt`
+/// leaves it alone (and it is a fixed point for real-world code). Error
+/// tests that do not lex are skipped.
+#[test]
+fn sources_are_formatted() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let mut files = Vec::new();
+    for dir in ["tests/run", "tests/errors", "tests/packages", "examples"] {
+        tinyswift::package::collect_swift(&root.join(dir), &mut files).unwrap();
+    }
+    files.push(root.join("src/ir/runtime.swift"));
+    let mut unformatted = Vec::new();
+    for f in files {
+        let src = std::fs::read_to_string(&f).unwrap();
+        match tinyswift::fmt::format(&src) {
+            Ok(out) if out != src => unformatted.push(f.display().to_string()),
+            Ok(_) => {}
+            Err(d) if d.message.contains("internal error") => panic!("{}: {}", f.display(), d.message),
+            Err(_) => {}
+        }
+    }
+    assert!(unformatted.is_empty(), "run `tinyswift fmt` on:\n{}", unformatted.join("\n"));
+}
+
+/// `fmt` rewrites files in place, `fmt --check` lists the files it would
+/// change, and `fmt -` formats stdin.
+#[test]
+fn fmt_command() {
+    let dir = temp_dir("fmt");
+    std::fs::create_dir_all(dir.join("Sources")).unwrap();
+    std::fs::write(dir.join("tinyswift.toml"), "[package]\nname = \"f\"\n").unwrap();
+    let messy = "func f(x:Int)->Int{\nreturn x*2 // double\n}\nprint(f(x:2))\n";
+    let tidy = "func f(x: Int) -> Int {\n    return x * 2 // double\n}\nprint(f(x: 2))\n";
+    std::fs::write(dir.join("Sources/main.swift"), messy).unwrap();
+    let fmt = |args: &[&str]| Command::new(bin()).arg("fmt").args(args).current_dir(&dir).output().unwrap();
+    let out = fmt(&["--check"]);
+    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), Path::new("Sources/main.swift").display().to_string());
+    assert!(fmt(&[]).status.success());
+    assert_eq!(std::fs::read_to_string(dir.join("Sources/main.swift")).unwrap(), tidy);
+    assert!(fmt(&["--check"]).status.success());
+    let mut child = Command::new(bin())
+        .args(["fmt", "-"])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    use std::io::Write;
+    child.stdin.take().unwrap().write_all(messy.as_bytes()).unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert_eq!(String::from_utf8_lossy(&out.stdout), tidy);
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -112,10 +112,15 @@ impl Package {
     }
 }
 
-fn collect_swift(dir: &Path, out: &mut Vec<PathBuf>) -> std::io::Result<()> {
+/// Appends the `.swift` files under `dir` (skipping hidden directories
+/// such as `.build`) to `out`.
+pub fn collect_swift(dir: &Path, out: &mut Vec<PathBuf>) -> std::io::Result<()> {
     for entry in std::fs::read_dir(dir)? {
         let path = entry?.path();
         if path.is_dir() {
+            if path.file_name().is_some_and(|n| n.to_string_lossy().starts_with('.')) {
+                continue;
+            }
             collect_swift(&path, out)?;
         } else if path.extension().is_some_and(|e| e == "swift") {
             out.push(path);

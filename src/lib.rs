@@ -3,6 +3,7 @@
 pub mod ast;
 pub mod codegen_c;
 pub mod diag;
+pub mod fmt;
 pub mod ir;
 pub mod lexer;
 #[cfg(feature = "cranelift")]
