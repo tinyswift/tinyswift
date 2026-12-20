@@ -1,4 +1,4 @@
-// swift-flags: -enable-experimental-feature Extern
+// swift-flags: -enable-experimental-feature Extern -lm
 // C functions, declared with @_extern(c) and called directly.
 @_extern(c, "abs") func cAbs(_ x: Int32) -> Int32
 @_extern(c) func labs(_ x: Int) -> Int
