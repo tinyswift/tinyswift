@@ -469,7 +469,13 @@ fn c_interop() {
          void fill(int32_t *p, int64_t n, int32_t v) { for (int64_t i = 0; i < n; i++) p[i] = v + (int32_t)i; }\n\
          int64_t sum(const int32_t *p, int64_t n) { int64_t s = 0; for (int64_t i = 0; i < n; i++) s += p[i]; return s; }\n\
          static double table[3] = { 0.5, 1.5, 2.5 };\n\
-         double *get_table(void) { return table; }\n",
+         double *get_table(void) { return table; }\n\
+         struct particle { uint8_t id; struct { int32_t x, y; } pos; double mass; bool alive; };\n\
+         void step(struct particle *p, int64_t n) {\n\
+           for (int64_t i = 0; i < n; i++) { p[i].pos.x += p[i].id; p[i].mass *= 2; p[i].alive = !p[i].alive; }\n\
+         }\n\
+         static struct particle origin = { 42, { -1, -2 }, 0.25, true };\n\
+         struct particle *get_origin(void) { return &origin; }\n",
     )
     .unwrap();
     std::fs::write(
@@ -483,6 +489,10 @@ fn c_interop() {
          @_extern(c) func fill(_ p: UnsafeMutablePointer<Int32>, _ n: Int, _ v: Int32)\n\
          @_extern(c) func sum(_ p: UnsafePointer<Int32>, _ n: Int) -> Int\n\
          @_extern(c, \"get_table\") func getTable() -> UnsafeMutablePointer<Double>\n\
+         struct Point { var x: Int32; var y: Int32 }\n\
+         struct Particle { var id: UInt8; var pos: Point; var mass: Double; var alive: Bool }\n\
+         @_extern(c) func step(_ p: UnsafeMutablePointer<Particle>, _ n: Int)\n\
+         @_extern(c, \"get_origin\") func getOrigin() -> UnsafeMutablePointer<Particle>\n\
          print(\"before\")\n\
          hello(7)\n\
          print(dot3(1, 2, 3), clamp8(-5), clamp8(300), clamp8(42))\n\
@@ -494,10 +504,19 @@ fn c_interop() {
          buf.deallocate()\n\
          let t = getTable()\n\
          t[1] = t[0] + t[2]\n\
-         print(t.pointee, t[1], (t + 2).pointee)\n",
+         print(t.pointee, t[1], (t + 2).pointee)\n\
+         let ps = UnsafeMutablePointer<Particle>.allocate(capacity: 2)\n\
+         ps.initialize(repeating: Particle(id: 3, pos: Point(x: 10, y: 20), mass: 1.5, alive: true), count: 2)\n\
+         ps[1].id = 5\n\
+         step(ps, 2)\n\
+         print(ps[0].pos.x, ps[1].pos.x, ps[1].pos.y, ps[1].mass, ps[0].alive)\n\
+         ps.deallocate()\n\
+         let o = getOrigin()\n\
+         o.pointee.pos.y -= 1\n\
+         print(o.pointee.id, o.pointee.pos.x, o.pointee.pos.y, o.pointee.mass, o.pointee.alive)\n",
     )
     .unwrap();
-    let want = "before\nhello from C 7\n321 0 255 42\ntrue false 3.0 1.4142135623730951\n10 13 146\n0.5 3.0 2.5\n";
+    let want = "before\nhello from C 7\n321 0 255 42\ntrue false 3.0 1.4142135623730951\n10 13 146\n0.5 3.0 2.5\n13 15 20 3.0 false\n42 -1 -3 0.25 true\n";
     for backend in ["--backend=c", "--backend=cranelift"] {
         if cfg!(not(feature = "cranelift")) && backend.ends_with("cranelift") {
             continue;

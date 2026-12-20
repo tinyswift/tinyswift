@@ -262,16 +262,32 @@ tinyswift run main.swift crc.c        # or: main.swift libcrc.a, -lcrc -L./lib
 Parameters and results are integers of any width, `Float`, `Double`,
 `Bool` and pointers. Both native backends call any C function; the tinyIR
 interpreter and the WebAssembly backend provide the C math functions
-(`sqrt`, `floor`, `abs` and so on). C structs come with the header importer.
+(`sqrt`, `floor`, `abs` and so on).
 
 ### Pointers
 
 `UnsafeMutablePointer<T>` and `UnsafePointer<T>` work as in Swift, for
-integer, floating-point and `Bool` pointees: `allocate(capacity:)`,
+integer, floating-point and `Bool` pointees (and structs of them, below): `allocate(capacity:)`,
 `deallocate()`, `initialize(repeating:count:)`, `initialize(to:)`,
 `pointee`, subscripts, `advanced(by:)`, `p + n` and `==`. They are passed
 to C functions as C pointers. As in Swift, nothing is checked: they are the
 explicit escape hatch for buffers shared with C and for low-level code.
+
+A pointee can also be a struct whose stored properties are such scalars or
+structs of them. It is laid out in memory as C lays out the same struct, so
+a C function can read and write it through the pointer:
+
+```swift
+// struct particle { uint8_t id; struct { int32_t x, y; } pos; double mass; };
+struct Point { var x: Int32; var y: Int32 }
+struct Particle { var id: UInt8; var pos: Point; var mass: Double }
+@_extern(c) func step(_ p: UnsafeMutablePointer<Particle>, _ n: Int)
+
+let ps = UnsafeMutablePointer<Particle>.allocate(capacity: 64)
+ps.initialize(repeating: Particle(id: 0, pos: Point(x: 0, y: 0), mass: 1), count: 64)
+step(ps, 64)
+print(ps[3].pos.x)
+```
 
 ```swift
 @_extern(c) func fill(_ p: UnsafeMutablePointer<Int32>, _ n: Int, _ v: Int32)

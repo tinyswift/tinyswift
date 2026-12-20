@@ -175,6 +175,22 @@ pub fn check(program: Program) -> Result<Checked> {
     check_with(program, false)
 }
 
+impl Checker {
+    /// A struct C can have too: its stored properties are C scalars or
+    /// such structs. (Not pointers yet: in tinyIR they are linear-memory
+    /// addresses, which the native backend translates only as arguments.)
+    pub fn is_c_struct(&self, t: Type) -> bool {
+        let Type::Struct(id) = t else { return false };
+        let info = &self.structs[id.0 as usize];
+        !info.is_enum
+            && !info.is_class
+            && info
+                .fields
+                .iter()
+                .all(|f| f.ownership == Ownership::Strong && (is_c_scalar(f.ty) || self.is_c_struct(f.ty)))
+    }
+}
+
 /// A type C has too: integers, floating point and `Bool`.
 pub fn is_c_scalar(t: Type) -> bool {
     t.is_numeric() || t == Type::Bool
@@ -233,6 +249,7 @@ pub fn check_with(mut program: Program, intrinsics: bool) -> Result<Checked> {
         own_init: HashSet::new(),
         user_types: HashSet::new(),
         synthesized_eq: HashSet::new(),
+        pointer_structs: Vec::new(),
     };
     if !program.items.iter().any(|i| matches!(i, Item::Protocol(p) if p.name == "Error")) {
         // `Error` is an ordinary protocol without requirements.
@@ -725,6 +742,17 @@ pub fn check_with(mut program: Program, intrinsics: bool) -> Result<Checked> {
         cx.globals.extend(hidden);
     }
     let moved = moves::check(&mut program, &cx.structs, &cx.all_sigs)?;
+    for (t, span) in std::mem::take(&mut cx.pointer_structs) {
+        if !cx.is_c_struct(t) {
+            return Err(Diagnostic::error(
+                span,
+                format!(
+                    "pointers to '{t}' are not supported yet (only to integers, floating point, Bool and structs of \
+                     those)"
+                ),
+            ));
+        }
+    }
     Ok(Checked {
         moved,
         program,
@@ -983,6 +1011,9 @@ struct Checker {
     intrinsics: bool,
     /// Types whose `==` the compiler wrote.
     synthesized_eq: HashSet<String>,
+    /// Struct pointee types of pointer types, with where they were named:
+    /// checked to have a C layout once every struct is resolved.
+    pointer_structs: Vec<(Type, Span)>,
 }
 
 struct InstanceItem {
@@ -1674,10 +1705,15 @@ impl Checker {
             ("Optional", [t]) => return Ok(Type::optional(*t)),
             ("Dictionary", [k, v]) => return Ok(Type::dict(*k, *v)),
             ("UnsafeMutablePointer" | "UnsafePointer", [t]) => {
-                if !is_c_scalar(*t) && !has_unknown(*t) {
+                if matches!(t, Type::Struct(_)) {
+                    self.pointer_structs.push((*t, span));
+                } else if !is_c_scalar(*t) && !has_unknown(*t) {
                     return Err(Diagnostic::error(
                         span,
-                        format!("pointers to '{t}' are not supported yet (only to integers, floating point and Bool)"),
+                        format!(
+                            "pointers to '{t}' are not supported yet (only to integers, floating point, Bool \
+                             and structs of those)"
+                        ),
                     ));
                 }
                 return Ok(Type::pointer(*t, name == "UnsafeMutablePointer"));
