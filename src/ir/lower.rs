@@ -2940,6 +2940,33 @@ impl<'a> FnBuilder<'a> {
             }
         };
         match name {
+            "__tsUTF8" => {
+                let s = self.one(&args[0].value)?;
+                let n = self.emit_call("rt:_tsStrCount", vec![s], &[Type::Int])[0];
+                let p = self.new_array(ty, n);
+                self.for_index(n, |b, i| {
+                    let at = b.emit(Type::Int, Op::Binary(BinOp::WAdd, s, i));
+                    let byte = b.emit(Type::UInt8, Op::Load(at, 32));
+                    b.store_element(p, i, Type::UInt8, &[byte]);
+                    Ok(())
+                })?;
+                self.release(&[s]);
+                return Ok(Some(p));
+            }
+            "__tsStringFromUTF8" => {
+                let p = self.one(&args[0].value)?;
+                let n = self.array_count(p);
+                let s = self.build_string(|b| {
+                    b.for_index(n, |b, i| {
+                        let byte = b.load_element(p, i, Type::UInt8);
+                        b.append("rt:_tsStrAppendByte", byte);
+                        Ok(())
+                    })
+                })?;
+                let s = self.emit_call("rt:_tsStrRepairUTF8", vec![s], &[Type::String])[0];
+                self.release(&[p]);
+                return Ok(Some(s));
+            }
             "__tsVolatileLoad" | "__tsVolatileStore" => {
                 return Err(unsupported(e.span, "memory-mapped registers (they need the C backend)"));
             }
