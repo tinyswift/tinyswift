@@ -24,6 +24,7 @@ pub fn parse_source(tokens: Vec<Token>, source: Option<std::rc::Rc<crate::diag::
         saw_discard: false,
         alias_owner: None,
         nested_aliases: Vec::new(),
+        imports: Vec::new(),
     };
     p.program()
 }
@@ -111,6 +112,8 @@ struct Parser {
     alias_owner: Option<(String, bool)>,
     /// `typealias` members of types, as top-level aliases named `Type.Name`.
     nested_aliases: Vec<Item>,
+    /// Library modules imported so far.
+    imports: Vec<String>,
     /// Whether `discard self` appeared in the type being parsed.
     saw_discard: bool,
 }
@@ -303,7 +306,8 @@ impl Parser {
             }
         }
         items.append(&mut self.nested_aliases);
-        Ok(Program { items, tests })
+        let imports = std::mem::take(&mut self.imports);
+        Ok(Program { items, tests, imports })
     }
 
     /// `#expect(condition)`: a call of the test runner's `__tsExpect`,
@@ -342,7 +346,10 @@ impl Parser {
         self.bump();
         let (name, span) = self.ident("module name")?;
         let dependency = self.source.as_ref().is_some_and(|f| f.modules.contains(&name));
-        if !testable && name != "Testing" && !dependency {
+        if name == "Foundation" {
+            // The part of Foundation tinyswift provides (see sema/stdlib.rs).
+            self.imports.push(name.clone());
+        } else if !testable && name != "Testing" && !dependency {
             return Err(Diagnostic::error(span, format!("no such module '{name}'")));
         }
         self.end_of_stmt()?;
@@ -2256,6 +2263,8 @@ impl Parser {
                 }
                 Tok::Ident(n) => (n, self.bump().span),
                 Tok::Init => (String::from("init"), self.bump().span),
+                // `FileManager.default`
+                Tok::Default => (String::from("default"), self.bump().span),
                 other => {
                     return Err(Diagnostic::error(
                         self.span(),
@@ -2444,6 +2453,7 @@ impl Parser {
                                 saw_discard: false,
                                 alias_owner: None,
                                 nested_aliases: Vec::new(),
+                                imports: Vec::new(),
                             };
                             if *sub.peek() == Tok::Eof {
                                 return Err(Diagnostic::error(sub.span(), "expected expression in interpolation"));

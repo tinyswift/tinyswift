@@ -51,6 +51,14 @@ fn program_args(src: &str) -> Vec<&str> {
     directive(src, "// args:").map(|f| f.split_whitespace().collect()).unwrap_or_default()
 }
 
+/// A working directory of its own for each suite's programs (which may
+/// write files), since the suites run at the same time.
+fn work_dir(tag: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("tinyswift-work-{tag}-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
 /// The program's standard input: `name.in` next to the test, or nothing.
 fn program_stdin(file: &Path) -> std::process::Stdio {
     match std::fs::File::open(file.with_extension("in")) {
@@ -118,6 +126,7 @@ fn cross_objects() {
 /// backend).
 fn run_suite(extra: &[&str], ir_only: bool) {
     let mut failures = Vec::new();
+    let cwd = work_dir(if ir_only { "native" } else { "c" });
     for file in swift_files("tests/run") {
         let src = std::fs::read_to_string(&file).unwrap();
         if ir_only && !flags(&src).is_empty() {
@@ -132,6 +141,7 @@ fn run_suite(extra: &[&str], ir_only: bool) {
             .arg("--")
             .args(program_args(&src))
             .stdin(program_stdin(&file))
+            .current_dir(&cwd)
             .output()
             .unwrap();
         let stdout = String::from_utf8_lossy(&out.stdout);
@@ -160,6 +170,7 @@ fn run_suite(extra: &[&str], ir_only: bool) {
 #[test]
 fn ir_tests() {
     let mut failures = Vec::new();
+    let cwd = work_dir("ir");
     for file in swift_files("tests/run") {
         let src = std::fs::read_to_string(&file).unwrap();
         if !flags(&src).is_empty() {
@@ -172,6 +183,7 @@ fn ir_tests() {
             .arg("--")
             .args(program_args(&src))
             .stdin(program_stdin(&file))
+            .current_dir(&cwd)
             .env("TINYSWIFT_DEBUG_ARC", "1")
             .output()
             .unwrap();
@@ -235,7 +247,12 @@ fn c_live_objects(file: &Path) -> Option<u64> {
         .success();
     assert!(ok, "cc failed for {}", file.display());
     let src = std::fs::read_to_string(file).unwrap();
-    let out = Command::new(&exe).args(program_args(&src)).stdin(program_stdin(file)).output().unwrap();
+    let out = Command::new(&exe)
+        .args(program_args(&src))
+        .stdin(program_stdin(file))
+        .current_dir(work_dir("arc"))
+        .output()
+        .unwrap();
     live_objects(&String::from_utf8_lossy(&out.stderr))
 }
 
@@ -255,7 +272,15 @@ fn wasm_tests() {
     }
     let runner = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/support/wasi_run.mjs");
     wasm_suite("wasm", &[], Some(134), |wasm, args, stdin| {
-        Command::new("node").arg("--no-warnings").arg(&runner).arg(wasm).args(args).stdin(stdin).output().unwrap()
+        Command::new("node")
+            .arg("--no-warnings")
+            .arg(&runner)
+            .arg(wasm)
+            .args(args)
+            .stdin(stdin)
+            .current_dir(work_dir("wasm"))
+            .output()
+            .unwrap()
     });
 }
 
@@ -297,6 +322,13 @@ fn wasm_suite(
         let name = file.file_name().unwrap().to_string_lossy().to_string();
         let wasm = dir.join(&name).with_extension("wasm");
         let out = Command::new(bin()).arg("emit-wasm").args(extra).arg(&file).arg("-o").arg(&wasm).output().unwrap();
+        // `// component-error: ...`: what components cannot do yet.
+        if let Some(msg) = directive(&src, "// component-error:").filter(|_| tag == "component") {
+            if out.status.success() || !String::from_utf8_lossy(&out.stderr).contains(msg) {
+                failures.push(format!("{name}: expected the component error '{msg}'"));
+            }
+            continue;
+        }
         if !out.status.success() {
             failures.push(format!("{name}: emit-wasm failed:\n{}", String::from_utf8_lossy(&out.stderr)));
             continue;

@@ -510,7 +510,7 @@ fn ir_command(opts: &Opts, file: &SourceFile, checked: &tinyswift::sema::Checked
         .spawn(move || {
             let mut out = String::new();
             let mut stdin = std::io::stdin().lock();
-            let process = ir::interp::Process { args: run_args, stdin: Some(&mut stdin) };
+            let process = ir::interp::Process { args: run_args, stdin: Some(&mut stdin), files: true };
             let r = ir::interp::run_with(&m, &mut out, u64::MAX, process);
             (out, r)
         })

@@ -5,7 +5,9 @@ import { WASI } from "node:wasi";
 import process from "node:process";
 
 const [path, ...args] = process.argv.slice(2);
-const wasi = new WASI({ version: "preview1", args: [path, ...args], returnOnExit: true });
+// The working directory is the first preopened directory (fd 3), as with
+// `wasmtime run --dir .`.
+const wasi = new WASI({ version: "preview1", args: [path, ...args], preopens: { ".": "." }, returnOnExit: true });
 const module = await WebAssembly.compile(await readFile(path));
 const instance = await WebAssembly.instantiate(module, wasi.getImportObject());
 let code;

@@ -5,7 +5,8 @@
 // It may use the memory intrinsics `_tsLoad8/32/64`, `_tsStore8/32/64`,
 // `_tsWrite(address, count)`, `_tsDoubleBits`/`_tsFloatBits`/`_tsDoubleFromBits` and
 // `_tsMemorySize()`/`_tsMemoryGrow(pages)`, `_tsRead(address, count)`,
-// `_tsArgsSizes()`/`_tsArgsGet(address)`, but no global variables.
+// `_tsArgsSizes()`/`_tsArgsGet(address)`, `_tsFileOpen/Read/Write/Close/Remove`,
+// but no global variables.
 // Memory from 8192 to 32768 is its scratch space; the heap starts at 65536.
 //
 // Floating-point printing: Swift prints the shortest decimal digits that
@@ -1366,4 +1367,93 @@ func _tsReadLine(_ strip: Bool) -> (Bool, Int) {
         }
         return (true, s)
     }
+}
+
+// ---- files --------------------------------------------------------------------
+
+/// A copy of string `s` followed by a 0 byte, as the host wants a path;
+/// free it with `_tsFree(p, _tsStrCount(s) + 1)`.
+func _cPath(_ s: Int) -> Int {
+    let n = _tsStrCount(s)
+    let p = _tsAlloc(n + 1)
+    if n > 0 {
+        _copyBytes(p, s + 32, n)
+    }
+    _tsStore8(p + n, 0)
+    return p
+}
+
+/// Opens the file at path `s` for reading (mode 0) or writing: a handle,
+/// or -1.
+func _openPath(_ s: Int, _ mode: Int) -> Int {
+    let n = _tsStrCount(s)
+    let p = _cPath(s)
+    let h = _tsFileOpen(p, n, mode)
+    _tsFree(p, n + 1)
+    return h
+}
+
+/// The contents of the file at `path`, or false if it cannot be read.
+func _tsReadFile(_ path: Int) -> (Bool, Int) {
+    let h = _openPath(path, 0)
+    if h < 0 {
+        return (false, 0)
+    }
+    let size = 1024
+    let buf = _tsAlloc(size)
+    var s = 0
+    var ok = true
+    while true {
+        let got = _tsFileRead(h, buf, size)
+        if got < 0 {
+            ok = false
+            break
+        }
+        if got == 0 {
+            break
+        }
+        s = _tsStrAppendBytes(s, buf, got)
+    }
+    _tsFree(buf, size)
+    if _tsFileClose(h) != 0 {
+        ok = false
+    }
+    return (ok, s)
+}
+
+/// Replaces the file at `path` with string `s`: whether it worked.
+func _tsWriteFile(_ path: Int, _ s: Int) -> Bool {
+    let h = _openPath(path, 1)
+    if h < 0 {
+        return false
+    }
+    let n = _tsStrCount(s)
+    var done = 0
+    var ok = true
+    while done < n {
+        let wrote = _tsFileWrite(h, s + 32 + done, n - done)
+        if wrote <= 0 {
+            ok = false
+            break
+        }
+        done += wrote
+    }
+    return _tsFileClose(h) == 0 && ok
+}
+
+func _tsFileExists(_ path: Int) -> Bool {
+    let h = _openPath(path, 0)
+    if h < 0 {
+        return false
+    }
+    _ = _tsFileClose(h)
+    return true
+}
+
+func _tsRemoveFile(_ path: Int) -> Bool {
+    let n = _tsStrCount(path)
+    let p = _cPath(path)
+    let r = _tsFileRemove(p, n)
+    _tsFree(p, n + 1)
+    return r == 0
 }

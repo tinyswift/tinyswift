@@ -97,6 +97,20 @@ pub enum Op {
     /// another, each with a terminating 0. The memory must have room for
     /// 8 more bytes per argument, used as scratch space.
     ArgsGet(Value),
+    /// Files: a path (its address and byte count, followed by a 0 byte)
+    /// opened for reading (mode 0) or writing, created or truncated (1): a
+    /// handle, or -1. Relative paths are relative to the working directory.
+    FileOpen(Value, Value, Value),
+    /// Up to `len` bytes read from a handle into memory at an address: the
+    /// number read, 0 at the end, -1 on an error.
+    FileRead(Value, Value, Value),
+    /// `len` bytes at an address written to a handle: the number written,
+    /// or -1.
+    FileWrite(Value, Value, Value),
+    /// Closes a handle: 0, or -1 on an error.
+    FileClose(Value),
+    /// Deletes the file at a path (address and byte count): 0, or -1.
+    FileRemove(Value, Value),
 }
 
 impl Op {
@@ -133,8 +147,14 @@ impl Op {
             }
             Op::Binary(_, a, b) => vec![*a, *b],
             Op::Unary(_, a) | Op::Convert(a) | Op::Truncate(a) | Op::Print(a) | Op::Check(a, _) => vec![*a],
-            Op::StoreGlobal(_, a) | Op::Load(a, _) | Op::Bitcast(a) | Op::MemoryGrow(a) | Op::ArgsGet(a) => vec![*a],
-            Op::Store(a, b, _) | Op::WriteMem(a, b) | Op::ReadMem(a, b) => vec![*a, *b],
+            Op::StoreGlobal(_, a)
+            | Op::Load(a, _)
+            | Op::Bitcast(a)
+            | Op::MemoryGrow(a)
+            | Op::ArgsGet(a)
+            | Op::FileClose(a) => vec![*a],
+            Op::Store(a, b, _) | Op::WriteMem(a, b) | Op::ReadMem(a, b) | Op::FileRemove(a, b) => vec![*a, *b],
+            Op::FileOpen(a, b, c) | Op::FileRead(a, b, c) | Op::FileWrite(a, b, c) => vec![*a, *b, *c],
             Op::Call(_, args) => args.clone(),
             Op::CallIndirect(f, args) => std::iter::once(*f).chain(args.iter().copied()).collect(),
         }
@@ -150,12 +170,26 @@ impl Op {
             | Op::ArgsSizes
             | Op::StrConst(_)
             | Op::FuncAddr(_) => {}
-            Op::Binary(_, a, b) | Op::Store(a, b, _) | Op::WriteMem(a, b) | Op::ReadMem(a, b) => {
+            Op::Binary(_, a, b)
+            | Op::Store(a, b, _)
+            | Op::WriteMem(a, b)
+            | Op::ReadMem(a, b)
+            | Op::FileRemove(a, b) => {
                 f(*a);
                 f(*b);
             }
+            Op::FileOpen(a, b, c) | Op::FileRead(a, b, c) | Op::FileWrite(a, b, c) => {
+                f(*a);
+                f(*b);
+                f(*c);
+            }
             Op::Unary(_, a) | Op::Convert(a) | Op::Truncate(a) | Op::Print(a) | Op::Check(a, _) => f(*a),
-            Op::StoreGlobal(_, a) | Op::Load(a, _) | Op::Bitcast(a) | Op::MemoryGrow(a) | Op::ArgsGet(a) => f(*a),
+            Op::StoreGlobal(_, a)
+            | Op::Load(a, _)
+            | Op::Bitcast(a)
+            | Op::MemoryGrow(a)
+            | Op::ArgsGet(a)
+            | Op::FileClose(a) => f(*a),
             Op::Call(_, args) => args.iter().for_each(|a| f(*a)),
             Op::CallIndirect(c, args) => {
                 f(*c);
@@ -174,12 +208,26 @@ impl Op {
             | Op::ArgsSizes
             | Op::StrConst(_)
             | Op::FuncAddr(_) => {}
-            Op::Binary(_, a, b) | Op::Store(a, b, _) | Op::WriteMem(a, b) | Op::ReadMem(a, b) => {
+            Op::Binary(_, a, b)
+            | Op::Store(a, b, _)
+            | Op::WriteMem(a, b)
+            | Op::ReadMem(a, b)
+            | Op::FileRemove(a, b) => {
                 f(a);
                 f(b);
             }
+            Op::FileOpen(a, b, c) | Op::FileRead(a, b, c) | Op::FileWrite(a, b, c) => {
+                f(a);
+                f(b);
+                f(c);
+            }
             Op::Unary(_, a) | Op::Convert(a) | Op::Truncate(a) | Op::Print(a) | Op::Check(a, _) => f(a),
-            Op::StoreGlobal(_, a) | Op::Load(a, _) | Op::Bitcast(a) | Op::MemoryGrow(a) | Op::ArgsGet(a) => f(a),
+            Op::StoreGlobal(_, a)
+            | Op::Load(a, _)
+            | Op::Bitcast(a)
+            | Op::MemoryGrow(a)
+            | Op::ArgsGet(a)
+            | Op::FileClose(a) => f(a),
             Op::Call(_, args) => args.iter_mut().for_each(f),
             Op::CallIndirect(c, args) => {
                 f(c);
@@ -201,8 +249,14 @@ impl Op {
             }
             Op::Binary(_, a, b) => vec![a, b],
             Op::Unary(_, a) | Op::Convert(a) | Op::Truncate(a) | Op::Print(a) | Op::Check(a, _) => vec![a],
-            Op::StoreGlobal(_, a) | Op::Load(a, _) | Op::Bitcast(a) | Op::MemoryGrow(a) | Op::ArgsGet(a) => vec![a],
-            Op::Store(a, b, _) | Op::WriteMem(a, b) | Op::ReadMem(a, b) => vec![a, b],
+            Op::StoreGlobal(_, a)
+            | Op::Load(a, _)
+            | Op::Bitcast(a)
+            | Op::MemoryGrow(a)
+            | Op::ArgsGet(a)
+            | Op::FileClose(a) => vec![a],
+            Op::Store(a, b, _) | Op::WriteMem(a, b) | Op::ReadMem(a, b) | Op::FileRemove(a, b) => vec![a, b],
+            Op::FileOpen(a, b, c) | Op::FileRead(a, b, c) | Op::FileWrite(a, b, c) => vec![a, b, c],
             Op::Call(_, args) => args.iter_mut().collect(),
             Op::CallIndirect(f, args) => std::iter::once(f).chain(args.iter_mut()).collect(),
         }
@@ -414,6 +468,11 @@ impl fmt::Display for Op {
             Op::ReadMem(a, n) => write!(f, "read [{a}], {n}"),
             Op::ArgsSizes => write!(f, "args.sizes"),
             Op::ArgsGet(a) => write!(f, "args.get [{a}]"),
+            Op::FileOpen(p, n, m) => write!(f, "file.open [{p}], {n}, {m}"),
+            Op::FileRead(h, a, n) => write!(f, "file.read {h}, [{a}], {n}"),
+            Op::FileWrite(h, a, n) => write!(f, "file.write {h}, [{a}], {n}"),
+            Op::FileClose(h) => write!(f, "file.close {h}"),
+            Op::FileRemove(p, n) => write!(f, "file.remove [{p}], {n}"),
         }
     }
 }

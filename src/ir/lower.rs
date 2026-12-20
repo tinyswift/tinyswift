@@ -2863,6 +2863,12 @@ impl<'a> FnBuilder<'a> {
                 self.parse_number(Type::numeric_by_name(name).unwrap(), &args[0].value)
             }
             CallTarget::Builtin(name) if name == "Character" => self.character_from(&args[0].value),
+            CallTarget::Builtin(name) if name == "__tsReadFile" => {
+                let path = self.one(&args[0].value)?;
+                let r = self.emit_call("rt:_tsReadFile", vec![path], &[Type::Bool, Type::String]);
+                self.release(&[path]);
+                Ok(r)
+            }
             CallTarget::Builtin(name) if name == "__tsReadLine" => {
                 // `String?`: whether there is a line, and the line.
                 let strip = self.one(&args[0].value)?;
@@ -2924,6 +2930,15 @@ impl<'a> FnBuilder<'a> {
         };
         match name {
             "__tsArgCount" => return Ok(Some(self.emit_call("rt:_tsArgCount", vec![], &[Type::Int])[0])),
+            "__tsWriteFile" | "__tsFileExists" | "__tsRemoveFile" => {
+                let mut vals = Vec::new();
+                for a in args {
+                    vals.push(self.one(&a.value)?);
+                }
+                let r = self.emit_call(&format!("rt:_{}", &name[2..]), vals.clone(), &[Type::Bool])[0];
+                self.release(&vals);
+                return Ok(Some(r));
+            }
             "__tsArg" => {
                 let i = self.one(&args[0].value)?;
                 return Ok(Some(self.emit_call("rt:_tsArg", vec![i], &[Type::String])[0]));
@@ -3048,6 +3063,11 @@ impl<'a> FnBuilder<'a> {
             "_tsMemorySize" => Some(self.emit(Type::Int, Op::MemorySize)),
             "_tsRead" => Some(self.emit(Type::Int, Op::ReadMem(vals[0], vals[1]))),
             "_tsArgsSizes" => Some(self.emit(Type::Int, Op::ArgsSizes)),
+            "_tsFileOpen" => Some(self.emit(Type::Int, Op::FileOpen(vals[0], vals[1], vals[2]))),
+            "_tsFileRead" => Some(self.emit(Type::Int, Op::FileRead(vals[0], vals[1], vals[2]))),
+            "_tsFileWrite" => Some(self.emit(Type::Int, Op::FileWrite(vals[0], vals[1], vals[2]))),
+            "_tsFileClose" => Some(self.emit(Type::Int, Op::FileClose(vals[0]))),
+            "_tsFileRemove" => Some(self.emit(Type::Int, Op::FileRemove(vals[0], vals[1]))),
             "_tsArgsGet" => {
                 self.emit_void(Op::ArgsGet(vals[0]));
                 None

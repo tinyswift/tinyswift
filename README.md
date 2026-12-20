@@ -383,7 +383,9 @@ completion when it is created. The language has no suspension points yet
 (no sleeping, I/O or continuations), so this is always one of the
 schedules Swift allows; parallel executors come next.
 
-## Standard input and arguments
+## Standard library
+
+### Standard input and arguments
 
 `readLine()` and `CommandLine.arguments` work as in Swift, on every backend:
 native code, tinyIR, WebAssembly (WASI preview 1 and 0.2 components) and the
@@ -403,7 +405,25 @@ while let line = readLine() {
 print(total)
 ```
 
-These are the first part of the standard library written in Swift
+### Files
+
+With `import Foundation`, programs read and write files with the same calls
+as in Swift (the part of Foundation tinyswift provides so far):
+
+```swift
+import Foundation
+
+try "hello\n".write(toFile: "greeting.txt", atomically: true, encoding: .utf8)
+let text = try String(contentsOfFile: "greeting.txt", encoding: .utf8)
+print(FileManager.default.fileExists(atPath: "greeting.txt"))
+try FileManager.default.removeItem(atPath: "greeting.txt")
+```
+
+Under WASI, paths are relative to the first preopened directory
+(`wasmtime run --dir . prog.wasm`); WASI 0.2 components cannot use files
+yet. Programs that `tinyswift mcp` runs for an AI agent cannot touch files.
+
+These are the first parts of the standard library, written in Swift
 (`src/sema/stdlib.rs`); a program's own declaration of the same name takes
 precedence.
 

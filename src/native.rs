@@ -114,6 +114,12 @@ struct Funcs {
     strlen: FuncId,
     args_sizes: FuncId,
     args_get: FuncId,
+    fopen: FuncId,
+    fread: FuncId,
+    fwrite: FuncId,
+    fclose: FuncId,
+    remove: FuncId,
+    open_file: FuncId,
     mmap: FuncId,
     memcpy: FuncId,
     abort: FuncId,
@@ -190,6 +196,12 @@ impl<'m> Gen<'m> {
             strlen: decl("strlen", Linkage::Import, &[I64], &[I64])?,
             args_sizes: decl("ts_rt_args_sizes", Linkage::Local, &[], &[I64])?,
             args_get: decl("ts_rt_args_get", Linkage::Local, &[I64], &[])?,
+            fopen: decl("fopen", Linkage::Import, &[I64, I64], &[I64])?,
+            fread: decl("fread", Linkage::Import, &[I64, I64, I64, I64], &[I64])?,
+            fwrite: decl("fwrite", Linkage::Import, &[I64, I64, I64, I64], &[I64])?,
+            fclose: decl("fclose", Linkage::Import, &[I64], &[I32])?,
+            remove: decl("remove", Linkage::Import, &[I64], &[I32])?,
+            open_file: decl("ts_rt_open_file", Linkage::Local, &[I64, I64], &[I64])?,
             mmap: decl("mmap", Linkage::Import, &[I64, I64, I32, I32, I32, I64], &[I64])?,
             memcpy: decl("memcpy", Linkage::Import, &[I64, I64, I64], &[I64])?,
             abort: decl("abort", Linkage::Import, &[], &[])?,
@@ -544,7 +556,28 @@ impl<'m> Gen<'m> {
             drop(h);
             fb.finalize(cfg);
         }
-        self.define(self.funcs.args_get, "args_get")
+        self.define(self.funcs.args_get, "args_get")?;
+
+        // open_file(path, mode): fopen with "rb" (mode 0) or "wb"; -1 when
+        // it fails.
+        let (rb, wb) = (self.text("rb\0")?, self.text("wb\0")?);
+        self.ctx.func.signature = sig(&self.module, &[I64, I64], &[I64]);
+        {
+            let mut fb = FunctionBuilder::new(&mut self.ctx.func, &mut self.fctx);
+            let mut h = Helpers::new(&mut self.module, &mut fb, &self.funcs, self.buf, self.outpos);
+            let params = h.entry();
+            let (r, w) = (h.data_addr(rb), h.data_addr(wb));
+            let mode = h.fb.ins().select(params[1], w, r);
+            let f = h.call(h.funcs.fopen, &[params[0], mode])[0];
+            let null = h.fb.ins().icmp_imm_s(IntCC::Equal, f, 0);
+            let minus = h.fb.ins().iconst(I64, -1);
+            let r = h.fb.ins().select(null, minus, f);
+            h.fb.ins().return_(&[r]);
+            h.fb.seal_all_blocks();
+            drop(h);
+            fb.finalize(cfg);
+        }
+        self.define(self.funcs.open_file, "open_file")
     }
 
     /// `main`: reserve linear memory, copy the static data in, run the
@@ -1504,6 +1537,30 @@ impl FnGen<'_, '_, '_> {
                 let f = self.h.funcs.args_get;
                 self.h.call(f, &[p]);
                 None
+            }
+            Op::FileOpen(p, _, mode) => {
+                let p = self.addr(*p);
+                let mode = self.v(*mode);
+                let f = self.h.funcs.open_file;
+                Some(self.h.call(f, &[p, mode])[0])
+            }
+            Op::FileRead(h, a, n) | Op::FileWrite(h, a, n) => {
+                let (file, p, n) = (self.v(*h), self.addr(*a), self.v(*n));
+                let one = self.h.fb.ins().iconst(I64, 1);
+                let f = if matches!(inst.op, Op::FileRead(..)) { self.h.funcs.fread } else { self.h.funcs.fwrite };
+                Some(self.h.call(f, &[p, one, n, file])[0])
+            }
+            Op::FileClose(h) => {
+                let file = self.v(*h);
+                let f = self.h.funcs.fclose;
+                let r = self.h.call(f, &[file])[0];
+                Some(self.h.fb.ins().sextend(I64, r))
+            }
+            Op::FileRemove(p, _) => {
+                let p = self.addr(*p);
+                let f = self.h.funcs.remove;
+                let r = self.h.call(f, &[p])[0];
+                Some(self.h.fb.ins().sextend(I64, r))
             }
         };
         if let (Some(r), Some(v)) = (inst.result(), result) {
