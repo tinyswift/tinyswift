@@ -397,8 +397,9 @@ Status: ✅ done · 🚧 in progress · ⏳ planned
   and non-exhaustive catches that rethrow. Errors are `any Error`
   existentials passed back through an error slot checked after each call,
   in every backend; the type checker enforces `try` marking, handling and
-  typed-throws conversions. Still to come: `rethrows`, throwing
-  initializers, closures and protocol requirements.
+  typed-throws conversions, and throwing initializers of structs and
+  enums. Still to come: `rethrows`, throwing class initializers, closures
+  and protocol requirements.
 * ✅ Concurrency, step 1: `async` functions, `await`, `Task` (and
   `Task<T, Never>`), `async let` and actors, type-checked as in Swift
   (await marking, async contexts, actor isolation), with tasks run eagerly

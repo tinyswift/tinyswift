@@ -776,11 +776,12 @@ impl Parser {
                         return Err(Diagnostic::error(self.span(), "failable initializers are not supported yet"));
                     }
                     let params = self.params()?;
+                    let throws = self.throws_clause()?;
                     let body_block = self.func_body_block()?;
                     body.methods.push(FuncDecl {
                         is_override: false,
                         consuming: false,
-                        throws: None,
+                        throws,
                         extern_c: None,
                         is_async: false,
                         mutating: kind != Kind::Class,

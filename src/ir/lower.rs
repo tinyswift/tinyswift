@@ -599,7 +599,9 @@ fn lower_func<'a>(cx: &'a Ctx<'a>, f: &'a FuncDecl, body_only: bool) -> Result<F
     }
     let mut b = FnBuilder::new(cx, name, params, rets);
     if sig.throws.is_some() {
-        b.throws = Some(cx.leaves_at(sig.ret, f.name_span)?);
+        // An initializer's result is `self`, which the epilogue adds.
+        let ret = if f.kind == FuncKind::Init { Type::Void } else { sig.ret };
+        b.throws = Some(cx.leaves_at(ret, f.name_span)?);
     }
     let mut next = 0;
     let mut take = |b: &mut FnBuilder, name: &str, t: Type| {

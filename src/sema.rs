@@ -1505,8 +1505,12 @@ impl Checker {
                 Some(et)
             }
         };
-        if throws.is_some() && f.kind != FuncKind::Normal && f.kind != FuncKind::Static {
-            return Err(Diagnostic::error(f.name_span, "only functions and methods can throw yet"));
+        let class_init = f.kind == FuncKind::Init && owner.is_some_and(|(id, _)| self.struct_info(id).is_class);
+        if throws.is_some() && class_init {
+            return Err(Diagnostic::error(f.name_span, "initializers of classes cannot throw yet"));
+        }
+        if throws.is_some() && !matches!(f.kind, FuncKind::Normal | FuncKind::Static | FuncKind::Init) {
+            return Err(Diagnostic::error(f.name_span, "only functions, methods and initializers can throw yet"));
         }
         if f.extern_c.is_some() {
             if !f.generics.is_empty() || throws.is_some() {
