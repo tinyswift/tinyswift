@@ -4,7 +4,8 @@
 //
 // It may use the memory intrinsics `_tsLoad8/32/64`, `_tsStore8/32/64`,
 // `_tsWrite(address, count)`, `_tsDoubleBits`/`_tsFloatBits`/`_tsDoubleFromBits` and
-// `_tsMemorySize()`/`_tsMemoryGrow(pages)`, but no global variables.
+// `_tsMemorySize()`/`_tsMemoryGrow(pages)`, `_tsRead(address, count)`,
+// `_tsArgsSizes()`/`_tsArgsGet(address)`, but no global variables.
 // Memory from 8192 to 32768 is its scratch space; the heap starts at 65536.
 //
 // Floating-point printing: Swift prints the shortest decimal digits that
@@ -1266,4 +1267,103 @@ func _tsParseDouble(_ s: Int) -> (Bool, Double) {
         v = _bigToDouble(exp, sticky)
     }
     return (true, neg ? -v : v)
+}
+
+// ---- the process: arguments and standard input ------------------------------
+// State in scratch memory: the arguments' buffer at 13328 (0 until first
+// used) and their count at 13336; standard input's buffer at 13344, the
+// offset of its next unread byte at 13352 and the bytes in it at 13360.
+
+func _argsBuf() -> Int { 13328 }
+func _argsCount() -> Int { 13336 }
+func _inBuf() -> Int { 13344 }
+func _inPos() -> Int { 13352 }
+func _inLen() -> Int { 13360 }
+func _inSize() -> Int { 4096 }
+
+/// Memory for the runtime's own state: never freed, and not counted as a
+/// live block.
+func _allocState(_ size: Int) -> Int {
+    let p = _tsAlloc(size)
+    _tsStore64(_heapLive(), _tsLoad64(_heapLive()) &- 1)
+    return p
+}
+
+func _loadArgs() {
+    if _tsLoad64(_argsBuf()) != 0 {
+        return
+    }
+    let sizes = _tsArgsSizes()
+    let count = sizes >> 32
+    let buf = _allocState((sizes & 0xFFFF_FFFF) + 8 * count + 8)
+    _tsArgsGet(buf)
+    _tsStore64(_argsBuf(), UInt64(buf))
+    _tsStore64(_argsCount(), UInt64(count))
+}
+
+func _tsArgCount() -> Int {
+    _loadArgs()
+    return Int(_tsLoad64(_argsCount()))
+}
+
+/// Argument `i` as a string.
+func _tsArg(_ i: Int) -> Int {
+    _loadArgs()
+    var p = Int(_tsLoad64(_argsBuf()))
+    var k = 0
+    while k < i {
+        while _tsLoad8(p) != 0 {
+            p += 1
+        }
+        p += 1
+        k += 1
+    }
+    var n = 0
+    while _tsLoad8(p + n) != 0 {
+        n += 1
+    }
+    return _tsStrAppendBytes(0, p, n)
+}
+
+/// The next line of standard input as a string, without its line break
+/// ("\n" or "\r\n") when `strip`; false at the end of the input.
+func _tsReadLine(_ strip: Bool) -> (Bool, Int) {
+    var buf = Int(_tsLoad64(_inBuf()))
+    if buf == 0 {
+        buf = _allocState(_inSize())
+        _tsStore64(_inBuf(), UInt64(buf))
+    }
+    var s = 0
+    var any = false
+    while true {
+        var pos = Int(_tsLoad64(_inPos()))
+        var len = Int(_tsLoad64(_inLen()))
+        if pos == len {
+            len = _tsRead(buf, _inSize())
+            pos = 0
+            _tsStore64(_inPos(), 0)
+            _tsStore64(_inLen(), UInt64(len))
+            if len == 0 {
+                return (any, s)
+            }
+        }
+        any = true
+        var end = pos
+        while end < len && _tsLoad8(buf + end) != 10 {
+            end += 1
+        }
+        if end == len {
+            s = _tsStrAppendBytes(s, buf + pos, end - pos)
+            _tsStore64(_inPos(), UInt64(len))
+            continue
+        }
+        // The line ends here.
+        s = _tsStrAppendBytes(s, buf + pos, strip ? end - pos : end - pos + 1)
+        _tsStore64(_inPos(), UInt64(end + 1))
+        let n = _tsStrCount(s)
+        if strip && n > 0 && _tsLoad8(s + 32 + n - 1) == 13 {
+            _tsStore64(s + 16, UInt64(n - 1))
+        }
+        return (true, s)
+    }
 }

@@ -38,20 +38,24 @@ const DATA_START: u32 = 32768;
 
 const FD_WRITE: u32 = 0;
 const PROC_EXIT: u32 = 1;
-const RT_FLUSH: u32 = 2;
-const RT_WRITE: u32 = 3;
-const RT_WRITE_BYTE: u32 = 4;
-const RT_PRINT_U64: u32 = 5;
-const RT_PRINT_I64: u32 = 6;
-const RT_PRINT_BOOL: u32 = 7;
-const RT_TRAP: u32 = 8;
-const RT_WRAP: u32 = 9;
-const RT_SHL: u32 = 10;
-const RT_SHR: u32 = 11;
-const RT_MUL_S64: u32 = 12;
-const RT_MUL_U64: u32 = 13;
-const RT_START: u32 = 14;
-const FIRST_USER: u32 = 15;
+// Imported only when called.
+const FD_READ: u32 = 2;
+const ARGS_SIZES_GET: u32 = 3;
+const ARGS_GET: u32 = 4;
+const RT_FLUSH: u32 = 5;
+const RT_WRITE: u32 = 6;
+const RT_WRITE_BYTE: u32 = 7;
+const RT_PRINT_U64: u32 = 8;
+const RT_PRINT_I64: u32 = 9;
+const RT_PRINT_BOOL: u32 = 10;
+const RT_TRAP: u32 = 11;
+const RT_WRAP: u32 = 12;
+const RT_SHL: u32 = 13;
+const RT_SHR: u32 = 14;
+const RT_MUL_S64: u32 = 15;
+const RT_MUL_U64: u32 = 16;
+const RT_START: u32 = 17;
+const FIRST_USER: u32 = 18;
 
 /// The global holding the number of buffered stdout bytes; user globals
 /// follow it.
@@ -285,7 +289,13 @@ pub fn compile(m: &ir::Module) -> Result<Vec<u8>, String> {
 /// `wasi:cli/run`) that runs under component hosts such as wasmtime, jco
 /// and wasmCloud.
 pub fn compile_component(m: &ir::Module) -> Result<Vec<u8>, String> {
-    Ok(component::wrap(&core_module(m, true)?.encode(), ir::interp::INITIAL_PAGES as u32))
+    let io = m
+        .funcs
+        .iter()
+        .flat_map(|f| &f.blocks)
+        .flat_map(|b| &b.insts)
+        .any(|i| matches!(i.op, Op::ReadMem(..) | Op::ArgsSizes | Op::ArgsGet(_)));
+    Ok(component::wrap(&core_module(m, true)?.encode(), ir::interp::INITIAL_PAGES as u32, io))
 }
 
 fn core_module(m: &ir::Module, component: bool) -> Result<encode::Module, String> {
@@ -315,6 +325,24 @@ fn core_module(m: &ir::Module, component: bool) -> Result<encode::Module, String
                 name: "proc_exit".into(),
                 params: vec![ValType::I32],
                 results: vec![],
+            },
+            Import {
+                module: "wasi_snapshot_preview1".into(),
+                name: "fd_read".into(),
+                params: vec![ValType::I32; 4],
+                results: vec![ValType::I32],
+            },
+            Import {
+                module: "wasi_snapshot_preview1".into(),
+                name: "args_sizes_get".into(),
+                params: vec![ValType::I32; 2],
+                results: vec![ValType::I32],
+            },
+            Import {
+                module: "wasi_snapshot_preview1".into(),
+                name: "args_get".into(),
+                params: vec![ValType::I32; 2],
+                results: vec![ValType::I32],
             },
         ],
         funcs: runtime(&mut data, main, component),
@@ -823,6 +851,30 @@ impl<'a> FnGen<'a> {
             Op::WriteMem(a, n) => {
                 self.get(*a).op(op::I32_WRAP_I64);
                 self.get(*n).op(op::I32_WRAP_I64).call(RT_WRITE);
+            }
+            Op::ReadMem(a, n) => {
+                // Output so far comes first (such as a prompt).
+                self.code.call(RT_FLUSH);
+                self.code.i32(IOVEC);
+                self.get(*a).op(op::I32_WRAP_I64).mem(op::I32_STORE, 2, 0);
+                self.code.i32(IOVEC);
+                self.get(*n).op(op::I32_WRAP_I64).mem(op::I32_STORE, 2, 4);
+                self.code.i32(NWRITTEN).i32(0).mem(op::I32_STORE, 2, 0);
+                self.code.i32(0).i32(IOVEC).i32(1).i32(NWRITTEN).call(FD_READ).op(op::DROP);
+                self.code.i32(NWRITTEN).mem(op::I32_LOAD, 2, 0).op(op::I64_EXTEND_I32_U);
+            }
+            Op::ArgsSizes => {
+                self.code.i32(IOVEC).i32(0).mem(op::I32_STORE, 2, 0);
+                self.code.i32(NWRITTEN).i32(0).mem(op::I32_STORE, 2, 0);
+                self.code.i32(IOVEC).i32(NWRITTEN).call(ARGS_SIZES_GET).op(op::DROP);
+                self.code.i32(IOVEC).mem(op::I32_LOAD, 2, 0).op(op::I64_EXTEND_I32_U).i64(32).op(op::I64_SHL);
+                self.code.i32(NWRITTEN).mem(op::I32_LOAD, 2, 0).op(op::I64_EXTEND_I32_U).op(op::I64_OR);
+            }
+            Op::ArgsGet(a) => {
+                // The argument pointers go after the strings.
+                self.code.i32(IOVEC).i32(NWRITTEN).call(ARGS_SIZES_GET).op(op::DROP);
+                self.get(*a).op(op::I32_WRAP_I64).i32(NWRITTEN).mem(op::I32_LOAD, 2, 0).op(op::I32_ADD);
+                self.get(*a).op(op::I32_WRAP_I64).call(ARGS_GET).op(op::DROP);
             }
         }
         if let Some(r) = inst.result() {

@@ -24,7 +24,11 @@ for spec in "aarch64-unknown-linux-gnu aarch64-linux-gnu-gcc qemu-aarch64" \
             echo "FAIL $1 $n: build"; cat "$tmp/err"; fail=1; continue
         fi
         code=0
-        "$3" "$tmp/$n" >"$tmp/out" 2>"$tmp/err" || code=$?
+        # `name.in` is the program's standard input, `// args:` its arguments.
+        input=tests/run/$n.in
+        [ -f "$input" ] || input=/dev/null
+        # shellcheck disable=SC2046
+        "$3" "$tmp/$n" $(sed -n 's|^// args: ||p' "$f") <"$input" >"$tmp/out" 2>"$tmp/err" || code=$?
         msg=$(sed -n 's|.*// expect-trap: ||p' "$f")
         if [ -n "$msg" ]; then
             if [ $code = 0 ] || ! grep -qF "$msg" "$tmp/err"; then

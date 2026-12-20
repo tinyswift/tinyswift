@@ -46,6 +46,19 @@ fn flags(src: &str) -> Vec<&str> {
     directive(src, "// flags:").map(|f| f.split_whitespace().collect()).unwrap_or_default()
 }
 
+/// The program's arguments (after its name), from a `// args: ...` line.
+fn program_args(src: &str) -> Vec<&str> {
+    directive(src, "// args:").map(|f| f.split_whitespace().collect()).unwrap_or_default()
+}
+
+/// The program's standard input: `name.in` next to the test, or nothing.
+fn program_stdin(file: &Path) -> std::process::Stdio {
+    match std::fs::File::open(file.with_extension("in")) {
+        Ok(f) => f.into(),
+        Err(_) => std::process::Stdio::null(),
+    }
+}
+
 #[test]
 fn run_tests() {
     run_suite(&[], false);
@@ -111,7 +124,16 @@ fn run_suite(extra: &[&str], ir_only: bool) {
             continue;
         }
         let expected = std::fs::read_to_string(file.with_extension("out")).unwrap_or_default();
-        let out = Command::new(bin()).arg("run").args(extra).args(flags(&src)).arg(&file).output().unwrap();
+        let out = Command::new(bin())
+            .arg("run")
+            .args(extra)
+            .args(flags(&src))
+            .arg(&file)
+            .arg("--")
+            .args(program_args(&src))
+            .stdin(program_stdin(&file))
+            .output()
+            .unwrap();
         let stdout = String::from_utf8_lossy(&out.stdout);
         let stderr = String::from_utf8_lossy(&out.stderr);
         let name = file.file_name().unwrap().to_string_lossy();
@@ -144,7 +166,15 @@ fn ir_tests() {
             continue;
         }
         let expected = std::fs::read_to_string(file.with_extension("out")).unwrap_or_default();
-        let out = Command::new(bin()).arg("run-ir").arg(&file).env("TINYSWIFT_DEBUG_ARC", "1").output().unwrap();
+        let out = Command::new(bin())
+            .arg("run-ir")
+            .arg(&file)
+            .arg("--")
+            .args(program_args(&src))
+            .stdin(program_stdin(&file))
+            .env("TINYSWIFT_DEBUG_ARC", "1")
+            .output()
+            .unwrap();
         let name = file.file_name().unwrap().to_string_lossy();
         if out.status.code() == Some(3) {
             // Every run test must stay inside what tinyIR covers.
@@ -204,7 +234,8 @@ fn c_live_objects(file: &Path) -> Option<u64> {
         .unwrap()
         .success();
     assert!(ok, "cc failed for {}", file.display());
-    let out = Command::new(&exe).output().unwrap();
+    let src = std::fs::read_to_string(file).unwrap();
+    let out = Command::new(&exe).args(program_args(&src)).stdin(program_stdin(file)).output().unwrap();
     live_objects(&String::from_utf8_lossy(&out.stderr))
 }
 
@@ -223,8 +254,8 @@ fn wasm_tests() {
         return;
     }
     let runner = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/support/wasi_run.mjs");
-    wasm_suite("wasm", &[], Some(134), |wasm| {
-        Command::new("node").arg("--no-warnings").arg(&runner).arg(wasm).output().unwrap()
+    wasm_suite("wasm", &[], Some(134), |wasm, args, stdin| {
+        Command::new("node").arg("--no-warnings").arg(&runner).arg(wasm).args(args).stdin(stdin).output().unwrap()
     });
 }
 
@@ -242,14 +273,19 @@ fn component_tests() {
         eprintln!("skipping component tests: wasmtime not found");
         return;
     }
-    wasm_suite("component", &["--component"], Some(1), |wasm| {
-        Command::new("wasmtime").arg("run").arg(wasm).output().unwrap()
+    wasm_suite("component", &["--component"], Some(1), |wasm, args, stdin| {
+        Command::new("wasmtime").arg("run").arg(wasm).args(args).stdin(stdin).output().unwrap()
     });
 }
 
 /// Compiles every run test with `emit-wasm <flags>` and runs it with `run`;
 /// a trap must exit with `trap_status`.
-fn wasm_suite(tag: &str, extra: &[&str], trap_status: Option<i32>, run: impl Fn(&Path) -> std::process::Output) {
+fn wasm_suite(
+    tag: &str,
+    extra: &[&str],
+    trap_status: Option<i32>,
+    run: impl Fn(&Path, &[&str], std::process::Stdio) -> std::process::Output,
+) {
     let dir = std::env::temp_dir().join(format!("tinyswift-{tag}-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let mut failures = Vec::new();
@@ -266,7 +302,7 @@ fn wasm_suite(tag: &str, extra: &[&str], trap_status: Option<i32>, run: impl Fn(
             continue;
         }
         let expected = std::fs::read_to_string(file.with_extension("out")).unwrap_or_default();
-        let out = run(&wasm);
+        let out = run(&wasm, &program_args(&src), program_stdin(&file));
         let stdout = String::from_utf8_lossy(&out.stdout);
         let stderr = String::from_utf8_lossy(&out.stderr);
         match directive(&src, "// expect-trap:") {

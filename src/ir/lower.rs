@@ -2861,6 +2861,11 @@ impl<'a> FnBuilder<'a> {
                 self.parse_number(Type::numeric_by_name(name).unwrap(), &args[0].value)
             }
             CallTarget::Builtin(name) if name == "Character" => self.character_from(&args[0].value),
+            CallTarget::Builtin(name) if name == "__tsReadLine" => {
+                // `String?`: whether there is a line, and the line.
+                let strip = self.one(&args[0].value)?;
+                Ok(self.emit_call("rt:_tsReadLine", vec![strip], &[Type::Bool, Type::String]))
+            }
             CallTarget::Builtin(name) => self.builtin(e, name, args).map(|v| v.into_iter().collect()),
             _ => Err(unsupported(e.span, "this kind of call")),
         }
@@ -2916,6 +2921,11 @@ impl<'a> FnBuilder<'a> {
             }
         };
         match name {
+            "__tsArgCount" => return Ok(Some(self.emit_call("rt:_tsArgCount", vec![], &[Type::Int])[0])),
+            "__tsArg" => {
+                let i = self.one(&args[0].value)?;
+                return Ok(Some(self.emit_call("rt:_tsArg", vec![i], &[Type::String])[0]));
+            }
             "precondition" => {
                 let c = self.one(&args[0].value)?;
                 let msg = message(1)?;
@@ -3034,6 +3044,12 @@ impl<'a> FnBuilder<'a> {
             }
             "_tsDoubleBits" | "_tsFloatBits" | "_tsDoubleFromBits" => Some(self.emit(e.ty, Op::Bitcast(vals[0]))),
             "_tsMemorySize" => Some(self.emit(Type::Int, Op::MemorySize)),
+            "_tsRead" => Some(self.emit(Type::Int, Op::ReadMem(vals[0], vals[1]))),
+            "_tsArgsSizes" => Some(self.emit(Type::Int, Op::ArgsSizes)),
+            "_tsArgsGet" => {
+                self.emit_void(Op::ArgsGet(vals[0]));
+                None
+            }
             "_tsMemoryGrow" => Some(self.emit(Type::Int, Op::MemoryGrow(vals[0]))),
             _ => return Ok(None),
         }))

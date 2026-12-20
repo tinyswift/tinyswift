@@ -14,6 +14,10 @@ pub fn check(checked: &Checked) -> Result<()> {
     let w = Walker { checked };
     for item in &checked.program.items {
         match item {
+            // The library allocates (arguments, lines read), which traps at
+            // run time in this mode; a program that does not use it is fine.
+            Item::Func(f) if crate::sema::stdlib::is_library(f.name_span) => {}
+            Item::Enum(e) if crate::sema::stdlib::is_library(e.name_span) => {}
             Item::Func(f) => w.func(f)?,
             Item::Struct(s) => {
                 for f in &s.fields {

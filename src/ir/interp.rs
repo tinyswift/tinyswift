@@ -29,9 +29,22 @@ pub fn run(m: &Module, out: &mut String) -> Result<u64, Trap> {
 /// Like `run`, but traps after executing `steps` basic blocks (for running
 /// untrusted programs, such as from an AI agent, without hanging).
 pub fn run_limited(m: &Module, out: &mut String, steps: u64) -> Result<u64, Trap> {
+    run_with(m, out, steps, Process { args: vec!["main".into()], stdin: None })
+}
+
+/// What a program sees of its process: its command-line arguments (the
+/// first is the program's path) and its standard input (empty if `None`).
+pub struct Process<'a> {
+    pub args: Vec<String>,
+    pub stdin: Option<&'a mut dyn std::io::Read>,
+}
+
+/// Like `run_limited`, with arguments and standard input.
+pub fn run_with<'a>(m: &'a Module, out: &'a mut String, steps: u64, process: Process<'a>) -> Result<u64, Trap> {
     let mut it = Interp {
         m,
         out,
+        process,
         fuel: steps,
         globals: HashMap::new(),
         types: HashMap::new(),
@@ -96,6 +109,7 @@ fn zero(t: Type) -> Val {
 struct Interp<'a> {
     m: &'a Module,
     out: &'a mut String,
+    process: Process<'a>,
     globals: HashMap<String, Val>,
     /// The type of every value, per function.
     types: HashMap<String, Vec<Type>>,
@@ -489,6 +503,28 @@ impl Interp<'_> {
                     Op::WriteMem(a, n) => {
                         let (at, n) = (int(get(a)) as usize, int(get(n)) as usize);
                         self.out.push_str(&String::from_utf8_lossy(&self.memory[at..at + n]));
+                        Val::Void
+                    }
+                    Op::ReadMem(a, n) => {
+                        let (at, n) = (int(get(a)) as usize, int(get(n)) as usize);
+                        let got = match &mut self.process.stdin {
+                            Some(r) => r.read(&mut self.memory[at..at + n]).unwrap_or(0),
+                            None => 0,
+                        };
+                        Val::Int(got as i128)
+                    }
+                    Op::ArgsSizes => {
+                        let args = &self.process.args;
+                        let bytes: usize = args.iter().map(|a| a.len() + 1).sum();
+                        Val::Int((args.len() as i128) << 32 | bytes as i128)
+                    }
+                    Op::ArgsGet(a) => {
+                        let mut at = int(get(a)) as usize;
+                        for arg in &self.process.args {
+                            self.memory[at..at + arg.len()].copy_from_slice(arg.as_bytes());
+                            self.memory[at + arg.len()] = 0;
+                            at += arg.len() + 1;
+                        }
                         Val::Void
                     }
                     Op::Check(c, msg) => {

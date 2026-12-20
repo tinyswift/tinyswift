@@ -444,7 +444,7 @@ pub fn generate(checked: &Checked, module: &str) -> String {
         g.out.push_str("}\n\n");
     }
 
-    g.out.push_str("int main(void) {\n");
+    g.out.push_str("int main(int argc, char **argv) {\n    ts_argc = argc;\n    ts_argv = argv;\n");
     g.indent = 1;
     g.push_scope(ScopeKind::Function);
     let main_mark = g.scopes[0].mark.clone();
@@ -3594,6 +3594,19 @@ impl<'a> Gen<'a> {
                 ));
                 v
             }
+            "__tsArgCount" => "(int64_t)ts_argc".into(),
+            "__tsArg" => {
+                let v = self.autorelease_e(Type::String, &format!("ts_arg({})", vals[0]));
+                self.hoist(Type::String, v)
+            }
+            "__tsReadLine" => {
+                let (line, ok) = (self.fresh(), self.fresh());
+                self.line(&format!("ts_str {line} = NULL;"));
+                self.line(&format!("bool {ok} = ts_read_line({}, &{line});", vals[0]));
+                let v = format!("(({}){{ .has = {ok}, .val = {line} }})", c_type(e.ty));
+                let v = self.autorelease_e(e.ty, &v);
+                self.hoist(e.ty, v)
+            }
             "String" if args.len() == 2 => {
                 let v = self.autorelease_e(Type::String, &format!("ts_str_repeat({}, {})", vals[0], vals[1]));
                 self.hoist(Type::String, v)
@@ -4263,6 +4276,40 @@ static ts_str ts_sb_finish(ts_sb *b) {
     b->buf = NULL;
     b->len = b->cap = 0;
     return s;
+}
+
+/* ---- the process ------------------------------------------------------ */
+
+static int ts_argc;
+static char **ts_argv;
+
+static ts_str ts_arg(int64_t i) { return ts_str_new(ts_argv[i], (int64_t)strlen(ts_argv[i])); }
+
+/* The next line of standard input, without "\n" or "\r\n" when `strip`;
+   false at the end of the input. */
+static bool ts_read_line(bool strip, ts_str *out) {
+    fflush(stdout);
+    ts_sb b = { 0 };
+    int c;
+    bool any = false;
+    while ((c = getchar()) != EOF) {
+        char ch = (char)c;
+        any = true;
+        if (c == '\n' && strip) break;
+        ts_sb_put(&b, &ch, 1);
+        if (c == '\n') break;
+    }
+    if (!any) return false;
+    if (strip && c == '\n' && b.len > 0 && b.buf[b.len - 1] == '\r') b.len--;
+    if (b.len == 0) {
+        /* The empty string is static, as in tinyIR. */
+        static ts_string empty = { { -1, NULL }, 0, "" };
+        free(b.buf);
+        *out = &empty;
+        return true;
+    }
+    *out = ts_sb_finish(&b);
+    return true;
 }
 
 /* ---- output ----------------------------------------------------------- */

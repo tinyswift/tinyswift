@@ -110,6 +110,10 @@ fn err(e: impl std::fmt::Display) -> String {
 /// Imported C library functions and the runtime helpers defined here.
 struct Funcs {
     write: FuncId,
+    read: FuncId,
+    strlen: FuncId,
+    args_sizes: FuncId,
+    args_get: FuncId,
     mmap: FuncId,
     memcpy: FuncId,
     abort: FuncId,
@@ -135,6 +139,8 @@ struct Gen<'m> {
     pages: DataId,
     buf: DataId,
     outpos: DataId,
+    /// `argc` and `argv`, as `main` received them.
+    args: DataId,
     globals: DataId,
     global_index: HashMap<&'m str, (u32, Type)>,
     /// Read-only byte strings (messages and printed text).
@@ -180,6 +186,10 @@ impl<'m> Gen<'m> {
         };
         let funcs = Funcs {
             write: decl("write", Linkage::Import, &[I32, I64, I64], &[I64])?,
+            read: decl("read", Linkage::Import, &[I32, I64, I64], &[I64])?,
+            strlen: decl("strlen", Linkage::Import, &[I64], &[I64])?,
+            args_sizes: decl("ts_rt_args_sizes", Linkage::Local, &[], &[I64])?,
+            args_get: decl("ts_rt_args_get", Linkage::Local, &[I64], &[])?,
             mmap: decl("mmap", Linkage::Import, &[I64, I64, I32, I32, I32, I64], &[I64])?,
             memcpy: decl("memcpy", Linkage::Import, &[I64, I64, I64], &[I64])?,
             abort: decl("abort", Linkage::Import, &[], &[])?,
@@ -213,6 +223,7 @@ impl<'m> Gen<'m> {
         let pages = zeroed("ts_pages", 8)?;
         let buf = zeroed("ts_out_buf", OUT_BUF_SIZE as usize)?;
         let outpos = zeroed("ts_out_pos", 8)?;
+        let args = zeroed("ts_args", 16)?;
         let globals = zeroed("ts_globals", 8 * m.globals.len())?;
         let global_index = m.globals.iter().enumerate().map(|(i, (g, t))| (g.as_str(), (8 * i as u32, *t))).collect();
         let (blob, strings) = ir::rt::string_objects(m);
@@ -226,6 +237,7 @@ impl<'m> Gen<'m> {
             pages,
             buf,
             outpos,
+            args,
             globals,
             global_index,
             texts: HashMap::new(),
@@ -458,7 +470,81 @@ impl<'m> Gen<'m> {
             drop(h);
             fb.finalize(cfg);
         }
-        self.define(self.funcs.trap, "trap")
+        self.define(self.funcs.trap, "trap")?;
+
+        // args_sizes(): the argument count << 32 | the bytes they take
+        // with their terminating zeros.
+        self.ctx.func.signature = sig(&self.module, &[], &[I64]);
+        {
+            let mut fb = FunctionBuilder::new(&mut self.ctx.func, &mut self.fctx);
+            let mut h = Helpers::new(&mut self.module, &mut fb, &self.funcs, self.buf, self.outpos);
+            h.entry();
+            let at = h.data_addr(self.args);
+            let argc = h.fb.ins().load(I64, MemFlagsData::trusted(), at, 0);
+            let argv = h.fb.ins().load(I64, MemFlagsData::trusted(), at, 8);
+            let (lp, body, done) = (h.fb.create_block(), h.fb.create_block(), h.fb.create_block());
+            h.fb.append_block_param(lp, I64);
+            h.fb.append_block_param(lp, I64);
+            let zero = h.fb.ins().iconst(I64, 0);
+            h.fb.ins().jump(lp, &[BlockArg::Value(zero), BlockArg::Value(zero)]);
+            h.fb.switch_to_block(lp);
+            let (i, total) = (h.fb.block_params(lp)[0], h.fb.block_params(lp)[1]);
+            let more = h.fb.ins().icmp(IntCC::SignedLessThan, i, argc);
+            h.fb.ins().brif(more, body, &[], done, &[]);
+            h.fb.switch_to_block(body);
+            let slot = h.fb.ins().ishl_imm_u(i, 3);
+            let slot = h.fb.ins().iadd(argv, slot);
+            let arg = h.fb.ins().load(I64, MemFlagsData::trusted(), slot, 0);
+            let n = h.call(h.funcs.strlen, &[arg])[0];
+            let more_bytes = h.fb.ins().iadd(total, n);
+            let more_bytes = h.fb.ins().iadd_imm_s(more_bytes, 1);
+            let next = h.fb.ins().iadd_imm_s(i, 1);
+            h.fb.ins().jump(lp, &[BlockArg::Value(next), BlockArg::Value(more_bytes)]);
+            h.fb.switch_to_block(done);
+            let hi = h.fb.ins().ishl_imm_u(argc, 32);
+            let r = h.fb.ins().bor(hi, total);
+            h.fb.ins().return_(&[r]);
+            h.fb.seal_all_blocks();
+            drop(h);
+            fb.finalize(cfg);
+        }
+        self.define(self.funcs.args_sizes, "args_sizes")?;
+
+        // args_get(dst): the arguments copied to `dst`, each with its zero.
+        self.ctx.func.signature = sig(&self.module, &[I64], &[]);
+        {
+            let mut fb = FunctionBuilder::new(&mut self.ctx.func, &mut self.fctx);
+            let mut h = Helpers::new(&mut self.module, &mut fb, &self.funcs, self.buf, self.outpos);
+            let params = h.entry();
+            let at = h.data_addr(self.args);
+            let argc = h.fb.ins().load(I64, MemFlagsData::trusted(), at, 0);
+            let argv = h.fb.ins().load(I64, MemFlagsData::trusted(), at, 8);
+            let (lp, body, done) = (h.fb.create_block(), h.fb.create_block(), h.fb.create_block());
+            h.fb.append_block_param(lp, I64);
+            h.fb.append_block_param(lp, I64);
+            let zero = h.fb.ins().iconst(I64, 0);
+            h.fb.ins().jump(lp, &[BlockArg::Value(zero), BlockArg::Value(params[0])]);
+            h.fb.switch_to_block(lp);
+            let (i, dst) = (h.fb.block_params(lp)[0], h.fb.block_params(lp)[1]);
+            let more = h.fb.ins().icmp(IntCC::SignedLessThan, i, argc);
+            h.fb.ins().brif(more, body, &[], done, &[]);
+            h.fb.switch_to_block(body);
+            let slot = h.fb.ins().ishl_imm_u(i, 3);
+            let slot = h.fb.ins().iadd(argv, slot);
+            let arg = h.fb.ins().load(I64, MemFlagsData::trusted(), slot, 0);
+            let n = h.call(h.funcs.strlen, &[arg])[0];
+            let n = h.fb.ins().iadd_imm_s(n, 1);
+            h.call(h.funcs.memcpy, &[dst, arg, n]);
+            let dst = h.fb.ins().iadd(dst, n);
+            let next = h.fb.ins().iadd_imm_s(i, 1);
+            h.fb.ins().jump(lp, &[BlockArg::Value(next), BlockArg::Value(dst)]);
+            h.fb.switch_to_block(done);
+            h.fb.ins().return_(&[]);
+            h.fb.seal_all_blocks();
+            drop(h);
+            fb.finalize(cfg);
+        }
+        self.define(self.funcs.args_get, "args_get")
     }
 
     /// `main`: reserve linear memory, copy the static data in, run the
@@ -480,7 +566,7 @@ impl<'m> Gen<'m> {
         {
             let mut fb = FunctionBuilder::new(&mut self.ctx.func, &mut self.fctx);
             let mut h = Helpers::new(&mut self.module, &mut fb, &self.funcs, self.buf, self.outpos);
-            h.entry();
+            let params = h.entry();
             // PROT_READ | PROT_WRITE; MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE.
             let flags = self.os.map_flags();
             let args = [
@@ -492,6 +578,10 @@ impl<'m> Gen<'m> {
                 h.fb.ins().iconst(I64, 0),
             ];
             let base = h.call(h.funcs.mmap, &args)[0];
+            let argc = h.fb.ins().sextend(I64, params[0]);
+            let at = h.data_addr(self.args);
+            h.fb.ins().store(MemFlagsData::trusted(), argc, at, 0);
+            h.fb.ins().store(MemFlagsData::trusted(), params[1], at, 8);
             h.store_data(self.base, base);
             let pages = h.fb.ins().iconst(I64, ir::interp::INITIAL_PAGES as i64);
             h.store_data(self.pages, pages);
@@ -1390,6 +1480,29 @@ impl FnGen<'_, '_, '_> {
                 let n = self.v(*n);
                 let f = self.h.funcs.out;
                 self.h.call(f, &[p, n]);
+                None
+            }
+            Op::ReadMem(a, n) => {
+                // Output so far comes first (such as a prompt).
+                let f = self.h.funcs.flush;
+                self.h.call(f, &[]);
+                let p = self.addr(*a);
+                let n = self.v(*n);
+                let fd = self.h.fb.ins().iconst(I32, 0);
+                let f = self.h.funcs.read;
+                let got = self.h.call(f, &[fd, p, n])[0];
+                // An error reads as the end of the input.
+                let zero = self.h.fb.ins().iconst(I64, 0);
+                Some(self.h.fb.ins().smax(got, zero))
+            }
+            Op::ArgsSizes => {
+                let f = self.h.funcs.args_sizes;
+                Some(self.h.call(f, &[])[0])
+            }
+            Op::ArgsGet(a) => {
+                let p = self.addr(*a);
+                let f = self.h.funcs.args_get;
+                self.h.call(f, &[p]);
                 None
             }
         };

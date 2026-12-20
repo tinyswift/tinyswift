@@ -442,6 +442,10 @@ Status: ✅ done · 🚧 in progress · ⏳ planned
 
 * LLVM backend for optimized release builds.
 * Standard library: files, networking (HTTP client/server), JSON, time.
+  * ✅ Standard input and arguments: `readLine()`, `CommandLine.arguments`
+    on every backend (tinyIR intrinsics `read`, `args.sizes`, `args.get`;
+    WASI `fd_read`/`args_get`, adapted to `wasi:cli/stdin` and
+    `wasi:cli/environment` in components).
 * Embedded HAL examples for RP2040, ESP32-C6 and STM32 boards.
 * Differential testing against `swiftc`.
 * ✅ Continuous fuzzing of the front end: `tests/fuzz.rs` mutates every test

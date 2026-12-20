@@ -9,11 +9,16 @@ for f in tests/run/*.swift; do
     expected="${f%.swift}.out"
     # `// swift-flags: ...` adds swiftc options (such as experimental features).
     flags=$(sed -n 's|^// swift-flags: ||p' "$f")
+    # `name.in` is the program's standard input, `// args:` its arguments.
+    args=$(sed -n 's|^// args: ||p' "$f")
+    input="${f%.swift}.in"
+    [ -f "$input" ] || input=/dev/null
     if [ -n "$flags" ]; then
         # shellcheck disable=SC2086
-        run() { swiftc $flags -o /tmp/swift-compat-exe "$f" 2>/tmp/swift-stderr && /tmp/swift-compat-exe; }
+        run() { swiftc $flags -o /tmp/swift-compat-exe "$f" 2>/tmp/swift-stderr && /tmp/swift-compat-exe $args <"$input"; }
     else
-        run() { swift "$f"; }
+        # shellcheck disable=SC2086
+        run() { swift "$f" $args <"$input"; }
     fi
     if ! actual=$(run 2>/tmp/swift-stderr); then
         echo "FAIL (swift error): $f"; cat /tmp/swift-stderr; echo "$actual"; status=1; continue
