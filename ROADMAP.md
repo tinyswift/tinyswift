@@ -474,7 +474,13 @@ Status: ✅ done · 🚧 in progress · ⏳ planned
     (generated Swift code per type, `src/sema/json.rs`), Foundation's
     `JSONEncoder` (`.sortedKeys`, `.prettyPrinted`,
     `.withoutEscapingSlashes`) and `JSONDecoder`, `Data`, `T.self`.
-* Embedded HAL examples for RP2040, ESP32-C6 and STM32 boards.
+* ✅ Embedded examples (`examples/embedded`): Swift's `_Volatile` module
+  (`VolatileMappedRegister<UIntN>` load/store, volatile C accesses),
+  complete Cortex-M3 firmware that runs under QEMU in CI (`print` goes to
+  the UART, 9 KB image), and blink examples for the RP2040, STM32F4 and
+  ESP32-C6 that CI compiles for their CPUs (`scripts/embedded.sh`). Not yet
+  tried on real boards. Next: typed register blocks (a `@Register`-style
+  macro replacement) and interrupts.
 * ✅ Differential testing: `tests/difftest.rs` generates random, well-typed
   programs (wrapping arithmetic, control flow, functions, structs, arrays,
   optionals, strings, closures) that never trap; every backend must print

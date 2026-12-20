@@ -289,7 +289,8 @@ fn check_program(mut program: Program, intrinsics: bool) -> Result<Checked> {
     });
     if !cx.intrinsics {
         cx.foundation = program.imports.iter().any(|m| m == "Foundation");
-        stdlib::add_prelude(&mut program, cx.foundation);
+        let volatile = program.imports.iter().any(|m| m == "_Volatile");
+        stdlib::add_prelude(&mut program, cx.foundation, volatile);
     }
     if !cx.user_task {
         let prelude = crate::lexer::lex(concurrency::PRELUDE).and_then(crate::parser::parse).expect("prelude parses");
@@ -1802,6 +1803,16 @@ impl Checker {
                     ));
                 }
                 return Ok(Type::pointer(*t, name == "UnsafeMutablePointer"));
+            }
+            ("VolatileMappedRegister", [t])
+                if t.int_info().is_none()
+                    && !has_unknown(*t)
+                    && matches!(self.generic_types.get(name), Some(Item::Struct(s)) if stdlib::is_library(s.name_span)) =>
+            {
+                return Err(Diagnostic::error(
+                    span,
+                    format!("volatile registers hold fixed-width integers, not '{t}'"),
+                ));
             }
             _ => {}
         }
@@ -5474,6 +5485,23 @@ impl Checker {
                 self.expr(&mut b[0].value, Some(vt))?;
                 self.convert(&mut b[0].value, vt)?;
                 Type::Void
+            }
+            // Memory-mapped registers (`VOLATILE`): a fixed-width integer
+            // at an address, read or written exactly once.
+            "__tsVolatileLoad" | "__tsVolatileStore" => {
+                let store = name == "__tsVolatileStore";
+                expect_args(name, args, &[None, None][..1 + store as usize], span)?;
+                let (a, rest) = args.split_at_mut(1);
+                self.expr(&mut a[0].value, Some(Type::UInt))?;
+                self.convert(&mut a[0].value, Type::UInt)?;
+                let t = if store { self.expr(&mut rest[0].value, None)? } else { expected.unwrap_or(Type::Void) };
+                if t.int_info().is_none() {
+                    return Err(Diagnostic::error(
+                        span,
+                        format!("volatile registers hold fixed-width integers, not '{t}'"),
+                    ));
+                }
+                if store { Type::Void } else { t }
             }
             // The standard library's access to the process (see `PRELUDE`).
             "__tsArgCount" | "__tsWallNanos" | "__tsMonotonicNanos" => {
