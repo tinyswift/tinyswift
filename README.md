@@ -439,6 +439,34 @@ if elapsed > .milliseconds(100) {
 }
 ```
 
+### JSON
+
+Structs and raw-value enums conform to `Codable` (or `Encodable`,
+`Decodable`) as in Swift, and Foundation's `JSONEncoder` and `JSONDecoder`
+read and write them, along with arrays, optionals and `[String: T]`
+dictionaries of them:
+
+```swift
+import Foundation
+
+struct Point: Codable {
+    let x: Int
+    let y: Int
+    let label: String?
+}
+
+let encoder = JSONEncoder()
+encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+let data = try encoder.encode([Point(x: 1, y: 2, label: nil)])
+print(String(data: data, encoding: .utf8)!)
+let points = try JSONDecoder().decode([Point].self, from: data)
+```
+
+The conformances are synthesized at compile time (no reflection), so
+encoding is plain generated code on every backend. Not yet: custom
+`CodingKeys`, hand-written `encode(to:)`/`init(from:)`, classes and
+generic types.
+
 These are the first parts of the standard library, written in Swift
 (`src/sema/stdlib.rs`); a program's own declaration of the same name takes
 precedence.

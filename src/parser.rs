@@ -2301,6 +2301,8 @@ impl Parser {
                 Tok::Init => (String::from("init"), self.bump().span),
                 // `FileManager.default`
                 Tok::Default => (String::from("default"), self.bump().span),
+                // `T.self` (as in `JSONDecoder().decode(T.self, from: data)`)
+                Tok::SelfKw => (String::from("self"), self.bump().span),
                 other => {
                     return Err(Diagnostic::error(
                         self.span(),

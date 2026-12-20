@@ -463,6 +463,10 @@ Status: ✅ done · 🚧 in progress · ⏳ planned
     components). Implicit members now name static members of any type
     (`.zero`, `.seconds(1)`), and operators can take operands of different
     types.
+  * ✅ JSON: synthesized `Codable` for structs and raw-value enums
+    (generated Swift code per type, `src/sema/json.rs`), Foundation's
+    `JSONEncoder` (`.sortedKeys`, `.prettyPrinted`,
+    `.withoutEscapingSlashes`) and `JSONDecoder`, `Data`, `T.self`.
 * Embedded HAL examples for RP2040, ESP32-C6 and STM32 boards.
 * Differential testing against `swiftc`.
 * ✅ Continuous fuzzing of the front end: `tests/fuzz.rs` mutates every test

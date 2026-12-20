@@ -12,6 +12,7 @@ use std::collections::{HashMap, HashSet};
 mod assoc;
 mod concurrency;
 mod existentials;
+mod json;
 mod moves;
 mod protocols;
 pub mod stdlib;
@@ -202,7 +203,11 @@ pub fn is_c_scalar(t: Type) -> bool {
 
 /// Type-checks a program; `intrinsics` enables the low-level built-ins the
 /// runtime library is written with (`_tsLoad8`, `_tsStore64`, ...).
-pub fn check_with(mut program: Program, intrinsics: bool) -> Result<Checked> {
+pub fn check_with(program: Program, intrinsics: bool) -> Result<Checked> {
+    check_program(program, intrinsics).map_err(json::explain)
+}
+
+fn check_program(mut program: Program, intrinsics: bool) -> Result<Checked> {
     let mut cx = Checker {
         intrinsics,
         foundation: false,
@@ -2945,6 +2950,20 @@ impl Checker {
         if self.has_nested {
             self.qualify_nested(e);
         }
+        // `[.a, .b]` for a type with a `__fromArrayLiteral` (option sets).
+        if let ExprKind::ArrayLit(_) = &e.kind
+            && let Some(Type::Struct(id)) = expected
+            && self.methods.keys().any(|(sid, n, _)| *sid == id && n.ends_with("__fromArrayLiteral"))
+        {
+            let span = e.span;
+            let lit = std::mem::replace(&mut e.kind, ExprKind::Nil);
+            let base = Expr::new(ExprKind::Name(self.struct_info(id).name.clone()), span);
+            e.kind = ExprKind::Call {
+                callee: Callee::Method(Box::new(base), "__fromArrayLiteral".into(), span),
+                args: vec![Arg { label: None, value: Expr::new(lit, span) }],
+                target: CallTarget::Unresolved,
+            };
+        }
         let t = self.expr_inner(e, expected)?;
         self.check_effects(e)?;
         Ok(t)
@@ -3945,6 +3964,9 @@ impl Checker {
     fn call(&mut self, e: &mut Expr, expected: Option<Type>) -> Result<Type> {
         if self.foundation {
             stdlib::foundation_call(e)?;
+            if self.json_call(e)? {
+                return self.call(e, expected);
+            }
         }
         if let Some(t) = self.pointer_static_call(e, expected)? {
             e.ty = t;
