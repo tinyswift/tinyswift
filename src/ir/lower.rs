@@ -2327,7 +2327,7 @@ impl<'a> FnBuilder<'a> {
             }
             ExprKind::Name(n) if self.var_type(n).is_some() => self.load_var(n),
             ExprKind::SelfRef => self.load_var("self"),
-            ExprKind::Paren(inner) | ExprKind::Try(_, inner) => self.expr(inner)?,
+            ExprKind::Paren(inner) | ExprKind::Try(_, inner) | ExprKind::Await(inner) => self.expr(inner)?,
             ExprKind::Unary(op, x) => {
                 let v = self.one(x)?;
                 let op = match op {

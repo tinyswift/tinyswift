@@ -399,9 +399,13 @@ Status: ✅ done · 🚧 in progress · ⏳ planned
   in every backend; the type checker enforces `try` marking, handling and
   typed-throws conversions. Still to come: `rethrows`, throwing
   initializers, closures and protocol requirements.
-* `async`/`await`, `Task`, task groups and actors on a small work-stealing
-  executor (or a single-threaded one on MCUs), with Swift 6 `Sendable`
-  data-race checking.
+* ✅ Concurrency, step 1: `async` functions, `await`, `Task` (and
+  `Task<T, Never>`), `async let` and actors, type-checked as in Swift
+  (await marking, async contexts, actor isolation), with tasks run eagerly
+  on one thread.
+* Concurrency, next: suspension (`Task.sleep`, continuations), task groups,
+  a work-stealing executor (or a single-threaded one on MCUs), throwing
+  tasks and Swift 6 `Sendable` data-race checking.
 * ✅ C interop, step 1: `@_extern(c)` functions with scalar types, called
   with the C ABI by the C and Cranelift backends, and C sources, objects
   and libraries on the command line. The interpreter and Wasm provide the

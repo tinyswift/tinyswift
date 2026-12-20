@@ -514,6 +514,8 @@ pub enum ExprKind {
     /// wraps exactly one call of a throwing function, at the root of a
     /// statement (see `sema::throws`).
     Try(TryKind, Box<Expr>),
+    /// `await x`: marks the async calls in `x`.
+    Await(Box<Expr>),
     /// `.name`, resolved from the contextual type.
     ImplicitMember(String, Span),
     /// An enum case without associated values (set by the type checker).
@@ -860,6 +862,8 @@ pub struct FuncDecl {
     /// `@_extern(c, "name")`: a C function, declared without a body;
     /// the C symbol name.
     pub extern_c: Option<String>,
+    /// `async`: callers must `await` it.
+    pub is_async: bool,
     pub throws: Option<Option<TypeRef>>,
     pub mutating: bool,
     pub kind: FuncKind,
@@ -911,6 +915,8 @@ pub struct StructDecl {
     /// `struct S: ~Copyable`: values are moved, never copied, and may have
     /// a `deinit`.
     pub noncopyable: bool,
+    /// `actor A`: a class whose state only its own methods touch directly.
+    pub is_actor: bool,
     /// `class B: A`
     pub superclass: Option<(String, Span)>,
     /// Protocols the type conforms to.

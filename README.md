@@ -352,6 +352,37 @@ print(buf[15])
 buf.deallocate()
 ```
 
+## Concurrency
+
+`async` functions, `await`, `Task`, `async let` and actors are type-checked
+as in Swift: async calls and actor-isolated accesses from outside the
+actor must be marked with `await` and made from async code (an `async`
+function, a task's body or top-level code), and only an actor's own
+methods change its state.
+
+```swift
+actor Counter {
+    var count = 0
+    func increment() -> Int {
+        count += 1
+        return count
+    }
+}
+
+func fetch(_ id: Int) async -> Int {
+    return id * 10
+}
+
+let counter = Counter()
+let task = Task { await fetch(4) }
+print(await counter.increment(), await task.value)
+```
+
+For now tasks run eagerly, one at a time: `Task { ... }` runs its body to
+completion when it is created. The language has no suspension points yet
+(no sleeping, I/O or continuations), so this is always one of the
+schedules Swift allows; parallel executors come next.
+
 ## Safety
 
 Like Swift, tinyswift traps instead of continuing with a wrong value: integer

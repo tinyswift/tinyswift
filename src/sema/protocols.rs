@@ -660,6 +660,7 @@ fn synthesized_eq(type_name: &str, fields: &[FieldDecl], cases: Option<&[EnumCas
         consuming: false,
         throws: None,
         extern_c: None,
+        is_async: false,
         mutating: false,
         kind: FuncKind::Static,
         symbol: String::new(),
