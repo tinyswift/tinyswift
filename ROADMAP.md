@@ -358,8 +358,11 @@ Status: ✅ done · 🚧 in progress · ⏳ planned
 
 ### M5 — Fast native builds ⏳
 
-* Cranelift backend for debug builds (the approach `rustc_codegen_cranelift`
-  uses to cut debug build times).
+* ✅ Cranelift backend for debug builds (the approach `rustc_codegen_cranelift`
+  uses to cut debug build times): `--backend=cranelift` compiles tinyIR to
+  an object file, keeping the Wasm backend's linear-memory model, and links
+  it with `cc`. Every run test passes through it in CI; builds take about
+  half the time of the C backend at `-O0`.
 * Built-in cross-compilation and static linking (musl on Linux).
 * Incremental, parallel compilation driven by a query-based front end.
 

@@ -21,6 +21,11 @@ OPTIONS:
     -O0 / -O2             Optimization level for the C compiler (default -O2)
     --no-alloc            Reject anything that allocates on the heap (for
                           firmware, kernels and other heapless targets)
+    --backend=<c|cranelift>
+                          With build and run: generate C and compile it with
+                          the C compiler (default), or generate machine code
+                          directly with Cranelift (much faster to compile;
+                          the C compiler is only used to link)
     --component           With emit-wasm: emit a WASI 0.2 component (exports
                           wasi:cli/run) instead of a WASI preview 1 module
 
@@ -37,6 +42,7 @@ struct Opts {
     opt: String,
     no_alloc: bool,
     component: bool,
+    backend: String,
     run_args: Vec<String>,
 }
 
@@ -58,6 +64,7 @@ fn parse_args() -> Result<Opts, String> {
     let mut opt = "-O2".to_string();
     let mut no_alloc = false;
     let mut component = false;
+    let mut backend = "c".to_string();
     let mut run_args = Vec::new();
     while let Some(a) = args.next() {
         match a.as_str() {
@@ -67,6 +74,12 @@ fn parse_args() -> Result<Opts, String> {
             "-O0" | "-O1" | "-O2" | "-O3" | "-Os" => opt = a,
             "--no-alloc" => no_alloc = true,
             "--component" => component = true,
+            s if s.starts_with("--backend=") => {
+                backend = s["--backend=".len()..].to_string();
+                if !matches!(backend.as_str(), "c" | "cranelift") {
+                    return Err(format!("error: unknown backend '{backend}' (expected 'c' or 'cranelift')"));
+                }
+            }
             "--" => {
                 run_args.extend(args.by_ref());
             }
@@ -76,7 +89,7 @@ fn parse_args() -> Result<Opts, String> {
         }
     }
     let input = input.ok_or_else(|| format!("error: no input file\n\n{USAGE}"))?;
-    Ok(Opts { cmd, input, output, json, opt, no_alloc, component, run_args })
+    Ok(Opts { cmd, input, output, json, opt, no_alloc, component, backend, run_args })
 }
 
 fn main() -> ExitCode {
@@ -112,7 +125,9 @@ fn main() -> ExitCode {
     if opts.cmd == "check" {
         return ExitCode::SUCCESS;
     }
-    if matches!(opts.cmd.as_str(), "emit-ir" | "run-ir" | "emit-wasm") {
+    if matches!(opts.cmd.as_str(), "emit-ir" | "run-ir" | "emit-wasm")
+        || (opts.backend == "cranelift" && matches!(opts.cmd.as_str(), "build" | "run"))
+    {
         return ir_command(&opts, &file, &checked);
     }
     let mut c_src = tinyswift::codegen_c::generate(&checked, &tinyswift::module_name(&opts.input));
@@ -132,7 +147,18 @@ fn main() -> ExitCode {
         return ExitCode::SUCCESS;
     }
 
-    let (exe, _tmp) = match (&opts.cmd[..], &opts.output) {
+    let (exe, _tmp) = exe_path(&opts);
+    if let Err(e) = cc(&c_src, &exe, &opts.opt) {
+        eprintln!("{e}");
+        return ExitCode::FAILURE;
+    }
+    finish(&opts, &exe)
+}
+
+/// Where `build` and `run` put the executable (`run` in a temporary
+/// directory, removed when the guard is dropped).
+fn exe_path(opts: &Opts) -> (PathBuf, Option<TempDir>) {
+    match (&opts.cmd[..], &opts.output) {
         ("build", Some(p)) => (p.clone(), None),
         ("build", None) => (PathBuf::from(opts.input.file_stem().unwrap()), None),
         _ => {
@@ -140,15 +166,15 @@ fn main() -> ExitCode {
             let _ = std::fs::create_dir_all(&dir);
             (dir.join("main"), Some(TempDir(dir)))
         }
-    };
-    if let Err(e) = cc(&c_src, &exe, &opts.opt) {
-        eprintln!("{e}");
-        return ExitCode::FAILURE;
     }
+}
+
+/// Runs the executable `build` or `run` produced (for `run`).
+fn finish(opts: &Opts, exe: &Path) -> ExitCode {
     if opts.cmd == "build" {
         return ExitCode::SUCCESS;
     }
-    match Command::new(&exe).args(&opts.run_args).status() {
+    match Command::new(exe).args(&opts.run_args).status() {
         Ok(s) => match s.code() {
             Some(c) => ExitCode::from(c as u8),
             None => ExitCode::from(134), // killed by a signal (e.g. a runtime trap)
@@ -188,6 +214,9 @@ fn ir_command(opts: &Opts, file: &SourceFile, checked: &tinyswift::sema::Checked
         return ExitCode::SUCCESS;
     }
     ir::rt::link(&mut m);
+    if matches!(opts.cmd.as_str(), "build" | "run") {
+        return native(opts, file, &m);
+    }
     if opts.cmd == "emit-wasm" {
         let compile = if opts.component { tinyswift::wasm::compile_component } else { tinyswift::wasm::compile };
         let bytes = match compile(&m) {
@@ -230,6 +259,51 @@ fn ir_command(opts: &Opts, file: &SourceFile, checked: &tinyswift::sema::Checked
             ExitCode::from(134)
         }
     }
+}
+
+/// `build` and `run` with the Cranelift backend.
+#[cfg(feature = "cranelift")]
+fn native(opts: &Opts, file: &SourceFile, m: &tinyswift::ir::Module) -> ExitCode {
+    use tinyswift::native::{OptLevel, compile};
+    let level = if opts.opt == "-O0" { OptLevel::None } else { OptLevel::Speed };
+    let obj = match compile(m, level) {
+        Ok(o) => o,
+        Err(what) => {
+            eprintln!("{}: error: the Cranelift backend does not support {what} yet", file.name);
+            return ExitCode::from(3);
+        }
+    };
+    let (exe, _tmp) = exe_path(opts);
+    if let Err(e) = link(&obj, &exe) {
+        eprintln!("{e}");
+        return ExitCode::FAILURE;
+    }
+    finish(opts, &exe)
+}
+
+#[cfg(not(feature = "cranelift"))]
+fn native(_: &Opts, _: &SourceFile, _: &tinyswift::ir::Module) -> ExitCode {
+    eprintln!("error: this tinyswift was built without the Cranelift backend (feature 'cranelift')");
+    ExitCode::from(2)
+}
+
+/// Links an object file into an executable with the C compiler driver.
+#[cfg(feature = "cranelift")]
+fn link(obj: &[u8], exe: &Path) -> Result<(), String> {
+    let compiler = std::env::var("CC").unwrap_or_else(|_| "cc".into());
+    let o_path = exe.with_extension("o");
+    std::fs::write(&o_path, obj).map_err(|e| format!("error: cannot write '{}': {e}", o_path.display()))?;
+    let out = Command::new(&compiler)
+        .arg("-o")
+        .arg(exe)
+        .arg(&o_path)
+        .output()
+        .map_err(|e| format!("error: cannot run the linker '{compiler}': {e} (set CC to choose one)"))?;
+    let _ = std::fs::remove_file(&o_path);
+    if !out.status.success() {
+        return Err(format!("error: linking failed\n{}", String::from_utf8_lossy(&out.stderr)));
+    }
+    Ok(())
 }
 
 struct TempDir(PathBuf);
