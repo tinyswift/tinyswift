@@ -42,6 +42,7 @@ pub type Result<T> = std::result::Result<T, Diagnostic>;
 /// The source of a module: one or more files, concatenated (each starting
 /// on a new line), plus a line index, used to render diagnostics. Spans are
 /// byte offsets into the concatenated text.
+#[derive(Clone)]
 pub struct SourceFile {
     /// The file name (of the first file, for a module of several files).
     pub name: String,
@@ -50,6 +51,7 @@ pub struct SourceFile {
     parts: Vec<Part>,
 }
 
+#[derive(Clone)]
 struct Part {
     name: String,
     start: usize,
@@ -113,6 +115,12 @@ impl SourceFile {
         let line = self.global_line(offset);
         let col = self.text[self.line_starts[line]..offset.min(self.text.len())].chars().count();
         (line - self.parts[self.file_of(offset)].first_line + 1, col + 1)
+    }
+
+    /// `file:line:col` for a byte offset.
+    pub fn location(&self, offset: usize) -> String {
+        let (l, c) = self.line_col(offset);
+        format!("{}:{l}:{c}", self.parts[self.file_of(offset)].name)
     }
 
     /// The text of the line containing byte `offset`.

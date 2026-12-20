@@ -30,7 +30,7 @@ pub fn check(src: &str) -> Result<sema::Checked, Diagnostic> {
 /// in Swift.
 pub fn check_module(file: &diag::SourceFile) -> Result<sema::Checked, Diagnostic> {
     let tokens = lexer::lex(&file.text)?;
-    let program = parser::parse(tokens)?;
+    let program = parser::parse_source(tokens, Some(std::rc::Rc::new(file.clone())))?;
     if file.file_count() > 1 {
         let is_main = |i: usize| std::path::Path::new(file.file_name(i)).file_name().is_some_and(|n| n == "main.swift");
         let main = (0..file.file_count()).find(|&i| is_main(i));
@@ -50,6 +50,76 @@ pub fn check_module(file: &diag::SourceFile) -> Result<sema::Checked, Diagnostic
         }
     }
     sema::check(program)
+}
+
+/// Builds the test runner for a module: its files (without `main.swift`)
+/// plus a generated `main.swift` that runs every `@Test` function and
+/// reports, as Swift Testing does. Returns the module and its test count,
+/// or the rendered parse error.
+pub fn test_module(mut files: Vec<(String, String)>) -> Result<(diag::SourceFile, usize), String> {
+    files.retain(|(n, _)| std::path::Path::new(n).file_name().is_none_or(|f| f != "main.swift"));
+    let file = diag::SourceFile::concat(files.clone());
+    let tests = lexer::lex(&file.text)
+        .and_then(|t| parser::parse_source(t, Some(std::rc::Rc::new(file.clone()))))
+        .map_err(|d| file.render(&d))?
+        .tests;
+    files.push(("<test runner>/main.swift".into(), test_runner(&tests)));
+    Ok((diag::SourceFile::concat(files), tests.len()))
+}
+
+fn test_runner(tests: &[ast::TestDecl]) -> String {
+    let mut s = String::from(
+        r#"var __tsIssues = 0
+var __tsTestIssues = 0
+var __tsFailed = 0
+var __tsCurrent = ""
+func __tsExpect(_ ok: Bool, _ what: String, _ loc: String) {
+    if !ok {
+        __tsIssues += 1
+        __tsTestIssues += 1
+        print("✘ Test \(__tsCurrent) recorded an issue at \(loc): Expectation failed: \(what)")
+    }
+}
+func __tsIssueCount(_ n: Int) -> String {
+    return n == 1 ? "1 issue" : "\(n) issues"
+}
+func __tsStart(_ name: String) {
+    __tsCurrent = name
+    __tsTestIssues = 0
+}
+func __tsFinish() {
+    if __tsTestIssues == 0 {
+        print("✔ Test \(__tsCurrent) passed.")
+    } else {
+        __tsFailed += 1
+        print("✘ Test \(__tsCurrent) failed with \(__tsIssueCount(__tsTestIssues)).")
+    }
+}
+print("◇ Test run started.")
+"#,
+    );
+    for t in tests {
+        let name = match &t.display {
+            Some(d) => format!("\\\"{}\\\"", d.replace('\\', "\\\\").replace('"', "\\\"")),
+            None => format!("{}()", t.func),
+        };
+        s.push_str(&format!("__tsStart(\"{name}\")\n"));
+        if t.throws {
+            s.push_str(&format!(
+                "do {{\n    try {}()\n}} catch {{\n    __tsIssues += 1\n    __tsTestIssues += 1\n    print(\"✘ Test \\(__tsCurrent) recorded an issue: Caught error: \\(error)\")\n}}\n",
+                t.func
+            ));
+        } else {
+            s.push_str(&format!("{}()\n", t.func));
+        }
+        s.push_str("__tsFinish()\n");
+    }
+    let n = tests.len();
+    let with = if n == 1 { "1 test".to_string() } else { format!("{n} tests") };
+    s.push_str(&format!(
+        "if __tsFailed == 0 {{\n    print(\"✔ Test run with {with} passed.\")\n}} else {{\n    print(\"✘ Test run with {with} failed with \\(__tsIssueCount(__tsIssues)).\")\n}}\n"
+    ));
+    s
 }
 
 /// Runs the front end on the source of a runtime library, which may use

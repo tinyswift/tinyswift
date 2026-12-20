@@ -10,6 +10,8 @@ USAGE:
     tinyswift new <name>                       Create a package in directory <name>
     tinyswift run <file.swift> [-- args...]    Compile and run
     tinyswift build <file.swift> [-o <out>]    Compile to a native executable
+    tinyswift test [files...]                  Run the @Test functions (of the
+                                               package, Sources/ and Tests/)
     tinyswift check <file.swift>               Type-check only
     tinyswift emit-c <file.swift> [-o <out>]   Print the generated C
     tinyswift emit-ir <file.swift>             Print the program in tinyIR
@@ -49,6 +51,8 @@ ENVIRONMENT:
 
 struct Opts {
     cmd: String,
+    /// `test`: run the module's tests (`cmd` is then `run`).
+    test: bool,
     inputs: Vec<PathBuf>,
     /// The Swift module name.
     module: String,
@@ -83,6 +87,8 @@ fn parse_args() -> Result<Opts, String> {
             Err(e) => Err(format!("error: {e}")),
         };
     }
+    let test = cmd == "test";
+    let cmd = if test { "run".to_string() } else { cmd };
     if !matches!(cmd.as_str(), "run" | "build" | "check" | "emit-c" | "emit-ir" | "run-ir" | "emit-wasm" | "emit-obj") {
         return Err(format!("error: unknown command '{cmd}'\n\n{USAGE}"));
     }
@@ -120,8 +126,8 @@ fn parse_args() -> Result<Opts, String> {
         }
     }
     let (inputs, module, out_stem) = match inputs.as_slice() {
-        [] => package_inputs(Path::new("."))?,
-        [d] if d.is_dir() => package_inputs(d)?,
+        [] => package_inputs(Path::new("."), test)?,
+        [d] if d.is_dir() => package_inputs(d, test)?,
         // `emit-wasm` and `emit-obj` write next to the file; `build` writes
         // the executable to the current directory.
         [f] => (inputs.clone(), tinyswift::module_name(f), f.with_extension("")),
@@ -133,6 +139,7 @@ fn parse_args() -> Result<Opts, String> {
     }
     Ok(Opts {
         cmd,
+        test,
         inputs,
         module,
         out_stem,
@@ -149,7 +156,7 @@ fn parse_args() -> Result<Opts, String> {
 }
 
 /// The sources, module name and output path of the package in `dir`.
-fn package_inputs(dir: &Path) -> Result<(Vec<PathBuf>, String, PathBuf), String> {
+fn package_inputs(dir: &Path, with_tests: bool) -> Result<(Vec<PathBuf>, String, PathBuf), String> {
     if !dir.join(tinyswift::package::MANIFEST).exists() {
         return Err(format!(
             "error: no input files, and no {} in '{}'\n\n{USAGE}",
@@ -161,7 +168,8 @@ fn package_inputs(dir: &Path) -> Result<(Vec<PathBuf>, String, PathBuf), String>
     let build = pkg.build_dir();
     std::fs::create_dir_all(&build).map_err(|e| format!("error: cannot create '{}': {e}", build.display()))?;
     let module = pkg.module();
-    let sources = pkg.sources.iter().map(|p| p.strip_prefix("./").unwrap_or(p).to_path_buf()).collect();
+    let tests = if with_tests { pkg.tests.as_slice() } else { &[] };
+    let sources = pkg.sources.iter().chain(tests).map(|p| p.strip_prefix("./").unwrap_or(p).to_path_buf()).collect();
     Ok((sources, module, build.join(&pkg.manifest.name)))
 }
 
@@ -183,7 +191,17 @@ fn main() -> ExitCode {
             }
         }
     }
-    let file = SourceFile::concat(files);
+    let file = if opts.test {
+        match tinyswift::test_module(files) {
+            Ok((f, _)) => f,
+            Err(msg) => {
+                eprintln!("{msg}");
+                return ExitCode::FAILURE;
+            }
+        }
+    } else {
+        SourceFile::concat(files)
+    };
 
     let checked = match tinyswift::check_module(&file)
         .and_then(|c| if opts.no_alloc { tinyswift::noalloc::check(&c).map(|_| c) } else { Ok(c) })
@@ -253,6 +271,9 @@ fn finish(opts: &Opts, exe: &Path) -> ExitCode {
     if opts.cmd == "build" {
         return ExitCode::SUCCESS;
     }
+    if opts.test {
+        return finish_tests(opts, exe);
+    }
     match Command::new(exe).args(&opts.run_args).status() {
         Ok(s) => match s.code() {
             Some(c) => ExitCode::from(c as u8),
@@ -263,6 +284,32 @@ fn finish(opts: &Opts, exe: &Path) -> ExitCode {
             ExitCode::FAILURE
         }
     }
+}
+
+/// Runs the test runner, passing its output through. The run fails if a
+/// test failed (the runner's last line says so) or the runner crashed.
+fn finish_tests(opts: &Opts, exe: &Path) -> ExitCode {
+    use std::io::{BufRead, Write};
+    let mut child = match Command::new(exe).args(&opts.run_args).stdout(std::process::Stdio::piped()).spawn() {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("error: cannot run '{}': {e}", exe.display());
+            return ExitCode::FAILURE;
+        }
+    };
+    let mut last = String::new();
+    let mut stdout = std::io::stdout();
+    for line in std::io::BufReader::new(child.stdout.take().unwrap()).lines().map_while(|l| l.ok()) {
+        let _ = writeln!(stdout, "{line}");
+        last = line;
+    }
+    let status = child.wait().map(|s| s.success()).unwrap_or(false);
+    if !status {
+        let _ = stdout.flush();
+        eprintln!("✘ Test run crashed (a test trapped)");
+        return ExitCode::FAILURE;
+    }
+    if last.starts_with("✔") { ExitCode::SUCCESS } else { ExitCode::FAILURE }
 }
 
 /// `emit-ir` and `run-ir`. Programs outside the subset tinyIR covers so
