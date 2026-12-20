@@ -70,7 +70,19 @@ tinyswift build                      # .build/hello
 [package]
 name = "hello"
 version = "0.1.0"
+
+[dependencies]
+Geometry = { path = "../Geometry" }
+Json = { git = "https://github.com/someone/Json.git", tag = "v1.2.0" }
 ```
+
+Dependencies are library packages (no `main.swift`) from a directory or a
+git repository (at a `rev`, `tag` or `branch`, or the default branch), and
+their own dependencies come along. `import Geometry` makes one available;
+access control (`public`, `private(set)`, ...) is accepted. The exact
+versions go into `tinyswift.lock`, so every build uses the same commits
+until `tinyswift update`. For now a dependency is compiled into the same
+module as the code that uses it, so their names must not clash.
 
 ### Tests
 
@@ -115,8 +127,6 @@ func area(w: Int, h: Int) -> Int {
     return w * h // pixels
 }
 ```
-
-Dependencies are next.
 
 Add `--diagnostics=json` to get errors as JSON lines, for editors and AI
 agents. Add `--no-alloc` to reject anything that would allocate on the heap,

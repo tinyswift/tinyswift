@@ -583,3 +583,84 @@ fn fmt_command() {
     assert_eq!(String::from_utf8_lossy(&out.stdout), tidy);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// A package uses a path dependency (which has its own path dependency)
+/// and a git dependency; the lock file pins the git commit until
+/// `tinyswift update`.
+#[test]
+fn package_dependencies() {
+    let dir = temp_dir("deps");
+    let write = |rel: &str, text: &str| {
+        let p = dir.join(rel);
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(p, text).unwrap();
+    };
+    write("Units/tinyswift.toml", "[package]\nname = \"Units\"\n");
+    write("Units/Sources/units.swift", "public func meters(_ x: Double) -> String {\n    return \"\\(x) m\"\n}\n");
+    write(
+        "Geometry/tinyswift.toml",
+        "[package]\nname = \"Geometry\"\n\n[dependencies]\nUnits = { path = \"../Units\" }\n",
+    );
+    write(
+        "Geometry/Sources/square.swift",
+        "import Units\n\npublic struct Square {\n    public var side: Double\n    public init(side: Double) {\n        self.side = side\n    }\n    public func describe() -> String {\n        return \"square of \\(meters(side))\"\n    }\n}\n",
+    );
+    write("Greeter/tinyswift.toml", "[package]\nname = \"Greeter\"\n");
+    write("Greeter/Sources/greet.swift", "public func greet() -> String {\n    return \"hello v1\"\n}\n");
+    let git = |args: &[&str]| {
+        let out = Command::new("git")
+            .args(["-c", "user.name=t", "-c", "user.email=t@example.com", "-c", "init.defaultBranch=main"])
+            .args(args)
+            .current_dir(dir.join("Greeter"))
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+    };
+    git(&["init", "-q"]);
+    git(&["add", "."]);
+    git(&["commit", "-q", "-m", "v1"]);
+    let url = dir.join("Greeter").display().to_string();
+    write(
+        "App/tinyswift.toml",
+        &format!(
+            "[package]\nname = \"App\"\n\n[dependencies]\nGeometry = {{ path = \"../Geometry\" }}\nGreeter = {{ git = \"{url}\" }}\n"
+        ),
+    );
+    write(
+        "App/Sources/main.swift",
+        "import Geometry\nimport Greeter\n\nprint(Square(side: 2).describe())\nprint(greet())\n",
+    );
+    let run = |cmd: &str| {
+        let out = Command::new(bin()).arg(cmd).current_dir(dir.join("App")).output().unwrap();
+        assert!(out.status.success(), "{cmd}: {}", String::from_utf8_lossy(&out.stderr));
+        String::from_utf8_lossy(&out.stdout).to_string()
+    };
+    assert_eq!(run("run"), "square of 2.0 m\nhello v1\n");
+    let lock = std::fs::read_to_string(dir.join("App/tinyswift.lock")).unwrap();
+    assert!(lock.contains("name = \"Units\"\nsource = \"path+../Units\""), "{lock}");
+    assert!(lock.contains(&format!("source = \"git+{url}\"\nrev = \"")), "{lock}");
+    // A new commit upstream changes nothing until `update`.
+    write("Greeter/Sources/greet.swift", "public func greet() -> String {\n    return \"hello v2\"\n}\n");
+    git(&["commit", "-q", "-am", "v2"]);
+    assert_eq!(run("run"), "square of 2.0 m\nhello v1\n");
+    assert!(run("update").contains("Greeter"));
+    assert_ne!(std::fs::read_to_string(dir.join("App/tinyswift.lock")).unwrap(), lock);
+    assert_eq!(run("run"), "square of 2.0 m\nhello v2\n");
+    // Without the import, the dependency's names are still there (one
+    // module), but `import` of a package that is not a dependency fails.
+    write("App/Sources/main.swift", "import Nope\n");
+    let out = Command::new(bin()).arg("check").current_dir(dir.join("App")).output().unwrap();
+    assert!(String::from_utf8_lossy(&out.stderr).contains("no such module 'Nope'"));
+    // A cycle is reported.
+    write(
+        "Units/tinyswift.toml",
+        "[package]\nname = \"Units\"\n[dependencies]\nGeometry = { path = \"../Geometry\" }\n",
+    );
+    let out = Command::new(bin()).arg("check").current_dir(dir.join("App")).output().unwrap();
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("dependency cycle: Geometry -> Units -> Geometry"),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}

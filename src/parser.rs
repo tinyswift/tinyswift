@@ -10,6 +10,7 @@ pub fn parse(tokens: Vec<Token>) -> Result<Program> {
 
 /// Parses with the source at hand, which `#expect` quotes in its messages.
 pub fn parse_source(tokens: Vec<Token>, source: Option<std::rc::Rc<crate::diag::SourceFile>>) -> Result<Program> {
+    let tokens = drop_access_modifiers(tokens);
     let mut p = Parser {
         pending_extern: None,
         source,
@@ -25,6 +26,67 @@ pub fn parse_source(tokens: Vec<Token>, source: Option<std::rc::Rc<crate::diag::
         nested_aliases: Vec::new(),
     };
     p.program()
+}
+
+/// Access control (`public`, `private(set)`, ...) changes nothing in a
+/// program built as one module, so the modifiers are dropped: a modifier
+/// is a name followed on the same line by a declaration keyword (or
+/// another modifier, or `(set)`).
+fn drop_access_modifiers(tokens: Vec<Token>) -> Vec<Token> {
+    const MODIFIERS: [&str; 6] = ["public", "private", "fileprivate", "internal", "open", "package"];
+    let is_modifier = |t: &Token| matches!(&t.tok, Tok::Ident(n) if MODIFIERS.contains(&n.as_str()));
+    let starts_decl = |t: &Token| {
+        !t.newline_before
+            && match &t.tok {
+                Tok::Func | Tok::Var | Tok::Let | Tok::Struct | Tok::Enum | Tok::Init | Tok::Mutating => true,
+                Tok::Ident(n) => {
+                    matches!(
+                        n.as_str(),
+                        "class"
+                            | "protocol"
+                            | "extension"
+                            | "typealias"
+                            | "static"
+                            | "final"
+                            | "override"
+                            | "subscript"
+                            | "convenience"
+                            | "required"
+                            | "deinit"
+                            | "weak"
+                            | "unowned"
+                            | "nonmutating"
+                            | "indirect"
+                    ) || MODIFIERS.contains(&n.as_str())
+                }
+                _ => false,
+            }
+    };
+    let mut out: Vec<Token> = Vec::with_capacity(tokens.len());
+    // A dropped modifier's line break moves to the token after it.
+    let mut newline = false;
+    let mut i = 0;
+    while i < tokens.len() {
+        let t = &tokens[i];
+        if is_modifier(t) {
+            // `private(set)`
+            let set = matches!(tokens.get(i + 1).map(|t| &t.tok), Some(Tok::LParen))
+                && matches!(tokens.get(i + 2).map(|t| &t.tok), Some(Tok::Ident(n)) if n == "set")
+                && matches!(tokens.get(i + 3).map(|t| &t.tok), Some(Tok::RParen));
+            let next = if set { i + 4 } else { i + 1 };
+            if !tokens[i + 1..next].iter().any(|t| t.newline_before) && tokens.get(next).is_some_and(starts_decl) {
+                newline |= t.newline_before;
+                i = next;
+                continue;
+            }
+        }
+        let mut t = t.clone();
+        t.newline_before |= newline;
+        newline = false;
+        out.push(t);
+        i += 1;
+    }
+    out
 }
 
 /// The hidden field `discard self` sets.
@@ -265,8 +327,8 @@ impl Parser {
         Ok(Expr::new(ExprKind::Call { callee, args, target: CallTarget::Unresolved }, span))
     }
 
-    /// `import Testing` and `@testable import M` (the module being tested)
-    /// are accepted; there are no other modules yet.
+    /// `import Testing`, `@testable import M` (the module being tested) and
+    /// imports of the package's dependencies are accepted.
     fn import(&mut self) -> Result<bool> {
         let testable = matches!(self.peek(), Tok::Ident(n) if n == "@testable")
             && matches!(self.peek_at(1), Tok::Ident(n) if n == "import");
@@ -278,7 +340,8 @@ impl Parser {
         }
         self.bump();
         let (name, span) = self.ident("module name")?;
-        if !testable && name != "Testing" {
+        let dependency = self.source.as_ref().is_some_and(|f| f.modules.contains(&name));
+        if !testable && name != "Testing" && !dependency {
             return Err(Diagnostic::error(span, format!("no such module '{name}'")));
         }
         self.end_of_stmt()?;

@@ -57,15 +57,18 @@ pub fn check_module(file: &diag::SourceFile) -> Result<sema::Checked, Diagnostic
 /// plus a generated `main.swift` that runs every `@Test` function and
 /// reports, as Swift Testing does. Returns the module and its test count,
 /// or the rendered parse error.
-pub fn test_module(mut files: Vec<(String, String)>) -> Result<(diag::SourceFile, usize), String> {
+pub fn test_module(mut files: Vec<(String, String)>, modules: &[String]) -> Result<(diag::SourceFile, usize), String> {
     files.retain(|(n, _)| std::path::Path::new(n).file_name().is_none_or(|f| f != "main.swift"));
-    let file = diag::SourceFile::concat(files.clone());
+    let mut file = diag::SourceFile::concat(files.clone());
+    file.modules = modules.to_vec();
     let tests = lexer::lex(&file.text)
         .and_then(|t| parser::parse_source(t, Some(std::rc::Rc::new(file.clone()))))
         .map_err(|d| file.render(&d))?
         .tests;
     files.push(("<test runner>/main.swift".into(), test_runner(&tests)));
-    Ok((diag::SourceFile::concat(files), tests.len()))
+    let mut file = diag::SourceFile::concat(files);
+    file.modules = modules.to_vec();
+    Ok((file, tests.len()))
 }
 
 fn test_runner(tests: &[ast::TestDecl]) -> String {
