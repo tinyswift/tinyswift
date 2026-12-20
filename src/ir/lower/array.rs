@@ -404,7 +404,7 @@ impl<'a> FnBuilder<'a> {
 
     /// A new array of `n` elements of kind `kind`, still to be filled in
     /// (null when `n` is 0).
-    fn new_array(&mut self, t: Type, n: Value) -> Value {
+    pub(super) fn new_array(&mut self, t: Type, n: Value) -> Value {
         let kind = self.cx.array_kind(t.array_elem().unwrap());
         let zero = self.int(0);
         let empty = self.emit(Type::Bool, Op::Binary(BinOp::Eq, n, zero));

@@ -33,8 +33,9 @@ Worked around in the port, and still missing (the next items of
 language work for self-hosting, roughly in order of how much they cost a
 compiler writer):
 
-1. **Byte access to strings**: no `String.utf8` (or `Array(s.utf8)`), and
-   no `String(decoding:as:)` from bytes. The port lexes `[Character]`, so
+1. ✅ **Byte access to strings**: `s.utf8`, `Array(s.utf8)` and
+   `String(decoding:as: UTF8.self)` now work (`tests/run/string_bytes.swift`);
+   the port has not moved to bytes yet. The port lexes `[Character]`, so
    positions are character indices, not byte offsets. Swift's characters
    are grapheme clusters, so `"\r\n"` is *one* `Character`, a trap the
    port fell into (an escaping function compared against `"\n"`).
@@ -42,7 +43,7 @@ compiler writer):
    one character at a time.
 3. **Overloading by parameter type**: `send(_: UInt8)` and `send(_: Int)`
    cannot both exist.
-4. **`Int(_:radix:)`** and **`Unicode.Scalar`**. The port cannot turn
+4. ✅ **`Int(_:radix:)`** (done) and **`Unicode.Scalar`** (still missing). The port cannot turn
    `\u{1F600}` into a character, so it keeps the escape as written (and
    the test skips files with such escapes).
 5. **`indirect` enums**. An AST needs `indirect enum Expr { case

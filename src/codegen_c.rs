@@ -3632,6 +3632,8 @@ impl<'a> Gen<'a> {
                 v
             }
             "__tsArgCount" => "(int64_t)ts_argc".into(),
+            "__tsUTF8" => self.owned(e.ty, &format!("ts_str_utf8({}, &{})", vals[0], arr_desc(e.ty))),
+            "__tsStringFromUTF8" => self.owned(Type::String, &format!("ts_str_from_utf8({})", vals[0])),
             // Memory-mapped hardware registers (`import _Volatile`).
             "__tsVolatileLoad" => {
                 format!("(*(volatile {} *)(uintptr_t)({}))", c_type(e.ty), vals[0])
@@ -4576,6 +4578,58 @@ static inline int64_t ts_arr_count(const ts_arr *a) { return a ? a->count : 0; }
 static inline void *ts_arr_at(const ts_arr *a, int64_t i) {
     if (i < 0 || i >= ts_arr_count(a)) ts_fatal("Index out of range");
     return a->items + i * a->t->size;
+}
+
+/* s.utf8: the bytes, as an array of UInt8. */
+static ts_arr *ts_str_utf8(ts_str s, const ts_arr_type *t) {
+    if (!s->len) return NULL;
+    ts_arr *a = ts_arr_new(t, s->len);
+    memcpy(a->items, s->data, (size_t)s->len);
+    a->count = s->len;
+    return a;
+}
+
+/* The length of the well-formed UTF-8 sequence at p (n bytes left), or
+   minus the length of the maximal ill-formed subpart there (Unicode 3.9,
+   which is what Swift replaces with one U+FFFD each). */
+static int64_t ts_utf8_valid(const uint8_t *p, int64_t n) {
+    uint8_t c = p[0], lo = 0x80, hi = 0xBF;
+    int64_t len;
+    if (c < 0x80) return 1;
+    if (c >= 0xC2 && c <= 0xDF) len = 2;
+    else if (c >= 0xE0 && c <= 0xEF) {
+        len = 3;
+        if (c == 0xE0) lo = 0xA0;
+        if (c == 0xED) hi = 0x9F;
+    } else if (c >= 0xF0 && c <= 0xF4) {
+        len = 4;
+        if (c == 0xF0) lo = 0x90;
+        if (c == 0xF4) hi = 0x8F;
+    } else return -1;
+    for (int64_t i = 1; i < len; i++) {
+        if (i >= n || p[i] < lo || p[i] > hi) return -i;
+        lo = 0x80;
+        hi = 0xBF;
+    }
+    return len;
+}
+
+/* String(decoding: bytes, as: UTF8.self). */
+static ts_str ts_str_from_utf8(const ts_arr *a) {
+    int64_t n = ts_arr_count(a);
+    const uint8_t *p = n ? (const uint8_t *)a->items : NULL;
+    ts_sb b = { 0 };
+    for (int64_t i = 0; i < n;) {
+        int64_t k = ts_utf8_valid(p + i, n - i);
+        if (k > 0) {
+            ts_sb_put(&b, (const char *)p + i, (size_t)k);
+            i += k;
+        } else {
+            ts_sb_put(&b, "\xEF\xBF\xBD", 3);
+            i -= k;
+        }
+    }
+    return ts_sb_finish(&b);
 }
 
 /* Makes `*p` uniquely referenced, with room for `need` elements. */

@@ -16,6 +16,49 @@ const PRELUDE: &str = r#"enum CommandLine {
         return args
     }
 }
+func __tsParseInt(_ text: String, _ radix: Int) -> Int? {
+    precondition(radix >= 2 && radix <= 36, "Radix not in range 2...36")
+    var value = 0
+    var negative = false
+    var first = true
+    var digits = 0
+    for c in text {
+        if first {
+            first = false
+            if c == "-" || c == "+" {
+                negative = c == "-"
+                continue
+            }
+        }
+        guard let a = c.asciiValue else {
+            return nil
+        }
+        var d = 36
+        if a >= 48 && a <= 57 {
+            d = Int(a) - 48
+        } else if a >= 97 && a <= 122 {
+            d = Int(a) - 87
+        } else if a >= 65 && a <= 90 {
+            d = Int(a) - 55
+        }
+        if d >= radix {
+            return nil
+        }
+        if negative {
+            if value < (Int.min + d) / radix {
+                return nil
+            }
+            value = value * radix - d
+        } else {
+            if value > (Int.max - d) / radix {
+                return nil
+            }
+            value = value * radix + d
+        }
+        digits += 1
+    }
+    return digits == 0 ? nil : value
+}
 func readLine(strippingNewline: Bool = true) -> String? {
     return __tsReadLine(strippingNewline)
 }
@@ -643,8 +686,8 @@ pub(super) fn add_prelude(program: &mut Program, foundation: bool, volatile: boo
 pub(super) fn foundation_call(e: &mut Expr) -> Result<()> {
     let ExprKind::Call { callee, args, target } = &mut e.kind else { return Ok(()) };
     let labels: Vec<Option<&str>> = args.iter().map(|a| a.label.as_deref()).collect();
-    // `Data(s.utf8)`, `String(data: d, encoding: .utf8)` and
-    // `String(decoding: d, as: UTF8.self)`.
+    // `Data(s.utf8)` and `String(data: d, encoding: .utf8)` (sema's
+    // `bytes_call` does `String(decoding: d, as: UTF8.self)`).
     if let Callee::Name(n, span) = callee {
         let simple = match (n.as_str(), labels.as_slice()) {
             ("Data", [None]) => match &args[0].value.kind {
@@ -652,7 +695,6 @@ pub(super) fn foundation_call(e: &mut Expr) -> Result<()> {
                 _ => None,
             },
             ("String", [Some("data"), Some("encoding")]) => Some(("__tsStringFromData", None)),
-            ("String", [Some("decoding"), Some("as")]) => Some(("__tsStringDecoding", None)),
             _ => None,
         };
         if let Some((func, label)) = simple {

@@ -3228,6 +3228,8 @@ impl Checker {
                     }
                     return self.enum_case_ref(e, id, &field, fspan);
                 }
+                // `s.utf8` is checked again as a call, from the unchecked base.
+                let unchecked = (field == "utf8").then(|| (**base).clone());
                 let bt = self.expr(base, None)?;
                 if let Some((pt, _)) = bt.pointer_info() {
                     if field != "pointee" {
@@ -3295,6 +3297,18 @@ impl Checker {
                         }
                     };
                     return Ok(e.ty);
+                }
+                if bt == Type::String
+                    && let Some(base) = unchecked
+                {
+                    // The bytes, as an array (Swift's view, copied).
+                    let span = e.span;
+                    e.kind = ExprKind::Call {
+                        callee: Callee::Name("__tsUTF8".into(), span),
+                        args: vec![Arg { label: None, value: base }],
+                        target: CallTarget::Unresolved,
+                    };
+                    return self.expr(e, expected);
                 }
                 if bt == Type::String {
                     e.ty = match field.as_str() {
@@ -3989,12 +4003,58 @@ impl Checker {
         Ok(())
     }
 
+    /// `String(decoding: bytes, as: UTF8.self)` (of `[UInt8]`, or of
+    /// Foundation's `Data`) and `Int(_:radix:)` become calls of the
+    /// builtin and library functions that do them; whether it did.
+    fn bytes_call(&mut self, e: &mut Expr) -> Result<bool> {
+        let ExprKind::Call { callee: Callee::Name(n, nspan), args, target } = &mut e.kind else { return Ok(false) };
+        let labels: Vec<Option<&str>> = args.iter().map(|a| a.label.as_deref()).collect();
+        if n == "Int" && labels == [None, Some("radix")] && self.lookup("__tsParseInt").is_none() {
+            *n = "__tsParseInt".into();
+            args[1].label = None;
+            *target = CallTarget::Unresolved;
+            return Ok(true);
+        }
+        if n != "String" || labels != [Some("decoding"), Some("as")] {
+            return Ok(false);
+        }
+        let utf8 = matches!(&args[1].value.kind, ExprKind::Member(b, m, _)
+            if m == "self" && matches!(&b.kind, ExprKind::Name(u) if u == "UTF8"));
+        if !utf8 {
+            return Err(Diagnostic::error(args[1].value.span, "only 'UTF8.self' is supported here"));
+        }
+        let span = *nspan;
+        args.truncate(1);
+        args[0].label = None;
+        let bytes = Type::array(Type::UInt8);
+        // Checked on a copy: the call checks the argument again.
+        let t = self.expr(&mut args[0].value.clone(), Some(bytes))?;
+        let func = match t {
+            Type::Struct(id) if self.struct_info(id).name == "Data" => "__tsStringDecoding",
+            _ if t == bytes => "__tsStringFromUTF8",
+            _ => {
+                return Err(Diagnostic::error(
+                    args[0].value.span,
+                    format!("'String(decoding:as:)' needs '[UInt8]' bytes, not '{t}'"),
+                ));
+            }
+        };
+        if let ExprKind::Call { callee, target, .. } = &mut e.kind {
+            *callee = Callee::Name(func.into(), span);
+            *target = CallTarget::Unresolved;
+        }
+        Ok(true)
+    }
+
     fn call(&mut self, e: &mut Expr, expected: Option<Type>) -> Result<Type> {
         if self.foundation {
             stdlib::foundation_call(e)?;
             if self.json_call(e)? {
                 return self.call(e, expected);
             }
+        }
+        if self.bytes_call(e)? {
+            return self.call(e, expected);
         }
         if let Some(t) = self.pointer_static_call(e, expected)? {
             e.ty = t;
@@ -5522,6 +5582,20 @@ impl Checker {
                     self.convert(&mut a.value, Type::String)?;
                 }
                 if name == "__tsReadFile" { Type::optional(Type::String) } else { Type::Bool }
+            }
+            // Strings as UTF-8 bytes (`s.utf8`, `String(decoding:as:)`).
+            "__tsUTF8" => {
+                expect_args(name, args, &[None], span)?;
+                self.expr(&mut args[0].value, Some(Type::String))?;
+                self.convert(&mut args[0].value, Type::String)?;
+                Type::array(Type::UInt8)
+            }
+            "__tsStringFromUTF8" => {
+                expect_args(name, args, &[None], span)?;
+                let bytes = Type::array(Type::UInt8);
+                self.expr(&mut args[0].value, Some(bytes))?;
+                self.convert(&mut args[0].value, bytes)?;
+                Type::String
             }
             "__tsReadLine" => {
                 expect_args(name, args, &[None], span)?;

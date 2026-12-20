@@ -497,9 +497,10 @@ Status: ✅ done · 🚧 in progress · ⏳ planned
   tinyswift lexes every test program exactly like the Rust lexer
   (`tests/selfhost.rs`). The port found and fixed a bug with types that
   contain themselves through arrays, and listed the language gaps to close
-  before the parser can move: byte access to strings (`utf8`), slices,
-  overloading by parameter type, `Int(_:radix:)` and `Unicode.Scalar`, and
-  `indirect` enums.
+  before the parser can move: slices, overloading by parameter type,
+  `Unicode.Scalar` and `indirect` enums. Done since: byte access to strings
+  (`s.utf8`, `String(decoding:as:)` with U+FFFD repair) and
+  `Int(_:radix:)`.
 
 ## How we keep it honest
 

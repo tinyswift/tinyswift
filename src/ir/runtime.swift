@@ -498,6 +498,94 @@ func _tsStrAppendBytes(_ b: Int, _ src: Int, _ n: Int) -> Int {
     return out
 }
 
+func _tsStrAppendByte(_ b: Int, _ v: UInt8) -> Int {
+    _tsStore8(_intText(), v)
+    return _tsStrAppendBytes(b, _intText(), 1)
+}
+
+/// The length of the well-formed UTF-8 sequence at `p` (`end` the end of
+/// the text), or minus the length of the maximal ill-formed subpart there
+/// (Unicode 3.9: Swift replaces each with one U+FFFD).
+func _utf8Valid(_ p: Int, _ end: Int) -> Int {
+    let c = _tsLoad8(p)
+    if c < 0x80 {
+        return 1
+    }
+    var lo: UInt8 = 0x80
+    var hi: UInt8 = 0xBF
+    var n = 0
+    if c >= 0xC2 && c <= 0xDF {
+        n = 2
+    } else if c >= 0xE0 && c <= 0xEF {
+        n = 3
+        if c == 0xE0 {
+            lo = 0xA0
+        }
+        if c == 0xED {
+            hi = 0x9F
+        }
+    } else if c >= 0xF0 && c <= 0xF4 {
+        n = 4
+        if c == 0xF0 {
+            lo = 0x90
+        }
+        if c == 0xF4 {
+            hi = 0x8F
+        }
+    } else {
+        return -1
+    }
+    var i = 1
+    while i < n {
+        if p + i >= end {
+            return -i
+        }
+        let b = _tsLoad8(p + i)
+        if b < lo || b > hi {
+            return -i
+        }
+        lo = 0x80
+        hi = 0xBF
+        i += 1
+    }
+    return n
+}
+
+/// `s` (consumed) with each ill-formed UTF-8 subpart replaced by U+FFFD.
+func _tsStrRepairUTF8(_ s: Int) -> Int {
+    let base = s + 32
+    let end = base + _tsStrCount(s)
+    var p = base
+    while p < end {
+        let k = _utf8Valid(p, end)
+        if k < 0 {
+            break
+        }
+        p += k
+    }
+    if p >= end {
+        return s
+    }
+    var out = 0
+    p = base
+    while p < end {
+        let k = _utf8Valid(p, end)
+        if k > 0 {
+            out = _tsStrAppendBytes(out, p, k)
+            p += k
+        } else {
+            _tsStore8(_intText(), 0xEF)
+            _tsStore8(_intText() + 1, 0xBF)
+            _tsStore8(_intText() + 2, 0xBD)
+            out = _tsStrAppendBytes(out, _intText(), 3)
+            p -= k
+        }
+    }
+    // `s` was built for this call: its only reference.
+    _tsFree(s, 32 + Int(_tsLoad64(s + 24)))
+    return out
+}
+
 func _tsStrAppend(_ b: Int, _ s: Int) -> Int {
     s == 0 ? b : _tsStrAppendBytes(b, s + 32, _tsStrCount(s))
 }
