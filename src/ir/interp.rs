@@ -353,6 +353,11 @@ impl Interp<'_> {
     }
 
     fn call(&mut self, name: &str, args: Vec<Val>) -> Result<Vec<Val>, Trap> {
+        if let Some(c) = name.strip_prefix("c:") {
+            return c_call(c, &args)
+                .map(|v| vec![v])
+                .ok_or_else(|| Trap(format!("Fatal error: the tinyIR interpreter cannot call the C function '{c}'")));
+        }
         let f = self.m.func(name).unwrap_or_else(|| panic!("unknown function @{name}"));
         self.depth += 1;
         if self.depth > 100_000 {
@@ -501,4 +506,43 @@ impl Interp<'_> {
             }
         }
     }
+}
+
+/// The C library functions the interpreter provides: the integer `abs`
+/// family and the `<math.h>` functions on `double`.
+fn c_call(name: &str, args: &[Val]) -> Option<Val> {
+    let f = |i: usize| match args.get(i) {
+        Some(Val::Float(x)) => Some(*x),
+        _ => None,
+    };
+    Some(match (name, args) {
+        ("abs", [Val::Int(x)]) => Val::Int(wrap(x.abs(), Type::Int32)),
+        ("labs" | "llabs", [Val::Int(x)]) => Val::Int(wrap(x.abs(), Type::Int)),
+        (_, [_]) => Val::Float(match name {
+            "sqrt" => f(0)?.sqrt(),
+            "floor" => f(0)?.floor(),
+            "ceil" => f(0)?.ceil(),
+            "trunc" => f(0)?.trunc(),
+            "round" => f(0)?.round(),
+            "fabs" => f(0)?.abs(),
+            "sin" => f(0)?.sin(),
+            "cos" => f(0)?.cos(),
+            "tan" => f(0)?.tan(),
+            "exp" => f(0)?.exp(),
+            "log" => f(0)?.ln(),
+            "log2" => f(0)?.log2(),
+            "log10" => f(0)?.log10(),
+            _ => return None,
+        }),
+        (_, [_, _]) => Val::Float(match name {
+            "pow" => f(0)?.powf(f(1)?),
+            "atan2" => f(0)?.atan2(f(1)?),
+            "hypot" => f(0)?.hypot(f(1)?),
+            "fmod" => f(0)? % f(1)?,
+            "fmin" => f(0)?.min(f(1)?),
+            "fmax" => f(0)?.max(f(1)?),
+            _ => return None,
+        }),
+        _ => return None,
+    })
 }

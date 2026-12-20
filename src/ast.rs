@@ -833,6 +833,9 @@ pub struct FuncDecl {
     /// A `consuming func`: the method takes ownership of `self`.
     pub consuming: bool,
     /// `throws` (`Some(None)`) or `throws(E)` (`Some(Some(E))`).
+    /// `@_extern(c, "name")`: a C function, declared without a body;
+    /// the C symbol name.
+    pub extern_c: Option<String>,
     pub throws: Option<Option<TypeRef>>,
     pub mutating: bool,
     pub kind: FuncKind,

@@ -402,7 +402,12 @@ Status: ✅ done · 🚧 in progress · ⏳ planned
 * `async`/`await`, `Task`, task groups and actors on a small work-stealing
   executor (or a single-threaded one on MCUs), with Swift 6 `Sendable`
   data-race checking.
-* C interop: call C functions and use C structs through a header importer.
+* ✅ C interop, step 1: `@_extern(c)` functions with scalar types, called
+  with the C ABI by the C and Cranelift backends, and C sources, objects
+  and libraries on the command line. The interpreter and Wasm provide the
+  C math functions.
+* C interop, step 2: pointers (`UnsafePointer`, `UnsafeMutableRawPointer`),
+  C structs, and a header importer; `@c` exports for libraries.
 * ✅ Modules of several files, and packages: `tinyswift new`, a
   `tinyswift.toml` manifest, sources under `Sources/`, and `run`/`build`/
   `check` without file names inside a package (output in `.build/`).

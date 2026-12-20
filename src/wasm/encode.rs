@@ -137,7 +137,10 @@ pub mod op {
     pub const F32_ADD: u8 = 0x92;
     pub const F64_ABS: u8 = 0x99;
     pub const F64_NEG: u8 = 0x9a;
+    pub const F64_CEIL: u8 = 0x9b;
+    pub const F64_FLOOR: u8 = 0x9c;
     pub const F64_TRUNC: u8 = 0x9d;
+    pub const F64_SQRT: u8 = 0x9f;
     pub const F64_ADD: u8 = 0xa0;
     pub const I32_WRAP_I64: u8 = 0xa7;
     pub const I64_EXTEND_I32_S: u8 = 0xac;

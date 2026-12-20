@@ -222,6 +222,27 @@ slot checked after each throwing call, like Swift's own calling convention,
 so `throw` costs no stack unwinding and `defer` blocks and references are
 cleaned up on the way out. See `tests/run/throws.swift`.
 
+## Calling C
+
+A function declared with `@_extern(c)` (as in Swift with the `Extern`
+feature) is a C function: tinyswift calls it with the C calling convention
+and links the program with the C sources, objects and libraries given on the
+command line.
+
+```swift
+@_extern(c) func sqrt(_ x: Double) -> Double
+@_extern(c, "crc32_update") func crc32(_ crc: UInt32, _ byte: UInt8) -> UInt32
+```
+
+```sh
+tinyswift run main.swift crc.c        # or: main.swift libcrc.a, -lcrc -L./lib
+```
+
+Parameters and results are integers of any width, `Float`, `Double` and
+`Bool`. Both native backends call any C function; the tinyIR interpreter
+and the WebAssembly backend provide the C math functions (`sqrt`, `floor`,
+`abs` and so on). Pointers and C structs come with the header importer.
+
 ## Safety
 
 Like Swift, tinyswift traps instead of continuing with a wrong value: integer

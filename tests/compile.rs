@@ -451,3 +451,47 @@ fn new_package() {
     assert!(!out.status.success());
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// A program calls functions of a C file it is built with, on both native
+/// backends, and its output stays in order with the C code's.
+#[test]
+fn c_interop() {
+    let dir = temp_dir("cffi");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("vec.c"),
+        "#include <stdio.h>\n#include <stdint.h>\n#include <stdbool.h>\n\
+         int64_t dot3(int64_t a, int64_t b, int64_t c) { return a * 1 + b * 10 + c * 100; }\n\
+         uint8_t clamp8(int32_t x) { return x < 0 ? 0 : x > 255 ? 255 : (uint8_t)x; }\n\
+         bool is_even(int16_t x) { return x % 2 == 0; }\n\
+         double scale(double x, float f) { return x * f; }\n\
+         void hello(int32_t n) { printf(\"hello from C %d\\n\", n); }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("main.swift"),
+        "@_extern(c) func dot3(_ a: Int, _ b: Int, _ c: Int) -> Int\n\
+         @_extern(c) func clamp8(_ x: Int32) -> UInt8\n\
+         @_extern(c, \"is_even\") func isEven(_ x: Int16) -> Bool\n\
+         @_extern(c) func scale(_ x: Double, _ f: Float) -> Double\n\
+         @_extern(c) func hello(_ n: Int32)\n\
+         @_extern(c) func pow(_ x: Double, _ y: Double) -> Double\n\
+         print(\"before\")\n\
+         hello(7)\n\
+         print(dot3(1, 2, 3), clamp8(-5), clamp8(300), clamp8(42))\n\
+         print(isEven(4), isEven(-3), scale(1.5, 2), pow(2, 0.5))\n",
+    )
+    .unwrap();
+    let want = "before\nhello from C 7\n321 0 255 42\ntrue false 3.0 1.4142135623730951\n";
+    for backend in ["--backend=c", "--backend=cranelift"] {
+        if cfg!(not(feature = "cranelift")) && backend.ends_with("cranelift") {
+            continue;
+        }
+        let out = Command::new(bin()).args(["run", backend, "main.swift", "vec.c"]).current_dir(&dir).output().unwrap();
+        assert_eq!(String::from_utf8_lossy(&out.stdout), want, "{backend}: {}", String::from_utf8_lossy(&out.stderr));
+    }
+    // The interpreter has only the math functions.
+    let out = Command::new(bin()).args(["run-ir", "main.swift"]).current_dir(&dir).output().unwrap();
+    assert!(String::from_utf8_lossy(&out.stderr).contains("cannot call the C function 'hello'"));
+    let _ = std::fs::remove_dir_all(&dir);
+}

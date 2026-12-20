@@ -679,6 +679,33 @@ impl<'a> FnGen<'a> {
                 self.get(*a);
                 wrap(&mut self.code, bits, signed);
             }
+            Op::Call(name, args) if name.starts_with("c:") => {
+                // The C math functions Wasm has instructions for.
+                let c = &name[2..];
+                let x = self.local[args[0].0 as usize];
+                match c {
+                    "sqrt" | "floor" | "ceil" | "trunc" | "fabs" if args.len() == 1 => {
+                        let o = match c {
+                            "sqrt" => op::F64_SQRT,
+                            "floor" => op::F64_FLOOR,
+                            "ceil" => op::F64_CEIL,
+                            "trunc" => op::F64_TRUNC,
+                            _ => op::F64_ABS,
+                        };
+                        self.code.get(x).op(o);
+                    }
+                    "abs" | "labs" | "llabs" if args.len() == 1 => {
+                        // (x ^ (x >> 63)) - (x >> 63)
+                        self.code.get(x).get(x).i64(63).op(op::I64_SHR_S).op(op::I64_XOR);
+                        self.code.get(x).i64(63).op(op::I64_SHR_S).op(op::I64_SUB);
+                        let (bits, signed) = inst.results[0].1.int_info().unwrap_or((64, true));
+                        wrap(&mut self.code, bits, signed);
+                    }
+                    _ => return Err(format!("calling the C function '{c}'")),
+                }
+                self.code.set(self.local[inst.results[0].0.0 as usize]);
+                return Ok(());
+            }
             Op::Call(name, args) => {
                 for a in args {
                     self.get(*a);

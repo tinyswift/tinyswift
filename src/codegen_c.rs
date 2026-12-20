@@ -333,6 +333,23 @@ pub fn generate(checked: &Checked, module: &str) -> String {
 
     for f in &funcs {
         let sig = &checked.funcs[&f.symbol];
+        if let Some(cname) = &sig.extern_c {
+            // The C function, declared under a private name bound to its
+            // symbol, so that it cannot clash with a header's declaration.
+            let ps: Vec<String> = sig.params.iter().map(|t| c_type(*t)).collect();
+            let ps = if ps.is_empty() { "void".to_string() } else { ps.join(", ") };
+            let args: Vec<String> = f.params.iter().map(|p| var(&p.name)).collect();
+            let ret = if sig.ret == Type::Void { "" } else { "return " };
+            writeln!(
+                g.out,
+                "extern {} ts_c_{cname}({ps}) __asm__(TS_SYM(\"{cname}\"));\n{} {{ {ret}ts_c_{cname}({}); }}\n",
+                c_type(sig.ret),
+                g.proto(f, sig),
+                args.join(", ")
+            )
+            .unwrap();
+            continue;
+        }
         let mut proto = g.proto(f, sig);
         if let Some(body_proto) = g.class_init_proto(f, sig) {
             // `T(args)` allocates the object, then runs the initializer body,
@@ -3947,6 +3964,9 @@ static inline ts_fn ts_autorelease_ts_fn(ts_fn f) { ts_autorelease(f.env); retur
 
 /* An `any P` value: a counted box (or class instance) plus a witness
    table, which starts with the concrete type's id and print function. */
+#define TS_STR2(x) #x
+#define TS_STR(x) TS_STR2(x)
+#define TS_SYM(n) TS_STR(__USER_LABEL_PREFIX__) n
 typedef struct ts_any {
     ts_obj *box;
     const void *wt;
