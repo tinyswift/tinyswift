@@ -39,18 +39,52 @@ pub enum OptLevel {
     Speed,
 }
 
-/// Compiles `m` to an object file for the host that defines `main`.
-pub fn compile(m: &ir::Module, opt: OptLevel) -> Result<Vec<u8>, String> {
+/// The operating systems the generated startup code knows (they differ in
+/// `mmap` flags).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Os {
+    Linux,
+    MacOs,
+}
+
+impl Os {
+    fn of(triple: &str) -> Result<Os, String> {
+        if triple.contains("linux") {
+            Ok(Os::Linux)
+        } else if triple.contains("apple") || triple.contains("darwin") || triple.contains("macos") {
+            Ok(Os::MacOs)
+        } else {
+            Err(format!("the target '{triple}' (supported: Linux and macOS on x86-64, AArch64 and RISC-V 64)"))
+        }
+    }
+
+    /// `MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE`.
+    fn map_flags(self) -> i64 {
+        match self {
+            Os::Linux => 0x02 | 0x20 | 0x4000,
+            Os::MacOs => 0x02 | 0x1000 | 0x40,
+        }
+    }
+}
+
+/// Compiles `m` to an object file that defines `main`, for `target` (a
+/// target triple such as `aarch64-unknown-linux-gnu`) or the host.
+pub fn compile(m: &ir::Module, opt: OptLevel, target: Option<&str>) -> Result<Vec<u8>, String> {
     let mut flags = settings::builder();
     let set = |f: &mut settings::Builder, k: &str, v: &str| f.set(k, v).map_err(|e| e.to_string());
     set(&mut flags, "opt_level", if opt == OptLevel::Speed { "speed" } else { "none" })?;
     set(&mut flags, "is_pic", "true")?;
-    let isa = cranelift_native::builder()
-        .map_err(|e| format!("this host ({e})"))?
-        .finish(settings::Flags::new(flags))
-        .map_err(|e| e.to_string())?;
+    let builder = match target {
+        Some(t) => cranelift_codegen::isa::lookup_by_name(t).map_err(|e| format!("the target '{t}' ({e})"))?,
+        None => cranelift_native::builder().map_err(|e| format!("this host ({e})"))?,
+    };
+    let isa = builder.finish(settings::Flags::new(flags)).map_err(|e| e.to_string())?;
+    let triple = isa.triple().to_string();
+    let os = Os::of(&triple)?;
     let builder = ObjectBuilder::new(isa, "tinyswift", default_libcall_names()).map_err(|e| e.to_string())?;
     let mut g = Gen::new(ObjectModule::new(builder), m)?;
+    g.os = os;
+    g.overflow_ops = !triple.starts_with("riscv");
     g.runtime()?;
     for (i, f) in m.funcs.iter().enumerate() {
         g.function(i, f)?;
@@ -105,6 +139,8 @@ struct Gen<'m> {
     texts: HashMap<String, DataId>,
     strings: HashMap<String, u32>,
     blob: Vec<u8>,
+    os: Os,
+    overflow_ops: bool,
 }
 
 /// Functions with more results than this return them through memory: the
@@ -190,6 +226,8 @@ impl<'m> Gen<'m> {
             texts: HashMap::new(),
             strings,
             blob,
+            os: Os::Linux,
+            overflow_ops: true,
         })
     }
 
@@ -402,7 +440,7 @@ impl<'m> Gen<'m> {
             let mut h = Helpers::new(&mut self.module, &mut fb, &self.funcs, self.buf, self.outpos);
             h.entry();
             // PROT_READ | PROT_WRITE; MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE.
-            let flags = if cfg!(target_os = "macos") { 0x02 | 0x1000 | 0x40 } else { 0x02 | 0x20 | 0x4000 };
+            let flags = self.os.map_flags();
             let args = [
                 h.fb.ins().iconst(I64, 0),
                 h.fb.ins().iconst(I64, MEMORY_BYTES),
@@ -466,6 +504,7 @@ impl<'m> Gen<'m> {
             blocks: Vec::new(),
             base: None,
             sret: None,
+            overflow_ops: self.overflow_ops,
             user: &self.user,
             hooks,
             texts: &texts,
@@ -599,6 +638,8 @@ struct FnGen<'a, 'b, 'm> {
     /// Where to store the results, for a function that returns them
     /// through memory.
     sret: Option<cl::Value>,
+    /// Whether the target has Cranelift's `*_overflow` instructions.
+    overflow_ops: bool,
     user: &'a HashMap<&'m str, FuncId>,
     hooks: (Option<FuncId>, Option<FuncId>),
     texts: &'a HashMap<String, DataId>,
@@ -777,16 +818,62 @@ impl FnGen<'_, '_, '_> {
             self.check_range(r, bits, signed);
             return r;
         }
-        let (r, of) = match (bop, signed) {
-            (BinOp::Add, true) => ins.sadd_overflow(a, b),
-            (BinOp::Add, false) => ins.uadd_overflow(a, b),
-            (BinOp::Sub, true) => ins.ssub_overflow(a, b),
-            (BinOp::Sub, false) => ins.usub_overflow(a, b),
-            (_, true) => ins.smul_overflow(a, b),
-            (_, false) => ins.umul_overflow(a, b),
+        let (r, of) = if self.overflow_ops {
+            match (bop, signed) {
+                (BinOp::Add, true) => ins.sadd_overflow(a, b),
+                (BinOp::Add, false) => ins.uadd_overflow(a, b),
+                (BinOp::Sub, true) => ins.ssub_overflow(a, b),
+                (BinOp::Sub, false) => ins.usub_overflow(a, b),
+                (_, true) => ins.smul_overflow(a, b),
+                (_, false) => ins.umul_overflow(a, b),
+            }
+        } else {
+            self.overflow_by_hand(bop, a, b, signed)
         };
         self.trap_if(of, OVERFLOW);
         r
+    }
+
+    /// The result of a 64-bit `+`, `-` or `*` and whether it overflowed,
+    /// for targets without Cranelift's `*_overflow` instructions.
+    fn overflow_by_hand(&mut self, bop: BinOp, a: cl::Value, b: cl::Value, signed: bool) -> (cl::Value, cl::Value) {
+        let fb = &mut self.h.fb;
+        match (bop, signed) {
+            (BinOp::Add, true) => {
+                // Overflow when both operands' signs differ from the result's.
+                let r = fb.ins().iadd(a, b);
+                let x = fb.ins().bxor(a, r);
+                let y = fb.ins().bxor(b, r);
+                let both = fb.ins().band(x, y);
+                (r, fb.ins().icmp_imm_s(IntCC::SignedLessThan, both, 0))
+            }
+            (BinOp::Sub, true) => {
+                let r = fb.ins().isub(a, b);
+                let x = fb.ins().bxor(a, b);
+                let y = fb.ins().bxor(a, r);
+                let both = fb.ins().band(x, y);
+                (r, fb.ins().icmp_imm_s(IntCC::SignedLessThan, both, 0))
+            }
+            (BinOp::Add, false) => {
+                let r = fb.ins().iadd(a, b);
+                (r, fb.ins().icmp(IntCC::UnsignedLessThan, r, a))
+            }
+            (BinOp::Sub, false) => {
+                let r = fb.ins().isub(a, b);
+                (r, fb.ins().icmp(IntCC::UnsignedLessThan, a, b))
+            }
+            (_, true) => {
+                let r = fb.ins().imul(a, b);
+                let hi = fb.ins().smulhi(a, b);
+                let sign = fb.ins().sshr_imm_s(r, 63);
+                (r, fb.ins().icmp(IntCC::NotEqual, hi, sign))
+            }
+            (_, false) => {
+                let r = fb.ins().imul(a, b);
+                let hi = fb.ins().umulhi(a, b);
+                (r, fb.ins().icmp_imm_s(IntCC::NotEqual, hi, 0))
+            }
+        }
     }
 
     /// Swift's smart shifts: a negative amount shifts the other way, and

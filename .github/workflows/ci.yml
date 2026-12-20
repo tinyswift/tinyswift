@@ -73,3 +73,13 @@ jobs:
         with:
           name: playground
           path: playground/dist
+
+  cross:
+    name: Cross-compilation (AArch64, RISC-V, musl)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: sudo apt-get update && sudo apt-get install -y qemu-user gcc-aarch64-linux-gnu gcc-riscv64-linux-gnu musl-tools
+      - run: scripts/cross.sh
