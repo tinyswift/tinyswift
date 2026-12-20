@@ -13,6 +13,7 @@
 //! * A small runtime, assembled here, buffers stdout and reports traps on
 //!   stderr before exiting with status 134 (as a crashed process would).
 
+mod component;
 mod encode;
 
 use crate::ast::{BinOp, Type};
@@ -104,8 +105,10 @@ fn wrap(c: &mut Code, bits: u32, signed: bool) {
     }
 }
 
-/// The runtime functions, in index order from `RT_FLUSH`.
-fn runtime(data: &mut Data, main: u32) -> Vec<Func> {
+/// The runtime functions, in index order from `RT_FLUSH`. Inside a
+/// component, `_start` returns the `i32` that `wasi:cli/run`'s `run`
+/// lifts to `result` (0 is `ok`).
+fn runtime(data: &mut Data, main: u32, component: bool) -> Vec<Func> {
     use ValType::*;
     let f = |params: Vec<ValType>, results: Vec<ValType>, locals: Vec<ValType>, code: Code| Func {
         params,
@@ -264,7 +267,10 @@ fn runtime(data: &mut Data, main: u32) -> Vec<Func> {
     // _start
     let mut c = Code::default();
     c.call(main).call(RT_FLUSH);
-    fs.push(f(vec![], vec![], vec![], c));
+    if component {
+        c.i32(0);
+    }
+    fs.push(f(vec![], if component { vec![I32] } else { vec![] }, vec![], c));
     fs
 }
 
@@ -272,6 +278,17 @@ fn runtime(data: &mut Data, main: u32) -> Vec<Func> {
 /// (`ir::rt::link`), to a WebAssembly binary. Fails with a description of
 /// the first construct the backend cannot handle yet.
 pub fn compile(m: &ir::Module) -> Result<Vec<u8>, String> {
+    Ok(core_module(m, false)?.encode())
+}
+
+/// Like [`compile`], but produces a WASI 0.2 component (exporting
+/// `wasi:cli/run`) that runs under component hosts such as wasmtime, jco
+/// and wasmCloud.
+pub fn compile_component(m: &ir::Module) -> Result<Vec<u8>, String> {
+    Ok(component::wrap(&core_module(m, true)?.encode(), ir::interp::INITIAL_PAGES as u32))
+}
+
+fn core_module(m: &ir::Module, component: bool) -> Result<encode::Module, String> {
     let all: Vec<&ir::Function> = m.funcs.iter().collect();
     // String literals' objects come first in the data segment.
     let (blob, strings) = ir::rt::string_objects(m);
@@ -300,9 +317,10 @@ pub fn compile(m: &ir::Module) -> Result<Vec<u8>, String> {
                 results: vec![],
             },
         ],
-        funcs: runtime(&mut data, main),
+        funcs: runtime(&mut data, main, component),
         globals: std::iter::once(ValType::I32).chain(m.globals.iter().map(|g| valtype(g.1))).collect(),
         pages: 1,
+        import_memory: component,
         data: Vec::new(),
         exports: vec![("_start".into(), RT_START)],
         types: Vec::new(),
@@ -328,7 +346,7 @@ pub fn compile(m: &ir::Module) -> Result<Vec<u8>, String> {
     module.pages = ir::interp::INITIAL_PAGES as u32;
     module.data.push((DATA_START, data.bytes));
     module.data.extend(ir::rt::tables(m));
-    Ok(module.encode())
+    Ok(module)
 }
 
 /// An enclosing Wasm construct, for computing branch depths.
