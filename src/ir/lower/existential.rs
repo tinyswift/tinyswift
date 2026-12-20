@@ -150,7 +150,7 @@ impl<'a> FnBuilder<'a> {
         let v = self.expr(recv)?;
         call.vals.extend(&v);
         call.temps.extend(v);
-        self.user_args(args, &mut call)?;
+        self.user_args("", args, &mut call)?;
         let rets = self.cx.leaves_at(req.ret, e.span)?;
         let r = self.emit_call(&witness_name(tid, slot), call.vals, &rets);
         for p in &call.places {

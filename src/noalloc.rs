@@ -202,6 +202,7 @@ impl Walker<'_> {
             | ExprKind::TupleField(a, _)
             | ExprKind::InjectOptional(a)
             | ExprKind::Paren(a)
+            | ExprKind::Consume(a)
             | ExprKind::Upcast(a) => self.expr(a),
             ExprKind::Cast { value, .. } => self.expr(value),
             ExprKind::InOut(a) => self.expr(a),

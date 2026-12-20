@@ -203,7 +203,7 @@ impl<'a> FnBuilder<'a> {
         let v = self.expr(recv)?;
         call.vals.extend(&v);
         call.temps.extend(v);
-        self.user_args(args, &mut call)?;
+        self.user_args(sym, args, &mut call)?;
         if sig.kind == FuncKind::Init {
             self.emit_call(&init_body_name(sym), call.vals, &[]);
             for p in &call.places {

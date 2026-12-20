@@ -141,6 +141,28 @@ tests/errors/bad_label.swift:2:7: error: no 'area' accepts the argument labels '
   = note: found candidate 'area(width:height:)'
 ```
 
+## Ownership: noncopyable types
+
+Swift 6 ownership works as in Swift: a `struct` marked `~Copyable` is never
+copied, only moved, and may have a `deinit`, so it can own a resource such as
+a file descriptor. Parameters say whether they `borrowing` or `consuming`
+their argument, methods can be `consuming` (and end with `discard self` to
+skip `deinit`), and `consume x` ends a variable's lifetime explicitly. The
+type checker reports uses after a consume, consumes of borrowed values,
+consumes inside loops, and copies (into arrays, optionals, closures or
+`print`):
+
+```
+error: 'h' used after consume
+  |
+4 |     look(h)
+  |          ^
+  = note: assign it a new value first to use it again
+```
+
+A move costs nothing at run time: backends hand the reference over instead
+of retaining it. See `tests/run/noncopyable.swift`.
+
 ## Safety
 
 Like Swift, tinyswift traps instead of continuing with a wrong value: integer

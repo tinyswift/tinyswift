@@ -1,0 +1,50 @@
+open 1
+write 1: hello
+show fd 1 after 1 writes
+close 1
+after close
+open 2
+take 2
+deinit 2
+after take
+open 3
+show fd 3 after 0 writes
+take 3
+deinit 3
+forwarded
+after forward
+open 4
+write 4: a
+write 4: b
+finish 4
+deinit 4
+wrote 2
+open 5
+write 5: x
+open 6
+deinit 5
+write 6: before replace
+open 106
+deinit 6
+fd 106 after 0 writes
+deinit 106
+open 7
+take 7
+deinit 7
+open 8
+kept 8
+deinit 8
+open 10
+take 10
+deinit 10
+open 11
+take 11
+deinit 11
+loop done
+open 20
+write 20: [app] started
+write 20: [app] stopped
+logged 2
+deinit 20
+moved string
+done

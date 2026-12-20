@@ -594,6 +594,17 @@ fn lower_func<'a>(cx: &'a Ctx<'a>, f: &'a FuncDecl, body_only: bool) -> Result<F
         b.is_init = true;
     }
     b.push_scope();
+    // Parameters the callee owns are released when it returns.
+    if !body_only {
+        for (p, &o) in f.params.iter().zip(&sig.owned) {
+            if o {
+                b.own(&p.name);
+            }
+        }
+        if sig.consuming_self {
+            b.own("self");
+        }
+    }
     b.stmts(&f.body.stmts)?;
     b.pop_scope()?;
     if sig.ret == Type::Void || b.is_init || body_only {
@@ -1984,6 +1995,23 @@ impl<'a> FnBuilder<'a> {
             ExprKind::Int(v) => vec![self.constant(e.ty, Const::Int(*v))],
             ExprKind::Float(v) => vec![self.constant(e.ty, Const::Float(*v))],
             ExprKind::Bool(v) => vec![self.constant(e.ty, Const::Bool(*v))],
+            ExprKind::Consume(x) => {
+                // Moving out of storage this function owns clears it;
+                // anything else is copied.
+                let name = match &x.kind {
+                    ExprKind::Name(n) => n.as_str(),
+                    _ => "self",
+                };
+                if self.var_types.contains_key(name) && self.owned.iter().any(|s| s.iter().any(|v| v == name)) {
+                    let v = self.read_var(name);
+                    let tys: Vec<Type> = v.iter().map(|x| self.types[x.0 as usize]).collect();
+                    let z = self.zeros(&tys);
+                    self.write_var(name, z);
+                    v
+                } else {
+                    self.expr(x)?
+                }
+            }
             ExprKind::Name(n) if self.var_type(n).is_some() => self.load_var(n),
             ExprKind::SelfRef => self.load_var("self"),
             ExprKind::Paren(inner) => self.expr(inner)?,
@@ -2373,8 +2401,9 @@ impl<'a> FnBuilder<'a> {
     }
 
     /// Evaluates the arguments of a user function call into `call`.
-    fn user_args(&mut self, args: &'a [Arg], call: &mut CallArgs) -> Result<()> {
-        for a in args {
+    fn user_args(&mut self, sym: &str, args: &'a [Arg], call: &mut CallArgs) -> Result<()> {
+        let owned = self.cx.checked.funcs.get(sym).map(|s| s.owned.clone()).unwrap_or_default();
+        for (i, a) in args.iter().enumerate() {
             if let ExprKind::InOut(x) = &a.value.kind {
                 // Moved out of its storage, and back in after the call.
                 let p = self.place(x)?;
@@ -2383,7 +2412,10 @@ impl<'a> FnBuilder<'a> {
             } else {
                 let v = self.expr(&a.value)?;
                 call.vals.extend(&v);
-                call.temps.extend(v);
+                // A parameter the callee owns takes over the reference.
+                if !owned.get(i).copied().unwrap_or(false) {
+                    call.temps.extend(v);
+                }
             }
         }
         Ok(())
@@ -2416,7 +2448,7 @@ impl<'a> FnBuilder<'a> {
         match target {
             CallTarget::Func(sym) => {
                 let mut call = CallArgs::default();
-                self.user_args(args, &mut call)?;
+                self.user_args(sym, args, &mut call)?;
                 self.call_user(sym, call, e.span)
             }
             CallTarget::Method { symbol, mutating } => {
@@ -2425,7 +2457,7 @@ impl<'a> FnBuilder<'a> {
                 if *mutating {
                     // Arguments first, then the in-place access to the receiver.
                     let mut args_call = CallArgs::default();
-                    self.user_args(args, &mut args_call)?;
+                    self.user_args(symbol, args, &mut args_call)?;
                     let p = self.place(recv)?;
                     call.vals = self.read_place(&p);
                     call.recv = Some(p);
@@ -2435,8 +2467,10 @@ impl<'a> FnBuilder<'a> {
                 } else {
                     let v = self.expr(recv)?;
                     call.vals.extend(&v);
-                    call.temps.extend(v);
-                    self.user_args(args, &mut call)?;
+                    if !self.cx.checked.funcs[symbol].consuming_self {
+                        call.temps.extend(v);
+                    }
+                    self.user_args(symbol, args, &mut call)?;
                 }
                 let name = self.cx.callee_name(symbol);
                 self.call_user_as(symbol, &name, call, e.span)

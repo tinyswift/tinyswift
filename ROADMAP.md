@@ -376,8 +376,13 @@ Status: ✅ done · 🚧 in progress · ⏳ planned
 
 ### M6 — Ownership and safety ⏳
 
-* Swift 6 ownership: `~Copyable` types, `borrowing`/`consuming` parameters,
-  `consume` operator, non-copyable resources (files, sockets, locks).
+* ✅ Swift 6 ownership: `~Copyable` structs with `deinit`, `borrowing` and
+  `consuming` parameters and methods, the `consume` operator and
+  `discard self`, checked by a flow-sensitive move checker (use after
+  consume, consuming borrowed values or inside loops, implicit copies).
+  Moves hand over references without retain/release in every backend.
+  Still to come: noncopyable enums and generics (`T: ~Copyable`),
+  optionals of noncopyable types, borrowing captures, partial consumption.
 * Exclusivity enforcement (static where possible, dynamic otherwise).
 * `Span`/`InlineArray`-style safe views over contiguous memory.
 * `unsafe` constructs behind an explicit opt-in, for FFI and drivers.
