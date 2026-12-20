@@ -190,13 +190,9 @@ fn replace_uses(f: &mut Function, map: &HashMap<Value, Value>) {
     };
     for b in &mut f.blocks {
         for inst in &mut b.insts {
-            for v in inst.op.operands_mut() {
-                *v = resolve(*v);
-            }
+            inst.op.for_each_operand_mut(|v| *v = resolve(*v));
         }
-        for v in b.term.operands_mut() {
-            *v = resolve(*v);
-        }
+        b.term.for_each_operand_mut(|v| *v = resolve(*v));
     }
 }
 
@@ -218,27 +214,48 @@ fn remove_param(f: &mut Function, b: usize, k: usize) {
 fn remove_trivial_params(f: &mut Function) -> bool {
     let mut changed = false;
     loop {
-        let mut found = None;
-        'search: for b in 1..f.blocks.len() {
-            for k in 0..f.blocks[b].params.len() {
-                let p = f.blocks[b].params[k].0;
-                let mut incoming = HashSet::new();
-                for blk in &f.blocks {
-                    for t in blk.term.targets() {
-                        if t.block.0 as usize == b && t.args[k] != p {
-                            incoming.insert(t.args[k]);
-                        }
+        // Every parameter's incoming values (other than itself), found in
+        // one pass over the jumps.
+        let mut incoming: Vec<Vec<Option<Value>>> = f.blocks.iter().map(|b| vec![None; b.params.len()]).collect();
+        let mut many: Vec<Vec<bool>> = f.blocks.iter().map(|b| vec![false; b.params.len()]).collect();
+        for blk in &f.blocks {
+            for t in blk.term.targets() {
+                let b = t.block.0 as usize;
+                for (k, a) in t.args.iter().enumerate() {
+                    if *a == f.blocks[b].params[k].0 {
+                        continue;
                     }
-                }
-                if incoming.len() == 1 {
-                    found = Some((b, k, p, *incoming.iter().next().unwrap()));
-                    break 'search;
+                    match incoming[b][k] {
+                        None => incoming[b][k] = Some(*a),
+                        Some(x) if x != *a => many[b][k] = true,
+                        _ => {}
+                    }
                 }
             }
         }
-        let Some((b, k, p, v)) = found else { return changed };
-        remove_param(f, b, k);
-        replace_uses(f, &HashMap::from([(p, v)]));
+        let mut map = HashMap::new();
+        for b in (1..f.blocks.len()).rev() {
+            for k in (0..f.blocks[b].params.len()).rev() {
+                if let (Some(v), false) = (incoming[b][k], many[b][k]) {
+                    let p = f.blocks[b].params[k].0;
+                    // `replace_uses` follows chains; never let one loop
+                    // (parameters that only pass each other around).
+                    let mut x = v;
+                    while let Some(n) = map.get(&x) {
+                        x = *n;
+                    }
+                    if x == p {
+                        continue;
+                    }
+                    map.insert(p, v);
+                    remove_param(f, b, k);
+                }
+            }
+        }
+        if map.is_empty() {
+            return changed;
+        }
+        replace_uses(f, &map);
         changed = true;
     }
 }
@@ -251,9 +268,13 @@ fn remove_dead(f: &mut Function) -> bool {
         let mut used = HashSet::new();
         for b in &mut f.blocks {
             for inst in &b.insts {
-                used.extend(inst.op.operands());
+                inst.op.for_each_operand(|v| {
+                    used.insert(v);
+                });
             }
-            used.extend(b.term.operands_mut().into_iter().map(|v| *v));
+            b.term.for_each_operand_mut(|v| {
+                used.insert(*v);
+            });
         }
         let mut removed = false;
         for b in &mut f.blocks {
@@ -262,23 +283,32 @@ fn remove_dead(f: &mut Function) -> bool {
             removed |= b.insts.len() != before;
         }
         // A parameter is dead if only jumps pass it along to itself.
-        for b in 1..f.blocks.len() {
-            let mut k = 0;
-            while k < f.blocks[b].params.len() {
-                let p = f.blocks[b].params[k].0;
-                let used_elsewhere = f.blocks.iter().any(|blk| {
-                    blk.insts.iter().any(|inst| inst.op.operands().contains(&p))
-                        || match &blk.term {
-                            Terminator::Branch(c, ..) if *c == p => true,
-                            Terminator::Return(vs) if vs.contains(&p) => true,
-                            t => t.targets().iter().any(|t| {
-                                t.args.iter().enumerate().any(|(j, a)| *a == p && !(t.block.0 as usize == b && j == k))
-                            }),
-                        }
+        let mut live: HashSet<Value> = HashSet::new();
+        for blk in &f.blocks {
+            for inst in &blk.insts {
+                inst.op.for_each_operand(|v| {
+                    live.insert(v);
                 });
-                if used_elsewhere {
-                    k += 1;
-                } else {
+            }
+            match &blk.term {
+                Terminator::Branch(c, ..) => {
+                    live.insert(*c);
+                }
+                Terminator::Return(vs) => live.extend(vs.iter().copied()),
+                _ => {}
+            }
+            for t in blk.term.targets() {
+                let params = &f.blocks[t.block.0 as usize].params;
+                for (j, a) in t.args.iter().enumerate() {
+                    if params[j].0 != *a {
+                        live.insert(*a);
+                    }
+                }
+            }
+        }
+        for b in 1..f.blocks.len() {
+            for k in (0..f.blocks[b].params.len()).rev() {
+                if !live.contains(&f.blocks[b].params[k].0) {
                     remove_param(f, b, k);
                     removed = true;
                 }

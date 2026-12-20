@@ -20,7 +20,7 @@ use cranelift_codegen::ir::condcodes::{FloatCC, IntCC};
 use cranelift_codegen::ir::{self as cl, AbiParam, BlockArg, InstBuilder, MemFlagsData, TrapCode, types};
 use cranelift_codegen::settings::{self, Configurable};
 use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext};
-use cranelift_module::{DataDescription, DataId, FuncId, Linkage, Module as _, default_libcall_names};
+use cranelift_module::{DataDescription, DataId, FuncId, Linkage, Module as _, ModuleReloc, default_libcall_names};
 use cranelift_object::{ObjectBuilder, ObjectModule};
 use std::collections::HashMap;
 
@@ -90,6 +90,7 @@ pub fn compile(m: &ir::Module, opt: OptLevel, target: Option<&str>) -> Result<Ve
         g.function(i, f)?;
     }
     g.entry(m)?;
+    g.compile_all()?;
     g.module.finish().emit().map_err(|e| e.to_string())
 }
 
@@ -139,6 +140,8 @@ struct Gen<'m> {
     texts: HashMap<String, DataId>,
     strings: HashMap<String, u32>,
     blob: Vec<u8>,
+    /// Functions built but not yet compiled to machine code.
+    pending: Vec<(FuncId, cl::Function, String)>,
     os: Os,
     overflow_ops: bool,
 }
@@ -226,6 +229,7 @@ impl<'m> Gen<'m> {
             texts: HashMap::new(),
             strings,
             blob,
+            pending: Vec::new(),
             os: Os::Linux,
             overflow_ops: true,
         })
@@ -249,10 +253,46 @@ impl<'m> Gen<'m> {
         Ok(id)
     }
 
-    /// Defines the function under construction in `self.ctx` as `id`.
+    /// Queues the function under construction in `self.ctx` as `id`, for
+    /// `compile_all`.
     fn define(&mut self, id: FuncId, what: &str) -> Result<(), String> {
-        self.module.define_function(id, &mut self.ctx).map_err(|e| format!("{what}: {e:?}"))?;
+        let func = std::mem::replace(&mut self.ctx.func, cl::Function::new());
+        self.pending.push((id, func, what.to_string()));
         self.module.clear_context(&mut self.ctx);
+        Ok(())
+    }
+
+    /// Compiles the queued functions to machine code, on all cores, and
+    /// adds them to the object file.
+    fn compile_all(&mut self) -> Result<(), String> {
+        type Compiled = (FuncId, u64, Vec<u8>, Vec<ModuleReloc>);
+        let jobs = std::mem::take(&mut self.pending);
+        let threads = std::thread::available_parallelism().map_or(1, |n| n.get()).clamp(1, jobs.len().max(1));
+        let mut chunks: Vec<Vec<(FuncId, cl::Function, String)>> = (0..threads).map(|_| Vec::new()).collect();
+        for (i, job) in jobs.into_iter().enumerate() {
+            chunks[i % threads].push(job);
+        }
+        let isa = self.module.isa();
+        let compile = |(id, func, what): (FuncId, cl::Function, String)| -> Result<Compiled, String> {
+            let mut ctx = cranelift_codegen::Context::for_function(func);
+            let code = ctx.compile(isa, &mut Default::default()).map_err(|e| format!("{what}: {:?}", e.inner))?;
+            let align = code.buffer.min_alignment as u64;
+            let bytes = code.buffer.data().to_vec();
+            let relocs = code.buffer.relocs().to_vec();
+            let relocs = relocs.iter().map(|r| ModuleReloc::from_mach_reloc(r, &ctx.func, id)).collect();
+            Ok((id, align, bytes, relocs))
+        };
+        let results: Vec<Result<Compiled, String>> = std::thread::scope(|s| {
+            let handles: Vec<_> = chunks
+                .into_iter()
+                .map(|chunk| s.spawn(move || chunk.into_iter().map(compile).collect::<Vec<_>>()))
+                .collect();
+            handles.into_iter().flat_map(|h| h.join().expect("code generation thread")).collect()
+        });
+        for r in results {
+            let (id, align, bytes, relocs) = r?;
+            self.module.define_function_bytes(id, align, &bytes, &relocs).map_err(err)?;
+        }
         Ok(())
     }
 
