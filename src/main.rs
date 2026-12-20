@@ -26,6 +26,7 @@ USAGE:
     tinyswift emit-ir <file.swift>             Print the program in tinyIR
     tinyswift run-ir <file.swift>              Run through the tinyIR interpreter
     tinyswift emit-obj <file.swift> [-o <out>]  Compile to an object file with Cranelift
+    tinyswift emit-llvm <file.swift> [-o <out>] Print the program in LLVM IR
     tinyswift emit-wasm <file.swift> [-o <out>]
                                                Compile to a WebAssembly (WASI) module
 
@@ -39,11 +40,12 @@ OPTIONS:
     -O0 / -O2             Optimization level for the C compiler (default -O2)
     --no-alloc            Reject anything that allocates on the heap (for
                           firmware, kernels and other heapless targets)
-    --backend=<c|cranelift>
+    --backend=<c|cranelift|llvm>
                           With build and run: generate C and compile it with
-                          the C compiler (default), or generate machine code
+                          the C compiler (default), generate machine code
                           directly with Cranelift (much faster to compile;
-                          the C compiler is only used to link)
+                          the C compiler is only used to link), or generate
+                          LLVM IR and optimize it with clang (fastest code)
     --target=<triple>     Cross-compile (with --backend=cranelift and emit-obj):
                           x86_64, aarch64 or riscv64 Linux, x86_64 or
                           aarch64 macOS. The linker gets `-target <triple>`,
@@ -57,7 +59,8 @@ OPTIONS:
                           wasi:cli/run) instead of a WASI preview 1 module
 
 ENVIRONMENT:
-    CC                   C compiler to use (default: cc)
+    CC                   C compiler to use (default: cc; the LLVM backend
+                         uses it if it is a clang, else clang)
     TINYSWIFT_DEBUG_ARC  With run-ir: report objects still alive at exit
 ";
 
@@ -107,7 +110,10 @@ fn parse_args() -> Result<Opts, String> {
     }
     let test = cmd == "test";
     let cmd = if test { "run".to_string() } else { cmd };
-    if !matches!(cmd.as_str(), "run" | "build" | "check" | "emit-c" | "emit-ir" | "run-ir" | "emit-wasm" | "emit-obj") {
+    if !matches!(
+        cmd.as_str(),
+        "run" | "build" | "check" | "emit-c" | "emit-ir" | "run-ir" | "emit-wasm" | "emit-obj" | "emit-llvm"
+    ) {
         return Err(format!("error: unknown command '{cmd}'\n\n{USAGE}"));
     }
     let mut inputs = Vec::new();
@@ -135,8 +141,8 @@ fn parse_args() -> Result<Opts, String> {
             s if s.starts_with("--target=") => target = Some(s["--target=".len()..].to_string()),
             s if s.starts_with("--backend=") => {
                 backend = s["--backend=".len()..].to_string();
-                if !matches!(backend.as_str(), "c" | "cranelift") {
-                    return Err(format!("error: unknown backend '{backend}' (expected 'c' or 'cranelift')"));
+                if !matches!(backend.as_str(), "c" | "cranelift" | "llvm") {
+                    return Err(format!("error: unknown backend '{backend}' (expected 'c', 'cranelift' or 'llvm')"));
                 }
             }
             "--" => {
@@ -361,8 +367,8 @@ fn main() -> ExitCode {
     if opts.cmd == "check" {
         return ExitCode::SUCCESS;
     }
-    if matches!(opts.cmd.as_str(), "emit-ir" | "run-ir" | "emit-wasm" | "emit-obj")
-        || (opts.backend == "cranelift" && matches!(opts.cmd.as_str(), "build" | "run"))
+    if matches!(opts.cmd.as_str(), "emit-ir" | "run-ir" | "emit-wasm" | "emit-obj" | "emit-llvm")
+        || (opts.backend != "c" && matches!(opts.cmd.as_str(), "build" | "run"))
     {
         return ir_command(&opts, &file, &checked);
     }
@@ -482,6 +488,9 @@ fn ir_command(opts: &Opts, file: &SourceFile, checked: &tinyswift::sema::Checked
         return ExitCode::SUCCESS;
     }
     ir::rt::link(&mut m);
+    if opts.cmd == "emit-llvm" || (opts.backend == "llvm" && matches!(opts.cmd.as_str(), "build" | "run")) {
+        return llvm(opts, file, &m);
+    }
     if matches!(opts.cmd.as_str(), "build" | "run" | "emit-obj") {
         return native(opts, file, &m);
     }
@@ -532,6 +541,74 @@ fn ir_command(opts: &Opts, file: &SourceFile, checked: &tinyswift::sema::Checked
             ExitCode::from(134)
         }
     }
+}
+
+/// `emit-llvm`, and `build` and `run` with the LLVM backend: clang
+/// optimizes the module and compiles it with the C runtime.
+fn llvm(opts: &Opts, file: &SourceFile, m: &tinyswift::ir::Module) -> ExitCode {
+    let ll = match tinyswift::llvm::compile(m) {
+        Ok(s) => s,
+        Err(what) => {
+            eprintln!("{}: error: the LLVM backend does not support {what} yet", file.name);
+            return ExitCode::from(3);
+        }
+    };
+    if opts.cmd == "emit-llvm" {
+        match &opts.output {
+            Some(p) => {
+                if let Err(e) = std::fs::write(p, ll) {
+                    eprintln!("error: cannot write '{}': {e}", p.display());
+                    return ExitCode::FAILURE;
+                }
+            }
+            None => print!("{ll}"),
+        }
+        return ExitCode::SUCCESS;
+    }
+    let (exe, _tmp) = exe_path(opts);
+    let ll_path = exe.with_extension("ll");
+    let rt_path = exe.with_extension("rt.c");
+    let written = std::fs::write(&ll_path, ll).and_then(|_| std::fs::write(&rt_path, tinyswift::llvm::RUNTIME_C));
+    if let Err(e) = written {
+        eprintln!("error: cannot write '{}': {e}", ll_path.display());
+        return ExitCode::FAILURE;
+    }
+    let cc = std::env::var("CC").ok().filter(|c| c.contains("clang"));
+    let compiler = cc.unwrap_or_else(|| "clang".into());
+    let mut words = compiler.split_whitespace();
+    let mut cmd = Command::new(words.next().unwrap_or("clang"));
+    cmd.args(words);
+    if let Some(t) = &opts.target {
+        cmd.args(["-target", t]);
+    }
+    if opts.static_link {
+        cmd.arg("-static");
+    }
+    let out = cmd
+        .args([opts.opt.as_str(), "-w", "-o"])
+        .arg(&exe)
+        .arg(&ll_path)
+        .arg(&rt_path)
+        .args(&opts.link)
+        .arg("-lm")
+        .output();
+    let _ = std::fs::remove_file(&ll_path);
+    let _ = std::fs::remove_file(&rt_path);
+    match out {
+        Err(e) => {
+            eprintln!("error: cannot run '{compiler}': {e} (the LLVM backend needs clang; set CC to choose one)");
+            return ExitCode::FAILURE;
+        }
+        Ok(o) if !o.status.success() => {
+            eprintln!(
+                "internal error: clang rejected the generated LLVM IR; please report this\n{}",
+                String::from_utf8_lossy(&o.stderr)
+            );
+            return ExitCode::FAILURE;
+        }
+        Ok(_) => {}
+    }
+    finish(opts, &exe)
 }
 
 /// `build` and `run` with the Cranelift backend.

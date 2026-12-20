@@ -193,6 +193,17 @@ tinyswift build --backend=cranelift -O0 robots.swift -o robots
 To build tinyswift without it (and without its dependencies), use
 `cargo build --no-default-features`.
 
+## Optimized builds with LLVM
+
+`--backend=llvm` turns tinyIR into LLVM IR and lets clang optimize it
+(inlining, loop optimizations, vectorization) and compile it, with a small
+C runtime. It needs clang; `emit-llvm` prints the IR.
+
+```
+tinyswift build --backend=llvm robots.swift -o robots
+tinyswift emit-llvm robots.swift -o robots.ll
+```
+
 ### Cross-compilation and static executables
 
 The Cranelift backend cross-compiles from any host to x86-64, AArch64 and

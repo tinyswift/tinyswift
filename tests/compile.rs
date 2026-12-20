@@ -17,6 +17,8 @@
 //!   WASI 0.2 component under wasmtime.
 //! * With the `cranelift` feature, every run test is also compiled to
 //!   native code with the Cranelift backend.
+//! * Every run test is compiled with the LLVM backend too (skipped when
+//!   `clang` is missing, unless `TINYSWIFT_REQUIRE_CLANG` is set, as in CI).
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -79,6 +81,17 @@ fn native_tests() {
     run_suite(&["--backend=cranelift"], true);
 }
 
+/// The run tests again, compiled with the LLVM backend.
+#[test]
+fn llvm_tests() {
+    if Command::new("clang").arg("--version").output().is_err() {
+        assert!(std::env::var_os("TINYSWIFT_REQUIRE_CLANG").is_none(), "clang is required");
+        eprintln!("skipping the LLVM backend tests: clang not found");
+        return;
+    }
+    run_suite(&["--backend=llvm"], true);
+}
+
 /// `emit-obj --target` produces an object file for each supported target
 /// (`scripts/cross.sh` links and runs them under qemu).
 #[test]
@@ -126,7 +139,7 @@ fn cross_objects() {
 /// backend).
 fn run_suite(extra: &[&str], ir_only: bool) {
     let mut failures = Vec::new();
-    let cwd = work_dir(if ir_only { "native" } else { "c" });
+    let cwd = work_dir(extra.first().map_or("c", |b| b.trim_start_matches("--backend=")));
     for file in swift_files("tests/run") {
         let src = std::fs::read_to_string(&file).unwrap();
         if ir_only && !flags(&src).is_empty() {
