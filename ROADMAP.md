@@ -348,8 +348,9 @@ Status: ✅ done · 🚧 in progress · ⏳ planned
 * WASI 0.2 / component model output, so tinyswift modules can be called from
   Rust, Go, JS and Python hosts.
 * Optional Wasm GC lowering for classes in browser targets.
-* Browser playground: the tinyswift compiler built for Wasm, compiling and
-  running code client-side.
+* ✅ Browser playground (`playground/`): the tinyswift compiler built for
+  Wasm (≈1.2 MB, no imports), compiling and running code client-side with a
+  tiny WASI host. CI builds it and runs every run test through it.
 
 ### M5 — Fast native builds ⏳
 

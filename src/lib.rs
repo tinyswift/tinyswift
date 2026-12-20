@@ -52,6 +52,17 @@ pub fn compile_to_ir(src: &str, module: &str) -> Result<ir::Module, Diagnostic> 
     Ok(m)
 }
 
+/// Compiles Swift source to a WebAssembly module (WASI preview 1: it
+/// imports only `fd_write` and `proc_exit`). Errors come back rendered,
+/// as the command line shows them, with `file` as the file name.
+pub fn compile_to_wasm(src: &str, file: &str) -> Result<Vec<u8>, String> {
+    let module = module_name(std::path::Path::new(file));
+    let source = diag::SourceFile::new(file, src);
+    let mut m = compile_to_ir(src, &module).map_err(|d| source.render(&d))?;
+    ir::rt::link(&mut m);
+    wasm::compile(&m).map_err(|what| format!("{file}: error: the WebAssembly backend does not support {what} yet"))
+}
+
 /// The module name Swift derives from a source file name.
 pub fn module_name(path: &std::path::Path) -> String {
     let stem = path.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();

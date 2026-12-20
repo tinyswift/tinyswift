@@ -69,6 +69,20 @@ tinyswift emit-wasm robots.swift -o robots.wasm
 wasmtime robots.wasm
 ```
 
+## Browser playground
+
+`playground/` builds the compiler itself to WebAssembly and runs programs in
+the browser, with no server:
+
+```sh
+rustup target add wasm32-unknown-unknown
+playground/build.sh
+python3 -m http.server -d playground/dist   # then open http://localhost:8000
+```
+
+`node playground/test.mjs playground/dist/tinyswift.wasm` checks it against
+the run tests.
+
 ## Diagnostics
 
 ```
