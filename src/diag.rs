@@ -101,6 +101,11 @@ impl SourceFile {
         &self.parts[i].name
     }
 
+    /// Where file `i` starts in the text.
+    pub fn file_start(&self, i: usize) -> usize {
+        self.parts[i].start
+    }
+
     /// The index of the file containing byte `offset`.
     pub fn file_of(&self, offset: usize) -> usize {
         self.parts.iter().rposition(|p| p.start <= offset).unwrap_or(0)

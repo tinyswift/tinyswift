@@ -132,6 +132,30 @@ Add `--diagnostics=json` to get errors as JSON lines, for editors and AI
 agents. Add `--no-alloc` to reject anything that would allocate on the heap,
 for firmware and other heapless targets. Set `CC` to use a different C compiler, such as a cross compiler.
 
+### Editors
+
+`tinyswift lsp` is a language server (LSP over stdin/stdout) with no setup:
+it type-checks the package a file belongs to as you type (unsaved text
+included) and shows the error, and it does formatting, document symbols,
+go-to-definition and hover. Point any LSP client at it for `*.swift`
+files, for example in Neovim:
+
+```lua
+vim.lsp.start({ name = "tinyswift", cmd = { "tinyswift", "lsp" }, root_dir = vim.fs.root(0, "tinyswift.toml") })
+```
+
+or in Helix (`languages.toml`):
+
+```toml
+[language-server.tinyswift]
+command = "tinyswift"
+args = ["lsp"]
+
+[[language]]
+name = "swift"
+language-servers = ["tinyswift"]
+```
+
 ## Native code without C: the Cranelift backend
 
 `--backend=cranelift` compiles tinyIR straight to machine code with
