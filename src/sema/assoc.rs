@@ -44,6 +44,12 @@ impl Checker {
         {
             return Ok(e);
         }
+        if let Type::Struct(id) | Type::Enum(id) | Type::Class(id) = base {
+            let full = format!("{}.{member}", self.struct_info(id).name);
+            if let Some(nested) = self.struct_ids.get(&full) {
+                return Ok(self.nominal_type(*nested));
+            }
+        }
         if let Type::Struct(id) | Type::Enum(id) | Type::Class(id) = base
             && let Some(t) = self.assoc_binding(id, member)?
         {

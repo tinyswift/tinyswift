@@ -234,6 +234,10 @@ Status: ✅ done · 🚧 in progress · ⏳ planned
   `typealias` or inferred from the members that satisfy requirements;
   `C.Item` in generic signatures and bodies, `where C.Item == T` and
   `where C.Item: P`, and associated types used in protocol extensions.
+* ✅ Nested types: structs, enums and classes declared inside other types
+  (and their extensions, `extension Outer.Inner`), named unqualified
+  inside the enclosing types and as `Outer.Inner` elsewhere; values print
+  as Swift prints them. Not yet inside generic types.
 * ✅ `inout` parameters: `&x`, `&s.field`, `&array[i]` passed as pointers
   to the caller's storage, also for generic and method parameters, with
   Swift's static exclusivity check for overlapping arguments.

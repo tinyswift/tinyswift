@@ -24,6 +24,7 @@ pub fn parse_source(tokens: Vec<Token>, source: Option<std::rc::Rc<crate::diag::
         saw_discard: false,
         alias_owner: None,
         nested_aliases: Vec::new(),
+        nest_prefix: String::new(),
         imports: Vec::new(),
     };
     p.program()
@@ -110,8 +111,11 @@ struct Parser {
     in_defer: bool,
     /// The type whose body is being parsed, and whether it is generic.
     alias_owner: Option<(String, bool)>,
-    /// `typealias` members of types, as top-level aliases named `Type.Name`.
+    /// `typealias` members of types, as top-level aliases named
+    /// `Type.Name`, and nested types, as top-level types named so.
     nested_aliases: Vec<Item>,
+    /// While parsing a nested type, its enclosing type's name and a dot.
+    nest_prefix: String,
     /// Library modules imported so far.
     imports: Vec<String>,
     /// Whether `discard self` appeared in the type being parsed.
@@ -535,6 +539,7 @@ impl Parser {
     fn enum_decl(&mut self) -> Result<EnumDecl> {
         self.expect(&Tok::Enum, "")?;
         let (name, name_span) = self.ident("enum name")?;
+        let name = format!("{}{name}", self.nest_prefix);
         let generics = self.generic_params()?;
         // `enum E: Int, P`: the type checker tells a raw type from a protocol.
         let mut raw_type = None;
@@ -605,6 +610,28 @@ impl Parser {
                         return Err(Diagnostic::error(span, "type aliases inside generic types are not supported yet"));
                     }
                 }
+                continue;
+            }
+            let nested_class = matches!(self.peek(), Tok::Ident(n) if n == "class" || n == "actor")
+                && matches!(self.peek_at(1), Tok::Ident(_));
+            if matches!(self.peek(), Tok::Struct | Tok::Enum) || nested_class {
+                let owner = self.alias_owner.clone();
+                let start = self.span();
+                let Some((outer, false)) = owner.clone() else {
+                    return Err(Diagnostic::error(start, "types nested in generic types are not supported yet"));
+                };
+                let prefix = std::mem::replace(&mut self.nest_prefix, format!("{outer}."));
+                let discard = self.saw_discard;
+                let item = match self.peek() {
+                    Tok::Struct => self.struct_decl().map(Item::Struct),
+                    Tok::Enum => self.enum_decl().map(Item::Enum),
+                    _ => self.class_decl().map(Item::Struct),
+                };
+                self.nest_prefix = prefix;
+                self.alias_owner = owner;
+                self.saw_discard = discard;
+                self.nested_aliases.push(item?);
+                self.end_of_stmt()?;
                 continue;
             }
             let is_static = matches!(self.peek(), Tok::Ident(n) if n == "static");
@@ -1086,6 +1113,7 @@ impl Parser {
     fn struct_decl(&mut self) -> Result<StructDecl> {
         self.expect(&Tok::Struct, "")?;
         let (name, name_span) = self.ident("struct name")?;
+        let name = format!("{}{name}", self.nest_prefix);
         let generics = self.generic_params()?;
         let mut conforms = Vec::new();
         let mut noncopyable = false;
@@ -1193,7 +1221,14 @@ impl Parser {
 
     fn extension_decl(&mut self) -> Result<ExtensionDecl> {
         self.bump(); // extension
-        let (target, target_span) = self.ident("type name")?;
+        let (mut target, mut target_span) = self.ident("type name")?;
+        // `extension Outer.Inner`
+        while *self.peek() == Tok::Dot && matches!(self.peek_at(1), Tok::Ident(_)) {
+            self.bump();
+            let (m, span) = self.ident("type name")?;
+            target = format!("{target}.{m}");
+            target_span = target_span.to(span);
+        }
         if *self.peek() == Tok::Lt {
             return Err(Diagnostic::error(
                 self.span(),
@@ -1349,6 +1384,7 @@ impl Parser {
         let is_actor = matches!(self.peek(), Tok::Ident(n) if n == "actor");
         self.bump(); // class / actor
         let (name, name_span) = self.ident("class name")?;
+        let name = format!("{}{name}", self.nest_prefix);
         let generics = self.generic_params()?;
         // `class C: Base, P`: the type checker tells a superclass from a protocol.
         let mut conforms = if self.eat(&Tok::Colon) { self.name_list()? } else { Vec::new() };
@@ -2453,6 +2489,7 @@ impl Parser {
                                 saw_discard: false,
                                 alias_owner: None,
                                 nested_aliases: Vec::new(),
+                                nest_prefix: String::new(),
                                 imports: Vec::new(),
                             };
                             if *sub.peek() == Tok::Eof {

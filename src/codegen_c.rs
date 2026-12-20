@@ -607,6 +607,13 @@ fn print_call(t: Type, nested: bool, v: &str) -> String {
 
 /// A type's name as Swift writes it with module qualifiers, such as
 /// `main.Pair<Swift.Int, Swift.String>`.
+/// A type's name without the types it is nested in, as Swift prints
+/// values: `Inner` for `Outer.Inner`.
+pub(crate) fn unqualified(name: &str) -> &str {
+    let end = name.find('<').unwrap_or(name.len());
+    name[..end].rfind('.').map_or(name, |i| &name[i + 1..])
+}
+
 pub(crate) fn qualified_name(checked: &Checked, module: &str, t: Type) -> String {
     let q = |t: Type| qualified_name(checked, module, t);
     match t {
@@ -3242,7 +3249,7 @@ impl<'a> Gen<'a> {
             out,
             "    ts_print_cstr(qualified ? {} : {});",
             c_string(&format!("{qname}(")),
-            c_string(&format!("{}(", info.name))
+            c_string(&format!("{}(", unqualified(&info.name)))
         )
         .unwrap();
         for (i, f) in info.fields.iter().enumerate() {
