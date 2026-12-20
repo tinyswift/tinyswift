@@ -124,6 +124,44 @@ impl Op {
         }
     }
 
+    /// Calls `f` on every operand, without allocating.
+    pub fn for_each_operand(&self, mut f: impl FnMut(Value)) {
+        match self {
+            Op::Const(_) | Op::LoadGlobal(_) | Op::PrintStr(_) | Op::MemorySize | Op::StrConst(_) | Op::FuncAddr(_) => {
+            }
+            Op::Binary(_, a, b) | Op::Store(a, b, _) | Op::WriteMem(a, b) => {
+                f(*a);
+                f(*b);
+            }
+            Op::Unary(_, a) | Op::Convert(a) | Op::Truncate(a) | Op::Print(a) | Op::Check(a, _) => f(*a),
+            Op::StoreGlobal(_, a) | Op::Load(a, _) | Op::Bitcast(a) | Op::MemoryGrow(a) => f(*a),
+            Op::Call(_, args) => args.iter().for_each(|a| f(*a)),
+            Op::CallIndirect(c, args) => {
+                f(*c);
+                args.iter().for_each(|a| f(*a));
+            }
+        }
+    }
+
+    /// Calls `f` on every operand, mutably, without allocating.
+    pub fn for_each_operand_mut(&mut self, mut f: impl FnMut(&mut Value)) {
+        match self {
+            Op::Const(_) | Op::LoadGlobal(_) | Op::PrintStr(_) | Op::MemorySize | Op::StrConst(_) | Op::FuncAddr(_) => {
+            }
+            Op::Binary(_, a, b) | Op::Store(a, b, _) | Op::WriteMem(a, b) => {
+                f(a);
+                f(b);
+            }
+            Op::Unary(_, a) | Op::Convert(a) | Op::Truncate(a) | Op::Print(a) | Op::Check(a, _) => f(a),
+            Op::StoreGlobal(_, a) | Op::Load(a, _) | Op::Bitcast(a) | Op::MemoryGrow(a) => f(a),
+            Op::Call(_, args) => args.iter_mut().for_each(f),
+            Op::CallIndirect(c, args) => {
+                f(c);
+                args.iter_mut().for_each(f);
+            }
+        }
+    }
+
     pub fn operands_mut(&mut self) -> Vec<&mut Value> {
         match self {
             Op::Const(_) | Op::LoadGlobal(_) | Op::PrintStr(_) | Op::MemorySize | Op::StrConst(_) | Op::FuncAddr(_) => {
@@ -190,6 +228,20 @@ impl Terminator {
             Terminator::Jump(t) => vec![t],
             Terminator::Branch(_, a, b) => vec![a, b],
             _ => vec![],
+        }
+    }
+
+    /// Calls `f` on every operand, mutably, without allocating.
+    pub fn for_each_operand_mut(&mut self, mut f: impl FnMut(&mut Value)) {
+        match self {
+            Terminator::Jump(t) => t.args.iter_mut().for_each(f),
+            Terminator::Branch(c, a, b) => {
+                f(c);
+                a.args.iter_mut().for_each(&mut f);
+                b.args.iter_mut().for_each(f);
+            }
+            Terminator::Return(vs) => vs.iter_mut().for_each(f),
+            _ => {}
         }
     }
 

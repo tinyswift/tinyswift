@@ -362,13 +362,17 @@ Status: ✅ done · 🚧 in progress · ⏳ planned
   uses to cut debug build times): `--backend=cranelift` compiles tinyIR to
   an object file, keeping the Wasm backend's linear-memory model, and links
   it with `cc`. Every run test passes through it in CI; builds take about
-  half the time of the C backend at `-O0`.
+  a third of the time of the C backend at `-O0`.
 * ✅ Built-in cross-compilation and static linking: `--target=<triple>`
   (x86-64, AArch64 and RISC-V 64 Linux; x86-64 and AArch64 macOS),
   `emit-obj`, and `--static`. The linker is `$CC` (a GCC cross toolchain,
   clang, or `zig cc` for musl). CI runs every test program cross-compiled to
   AArch64 and RISC-V under qemu.
-* Incremental, parallel compilation driven by a query-based front end.
+* ✅ Parallel code generation: Cranelift compiles functions on all cores.
+  The tinyIR optimizer's passes are linear per round (the test suite runs
+  2.7× faster), so a whole build of a test program takes ~60 ms.
+* Incremental compilation driven by a query-based front end (with
+  multi-file modules).
 
 ### M6 — Ownership and safety ⏳
 

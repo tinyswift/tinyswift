@@ -59,8 +59,8 @@ for firmware and other heapless targets. Set `CC` to use a different C compiler,
 `--backend=cranelift` compiles tinyIR straight to machine code with
 [Cranelift](https://cranelift.dev) (the code generator behind wasmtime and
 `rustc_codegen_cranelift`). The C compiler is then only used to link, so
-builds are much faster: about 2× faster than C at `-O0` and 3–5× faster than
-C at `-O2` on the test programs. It is meant for the edit–compile–run loop;
+builds are much faster: about 3× faster than C at `-O0` and up to 8× faster
+than C at `-O2` on the test programs (functions are compiled in parallel). It is meant for the edit–compile–run loop;
 the C backend stays the default for optimized builds.
 
 ```
