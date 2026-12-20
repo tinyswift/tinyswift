@@ -8,6 +8,7 @@ pub mod ir;
 pub mod json;
 pub mod lexer;
 pub mod lsp;
+pub mod mcp;
 #[cfg(feature = "cranelift")]
 pub mod native;
 pub mod noalloc;
