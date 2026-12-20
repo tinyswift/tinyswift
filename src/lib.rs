@@ -5,7 +5,9 @@ pub mod codegen_c;
 pub mod diag;
 pub mod fmt;
 pub mod ir;
+pub mod json;
 pub mod lexer;
+pub mod lsp;
 #[cfg(feature = "cranelift")]
 pub mod native;
 pub mod noalloc;

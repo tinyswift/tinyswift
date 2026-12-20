@@ -15,6 +15,8 @@ USAGE:
     tinyswift check <file.swift>               Type-check only
     tinyswift update                           Update the package's dependencies
                                                (and tinyswift.lock)
+    tinyswift lsp                              Run the language server (LSP over
+                                               stdin/stdout) for editors
     tinyswift fmt [--check] [files or dirs...] Format source files in place (all
                                                of the package without arguments;
                                                `-` formats stdin to stdout)
@@ -291,6 +293,15 @@ fn main() -> ExitCode {
     }
     if args.len() == 1 && args[0] == "update" {
         return update();
+    }
+    if args.len() == 1 && args[0] == "lsp" {
+        return match tinyswift::lsp::serve(std::io::stdin().lock(), std::io::stdout().lock()) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("error: {e}");
+                ExitCode::FAILURE
+            }
+        };
     }
     let opts = match parse_args() {
         Ok(o) => o,

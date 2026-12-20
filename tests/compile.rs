@@ -664,3 +664,145 @@ fn package_dependencies() {
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// The language server checks a package with the editor's text, and
+/// answers definition, hover, symbols and formatting.
+#[test]
+fn language_server() {
+    use std::io::{BufRead, BufReader, Read, Write};
+    use tinyswift::json::Json;
+    let dir = temp_dir("lsp");
+    std::fs::create_dir_all(dir.join("Sources")).unwrap();
+    std::fs::write(dir.join("tinyswift.toml"), "[package]\nname = \"shapes\"\n").unwrap();
+    let shapes =
+        "struct Rect {\n    var w: Int\n    var h: Int\n}\n\nfunc area(_ r: Rect) -> Int {\n    return r.w * r.h\n}\n";
+    std::fs::write(dir.join("Sources/shapes.swift"), shapes).unwrap();
+    std::fs::write(dir.join("Sources/main.swift"), "print(area(Rect(w: 2, h: 3)))\n").unwrap();
+    let root = dir.canonicalize().unwrap();
+    let main_uri = format!("file://{}/Sources/main.swift", root.display());
+    let shapes_uri = format!("file://{}/Sources/shapes.swift", root.display());
+
+    let mut child = Command::new(bin())
+        .arg("lsp")
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    let mut stdout = BufReader::new(child.stdout.take().unwrap());
+    let mut send = |msg: String| {
+        write!(stdin, "Content-Length: {}\r\n\r\n{msg}", msg.len()).unwrap();
+        stdin.flush().unwrap();
+    };
+    let mut recv = || -> Json {
+        let mut len = 0;
+        loop {
+            let mut line = String::new();
+            stdout.read_line(&mut line).unwrap();
+            let line = line.trim_end();
+            if line.is_empty() {
+                break;
+            }
+            if let Some(v) = line.strip_prefix("Content-Length: ") {
+                len = v.parse().unwrap();
+            }
+        }
+        let mut body = vec![0; len];
+        stdout.read_exact(&mut body).unwrap();
+        Json::parse(&String::from_utf8(body).unwrap()).unwrap()
+    };
+    let esc = |s: &str| Json::Str(s.into()).to_string();
+
+    send(r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"capabilities":{}}}"#.into());
+    let init = recv();
+    assert_eq!(init.at(&["result", "capabilities", "definitionProvider"]), Some(&Json::Bool(true)));
+
+    // An error in the open (unsaved) text is reported.
+    let bad = "let n: String = area(Rect(w: 2, h: 3))\nprint(n)\n";
+    send(format!(
+        r#"{{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{{"textDocument":{{"uri":{},"languageId":"swift","version":1,"text":{}}}}}}}"#,
+        esc(&main_uri),
+        esc(bad)
+    ));
+    let diag = recv();
+    assert_eq!(diag.get("method").and_then(Json::as_str), Some("textDocument/publishDiagnostics"));
+    assert_eq!(diag.at(&["params", "uri"]).and_then(Json::as_str), Some(main_uri.as_str()));
+    let d = &diag.at(&["params", "diagnostics"]).and_then(Json::as_array).unwrap()[0];
+    assert!(d.get("message").and_then(Json::as_str).unwrap().contains("cannot convert"), "{d}");
+    assert_eq!(d.at(&["range", "start", "line"]).and_then(Json::as_i64), Some(0));
+
+    // Fixing it clears the diagnostic.
+    let good = "let n: Int = area(Rect(w: 2, h: 3))\nprint(n)\n";
+    send(format!(
+        r#"{{"jsonrpc":"2.0","method":"textDocument/didChange","params":{{"textDocument":{{"uri":{},"version":2}},"contentChanges":[{{"text":{}}}]}}}}"#,
+        esc(&main_uri),
+        esc(good)
+    ));
+    let mut cleared = false;
+    for _ in 0..2 {
+        let m = recv();
+        if m.at(&["params", "uri"]).and_then(Json::as_str) == Some(main_uri.as_str()) {
+            cleared = m.at(&["params", "diagnostics"]).and_then(Json::as_array).is_some_and(|a| a.is_empty());
+            break;
+        }
+    }
+    assert!(cleared);
+
+    // Go to the definition of `area` (line 0, column 15), in another file.
+    send(format!(
+        r#"{{"jsonrpc":"2.0","id":2,"method":"textDocument/definition","params":{{"textDocument":{{"uri":{}}},"position":{{"line":0,"character":15}}}}}}"#,
+        esc(&main_uri)
+    ));
+    let def = recv();
+    let loc = &def.get("result").and_then(Json::as_array).unwrap()[0];
+    assert_eq!(loc.get("uri").and_then(Json::as_str), Some(shapes_uri.as_str()));
+    assert_eq!(loc.at(&["range", "start", "line"]).and_then(Json::as_i64), Some(5));
+
+    send(format!(
+        r#"{{"jsonrpc":"2.0","id":3,"method":"textDocument/hover","params":{{"textDocument":{{"uri":{}}},"position":{{"line":0,"character":22}}}}}}"#,
+        esc(&main_uri)
+    ));
+    let hover = recv();
+    assert_eq!(hover.at(&["result", "contents", "value"]).and_then(Json::as_str), Some("```swift\nstruct Rect\n```"));
+
+    send(format!(
+        r#"{{"jsonrpc":"2.0","id":4,"method":"textDocument/documentSymbol","params":{{"textDocument":{{"uri":{}}}}}}}"#,
+        esc(&shapes_uri)
+    ));
+    let syms = recv();
+    let syms = syms.get("result").and_then(Json::as_array).unwrap();
+    let names: Vec<&str> = syms.iter().filter_map(|s| s.get("name").and_then(Json::as_str)).collect();
+    assert_eq!(names, ["Rect", "area"]);
+    assert_eq!(syms[0].get("children").and_then(Json::as_array).map(|c| c.len()), Some(2));
+
+    send(format!(
+        r#"{{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{{"textDocument":{{"uri":{},"languageId":"swift","version":1,"text":{}}}}}}}"#,
+        esc(&shapes_uri),
+        esc("func area(_ r:Rect)->Int{\nreturn r.w*r.h\n}\nstruct Rect {\n    var w: Int\n    var h: Int\n}\n")
+    ));
+    let _ = recv();
+    send(format!(
+        r#"{{"jsonrpc":"2.0","id":5,"method":"textDocument/formatting","params":{{"textDocument":{{"uri":{}}},"options":{{"tabSize":4,"insertSpaces":true}}}}}}"#,
+        esc(&shapes_uri)
+    ));
+    let mut fmt = recv();
+    while fmt.get("id").is_none() {
+        fmt = recv();
+    }
+    let edit = &fmt.get("result").and_then(Json::as_array).unwrap()[0];
+    assert!(
+        edit.get("newText")
+            .and_then(Json::as_str)
+            .unwrap()
+            .starts_with("func area(_ r: Rect) -> Int {\n    return r.w * r.h\n}")
+    );
+
+    send(r#"{"jsonrpc":"2.0","id":6,"method":"shutdown"}"#.into());
+    let mut bye = recv();
+    while bye.get("id").is_none() {
+        bye = recv();
+    }
+    send(r#"{"jsonrpc":"2.0","method":"exit"}"#.into());
+    assert!(child.wait().unwrap().success());
+    let _ = std::fs::remove_dir_all(&dir);
+}

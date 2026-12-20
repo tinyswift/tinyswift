@@ -426,8 +426,11 @@ Status: ✅ done · 🚧 in progress · ⏳ planned
   `tinyswift update`. Access control modifiers are accepted.
 * Package manager, next: separate modules per dependency (namespaces and
   enforced `public`), version requirements and a registry, SBOM output.
-* Language server (diagnostics, go-to-definition, completion, fix-its) and an
-  MCP server exposing the same features to AI coding agents.
+* ✅ Language server, step 1 (`tinyswift lsp`): diagnostics for the whole
+  package as you type, formatting, document symbols, go-to-definition and
+  hover by name.
+* Language server, next: completion, fix-its, type-aware hover and
+  references; an MCP server exposing the same features to AI coding agents.
 
 ### M8 — Production ⏳
 
