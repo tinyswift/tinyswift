@@ -93,3 +93,16 @@ func pick(_ c: Outer.Color) -> Int {
     return c == .red ? 1 : 2
 }
 print(pick(.red))
+// A nested type may share an enclosing type's name.
+struct Box {
+    struct Lid {
+        let x: Int
+        struct Box {
+            let y: Int
+            func make() -> Lid {
+                return Lid(x: y)
+            }
+        }
+    }
+}
+print(Box.Lid.Box(y: 4).make().x)
