@@ -165,6 +165,23 @@ impl Checker {
                 }
                 _ => {}
             }
+            let closure = match item {
+                Item::Struct(s) => self.protocol_closure(s.conforms.iter().map(|(p, _)| p.clone())),
+                Item::Enum(e) => self.protocol_closure(e.conforms.iter().map(|(p, _)| p.clone())),
+                _ => continue,
+            };
+            let encodable = closure.iter().any(|p| p == "Encodable");
+            let decodable = closure.iter().any(|p| p == "Decodable");
+            let library = |span| super::stdlib::is_library(span);
+            if encodable || decodable {
+                match item {
+                    Item::Struct(s) if !library(s.name_span) => {
+                        super::json::synthesize_struct(s, encodable, decodable)?
+                    }
+                    Item::Enum(e) if !library(e.name_span) => super::json::synthesize_enum(e, encodable, decodable)?,
+                    _ => {}
+                }
+            }
             let (name, methods, conforms) = match item {
                 Item::Struct(s) => (&s.name, &mut s.methods, &s.conforms),
                 Item::Enum(e) => (&e.name, &mut e.methods, &e.conforms),

@@ -1,0 +1,10 @@
+{"active":true,"address":{"city":"London","zip":1815},"age":36,"name":"Ada","role":"admin","score":9.5,"scores":{"a":2,"x":1},"tags":["math","a\/b"]}
+Ada London admin true 2
+[
+  {
+    "city" : "Paris",
+    "zip" : 75
+  }
+]
+Oslo 1
+missing key
