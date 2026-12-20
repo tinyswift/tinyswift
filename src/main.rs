@@ -7,6 +7,7 @@ const USAGE: &str = "\
 tinyswift — a small, fast compiler for a subset of Swift
 
 USAGE:
+    tinyswift new <name>                       Create a package in directory <name>
     tinyswift run <file.swift> [-- args...]    Compile and run
     tinyswift build <file.swift> [-o <out>]    Compile to a native executable
     tinyswift check <file.swift>               Type-check only
@@ -16,6 +17,11 @@ USAGE:
     tinyswift emit-obj <file.swift> [-o <out>]  Compile to an object file with Cranelift
     tinyswift emit-wasm <file.swift> [-o <out>]
                                                Compile to a WebAssembly (WASI) module
+
+    Every command takes one or more files (the module's top-level code goes
+    in main.swift), or none inside a package: a directory with a
+    tinyswift.toml manifest and sources under Sources/. A package builds to
+    .build/<name>.
 
 OPTIONS:
     --diagnostics=json    Print errors as JSON lines (for editors and agents)
@@ -43,7 +49,11 @@ ENVIRONMENT:
 
 struct Opts {
     cmd: String,
-    input: PathBuf,
+    inputs: Vec<PathBuf>,
+    /// The Swift module name.
+    module: String,
+    /// The default output path, before any extension.
+    out_stem: PathBuf,
     output: Option<PathBuf>,
     json: bool,
     opt: String,
@@ -64,10 +74,19 @@ fn parse_args() -> Result<Opts, String> {
     if matches!(cmd.as_str(), "-V" | "--version" | "version") {
         return Err(format!("tinyswift {}", env!("CARGO_PKG_VERSION")));
     }
+    if cmd == "new" {
+        let name = args.next().ok_or("error: 'new' needs a package name")?;
+        let dir = PathBuf::from(&name);
+        let pkg = dir.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+        return match tinyswift::package::create(&dir, &pkg) {
+            Ok(()) => Err(format!("Created package '{pkg}' in {}", dir.display())),
+            Err(e) => Err(format!("error: {e}")),
+        };
+    }
     if !matches!(cmd.as_str(), "run" | "build" | "check" | "emit-c" | "emit-ir" | "run-ir" | "emit-wasm" | "emit-obj") {
         return Err(format!("error: unknown command '{cmd}'\n\n{USAGE}"));
     }
-    let mut input = None;
+    let mut inputs = Vec::new();
     let mut output = None;
     let mut json = false;
     let mut opt = "-O2".to_string();
@@ -97,15 +116,53 @@ fn parse_args() -> Result<Opts, String> {
                 run_args.extend(args.by_ref());
             }
             s if s.starts_with('-') => return Err(format!("error: unknown option '{s}'")),
-            _ if input.is_none() => input = Some(PathBuf::from(a)),
-            _ => return Err(format!("error: unexpected argument '{a}'")),
+            _ => inputs.push(PathBuf::from(a)),
         }
     }
-    let input = input.ok_or_else(|| format!("error: no input file\n\n{USAGE}"))?;
+    let (inputs, module, out_stem) = match inputs.as_slice() {
+        [] => package_inputs(Path::new("."))?,
+        [d] if d.is_dir() => package_inputs(d)?,
+        // `emit-wasm` and `emit-obj` write next to the file; `build` writes
+        // the executable to the current directory.
+        [f] => (inputs.clone(), tinyswift::module_name(f), f.with_extension("")),
+        // Like swiftc, a module of several files is named `main`.
+        _ => (inputs.clone(), "main".to_string(), PathBuf::from("main")),
+    };
     if cmd == "run" && target.is_some() {
         return Err("error: 'run' cannot run a cross-compiled program; use 'build'".into());
     }
-    Ok(Opts { cmd, input, output, json, opt, no_alloc, component, backend, target, static_link, run_args })
+    Ok(Opts {
+        cmd,
+        inputs,
+        module,
+        out_stem,
+        output,
+        json,
+        opt,
+        no_alloc,
+        component,
+        backend,
+        target,
+        static_link,
+        run_args,
+    })
+}
+
+/// The sources, module name and output path of the package in `dir`.
+fn package_inputs(dir: &Path) -> Result<(Vec<PathBuf>, String, PathBuf), String> {
+    if !dir.join(tinyswift::package::MANIFEST).exists() {
+        return Err(format!(
+            "error: no input files, and no {} in '{}'\n\n{USAGE}",
+            tinyswift::package::MANIFEST,
+            dir.display()
+        ));
+    }
+    let pkg = tinyswift::package::Package::load(dir).map_err(|e| format!("error: {e}"))?;
+    let build = pkg.build_dir();
+    std::fs::create_dir_all(&build).map_err(|e| format!("error: cannot create '{}': {e}", build.display()))?;
+    let module = pkg.module();
+    let sources = pkg.sources.iter().map(|p| p.strip_prefix("./").unwrap_or(p).to_path_buf()).collect();
+    Ok((sources, module, build.join(&pkg.manifest.name)))
 }
 
 fn main() -> ExitCode {
@@ -116,16 +173,19 @@ fn main() -> ExitCode {
             return if msg.starts_with("error") { ExitCode::from(2) } else { ExitCode::SUCCESS };
         }
     };
-    let text = match std::fs::read_to_string(&opts.input) {
-        Ok(t) => t,
-        Err(e) => {
-            eprintln!("error: cannot read '{}': {e}", opts.input.display());
-            return ExitCode::from(2);
+    let mut files = Vec::new();
+    for input in &opts.inputs {
+        match std::fs::read_to_string(input) {
+            Ok(t) => files.push((input.display().to_string(), t)),
+            Err(e) => {
+                eprintln!("error: cannot read '{}': {e}", input.display());
+                return ExitCode::from(2);
+            }
         }
-    };
-    let file = SourceFile::new(opts.input.display().to_string(), text);
+    }
+    let file = SourceFile::concat(files);
 
-    let checked = match tinyswift::check(&file.text)
+    let checked = match tinyswift::check_module(&file)
         .and_then(|c| if opts.no_alloc { tinyswift::noalloc::check(&c).map(|_| c) } else { Ok(c) })
     {
         Ok(c) => c,
@@ -146,7 +206,7 @@ fn main() -> ExitCode {
     {
         return ir_command(&opts, &file, &checked);
     }
-    let mut c_src = tinyswift::codegen_c::generate(&checked, &tinyswift::module_name(&opts.input));
+    let mut c_src = tinyswift::codegen_c::generate(&checked, &opts.module);
     if opts.no_alloc {
         c_src.insert_str(0, "#define TS_NO_ALLOC 1\n");
     }
@@ -176,7 +236,10 @@ fn main() -> ExitCode {
 fn exe_path(opts: &Opts) -> (PathBuf, Option<TempDir>) {
     match (&opts.cmd[..], &opts.output) {
         ("build", Some(p)) => (p.clone(), None),
-        ("build", None) => (PathBuf::from(opts.input.file_stem().unwrap()), None),
+        ("build", None) if opts.inputs.len() == 1 && opts.out_stem == opts.inputs[0].with_extension("") => {
+            (PathBuf::from(opts.out_stem.file_name().unwrap_or_default()), None)
+        }
+        ("build", None) => (opts.out_stem.clone(), None),
         _ => {
             let dir = std::env::temp_dir().join(format!("tinyswift-{}", std::process::id()));
             let _ = std::fs::create_dir_all(&dir);
@@ -206,7 +269,7 @@ fn finish(opts: &Opts, exe: &Path) -> ExitCode {
 /// far fail with exit code 3 (so tools can tell that from a compile error).
 fn ir_command(opts: &Opts, file: &SourceFile, checked: &tinyswift::sema::Checked) -> ExitCode {
     use tinyswift::ir;
-    let mut m = match ir::lower::lower(checked, &tinyswift::module_name(&opts.input)) {
+    let mut m = match ir::lower::lower(checked, &opts.module) {
         Ok(m) => m,
         Err(d) => {
             eprintln!("{}", file.render(&d));
@@ -242,7 +305,7 @@ fn ir_command(opts: &Opts, file: &SourceFile, checked: &tinyswift::sema::Checked
                 return ExitCode::from(3);
             }
         };
-        let out = opts.output.clone().unwrap_or_else(|| opts.input.with_extension("wasm"));
+        let out = opts.output.clone().unwrap_or_else(|| opts.out_stem.with_extension("wasm"));
         if let Err(e) = std::fs::write(&out, bytes) {
             eprintln!("error: cannot write '{}': {e}", out.display());
             return ExitCode::FAILURE;
@@ -290,7 +353,7 @@ fn native(opts: &Opts, file: &SourceFile, m: &tinyswift::ir::Module) -> ExitCode
         }
     };
     if opts.cmd == "emit-obj" {
-        let out = opts.output.clone().unwrap_or_else(|| opts.input.with_extension("o"));
+        let out = opts.output.clone().unwrap_or_else(|| opts.out_stem.with_extension("o"));
         if let Err(e) = std::fs::write(&out, obj) {
             eprintln!("error: cannot write '{}': {e}", out.display());
             return ExitCode::FAILURE;

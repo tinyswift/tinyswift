@@ -39,38 +39,87 @@ impl Diagnostic {
 
 pub type Result<T> = std::result::Result<T, Diagnostic>;
 
-/// A source file plus a line index, used to render diagnostics.
+/// The source of a module: one or more files, concatenated (each starting
+/// on a new line), plus a line index, used to render diagnostics. Spans are
+/// byte offsets into the concatenated text.
 pub struct SourceFile {
+    /// The file name (of the first file, for a module of several files).
     pub name: String,
     pub text: String,
     line_starts: Vec<usize>,
+    parts: Vec<Part>,
+}
+
+struct Part {
+    name: String,
+    start: usize,
+    /// Index into `line_starts` of the file's first line.
+    first_line: usize,
 }
 
 impl SourceFile {
     pub fn new(name: impl Into<String>, text: impl Into<String>) -> Self {
-        let text = text.into();
+        Self::concat(vec![(name.into(), text.into())])
+    }
+
+    /// A module made of several files, in the given order.
+    pub fn concat(files: Vec<(String, String)>) -> Self {
+        let mut text = String::new();
+        let mut parts = Vec::new();
+        for (name, t) in files {
+            if !text.is_empty() && !text.ends_with('\n') {
+                text.push('\n');
+            }
+            parts.push(Part { name, start: text.len(), first_line: 0 });
+            text.push_str(&t);
+        }
         let mut line_starts = vec![0];
         for (i, b) in text.bytes().enumerate() {
             if b == b'\n' {
                 line_starts.push(i + 1);
             }
         }
-        SourceFile { name: name.into(), text, line_starts }
+        for p in &mut parts {
+            p.first_line = line_starts.binary_search(&p.start).unwrap_or_else(|l| l - 1);
+        }
+        let name = parts.first().map(|p| p.name.clone()).unwrap_or_default();
+        SourceFile { name, text, line_starts, parts }
     }
 
-    /// 1-based line and column for a byte offset.
-    pub fn line_col(&self, offset: usize) -> (usize, usize) {
-        let line = match self.line_starts.binary_search(&offset) {
+    /// The number of files.
+    pub fn file_count(&self) -> usize {
+        self.parts.len()
+    }
+
+    /// The name of file `i`.
+    pub fn file_name(&self, i: usize) -> &str {
+        &self.parts[i].name
+    }
+
+    /// The index of the file containing byte `offset`.
+    pub fn file_of(&self, offset: usize) -> usize {
+        self.parts.iter().rposition(|p| p.start <= offset).unwrap_or(0)
+    }
+
+    fn global_line(&self, offset: usize) -> usize {
+        match self.line_starts.binary_search(&offset) {
             Ok(l) => l,
             Err(l) => l - 1,
-        };
-        let col = self.text[self.line_starts[line]..offset.min(self.text.len())].chars().count();
-        (line + 1, col + 1)
+        }
     }
 
-    fn line_text(&self, line: usize) -> &str {
-        let start = self.line_starts[line - 1];
-        let end = self.line_starts.get(line).map(|e| e - 1).unwrap_or(self.text.len());
+    /// 1-based line and column, within its file, for a byte offset.
+    pub fn line_col(&self, offset: usize) -> (usize, usize) {
+        let line = self.global_line(offset);
+        let col = self.text[self.line_starts[line]..offset.min(self.text.len())].chars().count();
+        (line - self.parts[self.file_of(offset)].first_line + 1, col + 1)
+    }
+
+    /// The text of the line containing byte `offset`.
+    fn line_text_at(&self, offset: usize) -> &str {
+        let line = self.global_line(offset);
+        let start = self.line_starts[line];
+        let end = self.line_starts.get(line + 1).map(|e| e - 1).unwrap_or(self.text.len());
         self.text[start..end.max(start)].trim_end_matches('\r')
     }
 
@@ -85,7 +134,7 @@ impl SourceFile {
         let notes: Vec<String> = d.notes.iter().map(|n| json_str(n)).collect();
         format!(
             "{{\"severity\":\"error\",\"file\":{},\"line\":{},\"column\":{},\"endLine\":{},\"endColumn\":{},\"message\":{},\"notes\":[{}]}}",
-            json_str(&self.name),
+            json_str(&self.parts[self.file_of(d.span.start)].name),
             line,
             col,
             end_line,
@@ -119,9 +168,11 @@ struct RenderedDiagnostic<'a> {
 
 impl fmt::Display for RenderedDiagnostic<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let (line, col) = self.file.line_col(self.diag.span.start);
-        writeln!(f, "{}:{}:{}: error: {}", self.file.name, line, col, self.diag.message)?;
-        let text = self.file.line_text(line);
+        let start = self.diag.span.start;
+        let (line, col) = self.file.line_col(start);
+        let name = &self.file.parts[self.file.file_of(start)].name;
+        writeln!(f, "{}:{}:{}: error: {}", name, line, col, self.diag.message)?;
+        let text = self.file.line_text_at(start);
         let gutter = line.to_string().len();
         writeln!(f, "{:>w$} |", "", w = gutter)?;
         writeln!(f, "{} | {}", line, text)?;

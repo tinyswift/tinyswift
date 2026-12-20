@@ -353,3 +353,72 @@ fn arc_pairs_removed_across_blocks() {
         assert!(!text.contains("$retain"), "{text}");
     }
 }
+
+/// Copies directory `from` into a fresh temporary directory.
+fn copy_tree(from: &Path, to: &Path) {
+    std::fs::create_dir_all(to).unwrap();
+    for e in std::fs::read_dir(from).unwrap() {
+        let p = e.unwrap().path();
+        let dest = to.join(p.file_name().unwrap());
+        if p.is_dir() {
+            copy_tree(&p, &dest);
+        } else {
+            std::fs::copy(&p, &dest).unwrap();
+        }
+    }
+}
+
+fn temp_dir(tag: &str) -> PathBuf {
+    let d = std::env::temp_dir().join(format!("tinyswift-test-{tag}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+    d
+}
+
+/// A package of several files builds and runs from its directory, with
+/// every backend.
+#[test]
+fn package_builds() {
+    let dir = temp_dir("pkg");
+    copy_tree(&Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/packages/shapes"), &dir);
+    let want = "circle: area 6.7\nrect: area 6.0\nsquare: area 16.0\ntotal 28.7\n";
+    for args in [&["run"][..], &["run-ir"], &["run", "--backend=cranelift"]] {
+        if cfg!(not(feature = "cranelift")) && args.len() > 1 {
+            continue;
+        }
+        let out = Command::new(bin()).args(args).current_dir(&dir).output().unwrap();
+        assert_eq!(String::from_utf8_lossy(&out.stdout), want, "{args:?}: {}", String::from_utf8_lossy(&out.stderr));
+    }
+    let out = Command::new(bin()).arg("build").current_dir(&dir).output().unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let run = Command::new(dir.join(".build/shapes")).output().unwrap();
+    assert_eq!(String::from_utf8_lossy(&run.stdout), want);
+
+    // Diagnostics name the file and line within it.
+    std::fs::write(dir.join("Sources/format.swift"), "func format(_ d: Double) -> String {\n    return d\n}\n")
+        .unwrap();
+    let out = Command::new(bin()).arg("check").arg(&dir).output().unwrap();
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("Sources/format.swift:2:12: error: cannot convert"), "{err}");
+
+    // Only main.swift may contain top-level code.
+    std::fs::write(dir.join("Sources/format.swift"), "func format(_ d: Double) -> String { \"\" }\nprint(1)\n")
+        .unwrap();
+    let out = Command::new(bin()).arg("check").arg(&dir).output().unwrap();
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("format.swift:2:1: error: expressions are not allowed at the top level"), "{err}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `tinyswift new` creates a package that runs.
+#[test]
+fn new_package() {
+    let dir = temp_dir("new");
+    std::fs::create_dir_all(&dir).unwrap();
+    let out = Command::new(bin()).args(["new", "hello"]).current_dir(&dir).output().unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let out = Command::new(bin()).arg("run").current_dir(dir.join("hello")).output().unwrap();
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "Hello, world!\n", "{}", String::from_utf8_lossy(&out.stderr));
+    let out = Command::new(bin()).args(["new", "hello"]).current_dir(&dir).output().unwrap();
+    assert!(!out.status.success());
+    let _ = std::fs::remove_dir_all(&dir);
+}

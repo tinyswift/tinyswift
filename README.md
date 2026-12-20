@@ -50,6 +50,30 @@ for i in 0...10 {
 | `tinyswift run-ir file.swift` | Run through the tinyIR interpreter |
 | `tinyswift emit-wasm file.swift -o file.wasm` | Compile to a WebAssembly (WASI) module |
 
+Every command also takes several files (`tinyswift run main.swift
+util.swift`), which form one module: declarations are visible across files,
+and top-level code goes in `main.swift`, as in Swift.
+
+### Packages
+
+`tinyswift new hello` creates a package: a `tinyswift.toml` manifest and its
+sources under `Sources/` (in any subdirectories). Inside the package
+directory, the commands need no file names:
+
+```sh
+tinyswift new hello && cd hello
+tinyswift run                        # Hello, world!
+tinyswift build                      # .build/hello
+```
+
+```toml
+[package]
+name = "hello"
+version = "0.1.0"
+```
+
+Dependencies, `tinyswift test` and `tinyswift fmt` are next.
+
 Add `--diagnostics=json` to get errors as JSON lines, for editors and AI
 agents. Add `--no-alloc` to reject anything that would allocate on the heap,
 for firmware and other heapless targets. Set `CC` to use a different C compiler, such as a cross compiler.
