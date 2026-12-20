@@ -163,7 +163,10 @@ impl Parser {
                             cname = Some(n);
                         }
                         _ => {
-                            return Err(Diagnostic::error(self.span(), "expected a string literal naming the C symbol"));
+                            return Err(Diagnostic::error(
+                                self.span(),
+                                "expected a string literal naming the C symbol",
+                            ));
                         }
                     }
                 }
