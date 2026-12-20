@@ -58,6 +58,15 @@ impl Os {
         }
     }
 
+    /// The `clockid_t` of an [`Op::Now`] clock.
+    fn clock_id(self, clock: u8) -> i64 {
+        match (self, clock) {
+            (_, ir::CLOCK_WALL) => 0, // CLOCK_REALTIME
+            (Os::Linux, _) => 1,      // CLOCK_MONOTONIC
+            (Os::MacOs, _) => 6,      // CLOCK_MONOTONIC
+        }
+    }
+
     /// `MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE`.
     fn map_flags(self) -> i64 {
         match self {
@@ -84,6 +93,7 @@ pub fn compile(m: &ir::Module, opt: OptLevel, target: Option<&str>) -> Result<Ve
     let builder = ObjectBuilder::new(isa, "tinyswift", default_libcall_names()).map_err(|e| e.to_string())?;
     let mut g = Gen::new(ObjectModule::new(builder), m)?;
     g.os = os;
+    g.funcs.clock_ids = [os.clock_id(ir::CLOCK_WALL), os.clock_id(ir::CLOCK_MONOTONIC)];
     g.overflow_ops = !triple.starts_with("riscv");
     g.runtime()?;
     for (i, f) in m.funcs.iter().enumerate() {
@@ -120,6 +130,9 @@ struct Funcs {
     fclose: FuncId,
     remove: FuncId,
     open_file: FuncId,
+    clock_gettime: FuncId,
+    /// The target's `clockid_t` numbers, by [`Op::Now`] clock.
+    clock_ids: [i64; 2],
     mmap: FuncId,
     memcpy: FuncId,
     abort: FuncId,
@@ -202,6 +215,8 @@ impl<'m> Gen<'m> {
             fclose: decl("fclose", Linkage::Import, &[I64], &[I32])?,
             remove: decl("remove", Linkage::Import, &[I64], &[I32])?,
             open_file: decl("ts_rt_open_file", Linkage::Local, &[I64, I64], &[I64])?,
+            clock_gettime: decl("clock_gettime", Linkage::Import, &[I32, I64], &[I32])?,
+            clock_ids: [0, 1],
             mmap: decl("mmap", Linkage::Import, &[I64, I64, I32, I32, I32, I64], &[I64])?,
             memcpy: decl("memcpy", Linkage::Import, &[I64, I64, I64], &[I64])?,
             abort: decl("abort", Linkage::Import, &[], &[])?,
@@ -1527,6 +1542,19 @@ impl FnGen<'_, '_, '_> {
                 // An error reads as the end of the input.
                 let zero = self.h.fb.ins().iconst(I64, 0);
                 Some(self.h.fb.ins().smax(got, zero))
+            }
+            Op::Now(clock) => {
+                let slot =
+                    self.h.fb.create_sized_stack_slot(cl::StackSlotData::new(cl::StackSlotKind::ExplicitSlot, 16, 3));
+                let ts = self.h.fb.ins().stack_addr(types::I64, slot, 0);
+                let id = self.h.fb.ins().iconst(types::I32, self.h.funcs.clock_ids[*clock as usize]);
+                let f = self.h.funcs.clock_gettime;
+                self.h.call(f, &[id, ts]);
+                let fl = MemFlagsData::trusted();
+                let secs = self.h.fb.ins().load(types::I64, fl, ts, 0);
+                let nanos = self.h.fb.ins().load(types::I64, fl, ts, 8);
+                let scaled = self.h.fb.ins().imul_imm_s(secs, 1_000_000_000);
+                Some(self.h.fb.ins().iadd(scaled, nanos))
             }
             Op::ArgsSizes => {
                 let f = self.h.funcs.args_sizes;

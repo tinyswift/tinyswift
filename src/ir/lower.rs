@@ -2930,6 +2930,8 @@ impl<'a> FnBuilder<'a> {
         };
         match name {
             "__tsArgCount" => return Ok(Some(self.emit_call("rt:_tsArgCount", vec![], &[Type::Int])[0])),
+            "__tsWallNanos" => return Ok(Some(self.emit(Type::Int, Op::Now(crate::ir::CLOCK_WALL)))),
+            "__tsMonotonicNanos" => return Ok(Some(self.emit(Type::Int, Op::Now(crate::ir::CLOCK_MONOTONIC)))),
             "__tsWriteFile" | "__tsFileExists" | "__tsRemoveFile" => {
                 let mut vals = Vec::new();
                 for a in args {

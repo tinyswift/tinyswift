@@ -111,7 +111,14 @@ pub enum Op {
     FileClose(Value),
     /// Deletes the file at a path (address and byte count): 0, or -1.
     FileRemove(Value, Value),
+    /// The time in nanoseconds: since the Unix epoch for [`CLOCK_WALL`],
+    /// since an unspecified start for [`CLOCK_MONOTONIC`].
+    Now(u8),
 }
+
+/// The clocks of [`Op::Now`], numbered as WASI numbers them.
+pub const CLOCK_WALL: u8 = 0;
+pub const CLOCK_MONOTONIC: u8 = 1;
 
 impl Op {
     /// Whether the instruction does anything besides computing its value.
@@ -141,6 +148,7 @@ impl Op {
             | Op::PrintStr(_)
             | Op::MemorySize
             | Op::ArgsSizes
+            | Op::Now(_)
             | Op::StrConst(_)
             | Op::FuncAddr(_) => {
                 vec![]
@@ -168,6 +176,7 @@ impl Op {
             | Op::PrintStr(_)
             | Op::MemorySize
             | Op::ArgsSizes
+            | Op::Now(_)
             | Op::StrConst(_)
             | Op::FuncAddr(_) => {}
             Op::Binary(_, a, b)
@@ -206,6 +215,7 @@ impl Op {
             | Op::PrintStr(_)
             | Op::MemorySize
             | Op::ArgsSizes
+            | Op::Now(_)
             | Op::StrConst(_)
             | Op::FuncAddr(_) => {}
             Op::Binary(_, a, b)
@@ -243,6 +253,7 @@ impl Op {
             | Op::PrintStr(_)
             | Op::MemorySize
             | Op::ArgsSizes
+            | Op::Now(_)
             | Op::StrConst(_)
             | Op::FuncAddr(_) => {
                 vec![]
@@ -467,6 +478,7 @@ impl fmt::Display for Op {
             Op::WriteMem(a, n) => write!(f, "write [{a}], {n}"),
             Op::ReadMem(a, n) => write!(f, "read [{a}], {n}"),
             Op::ArgsSizes => write!(f, "args.sizes"),
+            Op::Now(c) => write!(f, "now {c}"),
             Op::ArgsGet(a) => write!(f, "args.get [{a}]"),
             Op::FileOpen(p, n, m) => write!(f, "file.open [{p}], {n}, {m}"),
             Op::FileRead(h, a, n) => write!(f, "file.read {h}, [{a}], {n}"),

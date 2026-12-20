@@ -3306,6 +3306,10 @@ impl Checker {
             ExprKind::ImplicitMember(name, nspan) => {
                 let (name, nspan) = (name.clone(), *nspan);
                 let expected = expected.map(|t| t.optional_inner().unwrap_or(t));
+                if let Some(base) = self.implicit_static_base(expected, &name, nspan) {
+                    e.kind = ExprKind::Member(Box::new(base), name, nspan);
+                    return self.expr(e, expected);
+                }
                 let Some(Type::Enum(id)) = expected else {
                     return Err(Diagnostic::error(
                         nspan,
@@ -3645,7 +3649,8 @@ impl Checker {
                 if lt == Type::Nil && rt == Type::Nil {
                     return Err(Diagnostic::error(e.span, "'nil' requires a contextual type"));
                 }
-                if lt != rt {
+                let mixed = if lt != rt { self.user_operator(op, lt, rt) } else { None };
+                if lt != rt && mixed.is_none() {
                     return Err(Diagnostic::error(
                         e.span,
                         format!(
@@ -3658,7 +3663,7 @@ impl Checker {
                 // An operator function on a user type: `a == b` calls `T.==(a, b)`.
                 let simple_eq = matches!(lt, Type::Enum(id) if self.struct_info(id).is_simple_enum())
                     && matches!(op, BinOp::Eq | BinOp::Ne);
-                if !simple_eq && let Some(oc) = self.user_operator(op, lt) {
+                if !simple_eq && let Some(oc) = mixed.or_else(|| self.user_operator(op, lt, rt)) {
                     let dummy = || Expr::new(ExprKind::Nil, e.span);
                     let (mut a, mut b) = (std::mem::replace(&mut **l, dummy()), std::mem::replace(&mut **r, dummy()));
                     if oc.swap {
@@ -3929,6 +3934,10 @@ impl Checker {
         let (name, name_span) = match callee {
             Callee::ImplicitMember(name, nspan) => {
                 let expected = expected.map(|t| t.optional_inner().unwrap_or(t));
+                if let Some(base) = self.implicit_static_base(expected, name, *nspan) {
+                    *callee = Callee::Method(Box::new(base), name.clone(), *nspan);
+                    return self.call(e, expected);
+                }
                 let Some(Type::Enum(id)) = expected else {
                     return Err(Diagnostic::error(
                         *nspan,
@@ -4619,6 +4628,18 @@ impl Checker {
         };
         e.ty = sig.ret;
         sig.ret
+    }
+
+    /// For an implicit member `.name` of a struct or class type (or of an
+    /// enum without such a case), such as `.zero`: an expression naming the
+    /// type, to look up a static member in.
+    fn implicit_static_base(&self, expected: Option<Type>, name: &str, span: Span) -> Option<Expr> {
+        let Some(Type::Struct(id) | Type::Class(id) | Type::Enum(id)) = expected else { return None };
+        let info = self.struct_info(id);
+        if info.cases.iter().any(|c| c.name == name) || self.struct_ids.get(&info.name) != Some(&id) {
+            return None;
+        }
+        Some(Expr::new(ExprKind::Name(info.name.clone()), span))
     }
 
     /// If `e` names a nominal type (and no variable shadows it), its id.
@@ -5326,7 +5347,7 @@ impl Checker {
                 Type::Void
             }
             // The standard library's access to the process (see `PRELUDE`).
-            "__tsArgCount" => {
+            "__tsArgCount" | "__tsWallNanos" | "__tsMonotonicNanos" => {
                 expect_args(name, args, &[], span)?;
                 Type::Int
             }

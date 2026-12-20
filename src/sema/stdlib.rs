@@ -7,8 +7,7 @@
 use crate::ast::{Arg, CallTarget, Callee, Expr, ExprKind, Item, Program};
 use crate::diag::{Diagnostic, Result};
 
-const PRELUDE: &str = "\
-enum CommandLine {
+const PRELUDE: &str = r#"enum CommandLine {
     static var arguments: [String] {
         var args: [String] = []
         for i in 0..<__tsArgCount() {
@@ -20,11 +19,81 @@ enum CommandLine {
 func readLine(strippingNewline: Bool = true) -> String? {
     return __tsReadLine(strippingNewline)
 }
-";
+struct Duration: Comparable, CustomStringConvertible {
+    let _nanoseconds: Int
+    static var zero: Duration {
+        return Duration(_nanoseconds: 0)
+    }
+    static func seconds(_ seconds: Int) -> Duration {
+        return Duration(_nanoseconds: seconds * 1_000_000_000)
+    }
+    static func milliseconds(_ milliseconds: Int) -> Duration {
+        return Duration(_nanoseconds: milliseconds * 1_000_000)
+    }
+    static func microseconds(_ microseconds: Int) -> Duration {
+        return Duration(_nanoseconds: microseconds * 1_000)
+    }
+    static func nanoseconds(_ nanoseconds: Int) -> Duration {
+        return Duration(_nanoseconds: nanoseconds)
+    }
+    static func + (a: Duration, b: Duration) -> Duration {
+        return Duration(_nanoseconds: a._nanoseconds + b._nanoseconds)
+    }
+    static func - (a: Duration, b: Duration) -> Duration {
+        return Duration(_nanoseconds: a._nanoseconds - b._nanoseconds)
+    }
+    static func * (a: Duration, b: Int) -> Duration {
+        return Duration(_nanoseconds: a._nanoseconds * b)
+    }
+    static func / (a: Duration, b: Int) -> Duration {
+        return Duration(_nanoseconds: a._nanoseconds / b)
+    }
+    static func == (a: Duration, b: Duration) -> Bool {
+        return a._nanoseconds == b._nanoseconds
+    }
+    static func < (a: Duration, b: Duration) -> Bool {
+        return a._nanoseconds < b._nanoseconds
+    }
+    var description: String {
+        return "\(Double(_nanoseconds) / 1_000_000_000) seconds"
+    }
+}
+struct __ContinuousInstant: Comparable {
+    let _nanoseconds: Int
+    func duration(to other: __ContinuousInstant) -> Duration {
+        return Duration(_nanoseconds: other._nanoseconds - _nanoseconds)
+    }
+    func advanced(by duration: Duration) -> __ContinuousInstant {
+        return __ContinuousInstant(_nanoseconds: _nanoseconds + duration._nanoseconds)
+    }
+    static func - (a: __ContinuousInstant, b: __ContinuousInstant) -> Duration {
+        return Duration(_nanoseconds: a._nanoseconds - b._nanoseconds)
+    }
+    static func + (a: __ContinuousInstant, b: Duration) -> __ContinuousInstant {
+        return __ContinuousInstant(_nanoseconds: a._nanoseconds + b._nanoseconds)
+    }
+    static func == (a: __ContinuousInstant, b: __ContinuousInstant) -> Bool {
+        return a._nanoseconds == b._nanoseconds
+    }
+    static func < (a: __ContinuousInstant, b: __ContinuousInstant) -> Bool {
+        return a._nanoseconds < b._nanoseconds
+    }
+}
+struct ContinuousClock {
+    init() {}
+    var now: __ContinuousInstant {
+        return __ContinuousInstant(_nanoseconds: __tsMonotonicNanos())
+    }
+    func measure(_ work: () -> Void) -> Duration {
+        let start = now
+        work()
+        return now - start
+    }
+}
+"#;
 
 /// The part of Foundation tinyswift provides.
-const FOUNDATION: &str = "\
-struct __FoundationError: Error {
+const FOUNDATION: &str = r#"struct __FoundationError: Error {
     let path: String
 }
 func __tsContentsOfFile(_ path: String) throws -> String {
@@ -49,7 +118,62 @@ class FileManager {
         }
     }
 }
-";
+struct Date: Comparable, CustomStringConvertible {
+    let timeIntervalSince1970: Double
+    init() {
+        timeIntervalSince1970 = Double(__tsWallNanos()) / 1_000_000_000
+    }
+    init(timeIntervalSince1970: Double) {
+        self.timeIntervalSince1970 = timeIntervalSince1970
+    }
+    init(timeIntervalSinceNow: Double) {
+        timeIntervalSince1970 = Double(__tsWallNanos()) / 1_000_000_000 + timeIntervalSinceNow
+    }
+    var timeIntervalSinceNow: Double {
+        return timeIntervalSince(Date())
+    }
+    func timeIntervalSince(_ date: Date) -> Double {
+        return timeIntervalSince1970 - date.timeIntervalSince1970
+    }
+    func addingTimeInterval(_ interval: Double) -> Date {
+        return Date(timeIntervalSince1970: timeIntervalSince1970 + interval)
+    }
+    static func == (a: Date, b: Date) -> Bool {
+        return a.timeIntervalSince1970 == b.timeIntervalSince1970
+    }
+    static func < (a: Date, b: Date) -> Bool {
+        return a.timeIntervalSince1970 < b.timeIntervalSince1970
+    }
+    var description: String {
+        var seconds = Int(timeIntervalSince1970)
+        if Double(seconds) > timeIntervalSince1970 {
+            seconds -= 1
+        }
+        var days = seconds / 86400
+        var rest = seconds % 86400
+        if rest < 0 {
+            days -= 1
+            rest += 86400
+        }
+        // Days to a civil date (Howard Hinnant's algorithm).
+        let z = days + 719468
+        let era = (z >= 0 ? z : z - 146096) / 146097
+        let doe = z - era * 146097
+        let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
+        let doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+        let mp = (5 * doy + 2) / 153
+        let day = doy - (153 * mp + 2) / 5 + 1
+        let month = mp < 10 ? mp + 3 : mp - 9
+        let year = yoe + era * 400 + (month <= 2 ? 1 : 0)
+        let date = "\(year)-\(__tsTwoDigits(month))-\(__tsTwoDigits(day))"
+        let time = "\(__tsTwoDigits(rest / 3600)):\(__tsTwoDigits(rest / 60 % 60)):\(__tsTwoDigits(rest % 60))"
+        return date + " " + time + " +0000"
+    }
+}
+func __tsTwoDigits(_ n: Int) -> String {
+    return n < 10 ? "0\(n)" : "\(n)"
+}
+"#;
 
 fn item_name(item: &Item) -> Option<&str> {
     match item {

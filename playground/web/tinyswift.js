@@ -109,6 +109,12 @@ export async function run(wasm, write, { stdin = "", args = [], files = new Map(
         path_unlink_file(dirFd, path, pathLen) {
             return files.delete(pathAt(path, pathLen)) ? 0 : 44;
         },
+        clock_time_get(id, precision, time) {
+            // 0: the wall clock; otherwise monotonic (both in nanoseconds).
+            const ms = id === 0 ? Date.now() : performance.now();
+            new DataView(memory.buffer).setBigUint64(time, BigInt(Math.round(ms * 1e6)), true);
+            return 0;
+        },
         args_sizes_get(argc, bufSize) {
             const view = new DataView(memory.buffer);
             view.setUint32(argc, argv.length, true);

@@ -45,20 +45,21 @@ const ARGS_GET: u32 = 4;
 const PATH_OPEN: u32 = 5;
 const FD_CLOSE: u32 = 6;
 const PATH_UNLINK_FILE: u32 = 7;
-const RT_FLUSH: u32 = 8;
-const RT_WRITE: u32 = 9;
-const RT_WRITE_BYTE: u32 = 10;
-const RT_PRINT_U64: u32 = 11;
-const RT_PRINT_I64: u32 = 12;
-const RT_PRINT_BOOL: u32 = 13;
-const RT_TRAP: u32 = 14;
-const RT_WRAP: u32 = 15;
-const RT_SHL: u32 = 16;
-const RT_SHR: u32 = 17;
-const RT_MUL_S64: u32 = 18;
-const RT_MUL_U64: u32 = 19;
-const RT_START: u32 = 20;
-const FIRST_USER: u32 = 21;
+const CLOCK_TIME_GET: u32 = 8;
+const RT_FLUSH: u32 = 9;
+const RT_WRITE: u32 = 10;
+const RT_WRITE_BYTE: u32 = 11;
+const RT_PRINT_U64: u32 = 12;
+const RT_PRINT_I64: u32 = 13;
+const RT_PRINT_BOOL: u32 = 14;
+const RT_TRAP: u32 = 15;
+const RT_WRAP: u32 = 16;
+const RT_SHL: u32 = 17;
+const RT_SHR: u32 = 18;
+const RT_MUL_S64: u32 = 19;
+const RT_MUL_U64: u32 = 20;
+const RT_START: u32 = 21;
+const FIRST_USER: u32 = 22;
 
 /// The global holding the number of buffered stdout bytes; user globals
 /// follow it.
@@ -302,7 +303,8 @@ pub fn compile_component(m: &ir::Module) -> Result<Vec<u8>, String> {
         .flat_map(|f| &f.blocks)
         .flat_map(|b| &b.insts)
         .any(|i| matches!(i.op, Op::ReadMem(..) | Op::ArgsSizes | Op::ArgsGet(_)));
-    Ok(component::wrap(&core_module(m, true)?.encode(), ir::interp::INITIAL_PAGES as u32, io))
+    let clocks = uses(|op| matches!(op, Op::Now(_)));
+    Ok(component::wrap(&core_module(m, true)?.encode(), ir::interp::INITIAL_PAGES as u32, io, clocks))
 }
 
 fn core_module(m: &ir::Module, component: bool) -> Result<encode::Module, String> {
@@ -370,6 +372,12 @@ fn core_module(m: &ir::Module, component: bool) -> Result<encode::Module, String
                 module: "wasi_snapshot_preview1".into(),
                 name: "path_unlink_file".into(),
                 params: vec![ValType::I32; 3],
+                results: vec![ValType::I32],
+            },
+            Import {
+                module: "wasi_snapshot_preview1".into(),
+                name: "clock_time_get".into(),
+                params: vec![ValType::I32, ValType::I64, ValType::I32],
                 results: vec![ValType::I32],
             },
         ],
@@ -890,6 +898,10 @@ impl<'a> FnGen<'a> {
                 self.code.i32(NWRITTEN).i32(0).mem(op::I32_STORE, 2, 0);
                 self.code.i32(0).i32(IOVEC).i32(1).i32(NWRITTEN).call(FD_READ).op(op::DROP);
                 self.code.i32(NWRITTEN).mem(op::I32_LOAD, 2, 0).op(op::I64_EXTEND_I32_U);
+            }
+            Op::Now(clock) => {
+                self.code.i32(*clock as i32).i64(1).i32(IOVEC).call(CLOCK_TIME_GET).op(op::DROP);
+                self.code.i32(IOVEC).mem(op::I64_LOAD, 3, 0);
             }
             Op::ArgsSizes => {
                 self.code.i32(IOVEC).i32(0).mem(op::I32_STORE, 2, 0);

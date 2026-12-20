@@ -527,8 +527,16 @@ impl Checker {
     /// The operator function named `name` taking two `t`s: a static method
     /// of `t` (or of a superclass) or a global function.
     pub(super) fn operator_func(&self, name: &str, t: Type) -> Option<FuncSig> {
-        let fits = |s: &FuncSig| s.params.len() == 2 && s.params.iter().all(|p| *p == t || self.upcastable(t, *p));
-        if let Type::Struct(id) | Type::Enum(id) | Type::Class(id) = t {
+        self.operator_func_for(name, t, t)
+    }
+
+    /// The operator function `name` taking operands of types `a` and `b`,
+    /// declared in either type (or globally).
+    fn operator_func_for(&self, name: &str, a: Type, b: Type) -> Option<FuncSig> {
+        let ok = |arg: Type, p: Type| arg == p || self.upcastable(arg, p);
+        let fits = |s: &FuncSig| s.params.len() == 2 && ok(a, s.params[0]) && ok(b, s.params[1]);
+        for t in if a == b { vec![a] } else { vec![a, b] } {
+            let (Type::Struct(id) | Type::Enum(id) | Type::Class(id)) = t else { continue };
             let key = member_key(FuncKind::Static, name);
             let mut c = Some(id);
             while let Some(x) = c {
@@ -552,9 +560,20 @@ impl Checker {
 
     /// Resolves `a op b` on a user type to an operator function, deriving
     /// `!=`, `>`, `<=` and `>=` from `==` and `<` as Swift's protocols do.
-    pub(super) fn user_operator(&self, op: BinOp, t: Type) -> Option<OperatorCall> {
-        if !matches!(t, Type::Struct(_) | Type::Enum(_) | Type::Class(_)) {
+    pub(super) fn user_operator(&self, op: BinOp, t: Type, rt: Type) -> Option<OperatorCall> {
+        let nominal = |t: Type| matches!(t, Type::Struct(_) | Type::Enum(_) | Type::Class(_));
+        if !nominal(t) && !nominal(rt) {
             return None;
+        }
+        if t != rt {
+            let sig = self.operator_func_for(op.symbol(), t, rt)?;
+            return Some(OperatorCall {
+                symbol: sig.symbol.clone(),
+                name: sig.name.clone(),
+                swap: false,
+                negate: false,
+                ret: sig.ret,
+            });
         }
         let direct = op.symbol();
         let derived = match op {

@@ -39,8 +39,10 @@ const ARGS_END: i32 = 16384;
 
 /// Builds the component around `core`, a module from
 /// `core_module(_, true)` that imports its memory of `pages` pages; `io`
-/// when it reads standard input or its arguments.
-pub fn wrap(core: &[u8], pages: u32, io: bool) -> Vec<u8> {
+/// when it reads standard input or its arguments, `clocks` when it reads
+/// the time (which implies `io`).
+pub fn wrap(core: &[u8], pages: u32, io: bool, clocks: bool) -> Vec<u8> {
+    let io = io || clocks;
     let mut c = Component::default();
     c.out.extend_from_slice(b"\0asm\x0d\x00\x01\x00");
 
@@ -137,6 +139,29 @@ pub fn wrap(core: &[u8], pages: u32, io: bool) -> Vec<u8> {
         c.import(&format!("wasi:cli/environment{VERSION}"), 9); // instance 6
         types = 10;
     }
+    if clocks {
+        // type 10: wasi:clocks/monotonic-clock's now (an `instant` is a u64).
+        let mut t = Vec::new();
+        instance_type(&mut t, 2);
+        t.extend([0x01, 0x40, 0x00, 0x00, 0x77]); // 0: func() -> u64
+        export_decl(&mut t, "now", &[0x01, 0x00]);
+        c.types(1, t);
+        c.import(&format!("wasi:clocks/monotonic-clock{VERSION}"), 10); // instance 7
+        // type 11: wasi:clocks/wall-clock's now.
+        let mut t = Vec::new();
+        instance_type(&mut t, 4);
+        t.extend([0x01, 0x72, 0x02]); // 0: record datetime
+        name(&mut t, "seconds");
+        t.push(0x77);
+        name(&mut t, "nanoseconds");
+        t.push(0x79);
+        export_decl(&mut t, "datetime", &[0x03, 0x00, 0x00]); // 1: eq 0
+        t.extend([0x01, 0x40, 0x00, 0x00, 0x01]); // 2: func() -> 1
+        export_decl(&mut t, "now", &[0x01, 0x02]);
+        c.types(1, t);
+        c.import(&format!("wasi:clocks/wall-clock{VERSION}"), 11); // instance 8
+        types = 12;
+    }
 
     // ---- core module 0 and instance 0: the memory (and realloc).
     c.core_module(&memory_module(pages, io));
@@ -168,10 +193,17 @@ pub fn wrap(core: &[u8], pages: u32, io: bool) -> Vec<u8> {
         s.extend([0x01, 0x00, 0x06, 0x02, 0x03, 0x00, 0x04, 0x00]);
         lowered.extend(["read", "get-stdin", "get-arguments"]);
     }
+    if clocks {
+        c.alias_export(0x01, 7, "now"); // func 7
+        c.alias_export(0x01, 8, "now"); // func 8
+        s.extend([0x01, 0x00, 0x07, 0x00]);
+        s.extend([0x01, 0x00, 0x08, 0x01, 0x03, 0x00]); // memory 0 for the record
+        lowered.extend(["monotonic-now", "wall-now"]);
+    }
     c.section(0x08, lowered.len() as u32, s);
 
     // ---- core module 1: the adapter; core instances 1 (env), 2 (wasi), 3 (adapter).
-    c.core_module(&adapter(io));
+    c.core_module(&adapter(io, clocks));
     // Core module 2: the program.
     c.core_module(core);
     let mut s = Vec::new();
@@ -196,7 +228,13 @@ pub fn wrap(core: &[u8], pages: u32, io: bool) -> Vec<u8> {
     c.types(2, vec![0x6a, 0x00, 0x00, 0x40, 0x00, 0x00, types]);
     let run = lowered.len() as u8; // component func: lift core func `start`
     c.section(0x08, 1, vec![0x00, 0x00, start, 0x00, types + 1]);
-    let instance = if io { 7 } else { 5 };
+    let instance = if clocks {
+        9
+    } else if io {
+        7
+    } else {
+        5
+    };
     let mut s = vec![0x01, 0x01, 0x00]; // (instance (export "run" (func run)))
     name(&mut s, "run");
     s.extend([0x01, run]);
@@ -313,8 +351,9 @@ fn memory_module(pages: u32, io: bool) -> Vec<u8> {
 
 /// The preview 1 adapter: `fd_write` (stdout and stderr only, which is all
 /// the program runtime writes to) and `proc_exit`; with `io`, `fd_read`
-/// (stdin only, into the first buffer), `args_sizes_get` and `args_get`.
-fn adapter(io: bool) -> Vec<u8> {
+/// (stdin only, into the first buffer), `args_sizes_get` and `args_get`;
+/// with `clocks` (which needs `io`), `clock_time_get`.
+fn adapter(io: bool, clocks: bool) -> Vec<u8> {
     use ValType::*;
     const WRITE: u32 = 0;
     const GET_STDOUT: u32 = 1;
@@ -453,6 +492,29 @@ fn adapter(io: bool) -> Vec<u8> {
         c.i32(0);
         m.funcs.push(Func { params: vec![I32; 2], results: vec![I32], locals: vec![I32; 6], code: c });
         m.exports.extend([("fd_read".into(), 9), ("args_sizes_get".into(), 10), ("args_get".into(), 11)]);
+    }
+    if clocks {
+        const MONOTONIC_NOW: u32 = 7;
+        const WALL_NOW: u32 = 8;
+        m.imports.push(imp("monotonic-now", vec![], vec![I64]));
+        m.imports.push(imp("wall-now", vec![I32], vec![]));
+        // Function indices now count 9 imports.
+        for e in &mut m.exports {
+            e.1 += 2;
+        }
+        // clock_time_get(id, precision, time) -> errno: id 0 is the wall
+        // clock (a datetime record at RETPTR), anything else monotonic.
+        let (id, time) = (0, 2);
+        let mut c = Code::default();
+        c.get(time).get(id).op(op::I32_EQZ).if_value(I64);
+        c.i32(RETPTR).call(WALL_NOW);
+        c.i32(RETPTR).mem(op::I64_LOAD, 3, 0).i64(1_000_000_000).op(op::I64_MUL);
+        c.i32(RETPTR).mem(op::I64_LOAD32_U, 2, 8).op(op::I64_ADD);
+        c.else_().call(MONOTONIC_NOW).end();
+        c.mem(op::I64_STORE, 3, 0);
+        c.i32(0);
+        m.funcs.push(Func { params: vec![I32, I64, I32], results: vec![I32], locals: vec![], code: c });
+        m.exports.push(("clock_time_get".into(), 14));
     }
     m.encode()
 }

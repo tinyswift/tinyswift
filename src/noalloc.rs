@@ -18,6 +18,7 @@ pub fn check(checked: &Checked) -> Result<()> {
             // run time in this mode; a program that does not use it is fine.
             Item::Func(f) if crate::sema::stdlib::is_library(f.name_span) => {}
             Item::Enum(e) if crate::sema::stdlib::is_library(e.name_span) => {}
+            Item::Struct(s) if crate::sema::stdlib::is_library(s.name_span) => {}
             Item::Func(f) => w.func(f)?,
             Item::Struct(s) => {
                 for f in &s.fields {
