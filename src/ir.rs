@@ -85,8 +85,18 @@ pub enum Op {
     /// Runtime-library intrinsics: ...
     /// ... a float's bits as an unsigned integer of the same width, ...
     Bitcast(Value),
-    /// ... and `len` bytes of memory at an address written to stdout.
+    /// ... and `len` bytes of memory at an address written to stdout, ...
     WriteMem(Value, Value),
+    /// ... up to `len` bytes read from stdin into memory at an address: the
+    /// number read, 0 at the end of input, ...
+    ReadMem(Value, Value),
+    /// ... the command-line arguments' sizes: their count in the high 32
+    /// bits, the bytes they take (each with a terminating 0) in the low, ...
+    ArgsSizes,
+    /// ... and the arguments copied to memory at an address, one after
+    /// another, each with a terminating 0. The memory must have room for
+    /// 8 more bytes per argument, used as scratch space.
+    ArgsGet(Value),
 }
 
 impl Op {
@@ -112,13 +122,19 @@ impl Op {
 
     pub fn operands(&self) -> Vec<Value> {
         match self {
-            Op::Const(_) | Op::LoadGlobal(_) | Op::PrintStr(_) | Op::MemorySize | Op::StrConst(_) | Op::FuncAddr(_) => {
+            Op::Const(_)
+            | Op::LoadGlobal(_)
+            | Op::PrintStr(_)
+            | Op::MemorySize
+            | Op::ArgsSizes
+            | Op::StrConst(_)
+            | Op::FuncAddr(_) => {
                 vec![]
             }
             Op::Binary(_, a, b) => vec![*a, *b],
             Op::Unary(_, a) | Op::Convert(a) | Op::Truncate(a) | Op::Print(a) | Op::Check(a, _) => vec![*a],
-            Op::StoreGlobal(_, a) | Op::Load(a, _) | Op::Bitcast(a) | Op::MemoryGrow(a) => vec![*a],
-            Op::Store(a, b, _) | Op::WriteMem(a, b) => vec![*a, *b],
+            Op::StoreGlobal(_, a) | Op::Load(a, _) | Op::Bitcast(a) | Op::MemoryGrow(a) | Op::ArgsGet(a) => vec![*a],
+            Op::Store(a, b, _) | Op::WriteMem(a, b) | Op::ReadMem(a, b) => vec![*a, *b],
             Op::Call(_, args) => args.clone(),
             Op::CallIndirect(f, args) => std::iter::once(*f).chain(args.iter().copied()).collect(),
         }
@@ -127,14 +143,19 @@ impl Op {
     /// Calls `f` on every operand, without allocating.
     pub fn for_each_operand(&self, mut f: impl FnMut(Value)) {
         match self {
-            Op::Const(_) | Op::LoadGlobal(_) | Op::PrintStr(_) | Op::MemorySize | Op::StrConst(_) | Op::FuncAddr(_) => {
-            }
-            Op::Binary(_, a, b) | Op::Store(a, b, _) | Op::WriteMem(a, b) => {
+            Op::Const(_)
+            | Op::LoadGlobal(_)
+            | Op::PrintStr(_)
+            | Op::MemorySize
+            | Op::ArgsSizes
+            | Op::StrConst(_)
+            | Op::FuncAddr(_) => {}
+            Op::Binary(_, a, b) | Op::Store(a, b, _) | Op::WriteMem(a, b) | Op::ReadMem(a, b) => {
                 f(*a);
                 f(*b);
             }
             Op::Unary(_, a) | Op::Convert(a) | Op::Truncate(a) | Op::Print(a) | Op::Check(a, _) => f(*a),
-            Op::StoreGlobal(_, a) | Op::Load(a, _) | Op::Bitcast(a) | Op::MemoryGrow(a) => f(*a),
+            Op::StoreGlobal(_, a) | Op::Load(a, _) | Op::Bitcast(a) | Op::MemoryGrow(a) | Op::ArgsGet(a) => f(*a),
             Op::Call(_, args) => args.iter().for_each(|a| f(*a)),
             Op::CallIndirect(c, args) => {
                 f(*c);
@@ -146,14 +167,19 @@ impl Op {
     /// Calls `f` on every operand, mutably, without allocating.
     pub fn for_each_operand_mut(&mut self, mut f: impl FnMut(&mut Value)) {
         match self {
-            Op::Const(_) | Op::LoadGlobal(_) | Op::PrintStr(_) | Op::MemorySize | Op::StrConst(_) | Op::FuncAddr(_) => {
-            }
-            Op::Binary(_, a, b) | Op::Store(a, b, _) | Op::WriteMem(a, b) => {
+            Op::Const(_)
+            | Op::LoadGlobal(_)
+            | Op::PrintStr(_)
+            | Op::MemorySize
+            | Op::ArgsSizes
+            | Op::StrConst(_)
+            | Op::FuncAddr(_) => {}
+            Op::Binary(_, a, b) | Op::Store(a, b, _) | Op::WriteMem(a, b) | Op::ReadMem(a, b) => {
                 f(a);
                 f(b);
             }
             Op::Unary(_, a) | Op::Convert(a) | Op::Truncate(a) | Op::Print(a) | Op::Check(a, _) => f(a),
-            Op::StoreGlobal(_, a) | Op::Load(a, _) | Op::Bitcast(a) | Op::MemoryGrow(a) => f(a),
+            Op::StoreGlobal(_, a) | Op::Load(a, _) | Op::Bitcast(a) | Op::MemoryGrow(a) | Op::ArgsGet(a) => f(a),
             Op::Call(_, args) => args.iter_mut().for_each(f),
             Op::CallIndirect(c, args) => {
                 f(c);
@@ -164,13 +190,19 @@ impl Op {
 
     pub fn operands_mut(&mut self) -> Vec<&mut Value> {
         match self {
-            Op::Const(_) | Op::LoadGlobal(_) | Op::PrintStr(_) | Op::MemorySize | Op::StrConst(_) | Op::FuncAddr(_) => {
+            Op::Const(_)
+            | Op::LoadGlobal(_)
+            | Op::PrintStr(_)
+            | Op::MemorySize
+            | Op::ArgsSizes
+            | Op::StrConst(_)
+            | Op::FuncAddr(_) => {
                 vec![]
             }
             Op::Binary(_, a, b) => vec![a, b],
             Op::Unary(_, a) | Op::Convert(a) | Op::Truncate(a) | Op::Print(a) | Op::Check(a, _) => vec![a],
-            Op::StoreGlobal(_, a) | Op::Load(a, _) | Op::Bitcast(a) | Op::MemoryGrow(a) => vec![a],
-            Op::Store(a, b, _) | Op::WriteMem(a, b) => vec![a, b],
+            Op::StoreGlobal(_, a) | Op::Load(a, _) | Op::Bitcast(a) | Op::MemoryGrow(a) | Op::ArgsGet(a) => vec![a],
+            Op::Store(a, b, _) | Op::WriteMem(a, b) | Op::ReadMem(a, b) => vec![a, b],
             Op::Call(_, args) => args.iter_mut().collect(),
             Op::CallIndirect(f, args) => std::iter::once(f).chain(args.iter_mut()).collect(),
         }
@@ -379,6 +411,9 @@ impl fmt::Display for Op {
             Op::MemoryGrow(n) => write!(f, "memory.grow {n}"),
             Op::Bitcast(v) => write!(f, "bitcast {v}"),
             Op::WriteMem(a, n) => write!(f, "write [{a}], {n}"),
+            Op::ReadMem(a, n) => write!(f, "read [{a}], {n}"),
+            Op::ArgsSizes => write!(f, "args.sizes"),
+            Op::ArgsGet(a) => write!(f, "args.get [{a}]"),
         }
     }
 }

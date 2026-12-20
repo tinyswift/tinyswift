@@ -501,12 +501,17 @@ fn ir_command(opts: &Opts, file: &SourceFile, checked: &tinyswift::sema::Checked
         }
         return ExitCode::SUCCESS;
     }
+    // The program's path comes first, as in a compiled program's argv.
+    let program = opts.inputs.first().map_or_else(|| "main".to_string(), |p| p.display().to_string());
+    let run_args: Vec<String> = std::iter::once(program).chain(opts.run_args.iter().cloned()).collect();
     // Deeply recursive programs need more stack than the main thread has.
     let result = std::thread::Builder::new()
         .stack_size(1 << 30)
         .spawn(move || {
             let mut out = String::new();
-            let r = ir::interp::run(&m, &mut out);
+            let mut stdin = std::io::stdin().lock();
+            let process = ir::interp::Process { args: run_args, stdin: Some(&mut stdin) };
+            let r = ir::interp::run_with(&m, &mut out, u64::MAX, process);
             (out, r)
         })
         .expect("interpreter thread")

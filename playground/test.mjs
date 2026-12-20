@@ -24,7 +24,11 @@ for (const name of (await readdir(dir)).filter((n) => n.endsWith(".swift")).sort
     }
     let stdout = "";
     let stderr = "";
-    const code = await run(result.wasm, (fd, text) => (fd === 1 ? (stdout += text) : (stderr += text)));
+    // `name.in` is the program's standard input, `// args:` its arguments.
+    const stdin = await readFile(join(dir, name.replace(/\.swift$/, ".in")), "utf8").catch(() => "");
+    const args = /\/\/ args: (.*)/.exec(src)?.[1].split(" ") ?? [];
+    const write = (fd, text) => (fd === 1 ? (stdout += text) : (stderr += text));
+    const code = await run(result.wasm, write, { stdin, args });
     const trapped = trap !== undefined ? code === 134 && stderr.includes(trap) : code === 0;
     if (!trapped || stdout !== expected) {
         console.log(`FAIL ${name}: status ${code}\n${stderr}\n--- expected\n${expected}--- actual\n${stdout}`);

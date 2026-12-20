@@ -14,6 +14,7 @@ mod concurrency;
 mod existentials;
 mod moves;
 mod protocols;
+pub mod stdlib;
 mod throwing;
 pub use existentials::{Req, Witness};
 
@@ -279,6 +280,9 @@ pub fn check_with(mut program: Program, intrinsics: bool) -> Result<Checked> {
         Item::Enum(e) => e.name == "Task",
         _ => false,
     });
+    if !cx.intrinsics {
+        stdlib::add_prelude(&mut program);
+    }
     if !cx.user_task {
         let prelude = crate::lexer::lex(concurrency::PRELUDE).and_then(crate::parser::parse).expect("prelude parses");
         program.items.extend(prelude.items);
@@ -5308,6 +5312,40 @@ impl Checker {
                 self.convert(&mut a[0].value, Type::Int)?;
                 self.expr(&mut b[0].value, Some(vt))?;
                 self.convert(&mut b[0].value, vt)?;
+                Type::Void
+            }
+            // The standard library's access to the process (see `PRELUDE`).
+            "__tsArgCount" => {
+                expect_args(name, args, &[], span)?;
+                Type::Int
+            }
+            "__tsArg" => {
+                expect_args(name, args, &[None], span)?;
+                self.expr(&mut args[0].value, Some(Type::Int))?;
+                self.convert(&mut args[0].value, Type::Int)?;
+                Type::String
+            }
+            "__tsReadLine" => {
+                expect_args(name, args, &[None], span)?;
+                self.cond(&mut args[0].value)?;
+                Type::optional(Type::String)
+            }
+            "_tsRead" if self.intrinsics => {
+                expect_args(name, args, &[None, None], span)?;
+                for a in args.iter_mut() {
+                    self.expr(&mut a.value, Some(Type::Int))?;
+                    self.convert(&mut a.value, Type::Int)?;
+                }
+                Type::Int
+            }
+            "_tsArgsSizes" if self.intrinsics => {
+                expect_args(name, args, &[], span)?;
+                Type::Int
+            }
+            "_tsArgsGet" if self.intrinsics => {
+                expect_args(name, args, &[None], span)?;
+                self.expr(&mut args[0].value, Some(Type::Int))?;
+                self.convert(&mut args[0].value, Type::Int)?;
                 Type::Void
             }
             "_tsMemorySize" if self.intrinsics => {

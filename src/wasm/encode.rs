@@ -99,6 +99,7 @@ pub mod op {
     pub const I32_EQ: u8 = 0x46;
     pub const I32_NE: u8 = 0x47;
     pub const I32_LT_U: u8 = 0x49;
+    pub const I32_GT_U: u8 = 0x4b;
     pub const I32_GE_U: u8 = 0x4f;
     pub const I64_EQZ: u8 = 0x50;
     pub const I64_EQ: u8 = 0x51;
@@ -119,6 +120,7 @@ pub mod op {
     pub const I32_ADD: u8 = 0x6a;
     pub const I32_SUB: u8 = 0x6b;
     pub const I32_AND: u8 = 0x71;
+    pub const I32_SHL: u8 = 0x74;
     pub const I32_OR: u8 = 0x72;
     pub const I64_ADD: u8 = 0x7c;
     pub const I64_SUB: u8 = 0x7d;
@@ -171,6 +173,10 @@ pub mod op {
 #[derive(Default)]
 pub struct Code {
     pub bytes: Vec<u8>,
+    /// Call sites: where in `bytes` each `call`'s function index goes (it
+    /// is written when the module is encoded, as imports nobody calls are
+    /// left out and the indices after them shift).
+    calls: Vec<(usize, u32)>,
 }
 
 /// A block type: no results, or one value.
@@ -213,7 +219,22 @@ impl Code {
     }
 
     pub fn call(&mut self, f: u32) -> &mut Self {
-        self.idx(op::CALL, f)
+        self.bytes.push(op::CALL);
+        self.calls.push((self.bytes.len(), f));
+        self
+    }
+
+    /// The bytes with call sites filled in.
+    fn finish(&self, remap: &impl Fn(u32) -> u32) -> Vec<u8> {
+        let mut out = Vec::with_capacity(self.bytes.len() + 2 * self.calls.len());
+        let mut at = 0;
+        for &(pos, f) in &self.calls {
+            out.extend_from_slice(&self.bytes[at..pos]);
+            uleb(&mut out, remap(f) as u64);
+            at = pos;
+        }
+        out.extend_from_slice(&self.bytes[at..]);
+        out
     }
 
     /// Calls the function at the table index on the stack, of type `ty`.
@@ -304,6 +325,7 @@ pub struct Func {
     pub code: Code,
 }
 
+/// An import; one that no code calls is left out of the module.
 pub struct Import {
     pub module: String,
     pub name: String,
@@ -335,6 +357,24 @@ pub struct Module {
 
 impl Module {
     pub fn encode(&self) -> Vec<u8> {
+        // Imports no code calls are left out; the indices after them shift.
+        let n = self.imports.len() as u32;
+        let mut called = vec![false; n as usize];
+        for f in &self.funcs {
+            for &(_, i) in &f.code.calls {
+                if i < n {
+                    called[i as usize] = true;
+                }
+            }
+        }
+        let mut new_index = Vec::new();
+        let mut kept = 0;
+        for c in &called {
+            new_index.push(kept);
+            kept += *c as u32;
+        }
+        let remap = |f: u32| if f < n { new_index[f as usize] } else { f - (n - kept) };
+        let imports: Vec<&Import> = self.imports.iter().zip(&called).filter(|(_, c)| **c).map(|(i, _)| i).collect();
         let mut out = b"\0asm\x01\0\0\0".to_vec();
         let mut types = self.types.clone();
         let mut type_of = |p: &[ValType], r: &[ValType]| -> u32 {
@@ -347,7 +387,7 @@ impl Module {
                 }
             }
         };
-        let import_types: Vec<u32> = self.imports.iter().map(|i| type_of(&i.params, &i.results)).collect();
+        let import_types: Vec<u32> = imports.iter().map(|i| type_of(&i.params, &i.results)).collect();
         let func_types: Vec<u32> = self.funcs.iter().map(|f| type_of(&f.params, &f.results)).collect();
 
         let section = |out: &mut Vec<u8>, id: u8, body: Vec<u8>| {
@@ -369,8 +409,8 @@ impl Module {
         section(&mut out, 1, s);
 
         let mut s = Vec::new();
-        vec_of(self.imports.len() + self.import_memory as usize, &mut s);
-        for (i, imp) in self.imports.iter().enumerate() {
+        vec_of(imports.len() + self.import_memory as usize, &mut s);
+        for (i, imp) in imports.iter().enumerate() {
             name(&mut s, &imp.module);
             name(&mut s, &imp.name);
             s.push(0x00);
@@ -434,7 +474,7 @@ impl Module {
         for (n, f) in &self.exports {
             name(&mut s, n);
             s.push(0x00);
-            uleb(&mut s, *f as u64);
+            uleb(&mut s, remap(*f) as u64);
         }
         section(&mut out, 7, s);
 
@@ -448,7 +488,7 @@ impl Module {
             s.extend(c.bytes);
             vec_of(self.table.len(), &mut s);
             for f in &self.table {
-                uleb(&mut s, *f as u64);
+                uleb(&mut s, remap(*f) as u64);
             }
             section(&mut out, 9, s);
         }
@@ -470,7 +510,7 @@ impl Module {
                 uleb(&mut body, n as u64);
                 body.push(t.byte());
             }
-            body.extend_from_slice(&f.code.bytes);
+            body.extend(f.code.finish(&remap));
             body.push(op::END);
             uleb(&mut s, body.len() as u64);
             s.extend(body);

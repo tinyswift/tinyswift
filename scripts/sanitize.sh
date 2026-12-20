@@ -13,7 +13,11 @@ for f in tests/run/*.swift; do
     "$cc" -std=gnu11 -g -O1 -w -fsanitize=address,undefined -fno-sanitize-recover=undefined \
         -fno-omit-frame-pointer "$tmp/prog.c" -o "$tmp/prog" -lm
     set +e
-    ASAN_OPTIONS=detect_leaks=1 "$tmp/prog" > "$tmp/out" 2> "$tmp/err"
+    # `name.in` is the program's standard input, `// args:` its arguments.
+    input="${f%.swift}.in"
+    [ -f "$input" ] || input=/dev/null
+    # shellcheck disable=SC2046
+    ASAN_OPTIONS=detect_leaks=1 "$tmp/prog" $(sed -n 's|^// args: ||p' "$f") < "$input" > "$tmp/out" 2> "$tmp/err"
     set -e
     if grep -q "Sanitizer\|runtime error" "$tmp/err"; then
         echo "FAIL (sanitizer): $f"; cat "$tmp/err"; status=1; continue

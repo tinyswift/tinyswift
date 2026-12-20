@@ -383,6 +383,30 @@ completion when it is created. The language has no suspension points yet
 (no sleeping, I/O or continuations), so this is always one of the
 schedules Swift allows; parallel executors come next.
 
+## Standard input and arguments
+
+`readLine()` and `CommandLine.arguments` work as in Swift, on every backend:
+native code, tinyIR, WebAssembly (WASI preview 1 and 0.2 components) and the
+browser playground.
+
+```swift
+// sum.swift: tinyswift run sum.swift -- --verbose < numbers.txt
+let verbose = CommandLine.arguments.contains("--verbose")
+var total = 0
+while let line = readLine() {
+    if let n = Int(line) {
+        total += n
+    } else if verbose {
+        print("skipping \(line)")
+    }
+}
+print(total)
+```
+
+These are the first part of the standard library written in Swift
+(`src/sema/stdlib.rs`); a program's own declaration of the same name takes
+precedence.
+
 ## Safety
 
 Like Swift, tinyswift traps instead of continuing with a wrong value: integer
@@ -400,5 +424,6 @@ cargo fmt
 * `src/lexer.rs`, `src/parser.rs`: source to AST.
 * `src/sema.rs`: name resolution and type checking.
 * `src/codegen_c.rs`: C backend and its small runtime.
-* `tests/run/*.swift` with `.out` golden files; `tests/errors/*.swift` with an
-  `// expect-error: line:col: message` line.
+* `tests/run/*.swift` with `.out` golden files (and optionally a `.in` file
+  for standard input and an `// args: ...` line); `tests/errors/*.swift`
+  with an `// expect-error: line:col: message` line.

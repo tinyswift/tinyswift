@@ -55,12 +55,46 @@ class Exit extends Error {
     }
 }
 
-// Runs a compiled program. `write(fd, text)` receives its output.
-// Returns the exit status (134 for a trap, as the command line reports).
-export async function run(wasm, write) {
+// Runs a compiled program. `write(fd, text)` receives its output; `stdin`
+// is its standard input and `args` its command-line arguments after the
+// program name. Returns the exit status (134 for a trap, as the command
+// line reports).
+export async function run(wasm, write, { stdin = "", args = [] } = {}) {
     let memory;
     const decoder = new TextDecoder();
+    const input = new TextEncoder().encode(stdin);
+    let inputPos = 0;
+    const argv = ["main", ...args].map((a) => new TextEncoder().encode(a + "\0"));
     const wasi = {
+        fd_read(fd, iovs, iovsLen, nread) {
+            const view = new DataView(memory.buffer);
+            let total = 0;
+            for (let i = 0; fd === 0 && i < iovsLen; i++) {
+                const ptr = view.getUint32(iovs + 8 * i, true);
+                const len = view.getUint32(iovs + 8 * i + 4, true);
+                const chunk = input.subarray(inputPos, inputPos + len);
+                new Uint8Array(memory.buffer, ptr, chunk.length).set(chunk);
+                inputPos += chunk.length;
+                total += chunk.length;
+            }
+            view.setUint32(nread, total, true);
+            return 0;
+        },
+        args_sizes_get(argc, bufSize) {
+            const view = new DataView(memory.buffer);
+            view.setUint32(argc, argv.length, true);
+            view.setUint32(bufSize, argv.reduce((n, a) => n + a.length, 0), true);
+            return 0;
+        },
+        args_get(ptrs, buf) {
+            const view = new DataView(memory.buffer);
+            for (const [i, a] of argv.entries()) {
+                view.setUint32(ptrs + 4 * i, buf, true);
+                new Uint8Array(memory.buffer, buf, a.length).set(a);
+                buf += a.length;
+            }
+            return 0;
+        },
         fd_write(fd, iovs, iovsLen, nwritten) {
             const view = new DataView(memory.buffer);
             let total = 0;

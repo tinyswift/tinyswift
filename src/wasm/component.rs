@@ -3,12 +3,16 @@
 //! (a few dozen bytes of code, written here) that implements the two
 //! preview 1 functions the module imports, `fd_write` and `proc_exit`, on
 //! top of `wasi:io/streams`, `wasi:cli/stdout`/`stderr` and
-//! `wasi:cli/exit`. The component exports `wasi:cli/run`, so it runs under
-//! `wasmtime run`, jco and any other WASI 0.2 host.
+//! `wasi:cli/exit`. A program that reads standard input or its arguments
+//! also gets `fd_read`, `args_sizes_get` and `args_get`, on top of
+//! `wasi:cli/stdin` and `wasi:cli/environment`. The component exports
+//! `wasi:cli/run`, so it runs under `wasmtime run`, jco and any other WASI
+//! 0.2 host.
 //!
 //! The pieces, in the order the component instantiates them:
 //!
-//! 1. a core module that only defines the linear memory;
+//! 1. a core module that defines the linear memory (and the `realloc` the
+//!    host calls to return lists);
 //! 2. the WASI imports, lowered with that memory for their `list<u8>`
 //!    arguments;
 //! 3. the adapter, importing the memory and the lowered functions;
@@ -24,10 +28,19 @@ const VERSION: &str = "@0.2.0";
 const RETPTR: i32 = 16;
 /// `blocking-write-and-flush` accepts at most this many bytes per call.
 const MAX_WRITE: i32 = 4096;
+/// `realloc` hands out memory from the address at `BUMP` up to the one at
+/// `LIMIT` (and traps past it): the adapter points it at the buffer a read
+/// fills, or at `ARGS` for the arguments. Free scratch memory of the
+/// program runtime (see `runtime.swift`).
+const BUMP: i32 = 13376;
+const LIMIT: i32 = 13380;
+const ARGS: i32 = 13392;
+const ARGS_END: i32 = 16384;
 
 /// Builds the component around `core`, a module from
-/// `core_module(_, true)` that imports its memory of `pages` pages.
-pub fn wrap(core: &[u8], pages: u32) -> Vec<u8> {
+/// `core_module(_, true)` that imports its memory of `pages` pages; `io`
+/// when it reads standard input or its arguments.
+pub fn wrap(core: &[u8], pages: u32, io: bool) -> Vec<u8> {
     let mut c = Component::default();
     c.out.extend_from_slice(b"\0asm\x0d\x00\x01\x00");
 
@@ -42,7 +55,7 @@ pub fn wrap(core: &[u8], pages: u32) -> Vec<u8> {
 
     // type 2: the slice of wasi:io/streams we use.
     let mut t = Vec::new();
-    instance_type(&mut t, 11);
+    instance_type(&mut t, if io { 16 } else { 11 });
     t.extend([0x02, 0x03, 0x02, 0x01, 0x01]); // 0: alias outer 1 type 1 (error)
     export_decl(&mut t, "error", &[0x03, 0x00, 0x00]); // 1: eq 0
     export_decl(&mut t, "output-stream", &[0x03, 0x01]); // 2: sub resource
@@ -62,6 +75,17 @@ pub fn wrap(core: &[u8], pages: u32) -> Vec<u8> {
     name(&mut t, "contents");
     t.extend([0x07, 0x00, 0x08]);
     export_decl(&mut t, "[method]output-stream.blocking-write-and-flush", &[0x01, 0x09]);
+    if io {
+        export_decl(&mut t, "input-stream", &[0x03, 0x01]); // 10: sub resource
+        t.extend([0x01, 0x68, 0x0a]); // 11: borrow<input-stream>
+        t.extend([0x01, 0x6a, 0x01, 0x07, 0x01, 0x05]); // 12: result<list<u8>, stream-error>
+        t.extend([0x01, 0x40, 0x02]); // 13: func(self, len: u64) -> 12
+        name(&mut t, "self");
+        t.push(0x0b);
+        name(&mut t, "len");
+        t.extend([0x77, 0x00, 0x0c]);
+        export_decl(&mut t, "[method]input-stream.blocking-read", &[0x01, 0x0d]);
+    }
     c.types(1, t);
     c.import(&format!("wasi:io/streams{VERSION}"), 2); // instance 1
     c.alias_export(0x03, 1, "output-stream"); // type 3
@@ -90,12 +114,40 @@ pub fn wrap(core: &[u8], pages: u32) -> Vec<u8> {
     c.types(1, t);
     c.import(&format!("wasi:cli/exit{VERSION}"), 6); // instance 4
 
-    // ---- core module 0 and instance 0: the memory.
-    c.core_module(&memory_module(pages));
+    let mut types = 7;
+    if io {
+        c.alias_export(0x03, 1, "input-stream"); // type 7
+        // type 8: wasi:cli/stdin.
+        let mut t = Vec::new();
+        instance_type(&mut t, 5);
+        t.extend([0x02, 0x03, 0x02, 0x01, 0x07]); // 0: alias outer 1 type 7
+        export_decl(&mut t, "input-stream", &[0x03, 0x00, 0x00]); // 1: eq 0
+        t.extend([0x01, 0x69, 0x01]); // 2: own<input-stream>
+        t.extend([0x01, 0x40, 0x00, 0x00, 0x02]); // 3: func() -> 2
+        export_decl(&mut t, "get-stdin", &[0x01, 0x03]);
+        c.types(1, t);
+        c.import(&format!("wasi:cli/stdin{VERSION}"), 8); // instance 5
+        // type 9: wasi:cli/environment's get-arguments.
+        let mut t = Vec::new();
+        instance_type(&mut t, 3);
+        t.extend([0x01, 0x70, 0x73]); // 0: list<string>
+        t.extend([0x01, 0x40, 0x00, 0x00, 0x00]); // 1: func() -> 0
+        export_decl(&mut t, "get-arguments", &[0x01, 0x01]);
+        c.types(1, t);
+        c.import(&format!("wasi:cli/environment{VERSION}"), 9); // instance 6
+        types = 10;
+    }
+
+    // ---- core module 0 and instance 0: the memory (and realloc).
+    c.core_module(&memory_module(pages, io));
     c.section(0x02, 1, vec![0x00, 0x00, 0x00]);
     c.alias_core_export(0x02, 0, "memory"); // core memory 0
+    if io {
+        c.alias_core_export(0x00, 0, "realloc"); // core func 0
+    }
+    let first = io as u8; // the first lowered core func
 
-    // ---- lowered WASI functions: core funcs 0..4.
+    // ---- lowered WASI functions.
     c.alias_export(0x01, 1, "[method]output-stream.blocking-write-and-flush"); // func 0
     c.alias_export(0x01, 2, "get-stdout"); // func 1
     c.alias_export(0x01, 3, "get-stderr"); // func 2
@@ -105,10 +157,21 @@ pub fn wrap(core: &[u8], pages: u32) -> Vec<u8> {
     for f in 1..4 {
         s.extend([0x01, 0x00, f, 0x00]);
     }
-    c.section(0x08, 4, s);
+    let mut lowered = vec!["write", "get-stdout", "get-stderr", "exit"];
+    if io {
+        c.alias_export(0x01, 1, "[method]input-stream.blocking-read"); // func 4
+        c.alias_export(0x01, 5, "get-stdin"); // func 5
+        c.alias_export(0x01, 6, "get-arguments"); // func 6
+        // memory 0 and realloc (core func 0)
+        s.extend([0x01, 0x00, 0x04, 0x02, 0x03, 0x00, 0x04, 0x00]);
+        s.extend([0x01, 0x00, 0x05, 0x00]);
+        s.extend([0x01, 0x00, 0x06, 0x02, 0x03, 0x00, 0x04, 0x00]);
+        lowered.extend(["read", "get-stdin", "get-arguments"]);
+    }
+    c.section(0x08, lowered.len() as u32, s);
 
     // ---- core module 1: the adapter; core instances 1 (env), 2 (wasi), 3 (adapter).
-    c.core_module(&adapter());
+    c.core_module(&adapter(io));
     // Core module 2: the program.
     c.core_module(core);
     let mut s = Vec::new();
@@ -117,26 +180,30 @@ pub fn wrap(core: &[u8], pages: u32) -> Vec<u8> {
     name(&mut s, "memory");
     s.extend([0x02, 0x00]);
     s.push(0x01); // 2: the lowered functions
-    uleb(&mut s, 4);
-    for (i, n) in ["write", "get-stdout", "get-stderr", "exit"].into_iter().enumerate() {
+    uleb(&mut s, lowered.len() as u64);
+    for (i, n) in lowered.iter().enumerate() {
         name(&mut s, n);
-        s.extend([0x00, i as u8]);
+        s.extend([0x00, first + i as u8]);
     }
     instantiate(&mut s, 1, &[("env", 1), ("wasi", 2)]); // 3: adapter
     instantiate(&mut s, 2, &[("env", 1), ("wasi_snapshot_preview1", 3)]); // 4: program
     c.section(0x02, 4, s);
 
     // ---- export wasi:cli/run.
-    c.alias_core_export(0x00, 4, "_start"); // core func 4
-    c.types(2, vec![0x6a, 0x00, 0x00, 0x40, 0x00, 0x00, 0x07]); // type 7: result; 8: func() -> 7
-    c.section(0x08, 1, vec![0x00, 0x00, 0x04, 0x00, 0x08]); // func 4 = lift core func 4
-    let mut s = vec![0x01, 0x01, 0x00]; // instance 5: (export "run" (func 4))
+    let start = first + lowered.len() as u8;
+    c.alias_core_export(0x00, 4, "_start"); // core func `start`
+    // types: result, and func() -> result
+    c.types(2, vec![0x6a, 0x00, 0x00, 0x40, 0x00, 0x00, types]);
+    let run = lowered.len() as u8; // component func: lift core func `start`
+    c.section(0x08, 1, vec![0x00, 0x00, start, 0x00, types + 1]);
+    let instance = if io { 7 } else { 5 };
+    let mut s = vec![0x01, 0x01, 0x00]; // (instance (export "run" (func run)))
     name(&mut s, "run");
-    s.extend([0x01, 0x04]);
+    s.extend([0x01, run]);
     c.section(0x05, 1, s);
     let mut s = vec![0x00];
     name(&mut s, &format!("wasi:cli/run{VERSION}"));
-    s.extend([0x05, 0x05, 0x00]);
+    s.extend([0x05, instance, 0x00]);
     c.section(0x0b, 1, s);
     c.out
 }
@@ -223,26 +290,31 @@ fn instantiate(out: &mut Vec<u8>, module: u32, args: &[(&str, u32)]) {
     }
 }
 
-/// `(module (memory (export "memory") pages))`
-fn memory_module(pages: u32) -> Vec<u8> {
-    let mut m = b"\0asm\x01\0\0\0".to_vec();
-    let mut s = vec![0x01, 0x00];
-    uleb(&mut s, pages as u64);
-    m.push(0x05);
-    uleb(&mut m, s.len() as u64);
-    m.extend(s);
-    let mut s = vec![0x01];
-    name(&mut s, "memory");
-    s.extend([0x02, 0x00]);
-    m.push(0x07);
-    uleb(&mut m, s.len() as u64);
-    m.extend(s);
-    m
+/// `(module (memory (export "memory") pages))`, with `realloc` when `io`.
+fn memory_module(pages: u32, io: bool) -> Vec<u8> {
+    use ValType::*;
+    let mut m = encode::Module { pages, ..Default::default() };
+    if io {
+        // realloc(old, old_size, align, size): the next `size` bytes at
+        // `BUMP`, aligned; a trap past `LIMIT`.
+        let (align, size, p) = (2, 3, 4);
+        let mut c = Code::default();
+        c.i32(BUMP).mem(op::I32_LOAD, 2, 0).get(align).op(op::I32_ADD).i32(1).op(op::I32_SUB);
+        c.i32(0).get(align).op(op::I32_SUB).op(op::I32_AND).set(p);
+        c.get(p).get(size).op(op::I32_ADD).i32(LIMIT).mem(op::I32_LOAD, 2, 0).op(op::I32_GT_U);
+        c.if_().op(op::UNREACHABLE).end();
+        c.i32(BUMP).get(p).get(size).op(op::I32_ADD).mem(op::I32_STORE, 2, 0);
+        c.get(p);
+        m.funcs.push(Func { params: vec![I32; 4], results: vec![I32], locals: vec![I32], code: c });
+        m.exports.push(("realloc".into(), 0));
+    }
+    m.encode()
 }
 
 /// The preview 1 adapter: `fd_write` (stdout and stderr only, which is all
-/// the program runtime writes to) and `proc_exit`.
-fn adapter() -> Vec<u8> {
+/// the program runtime writes to) and `proc_exit`; with `io`, `fd_read`
+/// (stdin only, into the first buffer), `args_sizes_get` and `args_get`.
+fn adapter(io: bool) -> Vec<u8> {
     use ValType::*;
     const WRITE: u32 = 0;
     const GET_STDOUT: u32 = 1;
@@ -292,7 +364,7 @@ fn adapter() -> Vec<u8> {
     c.get(0).i32(0).op(op::I32_NE).call(EXIT).op(op::UNREACHABLE);
     let proc_exit = Func { params: vec![I32], results: vec![], locals: vec![], code: c };
 
-    encode::Module {
+    let mut m = encode::Module {
         imports: vec![
             imp("write", vec![I32; 4], vec![]),
             imp("get-stdout", vec![], vec![I32]),
@@ -300,11 +372,87 @@ fn adapter() -> Vec<u8> {
             imp("exit", vec![I32], vec![]),
         ],
         funcs: vec![fd_write, proc_exit],
-        globals: vec![I32, I32],
+        globals: vec![I32, I32, I32],
         pages: 0,
         import_memory: true,
         exports: vec![("fd_write".into(), 4), ("proc_exit".into(), 5)],
         ..Default::default()
+    };
+    if io {
+        const READ: u32 = 4;
+        const GET_STDIN: u32 = 5;
+        const GET_ARGUMENTS: u32 = 6;
+        m.imports.push(imp("read", vec![I32, I64, I32], vec![]));
+        m.imports.push(imp("get-stdin", vec![], vec![I32]));
+        m.imports.push(imp("get-arguments", vec![I32], vec![]));
+        // Function indices now count 7 imports.
+        m.exports = vec![("fd_write".into(), 7), ("proc_exit".into(), 8)];
+
+        // fd_read(fd, iovs, iovs_len, nread) -> errno: the host's list is
+        // allocated right in the first buffer (global 2 caches stdin).
+        let (fd, iovs, _, nread, ptr, len) = (0, 1, 2, 3, 4, 5);
+        let mut c = Code::default();
+        c.get(fd).if_().i32(8).op(op::RETURN).end(); // EBADF
+        c.global_get(2).op(op::I32_EQZ).if_().call(GET_STDIN).global_set(2).end();
+        c.get(iovs).mem(op::I32_LOAD, 2, 0).set(ptr);
+        c.get(iovs).mem(op::I32_LOAD, 2, 4).set(len);
+        c.i32(BUMP).get(ptr).mem(op::I32_STORE, 2, 0);
+        c.i32(LIMIT).get(ptr).get(len).op(op::I32_ADD).mem(op::I32_STORE, 2, 0);
+        c.global_get(2).get(len).op(op::I64_EXTEND_I32_U).i32(RETPTR).call(READ);
+        // ok: the list's length; closed or failed: the end of the input.
+        c.get(nread).i32(0).i32(RETPTR).mem(op::I32_LOAD, 2, 8);
+        c.i32(RETPTR).mem(op::I32_LOAD8_U, 0, 0).op(op::SELECT).mem(op::I32_STORE, 2, 0);
+        c.i32(0);
+        m.funcs.push(Func { params: vec![I32; 4], results: vec![I32], locals: vec![I32; 2], code: c });
+
+        // The arguments, as a list of (ptr, len) at RETPTR's address.
+        let get_args = |c: &mut Code| {
+            c.i32(BUMP).i32(ARGS).mem(op::I32_STORE, 2, 0);
+            c.i32(LIMIT).i32(ARGS_END).mem(op::I32_STORE, 2, 0);
+            c.i32(RETPTR).call(GET_ARGUMENTS);
+        };
+
+        // args_sizes_get(argc, size) -> errno
+        let (argc, size, list, i, total) = (0, 1, 2, 3, 4);
+        let mut c = Code::default();
+        get_args(&mut c);
+        c.i32(RETPTR).mem(op::I32_LOAD, 2, 0).set(list);
+        c.get(argc).i32(RETPTR).mem(op::I32_LOAD, 2, 4).mem(op::I32_STORE, 2, 0);
+        c.block().loop_();
+        c.get(i).get(argc).mem(op::I32_LOAD, 2, 0).op(op::I32_GE_U).br_if(1);
+        c.get(total).get(list).get(i).i32(3).op(op::I32_SHL).op(op::I32_ADD).mem(op::I32_LOAD, 2, 4);
+        c.op(op::I32_ADD).i32(1).op(op::I32_ADD).set(total);
+        c.get(i).i32(1).op(op::I32_ADD).set(i);
+        c.br(0).end().end();
+        c.get(size).get(total).mem(op::I32_STORE, 2, 0);
+        c.i32(0);
+        m.funcs.push(Func { params: vec![I32; 2], results: vec![I32], locals: vec![I32; 3], code: c });
+
+        // args_get(argv, buf) -> errno
+        let (argv, buf, list, n, i, j, src, len) = (0, 1, 2, 3, 4, 5, 6, 7);
+        let mut c = Code::default();
+        get_args(&mut c);
+        c.i32(RETPTR).mem(op::I32_LOAD, 2, 0).set(list);
+        c.i32(RETPTR).mem(op::I32_LOAD, 2, 4).set(n);
+        c.block().loop_();
+        c.get(i).get(n).op(op::I32_GE_U).br_if(1);
+        c.get(list).get(i).i32(3).op(op::I32_SHL).op(op::I32_ADD).mem(op::I32_LOAD, 2, 0).set(src);
+        c.get(list).get(i).i32(3).op(op::I32_SHL).op(op::I32_ADD).mem(op::I32_LOAD, 2, 4).set(len);
+        c.get(argv).get(i).i32(2).op(op::I32_SHL).op(op::I32_ADD).get(buf).mem(op::I32_STORE, 2, 0);
+        c.i32(0).set(j);
+        c.block().loop_();
+        c.get(j).get(len).op(op::I32_GE_U).br_if(1);
+        c.get(buf).get(j).op(op::I32_ADD).get(src).get(j).op(op::I32_ADD).mem(op::I32_LOAD8_U, 0, 0);
+        c.mem(op::I32_STORE8, 0, 0);
+        c.get(j).i32(1).op(op::I32_ADD).set(j);
+        c.br(0).end().end();
+        c.get(buf).get(len).op(op::I32_ADD).i32(0).mem(op::I32_STORE8, 0, 0);
+        c.get(buf).get(len).op(op::I32_ADD).i32(1).op(op::I32_ADD).set(buf);
+        c.get(i).i32(1).op(op::I32_ADD).set(i);
+        c.br(0).end().end();
+        c.i32(0);
+        m.funcs.push(Func { params: vec![I32; 2], results: vec![I32], locals: vec![I32; 6], code: c });
+        m.exports.extend([("fd_read".into(), 9), ("args_sizes_get".into(), 10), ("args_get".into(), 11)]);
     }
-    .encode()
+    m.encode()
 }
