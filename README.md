@@ -481,6 +481,8 @@ the program with a clear message.
 
 ```sh
 cargo test          # unit tests, end-to-end run tests, diagnostic tests
+TINYSWIFT_DIFF_ITERS=100 cargo test --test difftest  # random programs, all backends
+TINYSWIFT_FUZZ_ITERS=100 cargo test --test fuzz      # mutated programs, no panics
 cargo clippy --all-targets
 cargo fmt
 ```

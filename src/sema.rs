@@ -3613,7 +3613,8 @@ impl Checker {
                     | BinOp::Ge
                     | BinOp::Identical
                     | BinOp::NotIdentical => None,
-                    _ => expected,
+                    // An optional context still wants a plain value from arithmetic.
+                    _ => expected.map(|t| t.optional_inner().unwrap_or(t)),
                 };
                 // An implicit member (`.north`) or a literal takes its type from the other side.
                 let (mut lt, mut rt) = if is_implicit_member(l)
@@ -5403,6 +5404,7 @@ impl Checker {
             }
             "abs" => {
                 expect_args(name, args, &[None], span)?;
+                let expected = expected.map(|t| t.optional_inner().unwrap_or(t));
                 let t = self.expr(&mut args[0].value, expected)?;
                 if !(t.is_float() || t.int_info().is_some_and(|i| i.1)) {
                     return Err(Diagnostic::error(
@@ -5415,6 +5417,7 @@ impl Checker {
             "min" | "max" => {
                 expect_args(name, args, &[None, None], span)?;
                 let (a, b) = args.split_at_mut(1);
+                let expected = expected.map(|t| t.optional_inner().unwrap_or(t));
                 let mut ta = self.expr(&mut a[0].value, expected)?;
                 let mut tb = self.expr(&mut b[0].value, expected)?;
                 let (la, lb) = (is_literal_expr(&a[0].value), is_literal_expr(&b[0].value));
