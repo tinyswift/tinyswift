@@ -447,6 +447,11 @@ Status: ✅ done · 🚧 in progress · ⏳ planned
     on every backend (tinyIR intrinsics `read`, `args.sizes`, `args.get`;
     WASI `fd_read`/`args_get`, adapted to `wasi:cli/stdin` and
     `wasi:cli/environment` in components).
+  * ✅ Files with `import Foundation`: `String(contentsOfFile:encoding:)`,
+    `write(toFile:atomically:encoding:)`, `FileManager.default`
+    `fileExists(atPath:)` and `removeItem(atPath:)` (tinyIR `file.*`
+    intrinsics; stdio in C and native code; WASI `path_open` relative to
+    the first preopen). Components and directories are next.
 * Embedded HAL examples for RP2040, ESP32-C6 and STM32 boards.
 * Differential testing against `swiftc`.
 * ✅ Continuous fuzzing of the front end: `tests/fuzz.rs` mutates every test

@@ -27,9 +27,10 @@ pub fn run(m: &Module, out: &mut String) -> Result<u64, Trap> {
 }
 
 /// Like `run`, but traps after executing `steps` basic blocks (for running
-/// untrusted programs, such as from an AI agent, without hanging).
+/// untrusted programs, such as from an AI agent, without hanging). The
+/// program cannot touch files.
 pub fn run_limited(m: &Module, out: &mut String, steps: u64) -> Result<u64, Trap> {
-    run_with(m, out, steps, Process { args: vec!["main".into()], stdin: None })
+    run_with(m, out, steps, Process { args: vec!["main".into()], stdin: None, files: false })
 }
 
 /// What a program sees of its process: its command-line arguments (the
@@ -37,6 +38,9 @@ pub fn run_limited(m: &Module, out: &mut String, steps: u64) -> Result<u64, Trap
 pub struct Process<'a> {
     pub args: Vec<String>,
     pub stdin: Option<&'a mut dyn std::io::Read>,
+    /// Whether the program may open and delete files (when false, every
+    /// attempt fails, as for a missing file).
+    pub files: bool,
 }
 
 /// Like `run_limited`, with arguments and standard input.
@@ -45,6 +49,7 @@ pub fn run_with<'a>(m: &'a Module, out: &'a mut String, steps: u64, process: Pro
         m,
         out,
         process,
+        files: Vec::new(),
         fuel: steps,
         globals: HashMap::new(),
         types: HashMap::new(),
@@ -110,6 +115,8 @@ struct Interp<'a> {
     m: &'a Module,
     out: &'a mut String,
     process: Process<'a>,
+    /// Open files: handle `i` is `files[i]`.
+    files: Vec<Option<std::fs::File>>,
     globals: HashMap<String, Val>,
     /// The type of every value, per function.
     types: HashMap<String, Vec<Type>>,
@@ -526,6 +533,46 @@ impl Interp<'_> {
                             at += arg.len() + 1;
                         }
                         Val::Void
+                    }
+                    Op::FileOpen(_, _, _) | Op::FileRemove(_, _) if !self.process.files => Val::Int(-1),
+                    Op::FileOpen(p, n, mode) => {
+                        let (at, n) = (int(get(p)) as usize, int(get(n)) as usize);
+                        let path = String::from_utf8_lossy(&self.memory[at..at + n]).into_owned();
+                        let file =
+                            if int(get(mode)) == 0 { std::fs::File::open(&path) } else { std::fs::File::create(&path) };
+                        match file {
+                            Ok(f) => {
+                                self.files.push(Some(f));
+                                Val::Int(self.files.len() as i128 - 1)
+                            }
+                            Err(_) => Val::Int(-1),
+                        }
+                    }
+                    Op::FileRead(h, a, n) => {
+                        use std::io::Read;
+                        let (at, n) = (int(get(a)) as usize, int(get(n)) as usize);
+                        let file = self.files.get_mut(int(get(h)) as usize).and_then(Option::as_mut);
+                        let got = file.map(|f| f.read(&mut self.memory[at..at + n]));
+                        Val::Int(match got {
+                            Some(Ok(k)) => k as i128,
+                            _ => -1,
+                        })
+                    }
+                    Op::FileWrite(h, a, n) => {
+                        use std::io::Write;
+                        let (at, n) = (int(get(a)) as usize, int(get(n)) as usize);
+                        let file = self.files.get_mut(int(get(h)) as usize).and_then(Option::as_mut);
+                        let done = file.map(|f| f.write_all(&self.memory[at..at + n]));
+                        Val::Int(if matches!(done, Some(Ok(()))) { n as i128 } else { -1 })
+                    }
+                    Op::FileClose(h) => {
+                        let file = self.files.get_mut(int(get(h)) as usize).and_then(Option::take);
+                        Val::Int(if file.is_some() { 0 } else { -1 })
+                    }
+                    Op::FileRemove(p, n) => {
+                        let (at, n) = (int(get(p)) as usize, int(get(n)) as usize);
+                        let path = String::from_utf8_lossy(&self.memory[at..at + n]).into_owned();
+                        Val::Int(if std::fs::remove_file(path).is_ok() { 0 } else { -1 })
                     }
                     Op::Check(c, msg) => {
                         if !boolean(get(c)) {

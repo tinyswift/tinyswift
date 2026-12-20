@@ -1035,6 +1035,8 @@ pub struct Program {
     pub items: Vec<Item>,
     /// Top-level functions marked `@Test`, in source order.
     pub tests: Vec<TestDecl>,
+    /// The library modules imported (`Foundation`).
+    pub imports: Vec<String>,
 }
 
 /// `@Test func name()` or `@Test("Display name") func name()`.

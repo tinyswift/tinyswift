@@ -205,6 +205,7 @@ pub fn is_c_scalar(t: Type) -> bool {
 pub fn check_with(mut program: Program, intrinsics: bool) -> Result<Checked> {
     let mut cx = Checker {
         intrinsics,
+        foundation: false,
         funcs: HashMap::new(),
         methods: HashMap::new(),
         structs: Vec::new(),
@@ -281,7 +282,8 @@ pub fn check_with(mut program: Program, intrinsics: bool) -> Result<Checked> {
         _ => false,
     });
     if !cx.intrinsics {
-        stdlib::add_prelude(&mut program);
+        cx.foundation = program.imports.iter().any(|m| m == "Foundation");
+        stdlib::add_prelude(&mut program, cx.foundation);
     }
     if !cx.user_task {
         let prelude = crate::lexer::lex(concurrency::PRELUDE).and_then(crate::parser::parse).expect("prelude parses");
@@ -1036,6 +1038,8 @@ struct Checker {
     user_types: HashSet<String>,
     /// Whether the runtime library's memory intrinsics are available.
     intrinsics: bool,
+    /// Whether the program imports Foundation.
+    foundation: bool,
     /// Types whose `==` the compiler wrote.
     synthesized_eq: HashSet<String>,
     /// Struct pointee types of pointer types, with where they were named:
@@ -3910,6 +3914,9 @@ impl Checker {
     }
 
     fn call(&mut self, e: &mut Expr, expected: Option<Type>) -> Result<Type> {
+        if self.foundation {
+            stdlib::foundation_call(e)?;
+        }
         if let Some(t) = self.pointer_static_call(e, expected)? {
             e.ty = t;
             return Ok(t);
@@ -5329,6 +5336,15 @@ impl Checker {
                 self.convert(&mut args[0].value, Type::Int)?;
                 Type::String
             }
+            "__tsReadFile" | "__tsFileExists" | "__tsRemoveFile" | "__tsWriteFile" => {
+                let n = if name == "__tsWriteFile" { 2 } else { 1 };
+                expect_args(name, args, &[None, None][..n], span)?;
+                for a in args.iter_mut() {
+                    self.expr(&mut a.value, Some(Type::String))?;
+                    self.convert(&mut a.value, Type::String)?;
+                }
+                if name == "__tsReadFile" { Type::optional(Type::String) } else { Type::Bool }
+            }
             "__tsReadLine" => {
                 expect_args(name, args, &[None], span)?;
                 self.cond(&mut args[0].value)?;
@@ -5336,6 +5352,19 @@ impl Checker {
             }
             "_tsRead" if self.intrinsics => {
                 expect_args(name, args, &[None, None], span)?;
+                for a in args.iter_mut() {
+                    self.expr(&mut a.value, Some(Type::Int))?;
+                    self.convert(&mut a.value, Type::Int)?;
+                }
+                Type::Int
+            }
+            "_tsFileOpen" | "_tsFileRead" | "_tsFileWrite" | "_tsFileClose" | "_tsFileRemove" if self.intrinsics => {
+                let n = match name {
+                    "_tsFileClose" => 1,
+                    "_tsFileRemove" => 2,
+                    _ => 3,
+                };
+                expect_args(name, args, &[None, None, None][..n], span)?;
                 for a in args.iter_mut() {
                     self.expr(&mut a.value, Some(Type::Int))?;
                     self.convert(&mut a.value, Type::Int)?;

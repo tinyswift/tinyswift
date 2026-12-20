@@ -3599,6 +3599,17 @@ impl<'a> Gen<'a> {
                 let v = self.autorelease_e(Type::String, &format!("ts_arg({})", vals[0]));
                 self.hoist(Type::String, v)
             }
+            "__tsReadFile" => {
+                let (text, ok) = (self.fresh(), self.fresh());
+                self.line(&format!("ts_str {text} = NULL;"));
+                self.line(&format!("bool {ok} = ts_read_file({}, &{text});", vals[0]));
+                let v = format!("(({}){{ .has = {ok}, .val = {text} }})", c_type(e.ty));
+                let v = self.autorelease_e(e.ty, &v);
+                self.hoist(e.ty, v)
+            }
+            "__tsWriteFile" => format!("ts_write_file({}, {})", vals[0], vals[1]),
+            "__tsFileExists" => format!("ts_file_exists({})", vals[0]),
+            "__tsRemoveFile" => format!("(remove({}->data) == 0)", vals[0]),
             "__tsReadLine" => {
                 let (line, ok) = (self.fresh(), self.fresh());
                 self.line(&format!("ts_str {line} = NULL;"));
@@ -4310,6 +4321,40 @@ static bool ts_read_line(bool strip, ts_str *out) {
     }
     *out = ts_sb_finish(&b);
     return true;
+}
+
+/* Files, for the part of Foundation tinyswift provides. */
+static bool ts_read_file(ts_str path, ts_str *out) {
+    FILE *f = fopen(path->data, "rb");
+    if (!f) return false;
+    ts_sb b = { 0 };
+    char buf[4096];
+    size_t n;
+    while ((n = fread(buf, 1, sizeof buf, f)) > 0) ts_sb_put(&b, buf, n);
+    bool ok = !ferror(f);
+    fclose(f);
+    if (!ok || b.len == 0) {
+        /* The empty string is static, as in tinyIR. */
+        static ts_string empty = { { -1, NULL }, 0, "" };
+        free(b.buf);
+        *out = &empty;
+        return ok;
+    }
+    *out = ts_sb_finish(&b);
+    return true;
+}
+
+static bool ts_write_file(ts_str path, ts_str s) {
+    FILE *f = fopen(path->data, "wb");
+    if (!f) return false;
+    bool ok = fwrite(s->data, 1, (size_t)s->len, f) == (size_t)s->len;
+    return fclose(f) == 0 && ok;
+}
+
+static bool ts_file_exists(ts_str path) {
+    FILE *f = fopen(path->data, "rb");
+    if (f) fclose(f);
+    return f != NULL;
 }
 
 /* ---- output ----------------------------------------------------------- */

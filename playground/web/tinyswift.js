@@ -57,28 +57,57 @@ class Exit extends Error {
 
 // Runs a compiled program. `write(fd, text)` receives its output; `stdin`
 // is its standard input and `args` its command-line arguments after the
-// program name. Returns the exit status (134 for a trap, as the command
+// program name. Files live in `files`, a Map from path to bytes (a fresh
+// one by default). Returns the exit status (134 for a trap, as the command
 // line reports).
-export async function run(wasm, write, { stdin = "", args = [] } = {}) {
+export async function run(wasm, write, { stdin = "", args = [], files = new Map() } = {}) {
     let memory;
     const decoder = new TextDecoder();
     const input = new TextEncoder().encode(stdin);
     let inputPos = 0;
     const argv = ["main", ...args].map((a) => new TextEncoder().encode(a + "\0"));
+    // Open files (fd 4 on; fd 3 is the working directory): path, position,
+    // and whether the file is being written.
+    const open = new Map();
+    let nextFd = 4;
+    const pathAt = (ptr, len) => decoder.decode(new Uint8Array(memory.buffer, ptr, len));
     const wasi = {
         fd_read(fd, iovs, iovsLen, nread) {
             const view = new DataView(memory.buffer);
+            const file = open.get(fd);
+            if (fd !== 0 && !file) return 8; // EBADF
             let total = 0;
-            for (let i = 0; fd === 0 && i < iovsLen; i++) {
+            for (let i = 0; i < iovsLen; i++) {
                 const ptr = view.getUint32(iovs + 8 * i, true);
                 const len = view.getUint32(iovs + 8 * i + 4, true);
-                const chunk = input.subarray(inputPos, inputPos + len);
+                let chunk;
+                if (file) {
+                    chunk = files.get(file.path).subarray(file.pos, file.pos + len);
+                    file.pos += chunk.length;
+                } else {
+                    chunk = input.subarray(inputPos, inputPos + len);
+                    inputPos += chunk.length;
+                }
                 new Uint8Array(memory.buffer, ptr, chunk.length).set(chunk);
-                inputPos += chunk.length;
                 total += chunk.length;
             }
             view.setUint32(nread, total, true);
             return 0;
+        },
+        path_open(dirFd, dirFlags, path, pathLen, oflags, rightsBase, rightsInheriting, fdFlags, fdOut) {
+            const name = pathAt(path, pathLen);
+            if (dirFd !== 3) return 8; // EBADF
+            if (oflags & 8) files.set(name, new Uint8Array(0)); // trunc (and creat)
+            else if (!files.has(name)) return 44; // ENOENT
+            open.set(nextFd, { path: name, pos: 0 });
+            new DataView(memory.buffer).setUint32(fdOut, nextFd++, true);
+            return 0;
+        },
+        fd_close(fd) {
+            return open.delete(fd) ? 0 : 8;
+        },
+        path_unlink_file(dirFd, path, pathLen) {
+            return files.delete(pathAt(path, pathLen)) ? 0 : 44;
         },
         args_sizes_get(argc, bufSize) {
             const view = new DataView(memory.buffer);
@@ -97,11 +126,22 @@ export async function run(wasm, write, { stdin = "", args = [] } = {}) {
         },
         fd_write(fd, iovs, iovsLen, nwritten) {
             const view = new DataView(memory.buffer);
+            const file = open.get(fd);
             let total = 0;
             for (let i = 0; i < iovsLen; i++) {
                 const ptr = view.getUint32(iovs + 8 * i, true);
                 const len = view.getUint32(iovs + 8 * i + 4, true);
-                write(fd, decoder.decode(new Uint8Array(memory.buffer, ptr, len)));
+                const bytes = new Uint8Array(memory.buffer, ptr, len);
+                if (file) {
+                    const old = files.get(file.path);
+                    const grown = new Uint8Array(Math.max(old.length, file.pos + len));
+                    grown.set(old);
+                    grown.set(bytes, file.pos);
+                    files.set(file.path, grown);
+                    file.pos += len;
+                } else {
+                    write(fd, decoder.decode(bytes));
+                }
                 total += len;
             }
             view.setUint32(nwritten, total, true);
