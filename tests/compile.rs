@@ -393,6 +393,33 @@ fn package_builds() {
     let run = Command::new(dir.join(".build/shapes")).output().unwrap();
     assert_eq!(String::from_utf8_lossy(&run.stdout), want);
 
+    // `tinyswift test` runs the @Test functions, with every backend.
+    let passed = "◇ Test run started.\n✔ Test rectArea() passed.\n✔ Test \"A square is a rectangle\" passed.\n✔ Test formatting() passed.\n✔ Test run with 3 tests passed.\n";
+    for args in [&["test"][..], &["test", "--backend=cranelift"]] {
+        if cfg!(not(feature = "cranelift")) && args.len() > 1 {
+            continue;
+        }
+        let out = Command::new(bin()).args(args).current_dir(&dir).output().unwrap();
+        assert!(out.status.success(), "{args:?}: {}", String::from_utf8_lossy(&out.stderr));
+        assert_eq!(String::from_utf8_lossy(&out.stdout), passed);
+    }
+    std::fs::write(
+        dir.join("Tests/failing.swift"),
+        "import Testing\nstruct Oops: Error {}\n@Test func fails() {\n    #expect(1 + 1 == 3)\n}\n@Test func throwing() throws {\n    throw Oops()\n}\n",
+    )
+    .unwrap();
+    let out = Command::new(bin()).arg("test").current_dir(&dir).output().unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(!out.status.success(), "{stdout}");
+    assert!(
+        stdout
+            .contains("✘ Test fails() recorded an issue at Tests/failing.swift:4:5: Expectation failed: 1 + 1 == 3\n"),
+        "{stdout}"
+    );
+    assert!(stdout.contains("✘ Test throwing() recorded an issue: Caught error: Oops()\n"), "{stdout}");
+    assert!(stdout.ends_with("✘ Test run with 5 tests failed with 2 issues.\n"), "{stdout}");
+    std::fs::remove_file(dir.join("Tests/failing.swift")).unwrap();
+
     // Diagnostics name the file and line within it.
     std::fs::write(dir.join("Sources/format.swift"), "func format(_ d: Double) -> String {\n    return d\n}\n")
         .unwrap();
@@ -418,6 +445,8 @@ fn new_package() {
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
     let out = Command::new(bin()).arg("run").current_dir(dir.join("hello")).output().unwrap();
     assert_eq!(String::from_utf8_lossy(&out.stdout), "Hello, world!\n", "{}", String::from_utf8_lossy(&out.stderr));
+    let out = Command::new(bin()).arg("test").current_dir(dir.join("hello")).output().unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stdout));
     let out = Command::new(bin()).args(["new", "hello"]).current_dir(&dir).output().unwrap();
     assert!(!out.status.success());
     let _ = std::fs::remove_dir_all(&dir);

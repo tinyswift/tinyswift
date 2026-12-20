@@ -5,7 +5,13 @@ use crate::diag::{Diagnostic, Result, Span};
 use crate::lexer::{StrPart, Tok, Token};
 
 pub fn parse(tokens: Vec<Token>) -> Result<Program> {
+    parse_source(tokens, None)
+}
+
+/// Parses with the source at hand, which `#expect` quotes in its messages.
+pub fn parse_source(tokens: Vec<Token>, source: Option<std::rc::Rc<crate::diag::SourceFile>>) -> Result<Program> {
     let mut p = Parser {
+        source,
         toks: tokens,
         pos: 0,
         loop_depth: 0,
@@ -24,6 +30,7 @@ pub fn parse(tokens: Vec<Token>) -> Result<Program> {
 pub const DISCARDED: &str = "$discarded";
 
 struct Parser {
+    source: Option<std::rc::Rc<crate::diag::SourceFile>>,
     toks: Vec<Token>,
     pos: usize,
     loop_depth: usize,
@@ -123,12 +130,42 @@ impl Parser {
 
     fn program(&mut self) -> Result<Program> {
         let mut items = Vec::new();
+        let mut tests = Vec::new();
         while *self.peek() != Tok::Eof {
             items.append(&mut self.nested_aliases);
             if self.eat(&Tok::Semi) {
                 continue;
             }
-            if *self.peek() == Tok::Func {
+            if self.import()? {
+                continue;
+            }
+            if matches!(self.peek(), Tok::Ident(n) if n == "@Test") {
+                let start = self.bump().span;
+                let mut display = None;
+                if self.eat(&Tok::LParen) {
+                    match self.peek().clone() {
+                        Tok::Str(parts) if parts.len() <= 1 && parts.iter().all(|p| matches!(p, StrPart::Lit(_))) => {
+                            self.bump();
+                            display = Some(match parts.into_iter().next() {
+                                Some(StrPart::Lit(s)) => s,
+                                _ => String::new(),
+                            });
+                        }
+                        _ => return Err(Diagnostic::error(self.span(), "expected a string literal naming the test")),
+                    }
+                    self.expect(&Tok::RParen, "to end '@Test' arguments")?;
+                }
+                if *self.peek() != Tok::Func {
+                    return Err(Diagnostic::error(start, "'@Test' must be followed by a top-level 'func'"));
+                }
+                let f = self.func(false)?;
+                if !f.params.is_empty() || !f.generics.is_empty() {
+                    return Err(Diagnostic::error(f.name_span, "a test function cannot take parameters"));
+                }
+                tests.push(TestDecl { func: f.name.clone(), display, throws: f.throws.is_some(), span: f.name_span });
+                items.push(Item::Func(f));
+                self.end_of_stmt()?;
+            } else if *self.peek() == Tok::Func {
                 items.push(Item::Func(self.func(false)?));
                 self.end_of_stmt()?;
             } else if *self.peek() == Tok::Mutating {
@@ -163,7 +200,49 @@ impl Parser {
             }
         }
         items.append(&mut self.nested_aliases);
-        Ok(Program { items })
+        Ok(Program { items, tests })
+    }
+
+    /// `#expect(condition)`: a call of the test runner's `__tsExpect`,
+    /// which also gets the condition's source text and location.
+    fn expect_macro(&mut self) -> Result<Expr> {
+        let start = self.bump().span;
+        self.expect(&Tok::LParen, "after '#expect'")?;
+        let cond = self.expr()?;
+        let end = self.expect(&Tok::RParen, "to end '#expect'")?;
+        let (text, loc) = match &self.source {
+            Some(f) => (f.text[cond.span.start..cond.span.end].to_string(), f.location(start.start)),
+            None => (String::new(), String::new()),
+        };
+        let lit = |s: String, span| Expr::new(ExprKind::Str(vec![InterpPart::Lit(s)]), span);
+        let span = start.to(end);
+        let args = vec![
+            Arg { label: None, value: cond },
+            Arg { label: None, value: lit(text, span) },
+            Arg { label: None, value: lit(loc, span) },
+        ];
+        let callee = Callee::Name("__tsExpect".into(), start);
+        Ok(Expr::new(ExprKind::Call { callee, args, target: CallTarget::Unresolved }, span))
+    }
+
+    /// `import Testing` and `@testable import M` (the module being tested)
+    /// are accepted; there are no other modules yet.
+    fn import(&mut self) -> Result<bool> {
+        let testable = matches!(self.peek(), Tok::Ident(n) if n == "@testable")
+            && matches!(self.peek_at(1), Tok::Ident(n) if n == "import");
+        if !testable && !matches!(self.peek(), Tok::Ident(n) if n == "import") {
+            return Ok(false);
+        }
+        if testable {
+            self.bump();
+        }
+        self.bump();
+        let (name, span) = self.ident("module name")?;
+        if !testable && name != "Testing" {
+            return Err(Diagnostic::error(span, format!("no such module '{name}'")));
+        }
+        self.end_of_stmt()?;
+        Ok(true)
     }
 
     fn type_ref(&mut self) -> Result<TypeRef> {
@@ -2143,6 +2222,9 @@ impl Parser {
     }
 
     fn primary_inner(&mut self) -> Result<Expr> {
+        if matches!(self.peek(), Tok::Ident(n) if n == "#expect") {
+            return self.expect_macro();
+        }
         let t = self.bump();
         let kind = match t.tok {
             Tok::Int(v) => ExprKind::Int(v),
@@ -2182,6 +2264,7 @@ impl Parser {
                         StrPart::Lit(s) => out.push(InterpPart::Lit(s)),
                         StrPart::Interp(toks) => {
                             let mut sub = Parser {
+                                source: self.source.clone(),
                                 toks,
                                 pos: 0,
                                 loop_depth: 0,

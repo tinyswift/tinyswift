@@ -72,7 +72,30 @@ name = "hello"
 version = "0.1.0"
 ```
 
-Dependencies, `tinyswift test` and `tinyswift fmt` are next.
+### Tests
+
+`tinyswift test` runs the package's tests, written as with Swift Testing:
+files under `Tests/` mark functions with `@Test` (optionally with a display
+name) and check conditions with `#expect`. A failed expectation is reported
+with its location and source text, and the run goes on; a test that
+`throws` fails with the error it threw.
+
+```swift
+import Testing
+@testable import hello
+
+@Test func greetsByName() {
+    #expect(greeting(for: "Ann") == "Hello, Ann!")
+}
+```
+
+```
+◇ Test run started.
+✔ Test greetsByName() passed.
+✔ Test run with 1 test passed.
+```
+
+Dependencies and `tinyswift fmt` are next.
 
 Add `--diagnostics=json` to get errors as JSON lines, for editors and AI
 agents. Add `--no-alloc` to reject anything that would allocate on the heap,

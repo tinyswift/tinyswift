@@ -406,8 +406,10 @@ Status: ✅ done · 🚧 in progress · ⏳ planned
 * ✅ Modules of several files, and packages: `tinyswift new`, a
   `tinyswift.toml` manifest, sources under `Sources/`, and `run`/`build`/
   `check` without file names inside a package (output in `.build/`).
+* ✅ `tinyswift test`: `@Test` functions and `#expect` in `Tests/`, reported
+  like Swift Testing, with every backend.
 * Package manager: dependencies, lock file, reproducible builds, SBOM
-  output; `tinyswift test`, `tinyswift fmt`.
+  output; `tinyswift fmt`.
 * Language server (diagnostics, go-to-definition, completion, fix-its) and an
   MCP server exposing the same features to AI coding agents.
 

@@ -75,6 +75,8 @@ pub struct Package {
     pub manifest: Manifest,
     /// The source files, `main.swift` first, then the rest in path order.
     pub sources: Vec<PathBuf>,
+    /// The test files, under `Tests/`, in path order.
+    pub tests: Vec<PathBuf>,
 }
 
 impl Package {
@@ -90,7 +92,13 @@ impl Package {
         if sources.is_empty() {
             return Err(format!("no Swift files in '{}'", src.display()));
         }
-        Ok(Package { root: root.to_path_buf(), manifest, sources })
+        let mut tests = Vec::new();
+        let tdir = root.join("Tests");
+        if tdir.is_dir() {
+            collect_swift(&tdir, &mut tests).map_err(|e| format!("cannot read '{}': {e}", tdir.display()))?;
+            tests.sort();
+        }
+        Ok(Package { root: root.to_path_buf(), manifest, sources, tests })
     }
 
     /// The Swift module name: the package name with `-` as `_`.
@@ -134,6 +142,13 @@ pub fn create(dir: &Path, name: &str) -> Result<(), String> {
     write(
         "Sources/greeting.swift",
         "func greeting(for name: String) -> String {\n    return \"Hello, \\(name)!\"\n}\n",
+    )?;
+    write(
+        "Tests/greeting_tests.swift",
+        &format!(
+            "import Testing\n@testable import {}\n\n@Test func greetsByName() {{\n    #expect(greeting(for: \"Ann\") == \"Hello, Ann!\")\n}}\n",
+            name.replace('-', "_")
+        ),
     )?;
     write(".gitignore", "/.build\n")?;
     Ok(())

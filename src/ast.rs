@@ -1000,4 +1000,15 @@ pub enum Item {
 #[derive(Clone, Debug, Default)]
 pub struct Program {
     pub items: Vec<Item>,
+    /// Top-level functions marked `@Test`, in source order.
+    pub tests: Vec<TestDecl>,
+}
+
+/// `@Test func name()` or `@Test("Display name") func name()`.
+#[derive(Clone, Debug)]
+pub struct TestDecl {
+    pub func: String,
+    pub display: Option<String>,
+    pub throws: bool,
+    pub span: Span,
 }
