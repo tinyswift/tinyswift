@@ -468,7 +468,14 @@ Status: ✅ done · 🚧 in progress · ⏳ planned
     `JSONEncoder` (`.sortedKeys`, `.prettyPrinted`,
     `.withoutEscapingSlashes`) and `JSONDecoder`, `Data`, `T.self`.
 * Embedded HAL examples for RP2040, ESP32-C6 and STM32 boards.
-* Differential testing against `swiftc`.
+* ✅ Differential testing: `tests/difftest.rs` generates random, well-typed
+  programs (wrapping arithmetic, control flow, functions, structs, arrays,
+  optionals, strings, closures) that never trap; every backend must print
+  the same, and CI runs 60 new programs per run through `swiftc` as well
+  (`scripts/swift-diff.sh`). Its first finds: arithmetic in an optional
+  context (`let o: Int? = c ? a / b : nil`) was typed as optional; the C
+  backend stored `a[f()] = g()` evaluating `g()` first; `x = x` and
+  `!!b` were accepted although Swift rejects them.
 * ✅ Continuous fuzzing of the front end: `tests/fuzz.rs` mutates every test
   program and example (deleting, duplicating, swapping tokens, cutting the
   program off) and requires the compiler never to panic; CI runs 500 mutants

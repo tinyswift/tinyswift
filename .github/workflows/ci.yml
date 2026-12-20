@@ -52,6 +52,41 @@ jobs:
           TINYSWIFT_FUZZ_SEED: ${{ github.run_number }}
           TINYSWIFT_FUZZ_ITERS: 500
 
+  difftest:
+    name: Differential testing
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - uses: bytecodealliance/actions/wasmtime/setup@v1
+      # New random programs on every run; all backends must agree. The
+      # programs and their outputs go on to be checked against Swift.
+      - run: |
+          echo "TINYSWIFT_DIFF_SEED=$GITHUB_RUN_NUMBER"
+          cargo test --release --test difftest
+        env:
+          TINYSWIFT_DIFF_SEED: ${{ github.run_number }}
+          TINYSWIFT_DIFF_ITERS: 60
+          TINYSWIFT_DIFF_OUT: difftest-programs
+      - uses: actions/upload-artifact@v4
+        with:
+          name: difftest-programs
+          path: difftest-programs
+
+  difftest-swift:
+    name: Differential testing against Swift
+    needs: difftest
+    runs-on: ubuntu-latest
+    container: swift:6.2
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: difftest-programs
+          path: difftest-programs
+      - run: scripts/swift-diff.sh difftest-programs
+
   swift-compat:
     name: Swift compatibility
     runs-on: ubuntu-latest

@@ -331,6 +331,23 @@ impl Normalizer<'_> {
         });
     }
 
+    /// Moves the subscripts of an assignment's target that call anything
+    /// into `let`s.
+    fn hoist_indices(&mut self, t: &mut Expr, out: &mut Vec<Stmt>) {
+        match &mut t.kind {
+            ExprKind::Subscript(base, index) => {
+                self.hoist_indices(base, out);
+                if crate::codegen_c::contains_call(index) {
+                    self.hoist(index, out);
+                }
+            }
+            ExprKind::Member(base, ..) | ExprKind::TupleField(base, _) | ExprKind::Paren(base) => {
+                self.hoist_indices(base, out)
+            }
+            _ => {}
+        }
+    }
+
     fn block(&mut self, b: &mut Block) -> Result<()> {
         let mut out = Vec::new();
         for s in std::mem::take(&mut b.stmts) {
@@ -509,6 +526,10 @@ impl Normalizer<'_> {
             StmtKind::VarDecl { init: Some(e), .. } | StmtKind::Expr(e) => self.root(e, out)?,
             StmtKind::VarDecl { init: None, .. } => {}
             StmtKind::Assign { target, value, .. } => {
+                // Swift evaluates the target's subscripts before the value.
+                if crate::codegen_c::contains_call(value) {
+                    self.hoist_indices(target, out);
+                }
                 self.value(value, out)?;
                 self.plain(target)?;
             }
