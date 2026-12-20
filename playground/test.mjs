@@ -31,6 +31,11 @@ for (const name of (await readdir(dir)).filter((n) => n.endsWith(".swift")).sort
         failures++;
     }
 }
+const messy = compiler.format("func f(x:Int)->Int{\nreturn x*2\n}\n");
+if (!messy.ok || messy.text !== "func f(x: Int) -> Int {\n    return x * 2\n}\n") {
+    console.log(`FAIL: format gave ${JSON.stringify(messy)}`);
+    failures++;
+}
 const bad = compiler.compile("let x: Int = \"no\"\n");
 if (bad.ok || !bad.error.includes("error:")) {
     console.log("FAIL: a type error should come back as a message");

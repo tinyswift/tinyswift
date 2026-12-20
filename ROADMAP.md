@@ -416,8 +416,11 @@ Status: ✅ done · 🚧 in progress · ⏳ planned
   `check` without file names inside a package (output in `.build/`).
 * ✅ `tinyswift test`: `@Test` functions and `#expect` in `Tests/`, reported
   like Swift Testing, with every backend.
+* ✅ `tinyswift fmt` (and `fmt --check`): one formatting style, from
+  tokens, keeping comments; every Swift file in the repository is a fixed
+  point, checked by the tests.
 * Package manager: dependencies, lock file, reproducible builds, SBOM
-  output; `tinyswift fmt`.
+  output.
 * Language server (diagnostics, go-to-definition, completion, fix-its) and an
   MCP server exposing the same features to AI coding agents.
 

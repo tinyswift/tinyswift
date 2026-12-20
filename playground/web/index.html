@@ -42,6 +42,7 @@
   <select id="examples" aria-label="Examples"></select>
   <div class="grow"></div>
   <span class="status-small" id="hint">⌘/Ctrl + Enter runs</span>
+  <button id="format" disabled title="Format the code (tinyswift fmt)">Format</button>
   <button class="run" id="run" disabled>Run</button>
 </header>
 <main>
@@ -68,6 +69,20 @@ const t0 = performance.now();
 const compiler = await Compiler.load(await (await fetch("tinyswift.wasm")).arrayBuffer());
 status.textContent = `Compiler ready (${Math.round(performance.now() - t0)} ms). Everything runs in your browser.`;
 button.disabled = false;
+$("format").disabled = false;
+$("format").onclick = () => {
+    const result = compiler.format(source.value);
+    if (!result.ok) {
+        output.textContent = "";
+        append(result.error, "err");
+        status.textContent = "Cannot format: the code does not lex";
+        return;
+    }
+    if (result.text !== source.value) {
+        source.value = result.text;
+        localStorage.setItem("tinyswift.source", source.value);
+    }
+};
 
 function append(text, cls) {
     const span = document.createElement("span");
