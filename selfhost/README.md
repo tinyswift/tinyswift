@@ -39,8 +39,10 @@ compiler writer):
    positions are character indices, not byte offsets. Swift's characters
    are grapheme clusters, so `"\r\n"` is *one* `Character`, a trap the
    port fell into (an escaping function compared against `"\n"`).
-2. **Slices**: `a[i..<j]` on arrays and strings. The port builds substrings
-   one character at a time.
+2. ✅ **Slices**: `a[i..<j]`, `a[i...]` and the other ranges on arrays, where
+   a copy behaves like Swift's `ArraySlice` (`Array(...)`, `String(...)`,
+   `for`, `count`, `map`, ...; `tests/run/slices.swift`). Strings still need
+   `String.Index`. The port builds substrings one character at a time.
 3. **Overloading by parameter type**: `send(_: UInt8)` and `send(_: Int)`
    cannot both exist.
 4. ✅ **`Int(_:radix:)`** (done) and **`Unicode.Scalar`** (still missing). The port cannot turn

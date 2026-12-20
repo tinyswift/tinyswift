@@ -2619,6 +2619,7 @@ impl Checker {
 
     fn for_each(&mut self, s: &mut Stmt) -> Result<()> {
         let StmtKind::ForEach { vars, tuple, seq, body, .. } = &mut s.kind else { unreachable!() };
+        allow_slice(seq);
         // `for i in a.indices` iterates over `0..<a.count`.
         if let ExprKind::Member(base, field, fspan) = &mut seq.kind
             && field == "indices"
@@ -2977,6 +2978,7 @@ impl Checker {
         if self.has_nested {
             self.qualify_nested(e);
         }
+        allow_slices(e);
         // `[.a, .b]` for a type with a `__fromArrayLiteral` (option sets).
         if let ExprKind::ArrayLit(_) = &e.kind
             && let Some(Type::Struct(id)) = expected
@@ -3890,6 +3892,12 @@ impl Checker {
                 }
                 Type::dict(k, v)
             }
+            ExprKind::Subscript(_, index)
+                if matches!(&index.kind, ExprKind::Call { callee: Callee::Name(n, _), .. }
+                    if n.starts_with(SLICE_INDEX)) =>
+            {
+                return self.slice(e);
+            }
             ExprKind::Subscript(base, index) => {
                 let bt = self.expr(base, None)?;
                 if let Some((pt, _)) = bt.pointer_info() {
@@ -3925,6 +3933,51 @@ impl Checker {
         };
         e.ty = ty;
         Ok(ty)
+    }
+
+    /// `a[i..<j]`, `a[i...j]`, `a[i...]`, `a[..<j]` and `a[...j]` on an
+    /// array. Swift's `ArraySlice` keeps the base's indices, which a copy
+    /// cannot, so a slice is only accepted where the two cannot be told
+    /// apart (see `allow_slices`); there it becomes a call of a prelude
+    /// function that copies the elements.
+    fn slice(&mut self, e: &mut Expr) -> Result<Type> {
+        let span = e.span;
+        let ExprKind::Subscript(base, index) = &mut e.kind else { unreachable!() };
+        let ExprKind::Call { callee: Callee::Name(marker, _), args, .. } = &mut index.kind else { unreachable!() };
+        if marker == SLICE_INDEX {
+            return Err(Diagnostic::error(span, "slices are only supported where a copy behaves the same").with_note(
+                format!("use the slice in 'Array(...)', 'String(...)', a 'for' loop, or with {SLICE_MEMBERS}"),
+            ));
+        }
+        let bt = self.expr(&mut base.clone(), None)?;
+        if bt == Type::String {
+            return Err(Diagnostic::error(
+                span,
+                "'subscript(_:)' is unavailable: cannot subscript String with an integer range, use a String.Index range instead",
+            ));
+        }
+        if bt.array_elem().is_none() {
+            return Err(Diagnostic::error(span, format!("value of type '{bt}' has no subscripts")));
+        }
+        let mut bounds = std::mem::take(args);
+        let labels: Vec<_> = bounds.iter().map(|a| a.label.clone().unwrap_or_default()).collect();
+        let name = match labels.iter().map(String::as_str).collect::<Vec<_>>().as_slice() {
+            ["from"] => "__tsArraySliceFrom",
+            [_, "through"] | ["through"] => "__tsArraySliceThrough",
+            _ => "__tsArraySlice",
+        };
+        if labels[0] != "from" {
+            bounds.insert(0, Arg { label: None, value: Expr::new(ExprKind::Int(0), index.span) });
+        }
+        let base = std::mem::replace(base, Box::new(Expr::new(ExprKind::Nil, span)));
+        let mut call_args = vec![Arg { label: None, value: *base }];
+        for mut b in bounds {
+            b.label = None;
+            call_args.push(b);
+        }
+        e.kind =
+            ExprKind::Call { callee: Callee::Name(name.into(), span), args: call_args, target: CallTarget::Unresolved };
+        self.call(e, None)
     }
 
     /// `UnsafeMutablePointer<T>.allocate(capacity: n)` (also as
@@ -6055,4 +6108,52 @@ fn breaks_out(b: &Block, label: Option<&str>, unlabeled: bool) -> bool {
         StmtKind::Switch { cases, .. } => cases.iter().any(|c| breaks_out(&c.body, label, false)),
         _ => false,
     })
+}
+
+/// The marker call the parser puts in `a[i..<j]`; `allow_slices` renames it
+/// to `__tsSliceIndexOk` where a slice may be used.
+const SLICE_INDEX: &str = "__tsSliceIndex";
+const SLICE_MEMBERS: &str = "'count', 'isEmpty', 'first', 'last', 'contains', 'map', 'reduce', 'joined', \
+     'allSatisfy', 'min', 'max', 'sorted', 'forEach' or 'enumerated'";
+
+/// Marks the slices that `e` uses where an `ArraySlice` and a copy of its
+/// elements behave the same: the argument of `Array(_:)` and `String(_:)`,
+/// and the base of members whose results do not depend on indices.
+fn allow_slices(e: &mut Expr) {
+    let operand = match &mut e.kind {
+        ExprKind::Member(base, m, _) if matches!(m.as_str(), "count" | "isEmpty" | "first" | "last") => base,
+        ExprKind::Call { callee: Callee::Method(base, m, _), .. }
+            if matches!(
+                m.as_str(),
+                "contains"
+                    | "map"
+                    | "reduce"
+                    | "joined"
+                    | "allSatisfy"
+                    | "min"
+                    | "max"
+                    | "sorted"
+                    | "forEach"
+                    | "enumerated"
+            ) =>
+        {
+            base
+        }
+        ExprKind::Call { callee: Callee::Name(n, _), args, .. }
+            if (n == "Array" || n == "String") && args.len() == 1 && args[0].label.is_none() =>
+        {
+            &mut args[0].value
+        }
+        _ => return,
+    };
+    allow_slice(operand);
+}
+
+fn allow_slice(e: &mut Expr) {
+    if let ExprKind::Subscript(_, index) = &mut e.kind
+        && let ExprKind::Call { callee: Callee::Name(n, _), .. } = &mut index.kind
+        && n == SLICE_INDEX
+    {
+        *n = format!("{SLICE_INDEX}Ok");
+    }
 }

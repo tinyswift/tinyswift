@@ -16,6 +16,25 @@ const PRELUDE: &str = r#"enum CommandLine {
         return args
     }
 }
+func __tsArraySlice<T>(_ a: [T], _ lo: Int, _ hi: Int) -> [T] {
+    precondition(lo <= hi, "Range requires lowerBound <= upperBound")
+    precondition(lo >= 0 && hi <= a.count, "Index out of range")
+    var r: [T] = []
+    var i = lo
+    while i < hi {
+        r.append(a[i])
+        i += 1
+    }
+    return r
+}
+func __tsArraySliceThrough<T>(_ a: [T], _ lo: Int, _ hi: Int) -> [T] {
+    precondition(lo <= hi, "Range requires lowerBound <= upperBound")
+    precondition(hi < a.count, "Index out of range")
+    return __tsArraySlice(a, lo, hi + 1)
+}
+func __tsArraySliceFrom<T>(_ a: [T], _ lo: Int) -> [T] {
+    return __tsArraySlice(a, lo, a.count)
+}
 func __tsParseInt(_ text: String, _ radix: Int) -> Int? {
     precondition(radix >= 2 && radix <= 36, "Radix not in range 2...36")
     var value = 0
