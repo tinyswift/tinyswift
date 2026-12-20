@@ -280,6 +280,37 @@ pub struct Function {
     pub next_value: u32,
 }
 
+/// C library functions that only compute (the `abs` family and the
+/// `<math.h>` functions on `double`): every backend provides them, and
+/// calls need not flush output.
+pub fn is_c_math(name: &str) -> bool {
+    matches!(
+        name,
+        "abs"
+            | "labs"
+            | "llabs"
+            | "sqrt"
+            | "floor"
+            | "ceil"
+            | "trunc"
+            | "round"
+            | "fabs"
+            | "sin"
+            | "cos"
+            | "tan"
+            | "exp"
+            | "log"
+            | "log2"
+            | "log10"
+            | "pow"
+            | "atan2"
+            | "hypot"
+            | "fmod"
+            | "fmin"
+            | "fmax"
+    )
+}
+
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Module {
     pub funcs: Vec<Function>,
@@ -482,7 +513,7 @@ pub fn verify(m: &Module) -> Result<(), String> {
                         }
                         Some(_) => return Err(format!("@{}: call @{name} does not match its signature", f.name)),
                         // The runtime library's functions are linked in later.
-                        None if name.starts_with("rt:") => {}
+                        None if name.starts_with("rt:") || name.starts_with("c:") => {}
                         None => return Err(format!("@{}: call of unknown function @{name}", f.name)),
                     }
                 }

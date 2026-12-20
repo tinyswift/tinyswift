@@ -7,7 +7,15 @@ status=0
 for f in tests/run/*.swift; do
     if grep -q "expect-trap" "$f"; then continue; fi
     expected="${f%.swift}.out"
-    if ! actual=$(swift "$f" 2>/tmp/swift-stderr); then
+    # `// swift-flags: ...` adds swiftc options (such as experimental features).
+    flags=$(sed -n 's|^// swift-flags: ||p' "$f")
+    if [ -n "$flags" ]; then
+        # shellcheck disable=SC2086
+        run() { swiftc $flags -o /tmp/swift-compat-exe "$f" 2>/tmp/swift-stderr && /tmp/swift-compat-exe; }
+    else
+        run() { swift "$f"; }
+    fi
+    if ! actual=$(run 2>/tmp/swift-stderr); then
         echo "FAIL (swift error): $f"; cat /tmp/swift-stderr; echo "$actual"; status=1; continue
     fi
     if [ "$actual" != "$(cat "$expected")" ]; then

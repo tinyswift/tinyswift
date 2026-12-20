@@ -295,6 +295,7 @@ pub fn lower(checked: &Checked, module: &str) -> Result<Module> {
     }
     local_funcs_in(top.iter().copied(), &mut local);
     funcs.extend(local);
+    funcs.retain(|f| f.extern_c.is_none());
     let cx = cx;
     for st in statics {
         m.funcs.push(static_init(&cx, st)?);
@@ -2570,7 +2571,11 @@ impl<'a> FnBuilder<'a> {
     /// Calls `sym`, writes back `self` and `inout` arguments and releases
     /// the arguments; returns the call's result leaves.
     fn call_user(&mut self, sym: &str, call: CallArgs, span: Span) -> Result<Vec<Value>> {
-        self.call_user_as(sym, sym, call, span)
+        // A C function is called by its symbol name, as `c:name`.
+        match &self.cx.checked.funcs[sym].extern_c {
+            Some(c) => self.call_user_as(sym, &format!("c:{c}"), call, span),
+            None => self.call_user_as(sym, sym, call, span),
+        }
     }
 
     /// Calls the function named `name` with the signature of `sym`.

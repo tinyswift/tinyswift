@@ -11,6 +11,7 @@ pub fn parse(tokens: Vec<Token>) -> Result<Program> {
 /// Parses with the source at hand, which `#expect` quotes in its messages.
 pub fn parse_source(tokens: Vec<Token>, source: Option<std::rc::Rc<crate::diag::SourceFile>>) -> Result<Program> {
     let mut p = Parser {
+        pending_extern: None,
         source,
         toks: tokens,
         pos: 0,
@@ -30,6 +31,8 @@ pub fn parse_source(tokens: Vec<Token>, source: Option<std::rc::Rc<crate::diag::
 pub const DISCARDED: &str = "$discarded";
 
 struct Parser {
+    /// Set by `@_extern(c)` for the `func` that follows.
+    pending_extern: Option<String>,
     source: Option<std::rc::Rc<crate::diag::SourceFile>>,
     toks: Vec<Token>,
     pos: usize,
@@ -139,7 +142,44 @@ impl Parser {
             if self.import()? {
                 continue;
             }
-            if matches!(self.peek(), Tok::Ident(n) if n == "@Test") {
+            if matches!(self.peek(), Tok::Ident(n) if n == "@_extern") {
+                let start = self.bump().span;
+                self.expect(&Tok::LParen, "after '@_extern'")?;
+                let (conv, cspan) = self.ident("'c'")?;
+                if conv != "c" {
+                    return Err(Diagnostic::error(
+                        cspan,
+                        format!("unsupported '@_extern' convention '{conv}' (expected 'c')"),
+                    ));
+                }
+                let mut cname = None;
+                if self.eat(&Tok::Comma) {
+                    match self.peek().clone() {
+                        Tok::Str(parts)
+                            if parts.len() == 1 && matches!(&parts[0], StrPart::Lit(n) if !n.is_empty()) =>
+                        {
+                            self.bump();
+                            let Some(StrPart::Lit(n)) = parts.into_iter().next() else { unreachable!() };
+                            cname = Some(n);
+                        }
+                        _ => {
+                            return Err(Diagnostic::error(
+                                self.span(),
+                                "expected a string literal naming the C symbol",
+                            ));
+                        }
+                    }
+                }
+                self.expect(&Tok::RParen, "to end '@_extern'")?;
+                if *self.peek() != Tok::Func {
+                    return Err(Diagnostic::error(start, "'@_extern(c)' must be followed by a top-level 'func'"));
+                }
+                self.pending_extern = Some(String::new());
+                let mut f = self.func(false)?;
+                f.extern_c = Some(cname.unwrap_or_else(|| f.name.clone()));
+                items.push(Item::Func(f));
+                self.end_of_stmt()?;
+            } else if matches!(self.peek(), Tok::Ident(n) if n == "@Test") {
                 let start = self.bump().span;
                 let mut display = None;
                 if self.eat(&Tok::LParen) {
@@ -534,6 +574,7 @@ impl Parser {
                         is_override: false,
                         consuming: false,
                         throws: None,
+                        extern_c: None,
                         mutating: false,
                         kind: FuncKind::Deinit,
                         symbol: String::new(),
@@ -675,6 +716,7 @@ impl Parser {
                         is_override: false,
                         consuming: false,
                         throws: None,
+                        extern_c: None,
                         mutating: kind != Kind::Class,
                         kind: FuncKind::Init,
                         symbol: String::new(),
@@ -804,6 +846,7 @@ impl Parser {
             is_override: false,
             consuming: false,
             throws: None,
+            extern_c: None,
             mutating: kind == FuncKind::Setter,
             kind,
             symbol: String::new(),
@@ -1147,6 +1190,7 @@ impl Parser {
                         is_override: false,
                         consuming: false,
                         throws: None,
+                        extern_c: None,
                         mutating,
                         kind: if is_static { FuncKind::Static } else { FuncKind::Normal },
                         symbol: String::new(),
@@ -1166,6 +1210,7 @@ impl Parser {
                         is_override: false,
                         consuming: false,
                         throws: None,
+                        extern_c: None,
                         mutating: true,
                         kind: FuncKind::Init,
                         symbol: String::new(),
@@ -1367,11 +1412,20 @@ impl Parser {
         let throws = self.throws_clause()?;
         let ret = if self.eat(&Tok::Arrow) { Some(self.type_ref()?) } else { None };
         self.where_clause(&mut generics)?;
-        let body = self.func_body_block()?;
+        let extern_c = self.pending_extern.take();
+        let body = if extern_c.is_some() {
+            if *self.peek() == Tok::LBrace {
+                return Err(Diagnostic::error(self.span(), "an '@_extern(c)' function cannot have a body"));
+            }
+            Block { stmts: Vec::new() }
+        } else {
+            self.func_body_block()?
+        };
         Ok(FuncDecl {
             is_override: false,
             consuming: false,
             throws,
+            extern_c,
             mutating,
             kind: FuncKind::Normal,
             symbol: String::new(),
@@ -2264,6 +2318,7 @@ impl Parser {
                         StrPart::Lit(s) => out.push(InterpPart::Lit(s)),
                         StrPart::Interp(toks) => {
                             let mut sub = Parser {
+                                pending_extern: None,
                                 source: self.source.clone(),
                                 toks,
                                 pos: 0,
@@ -2504,6 +2559,7 @@ fn memberwise_init(fields: &[FieldDecl], span: Span) -> FuncDecl {
         is_override: false,
         consuming: false,
         throws: None,
+        extern_c: None,
         mutating: true,
         kind: FuncKind::Init,
         symbol: String::new(),

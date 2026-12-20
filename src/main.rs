@@ -41,6 +41,9 @@ OPTIONS:
                           so set CC to a cross linker such as `zig cc` or
                           clang
     --static              Link a static executable
+    x.c x.o libx.a -lx -Ldir
+                          C sources, objects and libraries to link with,
+                          for functions declared with @_extern(c)
     --component           With emit-wasm: emit a WASI 0.2 component (exports
                           wasi:cli/run) instead of a WASI preview 1 module
 
@@ -66,6 +69,9 @@ struct Opts {
     backend: String,
     target: Option<String>,
     static_link: bool,
+    /// C sources, objects and libraries (`x.c`, `x.o`, `x.a`, `-lname`,
+    /// `-Ldir`), passed to the C compiler when linking.
+    link: Vec<String>,
     run_args: Vec<String>,
 }
 
@@ -102,8 +108,11 @@ fn parse_args() -> Result<Opts, String> {
     let mut target = None;
     let mut static_link = false;
     let mut run_args = Vec::new();
+    let mut link = Vec::new();
     while let Some(a) = args.next() {
         match a.as_str() {
+            s if (s.starts_with("-l") || s.starts_with("-L")) && s.len() > 2 => link.push(a),
+            s if [".c", ".o", ".a", ".so", ".dylib"].iter().any(|e| s.ends_with(e)) => link.push(a),
             "-o" => output = Some(PathBuf::from(args.next().ok_or("error: '-o' needs a path")?)),
             "--diagnostics=json" => json = true,
             "--diagnostics=text" => json = false,
@@ -151,6 +160,7 @@ fn parse_args() -> Result<Opts, String> {
         backend,
         target,
         static_link,
+        link,
         run_args,
     })
 }
@@ -431,6 +441,8 @@ fn link(obj: &[u8], exe: &Path, opts: &Opts) -> Result<(), String> {
         .arg("-o")
         .arg(exe)
         .arg(&o_path)
+        .args(&opts.link)
+        .arg("-lm")
         .output()
         .map_err(|e| format!("error: cannot run the linker '{compiler}': {e} (set CC to choose one)"))?;
     let _ = std::fs::remove_file(&o_path);
@@ -475,6 +487,7 @@ fn cc(c_src: &str, exe: &Path, opts: &Opts) -> Result<(), String> {
         .args([opts.opt.as_str(), "-std=c11", "-w", "-o"])
         .arg(exe)
         .arg(&c_path)
+        .args(&opts.link)
         .arg("-lm")
         .output()
         .map_err(|e| format!("error: cannot run C compiler '{compiler}': {e} (set CC to choose one)"))?;

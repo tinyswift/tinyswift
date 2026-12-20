@@ -39,6 +39,8 @@ pub struct FuncSig {
     /// For a throwing function: the type of error it throws (`any Error`
     /// for plain `throws`).
     pub throws: Option<Type>,
+    /// `@_extern(c)`: the C function's symbol name.
+    pub extern_c: Option<String>,
 }
 
 impl FuncSig {
@@ -752,6 +754,7 @@ fn synthesize_class_inits(s: &mut StructDecl, parent_inits: Vec<FuncDecl>) -> Re
         is_override,
         consuming: false,
         throws: None,
+        extern_c: None,
         mutating: false,
         kind: FuncKind::Init,
         symbol: String::new(),
@@ -1377,7 +1380,7 @@ impl Checker {
         if let Some(p) = f.params.iter().find(|p| p.inout && p.default.is_some()) {
             return Err(Diagnostic::error(p.span, "cannot provide default value to inout parameter"));
         }
-        let inouts = f.params.iter().map(|p| p.inout).collect();
+        let inouts: Vec<bool> = f.params.iter().map(|p| p.inout).collect();
         let mut owned = Vec::new();
         for (p, &t) in f.params.iter().zip(&params) {
             let nc = self.is_noncopyable(t);
@@ -1421,7 +1424,31 @@ impl Checker {
         if throws.is_some() && f.kind != FuncKind::Normal && f.kind != FuncKind::Static {
             return Err(Diagnostic::error(f.name_span, "only functions and methods can throw yet"));
         }
+        if f.extern_c.is_some() {
+            if !f.generics.is_empty() || throws.is_some() {
+                return Err(Diagnostic::error(f.name_span, "an '@_extern(c)' function cannot be generic or throw"));
+            }
+            let c_type = |t: Type| t.is_numeric() || t == Type::Bool;
+            for (i, p) in f.params.iter().enumerate() {
+                let (t, io) = (params[i], inouts[i]);
+                if io || !c_type(t) {
+                    return Err(Diagnostic::error(
+                        p.ty.span,
+                        format!("'@_extern(c)' function parameter of type '{t}' cannot be represented in C"),
+                    )
+                    .with_note("C functions take integers, floating-point numbers and Bool"));
+                }
+            }
+            if !c_type(ret) && ret != Type::Void {
+                let span = f.ret.as_ref().map_or(f.name_span, |r| r.span);
+                return Err(Diagnostic::error(
+                    span,
+                    format!("'@_extern(c)' function result of type '{ret}' cannot be represented in C"),
+                ));
+            }
+        }
         Ok(FuncSig {
+            extern_c: f.extern_c.clone(),
             throws,
             name: f.name.clone(),
             labels,
@@ -2006,6 +2033,9 @@ impl Checker {
 
     fn func_body(&mut self, f: &mut FuncDecl, owner: Option<(StructId, bool)>) -> Result<()> {
         let sig = self.signature(f, owner)?;
+        if sig.extern_c.is_some() {
+            return Ok(());
+        }
         let saved = (std::mem::replace(&mut self.throw_ctx, vec![ThrowCtx::Func(sig.throws)]), self.try_depth);
         self.try_depth = 0;
         let r = self.func_body_inner(f, owner, sig);
@@ -3729,6 +3759,7 @@ impl Checker {
                         owned: vec![false; r.params.len()],
                         consuming_self: false,
                         throws: None,
+                        extern_c: None,
                     };
                     self.check_args(args, &sig)?;
                     *target = CallTarget::Witness(slot);

@@ -113,6 +113,7 @@ struct Funcs {
     mmap: FuncId,
     memcpy: FuncId,
     abort: FuncId,
+    fflush: FuncId,
     flush: FuncId,
     out: FuncId,
     print_u64: FuncId,
@@ -182,6 +183,7 @@ impl<'m> Gen<'m> {
             mmap: decl("mmap", Linkage::Import, &[I64, I64, I32, I32, I32, I64], &[I64])?,
             memcpy: decl("memcpy", Linkage::Import, &[I64, I64, I64], &[I64])?,
             abort: decl("abort", Linkage::Import, &[], &[])?,
+            fflush: decl("fflush", Linkage::Import, &[I64], &[I32])?,
             flush: decl("ts_rt_flush", Linkage::Local, &[], &[])?,
             out: decl("ts_rt_out", Linkage::Local, &[I64, I64], &[])?,
             print_u64: decl("ts_rt_print_u64", Linkage::Local, &[I64], &[])?,
@@ -1150,6 +1152,9 @@ impl FnGen<'_, '_, '_> {
     }
 
     fn call(&mut self, name: &str, args: &[Value], results: &[(Value, Type)]) -> Result<Vec<cl::Value>, String> {
+        if let Some(c) = name.strip_prefix("c:") {
+            return self.c_call(c, args, results);
+        }
         let id = *self.user.get(name).ok_or_else(|| format!("unknown function {name}"))?;
         let mut vals: Vec<cl::Value> = args.iter().map(|a| self.v(*a)).collect();
         if results.len() > MAX_RESULTS {
@@ -1159,6 +1164,51 @@ impl FnGen<'_, '_, '_> {
             return Ok(self.read_results(area, results));
         }
         Ok(self.h.call(id, &vals))
+    }
+
+    /// Calls the C function `name` with the C calling convention: integers
+    /// narrower than 64 bits are passed and returned at their own width.
+    /// Output is flushed around calls that may write to stdout (anything
+    /// but the math functions), so that it stays in order.
+    fn c_call(&mut self, name: &str, args: &[Value], results: &[(Value, Type)]) -> Result<Vec<cl::Value>, String> {
+        let ctype = |t: Type| match t.int_info() {
+            Some((bits, signed)) if bits < 64 => {
+                let p = AbiParam::new(cl::Type::int(bits as u16).unwrap());
+                if signed { p.sext() } else { p.uext() }
+            }
+            _ => AbiParam::new(valty(t)),
+        };
+        let mut sig = self.h.module.make_signature();
+        sig.params.extend(args.iter().map(|a| ctype(self.ty(*a))));
+        sig.returns.extend(results.iter().map(|r| ctype(r.1)));
+        let id = self.h.module.declare_function(name, Linkage::Import, &sig).map_err(err)?;
+        let pure = crate::ir::is_c_math(name);
+        if !pure {
+            self.h.call(self.h.funcs.flush, &[]);
+        }
+        let mut vals = Vec::new();
+        for (a, p) in args.iter().zip(&sig.params) {
+            let v = self.v(*a);
+            vals.push(if self.ty(*a).int_info().is_some_and(|(b, _)| b < 64) {
+                self.h.fb.ins().ireduce(p.value_type, v)
+            } else {
+                v
+            });
+        }
+        let rs = self.h.call(id, &vals);
+        if !pure {
+            let null = self.h.fb.ins().iconst(types::I64, 0);
+            self.h.call(self.h.funcs.fflush, &[null]);
+        }
+        Ok(rs
+            .into_iter()
+            .zip(results)
+            .map(|(v, (_, t))| match t.int_info() {
+                Some((bits, true)) if bits < 64 => self.h.fb.ins().sextend(types::I64, v),
+                Some((bits, false)) if bits < 64 => self.h.fb.ins().uextend(types::I64, v),
+                _ => v,
+            })
+            .collect())
     }
 
     fn inst(&mut self, inst: &ir::Inst) -> Result<(), String> {
