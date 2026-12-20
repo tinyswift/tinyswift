@@ -35,6 +35,17 @@ pub fn run_limited(m: &Module, out: &mut String, steps: u64) -> Result<u64, Trap
 
 /// What a program sees of its process: its command-line arguments (the
 /// first is the program's path) and its standard input (empty if `None`).
+/// The time of a clock (see [`Op::Now`]) in nanoseconds.
+fn now(clock: u8) -> i128 {
+    use std::time::{Instant, SystemTime, UNIX_EPOCH};
+    static START: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+    if clock == crate::ir::CLOCK_WALL {
+        SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_nanos() as i128)
+    } else {
+        START.get_or_init(Instant::now).elapsed().as_nanos() as i128 + 1
+    }
+}
+
 pub struct Process<'a> {
     pub args: Vec<String>,
     pub stdin: Option<&'a mut dyn std::io::Read>,
@@ -520,6 +531,7 @@ impl Interp<'_> {
                         };
                         Val::Int(got as i128)
                     }
+                    Op::Now(clock) => Val::Int(now(*clock)),
                     Op::ArgsSizes => {
                         let args = &self.process.args;
                         let bytes: usize = args.iter().map(|a| a.len() + 1).sum();

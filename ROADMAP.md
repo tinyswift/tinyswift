@@ -452,6 +452,13 @@ Status: ✅ done · 🚧 in progress · ⏳ planned
     `fileExists(atPath:)` and `removeItem(atPath:)` (tinyIR `file.*`
     intrinsics; stdio in C and native code; WASI `path_open` relative to
     the first preopen). Components and directories are next.
+  * ✅ Time: `ContinuousClock` (`now`, `measure`, instants and their
+    differences), `Duration` (`.seconds`/`.milliseconds`/..., arithmetic,
+    comparison, Swift's printing) and Foundation's `Date` (tinyIR `now`
+    intrinsic; `clock_gettime`, WASI `clock_time_get`, `wasi:clocks` in
+    components). Implicit members now name static members of any type
+    (`.zero`, `.seconds(1)`), and operators can take operands of different
+    types.
 * Embedded HAL examples for RP2040, ESP32-C6 and STM32 boards.
 * Differential testing against `swiftc`.
 * ✅ Continuous fuzzing of the front end: `tests/fuzz.rs` mutates every test

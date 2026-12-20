@@ -423,6 +423,25 @@ Under WASI, paths are relative to the first preopened directory
 (`wasmtime run --dir . prog.wasm`); WASI 0.2 components cannot use files
 yet. Programs that `tinyswift mcp` runs for an AI agent cannot touch files.
 
+### Time
+
+`ContinuousClock` and `Duration` measure time on every backend, components
+included (`wasi:clocks`); with `import Foundation`, `Date` reads the wall
+clock and prints as Swift does.
+
+```swift
+let clock = ContinuousClock()
+let elapsed = clock.measure {
+    work()
+}
+if elapsed > .milliseconds(100) {
+    print("slow: \(elapsed)")  // slow: 0.1234 seconds
+}
+```
+
+`ContinuousClock.Instant` is not spelled out as a type yet (tinyswift has no
+nested types): write `let start = clock.now` and let it be inferred.
+
 These are the first parts of the standard library, written in Swift
 (`src/sema/stdlib.rs`); a program's own declaration of the same name takes
 precedence.
