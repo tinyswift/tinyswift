@@ -13,7 +13,7 @@ tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 dir=examples/embedded
 
-cflags="-Os -w -std=c11 -ffunction-sections -fdata-sections"
+cflags="-Os -Wno-all -Werror=implicit-function-declaration -std=c11 -ffunction-sections -fdata-sections"
 $bin emit-c --no-alloc $dir/qemu-mps2/main.swift -o "$tmp/mps2.c"
 arm-none-eabi-gcc -mcpu=cortex-m3 -mthumb $cflags --specs=nano.specs \
     -nostartfiles -Wl,--gc-sections -T $dir/qemu-mps2/link.ld \
