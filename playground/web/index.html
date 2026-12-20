@@ -1,0 +1,113 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>tinyswift playground</title>
+<style>
+  :root {
+    --bg: #fafaf9; --panel: #ffffff; --text: #1c1917; --muted: #78716c;
+    --border: #e7e5e4; --accent: #ea580c; --error: #b91c1c;
+    --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root { --bg: #0c0a09; --panel: #1c1917; --text: #f5f5f4; --muted: #a8a29e; --border: #292524; --error: #f87171; }
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; font: 15px/1.5 system-ui, sans-serif; background: var(--bg); color: var(--text);
+         display: flex; flex-direction: column; height: 100vh; }
+  header { display: flex; align-items: center; gap: 12px; padding: 10px 16px; border-bottom: 1px solid var(--border); flex-wrap: wrap; }
+  header h1 { font-size: 16px; margin: 0; font-weight: 600; }
+  header h1 span { color: var(--accent); }
+  header .grow { flex: 1; }
+  select, button { font: inherit; padding: 5px 10px; border-radius: 6px; border: 1px solid var(--border);
+                   background: var(--panel); color: var(--text); }
+  button.run { background: var(--accent); border-color: var(--accent); color: #fff; font-weight: 600; cursor: pointer; }
+  button.run:disabled { opacity: .5; cursor: default; }
+  main { flex: 1; display: grid; grid-template-columns: 1fr 1fr; min-height: 0; }
+  @media (max-width: 800px) { main { grid-template-columns: 1fr; grid-template-rows: 1fr 1fr; } }
+  textarea, pre { margin: 0; padding: 14px 16px; font: 14px/1.55 var(--mono); border: 0; background: var(--panel);
+                  color: var(--text); overflow: auto; tab-size: 4; }
+  textarea { resize: none; outline: none; border-right: 1px solid var(--border); }
+  .out { display: flex; flex-direction: column; min-height: 0; }
+  .status { padding: 6px 16px; font-size: 13px; color: var(--muted); border-bottom: 1px solid var(--border); }
+  pre { flex: 1; white-space: pre-wrap; }
+  pre .err { color: var(--error); }
+  a { color: var(--accent); }
+</style>
+</head>
+<body>
+<header>
+  <h1><span>tiny</span>swift playground</h1>
+  <select id="examples" aria-label="Examples"></select>
+  <div class="grow"></div>
+  <span class="status-small" id="hint">⌘/Ctrl + Enter runs</span>
+  <button class="run" id="run" disabled>Run</button>
+</header>
+<main>
+  <textarea id="source" spellcheck="false" aria-label="Swift source"></textarea>
+  <div class="out">
+    <div class="status" id="status">Loading the compiler…</div>
+    <pre id="output" aria-live="polite"></pre>
+  </div>
+</main>
+<script type="module">
+import { Compiler, run } from "./tinyswift.js";
+
+const $ = (id) => document.getElementById(id);
+const source = $("source"), output = $("output"), status = $("status"), button = $("run"), picker = $("examples");
+
+const examples = await (await fetch("examples.json")).json();
+for (const name of Object.keys(examples)) picker.add(new Option(name, name));
+const saved = localStorage.getItem("tinyswift.source");
+source.value = saved ?? examples[Object.keys(examples)[0]];
+picker.onchange = () => { source.value = examples[picker.value]; runNow(); };
+source.oninput = () => localStorage.setItem("tinyswift.source", source.value);
+
+const t0 = performance.now();
+const compiler = await Compiler.load(await (await fetch("tinyswift.wasm")).arrayBuffer());
+status.textContent = `Compiler ready (${Math.round(performance.now() - t0)} ms). Everything runs in your browser.`;
+button.disabled = false;
+
+function append(text, cls) {
+    const span = document.createElement("span");
+    if (cls) span.className = cls;
+    span.textContent = text;
+    output.append(span);
+}
+
+async function runNow() {
+    button.disabled = true;
+    output.textContent = "";
+    status.textContent = "Compiling…";
+    await new Promise((r) => setTimeout(r));
+    const t = performance.now();
+    const result = compiler.compile(source.value, "main.swift");
+    const compileMs = Math.round(performance.now() - t);
+    if (!result.ok) {
+        append(result.error, "err");
+        status.textContent = `Compile error (${compileMs} ms)`;
+        button.disabled = false;
+        return;
+    }
+    const r = performance.now();
+    const code = await run(result.wasm, (fd, text) => append(text, fd === 2 ? "err" : ""));
+    const runMs = Math.round(performance.now() - r);
+    const kb = (result.wasm.length / 1024).toFixed(1);
+    status.textContent = `Compiled to ${kb} KB of WebAssembly in ${compileMs} ms · ran in ${runMs} ms` +
+        (code ? ` · exit status ${code}` : "");
+    button.disabled = false;
+}
+
+button.onclick = runNow;
+source.onkeydown = (e) => {
+    if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) { e.preventDefault(); runNow(); }
+    if (e.key === "Tab") {
+        e.preventDefault();
+        source.setRangeText("    ", source.selectionStart, source.selectionEnd, "end");
+    }
+};
+runNow();
+</script>
+</body>
+</html>
