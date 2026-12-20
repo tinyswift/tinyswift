@@ -21,6 +21,8 @@ OPTIONS:
     -O0 / -O2             Optimization level for the C compiler (default -O2)
     --no-alloc            Reject anything that allocates on the heap (for
                           firmware, kernels and other heapless targets)
+    --component           With emit-wasm: emit a WASI 0.2 component (exports
+                          wasi:cli/run) instead of a WASI preview 1 module
 
 ENVIRONMENT:
     CC                   C compiler to use (default: cc)
@@ -34,6 +36,7 @@ struct Opts {
     json: bool,
     opt: String,
     no_alloc: bool,
+    component: bool,
     run_args: Vec<String>,
 }
 
@@ -54,6 +57,7 @@ fn parse_args() -> Result<Opts, String> {
     let mut json = false;
     let mut opt = "-O2".to_string();
     let mut no_alloc = false;
+    let mut component = false;
     let mut run_args = Vec::new();
     while let Some(a) = args.next() {
         match a.as_str() {
@@ -62,6 +66,7 @@ fn parse_args() -> Result<Opts, String> {
             "--diagnostics=text" => json = false,
             "-O0" | "-O1" | "-O2" | "-O3" | "-Os" => opt = a,
             "--no-alloc" => no_alloc = true,
+            "--component" => component = true,
             "--" => {
                 run_args.extend(args.by_ref());
             }
@@ -71,7 +76,7 @@ fn parse_args() -> Result<Opts, String> {
         }
     }
     let input = input.ok_or_else(|| format!("error: no input file\n\n{USAGE}"))?;
-    Ok(Opts { cmd, input, output, json, opt, no_alloc, run_args })
+    Ok(Opts { cmd, input, output, json, opt, no_alloc, component, run_args })
 }
 
 fn main() -> ExitCode {
@@ -184,7 +189,8 @@ fn ir_command(opts: &Opts, file: &SourceFile, checked: &tinyswift::sema::Checked
     }
     ir::rt::link(&mut m);
     if opts.cmd == "emit-wasm" {
-        let bytes = match tinyswift::wasm::compile(&m) {
+        let compile = if opts.component { tinyswift::wasm::compile_component } else { tinyswift::wasm::compile };
+        let bytes = match compile(&m) {
             Ok(b) => b,
             Err(what) => {
                 eprintln!("{}: error: the WebAssembly backend does not support {what} yet", file.name);

@@ -64,11 +64,13 @@ pub mod op {
     pub const CALL: u8 = 0x10;
     pub const CALL_INDIRECT: u8 = 0x11;
     pub const DROP: u8 = 0x1a;
+    pub const SELECT: u8 = 0x1b;
     pub const LOCAL_GET: u8 = 0x20;
     pub const LOCAL_SET: u8 = 0x21;
     pub const LOCAL_TEE: u8 = 0x22;
     pub const GLOBAL_GET: u8 = 0x23;
     pub const GLOBAL_SET: u8 = 0x24;
+    pub const I32_LOAD: u8 = 0x28;
     pub const I64_LOAD: u8 = 0x29;
     pub const F32_LOAD: u8 = 0x2a;
     pub const F64_LOAD: u8 = 0x2b;
@@ -96,6 +98,7 @@ pub mod op {
     pub const I32_EQZ: u8 = 0x45;
     pub const I32_EQ: u8 = 0x46;
     pub const I32_NE: u8 = 0x47;
+    pub const I32_LT_U: u8 = 0x49;
     pub const I32_GE_U: u8 = 0x4f;
     pub const I64_EQZ: u8 = 0x50;
     pub const I64_EQ: u8 = 0x51;
@@ -313,6 +316,9 @@ pub struct Module {
     pub globals: Vec<ValType>,
     /// Minimum memory size in 64 KiB pages.
     pub pages: u32,
+    /// Import the memory as `env.memory` instead of defining it (inside a
+    /// component, where the memory is shared with the WASI adapter).
+    pub import_memory: bool,
     pub data: Vec<(u32, Vec<u8>)>,
     /// Exported functions (by index, counting imports first).
     pub exports: Vec<(String, u32)>,
@@ -360,12 +366,19 @@ impl Module {
         section(&mut out, 1, s);
 
         let mut s = Vec::new();
-        vec_of(self.imports.len(), &mut s);
+        vec_of(self.imports.len() + self.import_memory as usize, &mut s);
         for (i, imp) in self.imports.iter().enumerate() {
             name(&mut s, &imp.module);
             name(&mut s, &imp.name);
             s.push(0x00);
             uleb(&mut s, import_types[i] as u64);
+        }
+        if self.import_memory {
+            name(&mut s, "env");
+            name(&mut s, "memory");
+            s.push(0x02);
+            s.push(0x00);
+            uleb(&mut s, self.pages as u64);
         }
         section(&mut out, 2, s);
 
@@ -385,11 +398,13 @@ impl Module {
             section(&mut out, 4, s);
         }
 
-        let mut s = Vec::new();
-        vec_of(1, &mut s);
-        s.push(0x00);
-        uleb(&mut s, self.pages as u64);
-        section(&mut out, 5, s);
+        if !self.import_memory {
+            let mut s = Vec::new();
+            vec_of(1, &mut s);
+            s.push(0x00);
+            uleb(&mut s, self.pages as u64);
+            section(&mut out, 5, s);
+        }
 
         let mut s = Vec::new();
         vec_of(self.globals.len(), &mut s);

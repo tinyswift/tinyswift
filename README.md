@@ -69,6 +69,15 @@ tinyswift emit-wasm robots.swift -o robots.wasm
 wasmtime robots.wasm
 ```
 
+With `--component` it emits a WASI 0.2 component instead: the same code
+plus a tiny built-in adapter, exporting `wasi:cli/run`, so it runs under
+`wasmtime run`, jco and other component hosts. Hello world is 2.1 KB.
+
+```
+tinyswift emit-wasm --component robots.swift -o robots.wasm
+wasmtime run robots.wasm
+```
+
 ## Browser playground
 
 `playground/` builds the compiler itself to WebAssembly and runs programs in

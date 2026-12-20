@@ -13,7 +13,8 @@
 //!   must match the C backend's (built with `TS_DEBUG_ARC`).
 //! * Every run test the WebAssembly backend supports is compiled to Wasm
 //!   and run with Node.js's WASI support (skipped when `node` is missing,
-//!   unless `TINYSWIFT_REQUIRE_NODE` is set, as in CI).
+//!   unless `TINYSWIFT_REQUIRE_NODE` is set, as in CI), and again as a
+//!   WASI 0.2 component under wasmtime.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -161,7 +162,34 @@ fn wasm_tests() {
         return;
     }
     let runner = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/support/wasi_run.mjs");
-    let dir = std::env::temp_dir().join(format!("tinyswift-wasm-{}", std::process::id()));
+    wasm_suite("wasm", &[], Some(134), |wasm| {
+        Command::new("node").arg("--no-warnings").arg(&runner).arg(wasm).output().unwrap()
+    });
+}
+
+/// WASI 0.2 components (`emit-wasm --component`), run with wasmtime
+/// (skipped when it is missing, unless `TINYSWIFT_REQUIRE_WASMTIME` is set,
+/// as in CI). `wasi:cli/exit` only reports failure, so a trap exits with 1.
+#[test]
+fn component_tests() {
+    let ok = Command::new("wasmtime").arg("--version").output().is_ok_and(|o| o.status.success());
+    if !ok {
+        assert!(
+            std::env::var_os("TINYSWIFT_REQUIRE_WASMTIME").is_none(),
+            "wasmtime is required for the component tests"
+        );
+        eprintln!("skipping component tests: wasmtime not found");
+        return;
+    }
+    wasm_suite("component", &["--component"], Some(1), |wasm| {
+        Command::new("wasmtime").arg("run").arg(wasm).output().unwrap()
+    });
+}
+
+/// Compiles every run test with `emit-wasm <flags>` and runs it with `run`;
+/// a trap must exit with `trap_status`.
+fn wasm_suite(tag: &str, extra: &[&str], trap_status: Option<i32>, run: impl Fn(&Path) -> std::process::Output) {
+    let dir = std::env::temp_dir().join(format!("tinyswift-{tag}-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let mut failures = Vec::new();
     for file in swift_files("tests/run") {
@@ -171,17 +199,17 @@ fn wasm_tests() {
         }
         let name = file.file_name().unwrap().to_string_lossy().to_string();
         let wasm = dir.join(&name).with_extension("wasm");
-        let out = Command::new(bin()).arg("emit-wasm").arg(&file).arg("-o").arg(&wasm).output().unwrap();
+        let out = Command::new(bin()).arg("emit-wasm").args(extra).arg(&file).arg("-o").arg(&wasm).output().unwrap();
         if !out.status.success() {
             failures.push(format!("{name}: emit-wasm failed:\n{}", String::from_utf8_lossy(&out.stderr)));
             continue;
         }
         let expected = std::fs::read_to_string(file.with_extension("out")).unwrap_or_default();
-        let out = Command::new("node").arg("--no-warnings").arg(&runner).arg(&wasm).output().unwrap();
+        let out = run(&wasm);
         let stdout = String::from_utf8_lossy(&out.stdout);
         let stderr = String::from_utf8_lossy(&out.stderr);
         match directive(&src, "// expect-trap:") {
-            Some(msg) if out.status.code() != Some(134) || !stderr.contains(msg) => {
+            Some(msg) if out.status.code() != trap_status || !stderr.contains(msg) => {
                 failures.push(format!("{name}: expected trap '{msg}', got status {:?}, stderr:\n{stderr}", out.status));
             }
             None if !out.status.success() => {
