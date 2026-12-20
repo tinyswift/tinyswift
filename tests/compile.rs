@@ -465,7 +465,11 @@ fn c_interop() {
          uint8_t clamp8(int32_t x) { return x < 0 ? 0 : x > 255 ? 255 : (uint8_t)x; }\n\
          bool is_even(int16_t x) { return x % 2 == 0; }\n\
          double scale(double x, float f) { return x * f; }\n\
-         void hello(int32_t n) { printf(\"hello from C %d\\n\", n); }\n",
+         void hello(int32_t n) { printf(\"hello from C %d\\n\", n); }\n\
+         void fill(int32_t *p, int64_t n, int32_t v) { for (int64_t i = 0; i < n; i++) p[i] = v + (int32_t)i; }\n\
+         int64_t sum(const int32_t *p, int64_t n) { int64_t s = 0; for (int64_t i = 0; i < n; i++) s += p[i]; return s; }\n\
+         static double table[3] = { 0.5, 1.5, 2.5 };\n\
+         double *get_table(void) { return table; }\n",
     )
     .unwrap();
     std::fs::write(
@@ -476,13 +480,24 @@ fn c_interop() {
          @_extern(c) func scale(_ x: Double, _ f: Float) -> Double\n\
          @_extern(c) func hello(_ n: Int32)\n\
          @_extern(c) func pow(_ x: Double, _ y: Double) -> Double\n\
+         @_extern(c) func fill(_ p: UnsafeMutablePointer<Int32>, _ n: Int, _ v: Int32)\n\
+         @_extern(c) func sum(_ p: UnsafePointer<Int32>, _ n: Int) -> Int\n\
+         @_extern(c, \"get_table\") func getTable() -> UnsafeMutablePointer<Double>\n\
          print(\"before\")\n\
          hello(7)\n\
          print(dot3(1, 2, 3), clamp8(-5), clamp8(300), clamp8(42))\n\
-         print(isEven(4), isEven(-3), scale(1.5, 2), pow(2, 0.5))\n",
+         print(isEven(4), isEven(-3), scale(1.5, 2), pow(2, 0.5))\n\
+         let buf = UnsafeMutablePointer<Int32>.allocate(capacity: 5)\n\
+         fill(buf, 5, 10)\n\
+         buf[4] = 100\n\
+         print(buf[0], buf[3], sum(UnsafePointer(buf), 5))\n\
+         buf.deallocate()\n\
+         let t = getTable()\n\
+         t[1] = t[0] + t[2]\n\
+         print(t.pointee, t[1], (t + 2).pointee)\n",
     )
     .unwrap();
-    let want = "before\nhello from C 7\n321 0 255 42\ntrue false 3.0 1.4142135623730951\n";
+    let want = "before\nhello from C 7\n321 0 255 42\ntrue false 3.0 1.4142135623730951\n10 13 146\n0.5 3.0 2.5\n";
     for backend in ["--backend=c", "--backend=cranelift"] {
         if cfg!(not(feature = "cranelift")) && backend.ends_with("cranelift") {
             continue;

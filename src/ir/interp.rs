@@ -354,6 +354,7 @@ impl Interp<'_> {
 
     fn call(&mut self, name: &str, args: Vec<Val>) -> Result<Vec<Val>, Trap> {
         if let Some(c) = name.strip_prefix("c:") {
+            let c = c.split('#').next().unwrap_or(c);
             return c_call(c, &args)
                 .map(|v| vec![v])
                 .ok_or_else(|| Trap(format!("Fatal error: the tinyIR interpreter cannot call the C function '{c}'")));

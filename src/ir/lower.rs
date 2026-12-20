@@ -123,6 +123,8 @@ impl<'a> Ctx<'a> {
             Type::Func(_) => out.extend([Type::Int, Type::Object]),
             // The box and the concrete type's id.
             Type::Existential(_) => out.extend([Type::Object, Type::Int]),
+            // An address in linear memory.
+            Type::Pointer(_) => out.push(Type::Int),
             Type::Void => {}
             Type::Tuple(_) => {
                 for (_, e) in t.tuple_elems().unwrap() {
@@ -520,6 +522,25 @@ const RETAIN: &str = "$retain";
 const RELEASE: &str = "$release";
 /// The runtime library's allocator (see `rt`).
 const ALLOC: &str = "rt:_tsAlloc";
+
+/// The size in bytes of a pointer type's pointee.
+fn pointee_size(pt: Type) -> u32 {
+    let (t, _) = pt.pointer_info().expect("pointer type");
+    match t {
+        Type::Bool => 1,
+        Type::Float => 4,
+        Type::Double => 8,
+        _ => t.int_info().map_or(8, |(bits, _)| bits / 8),
+    }
+}
+
+/// The receiver type of a method call.
+fn e_recv_ty(callee: &Callee) -> Type {
+    match callee {
+        Callee::Method(r, ..) => r.ty,
+        _ => unreachable!(),
+    }
+}
 const FREE: &str = "rt:_tsFree";
 
 /// The function that destroys objects of this kind (a class id, or an
@@ -1104,6 +1125,7 @@ impl<'a> FnBuilder<'a> {
             ExprKind::Name(n) => self.var_type(n).is_some(),
             ExprKind::SelfRef => true,
             ExprKind::Paren(x) | ExprKind::InOut(x) | ExprKind::TupleField(x, _) => self.is_place(x),
+            ExprKind::Member(base, _, _) | ExprKind::Subscript(base, _) if base.ty.pointer_info().is_some() => true,
             ExprKind::Member(base, _, _) => match base.ty {
                 Type::Class(_) => true,
                 Type::Struct(_) => self.is_place(base),
@@ -1121,6 +1143,16 @@ impl<'a> FnBuilder<'a> {
             ExprKind::Name(n) if self.var_type(n).is_some() => Ok(Place { root: Root::Var(n.clone()), offset: 0, tys }),
             ExprKind::SelfRef => Ok(Place { root: Root::Var("self".into()), offset: 0, tys }),
             ExprKind::Paren(x) | ExprKind::InOut(x) => self.place(x),
+            ExprKind::Member(base, _, _) if base.ty.pointer_info().is_some() => {
+                let addr = self.one(base)?;
+                Ok(Place { root: Root::Mem { addr, header: 0, keep: None }, offset: 0, tys })
+            }
+            ExprKind::Subscript(base, index) if base.ty.pointer_info().is_some() => {
+                let p = self.one(base)?;
+                let i = self.one(index)?;
+                let addr = self.pointer_offset(base.ty, p, i, BinOp::WAdd);
+                Ok(Place { root: Root::Mem { addr, header: 0, keep: None }, offset: 0, tys })
+            }
             ExprKind::Member(base, name, _) if matches!(base.ty, Type::Struct(_) | Type::Class(_)) => {
                 let (Type::Struct(id) | Type::Class(id)) = base.ty else { unreachable!() };
                 let (idx, _) = self.cx.info(id).field(name).expect("checked field");
@@ -2126,6 +2158,89 @@ impl<'a> FnBuilder<'a> {
     // ---- expressions ----------------------------------------------------
 
     /// A scalar expression's value.
+    /// `p ± i` elements, wrapping.
+    fn pointer_offset(&mut self, pt: Type, p: Value, i: Value, op: BinOp) -> Value {
+        let size = pointee_size(pt);
+        let n = self.int(size as i128);
+        let bytes = self.emit(Type::Int, Op::Binary(BinOp::WMul, i, n));
+        self.emit(Type::Int, Op::Binary(op, p, bytes))
+    }
+
+    /// Pointer operations. A block from `allocate` starts with its size,
+    /// 8 bytes before the address, for `deallocate`.
+    fn pointer_call(&mut self, e: &'a Expr, name: &str, callee: &'a Callee, args: &'a [Arg]) -> Result<Vec<Value>> {
+        let recv = match callee {
+            Callee::Method(r, ..) if !matches!(r.kind, ExprKind::TypeExpr(_)) => Some(self.one(r)?),
+            _ => None,
+        };
+        let mut vals = Vec::new();
+        for a in args {
+            vals.push(self.one(&a.value)?);
+        }
+        Ok(match (name, recv) {
+            ("Ptr.allocate", _) => {
+                let n = vals[0];
+                let zero = self.int(0);
+                let ok = self.emit(Type::Bool, Op::Binary(BinOp::Ge, n, zero));
+                self.emit_void(Op::Check(
+                    ok,
+                    "Fatal error: UnsafeMutablePointer.allocate with negative capacity".into(),
+                ));
+                let size = self.int(pointee_size(e.ty) as i128);
+                let bytes = self.emit(Type::Int, Op::Binary(BinOp::Mul, n, size));
+                let eight = self.int(8);
+                let total = self.emit(Type::Int, Op::Binary(BinOp::Add, bytes, eight));
+                let base = self.emit_call(ALLOC, vec![total], &[Type::Int])[0];
+                self.emit_void(Op::Store(base, total, 0));
+                vec![self.emit(Type::Int, Op::Binary(BinOp::WAdd, base, eight))]
+            }
+            ("Ptr.cast", _) => vec![vals[0]],
+            ("Ptr.deallocate", Some(p)) => {
+                let eight = self.int(8);
+                let base = self.emit(Type::Int, Op::Binary(BinOp::WSub, p, eight));
+                let total = self.emit(Type::Int, Op::Load(base, 0));
+                self.emit_call("rt:_tsFree", vec![base, total], &[]);
+                vec![]
+            }
+            ("Ptr.advanced", Some(p)) => vec![self.pointer_offset(e_recv_ty(callee), p, vals[0], BinOp::WAdd)],
+            ("Ptr.initializeTo", Some(p)) => {
+                self.emit_void(Op::Store(p, vals[0], 0));
+                vec![]
+            }
+            ("Ptr.initialize", Some(p)) => {
+                // for i in 0..<count { p[i] = value }
+                let (v, n) = (vals[0], vals[1]);
+                let zero = self.int(0);
+                let ok = self.emit(Type::Bool, Op::Binary(BinOp::Ge, n, zero));
+                self.emit_void(Op::Check(
+                    ok,
+                    "Fatal error: UnsafeMutablePointer.initialize(repeating:count:): negative count".into(),
+                ));
+                self.hidden += 1;
+                let iv = format!("$pi{}", self.hidden);
+                self.declare_ty(&iv, Type::Int);
+                self.write_var(&iv, vec![zero]);
+                let (head, body, exit) = (self.new_block(), self.new_block(), self.new_block());
+                self.jump(head);
+                self.switch_to(head);
+                let i = self.read_var(&iv)[0];
+                let more = self.emit(Type::Bool, Op::Binary(BinOp::Lt, i, n));
+                self.branch(more, body, exit);
+                self.enter(body);
+                let at = self.pointer_offset(e_recv_ty(callee), p, i, BinOp::WAdd);
+                self.emit_void(Op::Store(at, v, 0));
+                let one = self.int(1);
+                let next = self.emit(Type::Int, Op::Binary(BinOp::WAdd, i, one));
+                self.write_var(&iv, vec![next]);
+                self.jump(head);
+                self.seal(head);
+                self.enter(exit);
+                vec![]
+            }
+            _ => unreachable!("pointer operation {name}"),
+        })
+    }
+
     fn one(&mut self, e: &'a Expr) -> Result<Value> {
         let v = self.expr(e)?;
         match v.as_slice() {
@@ -2314,6 +2429,19 @@ impl<'a> FnBuilder<'a> {
                 let zero = self.int(0);
                 vec![self.emit(Type::Bool, Op::Binary(BinOp::Eq, n, zero))]
             }
+            ExprKind::Binary(op, l, r) if l.ty.pointer_info().is_some() => {
+                let a = self.one(l)?;
+                let b = self.one(r)?;
+                match op {
+                    BinOp::Add => vec![self.pointer_offset(l.ty, a, b, BinOp::WAdd)],
+                    BinOp::Sub => vec![self.pointer_offset(l.ty, a, b, BinOp::WSub)],
+                    _ => vec![self.emit(Type::Bool, Op::Binary(*op, a, b))],
+                }
+            }
+            ExprKind::Member(base, _, _) | ExprKind::Subscript(base, _) if base.ty.pointer_info().is_some() => {
+                let p = self.place(e)?;
+                self.read_place(&p)
+            }
             ExprKind::Binary(op, l, r) => {
                 if !scalar(l.ty) || !scalar(r.ty) {
                     return Err(unsupported(e.span, &format!("operands of type '{}'", l.ty)));
@@ -2490,7 +2618,7 @@ impl<'a> FnBuilder<'a> {
 
     /// `a == b` for values of type `t`.
     fn equal(&mut self, t: Type, a: &[Value], b: &[Value], span: Span) -> Result<Value> {
-        if scalar(t) {
+        if scalar(t) || t.pointer_info().is_some() {
             return Ok(self.emit(Type::Bool, Op::Binary(BinOp::Eq, a[0], b[0])));
         }
         if let Type::Struct(id) | Type::Enum(id) | Type::Class(id) = t
@@ -2573,7 +2701,15 @@ impl<'a> FnBuilder<'a> {
     fn call_user(&mut self, sym: &str, call: CallArgs, span: Span) -> Result<Vec<Value>> {
         // A C function is called by its symbol name, as `c:name`.
         match &self.cx.checked.funcs[sym].extern_c {
-            Some(c) => self.call_user_as(sym, &format!("c:{c}"), call, span),
+            Some(c) => {
+                // `c:name#mask` marks pointer parameters and results ('p'),
+                // which native code translates to and from real addresses.
+                let sig = &self.cx.checked.funcs[sym];
+                let ptr = |t: &Type| if t.pointer_info().is_some() { 'p' } else { '.' };
+                let mask: String = sig.params.iter().chain(std::iter::once(&sig.ret)).map(ptr).collect();
+                let name = if mask.contains('p') { format!("c:{c}#{mask}") } else { format!("c:{c}") };
+                self.call_user_as(sym, &name, call, span)
+            }
             None => self.call_user_as(sym, sym, call, span),
         }
     }
@@ -2664,6 +2800,7 @@ impl<'a> FnBuilder<'a> {
             }
             CallTarget::Super(sym) => self.super_call(e, sym, callee, args),
             CallTarget::Witness(slot) => self.witness_call(e, *slot, callee, args),
+            CallTarget::Builtin(name) if name.starts_with("Ptr.") => self.pointer_call(e, name, callee, args),
             CallTarget::Builtin(name) if name.starts_with("Array.") => self.array_call(e, name, callee, args),
             CallTarget::Builtin(name) if name.starts_with("String.") => self.string_call(e, name, callee, args),
             CallTarget::Builtin(name) if name.starts_with("Dict.") => self.dict_call(e, name, callee, args),

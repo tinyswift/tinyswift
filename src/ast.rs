@@ -25,6 +25,8 @@ pub enum Composite {
     Func(Vec<Type>, Type),
     /// `any P & Q`: the protocols, sorted.
     Existential(Vec<String>),
+    /// `UnsafeMutablePointer<T>` (mutable) or `UnsafePointer<T>`.
+    Pointer(Type, bool),
 }
 
 fn intern(c: Composite) -> TyId {
@@ -94,6 +96,21 @@ impl Type {
         match self {
             Type::Existential(id) => COMPOSITES.with(|all| match &all.borrow()[id.0 as usize] {
                 Composite::Existential(ps) => Some(ps.clone()),
+                _ => unreachable!(),
+            }),
+            _ => None,
+        }
+    }
+
+    pub fn pointer(pointee: Type, mutable: bool) -> Type {
+        Type::Pointer(intern(Composite::Pointer(pointee, mutable)))
+    }
+
+    /// For a pointer type: the pointee type and whether it is mutable.
+    pub fn pointer_info(self) -> Option<(Type, bool)> {
+        match self {
+            Type::Pointer(id) => COMPOSITES.with(|all| match &all.borrow()[id.0 as usize] {
+                Composite::Pointer(t, m) => Some((*t, *m)),
                 _ => unreachable!(),
             }),
             _ => None,
@@ -197,6 +214,9 @@ pub enum Type {
     /// `any P`: a value of any type conforming to the protocols, stored as a
     /// counted box plus a witness table.
     Existential(TyId),
+    /// `UnsafeMutablePointer<T>` / `UnsafePointer<T>`: an address, not
+    /// counted. Only scalar pointees (integers, floating point, `Bool`).
+    Pointer(TyId),
     /// A counted reference to a heap object that has no Swift type, such as
     /// a closure's captured variables (only tinyIR uses it).
     Object,
@@ -293,6 +313,10 @@ impl fmt::Display for Type {
             }
             Type::Array(_) => return write!(f, "[{}]", self.array_elem().unwrap()),
             Type::Existential(_) => return write!(f, "any {}", self.existential_protos().unwrap().join(" & ")),
+            Type::Pointer(_) => {
+                let (t, m) = self.pointer_info().unwrap();
+                return write!(f, "Unsafe{}Pointer<{t}>", if m { "Mutable" } else { "" });
+            }
             Type::Func(_) => {
                 let (ps, r) = self.func_parts().unwrap();
                 let ps: Vec<String> = ps.iter().map(|p| p.to_string()).collect();
