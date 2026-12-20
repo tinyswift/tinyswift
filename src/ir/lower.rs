@@ -159,6 +159,38 @@ impl<'a> Ctx<'a> {
         true
     }
 
+    /// The C layout of a pointee (a C scalar or a struct of those): its
+    /// stride, alignment and the byte offset of each leaf.
+    fn c_layout(&self, t: Type) -> (u32, u32, Vec<u32>) {
+        match t {
+            Type::Struct(id) => {
+                let (mut size, mut align, mut offsets) = (0u32, 1u32, Vec::new());
+                for f in &self.info(id).fields {
+                    let (s, a, o) = self.c_layout(f.ty);
+                    size = size.next_multiple_of(a);
+                    offsets.extend(o.iter().map(|x| x + size));
+                    size += s;
+                    align = align.max(a);
+                }
+                (size.next_multiple_of(align).max(1), align, offsets)
+            }
+            _ => {
+                let n = match t {
+                    Type::Bool => 1,
+                    Type::Float => 4,
+                    Type::Double => 8,
+                    _ => t.int_info().map_or(8, |(bits, _)| bits / 8),
+                };
+                (n, n, vec![0])
+            }
+        }
+    }
+
+    /// The size in bytes of a pointer type's pointee.
+    fn pointee_size(&self, pt: Type) -> u32 {
+        self.c_layout(pt.pointer_info().expect("pointer type").0).0
+    }
+
     fn leaves_at(&self, t: Type, span: Span) -> Result<Vec<Type>> {
         self.leaves(t).ok_or_else(|| unsupported(span, &format!("values of type '{t}'")))
     }
@@ -523,17 +555,6 @@ const RELEASE: &str = "$release";
 /// The runtime library's allocator (see `rt`).
 const ALLOC: &str = "rt:_tsAlloc";
 
-/// The size in bytes of a pointer type's pointee.
-fn pointee_size(pt: Type) -> u32 {
-    let (t, _) = pt.pointer_info().expect("pointer type");
-    match t {
-        Type::Bool => 1,
-        Type::Float => 4,
-        Type::Double => 8,
-        _ => t.int_info().map_or(8, |(bits, _)| bits / 8),
-    }
-}
-
 /// The receiver type of a method call.
 fn e_recv_ty(callee: &Callee) -> Type {
     match callee {
@@ -671,18 +692,28 @@ struct Place {
 #[derive(Clone)]
 enum Root {
     Var(String),
-    /// Memory: leaf `i` is at `addr + header + 8 * i`. `keep` is an object
-    /// kept alive (+1) until `end_place`.
+    /// Memory: leaf `i` is at `addr + header + 8 * i`, or at
+    /// `addr + offsets[i]` for a pointee laid out as in C. `keep` is an
+    /// object kept alive (+1) until `end_place`.
     Mem {
         addr: Value,
         header: u32,
         keep: Option<Value>,
+        offsets: Option<std::rc::Rc<Vec<u32>>>,
     },
 }
 
 impl Root {
     fn obj(obj: Value) -> Root {
-        Root::Mem { addr: obj, header: CLASS_HEADER, keep: Some(obj) }
+        Root::Mem { addr: obj, header: CLASS_HEADER, keep: Some(obj), offsets: None }
+    }
+
+    /// The byte offset of leaf `i` from the address.
+    fn leaf_offset(header: u32, offsets: &Option<std::rc::Rc<Vec<u32>>>, i: usize) -> u32 {
+        match offsets {
+            Some(o) => o[i],
+            None => header + 8 * i as u32,
+        }
     }
 }
 
@@ -1145,13 +1176,13 @@ impl<'a> FnBuilder<'a> {
             ExprKind::Paren(x) | ExprKind::InOut(x) => self.place(x),
             ExprKind::Member(base, _, _) if base.ty.pointer_info().is_some() => {
                 let addr = self.one(base)?;
-                Ok(Place { root: Root::Mem { addr, header: 0, keep: None }, offset: 0, tys })
+                Ok(self.pointee_place(base.ty, addr, tys))
             }
             ExprKind::Subscript(base, index) if base.ty.pointer_info().is_some() => {
                 let p = self.one(base)?;
                 let i = self.one(index)?;
                 let addr = self.pointer_offset(base.ty, p, i, BinOp::WAdd);
-                Ok(Place { root: Root::Mem { addr, header: 0, keep: None }, offset: 0, tys })
+                Ok(self.pointee_place(base.ty, addr, tys))
             }
             ExprKind::Member(base, name, _) if matches!(base.ty, Type::Struct(_) | Type::Class(_)) => {
                 let (Type::Struct(id) | Type::Class(id)) = base.ty else { unreachable!() };
@@ -1177,6 +1208,21 @@ impl<'a> FnBuilder<'a> {
         }
     }
 
+    /// The leaf types of pointer type `pt`'s pointee.
+    fn leaf_types(&self, pt: Type) -> Vec<Type> {
+        self.cx.leaves(pt.pointer_info().expect("pointer type").0).expect("C pointee")
+    }
+
+    /// The pointee of pointer type `pt` at `addr`.
+    fn pointee_place(&self, pt: Type, addr: Value, tys: Vec<Type>) -> Place {
+        let (_, _, offsets) = self.cx.c_layout(pt.pointer_info().expect("pointer type").0);
+        Place {
+            root: Root::Mem { addr, header: 0, keep: None, offsets: Some(std::rc::Rc::new(offsets)) },
+            offset: 0,
+            tys,
+        }
+    }
+
     /// The leaves stored in a place, not retained.
     fn read_place(&mut self, p: &Place) -> Vec<Value> {
         match &p.root {
@@ -1184,12 +1230,12 @@ impl<'a> FnBuilder<'a> {
                 let all = self.read_var(var);
                 all[p.offset..p.offset + p.len()].to_vec()
             }
-            Root::Mem { addr, header, .. } => {
+            Root::Mem { addr, header, offsets, .. } => {
                 let (addr, header) = (*addr, *header);
                 p.tys
                     .iter()
                     .enumerate()
-                    .map(|(i, t)| self.emit(*t, Op::Load(addr, header + 8 * (p.offset + i) as u32)))
+                    .map(|(i, t)| self.emit(*t, Op::Load(addr, Root::leaf_offset(header, offsets, p.offset + i))))
                     .collect()
             }
         }
@@ -1210,10 +1256,10 @@ impl<'a> FnBuilder<'a> {
                 all.splice(p.offset..p.offset + p.len(), vals);
                 self.write_var(&var, all);
             }
-            Root::Mem { addr, header, .. } => {
+            Root::Mem { addr, header, offsets, .. } => {
                 let (addr, header) = (*addr, *header);
                 for (i, v) in vals.into_iter().enumerate() {
-                    self.emit_void(Op::Store(addr, v, header + 8 * (p.offset + i) as u32));
+                    self.emit_void(Op::Store(addr, v, Root::leaf_offset(header, offsets, p.offset + i)));
                 }
             }
         }
@@ -2160,7 +2206,7 @@ impl<'a> FnBuilder<'a> {
     /// A scalar expression's value.
     /// `p ± i` elements, wrapping.
     fn pointer_offset(&mut self, pt: Type, p: Value, i: Value, op: BinOp) -> Value {
-        let size = pointee_size(pt);
+        let size = self.cx.pointee_size(pt);
         let n = self.int(size as i128);
         let bytes = self.emit(Type::Int, Op::Binary(BinOp::WMul, i, n));
         self.emit(Type::Int, Op::Binary(op, p, bytes))
@@ -2175,18 +2221,19 @@ impl<'a> FnBuilder<'a> {
         };
         let mut vals = Vec::new();
         for a in args {
-            vals.push(self.one(&a.value)?);
+            vals.push(self.expr(&a.value)?);
         }
+        let first = vals.first().and_then(|v| v.first().copied());
         Ok(match (name, recv) {
             ("Ptr.allocate", _) => {
-                let n = vals[0];
+                let n = first.expect("count");
                 let zero = self.int(0);
                 let ok = self.emit(Type::Bool, Op::Binary(BinOp::Ge, n, zero));
                 self.emit_void(Op::Check(
                     ok,
                     "Fatal error: UnsafeMutablePointer.allocate with negative capacity".into(),
                 ));
-                let size = self.int(pointee_size(e.ty) as i128);
+                let size = self.int(self.cx.pointee_size(e.ty) as i128);
                 let bytes = self.emit(Type::Int, Op::Binary(BinOp::Mul, n, size));
                 let eight = self.int(8);
                 let total = self.emit(Type::Int, Op::Binary(BinOp::Add, bytes, eight));
@@ -2194,7 +2241,7 @@ impl<'a> FnBuilder<'a> {
                 self.emit_void(Op::Store(base, total, 0));
                 vec![self.emit(Type::Int, Op::Binary(BinOp::WAdd, base, eight))]
             }
-            ("Ptr.cast", _) => vec![vals[0]],
+            ("Ptr.cast", _) => vals[0].clone(),
             ("Ptr.deallocate", Some(p)) => {
                 let eight = self.int(8);
                 let base = self.emit(Type::Int, Op::Binary(BinOp::WSub, p, eight));
@@ -2202,14 +2249,17 @@ impl<'a> FnBuilder<'a> {
                 self.emit_call("rt:_tsFree", vec![base, total], &[]);
                 vec![]
             }
-            ("Ptr.advanced", Some(p)) => vec![self.pointer_offset(e_recv_ty(callee), p, vals[0], BinOp::WAdd)],
+            ("Ptr.advanced", Some(p)) => {
+                vec![self.pointer_offset(e_recv_ty(callee), p, first.expect("offset"), BinOp::WAdd)]
+            }
             ("Ptr.initializeTo", Some(p)) => {
-                self.emit_void(Op::Store(p, vals[0], 0));
+                let place = self.pointee_place(e_recv_ty(callee), p, self.leaf_types(e_recv_ty(callee)));
+                self.write_place(&place, vals[0].clone());
                 vec![]
             }
             ("Ptr.initialize", Some(p)) => {
                 // for i in 0..<count { p[i] = value }
-                let (v, n) = (vals[0], vals[1]);
+                let (v, n) = (vals[0].clone(), vals[1][0]);
                 let zero = self.int(0);
                 let ok = self.emit(Type::Bool, Op::Binary(BinOp::Ge, n, zero));
                 self.emit_void(Op::Check(
@@ -2228,7 +2278,8 @@ impl<'a> FnBuilder<'a> {
                 self.branch(more, body, exit);
                 self.enter(body);
                 let at = self.pointer_offset(e_recv_ty(callee), p, i, BinOp::WAdd);
-                self.emit_void(Op::Store(at, v, 0));
+                let place = self.pointee_place(e_recv_ty(callee), at, self.leaf_types(e_recv_ty(callee)));
+                self.write_place(&place, v.clone());
                 let one = self.int(1);
                 let next = self.emit(Type::Int, Op::Binary(BinOp::WAdd, i, one));
                 self.write_var(&iv, vec![next]);

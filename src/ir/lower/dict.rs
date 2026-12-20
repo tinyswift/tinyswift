@@ -563,7 +563,11 @@ impl<'a> FnBuilder<'a> {
             Root::Mem { keep, .. } => keep,
             Root::Var(_) => None,
         };
-        Ok(Place { root: Root::Mem { addr, header: ENTRIES + 16 + 8 * nk as u32, keep }, offset: 0, tys })
+        Ok(Place {
+            root: Root::Mem { addr, header: ENTRIES + 16 + 8 * nk as u32, keep, offsets: None },
+            offset: 0,
+            tys,
+        })
     }
 
     /// `d[key] = value` (an optional: `nil` removes the entry).
