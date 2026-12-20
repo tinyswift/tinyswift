@@ -493,8 +493,13 @@ Status: ✅ done · 🚧 in progress · ⏳ planned
   program and example (deleting, duplicating, swapping tokens, cutting the
   program off) and requires the compiler never to panic; CI runs 500 mutants
   per file with a new seed each time.
-* Self-hosting study: rewriting the compiler in tinyswift once the language is
-  large enough.
+* 🚧 Self-hosting study (`selfhost/`): step 1 done. The lexer ported to
+  tinyswift lexes every test program exactly like the Rust lexer
+  (`tests/selfhost.rs`). The port found and fixed a bug with types that
+  contain themselves through arrays, and listed the language gaps to close
+  before the parser can move: byte access to strings (`utf8`), slices,
+  overloading by parameter type, `Int(_:radix:)` and `Unicode.Scalar`, and
+  `indirect` enums.
 
 ## How we keep it honest
 

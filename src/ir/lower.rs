@@ -94,6 +94,9 @@ struct Ctx<'a> {
     boxes: std::cell::RefCell<Vec<Type>>,
     /// The element types of the arrays the program sorts.
     sorted: std::cell::RefCell<Vec<Type>>,
+    /// The array types the program prints (each printed by a function of
+    /// its own, `$print_arr<index>`, so recursive types print), and where.
+    printed: std::cell::RefCell<Vec<(Type, Span)>>,
     /// ... and of those it sorts with a comparison function.
     sorted_by: std::cell::RefCell<Vec<Type>>,
     /// Static stored properties: globals initialized on first use.
@@ -286,6 +289,7 @@ pub fn lower(checked: &Checked, module: &str) -> Result<Module> {
         statics: HashSet::new(),
         uses_strings: Default::default(),
         sorted: Default::default(),
+        printed: Default::default(),
         sorted_by: Default::default(),
         closures: Default::default(),
         thunks: Default::default(),
@@ -366,6 +370,13 @@ pub fn lower(checked: &Checked, module: &str) -> Result<Module> {
     m.funcs.extend(closure::functions(&cx)?);
     m.funcs.extend(class::dispatchers(&cx)?);
     m.funcs.extend(existential::functions(&cx)?);
+    // Printing an array's elements may print other arrays.
+    let mut i = 0;
+    while i < cx.printed.borrow().len() {
+        let (t, span) = cx.printed.borrow()[i];
+        m.funcs.push(array::print_function(&cx, i, t, span)?);
+        i += 1;
+    }
     // Last: lowering registers the object kinds these functions cover.
     m.funcs.extend(arc_functions(&cx));
     Ok(m)

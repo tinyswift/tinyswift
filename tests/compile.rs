@@ -636,7 +636,7 @@ fn c_interop() {
 fn sources_are_formatted() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
     let mut files = Vec::new();
-    for dir in ["tests/run", "tests/errors", "tests/packages", "examples"] {
+    for dir in ["tests/run", "tests/errors", "tests/packages", "examples", "selfhost"] {
         tinyswift::package::collect_swift(&root.join(dir), &mut files).unwrap();
     }
     files.push(root.join("src/ir/runtime.swift"));

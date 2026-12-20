@@ -58,6 +58,8 @@ pub fn generate(checked: &Checked, module: &str) -> String {
         top_level: false,
         init_ret: String::new(),
         emitted: HashSet::new(),
+        ensuring: 0,
+        deferred: Vec::new(),
         module: module.to_string(),
         closure_decls: String::new(),
         closure_defs: String::new(),
@@ -771,6 +773,13 @@ struct Gen<'a> {
     init_ret: String,
     /// Types whose C definitions have been emitted.
     emitted: HashSet<Type>,
+    /// How deep `ensure_type` is, and the element types of collections it
+    /// met on the way, defined once the outermost type is (collections are
+    /// pointers, so recursive types through them, such as `enum Tok {
+    /// case str([Part]) }` and `enum Part { case interp([Tok]) }`, need no
+    /// order between them).
+    ensuring: u32,
+    deferred: Vec<Type>,
     module: String,
     /// Closure environments, boxes and prototypes; then closure bodies.
     /// Both go after the function prototypes.
@@ -3161,12 +3170,33 @@ impl<'a> Gen<'a> {
     fn ensure_type(&mut self, t: Type) {
         if let Some(et) = t.array_elem() {
             // Declared up front; only the element type must be defined.
-            return self.ensure_type(et);
+            return self.ensure_elem(et);
         }
         if let Some((k, v)) = t.dict_types() {
-            self.ensure_type(k);
-            return self.ensure_type(v);
+            self.ensure_elem(k);
+            return self.ensure_elem(v);
         }
+        self.ensuring += 1;
+        self.ensure_value_type(t);
+        self.ensuring -= 1;
+        if self.ensuring == 0 {
+            while let Some(d) = self.deferred.pop() {
+                self.ensure_type(d);
+            }
+        }
+    }
+
+    /// A collection's element type: defined now, or after the type being
+    /// defined.
+    fn ensure_elem(&mut self, t: Type) {
+        if self.ensuring == 0 {
+            self.ensure_type(t);
+        } else {
+            self.deferred.push(t);
+        }
+    }
+
+    fn ensure_value_type(&mut self, t: Type) {
         if !matches!(t, Type::Struct(_) | Type::Enum(_) | Type::Class(_) | Type::Optional(_) | Type::Tuple(_))
             || !self.emitted.insert(t)
         {
