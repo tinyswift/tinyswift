@@ -421,8 +421,11 @@ Status: ✅ done · 🚧 in progress · ⏳ planned
 * ✅ `tinyswift fmt` (and `fmt --check`): one formatting style, from
   tokens, keeping comments; every Swift file in the repository is a fixed
   point, checked by the tests.
-* Package manager: dependencies, lock file, reproducible builds, SBOM
-  output.
+* ✅ Dependencies: path and git (rev/tag/branch) library packages,
+  transitive, with cycle and conflict checks, pinned in `tinyswift.lock`;
+  `tinyswift update`. Access control modifiers are accepted.
+* Package manager, next: separate modules per dependency (namespaces and
+  enforced `public`), version requirements and a registry, SBOM output.
 * Language server (diagnostics, go-to-definition, completion, fix-its) and an
   MCP server exposing the same features to AI coding agents.
 

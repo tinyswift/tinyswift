@@ -13,6 +13,8 @@ USAGE:
     tinyswift test [files...]                  Run the @Test functions (of the
                                                package, Sources/ and Tests/)
     tinyswift check <file.swift>               Type-check only
+    tinyswift update                           Update the package's dependencies
+                                               (and tinyswift.lock)
     tinyswift fmt [--check] [files or dirs...] Format source files in place (all
                                                of the package without arguments;
                                                `-` formats stdin to stdout)
@@ -60,6 +62,9 @@ struct Opts {
     /// `test`: run the module's tests (`cmd` is then `run`).
     test: bool,
     inputs: Vec<PathBuf>,
+    /// The package's dependencies, which `import` may name (their sources
+    /// come first in `inputs`).
+    modules: Vec<String>,
     /// The Swift module name.
     module: String,
     /// The default output path, before any extension.
@@ -137,14 +142,14 @@ fn parse_args() -> Result<Opts, String> {
             _ => inputs.push(PathBuf::from(a)),
         }
     }
-    let (inputs, module, out_stem) = match inputs.as_slice() {
+    let (inputs, module, out_stem, modules) = match inputs.as_slice() {
         [] => package_inputs(Path::new("."), test)?,
         [d] if d.is_dir() => package_inputs(d, test)?,
         // `emit-wasm` and `emit-obj` write next to the file; `build` writes
         // the executable to the current directory.
-        [f] => (inputs.clone(), tinyswift::module_name(f), f.with_extension("")),
+        [f] => (inputs.clone(), tinyswift::module_name(f), f.with_extension(""), Vec::new()),
         // Like swiftc, a module of several files is named `main`.
-        _ => (inputs.clone(), "main".to_string(), PathBuf::from("main")),
+        _ => (inputs.clone(), "main".to_string(), PathBuf::from("main"), Vec::new()),
     };
     if cmd == "run" && target.is_some() {
         return Err("error: 'run' cannot run a cross-compiled program; use 'build'".into());
@@ -153,6 +158,7 @@ fn parse_args() -> Result<Opts, String> {
         cmd,
         test,
         inputs,
+        modules,
         module,
         out_stem,
         output,
@@ -168,8 +174,9 @@ fn parse_args() -> Result<Opts, String> {
     })
 }
 
-/// The sources, module name and output path of the package in `dir`.
-fn package_inputs(dir: &Path, with_tests: bool) -> Result<(Vec<PathBuf>, String, PathBuf), String> {
+/// The sources (the dependencies' first), module name, output path and
+/// dependency modules of the package in `dir`.
+fn package_inputs(dir: &Path, with_tests: bool) -> Result<(Vec<PathBuf>, String, PathBuf, Vec<String>), String> {
     if !dir.join(tinyswift::package::MANIFEST).exists() {
         return Err(format!(
             "error: no input files, and no {} in '{}'\n\n{USAGE}",
@@ -180,10 +187,39 @@ fn package_inputs(dir: &Path, with_tests: bool) -> Result<(Vec<PathBuf>, String,
     let pkg = tinyswift::package::Package::load(dir).map_err(|e| format!("error: {e}"))?;
     let build = pkg.build_dir();
     std::fs::create_dir_all(&build).map_err(|e| format!("error: cannot create '{}': {e}", build.display()))?;
+    let deps = pkg.resolve(false).map_err(|e| format!("error: {e}"))?;
     let module = pkg.module();
     let tests = if with_tests { pkg.tests.as_slice() } else { &[] };
-    let sources = pkg.sources.iter().chain(tests).map(|p| p.strip_prefix("./").unwrap_or(p).to_path_buf()).collect();
-    Ok((sources, module, build.join(&pkg.manifest.name)))
+    let tidy = |p: &PathBuf| p.strip_prefix("./").unwrap_or(p).to_path_buf();
+    let sources =
+        deps.iter().flat_map(|d| d.package.sources.iter()).chain(&pkg.sources).chain(tests).map(tidy).collect();
+    let modules = deps.iter().map(|d| d.module()).collect();
+    Ok((sources, module, build.join(&pkg.manifest.name), modules))
+}
+
+/// `tinyswift update`: resolves the dependencies again, ignoring the lock
+/// file, and records the new versions.
+fn update() -> ExitCode {
+    let pkg = match tinyswift::package::Package::load(Path::new(".")) {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("error: {e}");
+            return ExitCode::from(2);
+        }
+    };
+    match pkg.resolve(true) {
+        Ok(deps) => {
+            for d in deps {
+                let rev = d.rev.as_deref().map(|r| format!(" @ {}", &r[..r.len().min(12)])).unwrap_or_default();
+                println!("{} {}{rev}", d.name, d.source);
+            }
+            ExitCode::SUCCESS
+        }
+        Err(e) => {
+            eprintln!("error: {e}");
+            ExitCode::FAILURE
+        }
+    }
 }
 
 /// `tinyswift fmt [--check] [paths...]`.
@@ -253,6 +289,9 @@ fn main() -> ExitCode {
     if args.first().is_some_and(|a| a == "fmt") {
         return fmt(&args[1..]);
     }
+    if args.len() == 1 && args[0] == "update" {
+        return update();
+    }
     let opts = match parse_args() {
         Ok(o) => o,
         Err(msg) => {
@@ -271,7 +310,7 @@ fn main() -> ExitCode {
         }
     }
     let file = if opts.test {
-        match tinyswift::test_module(files) {
+        match tinyswift::test_module(files, &opts.modules) {
             Ok((f, _)) => f,
             Err(msg) => {
                 eprintln!("{msg}");
@@ -279,7 +318,9 @@ fn main() -> ExitCode {
             }
         }
     } else {
-        SourceFile::concat(files)
+        let mut file = SourceFile::concat(files);
+        file.modules = opts.modules.clone();
+        file
     };
 
     let checked = match tinyswift::check_module(&file)

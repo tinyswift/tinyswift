@@ -49,6 +49,9 @@ pub struct SourceFile {
     pub text: String,
     line_starts: Vec<usize>,
     parts: Vec<Part>,
+    /// The modules (package dependencies) whose sources are part of this
+    /// one, which `import` may name.
+    pub modules: Vec<String>,
 }
 
 #[derive(Clone)]
@@ -85,7 +88,7 @@ impl SourceFile {
             p.first_line = line_starts.binary_search(&p.start).unwrap_or_else(|l| l - 1);
         }
         let name = parts.first().map(|p| p.name.clone()).unwrap_or_default();
-        SourceFile { name, text, line_starts, parts }
+        SourceFile { name, text, line_starts, parts, modules: Vec::new() }
     }
 
     /// The number of files.
