@@ -2,7 +2,8 @@
 //! constants), removal of unreachable blocks, removal of block parameters
 //! that always receive the same value (the trivial phis that SSA
 //! construction leaves behind), dead code elimination, and removal of
-//! reference counting operations that cancel out (`arc_pairs`), and
+//! reference counting operations that cancel out (`arc_pairs`, within a
+//! block and across blocks), and
 //! inlining of small functions.
 
 use super::interp::{self, Val};
@@ -59,6 +60,7 @@ fn simplify(f: &mut Function) {
             changed |= remove_trivial_params(f);
             changed |= remove_dead(f);
             changed |= arc_pairs(f);
+            changed |= arc_pairs_across(f);
             changed |= merge_blocks(f);
             if !changed {
                 break;
@@ -350,6 +352,130 @@ fn retained_before(insts: &[Inst], i: usize, v: Value) -> bool {
     false
 }
 
+/// Whether `v` is a fresh object allocated earlier in `insts[..i]` whose
+/// reference has not been released or handed on since: its owner (the
+/// variable it was created for) still holds it at `i`.
+fn fresh_before(insts: &[Inst], i: usize, v: Value) -> bool {
+    for inst in insts[..i].iter().rev() {
+        if inst.result() == Some(v) {
+            return matches!(&inst.op, Op::Call(name, _) if name == "rt:_tsAlloc");
+        }
+        if arc_op(inst) == Some((false, v)) || consumes(inst, v) {
+            return false;
+        }
+    }
+    false
+}
+
+/// Whether something other than a `$retain` at `insts[i]` keeps `v` alive
+/// from there on, as long as nothing releases or takes over `v` itself:
+/// the caller (for a parameter), an earlier retain, or the owner of a
+/// fresh allocation.
+fn pinned(params: &HashSet<Value>, insts: &[Inst], i: usize, v: Value) -> bool {
+    params.contains(&v) || retained_before(insts, i, v) || fresh_before(insts, i, v)
+}
+
+/// Whether a jump or branch passes `v` on to a block parameter (an alias
+/// the analysis would lose track of).
+fn passes_on(t: &Terminator, v: Value) -> bool {
+    t.targets().iter().any(|t| t.args.contains(&v))
+}
+
+/// The cross-block form of [`arc_pairs`]: removes a `$retain` of `v` and
+/// the `$release`s of `v` that every path from it reaches first, when
+/// those blocks are entered only through the retain's block and nothing on
+/// the way can tell the difference (as in `arc_pairs`). This catches the
+/// retain and release around an `if` or a lazily created weak box.
+fn arc_pairs_across(f: &mut Function) -> bool {
+    const MAX_BLOCKS: usize = 64;
+    let params: HashSet<Value> = f.blocks[0].params.iter().map(|p| p.0).collect();
+    let mut preds: Vec<Vec<usize>> = vec![Vec::new(); f.blocks.len()];
+    for (b, blk) in f.blocks.iter().enumerate() {
+        for t in blk.term.targets() {
+            preds[t.block.0 as usize].push(b);
+        }
+    }
+    let mut changed = false;
+    for x in 0..f.blocks.len() {
+        let mut i = 0;
+        while i < f.blocks[x].insts.len() {
+            let insts = &f.blocks[x].insts;
+            let Some((true, v)) = arc_op(&insts[i]) else {
+                i += 1;
+                continue;
+            };
+            let pin = pinned(&params, insts, i, v);
+            let barrier = |inst: &Inst| {
+                arc_op(inst).is_some_and(|(_, w)| w == v)
+                    || touches_count(inst)
+                    || consumes(inst, v)
+                    || (may_release(inst) && !pin)
+            };
+            let found = (|| {
+                if insts[i + 1..].iter().any(barrier) || passes_on(&f.blocks[x].term, v) {
+                    return None;
+                }
+                // Blocks reached before a release, and the releases found.
+                let mut region: Vec<usize> = Vec::new();
+                let mut releases: Vec<(usize, usize)> = Vec::new();
+                let mut work: Vec<usize> = f.blocks[x].term.targets().iter().map(|t| t.block.0 as usize).collect();
+                while let Some(b) = work.pop() {
+                    if b == x {
+                        return None;
+                    }
+                    if region.contains(&b) || releases.iter().any(|r| r.0 == b) {
+                        continue;
+                    }
+                    if region.len() + releases.len() >= MAX_BLOCKS {
+                        return None;
+                    }
+                    let blk = &f.blocks[b];
+                    let stop = blk.insts.iter().position(|inst| arc_op(inst).is_some_and(|(_, w)| w == v));
+                    match stop {
+                        Some(j) if arc_op(&blk.insts[j]) == Some((false, v)) => {
+                            if blk.insts[..j].iter().any(barrier) {
+                                return None;
+                            }
+                            releases.push((b, j));
+                        }
+                        Some(_) => return None,
+                        None => {
+                            if blk.insts.iter().any(barrier) || passes_on(&blk.term, v) {
+                                return None;
+                            }
+                            // A path that returns keeps the reference.
+                            if matches!(blk.term, Terminator::Return(_)) {
+                                return None;
+                            }
+                            region.push(b);
+                            work.extend(blk.term.targets().iter().map(|t| t.block.0 as usize));
+                        }
+                    }
+                }
+                if matches!(f.blocks[x].term, Terminator::Return(_)) || releases.is_empty() {
+                    return None;
+                }
+                // Every block on the way is entered only from the retain's
+                // side, so each release runs once per retain.
+                let inside = |p: &usize| *p == x || region.contains(p);
+                let closed = region.iter().chain(releases.iter().map(|r| &r.0)).all(|b| preds[*b].iter().all(inside));
+                closed.then_some(releases)
+            })();
+            match found {
+                Some(releases) => {
+                    for (b, j) in releases {
+                        f.blocks[b].insts.remove(j);
+                    }
+                    f.blocks[x].insts.remove(i);
+                    changed = true;
+                }
+                None => i += 1,
+            }
+        }
+    }
+    changed
+}
+
 /// Removes a `$retain` of a value and a later `$release` of the same value
 /// in the same block when nothing between them can tell the difference:
 /// nothing reads a reference count or takes the value over, and nothing
@@ -369,7 +495,7 @@ fn arc_pairs(f: &mut Function) -> bool {
                 i += 1;
                 continue;
             };
-            let pinned = first && (params.contains(&v) || retained_before(&b.insts, i, v));
+            let pinned = first && pinned(&params, &b.insts, i, v);
             let mut found = None;
             for (j, inst) in b.insts.iter().enumerate().skip(i + 1) {
                 if let Some((kind, w)) = arc_op(inst)
