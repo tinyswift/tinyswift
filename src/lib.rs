@@ -5,6 +5,8 @@ pub mod codegen_c;
 pub mod diag;
 pub mod ir;
 pub mod lexer;
+#[cfg(feature = "cranelift")]
+pub mod native;
 pub mod noalloc;
 pub mod parser;
 pub mod sema;

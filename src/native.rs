@@ -1,0 +1,1232 @@
+//! Native backend: compiles tinyIR (with the runtime library linked in,
+//! `ir::rt::link`) to an object file with Cranelift, the code generator
+//! wasmtime and `rustc_codegen_cranelift` use. It compiles much faster
+//! than going through C, which makes it the backend for debug builds; the
+//! system C compiler is only used as the linker.
+//!
+//! The program keeps the memory model the Wasm backend has: tinyIR
+//! addresses are offsets into one linear memory, here a 4 GiB region
+//! reserved (not committed) with `mmap` at startup. Every function loads
+//! the region's base once and adds it to the addresses it reads or writes.
+//! Integers of every width are `i64` (narrow ones kept sign- or
+//! zero-extended), `Bool` is `i8`, `Float`/`Double` are `f32`/`f64`, and
+//! Swift's trapping arithmetic is spelled out with explicit checks. Output
+//! is buffered and flushed at exit and on traps; a trap reports its message
+//! on stderr and aborts, like the C backend.
+
+use crate::ast::{BinOp, Type};
+use crate::ir::{self, Const, Op, Terminator, UnaryOp, Value};
+use cranelift_codegen::ir::condcodes::{FloatCC, IntCC};
+use cranelift_codegen::ir::{self as cl, AbiParam, BlockArg, InstBuilder, MemFlagsData, TrapCode, types};
+use cranelift_codegen::settings::{self, Configurable};
+use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext};
+use cranelift_module::{DataDescription, DataId, FuncId, Linkage, Module as _, default_libcall_names};
+use cranelift_object::{ObjectBuilder, ObjectModule};
+use std::collections::HashMap;
+
+/// Output buffer size (bytes).
+const OUT_BUF_SIZE: i64 = 1 << 16;
+/// Linear memory: reserved size and page size, as in Wasm.
+const MEMORY_BYTES: i64 = 1 << 32;
+const PAGE: i64 = 1 << 16;
+const MAX_PAGES: i64 = MEMORY_BYTES / PAGE;
+const OVERFLOW: &str = "Fatal error: Arithmetic overflow";
+
+/// How hard Cranelift should optimize.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum OptLevel {
+    None,
+    Speed,
+}
+
+/// Compiles `m` to an object file for the host that defines `main`.
+pub fn compile(m: &ir::Module, opt: OptLevel) -> Result<Vec<u8>, String> {
+    let mut flags = settings::builder();
+    let set = |f: &mut settings::Builder, k: &str, v: &str| f.set(k, v).map_err(|e| e.to_string());
+    set(&mut flags, "opt_level", if opt == OptLevel::Speed { "speed" } else { "none" })?;
+    set(&mut flags, "is_pic", "true")?;
+    let isa = cranelift_native::builder()
+        .map_err(|e| format!("this host ({e})"))?
+        .finish(settings::Flags::new(flags))
+        .map_err(|e| e.to_string())?;
+    let builder = ObjectBuilder::new(isa, "tinyswift", default_libcall_names()).map_err(|e| e.to_string())?;
+    let mut g = Gen::new(ObjectModule::new(builder), m)?;
+    g.runtime()?;
+    for (i, f) in m.funcs.iter().enumerate() {
+        g.function(i, f)?;
+    }
+    g.entry(m)?;
+    g.module.finish().emit().map_err(|e| e.to_string())
+}
+
+fn valty(t: Type) -> cl::Type {
+    match t {
+        Type::Bool => types::I8,
+        Type::Float => types::F32,
+        Type::Double => types::F64,
+        _ => types::I64,
+    }
+}
+
+fn err(e: impl std::fmt::Display) -> String {
+    e.to_string()
+}
+
+/// Imported C library functions and the runtime helpers defined here.
+struct Funcs {
+    write: FuncId,
+    mmap: FuncId,
+    memcpy: FuncId,
+    abort: FuncId,
+    flush: FuncId,
+    out: FuncId,
+    print_u64: FuncId,
+    print_i64: FuncId,
+    print_bool: FuncId,
+    trap: FuncId,
+}
+
+struct Gen<'m> {
+    module: ObjectModule,
+    ctx: cranelift_codegen::Context,
+    fctx: FunctionBuilderContext,
+    funcs: Funcs,
+    /// The program's functions, by name.
+    user: HashMap<&'m str, FuncId>,
+    /// Data objects: linear memory's base address, its size in pages, the
+    /// output buffer and its fill, the module's globals.
+    base: DataId,
+    pages: DataId,
+    buf: DataId,
+    outpos: DataId,
+    globals: DataId,
+    global_index: HashMap<&'m str, (u32, Type)>,
+    /// Read-only byte strings (messages and printed text).
+    texts: HashMap<String, DataId>,
+    strings: HashMap<String, u32>,
+    blob: Vec<u8>,
+}
+
+/// Functions with more results than this return them through memory: the
+/// caller passes the address of a stack area (8 bytes per result) as an
+/// extra first parameter. (Cranelift's native calling conventions only
+/// return what fits in registers.)
+const MAX_RESULTS: usize = 2;
+
+/// The signature of a program function (see [`MAX_RESULTS`]).
+fn user_sig(module: &ObjectModule, params: &[cl::Type], results: &[cl::Type]) -> cl::Signature {
+    if results.len() > MAX_RESULTS {
+        let mut p = vec![types::I64];
+        p.extend_from_slice(params);
+        sig(module, &p, &[])
+    } else {
+        sig(module, params, results)
+    }
+}
+
+fn sig(module: &ObjectModule, params: &[cl::Type], results: &[cl::Type]) -> cl::Signature {
+    let mut s = module.make_signature();
+    s.params.extend(params.iter().map(|t| AbiParam::new(*t)));
+    s.returns.extend(results.iter().map(|t| AbiParam::new(*t)));
+    s
+}
+
+impl<'m> Gen<'m> {
+    fn new(mut module: ObjectModule, m: &'m ir::Module) -> Result<Self, String> {
+        use types::{I8, I32, I64};
+        let mut decl = |name: &str, linkage, p: &[cl::Type], r: &[cl::Type]| {
+            let s = sig(&module, p, r);
+            module.declare_function(name, linkage, &s).map_err(err)
+        };
+        let funcs = Funcs {
+            write: decl("write", Linkage::Import, &[I32, I64, I64], &[I64])?,
+            mmap: decl("mmap", Linkage::Import, &[I64, I64, I32, I32, I32, I64], &[I64])?,
+            memcpy: decl("memcpy", Linkage::Import, &[I64, I64, I64], &[I64])?,
+            abort: decl("abort", Linkage::Import, &[], &[])?,
+            flush: decl("ts_rt_flush", Linkage::Local, &[], &[])?,
+            out: decl("ts_rt_out", Linkage::Local, &[I64, I64], &[])?,
+            print_u64: decl("ts_rt_print_u64", Linkage::Local, &[I64], &[])?,
+            print_i64: decl("ts_rt_print_i64", Linkage::Local, &[I64], &[])?,
+            print_bool: decl("ts_rt_print_bool", Linkage::Local, &[I8], &[])?,
+            trap: decl("ts_rt_trap", Linkage::Local, &[I64, I64], &[])?,
+        };
+        let mut user = HashMap::new();
+        for (i, f) in m.funcs.iter().enumerate() {
+            let params: Vec<cl::Type> = f.params.iter().map(|t| valty(*t)).collect();
+            let results: Vec<cl::Type> = f.ret.iter().map(|t| valty(*t)).collect();
+            let s = user_sig(&module, &params, &results);
+            user.insert(
+                f.name.as_str(),
+                module.declare_function(&format!("ts_f{i}"), Linkage::Local, &s).map_err(err)?,
+            );
+        }
+        let mut zeroed = |name: &str, size: usize| -> Result<DataId, String> {
+            let id = module.declare_data(name, Linkage::Local, true, false).map_err(err)?;
+            let mut d = DataDescription::new();
+            d.define_zeroinit(size.max(8));
+            d.set_align(16);
+            module.define_data(id, &d).map_err(err)?;
+            Ok(id)
+        };
+        let base = zeroed("ts_base", 8)?;
+        let pages = zeroed("ts_pages", 8)?;
+        let buf = zeroed("ts_out_buf", OUT_BUF_SIZE as usize)?;
+        let outpos = zeroed("ts_out_pos", 8)?;
+        let globals = zeroed("ts_globals", 8 * m.globals.len())?;
+        let global_index = m.globals.iter().enumerate().map(|(i, (g, t))| (g.as_str(), (8 * i as u32, *t))).collect();
+        let (blob, strings) = ir::rt::string_objects(m);
+        Ok(Gen {
+            module,
+            ctx: cranelift_codegen::Context::new(),
+            fctx: FunctionBuilderContext::new(),
+            funcs,
+            user,
+            base,
+            pages,
+            buf,
+            outpos,
+            globals,
+            global_index,
+            texts: HashMap::new(),
+            strings,
+            blob,
+        })
+    }
+
+    /// A read-only data object holding `bytes`.
+    fn bytes(&mut self, name: &str, bytes: &[u8]) -> Result<DataId, String> {
+        let id = self.module.declare_data(name, Linkage::Local, false, false).map_err(err)?;
+        let mut d = DataDescription::new();
+        d.define(bytes.to_vec().into_boxed_slice());
+        self.module.define_data(id, &d).map_err(err)?;
+        Ok(id)
+    }
+
+    fn text(&mut self, s: &str) -> Result<DataId, String> {
+        if let Some(id) = self.texts.get(s) {
+            return Ok(*id);
+        }
+        let id = self.bytes(&format!("ts_text{}", self.texts.len()), s.as_bytes())?;
+        self.texts.insert(s.to_string(), id);
+        Ok(id)
+    }
+
+    /// Defines the function under construction in `self.ctx` as `id`.
+    fn define(&mut self, id: FuncId, what: &str) -> Result<(), String> {
+        self.module.define_function(id, &mut self.ctx).map_err(|e| format!("{what}: {e:?}"))?;
+        self.module.clear_context(&mut self.ctx);
+        Ok(())
+    }
+
+    /// The output helpers and the trap reporter.
+    fn runtime(&mut self) -> Result<(), String> {
+        use types::{I8, I32, I64};
+        let cfg = self.module.isa().frontend_config();
+        let msg_true = self.text("true")?;
+        let msg_false = self.text("false")?;
+
+        // flush(): write the buffered bytes to stdout.
+        self.ctx.func.signature = sig(&self.module, &[], &[]);
+        {
+            let mut fb = FunctionBuilder::new(&mut self.ctx.func, &mut self.fctx);
+            let mut h = Helpers::new(&mut self.module, &mut fb, &self.funcs, self.buf, self.outpos);
+            h.entry();
+            let n = h.load_data(h.outpos, I64);
+            let has = h.fb.ins().icmp_imm_s(IntCC::NotEqual, n, 0);
+            let (yes, done) = (h.fb.create_block(), h.fb.create_block());
+            h.fb.ins().brif(has, yes, &[], done, &[]);
+            h.fb.switch_to_block(yes);
+            let buf = h.data_addr(h.buf);
+            let fd = h.fb.ins().iconst(I32, 1);
+            h.call(h.funcs.write, &[fd, buf, n]);
+            let zero = h.fb.ins().iconst(I64, 0);
+            h.store_data(h.outpos, zero);
+            h.fb.ins().jump(done, &[]);
+            h.fb.switch_to_block(done);
+            h.fb.ins().return_(&[]);
+            h.fb.seal_all_blocks();
+            drop(h);
+            fb.finalize(cfg);
+        }
+        self.define(self.funcs.flush, "flush")?;
+
+        // out(ptr, len): append host bytes to the buffer.
+        self.ctx.func.signature = sig(&self.module, &[I64, I64], &[]);
+        {
+            let mut fb = FunctionBuilder::new(&mut self.ctx.func, &mut self.fctx);
+            let mut h = Helpers::new(&mut self.module, &mut fb, &self.funcs, self.buf, self.outpos);
+            let params = h.entry();
+            let (ptr, len) = (params[0], params[1]);
+            let pos = h.load_data(h.outpos, I64);
+            let end = h.fb.ins().iadd(pos, len);
+            let full = h.fb.ins().icmp_imm_s(IntCC::SignedGreaterThan, end, OUT_BUF_SIZE);
+            let (flush, copy) = (h.fb.create_block(), h.fb.create_block());
+            h.fb.ins().brif(full, flush, &[], copy, &[]);
+            h.fb.switch_to_block(flush);
+            h.call(h.funcs.flush, &[]);
+            let big = h.fb.ins().icmp_imm_s(IntCC::SignedGreaterThanOrEqual, len, OUT_BUF_SIZE);
+            let direct = h.fb.create_block();
+            h.fb.ins().brif(big, direct, &[], copy, &[]);
+            h.fb.switch_to_block(direct);
+            let fd = h.fb.ins().iconst(I32, 1);
+            h.call(h.funcs.write, &[fd, ptr, len]);
+            h.fb.ins().return_(&[]);
+            h.fb.switch_to_block(copy);
+            let pos = h.load_data(h.outpos, I64);
+            let buf = h.data_addr(h.buf);
+            let dst = h.fb.ins().iadd(buf, pos);
+            h.call(h.funcs.memcpy, &[dst, ptr, len]);
+            let end = h.fb.ins().iadd(pos, len);
+            h.store_data(h.outpos, end);
+            h.fb.ins().return_(&[]);
+            h.fb.seal_all_blocks();
+            drop(h);
+            fb.finalize(cfg);
+        }
+        self.define(self.funcs.out, "out")?;
+
+        // print_u64(v): decimal digits, written backwards into a stack slot.
+        self.ctx.func.signature = sig(&self.module, &[I64], &[]);
+        {
+            let mut fb = FunctionBuilder::new(&mut self.ctx.func, &mut self.fctx);
+            let slot = fb.create_sized_stack_slot(cl::StackSlotData::new(cl::StackSlotKind::ExplicitSlot, 24, 0));
+            let mut h = Helpers::new(&mut self.module, &mut fb, &self.funcs, self.buf, self.outpos);
+            let v = h.entry()[0];
+            let start = h.fb.ins().stack_addr(I64, slot, 0);
+            let end = h.fb.ins().iadd_imm_s(start, 24);
+            let lp = h.fb.create_block();
+            h.fb.append_block_param(lp, I64);
+            h.fb.append_block_param(lp, I64);
+            h.fb.ins().jump(lp, &[BlockArg::Value(v), BlockArg::Value(end)]);
+            h.fb.switch_to_block(lp);
+            let (v, p) = (h.fb.block_params(lp)[0], h.fb.block_params(lp)[1]);
+            let p = h.fb.ins().iadd_imm_s(p, -1);
+            let digit = h.fb.ins().urem_imm_u(v, 10);
+            let digit = h.fb.ins().iadd_imm_s(digit, b'0' as i64);
+            h.fb.ins().istore8(MemFlagsData::trusted(), digit, p, 0);
+            let rest = h.fb.ins().udiv_imm_u(v, 10);
+            let more = h.fb.ins().icmp_imm_s(IntCC::NotEqual, rest, 0);
+            let done = h.fb.create_block();
+            h.fb.ins().brif(more, lp, &[BlockArg::Value(rest), BlockArg::Value(p)], done, &[]);
+            h.fb.switch_to_block(done);
+            let len = h.fb.ins().isub(end, p);
+            h.call(h.funcs.out, &[p, len]);
+            h.fb.ins().return_(&[]);
+            h.fb.seal_all_blocks();
+            drop(h);
+            fb.finalize(cfg);
+        }
+        self.define(self.funcs.print_u64, "print_u64")?;
+
+        // print_i64(v)
+        let minus = self.text("-")?;
+        self.ctx.func.signature = sig(&self.module, &[I64], &[]);
+        {
+            let mut fb = FunctionBuilder::new(&mut self.ctx.func, &mut self.fctx);
+            let mut h = Helpers::new(&mut self.module, &mut fb, &self.funcs, self.buf, self.outpos);
+            let v = h.entry()[0];
+            let neg = h.fb.ins().icmp_imm_s(IntCC::SignedLessThan, v, 0);
+            let (yes, done) = (h.fb.create_block(), h.fb.create_block());
+            h.fb.ins().brif(neg, yes, &[], done, &[]);
+            h.fb.switch_to_block(yes);
+            let p = h.data_addr(minus);
+            let one = h.fb.ins().iconst(I64, 1);
+            h.call(h.funcs.out, &[p, one]);
+            h.fb.ins().jump(done, &[]);
+            h.fb.switch_to_block(done);
+            let abs = h.fb.ins().iabs(v);
+            h.call(h.funcs.print_u64, &[abs]);
+            h.fb.ins().return_(&[]);
+            h.fb.seal_all_blocks();
+            drop(h);
+            fb.finalize(cfg);
+        }
+        self.define(self.funcs.print_i64, "print_i64")?;
+
+        // print_bool(b)
+        self.ctx.func.signature = sig(&self.module, &[I8], &[]);
+        {
+            let mut fb = FunctionBuilder::new(&mut self.ctx.func, &mut self.fctx);
+            let mut h = Helpers::new(&mut self.module, &mut fb, &self.funcs, self.buf, self.outpos);
+            let b = h.entry()[0];
+            let t = h.data_addr(msg_true);
+            let f = h.data_addr(msg_false);
+            let p = h.fb.ins().select(b, t, f);
+            let four = h.fb.ins().iconst(I64, 4);
+            let five = h.fb.ins().iconst(I64, 5);
+            let n = h.fb.ins().select(b, four, five);
+            h.call(h.funcs.out, &[p, n]);
+            h.fb.ins().return_(&[]);
+            h.fb.seal_all_blocks();
+            drop(h);
+            fb.finalize(cfg);
+        }
+        self.define(self.funcs.print_bool, "print_bool")?;
+
+        // trap(msg, len): flush stdout, report on stderr, abort.
+        self.ctx.func.signature = sig(&self.module, &[I64, I64], &[]);
+        {
+            let mut fb = FunctionBuilder::new(&mut self.ctx.func, &mut self.fctx);
+            let mut h = Helpers::new(&mut self.module, &mut fb, &self.funcs, self.buf, self.outpos);
+            let params = h.entry();
+            h.call(h.funcs.flush, &[]);
+            let fd = h.fb.ins().iconst(I32, 2);
+            h.call(h.funcs.write, &[fd, params[0], params[1]]);
+            h.call(h.funcs.abort, &[]);
+            h.fb.ins().trap(TrapCode::unwrap_user(1));
+            h.fb.seal_all_blocks();
+            drop(h);
+            fb.finalize(cfg);
+        }
+        self.define(self.funcs.trap, "trap")
+    }
+
+    /// `main`: reserve linear memory, copy the static data in, run the
+    /// program, flush its output.
+    fn entry(&mut self, m: &ir::Module) -> Result<(), String> {
+        use types::{I32, I64};
+        let cfg = self.module.isa().frontend_config();
+        let blob = std::mem::take(&mut self.blob);
+        let mut segments = vec![(ir::rt::STATIC_BASE, self.bytes("ts_static", &blob)?, blob.len())];
+        for (i, (addr, bytes)) in ir::rt::tables(m).into_iter().enumerate() {
+            segments.push((addr, self.bytes(&format!("ts_table{i}"), &bytes)?, bytes.len()));
+        }
+        let main = *self.user.get("main").ok_or("no main function")?;
+        let id = self
+            .module
+            .declare_function("main", Linkage::Export, &sig(&self.module, &[I32, I64], &[I32]))
+            .map_err(err)?;
+        self.ctx.func.signature = sig(&self.module, &[I32, I64], &[I32]);
+        {
+            let mut fb = FunctionBuilder::new(&mut self.ctx.func, &mut self.fctx);
+            let mut h = Helpers::new(&mut self.module, &mut fb, &self.funcs, self.buf, self.outpos);
+            h.entry();
+            // PROT_READ | PROT_WRITE; MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE.
+            let flags = if cfg!(target_os = "macos") { 0x02 | 0x1000 | 0x40 } else { 0x02 | 0x20 | 0x4000 };
+            let args = [
+                h.fb.ins().iconst(I64, 0),
+                h.fb.ins().iconst(I64, MEMORY_BYTES),
+                h.fb.ins().iconst(I32, 3),
+                h.fb.ins().iconst(I32, flags),
+                h.fb.ins().iconst(I32, -1),
+                h.fb.ins().iconst(I64, 0),
+            ];
+            let base = h.call(h.funcs.mmap, &args)[0];
+            h.store_data(self.base, base);
+            let pages = h.fb.ins().iconst(I64, ir::interp::INITIAL_PAGES as i64);
+            h.store_data(self.pages, pages);
+            for (addr, data, len) in segments {
+                let dst = h.fb.ins().iadd_imm_s(base, addr as i64);
+                let src = h.data_addr(data);
+                let n = h.fb.ins().iconst(I64, len as i64);
+                h.call(h.funcs.memcpy, &[dst, src, n]);
+            }
+            h.call(main, &[]);
+            h.call(h.funcs.flush, &[]);
+            let zero = h.fb.ins().iconst(I32, 0);
+            h.fb.ins().return_(&[zero]);
+            h.fb.seal_all_blocks();
+            drop(h);
+            fb.finalize(cfg);
+        }
+        self.define(id, "main")
+    }
+
+    fn function(&mut self, index: usize, f: &'m ir::Function) -> Result<(), String> {
+        let cfg = self.module.isa().frontend_config();
+        let params: Vec<cl::Type> = f.params.iter().map(|t| valty(*t)).collect();
+        let results: Vec<cl::Type> = f.ret.iter().map(|t| valty(*t)).collect();
+        self.ctx.func.signature = user_sig(&self.module, &params, &results);
+        // Value types, and the texts this function needs (declared first:
+        // they borrow the module mutably).
+        let mut tys = vec![Type::Void; f.next_value as usize];
+        for b in &f.blocks {
+            for (v, t) in &b.params {
+                tys[v.0 as usize] = *t;
+            }
+            for inst in &b.insts {
+                for (v, t) in &inst.results {
+                    tys[v.0 as usize] = *t;
+                }
+            }
+        }
+        let mut texts = HashMap::new();
+        for s in messages(f, &tys) {
+            let id = self.text(&s)?;
+            texts.insert(s, id);
+        }
+        let hook = |n: &str| self.user.get(n).copied();
+        let hooks = (hook("rt:_tsPrintFloat"), hook("rt:_tsPrintDouble"));
+        let mut fb = FunctionBuilder::new(&mut self.ctx.func, &mut self.fctx);
+        let mut g = FnGen {
+            h: Helpers::new(&mut self.module, &mut fb, &self.funcs, self.buf, self.outpos),
+            f,
+            tys,
+            vals: vec![None; f.next_value as usize],
+            blocks: Vec::new(),
+            base: None,
+            sret: None,
+            user: &self.user,
+            hooks,
+            texts: &texts,
+            globals: self.globals,
+            global_index: &self.global_index,
+            pages: self.pages,
+            base_data: self.base,
+            strings: &self.strings,
+            sigs: HashMap::new(),
+        };
+        g.run()?;
+        drop(g);
+        fb.finalize(cfg);
+        let name = f.name.clone();
+        self.define(self.user[f.name.as_str()], &format!("function {index} ({name})"))
+    }
+}
+
+/// Every text a function prints or traps with.
+fn messages(f: &ir::Function, tys: &[Type]) -> Vec<String> {
+    let mut out = vec![OVERFLOW.to_string()];
+    let push = |out: &mut Vec<String>, s: String| out.push(s);
+    for b in &f.blocks {
+        for inst in &b.insts {
+            match &inst.op {
+                Op::PrintStr(s) => push(&mut out, s.clone()),
+                Op::Check(_, msg) => push(&mut out, format!("{msg}\n")),
+                Op::Binary(BinOp::Div | BinOp::Rem, ..) => {
+                    for m in [DIV_ZERO, REM_ZERO, DIV_OVERFLOW, REM_OVERFLOW] {
+                        push(&mut out, format!("{m}\n"));
+                    }
+                }
+                Op::Convert(a) => {
+                    let (from, to) = (tys[a.0 as usize], inst.results[0].1);
+                    if from.is_float() && !to.is_float() {
+                        for w in CONVERT_WHY {
+                            push(&mut out, format!("{}\n", convert_msg(from, to, w)));
+                        }
+                    } else {
+                        push(&mut out, format!("{NEGATIVE}\n"));
+                        push(&mut out, format!("{BITS}\n"));
+                    }
+                }
+                _ => {}
+            }
+        }
+        if let Terminator::Trap(msg) = &b.term {
+            push(&mut out, format!("{msg}\n"));
+        }
+    }
+    out.push(format!("{OVERFLOW}\n"));
+    out
+}
+
+const DIV_ZERO: &str = "Fatal error: Division by zero";
+const REM_ZERO: &str = "Fatal error: Division by zero in remainder operation";
+const DIV_OVERFLOW: &str = "Fatal error: Division results in an overflow";
+const REM_OVERFLOW: &str = "Fatal error: Division results in an overflow in remainder operation";
+const NEGATIVE: &str = "Fatal error: Negative value is not representable";
+const BITS: &str = "Fatal error: Not enough bits to represent the passed value";
+const CONVERT_WHY: [&str; 3] = [
+    "it is either infinite or NaN",
+    "the result would be less than the minimum",
+    "the result would be greater than the maximum",
+];
+
+fn convert_msg(from: Type, to: Type, why: &str) -> String {
+    format!("Fatal error: {from} value cannot be converted to {to} because {why}")
+}
+
+/// Shared code-building helpers.
+struct Helpers<'a, 'b> {
+    module: &'a mut ObjectModule,
+    fb: &'a mut FunctionBuilder<'b>,
+    funcs: &'a Funcs,
+    buf: DataId,
+    outpos: DataId,
+    refs: HashMap<FuncId, cl::FuncRef>,
+    data_refs: HashMap<DataId, cl::GlobalValue>,
+}
+
+impl<'a, 'b> Helpers<'a, 'b> {
+    fn new(
+        module: &'a mut ObjectModule,
+        fb: &'a mut FunctionBuilder<'b>,
+        funcs: &'a Funcs,
+        buf: DataId,
+        outpos: DataId,
+    ) -> Self {
+        Helpers { module, fb, funcs, buf, outpos, refs: HashMap::new(), data_refs: HashMap::new() }
+    }
+
+    /// Creates and enters the entry block; returns the parameters.
+    fn entry(&mut self) -> Vec<cl::Value> {
+        let b = self.fb.create_block();
+        self.fb.append_block_params_for_function_params(b);
+        self.fb.switch_to_block(b);
+        self.fb.block_params(b).to_vec()
+    }
+
+    fn call(&mut self, f: FuncId, args: &[cl::Value]) -> Vec<cl::Value> {
+        let r = *self.refs.entry(f).or_insert_with(|| self.module.declare_func_in_func(f, self.fb.func));
+        let inst = self.fb.ins().call(r, args);
+        self.fb.inst_results(inst).to_vec()
+    }
+
+    fn data_addr(&mut self, d: DataId) -> cl::Value {
+        let gv = *self.data_refs.entry(d).or_insert_with(|| self.module.declare_data_in_func(d, self.fb.func));
+        self.fb.ins().symbol_value(types::I64, gv)
+    }
+
+    fn load_data(&mut self, d: DataId, t: cl::Type) -> cl::Value {
+        let p = self.data_addr(d);
+        self.fb.ins().load(t, MemFlagsData::trusted(), p, 0)
+    }
+
+    fn store_data(&mut self, d: DataId, v: cl::Value) {
+        let p = self.data_addr(d);
+        self.fb.ins().store(MemFlagsData::trusted(), v, p, 0);
+    }
+}
+
+struct FnGen<'a, 'b, 'm> {
+    h: Helpers<'a, 'b>,
+    f: &'m ir::Function,
+    tys: Vec<Type>,
+    vals: Vec<Option<cl::Value>>,
+    blocks: Vec<cl::Block>,
+    /// Linear memory's base address, loaded in the entry block.
+    base: Option<cl::Value>,
+    /// Where to store the results, for a function that returns them
+    /// through memory.
+    sret: Option<cl::Value>,
+    user: &'a HashMap<&'m str, FuncId>,
+    hooks: (Option<FuncId>, Option<FuncId>),
+    texts: &'a HashMap<String, DataId>,
+    globals: DataId,
+    global_index: &'a HashMap<&'m str, (u32, Type)>,
+    pages: DataId,
+    base_data: DataId,
+    strings: &'a HashMap<String, u32>,
+    sigs: HashMap<(Vec<cl::Type>, Vec<cl::Type>), cl::SigRef>,
+}
+
+impl FnGen<'_, '_, '_> {
+    fn run(&mut self) -> Result<(), String> {
+        let f = self.f;
+        self.blocks = f.blocks.iter().map(|_| self.h.fb.create_block()).collect();
+        for (i, b) in f.blocks.iter().enumerate() {
+            if i == 0 {
+                self.h.fb.append_block_params_for_function_params(self.blocks[0]);
+            } else {
+                for (_, t) in &b.params {
+                    self.h.fb.append_block_param(self.blocks[i], valty(*t));
+                }
+            }
+        }
+        for b in rpo(f) {
+            let blk = self.blocks[b];
+            self.h.fb.switch_to_block(blk);
+            let params = self.h.fb.block_params(blk).to_vec();
+            let skip = if b == 0 && self.f.ret.len() > MAX_RESULTS {
+                self.sret = Some(params[0]);
+                1
+            } else {
+                0
+            };
+            for ((v, _), p) in f.blocks[b].params.iter().zip(params.into_iter().skip(skip)) {
+                self.vals[v.0 as usize] = Some(p);
+            }
+            if b == 0 {
+                self.base = Some(self.h.load_data(self.base_data, types::I64));
+            }
+            for inst in &f.blocks[b].insts {
+                self.inst(inst)?;
+            }
+            self.terminator(b)?;
+        }
+        // Blocks no path reaches were never filled.
+        for (b, blk) in self.blocks.clone().into_iter().enumerate() {
+            if b != 0 && self.h.fb.func.layout.first_inst(blk).is_none() {
+                self.h.fb.switch_to_block(blk);
+                self.h.fb.ins().trap(TrapCode::unwrap_user(2));
+            }
+        }
+        self.h.fb.seal_all_blocks();
+        Ok(())
+    }
+
+    fn v(&self, v: Value) -> cl::Value {
+        self.vals[v.0 as usize].expect("value defined before use")
+    }
+
+    fn ty(&self, v: Value) -> Type {
+        self.tys[v.0 as usize]
+    }
+
+    fn args(&self, vs: &[Value]) -> Vec<BlockArg> {
+        vs.iter().map(|v| BlockArg::Value(self.v(*v))).collect()
+    }
+
+    fn text(&mut self, s: &str) -> (cl::Value, cl::Value) {
+        let id = self.texts[s];
+        let p = self.h.data_addr(id);
+        let n = self.h.fb.ins().iconst(types::I64, s.len() as i64);
+        (p, n)
+    }
+
+    /// Calls the trap reporter with `msg` (plus a newline) and stops.
+    fn trap(&mut self, msg: &str) {
+        let (p, n) = self.text(&format!("{msg}\n"));
+        let f = self.h.funcs.trap;
+        self.h.call(f, &[p, n]);
+        self.h.fb.ins().trap(TrapCode::unwrap_user(1));
+    }
+
+    /// Traps with `msg` when `cond` (an `i8`) is true; continues in a new
+    /// block.
+    fn trap_if(&mut self, cond: cl::Value, msg: &str) {
+        let (bad, ok) = (self.h.fb.create_block(), self.h.fb.create_block());
+        self.h.fb.set_cold_block(bad);
+        self.h.fb.ins().brif(cond, bad, &[], ok, &[]);
+        self.h.fb.switch_to_block(bad);
+        self.trap(msg);
+        self.h.fb.switch_to_block(ok);
+    }
+
+    fn addr(&mut self, a: Value) -> cl::Value {
+        let a = self.v(a);
+        let base = self.base.expect("base loaded");
+        self.h.fb.ins().iadd(base, a)
+    }
+
+    fn global_addr(&mut self, g: &str) -> (cl::Value, Type) {
+        let (off, t) = self.global_index[g];
+        let p = self.h.data_addr(self.globals);
+        (self.h.fb.ins().iadd_imm_s(p, off as i64), t)
+    }
+
+    fn terminator(&mut self, b: usize) -> Result<(), String> {
+        match &self.f.blocks[b].term {
+            Terminator::Jump(t) => {
+                let args = self.args(&t.args);
+                self.h.fb.ins().jump(self.blocks[t.block.0 as usize], &args);
+            }
+            Terminator::Branch(c, yes, no) => {
+                let (ya, na) = (self.args(&yes.args), self.args(&no.args));
+                let c = self.v(*c);
+                self.h.fb.ins().brif(c, self.blocks[yes.block.0 as usize], &ya, self.blocks[no.block.0 as usize], &na);
+            }
+            Terminator::Return(vals) => {
+                let vs: Vec<cl::Value> = vals.iter().map(|v| self.v(*v)).collect();
+                if let Some(p) = self.sret {
+                    for (i, v) in vs.iter().enumerate() {
+                        self.h.fb.ins().store(MemFlagsData::trusted(), *v, p, 8 * i as i32);
+                    }
+                    self.h.fb.ins().return_(&[]);
+                } else {
+                    self.h.fb.ins().return_(&vs);
+                }
+            }
+            Terminator::Trap(msg) => self.trap(msg),
+            Terminator::Unreachable => {
+                self.h.fb.ins().trap(TrapCode::unwrap_user(2));
+            }
+        }
+        Ok(())
+    }
+
+    /// Reduces an `i64` to the width and signedness of an integer type.
+    fn wrap(&mut self, v: cl::Value, bits: u32, signed: bool) -> cl::Value {
+        if bits >= 64 {
+            return v;
+        }
+        let ins = self.h.fb.ins();
+        if signed {
+            let s = ins.ishl_imm_s(v, 64 - bits as i64);
+            self.h.fb.ins().sshr_imm_s(s, 64 - bits as i64)
+        } else {
+            ins.band_imm_s(v, ((1u64 << bits) - 1) as i64)
+        }
+    }
+
+    /// Traps unless `r` fits an integer type of `bits` (< 64) bits.
+    fn check_range(&mut self, r: cl::Value, bits: u32, signed: bool) {
+        if bits >= 64 {
+            return;
+        }
+        let bad = if signed {
+            let (lo, hi) = (-(1i64 << (bits - 1)), (1i64 << (bits - 1)) - 1);
+            let a = self.h.fb.ins().icmp_imm_s(IntCC::SignedLessThan, r, lo);
+            let b = self.h.fb.ins().icmp_imm_s(IntCC::SignedGreaterThan, r, hi);
+            self.h.fb.ins().bor(a, b)
+        } else {
+            self.h.fb.ins().icmp_imm_s(IntCC::UnsignedGreaterThan, r, (1i64 << bits) - 1)
+        };
+        self.trap_if(bad, OVERFLOW);
+    }
+
+    /// Trapping `+`, `-` or `*`.
+    fn arith(&mut self, bop: BinOp, a: cl::Value, b: cl::Value, bits: u32, signed: bool) -> cl::Value {
+        let ins = self.h.fb.ins();
+        if bits < 64 {
+            let r = match bop {
+                BinOp::Add => ins.iadd(a, b),
+                BinOp::Sub => ins.isub(a, b),
+                _ => ins.imul(a, b),
+            };
+            self.check_range(r, bits, signed);
+            return r;
+        }
+        let (r, of) = match (bop, signed) {
+            (BinOp::Add, true) => ins.sadd_overflow(a, b),
+            (BinOp::Add, false) => ins.uadd_overflow(a, b),
+            (BinOp::Sub, true) => ins.ssub_overflow(a, b),
+            (BinOp::Sub, false) => ins.usub_overflow(a, b),
+            (_, true) => ins.smul_overflow(a, b),
+            (_, false) => ins.umul_overflow(a, b),
+        };
+        self.trap_if(of, OVERFLOW);
+        r
+    }
+
+    /// Swift's smart shifts: a negative amount shifts the other way, and
+    /// amounts past the width give 0 (or -1 for a negative value shifted
+    /// right).
+    fn smart_shift(&mut self, a: cl::Value, n: cl::Value, bits: u32, signed: bool, left: bool) -> cl::Value {
+        let l = if left { n } else { self.h.fb.ins().ineg(n) };
+        let ins = self.h.fb.ins();
+        let zero = ins.iconst(types::I64, 0);
+        let shifted = self.h.fb.ins().ishl(a, l);
+        let shl = self.wrap(shifted, bits, signed);
+        let too_far = self.h.fb.ins().icmp_imm_s(IntCC::SignedGreaterThanOrEqual, l, bits as i64);
+        let shl = self.h.fb.ins().select(too_far, zero, shl);
+        let r = self.h.fb.ins().ineg(l);
+        let shr = if signed { self.h.fb.ins().sshr(a, r) } else { self.h.fb.ins().ushr(a, r) };
+        let fill = if signed { self.h.fb.ins().sshr_imm_s(a, 63) } else { zero };
+        let too_far = self.h.fb.ins().icmp_imm_s(IntCC::SignedGreaterThanOrEqual, r, bits as i64);
+        let shr = self.h.fb.ins().select(too_far, fill, shr);
+        let is_left = self.h.fb.ins().icmp_imm_s(IntCC::SignedGreaterThanOrEqual, l, 0);
+        self.h.fb.ins().select(is_left, shl, shr)
+    }
+
+    fn binary(&mut self, bop: BinOp, a: Value, b: Value) -> Result<cl::Value, String> {
+        let t = match self.ty(a) {
+            Type::Class(_) | Type::Array(_) | Type::Dict(_) | Type::String | Type::Character | Type::Object => {
+                Type::UInt64
+            }
+            t => t,
+        };
+        let (x, y) = (self.v(a), self.v(b));
+        let ins = self.h.fb.ins();
+        if t == Type::Bool {
+            return Ok(match bop {
+                BinOp::Eq => ins.icmp(IntCC::Equal, x, y),
+                BinOp::Ne => ins.icmp(IntCC::NotEqual, x, y),
+                BinOp::And => ins.band(x, y),
+                BinOp::Or => ins.bor(x, y),
+                _ => return Err(format!("Bool operation {bop:?}")),
+            });
+        }
+        if t.is_float() {
+            let cc = match bop {
+                BinOp::Eq => Some(FloatCC::Equal),
+                BinOp::Ne => Some(FloatCC::NotEqual),
+                BinOp::Lt => Some(FloatCC::LessThan),
+                BinOp::Gt => Some(FloatCC::GreaterThan),
+                BinOp::Le => Some(FloatCC::LessThanOrEqual),
+                BinOp::Ge => Some(FloatCC::GreaterThanOrEqual),
+                _ => None,
+            };
+            if let Some(cc) = cc {
+                return Ok(ins.fcmp(cc, x, y));
+            }
+            return match bop {
+                BinOp::Add => Ok(ins.fadd(x, y)),
+                BinOp::Sub => Ok(ins.fsub(x, y)),
+                BinOp::Mul => Ok(ins.fmul(x, y)),
+                BinOp::Div => Ok(ins.fdiv(x, y)),
+                _ => Err(format!("floating-point operation {bop:?}")),
+            };
+        }
+        let (bits, signed) = t.int_info().ok_or_else(|| format!("operands of type {t}"))?;
+        Ok(match bop {
+            BinOp::Add | BinOp::Sub | BinOp::Mul => self.arith(bop, x, y, bits, signed),
+            BinOp::Div | BinOp::Rem => {
+                let rem = bop == BinOp::Rem;
+                let zero = self.h.fb.ins().icmp_imm_s(IntCC::Equal, y, 0);
+                self.trap_if(zero, if rem { REM_ZERO } else { DIV_ZERO });
+                if signed {
+                    let min = -(1i128 << (bits - 1)) as i64;
+                    let a_min = self.h.fb.ins().icmp_imm_s(IntCC::Equal, x, min);
+                    let b_neg = self.h.fb.ins().icmp_imm_s(IntCC::Equal, y, -1);
+                    let both = self.h.fb.ins().band(a_min, b_neg);
+                    self.trap_if(both, if rem { REM_OVERFLOW } else { DIV_OVERFLOW });
+                }
+                let ins = self.h.fb.ins();
+                match (rem, signed) {
+                    (false, true) => ins.sdiv(x, y),
+                    (false, false) => ins.udiv(x, y),
+                    (true, true) => ins.srem(x, y),
+                    (true, false) => ins.urem(x, y),
+                }
+            }
+            BinOp::WAdd | BinOp::WSub | BinOp::WMul => {
+                let r = match bop {
+                    BinOp::WAdd => ins.iadd(x, y),
+                    BinOp::WSub => ins.isub(x, y),
+                    _ => ins.imul(x, y),
+                };
+                self.wrap(r, bits, signed)
+            }
+            BinOp::BitAnd => ins.band(x, y),
+            BinOp::BitOr => ins.bor(x, y),
+            BinOp::BitXor => ins.bxor(x, y),
+            BinOp::Shl => self.smart_shift(x, y, bits, signed, true),
+            BinOp::Shr => self.smart_shift(x, y, bits, signed, false),
+            BinOp::MShl => {
+                let n = ins.band_imm_s(y, bits as i64 - 1);
+                let r = self.h.fb.ins().ishl(x, n);
+                self.wrap(r, bits, signed)
+            }
+            BinOp::MShr => {
+                let n = ins.band_imm_s(y, bits as i64 - 1);
+                if signed { self.h.fb.ins().sshr(x, n) } else { self.h.fb.ins().ushr(x, n) }
+            }
+            BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => {
+                let cc = match (bop, signed) {
+                    (BinOp::Eq, _) => IntCC::Equal,
+                    (BinOp::Ne, _) => IntCC::NotEqual,
+                    (BinOp::Lt, true) => IntCC::SignedLessThan,
+                    (BinOp::Lt, false) => IntCC::UnsignedLessThan,
+                    (BinOp::Le, true) => IntCC::SignedLessThanOrEqual,
+                    (BinOp::Le, false) => IntCC::UnsignedLessThanOrEqual,
+                    (BinOp::Gt, true) => IntCC::SignedGreaterThan,
+                    (BinOp::Gt, false) => IntCC::UnsignedGreaterThan,
+                    (BinOp::Ge, true) => IntCC::SignedGreaterThanOrEqual,
+                    _ => IntCC::UnsignedGreaterThanOrEqual,
+                };
+                ins.icmp(cc, x, y)
+            }
+            _ => return Err(format!("integer operation {bop:?}")),
+        })
+    }
+
+    fn unary(&mut self, u: UnaryOp, a: Value, ty: Type) -> cl::Value {
+        let x = self.v(a);
+        match u {
+            UnaryOp::Not => self.h.fb.ins().bxor_imm_s(x, 1),
+            UnaryOp::Neg if ty.is_float() => self.h.fb.ins().fneg(x),
+            UnaryOp::Neg => {
+                let (bits, signed) = ty.int_info().unwrap();
+                let zero = self.h.fb.ins().iconst(types::I64, 0);
+                self.arith(BinOp::Sub, zero, x, bits, signed)
+            }
+            UnaryOp::BitNot => {
+                let (bits, signed) = ty.int_info().unwrap();
+                let r = self.h.fb.ins().bnot(x);
+                self.wrap(r, bits, signed)
+            }
+        }
+    }
+
+    fn convert(&mut self, a: Value, to: Type) -> cl::Value {
+        let from = self.ty(a);
+        let x = self.v(a);
+        if to.is_float() {
+            let t = valty(to);
+            return match (from, to) {
+                (Type::Float, Type::Double) => self.h.fb.ins().fpromote(t, x),
+                (Type::Double, Type::Float) => self.h.fb.ins().fdemote(t, x),
+                (f, t2) if f == t2 => x,
+                (f, _) => {
+                    if f.int_info().unwrap().1 {
+                        self.h.fb.ins().fcvt_from_sint(t, x)
+                    } else {
+                        self.h.fb.ins().fcvt_from_uint(t, x)
+                    }
+                }
+            };
+        }
+        let (bits, signed) = to.int_info().unwrap();
+        if from.is_float() {
+            let x = if from == Type::Float { self.h.fb.ins().fpromote(types::F64, x) } else { x };
+            let nan = self.h.fb.ins().fcmp(FloatCC::Unordered, x, x);
+            let abs = self.h.fb.ins().fabs(x);
+            let inf = self.h.fb.ins().f64const(f64::INFINITY);
+            let is_inf = self.h.fb.ins().fcmp(FloatCC::Equal, abs, inf);
+            let bad = self.h.fb.ins().bor(nan, is_inf);
+            self.trap_if(bad, &convert_msg(from, to, CONVERT_WHY[0]));
+            let x = self.h.fb.ins().trunc(x);
+            let low = self.h.fb.ins().f64const(if signed { -(2f64.powi(bits as i32 - 1)) } else { 0.0 });
+            let below = self.h.fb.ins().fcmp(FloatCC::LessThan, x, low);
+            self.trap_if(below, &convert_msg(from, to, CONVERT_WHY[1]));
+            let high = self.h.fb.ins().f64const(2f64.powi(if signed { bits as i32 - 1 } else { bits as i32 }));
+            let above = self.h.fb.ins().fcmp(FloatCC::GreaterThanOrEqual, x, high);
+            self.trap_if(above, &convert_msg(from, to, CONVERT_WHY[2]));
+            return if signed {
+                self.h.fb.ins().fcvt_to_sint(types::I64, x)
+            } else {
+                self.h.fb.ins().fcvt_to_uint(types::I64, x)
+            };
+        }
+        let (fbits, fsigned) = from.int_info().unwrap();
+        let max = if bits >= 64 {
+            if signed { i64::MAX } else { -1 }
+        } else if signed {
+            (1i64 << (bits - 1)) - 1
+        } else {
+            (1i64 << bits) - 1
+        };
+        match (fsigned, signed) {
+            (true, false) => {
+                let neg = self.h.fb.ins().icmp_imm_s(IntCC::SignedLessThan, x, 0);
+                self.trap_if(neg, NEGATIVE);
+                if bits < fbits {
+                    let big = self.h.fb.ins().icmp_imm_s(IntCC::UnsignedGreaterThan, x, max);
+                    self.trap_if(big, BITS);
+                }
+            }
+            (true, true) if bits < fbits => {
+                let min = -(1i64 << (bits - 1));
+                let a = self.h.fb.ins().icmp_imm_s(IntCC::SignedLessThan, x, min);
+                let b = self.h.fb.ins().icmp_imm_s(IntCC::SignedGreaterThan, x, max);
+                let bad = self.h.fb.ins().bor(a, b);
+                self.trap_if(bad, BITS);
+            }
+            (false, true) if bits <= fbits => {
+                let big = self.h.fb.ins().icmp_imm_s(IntCC::UnsignedGreaterThan, x, max);
+                self.trap_if(big, BITS);
+            }
+            (false, false) if bits < fbits => {
+                let big = self.h.fb.ins().icmp_imm_s(IntCC::UnsignedGreaterThan, x, max);
+                self.trap_if(big, BITS);
+            }
+            _ => {}
+        }
+        x
+    }
+
+    /// A stack area for the results of a call that returns them through
+    /// memory, and its address.
+    fn result_area(&mut self, n: usize) -> cl::Value {
+        let slot =
+            self.h.fb.create_sized_stack_slot(cl::StackSlotData::new(cl::StackSlotKind::ExplicitSlot, 8 * n as u32, 3));
+        self.h.fb.ins().stack_addr(types::I64, slot, 0)
+    }
+
+    fn read_results(&mut self, area: cl::Value, results: &[(Value, Type)]) -> Vec<cl::Value> {
+        let mut out = Vec::new();
+        for (i, (_, t)) in results.iter().enumerate() {
+            out.push(self.h.fb.ins().load(valty(*t), MemFlagsData::trusted(), area, 8 * i as i32));
+        }
+        out
+    }
+
+    fn call(&mut self, name: &str, args: &[Value], results: &[(Value, Type)]) -> Result<Vec<cl::Value>, String> {
+        let id = *self.user.get(name).ok_or_else(|| format!("unknown function {name}"))?;
+        let mut vals: Vec<cl::Value> = args.iter().map(|a| self.v(*a)).collect();
+        if results.len() > MAX_RESULTS {
+            let area = self.result_area(results.len());
+            vals.insert(0, area);
+            self.h.call(id, &vals);
+            return Ok(self.read_results(area, results));
+        }
+        Ok(self.h.call(id, &vals))
+    }
+
+    fn inst(&mut self, inst: &ir::Inst) -> Result<(), String> {
+        use types::{F32, F64, I8, I32, I64};
+        let ty = inst.results.first().map_or(Type::Void, |r| r.1);
+        let result = match &inst.op {
+            Op::Const(c) => Some(match c {
+                Const::Int(i) => self.h.fb.ins().iconst(I64, *i as i64),
+                Const::Bool(b) => self.h.fb.ins().iconst(I8, *b as i64),
+                Const::Float(x) if ty == Type::Float => self.h.fb.ins().f32const(*x as f32),
+                Const::Float(x) => self.h.fb.ins().f64const(*x),
+            }),
+            Op::Binary(bop, a, b) => Some(self.binary(*bop, *a, *b)?),
+            Op::Unary(u, a) => Some(self.unary(*u, *a, ty)),
+            Op::Convert(a) => Some(self.convert(*a, ty)),
+            Op::Truncate(a) => {
+                let (bits, signed) = ty.int_info().unwrap();
+                let x = self.v(*a);
+                Some(self.wrap(x, bits, signed))
+            }
+            Op::Call(name, args) => {
+                let rs = self.call(name, args, &inst.results)?;
+                for ((r, _), v) in inst.results.iter().zip(rs) {
+                    self.vals[r.0 as usize] = Some(v);
+                }
+                None
+            }
+            Op::FuncAddr(name) => {
+                let id = *self.user.get(name.as_str()).ok_or_else(|| format!("unknown function {name}"))?;
+                let r =
+                    *self.h.refs.entry(id).or_insert_with(|| self.h.module.declare_func_in_func(id, self.h.fb.func));
+                Some(self.h.fb.ins().func_addr(I64, r))
+            }
+            Op::CallIndirect(callee, args) => {
+                let params: Vec<cl::Type> = args.iter().map(|a| valty(self.ty(*a))).collect();
+                let results: Vec<cl::Type> = inst.results.iter().map(|r| valty(r.1)).collect();
+                let key = (params, results);
+                let s = match self.sigs.get(&key) {
+                    Some(s) => *s,
+                    None => {
+                        let s = self.h.fb.import_signature(user_sig(self.h.module, &key.0, &key.1));
+                        self.sigs.insert(key, s);
+                        s
+                    }
+                };
+                let f = self.v(*callee);
+                let mut args: Vec<cl::Value> = args.iter().map(|a| self.v(*a)).collect();
+                let area = (inst.results.len() > MAX_RESULTS).then(|| self.result_area(inst.results.len()));
+                if let Some(a) = area {
+                    args.insert(0, a);
+                }
+                let call = self.h.fb.ins().call_indirect(s, f, &args);
+                let rs = match area {
+                    Some(a) => self.read_results(a, &inst.results),
+                    None => self.h.fb.inst_results(call).to_vec(),
+                };
+                for ((r, _), v) in inst.results.iter().zip(rs) {
+                    self.vals[r.0 as usize] = Some(v);
+                }
+                None
+            }
+            Op::LoadGlobal(g) => {
+                let (p, t) = self.global_addr(g);
+                Some(self.h.fb.ins().load(valty(t), MemFlagsData::trusted(), p, 0))
+            }
+            Op::StoreGlobal(g, v) => {
+                let (p, _) = self.global_addr(g);
+                let v = self.v(*v);
+                self.h.fb.ins().store(MemFlagsData::trusted(), v, p, 0);
+                None
+            }
+            Op::Print(v) => {
+                let t = self.ty(*v);
+                let f = match t {
+                    Type::Bool => self.h.funcs.print_bool,
+                    Type::Float => self.hooks.0.ok_or("printing a Float without the runtime")?,
+                    Type::Double => self.hooks.1.ok_or("printing a Double without the runtime")?,
+                    _ if t.int_info().unwrap().1 => self.h.funcs.print_i64,
+                    _ => self.h.funcs.print_u64,
+                };
+                let x = self.v(*v);
+                self.h.call(f, &[x]);
+                None
+            }
+            Op::PrintStr(s) => {
+                if !s.is_empty() {
+                    let (p, n) = self.text(s);
+                    let f = self.h.funcs.out;
+                    self.h.call(f, &[p, n]);
+                }
+                None
+            }
+            Op::Check(c, msg) => {
+                let c = self.v(*c);
+                let bad = self.h.fb.ins().icmp_imm_s(IntCC::Equal, c, 0);
+                self.trap_if(bad, msg);
+                None
+            }
+            Op::Load(a, off) => {
+                let p = self.addr(*a);
+                let fl = MemFlagsData::new();
+                let off = *off as i32;
+                let ins = self.h.fb.ins();
+                Some(match ty {
+                    Type::Bool => ins.load(I8, fl, p, off),
+                    Type::Float => ins.load(F32, fl, p, off),
+                    Type::Double => ins.load(F64, fl, p, off),
+                    _ => match ty.int_info() {
+                        Some((8, true)) => ins.sload8(I64, fl, p, off),
+                        Some((8, false)) => ins.uload8(I64, fl, p, off),
+                        Some((16, true)) => ins.sload16(I64, fl, p, off),
+                        Some((16, false)) => ins.uload16(I64, fl, p, off),
+                        Some((32, true)) => ins.sload32(fl, p, off),
+                        Some((32, false)) => ins.uload32(fl, p, off),
+                        _ => ins.load(I64, fl, p, off),
+                    },
+                })
+            }
+            Op::Store(a, v, off) => {
+                let p = self.addr(*a);
+                let x = self.v(*v);
+                let fl = MemFlagsData::new();
+                let off = *off as i32;
+                let info = self.ty(*v).int_info();
+                let ins = self.h.fb.ins();
+                match info {
+                    Some((8, _)) => ins.istore8(fl, x, p, off),
+                    Some((16, _)) => ins.istore16(fl, x, p, off),
+                    Some((32, _)) => ins.istore32(fl, x, p, off),
+                    _ => ins.store(fl, x, p, off),
+                };
+                None
+            }
+            Op::StrConst(t) => Some(self.h.fb.ins().iconst(I64, self.strings[t] as i64)),
+            Op::MemorySize => Some(self.h.load_data(self.pages, I64)),
+            Op::MemoryGrow(n) => {
+                let n = self.v(*n);
+                let old = self.h.load_data(self.pages, I64);
+                let new = self.h.fb.ins().iadd(old, n);
+                let neg = self.h.fb.ins().icmp_imm_s(IntCC::SignedLessThan, n, 0);
+                let big = self.h.fb.ins().icmp_imm_s(IntCC::SignedGreaterThan, new, MAX_PAGES);
+                let bad = self.h.fb.ins().bor(neg, big);
+                let kept = self.h.fb.ins().select(bad, old, new);
+                self.h.store_data(self.pages, kept);
+                let minus = self.h.fb.ins().iconst(I64, -1);
+                Some(self.h.fb.ins().select(bad, minus, old))
+            }
+            Op::Bitcast(v) => {
+                let x = self.v(*v);
+                let fl = MemFlagsData::new();
+                Some(if inst.results[0].1 == Type::Double {
+                    self.h.fb.ins().bitcast(F64, fl, x)
+                } else if self.ty(*v) == Type::Float {
+                    let b = self.h.fb.ins().bitcast(I32, fl, x);
+                    self.h.fb.ins().uextend(I64, b)
+                } else {
+                    self.h.fb.ins().bitcast(I64, fl, x)
+                })
+            }
+            Op::WriteMem(a, n) => {
+                let p = self.addr(*a);
+                let n = self.v(*n);
+                let f = self.h.funcs.out;
+                self.h.call(f, &[p, n]);
+                None
+            }
+        };
+        if let (Some(r), Some(v)) = (inst.result(), result) {
+            self.vals[r.0 as usize] = Some(v);
+        }
+        Ok(())
+    }
+}
+
+/// The blocks reachable from the entry, in reverse postorder (so every
+/// value's definition is generated before its uses).
+fn rpo(f: &ir::Function) -> Vec<usize> {
+    let n = f.blocks.len();
+    let mut seen = vec![false; n];
+    let mut post = Vec::new();
+    let mut stack = vec![(0usize, 0usize)];
+    seen[0] = true;
+    while let Some((b, i)) = stack.pop() {
+        let succ: Vec<usize> = f.blocks[b].term.targets().iter().map(|t| t.block.0 as usize).collect();
+        if i < succ.len() {
+            stack.push((b, i + 1));
+            let s = succ[i];
+            if !seen[s] {
+                seen[s] = true;
+                stack.push((s, 0));
+            }
+        } else {
+            post.push(b);
+        }
+    }
+    post.reverse();
+    post
+}

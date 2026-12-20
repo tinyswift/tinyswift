@@ -10,7 +10,7 @@ crate-type = ["cdylib"]
 path = "src/lib.rs"
 
 [dependencies]
-tinyswift = { path = ".." }
+tinyswift = { path = "..", default-features = false }
 
 [profile.release]
 opt-level = "s"

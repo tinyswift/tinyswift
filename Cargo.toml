@@ -2,8 +2,25 @@
 name = "tinyswift"
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.88"
+rust-version = "1.97"
 description = "A small, fast compiler for a subset of Swift"
 repository = "https://github.com/tinyswift/tinyswift"
 
+[features]
+default = ["cranelift"]
+# The Cranelift backend (`--backend=cranelift`): native code without a C
+# compiler, for fast debug builds.
+cranelift = [
+    "dep:cranelift-codegen",
+    "dep:cranelift-frontend",
+    "dep:cranelift-module",
+    "dep:cranelift-native",
+    "dep:cranelift-object",
+]
+
 [dependencies]
+cranelift-codegen = { version = "0.138", optional = true }
+cranelift-frontend = { version = "0.138", optional = true }
+cranelift-module = { version = "0.138", optional = true }
+cranelift-native = { version = "0.138", optional = true }
+cranelift-object = { version = "0.138", optional = true }

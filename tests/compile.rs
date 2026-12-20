@@ -15,6 +15,8 @@
 //!   and run with Node.js's WASI support (skipped when `node` is missing,
 //!   unless `TINYSWIFT_REQUIRE_NODE` is set, as in CI), and again as a
 //!   WASI 0.2 component under wasmtime.
+//! * With the `cranelift` feature, every run test is also compiled to
+//!   native code with the Cranelift backend.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -46,11 +48,28 @@ fn flags(src: &str) -> Vec<&str> {
 
 #[test]
 fn run_tests() {
+    run_suite(&[], false);
+}
+
+/// The run tests again, compiled with the Cranelift backend.
+#[test]
+#[cfg(feature = "cranelift")]
+fn native_tests() {
+    run_suite(&["--backend=cranelift"], true);
+}
+
+/// Compiles and runs every run test with `run <extra>`; tests with
+/// `// flags:` are skipped when `ir_only` (their flags only apply to the C
+/// backend).
+fn run_suite(extra: &[&str], ir_only: bool) {
     let mut failures = Vec::new();
     for file in swift_files("tests/run") {
         let src = std::fs::read_to_string(&file).unwrap();
+        if ir_only && !flags(&src).is_empty() {
+            continue;
+        }
         let expected = std::fs::read_to_string(file.with_extension("out")).unwrap_or_default();
-        let out = Command::new(bin()).arg("run").args(flags(&src)).arg(&file).output().unwrap();
+        let out = Command::new(bin()).arg("run").args(extra).args(flags(&src)).arg(&file).output().unwrap();
         let stdout = String::from_utf8_lossy(&out.stdout);
         let stderr = String::from_utf8_lossy(&out.stderr);
         let name = file.file_name().unwrap().to_string_lossy();

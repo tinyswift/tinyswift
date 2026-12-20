@@ -18,7 +18,7 @@ Every tinyswift program is also a valid Swift program. See
 
 ## Quick start
 
-You need Rust (1.88+) and a C compiler (`cc`, `gcc` or `clang`).
+You need Rust (1.97+) and a C compiler (`cc`, `gcc` or `clang`).
 
 ```sh
 cargo build --release
@@ -53,6 +53,23 @@ for i in 0...10 {
 Add `--diagnostics=json` to get errors as JSON lines, for editors and AI
 agents. Add `--no-alloc` to reject anything that would allocate on the heap,
 for firmware and other heapless targets. Set `CC` to use a different C compiler, such as a cross compiler.
+
+## Native code without C: the Cranelift backend
+
+`--backend=cranelift` compiles tinyIR straight to machine code with
+[Cranelift](https://cranelift.dev) (the code generator behind wasmtime and
+`rustc_codegen_cranelift`). The C compiler is then only used to link, so
+builds are much faster: about 2× faster than C at `-O0` and 3–5× faster than
+C at `-O2` on the test programs. It is meant for the edit–compile–run loop;
+the C backend stays the default for optimized builds.
+
+```
+tinyswift run --backend=cranelift robots.swift
+tinyswift build --backend=cranelift -O0 robots.swift -o robots
+```
+
+To build tinyswift without it (and without its dependencies), use
+`cargo build --no-default-features`.
 
 ## WebAssembly
 
