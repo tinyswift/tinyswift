@@ -13,6 +13,7 @@ mod assoc;
 mod existentials;
 mod moves;
 mod protocols;
+mod throwing;
 pub use existentials::{Req, Witness};
 
 #[derive(Clone, Debug)]
@@ -35,6 +36,9 @@ pub struct FuncSig {
     pub owned: Vec<bool>,
     /// A `consuming` method: the callee owns `self`.
     pub consuming_self: bool,
+    /// For a throwing function: the type of error it throws (`any Error`
+    /// for plain `throws`).
+    pub throws: Option<Type>,
 }
 
 impl FuncSig {
@@ -187,6 +191,8 @@ pub fn check_with(mut program: Program, intrinsics: bool) -> Result<Checked> {
         type_decls: HashMap::new(),
         inout_vars: HashSet::new(),
         nc_mutating: HashSet::new(),
+        throw_ctx: vec![ThrowCtx::TopLevel],
+        try_depth: 0,
         assoc_bindings: HashMap::new(),
         assoc_inferring: HashSet::new(),
         sig_owner: None,
@@ -221,6 +227,20 @@ pub fn check_with(mut program: Program, intrinsics: bool) -> Result<Checked> {
         user_types: HashSet::new(),
         synthesized_eq: HashSet::new(),
     };
+    if !program.items.iter().any(|i| matches!(i, Item::Protocol(p) if p.name == "Error")) {
+        // `Error` is an ordinary protocol without requirements.
+        program.items.insert(
+            0,
+            Item::Protocol(ProtocolDecl {
+                name: "Error".into(),
+                name_span: Span::default(),
+                parents: Vec::new(),
+                funcs: Vec::new(),
+                props: Vec::new(),
+                assoc: Vec::new(),
+            }),
+        );
+    }
     cx.resolve_extensions(&mut program)?;
 
     // Generic types are templates, instantiated per list of type arguments.
@@ -692,6 +712,11 @@ pub fn check_with(mut program: Program, intrinsics: bool) -> Result<Checked> {
         }
     }
 
+    if cx.all_sigs.values().any(|s| s.throws.is_some()) {
+        let any = cx.error_type(Span::default())?;
+        let hidden = throwing::normalize(&mut program, &cx.all_sigs, any)?;
+        cx.globals.extend(hidden);
+    }
     let moved = moves::check(&mut program, &cx.structs, &cx.all_sigs)?;
     Ok(Checked {
         moved,
@@ -726,6 +751,7 @@ fn synthesize_class_inits(s: &mut StructDecl, parent_inits: Vec<FuncDecl>) -> Re
     let synthesized = |params: Vec<Param>, body: Block, is_override: bool| FuncDecl {
         is_override,
         consuming: false,
+        throws: None,
         mutating: false,
         kind: FuncKind::Init,
         symbol: String::new(),
@@ -804,6 +830,9 @@ fn walk_stmts(b: &Block, pred: &mut dyn FnMut(&Stmt) -> bool) -> bool {
                 | StmtKind::ForEach { body, .. } => walk_stmts(body, pred),
                 StmtKind::Switch { cases, .. } => cases.iter().any(|c| walk_stmts(&c.body, pred)),
                 StmtKind::Block(b) | StmtKind::Defer(b) => walk_stmts(b, pred),
+                StmtKind::DoCatch { body, catches, .. } => {
+                    walk_stmts(body, pred) || catches.iter().any(|c| walk_stmts(&c.body, pred))
+                }
                 _ => false,
             }
     })
@@ -816,6 +845,19 @@ fn is_builtin(name: &str) -> bool {
 fn is_builtin_type(name: &str) -> bool {
     matches!(name, "Bool" | "String" | "Character" | "Void" | "Array" | "Optional" | "Dictionary")
         || Type::numeric_by_name(name).is_some()
+}
+
+/// What happens to an error thrown at some point of the program.
+#[derive(Clone, Copy, Debug)]
+enum ThrowCtx {
+    /// Top-level code: an uncaught error stops the program.
+    TopLevel,
+    /// A function body: errors of this type propagate (`None`: the function
+    /// does not throw).
+    Func(Option<Type>),
+    /// The body of a `do` statement whose `catch` clauses are exhaustive
+    /// (`true`) or not (the rest go further out).
+    Do(bool),
 }
 
 #[derive(Clone, Debug)]
@@ -847,6 +889,10 @@ struct Checker {
     /// reference that backends never write back, so `FuncSig::owner` says
     /// non-mutating; the type checker still requires a mutable receiver.
     nc_mutating: HashSet<String>,
+    /// Where errors thrown at this point go, innermost last.
+    throw_ctx: Vec<ThrowCtx>,
+    /// Inside the operand of a `try`.
+    try_depth: usize,
     /// Member declarations of nominal types (for associated types).
     type_decls: HashMap<StructId, assoc::TypeDecls>,
     /// Associated types bound by each conforming type.
@@ -1357,7 +1403,26 @@ impl Checker {
         if f.mutating && nc_owner && f.kind != FuncKind::Init {
             self.nc_mutating.insert(symbol.clone());
         }
+        let throws = match &f.throws {
+            None => None,
+            Some(None) => Some(self.error_type(f.name_span)?),
+            Some(Some(t)) if matches!(&t.kind, TypeRefKind::Name(n) if n == "Never") => None,
+            Some(Some(t)) => {
+                let et = self.resolve_value_type(t)?;
+                if !self.is_error_type(et) {
+                    return Err(Diagnostic::error(
+                        t.span,
+                        format!("thrown type '{et}' does not conform to the 'Error' protocol"),
+                    ));
+                }
+                Some(et)
+            }
+        };
+        if throws.is_some() && f.kind != FuncKind::Normal && f.kind != FuncKind::Static {
+            return Err(Diagnostic::error(f.name_span, "only functions and methods can throw yet"));
+        }
         Ok(FuncSig {
+            throws,
             name: f.name.clone(),
             labels,
             params,
@@ -1941,6 +2006,14 @@ impl Checker {
 
     fn func_body(&mut self, f: &mut FuncDecl, owner: Option<(StructId, bool)>) -> Result<()> {
         let sig = self.signature(f, owner)?;
+        let saved = (std::mem::replace(&mut self.throw_ctx, vec![ThrowCtx::Func(sig.throws)]), self.try_depth);
+        self.try_depth = 0;
+        let r = self.func_body_inner(f, owner, sig);
+        (self.throw_ctx, self.try_depth) = saved;
+        r
+    }
+
+    fn func_body_inner(&mut self, f: &mut FuncDecl, owner: Option<(StructId, bool)>, sig: FuncSig) -> Result<()> {
         // A subclass initializer must call `super.init`; Swift calls a
         // superclass `init()` implicitly at the end.
         if f.kind == FuncKind::Init
@@ -2324,7 +2397,16 @@ impl Checker {
                 return Err(Diagnostic::error(f.generics[0].span, "generic local functions are not supported yet"));
             }
             StmtKind::LocalFunc(f) => self.local_func(f)?,
-            StmtKind::Block(b) | StmtKind::Defer(b) => self.block(b)?,
+            StmtKind::Block(b) => self.block(b)?,
+            StmtKind::Defer(b) => {
+                // Errors cannot leave a `defer` body.
+                self.throw_ctx.push(ThrowCtx::Func(None));
+                let r = self.block(b);
+                self.throw_ctx.pop();
+                r?
+            }
+            StmtKind::Throw(e) => self.throw_stmt(e, s.span)?,
+            StmtKind::DoCatch { body, catches, error_var } => self.do_catch(body, catches, error_var, s.span)?,
         }
         Ok(())
     }
@@ -2671,8 +2753,15 @@ impl Checker {
     /// Type-checks an expression. `expected` is a contextual type hint used
     /// to give integer literals the type `Double` where needed.
     fn expr(&mut self, e: &mut Expr, expected: Option<Type>) -> Result<Type> {
+        let t = self.expr_inner(e, expected)?;
+        self.check_effects(e)?;
+        Ok(t)
+    }
+
+    fn expr_inner(&mut self, e: &mut Expr, expected: Option<Type>) -> Result<Type> {
         self.name_type_exprs(e)?;
         let ty = match &mut e.kind {
+            ExprKind::Try(kind, x) => self.try_expr(*kind, x, expected)?,
             ExprKind::Consume(x) => {
                 let t = self.expr(x, expected)?;
                 let ok = match &x.kind {
@@ -3639,6 +3728,7 @@ impl Checker {
                         inouts: vec![false; r.params.len()],
                         owned: vec![false; r.params.len()],
                         consuming_self: false,
+                        throws: None,
                     };
                     self.check_args(args, &sig)?;
                     *target = CallTarget::Witness(slot);
@@ -4599,6 +4689,8 @@ impl Checker {
         self.closures.push(ClosureCtx { base: self.scopes.len(), captures: Vec::new() });
         self.scopes.push(HashMap::new());
         let saved = (self.ret_ty, self.in_init, self.opt_depth);
+        let saved_throws = (std::mem::replace(&mut self.throw_ctx, vec![ThrowCtx::Func(None)]), self.try_depth);
+        self.try_depth = 0;
         let r = (|| -> Result<()> {
             for (i, &pty) in ptys.iter().enumerate() {
                 let (name, sp) = match c.params.get(i) {
@@ -4651,6 +4743,7 @@ impl Checker {
             Ok(())
         })();
         (self.ret_ty, self.in_init, self.opt_depth) = saved;
+        (self.throw_ctx, self.try_depth) = saved_throws;
         self.scopes.pop();
         let ctx = self.closures.pop().unwrap();
         r?;
@@ -5289,8 +5382,11 @@ pub fn block_returns(b: &Block) -> bool {
 
 fn stmt_returns(s: &Stmt) -> bool {
     match &s.kind {
-        StmtKind::Return(_) => true,
+        StmtKind::Return(_) | StmtKind::Throw(_) => true,
         StmtKind::Expr(e) => is_fatal_call(e),
+        StmtKind::DoCatch { body, catches, .. } => {
+            block_returns(body) && catches.iter().all(|c| block_returns(&c.body))
+        }
         StmtKind::If { then, els: Some(els), .. } => block_returns(then) && block_returns(els),
         StmtKind::Block(b) => block_returns(b),
         StmtKind::Switch { cases, .. } => cases.iter().all(|c| block_returns(&c.body)),
@@ -5336,6 +5432,9 @@ fn breaks_out(b: &Block, label: Option<&str>, unlabeled: bool) -> bool {
         }
         StmtKind::Guard { els, .. } => breaks_out(els, label, unlabeled),
         StmtKind::Block(b) => breaks_out(b, label, unlabeled),
+        StmtKind::DoCatch { body, catches, .. } => {
+            breaks_out(body, label, unlabeled) || catches.iter().any(|c| breaks_out(&c.body, label, unlabeled))
+        }
         StmtKind::Labeled { body, .. } => breaks_out(&Block { stmts: vec![(**body).clone()] }, label, unlabeled),
         // Inside a nested loop or switch, an unlabeled `break` targets that statement.
         StmtKind::While { body, .. }

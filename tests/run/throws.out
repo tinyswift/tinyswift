@@ -1,0 +1,31 @@
+parsed 123
+free 123
+ok 27
+empty input
+free 1x
+x is not allowed
+free 19
+bad char 9
+other parse error tooLong(5)
+leaving checked(1)
+leaving checked(2)
+leaving checked(3)
+sum 12
+leaving checked(4)
+leaving checked(20)
+limit 10
+leaving checked(3)
+leaving checked(30)
+6 -1
+leaving checked(4)
+forced 8
+rethrowing 0
+parsed 21
+free 21
+rethrowing 9
+free 9
+propagated badChar("9")
+break at 2
+attempts 3
+valid
+caught Limit

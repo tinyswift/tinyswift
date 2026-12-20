@@ -65,6 +65,8 @@ pub fn generate(checked: &Checked, module: &str) -> String {
         done_helpers: HashSet::new(),
         need_unicode: false,
         need_props: false,
+        handlers: Vec::new(),
+        throws_ret: None,
     };
     g.out.push_str(RUNTIME);
     g.out.push_str("/*TS_UNICODE*/\n");
@@ -352,6 +354,7 @@ pub fn generate(checked: &Checked, module: &str) -> String {
         g.indent = 1;
         g.in_mutating = sig.owner.is_some_and(|(_, m)| m);
         g.in_init = f.kind == FuncKind::Init;
+        g.throws_ret = sig.throws.map(|_| sig.ret);
         g.push_scope(ScopeKind::Function);
         // Parameters the callee owns are released when it returns.
         for ((p, &o), &t) in f.params.iter().zip(&sig.owned).zip(&sig.params) {
@@ -414,6 +417,7 @@ pub fn generate(checked: &Checked, module: &str) -> String {
             g.line("__builtin_unreachable();");
         }
         g.in_mutating = false;
+        g.throws_ret = None;
         g.indent = 0;
         g.out.push_str("}\n\n");
     }
@@ -490,6 +494,12 @@ fn collect_local_funcs_stmt(s: &Stmt, out: &mut Vec<FuncDecl>) {
             }
         }
         StmtKind::Labeled { body, .. } => collect_local_funcs_stmt(body, out),
+        StmtKind::DoCatch { body, catches, .. } => {
+            collect_local_funcs(body, out);
+            for c in catches {
+                collect_local_funcs(&c.body, out);
+            }
+        }
         _ => {}
     }
 }
@@ -742,6 +752,10 @@ struct Gen<'a> {
     /// Unicode tables are emitted.
     need_unicode: bool,
     need_props: bool,
+    /// Enclosing `do` handlers, innermost last: (C label, scope index).
+    handlers: Vec<(String, usize)>,
+    /// In a throwing function: its return type.
+    throws_ret: Option<Type>,
 }
 
 impl<'a> Gen<'a> {
@@ -949,6 +963,8 @@ impl<'a> Gen<'a> {
             self.top_level,
             self.in_init,
             self.in_mutating,
+            std::mem::take(&mut self.handlers),
+            self.throws_ret.take(),
         );
         (self.indent, self.top_level, self.in_init, self.in_mutating) = (1, false, false, false);
         self.out.push_str(&format!("{proto} {{\n"));
@@ -988,6 +1004,8 @@ impl<'a> Gen<'a> {
             self.top_level,
             self.in_init,
             self.in_mutating,
+            self.handlers,
+            self.throws_ret,
         ) = saved;
 
         // The value: the code pointer plus a new environment.
@@ -1281,6 +1299,13 @@ impl<'a> Gen<'a> {
 
     fn stmt(&mut self, s: &Stmt) {
         match &s.kind {
+            StmtKind::VarDecl { name, init: None, resolved, .. } => {
+                // Zero (and so releasable) until assigned. Globals start zeroed.
+                if !self.top_level {
+                    self.line(&format!("{} {} = {{ 0 }};", c_type(*resolved), var(name)));
+                    self.register_local(var(name), *resolved);
+                }
+            }
             StmtKind::VarDecl { name, init, resolved, mutable, .. } => {
                 let v = self.expr(init.as_ref().unwrap());
                 self.bind(*resolved, name, *mutable, &v);
@@ -1557,6 +1582,13 @@ impl<'a> Gen<'a> {
                 self.line(&format!("goto {target};"));
             }
             StmtKind::LocalFunc(_) => {}
+            StmtKind::Throw(v) => {
+                let x = self.expr(v);
+                let x = self.retain_e(v.ty, &x);
+                self.line(&format!("ts_error = {x};"));
+                self.raise();
+            }
+            StmtKind::DoCatch { body, catches, error_var } => self.do_catch(body, catches, error_var),
             StmtKind::Labeled { label, body } => {
                 let n = self.fresh();
                 let (brk, cont) = (format!("{n}_break"), format!("{n}_continue"));
@@ -1670,6 +1702,7 @@ impl<'a> Gen<'a> {
     /// needed so that evaluation order matches Swift's left-to-right order.
     fn expr(&mut self, e: &Expr) -> String {
         match &e.kind {
+            ExprKind::Try(_, x) => self.expr(x),
             ExprKind::Int(v) => {
                 let lit = if e.ty.is_float() {
                     c_double(*v as f64)
@@ -2295,6 +2328,131 @@ impl<'a> Gen<'a> {
     }
 
     fn call(&mut self, e: &Expr, callee: &Callee, args: &[Arg], target: &CallTarget) -> String {
+        let throws = match target {
+            CallTarget::Func(sym) | CallTarget::Method { symbol: sym, .. } | CallTarget::Super(sym) => {
+                self.checked.funcs.get(sym).is_some_and(|s| s.throws.is_some())
+            }
+            _ => false,
+        };
+        let s = self.call_inner(e, callee, args, target);
+        if !throws {
+            return s;
+        }
+        let s = if e.ty == Type::Void {
+            self.line(&format!("{s};"));
+            "((void)0)".to_string()
+        } else {
+            s
+        };
+        self.line("if (ts_error.box) {");
+        self.indent += 1;
+        self.raise();
+        self.indent -= 1;
+        self.line("}");
+        s
+    }
+
+    /// Leaves for the innermost error handler: the enclosing `do`'s catch
+    /// clauses, the caller (from a throwing function), or a trap.
+    fn raise(&mut self) {
+        if let Some((label, idx)) = self.handlers.last().cloned() {
+            self.cleanup_from(idx);
+            self.line(&format!("goto {label};"));
+        } else if let Some(t) = self.throws_ret {
+            let fidx = self.scope_index(|k| matches!(k, ScopeKind::Function));
+            self.cleanup_from(fidx);
+            if t == Type::Void {
+                self.line("return;");
+            } else {
+                self.line(&format!("return ({}){{ 0 }};", c_type(t)));
+            }
+        } else {
+            self.line("ts_fatal(\"Error raised at top level\");");
+        }
+    }
+
+    fn do_catch(&mut self, body: &Block, catches: &[CatchClause], error_var: &str) {
+        let n = self.fresh();
+        let (handler, end) = (format!("{n}_catch"), format!("{n}_end"));
+        let top = std::mem::replace(&mut self.top_level, false);
+        self.line("{");
+        self.indent += 1;
+        self.push_scope(ScopeKind::Block);
+        self.handlers.push((handler.clone(), self.scopes.len() - 1));
+        self.stmts(&body.stmts);
+        self.handlers.pop();
+        self.pop_scope(true);
+        self.indent -= 1;
+        self.line("}");
+        self.line(&format!("goto {end};"));
+        self.line(&format!("{handler}: ;"));
+        self.line("{");
+        self.indent += 1;
+        self.push_scope(ScopeKind::Block);
+        let hidx = self.scopes.len() - 1;
+        let ev = var(error_var);
+        self.line(&format!("ts_any {ev} = ts_error;"));
+        self.line("ts_error = (ts_any){ 0 };");
+        if let Some(sc) = self.scopes.last_mut() {
+            sc.locals.push((ev.clone(), Type::existential(vec!["Error".to_string()])));
+        }
+        for c in catches {
+            let (acc, ty, mut cond) = match &c.cast {
+                Some(cast) => {
+                    let v = self.expr(cast);
+                    let t = self.hoist(cast.ty, v);
+                    (format!("{t}.val"), cast.ty.optional_inner().expect("optional cast"), format!("{t}.has"))
+                }
+                None => (ev.clone(), Type::existential(vec!["Error".to_string()]), "1".to_string()),
+            };
+            if let Some(p) = &c.pattern {
+                let pc = self.pattern_cond(p, &acc, ty);
+                if pc != "1" {
+                    cond = format!("{cond} && {pc}");
+                }
+            }
+            self.line(&format!("if ({cond}) {{"));
+            self.indent += 1;
+            self.push_scope(ScopeKind::Block);
+            let case_scope = self.scopes.len() - 1;
+            if let Some(p) = &c.pattern {
+                let mut binds = Vec::new();
+                pattern_binds(p, &acc, self.checked, &mut binds);
+                for (name, ty, mutable, access) in binds {
+                    self.bind(ty, &name, mutable, &access);
+                }
+            }
+            let guarded = if let Some(g) = &c.guard {
+                let gv = self.expr(g);
+                self.line(&format!("if ({gv}) {{"));
+                self.indent += 1;
+                self.push_scope(ScopeKind::Block);
+                true
+            } else {
+                false
+            };
+            self.stmts(&c.body.stmts);
+            self.cleanup_from(hidx);
+            self.line(&format!("goto {end};"));
+            if guarded {
+                self.pop_scope(false);
+                self.indent -= 1;
+                self.line("}");
+                self.cleanup_from(case_scope);
+            }
+            self.pop_scope(false);
+            self.indent -= 1;
+            self.line("}");
+        }
+        self.line("ts_fatal(\"unreachable: catch is exhaustive\");");
+        self.scopes.pop();
+        self.indent -= 1;
+        self.line("}");
+        self.line(&format!("{end}: ;"));
+        self.top_level = top;
+    }
+
+    fn call_inner(&mut self, e: &Expr, callee: &Callee, args: &[Arg], target: &CallTarget) -> String {
         let s = match target {
             CallTarget::Unresolved => unreachable!("unresolved call reached the backend"),
             CallTarget::Builtin(name) if name == "String.append" => {
@@ -3434,6 +3592,7 @@ fn contains_call(e: &Expr) -> bool {
         | ExprKind::BindOptional(_)
         | ExprKind::Coalesce(..) => true,
         ExprKind::Ternary(c, a, b) => contains_call(c) || contains_call(a) || contains_call(b),
+        ExprKind::Try(_, x) => contains_call(x),
         ExprKind::Tuple(elems) => elems.iter().any(|(_, x)| contains_call(x)),
         ExprKind::TupleField(i, _) | ExprKind::InjectOptional(i) | ExprKind::RawValue(i) => contains_call(i),
         ExprKind::Cast { .. } => true,
@@ -3792,6 +3951,7 @@ typedef struct ts_any {
     ts_obj *box;
     const void *wt;
 } ts_any;
+static ts_any ts_error;
 typedef struct ts_wt_head {
     int64_t tid;
     bool is_class;

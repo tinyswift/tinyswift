@@ -454,6 +454,7 @@ impl Parser {
                     body.methods.push(FuncDecl {
                         is_override: false,
                         consuming: false,
+                        throws: None,
                         mutating: false,
                         kind: FuncKind::Deinit,
                         symbol: String::new(),
@@ -594,6 +595,7 @@ impl Parser {
                     body.methods.push(FuncDecl {
                         is_override: false,
                         consuming: false,
+                        throws: None,
                         mutating: kind != Kind::Class,
                         kind: FuncKind::Init,
                         symbol: String::new(),
@@ -722,6 +724,7 @@ impl Parser {
         FuncDecl {
             is_override: false,
             consuming: false,
+            throws: None,
             mutating: kind == FuncKind::Setter,
             kind,
             symbol: String::new(),
@@ -1064,6 +1067,7 @@ impl Parser {
                     funcs.push(FuncDecl {
                         is_override: false,
                         consuming: false,
+                        throws: None,
                         mutating,
                         kind: if is_static { FuncKind::Static } else { FuncKind::Normal },
                         symbol: String::new(),
@@ -1082,6 +1086,7 @@ impl Parser {
                     funcs.push(FuncDecl {
                         is_override: false,
                         consuming: false,
+                        throws: None,
                         mutating: true,
                         kind: FuncKind::Init,
                         symbol: String::new(),
@@ -1225,6 +1230,24 @@ impl Parser {
         Ok(params)
     }
 
+    /// `throws`, `throws(E)` or nothing.
+    fn throws_clause(&mut self) -> Result<Option<Option<TypeRef>>> {
+        match self.peek() {
+            Tok::Ident(n) if n == "throws" => {
+                self.bump();
+                if *self.peek() == Tok::LParen && !self.tok().space_before {
+                    self.bump();
+                    let t = self.type_ref()?;
+                    self.expect(&Tok::RParen, "after thrown error type")?;
+                    return Ok(Some(Some(t)));
+                }
+                Ok(Some(None))
+            }
+            Tok::Ident(n) if n == "rethrows" => Err(Diagnostic::error(self.span(), "'rethrows' is not supported yet")),
+            _ => Ok(None),
+        }
+    }
+
     fn func(&mut self, mutating: bool) -> Result<FuncDecl> {
         let start = self.expect(&Tok::Func, "")?;
         // `static func == (lhs: T, rhs: T) -> Bool` defines an operator.
@@ -1263,12 +1286,14 @@ impl Parser {
                 p.ty.kind = TypeRefKind::Name(name);
             }
         }
+        let throws = self.throws_clause()?;
         let ret = if self.eat(&Tok::Arrow) { Some(self.type_ref()?) } else { None };
         self.where_clause(&mut generics)?;
         let body = self.func_body_block()?;
         Ok(FuncDecl {
             is_override: false,
             consuming: false,
+            throws,
             mutating,
             kind: FuncKind::Normal,
             symbol: String::new(),
@@ -1379,6 +1404,40 @@ impl Parser {
                 _ => stmts.push(self.stmt()?),
             }
         }
+    }
+
+    /// `catch`, `catch let e`, `catch let e as E`, `catch is E`,
+    /// `catch E.case(let x)`, each with an optional `where` guard.
+    fn catch_clause(&mut self) -> Result<CatchClause> {
+        let start = self.bump().span;
+        let mut ty = None;
+        let mut pattern = None;
+        if !matches!(self.peek(), Tok::LBrace | Tok::Where) {
+            if matches!(self.peek(), Tok::Ident(n) if n == "is") {
+                self.bump();
+                ty = Some(self.type_ref()?);
+            } else if matches!(self.peek(), Tok::Let | Tok::Var) {
+                let p = self.pattern(None)?;
+                if matches!(self.peek(), Tok::Ident(n) if n == "as") {
+                    self.bump();
+                    ty = Some(self.type_ref()?);
+                }
+                pattern = Some(p);
+            } else {
+                let p = self.pattern(None)?;
+                let PatternKind::EnumCase { type_name: Some(t), .. } = &p.kind else {
+                    return Err(Diagnostic::error(
+                        p.span,
+                        "this 'catch' pattern is not supported yet; use 'catch Type.case' or 'catch let e as Type'",
+                    ));
+                };
+                ty = Some(TypeRef { kind: TypeRefKind::Name(t.clone()), span: p.span });
+                pattern = Some(p);
+            }
+        }
+        let guard = if self.eat(&Tok::Where) { Some(self.expr()?) } else { None };
+        let body = self.block()?;
+        Ok(CatchClause { ty, pattern, guard, body, span: start.to(self.prev_span()), cast: None })
     }
 
     fn stmt(&mut self) -> Result<Stmt> {
@@ -1626,7 +1685,20 @@ impl Parser {
             Tok::Ident(ref n) if n == "do" && *self.peek_at(1) == Tok::LBrace => {
                 self.bump();
                 let b = self.block()?;
-                return Ok(Stmt { kind: StmtKind::Block(b), span: start.to(self.prev_span()) });
+                let mut catches = Vec::new();
+                while matches!(self.peek(), Tok::Ident(n) if n == "catch") {
+                    catches.push(self.catch_clause()?);
+                }
+                if catches.is_empty() {
+                    return Ok(Stmt { kind: StmtKind::Block(b), span: start.to(self.prev_span()) });
+                }
+                let kind = StmtKind::DoCatch { body: b, catches, error_var: String::new() };
+                return Ok(Stmt { kind, span: start.to(self.prev_span()) });
+            }
+            Tok::Ident(ref n) if n == "throw" => {
+                self.bump();
+                let e = self.expr()?;
+                StmtKind::Throw(e)
             }
             Tok::Underscore if *self.peek_at(1) == Tok::Assign => {
                 self.bump();
@@ -1678,6 +1750,22 @@ impl Parser {
     }
 
     pub fn expr(&mut self) -> Result<Expr> {
+        if matches!(self.peek(), Tok::Ident(n) if n == "try") {
+            // `try` covers everything to its right.
+            let start = self.bump().span;
+            let kind = if self.tok().space_before {
+                TryKind::Plain
+            } else if self.eat(&Tok::Question) {
+                TryKind::Optional
+            } else if self.eat(&Tok::Bang) {
+                TryKind::Forced
+            } else {
+                TryKind::Plain
+            };
+            let inner = self.expr()?;
+            let span = start.to(inner.span);
+            return Ok(Expr::new(ExprKind::Try(kind, Box::new(inner)), span));
+        }
         let cond = self.binary(PREC_OR)?;
         // Ternary `c ? a : b` (a `?` with space before; `x?` is optional binding).
         if *self.peek() == Tok::Question && self.tok().space_before {
@@ -2321,6 +2409,7 @@ fn memberwise_init(fields: &[FieldDecl], span: Span) -> FuncDecl {
     FuncDecl {
         is_override: false,
         consuming: false,
+        throws: None,
         mutating: true,
         kind: FuncKind::Init,
         symbol: String::new(),
