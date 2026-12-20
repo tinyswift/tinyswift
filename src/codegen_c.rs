@@ -3707,7 +3707,7 @@ fn contains_call_any(args: &[Arg]) -> bool {
     args.iter().any(|a| contains_call(&a.value))
 }
 
-fn contains_call(e: &Expr) -> bool {
+pub(crate) fn contains_call(e: &Expr) -> bool {
     match &e.kind {
         // These lower to statements, so they count as calls for ordering.
         ExprKind::Call { .. }

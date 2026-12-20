@@ -137,16 +137,22 @@ impl Gen {
         format!("(({} % {a}.count) + {a}.count) % {a}.count", self.int(depth))
     }
 
+    /// An `Int` expression where nothing else makes it an `Int`: Swift
+    /// gives integer literals there a type of its choice (even `Int128`).
+    fn typed_int(&mut self, depth: usize) -> String {
+        format!("({} as Int)", self.int(depth))
+    }
+
     fn cond(&mut self, depth: usize) -> String {
         match self.rng.below(5) {
             0 if depth > 0 => {
                 let op = *self.rng.pick(&["&&", "||"]);
                 format!("({} {op} {})", self.cond(depth - 1), self.cond(depth - 1))
             }
-            1 if depth > 0 => format!("!{}", self.cond(depth - 1)),
+            1 if depth > 0 => format!("!({})", self.cond(depth - 1)),
             _ => {
                 let op = *self.rng.pick(&["<", "<=", ">", ">=", "==", "!="]);
-                format!("({} {op} {})", self.int(depth), self.int(depth))
+                format!("({} {op} {})", self.typed_int(depth), self.typed_int(depth))
             }
         }
     }
@@ -181,18 +187,19 @@ impl Gen {
             }
             3..=4 => match self.mutable_var() {
                 Some(v) => {
-                    let op = *self.rng.pick(&["=", "&+=", "|=", "^="]);
                     let e = self.int(3);
+                    // Swift rejects `x = x`.
+                    let op = if e == v { "&+=" } else { *self.rng.pick(&["=", "&+=", "|=", "^="]) };
                     self.line(&format!("{v} {op} {e}"));
                 }
                 None => self.stmt(loop_depth),
             },
             5..=6 => {
-                let e = self.int(3);
+                let e = self.typed_int(3);
                 self.line(&format!("print({e})"));
             }
             7 => {
-                let (a, b, c) = (self.int(2), self.cond(1), self.int(1));
+                let (a, b, c) = (self.typed_int(2), self.cond(1), self.typed_int(1));
                 self.line(&format!("print(\"x=\\({a}) c=\\({b})\", {c}, separator: \"; \")"));
             }
             8 => {
@@ -260,7 +267,7 @@ impl Gen {
                 }
             }
             14 => {
-                let e = self.int(2);
+                let e = self.typed_int(2);
                 self.line(&format!("switch {e} & 7 {{"));
                 self.line("case 0:");
                 self.indent += 1;
@@ -289,7 +296,7 @@ impl Gen {
                 self.line(&format!("print({v}, {v}.mix())"));
             }
             _ => {
-                let e = self.int(2);
+                let e = self.typed_int(2);
                 self.line(&format!("print(\"\\({e})\".count)"));
             }
         }

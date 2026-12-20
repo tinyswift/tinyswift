@@ -768,7 +768,8 @@ fn check_program(mut program: Program, intrinsics: bool) -> Result<Checked> {
         }
     }
 
-    if cx.all_sigs.values().any(|s| s.throws.is_some()) {
+    // Also keeps Swift's evaluation order of assignments.
+    {
         let any = cx.error_type(Span::default())?;
         let hidden = throwing::normalize(&mut program, &cx.all_sigs, any)?;
         cx.globals.extend(hidden);
@@ -2359,6 +2360,12 @@ impl Checker {
                 return self.stmt(s);
             }
             StmtKind::Assign { target, op, value } => {
+                if matches!(op, AssignOp::Assign)
+                    && let (ExprKind::Name(a), ExprKind::Name(b)) = (&target.kind, &value.kind)
+                    && a == b
+                {
+                    return Err(Diagnostic::error(target.span.to(value.span), "assigning a variable to itself"));
+                }
                 self.assign_target = true;
                 let tt = self.expr(target, None);
                 self.assign_target = false;

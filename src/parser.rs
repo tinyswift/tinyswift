@@ -2174,6 +2174,12 @@ impl Parser {
             _ => return self.postfix(),
         };
         self.bump();
+        if matches!(self.peek(), Tok::Minus | Tok::Bang | Tok::Tilde | Tok::Plus) && !self.tok().space_before {
+            return Err(Diagnostic::error(
+                start,
+                "unary operators must not be juxtaposed; parenthesize inner expression",
+            ));
+        }
         let operand = self.unary()?;
         // Fold negative literals so `-9223372036854775808` style edge cases stay sane.
         if op == UnOp::Neg {
