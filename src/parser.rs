@@ -336,6 +336,37 @@ impl Parser {
         Ok(Expr::new(ExprKind::Call { callee, args, target: CallTarget::Unresolved }, span))
     }
 
+    /// A range inside `a[...]`: `i..<j`, `i...j`, `i...`, `..<j` or `...j`.
+    /// It becomes a call of the marker `__tsSliceIndex` with the bounds
+    /// labeled `from:` and `upTo:` or `through:`, which the type checker
+    /// turns into a slice. Any other index is returned as it is.
+    fn subscript_index(&mut self) -> Result<Expr> {
+        let start = self.span();
+        let mut args = Vec::new();
+        if !matches!(self.peek(), Tok::HalfOpen | Tok::Closed) {
+            let lo = self.expr()?;
+            if !matches!(self.peek(), Tok::HalfOpen | Tok::Closed) {
+                return Ok(lo);
+            }
+            args.push(Arg { label: Some("from".into()), value: lo });
+        }
+        let op = self.bump();
+        let closed = op.tok == Tok::Closed;
+        let mut end = op.span;
+        if *self.peek() == Tok::RBracket {
+            if !closed || args.is_empty() {
+                return Err(Diagnostic::error(self.span(), "expected an upper bound for the range"));
+            }
+        } else {
+            let hi = self.expr()?;
+            end = hi.span;
+            args.push(Arg { label: Some(if closed { "through" } else { "upTo" }.into()), value: hi });
+        }
+        let span = start.to(end);
+        let callee = Callee::Name("__tsSliceIndex".into(), span);
+        Ok(Expr::new(ExprKind::Call { callee, args, target: CallTarget::Unresolved }, span))
+    }
+
     /// `import Testing`, `@testable import M` (the module being tested) and
     /// imports of the package's dependencies are accepted.
     fn import(&mut self) -> Result<bool> {
@@ -2223,7 +2254,7 @@ impl Parser {
                 }
                 Tok::LBracket if !self.tok().newline_before => {
                     self.bump();
-                    let index = self.expr()?;
+                    let index = self.subscript_index()?;
                     if self.eat(&Tok::Comma) {
                         match self.bump() {
                             Token { tok: Tok::Default, .. } => {}
