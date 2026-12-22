@@ -240,8 +240,12 @@ pub(super) fn synthesize_struct(s: &mut StructDecl, encodable: bool, decodable: 
                 }
             }
         }
+        // Unknown keys are skipped (with no known keys, a bare block would
+        // parse as a closure).
+        let skip =
+            if keys.is_empty() { "p.skipValue()\n".to_string() } else { format!("{keys}{{\np.skipValue()\n}}\n") };
         src += &format!(
-            "static func __tsDecodeJSON(_ p: __JSONParser) -> {name}? {{\nif !p.beginObject() {{\nreturn nil\n}}\n{body}while let key = p.nextKey() {{\n{keys}{{\np.skipValue()\n}}\n}}\nif p.failed {{\nreturn nil\n}}\n{checks}return {name}({args})\n}}\n",
+            "static func __tsDecodeJSON(_ p: __JSONParser) -> {name}? {{\nif !p.beginObject() {{\nreturn nil\n}}\n{body}while let key = p.nextKey() {{\n{skip}}}\nif p.failed {{\nreturn nil\n}}\n{checks}return {name}({args})\n}}\n",
             name = s.name,
             args = args.join(", ")
         );
