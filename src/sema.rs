@@ -51,6 +51,17 @@ impl FuncSig {
     pub fn display(&self) -> String {
         format!("{}({})", self.name, labels_str(&self.labels))
     }
+
+    /// `f(_: Int, to: String)`: with the parameter types, to tell overloads apart.
+    pub fn display_typed(&self) -> String {
+        let params: Vec<String> = self
+            .labels
+            .iter()
+            .zip(&self.params)
+            .map(|(l, t)| format!("{}: {t}", l.as_deref().unwrap_or("_")))
+            .collect();
+        format!("{}({})", self.name, params.join(", "))
+    }
 }
 
 fn labels_str(labels: &[Option<String>]) -> String {
@@ -165,7 +176,9 @@ pub struct Checked {
     pub witnesses: HashMap<(StructId, TyId), Vec<Witness>>,
 }
 
-type FuncKey = (String, Vec<Option<String>>);
+/// A global function: its name, argument labels and parameter types
+/// (functions can be overloaded by parameter type).
+type FuncKey = (String, Vec<Option<String>>, Vec<Type>);
 /// A generic function's name and labels plus its type arguments.
 /// A function's argument labels and default argument values.
 type Overload = (Vec<Option<String>>, Vec<Option<Expr>>);
@@ -245,6 +258,7 @@ fn check_program(mut program: Program, intrinsics: bool) -> Result<Checked> {
         globals: Vec::new(),
         all_sigs: HashMap::new(),
         generic_funcs: HashMap::new(),
+        method_overloads: HashMap::new(),
         type_params: HashMap::new(),
         instances: HashMap::new(),
         pending: Vec::new(),
@@ -478,8 +492,13 @@ fn check_program(mut program: Program, intrinsics: bool) -> Result<Checked> {
     for item in &mut program.items {
         match item {
             Item::Func(f) => {
-                let sig = cx.signature(f, None)?;
-                let key = (sig.name.clone(), sig.labels.clone());
+                let mut sig = cx.signature(f, None)?;
+                let key = (sig.name.clone(), sig.labels.clone(), sig.params.clone());
+                // An overload by parameter type gets a symbol of its own.
+                let same = cx.funcs.keys().filter(|k| k.0 == key.0 && k.1 == key.1).count();
+                if same > 0 {
+                    sig.symbol = format!("{}__o{same}", sig.symbol);
+                }
                 if cx.funcs.contains_key(&key) {
                     return Err(Diagnostic::error(
                         f.name_span,
@@ -1017,6 +1036,9 @@ struct Checker {
     /// Generic functions by name; each call instantiates a copy for its
     /// concrete type arguments (monomorphization).
     generic_funcs: HashMap<String, Vec<FuncDecl>>,
+    /// Methods overloaded by parameter type: every signature under the key
+    /// (`methods` holds the first).
+    method_overloads: HashMap<MethodKey, Vec<FuncSig>>,
     /// While resolving types of a generic instance: its type arguments.
     type_params: HashMap<String, Type>,
     /// Instances made so far: (name, labels, type arguments) to symbol.
@@ -1312,10 +1334,33 @@ impl Checker {
         declared: &mut Vec<(MethodKey, bool, Span, FuncKind, String)>,
     ) -> Result<()> {
         for m in methods {
-            let sig = self.signature(m, Some((id, m.mutating)))?;
+            let mut sig = self.signature(m, Some((id, m.mutating)))?;
             let key = (id, member_key(m.kind, &sig.name), sig.labels.clone());
-            if self.methods.contains_key(&key) {
-                return Err(Diagnostic::error(m.name_span, format!("invalid redeclaration of '{}'", sig.display())));
+            if let Some(first) = self.methods.get(&key) {
+                // Methods (not initializers or properties) can be overloaded
+                // by parameter type, except in classes, where overriding
+                // would have to tell the overloads apart.
+                let all = self.method_overloads.get(&key).cloned().unwrap_or_else(|| vec![first.clone()]);
+                if !matches!(m.kind, FuncKind::Normal | FuncKind::Static) || all.iter().any(|s| s.params == sig.params)
+                {
+                    return Err(Diagnostic::error(
+                        m.name_span,
+                        format!("invalid redeclaration of '{}'", sig.display()),
+                    ));
+                }
+                if self.struct_info(id).is_class {
+                    return Err(Diagnostic::error(
+                        m.name_span,
+                        format!("overloading '{}' by parameter type is not supported in classes yet", sig.display()),
+                    ));
+                }
+                sig.symbol = format!("{}__o{}", sig.symbol, all.len());
+                m.symbol = sig.symbol.clone();
+                self.all_sigs.insert(sig.symbol.clone(), sig.clone());
+                let mut all = all;
+                all.push(sig);
+                self.method_overloads.insert(key, all);
+                continue;
             }
             let info = self.struct_info(id);
             if matches!(m.kind, FuncKind::Getter) && info.field(&m.name).is_some() {
@@ -2150,7 +2195,7 @@ impl Checker {
 
     /// Like `fill_member_defaults`, for global (and generic) functions.
     fn fill_func_defaults(&self, name: &str, args: &mut Vec<Arg>, labels: &mut Vec<Option<String>>) {
-        if self.funcs.contains_key(&(name.to_string(), labels.clone()))
+        if self.funcs.keys().any(|k| k.0 == name && k.1 == *labels)
             || self.generic_funcs.get(name).is_some_and(|v| v.iter().any(|f| param_labels(f) == *labels))
         {
             return;
@@ -3131,7 +3176,7 @@ impl Checker {
                         return Ok(t);
                     }
                     let mut d = Diagnostic::error(e.span, format!("cannot find '{n}' in scope"));
-                    if self.funcs.keys().any(|(f, _)| f == n) {
+                    if self.funcs.keys().any(|(f, _, _)| f == n) {
                         d = d.with_note(format!("'{n}' is a function; call it with '{n}(...)'"));
                     } else if self.struct_ids.contains_key(n.as_str()) {
                         d = d.with_note(format!("'{n}' is a type; create a value with '{n}(...)'"));
@@ -4159,9 +4204,9 @@ impl Checker {
                 if let Some(id) = self.type_name_expr(recv) {
                     let (name, nspan) = (name.clone(), *name_span);
                     self.fill_member_defaults(id, &member_key(FuncKind::Static, &name), args, &mut labels);
-                    if let Some(sig) =
-                        self.methods.get(&(id, member_key(FuncKind::Static, &name), labels.clone())).cloned()
-                    {
+                    let key = (id, member_key(FuncKind::Static, &name), labels.clone());
+                    if let Some(sig) = self.methods.get(&key).cloned() {
+                        let sig = self.overload(&key, sig, args, span)?;
                         self.check_args(args, &sig)?;
                         *target = CallTarget::Func(sig.symbol.clone());
                         e.ty = sig.ret;
@@ -4326,6 +4371,7 @@ impl Checker {
                 let Some(sig) = self.methods.get(&key).cloned() else {
                     return Err(self.no_method(id, name, &labels, *name_span, span));
                 };
+                let sig = self.overload(&key, sig, args, span)?;
                 let mutating = sig.owner.unwrap().1;
                 if mutating || self.nc_mutating.contains(&sig.symbol) {
                     self.check_assignable(recv, "use mutating member on immutable")?;
@@ -4465,6 +4511,7 @@ impl Checker {
         if let Some(id) = self.static_ctx
             && let Some(sig) = self.methods.get(&(id, member_key(FuncKind::Static, &name), labels.clone())).cloned()
         {
+            let sig = self.overload(&(id, member_key(FuncKind::Static, &name), labels.clone()), sig, args, span)?;
             self.check_args(args, &sig)?;
             *target = CallTarget::Func(sig.symbol.clone());
             e.ty = sig.ret;
@@ -4475,6 +4522,7 @@ impl Checker {
         if let Some((id, in_mutating)) = self.self_ctx
             && let Some(sig) = self.methods.get(&(id, name.clone(), labels.clone())).cloned()
         {
+            let sig = self.overload(&(id, name.clone(), labels.clone()), sig, args, span)?;
             let mutating = sig.owner.unwrap().1;
             if (mutating || self.nc_mutating.contains(&sig.symbol)) && !in_mutating {
                 return Err(Diagnostic::error(
@@ -4608,8 +4656,9 @@ impl Checker {
         }
 
         self.fill_func_defaults(&name, args, &mut labels);
-        let key = (name.clone(), labels.clone());
-        if !self.funcs.contains_key(&key)
+        let mut cands: Vec<FuncSig> =
+            self.funcs.values().filter(|s| s.name == name && s.labels == labels).cloned().collect();
+        if cands.is_empty()
             && let Some(decl) =
                 self.generic_funcs.get(&name).and_then(|v| v.iter().find(|f| param_labels(f) == labels)).cloned()
         {
@@ -4620,7 +4669,12 @@ impl Checker {
             e.ty = sig.ret;
             return Ok(sig.ret);
         }
-        let Some(sig) = self.funcs.get(&key).cloned() else {
+        let sig = match cands.len() {
+            0 => None,
+            1 => cands.pop(),
+            _ => Some(self.pick_overload(&name, args, cands, span)?),
+        };
+        let Some(sig) = sig else {
             if let Some(Resolved::Var(v)) = self.lookup(&name) {
                 return Err(Diagnostic::error(name_span, format!("cannot call value of non-function type '{}'", v.ty)));
             }
@@ -4639,6 +4693,66 @@ impl Checker {
         *target = CallTarget::Func(sig.symbol.clone());
         e.ty = sig.ret;
         Ok(sig.ret)
+    }
+
+    /// Chooses among global functions with the same name and labels by the
+    /// argument types. A candidate must accept the arguments; among those,
+    /// the one whose parameters equal the most of the arguments' own types
+    /// wins (so `f(1)` prefers `f(_: Int)` over `f(_: Double)`).
+    /// The method under `key` with these parameter types (one of its
+    /// overloads, if it has any).
+    pub(crate) fn method_with_params(&self, key: &MethodKey, params: &[Type]) -> Option<&FuncSig> {
+        match self.method_overloads.get(key) {
+            Some(all) => all.iter().find(|s| s.params == params),
+            None => self.methods.get(key),
+        }
+    }
+
+    /// A method's signature for these arguments, if it is overloaded.
+    fn overload(&mut self, key: &MethodKey, sig: FuncSig, args: &[Arg], span: Span) -> Result<FuncSig> {
+        match self.method_overloads.get(key).cloned() {
+            Some(all) => self.pick_overload(&sig.name, args, all, span),
+            None => Ok(sig),
+        }
+    }
+
+    fn pick_overload(&mut self, name: &str, args: &[Arg], mut cands: Vec<FuncSig>, span: Span) -> Result<FuncSig> {
+        cands.sort_by(|a, b| a.symbol.cmp(&b.symbol));
+        let natural: Vec<Option<Type>> = args
+            .iter()
+            .map(|a| match a.value.kind {
+                ExprKind::Closure(_) | ExprKind::InOut(_) => None,
+                _ => self.expr(&mut a.value.clone(), None).ok(),
+            })
+            .collect();
+        let mut best: Vec<(usize, FuncSig)> = Vec::new();
+        for c in cands.iter() {
+            if self.check_args(&mut args.to_vec(), c).is_err() {
+                continue;
+            }
+            let score = natural.iter().zip(&c.params).filter(|(n, p)| **n == Some(**p)).count();
+            match best.first() {
+                Some((s, _)) if *s > score => {}
+                Some((s, _)) if *s == score => best.push((score, c.clone())),
+                _ => best = vec![(score, c.clone())],
+            }
+        }
+        match best.len() {
+            1 => Ok(best.pop().unwrap().1),
+            n => {
+                let msg = if n == 0 {
+                    format!("no exact matches in call to '{name}'")
+                } else {
+                    format!("ambiguous use of '{name}'")
+                };
+                let mut d = Diagnostic::error(span, msg);
+                let shown = if n == 0 { cands } else { best.into_iter().map(|b| b.1).collect() };
+                for c in shown {
+                    d = d.with_note(format!("found candidate '{}'", c.display_typed()));
+                }
+                Err(d)
+            }
+        }
     }
 
     /// Checks the arguments of an array initializer; returns the builtin's name.

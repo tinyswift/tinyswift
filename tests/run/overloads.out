@@ -1,0 +1,10 @@
+Int 1 Double 2.5 String s array of 2 byte 7
+optional 3 Int 8 Double 4.0
+Double 1.5
+byte 7
+int 300
+["byte 65", "byte 104", "byte 105", "byte 52", "byte 50"]
+["byte 55"] ["byte 120"]
+i:3 sink:a i:4
+i:9
+int 1 bool true
