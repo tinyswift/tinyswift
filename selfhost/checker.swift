@@ -2,7 +2,7 @@
 // step 3 of the self-hosting study (see README.md here). It covers the
 // scalar core of the language: Int, Double, Bool and String values,
 // optionals and arrays of them, global functions, structs, enums and
-// `switch`, and the statements and operators on those. On anything else it gives up ("skip"), so that
+// `switch`, classes with single inheritance, and the statements and operators on those. On anything else it gives up ("skip"), so that
 // `tests/selfhost.rs` can compare its verdict, "ok" or the first error
 // message, with the Rust checker's on every file it does cover.
 
@@ -57,6 +57,16 @@ func display(_ t: Ty) -> String {
 
 func same(_ a: Ty, _ b: Ty) -> Bool {
     return display(a) == display(b)
+}
+
+func sameTypes(_ a: [Ty], _ b: [Ty]) -> Bool {
+    if a.count != b.count {
+        return false
+    }
+    for k in 0..<a.count where !same(a[k], b[k]) {
+        return false
+    }
+    return true
 }
 
 func optionalInner(_ t: Ty) -> Ty? {
@@ -137,6 +147,8 @@ struct FieldInfo {
     var ty: Ty?
     let mutable: Bool
     let hasDefault: Bool
+    // `weak var`: starts out `nil` and needs no initial value.
+    var weak = false
 }
 
 struct CaseInfo {
@@ -148,6 +160,11 @@ struct CaseInfo {
 
 struct StructInfo {
     var isEnum = false
+    var isClass = false
+    // A subclass's direct superclass.
+    var superclass: String? = nil
+    // Inherited stored properties come first in `fields`.
+    var ownStart = 0
     var fields: [FieldInfo] = []
     var cases: [CaseInfo] = []
     var inits: [Sig] = []
@@ -426,6 +443,80 @@ func breaksOut(_ b: [Stmt], _ unlabeled: Bool) -> Bool {
 
 // `break` and `continue` outside a loop: the Rust parser reports these,
 // before any type checking.
+func isSuperInit(_ s: Stmt) -> Bool {
+    switch s {
+    case .expr(let e):
+        switch e {
+        case .call(let callee, _):
+            switch callee {
+            case .method(let recv, let m):
+                switch recv {
+                case .name(let n):
+                    return n == "super" && m == "init"
+                default:
+                    return false
+                }
+            default:
+                return false
+            }
+        default:
+            return false
+        }
+    default:
+        return false
+    }
+}
+
+// Whether a statement anywhere in `b` calls `super.init(...)`.
+func callsSuperInit(_ b: [Stmt]) -> Bool {
+    for s in b {
+        if isSuperInit(s) {
+            return true
+        }
+        switch s {
+        case .ifStmt(_, let then, let els):
+            if callsSuperInit(then) || callsSuperInit(els ?? []) {
+                return true
+            }
+        case .guardStmt(_, let els):
+            if callsSuperInit(els) {
+                return true
+            }
+        case .whileStmt(_, let body):
+            if callsSuperInit(body) {
+                return true
+            }
+        case .repeatWhile(let body, _):
+            if callsSuperInit(body) {
+                return true
+            }
+        case .forRange(_, _, _, _, let body):
+            if callsSuperInit(body) {
+                return true
+            }
+        case .forEach(_, _, _, let body):
+            if callsSuperInit(body) {
+                return true
+            }
+        case .block(let body):
+            if callsSuperInit(body) {
+                return true
+            }
+        case .deferStmt(let body):
+            if callsSuperInit(body) {
+                return true
+            }
+        case .switchStmt(_, let cases):
+            for c in cases where callsSuperInit(c.body) {
+                return true
+            }
+        default:
+            break
+        }
+    }
+    return false
+}
+
 func checkJumps(_ b: [Stmt], _ inLoop: Bool, _ inSwitch: Bool) throws {
     for s in b {
         switch s {
@@ -489,6 +580,8 @@ struct Checker {
     var assignedSelf = false
     // The structs in declaration order.
     var structOrder: [String] = []
+    // The classes, superclasses first.
+    var classOrder: [String] = []
 
     // ---- types -----------------------------------------------------------
 
@@ -520,7 +613,7 @@ struct Checker {
     }
 
     func convertible(_ have: Ty, _ want: Ty) -> Bool {
-        if same(have, want) {
+        if same(have, want) || upcastable(have, want) {
             return true
         }
         guard let inner = optionalInner(want) else {
@@ -650,8 +743,8 @@ struct Checker {
         for item in file.items {
             switch item {
             case .typeDecl(let d):
-                if d.kind != "struct" || !d.generics.isEmpty || !d.conforms.isEmpty || d.noncopyable
-                    || !d.body.statics.isEmpty || !d.body.cases.isEmpty || d.name.contains(".")
+                if (d.kind != "struct" && d.kind != "class") || !d.generics.isEmpty || !d.conforms.isEmpty
+                    || d.noncopyable || !d.body.statics.isEmpty || !d.body.cases.isEmpty || d.name.contains(".")
                     || reserved.contains(d.name)
                 {
                     throw Unsupported(what: "this type")
@@ -659,7 +752,9 @@ struct Checker {
                 if structs[d.name] != nil {
                     throw CheckError(message: "invalid redeclaration of '\(d.name)'")
                 }
-                structs[d.name] = StructInfo()
+                var info = StructInfo()
+                info.isClass = d.kind == "class"
+                structs[d.name] = info
                 structOrder.append(d.name)
             case .enumDecl(let d):
                 if !d.generics.isEmpty || !d.conforms.isEmpty || d.rawType != nil || !d.body.statics.isEmpty
@@ -678,6 +773,52 @@ struct Checker {
                 break
             }
         }
+        // Pass 1a'': superclasses, and the classes in parent-first order.
+        for item in file.items {
+            switch item {
+            case .typeDecl(let d):
+                guard let sup = d.superclass else {
+                    continue
+                }
+                if let p = structs[sup] {
+                    if !p.isClass {
+                        throw CheckError(message: "inheritance from non-class type '\(sup)'")
+                    }
+                } else if reserved.contains(sup) || ["Int", "Double", "Bool", "String"].contains(sup) {
+                    throw CheckError(message: "inheritance from non-class type '\(sup)'")
+                } else {
+                    // Probably a protocol.
+                    throw Unsupported(what: "this type")
+                }
+                var info = structs[d.name]!
+                info.superclass = sup
+                structs[d.name] = info
+            default:
+                break
+            }
+        }
+        var depths: [String: Int] = [:]
+        var maxDepth = 0
+        for name in structOrder where structs[name]!.isClass {
+            var depth = 0
+            var c = structs[name]!.superclass
+            while let p = c {
+                depth += 1
+                if p == name || depth > structOrder.count {
+                    throw CheckError(message: "'\(name)' inherits from itself")
+                }
+                c = structs[p]!.superclass
+            }
+            depths[name] = depth
+            if depth > maxDepth {
+                maxDepth = depth
+            }
+        }
+        for d in 0...maxDepth {
+            for name in structOrder where depths[name] == d {
+                classOrder.append(name)
+            }
+        }
         // Pass 1b: annotated field types.
         for item in file.items {
             switch item {
@@ -687,23 +828,51 @@ struct Checker {
                     if fieldNamed(info, f.name) != nil {
                         throw CheckError(message: "invalid redeclaration of '\(f.name)'")
                     }
-                    if !f.ownership.isEmpty || f.name.hasPrefix("$") {
+                    if f.name.hasPrefix("$") {
                         throw Unsupported(what: "this field")
                     }
                     var ty: Ty? = nil
                     if let r = f.type {
                         ty = try resolve(r)
                     }
+                    if !f.ownership.isEmpty {
+                        guard let t = ty else {
+                            throw Unsupported(what: "this field")
+                        }
+                        try ownership(f.ownership, t)
+                    }
                     // `var x: T?` starts out `nil`.
                     var hasDefault = f.defaultValue != nil
                     if f.mutable && !hasDefault, let t = ty, optionalInner(t) != nil {
                         hasDefault = true
                     }
-                    info.fields.append(FieldInfo(name: f.name, ty: ty, mutable: f.mutable, hasDefault: hasDefault))
+                    var fi = FieldInfo(name: f.name, ty: ty, mutable: f.mutable, hasDefault: hasDefault)
+                    fi.weak = f.ownership == "weak"
+                    info.fields.append(fi)
                 }
                 structs[d.name] = info
             default:
                 break
+            }
+        }
+        // Pass 1b'': a class without an initializer needs a default value for
+        // every stored property.
+        for name in classOrder {
+            for item in file.items {
+                switch item {
+                case .typeDecl(let d) where d.name == name:
+                    var hasInit = false
+                    for m in d.body.methods where m.kind == "init" {
+                        hasInit = true
+                    }
+                    if !hasInit {
+                        for f in structs[name]!.fields where !f.hasDefault && !f.weak {
+                            throw CheckError(message: "class '\(name)' has no initializers")
+                        }
+                    }
+                default:
+                    break
+                }
             }
         }
         // Pass 1b': enum cases.
@@ -748,11 +917,23 @@ struct Checker {
             case .typeDecl(let d):
                 var info = structs[d.name]!
                 for m in d.body.methods {
+                    if m.kind == "deinit" && info.isClass {
+                        continue
+                    }
                     if m.kind != "normal" && m.kind != "init" {
                         throw Unsupported(what: "this method")
                     }
                     let sig = try signature(m, d.name)
                     for s in info.methods + info.inits where s.name == m.name && s.labels == sig.labels {
+                        if m.kind == "init" || sameTypes(s.params, sig.params) {
+                            throw CheckError(message: "invalid redeclaration of '\(sig.name)(\(labelsText(sig.labels)))'")
+                        }
+                        if info.isClass {
+                            throw CheckError(
+                                message:
+                                "overloading '\(sig.name)(\(labelsText(sig.labels)))' by parameter type is not supported in classes yet"
+                            )
+                        }
                         throw Unsupported(what: "overloads")
                     }
                     if m.kind == "init" {
@@ -783,6 +964,7 @@ struct Checker {
                 break
             }
         }
+        try inherit(file)
         // Pass 1d: field default values, and inferred field types.
         for item in file.items {
             switch item {
@@ -815,6 +997,20 @@ struct Checker {
                 break
             }
         }
+        // Pass 1e: a subclass's stored properties follow its superclass's.
+        for name in classOrder {
+            guard let p = structs[name]!.superclass else {
+                continue
+            }
+            let inherited = structs[p]!.fields
+            var info = structs[name]!
+            for f in info.fields where fieldNamed(structs[p]!, f.name) != nil {
+                throw CheckError(message: "cannot override with a stored property '\(f.name)'")
+            }
+            info.ownStart = inherited.count
+            info.fields = inherited + info.fields
+            structs[name] = info
+        }
         // Pass 2: top-level statements, whose variables are globals.
         for item in file.items {
             switch item {
@@ -836,7 +1032,9 @@ struct Checker {
                 var inits = 0
                 var methods = 0
                 for m in d.body.methods {
-                    if m.kind == "init" {
+                    if m.kind == "deinit" {
+                        try funcBody(m, Sig(name: "deinit", labels: [], params: [], ret: .void), d.name)
+                    } else if m.kind == "init" {
                         try funcBody(m, info.inits[inits], d.name)
                         inits += 1
                     } else {
@@ -863,8 +1061,123 @@ struct Checker {
         }
         // A struct may not contain itself, except through an array.
         var state: [String: Int] = [:]
-        for s in structOrder {
+        for s in structOrder where !structs[s]!.isClass {
             try visit(s, &state)
+        }
+    }
+
+    // Checks `weak` and `unowned` stored properties.
+    func ownership(_ word: String, _ ty: Ty) throws {
+        if word == "weak", let inner = optionalInner(ty), isClass(inner) {
+            return
+        }
+        if word == "unowned" && isClass(ty) {
+            return
+        }
+        if word == "weak" && isClass(ty) {
+            throw CheckError(message: "'weak' variable should have optional type '\(display(ty))?'")
+        }
+        throw CheckError(message: "'\(word)' may only be applied to class types, not '\(display(ty))'")
+    }
+
+    func isClass(_ t: Ty) -> Bool {
+        switch t {
+        case .named(let n):
+            return structs[n]!.isClass
+        default:
+            return false
+        }
+    }
+
+    // Whether class `a` is `b` or inherits from it.
+    func isSubclass(_ a: String, _ b: String) -> Bool {
+        var c: String? = a
+        while let x = c {
+            if x == b {
+                return true
+            }
+            c = structs[x]!.superclass
+        }
+        return false
+    }
+
+    // `B` to `A` or `B?` to `A?`, where class `B` inherits from `A`.
+    func upcastable(_ have: Ty, _ want: Ty) -> Bool {
+        switch have {
+        case .named(let a):
+            if case .named(let b) = want {
+                return a != b && structs[a]!.isClass && structs[b]!.isClass && isSubclass(a, b)
+            }
+            return false
+        case .optional(let h):
+            if let w = optionalInner(want), case .named = h, case .named = w {
+                return upcastable(h, w)
+            }
+            return false
+        default:
+            return false
+        }
+    }
+
+    // Pass 1c'': each subclass checks its overrides against its superclass,
+    // then inherits the members it does not override. A class without an
+    // initializer gets `init()`, or its superclass's initializers.
+    mutating func inherit(_ file: File) throws {
+        for name in classOrder {
+            var decl: TypeDecl? = nil
+            for item in file.items {
+                switch item {
+                case .typeDecl(let d) where d.name == name:
+                    decl = d
+                default:
+                    break
+                }
+            }
+            let parent = structs[name]!.superclass
+            var info = structs[name]!
+            for m in decl!.body.methods where m.kind == "normal" || m.kind == "init" {
+                let sig = try signature(m, name)
+                var psig: Sig? = nil
+                if let p = parent {
+                    let pinfo = structs[p]!
+                    let candidates = m.kind == "init" ? pinfo.inits : pinfo.methods
+                    for s in candidates where s.name == sig.name && s.labels == sig.labels {
+                        psig = s
+                        break
+                    }
+                }
+                if let ps = psig {
+                    if !m.isOverride {
+                        throw CheckError(message: "overriding declaration requires an 'override' keyword")
+                    }
+                    if m.kind != "init" && (!sameTypes(sig.params, ps.params) || !same(sig.ret, ps.ret)) {
+                        throw CheckError(message: "method does not override any method from its superclass")
+                    }
+                } else if m.isOverride {
+                    if m.kind == "init" {
+                        throw CheckError(
+                            message: "initializer does not override a designated initializer from its superclass")
+                    }
+                    throw CheckError(message: "method does not override any method from its superclass")
+                }
+            }
+            if let p = parent {
+                for s in structs[p]!.methods {
+                    var own = false
+                    for o in info.methods where o.name == s.name && o.labels == s.labels {
+                        own = true
+                    }
+                    if !own {
+                        info.methods.append(s)
+                    }
+                }
+                if info.inits.isEmpty {
+                    info.inits = structs[p]!.inits
+                }
+            } else if info.inits.isEmpty {
+                info.inits = [Sig(name: "init", labels: [], params: [], ret: .named(name))]
+            }
+            structs[name] = info
         }
     }
 
@@ -894,7 +1207,10 @@ struct Checker {
             let t = stack.removeLast()
             switch t {
             case .named(let inner):
-                try visit(inner, &state)
+                // A class property holds a reference.
+                if !structs[inner]!.isClass {
+                    try visit(inner, &state)
+                }
             case .optional(let inner):
                 stack.append(inner)
             default:
@@ -905,6 +1221,17 @@ struct Checker {
     }
 
     mutating func funcBody(_ f: FuncDecl, _ sig: Sig, _ owner: String?) throws {
+        // A subclass initializer must call `super.init`; Swift calls a
+        // superclass `init()` implicitly at the end.
+        if f.kind == "init", let o = owner, let p = structs[o]!.superclass, !callsSuperInit(f.body) {
+            var implicit = false
+            for s in structs[p]!.inits where s.labels.isEmpty {
+                implicit = true
+            }
+            if !implicit {
+                throw CheckError(message: "'super.init' isn't called on all paths before returning from initializer")
+            }
+        }
         let saved = scopes
         scopes = [scopes[0], [:]]
         for k in 0..<f.params.count {
@@ -945,8 +1272,12 @@ struct Checker {
             if structs[o]!.isEnum {
                 throw CheckError(message: "return from initializer without initializing all stored properties")
             }
-            for fi in structs[o]!.fields where !fi.hasDefault && !assigned.contains(fi.name) {
-                throw CheckError(message: "return from initializer without initializing all stored properties")
+            let info = structs[o]!
+            for k in info.ownStart..<info.fields.count {
+                let fi = info.fields[k]
+                if !fi.hasDefault && !fi.weak && !assigned.contains(fi.name) {
+                    throw CheckError(message: "return from initializer without initializing all stored properties")
+                }
             }
             return
         }
@@ -1418,6 +1749,10 @@ struct Checker {
                 if !f.mutable && !(inInit && isSelf) {
                     throw CheckError(message: "cannot \(verb) property: '\(field)' is a 'let' constant")
                 }
+                // A class property can change through any reference to the object.
+                if structs[s]!.isClass {
+                    return
+                }
             default:
                 throw CheckError(message: "cannot \(verb) property: '\(field)' is a get-only property")
             }
@@ -1696,6 +2031,14 @@ struct Checker {
         case .member(let base, let field):
             switch base {
             case .name(let n):
+                if n == "super" && !isVariable(n) {
+                    let p = try superclassOfSelf()
+                    // An inherited stored property is the same as `self.x`.
+                    if let f = fieldNamed(structs[p]!, field), let t = f.ty {
+                        return t
+                    }
+                    throw CheckError(message: "value of type '\(p)' has no member '\(field)'")
+                }
                 if !isVariable(n), let info = structs[n] {
                     return try caseRef(n, info, field)
                 }
@@ -1725,6 +2068,35 @@ struct Checker {
             throw Unsupported(what: "member \(field)")
         case .call(let callee, let args):
             return try call(callee, args, expected)
+        case .cast(let value, let kind, let ty):
+            let t = try resolve(ty)
+            if kind == "as" {
+                // `x as T` only converts: literals, upcasts, optional wrapping.
+                let vt = try expr(value, t)
+                if !convertible(vt, t) {
+                    throw CheckError(
+                        message: "cannot convert value of type '\(display(vt))' to type '\(display(t))' in coercion")
+                }
+                return t
+            }
+            let vt = try expr(value, nil)
+            let from = optionalInner(vt) ?? vt
+            guard case .named(let a) = from, case .named(let b) = t, structs[a]!.isClass, structs[b]!.isClass else {
+                throw CheckError(
+                    message:
+                    "cannot cast from '\(display(vt))' to '\(display(t))': only class types can be cast for now")
+            }
+            if !isSubclass(a, b) && !isSubclass(b, a) {
+                throw CheckError(
+                    message: "cast from '\(display(vt))' to unrelated type '\(display(t))' always fails")
+            }
+            if kind == "is" {
+                return .bool
+            }
+            if kind == "as?" {
+                return .optional(t)
+            }
+            return t
         case .implicitMember(let name):
             // `.none` where an optional is expected is `nil`.
             if name == "none", let want = expected, optionalInner(want) != nil {
@@ -1787,10 +2159,12 @@ struct Checker {
             }
             return lt
         }
-        if !["+", "-", "*", "/", "%", "==", "!=", "<", "<=", ">", ">=", "&&", "||", "&", "|", "^"].contains(op) {
+        if !["+", "-", "*", "/", "%", "==", "!=", "<", "<=", ">", ">=", "&&", "||", "&", "|", "^", "===", "!=="]
+            .contains(op)
+        {
             throw Unsupported(what: "operator \(op)")
         }
-        let comparison = ["==", "!=", "<", "<=", ">", ">="].contains(op)
+        let comparison = ["==", "!=", "<", "<=", ">", ">=", "===", "!=="].contains(op)
         var hint: Ty? = nil
         if op == "&&" || op == "||" {
             hint = .bool
@@ -1823,6 +2197,14 @@ struct Checker {
                 lt = rt
             }
         }
+        // `a === b` compares references of related classes (or optionals).
+        if !same(lt, rt) && (op == "===" || op == "!==") {
+            if convertible(rt, lt) {
+                rt = lt
+            } else if convertible(lt, rt) {
+                lt = rt
+            }
+        }
         switch lt {
         case .null:
             switch rt {
@@ -1852,6 +2234,8 @@ struct Checker {
             ok = isNumeric(lt) || display(lt) == "String"
         case "&&", "||":
             ok = display(lt) == "Bool"
+        case "===", "!==":
+            ok = isClass(optionalInner(lt) ?? lt)
         default:
             ok = isInteger(lt)
         }
@@ -1883,11 +2267,29 @@ struct Checker {
         case .method(let recv, let m):
             switch recv {
             case .name(let n):
+                if n == "super" && !isVariable(n) {
+                    return try superCall(m, args, labels)
+                }
                 if !isVariable(n), let info = structs[n] {
                     return try caseCall(n, info, m, args, labels)
                 }
             default:
                 break
+            }
+            // `x.init()` on a value; only `self.init(...)` in an initializer delegates.
+            if m == "init" {
+                switch recv {
+                case .selfRef:
+                    if inInit {
+                        throw Unsupported(what: "delegating initializers")
+                    }
+                default:
+                    break
+                }
+                throw CheckError(
+                    message:
+                    "'init' is a member of the type; use 'type(of: ...)' to initialize a new object of the same dynamic type"
+                )
             }
             return try methodCall(recv, m, args, labels)
         case .implicit(let m):
@@ -2000,6 +2402,39 @@ struct Checker {
             throw CheckError(message: "extra argument in call")
         }
         return .named(name)
+    }
+
+    // Inside a subclass member: the superclass, for `super`.
+    func superclassOfSelf() throws -> String {
+        guard let s = selfType, structs[s]!.isClass else {
+            throw CheckError(message: "'super' cannot be used outside of class members")
+        }
+        guard let p = structs[s]!.superclass else {
+            throw CheckError(message: "'super' members cannot be referenced in a root class")
+        }
+        return p
+    }
+
+    // `super.m(...)` and `super.init(...)`.
+    mutating func superCall(_ name: String, _ args: [Arg], _ labels: [String]) throws -> Ty {
+        let p = try superclassOfSelf()
+        if name == "init" && !inInit {
+            throw CheckError(message: "'super.init' cannot be called outside of an initializer")
+        }
+        let info = structs[p]!
+        var named = false
+        let candidates = name == "init" ? info.inits : info.methods
+        for sig in candidates where sig.name == name {
+            named = true
+            if sig.labels == labels {
+                try checkArgs(args, sig)
+                return name == "init" ? Ty.void : sig.ret
+            }
+        }
+        if named {
+            throw CheckError(message: "no '\(name)' accepts the argument labels '(\(labelsText(labels)))'")
+        }
+        throw CheckError(message: "value of type '\(p)' has no member '\(name)'")
     }
 
     mutating func methodCall(_ recv: Expr, _ name: String, _ args: [Arg], _ labels: [String]) throws -> Ty {

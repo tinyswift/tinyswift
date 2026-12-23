@@ -111,7 +111,11 @@ So do enums with associated values and `switch`: case construction
 (`.circle(r: 2)`, `Shape.none`) and the compiler's label errors, enum
 methods and `self = .case`, patterns (case, binding, value, range and
 optional patterns, labels, `where` guards), and the exhaustiveness check
-through nested patterns. It follows `src/sema.rs` pass by pass:
+through nested patterns. Classes too: synthesized and inherited
+initializers, single inheritance with `override` checks, `super.init`
+on all paths and `super` members, upcasts, `is`/`as?`/`as!`/`as`
+with the unrelated-cast check, `===`, `weak`/`unowned` properties,
+`deinit`, and property changes through `let` references. It follows `src/sema.rs` pass by pass:
 function signatures, then top-level statements, then function bodies. It
 gives the same verdict: "ok", or the first error with the same message.
 On anything else it gives up and reports what it lacks ("skip: ..."), and
@@ -119,9 +123,9 @@ On anything else it gives up and reports what it lacks ("skip: ..."), and
 file.
 
 `tests/selfhost.rs` (`ported_checker_agrees`) requires the compiler's
-verdict on every corpus file the port covers. That is 49 files today,
-37 of them error tests. Most of the rest use classes, protocols,
-generics, raw-value enums or library types, which come next. Diagnostics carry no positions yet, because the ported parser
+verdict on every corpus file the port covers. That is 70 files today,
+52 of them error tests. Most of the rest use protocols, generics,
+computed properties, raw-value enums or library types, which come next. Diagnostics carry no positions yet, because the ported parser
 does not record source spans.
 
 ## Next steps
