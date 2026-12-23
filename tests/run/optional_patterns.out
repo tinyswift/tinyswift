@@ -1,0 +1,16 @@
+red green other blue none
+a value 1
+b explicit nil
+c missing
+true
+false
+unwrapped 3
+Optional(Optional(3))
+nothing
+box 1
+free 1
+big box 2
+free 2
+no box
+6
+caught

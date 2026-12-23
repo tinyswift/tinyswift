@@ -3596,6 +3596,11 @@ impl<'a> Gen<'a> {
                 format!("({})", conds.join(" && "))
             }
             PatternKind::EnumCase { resolved: None, .. } => unreachable!(),
+            PatternKind::OptionalSome(sub) => {
+                let c = self.pattern_cond(sub, &format!("{acc}.val"), ty.optional_inner().unwrap());
+                if c == "1" { format!("{acc}.has") } else { format!("({acc}.has && {c})") }
+            }
+            PatternKind::OptionalNone => format!("!{acc}.has"),
         }
     }
 
@@ -3782,6 +3787,7 @@ fn pattern_binds(p: &Pattern, acc: &str, checked: &Checked, out: &mut Vec<(Strin
                 pattern_binds(sp, &payload_access(case, acc, k), checked, out);
             }
         }
+        PatternKind::OptionalSome(sub) => pattern_binds(sub, &format!("{acc}.val"), checked, out),
         _ => {}
     }
 }

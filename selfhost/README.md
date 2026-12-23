@@ -98,13 +98,13 @@ compared their source positions.
 
 ## Next steps
 
-1. Small gaps the port worked around: `for x in try f()` and `T??` types.
-2. Allow global variables outside `main.swift` (Swift initializes them
-   lazily on first use).
-3. Port the type checker for a subset (the scalar core). This is where
+1. Allow global variables outside `main.swift` (Swift initializes them
+   lazily on first use). The other gaps the port worked around (`if case`,
+   `for x in try f()`, `T??` types) are closed.
+2. Port the type checker for a subset (the scalar core). This is where
    performance becomes a question: the Rust checker leans on hash maps
    and `Rc`-free borrowing, and tinyswift has reference counting.
-4. Bootstrap: build the tinyswift-in-tinyswift front end with the Rust
+3. Bootstrap: build the tinyswift-in-tinyswift front end with the Rust
    compiler, then have it check its own sources.
 
 The whole compiler is about 30,000 lines of Rust. A self-hosted front end

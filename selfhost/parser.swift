@@ -328,6 +328,7 @@ indirect enum Pattern {
     case expr(Expr)
     case range(Expr, Expr, Bool)
     case enumCase(String, String, [String], [Pattern])
+    case optionalSome(Pattern)
 }
 
 indirect enum TypeRef {
@@ -1058,8 +1059,13 @@ struct Parser {
                 t = .name(full)
             }
         }
-        while isPunct("?") && !token().spaceBefore {
+        // `Int??` lexes as the `??` operator.
+        while (isPunct("?") || isPunct("??")) && !token().spaceBefore {
+            let double = isPunct("??")
             _ = bump()
+            if double {
+                t = .optional(t)
+            }
             t = .optional(t)
         }
         return t
@@ -2119,6 +2125,27 @@ struct Parser {
         return try expr()
     }
 
+    /// `try`/`await` in front of a range operand, as in `for x in try items()`.
+    mutating func prefixed() throws -> Expr {
+        if isIdent("await") && !awaitIsName() {
+            _ = bump()
+            return .awaitExpr(try prefixed())
+        }
+        if isIdent("try") {
+            _ = bump()
+            var kind = "plain"
+            if !token().spaceBefore {
+                if eat("?") {
+                    kind = "optional"
+                } else if eat("!") {
+                    kind = "forced"
+                }
+            }
+            return .tryExpr(kind, try prefixed())
+        }
+        return try rangeOperand()
+    }
+
     mutating func rangeOperand() throws -> Expr {
         let saved = noTrailing
         noTrailing = true
@@ -2287,7 +2314,7 @@ struct Parser {
             vars.append(try loopVar())
         }
         try expect("in")
-        let lo = try rangeOperand()
+        let lo = try prefixed()
         var hi: Expr? = nil
         var inclusive = false
         if isPunct("..<") || isPunct("...") {
@@ -2364,6 +2391,29 @@ struct Parser {
     // A pattern; `bind` is "let" or "var" inside one, where bare names
     // introduce variables, and "" outside.
     mutating func pattern(_ bind: String) throws -> Pattern {
+        var p = try patternBase(bind)
+        // `let x?` matches a non-nil optional.
+        while (isPunct("?") || isPunct("??")) && !token().spaceBefore && optionalBase(p) {
+            let double = isPunct("??")
+            _ = bump()
+            if double {
+                p = .optionalSome(p)
+            }
+            p = .optionalSome(p)
+        }
+        return p
+    }
+
+    func optionalBase(_ p: Pattern) -> Bool {
+        switch p {
+        case .wildcard, .bind, .enumCase, .optionalSome:
+            return true
+        default:
+            return false
+        }
+    }
+
+    mutating func patternBase(_ bind: String) throws -> Pattern {
         if eat("_") {
             return .wildcard
         }
@@ -2617,6 +2667,8 @@ func patternSexpr(_ p: Pattern) -> String {
             out += " (\(labels[i].isEmpty ? "_" : labels[i]) \(patternSexpr(subs[i])))"
         }
         return out + ")"
+    case .optionalSome(let sub):
+        return "(some \(patternSexpr(sub)))"
     }
 }
 

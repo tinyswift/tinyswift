@@ -85,7 +85,9 @@ Status: ✅ done · 🚧 in progress · ⏳ planned
   values; `switch` with exhaustiveness checking, enum case patterns,
   `let`/`var` bindings, value and range patterns, multiple patterns per
   case, `where` clauses, `default`; the same patterns in conditions
-  (`if case .rect(let w, let h) = s`, `guard case`, `while case`); implicit
+  (`if case .rect(let w, let h) = s`, `guard case`, `while case`);
+  optional patterns (`.some(let x)`, `let x?`, `nil`, `.none`) with nested
+  exhaustiveness checking, and `.some(x)`/`.none` values; implicit
   member expressions (`.north`); methods on enums; automatic `==` for enums
   without associated values.
 * ✅ Optionals: `T?`, `nil`, implicit wrapping, `if let` / `guard let` /

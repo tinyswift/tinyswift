@@ -1957,6 +1957,13 @@ impl<'a> FnBuilder<'a> {
                 return Ok(());
             }
             PatternKind::EnumCase { resolved: None, .. } => return Err(unsupported(p.span, "this pattern")),
+            PatternKind::OptionalSome(sub) => {
+                let ok = self.new_block();
+                self.branch(vals[0], ok, fail);
+                self.enter(ok);
+                return self.pattern(sub, &vals[1..], t.optional_inner().unwrap(), fail);
+            }
+            PatternKind::OptionalNone => self.emit(Type::Bool, Op::Unary(UnaryOp::Not, vals[0])),
         };
         let ok = self.new_block();
         self.branch(c, ok, fail);
@@ -1982,6 +1989,7 @@ impl<'a> FnBuilder<'a> {
                     at += n;
                 }
             }
+            PatternKind::OptionalSome(sub) => self.bind_pattern(sub, &vals[1..], bound)?,
             _ => {}
         }
         Ok(())

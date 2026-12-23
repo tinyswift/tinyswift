@@ -321,6 +321,8 @@ impl Mover<'_> {
                 self.expr(hi, Ctx::Copy)
             }
             PatternKind::EnumCase { subpatterns, .. } => subpatterns.iter_mut().try_for_each(|(_, p)| self.pattern(p)),
+            PatternKind::OptionalSome(sub) => self.pattern(sub),
+            PatternKind::OptionalNone => Ok(()),
             PatternKind::Wildcard => Ok(()),
         }
     }

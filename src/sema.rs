@@ -3505,6 +3505,14 @@ impl Checker {
             }
             ExprKind::ImplicitMember(name, nspan) => {
                 let (name, nspan) = (name.clone(), *nspan);
+                // `.none` where an optional is expected is `nil`.
+                if name == "none"
+                    && let Some(want) = expected.filter(|t| t.optional_inner().is_some())
+                {
+                    e.kind = ExprKind::Nil;
+                    e.ty = want;
+                    return Ok(want);
+                }
                 let expected = expected.map(|t| t.optional_inner().unwrap_or(t));
                 if let Some(base) = self.implicit_static_base(expected, &name, nspan) {
                     e.kind = ExprKind::Member(Box::new(base), name, nspan);
@@ -4258,6 +4266,22 @@ impl Checker {
         let mut labels: Vec<Option<String>> = args.iter().map(|a| a.label.clone()).collect();
 
         let (name, name_span) = match callee {
+            // `.some(x)` where an optional is expected wraps `x`.
+            Callee::ImplicitMember(name, _)
+                if name == "some"
+                    && args.len() == 1
+                    && args[0].label.is_none()
+                    && expected.is_some_and(|t| t.optional_inner().is_some()) =>
+            {
+                let want = expected.unwrap();
+                let inner = want.optional_inner().unwrap();
+                let mut value = args.pop().unwrap().value;
+                self.expr(&mut value, Some(inner))?;
+                self.convert(&mut value, inner)?;
+                *e = Expr::new(ExprKind::InjectOptional(Box::new(value)), span);
+                e.ty = want;
+                return Ok(want);
+            }
             Callee::ImplicitMember(name, nspan) => {
                 let expected = expected.map(|t| t.optional_inner().unwrap_or(t));
                 if let Some(base) = self.implicit_static_base(expected, name, *nspan) {
@@ -5236,12 +5260,6 @@ impl Checker {
             return Err(Diagnostic::error(subject.span, "cannot switch over a value of type 'Void'"));
         }
         let mut seen_default = false;
-        let mut covered: Vec<bool> = match st {
-            Type::Enum(id) => vec![false; self.struct_info(id).cases.len()],
-            Type::Bool => vec![false; 2],
-            _ => Vec::new(),
-        };
-        let mut exhaustive = false;
         for case in cases.iter_mut() {
             if seen_default {
                 return Err(Diagnostic::error(
@@ -5269,51 +5287,87 @@ impl Checker {
             r?;
             if case.patterns.is_empty() {
                 seen_default = true;
-                exhaustive = true;
-                continue;
             }
-            if case.guard.is_some() {
-                continue;
-            }
-            for p in &case.patterns {
-                if irrefutable(p) {
-                    exhaustive = true;
+        }
+        if seen_default {
+            return Ok(());
+        }
+        let pats: Vec<&Pattern> = cases.iter().filter(|c| c.guard.is_none()).flat_map(|c| c.patterns.iter()).collect();
+        if self.covers(&pats, st) {
+            return Ok(());
+        }
+        let mut d = Diagnostic::error(span, "switch must be exhaustive");
+        match st {
+            Type::Enum(id) => {
+                for i in 0..self.struct_info(id).cases.len() {
+                    if !self.case_covered(&pats, id, i) {
+                        let name = &self.struct_info(id).cases[i].name;
+                        d = d.with_note(format!("add missing case: '.{name}'"));
+                    }
                 }
-                match &p.kind {
-                    PatternKind::EnumCase { resolved: Some((_, idx)), subpatterns, .. }
-                        if subpatterns.iter().all(|(_, sp)| irrefutable(sp)) =>
+            }
+            Type::Bool => {
+                for b in [false, true] {
+                    if !pats
+                        .iter()
+                        .any(|p| matches!(p.kind, PatternKind::Expr(Expr { kind: ExprKind::Bool(x), .. }) if x == b))
                     {
-                        covered[*idx] = true;
+                        d = d.with_note(format!("add missing case: '{b}'"));
                     }
-                    PatternKind::Expr(Expr { kind: ExprKind::EnumLit(_, idx), .. }) => covered[*idx] = true,
-                    PatternKind::Expr(Expr { kind: ExprKind::Bool(b), .. }) => covered[*b as usize] = true,
-                    _ => {}
                 }
             }
-        }
-        if !exhaustive && (covered.is_empty() || covered.iter().any(|c| !c)) {
-            let mut d = Diagnostic::error(span, "switch must be exhaustive");
-            match st {
-                Type::Enum(id) => {
-                    for (i, c) in covered.iter().enumerate() {
-                        if !c {
-                            let name = &self.struct_info(id).cases[i].name;
-                            d = d.with_note(format!("add missing case: '.{name}'"));
-                        }
-                    }
+            Type::Optional(_) => {
+                if !pats.iter().any(|p| matches!(p.kind, PatternKind::OptionalNone)) {
+                    d = d.with_note("add missing case: '.none'");
                 }
-                Type::Bool => {
-                    for (i, c) in covered.iter().enumerate() {
-                        if !c {
-                            d = d.with_note(format!("add missing case: '{}'", i == 1));
-                        }
-                    }
+                let subs: Vec<&Pattern> = pats.iter().filter_map(|p| optional_sub(p)).collect();
+                if !self.covers(&subs, st.optional_inner().unwrap()) {
+                    d = d.with_note("add missing case: '.some(_)'");
                 }
-                _ => d = d.with_note("add a default clause"),
             }
-            return Err(d);
+            _ => d = d.with_note("add a default clause"),
         }
-        Ok(())
+        Err(d)
+    }
+
+    /// Whether the unguarded patterns `pats` together match every value of `ty`.
+    fn covers(&self, pats: &[&Pattern], ty: Type) -> bool {
+        if pats.iter().any(|p| irrefutable(p)) {
+            return true;
+        }
+        match ty {
+            Type::Optional(_) => {
+                let subs: Vec<&Pattern> = pats.iter().filter_map(|p| optional_sub(p)).collect();
+                pats.iter().any(|p| matches!(p.kind, PatternKind::OptionalNone))
+                    && self.covers(&subs, ty.optional_inner().unwrap())
+            }
+            Type::Enum(id) => (0..self.struct_info(id).cases.len()).all(|i| self.case_covered(pats, id, i)),
+            Type::Bool => [false, true].iter().all(|b| {
+                pats.iter()
+                    .any(|p| matches!(p.kind, PatternKind::Expr(Expr { kind: ExprKind::Bool(x), .. }) if x == *b))
+            }),
+            _ => false,
+        }
+    }
+
+    /// Whether `pats` match every value of case `i` of enum `id`.
+    fn case_covered(&self, pats: &[&Pattern], id: StructId, i: usize) -> bool {
+        let mut subs: Vec<&[(Option<String>, Pattern)]> = Vec::new();
+        for p in pats {
+            match &p.kind {
+                PatternKind::EnumCase { resolved: Some((_, idx)), subpatterns, .. } if *idx == i => {
+                    if subpatterns.is_empty() || subpatterns.iter().all(|(_, sp)| irrefutable(sp)) {
+                        return true;
+                    }
+                    subs.push(subpatterns);
+                }
+                PatternKind::Expr(Expr { kind: ExprKind::EnumLit(_, idx), .. }) if *idx == i => return true,
+                _ => {}
+            }
+        }
+        let payload = &self.struct_info(id).cases[i].payload;
+        // A single associated value is covered when its own patterns cover it.
+        payload.len() == 1 && self.covers(&subs.iter().map(|s| &s[0].1).collect::<Vec<_>>(), payload[0].1)
     }
 
     fn pattern(&mut self, p: &mut Pattern, ty: Type) -> Result<()> {
@@ -5322,6 +5376,9 @@ impl Checker {
             PatternKind::Bind { name, mutable, ty: bty } => {
                 *bty = ty;
                 *name = self.declare(name, p.span, ty, *mutable)?;
+            }
+            PatternKind::Expr(Expr { kind: ExprKind::Nil, .. }) if ty.optional_inner().is_some() => {
+                p.kind = PatternKind::OptionalNone;
             }
             PatternKind::Expr(e) => {
                 let t = self.expr(e, Some(ty))?;
@@ -5351,6 +5408,28 @@ impl Checker {
                         return Err(mismatch(b.span, t, ty));
                     }
                 }
+            }
+            PatternKind::OptionalSome(sub) => {
+                let Some(inner) = ty.optional_inner() else {
+                    return Err(Diagnostic::error(
+                        p.span,
+                        format!("'?' pattern cannot match values of non-optional type '{ty}'"),
+                    ));
+                };
+                self.pattern(sub, inner)?;
+            }
+            PatternKind::OptionalNone => {}
+            PatternKind::EnumCase { type_name, case, subpatterns, .. }
+                if ty.optional_inner().is_some()
+                    && type_name.as_deref().is_none_or(|n| n == "Optional")
+                    && ((case == "some" && subpatterns.len() == 1 && subpatterns[0].0.is_none())
+                        || (case == "none" && subpatterns.is_empty())) =>
+            {
+                p.kind = match subpatterns.pop() {
+                    Some((_, sub)) => PatternKind::OptionalSome(Box::new(sub)),
+                    None => PatternKind::OptionalNone,
+                };
+                return self.pattern(p, ty);
             }
             PatternKind::EnumCase { type_name, case, subpatterns, resolved } => {
                 let Type::Enum(id) = ty else {
@@ -6217,6 +6296,14 @@ fn is_implicit_member(e: &Expr) -> bool {
     }
 }
 
+/// The pattern inside `.some(p)` (or `p?`).
+fn optional_sub(p: &Pattern) -> Option<&Pattern> {
+    match &p.kind {
+        PatternKind::OptionalSome(sub) => Some(sub),
+        _ => None,
+    }
+}
+
 fn irrefutable(p: &Pattern) -> bool {
     matches!(p.kind, PatternKind::Wildcard | PatternKind::Bind { .. })
 }
@@ -6225,6 +6312,7 @@ fn pattern_binds(p: &Pattern) -> bool {
     match &p.kind {
         PatternKind::Bind { .. } => true,
         PatternKind::EnumCase { subpatterns, .. } => subpatterns.iter().any(|(_, sp)| pattern_binds(sp)),
+        PatternKind::OptionalSome(sub) => pattern_binds(sub),
         _ => false,
     }
 }
