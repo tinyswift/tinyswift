@@ -182,6 +182,11 @@ impl Parser {
 
     fn ident(&mut self, what: &str) -> Result<(String, Span)> {
         match self.peek().clone() {
+            // `try` is a keyword, not a name (the lexer keeps it an identifier
+            // because it is also an operator prefix).
+            Tok::Ident(n) if n == "try" => {
+                Err(Diagnostic::error(self.span(), "keyword 'try' cannot be used as an identifier here"))
+            }
             Tok::Ident(n) => Ok((n, self.bump().span)),
             other => Err(Diagnostic::error(self.span(), format!("expected {what}, found {}", other.describe()))),
         }

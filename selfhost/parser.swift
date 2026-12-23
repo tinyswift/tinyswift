@@ -956,6 +956,9 @@ struct Parser {
         if n.isEmpty {
             throw ParseError(message: "expected a name")
         }
+        if n == "try" {
+            throw ParseError(message: "keyword 'try' cannot be used as an identifier here")
+        }
         _ = bump()
         return n
     }

@@ -514,9 +514,12 @@ Status: ✅ done · 🚧 in progress · ⏳ planned
   to the same trees as `src/parser.rs` (and their 3,000 expressions,
   2,400 statements and 420 functions one by one). Step 3 has started. The
   type checker, ported for the scalar core (scalars, optionals, arrays,
-  functions and control flow), structs, and enums with `switch`, agrees
-  with `src/sema.rs` on every file it covers. Next it grows to classes,
-  protocols and generics.
+  functions and control flow), structs, enums with `switch`, and classes
+  with single inheritance, agrees with `src/sema.rs` on every file it
+  covers (70 of them). Next it grows to protocols, generics and computed
+  properties. Porting classes found three gaps in the language:
+  `for x in c ? a : b`, a multi-pattern `case` that binds the same name in
+  each pattern, and assigning through `dict[k]!.field`.
 
 ## How we keep it honest
 
