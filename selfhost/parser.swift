@@ -676,8 +676,9 @@ struct Parser {
                 _ = bump()
                 e = .bind(e)
                 chained = true
-                if !isPunct(".") {
-                    throw ParseError(message: "expected '.' after '?' in optional chain")
+                // `a?.b` or `a?[i]`.
+                if !isPunct(".") && !(isPunct("[") && !token().spaceBefore) {
+                    throw ParseError(message: "expected '.' or '[' after '?' in optional chain")
                 }
                 continue
             }

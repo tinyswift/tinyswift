@@ -21,6 +21,8 @@ indirect enum Ty {
     case named(String)
     // `any P & Q`.
     case existential([String])
+    // A tuple: element labels ("" for none) and types.
+    case tuple([String], [Ty])
 }
 
 // The type as the Rust checker prints it in diagnostics.
@@ -57,6 +59,12 @@ func display(_ t: Ty) -> String {
         return n
     case .existential(let ps):
         return "any " + ps.joined(separator: " & ")
+    case .tuple(let labels, let ts):
+        var parts: [String] = []
+        for k in 0..<ts.count {
+            parts.append((labels[k].isEmpty ? "" : labels[k] + ": ") + display(ts[k]))
+        }
+        return "(" + parts.joined(separator: ", ") + ")"
     }
 }
 
@@ -781,6 +789,8 @@ struct Checker {
     var instances: [String] = []
     var pending: [PendingBody] = []
     var genericsOK = false
+    // Numbers hidden temporaries.
+    var counter = 0
     var structs: [String: StructInfo] = [:]
     // The result type of the function being checked; nil at the top level.
     var ret: Ty? = nil
@@ -844,6 +854,16 @@ struct Checker {
             return .array(try resolve(elem))
         case .existential(let ps):
             return try existentialType(ps)
+        case .tuple(let labels, let elems):
+            var ts: [Ty] = []
+            for e in elems {
+                let t = try resolve(e)
+                if case .void = t {
+                    throw CheckError(message: "values of type 'Void' are not supported here")
+                }
+                ts.append(t)
+            }
+            return .tuple(labels, ts)
         default:
             throw Unsupported(what: "this type")
         }
@@ -2282,6 +2302,31 @@ struct Checker {
                 break
             }
             try declare(name, actual, mutable)
+        case .tupleDecl(let mutable, let names, let e):
+            let t = try expr(e, nil)
+            guard case .tuple(_, let ts) = t else {
+                throw CheckError(message: "cannot destructure a value of type '\(display(t))' as a tuple")
+            }
+            if ts.count != names.count {
+                throw CheckError(message: "tuple pattern has \(names.count) elements, but the value has \(ts.count)")
+            }
+            for k in 0..<names.count where names[k] != "_" {
+                try declare(names[k], ts[k], mutable)
+            }
+        case .assign(.tuple(_, let targets), "=", let value):
+            // `(a, b) = (b, a)`: evaluate the value, then assign each element.
+            counter += 1
+            let tmp = "tuple \(counter)"
+            scopes.append([:])
+            defer { scopes.removeLast() }
+            let t = try expr(value, nil)
+            if case .null = t {
+                throw CheckError(message: "'nil' requires a contextual type")
+            }
+            try declare(tmp, t, false)
+            for k in 0..<targets.count {
+                try assign(targets[k], "=", .field(.name(tmp), k))
+            }
         case .assign(let target, let op, let value):
             try assign(target, op, value)
         case .expr(let e):
@@ -2374,7 +2419,7 @@ struct Checker {
             try block(body)
             scopes.removeLast()
         case .forEach(let vars, let tuple, let seq, let body):
-            if tuple || vars.count != 1 {
+            if !tuple && vars.count != 1 {
                 throw Unsupported(what: "tuple patterns")
             }
             switch seq {
@@ -2389,9 +2434,16 @@ struct Checker {
             guard let et = arrayElem(st) else {
                 throw Unsupported(what: "this sequence")
             }
+            var types = [et]
+            if tuple {
+                guard case .tuple(_, let ts) = et, ts.count == vars.count else {
+                    throw CheckError(message: "tuple pattern cannot match values of non-tuple type '\(display(et))'")
+                }
+                types = ts
+            }
             scopes.append([:])
-            if vars[0] != "_" {
-                try declare(vars[0], et, false)
+            for k in 0..<vars.count where vars[k] != "_" {
+                try declare(vars[k], types[k], false)
             }
             try block(body)
             scopes.removeLast()
@@ -2727,7 +2779,7 @@ struct Checker {
             if !selfMutating {
                 throw CheckError(message: "cannot \(verb) value: 'self' is immutable")
             }
-        case .paren(let inner):
+        case .paren(let inner), .field(let inner, _):
             try checkAssignable(inner, verb)
         case .force(let inner):
             // `d[k]!.x = v` writes a changed copy back to `d[k]`; a class
@@ -2751,6 +2803,10 @@ struct Checker {
                 return
             }
             let bt = try expr(base, nil)
+            if case .tuple = bt {
+                try checkAssignable(base, verb)
+                return
+            }
             var isSelf = false
             switch base {
             case .selfRef:
@@ -3133,6 +3189,11 @@ struct Checker {
                 }
             case .existential(let ps):
                 return try existentialMember(ps, field, "getter", []).ret
+            case .tuple(let labels, let ts):
+                guard let k = labels.firstIndex(of: field) else {
+                    throw CheckError(message: "value of tuple type '\(display(bt))' has no member '\(field)'")
+                }
+                return ts[k]
             case .named(let s):
                 if let g = getterNamed(s, field) {
                     return g.ret
@@ -3187,6 +3248,45 @@ struct Checker {
                 return .optional(t)
             }
             return t
+        case .tuple(let labels, let elems):
+            // Look through optionals: `(1, 2)` for a `(q: Int, r: Int)?`.
+            var want = expected
+            while let w = want, let inner = optionalInner(w) {
+                want = inner
+            }
+            var hints: [Ty]? = nil
+            var hintLabels: [String] = []
+            if let w = want, case .tuple(let hl, let ht) = w, ht.count == elems.count {
+                hints = ht
+                hintLabels = hl
+            }
+            var ls: [String] = []
+            var ts: [Ty] = []
+            for k in 0..<elems.count {
+                let hint = hints?[k]
+                var t = try expr(elems[k], hint)
+                if let h = hint, convertible(t, h) {
+                    t = h
+                }
+                switch t {
+                case .void, .null:
+                    throw CheckError(message: "tuple element cannot have type '\(display(t))'")
+                default:
+                    break
+                }
+                ls.append(labels[k].isEmpty && hints != nil ? hintLabels[k] : labels[k])
+                ts.append(t)
+            }
+            return .tuple(ls, ts)
+        case .field(let base, let i):
+            let bt = try expr(base, nil)
+            guard case .tuple(_, let ts) = bt else {
+                throw CheckError(message: "value of type '\(display(bt))' has no member '\(i)'")
+            }
+            if i >= ts.count {
+                throw CheckError(message: "value of tuple type '\(display(bt))' has no member '\(i)'")
+            }
+            return ts[i]
         case .implicitMember(let name):
             // `.none` where an optional is expected is `nil`.
             if name == "none", let want = expected, optionalInner(want) != nil {
@@ -3607,6 +3707,12 @@ struct Checker {
             if case .array(let te) = t {
                 try unify(elem, te, names, &bound)
             }
+        case .tuple(_, let es):
+            if case .tuple(_, let ts) = t, ts.count == es.count {
+                for k in 0..<es.count {
+                    try unify(es[k], ts[k], names, &bound)
+                }
+            }
         case .function(let ps, let r):
             if case .function(let tps, let tr2) = t, tps.count == ps.count {
                 for k in 0..<ps.count {
@@ -3625,8 +3731,10 @@ struct Checker {
             return conformsTo(n, p)
         }
         switch p {
-        case "Equatable", "Hashable":
+        case "Equatable":
             return equatable(t)
+        case "Hashable":
+            return equatable(t) && !same(t, .double)
         case "Comparable":
             return isNumeric(t) || same(t, .string)
         case "CustomStringConvertible":

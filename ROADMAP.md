@@ -516,13 +516,14 @@ Status: ✅ done · 🚧 in progress · ⏳ planned
   type checker, ported for the scalar core (scalars, optionals, arrays,
   functions and control flow), structs, enums with `switch`, and classes
   with single inheritance, agrees with `src/sema.rs` on every file it
-  covers (116 of them), now including protocols (requirements,
+  covers (117 of them), now including protocols (requirements,
   refinement, protocol extensions), extensions, `Equatable`
   conformances, computed properties, raw-value enums, static
   members, `any P` existentials, generic functions, labeled
-  statements and `defer`. Next it grows
+  statements, `defer` and tuples. Next it grows
   to generic types, closures, tuples and dictionaries. The port
-  has found seven language gaps so far, and all are closed: `any A & B`
+  has found eight language gaps so far, and all are closed: `a?[i]`
+  (a subscript in an optional chain), `any A & B`
   with spaces around `&`, comparing a
   literal with an optional (`s.first == "a"`, `opt == 2`), `for x in c ? a : b` and `for x in a ?? b`, a multi-pattern
   `case` that binds the same names in each pattern (`case .a(let x),

@@ -2342,8 +2342,9 @@ impl Parser {
                     let span = e.span.to(end);
                     e = Expr::new(ExprKind::BindOptional(Box::new(e)), span);
                     chained = true;
-                    if *self.peek() != Tok::Dot {
-                        return Err(Diagnostic::error(self.span(), "expected '.' after '?' in optional chain"));
+                    // `a?.b` or `a?[i]`.
+                    if *self.peek() != Tok::Dot && !(*self.peek() == Tok::LBracket && !self.tok().space_before) {
+                        return Err(Diagnostic::error(self.span(), "expected '.' or '[' after '?' in optional chain"));
                     }
                     continue;
                 }
