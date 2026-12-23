@@ -7,7 +7,10 @@ use std::collections::BTreeSet;
 use std::fmt::Write;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use tinyswift::ast::{Block, Callee, Cond, Expr, ExprKind, FuncDecl, InterpPart, Item, Stmt, StmtKind, TryKind, UnOp};
+use tinyswift::ast::{
+    AssignOp, Block, Callee, CastKind, Cond, Expr, ExprKind, FuncDecl, InterpPart, Item, Pattern, PatternKind, Stmt,
+    StmtKind, TryKind, TypeRef, TypeRefKind, UnOp,
+};
 use tinyswift::lexer::{StrPart, Tok, Token, lex};
 
 /// The ported lexer's output format: flags, kind and text per token.
@@ -151,7 +154,7 @@ fn sexpr(e: &Expr) -> Option<String> {
                 Callee::Method(recv, m, _) => format!("(call (method {} {m})", sexpr(recv)?),
                 Callee::Value(f) => format!("(call (value {})", sexpr(f)?),
                 Callee::ImplicitMember(m, _) => format!("(call (implicit {m})"),
-                Callee::Type(_) => return None,
+                Callee::Type(ty) => format!("(call (type {})", type_sexpr(ty)),
             };
             for a in args {
                 write!(s, " ({} {})", label(&a.label), sexpr(&a.value)?).unwrap();
@@ -203,8 +206,46 @@ fn sexpr(e: &Expr) -> Option<String> {
             }
             s + ")"
         }
+        ExprKind::Cast { value, kind, ty, .. } => {
+            let kind = match kind {
+                CastKind::Is => "is",
+                CastKind::As => "as",
+                CastKind::AsOptional => "as?",
+                CastKind::AsForced => "as!",
+            };
+            format!("({kind} {} {})", sexpr(value)?, type_sexpr(ty))
+        }
+        ExprKind::TypeExpr(ty) => format!("(type {})", type_sexpr(ty)),
+        ExprKind::Closure(c) => {
+            let mut s = String::from("(closure (params");
+            for (n, ty, _) in &c.params {
+                write!(s, " ({n} {})", opt_type(ty)).unwrap();
+            }
+            let implicit = if c.implicit_params { " implicit" } else { "" };
+            format!("{s}){implicit} {} {})", opt_type(&c.ret), block_sexpr(&c.body)?)
+        }
         _ => return None,
     })
+}
+
+fn type_sexpr(t: &TypeRef) -> String {
+    let list = |ts: &[TypeRef]| ts.iter().map(|t| format!(" {}", type_sexpr(t))).collect::<String>();
+    let names = |ps: &[(String, tinyswift::diag::Span)]| ps.iter().map(|p| p.0.as_str()).collect::<Vec<_>>().join(" ");
+    match &t.kind {
+        TypeRefKind::Name(n) => n.clone(),
+        TypeRefKind::Optional(x) => format!("(opt {})", type_sexpr(x)),
+        TypeRefKind::Tuple(es) => {
+            let es: String =
+                es.iter().map(|(l, t)| format!(" ({} {})", l.as_deref().unwrap_or("_"), type_sexpr(t))).collect();
+            format!("(tuple{es})")
+        }
+        TypeRefKind::Array(x) => format!("(array {})", type_sexpr(x)),
+        TypeRefKind::Dict(k, v) => format!("(dict {} {})", type_sexpr(k), type_sexpr(v)),
+        TypeRefKind::Func(ps, r) => format!("(func{} -> {})", list(ps), type_sexpr(r)),
+        TypeRefKind::Generic(n, args) => format!("(generic {n}{})", list(args)),
+        TypeRefKind::Opaque(ps) => format!("(some {})", names(ps)),
+        TypeRefKind::Existential(ps) => format!("(any {})", names(ps)),
+    }
 }
 
 /// Collects the statement-level expressions of a file: initializers,
@@ -338,25 +379,224 @@ fn ported_parser_agrees() {
             want.push((s, sexpr(&e)));
         }
     }
-    let dir = work_dir("parser");
+    let texts: Vec<String> = want.iter().map(|w| w.0.clone()).collect();
+    let got = run_port("exprs", false, &texts);
+    let compared = compare(&want, &got);
+    assert!(compared > 2000, "only {compared} expressions compared");
+}
+
+fn opt_type(t: &Option<TypeRef>) -> String {
+    t.as_ref().map_or_else(|| "_".into(), type_sexpr)
+}
+
+fn opt_expr(prefix: &str, e: &Option<Expr>) -> Option<String> {
+    Some(match e {
+        Some(e) => format!("{prefix}{}", sexpr(e)?),
+        None => String::new(),
+    })
+}
+
+fn block_sexpr(b: &Block) -> Option<String> {
+    let mut s = String::from("(block");
+    for st in &b.stmts {
+        s.push(' ');
+        s += &stmt_sexpr(st)?;
+    }
+    Some(s + ")")
+}
+
+fn conds_sexpr(cs: &[Cond]) -> Option<String> {
+    let mut s = String::from("(conds");
+    for c in cs {
+        match c {
+            Cond::Expr(e) => write!(s, " {}", sexpr(e)?),
+            Cond::Let { mutable, name, value, .. } => {
+                write!(s, " ({} {name} {})", if *mutable { "var" } else { "let" }, sexpr(value)?)
+            }
+        }
+        .unwrap();
+    }
+    Some(s + ")")
+}
+
+fn pattern_sexpr(p: &Pattern) -> Option<String> {
+    Some(match &p.kind {
+        PatternKind::Wildcard => "_".into(),
+        PatternKind::Bind { name, mutable, .. } => format!("(bind {} {name})", if *mutable { "var" } else { "let" }),
+        PatternKind::Expr(e) => format!("(expr {})", sexpr(e)?),
+        PatternKind::Range { lo, hi, inclusive } => {
+            format!("(range {} {} {})", sexpr(lo)?, sexpr(hi)?, if *inclusive { "closed" } else { "open" })
+        }
+        PatternKind::EnumCase { type_name, case, subpatterns, .. } => {
+            let mut s = format!("(case {} {case}", type_name.as_deref().unwrap_or("_"));
+            for (l, sub) in subpatterns {
+                write!(s, " ({} {})", l.as_deref().unwrap_or("_"), pattern_sexpr(sub)?).unwrap();
+            }
+            s + ")"
+        }
+    })
+}
+
+/// The ported parser's output format for a statement.
+fn stmt_sexpr(st: &Stmt) -> Option<String> {
+    let kw = |m: bool| if m { "var" } else { "let" };
+    Some(match &st.kind {
+        StmtKind::VarDecl { mutable, name, ty, init, .. } => {
+            let init = match init {
+                Some(e) => sexpr(e)?,
+                None => "_".into(),
+            };
+            format!("({} {name} {} {init})", kw(*mutable), opt_type(ty))
+        }
+        StmtKind::TupleDecl { mutable, names, init, .. } => {
+            let names: Vec<&str> = names.iter().map(|n| n.as_ref().map_or("_", |n| n.0.as_str())).collect();
+            format!("({} ({}) {})", kw(*mutable), names.join(" "), sexpr(init)?)
+        }
+        StmtKind::Assign { target, op, value } => {
+            let op = match op {
+                AssignOp::Assign => "=".to_string(),
+                AssignOp::Compound(op) => format!("{}=", op.symbol()),
+            };
+            format!("({op} {} {})", sexpr(target)?, sexpr(value)?)
+        }
+        StmtKind::Expr(e) => format!("(expr {})", sexpr(e)?),
+        StmtKind::If { conds, then, els } => {
+            let els = match els {
+                Some(b) => format!(" {}", block_sexpr(b)?),
+                None => String::new(),
+            };
+            format!("(if {} {}{els})", conds_sexpr(conds)?, block_sexpr(then)?)
+        }
+        StmtKind::Guard { conds, els } => format!("(guard {} {})", conds_sexpr(conds)?, block_sexpr(els)?),
+        StmtKind::Switch { subject, cases } => {
+            let mut s = format!("(switch {}", sexpr(subject)?);
+            for c in cases {
+                let pats = c.patterns.iter().map(pattern_sexpr).collect::<Option<Vec<_>>>()?;
+                write!(s, " (case ({}){} {})", pats.join(" "), opt_expr(" (where) ", &c.guard)?, block_sexpr(&c.body)?)
+                    .unwrap();
+            }
+            s + ")"
+        }
+        StmtKind::RepeatWhile { body, cond } => format!("(repeat {} {})", block_sexpr(body)?, sexpr(cond)?),
+        StmtKind::While { conds, body } => format!("(while {} {})", conds_sexpr(conds)?, block_sexpr(body)?),
+        StmtKind::ForRange { var, lo, hi, inclusive, body, .. } => format!(
+            "(for-range {} {} {} {} {})",
+            var.as_deref().unwrap_or("_"),
+            sexpr(lo)?,
+            sexpr(hi)?,
+            if *inclusive { "closed" } else { "open" },
+            block_sexpr(body)?
+        ),
+        StmtKind::ForEach { vars, tuple, seq, body, .. } => {
+            let names: Vec<&str> = vars.iter().map(|n| n.as_ref().map_or("_", |n| n.0.as_str())).collect();
+            let names = if *tuple { format!("({})", names.join(" ")) } else { names.join(" ") };
+            format!("(for {names} {} {})", sexpr(seq)?, block_sexpr(body)?)
+        }
+        StmtKind::Return(e) => format!("(return{})", opt_expr(" ", e)?),
+        StmtKind::Break(l) => l.as_ref().map_or("(break)".into(), |l| format!("(break {l})")),
+        StmtKind::Continue(l) => l.as_ref().map_or("(continue)".into(), |l| format!("(continue {l})")),
+        StmtKind::Block(b) => format!("(do {})", block_sexpr(b)?),
+        StmtKind::Defer(b) => format!("(defer {})", block_sexpr(b)?),
+        StmtKind::Throw(e) => format!("(throw {})", sexpr(e)?),
+        StmtKind::DoCatch { body, catches, .. } => {
+            let mut s = format!("(do {}", block_sexpr(body)?);
+            for c in catches {
+                let pat = match &c.pattern {
+                    Some(p) => pattern_sexpr(p)?,
+                    None => "_".into(),
+                };
+                write!(
+                    s,
+                    " (catch {} {pat}{} {})",
+                    opt_type(&c.ty),
+                    opt_expr(" (where) ", &c.guard)?,
+                    block_sexpr(&c.body)?
+                )
+                .unwrap();
+            }
+            s + ")"
+        }
+        StmtKind::Labeled { label, body } => format!("(label {label} {})", stmt_sexpr(body)?),
+        StmtKind::LocalFunc(_) => return None,
+    })
+}
+
+/// The statements in `text`, parsed by the compiler's parser as a
+/// function body.
+fn parse_stmts(text: &str) -> Option<Block> {
+    let program = tinyswift::parser::parse(lex(&format!("func __f() {{\n{text}\n}}\n")).ok()?).ok()?;
+    match <[Item; 1]>::try_from(program.items).ok()? {
+        [Item::Func(f)] => Some(f.body),
+        _ => None,
+    }
+}
+
+/// Runs the ported parser (`--stmts` mode or not) on `snippets`.
+fn run_port(name: &str, stmts: bool, snippets: &[String]) -> Vec<String> {
+    let dir = work_dir(name);
     let exe = build(&dir, "parser", &["lexer.swift", "parser.swift", "parsedump/main.swift"]);
     let input = dir.join("snippets.txt");
     let mut text = String::new();
-    for (s, _) in &want {
+    for s in snippets {
         text += s;
         text += "\n@@@@\n";
     }
     std::fs::write(&input, text).unwrap();
-    let out = Command::new(&exe).arg(&input).output().unwrap();
-    let got = String::from_utf8_lossy(&out.stdout);
-    let got: Vec<&str> = got.lines().collect();
-    assert_eq!(got.len(), want.len(), "the ported parser printed {} results for {} expressions", got.len(), want.len());
+    let mut cmd = Command::new(&exe);
+    if stmts {
+        cmd.arg("--stmts");
+    }
+    let out = cmd.arg(&input).output().unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+    String::from_utf8_lossy(&out.stdout).lines().map(String::from).collect()
+}
+
+/// Compares the port's output with the compiler's reading of each
+/// snippet, returning how many were compared (not skipped).
+fn compare(want: &[(String, Option<String>)], got: &[String]) -> usize {
+    assert_eq!(got.len(), want.len(), "the ported parser printed {} results for {} inputs", got.len(), want.len());
     let mut compared = 0;
     for ((s, want), got) in want.iter().zip(got) {
         let want = want.as_deref().unwrap_or("skip");
         assert_eq!(got, want, "the ported parser differs on:\n{s}");
         compared += usize::from(want != "skip");
     }
-    assert!(compared > 2000, "only {compared} expressions compared");
-    let _ = std::fs::remove_dir_all(&dir);
+    compared
+}
+
+#[test]
+fn ported_parser_agrees_on_statements() {
+    // The source text of every statement at the top of a function body
+    // or file in the corpus.
+    let mut snippets = BTreeSet::new();
+    for f in corpus() {
+        let src = std::fs::read_to_string(&f).unwrap();
+        let Ok(program) = lex(&src).and_then(tinyswift::parser::parse) else { continue };
+        let mut stmts: Vec<&Stmt> = Vec::new();
+        let mut funcs: Vec<&FuncDecl> = Vec::new();
+        for item in &program.items {
+            match item {
+                Item::Func(f) => funcs.push(f),
+                Item::Struct(s) => funcs.extend(&s.methods),
+                Item::Enum(e) => funcs.extend(&e.methods),
+                Item::Extension(e) => funcs.extend(&e.methods),
+                Item::Stmt(s) => stmts.push(s),
+                Item::Protocol(_) | Item::TypeAlias { .. } => {}
+            }
+        }
+        stmts.extend(funcs.iter().flat_map(|f| &f.body.stmts));
+        for s in stmts {
+            if let Some(text) = src.get(s.span.start..s.span.end)
+                && !text.lines().any(|l| l == "@@@@")
+            {
+                snippets.insert(text.to_string());
+            }
+        }
+    }
+    let want: Vec<(String, Option<String>)> =
+        snippets.into_iter().filter_map(|s| parse_stmts(&s).map(|b| (s, block_sexpr(&b)))).collect();
+    let texts: Vec<String> = want.iter().map(|w| w.0.clone()).collect();
+    let got = run_port("stmts", true, &texts);
+    let compared = compare(&want, &got);
+    assert!(compared > 1500, "only {compared} statements compared");
 }
