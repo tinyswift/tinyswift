@@ -325,11 +325,11 @@ struct Lexer {
                     pos += 1
                 }
                 let digits = text(s, pos)
-                if peek(0) != "}" || digits.isEmpty {
+                guard peek(0) == "}", let v = Int(digits, radix: 16), let scalar = Unicode.Scalar(v) else {
                     throw LexError(message: "invalid unicode scalar escape", at: escStart)
                 }
                 pos += 1
-                cur += "\\u{" + digits + "}"
+                cur.append(Character(scalar))
             } else {
                 throw LexError(message: "invalid escape sequence in literal", at: escStart)
             }
