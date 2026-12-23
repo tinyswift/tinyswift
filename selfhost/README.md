@@ -106,7 +106,12 @@ of them, global functions, `let`/`var`, assignment, `if`/`guard`/`while`/
 `print`, `??` and `!` on those. Structs come too: stored properties
 (annotated or inferred from their default values), memberwise and
 declared initializers (which must set every property), methods,
-`mutating`, `self`, and the rule that a struct may not contain itself. It follows `src/sema.rs` pass by pass:
+`mutating`, `self`, and the rule that a struct may not contain itself.
+So do enums with associated values and `switch`: case construction
+(`.circle(r: 2)`, `Shape.none`) and the compiler's label errors, enum
+methods and `self = .case`, patterns (case, binding, value, range and
+optional patterns, labels, `where` guards), and the exhaustiveness check
+through nested patterns. It follows `src/sema.rs` pass by pass:
 function signatures, then top-level statements, then function bodies. It
 gives the same verdict: "ok", or the first error with the same message.
 On anything else it gives up and reports what it lacks ("skip: ..."), and
@@ -114,15 +119,15 @@ On anything else it gives up and reports what it lacks ("skip: ..."), and
 file.
 
 `tests/selfhost.rs` (`ported_checker_agrees`) requires the compiler's
-verdict on every corpus file the port covers. That is 41 files today,
-31 of them error tests. Most of the rest use enums, classes, protocols or
-generics, which come next. Diagnostics carry no positions yet, because the ported parser
+verdict on every corpus file the port covers. That is 49 files today,
+37 of them error tests. Most of the rest use classes, protocols,
+generics, raw-value enums or library types, which come next. Diagnostics carry no positions yet, because the ported parser
 does not record source spans.
 
 ## Next steps
 
-1. Grow the checker port: enums and `switch`, then classes, protocols
-   and generics. Record
+1. Grow the checker port: classes, protocols and generics, raw-value
+   enums, and the library's types and methods. Record
    source spans in the ported parser so that diagnostics can be compared
    with their positions.
 2. Bootstrap: build the tinyswift-in-tinyswift front end with the Rust

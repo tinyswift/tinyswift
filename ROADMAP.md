@@ -514,8 +514,9 @@ Status: ✅ done · 🚧 in progress · ⏳ planned
   to the same trees as `src/parser.rs` (and their 3,000 expressions,
   2,400 statements and 420 functions one by one). Step 3 has started. The
   type checker, ported for the scalar core (scalars, optionals, arrays,
-  functions and control flow) and structs, agrees with `src/sema.rs` on
-  every file it covers. Next it grows to enums, classes and protocols.
+  functions and control flow), structs, and enums with `switch`, agrees
+  with `src/sema.rs` on every file it covers. Next it grows to classes,
+  protocols and generics.
 
 ## How we keep it honest
 
