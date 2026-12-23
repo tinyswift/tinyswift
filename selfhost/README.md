@@ -119,7 +119,8 @@ with the unrelated-cast check, `===`, `weak`/`unowned` properties,
 too: method and property requirements, refinement and its cycles,
 protocol extensions copied into conforming types, extensions of user
 types, and `Equatable` (synthesized `==`) and `CustomStringConvertible`
-conformances. It follows `src/sema.rs` pass by pass:
+conformances. Computed properties (getters, setters, overrides, protocol
+requirements) and enums with `Int` or `String` raw values come too. It follows `src/sema.rs` pass by pass:
 function signatures, then top-level statements, then function bodies. It
 gives the same verdict: "ok", or the first error with the same message.
 On anything else it gives up and reports what it lacks ("skip: ..."), and
@@ -127,9 +128,10 @@ On anything else it gives up and reports what it lacks ("skip: ..."), and
 file.
 
 `tests/selfhost.rs` (`ported_checker_agrees`) requires the compiler's
-verdict on every corpus file the port covers. That is 85 files today,
-66 of them error tests. Most of the rest use existentials, generics,
-computed properties, raw-value enums or library types, which come next. Diagnostics carry no positions yet, because the ported parser
+verdict on every corpus file the port covers. That is 89 files today,
+68 of them error tests. Most of the rest use existentials, generics,
+static members, closures, tuples, dictionaries or library types, which
+come next. Diagnostics carry no positions yet, because the ported parser
 does not record source spans.
 
 ## Next steps
