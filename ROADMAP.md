@@ -87,7 +87,8 @@ Status: ✅ done · 🚧 in progress · ⏳ planned
   case, `where` clauses, `default`; the same patterns in conditions
   (`if case .rect(let w, let h) = s`, `guard case`, `while case`);
   optional patterns (`.some(let x)`, `let x?`, `nil`, `.none`) with nested
-  exhaustiveness checking, and `.some(x)`/`.none` values; implicit
+  exhaustiveness checking, and `.some(x)`/`.none` values; tuple
+  patterns (`case (0, let y):`, `switch (a, b)`); implicit
   member expressions (`.north`); methods on enums; automatic `==` for enums
   without associated values.
 * ✅ Optionals: `T?`, `nil`, implicit wrapping, `if let` / `guard let` /
@@ -522,9 +523,9 @@ Status: ✅ done · 🚧 in progress · ⏳ planned
   members, `any P` existentials, generic functions, labeled
   statements, `defer`, tuples and dictionaries. Next it grows
   to generic types, closures and local functions. The port has
-  found ten language gaps so far. Two are still open: declaring
-  `var x: T` without a value and assigning it later, and tuple
-  patterns in `switch` (`case ("a", 1):`). The rest are closed: `a?[i]`
+  found ten language gaps so far. One is still open: declaring
+  `var x: T` without a value and assigning it later. The rest are
+  closed: tuple patterns in `switch` and `if case` (`case ("a", let n):`), `a?[i]`
   (a subscript in an optional chain), `any A & B`
   with spaces around `&`, comparing a
   literal with an optional (`s.first == "a"`, `opt == 2`), `for x in c ? a : b` and `for x in a ?? b`, a multi-pattern

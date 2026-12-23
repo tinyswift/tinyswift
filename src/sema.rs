@@ -5444,8 +5444,44 @@ impl Checker {
                 pats.iter()
                     .any(|p| matches!(p.kind, PatternKind::Expr(Expr { kind: ExprKind::Bool(x), .. }) if x == *b))
             }),
+            Type::Tuple(_) => {
+                let types: Vec<Type> = ty.tuple_elems().unwrap().into_iter().map(|e| e.1).collect();
+                let rows: Vec<Vec<&Pattern>> = pats
+                    .iter()
+                    .filter_map(|p| match &p.kind {
+                        PatternKind::Tuple(elems) if elems.len() == types.len() => Some(elems.iter().collect()),
+                        _ => None,
+                    })
+                    .collect();
+                self.rows_cover(&rows, &types)
+            }
             _ => false,
         }
+    }
+
+    /// Whether the rows of tuple element patterns match every tuple of
+    /// `types`: the first element's values are split by case (for `Bool`,
+    /// enums and optionals), and the rows that match each one fully must
+    /// cover the remaining elements. Conservative: a row whose first
+    /// pattern only partly matches a case is not counted for it.
+    fn rows_cover(&self, rows: &[Vec<&Pattern>], types: &[Type]) -> bool {
+        let Some((&first, rest)) = types.split_first() else {
+            return !rows.is_empty();
+        };
+        let tail = |key: Option<CaseKey>| -> Vec<Vec<&Pattern>> {
+            rows.iter()
+                .filter(|r| irrefutable(r[0]) || key.is_some_and(|k| fully_matches(r[0], k)))
+                .map(|r| r[1..].to_vec())
+                .collect()
+        };
+        // Each way a first element can be matched completely.
+        let keys: Vec<CaseKey> = match first {
+            Type::Bool => vec![CaseKey::Bool(false), CaseKey::Bool(true)],
+            Type::Enum(id) => (0..self.struct_info(id).cases.len()).map(CaseKey::Case).collect(),
+            Type::Optional(_) => vec![CaseKey::None, CaseKey::Some],
+            _ => return self.rows_cover(&tail(None), rest),
+        };
+        keys.into_iter().all(|k| self.rows_cover(&tail(Some(k)), rest))
     }
 
     /// Whether `pats` match every value of case `i` of enum `id`.
@@ -5517,6 +5553,23 @@ impl Checker {
                 self.pattern(sub, inner)?;
             }
             PatternKind::OptionalNone => {}
+            PatternKind::Tuple(elems) => {
+                let Some(types) = ty.tuple_elems() else {
+                    return Err(Diagnostic::error(
+                        p.span,
+                        format!("tuple pattern cannot match values of non-tuple type '{ty}'"),
+                    ));
+                };
+                if types.len() != elems.len() {
+                    return Err(Diagnostic::error(
+                        p.span,
+                        format!("tuple pattern has {} elements, but the value has {}", elems.len(), types.len()),
+                    ));
+                }
+                for (sp, (_, t)) in elems.iter_mut().zip(types) {
+                    self.pattern(sp, t)?;
+                }
+            }
             PatternKind::EnumCase { type_name, case, subpatterns, .. }
                 if ty.optional_inner().is_some()
                     && type_name.as_deref().is_none_or(|n| n == "Optional")
@@ -6402,8 +6455,35 @@ fn optional_sub(p: &Pattern) -> Option<&Pattern> {
     }
 }
 
+/// One way a value can be matched completely, for `rows_cover`.
+#[derive(Clone, Copy)]
+enum CaseKey {
+    Bool(bool),
+    Case(usize),
+    None,
+    Some,
+}
+
+/// Whether `p` matches every value with the case `key`.
+fn fully_matches(p: &Pattern, key: CaseKey) -> bool {
+    match (&p.kind, key) {
+        (PatternKind::Expr(Expr { kind: ExprKind::Bool(x), .. }), CaseKey::Bool(b)) => *x == b,
+        (PatternKind::EnumCase { resolved: Some((_, idx)), subpatterns, .. }, CaseKey::Case(i)) => {
+            *idx == i && subpatterns.iter().all(|(_, sp)| irrefutable(sp))
+        }
+        (PatternKind::Expr(Expr { kind: ExprKind::EnumLit(_, idx), .. }), CaseKey::Case(i)) => *idx == i,
+        (PatternKind::OptionalNone, CaseKey::None) => true,
+        (PatternKind::OptionalSome(sub), CaseKey::Some) => irrefutable(sub),
+        _ => false,
+    }
+}
+
 fn irrefutable(p: &Pattern) -> bool {
-    matches!(p.kind, PatternKind::Wildcard | PatternKind::Bind { .. })
+    match &p.kind {
+        PatternKind::Wildcard | PatternKind::Bind { .. } => true,
+        PatternKind::Tuple(elems) => elems.iter().all(irrefutable),
+        _ => false,
+    }
 }
 
 /// The names a pattern binds, before the type checker uniques them.
@@ -6412,6 +6492,7 @@ fn bound_names(p: &Pattern) -> Vec<String> {
         PatternKind::Bind { name, .. } => vec![name.clone()],
         PatternKind::EnumCase { subpatterns, .. } => subpatterns.iter().flat_map(|(_, sp)| bound_names(sp)).collect(),
         PatternKind::OptionalSome(sub) => bound_names(sub),
+        PatternKind::Tuple(elems) => elems.iter().flat_map(bound_names).collect(),
         _ => Vec::new(),
     }
 }
@@ -6422,6 +6503,7 @@ fn bound_types(p: &Pattern, out: &mut Vec<(String, Type)>) {
         PatternKind::Bind { name, ty, .. } => out.push((source_name(name).to_string(), *ty)),
         PatternKind::EnumCase { subpatterns, .. } => subpatterns.iter().for_each(|(_, sp)| bound_types(sp, out)),
         PatternKind::OptionalSome(sub) => bound_types(sub, out),
+        PatternKind::Tuple(elems) => elems.iter().for_each(|sp| bound_types(sp, out)),
         _ => {}
     }
 }
