@@ -1,0 +1,8 @@
+6
+true false named(name: "x", value: indirect_enums.Expr.num(5))
+-1
+5
+["m", "z", "a"]
+3 4
+[indirect_enums.Expr.num(3), indirect_enums.Expr.neg(indirect_enums.Expr.num(4))]
+neg(indirect_enums.Expr.num(9))
