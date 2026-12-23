@@ -740,6 +740,11 @@ pub enum Cond {
         value: Expr,
         ty: Type,
     },
+    /// `case pattern = value`, binding the pattern's names.
+    Case {
+        pattern: Box<Pattern>,
+        value: Expr,
+    },
 }
 
 /// `catch pattern where guard { body }`.

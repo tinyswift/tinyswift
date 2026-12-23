@@ -87,7 +87,7 @@ impl Walker<'_> {
     fn conds(&self, conds: &[Cond]) -> Result<()> {
         for c in conds {
             match c {
-                Cond::Expr(e) | Cond::Let { value: e, .. } => self.expr(e)?,
+                Cond::Expr(e) | Cond::Let { value: e, .. } | Cond::Case { value: e, .. } => self.expr(e)?,
             }
         }
         Ok(())

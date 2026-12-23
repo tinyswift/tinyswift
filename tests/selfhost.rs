@@ -270,7 +270,7 @@ impl<'a> Roots<'a> {
     fn conds(&mut self, cs: &'a [Cond]) {
         for c in cs {
             match c {
-                Cond::Expr(e) | Cond::Let { value: e, .. } => self.0.push(e),
+                Cond::Expr(e) | Cond::Let { value: e, .. } | Cond::Case { value: e, .. } => self.0.push(e),
             }
         }
     }
@@ -413,6 +413,7 @@ fn conds_sexpr(cs: &[Cond]) -> Option<String> {
             Cond::Let { mutable, name, value, .. } => {
                 write!(s, " ({} {name} {})", if *mutable { "var" } else { "let" }, sexpr(value)?)
             }
+            Cond::Case { pattern, value } => write!(s, " (case {} {})", pattern_sexpr(pattern)?, sexpr(value)?),
         }
         .unwrap();
     }
