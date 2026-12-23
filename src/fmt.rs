@@ -140,6 +140,7 @@ fn generics(toks: &[Token]) -> Vec<bool> {
                 | Tok::RParen
                 | Tok::Arrow
                 | Tok::Amp
+                | Tok::Op(BinOp::BitAnd)
                 | Tok::Tilde => {}
                 _ => break,
             }

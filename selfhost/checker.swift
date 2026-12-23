@@ -19,6 +19,8 @@ indirect enum Ty {
     case function([Ty], Ty)
     // A struct, by name.
     case named(String)
+    // `any P & Q`.
+    case existential([String])
 }
 
 // The type as the Rust checker prints it in diagnostics.
@@ -53,6 +55,35 @@ func display(_ t: Ty) -> String {
         return "(\(ps.joined(separator: ", "))) -> \(display(ret))"
     case .named(let n):
         return n
+    case .existential(let ps):
+        return "any " + ps.joined(separator: " & ")
+    }
+}
+
+// Protocols whose requirements use `Self` and so cannot be `any` types.
+let selfProtocols = ["Equatable", "Hashable", "Comparable", "Sequence", "IteratorProtocol"]
+
+// Whether a type mentions `Self`.
+func mentionsSelf(_ t: TypeRef) -> Bool {
+    switch t {
+    case .name(let n):
+        return n == "Self"
+    case .optional(let inner), .array(let inner):
+        return mentionsSelf(inner)
+    case .dict(let k, let v):
+        return mentionsSelf(k) || mentionsSelf(v)
+    case .tuple(_, let ts), .generic(_, let ts):
+        for x in ts where mentionsSelf(x) {
+            return true
+        }
+        return false
+    case .function(let ps, let r):
+        for x in ps where mentionsSelf(x) {
+            return true
+        }
+        return mentionsSelf(r)
+    case .opaque, .existential:
+        return false
     }
 }
 
@@ -142,6 +173,8 @@ struct Sig {
     let ret: Ty
     // Methods only: whether it may change `self`.
     var isMutating = false
+    // Existential requirements: "normal" or "getter".
+    var kind = "normal"
 }
 
 struct FieldInfo {
@@ -670,7 +703,8 @@ struct Checker {
                     return .named(s)
                 }
                 if isProtocolName(n) {
-                    throw Unsupported(what: "existentials")
+                    // A bare protocol name is the existential `any P`.
+                    return try existentialType([n])
                 }
                 throw Unsupported(what: "type \(n)")
             }
@@ -678,13 +712,133 @@ struct Checker {
             return .optional(try resolve(inner))
         case .array(let elem):
             return .array(try resolve(elem))
+        case .existential(let ps):
+            return try existentialType(ps)
         default:
             throw Unsupported(what: "this type")
         }
     }
 
+    // `any P & Q`: checks that each name is a protocol that can be used
+    // as a type.
+    func existentialType(_ ps: [String]) throws -> Ty {
+        for p in ps {
+            if p == "Error" {
+                throw Unsupported(what: "errors")
+            }
+            if !isProtocolName(p) {
+                if structs[p] != nil || isBuiltinTypeName(p) {
+                    throw CheckError(message: "'any' requires a protocol, but '\(p)' is not one")
+                }
+                throw CheckError(message: "cannot find type '\(p)' in scope")
+            }
+            if selfProtocols.contains(p) {
+                throw CheckError(message: "'any \(p)' is not supported yet")
+            }
+        }
+        for p in protocolClosure(ps) {
+            guard let d = protocols[p] else {
+                continue
+            }
+            if !d.assoc.isEmpty {
+                throw CheckError(message: "'any \(p)' is not supported yet")
+            }
+            for f in d.funcs where f.kind == "normal" {
+                var uses = false
+                for x in f.params where mentionsSelf(x.type) {
+                    uses = true
+                }
+                if let r = f.ret, mentionsSelf(r) {
+                    uses = true
+                }
+                if uses {
+                    throw CheckError(message: "'any \(p)' is not supported yet")
+                }
+            }
+            for r in d.props where !r.isStatic && mentionsSelf(r.type) {
+                throw CheckError(message: "'any \(p)' is not supported yet")
+            }
+        }
+        return .existential(ps)
+    }
+
+    // The requirements callable on an `any P` value, as signatures (a
+    // property's has kind "getter").
+    mutating func existentialReqs(_ ps: [String]) throws -> [Sig] {
+        var out: [Sig] = []
+        for p in protocolClosure(ps) {
+            if p == "CustomStringConvertible" {
+                var sig = Sig(name: "description", labels: [], params: [], ret: .string)
+                sig.kind = "getter"
+                out.append(sig)
+                continue
+            }
+            guard let d = protocols[p] else {
+                continue
+            }
+            for f in d.funcs where f.kind == "normal" {
+                var sig = try signature(f, nil)
+                sig.kind = "normal"
+                out.append(sig)
+            }
+            for r in d.props where !r.isStatic {
+                var sig = Sig(name: r.name, labels: [], params: [], ret: try resolve(r.type))
+                sig.kind = "getter"
+                out.append(sig)
+            }
+        }
+        var seen: [Sig] = []
+        for r in out {
+            var dup = false
+            for x in seen where x.kind == r.kind && x.name == r.name && x.labels == r.labels {
+                dup = true
+            }
+            if !dup {
+                seen.append(r)
+            }
+        }
+        return seen
+    }
+
+    // `x.name` or `x.name(...)` on an `any P` value.
+    mutating func existentialMember(_ ps: [String], _ name: String, _ kind: String, _ labels: [String]) throws -> Sig {
+        for r in try existentialReqs(ps) where r.kind == kind && r.name == name && (kind == "getter" || r.labels == labels) {
+            if r.isMutating {
+                throw CheckError(message: "cannot use mutating member '\(name)' on an 'any' value yet")
+            }
+            return r
+        }
+        throw CheckError(message: "value of type '\(display(.existential(ps)))' has no member '\(name)'")
+    }
+
+    // Whether nominal type `t` (or a superclass) conforms to `p`.
+    func conformsTo(_ t: String, _ p: String) -> Bool {
+        if p == "Equatable" || p == "Hashable", equatable(.named(t)) && structs[t]!.isEnum {
+            return true
+        }
+        var cur: String? = t
+        while let c = cur {
+            if conformances[c]?.contains(p) == true {
+                return true
+            }
+            cur = structs[c]!.superclass
+        }
+        return false
+    }
+
+    // Whether a value of type `have` can be wrapped as `want` (`any P`).
+    func erasable(_ have: Ty, _ want: Ty) -> Bool {
+        guard case .named(let n) = have, case .existential(let ps) = want else {
+            return false
+        }
+        for p in ps where !conformsTo(n, p) {
+            return false
+        }
+        return true
+    }
+
     func convertible(_ have: Ty, _ want: Ty) -> Bool {
-        if same(have, want) || upcastable(have, want) {
+        if same(have, want) || upcastable(have, want) || erasable(have, want) {
             return true
         }
         guard let inner = optionalInner(want) else {
@@ -2833,6 +2987,8 @@ struct Checker {
                 if field == "isEmpty" {
                     return .bool
                 }
+            case .existential(let ps):
+                return try existentialMember(ps, field, "getter", []).ret
             case .named(let s):
                 if let g = getterNamed(s, field) {
                     return g.ret
@@ -2862,6 +3018,14 @@ struct Checker {
                 return t
             }
             let vt = try expr(value, nil)
+            if case .existential = vt, case .named = t {
+                // Inspecting the dynamic type of an `any P` value.
+                if !erasable(t, vt) {
+                    throw CheckError(
+                        message: "cast from '\(display(vt))' to unrelated type '\(display(t))' always fails")
+                }
+                return kind == "is" ? .bool : kind == "as?" ? .optional(t) : t
+            }
             let from = optionalInner(vt) ?? vt
             guard case .named(let a) = from, case .named(let b) = t, structs[a]!.isClass, structs[b]!.isClass else {
                 throw CheckError(
@@ -3263,6 +3427,11 @@ struct Checker {
             break
         }
         let rt = try expr(recv, nil)
+        if case .existential(let ps) = rt {
+            let sig = try existentialMember(ps, name, "normal", labels)
+            try checkArgs(args, sig)
+            return sig.ret
+        }
         guard case .named(let s) = rt else {
             throw Unsupported(what: "methods of \(display(rt))")
         }
