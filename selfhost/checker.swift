@@ -131,6 +131,8 @@ struct Unsupported: Error {
 struct VarInfo {
     let ty: Ty
     let mutable: Bool
+    // How diagnostics name a static property: `S.x`.
+    var label: String? = nil
 }
 
 struct Sig {
@@ -174,6 +176,10 @@ struct StructInfo {
     // take the new value.
     var getters: [Sig] = []
     var setters: [Sig] = []
+    // Static members.
+    var statics: [String: VarInfo] = [:]
+    var staticMethods: [Sig] = []
+    var staticGetters: [Sig] = []
     // Enums with raw values: `Int` or `String`.
     var rawType: Ty? = nil
 }
@@ -622,6 +628,8 @@ struct Checker {
     // mutable there.
     var selfType: String? = nil
     var selfMutating = false
+    // The type whose static member is being checked.
+    var staticCtx: String? = nil
     var inInit = false
     // The stored properties an initializer assigns.
     var assigned: [String] = []
@@ -737,10 +745,49 @@ struct Checker {
         if let s = selfType, let g = getterNamed(s, name) {
             return .selfField(g.ret)
         }
+        if let s = staticCtx {
+            if let v = structs[s]!.statics[name] {
+                return .variable(v)
+            }
+            for g in structs[s]!.staticGetters where g.name == name {
+                return .variable(VarInfo(ty: g.ret, mutable: false))
+            }
+        }
         if let v = scopes[0][name] {
             return .variable(v)
         }
         return .none
+    }
+
+    func displayName(_ name: String) -> String {
+        switch lookup(name) {
+        case .variable(let v):
+            return v.label ?? name
+        default:
+            return name
+        }
+    }
+
+    // `T` in `T.member`: a type name that no variable shadows.
+    func typeNamed(_ e: Expr) -> String? {
+        guard case .name(let n) = e, !isVariable(n) else {
+            return nil
+        }
+        if n == "Self" {
+            return selfType ?? staticCtx
+        }
+        return structs[n] != nil ? n : nil
+    }
+
+    // `T.member`: a static property or computed static property.
+    func staticMember(_ t: String, _ field: String) -> VarInfo? {
+        if let v = structs[t]!.statics[field] {
+            return v
+        }
+        for g in structs[t]!.staticGetters where g.name == field {
+            return VarInfo(ty: g.ret, mutable: false, label: "\(t).\(field)")
+        }
+        return nil
     }
 
     func isVariable(_ name: String) -> Bool {
@@ -1172,7 +1219,7 @@ struct Checker {
         for item in file.items {
             switch item {
             case .typeDecl(let d):
-                if (d.kind != "struct" && d.kind != "class") || !d.generics.isEmpty || d.noncopyable || !d.body.statics.isEmpty || !d.body.cases.isEmpty || d.name.contains(".")
+                if (d.kind != "struct" && d.kind != "class") || !d.generics.isEmpty || d.noncopyable || !d.body.cases.isEmpty || d.name.contains(".")
                     || reserved.contains(d.name)
                 {
                     throw Unsupported(what: "this type")
@@ -1185,7 +1232,7 @@ struct Checker {
                 structs[d.name] = info
                 structOrder.append(d.name)
             case .enumDecl(let d):
-                if !d.generics.isEmpty || !d.body.statics.isEmpty
+                if !d.generics.isEmpty
                     || !d.body.fields.isEmpty || d.name.contains(".") || reserved.contains(d.name)
                 {
                     throw Unsupported(what: "this type")
@@ -1395,6 +1442,46 @@ struct Checker {
             }
         }
         try inherit(file)
+        // Pass 1c': static stored properties, in declaration order.
+        for item in file.items {
+            var name = ""
+            var statics: [StaticDecl] = []
+            switch item {
+            case .typeDecl(let d):
+                name = d.name
+                statics = d.body.statics
+            case .enumDecl(let d):
+                name = d.name
+                statics = d.body.statics
+            default:
+                continue
+            }
+            for st in statics {
+                if structs[name]!.statics[st.name] != nil {
+                    throw CheckError(message: "invalid redeclaration of '\(st.name)'")
+                }
+                staticCtx = name
+                var annotated: Ty? = nil
+                if let r = st.type {
+                    annotated = try resolve(r)
+                }
+                var t = try expr(st.value, annotated)
+                staticCtx = nil
+                if let want = annotated {
+                    try convert(t, want)
+                    t = want
+                }
+                switch t {
+                case .void, .null:
+                    throw CheckError(message: "invalid initial value for a static property")
+                default:
+                    break
+                }
+                var info = structs[name]!
+                info.statics[st.name] = VarInfo(ty: t, mutable: st.mutable, label: "\(name).\(st.name)")
+                structs[name] = info
+            }
+        }
         // Pass 1d: field default values, and inferred field types.
         for item in file.items {
             switch item {
@@ -1495,10 +1582,28 @@ struct Checker {
             if m.kind == "deinit" && info.isClass {
                 continue
             }
-            if !["normal", "init", "getter", "setter"].contains(m.kind) {
+            if !["normal", "init", "getter", "setter", "static", "staticGetter"].contains(m.kind) {
                 throw Unsupported(what: "this method")
             }
+            if m.name == "==" || m.name == "<" || m.name.hasPrefix("~") {
+                throw Unsupported(what: "operators")
+            }
             var sig = try signature(m, name)
+            if m.kind == "static" || m.kind == "staticGetter" {
+                let existing = m.kind == "static" ? info.staticMethods : info.staticGetters
+                for s in existing where s.name == m.name && s.labels == sig.labels {
+                    if m.kind == "staticGetter" || sameTypes(s.params, sig.params) {
+                        throw CheckError(message: "invalid redeclaration of '\(sig.name)(\(labelsText(sig.labels)))'")
+                    }
+                    throw Unsupported(what: "overloads")
+                }
+                if m.kind == "static" {
+                    info.staticMethods.append(sig)
+                } else {
+                    info.staticGetters.append(sig)
+                }
+                continue
+            }
             if m.kind == "getter" || m.kind == "setter" {
                 // A setter changes `self` in a struct or enum, not in a class.
                 sig.isMutating = m.kind == "setter" && !info.isClass
@@ -1544,8 +1649,16 @@ struct Checker {
         var normal = 0
         var getters = 0
         var setters = 0
+        var staticMethods = 0
+        var staticGetters = 0
         for m in methods {
             switch m.kind {
+            case "static":
+                try funcBody(m, info.staticMethods[staticMethods], name)
+                staticMethods += 1
+            case "staticGetter":
+                try funcBody(m, info.staticGetters[staticGetters], name)
+                staticGetters += 1
             case "deinit":
                 try funcBody(m, Sig(name: "deinit", labels: [], params: [], ret: .void), name)
             case "init":
@@ -1659,6 +1772,10 @@ struct Checker {
                         candidates = pinfo.getters
                     } else if m.kind == "setter" {
                         candidates = pinfo.setters
+                    } else if m.kind == "static" {
+                        candidates = pinfo.staticMethods
+                    } else if m.kind == "staticGetter" {
+                        candidates = pinfo.staticGetters
                     }
                     for s in candidates where s.name == sig.name && s.labels == sig.labels {
                         psig = s
@@ -1666,6 +1783,9 @@ struct Checker {
                     }
                 }
                 if let ps = psig {
+                    if m.kind == "static" || m.kind == "staticGetter" {
+                        throw CheckError(message: "cannot override static method '\(m.name)'")
+                    }
                     if !m.isOverride {
                         throw CheckError(message: "overriding declaration requires an 'override' keyword")
                     }
@@ -1705,6 +1825,8 @@ struct Checker {
                 for g in structs[p]!.setters where !hasSetter(name, g.name) {
                     info.setters.append(g)
                 }
+                info.staticMethods += structs[p]!.staticMethods
+                info.staticGetters += structs[p]!.staticGetters
                 if info.inits.isEmpty {
                     info.inits = structs[p]!.inits
                 }
@@ -1788,13 +1910,16 @@ struct Checker {
                 }
             }
         }
-        selfType = owner
+        let isStatic = f.kind == "static" || f.kind == "staticGetter"
+        selfType = isStatic ? nil : owner
+        staticCtx = isStatic ? owner : nil
         selfMutating = sig.isMutating
         inInit = isInit
         assigned = []
         assignedSelf = false
         try block(body)
         selfType = nil
+        staticCtx = nil
         selfMutating = false
         inInit = false
         ret = nil
@@ -2296,7 +2421,7 @@ struct Checker {
             switch lookup(n) {
             case .variable(let v):
                 if !v.mutable {
-                    throw CheckError(message: "cannot \(verb) value: '\(n)' is a 'let' constant")
+                    throw CheckError(message: "cannot \(verb) value: '\(v.label ?? n)' is a 'let' constant")
                 }
             case .selfField:
                 try checkAssignable(.member(.selfRef, n), verb)
@@ -2318,6 +2443,18 @@ struct Checker {
             }
             try checkAssignable(inner, verb)
         case .member(let base, let field):
+            if let t = typeNamed(base) {
+                guard let v = staticMember(t, field) else {
+                    throw Unsupported(what: "assignment")
+                }
+                if structs[t]!.statics[field] == nil {
+                    throw CheckError(message: "cannot \(verb) property: '\(field)' is a get-only property")
+                }
+                if !v.mutable {
+                    throw CheckError(message: "cannot \(verb) value: '\(v.label!)' is a 'let' constant")
+                }
+                return
+            }
             let bt = try expr(base, nil)
             var isSelf = false
             switch base {
@@ -2353,7 +2490,7 @@ struct Checker {
                 case .name(let u):
                     switch lookup(u) {
                     case .variable:
-                        throw CheckError(message: "cannot \(verb) property: '\(u)' is a 'let' constant")
+                        throw CheckError(message: "cannot \(verb) property: '\(displayName(u))' is a 'let' constant")
                     default:
                         throw err
                     }
@@ -2370,7 +2507,8 @@ struct Checker {
                     if verb == "assign to" && isVariable(u) {
                         switch lookup(u) {
                         case .variable:
-                            throw CheckError(message: "cannot assign through subscript: '\(u)' is a 'let' constant")
+                            throw CheckError(
+                                message: "cannot assign through subscript: '\(displayName(u))' is a 'let' constant")
                         default:
                             throw err
                         }
@@ -2402,6 +2540,9 @@ struct Checker {
                 return false
             }
         default:
+            return false
+        }
+        if typeNamed(base) != nil {
             return false
         }
         guard case .named(let s) = try expr(base, nil), getterNamed(s, field) != nil else {
@@ -2671,8 +2812,11 @@ struct Checker {
                     }
                     throw CheckError(message: "value of type '\(p)' has no member '\(field)'")
                 }
-                if !isVariable(n), let info = structs[n] {
-                    return try caseRef(n, info, field)
+                if let t = typeNamed(base) {
+                    if let v = staticMember(t, field) {
+                        return v.ty
+                    }
+                    return try caseRef(t, structs[t]!, field)
                 }
                 if !isVariable(n) && n.first?.isUppercase == true {
                     throw Unsupported(what: "static members")
@@ -2742,6 +2886,10 @@ struct Checker {
             }
             guard let w = plain, case .named(let n) = w else {
                 throw CheckError(message: "cannot infer contextual base in reference to member '\(name)'")
+            }
+            // `.member` of a struct, class or enum type: a static property.
+            if caseNamed(structs[n]!, name) == nil, let v = staticMember(n, name) {
+                return v.ty
             }
             return try caseRef(n, structs[n]!, name)
         default:
@@ -2816,10 +2964,13 @@ struct Checker {
             || (isArrayLiteral(l) && !isArrayLiteral(r))
         {
             rt = try expr(r, hint)
-            lt = try expr(l, isImplicitMember(l) || isNumeric(rt) || isArrayLiteral(l) ? rt : hint)
+            // `opt == 2`: the literal takes the optional's wrapped type.
+            let rbase = isLiteral(l) ? optionalInner(rt) ?? rt : rt
+            lt = try expr(l, isImplicitMember(l) || isNumeric(rbase) || isArrayLiteral(l) ? rt : hint)
         } else {
             lt = try expr(l, hint)
-            rt = try expr(r, isImplicitMember(r) || (isLiteral(r) && isNumeric(lt)) || isArrayLiteral(r) ? lt : hint)
+            let lbase = isLiteral(r) ? optionalInner(lt) ?? lt : lt
+            rt = try expr(r, isImplicitMember(r) || (isLiteral(r) && isNumeric(lbase)) || isArrayLiteral(r) ? lt : hint)
         }
         // Integer literals adapt to a floating-point type on the other side.
         if isInteger(lt) && display(rt) == "Double" && isLiteral(l) {
@@ -2908,8 +3059,8 @@ struct Checker {
                 if n == "super" && !isVariable(n) {
                     return try superCall(m, args, labels)
                 }
-                if !isVariable(n), let info = structs[n] {
-                    return try caseCall(n, info, m, args, labels)
+                if let t = typeNamed(recv) {
+                    return try staticCall(t, m, args, labels)
                 }
             default:
                 break
@@ -2946,12 +3097,22 @@ struct Checker {
             guard let w = plain, case .named(let n) = w else {
                 throw CheckError(message: "cannot infer contextual base in reference to member '\(m)'")
             }
+            if caseNamed(structs[n]!, m) == nil {
+                return try staticCall(n, m, args, labels)
+            }
             return try caseCall(n, structs[n]!, m, args, labels)
         default:
             throw Unsupported(what: "this call")
         }
         if isVariable(name) {
             throw Unsupported(what: "calling a variable")
+        }
+        // An unqualified static method inside a static context.
+        if let s = staticCtx {
+            for sig in structs[s]!.staticMethods where sig.name == name && sig.labels == labels {
+                try checkArgs(args, sig)
+                return sig.ret
+            }
         }
         // Implicit `self.method(...)` inside a method.
         if let s = selfType {
@@ -3025,10 +3186,10 @@ struct Checker {
             if !f.mutable && f.hasDefault {
                 continue
             }
-            guard let ft = f.ty else {
-                throw Unsupported(what: "field type")
-            }
             if next < args.count && args[next].label == f.name {
+                guard let ft = f.ty else {
+                    throw Unsupported(what: "field type")
+                }
                 let t = try expr(args[next].value, ft)
                 try convert(t, ft)
                 next += 1
@@ -3045,6 +3206,18 @@ struct Checker {
             throw CheckError(message: "extra argument in call")
         }
         return .named(name)
+    }
+
+    // `T.m(...)`: a static method, an initializer or an enum case.
+    mutating func staticCall(_ t: String, _ name: String, _ args: [Arg], _ labels: [String]) throws -> Ty {
+        for sig in structs[t]!.staticMethods where sig.name == name && sig.labels == labels {
+            try checkArgs(args, sig)
+            return sig.ret
+        }
+        if name == "init" {
+            return try initCall(t, structs[t]!, args, labels)
+        }
+        return try caseCall(t, structs[t]!, name, args, labels)
     }
 
     // Inside a subclass member: the superclass, for `super`.
