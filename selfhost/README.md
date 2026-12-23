@@ -11,7 +11,8 @@ ported to tinyswift: about 440 lines. Built by tinyswift, it reads a file
 and prints its tokens. `tests/selfhost.rs` builds it and checks that it
 lexes every run test, example and itself exactly like the compiler's own
 lexer (token kinds, text, string parts and interpolations, and the
-newline and space flags the parser depends on).
+newline and space flags the parser depends on). Build it with
+`tinyswift build selfhost/lexer.swift selfhost/lexdump/main.swift`.
 
 It is about as fast as it needs to be. On all the run tests concatenated
 (5,300 lines, 120 KB), lexing and printing ~40,000 token lines takes 45 ms
@@ -59,12 +60,35 @@ Already there and enough for a compiler: enums with payloads and
 dictionaries, closures, protocols, generics on types, files and command
 line arguments.
 
+## Step 2: the parser (expressions done)
+
+[`parser.swift`](parser.swift) ports the expression half of
+`src/parser.rs`: precedence climbing, unary and postfix operators,
+optional chains, calls with labels, subscripts and range subscripts,
+string interpolation, collection and tuple literals, `try`/`await`. The
+AST is an `indirect enum Expr`. [`parsedump/main.swift`](parsedump/main.swift)
+prints each expression of its input as an S-expression.
+
+`tests/selfhost.rs` collects every statement-level expression of the
+corpus (initializers, assigned values, conditions, returned values and
+expression statements), parses each with the Rust parser and with the
+port, and requires the same tree: about 2,600 expressions agree. The
+port gives up ("skip") on the about 110 that use syntax it has not
+ported yet: closures, `is`/`as` casts, `consume`, and generic or array
+types used as values (`Stack<Int>()`, `[Int](repeating:count:)`).
+
+The library files have no global variables, because tinyswift allows
+those only in `main.swift`; the token tables are static members of an
+enum instead. The port also found a formatter bug: `tinyswift fmt`
+refused to reindent a file whose string interpolations moved, since it
+compared their source positions.
+
 ## Next steps
 
-1. Close gaps 1–5 above (each is a self-contained compiler PR, checked by
-   the differential tests).
-2. Port the parser. It is the first stage that needs `indirect` enums (or
-   class-based AST nodes) and benefits from slices.
+1. Port closures, casts and type expressions, then statements and
+   declarations, until the port parses whole files.
+2. Allow global variables outside `main.swift` (Swift initializes them
+   lazily on first use).
 3. Port the type checker for a subset (the scalar core). This is where
    performance becomes a question: the Rust checker leans on hash maps
    and `Rc`-free borrowing, and tinyswift has reference counting.

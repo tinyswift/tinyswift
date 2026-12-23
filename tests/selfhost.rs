@@ -1,10 +1,13 @@
-//! Self-hosting study, step 1: `selfhost/lexer.swift` (the lexer ported to
+//! Self-hosting study. Step 1: `selfhost/lexer.swift` (the lexer ported to
 //! tinyswift) must lex every test program and example exactly like the
-//! compiler's own lexer (`src/lexer.rs`).
+//! compiler's own lexer (`src/lexer.rs`). Step 2: `selfhost/parser.swift`
+//! must parse every expression in them like `src/parser.rs`.
 
+use std::collections::BTreeSet;
 use std::fmt::Write;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use tinyswift::ast::{Block, Callee, Cond, Expr, ExprKind, FuncDecl, InterpPart, Item, Stmt, StmtKind, TryKind, UnOp};
 use tinyswift::lexer::{StrPart, Tok, Token, lex};
 
 /// The ported lexer's output format: flags, kind and text per token.
@@ -49,25 +52,43 @@ fn swift_files(dir: &Path, out: &mut Vec<PathBuf>) {
     }
 }
 
-#[test]
-fn ported_lexer_agrees() {
+/// Builds a selfhost tool from `selfhost/<files>` into `dir/<name>`.
+fn build(dir: &Path, name: &str, files: &[&str]) -> PathBuf {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let dir = std::env::temp_dir().join(format!("tinyswift-selfhost-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
-    let exe = dir.join("lexer");
+    let exe = dir.join(name);
     let out = Command::new(env!("CARGO_BIN_EXE_tinyswift"))
         .arg("build")
-        .arg(root.join("selfhost/lexer.swift"))
+        .args(files.iter().map(|f| root.join("selfhost").join(f)))
         .arg("-o")
         .arg(&exe)
         .output()
         .unwrap();
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    exe
+}
+
+/// The Swift files the ported front end is checked on.
+fn corpus() -> Vec<PathBuf> {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
     let mut files = Vec::new();
-    for d in ["tests/run", "examples", "selfhost"] {
+    for d in ["tests/run", "examples", "selfhost", "selfhost/lexdump", "selfhost/parsedump"] {
         swift_files(&root.join(d), &mut files);
     }
     files.sort();
+    files
+}
+
+fn work_dir(name: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("tinyswift-selfhost-{name}-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+#[test]
+fn ported_lexer_agrees() {
+    let dir = work_dir("lexer");
+    let exe = build(&dir, "lexer", &["lexer.swift", "lexdump/main.swift"]);
+    let files = corpus();
     let mut checked = 0;
     for f in files {
         let src = std::fs::read_to_string(&f).unwrap();
@@ -89,5 +110,253 @@ fn ported_lexer_agrees() {
         checked += 1;
     }
     assert!(checked > 50, "only {checked} files checked");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The ported parser's output format (see `sexpr` in selfhost/parser.swift),
+/// or `None` for syntax the port gives up on.
+fn sexpr(e: &Expr) -> Option<String> {
+    let all = |es: &[&Expr]| -> Option<String> {
+        let mut s = String::new();
+        for e in es {
+            s.push(' ');
+            s += &sexpr(e)?;
+        }
+        Some(s)
+    };
+    let label = |l: &Option<String>| l.clone().unwrap_or_else(|| "_".into());
+    Some(match &e.kind {
+        ExprKind::Int(v) => format!("(int {})", i64::try_from(*v).ok()?),
+        ExprKind::Float(_) => "(float)".into(),
+        ExprKind::Bool(b) => format!("(bool {b})"),
+        ExprKind::Str(parts) => {
+            let mut s = String::from("(str");
+            for p in parts {
+                match p {
+                    InterpPart::Lit(l) => {
+                        let l = l.replace('\n', "\\n").replace('\t', "\\t").replace('\r', "\\r").replace('\0', "\\0");
+                        write!(s, " (lit {l})").unwrap();
+                    }
+                    InterpPart::Expr(x) => s += &all(&[x])?,
+                }
+            }
+            s + ")"
+        }
+        ExprKind::Nil => "(nil)".into(),
+        ExprKind::SelfRef => "(self)".into(),
+        ExprKind::Name(n) => format!("(name {n})"),
+        ExprKind::Call { callee, args, .. } => {
+            let mut s = match callee {
+                Callee::Name(n, _) => format!("(call (name {n})"),
+                Callee::Method(recv, m, _) => format!("(call (method {} {m})", sexpr(recv)?),
+                Callee::Value(f) => format!("(call (value {})", sexpr(f)?),
+                Callee::ImplicitMember(m, _) => format!("(call (implicit {m})"),
+                Callee::Type(_) => return None,
+            };
+            for a in args {
+                write!(s, " ({} {})", label(&a.label), sexpr(&a.value)?).unwrap();
+            }
+            s + ")"
+        }
+        ExprKind::Member(b, m, _) => format!("(member {} {m})", sexpr(b)?),
+        ExprKind::TupleField(b, i) => format!("(field {} {i})", sexpr(b)?),
+        ExprKind::ImplicitMember(m, _) => format!("(implicit {m})"),
+        ExprKind::Unary(op, x) => {
+            let op = match op {
+                UnOp::Neg => "-",
+                UnOp::Not => "!",
+                UnOp::BitNot => "~",
+            };
+            format!("({op} {})", sexpr(x)?)
+        }
+        ExprKind::InOut(x) => format!("(& {})", sexpr(x)?),
+        ExprKind::Binary(op, a, b) => format!("({}{})", op.symbol(), all(&[a, b])?),
+        ExprKind::Coalesce(a, b) => format!("(??{})", all(&[a, b])?),
+        ExprKind::Ternary(c, a, b) => format!("(?:{})", all(&[c, a, b])?),
+        ExprKind::Try(k, x) => {
+            let k = match k {
+                TryKind::Plain => "plain",
+                TryKind::Optional => "optional",
+                TryKind::Forced => "forced",
+            };
+            format!("(try {k} {})", sexpr(x)?)
+        }
+        ExprKind::Await(x) => format!("(await {})", sexpr(x)?),
+        ExprKind::ForceUnwrap(x) => format!("(force {})", sexpr(x)?),
+        ExprKind::BindOptional(x) => format!("(bind {})", sexpr(x)?),
+        ExprKind::OptionalEval(x) => format!("(chain {})", sexpr(x)?),
+        ExprKind::Subscript(b, i) => format!("(sub{})", all(&[b, i])?),
+        ExprKind::DictDefault(b, i, d) => format!("(sub{} (default {}))", all(&[b, i])?, sexpr(d)?),
+        ExprKind::ArrayLit(es) => format!("(array{})", all(&es.iter().collect::<Vec<_>>())?),
+        ExprKind::DictLit(kvs) => {
+            let mut s = String::from("(dict");
+            for (k, v) in kvs {
+                write!(s, " ({}{})", sexpr(k)?, all(&[v])?).unwrap();
+            }
+            s + ")"
+        }
+        ExprKind::Paren(x) => format!("(paren {})", sexpr(x)?),
+        ExprKind::Tuple(es) => {
+            let mut s = String::from("(tuple");
+            for (l, x) in es {
+                write!(s, " ({} {})", label(l), sexpr(x)?).unwrap();
+            }
+            s + ")"
+        }
+        _ => return None,
+    })
+}
+
+/// Collects the statement-level expressions of a file: initializers,
+/// assigned values, conditions, returned values and expression statements.
+#[derive(Default)]
+struct Roots<'a>(Vec<&'a Expr>);
+
+impl<'a> Roots<'a> {
+    fn func(&mut self, f: &'a FuncDecl) {
+        for p in &f.params {
+            self.0.extend(&p.default);
+        }
+        self.block(&f.body);
+    }
+
+    fn block(&mut self, b: &'a Block) {
+        for s in &b.stmts {
+            self.stmt(s);
+        }
+    }
+
+    fn conds(&mut self, cs: &'a [Cond]) {
+        for c in cs {
+            match c {
+                Cond::Expr(e) | Cond::Let { value: e, .. } => self.0.push(e),
+            }
+        }
+    }
+
+    fn stmt(&mut self, s: &'a Stmt) {
+        match &s.kind {
+            StmtKind::VarDecl { init, .. } => self.0.extend(init),
+            StmtKind::Assign { target, value, .. } => self.0.extend([target, value]),
+            StmtKind::Expr(e) | StmtKind::Throw(e) | StmtKind::TupleDecl { init: e, .. } => self.0.push(e),
+            StmtKind::Return(e) => self.0.extend(e),
+            StmtKind::If { conds, then, els } => {
+                self.conds(conds);
+                self.block(then);
+                if let Some(b) = els {
+                    self.block(b);
+                }
+            }
+            StmtKind::Guard { conds, els } => {
+                self.conds(conds);
+                self.block(els);
+            }
+            StmtKind::While { conds, body } => {
+                self.conds(conds);
+                self.block(body);
+            }
+            StmtKind::Switch { subject, cases } => {
+                self.0.push(subject);
+                for c in cases {
+                    self.0.extend(&c.guard);
+                    self.block(&c.body);
+                }
+            }
+            StmtKind::RepeatWhile { body, cond } => {
+                self.block(body);
+                self.0.push(cond);
+            }
+            StmtKind::ForRange { lo, hi, body, .. } => {
+                self.0.extend([lo, hi]);
+                self.block(body);
+            }
+            StmtKind::ForEach { seq, body, .. } => {
+                self.0.push(seq);
+                self.block(body);
+            }
+            StmtKind::Block(b) | StmtKind::Defer(b) => self.block(b),
+            StmtKind::DoCatch { body, catches, .. } => {
+                self.block(body);
+                for c in catches {
+                    self.0.extend(&c.guard);
+                    self.block(&c.body);
+                }
+            }
+            StmtKind::LocalFunc(f) => self.func(f),
+            StmtKind::Labeled { body, .. } => self.stmt(body),
+            StmtKind::Break(_) | StmtKind::Continue(_) => {}
+        }
+    }
+}
+
+/// The expression in `text`, parsed by the compiler's parser.
+fn parse_expr(text: &str) -> Option<Expr> {
+    let program = tinyswift::parser::parse(lex(&format!("let __e = {text}\n")).ok()?).ok()?;
+    match <[Item; 1]>::try_from(program.items).ok()? {
+        [Item::Stmt(Stmt { kind: StmtKind::VarDecl { init: Some(e), .. }, .. })] => Some(e),
+        _ => None,
+    }
+}
+
+#[test]
+fn ported_parser_agrees() {
+    // The source text of every statement-level expression in the corpus.
+    let mut snippets = BTreeSet::new();
+    for f in corpus() {
+        let src = std::fs::read_to_string(&f).unwrap();
+        let Ok(program) = lex(&src).and_then(tinyswift::parser::parse) else { continue };
+        let mut roots = Roots::default();
+        for item in &program.items {
+            match item {
+                Item::Func(f) => roots.func(f),
+                Item::Struct(s) => {
+                    s.methods.iter().for_each(|m| roots.func(m));
+                    roots.0.extend(s.fields.iter().filter_map(|f| f.default.as_ref()));
+                    roots.0.extend(s.statics.iter().map(|s| &s.init));
+                }
+                Item::Enum(e) => {
+                    e.methods.iter().for_each(|m| roots.func(m));
+                    roots.0.extend(e.statics.iter().map(|s| &s.init));
+                }
+                Item::Extension(e) => e.methods.iter().for_each(|m| roots.func(m)),
+                Item::Stmt(s) => roots.stmt(s),
+                Item::Protocol(_) | Item::TypeAlias { .. } => {}
+            }
+        }
+        for e in roots.0 {
+            if let Some(text) = src.get(e.span.start..e.span.end)
+                && !text.lines().any(|l| l == "@@@@")
+            {
+                snippets.insert(text.to_string());
+            }
+        }
+    }
+    // The compiler's reading of each, where it parses on its own.
+    let mut want = Vec::new();
+    for s in snippets {
+        if let Some(e) = parse_expr(&s) {
+            want.push((s, sexpr(&e)));
+        }
+    }
+    let dir = work_dir("parser");
+    let exe = build(&dir, "parser", &["lexer.swift", "parser.swift", "parsedump/main.swift"]);
+    let input = dir.join("snippets.txt");
+    let mut text = String::new();
+    for (s, _) in &want {
+        text += s;
+        text += "\n@@@@\n";
+    }
+    std::fs::write(&input, text).unwrap();
+    let out = Command::new(&exe).arg(&input).output().unwrap();
+    let got = String::from_utf8_lossy(&out.stdout);
+    let got: Vec<&str> = got.lines().collect();
+    assert_eq!(got.len(), want.len(), "the ported parser printed {} results for {} expressions", got.len(), want.len());
+    let mut compared = 0;
+    for ((s, want), got) in want.iter().zip(got) {
+        let want = want.as_deref().unwrap_or("skip");
+        assert_eq!(got, want, "the ported parser differs on:\n{s}");
+        compared += usize::from(want != "skip");
+    }
+    assert!(compared > 2000, "only {compared} expressions compared");
     let _ = std::fs::remove_dir_all(&dir);
 }

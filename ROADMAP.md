@@ -501,7 +501,10 @@ Status: ✅ done · 🚧 in progress · ⏳ planned
   `Unicode.Scalar`, byte access to strings (`s.utf8`, `String(decoding:as:)` with
   U+FFFD repair), `Int(_:radix:)`, array slices (`a[i..<j]` and friends,
   wherever a copy behaves like `ArraySlice`), and overloading functions and
-  methods by parameter type.
+  methods by parameter type. Step 2 has started: the expression parser,
+  ported, parses the 2,600 statement-level expressions of the test
+  programs to the same tree as `src/parser.rs` (closures and casts next,
+  then statements and declarations).
 
 ## How we keep it honest
 
