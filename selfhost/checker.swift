@@ -454,12 +454,21 @@ func stmtReturns(_ s: Stmt) -> Bool {
     case .block(let b):
         return blockReturns(b)
     case .whileStmt(let conds, let body):
-        return isTrue(conds) && !breaksOut(body, true)
+        return isTrue(conds) && !breaksOut(body, "", true)
     case .switchStmt(_, let cases):
         for c in cases where !blockReturns(c.body) {
             return false
         }
         return true
+    case .labeled(let label, let body):
+        switch body {
+        case .whileStmt(let conds, let b):
+            return isTrue(conds) && !breaksOut(b, label, true)
+        case .switchStmt, .ifStmt, .block:
+            return stmtReturns(body) && !breaksOut([body], label, false)
+        default:
+            return false
+        }
     default:
         return false
     }
@@ -471,6 +480,10 @@ func blockExits(_ b: [Stmt]) -> Bool {
         switch s {
         case .breakStmt, .continueStmt:
             return true
+        case .labeled(_, let body):
+            if blockExits([body]) {
+                return true
+            }
         case .ifStmt(_, let then, let els):
             if let e = els, blockExits(then) && blockExits(e) {
                 return true
@@ -488,47 +501,41 @@ func blockExits(_ b: [Stmt]) -> Bool {
     return false
 }
 
-// True if `b` can leave the enclosing loop with an unlabeled `break`.
-func breaksOut(_ b: [Stmt], _ unlabeled: Bool) -> Bool {
+// True if `b` can break out of the enclosing statement: with an unlabeled
+// `break` (when `unlabeled` holds at this level) or a `break label`.
+func breaksOut(_ b: [Stmt], _ label: String, _ unlabeled: Bool) -> Bool {
     for s in b {
         switch s {
-        case .breakStmt(let label):
-            if label.isEmpty && unlabeled {
+        case .breakStmt(let l):
+            if l.isEmpty ? unlabeled : l == label {
                 return true
             }
         case .ifStmt(_, let then, let els):
-            if breaksOut(then, unlabeled) {
+            if breaksOut(then, label, unlabeled) {
                 return true
             }
-            if let e = els, breaksOut(e, unlabeled) {
+            if let e = els, breaksOut(e, label, unlabeled) {
                 return true
             }
         case .guardStmt(_, let els):
-            if breaksOut(els, unlabeled) {
+            if breaksOut(els, label, unlabeled) {
                 return true
             }
         case .block(let inner):
-            if breaksOut(inner, unlabeled) {
+            if breaksOut(inner, label, unlabeled) {
                 return true
             }
-        case .whileStmt(_, let body):
-            if breaksOut(body, false) {
+        case .labeled(_, let body):
+            if breaksOut([body], label, unlabeled) {
                 return true
             }
-        case .repeatWhile(let body, _):
-            if breaksOut(body, false) {
-                return true
-            }
-        case .forRange(_, _, _, _, let body):
-            if breaksOut(body, false) {
-                return true
-            }
-        case .forEach(_, _, _, let body):
-            if breaksOut(body, false) {
+        case .whileStmt(_, let body), .repeatWhile(let body, _), .forRange(_, _, _, _, let body),
+                .forEach(_, _, _, let body):
+            if breaksOut(body, label, false) {
                 return true
             }
         case .switchStmt(_, let cases):
-            for c in cases where breaksOut(c.body, false) {
+            for c in cases where breaksOut(c.body, label, false) {
                 return true
             }
         default:
@@ -637,43 +644,114 @@ func methodLabels(_ f: FuncDecl) -> [String] {
     return out
 }
 
+// Where a `break`, `continue` or `return` is: the enclosing statement
+// labels (and whether each labels a loop), and whether it is in a loop, a
+// `switch` or a `defer` body.
+struct JumpCtx {
+    var inLoop = false
+    var inSwitch = false
+    var labels: [String] = []
+    var loopLabels: [String] = []
+    var inDefer = false
+}
+
 func checkJumps(_ b: [Stmt], _ inLoop: Bool, _ inSwitch: Bool) throws {
+    var ctx = JumpCtx()
+    ctx.inLoop = inLoop
+    ctx.inSwitch = inSwitch
+    try checkJumpsIn(b, ctx)
+}
+
+func checkJumpsIn(_ b: [Stmt], _ ctx: JumpCtx) throws {
     for s in b {
-        switch s {
-        case .breakStmt(let label):
-            if label.isEmpty && !inLoop && !inSwitch {
-                throw CheckError(message: "'break' is only allowed inside a loop")
+        try checkJump(s, ctx)
+    }
+}
+
+func checkJump(_ s: Stmt, _ ctx: JumpCtx) throws {
+    var loop = ctx
+    loop.inLoop = true
+    loop.inSwitch = false
+    switch s {
+    case .returnStmt:
+        if ctx.inDefer {
+            throw CheckError(message: "'return' cannot transfer control out of a defer statement")
+        }
+    case .breakStmt(let label), .continueStmt(let label):
+        var isBreak = false
+        if case .breakStmt = s {
+            isBreak = true
+        }
+        let word = isBreak ? "break" : "continue"
+        let out = label.isEmpty ? ctx.inDefer && !ctx.inLoop && (!isBreak || !ctx.inSwitch) : ctx.inDefer && !ctx.labels.contains(label)
+        if out {
+            throw CheckError(message: "'\(word)' cannot transfer control out of a defer statement")
+        }
+        if !label.isEmpty {
+            if !ctx.labels.contains(label) {
+                throw CheckError(message: "cannot find label '\(label)' in scope")
             }
-        case .continueStmt(let label):
-            if label.isEmpty && !inLoop {
-                throw CheckError(message: "'continue' is only allowed inside a loop")
+            if !isBreak && !ctx.loopLabels.contains(label) {
+                throw CheckError(message: "'continue' label '\(label)' does not refer to a loop")
             }
-        case .ifStmt(_, let then, let els):
-            try checkJumps(then, inLoop, inSwitch)
-            if let e = els {
-                try checkJumps(e, inLoop, inSwitch)
-            }
-        case .guardStmt(_, let els):
-            try checkJumps(els, inLoop, inSwitch)
-        case .block(let inner):
-            try checkJumps(inner, inLoop, inSwitch)
-        case .whileStmt(_, let body):
-            try checkJumps(body, true, false)
-        case .repeatWhile(let body, _):
-            try checkJumps(body, true, false)
-        case .forRange(_, _, _, _, let body):
-            try checkJumps(body, true, false)
-        case .forEach(_, _, _, let body):
-            try checkJumps(body, true, false)
-        case .switchStmt(_, let cases):
-            for c in cases {
-                try checkJumps(c.body, inLoop, true)
-            }
-        case .labeled, .deferStmt, .doCatch, .localFunc:
-            throw Unsupported(what: "this statement")
+        } else if !ctx.inLoop && (!isBreak || !ctx.inSwitch) {
+            throw CheckError(message: "'\(word)' is only allowed inside a loop")
+        }
+    case .ifStmt(_, let then, let els):
+        try checkJumpsIn(then, ctx)
+        if let e = els {
+            try checkJumpsIn(e, ctx)
+        }
+    case .guardStmt(_, let els):
+        try checkJumpsIn(els, ctx)
+    case .block(let inner):
+        try checkJumpsIn(inner, ctx)
+    case .whileStmt(_, let body), .repeatWhile(let body, _), .forRange(_, _, _, _, let body),
+            .forEach(_, _, _, let body):
+        try checkJumpsIn(body, loop)
+    case .switchStmt(_, let cases):
+        var sw = ctx
+        sw.inSwitch = true
+        for c in cases {
+            try checkJumpsIn(c.body, sw)
+        }
+    case .labeled(let label, let body):
+        var isLoop = false
+        var ok = false
+        switch body {
+        case .whileStmt, .repeatWhile, .forRange, .forEach:
+            isLoop = true
+            ok = true
+        case .ifStmt, .switchStmt, .block, .doCatch:
+            ok = true
         default:
             break
         }
+        if !ok {
+            throw CheckError(message: "labels are only valid on loops, 'if', 'switch' and 'do' statements")
+        }
+        if ctx.labels.contains(label) {
+            throw CheckError(message: "label '\(label)' cannot be reused on an inner statement")
+        }
+        var inner = ctx
+        inner.labels.append(label)
+        if isLoop {
+            inner.loopLabels.append(label)
+        }
+        try checkJump(body, inner)
+    case .deferStmt(let body):
+        var d = JumpCtx()
+        d.inDefer = true
+        try checkJumpsIn(body, d)
+    case .doCatch(let body, let catches):
+        try checkJumpsIn(body, ctx)
+        for c in catches {
+            try checkJumpsIn(c.body, ctx)
+        }
+    case .localFunc(let f):
+        try checkJumpsIn(f.body, JumpCtx())
+    default:
+        break
     }
 }
 
@@ -2337,14 +2415,12 @@ struct Checker {
                     throw CheckError(message: "non-void function should return a value of type '\(display(want))'")
                 }
             }
-        case .breakStmt(let label):
-            if !label.isEmpty {
-                throw Unsupported(what: "labels")
-            }
-        case .continueStmt(let label):
-            if !label.isEmpty {
-                throw Unsupported(what: "labels")
-            }
+        case .breakStmt, .continueStmt:
+            break
+        case .labeled(_, let body):
+            try stmt(body)
+        case .deferStmt(let b):
+            try block(b)
         case .block(let b):
             try block(b)
         case .switchStmt(let subject, let cases):
