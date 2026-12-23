@@ -2317,7 +2317,15 @@ struct Parser {
             vars.append(try loopVar())
         }
         try expect("in")
-        let lo = try prefixed()
+        var lo = try prefixed()
+        // `for x in c ? a : b`: the sequence was parsed tighter than a
+        // ternary, to find a range operator.
+        if isPunct("?") && token().spaceBefore {
+            _ = bump()
+            let a = try exprNoTrailing()
+            try expect(":")
+            lo = .ternary(lo, a, try exprNoTrailing())
+        }
         var hi: Expr? = nil
         var inclusive = false
         if isPunct("..<") || isPunct("...") {

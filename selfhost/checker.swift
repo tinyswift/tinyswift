@@ -214,6 +214,24 @@ func isNonePattern(_ p: Pattern) -> Bool {
     }
 }
 
+// The names a pattern binds.
+func boundNames(_ p: Pattern) -> [String] {
+    switch p {
+    case .bind(_, let n):
+        return [n]
+    case .enumCase(_, _, _, let subs):
+        var out: [String] = []
+        for s in subs {
+            out += boundNames(s)
+        }
+        return out
+    case .optionalSome(let sub):
+        return boundNames(sub)
+    default:
+        return []
+    }
+}
+
 func patternBinds(_ p: Pattern) -> Bool {
     switch p {
     case .bind:
@@ -1486,8 +1504,39 @@ struct Checker {
         default:
             break
         }
+        // `case .a(let x), .b(let x):` is checked as one case per pattern;
+        // every pattern must bind the same names, with the same types. A
+        // `where` clause belongs to the last pattern only.
+        var split: [SwitchCase] = []
+        var group: [Int] = []
+        for i in 0..<cases.count {
+            let c = cases[i]
+            var binds = false
+            for p in c.patterns where patternBinds(p) {
+                binds = true
+            }
+            if c.patterns.count < 2 || (c.guardExpr == nil && !binds) {
+                split.append(c)
+                group.append(-1)
+                continue
+            }
+            let first = boundNames(c.patterns[0])
+            for k in 1..<c.patterns.count {
+                let names = boundNames(c.patterns[k])
+                for n in first + names where !first.contains(n) || !names.contains(n) {
+                    throw CheckError(message: "'\(n)' must be bound in every pattern")
+                }
+            }
+            for k in 0..<c.patterns.count {
+                let guardExpr = k == c.patterns.count - 1 ? c.guardExpr : nil
+                split.append(SwitchCase(patterns: [c.patterns[k]], guardExpr: guardExpr, body: c.body))
+                group.append(i)
+            }
+        }
+        var groupTypes: [Int: [String: Ty]] = [:]
         var seenDefault = false
-        for c in cases {
+        for ci in 0..<split.count {
+            let c = split[ci]
             if seenDefault {
                 throw CheckError(
                     message: "additional 'case' blocks cannot appear after the 'default' block of a 'switch'")
@@ -1496,11 +1545,20 @@ struct Checker {
             for p in c.patterns {
                 try pattern(p, st)
             }
-            if c.patterns.count > 1 {
-                for p in c.patterns where patternBinds(p) {
-                    throw CheckError(
-                        message:
-                        "a case with several patterns cannot bind variables yet; split it into separate cases")
+            if group[ci] >= 0 {
+                var bound: [String: Ty] = [:]
+                for n in boundNames(c.patterns[0]) {
+                    bound[n] = scopes[scopes.count - 1][n]!.ty
+                }
+                if let want = groupTypes[group[ci]] {
+                    for n in boundNames(c.patterns[0]).sorted() where !same(bound[n]!, want[n]!) {
+                        throw CheckError(
+                            message:
+                            "pattern variable bound to type '\(display(bound[n]!))', expected type '\(display(want[n]!))'"
+                        )
+                    }
+                } else {
+                    groupTypes[group[ci]] = bound
                 }
             }
             if let g = c.guardExpr {

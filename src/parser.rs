@@ -1935,7 +1935,17 @@ impl Parser {
                 let saved = std::mem::replace(&mut self.no_trailing, true);
                 let lo = self.prefixed(|p| p.binary(PREC_RANGE + 1));
                 self.no_trailing = saved;
-                let lo = lo?;
+                let mut lo = lo?;
+                // `for x in c ? a : b`: the sequence was parsed tighter than a
+                // ternary, to find a range operator.
+                if *self.peek() == Tok::Question && self.tok().space_before {
+                    self.bump();
+                    let a = self.trailing(false, Self::expr)?;
+                    self.expect(&Tok::Colon, "in ternary expression")?;
+                    let b = self.trailing(false, Self::expr)?;
+                    let span = lo.span.to(b.span);
+                    lo = Expr::new(ExprKind::Ternary(Box::new(lo), Box::new(a), Box::new(b)), span);
+                }
                 let range = match self.peek() {
                     Tok::HalfOpen => Some(false),
                     Tok::Closed => Some(true),

@@ -5263,13 +5263,42 @@ impl Checker {
         Ok(e.ty)
     }
 
-    fn switch(&mut self, subject: &mut Expr, cases: &mut [SwitchCase], span: Span) -> Result<()> {
+    fn switch(&mut self, subject: &mut Expr, cases: &mut Vec<SwitchCase>, span: Span) -> Result<()> {
         let st = self.expr(subject, None)?;
         if st == Type::Void {
             return Err(Diagnostic::error(subject.span, "cannot switch over a value of type 'Void'"));
         }
+        // `case .a(let x), .b(let x):` becomes one case per pattern, each with
+        // its own copy of the body; every pattern must bind the same names,
+        // with the same types. As in Swift, a `where` clause belongs to the
+        // last pattern only.
+        let mut group: Vec<Option<usize>> = Vec::new();
+        let mut split = Vec::new();
+        for (i, c) in std::mem::take(cases).into_iter().enumerate() {
+            if c.patterns.len() < 2 || (c.guard.is_none() && !c.patterns.iter().any(pattern_binds)) {
+                split.push(c);
+                group.push(None);
+                continue;
+            }
+            let first = bound_names(&c.patterns[0]);
+            for p in &c.patterns[1..] {
+                let names = bound_names(p);
+                if let Some(n) = first.iter().find(|n| !names.contains(n)).or(names.iter().find(|n| !first.contains(n)))
+                {
+                    return Err(Diagnostic::error(p.span, format!("'{n}' must be bound in every pattern")));
+                }
+            }
+            let n = c.patterns.len();
+            for (k, p) in c.patterns.into_iter().enumerate() {
+                let guard = if k + 1 == n { c.guard.clone() } else { None };
+                split.push(SwitchCase { patterns: vec![p], guard, body: c.body.clone(), span: c.span });
+                group.push(Some(i));
+            }
+        }
+        *cases = split;
+        let mut group_types: HashMap<usize, Vec<(String, Type)>> = HashMap::new();
         let mut seen_default = false;
-        for case in cases.iter_mut() {
+        for (case, g) in cases.iter_mut().zip(group) {
             if seen_default {
                 return Err(Diagnostic::error(
                     case.span,
@@ -5281,11 +5310,22 @@ impl Checker {
                 for p in case.patterns.iter_mut() {
                     self.pattern(p, st)?;
                 }
-                if case.patterns.len() > 1 && case.patterns.iter().any(pattern_binds) {
-                    return Err(Diagnostic::error(
-                        case.span,
-                        "a case with several patterns cannot bind variables yet; split it into separate cases",
-                    ));
+                if let Some(g) = g {
+                    let mut bound = Vec::new();
+                    bound_types(&case.patterns[0], &mut bound);
+                    bound.sort_by(|a, b| a.0.cmp(&b.0));
+                    if let Some(want) = group_types.get(&g) {
+                        for ((_, t), (_, w)) in bound.iter().zip(want) {
+                            if t != w {
+                                return Err(Diagnostic::error(
+                                    case.patterns[0].span,
+                                    format!("pattern variable bound to type '{t}', expected type '{w}'"),
+                                ));
+                            }
+                        }
+                    } else {
+                        group_types.insert(g, bound);
+                    }
                 }
                 if let Some(g) = &mut case.guard {
                     self.cond(g)?;
@@ -6315,6 +6355,26 @@ fn optional_sub(p: &Pattern) -> Option<&Pattern> {
 
 fn irrefutable(p: &Pattern) -> bool {
     matches!(p.kind, PatternKind::Wildcard | PatternKind::Bind { .. })
+}
+
+/// The names a pattern binds, before the type checker uniques them.
+fn bound_names(p: &Pattern) -> Vec<String> {
+    match &p.kind {
+        PatternKind::Bind { name, .. } => vec![name.clone()],
+        PatternKind::EnumCase { subpatterns, .. } => subpatterns.iter().flat_map(|(_, sp)| bound_names(sp)).collect(),
+        PatternKind::OptionalSome(sub) => bound_names(sub),
+        _ => Vec::new(),
+    }
+}
+
+/// The variables a pattern binds, by source name, with their types.
+fn bound_types(p: &Pattern, out: &mut Vec<(String, Type)>) {
+    match &p.kind {
+        PatternKind::Bind { name, ty, .. } => out.push((source_name(name).to_string(), *ty)),
+        PatternKind::EnumCase { subpatterns, .. } => subpatterns.iter().for_each(|(_, sp)| bound_types(sp, out)),
+        PatternKind::OptionalSome(sub) => bound_types(sub, out),
+        _ => {}
+    }
 }
 
 fn pattern_binds(p: &Pattern) -> bool {

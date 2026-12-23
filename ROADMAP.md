@@ -516,10 +516,12 @@ Status: ✅ done · 🚧 in progress · ⏳ planned
   type checker, ported for the scalar core (scalars, optionals, arrays,
   functions and control flow), structs, enums with `switch`, and classes
   with single inheritance, agrees with `src/sema.rs` on every file it
-  covers (70 of them). Next it grows to protocols, generics and computed
-  properties. Porting classes found three gaps in the language:
-  `for x in c ? a : b`, a multi-pattern `case` that binds the same name in
-  each pattern, and assigning through `dict[k]!.field`.
+  covers (73 of them). Next it grows to protocols, generics and computed
+  properties. Porting classes found three gaps in the language. Two are
+  closed: `for x in c ? a : b`, and a multi-pattern `case` that binds the
+  same names in each pattern (`case .a(let x), .b(let x):`; a `where`
+  clause now belongs to the last pattern only, as in Swift). Assigning
+  through a force unwrap (`dict[k]!.field = v`) is still open.
 
 ## How we keep it honest
 
