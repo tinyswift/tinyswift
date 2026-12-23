@@ -103,7 +103,10 @@ compared their source positions.
 core: `Int`, `Double`, `Bool` and `String` values, optionals and arrays
 of them, global functions, `let`/`var`, assignment, `if`/`guard`/`while`/
 `repeat`/`for` with bindings, and the operators, literals, interpolation,
-`print`, `??` and `!` on those. It follows `src/sema.rs` pass by pass:
+`print`, `??` and `!` on those. Structs come too: stored properties
+(annotated or inferred from their default values), memberwise and
+declared initializers (which must set every property), methods,
+`mutating`, `self`, and the rule that a struct may not contain itself. It follows `src/sema.rs` pass by pass:
 function signatures, then top-level statements, then function bodies. It
 gives the same verdict: "ok", or the first error with the same message.
 On anything else it gives up and reports what it lacks ("skip: ..."), and
@@ -111,15 +114,15 @@ On anything else it gives up and reports what it lacks ("skip: ..."), and
 file.
 
 `tests/selfhost.rs` (`ported_checker_agrees`) requires the compiler's
-verdict on every corpus file the port covers. That is 28 files today,
-10 of them error tests. Most of the rest declare structs or enums, which
-come next. Diagnostics carry no positions yet, because the ported parser
+verdict on every corpus file the port covers. That is 41 files today,
+31 of them error tests. Most of the rest use enums, classes, protocols or
+generics, which come next. Diagnostics carry no positions yet, because the ported parser
 does not record source spans.
 
 ## Next steps
 
-1. Grow the checker port: structs (fields, methods, memberwise
-   initializers), enums and `switch`, then classes and protocols. Record
+1. Grow the checker port: enums and `switch`, then classes, protocols
+   and generics. Record
    source spans in the ported parser so that diagnostics can be compared
    with their positions.
 2. Bootstrap: build the tinyswift-in-tinyswift front end with the Rust
