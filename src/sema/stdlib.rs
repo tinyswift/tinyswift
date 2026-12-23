@@ -152,6 +152,80 @@ struct ContinuousClock {
         return now - start
     }
 }
+enum Unicode {
+    struct Scalar: Hashable, Comparable, CustomStringConvertible {
+        let value: UInt32
+        init(_value: UInt32) {
+            value = _value
+        }
+        var description: String {
+            return String(decoding: __tsScalarUTF8(value), as: UTF8.self)
+        }
+        var isASCII: Bool {
+            return value < 128
+        }
+        static func < (a: Unicode.Scalar, b: Unicode.Scalar) -> Bool {
+            return a.value < b.value
+        }
+    }
+}
+typealias UnicodeScalar = Unicode.Scalar
+func __tsScalarValid(_ v: UInt32) -> Bool {
+    return v <= 0x10FFFF && (v < 0xD800 || v > 0xDFFF)
+}
+func __tsScalar(_ v: UInt32) -> Unicode.Scalar? {
+    return __tsScalarValid(v) ? Unicode.Scalar(_value: v) : nil
+}
+func __tsScalar(_ v: UInt16) -> Unicode.Scalar? {
+    return __tsScalar(UInt32(v))
+}
+func __tsScalar(_ v: Int) -> Unicode.Scalar? {
+    return v >= 0 && v <= 0x10FFFF ? __tsScalar(UInt32(v)) : nil
+}
+func __tsScalar(_ v: UInt8) -> Unicode.Scalar {
+    return Unicode.Scalar(_value: UInt32(v))
+}
+func __tsScalarUTF8(_ v: UInt32) -> [UInt8] {
+    if v < 0x80 {
+        return [UInt8(v)]
+    }
+    if v < 0x800 {
+        return [UInt8(0xC0 | (v >> 6)), UInt8(0x80 | (v & 0x3F))]
+    }
+    if v < 0x10000 {
+        return [UInt8(0xE0 | (v >> 12)), UInt8(0x80 | ((v >> 6) & 0x3F)), UInt8(0x80 | (v & 0x3F))]
+    }
+    return [
+        UInt8(0xF0 | (v >> 18)), UInt8(0x80 | ((v >> 12) & 0x3F)), UInt8(0x80 | ((v >> 6) & 0x3F)),
+        UInt8(0x80 | (v & 0x3F)),
+    ]
+}
+func __tsUnicodeScalars(_ s: String) -> [Unicode.Scalar] {
+    var out: [Unicode.Scalar] = []
+    var v: UInt32 = 0
+    var left = 0
+    for b in s.utf8 {
+        if left > 0 {
+            v = (v << 6) | UInt32(b & 0x3F)
+            left -= 1
+        } else if b < 0x80 {
+            v = UInt32(b)
+        } else if b < 0xE0 {
+            v = UInt32(b & 0x1F)
+            left = 1
+        } else if b < 0xF0 {
+            v = UInt32(b & 0x0F)
+            left = 2
+        } else {
+            v = UInt32(b & 0x07)
+            left = 3
+        }
+        if left == 0 {
+            out.append(Unicode.Scalar(_value: v))
+        }
+    }
+    return out
+}
 "#;
 
 /// The part of Foundation tinyswift provides.

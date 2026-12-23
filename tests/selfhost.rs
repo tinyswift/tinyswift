@@ -71,11 +71,6 @@ fn ported_lexer_agrees() {
     let mut checked = 0;
     for f in files {
         let src = std::fs::read_to_string(&f).unwrap();
-        // The port cannot build a character from a scalar yet (no
-        // `Unicode.Scalar`), so it keeps `\u{...}` escapes as written.
-        if src.contains("\\u{") {
-            continue;
-        }
         let Ok(tokens) = lex(&src) else { continue };
         let mut want = String::new();
         dump(&src, &tokens, "", &mut want);

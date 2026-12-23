@@ -46,9 +46,10 @@ compiler writer):
 3. ✅ **Overloading by parameter type**: `send(_: UInt8)` and `send(_: Int)`
    can now both exist, as functions and as struct and enum methods
    (`tests/run/overloads.swift`); not yet in classes.
-4. ✅ **`Int(_:radix:)`** (done) and **`Unicode.Scalar`** (still missing). The port cannot turn
-   `\u{1F600}` into a character, so it keeps the escape as written (and
-   the test skips files with such escapes).
+4. ✅ **`Int(_:radix:)`** and **`Unicode.Scalar`** (`Unicode.Scalar(v)`,
+   `.value`, `Character(scalar)`, `s.unicodeScalars`;
+   `tests/run/unicode_scalars.swift`). The port now decodes `\u{1F600}`
+   escapes like the Rust lexer, so the test covers every file.
 5. ✅ **`indirect` enums**: `indirect enum` and `indirect case` work
    (`tests/run/indirect_enums.swift`); a boxed payload is stored as a
    one-element array, so every back end already knows how to count it.
