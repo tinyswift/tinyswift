@@ -1,8 +1,8 @@
 // The tinyswift type checker, ported from src/sema.rs to tinyswift itself:
 // step 3 of the self-hosting study (see README.md here). It covers the
 // scalar core of the language: Int, Double, Bool and String values,
-// optionals and arrays of them, global functions, and the statements and
-// operators on those. On anything else it gives up ("skip"), so that
+// optionals and arrays of them, global functions, structs, and the
+// statements and operators on those. On anything else it gives up ("skip"), so that
 // `tests/selfhost.rs` can compare its verdict, "ok" or the first error
 // message, with the Rust checker's on every file it does cover.
 
@@ -16,6 +16,8 @@ indirect enum Ty {
     case optional(Ty)
     case array(Ty)
     case function([Ty], Ty)
+    // A struct, by name.
+    case named(String)
 }
 
 // The type as the Rust checker prints it in diagnostics.
@@ -48,6 +50,8 @@ func display(_ t: Ty) -> String {
             ps.append(display(p))
         }
         return "(\(ps.joined(separator: ", "))) -> \(display(ret))"
+    case .named(let n):
+        return n
     }
 }
 
@@ -123,6 +127,29 @@ struct Sig {
     let labels: [String]
     let params: [Ty]
     let ret: Ty
+    // Methods only: whether it may change `self`.
+    var isMutating = false
+}
+
+struct FieldInfo {
+    let name: String
+    // nil until a default value gives an unannotated field its type.
+    var ty: Ty?
+    let mutable: Bool
+    let hasDefault: Bool
+}
+
+struct StructInfo {
+    var fields: [FieldInfo] = []
+    var inits: [Sig] = []
+    var methods: [Sig] = []
+}
+
+func fieldNamed(_ info: StructInfo, _ name: String) -> FieldInfo? {
+    for f in info.fields where f.name == name {
+        return f
+    }
+    return nil
 }
 
 func labelsText(_ labels: [String]) -> String {
@@ -340,11 +367,28 @@ func checkJumps(_ b: [Stmt], _ inLoop: Bool) throws {
     }
 }
 
+// What a bare name refers to.
+enum Resolved {
+    case variable(VarInfo)
+    case selfField(Ty)
+    case none
+}
+
 struct Checker {
     var scopes: [[String: VarInfo]] = [[:]]
     var funcs: [Sig] = []
+    var structs: [String: StructInfo] = [:]
     // The result type of the function being checked; nil at the top level.
     var ret: Ty? = nil
+    // The struct whose method is being checked, and whether `self` is
+    // mutable there.
+    var selfType: String? = nil
+    var selfMutating = false
+    var inInit = false
+    // The stored properties an initializer assigns.
+    var assigned: [String] = []
+    // The structs in declaration order.
+    var structOrder: [String] = []
 
     // ---- types -----------------------------------------------------------
 
@@ -361,6 +405,9 @@ struct Checker {
             case "String":
                 return .string
             default:
+                if structs[n] != nil {
+                    return .named(n)
+                }
                 throw Unsupported(what: "type \(n)")
             }
         case .optional(let inner):
@@ -419,19 +466,59 @@ struct Checker {
         scopes[last][name] = VarInfo(ty: ty, mutable: mutable)
     }
 
-    // Locals, then globals.
-    func lookup(_ name: String) -> VarInfo? {
+    // Swift's lookup order: locals, then members of `self`, then globals.
+    func lookup(_ name: String) -> Resolved {
         var i = scopes.count - 1
         while i >= 1 {
             if let v = scopes[i][name] {
-                return v
+                return .variable(v)
             }
             i -= 1
         }
-        return scopes[0][name]
+        if let s = selfType, let info = structs[s], let f = fieldNamed(info, name), let t = f.ty {
+            return .selfField(t)
+        }
+        if let v = scopes[0][name] {
+            return .variable(v)
+        }
+        return .none
+    }
+
+    func isVariable(_ name: String) -> Bool {
+        switch lookup(name) {
+        case .none:
+            return false
+        default:
+            return true
+        }
     }
 
     // ---- declarations ----------------------------------------------------
+
+    mutating func signature(_ f: FuncDecl, _ owner: String?) throws -> Sig {
+        if !f.generics.isEmpty || f.isAsync || f.throwing || f.externC != nil {
+            throw Unsupported(what: "this function")
+        }
+        var labels: [String] = []
+        var params: [Ty] = []
+        for p in f.params {
+            if p.defaultValue != nil || p.isInout || !p.convention.isEmpty {
+                throw Unsupported(what: "this parameter")
+            }
+            labels.append(p.label ?? "")
+            params.append(try resolve(p.type))
+        }
+        var ret = Ty.void
+        if let r = f.ret {
+            ret = try resolve(r)
+        }
+        if f.kind == "init", let o = owner {
+            ret = .named(o)
+        }
+        var sig = Sig(name: f.name, labels: labels, params: params, ret: ret)
+        sig.isMutating = f.isMutating
+        return sig
+    }
 
     mutating func checkFile(_ file: File) throws {
         if !file.imports.isEmpty || !file.tests.isEmpty {
@@ -443,46 +530,133 @@ struct Checker {
                 try checkJumps(f.body, false)
             case .statement(let s):
                 try checkJumps([s], false)
+            case .typeDecl(let d):
+                for m in d.body.methods {
+                    try checkJumps(m.body, false)
+                }
             default:
                 throw Unsupported(what: "this declaration")
             }
         }
-        var decls: [FuncDecl] = []
+        let reserved = [
+            "Int", "Double", "Bool", "String", "Character", "Void", "Array", "Optional", "Dictionary", "Task",
+            "Duration", "ContinuousClock", "Unicode", "Date", "Error",
+        ]
+        // Pass 1a: type names.
+        for item in file.items {
+            switch item {
+            case .typeDecl(let d):
+                if d.kind != "struct" || !d.generics.isEmpty || !d.conforms.isEmpty || d.noncopyable
+                    || !d.body.statics.isEmpty || !d.body.cases.isEmpty || d.name.contains(".")
+                    || reserved.contains(d.name)
+                {
+                    throw Unsupported(what: "this type")
+                }
+                if structs[d.name] != nil {
+                    throw CheckError(message: "invalid redeclaration of '\(d.name)'")
+                }
+                structs[d.name] = StructInfo()
+                structOrder.append(d.name)
+            default:
+                break
+            }
+        }
+        // Pass 1b: annotated field types.
+        for item in file.items {
+            switch item {
+            case .typeDecl(let d):
+                var info = structs[d.name]!
+                for f in d.body.fields {
+                    if fieldNamed(info, f.name) != nil {
+                        throw CheckError(message: "invalid redeclaration of '\(f.name)'")
+                    }
+                    if !f.ownership.isEmpty || f.name.hasPrefix("$") {
+                        throw Unsupported(what: "this field")
+                    }
+                    var ty: Ty? = nil
+                    if let r = f.type {
+                        ty = try resolve(r)
+                    }
+                    // `var x: T?` starts out `nil`.
+                    var hasDefault = f.defaultValue != nil
+                    if f.mutable && !hasDefault, let t = ty, optionalInner(t) != nil {
+                        hasDefault = true
+                    }
+                    info.fields.append(FieldInfo(name: f.name, ty: ty, mutable: f.mutable, hasDefault: hasDefault))
+                }
+                structs[d.name] = info
+            default:
+                break
+            }
+        }
+        // Pass 1c: function and method signatures.
         for item in file.items {
             switch item {
             case .function(let f):
-                decls.append(f)
-            case .statement:
-                break
+                if f.kind != "normal" {
+                    throw Unsupported(what: "this function")
+                }
+                if ["print", "min", "max", "abs", "fatalError", "precondition", "assert", "readLine"].contains(f.name)
+                {
+                    throw Unsupported(what: "a function named like a builtin")
+                }
+                let sig = try signature(f, nil)
+                for s in funcs where s.name == f.name {
+                    throw Unsupported(what: "overloads")
+                }
+                funcs.append(sig)
+            case .typeDecl(let d):
+                var info = structs[d.name]!
+                for m in d.body.methods {
+                    if m.kind != "normal" && m.kind != "init" {
+                        throw Unsupported(what: "this method")
+                    }
+                    let sig = try signature(m, d.name)
+                    for s in info.methods + info.inits where s.name == m.name && s.labels == sig.labels {
+                        throw Unsupported(what: "overloads")
+                    }
+                    if m.kind == "init" {
+                        info.inits.append(sig)
+                    } else {
+                        info.methods.append(sig)
+                    }
+                }
+                structs[d.name] = info
             default:
-                throw Unsupported(what: "this declaration")
+                break
             }
         }
-        // Pass 1: function signatures.
-        for f in decls {
-            if !f.generics.isEmpty || f.isAsync || f.throwing || f.kind != "normal" || f.externC != nil {
-                throw Unsupported(what: "this function")
-            }
-            if ["print", "min", "max", "abs", "fatalError", "precondition", "assert", "readLine"].contains(f.name) {
-                throw Unsupported(what: "a function named like a builtin")
-            }
-            var labels: [String] = []
-            var params: [Ty] = []
-            for p in f.params {
-                if p.defaultValue != nil || p.isInout || !p.convention.isEmpty {
-                    throw Unsupported(what: "this parameter")
+        // Pass 1d: field default values, and inferred field types.
+        for item in file.items {
+            switch item {
+            case .typeDecl(let d):
+                for f in d.body.fields {
+                    guard let value = f.defaultValue else {
+                        continue
+                    }
+                    var info = structs[d.name]!
+                    var k = 0
+                    while info.fields[k].name != f.name {
+                        k += 1
+                    }
+                    let want = info.fields[k].ty
+                    var t = try expr(value, want)
+                    if let w = want {
+                        try convert(t, w)
+                        t = w
+                    }
+                    switch t {
+                    case .void:
+                        throw CheckError(message: "invalid default value for a stored property")
+                    default:
+                        break
+                    }
+                    info.fields[k].ty = t
+                    structs[d.name] = info
                 }
-                labels.append(p.label ?? "")
-                params.append(try resolve(p.type))
+            default:
+                break
             }
-            var ret = Ty.void
-            if let r = f.ret {
-                ret = try resolve(r)
-            }
-            for s in funcs where s.name == f.name {
-                throw Unsupported(what: "overloads")
-            }
-            funcs.append(Sig(name: f.name, labels: labels, params: params, ret: ret))
         }
         // Pass 2: top-level statements, whose variables are globals.
         for item in file.items {
@@ -493,33 +667,81 @@ struct Checker {
                 break
             }
         }
-        // Pass 3: function bodies.
+        // Pass 3: function and method bodies.
         var i = 0
         for item in file.items {
             switch item {
             case .function(let f):
-                try funcBody(f, funcs[i])
+                try funcBody(f, funcs[i], nil)
                 i += 1
+            case .typeDecl(let d):
+                let info = structs[d.name]!
+                var inits = 0
+                var methods = 0
+                for m in d.body.methods {
+                    if m.kind == "init" {
+                        try funcBody(m, info.inits[inits], d.name)
+                        inits += 1
+                    } else {
+                        try funcBody(m, info.methods[methods], d.name)
+                        methods += 1
+                    }
+                }
             default:
                 break
             }
         }
+        // A struct may not contain itself, except through an array.
+        var state: [String: Int] = [:]
+        for s in structOrder {
+            try visit(s, &state)
+        }
     }
 
-    mutating func funcBody(_ f: FuncDecl, _ sig: Sig) throws {
+    func visit(_ s: String, _ state: inout [String: Int]) throws {
+        let st = state[s] ?? 0
+        if st == 2 {
+            return
+        }
+        if st == 1 {
+            throw CheckError(message: "value type '\(s)' cannot have a stored property that recursively contains it")
+        }
+        state[s] = 1
+        var stack: [Ty] = []
+        for f in structs[s]!.fields {
+            if let t = f.ty {
+                stack.append(t)
+            }
+        }
+        while !stack.isEmpty {
+            let t = stack.removeLast()
+            switch t {
+            case .named(let inner):
+                try visit(inner, &state)
+            case .optional(let inner):
+                stack.append(inner)
+            default:
+                break
+            }
+        }
+        state[s] = 2
+    }
+
+    mutating func funcBody(_ f: FuncDecl, _ sig: Sig, _ owner: String?) throws {
         let saved = scopes
         scopes = [scopes[0], [:]]
         for k in 0..<f.params.count {
             try declare(f.params[k].name, sig.params[k], false)
         }
-        ret = sig.ret
+        let isInit = f.kind == "init"
+        ret = isInit ? Ty.void : sig.ret
         var body = f.body
         // A single-expression body returns its value implicitly.
         switch sig.ret {
         case .void:
             break
         default:
-            if body.count == 1 {
+            if !isInit && body.count == 1 {
                 switch body[0] {
                 case .expr(let e):
                     body = [.returnStmt(e)]
@@ -528,15 +750,29 @@ struct Checker {
                 }
             }
         }
+        selfType = owner
+        selfMutating = sig.isMutating
+        inInit = isInit
+        assigned = []
         try block(body)
+        selfType = nil
+        selfMutating = false
+        inInit = false
         ret = nil
         scopes = saved
+        if isInit, let o = owner {
+            for fi in structs[o]!.fields where !fi.hasDefault && !assigned.contains(fi.name) {
+                throw CheckError(message: "return from initializer without initializing all stored properties")
+            }
+            return
+        }
         switch sig.ret {
         case .void:
             return
         default:
             if !blockReturns(body) {
-                throw CheckError(message: "missing return in global function expected to return '\(display(sig.ret))'")
+                let what = owner == nil ? "global function" : "instance method"
+                throw CheckError(message: "missing return in \(what) expected to return '\(display(sig.ret))'")
             }
         }
     }
@@ -587,6 +823,24 @@ struct Checker {
                 default:
                     unwrapping = false
                 }
+            }
+            switch inner {
+            case .call(let callee, _):
+                switch callee {
+                case .method(let recv, let name):
+                    if name == "init" {
+                        switch recv {
+                        case .selfRef:
+                            throw Unsupported(what: "self.init")
+                        default:
+                            break
+                        }
+                    }
+                default:
+                    break
+                }
+            default:
+                break
             }
             switch try expr(inner, nil) {
             case .null:
@@ -705,31 +959,131 @@ struct Checker {
         }
     }
 
-    mutating func assign(_ target: Expr, _ op: String, _ value: Expr) throws {
-        var name = ""
-        switch target {
+    // The stored property of `self` that `e` names, if any.
+    func selfFieldName(_ e: Expr) -> String? {
+        switch e {
+        case .member(let base, let f):
+            switch base {
+            case .selfRef:
+                return f
+            default:
+                return nil
+            }
         case .name(let n):
-            name = n
+            switch lookup(n) {
+            case .selfField:
+                return n
+            default:
+                return nil
+            }
+        default:
+            return nil
+        }
+    }
+
+    // Whether `e` may be changed, in the Rust checker's words for `verb`
+    // ("assign to", "use mutating member on immutable").
+    mutating func checkAssignable(_ e: Expr, _ verb: String) throws {
+        switch e {
+        case .name(let n):
+            switch lookup(n) {
+            case .variable(let v):
+                if !v.mutable {
+                    throw CheckError(message: "cannot \(verb) value: '\(n)' is a 'let' constant")
+                }
+            case .selfField:
+                try checkAssignable(.member(.selfRef, n), verb)
+            case .none:
+                throw Unsupported(what: "assignment")
+            }
+        case .selfRef:
+            if !selfMutating {
+                throw CheckError(message: "cannot \(verb) value: 'self' is immutable")
+            }
+        case .paren(let inner):
+            try checkAssignable(inner, verb)
+        case .member(let base, let field):
+            let bt = try expr(base, nil)
+            var isSelf = false
+            switch base {
+            case .selfRef:
+                isSelf = true
+            default:
+                break
+            }
+            switch bt {
+            case .named(let s):
+                guard let f = fieldNamed(structs[s]!, field) else {
+                    throw Unsupported(what: "assignment")
+                }
+                if !f.mutable && !(inInit && isSelf) {
+                    throw CheckError(message: "cannot \(verb) property: '\(field)' is a 'let' constant")
+                }
+            default:
+                throw CheckError(message: "cannot \(verb) property: '\(field)' is a get-only property")
+            }
+            do {
+                try checkAssignable(base, verb)
+            } catch let err as CheckError {
+                if isSelf {
+                    throw CheckError(message: "cannot \(verb) property: 'self' is immutable")
+                }
+                switch base {
+                case .name(let u):
+                    switch lookup(u) {
+                    case .variable:
+                        throw CheckError(message: "cannot \(verb) property: '\(u)' is a 'let' constant")
+                    default:
+                        throw err
+                    }
+                default:
+                    throw err
+                }
+            }
+        case .subscriptExpr(let base, _):
+            do {
+                try checkAssignable(base, verb)
+            } catch let err as CheckError {
+                switch base {
+                case .name(let u):
+                    if verb == "assign to" && isVariable(u) {
+                        switch lookup(u) {
+                        case .variable:
+                            throw CheckError(message: "cannot assign through subscript: '\(u)' is a 'let' constant")
+                        default:
+                            throw err
+                        }
+                    }
+                    throw err
+                default:
+                    throw err
+                }
+            }
         default:
             throw Unsupported(what: "this assignment target")
         }
+    }
+
+    mutating func assign(_ target: Expr, _ op: String, _ value: Expr) throws {
         if op == "=" {
-            switch value {
-            case .name(let m):
-                if m == name {
-                    throw CheckError(message: "assigning a variable to itself")
+            switch target {
+            case .name(let n):
+                switch value {
+                case .name(let m):
+                    if m == n {
+                        throw CheckError(message: "assigning a variable to itself")
+                    }
+                default:
+                    break
                 }
+            case .selfRef:
+                throw Unsupported(what: "assigning self")
             default:
                 break
             }
         }
         let tt = try expr(target, nil)
-        guard let info = lookup(name) else {
-            throw Unsupported(what: "assignment")
-        }
-        if !info.mutable {
-            throw CheckError(message: "cannot assign to value: '\(name)' is a 'let' constant")
-        }
+        try checkAssignable(target, "assign to")
         if op != "=" {
             let chars = Array(op)
             var bop = ""
@@ -753,6 +1107,9 @@ struct Checker {
         }
         let vt = try expr(value, tt)
         try convert(vt, tt)
+        if op == "=" && inInit, let f = selfFieldName(target) {
+            assigned.append(f)
+        }
     }
 
     mutating func conds(_ cs: [Cond]) throws {
@@ -821,9 +1178,19 @@ struct Checker {
                 }
             }
             return .string
+        case .selfRef:
+            guard let s = selfType else {
+                throw CheckError(message: "cannot find 'self' in scope; 'self' is only available in methods")
+            }
+            return .named(s)
         case .name(let n):
-            if let v = lookup(n) {
+            switch lookup(n) {
+            case .variable(let v):
                 return v.ty
+            case .selfField(let t):
+                return t
+            case .none:
+                break
             }
             for s in funcs where s.name == n {
                 throw Unsupported(what: "functions as values")
@@ -922,6 +1289,14 @@ struct Checker {
             }
             return elem
         case .member(let base, let field):
+            switch base {
+            case .name(let n):
+                if !isVariable(n) && n.first?.isUppercase == true {
+                    throw Unsupported(what: "static members")
+                }
+            default:
+                break
+            }
             let bt = try expr(base, nil)
             switch bt {
             case .array, .string:
@@ -931,6 +1306,11 @@ struct Checker {
                 if field == "isEmpty" {
                     return .bool
                 }
+            case .named(let s):
+                if let f = fieldNamed(structs[s]!, field), let t = f.ty {
+                    return t
+                }
+                throw CheckError(message: "value of type '\(s)' has no member '\(field)'")
             default:
                 break
             }
@@ -1030,16 +1410,42 @@ struct Checker {
         return lt
     }
 
+    mutating func checkArgs(_ args: [Arg], _ sig: Sig) throws {
+        for k in 0..<args.count {
+            let t = try expr(args[k].value, sig.params[k])
+            try convert(t, sig.params[k])
+        }
+    }
+
     mutating func call(_ callee: Callee, _ args: [Arg]) throws -> Ty {
+        var labels: [String] = []
+        for a in args {
+            labels.append(a.label)
+        }
         var name = ""
         switch callee {
         case .name(let n):
             name = n
+        case .method(let recv, let m):
+            return try methodCall(recv, m, args, labels)
         default:
             throw Unsupported(what: "this call")
         }
-        if lookup(name) != nil {
+        if isVariable(name) {
             throw Unsupported(what: "calling a variable")
+        }
+        // Implicit `self.method(...)` inside a method.
+        if let s = selfType {
+            for sig in structs[s]!.methods where sig.name == name && sig.labels == labels {
+                if sig.isMutating && !selfMutating {
+                    throw CheckError(message: "cannot use mutating member on immutable value: 'self' is immutable")
+                }
+                try checkArgs(args, sig)
+                return sig.ret
+            }
+        }
+        if let info = structs[name] {
+            return try initCall(name, info, args, labels)
         }
         if name == "print" {
             for a in args {
@@ -1063,18 +1469,11 @@ struct Checker {
             }
             return .void
         }
-        var labels: [String] = []
-        for a in args {
-            labels.append(a.label)
-        }
         var named = false
         for s in funcs where s.name == name {
             named = true
             if s.labels == labels {
-                for k in 0..<args.count {
-                    let t = try expr(args[k].value, s.params[k])
-                    try convert(t, s.params[k])
-                }
+                try checkArgs(args, s)
                 return s.ret
             }
         }
@@ -1082,6 +1481,74 @@ struct Checker {
             throw CheckError(message: "no '\(name)' accepts the argument labels '(\(labelsText(labels)))'")
         }
         throw Unsupported(what: "call of \(name)")
+    }
+
+    // `S(...)`: a declared initializer, or else the memberwise one.
+    mutating func initCall(_ name: String, _ info: StructInfo, _ args: [Arg], _ labels: [String]) throws -> Ty {
+        if !info.inits.isEmpty {
+            for sig in info.inits where sig.labels == labels {
+                try checkArgs(args, sig)
+                return .named(name)
+            }
+            throw CheckError(
+                message: "no '\(name)' initializer accepts the argument labels '(\(labelsText(labels)))'")
+        }
+        var next = 0
+        for f in info.fields {
+            if !f.mutable && f.hasDefault {
+                continue
+            }
+            guard let ft = f.ty else {
+                throw Unsupported(what: "field type")
+            }
+            if next < args.count && args[next].label == f.name {
+                let t = try expr(args[next].value, ft)
+                try convert(t, ft)
+                next += 1
+            } else if !f.hasDefault {
+                if next < args.count {
+                    let have = args[next].label.isEmpty ? "_" : args[next].label
+                    throw CheckError(
+                        message: "incorrect argument label in call (have '\(have):', expected '\(f.name):')")
+                }
+                throw CheckError(message: "missing argument for parameter '\(f.name)' in call")
+            }
+        }
+        if next < args.count {
+            throw CheckError(message: "extra argument in call")
+        }
+        return .named(name)
+    }
+
+    mutating func methodCall(_ recv: Expr, _ name: String, _ args: [Arg], _ labels: [String]) throws -> Ty {
+        switch recv {
+        case .name(let n):
+            if !isVariable(n) && n.first?.isUppercase == true {
+                throw Unsupported(what: "static methods")
+            }
+        default:
+            break
+        }
+        let rt = try expr(recv, nil)
+        guard case .named(let s) = rt else {
+            throw Unsupported(what: "methods of \(display(rt))")
+        }
+        let info = structs[s]!
+        var named = false
+        for sig in info.methods where sig.name == name {
+            named = true
+            if sig.labels == labels {
+                if sig.isMutating {
+                    try checkAssignable(recv, "use mutating member on immutable")
+                }
+                try checkArgs(args, sig)
+                return sig.ret
+            }
+        }
+        if named {
+            throw CheckError(message: "no '\(name)' accepts the argument labels '(\(labelsText(labels)))'")
+        }
+        throw CheckError(message: "value of type '\(s)' has no member '\(name)'")
     }
 }
 
