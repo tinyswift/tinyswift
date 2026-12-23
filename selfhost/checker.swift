@@ -170,6 +170,12 @@ struct StructInfo {
     var cases: [CaseInfo] = []
     var inits: [Sig] = []
     var methods: [Sig] = []
+    // Computed properties: getters return the property's type; setters
+    // take the new value.
+    var getters: [Sig] = []
+    var setters: [Sig] = []
+    // Enums with raw values: `Int` or `String`.
+    var rawType: Ty? = nil
 }
 
 func caseNamed(_ info: StructInfo, _ name: String) -> CaseInfo? {
@@ -728,6 +734,9 @@ struct Checker {
         if let s = selfType, let info = structs[s], let f = fieldNamed(info, name), let t = f.ty {
             return .selfField(t)
         }
+        if let s = selfType, let g = getterNamed(s, name) {
+            return .selfField(g.ret)
+        }
         if let v = scopes[0][name] {
             return .variable(v)
         }
@@ -1034,6 +1043,9 @@ struct Checker {
                 if let f = fieldNamed(info, "description"), let t = f.ty, same(t, .string) {
                     continue
                 }
+                if let g = getterNamed(name, "description"), same(g.ret, .string) {
+                    continue
+                }
                 throw failP
             case "Hashable", "Comparable", "Sequence", "IteratorProtocol":
                 throw Unsupported(what: "conformance to \(p)")
@@ -1077,10 +1089,15 @@ struct Checker {
                 throw Unsupported(what: "static requirements")
             }
             let want = try resolve(p.type)
-            guard let f = fieldNamed(info, p.name), let t = f.ty else {
-                throw fail
-            }
-            if !same(t, want) || (p.settable && !f.mutable) {
+            if let f = fieldNamed(info, p.name), let t = f.ty {
+                if !same(t, want) || (p.settable && !f.mutable) {
+                    throw fail
+                }
+            } else if let g = getterNamed(name, p.name) {
+                if !same(g.ret, want) || (p.settable && !hasSetter(name, p.name)) {
+                    throw fail
+                }
+            } else {
                 throw fail
             }
         }
@@ -1168,7 +1185,7 @@ struct Checker {
                 structs[d.name] = info
                 structOrder.append(d.name)
             case .enumDecl(let d):
-                if !d.generics.isEmpty || d.rawType != nil || !d.body.statics.isEmpty
+                if !d.generics.isEmpty || !d.body.statics.isEmpty
                     || !d.body.fields.isEmpty || d.name.contains(".") || reserved.contains(d.name)
                 {
                     throw Unsupported(what: "this type")
@@ -1290,18 +1307,63 @@ struct Checker {
             switch item {
             case .enumDecl(let d):
                 var info = structs[d.name]!
+                if let r = d.rawType {
+                    let rt = try resolve(r)
+                    switch rt {
+                    case .int, .string:
+                        info.rawType = rt
+                    default:
+                        throw CheckError(
+                            message: "'\(display(rt))' is not supported as a raw type; use 'Int' or 'String'")
+                    }
+                }
+                var nextInt = 0
+                var raws: [String] = []
                 for c in d.body.cases {
                     if caseNamed(info, c.name) != nil {
                         throw CheckError(message: "invalid redeclaration of '\(c.name)'")
-                    }
-                    if c.raw != nil {
-                        throw Unsupported(what: "raw values")
                     }
                     var payload: [Ty] = []
                     for p in c.payload {
                         payload.append(try resolve(p))
                     }
+                    if info.rawType != nil && !payload.isEmpty {
+                        throw CheckError(message: "enum with raw type cannot have cases with arguments")
+                    }
+                    if info.rawType == nil && c.raw != nil {
+                        throw CheckError(
+                            message: "enum case cannot have a raw value if the enum does not have a raw type")
+                    }
+                    if let rt = info.rawType {
+                        // The raw value, as text: `i3` or `sname`.
+                        var raw = ""
+                        let literal = CheckError(message: "raw value for enum case must be a literal")
+                        if isInteger(rt) {
+                            if let e = c.raw {
+                                guard case .int(let v) = e else {
+                                    throw literal
+                                }
+                                nextInt = v
+                            }
+                            raw = "i\(nextInt)"
+                            nextInt += 1
+                        } else if let e = c.raw {
+                            guard case .str(let pieces) = e, pieces.count == 1, case .lit(let text) = pieces[0] else {
+                                throw literal
+                            }
+                            raw = "s" + text
+                        } else {
+                            raw = "s" + c.name
+                        }
+                        if raws.contains(raw) {
+                            throw CheckError(message: "raw value for enum case is not unique")
+                        }
+                        raws.append(raw)
+                    }
                     info.cases.append(CaseInfo(name: c.name, labels: c.labels, payload: payload, indirect: c.indirect))
+                }
+                if info.cases.isEmpty && info.rawType != nil {
+                    throw CheckError(message: "an enum with no cases cannot declare a raw type")
                 }
                 structs[d.name] = info
             default:
@@ -1325,51 +1387,9 @@ struct Checker {
                 }
                 funcs.append(sig)
             case .typeDecl(let d):
-                var info = structs[d.name]!
-                for m in d.body.methods {
-                    if m.kind == "deinit" && info.isClass {
-                        continue
-                    }
-                    if m.kind != "normal" && m.kind != "init" {
-                        throw Unsupported(what: "this method")
-                    }
-                    let sig = try signature(m, d.name)
-                    for s in info.methods + info.inits where s.name == m.name && s.labels == sig.labels {
-                        if m.kind == "init" || sameTypes(s.params, sig.params) {
-                            throw CheckError(message: "invalid redeclaration of '\(sig.name)(\(labelsText(sig.labels)))'")
-                        }
-                        if info.isClass {
-                            throw CheckError(
-                                message:
-                                "overloading '\(sig.name)(\(labelsText(sig.labels)))' by parameter type is not supported in classes yet"
-                            )
-                        }
-                        throw Unsupported(what: "overloads")
-                    }
-                    if m.kind == "init" {
-                        info.inits.append(sig)
-                    } else {
-                        info.methods.append(sig)
-                    }
-                }
-                structs[d.name] = info
+                try registerMethods(d.name, d.body.methods)
             case .enumDecl(let d):
-                var info = structs[d.name]!
-                for m in d.body.methods {
-                    if m.kind != "normal" && m.kind != "init" {
-                        throw Unsupported(what: "this method")
-                    }
-                    let sig = try signature(m, d.name)
-                    for s in info.methods + info.inits where s.name == m.name && s.labels == sig.labels {
-                        throw Unsupported(what: "overloads")
-                    }
-                    if m.kind == "init" {
-                        info.inits.append(sig)
-                    } else {
-                        info.methods.append(sig)
-                    }
-                }
-                structs[d.name] = info
+                try registerMethods(d.name, d.body.methods)
             default:
                 break
             }
@@ -1417,6 +1437,18 @@ struct Checker {
             for f in info.fields where fieldNamed(structs[p]!, f.name) != nil {
                 throw CheckError(message: "cannot override with a stored property '\(f.name)'")
             }
+            for item in file.items {
+                switch item {
+                case .typeDecl(let d) where d.name == name:
+                    for m in d.body.methods where m.kind == "getter" || m.kind == "setter" {
+                        if fieldNamed(structs[p]!, m.name) != nil {
+                            throw CheckError(message: "overriding the stored property '\(m.name)' is not supported")
+                        }
+                    }
+                default:
+                    break
+                }
+            }
             info.ownStart = inherited.count
             info.fields = inherited + info.fields
             structs[name] = info
@@ -1441,33 +1473,9 @@ struct Checker {
                 try funcBody(f, funcs[i], nil)
                 i += 1
             case .typeDecl(let d):
-                let info = structs[d.name]!
-                var inits = 0
-                var methods = 0
-                for m in d.body.methods {
-                    if m.kind == "deinit" {
-                        try funcBody(m, Sig(name: "deinit", labels: [], params: [], ret: .void), d.name)
-                    } else if m.kind == "init" {
-                        try funcBody(m, info.inits[inits], d.name)
-                        inits += 1
-                    } else {
-                        try funcBody(m, info.methods[methods], d.name)
-                        methods += 1
-                    }
-                }
+                try methodBodies(d.name, d.body.methods)
             case .enumDecl(let d):
-                let info = structs[d.name]!
-                var inits = 0
-                var methods = 0
-                for m in d.body.methods {
-                    if m.kind == "init" {
-                        try funcBody(m, info.inits[inits], d.name)
-                        inits += 1
-                    } else {
-                        try funcBody(m, info.methods[methods], d.name)
-                        methods += 1
-                    }
-                }
+                try methodBodies(d.name, d.body.methods)
             default:
                 break
             }
@@ -1477,6 +1485,98 @@ struct Checker {
         for s in structOrder where !structs[s]!.isClass {
             try visit(s, &state)
         }
+    }
+
+    // Pass 1c for one type: the signatures of its methods, initializers
+    // and computed properties.
+    mutating func registerMethods(_ name: String, _ methods: [FuncDecl]) throws {
+        var info = structs[name]!
+        for m in methods {
+            if m.kind == "deinit" && info.isClass {
+                continue
+            }
+            if !["normal", "init", "getter", "setter"].contains(m.kind) {
+                throw Unsupported(what: "this method")
+            }
+            var sig = try signature(m, name)
+            if m.kind == "getter" || m.kind == "setter" {
+                // A setter changes `self` in a struct or enum, not in a class.
+                sig.isMutating = m.kind == "setter" && !info.isClass
+                let existing = m.kind == "getter" ? info.getters : info.setters
+                for s in existing where s.name == m.name {
+                    throw CheckError(message: "invalid redeclaration of '\(sig.name)(\(labelsText(sig.labels)))'")
+                }
+                if m.kind == "getter" {
+                    if fieldNamed(info, m.name) != nil {
+                        throw CheckError(message: "invalid redeclaration of '\(m.name)'")
+                    }
+                    info.getters.append(sig)
+                } else {
+                    info.setters.append(sig)
+                }
+                continue
+            }
+            for s in info.methods + info.inits where s.name == m.name && s.labels == sig.labels {
+                if m.kind == "init" || sameTypes(s.params, sig.params) {
+                    throw CheckError(message: "invalid redeclaration of '\(sig.name)(\(labelsText(sig.labels)))'")
+                }
+                if info.isClass {
+                    throw CheckError(
+                        message:
+                        "overloading '\(sig.name)(\(labelsText(sig.labels)))' by parameter type is not supported in classes yet"
+                    )
+                }
+                throw Unsupported(what: "overloads")
+            }
+            if m.kind == "init" {
+                info.inits.append(sig)
+            } else {
+                info.methods.append(sig)
+            }
+        }
+        structs[name] = info
+    }
+
+    // Pass 3 for one type: the bodies of its members.
+    mutating func methodBodies(_ name: String, _ methods: [FuncDecl]) throws {
+        let info = structs[name]!
+        var inits = 0
+        var normal = 0
+        var getters = 0
+        var setters = 0
+        for m in methods {
+            switch m.kind {
+            case "deinit":
+                try funcBody(m, Sig(name: "deinit", labels: [], params: [], ret: .void), name)
+            case "init":
+                try funcBody(m, info.inits[inits], name)
+                inits += 1
+            case "getter":
+                try funcBody(m, info.getters[getters], name)
+                getters += 1
+            case "setter":
+                try funcBody(m, info.setters[setters], name)
+                setters += 1
+            default:
+                try funcBody(m, info.methods[normal], name)
+                normal += 1
+            }
+        }
+    }
+
+    // A computed property of type `s` (its getter), if any.
+    func getterNamed(_ s: String, _ name: String) -> Sig? {
+        for g in structs[s]!.getters where g.name == name {
+            return g
+        }
+        return nil
+    }
+
+    func hasSetter(_ s: String, _ name: String) -> Bool {
+        for g in structs[s]!.setters where g.name == name {
+            return true
+        }
+        return false
     }
 
     // Checks `weak` and `unowned` stored properties.
@@ -1548,12 +1648,18 @@ struct Checker {
             }
             let parent = structs[name]!.superclass
             var info = structs[name]!
-            for m in decl!.body.methods where m.kind == "normal" || m.kind == "init" {
+            for m in decl!.body.methods where m.kind != "deinit" {
                 let sig = try signature(m, name)
                 var psig: Sig? = nil
+                let property = m.kind == "getter" || m.kind == "setter"
                 if let p = parent {
                     let pinfo = structs[p]!
-                    let candidates = m.kind == "init" ? pinfo.inits : pinfo.methods
+                    var candidates = m.kind == "init" ? pinfo.inits : pinfo.methods
+                    if m.kind == "getter" {
+                        candidates = pinfo.getters
+                    } else if m.kind == "setter" {
+                        candidates = pinfo.setters
+                    }
                     for s in candidates where s.name == sig.name && s.labels == sig.labels {
                         psig = s
                         break
@@ -1564,9 +1670,18 @@ struct Checker {
                         throw CheckError(message: "overriding declaration requires an 'override' keyword")
                     }
                     if m.kind != "init" && (!sameTypes(sig.params, ps.params) || !same(sig.ret, ps.ret)) {
+                        if property {
+                            throw CheckError(
+                                message:
+                                "property '\(m.name)' with type '\(display(sig.ret))' cannot override a property with type '\(display(ps.ret))'"
+                            )
+                        }
                         throw CheckError(message: "method does not override any method from its superclass")
                     }
                 } else if m.isOverride {
+                    if property {
+                        throw CheckError(message: "property does not override any property from its superclass")
+                    }
                     if m.kind == "init" {
                         throw CheckError(
                             message: "initializer does not override a designated initializer from its superclass")
@@ -1583,6 +1698,12 @@ struct Checker {
                     if !own {
                         info.methods.append(s)
                     }
+                }
+                for g in structs[p]!.getters where getterNamed(name, g.name) == nil {
+                    info.getters.append(g)
+                }
+                for g in structs[p]!.setters where !hasSetter(name, g.name) {
+                    info.setters.append(g)
                 }
                 if info.inits.isEmpty {
                     info.inits = structs[p]!.inits
@@ -2208,7 +2329,9 @@ struct Checker {
             switch bt {
             case .named(let s):
                 guard let f = fieldNamed(structs[s]!, field) else {
-                    throw Unsupported(what: "assignment")
+                    // A computed property (or `rawValue`) inside a target is
+                    // a call, not a variable; `assign` handles a whole target.
+                    throw CheckError(message: "cannot \(verb) this expression: it is not a variable")
                 }
                 if !f.mutable && !(inInit && isSelf) {
                     throw CheckError(message: "cannot \(verb) property: '\(field)' is a 'let' constant")
@@ -2262,6 +2385,45 @@ struct Checker {
         }
     }
 
+    // An assignment to a computed property calls its setter. Returns false
+    // when `target` is no computed property.
+    mutating func setterTarget(_ target: Expr) throws -> Bool {
+        var base = Expr.selfRef
+        var field = ""
+        switch target {
+        case .member(let b, let f):
+            base = b
+            field = f
+        case .name(let n):
+            switch lookup(n) {
+            case .selfField:
+                field = n
+            default:
+                return false
+            }
+        default:
+            return false
+        }
+        guard case .named(let s) = try expr(base, nil), getterNamed(s, field) != nil else {
+            return false
+        }
+        if !hasSetter(s, field) {
+            throw CheckError(message: "cannot assign to property: '\(field)' is a get-only property")
+        }
+        if structs[s]!.isClass {
+            return true
+        }
+        do {
+            try checkAssignable(base, "assign to")
+        } catch let err as CheckError {
+            if case .selfRef = base {
+                throw CheckError(message: "cannot assign to property: 'self' is immutable")
+            }
+            throw err
+        }
+        return true
+    }
+
     mutating func assign(_ target: Expr, _ op: String, _ value: Expr) throws {
         if op == "=" {
             switch target {
@@ -2279,7 +2441,9 @@ struct Checker {
             }
         }
         let tt = try expr(target, nil)
-        try checkAssignable(target, "assign to")
+        if try !setterTarget(target) {
+            try checkAssignable(target, "assign to")
+        }
         if op != "=" {
             let chars = Array(op)
             var bop = ""
@@ -2395,6 +2559,10 @@ struct Checker {
                 return t
             case .none:
                 break
+            }
+            // `rawValue` inside an enum with raw values means `self.rawValue`.
+            if n == "rawValue", let st = selfType, let rt = structs[st]!.rawType {
+                return rt
             }
             for s in funcs where s.name == n {
                 throw Unsupported(what: "functions as values")
@@ -2522,6 +2690,12 @@ struct Checker {
                     return .bool
                 }
             case .named(let s):
+                if let g = getterNamed(s, field) {
+                    return g.ret
+                }
+                if let rt = structs[s]!.rawType, field == "rawValue" {
+                    return rt
+                }
                 if let f = fieldNamed(structs[s]!, field), let t = f.ty {
                     return t
                 }
@@ -2830,6 +3004,11 @@ struct Checker {
 
     // `S(...)`: a declared initializer, or else the memberwise one.
     mutating func initCall(_ name: String, _ info: StructInfo, _ args: [Arg], _ labels: [String]) throws -> Ty {
+        if let rt = info.rawType, args.count == 1, labels[0] == "rawValue" {
+            let t = try expr(args[0].value, rt)
+            try convert(t, rt)
+            return .optional(.named(name))
+        }
         if !info.inits.isEmpty {
             for sig in info.inits where sig.labels == labels {
                 try checkArgs(args, sig)
