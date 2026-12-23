@@ -501,10 +501,18 @@ impl Parser {
                 TypeRef { kind: TypeRefKind::Name(name), span }
             }
         };
-        while *self.peek() == Tok::Question && !self.tok().space_before {
+        loop {
+            let levels = match self.peek() {
+                Tok::Question if !self.tok().space_before => 1,
+                // `Int??` lexes as the `??` operator.
+                Tok::QuestionQuestion if !self.tok().space_before => 2,
+                _ => break,
+            };
             let end = self.bump().span;
             let span = t.span.to(end);
-            t = TypeRef { kind: TypeRefKind::Optional(Box::new(t)), span };
+            for _ in 0..levels {
+                t = TypeRef { kind: TypeRefKind::Optional(Box::new(t)), span };
+            }
         }
         Ok(t)
     }
@@ -1138,7 +1146,18 @@ impl Parser {
                 }
             }
         };
-        Ok(Pattern { kind, span: start.to(self.prev_span()) })
+        let mut p = Pattern { kind, span: start.to(self.prev_span()) };
+        // `let x?` matches a non-nil optional.
+        while matches!(p.kind, PatternKind::Wildcard | PatternKind::Bind { .. } | PatternKind::EnumCase { .. })
+            && matches!(self.peek(), Tok::Question | Tok::QuestionQuestion)
+            && !self.tok().space_before
+        {
+            let levels = if self.bump().tok == Tok::QuestionQuestion { 2 } else { 1 };
+            for _ in 0..levels {
+                p = Pattern { span: start.to(self.prev_span()), kind: PatternKind::OptionalSome(Box::new(p)) };
+            }
+        }
+        Ok(p)
     }
 
     fn subpatterns(&mut self, bind: Option<bool>) -> Result<Vec<(Option<String>, Pattern)>> {
@@ -1909,7 +1928,7 @@ impl Parser {
                 };
                 self.expect(&Tok::In, "after for-in pattern")?;
                 let saved = std::mem::replace(&mut self.no_trailing, true);
-                let lo = self.binary(PREC_RANGE + 1);
+                let lo = self.prefixed(|p| p.binary(PREC_RANGE + 1));
                 self.no_trailing = saved;
                 let lo = lo?;
                 let range = match self.peek() {
@@ -2084,6 +2103,33 @@ impl Parser {
             None
         };
         Ok(Stmt { kind: StmtKind::If { conds, then, els }, span: start.to(self.prev_span()) })
+    }
+
+    /// `try`/`await` in front of an operand parsed by `operand`, as in
+    /// `for x in try items() { ... }`.
+    fn prefixed(&mut self, operand: fn(&mut Self) -> Result<Expr>) -> Result<Expr> {
+        if matches!(self.peek(), Tok::Ident(n) if n == "await") && !self.await_is_name() {
+            let start = self.bump().span;
+            let inner = self.prefixed(operand)?;
+            let span = start.to(inner.span);
+            return Ok(Expr::new(ExprKind::Await(Box::new(inner)), span));
+        }
+        if matches!(self.peek(), Tok::Ident(n) if n == "try") {
+            let start = self.bump().span;
+            let kind = if self.tok().space_before {
+                TryKind::Plain
+            } else if self.eat(&Tok::Question) {
+                TryKind::Optional
+            } else if self.eat(&Tok::Bang) {
+                TryKind::Forced
+            } else {
+                TryKind::Plain
+            };
+            let inner = self.prefixed(operand)?;
+            let span = start.to(inner.span);
+            return Ok(Expr::new(ExprKind::Try(kind, Box::new(inner)), span));
+        }
+        operand(self)
     }
 
     pub fn expr(&mut self) -> Result<Expr> {

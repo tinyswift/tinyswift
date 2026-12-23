@@ -435,6 +435,8 @@ fn pattern_sexpr(p: &Pattern) -> Option<String> {
             }
             s + ")"
         }
+        PatternKind::OptionalSome(sub) => format!("(some {})", pattern_sexpr(sub)?),
+        PatternKind::OptionalNone => "none".into(),
     })
 }
 

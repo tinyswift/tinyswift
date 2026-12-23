@@ -802,6 +802,10 @@ pub enum PatternKind {
         /// Filled in by the type checker.
         resolved: Option<(StructId, usize)>,
     },
+    /// `.some(p)` or `p?` on an optional (made from `EnumCase` by the type checker).
+    OptionalSome(Box<Pattern>),
+    /// `.none` or `nil` on an optional.
+    OptionalNone,
 }
 
 #[derive(Clone, Debug)]

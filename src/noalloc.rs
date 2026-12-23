@@ -182,6 +182,8 @@ impl Walker<'_> {
                 self.expr(hi)
             }
             PatternKind::EnumCase { subpatterns, .. } => subpatterns.iter().try_for_each(|(_, p)| self.pattern(p)),
+            PatternKind::OptionalSome(sub) => self.pattern(sub),
+            PatternKind::OptionalNone => Ok(()),
         }
     }
 
