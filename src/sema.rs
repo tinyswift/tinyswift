@@ -3045,6 +3045,23 @@ impl Checker {
             self.qualify_nested(e);
         }
         allow_slices(e);
+        // `let u: Unicode.Scalar = "a"`: a one-scalar literal.
+        if let ExprKind::Str(parts) = &e.kind
+            && let [InterpPart::Lit(text)] = parts.as_slice()
+            && let Some(Type::Struct(id)) = expected.map(|t| t.optional_inner().unwrap_or(t))
+            && self.struct_info(id).name == "Unicode.Scalar"
+        {
+            let mut scalars = text.chars();
+            let (Some(c), None) = (scalars.next(), scalars.next()) else {
+                return Err(Diagnostic::error(e.span, "a 'Unicode.Scalar' literal must hold exactly one scalar"));
+            };
+            let span = e.span;
+            e.kind = ExprKind::Call {
+                callee: Callee::Name("Unicode.Scalar".into(), span),
+                args: vec![Arg { label: Some("_value".into()), value: Expr::new(ExprKind::Int(c as u128 as _), span) }],
+                target: CallTarget::Unresolved,
+            };
+        }
         // `[.a, .b]` for a type with a `__fromArrayLiteral` (option sets).
         if let ExprKind::ArrayLit(_) = &e.kind
             && let Some(Type::Struct(id)) = expected
@@ -3296,9 +3313,35 @@ impl Checker {
                     }
                     return self.enum_case_ref(e, id, &field, fspan);
                 }
-                // `s.utf8` is checked again as a call, from the unchecked base.
-                let unchecked = (field == "utf8").then(|| (**base).clone());
+                // `s.utf8` and `s.unicodeScalars` are checked again as calls,
+                // from the unchecked base.
+                let unchecked = (field == "utf8" || field == "unicodeScalars").then(|| (**base).clone());
                 let bt = self.expr(base, None)?;
+                if field == "unicodeScalars"
+                    && matches!(bt, Type::String | Type::Character)
+                    && let Some(base) = unchecked.clone()
+                {
+                    // The scalars, as an array (Swift's view, copied).
+                    let span = e.span;
+                    let text = if bt == Type::Character {
+                        Expr::new(
+                            ExprKind::Call {
+                                callee: Callee::Name("String".into(), span),
+                                args: vec![Arg { label: None, value: base }],
+                                target: CallTarget::Unresolved,
+                            },
+                            span,
+                        )
+                    } else {
+                        base
+                    };
+                    e.kind = ExprKind::Call {
+                        callee: Callee::Name("__tsUnicodeScalars".into(), span),
+                        args: vec![Arg { label: None, value: text }],
+                        target: CallTarget::Unresolved,
+                    };
+                    return self.expr(e, expected);
+                }
                 if let Some((pt, _)) = bt.pointer_info() {
                     if field != "pointee" {
                         return Err(Diagnostic::error(*fspan, format!("value of type '{bt}' has no member '{field}'")));
@@ -3367,6 +3410,7 @@ impl Checker {
                     return Ok(e.ty);
                 }
                 if bt == Type::String
+                    && field == "utf8"
                     && let Some(base) = unchecked
                 {
                     // The bytes, as an array (Swift's view, copied).
@@ -3735,7 +3779,7 @@ impl Checker {
                     let lhint = if is_implicit_member(l)
                         || rt.is_numeric()
                         || is_collection_lit(l)
-                        || (rt == Type::Character && is_str_lit(l))
+                        || ((rt == Type::Character || self.is_scalar_type(rt)) && is_str_lit(l))
                     {
                         Some(rt)
                     } else {
@@ -3747,7 +3791,7 @@ impl Checker {
                     let rhint = if is_implicit_member(r)
                         || (is_literal_expr(r) && lt.is_numeric())
                         || is_collection_lit(r)
-                        || (lt == Type::Character && is_str_lit(r))
+                        || ((lt == Type::Character || self.is_scalar_type(lt)) && is_str_lit(r))
                     {
                         Some(lt)
                     } else {
@@ -4125,9 +4169,34 @@ impl Checker {
     /// `String(decoding: bytes, as: UTF8.self)` (of `[UInt8]`, or of
     /// Foundation's `Data`) and `Int(_:radix:)` become calls of the
     /// builtin and library functions that do them; whether it did.
+    fn is_scalar_type(&self, t: Type) -> bool {
+        matches!(t, Type::Struct(id) if self.struct_info(id).name == "Unicode.Scalar")
+    }
+
+    /// `Character(scalar)`: the scalar's text (its `description`).
+    fn scalar_text(&mut self, arg: &mut Expr) {
+        if matches!(arg.kind, ExprKind::Str(_) | ExprKind::Closure(_)) {
+            return;
+        }
+        let is_scalar = matches!(self.expr(&mut arg.clone(), None),
+            Ok(Type::Struct(id)) if self.struct_info(id).name == "Unicode.Scalar");
+        if is_scalar {
+            let span = arg.span;
+            let inner = std::mem::replace(arg, Expr::new(ExprKind::Nil, span));
+            *arg = Expr::new(ExprKind::Member(Box::new(inner), "description".into(), span), span);
+        }
+    }
+
     fn bytes_call(&mut self, e: &mut Expr) -> Result<bool> {
         let ExprKind::Call { callee: Callee::Name(n, nspan), args, target } = &mut e.kind else { return Ok(false) };
         let labels: Vec<Option<&str>> = args.iter().map(|a| a.label.as_deref()).collect();
+        // `Unicode.Scalar(v)`: failable except from a `UInt8` (prelude
+        // overloads of `__tsScalar`).
+        if (n == "Unicode.Scalar" || n == "UnicodeScalar") && labels == [None] && self.lookup(n).is_none() {
+            *n = "__tsScalar".into();
+            *target = CallTarget::Unresolved;
+            return Ok(true);
+        }
         if n == "Int" && labels == [None, Some("radix")] && self.lookup("__tsParseInt").is_none() {
             *n = "__tsParseInt".into();
             args[1].label = None;
@@ -5671,6 +5740,7 @@ impl Checker {
             }
             "Character" => {
                 expect_args(name, args, &[None], span)?;
+                self.scalar_text(&mut args[0].value);
                 let t = self.expr(&mut args[0].value, Some(Type::Character))?;
                 if !matches!(t, Type::Character | Type::String) {
                     return Err(mismatch(args[0].value.span, t, Type::Character));
