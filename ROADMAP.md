@@ -430,6 +430,8 @@ Status: ✅ done · 🚧 in progress · ⏳ planned
 * ✅ Modules of several files, and packages: `tinyswift new`, a
   `tinyswift.toml` manifest, sources under `Sources/`, and `run`/`build`/
   `check` without file names inside a package (output in `.build/`).
+  Global variables in files other than `main.swift` are initialized on
+  first use, as in Swift.
 * ✅ `tinyswift test`: `@Test` functions and `#expect` in `Tests/`, reported
   like Swift Testing, with every backend.
 * ✅ `tinyswift fmt` (and `fmt --check`): one formatting style, from

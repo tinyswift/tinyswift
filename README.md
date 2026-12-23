@@ -52,7 +52,8 @@ for i in 0...10 {
 
 Every command also takes several files (`tinyswift run main.swift
 util.swift`), which form one module: declarations are visible across files,
-and top-level code goes in `main.swift`, as in Swift.
+and top-level code goes in `main.swift`, as in Swift. Global variables in
+the other files are initialized lazily, on first use.
 
 ### Packages
 

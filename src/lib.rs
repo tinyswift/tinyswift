@@ -35,24 +35,75 @@ pub fn check(src: &str) -> Result<sema::Checked, Diagnostic> {
 /// in Swift.
 pub fn check_module(file: &diag::SourceFile) -> Result<sema::Checked, Diagnostic> {
     let tokens = lexer::lex(&file.text)?;
-    let program = parser::parse_source(tokens, Some(std::rc::Rc::new(file.clone())))?;
+    let mut program = parser::parse_source(tokens, Some(std::rc::Rc::new(file.clone())))?;
     if file.file_count() > 1 {
         let is_main = |i: usize| std::path::Path::new(file.file_name(i)).file_name().is_some_and(|n| n == "main.swift");
         let main = (0..file.file_count()).find(|&i| is_main(i));
-        for item in &program.items {
-            let ast::Item::Stmt(s) = item else { continue };
+        let main_globals: Vec<String> = program
+            .items
+            .iter()
+            .filter_map(|item| match item {
+                ast::Item::Stmt(ast::Stmt { kind: ast::StmtKind::VarDecl { name, .. }, span })
+                    if Some(file.file_of(span.start)) == main =>
+                {
+                    Some(name.clone())
+                }
+                _ => None,
+            })
+            .collect();
+        let mut statics: Vec<ast::StaticDecl> = Vec::new();
+        let mut items = Vec::new();
+        for item in std::mem::take(&mut program.items) {
+            let ast::Item::Stmt(s) = &item else {
+                items.push(item);
+                continue;
+            };
             if Some(file.file_of(s.span.start)) == main {
+                items.push(item);
                 continue;
             }
-            let msg = match (&s.kind, main) {
+            let ast::Item::Stmt(s) = item else { unreachable!() };
+            let msg = match (s.kind, main) {
                 (_, None) => "top-level code in a module of several files must be in 'main.swift'",
-                (ast::StmtKind::VarDecl { .. } | ast::StmtKind::TupleDecl { .. }, _) => {
-                    "global variables outside 'main.swift' are not supported yet"
+                // A global outside `main.swift` is initialized lazily, on
+                // first use, like a static stored property.
+                (ast::StmtKind::VarDecl { mutable, name, name_span, ty, init: Some(init), .. }, _) => {
+                    if main_globals.contains(&name) || statics.iter().any(|st| st.name == name) {
+                        return Err(Diagnostic::error(name_span, format!("invalid redeclaration of '{name}'")));
+                    }
+                    statics.push(ast::StaticDecl {
+                        mutable,
+                        name,
+                        name_span,
+                        ty,
+                        init,
+                        unique: String::new(),
+                        resolved: ast::Type::Unknown,
+                    });
+                    continue;
+                }
+                (ast::StmtKind::VarDecl { .. }, _) => "global variables outside 'main.swift' need an initial value",
+                (ast::StmtKind::TupleDecl { .. }, _) => {
+                    "tuple destructuring of global variables outside 'main.swift' is not supported yet"
                 }
                 _ => "expressions are not allowed at the top level",
             };
             return Err(Diagnostic::error(s.span, msg));
         }
+        if !statics.is_empty() {
+            let span = statics[0].name_span;
+            items.push(ast::Item::Enum(ast::EnumDecl {
+                name: sema::FILE_GLOBALS.into(),
+                name_span: span,
+                generics: Vec::new(),
+                conforms: Vec::new(),
+                raw_type: None,
+                cases: Vec::new(),
+                methods: Vec::new(),
+                statics,
+            }));
+        }
+        program.items = items;
     }
     sema::check(program)
 }
