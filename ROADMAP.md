@@ -516,12 +516,15 @@ Status: ✅ done · 🚧 in progress · ⏳ planned
   type checker, ported for the scalar core (scalars, optionals, arrays,
   functions and control flow), structs, enums with `switch`, and classes
   with single inheritance, agrees with `src/sema.rs` on every file it
-  covers (73 of them). Next it grows to protocols, generics and computed
-  properties. Porting classes found three gaps in the language. Two are
-  closed: `for x in c ? a : b`, and a multi-pattern `case` that binds the
-  same names in each pattern (`case .a(let x), .b(let x):`; a `where`
-  clause now belongs to the last pattern only, as in Swift). Assigning
-  through a force unwrap (`dict[k]!.field = v`) is still open.
+  covers (85 of them), now including protocols (requirements,
+  refinement, protocol extensions), extensions and `Equatable`
+  conformances. Next it grows to existentials, generics and computed
+  properties. The port has found five language gaps so far, and all are
+  closed: `for x in c ? a : b` and `for x in a ?? b`, a multi-pattern
+  `case` that binds the same names in each pattern (`case .a(let x),
+  .b(let x):`; a `where` clause now belongs to the last pattern only, as
+  in Swift), assigning through a force unwrap (`d[k]!.x = v`), and a crash
+  on a type named `try` that the fuzzer found.
 
 ## How we keep it honest
 

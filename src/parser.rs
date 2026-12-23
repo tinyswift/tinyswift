@@ -1936,8 +1936,13 @@ impl Parser {
                 let lo = self.prefixed(|p| p.binary(PREC_RANGE + 1));
                 self.no_trailing = saved;
                 let mut lo = lo?;
-                // `for x in c ? a : b`: the sequence was parsed tighter than a
-                // ternary, to find a range operator.
+                // The sequence was parsed tighter than `??`, comparisons and
+                // ternaries, to find a range operator. Without one, the rest
+                // of the expression follows: `for x in a ?? b`,
+                // `for x in c ? a : b`.
+                if !matches!(self.peek(), Tok::HalfOpen | Tok::Closed) {
+                    lo = self.trailing(false, |p| p.binary_rest(lo, PREC_OR))?;
+                }
                 if *self.peek() == Tok::Question && self.tok().space_before {
                     self.bump();
                     let a = self.trailing(false, Self::expr)?;
@@ -2210,7 +2215,12 @@ impl Parser {
     /// Precedence climbing. All Swift standard operators used here are
     /// left-associative except comparisons, which are non-associative.
     fn binary(&mut self, min_prec: u8) -> Result<Expr> {
-        let mut lhs = self.unary()?;
+        let lhs = self.unary()?;
+        self.binary_rest(lhs, min_prec)
+    }
+
+    /// The operators after `lhs`, binding at least as tightly as `min_prec`.
+    fn binary_rest(&mut self, mut lhs: Expr, min_prec: u8) -> Result<Expr> {
         loop {
             // `x is T` / `x as? T` bind tighter than `??` and comparisons.
             if min_prec <= PREC_COALESCE

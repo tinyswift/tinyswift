@@ -562,7 +562,12 @@ struct Parser {
     }
 
     mutating func binary(_ minPrec: Int) throws -> Expr {
-        var lhs = try unary()
+        return try binaryRest(try unary(), minPrec)
+    }
+
+    // The operators after `start`, binding at least as tightly as `minPrec`.
+    mutating func binaryRest(_ start: Expr, _ minPrec: Int) throws -> Expr {
+        var lhs = start
         while true {
             if minPrec <= Prec.coalesce && (isIdent("is") || isIdent("as")) {
                 var kind = identAt(0)
@@ -2318,8 +2323,15 @@ struct Parser {
         }
         try expect("in")
         var lo = try prefixed()
-        // `for x in c ? a : b`: the sequence was parsed tighter than a
-        // ternary, to find a range operator.
+        // The sequence was parsed tighter than `??`, comparisons and
+        // ternaries, to find a range operator. Without one, the rest of the
+        // expression follows: `for x in a ?? b`, `for x in c ? a : b`.
+        if !isPunct("..<") && !isPunct("...") {
+            let saved = noTrailing
+            noTrailing = true
+            lo = try binaryRest(lo, Prec.or)
+            noTrailing = saved
+        }
         if isPunct("?") && token().spaceBefore {
             _ = bump()
             let a = try exprNoTrailing()
