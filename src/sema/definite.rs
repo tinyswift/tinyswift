@@ -1,0 +1,471 @@
+//! Definite initialization.
+//!
+//! Runs over type-checked bodies (whose variables have unique names). A
+//! local `let x: T` or `var x: T` declared without a value must be assigned
+//! on every path before it is read, passed `inout` or captured by a
+//! closure, and a `let` may be assigned only once.
+//!
+//! The analysis follows control flow: `if`/`switch` branches join (a
+//! variable is initialized after the statement only if every branch that
+//! falls through initializes it), paths that `return`, `throw`, `break`,
+//! `continue` or call `fatalError` don't constrain the join, loop bodies may
+//! run zero times (`repeat` bodies at least once), and a `let` assigned in a
+//! loop body that can run again is initialized twice.
+
+use super::*;
+
+/// What is known at one program point about the tracked variables.
+#[derive(Clone, PartialEq, Default)]
+struct St {
+    /// Initialized on every path.
+    def: HashSet<String>,
+    /// Initialized on some path.
+    maybe: HashSet<String>,
+}
+
+/// `None` when the point is unreachable.
+type Flow = Option<St>;
+
+fn join(a: Flow, b: Flow) -> Flow {
+    match (a, b) {
+        (None, x) | (x, None) => x,
+        (Some(a), Some(b)) => Some(St {
+            def: a.def.intersection(&b.def).cloned().collect(),
+            maybe: a.maybe.union(&b.maybe).cloned().collect(),
+        }),
+    }
+}
+
+struct Target {
+    label: Option<String>,
+    is_loop: bool,
+    /// An unlabeled `break` leaves this statement (loops and `switch`).
+    unlabeled: bool,
+    breaks: Flow,
+    continues: Flow,
+}
+
+struct Di {
+    /// Variables declared without a value, by unique name: mutable?
+    tracked: HashMap<String, bool>,
+    /// `let` constants of enclosing functions declared without a value: a
+    /// closure may not assign them.
+    frozen: HashSet<String>,
+    targets: Vec<Target>,
+    /// For each enclosing `do` with `catch` clauses: the states where an
+    /// error can be thrown.
+    throws: Vec<Flow>,
+}
+
+pub(super) fn check(program: &Program) -> Result<()> {
+    let none = HashSet::new();
+    let mut top = Vec::new();
+    for item in &program.items {
+        match item {
+            Item::Stmt(s) => top.push(s.clone()),
+            Item::Func(f) => body(&f.body, &none)?,
+            Item::Struct(StructDecl { methods, .. })
+            | Item::Enum(EnumDecl { methods, .. })
+            | Item::Extension(ExtensionDecl { methods, .. }) => {
+                for f in methods {
+                    body(&f.body, &none)?;
+                }
+            }
+            _ => {}
+        }
+    }
+    body(&Block { stmts: top }, &none)
+}
+
+fn body(b: &Block, frozen: &HashSet<String>) -> Result<()> {
+    let mut di = Di { tracked: HashMap::new(), frozen: frozen.clone(), targets: Vec::new(), throws: Vec::new() };
+    di.block(b, &mut Some(St::default()))
+}
+
+fn what(mutable: bool) -> &'static str {
+    if mutable { "variable" } else { "constant" }
+}
+
+fn is_true(conds: &[Cond]) -> bool {
+    matches!(conds, [Cond::Expr(Expr { kind: ExprKind::Bool(true), .. })])
+}
+
+impl Di {
+    fn block(&mut self, b: &Block, st: &mut Flow) -> Result<()> {
+        for s in &b.stmts {
+            self.stmt(s, st, None)?;
+        }
+        Ok(())
+    }
+
+    /// Runs `f` with a break target pushed; returns its breaks and continues.
+    fn target<T>(
+        &mut self,
+        label: Option<&str>,
+        is_loop: bool,
+        unlabeled: bool,
+        f: impl FnOnce(&mut Self) -> Result<T>,
+    ) -> Result<(T, Flow, Flow)> {
+        self.targets.push(Target {
+            label: label.map(str::to_string),
+            is_loop,
+            unlabeled,
+            breaks: None,
+            continues: None,
+        });
+        let r = f(self);
+        let t = self.targets.pop().unwrap();
+        Ok((r?, t.breaks, t.continues))
+    }
+
+    /// One pass over a loop body entered with `entry`: the state flowing
+    /// back to the loop head, and the state after `break`s.
+    fn loop_body(&mut self, label: Option<&str>, b: &Block, entry: Flow) -> Result<(Flow, Flow)> {
+        let (end, breaks, continues) = self.target(label, true, true, |di| {
+            let mut s = entry;
+            di.block(b, &mut s)?;
+            Ok(s)
+        })?;
+        Ok((join(end, continues), breaks))
+    }
+
+    /// A loop whose head is reached on entry and after each iteration;
+    /// `exits` says if control may leave at the head (a condition that can
+    /// be false).
+    fn head_loop(
+        &mut self,
+        label: Option<&str>,
+        b: &Block,
+        st: &mut Flow,
+        exits: bool,
+        mut at_head: impl FnMut(&mut Self, &mut Flow) -> Result<()>,
+    ) -> Result<()> {
+        let mut head = st.clone();
+        loop {
+            let mut s = head.clone();
+            at_head(self, &mut s)?;
+            let (back, breaks) = self.loop_body(label, b, s.clone())?;
+            let next = join(head.clone(), back);
+            if next == head {
+                *st = join(if exits { s } else { None }, breaks);
+                return Ok(());
+            }
+            head = next;
+        }
+    }
+
+    fn stmt(&mut self, s: &Stmt, st: &mut Flow, label: Option<&str>) -> Result<()> {
+        if st.is_none() {
+            return Ok(());
+        }
+        match &s.kind {
+            StmtKind::VarDecl { mutable, name, init, .. } => match init {
+                Some(e) => self.expr(e, st)?,
+                None => {
+                    if !name.starts_with('$') {
+                        self.tracked.insert(name.clone(), *mutable);
+                        if let Some(s) = st {
+                            s.def.remove(name);
+                            s.maybe.remove(name);
+                        }
+                    }
+                }
+            },
+            StmtKind::TupleDecl { init, .. } => self.expr(init, st)?,
+            StmtKind::Assign { target, op, value } => {
+                self.expr(value, st)?;
+                match (&target.kind, op) {
+                    (ExprKind::Name(n), AssignOp::Assign) if self.tracked.contains_key(n) => {
+                        let s = st.as_mut().unwrap();
+                        if !self.tracked[n] && s.maybe.contains(n) {
+                            return Err(Diagnostic::error(
+                                target.span,
+                                format!("immutable value '{}' may only be initialized once", source_name(n)),
+                            ));
+                        }
+                        s.def.insert(n.clone());
+                        s.maybe.insert(n.clone());
+                    }
+                    (ExprKind::Name(n), AssignOp::Assign) if self.frozen.contains(n) => {
+                        return Err(Diagnostic::error(
+                            target.span,
+                            format!("cannot assign to value: '{}' is a 'let' constant", source_name(n)),
+                        ));
+                    }
+                    (ExprKind::Name(n), AssignOp::Compound(_)) => {
+                        self.uninit(n, target.span, st, "passed by reference")?
+                    }
+                    _ => self.expr(target, st)?,
+                }
+            }
+            StmtKind::Expr(e) => {
+                self.expr(e, st)?;
+                if is_fatal_call(e) {
+                    *st = None;
+                }
+            }
+            StmtKind::If { conds, then, els } => {
+                self.conds(conds, st)?;
+                let entry = st.clone();
+                let ((t, e), breaks, _) = self.target(label, false, false, |di| {
+                    let mut t = entry.clone();
+                    di.block(then, &mut t)?;
+                    let mut e = entry.clone();
+                    if let Some(els) = els {
+                        di.block(els, &mut e)?;
+                    }
+                    Ok((t, e))
+                })?;
+                *st = join(join(t, e), breaks);
+            }
+            StmtKind::Guard { conds, els } => {
+                self.conds(conds, st)?;
+                self.block(els, &mut st.clone())?;
+            }
+            StmtKind::Switch { subject, cases } => {
+                self.expr(subject, st)?;
+                let entry = st.clone();
+                let (ends, breaks, _) = self.target(label, false, true, |di| {
+                    let mut ends = None;
+                    for c in cases {
+                        let mut s = entry.clone();
+                        for p in &c.patterns {
+                            di.pattern(p, &mut s)?;
+                        }
+                        if let Some(g) = &c.guard {
+                            di.expr(g, &mut s)?;
+                        }
+                        di.block(&c.body, &mut s)?;
+                        ends = join(ends, s);
+                    }
+                    Ok(ends)
+                })?;
+                *st = join(ends, breaks);
+            }
+            StmtKind::While { conds, body } => {
+                self.head_loop(label, body, st, !is_true(conds), |di, s| di.conds(conds, s))?;
+            }
+            StmtKind::ForRange { lo, hi, body, .. } => {
+                self.expr(lo, st)?;
+                self.expr(hi, st)?;
+                self.head_loop(label, body, st, true, |_, _| Ok(()))?;
+            }
+            StmtKind::ForEach { seq, body, .. } => {
+                self.expr(seq, st)?;
+                self.head_loop(label, body, st, true, |_, _| Ok(()))?;
+            }
+            StmtKind::RepeatWhile { body, cond } => {
+                let mut head = st.clone();
+                loop {
+                    let (mut back, breaks) = self.loop_body(label, body, head.clone())?;
+                    self.expr(cond, &mut back)?;
+                    let next = join(head.clone(), back.clone());
+                    if next == head {
+                        *st = join(back, breaks);
+                        break;
+                    }
+                    head = next;
+                }
+            }
+            StmtKind::Return(e) => {
+                if let Some(e) = e {
+                    self.expr(e, st)?;
+                }
+                *st = None;
+            }
+            StmtKind::Throw(e) => {
+                self.expr(e, st)?;
+                self.thrown(st);
+                *st = None;
+            }
+            StmtKind::Break(l) => {
+                let flow = st.take();
+                let t = self.targets.iter_mut().rev().find(|t| match l {
+                    Some(l) => t.label.as_deref() == Some(l.as_str()),
+                    None => t.unlabeled,
+                });
+                if let Some(t) = t {
+                    t.breaks = join(t.breaks.take(), flow);
+                }
+            }
+            StmtKind::Continue(l) => {
+                let flow = st.take();
+                let t = self.targets.iter_mut().rev().find(|t| {
+                    t.is_loop
+                        && match l {
+                            Some(l) => t.label.as_deref() == Some(l.as_str()),
+                            None => true,
+                        }
+                });
+                if let Some(t) = t {
+                    t.continues = join(t.continues.take(), flow);
+                }
+            }
+            StmtKind::Block(b) => {
+                let entry = st.clone();
+                let (end, breaks, _) = self.target(label, false, false, |di| {
+                    let mut s = entry;
+                    di.block(b, &mut s)?;
+                    Ok(s)
+                })?;
+                *st = join(end, breaks);
+            }
+            // Checked where it is written, which is stricter than Swift.
+            StmtKind::Defer(b) => self.block(b, &mut st.clone())?,
+            StmtKind::DoCatch { body, catches, .. } => {
+                let entry = st.clone();
+                let catch_all = catches.iter().any(|c| c.ty.is_none() && c.pattern.is_none() && c.guard.is_none());
+                let (end, breaks, _) = self.target(label, false, false, |di| {
+                    di.throws.push(None);
+                    let mut end = entry;
+                    let r = di.block(body, &mut end);
+                    let caught = di.throws.pop().unwrap();
+                    r?;
+                    if !catch_all {
+                        di.thrown(&caught);
+                    }
+                    for c in catches {
+                        let mut s = caught.clone();
+                        if let Some(g) = &c.guard {
+                            di.expr(g, &mut s)?;
+                        }
+                        di.block(&c.body, &mut s)?;
+                        end = join(end, s);
+                    }
+                    Ok(end)
+                })?;
+                *st = join(end, breaks);
+            }
+            StmtKind::LocalFunc(f) => body(&f.body, &self.frozen)?,
+            StmtKind::Labeled { label, body } => self.stmt(body, st, Some(label))?,
+        }
+        Ok(())
+    }
+
+    /// An error may be thrown in state `st`.
+    fn thrown(&mut self, st: &Flow) {
+        if let Some(t) = self.throws.last_mut() {
+            *t = join(t.take(), st.clone());
+        }
+    }
+
+    fn conds(&mut self, conds: &[Cond], st: &mut Flow) -> Result<()> {
+        for c in conds {
+            match c {
+                Cond::Expr(e) | Cond::Let { value: e, .. } => self.expr(e, st)?,
+                Cond::Case { pattern, value } => {
+                    self.expr(value, st)?;
+                    self.pattern(pattern, st)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn pattern(&mut self, p: &Pattern, st: &mut Flow) -> Result<()> {
+        match &p.kind {
+            PatternKind::Expr(e) => self.expr(e, st),
+            PatternKind::Range { lo, hi, .. } => {
+                self.expr(lo, st)?;
+                self.expr(hi, st)
+            }
+            PatternKind::EnumCase { subpatterns, .. } => subpatterns.iter().try_for_each(|(_, p)| self.pattern(p, st)),
+            PatternKind::OptionalSome(p) => self.pattern(p, st),
+            PatternKind::Tuple(ps) => ps.iter().try_for_each(|p| self.pattern(p, st)),
+            PatternKind::Wildcard | PatternKind::Bind { .. } | PatternKind::OptionalNone => Ok(()),
+        }
+    }
+
+    fn uninit(&self, n: &str, span: Span, st: &Flow, verb: &str) -> Result<()> {
+        if let (Some(&m), Some(s)) = (self.tracked.get(n), st)
+            && !s.def.contains(n)
+        {
+            return Err(Diagnostic::error(
+                span,
+                format!("{} '{}' {verb} before being initialized", what(m), source_name(n)),
+            ));
+        }
+        Ok(())
+    }
+
+    fn expr(&mut self, e: &Expr, st: &mut Flow) -> Result<()> {
+        if st.is_none() {
+            return Ok(());
+        }
+        match &e.kind {
+            ExprKind::Name(n) => self.uninit(n, e.span, st, "used"),
+            ExprKind::InOut(x) => match &x.kind {
+                ExprKind::Name(n) => self.uninit(n, x.span, st, "passed by reference"),
+                _ => self.expr(x, st),
+            },
+            ExprKind::Try(_, x) => {
+                self.expr(x, st)?;
+                self.thrown(st);
+                Ok(())
+            }
+            ExprKind::Closure(c) => {
+                for cap in &c.captures {
+                    self.uninit(&cap.name, e.span, st, "captured by a closure")?;
+                }
+                let mut frozen = self.frozen.clone();
+                frozen.extend(self.tracked.iter().filter(|(_, m)| !**m).map(|(n, _)| n.clone()));
+                body(&c.body, &frozen)
+            }
+            _ => children(e).into_iter().try_for_each(|c| self.expr(c, st)),
+        }
+    }
+}
+
+/// The direct subexpressions of `e`.
+fn children(e: &Expr) -> Vec<&Expr> {
+    match &e.kind {
+        ExprKind::Int(_)
+        | ExprKind::Float(_)
+        | ExprKind::Bool(_)
+        | ExprKind::Name(_)
+        | ExprKind::ImplicitMember(..)
+        | ExprKind::EnumLit(..)
+        | ExprKind::SelfRef
+        | ExprKind::Nil
+        | ExprKind::FuncRef(_)
+        | ExprKind::TypeExpr(_)
+        | ExprKind::Closure(_) => vec![],
+        ExprKind::Str(parts) => parts
+            .iter()
+            .filter_map(|p| match p {
+                InterpPart::Expr(x) => Some(x),
+                _ => None,
+            })
+            .collect(),
+        ExprKind::Unary(_, a)
+        | ExprKind::Member(a, _, _)
+        | ExprKind::Consume(a)
+        | ExprKind::Try(_, a)
+        | ExprKind::Await(a)
+        | ExprKind::RawValue(a)
+        | ExprKind::ForceUnwrap(a)
+        | ExprKind::BindOptional(a)
+        | ExprKind::OptionalEval(a)
+        | ExprKind::TupleField(a, _)
+        | ExprKind::InjectOptional(a)
+        | ExprKind::Paren(a)
+        | ExprKind::Upcast(a)
+        | ExprKind::Erase(a)
+        | ExprKind::InOut(a) => vec![a],
+        ExprKind::Cast { value, .. } => vec![value],
+        ExprKind::Binary(_, a, b) | ExprKind::Coalesce(a, b) | ExprKind::Subscript(a, b) => vec![a, b],
+        ExprKind::Ternary(a, b, c) | ExprKind::DictDefault(a, b, c) => vec![a, b, c],
+        ExprKind::Tuple(es) => es.iter().map(|(_, x)| x).collect(),
+        ExprKind::ArrayLit(es) => es.iter().collect(),
+        ExprKind::DictLit(es) => es.iter().flat_map(|(k, v)| [k, v]).collect(),
+        ExprKind::Call { callee, args, .. } => {
+            let mut v: Vec<&Expr> = match callee {
+                Callee::Method(r, _, _) => vec![r],
+                Callee::Value(f) => vec![f],
+                _ => vec![],
+            };
+            v.extend(args.iter().map(|a| &a.value));
+            v
+        }
+    }
+}
