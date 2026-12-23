@@ -1,8 +1,8 @@
 // The tinyswift lexer, ported from src/lexer.rs to tinyswift itself: the
-// first step of the self-hosting study (see README.md here). It reads a
-// Swift file and prints one line per token; `tests/selfhost.rs` checks
-// the output against the Rust lexer's on every test program.
-import Foundation
+// first step of the self-hosting study (see README.md here).
+// `lexdump/main.swift` prints one line per token of a file;
+// `tests/selfhost.rs` checks the output against the Rust lexer's on every
+// test program.
 
 enum Tok {
     case ident(String)
@@ -29,20 +29,23 @@ struct LexError: Error {
     let at: Int
 }
 
-let keywords: [String] = [
-    "func", "let", "var", "if", "else", "while", "for", "in", "return", "break", "continue", "true", "false", "_",
-    "struct", "self", "mutating", "guard", "repeat", "init", "enum", "case", "switch", "default", "where", "nil",
-]
+// Token tables (globals outside main.swift are not supported yet).
+enum Syntax {
+    static let keywords: [String] = [
+        "func", "let", "var", "if", "else", "while", "for", "in", "return", "break", "continue", "true", "false", "_",
+        "struct", "self", "mutating", "guard", "repeat", "init", "enum", "case", "switch", "default", "where", "nil",
+    ]
 
-// Bitwise, shift and wrapping operators, longest first; they may be
-// followed by '=' (compound assignment).
-let assignableOps: [String] = ["&<<", "&>>", "<<", ">>", "&+", "&-", "&*", "&", "|", "^"]
+    // Bitwise, shift and wrapping operators, longest first; they may be
+    // followed by '=' (compound assignment).
+    static let assignableOps: [String] = ["&<<", "&>>", "<<", ">>", "&+", "&-", "&*", "&", "|", "^"]
 
-// The other punctuation, longest first.
-let puncts: [String] = [
-    "...", "..<", "->", "+=", "-=", "*=", "/=", "%=", "==", "!=", "<=", ">=", "&&", "??", "||", "&", "?", ".", "(",
-    ")", "{", "}", "[", "]", ",", ":", ";", "=", "+", "-", "*", "/", "%", "<", ">", "!",
-]
+    // The other punctuation, longest first.
+    static let puncts: [String] = [
+        "...", "..<", "->", "+=", "-=", "*=", "/=", "%=", "==", "!=", "<=", ">=", "&&", "??", "||", "&", "?", ".", "(",
+        ")", "{", "}", "[", "]", ",", ":", ";", "=", "+", "-", "*", "/", "%", "<", ">", "!",
+    ]
+}
 
 func isDigit(_ c: Character) -> Bool {
     return c >= "0" && c <= "9"
@@ -173,7 +176,7 @@ struct Lexer {
                 pos += 1
             }
             let word = text(start, pos)
-            return keywords.contains(word) ? .punct(word) : .ident(word)
+            return Syntax.keywords.contains(word) ? .punct(word) : .ident(word)
         }
         // `$0`, `@escaping` and `#expect`.
         let next = peek(1)
@@ -213,7 +216,7 @@ struct Lexer {
             }
         }
         if !startsWith("&&") && !startsWith("||") {
-            for op in assignableOps {
+            for op in Syntax.assignableOps {
                 if startsWith(op) {
                     pos += op.count
                     if peek(0) == "=" {
@@ -224,7 +227,7 @@ struct Lexer {
                 }
             }
         }
-        for p in puncts {
+        for p in Syntax.puncts {
             if startsWith(p) {
                 pos += p.count
                 return .punct(p)
@@ -420,19 +423,4 @@ func escaped(_ s: String) -> String {
         }
     }
     return out
-}
-
-let args = CommandLine.arguments
-if args.count != 2 {
-    print("usage: lexer <file.swift>")
-} else if let source = try? String(contentsOfFile: args[1], encoding: .utf8) {
-    let chars = Array(source)
-    var lexer = Lexer(src: chars, end: chars.count, pos: 0, inner: false)
-    do {
-        dump(try lexer.run(), "")
-    } catch let e as LexError {
-        print("error at \(e.at): \(e.message)")
-    }
-} else {
-    print("cannot read \(args[1])")
 }

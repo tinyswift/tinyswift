@@ -487,6 +487,28 @@ impl<'a> Printer<'a> {
     }
 }
 
+/// Whether two tokens are the same, ignoring the source positions of
+/// interpolated expressions (which move when indentation changes).
+fn same_tok(a: &Tok, b: &Tok) -> bool {
+    use lexer::StrPart;
+    match (a, b) {
+        (Tok::Str(x), Tok::Str(y)) => {
+            x.len() == y.len()
+                && x.iter().zip(y).all(|p| match p {
+                    (StrPart::Lit(s), StrPart::Lit(t)) => s == t,
+                    (StrPart::Interp(s), StrPart::Interp(t)) => {
+                        s.len() == t.len()
+                            && s.iter()
+                                .zip(t)
+                                .all(|(i, j)| same_tok(&i.tok, &j.tok) && i.newline_before == j.newline_before)
+                    }
+                    _ => false,
+                })
+        }
+        _ => a == b,
+    }
+}
+
 /// Checks that `out` holds the same tokens, line breaks, comments and
 /// meaningful spacing as `src`.
 fn verify(src: &str, toks: &[Token], out: &str) -> Result<()> {
@@ -499,7 +521,7 @@ fn verify(src: &str, toks: &[Token], out: &str) -> Result<()> {
         return Err(fail("token count"));
     }
     for (k, (a, b)) in toks.iter().zip(&new).enumerate() {
-        if a.tok != b.tok || a.newline_before != b.newline_before {
+        if !same_tok(&a.tok, &b.tok) || a.newline_before != b.newline_before {
             return Err(fail("tokens"));
         }
         let prev = k.checked_sub(1).map(|p| &toks[p].tok);
@@ -533,6 +555,14 @@ fn verify(src: &str, toks: &[Token], out: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::format;
+
+    #[test]
+    fn reindented_interpolation() {
+        check(
+            "enum E {\nstatic func f() {\nprint(\"\\(1)\")\n}\n}\n",
+            "enum E {\n    static func f() {\n        print(\"\\(1)\")\n    }\n}\n",
+        );
+    }
 
     fn check(input: &str, expected: &str) {
         let got = format(input).unwrap();
