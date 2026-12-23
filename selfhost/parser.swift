@@ -74,6 +74,14 @@ indirect enum Stmt {
 }
 
 struct FuncDecl {
+    // "normal", "static", "init", "getter", "staticGetter", "setter" or
+    // "deinit".
+    var kind = "normal"
+    var isMutating = false
+    var isOverride = false
+    var consuming = false
+    // The C symbol of an `@_extern(c)` function.
+    var externC: String? = nil
     let name: String
     let generics: [GenericParam]
     let params: [FuncParam]
@@ -110,6 +118,189 @@ enum Item {
     case function(FuncDecl)
     case typeAlias(String, TypeRef)
     case statement(Stmt)
+    case typeDecl(TypeDecl)
+    case enumDecl(EnumDecl)
+    case protocolDecl(ProtocolDecl)
+    case extensionDecl(TypeDecl)
+}
+
+// A struct, class, actor or extension.
+struct TypeDecl {
+    // "struct", "class", "actor" or "extension".
+    let kind: String
+    let name: String
+    let generics: [GenericParam]
+    let superclass: String?
+    let conforms: [String]
+    let noncopyable: Bool
+    let body: TypeBody
+}
+
+struct TypeBody {
+    var fields: [Field] = []
+    var statics: [StaticDecl] = []
+    var methods: [FuncDecl] = []
+    var cases: [EnumCase] = []
+}
+
+struct Field {
+    let mutable: Bool
+    let ownership: String
+    let name: String
+    let type: TypeRef?
+    let defaultValue: Expr?
+}
+
+struct StaticDecl {
+    let mutable: Bool
+    let name: String
+    let type: TypeRef?
+    let value: Expr
+}
+
+struct EnumCase {
+    let name: String
+    let labels: [String]
+    let payload: [TypeRef]
+    let raw: Expr?
+    var indirect: Bool
+}
+
+struct EnumDecl {
+    let name: String
+    let generics: [GenericParam]
+    let rawType: TypeRef?
+    let conforms: [String]
+    let body: TypeBody
+}
+
+struct PropReq {
+    let name: String
+    let type: TypeRef
+    let settable: Bool
+    let isStatic: Bool
+}
+
+struct AssocType {
+    let name: String
+    let constraints: [String]
+}
+
+struct ProtocolDecl {
+    let name: String
+    let parents: [String]
+    let funcs: [FuncDecl]
+    let props: [PropReq]
+    let assoc: [AssocType]
+}
+
+struct TestDecl {
+    let name: String
+    let display: String?
+    let throwing: Bool
+}
+
+// A whole file.
+struct File {
+    let items: [Item]
+    let imports: [String]
+    let tests: [TestDecl]
+}
+
+// Access control (`public`, `private(set)`, ...) changes nothing in one
+// module, so the modifiers are dropped before parsing, as in the Rust
+// parser: a modifier followed on its line by a declaration keyword (or
+// another modifier, or `(set)`).
+func dropAccessModifiers(_ tokens: [Token]) -> [Token] {
+    let modifiers = ["public", "private", "fileprivate", "internal", "open", "package"]
+    let declWords = [
+        "class", "protocol", "extension", "typealias", "static", "final", "override", "subscript", "convenience",
+        "required", "deinit", "weak", "unowned", "nonmutating", "indirect",
+    ]
+    var out: [Token] = []
+    var newline = false
+    var i = 0
+    while i < tokens.count {
+        let t = tokens[i]
+        var modifier = ""
+        switch t.tok {
+        case .ident(let n):
+            modifier = n
+        default:
+            break
+        }
+        if modifiers.contains(modifier) {
+            // `private(set)`
+            var next = i + 1
+            if i + 3 < tokens.count && isPunctToken(tokens[i + 1], "(") && isIdentToken(tokens[i + 2], "set")
+                && isPunctToken(tokens[i + 3], ")")
+            {
+                next = i + 4
+            }
+            var broken = false
+            for k in i + 1..<next where tokens[k].newlineBefore {
+                broken = true
+            }
+            if !broken && next < tokens.count && !tokens[next].newlineBefore {
+                var starts = false
+                switch tokens[next].tok {
+                case .punct(let p):
+                    starts = ["func", "var", "let", "struct", "enum", "init", "mutating"].contains(p)
+                case .ident(let n):
+                    starts = declWords.contains(n) || modifiers.contains(n)
+                default:
+                    break
+                }
+                if starts {
+                    newline = newline || t.newlineBefore
+                    i = next
+                    continue
+                }
+            }
+        }
+        out.append(Token(tok: t.tok, newlineBefore: t.newlineBefore || newline, spaceBefore: t.spaceBefore))
+        newline = false
+        i += 1
+    }
+    return out
+}
+
+// The memberwise initializer of a noncopyable struct without one.
+func memberwiseInit(_ fields: [Field]) -> FuncDecl {
+    var params: [FuncParam] = []
+    var stmts: [Stmt] = []
+    for f in fields where f.name != "$discarded" && !(f.defaultValue != nil && !f.mutable) {
+        guard let ty = f.type else {
+            continue
+        }
+        params.append(
+            FuncParam(label: f.name, name: f.name, type: ty, defaultValue: f.defaultValue, isInout: false, convention: ""))
+        stmts.append(.assign(.member(.selfRef, f.name), "=", .name(f.name)))
+    }
+    var f = FuncDecl(
+        name: "init", generics: [], params: params, isAsync: false, throwing: false, throwsType: nil, ret: nil,
+        body: stmts)
+    f.kind = "init"
+    f.isMutating = true
+    return f
+}
+
+func isPunctToken(_ t: Token, _ p: String) -> Bool {
+    switch t.tok {
+    case .punct(let q):
+        return q == p
+    default:
+        return false
+    }
+}
+
+func isIdentToken(_ t: Token, _ n: String) -> Bool {
+    switch t.tok {
+    case .ident(let q):
+        return q == n
+    default:
+        return false
+    }
 }
 
 enum Cond {
@@ -237,6 +428,16 @@ struct Parser {
     // Inside conditions and `switch`/`for` heads, `{` starts the body,
     // not a trailing closure.
     var noTrailing = false
+    var pendingExtern = false
+    var sawDiscard = false
+    // The type whose body is being parsed, and whether it is generic.
+    var aliasOwner = ""
+    var aliasOwnerGeneric = false
+    var nestPrefix = ""
+    // Nested types and type aliases, hoisted to the top level.
+    var nested: [Item] = []
+    var imports: [String] = []
+    var tests: [TestDecl] = []
 
     func peek(_ n: Int) -> Tok {
         let i = pos + n
@@ -609,7 +810,7 @@ struct Parser {
                 case .lit(let s):
                     pieces.append(.lit(s))
                 case .interp(let inner):
-                    var sub = Parser(toks: inner, pos: 0, noTrailing: false)
+                    var sub = Parser(toks: inner, pos: 0)
                     if sub.atEnd() {
                         throw ParseError(message: "expected expression in interpolation")
                     }
@@ -893,32 +1094,658 @@ struct Parser {
     }
 
     // A file's declarations and statements, up to the end of the input.
-    mutating func items() throws -> [Item] {
+    mutating func file() throws -> File {
         var out: [Item] = []
         while !atEnd() {
+            out += nested
+            nested = []
             if eat(";") {
                 continue
             }
-            if isPunct("func") {
+            if try importDecl() {
+                continue
+            }
+            if isIdent("@_extern") {
+                _ = bump()
+                try expect("(")
+                if try identName() != "c" {
+                    throw ParseError(message: "unsupported '@_extern' convention")
+                }
+                var cname = ""
+                if eat(",") {
+                    switch bump() {
+                    case .str(let parts) where parts.count == 1:
+                        switch parts[0] {
+                        case .lit(let n) where !n.isEmpty:
+                            cname = n
+                        default:
+                            throw ParseError(message: "expected a string literal naming the C symbol")
+                        }
+                    default:
+                        throw ParseError(message: "expected a string literal naming the C symbol")
+                    }
+                }
+                try expect(")")
+                if !isPunct("func") {
+                    throw ParseError(message: "'@_extern(c)' must be followed by a top-level 'func'")
+                }
+                pendingExtern = true
+                var f = try funcDecl()
+                f.externC = cname.isEmpty ? f.name : cname
+                out.append(.function(f))
+                try endOfStmt()
+            } else if isIdent("@Test") {
+                _ = bump()
+                var display: String? = nil
+                if eat("(") {
+                    switch bump() {
+                    case .str(let parts) where parts.count <= 1:
+                        display = ""
+                        for p in parts {
+                            switch p {
+                            case .lit(let s):
+                                display = s
+                            case .interp:
+                                throw ParseError(message: "expected a string literal naming the test")
+                            }
+                        }
+                    default:
+                        throw ParseError(message: "expected a string literal naming the test")
+                    }
+                    try expect(")")
+                }
+                if !isPunct("func") {
+                    throw ParseError(message: "'@Test' must be followed by a top-level 'func'")
+                }
+                let f = try funcDecl()
+                if !f.params.isEmpty || !f.generics.isEmpty {
+                    throw ParseError(message: "a test function cannot take parameters")
+                }
+                tests.append(TestDecl(name: f.name, display: display, throwing: f.throwing))
+                out.append(.function(f))
+                try endOfStmt()
+            } else if isPunct("func") {
                 out.append(.function(try funcDecl()))
                 try endOfStmt()
+            } else if isPunct("mutating") {
+                throw ParseError(message: "'mutating' is only valid on methods")
             } else if isIdent("typealias") {
                 _ = bump()
                 let name = try identName()
                 try expect("=")
                 out.append(.typeAlias(name, try typeRef()))
                 try endOfStmt()
-            } else if isIdent("import") || isIdent("@testable") || identAt(0).hasPrefix("@")
-                || isIdent("protocol") || isIdent("extension") || isPunct("enum") || isIdent("indirect")
-                || isPunct("struct") || isIdent("class") || isIdent("actor") || isIdent("final")
-                || isPunct("mutating")
+            } else if isIdent("protocol") {
+                out.append(.protocolDecl(try protocolDecl()))
+                try endOfStmt()
+            } else if isIdent("extension") {
+                out.append(.extensionDecl(try extensionDecl()))
+                try endOfStmt()
+            } else if atEnum() {
+                out.append(.enumDecl(try enumDecl()))
+                try endOfStmt()
+            } else if isPunct("struct") {
+                out.append(.typeDecl(try structDecl()))
+                try endOfStmt()
+            } else if isIdent("class") || (isIdent("actor") && !identAt(1).isEmpty)
+                || (isIdent("final") && identAt(1) == "class")
             {
-                throw ParseError(message: "unsupported: declarations")
+                out.append(.typeDecl(try classDecl()))
+                try endOfStmt()
             } else {
                 out.append(.statement(try stmt()))
             }
         }
+        out += nested
+        nested = []
+        return File(items: out, imports: imports, tests: tests)
+    }
+
+    // `import M`; only the modules tinyswift provides parse.
+    mutating func importDecl() throws -> Bool {
+        let testable = isIdent("@testable") && identAt(1) == "import"
+        if !testable && !isIdent("import") {
+            return false
+        }
+        if testable {
+            _ = bump()
+        }
+        _ = bump()
+        let name = try identName()
+        if name == "Foundation" || name == "_Volatile" {
+            imports.append(name)
+        } else if !testable && name != "Testing" {
+            throw ParseError(message: "no such module '\(name)'")
+        }
+        try endOfStmt()
+        return true
+    }
+
+    func atEnum() -> Bool {
+        return isPunct("enum") || (isIdent("indirect") && isPunctAt(1, "enum"))
+    }
+
+    mutating func nameList() throws -> [String] {
+        var out = [try identName()]
+        while eat(",") {
+            out.append(try identName())
+        }
         return out
+    }
+
+    mutating func enumDecl() throws -> EnumDecl {
+        let indirect = isIdent("indirect")
+        if indirect {
+            _ = bump()
+        }
+        try expect("enum")
+        let name = nestPrefix + (try identName())
+        let generics = try genericParams()
+        var rawType: TypeRef? = nil
+        var conforms: [String] = []
+        if eat(":") {
+            rawType = try typeRef()
+            while eat(",") {
+                conforms.append(try identName())
+            }
+        }
+        aliasOwner = name
+        aliasOwnerGeneric = !generics.isEmpty
+        var body = try typeBody("enum")
+        if indirect {
+            for i in 0..<body.cases.count {
+                body.cases[i].indirect = true
+            }
+        }
+        return EnumDecl(name: name, generics: generics, rawType: rawType, conforms: conforms, body: body)
+    }
+
+    mutating func structDecl() throws -> TypeDecl {
+        try expect("struct")
+        let name = nestPrefix + (try identName())
+        let generics = try genericParams()
+        var conforms: [String] = []
+        var noncopyable = false
+        if eat(":") {
+            while true {
+                if eat("~") {
+                    if try identName() != "Copyable" {
+                        throw ParseError(message: "only '~Copyable' is supported")
+                    }
+                    noncopyable = true
+                } else {
+                    conforms.append(try identName())
+                }
+                if !eat(",") {
+                    break
+                }
+            }
+        }
+        aliasOwner = name
+        aliasOwnerGeneric = !generics.isEmpty
+        sawDiscard = false
+        var body = try typeBody("struct")
+        var deinitIndex = -1
+        for i in 0..<body.methods.count where body.methods[i].kind == "deinit" {
+            deinitIndex = i
+        }
+        if deinitIndex >= 0 && !noncopyable {
+            throw ParseError(message: "deinitializer cannot be declared in a copyable struct")
+        }
+        for m in body.methods where m.consuming && !noncopyable {
+            throw ParseError(message: "'consuming' methods are only supported in noncopyable structs")
+        }
+        if sawDiscard {
+            sawDiscard = false
+            if deinitIndex < 0 {
+                throw ParseError(message: "'discard' requires a deinitializer")
+            }
+            // `discard self` sets a hidden flag that the deinitializer checks first.
+            body.fields.append(
+                Field(mutable: true, ownership: "", name: "$discarded", type: .name("Bool"), defaultValue: .bool(false)))
+            let old = body.methods[deinitIndex]
+            let check = Stmt.ifStmt([.expr(.unary("!", .member(.selfRef, "$discarded")))], old.body, nil)
+            var wrapped = FuncDecl(
+                name: old.name, generics: old.generics, params: old.params, isAsync: old.isAsync,
+                throwing: old.throwing, throwsType: old.throwsType, ret: old.ret, body: [check])
+            wrapped.kind = old.kind
+            body.methods[deinitIndex] = wrapped
+        }
+        if noncopyable {
+            if !conforms.isEmpty {
+                throw ParseError(message: "noncopyable structs cannot conform to protocols yet")
+            }
+            if !generics.isEmpty {
+                throw ParseError(message: "generic noncopyable structs are not supported yet")
+            }
+            if !body.methods.contains(where: { $0.kind == "init" }) {
+                body.methods.append(memberwiseInit(body.fields))
+            }
+        }
+        return TypeDecl(
+            kind: "struct", name: name, generics: generics, superclass: nil, conforms: conforms,
+            noncopyable: noncopyable, body: body)
+    }
+
+    mutating func classDecl() throws -> TypeDecl {
+        if isIdent("final") {
+            _ = bump()
+        }
+        let kind = identAt(0)
+        _ = bump()
+        let name = nestPrefix + (try identName())
+        let generics = try genericParams()
+        var conforms: [String] = []
+        if eat(":") {
+            conforms = try nameList()
+        }
+        var superclass: String? = nil
+        if !conforms.isEmpty {
+            superclass = conforms.removeFirst()
+        }
+        aliasOwner = name
+        aliasOwnerGeneric = !generics.isEmpty
+        let body = try typeBody("class")
+        return TypeDecl(
+            kind: kind, name: name, generics: generics, superclass: superclass, conforms: conforms,
+            noncopyable: false, body: body)
+    }
+
+    mutating func extensionDecl() throws -> TypeDecl {
+        _ = bump()
+        var target = try identName()
+        while isPunct(".") && !identAt(1).isEmpty {
+            _ = bump()
+            target += "." + (try identName())
+        }
+        if isPunct("<") {
+            throw ParseError(message: "extensions of a specialized generic type are not supported yet")
+        }
+        var conforms: [String] = []
+        if eat(":") {
+            conforms = try nameList()
+        }
+        if isPunct("where") {
+            throw ParseError(message: "constrained extensions are not supported yet")
+        }
+        aliasOwner = target
+        aliasOwnerGeneric = false
+        let body = try typeBody("extension")
+        return TypeDecl(
+            kind: "extension", name: target, generics: [], superclass: nil, conforms: conforms, noncopyable: false,
+            body: body)
+    }
+
+    mutating func protocolDecl() throws -> ProtocolDecl {
+        _ = bump()
+        let name = try identName()
+        var parents: [String] = []
+        if eat(":") {
+            parents = try nameList()
+        }
+        try expect("{")
+        var funcs: [FuncDecl] = []
+        var props: [PropReq] = []
+        var assoc: [AssocType] = []
+        while true {
+            if eat(";") {
+                continue
+            }
+            if eat("}") {
+                break
+            }
+            if isIdent("associatedtype") {
+                _ = bump()
+                let aname = try identName()
+                var constraints: [String] = []
+                if eat(":") {
+                    constraints = try protocolList()
+                }
+                if isPunct("=") {
+                    throw ParseError(message: "default associated types are not supported yet")
+                }
+                assoc.append(AssocType(name: aname, constraints: constraints))
+                continue
+            }
+            let isStatic = isIdent("static")
+            if isStatic {
+                _ = bump()
+            }
+            let isMutating = eat("mutating")
+            if eat("func") {
+                let fname = try identName()
+                if isPunct("<") {
+                    throw ParseError(message: "generic protocol requirements are not supported yet")
+                }
+                let params = try funcParams()
+                var ret: TypeRef? = nil
+                if eat("->") {
+                    ret = try typeRef()
+                }
+                if isPunct("{") {
+                    throw ParseError(message: "protocol methods must not have bodies")
+                }
+                var f = FuncDecl(
+                    name: fname, generics: [], params: params, isAsync: false, throwing: false, throwsType: nil,
+                    ret: ret, body: [])
+                f.isMutating = isMutating
+                f.kind = isStatic ? "static" : "normal"
+                funcs.append(f)
+            } else if isPunct("init") && !isStatic {
+                _ = bump()
+                let params = try funcParams()
+                var f = FuncDecl(
+                    name: "init", generics: [], params: params, isAsync: false, throwing: false, throwsType: nil,
+                    ret: nil, body: [])
+                f.isMutating = true
+                f.kind = "init"
+                funcs.append(f)
+            } else if eat("var") {
+                let pname = try identName()
+                try expect(":")
+                let ty = try typeRef()
+                try expect("{")
+                var settable = false
+                while !identAt(0).isEmpty {
+                    let w = identAt(0)
+                    if w == "set" {
+                        settable = true
+                    } else if w != "get" {
+                        throw ParseError(message: "expected 'get' or 'set' in property requirement")
+                    }
+                    _ = bump()
+                }
+                try expect("}")
+                props.append(PropReq(name: pname, type: ty, settable: settable, isStatic: isStatic))
+            } else {
+                throw ParseError(message: "expected a requirement in protocol body")
+            }
+            try endOfStmt()
+        }
+        return ProtocolDecl(name: name, parents: parents, funcs: funcs, props: props, assoc: assoc)
+    }
+
+    // The `{ members }` of a struct, class, enum or extension.
+    mutating func typeBody(_ kind: String) throws -> TypeBody {
+        try expect("{")
+        var body = TypeBody()
+        var overriding = -1
+        var indirectCase = false
+        while true {
+            // Mark what the previous member (if it had `override`) declared.
+            if overriding >= 0 {
+                for i in overriding..<body.methods.count {
+                    body.methods[i].isOverride = true
+                }
+                overriding = -1
+            }
+            var isOverride = false
+            while kind == "class" && (isIdent("final") || isIdent("override")) {
+                isOverride = isOverride || isIdent("override")
+                _ = bump()
+            }
+            if isOverride {
+                overriding = body.methods.count
+            }
+            if isIdent("typealias") {
+                _ = bump()
+                let name = try identName()
+                try expect("=")
+                let ty = try typeRef()
+                if aliasOwner.isEmpty || aliasOwnerGeneric {
+                    throw ParseError(message: "type aliases inside generic types are not supported yet")
+                }
+                nested.append(.typeAlias(aliasOwner + "." + name, ty))
+                continue
+            }
+            let nestedClass = (isIdent("class") || isIdent("actor")) && !identAt(1).isEmpty
+            if isPunct("struct") || atEnum() || nestedClass {
+                if aliasOwner.isEmpty || aliasOwnerGeneric {
+                    throw ParseError(message: "types nested in generic types are not supported yet")
+                }
+                let owner = aliasOwner
+                let prefix = nestPrefix
+                nestPrefix = owner + "."
+                let discard = sawDiscard
+                var item = Item.statement(.expr(.null))
+                if isPunct("struct") {
+                    item = .typeDecl(try structDecl())
+                } else if atEnum() {
+                    item = .enumDecl(try enumDecl())
+                } else {
+                    item = .typeDecl(try classDecl())
+                }
+                nestPrefix = prefix
+                aliasOwner = owner
+                aliasOwnerGeneric = false
+                sawDiscard = discard
+                nested.append(item)
+                try endOfStmt()
+                continue
+            }
+            let isStatic = isIdent("static")
+            if isStatic {
+                _ = bump()
+            }
+            var ownership = ""
+            if !isStatic && (isIdent("weak") || isIdent("unowned")) && (isPunctAt(1, "var") || isPunctAt(1, "let")) {
+                ownership = identAt(0)
+                _ = bump()
+                if kind != "class" {
+                    throw ParseError(message: "'\(ownership)' properties are only supported in classes for now")
+                }
+                if ownership == "weak" && isPunct("let") {
+                    throw ParseError(message: "'weak' must be a mutable variable")
+                }
+            }
+            if isIdent("deinit") && !isStatic {
+                _ = bump()
+                if kind != "class" && kind != "struct" {
+                    throw ParseError(message: "deinitializers may only be declared within a class")
+                }
+                var f = FuncDecl(
+                    name: "deinit", generics: [], params: [], isAsync: false, throwing: false, throwsType: nil,
+                    ret: nil, body: try block())
+                f.kind = "deinit"
+                body.methods.append(f)
+                try endOfStmt()
+            } else if isPunct("}") && !isStatic {
+                _ = bump()
+                return body
+            } else if isPunct(";") && !isStatic {
+                _ = bump()
+            } else if isIdent("indirect") && kind == "enum" && !isStatic && isPunctAt(1, "case") {
+                _ = bump()
+                indirectCase = true
+                continue
+            } else if isPunct("case") && kind == "enum" && !isStatic {
+                _ = bump()
+                let indirect = indirectCase
+                indirectCase = false
+                while true {
+                    let cname = try identName()
+                    var labels: [String] = []
+                    var payload: [TypeRef] = []
+                    if isPunct("(") && !token().newlineBefore {
+                        _ = bump()
+                        while !isPunct(")") {
+                            var label = ""
+                            if !identAt(0).isEmpty && isPunctAt(1, ":") {
+                                label = identAt(0)
+                                _ = bump()
+                                _ = bump()
+                            }
+                            labels.append(label)
+                            payload.append(try typeRef())
+                            if !eat(",") {
+                                break
+                            }
+                        }
+                        try expect(")")
+                    }
+                    var raw: Expr? = nil
+                    if eat("=") {
+                        raw = try unary()
+                    }
+                    body.cases.append(
+                        EnumCase(name: cname, labels: labels, payload: payload, raw: raw, indirect: indirect))
+                    if !eat(",") {
+                        break
+                    }
+                }
+                try endOfStmt()
+            } else if isPunct("let") || isPunct("var") {
+                let mutable = isPunct("var")
+                _ = bump()
+                let fname = try identName()
+                var ty: TypeRef? = nil
+                if eat(":") {
+                    ty = try typeRef()
+                }
+                if isPunct("{") {
+                    guard let t = ty else {
+                        throw ParseError(message: "computed property must have an explicit type")
+                    }
+                    if !mutable {
+                        throw ParseError(message: "'let' declarations cannot be computed properties")
+                    }
+                    try computed(&body, fname, t, isStatic)
+                    try endOfStmt()
+                    continue
+                }
+                var value: Expr? = nil
+                if eat("=") {
+                    value = try expr()
+                }
+                if ty == nil && value == nil {
+                    throw ParseError(message: "type annotation missing in pattern")
+                }
+                if isStatic {
+                    guard let v = value else {
+                        throw ParseError(message: "'static var' declaration requires an initializer expression")
+                    }
+                    body.statics.append(StaticDecl(mutable: mutable, name: fname, type: ty, value: v))
+                } else if kind == "enum" {
+                    throw ParseError(message: "enums must not contain stored properties")
+                } else {
+                    body.fields.append(
+                        Field(mutable: mutable, ownership: ownership, name: fname, type: ty, defaultValue: value))
+                }
+                try endOfStmt()
+            } else if isPunct("func") {
+                var f = try funcDecl()
+                if isStatic {
+                    f.kind = "static"
+                }
+                body.methods.append(f)
+                try endOfStmt()
+            } else if (isIdent("consuming") || isIdent("borrowing")) && !isStatic && isPunctAt(1, "func") {
+                let word = identAt(0)
+                _ = bump()
+                if kind != "struct" {
+                    throw ParseError(message: "'\(word)' methods are only supported in noncopyable structs")
+                }
+                var f = try funcDecl()
+                f.consuming = word == "consuming"
+                body.methods.append(f)
+                try endOfStmt()
+            } else if isPunct("mutating") && !isStatic {
+                _ = bump()
+                if kind == "class" {
+                    throw ParseError(message: "'mutating' is not valid on methods in classes")
+                }
+                if !isPunct("func") {
+                    throw ParseError(message: "expected 'func' after 'mutating'")
+                }
+                var f = try funcDecl()
+                f.isMutating = true
+                body.methods.append(f)
+                try endOfStmt()
+            } else if isPunct("init") && !isStatic {
+                _ = bump()
+                if isPunct("?") || isPunct("!") {
+                    throw ParseError(message: "failable initializers are not supported yet")
+                }
+                let params = try funcParams()
+                var throwing = false
+                var throwsType: TypeRef? = nil
+                if isIdent("throws") {
+                    _ = bump()
+                    throwing = true
+                    if isPunct("(") && !token().spaceBefore {
+                        _ = bump()
+                        throwsType = try typeRef()
+                        try expect(")")
+                    }
+                } else if isIdent("rethrows") {
+                    throw ParseError(message: "'rethrows' is not supported yet")
+                }
+                var f = FuncDecl(
+                    name: "init", generics: [], params: params, isAsync: false, throwing: throwing,
+                    throwsType: throwsType, ret: nil, body: try block())
+                f.kind = "init"
+                f.isMutating = kind != "class"
+                body.methods.append(f)
+                try endOfStmt()
+            } else if atEnd() {
+                throw ParseError(message: "expected '}' at end of \(kind)")
+            } else {
+                throw ParseError(message: "expected a declaration in \(kind)")
+            }
+        }
+    }
+
+    // `var name: T { get-body }` or `{ get { } set { } }`.
+    mutating func computed(_ body: inout TypeBody, _ name: String, _ ty: TypeRef, _ isStatic: Bool) throws {
+        let accessor = identAt(1) == "get" || identAt(1) == "set"
+        if accessor && (isPunctAt(2, "{") || isPunctAt(2, "(")) {
+            _ = bump()
+            var getter: [Stmt]? = nil
+            var setter: [Stmt]? = nil
+            var setterName = "newValue"
+            while !isPunct("}") {
+                let acc = try identName()
+                if acc == "get" {
+                    getter = try block()
+                } else if acc == "set" {
+                    if eat("(") {
+                        setterName = try identName()
+                        try expect(")")
+                    }
+                    setter = try block()
+                } else {
+                    throw ParseError(message: "expected 'get' or 'set' accessor")
+                }
+                _ = eat(";")
+            }
+            _ = bump()
+            guard let g = getter else {
+                throw ParseError(message: "computed property must have a getter")
+            }
+            body.methods.append(accessorDecl(name, ty, [], g, isStatic ? "staticGetter" : "getter"))
+            if let s = setter {
+                if isStatic {
+                    throw ParseError(message: "static computed properties with a setter are not supported yet")
+                }
+                let param = FuncParam(
+                    label: nil, name: setterName, type: ty, defaultValue: nil, isInout: false, convention: "")
+                var f = accessorDecl(name, nil, [param], s, "setter")
+                f.isMutating = true
+                body.methods.append(f)
+            }
+        } else {
+            body.methods.append(accessorDecl(name, ty, [], try block(), isStatic ? "staticGetter" : "getter"))
+        }
+    }
+
+    func accessorDecl(_ name: String, _ ret: TypeRef?, _ params: [FuncParam], _ body: [Stmt], _ kind: String)
+        -> FuncDecl
+    {
+        var f = FuncDecl(
+            name: name, generics: [], params: params, isAsync: false, throwing: false, throwsType: nil, ret: ret,
+            body: body)
+        f.kind = kind
+        return f
     }
 
     mutating func funcDecl() throws -> FuncDecl {
@@ -970,10 +1797,18 @@ struct Parser {
             ret = try typeRef()
         }
         try whereClause(&generics)
-        let body = try block()
+        var body: [Stmt] = []
+        if pendingExtern {
+            pendingExtern = false
+            if isPunct("{") {
+                throw ParseError(message: "an '@_extern(c)' function cannot have a body")
+            }
+        } else {
+            body = try block()
+        }
         return FuncDecl(
-            name: name, generics: generics, params: params, isAsync: isAsync, throwing: throwing, throwsType: throwsType, ret: ret,
-            body: body)
+            name: name, generics: generics, params: params, isAsync: isAsync, throwing: throwing,
+            throwsType: throwsType, ret: ret, body: body)
     }
 
     // `<T, U: P & Q>` after a declaration's name, if present.
@@ -1305,6 +2140,7 @@ struct Parser {
         if isIdent("discard") && isPunctAt(1, "self") {
             _ = bump()
             _ = bump()
+            sawDiscard = true
             return .assign(.member(.selfRef, "$discarded"), "=", .bool(true))
         }
         let label = identAt(0)
@@ -1887,15 +2723,136 @@ func funcSexpr(_ f: FuncDecl) -> String {
     return out + " \(optionalType(f.ret)) \(blockSexpr(f.body)))"
 }
 
+// A method: its kind and flags, then the function.
+func methodSexpr(_ f: FuncDecl) -> String {
+    var flags = ""
+    if f.isMutating {
+        flags += " mutating"
+    }
+    if f.isOverride {
+        flags += " override"
+    }
+    if f.consuming {
+        flags += " consuming"
+    }
+    return "(method \(f.kind)\(flags) \(funcSexpr(f)))"
+}
+
+func namesSexpr(_ label: String, _ names: [String]) -> String {
+    var out = "(" + label
+    for n in names {
+        out += " " + n
+    }
+    return out + ")"
+}
+
+func bodySexpr(_ b: TypeBody) -> String {
+    var out = "(fields"
+    for f in b.fields {
+        var value = "_"
+        if let v = f.defaultValue {
+            value = sexpr(v)
+        }
+        let own = f.ownership.isEmpty ? "" : " " + f.ownership
+        out += " (\(f.mutable ? "var" : "let") \(f.name)\(own) \(optionalType(f.type)) \(value))"
+    }
+    out += ") (statics"
+    for s in b.statics {
+        out += " (\(s.mutable ? "var" : "let") \(s.name) \(optionalType(s.type)) \(sexpr(s.value)))"
+    }
+    out += ") (cases"
+    for c in b.cases {
+        out += " (\(c.name)\(c.indirect ? " indirect" : "")"
+        for i in 0..<c.payload.count {
+            out += " (\(c.labels[i].isEmpty ? "_" : c.labels[i]) \(typeSexpr(c.payload[i])))"
+        }
+        out += optionalExpr(" = ", c.raw) + ")"
+    }
+    out += ") (methods"
+    for m in b.methods {
+        out += " " + methodSexpr(m)
+    }
+    return out + ")"
+}
+
+func genericsSexpr(_ generics: [GenericParam]) -> String {
+    var out = "(generics"
+    for g in generics {
+        out += " (\(g.name)"
+        for c in g.constraints {
+            out += " " + c
+        }
+        out += ")"
+    }
+    return out + ")"
+}
+
+func fileSexpr(_ f: File) -> String {
+    var out = "(file \(namesSexpr("imports", f.imports)) (tests"
+    for t in f.tests {
+        var display = "_"
+        if let d = t.display {
+            display = escaped(d)
+        }
+        out += " (\(t.name) \(display)\(t.throwing ? " throws" : ""))"
+    }
+    out += ")"
+    for item in f.items {
+        out += " " + itemSexpr(item)
+    }
+    return out + ")"
+}
+
 func itemSexpr(_ item: Item) -> String {
     switch item {
     case .function(let f):
+        if let c = f.externC {
+            return "(extern \(c) \(funcSexpr(f)))"
+        }
         return funcSexpr(f)
+    case .typeDecl(let d):
+        return typeDeclSexpr(d)
+    case .extensionDecl(let d):
+        return typeDeclSexpr(d)
+    case .enumDecl(let d):
+        return enumSexpr(d)
+    case .protocolDecl(let p):
+        return protocolSexpr(p)
     case .typeAlias(let name, let ty):
         return "(typealias \(name) \(typeSexpr(ty)))"
     case .statement(let s):
         return stmtSexpr(s)
     }
+}
+
+func typeDeclSexpr(_ d: TypeDecl) -> String {
+    var sup = "_"
+    if let s = d.superclass {
+        sup = s
+    }
+    return "(\(d.kind) \(d.name) \(genericsSexpr(d.generics)) \(sup) \(namesSexpr("conforms", d.conforms))"
+        + "\(d.noncopyable ? " noncopyable" : "") \(bodySexpr(d.body)))"
+}
+
+func enumSexpr(_ d: EnumDecl) -> String {
+    return "(enum \(d.name) \(genericsSexpr(d.generics)) \(optionalType(d.rawType)) "
+        + "\(namesSexpr("conforms", d.conforms)) \(bodySexpr(d.body)))"
+}
+
+func protocolSexpr(_ p: ProtocolDecl) -> String {
+    var out = "(protocol \(p.name) \(namesSexpr("parents", p.parents)) (assoc"
+    for a in p.assoc {
+        out += " " + namesSexpr(a.name, a.constraints)
+    }
+    out += ") (props"
+    for r in p.props {
+        out += " (\(r.name) \(typeSexpr(r.type))\(r.settable ? " set" : "")\(r.isStatic ? " static" : ""))"
+    }
+    out += ") (funcs"
+    for f in p.funcs {
+        out += " " + methodSexpr(f)
+    }
+    return out + "))"
 }
 
 func typeSexpr(_ t: TypeRef) -> String {

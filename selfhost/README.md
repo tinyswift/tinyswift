@@ -60,29 +60,35 @@ Already there and enough for a compiler: enums with payloads and
 dictionaries, closures, protocols, generics on types, files and command
 line arguments.
 
-## Step 2: the parser (expressions, statements and functions done)
+## Step 2: the parser (done)
 
-[`parser.swift`](parser.swift) ports `src/parser.rs` up to statements:
+[`parser.swift`](parser.swift) is `src/parser.rs` ported to tinyswift
+(about 2,900 lines with its S-expression printer; the Rust file is 2,800). It parses whole files:
 expressions (precedence climbing, unary and postfix operators, optional
-chains, labeled calls, trailing closures, subscripts and range
-subscripts, string interpolation, collection and tuple literals,
-`try`/`await`, `is`/`as` casts, closures), types, and every statement
-(declarations with tuple patterns, assignments, `if`/`guard` conditions,
-`switch` with patterns, the loops, `do`/`catch`, `defer`, labels), and
-function declarations (generic parameters, `where` clauses, `async`,
-typed `throws`, labels, `inout`, `borrowing`/`consuming`, defaults, operator
-names), top level and local. The AST
-is a pair of `indirect enum`s, `Expr` and `Stmt`, that contain each other.
-[`parsedump/main.swift`](parsedump/main.swift) prints each expression (or,
-with `--stmts`, each statement list) of its input as an S-expression.
+chains, labeled and trailing-closure calls, range subscripts, string
+interpolation, literals, `try`/`await`, casts, closures), types, every
+statement (`switch` patterns, loops, `do`/`catch`, `defer`, labels), and
+every declaration: functions (generics, `where` clauses, `async`, typed
+`throws`, `inout`, `borrowing`/`consuming`, defaults, operators),
+structs, classes, actors, enums (payloads, raw values, `indirect`),
+protocols, extensions, `@Test` and `@_extern(c)` functions, and imports. It
+also does the Rust parser's rewrites: access modifiers are dropped,
+nested types and type aliases are hoisted to the top level under
+qualified names, computed properties become getter and setter methods,
+`discard self` becomes a hidden flag, and a `for ... where` loop gets an
+`if` that skips. The AST is a set of `indirect enum`s and structs.
+[`parsedump/main.swift`](parsedump/main.swift) prints a file (`--items`),
+statement lists (`--stmts`) or expressions as S-expressions.
 
-`tests/selfhost.rs` checks the port against the Rust parser on the
-corpus in two ways. It parses every statement-level expression (about
-3,000) and every statement at the top of a function body or file (about
-2,400, whole `if`s and loops included) with both parsers, and requires
-the same tree, and every function and method (about 420) as a
-declaration (`--items` mode). Only a handful are skipped, mostly for
-`consume`, which the port leaves out.
+`tests/selfhost.rs` requires the same tree from both parsers on the
+corpus at four levels: every statement-level expression (about 3,000),
+every statement at the top of a function body or file (2,400), every
+function and method (420), and every whole file of the run tests, error
+tests, examples and the port itself (285 of 287; the two others use
+`consume`, which the port leaves out).
+
+Built with `--backend=llvm`, the port lexes, parses and prints all 287
+files concatenated (10,800 lines, 270 KB) in 110 ms; 150 ms built with C.
 
 The library files have no global variables, because tinyswift allows
 those only in `main.swift`; the token tables are static members of an
@@ -92,15 +98,14 @@ compared their source positions.
 
 ## Next steps
 
-1. Port type declarations (structs, classes, enums, protocols,
-   extensions), until the port parses whole files.
-2. Allow `for x in try f()`: the port has to bind the result first.
-3. Allow global variables outside `main.swift` (Swift initializes them
+1. Small gaps the port worked around: `for x in try f()`, `T??` types,
+   and `if case` (the port uses `switch` everywhere).
+2. Allow global variables outside `main.swift` (Swift initializes them
    lazily on first use).
-4. Port the type checker for a subset (the scalar core). This is where
+3. Port the type checker for a subset (the scalar core). This is where
    performance becomes a question: the Rust checker leans on hash maps
    and `Rc`-free borrowing, and tinyswift has reference counting.
-5. Bootstrap: build the tinyswift-in-tinyswift front end with the Rust
+4. Bootstrap: build the tinyswift-in-tinyswift front end with the Rust
    compiler, then have it check its own sources.
 
 The whole compiler is about 30,000 lines of Rust. A self-hosted front end
