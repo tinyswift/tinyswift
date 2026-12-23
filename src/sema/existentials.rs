@@ -179,7 +179,7 @@ impl Checker {
                 if let Some(s) = self.methods.get(&(c, member_key(FuncKind::Getter, &r.name), vec![])) {
                     return Some(Witness::Method(s.symbol.clone()));
                 }
-            } else if let Some(s) = self.methods.get(&(c, r.name.clone(), r.labels.clone())) {
+            } else if let Some(s) = self.method_with_params(&(c, r.name.clone(), r.labels.clone()), &r.params) {
                 return Some(Witness::Method(s.symbol.clone()));
             }
             cur = self.struct_info(c).superclass;

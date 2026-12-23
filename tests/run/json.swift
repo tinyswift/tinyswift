@@ -39,3 +39,6 @@ do {
 } catch {
     print("missing key")
 }
+struct Empty: Codable {}
+print(String(data: try JSONEncoder().encode(Empty()), encoding: .utf8)!)
+print(try JSONDecoder().decode(Empty.self, from: Data("{\"a\": [1]}".utf8)))

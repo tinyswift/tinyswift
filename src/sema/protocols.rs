@@ -361,7 +361,7 @@ impl Checker {
                     }
                     _ => format!("function '{}' with type '{}'", want.display(), func_type(&want)),
                 };
-                let Some(have) = self.methods.get(&key) else { return Err(fail(what)) };
+                let Some(have) = self.method_with_params(&key, &want.params) else { return Err(fail(what)) };
                 let mutating_ok = f.mutating || !have.owner.is_some_and(|o| o.1) || f.kind == FuncKind::Init;
                 if have.params != want.params || have.ret != want.ret || !mutating_ok {
                     return Err(fail(what));

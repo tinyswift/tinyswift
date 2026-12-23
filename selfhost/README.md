@@ -43,8 +43,9 @@ compiler writer):
    a copy behaves like Swift's `ArraySlice` (`Array(...)`, `String(...)`,
    `for`, `count`, `map`, ...; `tests/run/slices.swift`). Strings still need
    `String.Index`. The port builds substrings one character at a time.
-3. **Overloading by parameter type**: `send(_: UInt8)` and `send(_: Int)`
-   cannot both exist.
+3. ✅ **Overloading by parameter type**: `send(_: UInt8)` and `send(_: Int)`
+   can now both exist, as functions and as struct and enum methods
+   (`tests/run/overloads.swift`); not yet in classes.
 4. ✅ **`Int(_:radix:)`** (done) and **`Unicode.Scalar`** (still missing). The port cannot turn
    `\u{1F600}` into a character, so it keeps the escape as written (and
    the test skips files with such escapes).
