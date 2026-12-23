@@ -60,22 +60,25 @@ Already there and enough for a compiler: enums with payloads and
 dictionaries, closures, protocols, generics on types, files and command
 line arguments.
 
-## Step 2: the parser (expressions done)
+## Step 2: the parser (expressions and statements done)
 
-[`parser.swift`](parser.swift) ports the expression half of
-`src/parser.rs`: precedence climbing, unary and postfix operators,
-optional chains, calls with labels, subscripts and range subscripts,
-string interpolation, collection and tuple literals, `try`/`await`. The
-AST is an `indirect enum Expr`. [`parsedump/main.swift`](parsedump/main.swift)
-prints each expression of its input as an S-expression.
+[`parser.swift`](parser.swift) ports `src/parser.rs` up to statements:
+expressions (precedence climbing, unary and postfix operators, optional
+chains, labeled calls, trailing closures, subscripts and range
+subscripts, string interpolation, collection and tuple literals,
+`try`/`await`, `is`/`as` casts, closures), types, and every statement
+(declarations with tuple patterns, assignments, `if`/`guard` conditions,
+`switch` with patterns, the loops, `do`/`catch`, `defer`, labels). The AST
+is a pair of `indirect enum`s, `Expr` and `Stmt`, that contain each other.
+[`parsedump/main.swift`](parsedump/main.swift) prints each expression (or,
+with `--stmts`, each statement list) of its input as an S-expression.
 
-`tests/selfhost.rs` collects every statement-level expression of the
-corpus (initializers, assigned values, conditions, returned values and
-expression statements), parses each with the Rust parser and with the
-port, and requires the same tree: about 2,600 expressions agree. The
-port gives up ("skip") on the about 110 that use syntax it has not
-ported yet: closures, `is`/`as` casts, `consume`, and generic or array
-types used as values (`Stack<Int>()`, `[Int](repeating:count:)`).
+`tests/selfhost.rs` checks the port against the Rust parser on the
+corpus in two ways. It parses every statement-level expression (about
+3,000) and every statement at the top of a function body or file (about
+2,400, whole `if`s and loops included) with both parsers, and requires
+the same tree. Only a handful are skipped: those that contain local
+functions or `consume`, which the port leaves out.
 
 The library files have no global variables, because tinyswift allows
 those only in `main.swift`; the token tables are static members of an
@@ -85,8 +88,8 @@ compared their source positions.
 
 ## Next steps
 
-1. Port closures, casts and type expressions, then statements and
-   declarations, until the port parses whole files.
+1. Port declarations (functions, structs, classes, enums, protocols,
+   extensions), until the port parses whole files.
 2. Allow global variables outside `main.swift` (Swift initializes them
    lazily on first use).
 3. Port the type checker for a subset (the scalar core). This is where

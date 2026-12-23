@@ -1,10 +1,11 @@
-// Parses expressions and prints each as an S-expression (see
-// ../parser.swift). The input file holds the expressions separated by
-// lines of "@@@@"; the output has one line per expression: its
-// S-expression, "skip" for syntax that is not ported yet, or "error: ...".
+// Parses expressions (or with `--stmts`, statement lists) and prints
+// each as an S-expression (see ../parser.swift). The input file holds
+// them separated by lines of "@@@@"; the output has one line for each:
+// its S-expression, "skip" for syntax that is not ported yet, or
+// "error: ...".
 import Foundation
 
-func parseOne(_ text: String) -> String {
+func parseOne(_ text: String, _ stmts: Bool) -> String {
     let chars = Array(text)
     var lexer = Lexer(src: chars, end: chars.count, pos: 0, inner: false)
     var tokens: [Token] = []
@@ -15,8 +16,11 @@ func parseOne(_ text: String) -> String {
     } catch {
         return "error"
     }
-    var parser = Parser(toks: tokens, pos: 0)
+    var parser = Parser(toks: tokens, pos: 0, noTrailing: false)
     do {
+        if stmts {
+            return blockSexpr(try parser.statements())
+        }
         let e = try parser.expr()
         if parser.atEnd() {
             return sexpr(e)
@@ -30,14 +34,15 @@ func parseOne(_ text: String) -> String {
 }
 
 let args = CommandLine.arguments
-if args.count != 2 {
-    print("usage: parsedump <expressions>")
-} else if let source = try? String(contentsOfFile: args[1], encoding: .utf8) {
+let stmts = args.count == 3 && args[1] == "--stmts"
+if args.count != 2 && !stmts {
+    print("usage: parsedump [--stmts] <file>")
+} else if let source = try? String(contentsOfFile: args[args.count - 1], encoding: .utf8) {
     var current = ""
     var first = true
     for line in source.split(separator: "\n") {
         if line == "@@@@" {
-            print(parseOne(current))
+            print(parseOne(current, stmts))
             current = ""
             first = true
         } else {
@@ -46,5 +51,5 @@ if args.count != 2 {
         }
     }
 } else {
-    print("cannot read \(args[1])")
+    print("cannot read \(args[args.count - 1])")
 }
