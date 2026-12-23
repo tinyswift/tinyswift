@@ -97,11 +97,31 @@ of an enum, written before globals worked there. The port also found a formatter
 refused to reindent a file whose string interpolations moved, since it
 compared their source positions.
 
+## Step 3: the type checker (started)
+
+[`checker.swift`](checker.swift) ports the type checker for the scalar
+core: `Int`, `Double`, `Bool` and `String` values, optionals and arrays
+of them, global functions, `let`/`var`, assignment, `if`/`guard`/`while`/
+`repeat`/`for` with bindings, and the operators, literals, interpolation,
+`print`, `??` and `!` on those. It follows `src/sema.rs` pass by pass:
+function signatures, then top-level statements, then function bodies. It
+gives the same verdict: "ok", or the first error with the same message.
+On anything else it gives up and reports what it lacks ("skip: ..."), and
+[`checkdump/main.swift`](checkdump/main.swift) prints the verdict for each
+file.
+
+`tests/selfhost.rs` (`ported_checker_agrees`) requires the compiler's
+verdict on every corpus file the port covers. That is 28 files today,
+10 of them error tests. Most of the rest declare structs or enums, which
+come next. Diagnostics carry no positions yet, because the ported parser
+does not record source spans.
+
 ## Next steps
 
-1. Port the type checker for a subset (the scalar core). This is where
-   performance becomes a question: the Rust checker leans on hash maps
-   and `Rc`-free borrowing, and tinyswift has reference counting.
+1. Grow the checker port: structs (fields, methods, memberwise
+   initializers), enums and `switch`, then classes and protocols. Record
+   source spans in the ported parser so that diagnostics can be compared
+   with their positions.
 2. Bootstrap: build the tinyswift-in-tinyswift front end with the Rust
    compiler, then have it check its own sources.
 

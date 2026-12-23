@@ -74,7 +74,15 @@ fn build(dir: &Path, name: &str, files: &[&str]) -> PathBuf {
 fn corpus() -> Vec<PathBuf> {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
     let mut files = Vec::new();
-    for d in ["tests/run", "tests/errors", "examples", "selfhost", "selfhost/lexdump", "selfhost/parsedump"] {
+    for d in [
+        "tests/run",
+        "tests/errors",
+        "examples",
+        "selfhost",
+        "selfhost/lexdump",
+        "selfhost/parsedump",
+        "selfhost/checkdump",
+    ] {
         swift_files(&root.join(d), &mut files);
     }
     files.sort();
@@ -756,6 +764,44 @@ fn ported_parser_agrees_on_files() {
     let got = run_port("files", Some("--items"), &texts);
     let compared = compare(&want, &got);
     assert!(compared > 250, "only {compared} files compared");
+}
+
+/// The ported checker's verdict ("ok" or the first error's message) is
+/// the compiler's on every file of the corpus it covers.
+#[test]
+fn ported_checker_agrees() {
+    let mut texts = Vec::new();
+    let mut want = Vec::new();
+    for f in corpus() {
+        let src = std::fs::read_to_string(&f).unwrap();
+        if src.lines().any(|l| l == "@@@@") {
+            continue;
+        }
+        let verdict = match tinyswift::check(&src) {
+            Ok(_) => "ok".to_string(),
+            Err(d) => format!("error: {}", d.message),
+        };
+        texts.push(src);
+        want.push(verdict);
+    }
+    let dir = work_dir("checker");
+    let exe = build(&dir, "checker", &["lexer.swift", "parser.swift", "checker.swift", "checkdump/main.swift"]);
+    let input = dir.join("files.txt");
+    std::fs::write(&input, texts.iter().map(|t| format!("{t}\n@@@@\n")).collect::<String>()).unwrap();
+    let out = Command::new(&exe).arg(&input).output().unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+    let got: Vec<String> = String::from_utf8_lossy(&out.stdout).lines().map(String::from).collect();
+    assert_eq!(got.len(), want.len(), "the ported checker printed {} verdicts for {} files", got.len(), want.len());
+    let (mut compared, mut errors) = (0, 0);
+    for ((src, want), got) in texts.iter().zip(&want).zip(&got) {
+        if got.starts_with("skip") {
+            continue;
+        }
+        assert_eq!(got, want, "the ported checker differs on:\n{src}");
+        compared += 1;
+        errors += usize::from(want != "ok");
+    }
+    assert!(compared >= 28 && errors >= 8, "only {compared} files compared ({errors} with errors)");
 }
 
 #[test]
