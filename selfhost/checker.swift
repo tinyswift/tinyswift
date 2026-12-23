@@ -1,8 +1,8 @@
 // The tinyswift type checker, ported from src/sema.rs to tinyswift itself:
 // step 3 of the self-hosting study (see README.md here). It covers the
 // scalar core of the language: Int, Double, Bool and String values,
-// optionals and arrays of them, global functions, structs, and the
-// statements and operators on those. On anything else it gives up ("skip"), so that
+// optionals and arrays of them, global functions, structs, enums and
+// `switch`, and the statements and operators on those. On anything else it gives up ("skip"), so that
 // `tests/selfhost.rs` can compare its verdict, "ok" or the first error
 // message, with the Rust checker's on every file it does cover.
 
@@ -139,10 +139,78 @@ struct FieldInfo {
     let hasDefault: Bool
 }
 
+struct CaseInfo {
+    let name: String
+    let labels: [String]
+    let payload: [Ty]
+    let indirect: Bool
+}
+
 struct StructInfo {
+    var isEnum = false
     var fields: [FieldInfo] = []
+    var cases: [CaseInfo] = []
     var inits: [Sig] = []
     var methods: [Sig] = []
+}
+
+func caseNamed(_ info: StructInfo, _ name: String) -> CaseInfo? {
+    for c in info.cases where c.name == name {
+        return c
+    }
+    return nil
+}
+
+// True for patterns that match every value.
+func irrefutable(_ p: Pattern) -> Bool {
+    switch p {
+    case .wildcard, .bind:
+        return true
+    default:
+        return false
+    }
+}
+
+// The pattern inside `.some(p)` or `p?`.
+func optionalSub(_ p: Pattern) -> Pattern? {
+    switch p {
+    case .optionalSome(let sub):
+        return sub
+    case .enumCase(let tn, let c, let labels, let subs):
+        if (tn.isEmpty || tn == "Optional") && c == "some" && subs.count == 1 && labels[0].isEmpty {
+            return subs[0]
+        }
+        return nil
+    default:
+        return nil
+    }
+}
+
+func isNonePattern(_ p: Pattern) -> Bool {
+    switch p {
+    case .enumCase(let tn, let c, _, let subs):
+        return (tn.isEmpty || tn == "Optional") && c == "none" && subs.isEmpty
+    case .expr(let e):
+        return isNilLiteral(e)
+    default:
+        return false
+    }
+}
+
+func patternBinds(_ p: Pattern) -> Bool {
+    switch p {
+    case .bind:
+        return true
+    case .enumCase(_, _, _, let subs):
+        for s in subs where patternBinds(s) {
+            return true
+        }
+        return false
+    case .optionalSome(let sub):
+        return patternBinds(sub)
+    default:
+        return false
+    }
 }
 
 func fieldNamed(_ info: StructInfo, _ name: String) -> FieldInfo? {
@@ -206,6 +274,24 @@ func isArrayLiteral(_ e: Expr) -> Bool {
     }
 }
 
+func isImplicitMember(_ e: Expr) -> Bool {
+    switch e {
+    case .implicitMember:
+        return true
+    case .call(let callee, _):
+        switch callee {
+        case .implicit:
+            return true
+        default:
+            return false
+        }
+    case .paren(let inner):
+        return isImplicitMember(inner)
+    default:
+        return false
+    }
+}
+
 func isNilLiteral(_ e: Expr) -> Bool {
     switch e {
     case .null:
@@ -255,6 +341,11 @@ func stmtReturns(_ s: Stmt) -> Bool {
         return blockReturns(b)
     case .whileStmt(let conds, let body):
         return isTrue(conds) && !breaksOut(body, true)
+    case .switchStmt(_, let cases):
+        for c in cases where !blockReturns(c.body) {
+            return false
+        }
+        return true
     default:
         return false
     }
@@ -322,6 +413,10 @@ func breaksOut(_ b: [Stmt], _ unlabeled: Bool) -> Bool {
             if breaksOut(body, false) {
                 return true
             }
+        case .switchStmt(_, let cases):
+            for c in cases where breaksOut(c.body, false) {
+                return true
+            }
         default:
             break
         }
@@ -331,11 +426,11 @@ func breaksOut(_ b: [Stmt], _ unlabeled: Bool) -> Bool {
 
 // `break` and `continue` outside a loop: the Rust parser reports these,
 // before any type checking.
-func checkJumps(_ b: [Stmt], _ inLoop: Bool) throws {
+func checkJumps(_ b: [Stmt], _ inLoop: Bool, _ inSwitch: Bool) throws {
     for s in b {
         switch s {
         case .breakStmt(let label):
-            if label.isEmpty && !inLoop {
+            if label.isEmpty && !inLoop && !inSwitch {
                 throw CheckError(message: "'break' is only allowed inside a loop")
             }
         case .continueStmt(let label):
@@ -343,23 +438,27 @@ func checkJumps(_ b: [Stmt], _ inLoop: Bool) throws {
                 throw CheckError(message: "'continue' is only allowed inside a loop")
             }
         case .ifStmt(_, let then, let els):
-            try checkJumps(then, inLoop)
+            try checkJumps(then, inLoop, inSwitch)
             if let e = els {
-                try checkJumps(e, inLoop)
+                try checkJumps(e, inLoop, inSwitch)
             }
         case .guardStmt(_, let els):
-            try checkJumps(els, inLoop)
+            try checkJumps(els, inLoop, inSwitch)
         case .block(let inner):
-            try checkJumps(inner, inLoop)
+            try checkJumps(inner, inLoop, inSwitch)
         case .whileStmt(_, let body):
-            try checkJumps(body, true)
+            try checkJumps(body, true, false)
         case .repeatWhile(let body, _):
-            try checkJumps(body, true)
+            try checkJumps(body, true, false)
         case .forRange(_, _, _, _, let body):
-            try checkJumps(body, true)
+            try checkJumps(body, true, false)
         case .forEach(_, _, _, let body):
-            try checkJumps(body, true)
-        case .switchStmt, .labeled, .deferStmt, .doCatch, .localFunc:
+            try checkJumps(body, true, false)
+        case .switchStmt(_, let cases):
+            for c in cases {
+                try checkJumps(c.body, inLoop, true)
+            }
+        case .labeled, .deferStmt, .doCatch, .localFunc:
             throw Unsupported(what: "this statement")
         default:
             break
@@ -387,6 +486,7 @@ struct Checker {
     var inInit = false
     // The stored properties an initializer assigns.
     var assigned: [String] = []
+    var assignedSelf = false
     // The structs in declaration order.
     var structOrder: [String] = []
 
@@ -527,12 +627,16 @@ struct Checker {
         for item in file.items {
             switch item {
             case .function(let f):
-                try checkJumps(f.body, false)
+                try checkJumps(f.body, false, false)
             case .statement(let s):
-                try checkJumps([s], false)
+                try checkJumps([s], false, false)
             case .typeDecl(let d):
                 for m in d.body.methods {
-                    try checkJumps(m.body, false)
+                    try checkJumps(m.body, false, false)
+                }
+            case .enumDecl(let d):
+                for m in d.body.methods {
+                    try checkJumps(m.body, false, false)
                 }
             default:
                 throw Unsupported(what: "this declaration")
@@ -556,6 +660,19 @@ struct Checker {
                     throw CheckError(message: "invalid redeclaration of '\(d.name)'")
                 }
                 structs[d.name] = StructInfo()
+                structOrder.append(d.name)
+            case .enumDecl(let d):
+                if !d.generics.isEmpty || !d.conforms.isEmpty || d.rawType != nil || !d.body.statics.isEmpty
+                    || !d.body.fields.isEmpty || d.name.contains(".") || reserved.contains(d.name)
+                {
+                    throw Unsupported(what: "this type")
+                }
+                if structs[d.name] != nil {
+                    throw CheckError(message: "invalid redeclaration of '\(d.name)'")
+                }
+                var info = StructInfo()
+                info.isEnum = true
+                structs[d.name] = info
                 structOrder.append(d.name)
             default:
                 break
@@ -589,6 +706,29 @@ struct Checker {
                 break
             }
         }
+        // Pass 1b': enum cases.
+        for item in file.items {
+            switch item {
+            case .enumDecl(let d):
+                var info = structs[d.name]!
+                for c in d.body.cases {
+                    if caseNamed(info, c.name) != nil {
+                        throw CheckError(message: "invalid redeclaration of '\(c.name)'")
+                    }
+                    if c.raw != nil {
+                        throw Unsupported(what: "raw values")
+                    }
+                    var payload: [Ty] = []
+                    for p in c.payload {
+                        payload.append(try resolve(p))
+                    }
+                    info.cases.append(CaseInfo(name: c.name, labels: c.labels, payload: payload, indirect: c.indirect))
+                }
+                structs[d.name] = info
+            default:
+                break
+            }
+        }
         // Pass 1c: function and method signatures.
         for item in file.items {
             switch item {
@@ -606,6 +746,23 @@ struct Checker {
                 }
                 funcs.append(sig)
             case .typeDecl(let d):
+                var info = structs[d.name]!
+                for m in d.body.methods {
+                    if m.kind != "normal" && m.kind != "init" {
+                        throw Unsupported(what: "this method")
+                    }
+                    let sig = try signature(m, d.name)
+                    for s in info.methods + info.inits where s.name == m.name && s.labels == sig.labels {
+                        throw Unsupported(what: "overloads")
+                    }
+                    if m.kind == "init" {
+                        info.inits.append(sig)
+                    } else {
+                        info.methods.append(sig)
+                    }
+                }
+                structs[d.name] = info
+            case .enumDecl(let d):
                 var info = structs[d.name]!
                 for m in d.body.methods {
                     if m.kind != "normal" && m.kind != "init" {
@@ -687,6 +844,19 @@ struct Checker {
                         methods += 1
                     }
                 }
+            case .enumDecl(let d):
+                let info = structs[d.name]!
+                var inits = 0
+                var methods = 0
+                for m in d.body.methods {
+                    if m.kind == "init" {
+                        try funcBody(m, info.inits[inits], d.name)
+                        inits += 1
+                    } else {
+                        try funcBody(m, info.methods[methods], d.name)
+                        methods += 1
+                    }
+                }
             default:
                 break
             }
@@ -703,15 +873,22 @@ struct Checker {
         if st == 2 {
             return
         }
+        let info = structs[s]!
         if st == 1 {
+            if info.isEnum {
+                throw CheckError(message: "recursive enum '\(s)' is not marked 'indirect'")
+            }
             throw CheckError(message: "value type '\(s)' cannot have a stored property that recursively contains it")
         }
         state[s] = 1
         var stack: [Ty] = []
-        for f in structs[s]!.fields {
+        for f in info.fields {
             if let t = f.ty {
                 stack.append(t)
             }
+        }
+        for c in info.cases where !c.indirect {
+            stack += c.payload
         }
         while !stack.isEmpty {
             let t = stack.removeLast()
@@ -754,6 +931,7 @@ struct Checker {
         selfMutating = sig.isMutating
         inInit = isInit
         assigned = []
+        assignedSelf = false
         try block(body)
         selfType = nil
         selfMutating = false
@@ -761,6 +939,12 @@ struct Checker {
         ret = nil
         scopes = saved
         if isInit, let o = owner {
+            if assignedSelf {
+                return
+            }
+            if structs[o]!.isEnum {
+                throw CheckError(message: "return from initializer without initializing all stored properties")
+            }
             for fi in structs[o]!.fields where !fi.hasDefault && !assigned.contains(fi.name) {
                 throw CheckError(message: "return from initializer without initializing all stored properties")
             }
@@ -954,8 +1138,223 @@ struct Checker {
             }
         case .block(let b):
             try block(b)
+        case .switchStmt(let subject, let cases):
+            try switchStmt(subject, cases)
         default:
             throw Unsupported(what: "this statement")
+        }
+    }
+
+    // ---- switch and patterns ---------------------------------------------
+
+    mutating func switchStmt(_ subject: Expr, _ cases: [SwitchCase]) throws {
+        let st = try expr(subject, nil)
+        switch st {
+        case .void:
+            throw CheckError(message: "cannot switch over a value of type 'Void'")
+        default:
+            break
+        }
+        var seenDefault = false
+        for c in cases {
+            if seenDefault {
+                throw CheckError(
+                    message: "additional 'case' blocks cannot appear after the 'default' block of a 'switch'")
+            }
+            scopes.append([:])
+            for p in c.patterns {
+                try pattern(p, st)
+            }
+            if c.patterns.count > 1 {
+                for p in c.patterns where patternBinds(p) {
+                    throw CheckError(
+                        message:
+                        "a case with several patterns cannot bind variables yet; split it into separate cases")
+                }
+            }
+            if let g = c.guardExpr {
+                try cond(g)
+            }
+            for s in c.body {
+                try stmt(s)
+            }
+            scopes.removeLast()
+            if c.patterns.isEmpty {
+                seenDefault = true
+            }
+        }
+        if seenDefault {
+            return
+        }
+        var pats: [Pattern] = []
+        for c in cases where c.guardExpr == nil {
+            pats += c.patterns
+        }
+        if !covers(pats, st) {
+            throw CheckError(message: "switch must be exhaustive")
+        }
+    }
+
+    // Whether the unguarded patterns `pats` together match every value of `ty`.
+    func covers(_ pats: [Pattern], _ ty: Ty) -> Bool {
+        for p in pats where irrefutable(p) {
+            return true
+        }
+        switch ty {
+        case .optional(let inner):
+            var subs: [Pattern] = []
+            var none = false
+            for p in pats {
+                if let s = optionalSub(p) {
+                    subs.append(s)
+                }
+                if isNonePattern(p) {
+                    none = true
+                }
+            }
+            return none && covers(subs, inner)
+        case .named(let n):
+            let info = structs[n]!
+            if !info.isEnum {
+                return false
+            }
+            for c in info.cases where !caseCovered(pats, c) {
+                return false
+            }
+            return true
+        case .bool:
+            var seen = [false, false]
+            for p in pats {
+                switch p {
+                case .expr(let e):
+                    switch e {
+                    case .bool(let b):
+                        seen[b ? 1 : 0] = true
+                    default:
+                        break
+                    }
+                default:
+                    break
+                }
+            }
+            return seen[0] && seen[1]
+        default:
+            return false
+        }
+    }
+
+    // Whether `pats` match every value of enum case `c`.
+    func caseCovered(_ pats: [Pattern], _ c: CaseInfo) -> Bool {
+        var subs: [Pattern] = []
+        for p in pats {
+            switch p {
+            case .enumCase(_, let name, _, let sps):
+                if name == c.name {
+                    var all = true
+                    for sp in sps where !irrefutable(sp) {
+                        all = false
+                    }
+                    if all {
+                        return true
+                    }
+                    subs.append(sps[0])
+                }
+            default:
+                break
+            }
+        }
+        // A single associated value is covered when its own patterns cover it.
+        return c.payload.count == 1 && covers(subs, c.payload[0])
+    }
+
+    func equatable(_ t: Ty) -> Bool {
+        switch t {
+        case .named(let n):
+            let info = structs[n]!
+            if !info.isEnum {
+                return false
+            }
+            for c in info.cases where !c.payload.isEmpty {
+                return false
+            }
+            return true
+        case .optional(let inner):
+            return equatable(inner)
+        case .array(let elem):
+            return equatable(elem)
+        default:
+            return isEquatable(t)
+        }
+    }
+
+    mutating func pattern(_ p: Pattern, _ ty: Ty) throws {
+        switch p {
+        case .wildcard:
+            return
+        case .bind(let mutable, let name):
+            try declare(name, ty, mutable)
+        case .optionalSome(let sub):
+            guard let inner = optionalInner(ty) else {
+                throw CheckError(message: "'?' pattern cannot match values of non-optional type '\(display(ty))'")
+            }
+            try pattern(sub, inner)
+        case .expr(let e):
+            if isNilLiteral(e) && optionalInner(ty) != nil {
+                return
+            }
+            let t = try expr(e, ty)
+            if !same(t, ty) {
+                throw CheckError(
+                    message: "expression pattern of type '\(display(t))' cannot match values of type '\(display(ty))'")
+            }
+            if !equatable(t) {
+                throw CheckError(message: "cannot match values of type '\(display(t))' with an expression pattern")
+            }
+        case .range(let lo, let hi, _):
+            if !isNumeric(ty) {
+                throw CheckError(message: "range patterns cannot match values of type '\(display(ty))'")
+            }
+            for b in [lo, hi] {
+                let t = try expr(b, ty)
+                if !same(t, ty) {
+                    throw mismatch(t, ty)
+                }
+            }
+        case .enumCase(let tn, let c, let labels, let subs):
+            if let inner = optionalInner(ty) {
+                if let sub = optionalSub(p) {
+                    try pattern(sub, inner)
+                    return
+                }
+                if isNonePattern(p) {
+                    return
+                }
+            }
+            guard case .named(let n) = ty, structs[n]!.isEnum else {
+                throw CheckError(
+                    message: "enum case pattern cannot match values of non-enum type '\(display(ty))'")
+            }
+            if !tn.isEmpty && tn != n {
+                throw CheckError(message: "pattern of type '\(tn)' cannot match values of type '\(n)'")
+            }
+            guard let info = caseNamed(structs[n]!, c) else {
+                throw CheckError(message: "type '\(n)' has no member '\(c)'")
+            }
+            if subs.isEmpty {
+                return
+            }
+            if subs.count != info.payload.count {
+                throw CheckError(
+                    message:
+                    "enum case '\(c)' has \(info.payload.count) associated value(s), but the pattern has \(subs.count)"
+                )
+            }
+            for k in 0..<subs.count {
+                if !labels[k].isEmpty && labels[k] != info.labels[k] {
+                    throw CheckError(message: "pattern label '\(labels[k]):' does not match case label")
+                }
+                try pattern(subs[k], info.payload[k])
+            }
         }
     }
 
@@ -1076,8 +1475,6 @@ struct Checker {
                 default:
                     break
                 }
-            case .selfRef:
-                throw Unsupported(what: "assigning self")
             default:
                 break
             }
@@ -1109,6 +1506,14 @@ struct Checker {
         try convert(vt, tt)
         if op == "=" && inInit, let f = selfFieldName(target) {
             assigned.append(f)
+        }
+        switch target {
+        case .selfRef:
+            if op == "=" {
+                assignedSelf = true
+            }
+        default:
+            break
         }
     }
 
@@ -1291,6 +1696,9 @@ struct Checker {
         case .member(let base, let field):
             switch base {
             case .name(let n):
+                if !isVariable(n), let info = structs[n] {
+                    return try caseRef(n, info, field)
+                }
                 if !isVariable(n) && n.first?.isUppercase == true {
                     throw Unsupported(what: "static members")
                 }
@@ -1316,10 +1724,55 @@ struct Checker {
             }
             throw Unsupported(what: "member \(field)")
         case .call(let callee, let args):
-            return try call(callee, args)
+            return try call(callee, args, expected)
+        case .implicitMember(let name):
+            // `.none` where an optional is expected is `nil`.
+            if name == "none", let want = expected, optionalInner(want) != nil {
+                return want
+            }
+            guard let w = plain, case .named(let n) = w else {
+                throw CheckError(message: "cannot infer contextual base in reference to member '\(name)'")
+            }
+            return try caseRef(n, structs[n]!, name)
         default:
             throw Unsupported(what: "this expression")
         }
+    }
+
+    func lookupCase(_ n: String, _ info: StructInfo, _ name: String) throws -> CaseInfo {
+        if info.isEnum, let c = caseNamed(info, name) {
+            return c
+        }
+        throw CheckError(message: "type '\(n)' has no member '\(name)'")
+    }
+
+    // `.case` or `Enum.case` without arguments.
+    func caseRef(_ n: String, _ info: StructInfo, _ name: String) throws -> Ty {
+        let c = try lookupCase(n, info, name)
+        if !c.payload.isEmpty {
+            throw CheckError(message: "enum case '\(name)' has associated values; construct it with '.\(name)(...)'")
+        }
+        return .named(n)
+    }
+
+    // `.case(args)` or `Enum.case(args)`.
+    mutating func caseCall(_ n: String, _ info: StructInfo, _ name: String, _ args: [Arg], _ labels: [String]) throws
+        -> Ty
+    {
+        let c = try lookupCase(n, info, name)
+        if c.payload.isEmpty {
+            throw CheckError(message: "enum case '\(name)' has no associated values")
+        }
+        if c.labels != labels {
+            throw CheckError(
+                message:
+                "enum case '\(name)' expects arguments '(\(labelsText(c.labels)))', got '(\(labelsText(labels)))'")
+        }
+        for k in 0..<args.count {
+            let t = try expr(args[k].value, c.payload[k])
+            try convert(t, c.payload[k])
+        }
+        return .named(n)
     }
 
     mutating func binary(_ op: String, _ l: Expr, _ r: Expr, _ expected: Ty?) throws -> Ty {
@@ -1346,14 +1799,15 @@ struct Checker {
         }
         var lt = Ty.void
         var rt = Ty.void
-        if (isLiteral(l) && !isLiteral(r)) || (isStrLiteral(l) && !isStrLiteral(r))
+        // An implicit member (`.north`) or a literal takes its type from the other side.
+        if isImplicitMember(l) || (isLiteral(l) && !isLiteral(r)) || (isStrLiteral(l) && !isStrLiteral(r))
             || (isArrayLiteral(l) && !isArrayLiteral(r))
         {
             rt = try expr(r, hint)
-            lt = try expr(l, isNumeric(rt) || isArrayLiteral(l) ? rt : hint)
+            lt = try expr(l, isImplicitMember(l) || isNumeric(rt) || isArrayLiteral(l) ? rt : hint)
         } else {
             lt = try expr(l, hint)
-            rt = try expr(r, (isLiteral(r) && isNumeric(lt)) || isArrayLiteral(r) ? lt : hint)
+            rt = try expr(r, isImplicitMember(r) || (isLiteral(r) && isNumeric(lt)) || isArrayLiteral(r) ? lt : hint)
         }
         // Integer literals adapt to a floating-point type on the other side.
         if isInteger(lt) && display(rt) == "Double" && isLiteral(l) {
@@ -1393,7 +1847,7 @@ struct Checker {
         case "-", "*", "/":
             ok = isNumeric(lt)
         case "==", "!=":
-            ok = isEquatable(lt) || (optionalInner(lt) != nil && (isNilLiteral(l) || isNilLiteral(r)))
+            ok = equatable(lt) || (optionalInner(lt) != nil && (isNilLiteral(l) || isNilLiteral(r)))
         case "<", "<=", ">", ">=":
             ok = isNumeric(lt) || display(lt) == "String"
         case "&&", "||":
@@ -1417,7 +1871,7 @@ struct Checker {
         }
     }
 
-    mutating func call(_ callee: Callee, _ args: [Arg]) throws -> Ty {
+    mutating func call(_ callee: Callee, _ args: [Arg], _ expected: Ty?) throws -> Ty {
         var labels: [String] = []
         for a in args {
             labels.append(a.label)
@@ -1427,7 +1881,32 @@ struct Checker {
         case .name(let n):
             name = n
         case .method(let recv, let m):
+            switch recv {
+            case .name(let n):
+                if !isVariable(n), let info = structs[n] {
+                    return try caseCall(n, info, m, args, labels)
+                }
+            default:
+                break
+            }
             return try methodCall(recv, m, args, labels)
+        case .implicit(let m):
+            // `.some(x)` where an optional is expected wraps `x`.
+            if m == "some" && args.count == 1 && args[0].label.isEmpty, let want = expected,
+                let inner = optionalInner(want)
+            {
+                let t = try expr(args[0].value, inner)
+                try convert(t, inner)
+                return want
+            }
+            var plain = expected
+            if let t = expected, let inner = optionalInner(t) {
+                plain = inner
+            }
+            guard let w = plain, case .named(let n) = w else {
+                throw CheckError(message: "cannot infer contextual base in reference to member '\(m)'")
+            }
+            return try caseCall(n, structs[n]!, m, args, labels)
         default:
             throw Unsupported(what: "this call")
         }
@@ -1492,6 +1971,9 @@ struct Checker {
             }
             throw CheckError(
                 message: "no '\(name)' initializer accepts the argument labels '(\(labelsText(labels)))'")
+        }
+        if info.isEnum {
+            throw CheckError(message: "'\(name)' cannot be constructed because it has no accessible initializers")
         }
         var next = 0
         for f in info.fields {
