@@ -512,8 +512,10 @@ Status: ✅ done · 🚧 in progress · ⏳ planned
   methods by parameter type. Step 2 is done: the parser, ported, parses
   285 of the 287 test programs, error tests, examples and its own sources
   to the same trees as `src/parser.rs` (and their 3,000 expressions,
-  2,400 statements and 420 functions one by one). Next: the type checker
-  for the scalar core.
+  2,400 statements and 420 functions one by one). Step 3 has started. The
+  type checker, ported for the scalar core (scalars, optionals, arrays,
+  functions and control flow), agrees with `src/sema.rs` on every file it
+  covers. Next it grows to structs and enums.
 
 ## How we keep it honest
 

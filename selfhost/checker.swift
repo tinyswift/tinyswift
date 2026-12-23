@@ -1,0 +1,1102 @@
+// The tinyswift type checker, ported from src/sema.rs to tinyswift itself:
+// step 3 of the self-hosting study (see README.md here). It covers the
+// scalar core of the language: Int, Double, Bool and String values,
+// optionals and arrays of them, global functions, and the statements and
+// operators on those. On anything else it gives up ("skip"), so that
+// `tests/selfhost.rs` can compare its verdict, "ok" or the first error
+// message, with the Rust checker's on every file it does cover.
+
+indirect enum Ty {
+    case int
+    case double
+    case bool
+    case string
+    case void
+    case null
+    case optional(Ty)
+    case array(Ty)
+    case function([Ty], Ty)
+}
+
+// The type as the Rust checker prints it in diagnostics.
+func display(_ t: Ty) -> String {
+    switch t {
+    case .int:
+        return "Int"
+    case .double:
+        return "Double"
+    case .bool:
+        return "Bool"
+    case .string:
+        return "String"
+    case .void:
+        return "Void"
+    case .null:
+        return "nil"
+    case .optional(let inner):
+        switch inner {
+        case .function:
+            return "(\(display(inner)))?"
+        default:
+            return display(inner) + "?"
+        }
+    case .array(let elem):
+        return "[\(display(elem))]"
+    case .function(let params, let ret):
+        var ps: [String] = []
+        for p in params {
+            ps.append(display(p))
+        }
+        return "(\(ps.joined(separator: ", "))) -> \(display(ret))"
+    }
+}
+
+func same(_ a: Ty, _ b: Ty) -> Bool {
+    return display(a) == display(b)
+}
+
+func optionalInner(_ t: Ty) -> Ty? {
+    switch t {
+    case .optional(let inner):
+        return inner
+    default:
+        return nil
+    }
+}
+
+func arrayElem(_ t: Ty) -> Ty? {
+    switch t {
+    case .array(let elem):
+        return elem
+    default:
+        return nil
+    }
+}
+
+func isNumeric(_ t: Ty) -> Bool {
+    switch t {
+    case .int, .double:
+        return true
+    default:
+        return false
+    }
+}
+
+func isInteger(_ t: Ty) -> Bool {
+    switch t {
+    case .int:
+        return true
+    default:
+        return false
+    }
+}
+
+func isEquatable(_ t: Ty) -> Bool {
+    switch t {
+    case .int, .double, .bool, .string:
+        return true
+    case .optional(let inner):
+        return isEquatable(inner)
+    case .array(let elem):
+        return isEquatable(elem)
+    default:
+        return false
+    }
+}
+
+struct CheckError: Error {
+    let message: String
+}
+
+// The checker gives up: the program uses something not ported yet.
+struct Unsupported: Error {
+    let what: String
+}
+
+struct VarInfo {
+    let ty: Ty
+    let mutable: Bool
+}
+
+struct Sig {
+    let name: String
+    let labels: [String]
+    let params: [Ty]
+    let ret: Ty
+}
+
+func labelsText(_ labels: [String]) -> String {
+    var out = ""
+    for l in labels {
+        out += (l.isEmpty ? "_" : l) + ":"
+    }
+    return out
+}
+
+func mismatch(_ got: Ty, _ want: Ty) -> CheckError {
+    return CheckError(message: "cannot convert value of type '\(display(got))' to specified type '\(display(want))'")
+}
+
+// Literal expressions take their type from context.
+func isLiteral(_ e: Expr) -> Bool {
+    switch e {
+    case .int, .float:
+        return true
+    case .paren(let inner):
+        return isLiteral(inner)
+    case .unary(let op, let inner):
+        return (op == "-" || op == "~") && isLiteral(inner)
+    default:
+        return false
+    }
+}
+
+func isStrLiteral(_ e: Expr) -> Bool {
+    switch e {
+    case .str(let pieces):
+        for p in pieces {
+            switch p {
+            case .interp:
+                return false
+            default:
+                break
+            }
+        }
+        return true
+    default:
+        return false
+    }
+}
+
+func isArrayLiteral(_ e: Expr) -> Bool {
+    switch e {
+    case .array:
+        return true
+    case .paren(let inner):
+        return isArrayLiteral(inner)
+    default:
+        return false
+    }
+}
+
+func isNilLiteral(_ e: Expr) -> Bool {
+    switch e {
+    case .null:
+        return true
+    case .paren(let inner):
+        return isNilLiteral(inner)
+    default:
+        return false
+    }
+}
+
+func isTrue(_ conds: [Cond]) -> Bool {
+    if conds.count != 1 {
+        return false
+    }
+    switch conds[0] {
+    case .expr(let e):
+        switch e {
+        case .bool(let b):
+            return b
+        default:
+            return false
+        }
+    default:
+        return false
+    }
+}
+
+// Conservative "all paths return" analysis, as in the Rust checker.
+func blockReturns(_ b: [Stmt]) -> Bool {
+    for s in b where stmtReturns(s) {
+        return true
+    }
+    return false
+}
+
+func stmtReturns(_ s: Stmt) -> Bool {
+    switch s {
+    case .returnStmt, .throwStmt:
+        return true
+    case .ifStmt(_, let then, let els):
+        if let e = els {
+            return blockReturns(then) && blockReturns(e)
+        }
+        return false
+    case .block(let b):
+        return blockReturns(b)
+    case .whileStmt(let conds, let body):
+        return isTrue(conds) && !breaksOut(body, true)
+    default:
+        return false
+    }
+}
+
+// True if control cannot fall off the end of the block (for `guard`).
+func blockExits(_ b: [Stmt]) -> Bool {
+    for s in b {
+        switch s {
+        case .breakStmt, .continueStmt:
+            return true
+        case .ifStmt(_, let then, let els):
+            if let e = els, blockExits(then) && blockExits(e) {
+                return true
+            }
+        case .block(let inner):
+            if blockExits(inner) {
+                return true
+            }
+        default:
+            if stmtReturns(s) {
+                return true
+            }
+        }
+    }
+    return false
+}
+
+// True if `b` can leave the enclosing loop with an unlabeled `break`.
+func breaksOut(_ b: [Stmt], _ unlabeled: Bool) -> Bool {
+    for s in b {
+        switch s {
+        case .breakStmt(let label):
+            if label.isEmpty && unlabeled {
+                return true
+            }
+        case .ifStmt(_, let then, let els):
+            if breaksOut(then, unlabeled) {
+                return true
+            }
+            if let e = els, breaksOut(e, unlabeled) {
+                return true
+            }
+        case .guardStmt(_, let els):
+            if breaksOut(els, unlabeled) {
+                return true
+            }
+        case .block(let inner):
+            if breaksOut(inner, unlabeled) {
+                return true
+            }
+        case .whileStmt(_, let body):
+            if breaksOut(body, false) {
+                return true
+            }
+        case .repeatWhile(let body, _):
+            if breaksOut(body, false) {
+                return true
+            }
+        case .forRange(_, _, _, _, let body):
+            if breaksOut(body, false) {
+                return true
+            }
+        case .forEach(_, _, _, let body):
+            if breaksOut(body, false) {
+                return true
+            }
+        default:
+            break
+        }
+    }
+    return false
+}
+
+// `break` and `continue` outside a loop: the Rust parser reports these,
+// before any type checking.
+func checkJumps(_ b: [Stmt], _ inLoop: Bool) throws {
+    for s in b {
+        switch s {
+        case .breakStmt(let label):
+            if label.isEmpty && !inLoop {
+                throw CheckError(message: "'break' is only allowed inside a loop")
+            }
+        case .continueStmt(let label):
+            if label.isEmpty && !inLoop {
+                throw CheckError(message: "'continue' is only allowed inside a loop")
+            }
+        case .ifStmt(_, let then, let els):
+            try checkJumps(then, inLoop)
+            if let e = els {
+                try checkJumps(e, inLoop)
+            }
+        case .guardStmt(_, let els):
+            try checkJumps(els, inLoop)
+        case .block(let inner):
+            try checkJumps(inner, inLoop)
+        case .whileStmt(_, let body):
+            try checkJumps(body, true)
+        case .repeatWhile(let body, _):
+            try checkJumps(body, true)
+        case .forRange(_, _, _, _, let body):
+            try checkJumps(body, true)
+        case .forEach(_, _, _, let body):
+            try checkJumps(body, true)
+        case .switchStmt, .labeled, .deferStmt, .doCatch, .localFunc:
+            throw Unsupported(what: "this statement")
+        default:
+            break
+        }
+    }
+}
+
+struct Checker {
+    var scopes: [[String: VarInfo]] = [[:]]
+    var funcs: [Sig] = []
+    // The result type of the function being checked; nil at the top level.
+    var ret: Ty? = nil
+
+    // ---- types -----------------------------------------------------------
+
+    func resolve(_ t: TypeRef) throws -> Ty {
+        switch t {
+        case .name(let n):
+            switch n {
+            case "Int":
+                return .int
+            case "Double":
+                return .double
+            case "Bool":
+                return .bool
+            case "String":
+                return .string
+            default:
+                throw Unsupported(what: "type \(n)")
+            }
+        case .optional(let inner):
+            return .optional(try resolve(inner))
+        case .array(let elem):
+            return .array(try resolve(elem))
+        default:
+            throw Unsupported(what: "this type")
+        }
+    }
+
+    func convertible(_ have: Ty, _ want: Ty) -> Bool {
+        if same(have, want) {
+            return true
+        }
+        guard let inner = optionalInner(want) else {
+            return false
+        }
+        switch have {
+        case .null:
+            return true
+        default:
+            return convertible(have, inner)
+        }
+    }
+
+    // Checks that a value of type `have` can be used as a `want`, wrapping
+    // it in optionals where Swift does so implicitly.
+    func convert(_ have: Ty, _ want: Ty) throws {
+        if convertible(have, want) {
+            return
+        }
+        switch have {
+        case .null:
+            throw CheckError(
+                message: "'nil' cannot initialize or be assigned to non-optional type '\(display(want))'")
+        default:
+            break
+        }
+        if let inner = optionalInner(have), same(inner, want) {
+            throw CheckError(
+                message:
+                "value of optional type '\(display(have))' must be unwrapped to a value of type '\(display(want))'"
+            )
+        }
+        throw mismatch(have, want)
+    }
+
+    // ---- scopes ----------------------------------------------------------
+
+    mutating func declare(_ name: String, _ ty: Ty, _ mutable: Bool) throws {
+        let last = scopes.count - 1
+        if scopes[last][name] != nil {
+            throw CheckError(message: "invalid redeclaration of '\(name)'")
+        }
+        scopes[last][name] = VarInfo(ty: ty, mutable: mutable)
+    }
+
+    // Locals, then globals.
+    func lookup(_ name: String) -> VarInfo? {
+        var i = scopes.count - 1
+        while i >= 1 {
+            if let v = scopes[i][name] {
+                return v
+            }
+            i -= 1
+        }
+        return scopes[0][name]
+    }
+
+    // ---- declarations ----------------------------------------------------
+
+    mutating func checkFile(_ file: File) throws {
+        if !file.imports.isEmpty || !file.tests.isEmpty {
+            throw Unsupported(what: "imports and tests")
+        }
+        for item in file.items {
+            switch item {
+            case .function(let f):
+                try checkJumps(f.body, false)
+            case .statement(let s):
+                try checkJumps([s], false)
+            default:
+                throw Unsupported(what: "this declaration")
+            }
+        }
+        var decls: [FuncDecl] = []
+        for item in file.items {
+            switch item {
+            case .function(let f):
+                decls.append(f)
+            case .statement:
+                break
+            default:
+                throw Unsupported(what: "this declaration")
+            }
+        }
+        // Pass 1: function signatures.
+        for f in decls {
+            if !f.generics.isEmpty || f.isAsync || f.throwing || f.kind != "normal" || f.externC != nil {
+                throw Unsupported(what: "this function")
+            }
+            if ["print", "min", "max", "abs", "fatalError", "precondition", "assert", "readLine"].contains(f.name) {
+                throw Unsupported(what: "a function named like a builtin")
+            }
+            var labels: [String] = []
+            var params: [Ty] = []
+            for p in f.params {
+                if p.defaultValue != nil || p.isInout || !p.convention.isEmpty {
+                    throw Unsupported(what: "this parameter")
+                }
+                labels.append(p.label ?? "")
+                params.append(try resolve(p.type))
+            }
+            var ret = Ty.void
+            if let r = f.ret {
+                ret = try resolve(r)
+            }
+            for s in funcs where s.name == f.name {
+                throw Unsupported(what: "overloads")
+            }
+            funcs.append(Sig(name: f.name, labels: labels, params: params, ret: ret))
+        }
+        // Pass 2: top-level statements, whose variables are globals.
+        for item in file.items {
+            switch item {
+            case .statement(let s):
+                try stmt(s)
+            default:
+                break
+            }
+        }
+        // Pass 3: function bodies.
+        var i = 0
+        for item in file.items {
+            switch item {
+            case .function(let f):
+                try funcBody(f, funcs[i])
+                i += 1
+            default:
+                break
+            }
+        }
+    }
+
+    mutating func funcBody(_ f: FuncDecl, _ sig: Sig) throws {
+        let saved = scopes
+        scopes = [scopes[0], [:]]
+        for k in 0..<f.params.count {
+            try declare(f.params[k].name, sig.params[k], false)
+        }
+        ret = sig.ret
+        var body = f.body
+        // A single-expression body returns its value implicitly.
+        switch sig.ret {
+        case .void:
+            break
+        default:
+            if body.count == 1 {
+                switch body[0] {
+                case .expr(let e):
+                    body = [.returnStmt(e)]
+                default:
+                    break
+                }
+            }
+        }
+        try block(body)
+        ret = nil
+        scopes = saved
+        switch sig.ret {
+        case .void:
+            return
+        default:
+            if !blockReturns(body) {
+                throw CheckError(message: "missing return in global function expected to return '\(display(sig.ret))'")
+            }
+        }
+    }
+
+    // ---- statements ------------------------------------------------------
+
+    mutating func block(_ stmts: [Stmt]) throws {
+        scopes.append([:])
+        for s in stmts {
+            try stmt(s)
+        }
+        scopes.removeLast()
+    }
+
+    mutating func stmt(_ s: Stmt) throws {
+        switch s {
+        case .varDecl(let mutable, let name, let ty, let initial):
+            var annotated: Ty? = nil
+            if let t = ty {
+                annotated = try resolve(t)
+            }
+            guard let e = initial else {
+                throw CheckError(message: "declarations without an initial value are not supported yet")
+            }
+            var actual = try expr(e, annotated)
+            if let want = annotated {
+                try convert(actual, want)
+                actual = want
+            }
+            switch actual {
+            case .null:
+                throw CheckError(message: "'nil' requires a contextual type")
+            case .void:
+                throw CheckError(message: "constant '\(name)' inferred to have type 'Void'")
+            default:
+                break
+            }
+            try declare(name, actual, mutable)
+        case .assign(let target, let op, let value):
+            try assign(target, op, value)
+        case .expr(let e):
+            var inner = e
+            var unwrapping = true
+            while unwrapping {
+                switch inner {
+                case .paren(let x):
+                    inner = x
+                default:
+                    unwrapping = false
+                }
+            }
+            switch try expr(inner, nil) {
+            case .null:
+                throw CheckError(message: "'nil' requires a contextual type")
+            default:
+                break
+            }
+        case .ifStmt(let conds, let then, let els):
+            scopes.append([:])
+            try self.conds(conds)
+            try block(then)
+            scopes.removeLast()
+            if let e = els {
+                try block(e)
+            }
+        case .guardStmt(let conds, let els):
+            // Bindings are visible after the guard, but not in its else block.
+            scopes.append([:])
+            try self.conds(conds)
+            let bound = scopes.removeLast()
+            try block(els)
+            if !blockExits(els) {
+                throw CheckError(
+                    message:
+                    "'guard' body must not fall through, consider using a 'return' or 'break' to exit the scope")
+            }
+            let last = scopes.count - 1
+            for (name, info) in bound {
+                if scopes[last][name] != nil {
+                    throw CheckError(message: "invalid redeclaration of '\(name)'")
+                }
+                scopes[last][name] = info
+            }
+        case .whileStmt(let conds, let body):
+            scopes.append([:])
+            try self.conds(conds)
+            try block(body)
+            scopes.removeLast()
+        case .repeatWhile(let body, let c):
+            try block(body)
+            try cond(c)
+        case .forRange(let v, let lo, let hi, _, let body):
+            var lt = Ty.int
+            var ht = Ty.int
+            if isLiteral(lo) && !isLiteral(hi) {
+                ht = try expr(hi, nil)
+                lt = try expr(lo, ht)
+            } else {
+                lt = try expr(lo, nil)
+                ht = try expr(hi, lt)
+            }
+            for t in [lt, ht] where !isInteger(t) {
+                throw CheckError(
+                    message: "only integer ranges can be iterated for now; this bound has type '\(display(t))'")
+            }
+            scopes.append([:])
+            if v != "_" {
+                try declare(v, lt, false)
+            }
+            try block(body)
+            scopes.removeLast()
+        case .forEach(let vars, let tuple, let seq, let body):
+            if tuple || vars.count != 1 {
+                throw Unsupported(what: "tuple patterns")
+            }
+            switch seq {
+            case .member(_, let field):
+                if field == "indices" {
+                    throw Unsupported(what: "indices")
+                }
+            default:
+                break
+            }
+            let st = try expr(seq, nil)
+            guard let et = arrayElem(st) else {
+                throw Unsupported(what: "this sequence")
+            }
+            scopes.append([:])
+            if vars[0] != "_" {
+                try declare(vars[0], et, false)
+            }
+            try block(body)
+            scopes.removeLast()
+        case .returnStmt(let value):
+            guard let want = ret else {
+                throw CheckError(message: "return invalid outside of a func")
+            }
+            if let e = value {
+                let t = try expr(e, want)
+                switch want {
+                case .void:
+                    throw CheckError(message: "unexpected non-void return value in void function")
+                default:
+                    try convert(t, want)
+                }
+            } else {
+                switch want {
+                case .void:
+                    break
+                default:
+                    throw CheckError(message: "non-void function should return a value of type '\(display(want))'")
+                }
+            }
+        case .breakStmt(let label):
+            if !label.isEmpty {
+                throw Unsupported(what: "labels")
+            }
+        case .continueStmt(let label):
+            if !label.isEmpty {
+                throw Unsupported(what: "labels")
+            }
+        case .block(let b):
+            try block(b)
+        default:
+            throw Unsupported(what: "this statement")
+        }
+    }
+
+    mutating func assign(_ target: Expr, _ op: String, _ value: Expr) throws {
+        var name = ""
+        switch target {
+        case .name(let n):
+            name = n
+        default:
+            throw Unsupported(what: "this assignment target")
+        }
+        if op == "=" {
+            switch value {
+            case .name(let m):
+                if m == name {
+                    throw CheckError(message: "assigning a variable to itself")
+                }
+            default:
+                break
+            }
+        }
+        let tt = try expr(target, nil)
+        guard let info = lookup(name) else {
+            throw Unsupported(what: "assignment")
+        }
+        if !info.mutable {
+            throw CheckError(message: "cannot assign to value: '\(name)' is a 'let' constant")
+        }
+        if op != "=" {
+            let chars = Array(op)
+            var bop = ""
+            for k in 0..<chars.count - 1 {
+                bop.append(chars[k])
+            }
+            var ok = false
+            switch bop {
+            case "+":
+                ok = isNumeric(tt) || display(tt) == "String" || arrayElem(tt) != nil
+            case "-", "*", "/":
+                ok = isNumeric(tt)
+            case "<<", ">>":
+                throw Unsupported(what: "shift assignment")
+            default:
+                ok = isInteger(tt)
+            }
+            if !ok {
+                throw CheckError(message: "binary operator '\(op)' cannot be applied to type '\(display(tt))'")
+            }
+        }
+        let vt = try expr(value, tt)
+        try convert(vt, tt)
+    }
+
+    mutating func conds(_ cs: [Cond]) throws {
+        for c in cs {
+            switch c {
+            case .expr(let e):
+                try cond(e)
+            case .bind(let mutable, let name, let value):
+                let t = try expr(value, nil)
+                guard let inner = optionalInner(t) else {
+                    throw CheckError(
+                        message: "initializer for conditional binding must have Optional type, not '\(display(t))'")
+                }
+                try declare(name, inner, mutable)
+            default:
+                throw Unsupported(what: "case conditions")
+            }
+        }
+    }
+
+    mutating func cond(_ e: Expr) throws {
+        let t = try expr(e, .bool)
+        switch t {
+        case .bool:
+            return
+        default:
+            throw CheckError(message: "type '\(display(t))' cannot be used as a boolean; test for '!= 0' instead")
+        }
+    }
+
+    // ---- expressions -----------------------------------------------------
+
+    mutating func expr(_ e: Expr, _ expected: Ty?) throws -> Ty {
+        // A literal's context looks through optionals.
+        var plain = expected
+        if let t = expected, let inner = optionalInner(t) {
+            plain = inner
+        }
+        switch e {
+        case .int:
+            if let t = plain, isNumeric(t) {
+                return t
+            }
+            return .int
+        case .float:
+            return .double
+        case .bool:
+            return .bool
+        case .null:
+            if let t = expected, optionalInner(t) != nil {
+                return t
+            }
+            return .null
+        case .str(let pieces):
+            for p in pieces {
+                switch p {
+                case .interp(let x):
+                    switch try expr(x, nil) {
+                    case .void:
+                        throw CheckError(message: "cannot interpolate a value of type 'Void'")
+                    default:
+                        break
+                    }
+                default:
+                    break
+                }
+            }
+            return .string
+        case .name(let n):
+            if let v = lookup(n) {
+                return v.ty
+            }
+            for s in funcs where s.name == n {
+                throw Unsupported(what: "functions as values")
+            }
+            // Type names and the library's hidden helpers are not ported.
+            if n.first?.isUppercase == true || n.hasPrefix("__") {
+                throw Unsupported(what: "name \(n)")
+            }
+            throw CheckError(message: "cannot find '\(n)' in scope")
+        case .paren(let inner):
+            return try expr(inner, expected)
+        case .unary(let op, let inner):
+            let t = try expr(inner, expected)
+            var ok = false
+            switch op {
+            case "-":
+                ok = isNumeric(t)
+            case "!":
+                ok = display(t) == "Bool"
+            case "~":
+                ok = isInteger(t)
+            default:
+                throw Unsupported(what: "operator \(op)")
+            }
+            if !ok {
+                throw CheckError(
+                    message: "unary operator '\(op)' cannot be applied to an operand of type '\(display(t))'")
+            }
+            return t
+        case .binary(let op, let l, let r):
+            return try binary(op, l, r, expected)
+        case .ternary(let c, let a, let b):
+            try cond(c)
+            let at = try expr(a, expected)
+            var bhint = expected
+            if bhint == nil {
+                bhint = at
+            }
+            let bt = try expr(b, bhint)
+            if let w = expected, convertible(at, w) && convertible(bt, w) {
+                return w
+            }
+            if same(at, bt) {
+                return at
+            }
+            throw Unsupported(what: "mixed ternary")
+        case .coalesce(let l, let r):
+            let lt = try expr(l, nil)
+            guard let inner = optionalInner(lt) else {
+                throw CheckError(
+                    message: "left side of nil coalescing operator '??' has non-optional type '\(display(lt))'")
+            }
+            let rt = try expr(r, inner)
+            if same(rt, lt) {
+                return lt
+            }
+            try convert(rt, inner)
+            return inner
+        case .force(let inner):
+            var hint: Ty? = nil
+            if let t = expected {
+                hint = .optional(t)
+            }
+            let t = try expr(inner, hint)
+            guard let i = optionalInner(t) else {
+                throw Unsupported(what: "force unwrap of a non-optional")
+            }
+            return i
+        case .array(let elems):
+            if let t = plain, let elem = arrayElem(t) {
+                for x in elems {
+                    let xt = try expr(x, elem)
+                    try convert(xt, elem)
+                }
+                return t
+            }
+            if elems.isEmpty {
+                throw Unsupported(what: "empty array literal")
+            }
+            var types: [Ty] = []
+            for x in elems {
+                types.append(try expr(x, nil))
+            }
+            for t in types where !same(t, types[0]) {
+                throw Unsupported(what: "mixed array literal")
+            }
+            return .array(types[0])
+        case .subscriptExpr(let base, let index):
+            let bt = try expr(base, nil)
+            guard let elem = arrayElem(bt) else {
+                throw Unsupported(what: "this subscript")
+            }
+            let it = try expr(index, .int)
+            if !isInteger(it) {
+                throw Unsupported(what: "this index")
+            }
+            return elem
+        case .member(let base, let field):
+            let bt = try expr(base, nil)
+            switch bt {
+            case .array, .string:
+                if field == "count" {
+                    return .int
+                }
+                if field == "isEmpty" {
+                    return .bool
+                }
+            default:
+                break
+            }
+            throw Unsupported(what: "member \(field)")
+        case .call(let callee, let args):
+            return try call(callee, args)
+        default:
+            throw Unsupported(what: "this expression")
+        }
+    }
+
+    mutating func binary(_ op: String, _ l: Expr, _ r: Expr, _ expected: Ty?) throws -> Ty {
+        if op == "<<" || op == ">>" {
+            let lt = try expr(l, nil)
+            let rt = try expr(r, nil)
+            if !isInteger(lt) || !isInteger(rt) {
+                throw CheckError(
+                    message:
+                    "binary operator '\(op)' cannot be applied to operands of type '\(display(lt))' and '\(display(rt))'"
+                )
+            }
+            return lt
+        }
+        if !["+", "-", "*", "/", "%", "==", "!=", "<", "<=", ">", ">=", "&&", "||", "&", "|", "^"].contains(op) {
+            throw Unsupported(what: "operator \(op)")
+        }
+        let comparison = ["==", "!=", "<", "<=", ">", ">="].contains(op)
+        var hint: Ty? = nil
+        if op == "&&" || op == "||" {
+            hint = .bool
+        } else if !comparison, let t = expected {
+            hint = optionalInner(t) ?? t
+        }
+        var lt = Ty.void
+        var rt = Ty.void
+        if (isLiteral(l) && !isLiteral(r)) || (isStrLiteral(l) && !isStrLiteral(r))
+            || (isArrayLiteral(l) && !isArrayLiteral(r))
+        {
+            rt = try expr(r, hint)
+            lt = try expr(l, isNumeric(rt) || isArrayLiteral(l) ? rt : hint)
+        } else {
+            lt = try expr(l, hint)
+            rt = try expr(r, (isLiteral(r) && isNumeric(lt)) || isArrayLiteral(r) ? lt : hint)
+        }
+        // Integer literals adapt to a floating-point type on the other side.
+        if isInteger(lt) && display(rt) == "Double" && isLiteral(l) {
+            lt = try expr(l, rt)
+        } else if isInteger(rt) && display(lt) == "Double" && isLiteral(r) {
+            rt = try expr(r, lt)
+        }
+        // `opt == nil`, `opt == value`: the other side becomes optional.
+        if !same(lt, rt) && (op == "==" || op == "!=") {
+            if optionalInner(lt) != nil && convertible(rt, lt) {
+                rt = lt
+            } else if optionalInner(rt) != nil && convertible(lt, rt) {
+                lt = rt
+            }
+        }
+        switch lt {
+        case .null:
+            switch rt {
+            case .null:
+                throw CheckError(message: "'nil' requires a contextual type")
+            default:
+                break
+            }
+        default:
+            break
+        }
+        if !same(lt, rt) {
+            throw CheckError(
+                message:
+                "binary operator '\(op)' cannot be applied to operands of type '\(display(lt))' and '\(display(rt))'"
+            )
+        }
+        var ok = false
+        switch op {
+        case "+":
+            ok = isNumeric(lt) || display(lt) == "String" || arrayElem(lt) != nil
+        case "-", "*", "/":
+            ok = isNumeric(lt)
+        case "==", "!=":
+            ok = isEquatable(lt) || (optionalInner(lt) != nil && (isNilLiteral(l) || isNilLiteral(r)))
+        case "<", "<=", ">", ">=":
+            ok = isNumeric(lt) || display(lt) == "String"
+        case "&&", "||":
+            ok = display(lt) == "Bool"
+        default:
+            ok = isInteger(lt)
+        }
+        if !ok {
+            throw CheckError(message: "binary operator '\(op)' cannot be applied to two '\(display(lt))' operands")
+        }
+        if comparison || op == "&&" || op == "||" {
+            return .bool
+        }
+        return lt
+    }
+
+    mutating func call(_ callee: Callee, _ args: [Arg]) throws -> Ty {
+        var name = ""
+        switch callee {
+        case .name(let n):
+            name = n
+        default:
+            throw Unsupported(what: "this call")
+        }
+        if lookup(name) != nil {
+            throw Unsupported(what: "calling a variable")
+        }
+        if name == "print" {
+            for a in args {
+                if a.label.isEmpty {
+                    switch try expr(a.value, nil) {
+                    case .void:
+                        throw CheckError(message: "cannot print a value of type 'Void'")
+                    case .null:
+                        throw CheckError(message: "'nil' is not compatible with expected argument type 'Any'")
+                    default:
+                        break
+                    }
+                } else if a.label == "separator" || a.label == "terminator" {
+                    let t = try expr(a.value, .string)
+                    if !same(t, .string) {
+                        throw mismatch(t, .string)
+                    }
+                } else {
+                    throw CheckError(message: "extraneous argument label '\(a.label):' in call")
+                }
+            }
+            return .void
+        }
+        var labels: [String] = []
+        for a in args {
+            labels.append(a.label)
+        }
+        var named = false
+        for s in funcs where s.name == name {
+            named = true
+            if s.labels == labels {
+                for k in 0..<args.count {
+                    let t = try expr(args[k].value, s.params[k])
+                    try convert(t, s.params[k])
+                }
+                return s.ret
+            }
+        }
+        if named {
+            throw CheckError(message: "no '\(name)' accepts the argument labels '(\(labelsText(labels)))'")
+        }
+        throw Unsupported(what: "call of \(name)")
+    }
+}
+
+// The checker's verdict on a whole file: "ok", "error: <message>", or
+// "skip: <what>" when the file uses something not ported yet.
+func checkSource(_ file: File) -> String {
+    var c = Checker()
+    do {
+        try c.checkFile(file)
+        return "ok"
+    } catch let e as CheckError {
+        return "error: \(e.message)"
+    } catch let e as Unsupported {
+        return "skip: \(e.what)"
+    } catch {
+        return "skip"
+    }
+}
