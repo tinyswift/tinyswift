@@ -514,7 +514,7 @@ impl Normalizer<'_> {
         for (i, c) in conds.iter_mut().enumerate() {
             let e = match c {
                 Cond::Expr(e) => e,
-                Cond::Let { value, .. } => value,
+                Cond::Let { value, .. } | Cond::Case { value, .. } => value,
             };
             if i == 0 { self.value(e, out)? } else { self.plain(e)? }
         }
@@ -563,7 +563,7 @@ impl Normalizer<'_> {
             StmtKind::While { conds, body } => {
                 for c in conds.iter_mut() {
                     match c {
-                        Cond::Expr(e) | Cond::Let { value: e, .. } => self.plain(e)?,
+                        Cond::Expr(e) | Cond::Let { value: e, .. } | Cond::Case { value: e, .. } => self.plain(e)?,
                     }
                 }
                 self.block(body)?;

@@ -1343,6 +1343,20 @@ impl<'a> Gen<'a> {
                         bound.push((var(name), *ty));
                     }
                 }
+                Cond::Case { pattern, value } => {
+                    let v = self.expr(value);
+                    let t = self.hoist(value.ty, v);
+                    let c = self.pattern_cond(pattern, &t, value.ty);
+                    self.line(&format!("if (!({c})) {{ {undo}{fail} }}"));
+                    let mut binds = Vec::new();
+                    pattern_binds(pattern, &t, self.checked, &mut binds);
+                    for (name, ty, mutable, access) in binds {
+                        self.bind(ty, &name, mutable, &access);
+                        if !self.top_level && self.managed(ty) {
+                            bound.push((var(&name), ty));
+                        }
+                    }
+                }
             }
         }
     }

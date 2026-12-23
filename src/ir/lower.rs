@@ -1727,6 +1727,7 @@ impl<'a> FnBuilder<'a> {
     fn conds(&mut self, conds: &'a [Cond], yes: BlockId, no: BlockId) -> Result<()> {
         let mut bound: Vec<String> = Vec::new();
         for c in conds {
+            let mut case_names: Vec<String> = Vec::new();
             let next = self.new_block();
             let fail = if bound.is_empty() { no } else { self.new_block() };
             let payload = match c {
@@ -1740,6 +1741,24 @@ impl<'a> FnBuilder<'a> {
                     self.branch(v[0], next, fail);
                     Some(v[1..].to_vec())
                 }
+                Cond::Case { pattern, value } => {
+                    // The value is a temporary: the bindings copy its parts.
+                    let v = self.expr(value)?;
+                    let no_match = self.new_block();
+                    self.pattern(pattern, &v, value.ty, no_match)?;
+                    self.bind_pattern(pattern, &v, &mut case_names)?;
+                    for var in &case_names {
+                        let x = self.load_var(var);
+                        self.write_var(var, x);
+                        self.own(var);
+                    }
+                    self.release(&v);
+                    self.jump(next);
+                    self.enter(no_match);
+                    self.release(&v);
+                    self.jump(fail);
+                    None
+                }
             };
             if fail != no {
                 self.enter(fail);
@@ -1751,6 +1770,12 @@ impl<'a> FnBuilder<'a> {
                 self.jump(no);
             }
             self.enter(next);
+            for var in case_names {
+                let t = self.var_type(&var).expect("declared variable");
+                if self.has_refs(t) || self.is_boxed(&var) {
+                    bound.push(var);
+                }
+            }
             if let (Cond::Let { name, name_span, ty, .. }, Some(v)) = (c, payload) {
                 self.declare(name, *ty, *name_span)?;
                 self.write_var(name, v);

@@ -3022,6 +3022,10 @@ impl Checker {
                     *ty = inner;
                     *name = self.declare(name, *name_span, inner, *mutable)?;
                 }
+                Cond::Case { pattern, value } => {
+                    let t = self.expr(value, None)?;
+                    self.pattern(pattern, t)?;
+                }
             }
         }
         Ok(())

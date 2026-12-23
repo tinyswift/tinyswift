@@ -306,6 +306,7 @@ func isIdentToken(_ t: Token, _ n: String) -> Bool {
 enum Cond {
     case expr(Expr)
     case bind(Bool, String, Expr)
+    case match(Pattern, Expr)
 }
 
 struct SwitchCase {
@@ -2098,8 +2099,10 @@ struct Parser {
                     value = try expr()
                 }
                 out.append(.bind(mutable, name, value))
-            } else if isPunct("case") {
-                throw ParseError(message: "'if case' patterns are not supported yet")
+            } else if eat("case") {
+                let p = try pattern("")
+                try expect("=")
+                out.append(.match(p, try expr()))
             } else {
                 out.append(.expr(try expr()))
             }
@@ -2591,6 +2594,8 @@ func condsSexpr(_ conds: [Cond]) -> String {
             out += " " + sexpr(e)
         case .bind(let mutable, let name, let e):
             out += " (\(mutable ? "var" : "let") \(name) \(sexpr(e)))"
+        case .match(let p, let e):
+            out += " (case \(patternSexpr(p)) \(sexpr(e)))"
         }
     }
     return out + ")"

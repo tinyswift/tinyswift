@@ -303,6 +303,10 @@ impl Mover<'_> {
                     self.expr(value, Ctx::Copy)?;
                     self.declare(name, *ty, *name_span)?;
                 }
+                Cond::Case { pattern, value } => {
+                    self.expr(value, Ctx::Copy)?;
+                    self.pattern(pattern)?;
+                }
             }
         }
         Ok(())

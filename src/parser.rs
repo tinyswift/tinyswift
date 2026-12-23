@@ -555,10 +555,11 @@ impl Parser {
                     out.push(Cond::Let { mutable, name, name_span, value, ty: Type::Unknown });
                 }
                 Tok::Case => {
-                    return Err(Diagnostic::error(
-                        self.span(),
-                        "'if case' patterns are not supported yet; use 'switch'",
-                    ));
+                    self.bump();
+                    let pattern = self.pattern(None)?;
+                    self.expect(&Tok::Assign, "after 'case' pattern")?;
+                    let value = self.expr()?;
+                    out.push(Cond::Case { pattern: Box::new(pattern), value });
                 }
                 _ => out.push(Cond::Expr(self.expr()?)),
             }

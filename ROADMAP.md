@@ -84,8 +84,10 @@ Status: ✅ done · 🚧 in progress · ⏳ planned
 * ✅ `enum` with `Int`/`String` raw values (`rawValue`) and associated
   values; `switch` with exhaustiveness checking, enum case patterns,
   `let`/`var` bindings, value and range patterns, multiple patterns per
-  case, `where` clauses, `default`; implicit member expressions (`.north`);
-  methods on enums; automatic `==` for enums without associated values.
+  case, `where` clauses, `default`; the same patterns in conditions
+  (`if case .rect(let w, let h) = s`, `guard case`, `while case`); implicit
+  member expressions (`.north`); methods on enums; automatic `==` for enums
+  without associated values.
 * ✅ Optionals: `T?`, `nil`, implicit wrapping, `if let` / `guard let` /
   `while let` (including the `if let x` shorthand and mixed condition
   lists), `??`, `!`, optional chaining with flattening, `==` with `nil`,
@@ -175,7 +177,7 @@ Status: ✅ done · 🚧 in progress · ⏳ planned
   literals, non-capturing closures) never calls `malloc`, and the runtime is
   built with `TS_NO_ALLOC`, so any allocation that slipped through would trap.
 
-### M3 — Generics, protocols and an IR 🚧
+### M3 — Generics, protocols and an IR ✅
 
 * ✅ Generic functions (`func f<T: Comparable>(...)`, `where` clauses),
   compiled by monomorphization: each call infers its type arguments from the
@@ -329,9 +331,10 @@ Status: ✅ done · 🚧 in progress · ⏳ planned
   merging of straight-line blocks, and removal of functions the program
   never reaches, including unused parts of the runtime library: a hello
   world is now an 876-byte Wasm module.
-* tinyIR, next: ARC optimization across blocks.
+* ✅ tinyIR, next: ARC optimization across blocks (`arc_pairs_across`
+  removes retain/release pairs that span blocks).
 
-### M4 — WebAssembly ⏳
+### M4 — WebAssembly 🚧
 
 * ✅ Direct Wasm binary emission from tinyIR (`tinyswift emit-wasm`), no
   external tools: our own encoder, structured control flow from the CFG
@@ -360,7 +363,7 @@ Status: ✅ done · 🚧 in progress · ⏳ planned
   Wasm (≈1.2 MB, no imports), compiling and running code client-side with a
   tiny WASI host. CI builds it and runs every run test through it.
 
-### M5 — Fast native builds ⏳
+### M5 — Fast native builds 🚧
 
 * ✅ Cranelift backend for debug builds (the approach `rustc_codegen_cranelift`
   uses to cut debug build times): `--backend=cranelift` compiles tinyIR to
@@ -378,7 +381,7 @@ Status: ✅ done · 🚧 in progress · ⏳ planned
 * Incremental compilation driven by a query-based front end (multi-file
   modules are in, see M7).
 
-### M6 — Ownership and safety ⏳
+### M6 — Ownership and safety 🚧
 
 * ✅ Swift 6 ownership: `~Copyable` structs with `deinit`, `borrowing` and
   `consuming` parameters and methods, the `consume` operator and
@@ -394,7 +397,7 @@ Status: ✅ done · 🚧 in progress · ⏳ planned
 * `Span`/`InlineArray`-style safe views over contiguous memory.
 * `unsafe` constructs behind an explicit opt-in, for FFI and drivers.
 
-### M7 — Concurrency and the ecosystem ⏳
+### M7 — Concurrency and the ecosystem 🚧
 
 * ✅ Error handling: `throws`, typed throws (`throws(E)`), `throw`,
   `try`/`try?`/`try!`, and `do`/`catch` with patterns, `as`, `is`, `where`
@@ -443,7 +446,7 @@ Status: ✅ done · 🚧 in progress · ⏳ planned
 * Language server, next: completion, fix-its, type-aware hover and
   references (and the same through MCP).
 
-### M8 — Production ⏳
+### M8 — Production 🚧
 
 * ✅ LLVM backend for optimized release builds (`--backend=llvm`,
   `emit-llvm`): textual LLVM IR from tinyIR (block parameters as phis,
@@ -453,7 +456,8 @@ Status: ✅ done · 🚧 in progress · ⏳ planned
   5× faster than Cranelift and matches or beats the C backend, except where tinyIR's
   8-byte array elements cost cache space (`[Bool]` sieve): packing array
   elements is next.
-* Standard library: files, networking (HTTP client/server), JSON, time.
+* 🚧 Standard library: files, JSON and time are done; networking (HTTP
+  client/server) is next.
   * ✅ Standard input and arguments: `readLine()`, `CommandLine.arguments`
     on every backend (tinyIR intrinsics `read`, `args.sizes`, `args.get`;
     WASI `fd_read`/`args_get`, adapted to `wasi:cli/stdin` and

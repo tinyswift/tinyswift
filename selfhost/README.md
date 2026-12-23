@@ -98,8 +98,7 @@ compared their source positions.
 
 ## Next steps
 
-1. Small gaps the port worked around: `for x in try f()`, `T??` types,
-   and `if case` (the port uses `switch` everywhere).
+1. Small gaps the port worked around: `for x in try f()` and `T??` types.
 2. Allow global variables outside `main.swift` (Swift initializes them
    lazily on first use).
 3. Port the type checker for a subset (the scalar core). This is where
