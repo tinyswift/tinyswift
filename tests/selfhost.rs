@@ -8,8 +8,8 @@ use std::fmt::Write;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use tinyswift::ast::{
-    AssignOp, Block, Callee, CastKind, Cond, Expr, ExprKind, FuncDecl, InterpPart, Item, Pattern, PatternKind, Stmt,
-    StmtKind, TryKind, TypeRef, TypeRefKind, UnOp,
+    AssignOp, AssocReq, Block, Callee, CastKind, Cond, Expr, ExprKind, FuncDecl, FuncKind, InterpPart, Item,
+    ParamConvention, Pattern, PatternKind, Stmt, StmtKind, TryKind, TypeRef, TypeRefKind, UnOp,
 };
 use tinyswift::lexer::{StrPart, Tok, Token, lex};
 
@@ -380,7 +380,7 @@ fn ported_parser_agrees() {
         }
     }
     let texts: Vec<String> = want.iter().map(|w| w.0.clone()).collect();
-    let got = run_port("exprs", false, &texts);
+    let got = run_port("exprs", None, &texts);
     let compared = compare(&want, &got);
     assert!(compared > 2000, "only {compared} expressions compared");
 }
@@ -517,8 +517,112 @@ fn stmt_sexpr(st: &Stmt) -> Option<String> {
             s + ")"
         }
         StmtKind::Labeled { label, body } => format!("(label {label} {})", stmt_sexpr(body)?),
-        StmtKind::LocalFunc(_) => return None,
+        StmtKind::LocalFunc(f) => func_sexpr(f)?,
     })
+}
+
+fn func_sexpr(f: &FuncDecl) -> Option<String> {
+    let mut s = format!("(func {} (generics", f.name);
+    for g in &f.generics {
+        write!(s, " ({}", g.name).unwrap();
+        for c in &g.constraints {
+            write!(s, " {}", c.0).unwrap();
+        }
+        for r in &g.assoc_reqs {
+            match r {
+                AssocReq::Conforms(m, _, ps) => {
+                    let ps: Vec<&str> = ps.iter().map(|p| p.0.as_str()).collect();
+                    write!(s, " (conforms {m} {})", ps.join(" "))
+                }
+                AssocReq::Same(m, _, t) => write!(s, " (same {m} {})", type_sexpr(t)),
+            }
+            .unwrap();
+        }
+        s.push(')');
+    }
+    s += ") (params";
+    for p in &f.params {
+        let conv = match p.convention {
+            ParamConvention::Default => "",
+            ParamConvention::Borrowing => " borrowing",
+            ParamConvention::Consuming => " consuming",
+        };
+        write!(
+            s,
+            " ({} {}{}{conv} {}{})",
+            p.label.as_deref().unwrap_or("_"),
+            p.name,
+            if p.inout { " inout" } else { "" },
+            type_sexpr(&p.ty),
+            opt_expr(" ", &p.default)?
+        )
+        .unwrap();
+    }
+    s.push(')');
+    if f.is_async {
+        s += " async";
+    }
+    if let Some(t) = &f.throws {
+        write!(s, " (throws {})", opt_type(t)).unwrap();
+    }
+    write!(s, " {} {})", opt_type(&f.ret), block_sexpr(&f.body)?).unwrap();
+    Some(s)
+}
+
+/// The ported parser's `--items` output for a file's items.
+fn items_sexpr(items: &[Item]) -> Option<String> {
+    let mut s = String::from("(file");
+    for item in items {
+        s.push(' ');
+        s += &match item {
+            Item::Func(f) if f.extern_c.is_none() => func_sexpr(f)?,
+            Item::TypeAlias { name, ty, .. } => format!("(typealias {name} {})", type_sexpr(ty)),
+            Item::Stmt(st) => stmt_sexpr(st)?,
+            _ => return None,
+        };
+    }
+    Some(s + ")")
+}
+
+#[test]
+fn ported_parser_agrees_on_functions() {
+    // The source text of every function and method in the corpus.
+    let mut snippets = BTreeSet::new();
+    for f in corpus() {
+        let src = std::fs::read_to_string(&f).unwrap();
+        let Ok(program) = lex(&src).and_then(tinyswift::parser::parse) else { continue };
+        let mut funcs: Vec<&FuncDecl> = Vec::new();
+        for item in &program.items {
+            match item {
+                Item::Func(f) => funcs.push(f),
+                Item::Struct(s) => funcs.extend(&s.methods),
+                Item::Enum(e) => funcs.extend(&e.methods),
+                Item::Extension(e) => funcs.extend(&e.methods),
+                _ => {}
+            }
+        }
+        // Methods too: ordinary and static ones parse the same at the top level.
+        for f in funcs.into_iter().filter(|f| matches!(f.kind, FuncKind::Normal | FuncKind::Static)) {
+            if let Some(text) = src.get(f.span.start..f.span.end)
+                && text.starts_with("func")
+                && !text.lines().any(|l| l == "@@@@")
+            {
+                snippets.insert(text.to_string());
+            }
+        }
+    }
+    let want: Vec<(String, Option<String>)> = snippets
+        .into_iter()
+        .filter_map(|s| {
+            let program = tinyswift::parser::parse(lex(&s).ok()?).ok()?;
+            let items = items_sexpr(&program.items);
+            Some((s, items))
+        })
+        .collect();
+    let texts: Vec<String> = want.iter().map(|w| w.0.clone()).collect();
+    let got = run_port("items", Some("--items"), &texts);
+    let compared = compare(&want, &got);
+    assert!(compared > 400, "only {compared} functions compared");
 }
 
 /// The statements in `text`, parsed by the compiler's parser as a
@@ -531,8 +635,8 @@ fn parse_stmts(text: &str) -> Option<Block> {
     }
 }
 
-/// Runs the ported parser (`--stmts` mode or not) on `snippets`.
-fn run_port(name: &str, stmts: bool, snippets: &[String]) -> Vec<String> {
+/// Runs the ported parser on `snippets`, in the given mode.
+fn run_port(name: &str, mode: Option<&str>, snippets: &[String]) -> Vec<String> {
     let dir = work_dir(name);
     let exe = build(&dir, "parser", &["lexer.swift", "parser.swift", "parsedump/main.swift"]);
     let input = dir.join("snippets.txt");
@@ -543,9 +647,7 @@ fn run_port(name: &str, stmts: bool, snippets: &[String]) -> Vec<String> {
     }
     std::fs::write(&input, text).unwrap();
     let mut cmd = Command::new(&exe);
-    if stmts {
-        cmd.arg("--stmts");
-    }
+    cmd.args(mode);
     let out = cmd.arg(&input).output().unwrap();
     let _ = std::fs::remove_dir_all(&dir);
     String::from_utf8_lossy(&out.stdout).lines().map(String::from).collect()
@@ -596,7 +698,7 @@ fn ported_parser_agrees_on_statements() {
     let want: Vec<(String, Option<String>)> =
         snippets.into_iter().filter_map(|s| parse_stmts(&s).map(|b| (s, block_sexpr(&b)))).collect();
     let texts: Vec<String> = want.iter().map(|w| w.0.clone()).collect();
-    let got = run_port("stmts", true, &texts);
+    let got = run_port("stmts", Some("--stmts"), &texts);
     let compared = compare(&want, &got);
     assert!(compared > 1500, "only {compared} statements compared");
 }

@@ -60,7 +60,7 @@ Already there and enough for a compiler: enums with payloads and
 dictionaries, closures, protocols, generics on types, files and command
 line arguments.
 
-## Step 2: the parser (expressions and statements done)
+## Step 2: the parser (expressions, statements and functions done)
 
 [`parser.swift`](parser.swift) ports `src/parser.rs` up to statements:
 expressions (precedence climbing, unary and postfix operators, optional
@@ -68,7 +68,10 @@ chains, labeled calls, trailing closures, subscripts and range
 subscripts, string interpolation, collection and tuple literals,
 `try`/`await`, `is`/`as` casts, closures), types, and every statement
 (declarations with tuple patterns, assignments, `if`/`guard` conditions,
-`switch` with patterns, the loops, `do`/`catch`, `defer`, labels). The AST
+`switch` with patterns, the loops, `do`/`catch`, `defer`, labels), and
+function declarations (generic parameters, `where` clauses, `async`,
+typed `throws`, labels, `inout`, `borrowing`/`consuming`, defaults, operator
+names), top level and local. The AST
 is a pair of `indirect enum`s, `Expr` and `Stmt`, that contain each other.
 [`parsedump/main.swift`](parsedump/main.swift) prints each expression (or,
 with `--stmts`, each statement list) of its input as an S-expression.
@@ -77,8 +80,9 @@ with `--stmts`, each statement list) of its input as an S-expression.
 corpus in two ways. It parses every statement-level expression (about
 3,000) and every statement at the top of a function body or file (about
 2,400, whole `if`s and loops included) with both parsers, and requires
-the same tree. Only a handful are skipped: those that contain local
-functions or `consume`, which the port leaves out.
+the same tree, and every function and method (about 420) as a
+declaration (`--items` mode). Only a handful are skipped, mostly for
+`consume`, which the port leaves out.
 
 The library files have no global variables, because tinyswift allows
 those only in `main.swift`; the token tables are static members of an
@@ -88,14 +92,15 @@ compared their source positions.
 
 ## Next steps
 
-1. Port declarations (functions, structs, classes, enums, protocols,
+1. Port type declarations (structs, classes, enums, protocols,
    extensions), until the port parses whole files.
-2. Allow global variables outside `main.swift` (Swift initializes them
+2. Allow `for x in try f()`: the port has to bind the result first.
+3. Allow global variables outside `main.swift` (Swift initializes them
    lazily on first use).
-3. Port the type checker for a subset (the scalar core). This is where
+4. Port the type checker for a subset (the scalar core). This is where
    performance becomes a question: the Rust checker leans on hash maps
    and `Rc`-free borrowing, and tinyswift has reference counting.
-4. Bootstrap: build the tinyswift-in-tinyswift front end with the Rust
+5. Bootstrap: build the tinyswift-in-tinyswift front end with the Rust
    compiler, then have it check its own sources.
 
 The whole compiler is about 30,000 lines of Rust. A self-hosted front end
