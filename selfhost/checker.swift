@@ -87,6 +87,39 @@ func mentionsSelf(_ t: TypeRef) -> Bool {
     }
 }
 
+// Whether type `t` mentions the name `n`.
+func mentionsName(_ t: TypeRef, _ n: String) -> Bool {
+    switch t {
+    case .name(let m):
+        return m == n
+    case .optional(let inner), .array(let inner):
+        return mentionsName(inner, n)
+    case .dict(let k, let v):
+        return mentionsName(k, n) || mentionsName(v, n)
+    case .tuple(_, let ts), .generic(_, let ts):
+        for x in ts where mentionsName(x, n) {
+            return true
+        }
+        return false
+    case .function(let ps, let r):
+        for x in ps where mentionsName(x, n) {
+            return true
+        }
+        return mentionsName(r, n)
+    case .opaque, .existential:
+        return false
+    }
+}
+
+// A function's argument labels.
+func paramLabels(_ f: FuncDecl) -> [String] {
+    var out: [String] = []
+    for p in f.params {
+        out.append(p.label ?? "")
+    }
+    return out
+}
+
 func same(_ a: Ty, _ b: Ty) -> Bool {
     return display(a) == display(b)
 }
@@ -651,9 +684,25 @@ enum Resolved {
     case none
 }
 
+// A generic function's body, to check with these type arguments.
+struct PendingBody {
+    let decl: FuncDecl
+    let sig: Sig
+    let types: [String: Ty]
+}
+
 struct Checker {
     var scopes: [[String: VarInfo]] = [[:]]
     var funcs: [Sig] = []
+    // Generic functions, checked per instance.
+    var genericFuncs: [FuncDecl] = []
+    // The type arguments in scope, by parameter name.
+    var typeParams: [String: Ty] = [:]
+    // Instances made so far ("name(labels)<types>"), and the bodies still
+    // to check.
+    var instances: [String] = []
+    var pending: [PendingBody] = []
+    var genericsOK = false
     var structs: [String: StructInfo] = [:]
     // The result type of the function being checked; nil at the top level.
     var ret: Ty? = nil
@@ -686,6 +735,9 @@ struct Checker {
     func resolve(_ t: TypeRef) throws -> Ty {
         switch t {
         case .name(let n):
+            if let t = typeParams[n] {
+                return t
+            }
             switch n {
             case "Int":
                 return .int
@@ -1307,7 +1359,7 @@ struct Checker {
     // ---- declarations ----------------------------------------------------
 
     mutating func signature(_ f: FuncDecl, _ owner: String?) throws -> Sig {
-        if !f.generics.isEmpty || f.isAsync || f.throwing || f.externC != nil {
+        if (!f.generics.isEmpty && !genericsOK) || f.isAsync || f.throwing || f.externC != nil {
             throw Unsupported(what: "this function")
         }
         let saved = resolveSelf
@@ -1582,8 +1634,15 @@ struct Checker {
                 {
                     throw Unsupported(what: "a function named like a builtin")
                 }
+                if !f.generics.isEmpty {
+                    try declareGeneric(f)
+                    continue
+                }
                 let sig = try signature(f, nil)
                 for s in funcs where s.name == f.name {
+                    throw Unsupported(what: "overloads")
+                }
+                for g in genericFuncs where g.name == f.name {
                     throw Unsupported(what: "overloads")
                 }
                 funcs.append(sig)
@@ -1710,7 +1769,7 @@ struct Checker {
         var i = 0
         for item in file.items {
             switch item {
-            case .function(let f):
+            case .function(let f) where f.generics.isEmpty:
                 try funcBody(f, funcs[i], nil)
                 i += 1
             case .typeDecl(let d):
@@ -1720,6 +1779,12 @@ struct Checker {
             default:
                 break
             }
+        }
+        // Pass 4: bodies of generic instances, which may instantiate more.
+        while let p = pending.popLast() {
+            typeParams = p.types
+            try funcBody(p.decl, p.sig, nil)
+            typeParams = [:]
         }
         // A struct may not contain itself, except through an array.
         var state: [String: Int] = [:]
@@ -2862,6 +2927,9 @@ struct Checker {
             for s in funcs where s.name == n {
                 throw Unsupported(what: "functions as values")
             }
+            for g in genericFuncs where g.name == n {
+                throw Unsupported(what: "functions as values")
+            }
             // Type names and the library's hidden helpers are not ported.
             if n.first?.isUppercase == true || n.hasPrefix("__") {
                 throw Unsupported(what: "name \(n)")
@@ -3321,10 +3389,175 @@ struct Checker {
                 return s.ret
             }
         }
+        for g in genericFuncs where g.name == name && paramLabels(g) == labels {
+            let sig = try instantiate(g, args, expected)
+            try checkArgs(args, sig)
+            return sig.ret
+        }
+        if !named {
+            for g in genericFuncs where g.name == name {
+                throw CheckError(message: "cannot find '\(name)' in scope")
+            }
+        }
         if named {
             throw CheckError(message: "no '\(name)' accepts the argument labels '(\(labelsText(labels)))'")
         }
         throw Unsupported(what: "call of \(name)")
+    }
+
+    // Records a generic function after checking its signature with
+    // stand-in type arguments.
+    mutating func declareGeneric(_ f: FuncDecl) throws {
+        if structs[f.name] != nil || isBuiltinTypeName(f.name) {
+            throw CheckError(message: "'\(f.name)' is already declared and cannot be redeclared as a function")
+        }
+        var stand: [String: Ty] = [:]
+        for g in f.generics {
+            if stand[g.name] != nil {
+                throw CheckError(message: "invalid redeclaration of '\(g.name)'")
+            }
+            stand[g.name] = .int
+            if !g.assocReqs.isEmpty {
+                throw Unsupported(what: "associated types")
+            }
+            for c in g.constraints where !isProtocolName(c) {
+                throw CheckError(message: "cannot find type '\(c)' in scope")
+            }
+        }
+        typeParams = stand
+        genericsOK = true
+        defer {
+            typeParams = [:]
+            genericsOK = false
+        }
+        let sig = try signature(f, nil)
+        for g in genericFuncs where g.name == f.name && paramLabels(g) == sig.labels {
+            throw Unsupported(what: "overloads")
+        }
+        for s in funcs where s.name == f.name {
+            throw Unsupported(what: "overloads")
+        }
+        genericFuncs.append(f)
+    }
+
+    // The type `t` with the parameters bound so far, or nil if it mentions
+    // one that is not bound yet.
+    func partialType(_ t: TypeRef, _ bound: [String: Ty], _ names: [String]) -> Ty? {
+        for n in names where bound[n] == nil && mentionsName(t, n) {
+            return nil
+        }
+        var c = self
+        c.typeParams = bound
+        return try? c.resolve(t)
+    }
+
+    // Infers the type arguments of a call to generic function `g`, and
+    // returns the instance's signature, queueing its body.
+    mutating func instantiate(_ g: FuncDecl, _ args: [Arg], _ expected: Ty?) throws -> Sig {
+        var names: [String] = []
+        for p in g.generics {
+            names.append(p.name)
+        }
+        var bound: [String: Ty] = [:]
+        for k in 0..<args.count {
+            if case .closure = args[k].value {
+                throw Unsupported(what: "closures")
+            }
+            let p = g.params[k].type
+            let t = try expr(args[k].value, partialType(p, bound, names))
+            try unify(p, t, names, &bound)
+        }
+        if let r = g.ret, let want = expected {
+            var missing = false
+            for n in names where bound[n] == nil {
+                missing = true
+            }
+            if missing {
+                try unify(r, want, names, &bound)
+            }
+        }
+        var key = "\(g.name)(\(paramLabels(g).joined(separator: ":")))<"
+        for p in g.generics {
+            guard let t = bound[p.name] else {
+                throw CheckError(message: "generic parameter '\(p.name)' could not be inferred")
+            }
+            for c in p.constraints where !conforms(t, c) {
+                throw CheckError(
+                    message: "global function '\(g.name)' requires that '\(display(t))' conform to '\(c)'")
+            }
+            key += display(t) + ","
+        }
+        typeParams = bound
+        genericsOK = true
+        defer {
+            typeParams = [:]
+            genericsOK = false
+        }
+        let sig = try signature(g, nil)
+        if !instances.contains(key) {
+            if instances.count >= 10_000 {
+                throw CheckError(
+                    message: "too many generic instantiations (is a generic function recursive on ever larger types?)")
+            }
+            instances.append(key)
+            pending.append(PendingBody(decl: g, sig: sig, types: bound))
+        }
+        return sig
+    }
+
+    // Matches parameter type `tr` against argument type `t`, binding the
+    // generic parameters in `names`.
+    func unify(_ tr: TypeRef, _ t: Ty, _ names: [String], _ bound: inout [String: Ty]) throws {
+        switch tr {
+        case .name(let n) where names.contains(n):
+            switch t {
+            case .null, .void:
+                return
+            default:
+                break
+            }
+            if let old = bound[n] {
+                if !same(old, t) {
+                    throw CheckError(
+                        message:
+                        "conflicting arguments to generic parameter '\(n)' ('\(display(old))' vs. '\(display(t))')")
+                }
+                return
+            }
+            bound[n] = t
+        case .optional(let inner):
+            try unify(inner, optionalInner(t) ?? t, names, &bound)
+        case .array(let elem):
+            if case .array(let te) = t {
+                try unify(elem, te, names, &bound)
+            }
+        case .function(let ps, let r):
+            if case .function(let tps, let tr2) = t, tps.count == ps.count {
+                for k in 0..<ps.count {
+                    try unify(ps[k], tps[k], names, &bound)
+                }
+                try unify(r, tr2, names, &bound)
+            }
+        default:
+            return
+        }
+    }
+
+    // Whether any type `t` conforms to protocol `p`.
+    func conforms(_ t: Ty, _ p: String) -> Bool {
+        if case .named(let n) = t {
+            return conformsTo(n, p)
+        }
+        switch p {
+        case "Equatable", "Hashable":
+            return equatable(t)
+        case "Comparable":
+            return isNumeric(t) || same(t, .string)
+        case "CustomStringConvertible":
+            return isNumeric(t) || same(t, .string) || same(t, .bool)
+        default:
+            return false
+        }
     }
 
     // `S(...)`: a declared initializer, or else the memberwise one.
