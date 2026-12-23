@@ -19,6 +19,10 @@ pub mod stdlib;
 mod throwing;
 pub use existentials::{Req, Witness};
 
+/// The hidden enum whose static properties hold the global variables of a
+/// module's files other than `main.swift` (Swift initializes those lazily).
+pub const FILE_GLOBALS: &str = "__tsGlobals";
+
 #[derive(Clone, Debug)]
 pub struct FuncSig {
     pub name: String,
@@ -1695,7 +1699,12 @@ impl Checker {
                 return Some(Resolved::StaticGetter(id));
             }
         }
-        self.scopes[0].get(name).map(|v| Resolved::Var(v.clone()))
+        if let Some(v) = self.scopes[0].get(name) {
+            return Some(Resolved::Var(v.clone()));
+        }
+        // Globals declared outside `main.swift`.
+        let id = *self.struct_ids.get(FILE_GLOBALS)?;
+        self.statics.get(&(id, name.to_string())).map(|v| Resolved::Var(v.clone()))
     }
 
     /// The variable info for a static stored property's global symbol.

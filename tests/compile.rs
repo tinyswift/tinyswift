@@ -479,7 +479,7 @@ fn temp_dir(tag: &str) -> PathBuf {
 fn package_builds() {
     let dir = temp_dir("pkg");
     copy_tree(&Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/packages/shapes"), &dir);
-    let want = "circle: area 6.7\nrect: area 6.0\nsquare: area 16.0\ntotal 28.7\n";
+    let want = "(separator initialized)\ncircle: area 6.7\nrect: area 6.0\nsquare: area 16.0\ntotal 28.7\nformatted 4 numbers\n";
     for args in [&["run"][..], &["run-ir"], &["run", "--backend=cranelift"]] {
         if cfg!(not(feature = "cranelift")) && args.len() > 1 {
             continue;
@@ -493,7 +493,7 @@ fn package_builds() {
     assert_eq!(String::from_utf8_lossy(&run.stdout), want);
 
     // `tinyswift test` runs the @Test functions, with every backend.
-    let passed = "◇ Test run started.\n✔ Test rectArea() passed.\n✔ Test \"A square is a rectangle\" passed.\n✔ Test formatting() passed.\n✔ Test run with 3 tests passed.\n";
+    let passed = "◇ Test run started.\n✔ Test rectArea() passed.\n✔ Test \"A square is a rectangle\" passed.\n(separator initialized)\n✔ Test formatting() passed.\n✔ Test run with 3 tests passed.\n";
     for args in [&["test"][..], &["test", "--backend=cranelift"]] {
         if cfg!(not(feature = "cranelift")) && args.len() > 1 {
             continue;
@@ -520,8 +520,11 @@ fn package_builds() {
     std::fs::remove_file(dir.join("Tests/failing.swift")).unwrap();
 
     // Diagnostics name the file and line within it.
-    std::fs::write(dir.join("Sources/format.swift"), "func format(_ d: Double) -> String {\n    return d\n}\n")
-        .unwrap();
+    std::fs::write(
+        dir.join("Sources/format.swift"),
+        "func format(_ d: Double) -> String {\n    return d\n}\nvar formatted = 0\n",
+    )
+    .unwrap();
     let out = Command::new(bin()).arg("check").arg(&dir).output().unwrap();
     let err = String::from_utf8_lossy(&out.stderr);
     assert!(err.contains("Sources/format.swift:2:12: error: cannot convert"), "{err}");
@@ -532,6 +535,21 @@ fn package_builds() {
     let out = Command::new(bin()).arg("check").arg(&dir).output().unwrap();
     let err = String::from_utf8_lossy(&out.stderr);
     assert!(err.contains("format.swift:2:1: error: expressions are not allowed at the top level"), "{err}");
+
+    // A global outside main.swift needs an initial value and a unique name.
+    for (src, msg) in [
+        ("var width: Int\n", "format.swift:2:1: error: global variables outside 'main.swift' need an initial value"),
+        ("let shapes = 1\n", "format.swift:2:5: error: invalid redeclaration of 'shapes'"),
+    ] {
+        std::fs::write(
+            dir.join("Sources/format.swift"),
+            format!("func format(_ d: Double) -> String {{ \"\" }}\n{src}"),
+        )
+        .unwrap();
+        let out = Command::new(bin()).arg("check").arg(&dir).output().unwrap();
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(err.contains(msg), "{err}");
+    }
     let _ = std::fs::remove_dir_all(&dir);
 }
 

@@ -90,21 +90,19 @@ tests, examples and the port itself (285 of 287; the two others use
 Built with `--backend=llvm`, the port lexes, parses and prints all 287
 files concatenated (10,800 lines, 270 KB) in 110 ms; 150 ms built with C.
 
-The library files have no global variables, because tinyswift allows
-those only in `main.swift`; the token tables are static members of an
-enum instead. The port also found a formatter bug: `tinyswift fmt`
+Writing the port turned up gaps in tinyswift, which are now closed:
+`if case`, optional patterns, `T??` types, `for x in try f()`, and global
+variables outside `main.swift`. The token tables are still static members
+of an enum, written before globals worked there. The port also found a formatter bug: `tinyswift fmt`
 refused to reindent a file whose string interpolations moved, since it
 compared their source positions.
 
 ## Next steps
 
-1. Allow global variables outside `main.swift` (Swift initializes them
-   lazily on first use). The other gaps the port worked around (`if case`,
-   `for x in try f()`, `T??` types) are closed.
-2. Port the type checker for a subset (the scalar core). This is where
+1. Port the type checker for a subset (the scalar core). This is where
    performance becomes a question: the Rust checker leans on hash maps
    and `Rc`-free borrowing, and tinyswift has reference counting.
-3. Bootstrap: build the tinyswift-in-tinyswift front end with the Rust
+2. Bootstrap: build the tinyswift-in-tinyswift front end with the Rust
    compiler, then have it check its own sources.
 
 The whole compiler is about 30,000 lines of Rust. A self-hosted front end

@@ -3,3 +3,4 @@ for s in shapes {
     print("\(s.name): area \(format(s.area()))")
 }
 print("total \(format(totalArea(shapes)))")
+print("formatted \(formatted) numbers")
