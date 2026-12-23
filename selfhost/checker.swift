@@ -23,6 +23,8 @@ indirect enum Ty {
     case existential([String])
     // A tuple: element labels ("" for none) and types.
     case tuple([String], [Ty])
+    // `[K: V]`.
+    case dict(Ty, Ty)
 }
 
 // The type as the Rust checker prints it in diagnostics.
@@ -59,6 +61,8 @@ func display(_ t: Ty) -> String {
         return n
     case .existential(let ps):
         return "any " + ps.joined(separator: " & ")
+    case .dict(let k, let v):
+        return "[\(display(k)): \(display(v))]"
     case .tuple(let labels, let ts):
         var parts: [String] = []
         for k in 0..<ts.count {
@@ -854,6 +858,12 @@ struct Checker {
             return .array(try resolve(elem))
         case .existential(let ps):
             return try existentialType(ps)
+        case .dict(let k, let v):
+            let kt = try resolveValue(k)
+            if !isHashable(kt) {
+                throw CheckError(message: "type '\(display(kt))' does not conform to protocol 'Hashable'")
+            }
+            return .dict(kt, try resolveValue(v))
         case .tuple(let labels, let elems):
             var ts: [Ty] = []
             for e in elems {
@@ -985,6 +995,74 @@ struct Checker {
             return false
         }
         return true
+    }
+
+    // A type that values can have (not `Void`).
+    func resolveValue(_ t: TypeRef) throws -> Ty {
+        let r = try resolve(t)
+        if case .void = r {
+            throw CheckError(message: "values of type 'Void' are not supported here")
+        }
+        return r
+    }
+
+    // Types usable as dictionary keys.
+    func isHashable(_ t: Ty) -> Bool {
+        switch t {
+        case .int, .bool, .string:
+            return true
+        case .named(let n):
+            return !structs[n]!.isClass && conformsTo(n, "Hashable")
+        default:
+            return false
+        }
+    }
+
+    // The element type of a collection literal without context: the
+    // elements' common type.
+    mutating func unifyElements(_ elems: [Expr]) throws -> Ty {
+        var types: [Ty] = []
+        for x in elems {
+            types.append(try expr(x, nil))
+        }
+        var found: Ty? = nil
+        for t in types where found == nil {
+            if case .null = t {
+                continue
+            }
+            found = t
+        }
+        guard var t = found else {
+            throw CheckError(message: "'nil' requires a contextual type")
+        }
+        // Integer literals join a floating-point type, as in `[1, 2.5]`.
+        if same(t, .int) {
+            for x in types where same(x, .double) {
+                t = .double
+            }
+        }
+        var hasNil = false
+        for x in types {
+            if case .null = x {
+                hasNil = true
+            }
+        }
+        if hasNil && optionalInner(t) == nil {
+            t = .optional(t)
+        }
+        for k in 0..<elems.count {
+            var have = types[k]
+            if !same(have, t) && isLiteral(elems[k]) {
+                have = try expr(elems[k], t)
+            }
+            if !convertible(have, t) {
+                throw CheckError(
+                    message:
+                    "heterogeneous collection literal could only be inferred to '[Any]'; add explicit type annotation if this is intentional"
+                )
+            }
+        }
+        return t
     }
 
     func convertible(_ have: Ty, _ want: Ty) -> Bool {
@@ -2431,7 +2509,11 @@ struct Checker {
                 break
             }
             let st = try expr(seq, nil)
-            guard let et = arrayElem(st) else {
+            var pairs: Ty? = nil
+            if case .dict(let k, let v) = st {
+                pairs = .tuple(["key", "value"], [k, v])
+            }
+            guard let et = arrayElem(st) ?? pairs else {
                 throw Unsupported(what: "this sequence")
             }
             var types = [et]
@@ -2662,6 +2744,8 @@ struct Checker {
             return equatable(inner)
         case .array(let elem):
             return equatable(elem)
+        case .dict(_, let v):
+            return equatable(v)
         default:
             return isEquatable(t)
         }
@@ -2849,7 +2933,7 @@ struct Checker {
                     throw err
                 }
             }
-        case .subscriptExpr(let base, _):
+        case .subscriptExpr(let base, _), .subscriptDefault(let base, _, _):
             do {
                 try checkAssignable(base, verb)
             } catch let err as CheckError {
@@ -3127,32 +3211,68 @@ struct Checker {
             }
             return i
         case .array(let elems):
-            if let t = plain, let elem = arrayElem(t) {
+            var elem = Ty.void
+            if let t = plain, let h = arrayElem(t) {
                 for x in elems {
-                    let xt = try expr(x, elem)
-                    try convert(xt, elem)
+                    let xt = try expr(x, h)
+                    try convert(xt, h)
                 }
-                return t
+                elem = h
+            } else if elems.isEmpty {
+                throw CheckError(message: "empty collection literal requires an explicit type")
+            } else {
+                elem = try unifyElements(elems)
             }
-            if elems.isEmpty {
-                throw Unsupported(what: "empty array literal")
+            if case .void = elem {
+                throw CheckError(message: "array elements cannot have type 'Void'")
             }
-            var types: [Ty] = []
-            for x in elems {
-                types.append(try expr(x, nil))
+            return .array(elem)
+        case .dict(let keys, let values):
+            var k = Ty.void
+            var v = Ty.void
+            if let t = plain, case .dict(let hk, let hv) = t {
+                for i in 0..<keys.count {
+                    try convert(try expr(keys[i], hk), hk)
+                    try convert(try expr(values[i], hv), hv)
+                }
+                k = hk
+                v = hv
+            } else if keys.isEmpty {
+                throw CheckError(message: "empty collection literal requires an explicit type")
+            } else {
+                k = try unifyElements(keys)
+                v = try unifyElements(values)
             }
-            for t in types where !same(t, types[0]) {
-                throw Unsupported(what: "mixed array literal")
+            if !isHashable(k) {
+                throw CheckError(message: "type '\(display(k))' does not conform to protocol 'Hashable'")
             }
-            return .array(types[0])
+            if case .void = v {
+                throw CheckError(message: "dictionary values cannot have type 'Void'")
+            }
+            return .dict(k, v)
+        case .subscriptDefault(let base, let key, let dflt):
+            let bt = try expr(base, nil)
+            guard case .dict(let k, let v) = bt else {
+                throw CheckError(message: "value of type '\(display(bt))' has no subscript with 'default:'")
+            }
+            try convert(try expr(key, k), k)
+            try convert(try expr(dflt, v), v)
+            return v
         case .subscriptExpr(let base, let index):
             let bt = try expr(base, nil)
+            if case .dict(let k, let v) = bt {
+                try convert(try expr(index, k), k)
+                return .optional(v)
+            }
             guard let elem = arrayElem(bt) else {
-                throw Unsupported(what: "this subscript")
+                if same(bt, .string) {
+                    throw CheckError(message: "'subscript(_:)' is unavailable: cannot subscript String with an Int")
+                }
+                throw CheckError(message: "value of type '\(display(bt))' has no subscripts")
             }
             let it = try expr(index, .int)
-            if !isInteger(it) {
-                throw Unsupported(what: "this index")
+            if !same(it, .int) {
+                throw CheckError(message: "cannot convert value of type '\(display(it))' to expected argument type 'Int'")
             }
             return elem
         case .member(let base, let field):
@@ -3189,6 +3309,19 @@ struct Checker {
                 }
             case .existential(let ps):
                 return try existentialMember(ps, field, "getter", []).ret
+            case .dict(let k, let v):
+                switch field {
+                case "count":
+                    return .int
+                case "isEmpty":
+                    return .bool
+                case "keys":
+                    return .array(k)
+                case "values":
+                    return .array(v)
+                default:
+                    throw CheckError(message: "value of type '\(display(bt))' has no member '\(field)'")
+                }
             case .tuple(let labels, let ts):
                 guard let k = labels.firstIndex(of: field) else {
                     throw CheckError(message: "value of tuple type '\(display(bt))' has no member '\(field)'")
@@ -3707,6 +3840,11 @@ struct Checker {
             if case .array(let te) = t {
                 try unify(elem, te, names, &bound)
             }
+        case .dict(let k, let v):
+            if case .dict(let tk, let tv) = t {
+                try unify(k, tk, names, &bound)
+                try unify(v, tv, names, &bound)
+            }
         case .tuple(_, let es):
             if case .tuple(_, let ts) = t, ts.count == es.count {
                 for k in 0..<es.count {
@@ -3844,6 +3982,27 @@ struct Checker {
             break
         }
         let rt = try expr(recv, nil)
+        if case .dict(let k, let v) = rt {
+            var params: [Ty] = []
+            var r = Ty.void
+            switch name + "(" + labels.joined(separator: ",") + ")" {
+            case "removeValue(forKey)":
+                params = [k]
+                r = .optional(v)
+            case "updateValue(,forKey)":
+                params = [v, k]
+                r = .optional(v)
+            case "removeAll()":
+                break
+            default:
+                throw CheckError(message: "value of type '\(display(rt))' has no member '\(name)'")
+            }
+            try checkAssignable(recv, "use mutating member on immutable")
+            for i in 0..<args.count {
+                try convert(try expr(args[i].value, params[i]), params[i])
+            }
+            return r
+        }
         if case .existential(let ps) = rt {
             let sig = try existentialMember(ps, name, "normal", labels)
             try checkArgs(args, sig)

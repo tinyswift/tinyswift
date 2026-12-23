@@ -801,7 +801,7 @@ fn ported_checker_agrees() {
         compared += 1;
         errors += usize::from(want != "ok");
     }
-    assert!(compared >= 117 && errors >= 92, "only {compared} files compared ({errors} with errors)");
+    assert!(compared >= 131 && errors >= 103, "only {compared} files compared ({errors} with errors)");
 }
 
 #[test]
