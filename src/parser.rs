@@ -292,7 +292,7 @@ impl Parser {
             } else if matches!(self.peek(), Tok::Ident(n) if n == "extension") {
                 items.push(Item::Extension(self.extension_decl()?));
                 self.end_of_stmt()?;
-            } else if *self.peek() == Tok::Enum {
+            } else if self.at_enum() {
                 items.push(Item::Enum(self.enum_decl()?));
                 self.end_of_stmt()?;
             } else if *self.peek() == Tok::Struct {
@@ -568,7 +568,17 @@ impl Parser {
         }
     }
 
+    /// At `enum` or `indirect enum`.
+    fn at_enum(&self) -> bool {
+        *self.peek() == Tok::Enum
+            || matches!(self.peek(), Tok::Ident(n) if n == "indirect") && *self.peek_at(1) == Tok::Enum
+    }
+
     fn enum_decl(&mut self) -> Result<EnumDecl> {
+        let indirect = matches!(self.peek(), Tok::Ident(n) if n == "indirect");
+        if indirect {
+            self.bump();
+        }
         self.expect(&Tok::Enum, "")?;
         let (name, name_span) = self.ident("enum name")?;
         let name = format!("{}{name}", self.nest_prefix);
@@ -583,7 +593,12 @@ impl Parser {
             }
         }
         self.alias_owner = Some((name.clone(), !generics.is_empty()));
-        let body = self.type_body(Kind::Enum)?;
+        let mut body = self.type_body(Kind::Enum)?;
+        if indirect {
+            for c in &mut body.cases {
+                c.indirect = true;
+            }
+        }
         Ok(EnumDecl {
             name,
             name_span,
@@ -608,6 +623,7 @@ impl Parser {
         self.expect(&Tok::LBrace, &format!("to start {what} body"))?;
         let mut body = TypeBody::default();
         let mut overriding: Option<usize> = None;
+        let mut indirect_case = false;
         loop {
             // Mark what the previous member (if it had `override`) declared.
             if let Some(start) = overriding.take() {
@@ -646,7 +662,7 @@ impl Parser {
             }
             let nested_class = matches!(self.peek(), Tok::Ident(n) if n == "class" || n == "actor")
                 && matches!(self.peek_at(1), Tok::Ident(_));
-            if matches!(self.peek(), Tok::Struct | Tok::Enum) || nested_class {
+            if matches!(self.peek(), Tok::Struct | Tok::Enum) || self.at_enum() || nested_class {
                 let owner = self.alias_owner.clone();
                 let start = self.span();
                 let Some((outer, false)) = owner.clone() else {
@@ -656,7 +672,7 @@ impl Parser {
                 let discard = self.saw_discard;
                 let item = match self.peek() {
                     Tok::Struct => self.struct_decl().map(Item::Struct),
-                    Tok::Enum => self.enum_decl().map(Item::Enum),
+                    _ if self.at_enum() => self.enum_decl().map(Item::Enum),
                     _ => self.class_decl().map(Item::Struct),
                 };
                 self.nest_prefix = prefix;
@@ -726,8 +742,14 @@ impl Parser {
                 Tok::Semi if !is_static => {
                     self.bump();
                 }
+                Tok::Ident(n) if n == "indirect" && is_enum && !is_static && *self.peek_at(1) == Tok::Case => {
+                    self.bump();
+                    indirect_case = true;
+                    continue;
+                }
                 Tok::Case if is_enum && !is_static => {
                     self.bump();
+                    let indirect = std::mem::take(&mut indirect_case);
                     loop {
                         let (cname, span) = self.ident("enum case name")?;
                         let mut payload = Vec::new();
@@ -750,7 +772,7 @@ impl Parser {
                             self.expect(&Tok::RParen, "to end associated values")?;
                         }
                         let raw = if self.eat(&Tok::Assign) { Some(self.unary()?) } else { None };
-                        body.cases.push(EnumCaseDecl { name: cname, span, payload, raw });
+                        body.cases.push(EnumCaseDecl { name: cname, span, payload, raw, indirect });
                         if !self.eat(&Tok::Comma) {
                             break;
                         }

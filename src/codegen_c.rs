@@ -60,6 +60,7 @@ pub fn generate(checked: &Checked, module: &str) -> String {
         emitted: HashSet::new(),
         ensuring: 0,
         deferred: Vec::new(),
+        late: String::new(),
         module: module.to_string(),
         closure_decls: String::new(),
         closure_defs: String::new(),
@@ -164,6 +165,8 @@ pub fn generate(checked: &Checked, module: &str) -> String {
             Composite::Pointer(..) => unreachable!(),
         });
     }
+    let late = std::mem::take(&mut g.late);
+    g.out.push_str(&late);
     for t in &arrays {
         g.array_helpers(*t);
     }
@@ -690,6 +693,19 @@ fn field(name: &str) -> String {
     mangle("m_", name)
 }
 
+/// The C expression for payload `k` of `case` in the enum value `acc`:
+/// an `indirect` case's payload is the element of its one-element array.
+fn payload_access(case: &crate::sema::CaseInfo, acc: &str, k: usize) -> String {
+    let stored = format!("{acc}.u.{}.p", case_field(&case.name));
+    match case.box_elem() {
+        None => format!("{stored}{k}"),
+        Some(elem) => {
+            let item = format!("(*({} *)ts_arr_at({stored}0, 0))", c_type(elem));
+            if case.payload.len() == 1 { item } else { format!("{item}.p{k}") }
+        }
+    }
+}
+
 fn case_field(name: &str) -> String {
     mangle("c_", name)
 }
@@ -780,6 +796,9 @@ struct Gen<'a> {
     /// order between them).
     ensuring: u32,
     deferred: Vec<Type>,
+    /// Print functions of enums with `indirect` cases, which reach into
+    /// their boxes' element types: emitted once every type is defined.
+    late: String,
     module: String,
     /// Closure environments, boxes and prototypes; then closure bodies.
     /// Both go after the function prototypes.
@@ -1147,7 +1166,7 @@ impl<'a> Gen<'a> {
             | Type::Existential(_) => true,
             Type::Struct(id) => self.checked.structs[id.0 as usize].fields.iter().any(|f| self.managed(f.ty)),
             Type::Enum(id) => {
-                self.checked.structs[id.0 as usize].cases.iter().any(|c| c.payload.iter().any(|p| self.managed(p.1)))
+                self.checked.structs[id.0 as usize].cases.iter().any(|c| c.stored().iter().any(|p| self.managed(*p)))
             }
             Type::Optional(_) => self.managed(t.optional_inner().unwrap()),
             Type::Tuple(_) => t.tuple_elems().unwrap().iter().any(|e| self.managed(e.1)),
@@ -2289,10 +2308,10 @@ impl<'a> Gen<'a> {
                     body.push_str("    switch (v.tag) {\n");
                     for (i, c) in self.checked.structs[id.0 as usize].cases.iter().enumerate() {
                         let parts: Vec<String> = c
-                            .payload
-                            .iter()
+                            .stored()
+                            .into_iter()
                             .enumerate()
-                            .filter_map(|(k, p)| component(self, op, p.1, format!("v.u.{}.p{k}", case_field(&c.name))))
+                            .filter_map(|(k, p)| component(self, op, p, format!("v.u.{}.p{k}", case_field(&c.name))))
                             .collect();
                         if !parts.is_empty() {
                             writeln!(body, "    case {i}: {} break;", parts.join(" ")).unwrap();
@@ -2574,8 +2593,23 @@ impl<'a> Gen<'a> {
                 format!("ts_rawinit_{}({})", struct_c_name(*id), vals[0])
             }
             CallTarget::EnumCase(id, idx) => {
-                let vals = self.args(args);
+                let mut vals = self.args(args);
                 let case = &self.checked.structs[id.0 as usize].cases[*idx];
+                if let (Some(boxed), Some(elem)) = (case.boxed, case.box_elem()) {
+                    // An `indirect` case: the payload goes in a new box.
+                    let item = if vals.len() == 1 {
+                        vals[0].clone()
+                    } else {
+                        format!("(({}){{ {} }})", c_type(elem), vals.join(", "))
+                    };
+                    let item = self.hoist(elem, item);
+                    let a = self.fresh();
+                    self.line(&format!("{} {a} = ts_autorelease(ts_arr_new(&{}, 1));", c_type(boxed), arr_desc(boxed)));
+                    let item = self.retain_e(elem, &item);
+                    self.line(&format!("(({} *){a}->items)[0] = {item};", c_type(elem)));
+                    self.line(&format!("{a}->count = 1;"));
+                    vals = vec![a];
+                }
                 format!(
                     "(({}){{ .tag = {idx}, .u.{} = {{ {} }} }})",
                     struct_c_name(*id),
@@ -3211,9 +3245,7 @@ impl<'a> Gen<'a> {
                 .map(|f| f.ty)
                 .collect(),
             Type::Struct(id) => self.checked.structs[id.0 as usize].fields.iter().map(|f| f.ty).collect(),
-            Type::Enum(id) => {
-                self.checked.structs[id.0 as usize].cases.iter().flat_map(|c| c.payload.iter().map(|p| p.1)).collect()
-            }
+            Type::Enum(id) => self.checked.structs[id.0 as usize].cases.iter().flat_map(|c| c.stored()).collect(),
             Type::Optional(_) => vec![t.optional_inner().unwrap()],
             Type::Tuple(_) => t.tuple_elems().unwrap().into_iter().map(|e| e.1).collect(),
             _ => unreachable!(),
@@ -3386,7 +3418,7 @@ impl<'a> Gen<'a> {
             out.push_str("    union {\n");
             for c in info.cases.iter().filter(|c| !c.payload.is_empty()) {
                 out.push_str("        struct {");
-                for (i, (_, t)) in c.payload.iter().enumerate() {
+                for (i, t) in c.stored().iter().enumerate() {
                     write!(out, " {} p{i};", c_type(*t)).unwrap();
                 }
                 writeln!(out, " }} {};", case_field(&c.name)).unwrap();
@@ -3395,7 +3427,13 @@ impl<'a> Gen<'a> {
         }
         writeln!(out, "}} {name};\n").unwrap();
         out.push_str(&self.description_proto(id));
-        writeln!(out, "static void ts_print_{name}({name} v, bool qualified) {{").unwrap();
+        let late = info.cases.iter().any(|c| c.boxed.is_some());
+        let header = format!("static void ts_print_{name}({name} v, bool qualified)");
+        if late {
+            writeln!(out, "{header};").unwrap();
+        }
+        let before = out.len();
+        writeln!(out, "{header} {{").unwrap();
         out.push_str(&self.description_print(id));
         let qname = qualified_name(self.checked, module, Type::Enum(id));
         writeln!(out, "    if (qualified) ts_print_cstr({});", c_string(&format!("{qname}."))).unwrap();
@@ -3413,7 +3451,7 @@ impl<'a> Gen<'a> {
                     if !prefix.is_empty() {
                         writeln!(out, "        ts_print_cstr({});", c_string(&prefix)).unwrap();
                     }
-                    let access = format!("v.u.{}.p{k}", case_field(&c.name));
+                    let access = payload_access(c, "v", k);
                     writeln!(out, "        {};", print_call(*t, true, &access)).unwrap();
                 }
                 out.push_str("        ts_print_cstr(\")\");\n");
@@ -3421,6 +3459,10 @@ impl<'a> Gen<'a> {
             out.push_str("        break;\n");
         }
         out.push_str("    }\n}\n\n");
+        if late {
+            self.late.push_str(&out[before..]);
+            out.truncate(before);
+        }
         if let Some(rt) = info.raw_type {
             let vals: Vec<String> = info
                 .cases
@@ -3530,10 +3572,9 @@ impl<'a> Gen<'a> {
             PatternKind::EnumCase { subpatterns, resolved: Some((id, idx)), .. } => {
                 let case = &self.checked.structs[id.0 as usize].cases[*idx];
                 let mut conds = vec![format!("{acc}.tag == {idx}")];
-                let cf = case_field(&case.name);
-                let payload = case.payload.clone();
+                let case = case.clone();
                 for (k, (_, sp)) in subpatterns.iter().enumerate() {
-                    let c = self.pattern_cond(sp, &format!("{acc}.u.{cf}.p{k}"), payload[k].1);
+                    let c = self.pattern_cond(sp, &payload_access(&case, acc, k), case.payload[k].1);
                     if c != "1" {
                         conds.push(c);
                     }
@@ -3724,7 +3765,7 @@ fn pattern_binds(p: &Pattern, acc: &str, checked: &Checked, out: &mut Vec<(Strin
         PatternKind::EnumCase { subpatterns, resolved: Some((id, idx)), .. } => {
             let case = &checked.structs[id.0 as usize].cases[*idx];
             for (k, (_, sp)) in subpatterns.iter().enumerate() {
-                pattern_binds(sp, &format!("{acc}.u.{}.p{k}", case_field(&case.name)), checked, out);
+                pattern_binds(sp, &payload_access(case, acc, k), checked, out);
             }
         }
         _ => {}

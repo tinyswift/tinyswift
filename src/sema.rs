@@ -88,6 +88,25 @@ pub struct CaseInfo {
     pub name: String,
     pub payload: Vec<(Option<String>, Type)>,
     pub raw: Option<RawValue>,
+    /// For an `indirect` case: the payload is stored out of line, as a
+    /// one-element array of this type (the payload type, or a tuple of
+    /// them), which the back ends unwrap.
+    pub boxed: Option<Type>,
+}
+
+impl CaseInfo {
+    /// The payload as stored: the box, or the payload's types.
+    pub fn stored(&self) -> Vec<Type> {
+        match self.boxed {
+            Some(b) => vec![b],
+            None => self.payload.iter().map(|p| p.1).collect(),
+        }
+    }
+
+    /// The type of the box's element.
+    pub fn box_elem(&self) -> Option<Type> {
+        self.boxed.and_then(Type::array_elem)
+    }
 }
 
 /// A nominal type: a struct (with fields) or an enum (with cases).
@@ -1432,7 +1451,13 @@ impl Checker {
             if raw.is_some() && cases.iter().any(|x| x.raw == raw) {
                 return Err(Diagnostic::error(c.span, "raw value for enum case is not unique"));
             }
-            cases.push(CaseInfo { name: c.name.clone(), payload, raw });
+            let boxed = match payload.as_slice() {
+                _ if !c.indirect => None,
+                [] => None,
+                [(_, t)] => Some(Type::array(*t)),
+                many => Some(Type::array(Type::tuple(many.iter().map(|p| (None, p.1)).collect()))),
+            };
+            cases.push(CaseInfo { name: c.name.clone(), payload, raw, boxed });
         }
         if cases.is_empty() && raw_type.is_some() {
             return Err(Diagnostic::error(e.name_span, "an enum with no cases cannot declare a raw type"));
@@ -1457,10 +1482,7 @@ impl Checker {
                 1 => {
                     let info = cx.struct_info(id);
                     let msg = if info.is_enum {
-                        format!(
-                            "recursive enum '{}' is not supported yet ('indirect' arrives with ARC in milestone 2)",
-                            info.name
-                        )
+                        format!("recursive enum '{}' is not marked 'indirect'", info.name)
                     } else {
                         format!("value type '{}' cannot have a stored property that recursively contains it", info.name)
                     };
@@ -1470,8 +1492,7 @@ impl Checker {
             }
             state[id.0 as usize] = 1;
             let info = cx.struct_info(id);
-            let contained =
-                info.fields.iter().map(|f| f.ty).chain(info.cases.iter().flat_map(|c| c.payload.iter().map(|p| p.1)));
+            let contained = info.fields.iter().map(|f| f.ty).chain(info.cases.iter().flat_map(|c| c.stored()));
             let mut stack: Vec<Type> = contained.collect();
             while let Some(t) = stack.pop() {
                 match t {

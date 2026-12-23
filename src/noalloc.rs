@@ -280,6 +280,11 @@ impl Walker<'_> {
                             return Err(err(e.span, &what));
                         }
                     }
+                    CallTarget::EnumCase(id, idx)
+                        if self.checked.structs[id.0 as usize].cases[*idx].boxed.is_some() =>
+                    {
+                        return Err(err(e.span, "an 'indirect' enum case"));
+                    }
                     CallTarget::Init(..) | CallTarget::Func(_) if matches!(e.ty, Type::Class(_)) => {
                         let ctor = match callee {
                             Callee::Name(n, _) => self.is_class_name(n, e.ty),

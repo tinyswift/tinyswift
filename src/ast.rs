@@ -948,6 +948,9 @@ pub struct EnumCaseDecl {
     pub span: Span,
     pub payload: Vec<(Option<String>, TypeRef)>,
     pub raw: Option<Expr>,
+    /// `indirect case`, or any case of an `indirect enum`: the payload is
+    /// stored out of line, so the enum can contain itself.
+    pub indirect: bool,
 }
 
 #[derive(Clone, Debug)]

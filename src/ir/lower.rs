@@ -162,8 +162,8 @@ impl<'a> Ctx<'a> {
             Type::Enum(id) => {
                 out.push(Type::Int);
                 for c in &self.info(id).cases {
-                    for (_, p) in &c.payload {
-                        if !self.collect_leaves(*p, out, depth + 1) {
+                    for p in c.stored() {
+                        if !self.collect_leaves(p, out, depth + 1) {
                             return false;
                         }
                     }
@@ -225,7 +225,7 @@ impl<'a> Ctx<'a> {
 
     /// Where the payload of case `idx` of enum `id` starts (after the tag).
     fn case_offset(&self, id: StructId, idx: usize) -> usize {
-        1 + self.info(id).cases[..idx].iter().flat_map(|c| &c.payload).map(|p| self.count(p.1)).sum::<usize>()
+        1 + self.info(id).cases[..idx].iter().flat_map(|c| c.stored()).map(|p| self.count(p)).sum::<usize>()
     }
 
     /// The type of `self` in members of `id`.
@@ -1921,7 +1921,7 @@ impl<'a> FnBuilder<'a> {
                 let ok = self.new_block();
                 self.branch(c, ok, fail);
                 self.enter(ok);
-                let mut at = self.cx.case_offset(*id, *idx);
+                let (vals, mut at) = self.case_payload(*id, *idx, vals);
                 let payload = &self.cx.info(*id).cases[*idx].payload;
                 for (k, (_, sp)) in subpatterns.iter().enumerate() {
                     let pt = payload[k].1;
@@ -1949,7 +1949,7 @@ impl<'a> FnBuilder<'a> {
                 bound.push(name.clone());
             }
             PatternKind::EnumCase { subpatterns, resolved: Some((id, idx)), .. } => {
-                let mut at = self.cx.case_offset(*id, *idx);
+                let (vals, mut at) = self.case_payload(*id, *idx, vals);
                 let payload = &self.cx.info(*id).cases[*idx].payload;
                 for (k, (_, sp)) in subpatterns.iter().enumerate() {
                     let n = self.cx.count(payload[k].1);
@@ -2149,6 +2149,19 @@ impl<'a> FnBuilder<'a> {
     /// Prints a value the way Swift's `print` does; `nested` values inside
     /// aggregates show their type's module-qualified name.
     fn print_leaves(&mut self, t: Type, v: &[Value], nested: bool, span: Span) -> Result<()> {
+        // An enum with `indirect` cases can contain itself: nested, it is
+        // printed by a function of its own.
+        if let Type::Enum(id) = t
+            && nested
+            && !self.cx.checked.descriptions.contains_key(&id)
+            && self.cx.info(id).cases.iter().any(|c| c.boxed.is_some())
+        {
+            return self.print_by_function(t, v.to_vec(), span);
+        }
+        self.print_leaves_inline(t, v, nested, span)
+    }
+
+    pub(super) fn print_leaves_inline(&mut self, t: Type, v: &[Value], nested: bool, span: Span) -> Result<()> {
         match t {
             _ if scalar(t) => self.print_scalar(v[0]),
             Type::String | Type::Character => self.print_string(v[0], nested),
@@ -2205,7 +2218,7 @@ impl<'a> FnBuilder<'a> {
                     self.text(&c.name);
                     if !c.payload.is_empty() {
                         self.text("(");
-                        let at = self.cx.case_offset(id, i);
+                        let (v, at) = self.case_payload(id, i, v);
                         let n: usize = c.payload.iter().map(|p| self.cx.count(p.1)).sum();
                         self.print_members(&c.payload, &v[at..at + n], span)?;
                         self.text(")");
@@ -2679,8 +2692,30 @@ impl<'a> FnBuilder<'a> {
         vals[at..at + n].to_vec()
     }
 
+    /// The (borrowed) leaves holding the payload of case `idx` in the
+    /// leaves `vals` of an enum value, and where the payload starts among
+    /// them: an `indirect` case's payload is loaded from its box.
+    fn case_payload(&mut self, id: StructId, idx: usize, vals: &[Value]) -> (Vec<Value>, usize) {
+        let at = self.cx.case_offset(id, idx);
+        match self.cx.info(id).cases[idx].box_elem() {
+            Some(elem) => {
+                let zero = self.int(0);
+                (self.load_element(vals[at], zero, elem), 0)
+            }
+            None => (vals.to_vec(), at),
+        }
+    }
+
     /// The leaves of case `idx` of enum `id` with the given payload.
-    fn enum_value(&mut self, id: StructId, idx: usize, payload: Vec<Value>) -> Vec<Value> {
+    fn enum_value(&mut self, id: StructId, idx: usize, mut payload: Vec<Value>) -> Vec<Value> {
+        let case = &self.cx.info(id).cases[idx];
+        if let (Some(boxed), Some(elem)) = (case.boxed, case.box_elem()) {
+            let one = self.int(1);
+            let p = self.new_array(boxed, one);
+            let zero = self.int(0);
+            self.store_element(p, zero, elem, &payload);
+            payload = vec![p];
+        }
         let all = self.cx.leaves(Type::Enum(id)).unwrap();
         let start = self.cx.case_offset(id, idx);
         let mut out = vec![self.int(idx as i128)];

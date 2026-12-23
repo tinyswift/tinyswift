@@ -49,9 +49,9 @@ compiler writer):
 4. ✅ **`Int(_:radix:)`** (done) and **`Unicode.Scalar`** (still missing). The port cannot turn
    `\u{1F600}` into a character, so it keeps the escape as written (and
    the test skips files with such escapes).
-5. **`indirect` enums**. An AST needs `indirect enum Expr { case
-   binary(Expr, Expr) }`; today the payload must go through an array or a
-   class.
+5. ✅ **`indirect` enums**: `indirect enum` and `indirect case` work
+   (`tests/run/indirect_enums.swift`); a boxed payload is stored as a
+   one-element array, so every back end already knows how to count it.
 
 Already there and enough for a compiler: enums with payloads and
 `switch`, structs with `mutating` methods, `throws`/`try`/`catch`,

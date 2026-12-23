@@ -160,11 +160,16 @@ pub(super) fn functions<'a>(cx: &'a Ctx<'a>) -> Vec<Function> {
     out
 }
 
-/// `$print_arr<index>(array)`: prints an array of type `t` (borrowed).
+/// `$print_arr<index>(value)`: prints an array of type `t` (borrowed), or
+/// in its nested form an enum with `indirect` cases.
 pub(super) fn print_function<'a>(cx: &'a Ctx<'a>, index: usize, t: Type, span: Span) -> Result<Function> {
-    let mut b = FnBuilder::new(cx, format!("$print_arr{index}"), vec![t], vec![]);
-    let p = b.f.blocks[0].params[0].0;
-    b.print_array_inline(t, p, span)?;
+    let mut b = FnBuilder::new(cx, format!("$print_arr{index}"), cx.leaves(t).unwrap(), vec![]);
+    let vals: Vec<Value> = b.f.blocks[0].params.iter().map(|p| p.0).collect();
+    if t.array_elem().is_some() {
+        b.print_array_inline(t, vals[0], span)?;
+    } else {
+        b.print_leaves_inline(t, &vals, true, span)?;
+    }
     b.terminate(Terminator::Return(vec![]));
     Ok(b.finish())
 }
@@ -1304,6 +1309,12 @@ impl<'a> FnBuilder<'a> {
     /// Prints `[a, b, c]` with the elements in their nested form.
     /// Prints an array, with a call of its type's print function.
     pub(super) fn print_array(&mut self, t: Type, p: Value, span: Span) -> Result<()> {
+        self.print_by_function(t, vec![p], span)
+    }
+
+    /// Prints a value of type `t` (in its nested form) with a call of the
+    /// type's print function, so that recursive types print.
+    pub(super) fn print_by_function(&mut self, t: Type, vals: Vec<Value>, span: Span) -> Result<()> {
         let index = {
             let mut all = self.cx.printed.borrow_mut();
             match all.iter().position(|(u, _)| *u == t) {
@@ -1314,7 +1325,7 @@ impl<'a> FnBuilder<'a> {
                 }
             }
         };
-        self.emit_call(&format!("$print_arr{index}"), vec![p], &[]);
+        self.emit_call(&format!("$print_arr{index}"), vals, &[]);
         Ok(())
     }
 
