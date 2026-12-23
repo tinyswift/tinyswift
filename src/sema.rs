@@ -2454,6 +2454,49 @@ impl Checker {
                 s.kind = StmtKind::Block(Block { stmts });
                 return self.stmt(s);
             }
+            StmtKind::Assign { target, op, value }
+                if forced_in_place(target).is_some_and(|inner| {
+                    // A class reference needs no write-back: its properties
+                    // change in place.
+                    let mut probe = inner.clone();
+                    self.expr(&mut probe, None)
+                        .is_ok_and(|t| t.optional_inner().is_some_and(|i| !matches!(i, Type::Class(_))))
+                }) =>
+            {
+                // `d[k]!.x = v` changes a copy and writes it back:
+                // `var t = d[k]!; t.x = v; d[k] = t`.
+                let span = s.span;
+                self.counter += 1;
+                let tmp = format!("unwrapped {}", self.counter);
+                let mut target = std::mem::replace(target, Expr::new(ExprKind::Nil, span));
+                let inner = take_forced(&mut target, &tmp).expect("checked above");
+                let value = std::mem::replace(value, Expr::new(ExprKind::Nil, span));
+                let unwrapped = Expr::new(ExprKind::ForceUnwrap(Box::new(inner.clone())), inner.span);
+                let stmts = vec![
+                    Stmt {
+                        kind: StmtKind::VarDecl {
+                            mutable: true,
+                            name: tmp.clone(),
+                            name_span: span,
+                            ty: None,
+                            init: Some(unwrapped),
+                            resolved: Type::Unknown,
+                        },
+                        span,
+                    },
+                    Stmt { kind: StmtKind::Assign { target, op: *op, value }, span },
+                    Stmt {
+                        kind: StmtKind::Assign {
+                            target: inner,
+                            op: AssignOp::Assign,
+                            value: Expr::new(ExprKind::Name(tmp), span),
+                        },
+                        span,
+                    },
+                ];
+                s.kind = StmtKind::Block(Block { stmts });
+                return self.stmt(s);
+            }
             StmtKind::Assign { target, op, value } => {
                 if matches!(op, AssignOp::Assign)
                     && let (ExprKind::Name(a), ExprKind::Name(b)) = (&target.kind, &value.kind)
@@ -6374,6 +6417,32 @@ fn bound_types(p: &Pattern, out: &mut Vec<(String, Type)>) {
         PatternKind::EnumCase { subpatterns, .. } => subpatterns.iter().for_each(|(_, sp)| bound_types(sp, out)),
         PatternKind::OptionalSome(sub) => bound_types(sub, out),
         _ => {}
+    }
+}
+
+/// The operand of a force unwrap on the path of an assignment target
+/// (`d[k]` in `d[k]!.x`), not looking into subscript indices.
+fn forced_in_place(e: &Expr) -> Option<&Expr> {
+    match &e.kind {
+        ExprKind::ForceUnwrap(inner) => Some(inner),
+        ExprKind::Member(base, ..) | ExprKind::TupleField(base, _) | ExprKind::Paren(base) => forced_in_place(base),
+        ExprKind::Subscript(base, _) => forced_in_place(base),
+        _ => None,
+    }
+}
+
+/// Replaces the force unwrap that `forced_in_place` finds with the variable
+/// `tmp`, returning its operand.
+fn take_forced(e: &mut Expr, tmp: &str) -> Option<Expr> {
+    match &mut e.kind {
+        ExprKind::ForceUnwrap(inner) => {
+            let inner = std::mem::replace(&mut **inner, Expr::new(ExprKind::Nil, e.span));
+            e.kind = ExprKind::Name(tmp.to_string());
+            Some(inner)
+        }
+        ExprKind::Member(base, ..) | ExprKind::TupleField(base, _) | ExprKind::Paren(base) => take_forced(base, tmp),
+        ExprKind::Subscript(base, _) => take_forced(base, tmp),
+        _ => None,
     }
 }
 

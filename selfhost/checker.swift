@@ -2,7 +2,8 @@
 // step 3 of the self-hosting study (see README.md here). It covers the
 // scalar core of the language: Int, Double, Bool and String values,
 // optionals and arrays of them, global functions, structs, enums and
-// `switch`, classes with single inheritance, and the statements and operators on those. On anything else it gives up ("skip"), so that
+// `switch`, classes with single inheritance, protocols and extensions,
+// and the statements and operators on those. On anything else it gives up ("skip"), so that
 // `tests/selfhost.rs` can compare its verdict, "ok" or the first error
 // message, with the Rust checker's on every file it does cover.
 
@@ -535,6 +536,29 @@ func callsSuperInit(_ b: [Stmt]) -> Bool {
     return false
 }
 
+let builtinProtocols = ["Equatable", "Hashable", "Comparable", "CustomStringConvertible", "Sequence", "IteratorProtocol"]
+
+// Rust's `is_builtin_type`.
+func isBuiltinTypeName(_ n: String) -> Bool {
+    return [
+        "Bool", "String", "Character", "Void", "Array", "Optional", "Dictionary", "UnsafeMutablePointer",
+        "UnsafePointer", "Int", "Int8", "Int16", "Int32", "Int64", "UInt", "UInt8", "UInt16", "UInt32", "UInt64",
+        "Float", "Double",
+    ].contains(n)
+}
+
+func isBuiltinFuncName(_ n: String) -> Bool {
+    return ["print", "abs", "min", "max", "precondition", "fatalError", "Character"].contains(n)
+}
+
+func methodLabels(_ f: FuncDecl) -> [String] {
+    var out: [String] = []
+    for p in f.params {
+        out.append(p.label ?? "")
+    }
+    return out
+}
+
 func checkJumps(_ b: [Stmt], _ inLoop: Bool, _ inSwitch: Bool) throws {
     for s in b {
         switch s {
@@ -600,6 +624,15 @@ struct Checker {
     var structOrder: [String] = []
     // The classes, superclasses first.
     var classOrder: [String] = []
+    // Declared protocols, in declaration order.
+    var protocols: [String: ProtocolDecl] = [:]
+    var protocolOrder: [String] = []
+    // Each type's protocols, inherited ones included.
+    var conformances: [String: [String]] = [:]
+    // Types whose `==` the compiler writes.
+    var synthesizedEq: [String] = []
+    // What `Self` means in a signature being resolved.
+    var resolveSelf: String? = nil
 
     // ---- types -----------------------------------------------------------
 
@@ -618,6 +651,12 @@ struct Checker {
             default:
                 if structs[n] != nil {
                     return .named(n)
+                }
+                if n == "Self", let s = resolveSelf ?? selfType {
+                    return .named(s)
+                }
+                if isProtocolName(n) {
+                    throw Unsupported(what: "existentials")
                 }
                 throw Unsupported(what: "type \(n)")
             }
@@ -704,12 +743,360 @@ struct Checker {
         }
     }
 
+    func isProtocolName(_ n: String) -> Bool {
+        return protocols[n] != nil || builtinProtocols.contains(n)
+    }
+
+    func checkProtocolName(_ n: String, _ userTypes: [String]) throws {
+        if ["Encodable", "Decodable", "Codable"].contains(n) {
+            throw Unsupported(what: "Codable")
+        }
+        if isProtocolName(n) {
+            return
+        }
+        if isBuiltinTypeName(n) || userTypes.contains(n) {
+            throw CheckError(message: "inheritance from non-protocol type '\(n)'")
+        }
+        throw CheckError(message: "cannot find type '\(n)' in scope")
+    }
+
+    // The protocols in `ps` and everything they inherit from.
+    func protocolClosure(_ ps: [String]) -> [String] {
+        var out: [String] = []
+        var stack: [String] = ps.reversed()
+        while !stack.isEmpty {
+            let p = stack.removeLast()
+            if out.contains(p) {
+                continue
+            }
+            if let d = protocols[p] {
+                stack += d.parents.reversed()
+            }
+            if p == "Hashable" || p == "Comparable" {
+                stack.append("Equatable")
+            }
+            out.append(p)
+        }
+        return out
+    }
+
+    // Collects protocols, merges extensions into their types and copies
+    // protocol extension members into conforming types. Runs first.
+    mutating func resolveExtensions(_ items: [Item]) throws -> [Item] {
+        var kept: [Item] = []
+        var extensions: [TypeDecl] = []
+        var declaresError = false
+        for item in items {
+            switch item {
+            case .protocolDecl(let p):
+                if p.name == "Error" {
+                    declaresError = true
+                }
+            default:
+                break
+            }
+        }
+        if !declaresError {
+            protocols["Error"] = ProtocolDecl(name: "Error", parents: [], funcs: [], props: [], assoc: [])
+            protocolOrder.append("Error")
+        }
+        for item in items {
+            switch item {
+            case .protocolDecl(let p):
+                if protocols[p.name] != nil || builtinProtocols.contains(p.name) || isBuiltinFuncName(p.name)
+                    || isBuiltinTypeName(p.name)
+                {
+                    throw CheckError(message: "invalid redeclaration of '\(p.name)'")
+                }
+                if !p.assoc.isEmpty {
+                    throw Unsupported(what: "associated types")
+                }
+                protocols[p.name] = p
+                protocolOrder.append(p.name)
+            case .extensionDecl(let e):
+                extensions.append(e)
+            default:
+                kept.append(item)
+            }
+        }
+        var userTypes: [String] = []
+        for item in kept {
+            switch item {
+            case .typeDecl(let d):
+                userTypes.append(d.name)
+            case .enumDecl(let d):
+                userTypes.append(d.name)
+            default:
+                break
+            }
+        }
+        // Protocol inheritance must name protocols and must not be circular.
+        for n in protocolOrder {
+            for p in protocols[n]!.parents {
+                try checkProtocolName(p, userTypes)
+            }
+            var seen: [String] = []
+            var stack = [n]
+            while !stack.isEmpty {
+                let x = stack.removeLast()
+                let parents = protocols[x]?.parents ?? []
+                for p in parents {
+                    if p == n {
+                        throw CheckError(message: "protocol '\(n)' refines itself")
+                    }
+                    if !seen.contains(p) {
+                        seen.append(p)
+                        stack.append(p)
+                    }
+                }
+            }
+        }
+        // Class superclasses and enum raw types may name protocols instead;
+        // extensions add members and conformances.
+        var methods: [String: [FuncDecl]] = [:]
+        var statics: [String: [StaticDecl]] = [:]
+        var conforms: [String: [String]] = [:]
+        for item in kept {
+            switch item {
+            case .typeDecl(let d):
+                var cs = d.conforms
+                if let sup = d.superclass, isProtocolName(sup) {
+                    cs.insert(sup, at: 0)
+                }
+                methods[d.name] = d.body.methods
+                statics[d.name] = d.body.statics
+                conforms[d.name] = cs
+            case .enumDecl(let d):
+                var cs = d.conforms
+                if let r = d.rawType, case .name(let n) = r, isProtocolName(n) {
+                    cs.insert(n, at: 0)
+                }
+                methods[d.name] = d.body.methods
+                statics[d.name] = d.body.statics
+                conforms[d.name] = cs
+            default:
+                break
+            }
+        }
+        var protoMembers: [String: [FuncDecl]] = [:]
+        for ext in extensions {
+            if !ext.body.fields.isEmpty {
+                throw CheckError(message: "extensions must not contain stored properties")
+            }
+            if protocols[ext.name] != nil {
+                if !ext.conforms.isEmpty {
+                    throw CheckError(message: "extension of protocol cannot have an inheritance clause")
+                }
+                if !ext.body.statics.isEmpty {
+                    throw CheckError(message: "static stored properties not supported in protocol extensions")
+                }
+                protoMembers[ext.name] = (protoMembers[ext.name] ?? []) + ext.body.methods
+                continue
+            }
+            guard methods[ext.name] != nil else {
+                if isBuiltinTypeName(ext.name) || builtinProtocols.contains(ext.name) {
+                    throw CheckError(message: "extensions of built-in type '\(ext.name)' are not supported yet")
+                }
+                if ext.name.contains(".") {
+                    throw Unsupported(what: "nested types")
+                }
+                throw CheckError(message: "cannot find type '\(ext.name)' in scope")
+            }
+            for m in ext.body.methods where m.kind == "init" {
+                throw Unsupported(what: "initializers in extensions")
+            }
+            methods[ext.name]! += ext.body.methods
+            statics[ext.name]! += ext.body.statics
+            conforms[ext.name]! += ext.conforms
+        }
+        // Check conformance lists, then give each conforming type the
+        // protocol extension members it does not implement itself.
+        var out: [Item] = []
+        for item in kept {
+            var name = ""
+            var isClass = false
+            var payloads = false
+            switch item {
+            case .typeDecl(let d):
+                name = d.name
+                isClass = d.kind == "class"
+            case .enumDecl(let d):
+                name = d.name
+                for c in d.body.cases where !c.payload.isEmpty {
+                    payloads = true
+                }
+            default:
+                out.append(item)
+                continue
+            }
+            let cs = conforms[name]!
+            var hasEq = false
+            for m in methods[name]! where m.kind == "static" && m.name == "==" && m.params.count == 2 {
+                hasEq = true
+            }
+            let closure = protocolClosure(cs)
+            if closure.contains("Equatable") && !hasEq {
+                switch item {
+                case .typeDecl:
+                    if !isClass {
+                        synthesizedEq.append(name)
+                    }
+                default:
+                    if payloads {
+                        synthesizedEq.append(name)
+                    }
+                }
+            }
+            var seen: [String] = []
+            for p in cs {
+                try checkProtocolName(p, userTypes)
+                if seen.contains(p) {
+                    throw CheckError(message: "redundant conformance of '\(name)' to protocol '\(p)'")
+                }
+                seen.append(p)
+            }
+            var ms = methods[name]!
+            for p in closure {
+                for m in protoMembers[p] ?? [] {
+                    var own = false
+                    for x in ms where x.kind == m.kind && x.name == m.name && methodLabels(x) == methodLabels(m) {
+                        own = true
+                    }
+                    if !own {
+                        ms.append(m)
+                    }
+                }
+            }
+            conformances[name] = closure
+            switch item {
+            case .typeDecl(let d):
+                var body = d.body
+                body.methods = ms
+                body.statics = statics[name]!
+                var sup = d.superclass
+                if let s = sup, isProtocolName(s) {
+                    sup = nil
+                }
+                out.append(
+                        .typeDecl(
+                        TypeDecl(
+                            kind: d.kind, name: d.name, generics: d.generics, superclass: sup, conforms: cs,
+                            noncopyable: d.noncopyable, body: body)))
+            case .enumDecl(let d):
+                var body = d.body
+                body.methods = ms
+                body.statics = statics[name]!
+                var raw = d.rawType
+                if let r = raw, case .name(let n) = r, isProtocolName(n) {
+                    raw = nil
+                }
+                out.append(
+                        .enumDecl(EnumDecl(name: d.name, generics: d.generics, rawType: raw, conforms: cs, body: body)))
+            default:
+                break
+            }
+        }
+        return out
+    }
+
+    // Checks that a type meets the requirements of its protocols.
+    mutating func checkConformances(_ name: String) throws {
+        let info = structs[name]!
+        let fail = CheckError(message: "type '\(name)' does not conform to protocol")
+        for p in conformances[name] ?? [] {
+            let failP = CheckError(message: "\(fail.message) '\(p)'")
+            switch p {
+            case "Equatable":
+                var simple = info.isEnum
+                for c in info.cases where !c.payload.isEmpty {
+                    simple = false
+                }
+                if simple {
+                    continue
+                }
+                if !synthesizedEq.contains(name) {
+                    throw failP
+                }
+                var members: [Ty] = []
+                if info.isEnum {
+                    for c in info.cases {
+                        members += c.payload
+                    }
+                } else {
+                    for f in info.fields {
+                        members.append(f.ty!)
+                    }
+                }
+                for t in members where !equatable(t) {
+                    throw failP
+                }
+            case "CustomStringConvertible":
+                if let f = fieldNamed(info, "description"), let t = f.ty, same(t, .string) {
+                    continue
+                }
+                throw failP
+            case "Hashable", "Comparable", "Sequence", "IteratorProtocol":
+                throw Unsupported(what: "conformance to \(p)")
+            default:
+                try checkRequirements(name, p, failP)
+            }
+        }
+    }
+
+    mutating func checkRequirements(_ name: String, _ proto: String, _ fail: CheckError) throws {
+        let decl = protocols[proto]!
+        let info = structs[name]!
+        let saved = resolveSelf
+        resolveSelf = name
+        defer { resolveSelf = saved }
+        for f in decl.funcs {
+            if f.kind != "normal" && f.kind != "init" {
+                throw Unsupported(what: "this requirement")
+            }
+            var want = try signature(f, nil)
+            if f.kind == "init" {
+                want = Sig(name: want.name, labels: want.labels, params: want.params, ret: .named(name))
+            }
+            var have: Sig? = nil
+            let candidates = f.kind == "init" ? info.inits : info.methods
+            for s in candidates where s.name == want.name && s.labels == want.labels {
+                if have == nil || sameTypes(s.params, want.params) {
+                    have = s
+                }
+            }
+            guard let h = have else {
+                throw fail
+            }
+            let mutatingOK = f.isMutating || !h.isMutating || f.kind == "init"
+            if !sameTypes(h.params, want.params) || !same(h.ret, want.ret) || !mutatingOK {
+                throw fail
+            }
+        }
+        for p in decl.props {
+            if p.isStatic {
+                throw Unsupported(what: "static requirements")
+            }
+            let want = try resolve(p.type)
+            guard let f = fieldNamed(info, p.name), let t = f.ty else {
+                throw fail
+            }
+            if !same(t, want) || (p.settable && !f.mutable) {
+                throw fail
+            }
+        }
+    }
+
     // ---- declarations ----------------------------------------------------
 
     mutating func signature(_ f: FuncDecl, _ owner: String?) throws -> Sig {
         if !f.generics.isEmpty || f.isAsync || f.throwing || f.externC != nil {
             throw Unsupported(what: "this function")
         }
+        let saved = resolveSelf
+        if let o = owner {
+            resolveSelf = o
+        }
+        defer { resolveSelf = saved }
         var labels: [String] = []
         var params: [Ty] = []
         for p in f.params {
@@ -731,11 +1118,11 @@ struct Checker {
         return sig
     }
 
-    mutating func checkFile(_ file: File) throws {
-        if !file.imports.isEmpty || !file.tests.isEmpty {
+    mutating func checkFile(_ source: File) throws {
+        if !source.imports.isEmpty || !source.tests.isEmpty {
             throw Unsupported(what: "imports and tests")
         }
-        for item in file.items {
+        for item in source.items {
             switch item {
             case .function(let f):
                 try checkJumps(f.body, false, false)
@@ -749,10 +1136,17 @@ struct Checker {
                 for m in d.body.methods {
                     try checkJumps(m.body, false, false)
                 }
+            case .extensionDecl(let d):
+                for m in d.body.methods {
+                    try checkJumps(m.body, false, false)
+                }
+            case .protocolDecl:
+                break
             default:
                 throw Unsupported(what: "this declaration")
             }
         }
+        let file = File(items: try resolveExtensions(source.items), imports: [], tests: [])
         let reserved = [
             "Int", "Double", "Bool", "String", "Character", "Void", "Array", "Optional", "Dictionary", "Task",
             "Duration", "ContinuousClock", "Unicode", "Date", "Error",
@@ -761,8 +1155,7 @@ struct Checker {
         for item in file.items {
             switch item {
             case .typeDecl(let d):
-                if (d.kind != "struct" && d.kind != "class") || !d.generics.isEmpty || !d.conforms.isEmpty
-                    || d.noncopyable || !d.body.statics.isEmpty || !d.body.cases.isEmpty || d.name.contains(".")
+                if (d.kind != "struct" && d.kind != "class") || !d.generics.isEmpty || d.noncopyable || !d.body.statics.isEmpty || !d.body.cases.isEmpty || d.name.contains(".")
                     || reserved.contains(d.name)
                 {
                     throw Unsupported(what: "this type")
@@ -775,7 +1168,7 @@ struct Checker {
                 structs[d.name] = info
                 structOrder.append(d.name)
             case .enumDecl(let d):
-                if !d.generics.isEmpty || !d.conforms.isEmpty || d.rawType != nil || !d.body.statics.isEmpty
+                if !d.generics.isEmpty || d.rawType != nil || !d.body.statics.isEmpty
                     || !d.body.fields.isEmpty || d.name.contains(".") || reserved.contains(d.name)
                 {
                     throw Unsupported(what: "this type")
@@ -805,8 +1198,7 @@ struct Checker {
                 } else if reserved.contains(sup) || ["Int", "Double", "Bool", "String"].contains(sup) {
                     throw CheckError(message: "inheritance from non-class type '\(sup)'")
                 } else {
-                    // Probably a protocol.
-                    throw Unsupported(what: "this type")
+                    throw CheckError(message: "cannot find type '\(sup)' in scope")
                 }
                 var info = structs[d.name]!
                 info.superclass = sup
@@ -1028,6 +1420,9 @@ struct Checker {
             info.ownStart = inherited.count
             info.fields = inherited + info.fields
             structs[name] = info
+        }
+        for name in structOrder {
+            try checkConformances(name)
         }
         // Pass 2: top-level statements, whose variables are globals.
         for item in file.items {
@@ -1659,6 +2054,9 @@ struct Checker {
     func equatable(_ t: Ty) -> Bool {
         switch t {
         case .named(let n):
+            if conformances[n]?.contains("Equatable") == true {
+                return true
+            }
             let info = structs[n]!
             if !info.isEnum {
                 return false
@@ -1789,6 +2187,14 @@ struct Checker {
                 throw CheckError(message: "cannot \(verb) value: 'self' is immutable")
             }
         case .paren(let inner):
+            try checkAssignable(inner, verb)
+        case .force(let inner):
+            // `d[k]!.x = v` writes a changed copy back to `d[k]`; a class
+            // reference changes in place instead.
+            let t = try expr(inner, nil)
+            if verb != "assign to" || isClass(optionalInner(t) ?? .void) {
+                throw CheckError(message: "cannot \(verb) this expression: it is not a variable")
+            }
             try checkAssignable(inner, verb)
         case .member(let base, let field):
             let bt = try expr(base, nil)

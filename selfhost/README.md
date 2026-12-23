@@ -115,7 +115,11 @@ through nested patterns. Classes too: synthesized and inherited
 initializers, single inheritance with `override` checks, `super.init`
 on all paths and `super` members, upcasts, `is`/`as?`/`as!`/`as`
 with the unrelated-cast check, `===`, `weak`/`unowned` properties,
-`deinit`, and property changes through `let` references. It follows `src/sema.rs` pass by pass:
+`deinit`, and property changes through `let` references. Protocols
+too: method and property requirements, refinement and its cycles,
+protocol extensions copied into conforming types, extensions of user
+types, and `Equatable` (synthesized `==`) and `CustomStringConvertible`
+conformances. It follows `src/sema.rs` pass by pass:
 function signatures, then top-level statements, then function bodies. It
 gives the same verdict: "ok", or the first error with the same message.
 On anything else it gives up and reports what it lacks ("skip: ..."), and
@@ -123,8 +127,8 @@ On anything else it gives up and reports what it lacks ("skip: ..."), and
 file.
 
 `tests/selfhost.rs` (`ported_checker_agrees`) requires the compiler's
-verdict on every corpus file the port covers. That is 70 files today,
-52 of them error tests. Most of the rest use protocols, generics,
+verdict on every corpus file the port covers. That is 85 files today,
+66 of them error tests. Most of the rest use existentials, generics,
 computed properties, raw-value enums or library types, which come next. Diagnostics carry no positions yet, because the ported parser
 does not record source spans.
 
