@@ -516,11 +516,12 @@ Status: ✅ done · 🚧 in progress · ⏳ planned
   type checker, ported for the scalar core (scalars, optionals, arrays,
   functions and control flow), structs, enums with `switch`, and classes
   with single inheritance, agrees with `src/sema.rs` on every file it
-  covers (89 of them), now including protocols (requirements,
+  covers (90 of them), now including protocols (requirements,
   refinement, protocol extensions), extensions, `Equatable`
-  conformances, computed properties and raw-value enums. Next it grows to
-  static members, existentials and generics. The port has found five language gaps so far, and all are
-  closed: `for x in c ? a : b` and `for x in a ?? b`, a multi-pattern
+  conformances, computed properties, raw-value enums and static
+  members. Next it grows to existentials and generics. The port has
+  found six language gaps so far, and all are closed: comparing a
+  literal with an optional (`s.first == "a"`, `opt == 2`), `for x in c ? a : b` and `for x in a ?? b`, a multi-pattern
   `case` that binds the same names in each pattern (`case .a(let x),
   .b(let x):`; a `where` clause now belongs to the last pattern only, as
   in Swift), assigning through a force unwrap (`d[k]!.x = v`), and a crash

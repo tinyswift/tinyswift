@@ -3840,10 +3840,14 @@ impl Checker {
                     || (is_collection_lit(l) && !is_collection_lit(r))
                 {
                     let rt = self.expr(r, hint)?;
+                    // `opt == 2`, `s.first == "a"`: the literal takes the
+                    // optional's wrapped type, then becomes optional below.
+                    let rbase =
+                        if is_literal_expr(l) || is_str_lit(l) { rt.optional_inner().unwrap_or(rt) } else { rt };
                     let lhint = if is_implicit_member(l)
-                        || rt.is_numeric()
+                        || rbase.is_numeric()
                         || is_collection_lit(l)
-                        || ((rt == Type::Character || self.is_scalar_type(rt)) && is_str_lit(l))
+                        || ((rbase == Type::Character || self.is_scalar_type(rbase)) && is_str_lit(l))
                     {
                         Some(rt)
                     } else {
@@ -3852,10 +3856,12 @@ impl Checker {
                     (self.expr(l, lhint)?, rt)
                 } else {
                     let lt = self.expr(l, hint)?;
+                    let lbase =
+                        if is_literal_expr(r) || is_str_lit(r) { lt.optional_inner().unwrap_or(lt) } else { lt };
                     let rhint = if is_implicit_member(r)
-                        || (is_literal_expr(r) && lt.is_numeric())
+                        || (is_literal_expr(r) && lbase.is_numeric())
                         || is_collection_lit(r)
-                        || ((lt == Type::Character || self.is_scalar_type(lt)) && is_str_lit(r))
+                        || ((lbase == Type::Character || self.is_scalar_type(lbase)) && is_str_lit(r))
                     {
                         Some(lt)
                     } else {
