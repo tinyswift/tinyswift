@@ -128,8 +128,8 @@ On anything else it gives up and reports what it lacks ("skip: ..."), and
 file.
 
 `tests/selfhost.rs` (`ported_checker_agrees`) requires the compiler's
-verdict on every corpus file the port covers. That is 101 files today,
-79 of them error tests. Most of the rest use generics,
+verdict on every corpus file the port covers. That is 109 files today,
+86 of them error tests. Most of the rest use generic types,
 closures, tuples, dictionaries or library types, which
 come next. Diagnostics carry no positions yet, because the ported parser
 does not record source spans.
