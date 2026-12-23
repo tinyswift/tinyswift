@@ -8,7 +8,7 @@ use std::fmt::Write;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use tinyswift::ast::{
-    AssignOp, AssocReq, Block, Callee, CastKind, Cond, Expr, ExprKind, FuncDecl, FuncKind, InterpPart, Item,
+    AssignOp, AssocReq, Block, Callee, CastKind, Cond, Expr, ExprKind, FuncDecl, FuncKind, InterpPart, Item, Ownership,
     ParamConvention, Pattern, PatternKind, Stmt, StmtKind, TryKind, TypeRef, TypeRefKind, UnOp,
 };
 use tinyswift::lexer::{StrPart, Tok, Token, lex};
@@ -74,7 +74,7 @@ fn build(dir: &Path, name: &str, files: &[&str]) -> PathBuf {
 fn corpus() -> Vec<PathBuf> {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
     let mut files = Vec::new();
-    for d in ["tests/run", "examples", "selfhost", "selfhost/lexdump", "selfhost/parsedump"] {
+    for d in ["tests/run", "tests/errors", "examples", "selfhost", "selfhost/lexdump", "selfhost/parsedump"] {
         swift_files(&root.join(d), &mut files);
     }
     files.sort();
@@ -569,19 +569,190 @@ fn func_sexpr(f: &FuncDecl) -> Option<String> {
     Some(s)
 }
 
-/// The ported parser's `--items` output for a file's items.
-fn items_sexpr(items: &[Item]) -> Option<String> {
-    let mut s = String::from("(file");
-    for item in items {
-        s.push(' ');
-        s += &match item {
-            Item::Func(f) if f.extern_c.is_none() => func_sexpr(f)?,
-            Item::TypeAlias { name, ty, .. } => format!("(typealias {name} {})", type_sexpr(ty)),
-            Item::Stmt(st) => stmt_sexpr(st)?,
-            _ => return None,
+fn names(label: &str, ns: &[(String, tinyswift::diag::Span)]) -> String {
+    let mut s = format!("({label}");
+    for n in ns {
+        write!(s, " {}", n.0).unwrap();
+    }
+    s + ")"
+}
+
+fn method_sexpr(f: &FuncDecl) -> Option<String> {
+    let kind = match f.kind {
+        FuncKind::Normal => "normal",
+        FuncKind::Static => "static",
+        FuncKind::Init => "init",
+        FuncKind::Getter => "getter",
+        FuncKind::StaticGetter => "staticGetter",
+        FuncKind::Setter => "setter",
+        FuncKind::Deinit => "deinit",
+    };
+    let mut flags = String::new();
+    if f.mutating {
+        flags += " mutating";
+    }
+    if f.is_override {
+        flags += " override";
+    }
+    if f.consuming {
+        flags += " consuming";
+    }
+    Some(format!("(method {kind}{flags} {})", func_sexpr(f)?))
+}
+
+fn generics_sexpr(gs: &[tinyswift::ast::GenericParam]) -> String {
+    let mut s = String::from("(generics");
+    for g in gs {
+        write!(s, " ({}", g.name).unwrap();
+        for c in &g.constraints {
+            write!(s, " {}", c.0).unwrap();
+        }
+        s.push(')');
+    }
+    s + ")"
+}
+
+fn body_sexpr(
+    fields: &[tinyswift::ast::FieldDecl],
+    statics: &[tinyswift::ast::StaticDecl],
+    cases: &[tinyswift::ast::EnumCaseDecl],
+    methods: &[FuncDecl],
+) -> Option<String> {
+    let kw = |m: bool| if m { "var" } else { "let" };
+    let mut s = String::from("(fields");
+    for f in fields {
+        let own = match f.ownership {
+            Ownership::Strong => "",
+            Ownership::Weak => " weak",
+            Ownership::Unowned => " unowned",
         };
+        let value = match &f.default {
+            Some(e) => sexpr(e)?,
+            None => "_".into(),
+        };
+        write!(s, " ({} {}{own} {} {value})", kw(f.mutable), f.name, opt_type(&f.ty)).unwrap();
+    }
+    s += ") (statics";
+    for st in statics {
+        write!(s, " ({} {} {} {})", kw(st.mutable), st.name, opt_type(&st.ty), sexpr(&st.init)?).unwrap();
+    }
+    s += ") (cases";
+    for c in cases {
+        write!(s, " ({}{}", c.name, if c.indirect { " indirect" } else { "" }).unwrap();
+        for (l, ty) in &c.payload {
+            write!(s, " ({} {})", l.as_deref().unwrap_or("_"), type_sexpr(ty)).unwrap();
+        }
+        s += &opt_expr(" = ", &c.raw)?;
+        s.push(')');
+    }
+    s += ") (methods";
+    for m in methods {
+        write!(s, " {}", method_sexpr(m)?).unwrap();
     }
     Some(s + ")")
+}
+
+fn item_sexpr(item: &Item) -> Option<String> {
+    Some(match item {
+        Item::Func(f) => match &f.extern_c {
+            Some(c) => format!("(extern {c} {})", func_sexpr(f)?),
+            None => func_sexpr(f)?,
+        },
+        Item::TypeAlias { name, ty, .. } => format!("(typealias {name} {})", type_sexpr(ty)),
+        Item::Stmt(st) => stmt_sexpr(st)?,
+        Item::Struct(d) => {
+            let kind = if d.is_actor {
+                "actor"
+            } else if d.is_class {
+                "class"
+            } else {
+                "struct"
+            };
+            format!(
+                "({kind} {} {} {} {}{} {})",
+                d.name,
+                generics_sexpr(&d.generics),
+                d.superclass.as_ref().map_or("_", |s| s.0.as_str()),
+                names("conforms", &d.conforms),
+                if d.noncopyable { " noncopyable" } else { "" },
+                body_sexpr(&d.fields, &d.statics, &[], &d.methods)?
+            )
+        }
+        Item::Extension(e) => format!(
+            "(extension {} (generics) _ {} {})",
+            e.target,
+            names("conforms", &e.conforms),
+            body_sexpr(&e.fields, &e.statics, &[], &e.methods)?
+        ),
+        Item::Enum(e) => format!(
+            "(enum {} {} {} {} {})",
+            e.name,
+            generics_sexpr(&e.generics),
+            opt_type(&e.raw_type),
+            names("conforms", &e.conforms),
+            body_sexpr(&[], &e.statics, &e.cases, &e.methods)?
+        ),
+        Item::Protocol(p) => {
+            let mut s = format!("(protocol {} {} (assoc", p.name, names("parents", &p.parents));
+            for a in &p.assoc {
+                write!(s, " {}", names(&a.name, &a.constraints)).unwrap();
+            }
+            s += ") (props";
+            for r in &p.props {
+                write!(
+                    s,
+                    " ({} {}{}{})",
+                    r.name,
+                    type_sexpr(&r.ty),
+                    if r.settable { " set" } else { "" },
+                    if r.is_static { " static" } else { "" }
+                )
+                .unwrap();
+            }
+            s += ") (funcs";
+            for f in &p.funcs {
+                write!(s, " {}", method_sexpr(f)?).unwrap();
+            }
+            s + "))"
+        }
+    })
+}
+
+/// The ported parser's `--items` output for a whole file.
+fn file_sexpr(p: &tinyswift::ast::Program) -> Option<String> {
+    let mut s = String::from("(file (imports");
+    for i in &p.imports {
+        write!(s, " {i}").unwrap();
+    }
+    s += ") (tests";
+    for t in &p.tests {
+        let display = t.display.as_ref().map_or("_".to_string(), |d| {
+            d.replace('\n', "\\n").replace('\t', "\\t").replace('\r', "\\r").replace('\0', "\\0")
+        });
+        write!(s, " ({} {display}{})", t.func, if t.throws { " throws" } else { "" }).unwrap();
+    }
+    s.push(')');
+    for item in &p.items {
+        write!(s, " {}", item_sexpr(item)?).unwrap();
+    }
+    Some(s + ")")
+}
+
+#[test]
+fn ported_parser_agrees_on_files() {
+    let mut want = Vec::new();
+    for f in corpus() {
+        let src = std::fs::read_to_string(&f).unwrap();
+        if src.lines().any(|l| l == "@@@@") {
+            continue;
+        }
+        let Ok(program) = lex(&src).and_then(tinyswift::parser::parse) else { continue };
+        want.push((src, file_sexpr(&program)));
+    }
+    let texts: Vec<String> = want.iter().map(|w| w.0.clone()).collect();
+    let got = run_port("files", Some("--items"), &texts);
+    let compared = compare(&want, &got);
+    assert!(compared > 250, "only {compared} files compared");
 }
 
 #[test]
@@ -615,7 +786,7 @@ fn ported_parser_agrees_on_functions() {
         .into_iter()
         .filter_map(|s| {
             let program = tinyswift::parser::parse(lex(&s).ok()?).ok()?;
-            let items = items_sexpr(&program.items);
+            let items = file_sexpr(&program);
             Some((s, items))
         })
         .collect();

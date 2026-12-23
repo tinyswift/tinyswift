@@ -501,10 +501,11 @@ Status: ✅ done · 🚧 in progress · ⏳ planned
   `Unicode.Scalar`, byte access to strings (`s.utf8`, `String(decoding:as:)` with
   U+FFFD repair), `Int(_:radix:)`, array slices (`a[i..<j]` and friends,
   wherever a copy behaves like `ArraySlice`), and overloading functions and
-  methods by parameter type. Step 2 is under way: the parser, ported up to
-  function declarations, parses the test programs' 3,000 statement-level
-  expressions, 2,400 top-level statements and 420 functions and methods to
-  the same trees as `src/parser.rs` (type declarations next).
+  methods by parameter type. Step 2 is done: the parser, ported, parses
+  285 of the 287 test programs, error tests, examples and its own sources
+  to the same trees as `src/parser.rs` (and their 3,000 expressions,
+  2,400 statements and 420 functions one by one). Next: the type checker
+  for the scalar core.
 
 ## How we keep it honest
 

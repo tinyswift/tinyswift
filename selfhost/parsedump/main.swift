@@ -17,18 +17,13 @@ func parseOne(_ text: String, _ mode: String) -> String {
     } catch {
         return "error"
     }
-    var parser = Parser(toks: tokens, pos: 0, noTrailing: false)
+    var parser = Parser(toks: dropAccessModifiers(tokens), pos: 0)
     do {
         if mode == "--stmts" {
             return blockSexpr(try parser.statements())
         }
         if mode == "--items" {
-            var out = "(file"
-            let items = try parser.items()
-            for item in items {
-                out += " " + itemSexpr(item)
-            }
-            return out + ")"
+            return fileSexpr(try parser.file())
         }
         let e = try parser.expr()
         if parser.atEnd() {
