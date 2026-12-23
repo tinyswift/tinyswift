@@ -445,6 +445,13 @@ fn pattern_sexpr(p: &Pattern) -> Option<String> {
         }
         PatternKind::OptionalSome(sub) => format!("(some {})", pattern_sexpr(sub)?),
         PatternKind::OptionalNone => "none".into(),
+        PatternKind::Tuple(elems) => {
+            let mut s = "(tuple".to_string();
+            for e in elems {
+                write!(s, " {}", pattern_sexpr(e)?).unwrap();
+            }
+            s + ")"
+        }
     })
 }
 
@@ -801,7 +808,7 @@ fn ported_checker_agrees() {
         compared += 1;
         errors += usize::from(want != "ok");
     }
-    assert!(compared >= 131 && errors >= 103, "only {compared} files compared ({errors} with errors)");
+    assert!(compared >= 133 && errors >= 105, "only {compared} files compared ({errors} with errors)");
 }
 
 #[test]

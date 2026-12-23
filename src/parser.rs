@@ -1118,6 +1118,24 @@ impl Parser {
                 let mutable = self.bump().tok == Tok::Var;
                 return self.pattern(Some(mutable));
             }
+            // `(p, q)`: a tuple pattern; `(p)` is just `p`.
+            Tok::LParen if self.paren_pattern() => {
+                self.bump();
+                let mut elems = Vec::new();
+                while *self.peek() != Tok::RParen {
+                    elems.push(self.pattern(bind)?);
+                    if !self.eat(&Tok::Comma) {
+                        break;
+                    }
+                }
+                self.expect(&Tok::RParen, "to end tuple pattern")?;
+                if elems.len() == 1 {
+                    let mut p = elems.pop().unwrap();
+                    p.span = start.to(self.prev_span());
+                    return Ok(p);
+                }
+                PatternKind::Tuple(elems)
+            }
             Tok::Dot => {
                 self.bump();
                 let (case, _) = self.ident("enum case name")?;
@@ -1163,6 +1181,31 @@ impl Parser {
             }
         }
         Ok(p)
+    }
+
+    /// Whether the `(` here starts a tuple pattern rather than a
+    /// parenthesized expression: it holds a top-level comma, `_`, `let`
+    /// or `var`.
+    fn paren_pattern(&self) -> bool {
+        let mut depth = 0;
+        let mut k = self.pos;
+        while k < self.toks.len() {
+            match &self.toks[k].tok {
+                Tok::LParen | Tok::LBracket | Tok::LBrace => depth += 1,
+                Tok::RParen | Tok::RBracket | Tok::RBrace => {
+                    depth -= 1;
+                    if depth == 0 {
+                        return false;
+                    }
+                }
+                Tok::Comma if depth == 1 => return true,
+                Tok::Underscore | Tok::Let | Tok::Var if depth == 1 => return true,
+                Tok::Colon | Tok::Eof => return false,
+                _ => {}
+            }
+            k += 1;
+        }
+        false
     }
 
     fn subpatterns(&mut self, bind: Option<bool>) -> Result<Vec<(Option<String>, Pattern)>> {

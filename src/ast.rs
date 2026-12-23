@@ -806,6 +806,8 @@ pub enum PatternKind {
     OptionalSome(Box<Pattern>),
     /// `.none` or `nil` on an optional.
     OptionalNone,
+    /// `(p, q)` on a tuple.
+    Tuple(Vec<Pattern>),
 }
 
 #[derive(Clone, Debug)]

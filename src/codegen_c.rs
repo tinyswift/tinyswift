@@ -3601,6 +3601,16 @@ impl<'a> Gen<'a> {
                 if c == "1" { format!("{acc}.has") } else { format!("({acc}.has && {c})") }
             }
             PatternKind::OptionalNone => format!("!{acc}.has"),
+            PatternKind::Tuple(elems) => {
+                let mut conds = Vec::new();
+                for (k, (sp, (_, t))) in elems.iter().zip(ty.tuple_elems().unwrap()).enumerate() {
+                    let c = self.pattern_cond(sp, &format!("{acc}.p{k}"), t);
+                    if c != "1" {
+                        conds.push(c);
+                    }
+                }
+                if conds.is_empty() { "1".into() } else { format!("({})", conds.join(" && ")) }
+            }
         }
     }
 
@@ -3788,6 +3798,11 @@ fn pattern_binds(p: &Pattern, acc: &str, checked: &Checked, out: &mut Vec<(Strin
             }
         }
         PatternKind::OptionalSome(sub) => pattern_binds(sub, &format!("{acc}.val"), checked, out),
+        PatternKind::Tuple(elems) => {
+            for (k, sp) in elems.iter().enumerate() {
+                pattern_binds(sp, &format!("{acc}.p{k}"), checked, out);
+            }
+        }
         _ => {}
     }
 }

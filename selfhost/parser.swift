@@ -329,6 +329,7 @@ indirect enum Pattern {
     case range(Expr, Expr, Bool)
     case enumCase(String, String, [String], [Pattern])
     case optionalSome(Pattern)
+    case tuple([Pattern])
 }
 
 indirect enum TypeRef {
@@ -2446,6 +2447,19 @@ struct Parser {
             _ = bump()
             return try pattern(b)
         }
+        // `(p, q)`: a tuple pattern; `(p)` is just `p`.
+        if isPunct("(") && parenPattern() {
+            _ = bump()
+            var elems: [Pattern] = []
+            while !isPunct(")") {
+                elems.append(try pattern(bind))
+                if !eat(",") {
+                    break
+                }
+            }
+            try expect(")")
+            return elems.count == 1 ? elems[0] : .tuple(elems)
+        }
         if eat(".") {
             let c = try identName()
             let subs = try subpatterns(bind)
@@ -2470,6 +2484,33 @@ struct Parser {
             return .range(lo, try binary(Prec.coalesce + 2), inclusive)
         }
         return .expr(lo)
+    }
+
+    // Whether the `(` here starts a tuple pattern rather than a
+    // parenthesized expression: it holds a top-level comma, `_`, `let`
+    // or `var`.
+    func parenPattern() -> Bool {
+        var depth = 0
+        var k = 0
+        while true {
+            if case .eof = peek(k) {
+                return false
+            }
+            let p = punctAt(k)
+            if p == "(" || p == "[" || p == "{" {
+                depth += 1
+            } else if p == ")" || p == "]" || p == "}" {
+                depth -= 1
+                if depth == 0 {
+                    return false
+                }
+            } else if depth == 1 && (p == "," || p == "_" || p == "let" || p == "var") {
+                return true
+            } else if p == ":" {
+                return false
+            }
+            k += 1
+        }
     }
 
     mutating func subpatterns(_ bind: String) throws -> ([String], [Pattern]) {
@@ -2693,6 +2734,12 @@ func patternSexpr(_ p: Pattern) -> String {
         return out + ")"
     case .optionalSome(let sub):
         return "(some \(patternSexpr(sub)))"
+    case .tuple(let elems):
+        var out = "(tuple"
+        for e in elems {
+            out += " " + patternSexpr(e)
+        }
+        return out + ")"
     }
 }
 

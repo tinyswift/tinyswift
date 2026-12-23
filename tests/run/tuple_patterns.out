@@ -1,0 +1,5 @@
+origin on x at 3 up 2 y -4
+stop go idle
+x 2
+matched 1
+cmd go

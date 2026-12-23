@@ -323,6 +323,7 @@ impl Mover<'_> {
             PatternKind::EnumCase { subpatterns, .. } => subpatterns.iter_mut().try_for_each(|(_, p)| self.pattern(p)),
             PatternKind::OptionalSome(sub) => self.pattern(sub),
             PatternKind::OptionalNone => Ok(()),
+            PatternKind::Tuple(elems) => elems.iter_mut().try_for_each(|p| self.pattern(p)),
             PatternKind::Wildcard => Ok(()),
         }
     }

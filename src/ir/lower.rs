@@ -1425,7 +1425,7 @@ impl<'a> FnBuilder<'a> {
             let mut bound = Vec::new();
             if let Some(p) = &c.pattern {
                 self.pattern(p, &vals, ty, fail)?;
-                self.bind_pattern(p, &vals, &mut bound)?;
+                self.bind_pattern(p, &vals, ty, &mut bound)?;
             }
             self.push_scope();
             for var in &bound {
@@ -1746,7 +1746,7 @@ impl<'a> FnBuilder<'a> {
                     let v = self.expr(value)?;
                     let no_match = self.new_block();
                     self.pattern(pattern, &v, value.ty, no_match)?;
-                    self.bind_pattern(pattern, &v, &mut case_names)?;
+                    self.bind_pattern(pattern, &v, value.ty, &mut case_names)?;
                     for var in &case_names {
                         let x = self.load_var(var);
                         self.write_var(var, x);
@@ -1881,7 +1881,7 @@ impl<'a> FnBuilder<'a> {
                     let fail = if i + 1 == case.patterns.len() { next } else { self.new_block() };
                     self.pattern(p, &sv, subject.ty, fail)?;
                     if case.patterns.len() == 1 {
-                        self.bind_pattern(p, &sv, &mut bound)?;
+                        self.bind_pattern(p, &sv, subject.ty, &mut bound)?;
                     }
                     self.jump(body);
                     if fail != next {
@@ -1964,6 +1964,14 @@ impl<'a> FnBuilder<'a> {
                 return self.pattern(sub, &vals[1..], t.optional_inner().unwrap(), fail);
             }
             PatternKind::OptionalNone => self.emit(Type::Bool, Op::Unary(UnaryOp::Not, vals[0])),
+            PatternKind::Tuple(elems) => {
+                for (k, (sp, (_, et))) in elems.iter().zip(t.tuple_elems().unwrap()).enumerate() {
+                    let at = self.cx.tuple_offset(t, k);
+                    let n = self.cx.count(et);
+                    self.pattern(sp, &vals[at..at + n], et, fail)?;
+                }
+                return Ok(());
+            }
         };
         let ok = self.new_block();
         self.branch(c, ok, fail);
@@ -1973,7 +1981,7 @@ impl<'a> FnBuilder<'a> {
 
     /// Binds the names in `p` to (borrowed) parts of `vals`, adding them
     /// to `bound`.
-    fn bind_pattern(&mut self, p: &'a Pattern, vals: &[Value], bound: &mut Vec<String>) -> Result<()> {
+    fn bind_pattern(&mut self, p: &'a Pattern, vals: &[Value], t: Type, bound: &mut Vec<String>) -> Result<()> {
         match &p.kind {
             PatternKind::Bind { name, ty, .. } => {
                 self.declare(name, *ty, p.span)?;
@@ -1984,12 +1992,20 @@ impl<'a> FnBuilder<'a> {
                 let (vals, mut at) = self.case_payload(*id, *idx, vals);
                 let payload = &self.cx.info(*id).cases[*idx].payload;
                 for (k, (_, sp)) in subpatterns.iter().enumerate() {
-                    let n = self.cx.count(payload[k].1);
-                    self.bind_pattern(sp, &vals[at..at + n], bound)?;
+                    let pt = payload[k].1;
+                    let n = self.cx.count(pt);
+                    self.bind_pattern(sp, &vals[at..at + n], pt, bound)?;
                     at += n;
                 }
             }
-            PatternKind::OptionalSome(sub) => self.bind_pattern(sub, &vals[1..], bound)?,
+            PatternKind::OptionalSome(sub) => self.bind_pattern(sub, &vals[1..], t.optional_inner().unwrap(), bound)?,
+            PatternKind::Tuple(elems) => {
+                for (k, (sp, (_, et))) in elems.iter().zip(t.tuple_elems().unwrap()).enumerate() {
+                    let at = self.cx.tuple_offset(t, k);
+                    let n = self.cx.count(et);
+                    self.bind_pattern(sp, &vals[at..at + n], et, bound)?;
+                }
+            }
             _ => {}
         }
         Ok(())

@@ -274,6 +274,11 @@ func irrefutable(_ p: Pattern) -> Bool {
     switch p {
     case .wildcard, .bind:
         return true
+    case .tuple(let elems):
+        for e in elems where !irrefutable(e) {
+            return false
+        }
+        return true
     default:
         return false
     }
@@ -318,6 +323,12 @@ func boundNames(_ p: Pattern) -> [String] {
         return out
     case .optionalSome(let sub):
         return boundNames(sub)
+    case .tuple(let elems):
+        var out: [String] = []
+        for e in elems {
+            out += boundNames(e)
+        }
+        return out
     default:
         return []
     }
@@ -334,6 +345,11 @@ func patternBinds(_ p: Pattern) -> Bool {
         return false
     case .optionalSome(let sub):
         return patternBinds(sub)
+    case .tuple(let elems):
+        for e in elems where patternBinds(e) {
+            return true
+        }
+        return false
     default:
         return false
     }
@@ -2697,6 +2713,85 @@ struct Checker {
                 }
             }
             return seen[0] && seen[1]
+        case .tuple(_, let types):
+            var rows: [[Pattern]] = []
+            for p in pats {
+                if case .tuple(let elems) = p, elems.count == types.count {
+                    rows.append(elems)
+                }
+            }
+            return rowsCover(rows, types)
+        default:
+            return false
+        }
+    }
+
+    // Whether the rows of tuple element patterns match every tuple of
+    // `types`: the first element's values are split by case (for `Bool`,
+    // enums and optionals), and the rows that match each one fully must
+    // cover the remaining elements.
+    func rowsCover(_ rows: [[Pattern]], _ types: [Ty]) -> Bool {
+        if types.isEmpty {
+            return !rows.isEmpty
+        }
+        var keys: [String] = []
+        switch types[0] {
+        case .bool:
+            keys = ["false", "true"]
+        case .optional:
+            keys = ["none", "some"]
+        case .named(let n):
+            if structs[n]!.isEnum {
+                for c in structs[n]!.cases {
+                    keys.append(c.name)
+                }
+            }
+        default:
+            break
+        }
+        let rest = Array(types[1...])
+        if keys.isEmpty {
+            var tail: [[Pattern]] = []
+            for r in rows where irrefutable(r[0]) {
+                tail.append(Array(r[1...]))
+            }
+            return rowsCover(tail, rest)
+        }
+        for key in keys {
+            var tail: [[Pattern]] = []
+            for r in rows where irrefutable(r[0]) || fullyMatches(r[0], key) {
+                tail.append(Array(r[1...]))
+            }
+            if !rowsCover(tail, rest) {
+                return false
+            }
+        }
+        return true
+    }
+
+    // Whether `p` matches every value with the case `key` (a Bool, an enum
+    // case name, or "none"/"some" for optionals).
+    func fullyMatches(_ p: Pattern, _ key: String) -> Bool {
+        if key == "none" && isNonePattern(p) {
+            return true
+        }
+        if key == "some", let sub = optionalSub(p) {
+            return irrefutable(sub)
+        }
+        switch p {
+        case .expr(let e):
+            if case .bool(let b) = e {
+                return (b ? "true" : "false") == key
+            }
+            return false
+        case .enumCase(_, let name, _, let subs):
+            if name != key {
+                return false
+            }
+            for s in subs where !irrefutable(s) {
+                return false
+            }
+            return true
         default:
             return false
         }
@@ -2762,6 +2857,17 @@ struct Checker {
                 throw CheckError(message: "'?' pattern cannot match values of non-optional type '\(display(ty))'")
             }
             try pattern(sub, inner)
+        case .tuple(let elems):
+            guard case .tuple(_, let types) = ty else {
+                throw CheckError(message: "tuple pattern cannot match values of non-tuple type '\(display(ty))'")
+            }
+            if types.count != elems.count {
+                throw CheckError(
+                    message: "tuple pattern has \(elems.count) elements, but the value has \(types.count)")
+            }
+            for k in 0..<elems.count {
+                try pattern(elems[k], types[k])
+            }
         case .expr(let e):
             if isNilLiteral(e) && optionalInner(ty) != nil {
                 return
@@ -3985,14 +4091,14 @@ struct Checker {
         if case .dict(let k, let v) = rt {
             var params: [Ty] = []
             var r = Ty.void
-            switch name + "(" + labels.joined(separator: ",") + ")" {
-            case "removeValue(forKey)":
+            switch (name, labels.joined(separator: ",")) {
+            case ("removeValue", "forKey"):
                 params = [k]
                 r = .optional(v)
-            case "updateValue(,forKey)":
+            case ("updateValue", ",forKey"):
                 params = [v, k]
                 r = .optional(v)
-            case "removeAll()":
+            case ("removeAll", ""):
                 break
             default:
                 throw CheckError(message: "value of type '\(display(rt))' has no member '\(name)'")
