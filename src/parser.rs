@@ -1680,7 +1680,8 @@ impl Parser {
     /// `P & Q & R`
     fn protocol_list(&mut self) -> Result<Vec<(String, Span)>> {
         let mut out = vec![self.ident("protocol name")?];
-        while self.eat(&Tok::Amp) {
+        // `A & B` lexes `&` as the bitwise operator.
+        while self.eat(&Tok::Amp) || self.eat(&Tok::Op(BinOp::BitAnd)) {
             out.push(self.ident("protocol name")?);
         }
         Ok(out)
