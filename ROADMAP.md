@@ -502,9 +502,9 @@ Status: ✅ done · 🚧 in progress · ⏳ planned
   U+FFFD repair), `Int(_:radix:)`, array slices (`a[i..<j]` and friends,
   wherever a copy behaves like `ArraySlice`), and overloading functions and
   methods by parameter type. Step 2 is under way: the parser, ported up to
-  statements, parses the test programs' 3,000 statement-level expressions
-  and 2,400 top-level statements to the same trees as `src/parser.rs`
-  (declarations next).
+  function declarations, parses the test programs' 3,000 statement-level
+  expressions, 2,400 top-level statements and 420 functions and methods to
+  the same trees as `src/parser.rs` (type declarations next).
 
 ## How we keep it honest
 

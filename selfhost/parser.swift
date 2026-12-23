@@ -70,6 +70,46 @@ indirect enum Stmt {
     case throwStmt(Expr)
     case doCatch([Stmt], [CatchClause])
     case labeled(String, Stmt)
+    case localFunc(FuncDecl)
+}
+
+struct FuncDecl {
+    let name: String
+    let generics: [GenericParam]
+    let params: [FuncParam]
+    let isAsync: Bool
+    let throwing: Bool
+    // The error type of `throws(E)`.
+    let throwsType: TypeRef?
+    let ret: TypeRef?
+    let body: [Stmt]
+}
+
+struct GenericParam {
+    var name: String
+    var constraints: [String]
+    var assocReqs: [AssocReq]
+}
+
+enum AssocReq {
+    case conforms(String, [String])
+    case same(String, TypeRef)
+}
+
+struct FuncParam {
+    let label: String?
+    let name: String
+    var type: TypeRef
+    let defaultValue: Expr?
+    let isInout: Bool
+    let convention: String
+}
+
+// A top-level declaration or statement.
+enum Item {
+    case function(FuncDecl)
+    case typeAlias(String, TypeRef)
+    case statement(Stmt)
 }
 
 enum Cond {
@@ -852,6 +892,209 @@ struct Parser {
         return args
     }
 
+    // A file's declarations and statements, up to the end of the input.
+    mutating func items() throws -> [Item] {
+        var out: [Item] = []
+        while !atEnd() {
+            if eat(";") {
+                continue
+            }
+            if isPunct("func") {
+                out.append(.function(try funcDecl()))
+                try endOfStmt()
+            } else if isIdent("typealias") {
+                _ = bump()
+                let name = try identName()
+                try expect("=")
+                out.append(.typeAlias(name, try typeRef()))
+                try endOfStmt()
+            } else if isIdent("import") || isIdent("@testable") || identAt(0).hasPrefix("@")
+                || isIdent("protocol") || isIdent("extension") || isPunct("enum") || isIdent("indirect")
+                || isPunct("struct") || isIdent("class") || isIdent("actor") || isIdent("final")
+                || isPunct("mutating")
+            {
+                throw ParseError(message: "unsupported: declarations")
+            } else {
+                out.append(.statement(try stmt()))
+            }
+        }
+        return out
+    }
+
+    mutating func funcDecl() throws -> FuncDecl {
+        try expect("func")
+        // `static func == (lhs: T, rhs: T) -> Bool` defines an operator.
+        let op = punctAt(0)
+        var name = ""
+        if ["==", "!=", "<", "<=", ">", ">=", "+", "-", "*", "/", "%"].contains(op) {
+            _ = bump()
+            name = op
+        } else {
+            name = try identName()
+        }
+        var generics = try genericParams()
+        var params = try funcParams()
+        // `x: some P` is shorthand for a generic parameter `<T: P>`.
+        for i in 0..<params.count {
+            switch params[i].type {
+            case .opaque(let protocols):
+                var g = "some " + protocols.joined(separator: " & ")
+                while generics.contains(where: { $0.name == g }) {
+                    g += " "
+                }
+                generics.append(GenericParam(name: g, constraints: protocols, assocReqs: []))
+                params[i].type = .name(g)
+            default:
+                break
+            }
+        }
+        let isAsync = isIdent("async")
+        if isAsync {
+            _ = bump()
+        }
+        var throwing = false
+        var throwsType: TypeRef? = nil
+        if isIdent("throws") {
+            _ = bump()
+            throwing = true
+            if isPunct("(") && !token().spaceBefore {
+                _ = bump()
+                throwsType = try typeRef()
+                try expect(")")
+            }
+        } else if isIdent("rethrows") {
+            throw ParseError(message: "'rethrows' is not supported yet")
+        }
+        var ret: TypeRef? = nil
+        if eat("->") {
+            ret = try typeRef()
+        }
+        try whereClause(&generics)
+        let body = try block()
+        return FuncDecl(
+            name: name, generics: generics, params: params, isAsync: isAsync, throwing: throwing, throwsType: throwsType, ret: ret,
+            body: body)
+    }
+
+    // `<T, U: P & Q>` after a declaration's name, if present.
+    mutating func genericParams() throws -> [GenericParam] {
+        var out: [GenericParam] = []
+        if !eat("<") {
+            return out
+        }
+        while true {
+            let name = try identName()
+            var constraints: [String] = []
+            if eat(":") {
+                constraints = try protocolList()
+            }
+            out.append(GenericParam(name: name, constraints: constraints, assocReqs: []))
+            if !eat(",") {
+                break
+            }
+        }
+        try expect(">")
+        return out
+    }
+
+    // `where T: P, C.Item == U`, adding the requirements to `generics`.
+    mutating func whereClause(_ generics: inout [GenericParam]) throws {
+        if !eat("where") {
+            return
+        }
+        while true {
+            let name = try identName()
+            var member = ""
+            if eat(".") {
+                member = try identName()
+            }
+            var index = -1
+            for i in 0..<generics.count where index < 0 && generics[i].name == name {
+                index = i
+            }
+            if index < 0 {
+                throw ParseError(message: "cannot find type '\(name)' in scope")
+            }
+            if member.isEmpty {
+                try expect(":")
+                generics[index].constraints += try protocolList()
+            } else if eat("==") {
+                generics[index].assocReqs.append(.same(member, try typeRef()))
+            } else {
+                try expect(":")
+                generics[index].assocReqs.append(.conforms(member, try protocolList()))
+            }
+            if !eat(",") {
+                return
+            }
+        }
+    }
+
+    // A keyword used as an argument label (`in`, `default`), or "".
+    func keywordLabel(_ n: Int) -> String {
+        let k = punctAt(n)
+        if k.isEmpty || k == "inout" || k == "var" || k == "let" {
+            return ""
+        }
+        for c in k where !((c >= "a" && c <= "z") || (c >= "A" && c <= "Z")) {
+            return ""
+        }
+        return k
+    }
+
+    mutating func funcParams() throws -> [FuncParam] {
+        try expect("(")
+        var params: [FuncParam] = []
+        while !isPunct(")") {
+            // `label name: T`, `_ name: T`, or `name: T`
+            var first: String? = nil
+            if eat("_") {
+            } else if !identAt(0).isEmpty {
+                first = identAt(0)
+                _ = bump()
+            } else if !identAt(1).isEmpty && !keywordLabel(0).isEmpty {
+                first = keywordLabel(0)
+                _ = bump()
+            } else {
+                throw ParseError(message: "expected parameter name")
+            }
+            var label: String? = first
+            var name = ""
+            if !identAt(0).isEmpty {
+                name = identAt(0)
+                _ = bump()
+            } else if let n = first {
+                name = n
+            } else {
+                throw ParseError(message: "expected parameter name after '_'")
+            }
+            try expect(":")
+            let isInout = isIdent("inout")
+            if isInout {
+                _ = bump()
+            }
+            var convention = ""
+            if (isIdent("borrowing") || isIdent("consuming")) && !isInout {
+                convention = identAt(0)
+                _ = bump()
+            }
+            let ty = try typeRef()
+            var value: Expr? = nil
+            if eat("=") {
+                value = try expr()
+            }
+            params.append(
+                FuncParam(
+                    label: label, name: name, type: ty, defaultValue: value, isInout: isInout,
+                    convention: convention))
+            if !eat(",") {
+                break
+            }
+        }
+        try expect(")")
+        return params
+    }
+
     // After `{`: `{ params in body }` or `{ body }`.
     mutating func closureExpr() throws -> Expr {
         if isPunct("[") && isCaptureList() {
@@ -1140,7 +1383,7 @@ struct Parser {
         } else if isPunct("{") {
             throw ParseError(message: "closure expression is unused")
         } else if isPunct("func") {
-            throw ParseError(message: "unsupported: local functions")
+            return .localFunc(try funcDecl())
         } else if isIdent("defer") && isPunctAt(1, "{") {
             _ = bump()
             return .deferStmt(try block())
@@ -1603,6 +1846,55 @@ func stmtSexpr(_ s: Stmt) -> String {
         return out + ")"
     case .labeled(let label, let body):
         return "(label \(label) \(stmtSexpr(body)))"
+    case .localFunc(let f):
+        return funcSexpr(f)
+    }
+}
+
+func funcSexpr(_ f: FuncDecl) -> String {
+    var out = "(func \(f.name) (generics"
+    for g in f.generics {
+        out += " (\(g.name)"
+        for c in g.constraints {
+            out += " " + c
+        }
+        for r in g.assocReqs {
+            switch r {
+            case .conforms(let m, let ps):
+                out += " (conforms \(m) \(ps.joined(separator: " ")))"
+            case .same(let m, let ty):
+                out += " (same \(m) \(typeSexpr(ty)))"
+            }
+        }
+        out += ")"
+    }
+    out += ") (params"
+    for p in f.params {
+        var label = "_"
+        if let l = p.label {
+            label = l
+        }
+        out += " (\(label) \(p.name)\(p.isInout ? " inout" : "")"
+        out += "\(p.convention.isEmpty ? "" : " " + p.convention) \(typeSexpr(p.type))\(optionalExpr(" ", p.defaultValue)))"
+    }
+    out += ")"
+    if f.isAsync {
+        out += " async"
+    }
+    if f.throwing {
+        out += " (throws \(optionalType(f.throwsType)))"
+    }
+    return out + " \(optionalType(f.ret)) \(blockSexpr(f.body)))"
+}
+
+func itemSexpr(_ item: Item) -> String {
+    switch item {
+    case .function(let f):
+        return funcSexpr(f)
+    case .typeAlias(let name, let ty):
+        return "(typealias \(name) \(typeSexpr(ty)))"
+    case .statement(let s):
+        return stmtSexpr(s)
     }
 }
 

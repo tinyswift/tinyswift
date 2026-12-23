@@ -4308,6 +4308,13 @@ impl Checker {
                     }
                     return self.enum_case_call(e, id, &name, nspan);
                 }
+                // `x.init()` on a value; only `self.init(...)` in an initializer delegates.
+                if name == "init" && !(matches!(recv.kind, ExprKind::SelfRef) && self.in_init) {
+                    return Err(Diagnostic::error(
+                        *name_span,
+                        "'init' is a member of the type; use 'type(of: ...)' to initialize a new object of the same dynamic type",
+                    ));
+                }
                 let rt = self.expr(recv, None)?;
                 if matches!(rt, Type::Existential(_)) {
                     let (name, nspan) = (name.clone(), *name_span);
