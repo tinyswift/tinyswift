@@ -262,6 +262,11 @@ Status: ✅ done · 🚧 in progress · ⏳ planned
   on arrays, and protocol-extension members on `any P` values (called
   through the witness table, so a conforming type's own version wins where
   Swift would call the extension's).
+* ✅ `Task.sleep(for:)`/`(nanoseconds:)` (waits on the clock, since tasks run
+  one after another), `Task.isCancelled`, `Task { }` with no result,
+  `@MainActor` (no-op: one thread), `nonisolated` actor members,
+  `sending` parameters (no region checks yet), `try? f()` statements on
+  calls with no result.
 * ✅ `Sequence`/`IteratorProtocol`: `for x in seq` over user types through
   `makeIterator()` and `next()` (or a type that is its own iterator).
 * ✅ Tuple assignment (`(a, b) = (b, a + b)`).

@@ -1118,6 +1118,8 @@ pub struct Program {
     pub unchecked_sendable: Vec<String>,
     /// The classes declared `final`.
     pub final_classes: Vec<String>,
+    /// Where the names of the methods declared `nonisolated` start.
+    pub nonisolated: Vec<usize>,
 }
 
 /// A top-level function exported from Wasm under `name`.

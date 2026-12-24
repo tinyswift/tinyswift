@@ -29,6 +29,7 @@ pub fn parse_source(tokens: Vec<Token>, source: Option<std::rc::Rc<crate::diag::
         unchecked: false,
         unchecked_sendable: Vec::new(),
         final_classes: Vec::new(),
+        nonisolated: Vec::new(),
         nest_prefix: String::new(),
         imports: Vec::new(),
     };
@@ -75,6 +76,26 @@ fn drop_access_modifiers(tokens: Vec<Token>) -> Vec<Token> {
     let mut i = 0;
     while i < tokens.len() {
         let t = &tokens[i];
+        // Attributes that change nothing here: global-actor isolation
+        // (everything runs on one thread), `@Sendable` (checked through
+        // the types), and optimization or warning hints. A closure's
+        // `{ @MainActor in` loses its `in` too.
+        if let Tok::Ident(a) = &t.tok
+            && NO_OP_ATTRIBUTES.contains(&a.as_str())
+        {
+            let mut next = i + 1;
+            if a == "@inline" && matches!(tokens.get(next).map(|t| &t.tok), Some(Tok::LParen)) {
+                next += 3;
+            }
+            if matches!(out.last().map(|t| &t.tok), Some(Tok::LBrace))
+                && matches!(tokens.get(next).map(|t| &t.tok), Some(Tok::In))
+            {
+                next += 1;
+            }
+            newline |= t.newline_before;
+            i = next;
+            continue;
+        }
         if is_modifier(t) {
             // `private(set)`
             let set = matches!(tokens.get(i + 1).map(|t| &t.tok), Some(Tok::LParen))
@@ -95,6 +116,18 @@ fn drop_access_modifiers(tokens: Vec<Token>) -> Vec<Token> {
     }
     out
 }
+
+/// Attributes the parser drops.
+const NO_OP_ATTRIBUTES: [&str; 8] = [
+    "@MainActor",
+    "@Sendable",
+    "@preconcurrency",
+    "@discardableResult",
+    "@inlinable",
+    "@usableFromInline",
+    "@frozen",
+    "@inline",
+];
 
 /// The hidden field `discard self` sets.
 pub const DISCARDED: &str = "$discarded";
@@ -129,6 +162,8 @@ struct Parser {
     unchecked_sendable: Vec<String>,
     /// The classes declared `final`.
     final_classes: Vec<String>,
+    /// Where the names of the methods declared `nonisolated` start.
+    nonisolated: Vec<usize>,
     /// While parsing a nested type, its enclosing type's name and a dot.
     nest_prefix: String,
     /// Library modules imported so far.
@@ -232,6 +267,7 @@ impl Parser {
             if self.import()? {
                 continue;
             }
+            self.nonisolated_modifier();
             if matches!(self.peek(), Tok::Ident(n) if n == "@_expose") {
                 let start = self.bump().span;
                 self.expect(&Tok::LParen, "after '@_expose'")?;
@@ -387,6 +423,7 @@ impl Parser {
             inline_arrays,
             unchecked_sendable: std::mem::take(&mut self.unchecked_sendable),
             final_classes: std::mem::take(&mut self.final_classes),
+            nonisolated: std::mem::take(&mut self.nonisolated),
         })
     }
 
@@ -485,7 +522,35 @@ impl Parser {
         Ok(true)
     }
 
+    /// `nonisolated` or `nonisolated(unsafe)` before a declaration;
+    /// whether it is the unsafe form.
+    fn nonisolated_modifier(&mut self) -> Option<bool> {
+        if !matches!(self.peek(), Tok::Ident(n) if n == "nonisolated") {
+            return None;
+        }
+        let unsafe_ = *self.peek_at(1) == Tok::LParen
+            && matches!(self.peek_at(2), Tok::Ident(n) if n == "unsafe")
+            && *self.peek_at(3) == Tok::RParen;
+        let next = if unsafe_ { 4 } else { 1 };
+        let decl = matches!(self.peek_at(next), Tok::Func | Tok::Var | Tok::Let | Tok::Init)
+            || matches!(self.peek_at(next), Tok::Ident(n) if n == "static" || n == "subscript" || n == "final");
+        if !decl || self.toks[(self.pos + next).min(self.toks.len() - 1)].newline_before {
+            return None;
+        }
+        for _ in 0..next {
+            self.bump();
+        }
+        Some(unsafe_)
+    }
+
     fn type_ref(&mut self) -> Result<TypeRef> {
+        // `sending T` (region-based isolation is not checked).
+        if matches!(self.peek(), Tok::Ident(n) if n == "sending")
+            && matches!(self.peek_at(1), Tok::Ident(_) | Tok::LParen | Tok::LBracket)
+            && !self.toks[self.pos + 1].newline_before
+        {
+            self.bump();
+        }
         // Attributes; a parameter's `@escaping` is read by `params`.
         while matches!(self.peek(), Tok::Ident(a) if a.starts_with('@')) {
             self.bump();
@@ -820,7 +885,18 @@ impl Parser {
         let mut body = TypeBody::default();
         let mut overriding: Option<usize> = None;
         let mut indirect_case = false;
+        let mut nonisolated: Option<(usize, usize, bool)> = None;
         loop {
+            // Note what the previous member (if `nonisolated`) declared.
+            if let Some((methods, fields, unsafe_)) = nonisolated.take() {
+                if let Some(f) = body.fields[fields..].iter().find(|f| f.mutable && !unsafe_) {
+                    return Err(Diagnostic::error(
+                        f.span,
+                        "'nonisolated' cannot be applied to mutable stored properties",
+                    ));
+                }
+                self.nonisolated.extend(body.methods[methods..].iter().map(|m| m.name_span.start));
+            }
             // Mark what the previous member (if it had `override`) declared.
             if let Some(start) = overriding.take() {
                 for m in &mut body.methods[start..] {
@@ -838,6 +914,11 @@ impl Parser {
             }
             if is_override {
                 overriding = Some(body.methods.len());
+            }
+            // `nonisolated` (or `nonisolated(unsafe)`): an actor member
+            // used without `await`.
+            if let Some(unsafe_) = self.nonisolated_modifier() {
+                nonisolated = Some((body.methods.len(), body.fields.len(), unsafe_));
             }
             if matches!(self.peek(), Tok::Ident(n) if n == "typealias") {
                 let start = self.bump().span;
@@ -3254,6 +3335,7 @@ impl Parser {
                                 unchecked: false,
                                 unchecked_sendable: Vec::new(),
                                 final_classes: Vec::new(),
+                                nonisolated: Vec::new(),
                                 nest_prefix: String::new(),
                                 imports: Vec::new(),
                             };

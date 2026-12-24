@@ -2655,6 +2655,9 @@ struct Checker {
         if source.variadic {
             throw Unsupported(what: "variadic parameters")
         }
+        if source.isolation {
+            throw Unsupported(what: "actor isolation")
+        }
         foundation = source.imports.contains("Foundation")
         // The library's `CommandLine.arguments`.
         var commandLine = StructInfo()

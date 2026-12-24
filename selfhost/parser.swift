@@ -231,12 +231,36 @@ struct File {
     var sendable = false
     // Whether it has variadic parameters.
     var variadic = false
+    // Whether it uses global actors, `nonisolated` or `sending`.
+    var isolation = false
 }
 
 // Access control (`public`, `private(set)`, ...) changes nothing in one
 // module, so the modifiers are dropped before parsing, as in the Rust
 // parser: a modifier followed on its line by a declaration keyword (or
 // another modifier, or `(set)`).
+// Attributes the parser drops, as in the Rust parser.
+let noOpAttributes = [
+    "@MainActor", "@Sendable", "@preconcurrency", "@discardableResult", "@inlinable", "@usableFromInline", "@frozen",
+    "@inline",
+]
+
+// Whether the tokens use global actors, `nonisolated` or `sending`, which
+// the ported checker leaves out.
+func usesIsolation(_ tokens: [Token]) -> Bool {
+    for t in tokens {
+        switch t.tok {
+        case .ident(let n):
+            if n == "@MainActor" || n == "nonisolated" || n == "sending" {
+                return true
+            }
+        default:
+            break
+        }
+    }
+    return false
+}
+
 func dropAccessModifiers(_ tokens: [Token]) -> [Token] {
     let modifiers = ["public", "private", "fileprivate", "internal", "open", "package"]
     let declWords = [
@@ -254,6 +278,45 @@ func dropAccessModifiers(_ tokens: [Token]) -> [Token] {
             modifier = n
         default:
             break
+        }
+        // Attributes that change nothing here (`{ @MainActor in` loses
+        // its `in` too).
+        if noOpAttributes.contains(modifier) {
+            var next = i + 1
+            if modifier == "@inline" && next < tokens.count && isPunctToken(tokens[next], "(") {
+                next += 3
+            }
+            if let last = out.last, isPunctToken(last, "{"), next < tokens.count, isPunctToken(tokens[next], "in") {
+                next += 1
+            }
+            newline = newline || t.newlineBefore
+            i = next
+            continue
+        }
+        // `nonisolated` and `nonisolated(unsafe)` before a declaration.
+        if modifier == "nonisolated" {
+            var next = i + 1
+            if i + 3 < tokens.count && isPunctToken(tokens[i + 1], "(") && isIdentToken(tokens[i + 2], "unsafe")
+                && isPunctToken(tokens[i + 3], ")")
+            {
+                next = i + 4
+            }
+            if next < tokens.count && !tokens[next].newlineBefore {
+                var starts = false
+                switch tokens[next].tok {
+                case .punct(let p):
+                    starts = ["func", "var", "let", "init"].contains(p)
+                case .ident(let n):
+                    starts = ["static", "subscript", "final"].contains(n)
+                default:
+                    break
+                }
+                if starts {
+                    newline = newline || t.newlineBefore
+                    i = next
+                    continue
+                }
+            }
         }
         if modifiers.contains(modifier) {
             // `private(set)`
@@ -1168,6 +1231,12 @@ struct Parser {
 
     mutating func typeRef() throws -> TypeRef {
         while identAt(0).hasPrefix("@") {
+            _ = bump()
+        }
+        // `sending T`
+        if isIdent("sending") && (!identAt(1).isEmpty || isPunctAt(1, "(") || isPunctAt(1, "["))
+            && !toks[pos + 1].newlineBefore
+        {
             _ = bump()
         }
         var t = TypeRef.name("")
