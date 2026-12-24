@@ -2,7 +2,9 @@
 //!
 //! An `[T]` value is a reference to an object holding the reference count,
 //! the array's kind (for `$release`), its count and capacity, then the
-//! elements, each the leaves of `T` in 8-byte slots. The empty array is
+//! elements: packed at their natural width when `T` is a narrow scalar
+//! (`[Bool]`, `[UInt8]`, `[Int32]`...), else the leaves of `T` in 8-byte
+//! slots. The empty array is
 //! the null reference until something is appended. A mutation first makes
 //! the buffer unique (`$arr_reserve`), copying it when it is shared, so
 //! arrays keep Swift's value semantics.
@@ -14,6 +16,16 @@ const CAP: u32 = 24;
 const ITEMS: u32 = 32;
 
 const INDEX_MSG: &str = "Fatal error: Index out of range";
+
+/// The width of an element type that is packed (a scalar narrower than 8
+/// bytes).
+fn packed_width(elem: Type) -> Option<u32> {
+    match elem {
+        Type::Bool => Some(1),
+        Type::Float => Some(4),
+        _ => elem.int_info().and_then(|(bits, _)| (bits < 64).then_some(bits / 8)),
+    }
+}
 
 impl Ctx<'_> {
     /// The object kind of `[elem]` arrays (registering it).
@@ -29,9 +41,23 @@ impl Ctx<'_> {
         self.checked.structs.len() as u32 + i as u32
     }
 
-    /// The size of one element in bytes.
+    /// The size of one element in bytes. Elements that are a single
+    /// narrow scalar (`Bool`, `UInt8`, `Int32`, `Float`...) are packed at
+    /// their natural width, as in Swift and C; anything else takes 8 bytes
+    /// per leaf.
     fn stride(&self, elem: Type) -> i128 {
-        8 * self.count(elem) as i128
+        match packed_width(elem) {
+            Some(w) => w as i128,
+            None => 8 * self.count(elem) as i128,
+        }
+    }
+
+    /// The byte offset of each leaf within an element.
+    fn leaf_offsets(&self, elem: Type) -> Vec<u32> {
+        if packed_width(elem).is_some() {
+            return vec![0];
+        }
+        (0..self.count(elem) as u32).map(|j| 8 * j).collect()
     }
 }
 
@@ -60,6 +86,7 @@ pub(super) fn functions<'a>(cx: &'a Ctx<'a>) -> Vec<Function> {
         let kind = cx.array_kind(elem);
         let at = Type::array(elem);
         let leaves = cx.leaves(elem).unwrap_or_default();
+        let offsets = cx.leaf_offsets(elem);
 
         // $arr_alloc(capacity) -> [T]: an empty buffer.
         let mut b = FnBuilder::new(cx, alloc_name(kind), vec![Type::Int], vec![at]);
@@ -111,7 +138,7 @@ pub(super) fn functions<'a>(cx: &'a Ctx<'a>) -> Vec<Function> {
             let from = b.element_addr(p, i, elem);
             let to = b.element_addr(q, i, elem);
             for (j, t) in leaves.iter().enumerate() {
-                let off = ITEMS + 8 * j as u32;
+                let off = ITEMS + offsets[j];
                 let v = b.emit(*t, Op::Load(from, off));
                 b.retain(&[v]);
                 b.emit_void(Op::Store(to, v, off));
@@ -133,7 +160,7 @@ pub(super) fn functions<'a>(cx: &'a Ctx<'a>) -> Vec<Function> {
                 let a = b.element_addr(p, i, elem);
                 for (j, t) in leaves.iter().enumerate() {
                     if is_ref(*t) {
-                        let v = b.emit(*t, Op::Load(a, ITEMS + 8 * j as u32));
+                        let v = b.emit(*t, Op::Load(a, ITEMS + offsets[j]));
                         b.release(&[v]);
                     }
                 }
@@ -373,13 +400,15 @@ impl<'a> FnBuilder<'a> {
     pub(super) fn load_element(&mut self, p: Value, i: Value, elem: Type) -> Vec<Value> {
         let a = self.element_addr(p, i, elem);
         let tys = self.cx.leaves(elem).unwrap_or_default();
-        tys.iter().enumerate().map(|(j, t)| self.emit(*t, Op::Load(a, ITEMS + 8 * j as u32))).collect()
+        let offsets = self.cx.leaf_offsets(elem);
+        tys.iter().zip(offsets).map(|(t, o)| self.emit(*t, Op::Load(a, ITEMS + o))).collect()
     }
 
     pub(super) fn store_element(&mut self, p: Value, i: Value, elem: Type, vals: &[Value]) {
         let a = self.element_addr(p, i, elem);
-        for (j, v) in vals.iter().enumerate() {
-            self.emit_void(Op::Store(a, *v, ITEMS + 8 * j as u32));
+        let offsets = self.cx.leaf_offsets(elem);
+        for (v, o) in vals.iter().zip(offsets) {
+            self.emit_void(Op::Store(a, *v, ITEMS + o));
         }
     }
 
