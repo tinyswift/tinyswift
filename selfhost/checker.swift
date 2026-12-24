@@ -9504,7 +9504,7 @@ struct Mover {
             for n in used where key(n) != nil {
                 _ = try useVar(n, "borrow", false)
                 if lookupVar(n)!.nc {
-                    throw CheckError(message: "noncopyable '\(n)' cannot be captured by a closure yet")
+                    throw Unsupported(what: "noncopyable captures")
                 }
             }
             var inner = nested(owner)
