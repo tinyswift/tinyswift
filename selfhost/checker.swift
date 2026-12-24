@@ -1194,8 +1194,10 @@ struct Checker {
     var structs: [String: StructInfo] = [:]
     // The result type of the function being checked; nil at the top level.
     var ret: Ty? = nil
-    // The closure being checked infers its result and has a `return nil`.
+    // The closure being checked infers an optional result (in `compactMap`).
     var nilReturns = false
+    // Set for the closure argument of `compactMap`.
+    var optionalResult = false
     // The struct whose method is being checked, and whether `self` is
     // mutable there.
     var selfType: String? = nil
@@ -4408,10 +4410,6 @@ struct Checker {
                 guard let e = value else {
                     throw CheckError(message: "non-void closure should return a value")
                 }
-                if case .null = e, nilReturns {
-                    // Checked against the type a later return gives.
-                    return
-                }
                 let t = try expr(e, nil)
                 switch t {
                 case .null, .void:
@@ -6424,7 +6422,18 @@ struct Checker {
             try checkAssignable(recv, "use mutating member on immutable")
         }
         let f = args[args.count - 1].value
-        let ft = try expr(f, want)
+        // A multi-statement closure's inferred result is optional here.
+        if op == "compactMap", case .closure = f {
+            optionalResult = true
+        }
+        let ft: Ty
+        do {
+            ft = try expr(f, want)
+            optionalResult = false
+        } catch {
+            optionalResult = false
+            throw error
+        }
         guard case .function(_, let fr) = ft else {
             throw CheckError(
                 message: "cannot convert value of type '\(display(ft))' to expected argument type '\(display(want))'")
@@ -6488,6 +6497,8 @@ struct Checker {
 
     // `{ (x: T) -> R in ... }`, typed from its annotations and context.
     mutating func closure(_ c0: Closure, _ expected: Ty?) throws -> Ty {
+        let takenOptional = optionalResult
+        optionalResult = false
         var c = c0
         if !c.captureNames.isEmpty {
             // As `{ x, y in { ... in body } }(x, e)`, the values are
@@ -6599,8 +6610,8 @@ struct Checker {
                     retTy = t
                 } else if hasValueReturn(body) {
                     retTy = closureInferred
-                    // `return nil` somewhere makes the result optional.
-                    nilReturns = hasValueReturn(body, true)
+                    // In `compactMap`, the first return's type made optional.
+                    nilReturns = takenOptional
                 }
             }
             var rt = retTy!
