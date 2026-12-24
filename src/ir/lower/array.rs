@@ -174,6 +174,28 @@ pub(super) fn print_function<'a>(cx: &'a Ctx<'a>, index: usize, t: Type, span: S
     Ok(b.finish())
 }
 
+/// `$describe_arr<index>(value, string) -> string`: `print_function`,
+/// appending to a string being built (for string interpolation).
+pub(super) fn describe_function<'a>(cx: &'a Ctx<'a>, index: usize, t: Type, span: Span) -> Result<Function> {
+    let mut params = cx.leaves(t).unwrap();
+    params.push(Type::String);
+    let n = params.len();
+    let mut b = FnBuilder::new(cx, format!("$describe_arr{index}"), params, vec![Type::String]);
+    let vals: Vec<Value> = b.f.blocks[0].params.iter().map(|p| p.0).collect();
+    let var = "$described".to_string();
+    b.declare_ty(&var, Type::String);
+    b.write_var(&var, vec![vals[n - 1]]);
+    b.sink = Some(var.clone());
+    if t.array_elem().is_some() {
+        b.print_array_inline(t, vals[0], span)?;
+    } else {
+        b.print_leaves_inline(t, &vals[..n - 1], true, span)?;
+    }
+    let r = b.read_var(&var);
+    b.terminate(Terminator::Return(r));
+    Ok(b.finish())
+}
+
 /// `$arr_sort(array)`: sorts a unique buffer in place with a stable,
 /// bottom-up merge sort (like the C runtime's), comparing with `<`.
 fn sort_function<'a>(cx: &'a Ctx<'a>, elem: Type, kind: u32, by: bool) -> Function {
@@ -1325,7 +1347,18 @@ impl<'a> FnBuilder<'a> {
                 }
             }
         };
-        self.emit_call(&format!("$print_arr{index}"), vals, &[]);
+        match self.sink.clone() {
+            // Into the string being built.
+            Some(var) => {
+                let mut all = vals;
+                all.extend(self.read_var(&var));
+                let r = self.emit_call(&format!("$describe_arr{index}"), all, &[Type::String]);
+                self.write_var(&var, r);
+            }
+            None => {
+                self.emit_call(&format!("$print_arr{index}"), vals, &[]);
+            }
+        }
         Ok(())
     }
 

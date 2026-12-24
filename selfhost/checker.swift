@@ -6624,7 +6624,15 @@ struct Checker {
     // `self` used inside a closure.
     func selfCapture() throws {
         if !closureBases.isEmpty && selfMutating {
-            throw CheckError(message: "escaping closure captures mutating 'self' parameter")
+            // A mutating method works on a copy of `self` that non-escaping
+            // closures may use (not an initializer or a noncopyable type).
+            var copied = !inInit
+            if let s = selfType, let info = structs[s], info.noncopyable {
+                copied = false
+            }
+            if !copied || closureNonescaping.contains(false) {
+                throw CheckError(message: "escaping closure captures mutating 'self' parameter")
+            }
         }
     }
 

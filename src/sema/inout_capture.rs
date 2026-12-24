@@ -1,21 +1,32 @@
-//! Closures that capture `inout` parameters. A closure passed directly
-//! as a non-escaping argument may use an `inout` parameter; the function
-//! then works on a local copy, written back when it returns (Swift's
-//! copy-in, copy-out model of `inout`), so backends see an ordinary
-//! captured variable.
+//! Closures that capture `inout` parameters, or `self` in a mutating
+//! method. A closure passed directly as a non-escaping argument may use
+//! them; the function then works on a local copy, written back when it
+//! returns (Swift's copy-in, copy-out model of `inout`), so backends see
+//! an ordinary captured variable.
 
 use super::*;
 
 /// Whether a closure in `b` refers to a variable called `name`.
 pub(super) fn captured_in_closure(b: &Block, name: &str) -> bool {
-    block_any(b, &mut |e| mentions(e, name, false))
+    block_any(b, &mut |e| mentions(e, &|x| matches!(&x.kind, ExprKind::Name(n) if n == name), false))
 }
 
-fn mentions(e: &Expr, name: &str, inside: bool) -> bool {
+/// Whether a closure in `b` uses `self`, explicitly or through one of
+/// `members` (the names of its properties and methods).
+pub(super) fn self_in_closure(b: &Block, members: &HashSet<String>) -> bool {
+    let uses = |x: &Expr| match &x.kind {
+        ExprKind::SelfRef => true,
+        ExprKind::Name(n) | ExprKind::Call { callee: Callee::Name(n, _), .. } => members.contains(n),
+        _ => false,
+    };
+    block_any(b, &mut |e| mentions(e, &uses, false))
+}
+
+fn mentions(e: &Expr, pred: &dyn Fn(&Expr) -> bool, inside: bool) -> bool {
     match &e.kind {
-        ExprKind::Closure(c) => block_any(&c.body, &mut |x| mentions(x, name, true)),
-        ExprKind::Name(n) if inside && n == name => true,
-        _ => definite::children(e).into_iter().any(|c| mentions(c, name, inside)),
+        ExprKind::Closure(c) => block_any(&c.body, &mut |x| mentions(x, pred, true)),
+        _ if inside && pred(e) => true,
+        _ => definite::children(e).into_iter().any(|c| mentions(c, pred, inside)),
     }
 }
 
@@ -62,9 +73,15 @@ pub(super) fn param_alias(name: &str) -> String {
     format!("$inout {name}")
 }
 
+/// The name that means the method's own `self` once a local copy named
+/// `self` shadows it.
+pub(super) const REAL_SELF: &str = "$real self";
+
 /// `var x = <param>` and `defer { <param> = x }`, for the start of the body.
+/// For `self` in a mutating method, the parameter is `REAL_SELF`.
 pub(super) fn copy_stmts(name: &str, span: Span) -> Vec<Stmt> {
-    let param = || Expr::new(ExprKind::Name(param_alias(name)), span);
+    let alias = if name == "self" { REAL_SELF.to_string() } else { param_alias(name) };
+    let param = || Expr::new(ExprKind::Name(alias.clone()), span);
     let local = Expr::new(ExprKind::Name(name.to_string()), span);
     let back = Stmt { kind: StmtKind::Assign { target: param(), op: AssignOp::Assign, value: local }, span };
     vec![

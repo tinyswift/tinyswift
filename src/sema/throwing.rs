@@ -478,6 +478,9 @@ impl Normalizer<'_> {
             let kind = *kind;
             return self.try_value(e, kind, out);
         }
+        if self.conditional(e, out)? {
+            return Ok(());
+        }
         self.kids(e, out)?;
         if self.throwing_call(e) && !at_root {
             if e.ty == Type::Void {
@@ -512,6 +515,68 @@ impl Normalizer<'_> {
             }
         }
         Ok(())
+    }
+
+    /// `a && b`, `a || b`, `a ?? b` and `c ? x : y` where a part evaluated
+    /// only sometimes throws: an `if` statement that sets a new variable.
+    fn conditional(&mut self, e: &mut Expr, out: &mut Vec<Stmt>) -> Result<bool> {
+        let throws_later = match &mut e.kind {
+            ExprKind::Binary(BinOp::And | BinOp::Or, _, b) | ExprKind::Coalesce(_, b) => self.effect(b),
+            ExprKind::Ternary(_, x, y) => self.effect(x) || self.effect(y),
+            _ => false,
+        };
+        if !throws_later {
+            return Ok(false);
+        }
+        let (span, ty) = (e.span, e.ty);
+        if ty == Type::Void {
+            return Err(unsupported_try(span));
+        }
+        let t = self.fresh();
+        let set = |n: &mut Self, value: Expr| -> Result<Block> {
+            let assign =
+                Stmt { kind: StmtKind::Assign { target: n.name(&t, ty, span), op: AssignOp::Assign, value }, span };
+            let mut body = Vec::new();
+            n.stmt(assign, &mut body)?;
+            Ok(Block { stmts: body })
+        };
+        let bool_lit = |b: bool| Expr { kind: ExprKind::Bool(b), span, ty: Type::Bool };
+        let (init, stmt) = match std::mem::replace(&mut e.kind, ExprKind::Nil) {
+            ExprKind::Binary(op, mut a, b) => {
+                self.anf(&mut a, out, false)?;
+                let and = op == BinOp::And;
+                let assign = set(self, *b)?;
+                let (then, els) = if and { (assign, None) } else { (Block { stmts: Vec::new() }, Some(assign)) };
+                (Some(bool_lit(!and)), StmtKind::If { conds: vec![Cond::Expr(*a)], then, els })
+            }
+            ExprKind::Coalesce(mut a, b) => {
+                self.anf(&mut a, out, false)?;
+                let inner = a.ty.optional_inner().unwrap_or(a.ty);
+                let v = self.fresh();
+                let mut some = self.name(&v, inner, span);
+                if inner != ty {
+                    some = Expr { kind: ExprKind::InjectOptional(Box::new(some)), span, ty };
+                }
+                let then = set(self, some)?;
+                let els = set(self, *b)?;
+                let cond = Cond::Let { mutable: false, name: v, name_span: span, value: *a, ty: inner };
+                (None, StmtKind::If { conds: vec![cond], then, els: Some(els) })
+            }
+            ExprKind::Ternary(mut c, x, y) => {
+                self.anf(&mut c, out, false)?;
+                let then = set(self, *x)?;
+                let els = set(self, *y)?;
+                (None, StmtKind::If { conds: vec![Cond::Expr(*c)], then, els: Some(els) })
+            }
+            _ => unreachable!(),
+        };
+        out.push(Stmt {
+            kind: StmtKind::VarDecl { mutable: true, name: t.clone(), name_span: span, ty: None, init, resolved: ty },
+            span,
+        });
+        out.push(Stmt { kind: stmt, span });
+        *e = self.name(&t, ty, span);
+        Ok(true)
     }
 
     /// `try? x` / `try! x` as a `do`/`catch` setting a new variable.

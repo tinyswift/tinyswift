@@ -124,7 +124,8 @@ Status: ✅ done · 🚧 in progress · ⏳ planned
   (`onTick?()`, `f?(x)`).
 * ✅ Non-escaping closures (passed directly for a parameter that is not
   `@escaping`, including the array methods) may use `inout` parameters;
-  the function works on a copy written back when it returns.
+  the function works on a copy written back when it returns. The same
+  holds for `self` in a mutating method (`xs.forEach { total += $0 }`).
 * ✅ Operators as function arguments (`xs.reduce(0, +)`,
   `xs.sorted(by: >)`) and typed tuple patterns
   (`let (a, b): (Int, String) = ...`).
@@ -448,8 +449,9 @@ Status: ✅ done · 🚧 in progress · ⏳ planned
   `rethrows` (a call throws only when a function argument throws), and
   the array methods (`map`, `filter`, `reduce`, `forEach`, `compactMap`,
   `contains(where:)`, `first(where:)`, `allSatisfy`) with closures that
-  throw. Still to come: throwing class initializers and protocol
-  requirements, and `try` inside `&&`, `??` and `?:`.
+  throw, and `try` where a part runs only sometimes (`a && (try f())`,
+  `try x ?? g()`, `c ? (try f()) : y`). Still to come: throwing class
+  initializers and protocol requirements.
 * ✅ Concurrency, step 1: `async` functions, `await`, `Task` (and
   `Task<T, Never>`), `async let` and actors, type-checked as in Swift
   (await marking, async contexts, actor isolation), with tasks run eagerly
@@ -557,7 +559,7 @@ Status: ✅ done · 🚧 in progress · ⏳ planned
   type checker, ported for the scalar core (scalars, optionals, arrays,
   functions and control flow), structs, enums with `switch`, and classes
   with single inheritance, agrees with `src/sema.rs` on every file it
-  covers (343 of them), now including protocols (requirements,
+  covers (344 of them), now including protocols (requirements,
   refinement, protocol extensions), extensions, `Equatable`
   conformances, computed properties, raw-value enums, static
   members, `any P` existentials, generic functions, labeled
