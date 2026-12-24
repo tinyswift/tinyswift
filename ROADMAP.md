@@ -405,7 +405,8 @@ Status: ✅ done · 🚧 in progress · ⏳ planned
   Parameters and results may be scalars and `String`s (UTF-8 through the
   canonical ABI, with `cabi_realloc`) and arrays of numbers or `Bool`
   (`list<s32>`, `list<f64>`, ...: Swift stores those elements just as the
-  canonical ABI lays them out). Lists of strings and records are next.
+  canonical ABI lays them out) and arrays of strings (`list<string>`).
+  Records are next.
 * Optional Wasm GC lowering for classes in browser targets.
 * ✅ Browser playground (`playground/`): the tinyswift compiler built for
   Wasm (≈1.2 MB, no imports), compiling and running code client-side with a

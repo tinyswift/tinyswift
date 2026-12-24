@@ -46,3 +46,19 @@ function takeArray(T, area) {
 console.log(e.total(...passArray(Int32Array, [1, 2, -3, 100])), e.total(0, 0));
 console.log(takeArray(Float64Array, e.squares(4)).join(" "), takeArray(Float64Array, e.squares(0)).length);
 console.log(takeArray(Uint8Array, e.flip(...passArray(Uint8Array, [1, 0, 0]))).join(" "));
+// Lists of strings: an address and a length per string.
+function passStrings(xs) {
+    return passArray(Uint32Array, xs.flatMap(pass)).map((v, i) => (i == 1 ? v / 2 : v));
+}
+function takeStrings(area) {
+    const v = new DataView(e.memory.buffer);
+    const [p, n] = [v.getUint32(area, true), v.getUint32(area + 4, true)];
+    const out = [];
+    for (let i = 0; i < n; i++) {
+        const [q, m] = [v.getUint32(p + 8 * i, true), v.getUint32(p + 8 * i + 4, true)];
+        out.push(dec.decode(new Uint8Array(e.memory.buffer, q, m)));
+    }
+    return out;
+}
+console.log(takeStrings(e.words(...pass("Node is  🌍"))).join("|"), takeStrings(e.words(...pass(""))).length);
+console.log(take(e.join_all(...passStrings(["a", "", "é"]), ...pass(", "))));

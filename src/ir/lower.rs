@@ -384,6 +384,10 @@ pub fn lower(checked: &Checked, module: &str) -> Result<Module> {
         m.funcs.push(f);
         if let Some(t) = e.result.filter(|t| t.array_elem().is_some()) {
             m.globals.push((format!("{EXPORT_ARRAY}{}", e.name), t));
+            if t.array_elem() == Some(Type::String) {
+                m.globals.push((format!("{EXPORT_BUFFER}{}", e.name), Type::Int));
+                m.globals.push((format!("{EXPORT_BUFFER}{}:size", e.name), Type::Int));
+            }
         }
         m.exports.push(e);
     }
@@ -404,12 +408,17 @@ const EXPORT_STRING: &str = "$export_string";
 const EXPORT_AREA: &str = "$export_area";
 /// `$export_array:<name>`: the array that export returned last.
 const EXPORT_ARRAY: &str = "$export_array:";
+/// `$export_buffer:<name>` (and `...:size`): the addresses and lengths of
+/// the strings of the `[String]` that export returned last.
+const EXPORT_BUFFER: &str = "$export_buffer:";
 
 /// The size of an element of type `t` in the canonical ABI (which is how
 /// arrays store numbers and `Bool`s too).
 fn canonical_size(t: Type) -> i128 {
     match t {
         Type::Bool => 1,
+        // A string's address and length.
+        Type::String => 8,
         Type::Float => 4,
         Type::Double => 8,
         _ => t.int_info().map_or(8, |(bits, _)| bits.max(8) as i128 / 8),
@@ -465,7 +474,25 @@ fn export_wrapper<'a>(cx: &'a Ctx<'a>, e: Export) -> Result<(Function, Export)> 
             b.for_index(len, |b, i| {
                 let off = b.emit(Type::Int, Op::Binary(BinOp::WMul, i, size));
                 let at = b.emit(Type::Int, Op::Binary(BinOp::WAdd, ptr, off));
-                let v = b.emit(elem, Op::Load(at, 0));
+                let v = if elem == Type::String {
+                    // Each string's bytes, in a buffer of their own.
+                    let sp = b.emit(Type::UInt32, Op::Load(at, 0));
+                    let sp = b.emit(Type::Int, Op::Convert(sp));
+                    let sn = b.emit(Type::UInt32, Op::Load(at, 4));
+                    let sn = b.emit(Type::Int, Op::Convert(sn));
+                    let zero = b.int(0);
+                    let s = b.emit_call("rt:_tsStrAppendBytes", vec![zero, sp, sn], &[Type::String])[0];
+                    let has = b.emit(Type::Bool, Op::Binary(BinOp::Gt, sn, zero));
+                    let (free, done) = (b.new_block(), b.new_block());
+                    b.branch(has, free, done);
+                    b.enter(free);
+                    b.emit_call("rt:_tsFree", vec![sp, sn], &[]);
+                    b.jump_with(done, vec![]);
+                    b.enter(done);
+                    s
+                } else {
+                    b.emit(elem, Op::Load(at, 0))
+                };
                 b.store_element(arr, i, elem, &[v]);
                 Ok(())
             })
@@ -518,7 +545,10 @@ fn export_wrapper<'a>(cx: &'a Ctx<'a>, e: Export) -> Result<(Function, Export)> 
         let is_null = b.emit(Type::Bool, Op::Binary(BinOp::Eq, r, zero));
         let thirty_two = b.int(array::ITEMS as i128);
         let data = b.emit(Type::Int, Op::Binary(BinOp::WAdd, r, thirty_two));
-        let data = b.select(is_null, zero, data, Type::Int);
+        let mut data = b.select(is_null, zero, data, Type::Int);
+        if t.array_elem() == Some(Type::String) {
+            data = string_list(&mut b, &e.name, r, n);
+        }
         // Little-endian: the length's store overwrites the address's high
         // half, which is zero.
         b.emit_void(Op::Store(area, data, 0));
@@ -529,6 +559,51 @@ fn export_wrapper<'a>(cx: &'a Ctx<'a>, e: Export) -> Result<(Function, Export)> 
     let mut f = b.finish();
     f.name = name.clone();
     Ok((f, Export { func: name, strings, ..e }))
+}
+
+/// The canonical ABI's `list<string>` for the strings of `[String]` `r`
+/// (`n` of them): a buffer of each string's address and length, which
+/// replaces (and frees) the export's previous one. Returns its address.
+fn string_list(b: &mut FnBuilder<'_>, export: &str, r: Value, n: Value) -> Value {
+    let buf = format!("{EXPORT_BUFFER}{export}");
+    let size = format!("{buf}:size");
+    let zero = b.int(0);
+    let old = b.emit(Type::Int, Op::LoadGlobal(buf.clone()));
+    let had = b.emit(Type::Bool, Op::Binary(BinOp::Ne, old, zero));
+    let (free, done) = (b.new_block(), b.new_block());
+    b.branch(had, free, done);
+    b.enter(free);
+    let old_size = b.emit(Type::Int, Op::LoadGlobal(size.clone()));
+    b.emit_call("rt:_tsFree", vec![old, old_size], &[]);
+    b.jump_with(done, vec![]);
+    b.enter(done);
+    // 8 bytes a string, and 4 more: each length is stored as 8 bytes.
+    let eight = b.int(8);
+    let four = b.int(4);
+    let bytes = b.emit(Type::Int, Op::Binary(BinOp::WMul, n, eight));
+    let bytes = b.emit(Type::Int, Op::Binary(BinOp::WAdd, bytes, four));
+    let p = b.emit_call("rt:_tsAlloc", vec![bytes], &[Type::Int])[0];
+    b.emit_void(Op::StoreGlobal(buf, p));
+    b.emit_void(Op::StoreGlobal(size, bytes));
+    b.for_index(n, |b, i| {
+        let s = b.load_element(r, i, Type::String)[0];
+        let count = b.emit_call("rt:_tsStrCount", vec![s], &[Type::Int])[0];
+        let zero = b.int(0);
+        let is_null = b.emit(Type::Bool, Op::Binary(BinOp::Eq, s, zero));
+        let thirty_two = b.int(32);
+        let data = b.emit(Type::Int, Op::Binary(BinOp::WAdd, s, thirty_two));
+        let data = b.select(is_null, zero, data, Type::Int);
+        let eight = b.int(8);
+        let off = b.emit(Type::Int, Op::Binary(BinOp::WMul, i, eight));
+        let at = b.emit(Type::Int, Op::Binary(BinOp::WAdd, p, off));
+        // Little-endian: the length's store overwrites the address's high
+        // half, which is zero.
+        b.emit_void(Op::Store(at, data, 0));
+        b.emit_void(Op::Store(at, count, 4));
+        Ok(())
+    })
+    .expect("copying cannot fail");
+    p
 }
 
 /// `cabi_realloc(old, old_size, align, size)`: memory for the host to write
