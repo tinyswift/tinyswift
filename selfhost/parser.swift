@@ -109,6 +109,8 @@ struct GenericParam {
     var name: String
     var constraints: [String]
     var assocReqs: [AssocReq]
+    // `T: ~Copyable`.
+    var noncopyable = false
 }
 
 enum AssocReq {
@@ -1128,6 +1130,10 @@ struct Parser {
                     _ = bump()
                 }
                 labels.append(label)
+                // `(borrowing T) -> R`: closure parameters are borrowed anyway.
+                if isIdent("borrowing") && !identAt(1).isEmpty {
+                    _ = bump()
+                }
                 elems.append(try typeRef())
                 if !eat(",") {
                     break
@@ -1489,9 +1495,6 @@ struct Parser {
         if noncopyable {
             if let p = conforms.first {
                 throw ParseError(message: "noncopyable struct '\(name)' cannot conform to '\(p)' yet")
-            }
-            if !generics.isEmpty {
-                throw ParseError(message: "generic noncopyable structs are not supported yet")
             }
             if !body.methods.contains(where: { $0.kind == "init" }) {
                 body.methods.append(memberwiseInit(body.fields))
@@ -2037,10 +2040,25 @@ struct Parser {
         while true {
             let name = try identName()
             var constraints: [String] = []
+            var noncopyable = false
             if eat(":") {
-                constraints = try protocolList()
+                while true {
+                    if eat("~") {
+                        if try identName() != "Copyable" {
+                            throw ParseError(message: "only '~Copyable' is supported")
+                        }
+                        noncopyable = true
+                    } else {
+                        constraints.append(try identName())
+                    }
+                    if !eat("&") {
+                        break
+                    }
+                }
             }
-            out.append(GenericParam(name: name, constraints: constraints, assocReqs: []))
+            var g = GenericParam(name: name, constraints: constraints, assocReqs: [])
+            g.noncopyable = noncopyable
+            out.append(g)
             if !eat(",") {
                 break
             }

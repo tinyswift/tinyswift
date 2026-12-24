@@ -926,6 +926,8 @@ pub struct GenericParam {
     pub constraints: Vec<(String, Span)>,
     /// `where` requirements on this parameter's associated types.
     pub assoc_reqs: Vec<AssocReq>,
+    /// `T: ~Copyable`: may be bound to a noncopyable type.
+    pub noncopyable: bool,
 }
 
 /// How a stored property holds a class reference.

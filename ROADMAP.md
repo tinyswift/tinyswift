@@ -432,7 +432,13 @@ Status: ✅ done · 🚧 in progress · ⏳ planned
   hold noncopyable values; `switch` borrows them, `if case` consumes
   them (as in Swift 6.2), and `consuming` methods and parameters take
   ownership.
-  Still to come: noncopyable generics (`T: ~Copyable`), `deinit` in enums,
+  Noncopyable generics: `func take<T: ~Copyable>(_ x: consuming T)` and
+  `struct Box<T: ~Copyable>: ~Copyable` accept noncopyable and copyable
+  types (a plain `<T>` rejects noncopyable ones), and closures may borrow
+  noncopyable arguments (`(borrowing T) -> Int`). For now, copies of a
+  `~Copyable` value inside a generic body are caught only when it is
+  instantiated with a noncopyable type.
+  Still to come: `deinit` in enums, conditional `Copyable` conformance,
   optionals of noncopyable types, borrowing captures, partial consumption.
 * ✅ Static exclusivity enforcement: overlapping `inout` arguments, and an
   `inout` argument overlapping a `mutating` method's receiver, are compile

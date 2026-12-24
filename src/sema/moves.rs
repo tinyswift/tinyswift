@@ -169,7 +169,10 @@ fn check_type(structs: &[StructInfo], t: Type, span: Option<Span>) -> Result<()>
         parts.extend(es.into_iter().map(|e| e.1));
     }
     if let Some((ps, r)) = t.func_parts() {
-        parts.extend(ps);
+        // A closure borrows its arguments, so they may be noncopyable.
+        for p in ps {
+            check_type(structs, p, span)?;
+        }
         parts.push(r);
     }
     for p in parts {
@@ -742,6 +745,13 @@ impl Mover<'_> {
                     CallTarget::EnumCase(..) => {
                         let owned = vec![true; args.len()];
                         self.args(args, Some(&owned))?;
+                    }
+                    // A closure borrows its arguments.
+                    CallTarget::Closure => {
+                        if let Callee::Value(f) = callee {
+                            self.expr(f, Ctx::Borrow)?;
+                        }
+                        self.args(args, Some(&[]))?;
                     }
                     _ => {
                         match callee {
