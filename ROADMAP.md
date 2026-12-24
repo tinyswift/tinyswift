@@ -402,8 +402,8 @@ Status: ✅ done · 🚧 in progress · ⏳ planned
   function exports it from the core module and, lifted with `canon lift`,
   as a typed function of the component's WIT world (`add: func(a: s32,
   b: s32) -> s32`), so Rust, Go, JS and Python hosts can call tinyswift code.
-  Scalar parameters and results only; strings, lists and records through
-  the canonical ABI are next.
+  Parameters and results may be scalars and `String`s (UTF-8 through the
+  canonical ABI, with `cabi_realloc`); lists and records are next.
 * Optional Wasm GC lowering for classes in browser targets.
 * ✅ Browser playground (`playground/`): the tinyswift compiler built for
   Wasm (≈1.2 MB, no imports), compiling and running code client-side with a

@@ -48,6 +48,8 @@ pub struct Export {
     pub name: String,
     pub params: Vec<(String, u8)>,
     pub result: Option<u8>,
+    /// Strings cross the boundary: lifting needs the memory and `realloc`.
+    pub strings: bool,
 }
 
 /// `name` in the component model's kebab case: `countWords` and
@@ -291,8 +293,15 @@ pub fn wrap(core: &[u8], pages: u32, io: bool, clocks: bool, exports: &[Export])
     if !exports.is_empty() {
         let mut ts = Vec::new();
         let mut lifts = Vec::new();
-        for (k, e) in exports.iter().enumerate() {
+        for e in exports {
             c.alias_core_export(0x00, 4, &e.core); // core func start + 1 + k
+        }
+        // core func start + 1 + exports.len()
+        let realloc = start as u64 + 1 + exports.len() as u64;
+        if exports.iter().any(|e| e.strings) {
+            c.alias_core_export(0x00, 4, "cabi_realloc");
+        }
+        for (k, e) in exports.iter().enumerate() {
             ts.push(0x40);
             uleb(&mut ts, e.params.len() as u64);
             for (n, t) in &e.params {
@@ -305,7 +314,13 @@ pub fn wrap(core: &[u8], pages: u32, io: bool, clocks: bool, exports: &[Export])
             }
             lifts.extend([0x00, 0x00]);
             uleb(&mut lifts, start as u64 + 1 + k as u64);
-            lifts.push(0x00);
+            if e.strings {
+                // (memory 0) (realloc cabi_realloc)
+                lifts.extend([0x02, 0x03, 0x00, 0x04]);
+                uleb(&mut lifts, realloc);
+            } else {
+                lifts.push(0x00);
+            }
             uleb(&mut lifts, types as u64 + 2 + k as u64);
         }
         c.types(exports.len() as u32, ts);
