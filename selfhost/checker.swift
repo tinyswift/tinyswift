@@ -6398,7 +6398,35 @@ struct Checker {
     }
 
     // `{ (x: T) -> R in ... }`, typed from its annotations and context.
-    mutating func closure(_ c: Closure, _ expected: Ty?) throws -> Ty {
+    mutating func closure(_ c0: Closure, _ expected: Ty?) throws -> Ty {
+        var c = c0
+        if !c.captureNames.isEmpty {
+            // As `{ x, y in { ... in body } }(x, e)`, the values are
+            // evaluated when the closure is made.
+            var types: [Ty] = []
+            for v in c.captureValues {
+                let t = try expr(v, nil)
+                switch t {
+                case .null, .void:
+                    throw CheckError(message: "'nil' requires a contextual type")
+                default:
+                    types.append(t)
+                }
+            }
+            let names = c.captureNames
+            c.captureNames = []
+            c.captureValues = []
+            closureBases.append(scopes.count)
+            scopes.append([:])
+            defer {
+                scopes.removeLast()
+                closureBases.removeLast()
+            }
+            for k in 0..<names.count {
+                try declare(names[k], types[k], false)
+            }
+            return try closure(c, expected)
+        }
         var wantParams: [Ty]? = nil
         var wantRet: Ty? = nil
         var plainWant = expected

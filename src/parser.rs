@@ -2604,12 +2604,13 @@ impl Parser {
 
     /// `{ params in body }`, after the `{`.
     fn closure(&mut self, start: Span) -> Result<Expr> {
-        if *self.peek() == Tok::LBracket && self.is_capture_list() {
-            return Err(Diagnostic::error(self.span(), "closure capture lists are not supported yet")
-                .with_note("use a local constant (or a 'weak var') outside the closure instead"));
+        let mut capture_list = Vec::new();
+        let listed = *self.peek() == Tok::LBracket && self.is_capture_list();
+        if listed {
+            capture_list = self.capture_list()?;
         }
         let save = self.pos;
-        let header = self.closure_header();
+        let header = if listed && self.eat(&Tok::In) { Some((Vec::new(), None)) } else { self.closure_header() };
         let (params, ret, implicit_params) = match header {
             Some((params, ret)) => (params, ret, false),
             None => {
@@ -2628,11 +2629,43 @@ impl Parser {
             ret,
             body,
             symbol: String::new(),
+            capture_list,
             captures: Vec::new(),
             param_types: Vec::new(),
             ret_type: Type::Unknown,
         };
         Ok(Expr::new(ExprKind::Closure(Box::new(c)), start.to(self.prev_span())))
+    }
+
+    /// `[x, y = e, self]`: the values a closure copies when it is made.
+    fn capture_list(&mut self) -> Result<Vec<(String, Expr)>> {
+        self.bump();
+        let mut list = Vec::new();
+        loop {
+            if let Tok::Ident(w) = self.peek()
+                && (w == "weak" || w == "unowned")
+            {
+                return Err(Diagnostic::error(self.span(), format!("'{w}' captures are not supported yet"))
+                    .with_note("capture the value itself, as in '[x]', or use a local constant outside the closure"));
+            }
+            if *self.peek() == Tok::SelfKw {
+                // `[self]` only allows implicit `self` in the body.
+                self.bump();
+            } else {
+                let (name, span) = self.ident("captured variable name")?;
+                let value =
+                    if self.eat(&Tok::Assign) { self.expr()? } else { Expr::new(ExprKind::Name(name.clone()), span) };
+                if list.iter().any(|(n, _)| *n == name) {
+                    return Err(Diagnostic::error(span, format!("invalid redeclaration of '{name}'")));
+                }
+                list.push((name, value));
+            }
+            if !self.eat(&Tok::Comma) {
+                break;
+            }
+        }
+        self.expect(&Tok::RBracket, "to end the capture list")?;
+        Ok(list)
     }
 
     /// Whether the `[` at the start of a closure begins a capture list
@@ -2649,7 +2682,12 @@ impl Parser {
                 Tok::RBracket => {
                     depth -= 1;
                     if depth == 0 {
-                        return *self.peek_at(i + 1) == Tok::In;
+                        let next = (self.pos + i + 1).min(self.toks.len() - 1);
+                        return match &self.toks[next].tok {
+                            Tok::In | Tok::LParen => true,
+                            Tok::Ident(_) => !self.toks[next].newline_before,
+                            _ => false,
+                        };
                     }
                 }
                 Tok::Eof => return false,

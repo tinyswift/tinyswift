@@ -115,6 +115,9 @@ Status: ✅ done · 🚧 in progress · ⏳ planned
   `stride(from:to:by:)` / `stride(from:through:by:)`; a user `Sequence`
   also gets the array methods (`map`, `filter`, `reduce`, ...) and
   `S.Element`. Only integer ranges so far.
+* ✅ Closure capture lists: `{ [x, total = a + b, self] in ... }` copy the
+  values when the closure is made. `weak`/`unowned` captures are not
+  supported yet.
 * ✅ Labeled statements (`outer: for`, `break outer`, `continue outer`, labeled
   `if`/`switch`/`do`), `for ... where`.
 * ✅ Integer types `Int8`…`Int64`, `UInt`, `UInt8`…`UInt64`, and `Float`, with
@@ -532,7 +535,7 @@ Status: ✅ done · 🚧 in progress · ⏳ planned
   type checker, ported for the scalar core (scalars, optionals, arrays,
   functions and control flow), structs, enums with `switch`, and classes
   with single inheritance, agrees with `src/sema.rs` on every file it
-  covers (328 of them), now including protocols (requirements,
+  covers (331 of them), now including protocols (requirements,
   refinement, protocol extensions), extensions, `Equatable`
   conformances, computed properties, raw-value enums, static
   members, `any P` existentials, generic functions, labeled

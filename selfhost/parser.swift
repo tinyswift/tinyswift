@@ -48,6 +48,9 @@ struct Closure {
     let body: [Stmt]
     // The body of `Task { ... }` (set by the type checker).
     var isTask = false
+    // `[x, y = e]`: values copied when the closure is made.
+    var captureNames: [String] = []
+    var captureValues: [Expr] = []
 }
 
 struct Param {
@@ -2089,14 +2092,42 @@ struct Parser {
 
     // After `{`: `{ params in body }` or `{ body }`.
     mutating func closureExpr() throws -> Expr {
-        if isPunct("[") && isCaptureList() {
-            throw ParseError(message: "closure capture lists are not supported yet")
+        var names: [String] = []
+        var values: [Expr] = []
+        let listed = isPunct("[") && isCaptureList()
+        if listed {
+            _ = bump()
+            while true {
+                if isIdent("weak") || isIdent("unowned") {
+                    throw ParseError(message: "'\(identAt(0))' captures are not supported yet")
+                }
+                if isPunct("self") {
+                    // `[self]` only allows implicit `self` in the body.
+                    _ = bump()
+                } else {
+                    let name = try identName()
+                    var value = Expr.name(name)
+                    if eat("=") {
+                        value = try expr()
+                    }
+                    if names.contains(name) {
+                        throw ParseError(message: "invalid redeclaration of '\(name)'")
+                    }
+                    names.append(name)
+                    values.append(value)
+                }
+                if !eat(",") {
+                    break
+                }
+            }
+            try expect("]")
         }
         let save = pos
         var params: [Param] = []
         var ret: TypeRef? = nil
         var implicitParams = false
-        if let header = closureHeader() {
+        if listed && eat("in") {
+        } else if let header = closureHeader() {
             params = header.0
             ret = header.1
         } else {
@@ -2107,7 +2138,10 @@ struct Parser {
         noTrailing = false
         defer { noTrailing = saved }
         let body = try blockRest()
-        return .closure(Closure(params: params, implicitParams: implicitParams, ret: ret, body: body))
+        var c = Closure(params: params, implicitParams: implicitParams, ret: ret, body: body)
+        c.captureNames = names
+        c.captureValues = values
+        return .closure(c)
     }
 
     func isCaptureList() -> Bool {
@@ -2126,7 +2160,8 @@ struct Parser {
                 } else if p == "]" {
                     depth -= 1
                     if depth == 0 {
-                        return isPunctAt(i + 1, "in")
+                        return isPunctAt(i + 1, "in") || isPunctAt(i + 1, "(")
+                            || !identAt(i + 1).isEmpty && !toks[pos + i + 1].newlineBefore
                     }
                 }
             default:
@@ -2397,7 +2432,7 @@ struct Parser {
             }
             s = isBreak ? .breakStmt(target) : .continueStmt(target)
         } else if isPunct("{") {
-            throw ParseError(message: "closure expression is unused")
+            throw ParseError(message: "closure expression is unused; use 'do { ... }' for a nested scope")
         } else if isPunct("func") {
             return .localFunc(try funcDecl())
         } else if isIdent("defer") && isPunctAt(1, "{") {

@@ -6012,6 +6012,9 @@ impl Checker {
     fn closure(&mut self, e: &mut Expr, expected: Option<Type>) -> Result<Type> {
         let span = e.span;
         let ExprKind::Closure(c) = &mut e.kind else { unreachable!() };
+        if !c.capture_list.is_empty() {
+            return self.capturing_closure(e, expected);
+        }
         let want = expected.map(|t| t.optional_inner().unwrap_or(t)).and_then(Type::func_parts);
         let count = if c.implicit_params { want.as_ref().map_or(0, |w| w.0.len()) } else { c.params.len() };
         if let Some((wp, _)) = &want
@@ -6125,6 +6128,53 @@ impl Checker {
         let t = Type::func(ptys, c.ret_type);
         e.ty = t;
         Ok(t)
+    }
+
+    /// `{ [x, y = e] ... in body }` becomes
+    /// `{ x, y in { ... in body } }(x, e)`: the values are evaluated (and
+    /// copied) when the closure is made.
+    fn capturing_closure(&mut self, e: &mut Expr, expected: Option<Type>) -> Result<Type> {
+        let span = e.span;
+        let ExprKind::Closure(c) = &mut e.kind else { unreachable!() };
+        let list = std::mem::take(&mut c.capture_list);
+        let mut params = Vec::new();
+        let mut args = Vec::new();
+        let mut types = Vec::new();
+        for (name, mut value) in list {
+            let t = self.expr(&mut value, None)?;
+            if matches!(t, Type::Nil | Type::Void) {
+                return Err(Diagnostic::error(value.span, "'nil' requires a contextual type"));
+            }
+            if matches!(value.kind, ExprKind::InOut(_)) {
+                return Err(Diagnostic::error(
+                    value.span,
+                    "'&' may only be used to pass an argument to inout parameter",
+                ));
+            }
+            params.push((name, None, value.span));
+            types.push(t);
+            args.push(Arg { label: None, value });
+        }
+        let inner = std::mem::replace(e, Expr::new(ExprKind::Nil, span));
+        let body = Block { stmts: vec![Stmt { kind: StmtKind::Expr(inner), span }] };
+        let outer = Closure {
+            params,
+            implicit_params: false,
+            ret: None,
+            body,
+            symbol: String::new(),
+            capture_list: Vec::new(),
+            captures: Vec::new(),
+            param_types: Vec::new(),
+            ret_type: Type::Unknown,
+        };
+        let mut f = Expr::new(ExprKind::Closure(Box::new(outer)), span);
+        let inner_want = expected.map(|t| t.optional_inner().unwrap_or(t)).filter(|t| t.func_parts().is_some());
+        let ft = self.closure(&mut f, Some(Type::func(types, inner_want.unwrap_or(Type::Unknown))))?;
+        let r = ft.func_parts().unwrap().1;
+        *e = Expr::new(ExprKind::Call { callee: Callee::Value(Box::new(f)), args, target: CallTarget::Closure }, span);
+        e.ty = r;
+        Ok(r)
     }
 
     /// Checks the arguments of a call to a closure of type `ft`.
