@@ -4199,6 +4199,7 @@ impl Checker {
                 }
             }
             ExprKind::Coalesce(l, r) => {
+                self.operator_try(l, r)?;
                 let lt = self.expr(l, expected.map(Type::optional))?;
                 let Some(inner) = lt.optional_inner() else {
                     return Err(Diagnostic::error(
@@ -4307,6 +4308,9 @@ impl Checker {
             }
             ExprKind::Binary(op, l, r) => {
                 let op = *op;
+                if matches!(op, BinOp::And | BinOp::Or) {
+                    self.operator_try(l, r)?;
+                }
                 if is_shift(op) {
                     // `x << n`: `n` may be any integer type; the result has the type of `x`.
                     let lt = self.expr(l, expected.filter(|t| t.is_integer()))?;

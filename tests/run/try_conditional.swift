@@ -9,10 +9,10 @@ func half(_ x: Int) throws -> Int? {
     return x % 2 == 0 ? x / 2 : nil
 }
 func run(_ x: Int, _ flag: Bool) throws -> String {
-    let a = flag && (try pos(x))
-    let b = flag || (try pos(x))
+    let a = try flag && pos(x)
+    let b = try flag || pos(x)
     let c = try half(x) ?? -1
-    let d: Int = (try half(4)) ?? (try half(x)) ?? 0
+    let d: Int = try half(4) ?? half(x) ?? 0
     let e = flag ? (try half(x) ?? 7) : x * 100
     return "\(a) \(b) \(c) \(d) \(e)"
 }

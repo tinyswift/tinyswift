@@ -450,8 +450,9 @@ Status: ✅ done · 🚧 in progress · ⏳ planned
   `rethrows` (a call throws only when a function argument throws), and
   the array methods (`map`, `filter`, `reduce`, `forEach`, `compactMap`,
   `contains(where:)`, `first(where:)`, `allSatisfy`) with closures that
-  throw, and `try` where a part runs only sometimes (`a && (try f())`,
-  `try x ?? g()`, `c ? (try f()) : y`). Still to come: throwing class
+  throw, and `try` where a part runs only sometimes (`try a && f()`,
+  `try x ?? g()`, `c ? (try f()) : y`; like Swift, `a && (try f())`
+  without a `try` in front is an error). Still to come: throwing class
   initializers and protocol requirements.
 * ✅ Concurrency, step 1: `async` functions, `await`, `Task` (and
   `Task<T, Never>`), `async let` and actors, type-checked as in Swift

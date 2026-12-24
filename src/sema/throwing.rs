@@ -86,6 +86,18 @@ impl Checker {
         self.try_marked(t, e.span)
     }
 
+    /// `a && (try f())`: the right side of `&&`, `||` and `??` is evaluated
+    /// only sometimes, so Swift wants `try` before the whole expression.
+    pub(super) fn operator_try(&self, l: &Expr, r: &Expr) -> Result<()> {
+        if self.try_depth > 0 || !expr_throws(r) {
+            return Ok(());
+        }
+        // The operator sits between the two sides, usually after a space.
+        let at = if r.span.start > l.span.end + 1 { l.span.end + 1 } else { l.span.end };
+        Err(Diagnostic::error(Span::new(at, at + 1), "operator can throw but expression is not marked with 'try'")
+            .with_note("write 'try' before the whole expression"))
+    }
+
     /// A call that throws `t`: it must be marked with `try`, and its errors
     /// handled.
     fn try_marked(&mut self, t: Type, span: Span) -> Result<()> {
