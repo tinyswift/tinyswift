@@ -8876,7 +8876,12 @@ struct Mover {
     func checkCopyable(_ t: Ty) throws {
         var parts: [Ty] = []
         switch t {
-        case .optional(let inner), .array(let inner):
+        case .optional(let inner):
+            if c.isNoncopyable(inner) {
+                throw Unsupported(what: "noncopyable optionals")
+            }
+            parts = [inner]
+        case .array(let inner):
             parts = [inner]
         case .dict(let k, let v):
             parts = [k, v]
@@ -9316,7 +9321,7 @@ struct Mover {
             throw CheckError(message: "'\(name)' is borrowed and cannot be consumed")
         }
         if v.storage == "inout" {
-            throw CheckError(message: "consuming the 'inout' parameter '\(name)' is not supported yet")
+            throw Unsupported(what: "consuming inout parameters")
         }
         if v.loopDepth < loopDepth {
             throw CheckError(message: "'\(name)' consumed in a loop")

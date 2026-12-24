@@ -438,8 +438,12 @@ Status: ✅ done · 🚧 in progress · ⏳ planned
   noncopyable arguments (`(borrowing T) -> Int`). For now, copies of a
   `~Copyable` value inside a generic body are caught only when it is
   instantiated with a noncopyable type.
+  Optionals of noncopyable types (`var held: Token?`): `if let` consumes,
+  `switch` and `?.` borrow, `== nil` and `!= nil` compare, `??` consumes,
+  and `take()` moves the value out and leaves `nil`. An `inout` parameter
+  may be consumed if it is given a new value before the function returns.
   Still to come: `deinit` in enums, conditional `Copyable` conformance,
-  optionals of noncopyable types, borrowing captures, partial consumption.
+  borrowing captures, partial consumption.
 * ✅ Static exclusivity enforcement: overlapping `inout` arguments, and an
   `inout` argument overlapping a `mutating` method's receiver, are compile
   errors (distinct stored properties may be accessed at once; array

@@ -76,7 +76,7 @@ pub(super) fn check(
     sigs: &HashMap<String, FuncSig>,
 ) -> Result<HashSet<String>> {
     let mut moved = HashSet::new();
-    let is_nc = |t: Type| matches!(t, Type::Class(id) | Type::Enum(id) if structs[id.0 as usize].noncopyable);
+    let is_nc = |t: Type| nc_type(structs, t);
     for s in structs {
         if s.is_enum {
             for c in &s.cases {
@@ -154,12 +154,24 @@ pub(super) fn check(
     Ok(moved)
 }
 
-/// Rejects noncopyable types inside optionals, collections, tuples and
-/// function types.
+/// Whether values of `t` are noncopyable: a `~Copyable` struct or enum, or
+/// an optional of one.
+fn nc_type(structs: &[StructInfo], t: Type) -> bool {
+    match t {
+        Type::Class(id) | Type::Enum(id) => structs[id.0 as usize].noncopyable,
+        _ => t.optional_inner().is_some_and(|i| nc_type(structs, i)),
+    }
+}
+
+/// Rejects noncopyable types inside collections, tuples and function
+/// types (optionals may hold them).
 fn check_type(structs: &[StructInfo], t: Type, span: Option<Span>) -> Result<()> {
-    let nc = |t: Type| matches!(t, Type::Class(id) | Type::Enum(id) if structs[id.0 as usize].noncopyable);
+    let nc = |t: Type| nc_type(structs, t);
+    if let Some(i) = t.optional_inner() {
+        return check_type(structs, i, span);
+    }
     let mut parts: Vec<Type> = Vec::new();
-    if let Some(i) = t.optional_inner().or(t.array_elem()) {
+    if let Some(i) = t.array_elem() {
         parts.push(i);
     }
     if let Some((k, v)) = t.dict_types() {
@@ -222,7 +234,9 @@ fn function(
         );
     }
     m.consuming_method = sig.consuming_self;
-    m.block(&mut f.body)?;
+    if m.block(&mut f.body)? {
+        m.check_inouts()?;
+    }
     Ok(())
 }
 
@@ -263,7 +277,7 @@ fn join(states: impl IntoIterator<Item = Consumed>) -> Consumed {
 
 impl Mover<'_> {
     fn is_nc(&self, t: Type) -> bool {
-        matches!(t, Type::Class(id) | Type::Enum(id) if self.structs[id.0 as usize].noncopyable)
+        nc_type(self.structs, t)
     }
 
     fn declare(&mut self, name: &str, t: Type, span: Span) -> Result<()> {
@@ -317,7 +331,9 @@ impl Mover<'_> {
             match c {
                 Cond::Expr(e) => self.expr(e, Ctx::Copy)?,
                 Cond::Let { name, name_span, value, ty, .. } => {
-                    self.expr(value, Ctx::Copy)?;
+                    // Binding a noncopyable optional consumes it.
+                    let ctx = if self.is_nc(value.ty) { Ctx::Consume } else { Ctx::Copy };
+                    self.expr(value, ctx)?;
                     self.declare(name, *ty, *name_span)?;
                 }
                 Cond::Case { pattern, value } => {
@@ -536,6 +552,7 @@ impl Mover<'_> {
                 if let Some(e) = e {
                     self.expr(e, Ctx::Consume)?;
                 }
+                self.check_inouts()?;
                 return Ok(false);
             }
             StmtKind::Break(label) => {
@@ -552,6 +569,7 @@ impl Mover<'_> {
             StmtKind::Continue(_) => return Ok(false),
             StmtKind::Throw(e) => {
                 self.expr(e, Ctx::Copy)?;
+                self.check_inouts()?;
                 return Ok(false);
             }
             StmtKind::DoCatch { body, catches, .. } => {
@@ -603,6 +621,26 @@ impl Mover<'_> {
         Ok(true)
     }
 
+    /// At a function's exit, every consumed `inout` parameter must have a
+    /// value again.
+    fn check_inouts(&self) -> Result<()> {
+        let mut left: Vec<(&String, &Span)> = self
+            .consumed
+            .iter()
+            .filter(|(k, _)| self.vars.get(*k).is_some_and(|v| v.storage == Storage::InOut))
+            .collect();
+        left.sort_by_key(|(_, s)| s.start);
+        if let Some((n, span)) = left.first() {
+            let n = source_name(n);
+            return Err(Diagnostic::error(
+                **span,
+                format!("missing reinitialization of inout parameter '{n}' after consume"),
+            )
+            .with_note(format!("assign '{n}' a new value before the function returns")));
+        }
+        Ok(())
+    }
+
     /// A use of the variable `name` (`self` for `self`).
     fn use_var(&mut self, name: &str, ctx: Ctx, span: Span, explicit: bool) -> Result<bool> {
         let Some(v) = self.vars.get(name).copied() else { return Ok(false) };
@@ -640,12 +678,6 @@ impl Mover<'_> {
                     } else {
                         format!("declare '{shown}' as a 'consuming' parameter to take ownership")
                     }));
-            }
-            Storage::InOut => {
-                return Err(Diagnostic::error(
-                    span,
-                    format!("consuming the 'inout' parameter '{shown}' is not supported yet"),
-                ));
             }
             _ => {}
         }
@@ -786,7 +818,25 @@ impl Mover<'_> {
                 inner.block(&mut c.body)?;
                 return Ok(());
             }
-            ExprKind::Paren(x) | ExprKind::Try(_, x) | ExprKind::Await(x) => return self.expr(x, ctx),
+            ExprKind::Paren(x)
+            | ExprKind::Try(_, x)
+            | ExprKind::Await(x)
+            | ExprKind::InjectOptional(x)
+            | ExprKind::ForceUnwrap(x)
+            | ExprKind::BindOptional(x)
+            | ExprKind::OptionalEval(x) => return self.expr(x, ctx),
+            // Comparing with `nil` borrows.
+            ExprKind::Binary(BinOp::Eq | BinOp::Ne, a, b)
+                if matches!(a.kind, ExprKind::Nil) || matches!(b.kind, ExprKind::Nil) =>
+            {
+                self.expr(a, Ctx::Borrow)?;
+                return self.expr(b, Ctx::Borrow);
+            }
+            // `a ?? b` consumes both sides.
+            ExprKind::Coalesce(a, b) if nc => {
+                self.expr(a, Ctx::Consume)?;
+                return self.expr(b, Ctx::Consume);
+            }
             ExprKind::InOut(x) => return self.expr(x, Ctx::Borrow),
             _ => {}
         }

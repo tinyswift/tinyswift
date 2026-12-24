@@ -85,6 +85,12 @@ func __tsCollect<S: Sequence>(_ s: S) -> [S.Element] {
     }
     return r
 }
+// `x.take()` on an optional (see `Checker::call`).
+func __tsTake<T: ~Copyable>(_ o: inout T?) -> T? {
+    let v = o
+    o = nil
+    return v
+}
 // Array methods called with a closure that throws (see
 // `Checker::throwing_array_method`).
 func __tsMap<T, U>(_ xs: [T], _ f: (T) throws -> U) rethrows -> [U] {
