@@ -2424,10 +2424,8 @@ impl<'a> Gen<'a> {
             // A temporary: take it back from the autorelease pool.
             return match e.ty {
                 t if is_ref(t) => format!("(({})ts_take({v}))", c_type(t)),
-                t if self.managed(t) && !matches!(t, Type::Func(_) | Type::Existential(_)) => {
-                    format!("ts_take_{}({v})", c_type(t))
-                }
-                t => self.retain_e(t, &v),
+                t if self.managed(t) => format!("ts_take_{}({v})", c_type(t)),
+                _ => v,
             };
         }
         self.retain_e(e.ty, &v)
@@ -4279,6 +4277,8 @@ static void *ts_take(void *p) {
     while (--found) ts_release(p);
     return p;
 }
+static inline ts_fn ts_take_ts_fn(ts_fn f) { ts_take(f.env); return f; }
+static inline ts_any ts_take_ts_any(ts_any a) { ts_take(a.box); return a; }
 
 static inline void ts_drain(size_t mark) {
     while (ts_arp_len > mark) ts_release(ts_arp[--ts_arp_len]);
