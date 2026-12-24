@@ -896,6 +896,12 @@ func isBuiltinTypeName(_ n: String) -> Bool {
     ].contains(n)
 }
 
+// The array methods a `Sequence` gets by collecting its elements.
+let sequenceMethods = [
+    "map", "filter", "reduce", "forEach", "reversed", "sorted", "compactMap", "flatMap", "enumerated", "contains",
+    "allSatisfy", "first", "min", "max", "joined", "shuffled",
+]
+
 func isBuiltinFuncName(_ n: String) -> Bool {
     return ["print", "abs", "min", "max", "precondition", "fatalError", "Character"].contains(n)
 }
@@ -1413,7 +1419,7 @@ struct Checker {
                     "UnsafeMutablePointer", "UnsafePointer", "UnsafeMutableRawPointer", "UnsafeRawPointer",
                     "OpaquePointer", "Duration", "ContinuousClock", "ContinuousClock.Instant", "Date", "Data",
                     "FileManager", "JSONEncoder", "JSONDecoder", "VolatileMappedRegister", "CommandLine", "Never",
-                    "Task", "Unicode",
+                    "Task", "Unicode", "Range", "ClosedRange", "StrideTo",
                 ]
                 if library.contains(n) || n.hasPrefix("Unsafe") || n.hasPrefix("C") && n.count <= 7 {
                     throw Unsupported(what: "type \(n)")
@@ -6392,7 +6398,35 @@ struct Checker {
     }
 
     // `{ (x: T) -> R in ... }`, typed from its annotations and context.
-    mutating func closure(_ c: Closure, _ expected: Ty?) throws -> Ty {
+    mutating func closure(_ c0: Closure, _ expected: Ty?) throws -> Ty {
+        var c = c0
+        if !c.captureNames.isEmpty {
+            // As `{ x, y in { ... in body } }(x, e)`, the values are
+            // evaluated when the closure is made.
+            var types: [Ty] = []
+            for v in c.captureValues {
+                let t = try expr(v, nil)
+                switch t {
+                case .null, .void:
+                    throw CheckError(message: "'nil' requires a contextual type")
+                default:
+                    types.append(t)
+                }
+            }
+            let names = c.captureNames
+            c.captureNames = []
+            c.captureValues = []
+            closureBases.append(scopes.count)
+            scopes.append([:])
+            defer {
+                scopes.removeLast()
+                closureBases.removeLast()
+            }
+            for k in 0..<names.count {
+                try declare(names[k], types[k], false)
+            }
+            return try closure(c, expected)
+        }
         var wantParams: [Ty]? = nil
         var wantRet: Ty? = nil
         var plainWant = expected
@@ -6557,6 +6591,9 @@ struct Checker {
         switch callee {
         case .name(let n):
             name = n
+            if n == "__tsRange" || n == "__tsClosedRange" || n == "stride" && !isVariable(n) {
+                throw Unsupported(what: "ranges")
+            }
             // `Task { ... }` (and `Task(priority: p) { ... }`) is a call of
             // `__tsTask`, whose closure supports concurrency.
             if n == "Task" && !userTask && !isVariable(n) {
@@ -6775,6 +6812,9 @@ struct Checker {
             }
             if arrayElem(t) != nil {
                 return t
+            }
+            if case .named(let s) = t, sequenceIterator(s) != nil {
+                throw Unsupported(what: "sequence methods")
             }
             throw CheckError(message: "cannot make an array from '\(display(t))'")
         }
@@ -7485,7 +7525,7 @@ struct Checker {
             case "uppercased", "lowercased":
                 break
             case "append":
-                want = [""]
+                want = labels == ["contentsOf"] ? ["contentsOf"] : [""]
                 r = .void
             case "reversed":
                 r = .array(.character)
@@ -7561,6 +7601,9 @@ struct Checker {
         }
         if named {
             throw CheckError(message: "no '\(name)' accepts the argument labels '(\(labelsText(labels)))'")
+        }
+        if sequenceMethods.contains(name) && sequenceIterator(s) != nil {
+            throw Unsupported(what: "sequence methods")
         }
         throw CheckError(message: "value of type '\(s)' has no member '\(name)'")
     }

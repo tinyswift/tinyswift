@@ -350,6 +350,23 @@ impl Parser {
         let mut args = Vec::new();
         if !matches!(self.peek(), Tok::HalfOpen | Tok::Closed) {
             let lo = self.expr()?;
+            // `a[i..<j]` was parsed as a range value.
+            if let ExprKind::Call { callee: Callee::Name(n, _), args: bounds, .. } = &lo.kind
+                && (n == "__tsRange" || n == "__tsClosedRange")
+                && bounds.len() == 2
+            {
+                let span = lo.span;
+                let ExprKind::Call { callee: Callee::Name(n, _), args: mut bounds, .. } = lo.kind else {
+                    unreachable!()
+                };
+                let hi = bounds.pop().unwrap().value;
+                let lo = bounds.pop().unwrap().value;
+                let upper = if n == "__tsClosedRange" { "through" } else { "upTo" };
+                let args =
+                    vec![Arg { label: Some("from".into()), value: lo }, Arg { label: Some(upper.into()), value: hi }];
+                let callee = Callee::Name("__tsSliceIndex".into(), span);
+                return Ok(Expr::new(ExprKind::Call { callee, args, target: CallTarget::Unresolved }, span));
+            }
             if !matches!(self.peek(), Tok::HalfOpen | Tok::Closed) {
                 return Ok(lo);
             }
@@ -489,6 +506,15 @@ impl Parser {
                     args.push(self.type_ref()?);
                 }
                 let end = self.close_angle()?;
+                // The library's ranges hold integers: `Range<Int>` is `Range`.
+                if matches!(name.as_str(), "Range" | "ClosedRange")
+                    && matches!(&args[..], [TypeRef { kind: TypeRefKind::Name(a), .. }] if a == "Int")
+                {
+                    return Ok(TypeRef { kind: TypeRefKind::Name(name), span: span.to(end) });
+                }
+                if matches!(name.as_str(), "Range" | "ClosedRange") {
+                    return Err(Diagnostic::error(span.to(end), format!("only '{name}<Int>' is supported yet")));
+                }
                 TypeRef { kind: TypeRefKind::Generic(name, args), span: span.to(end) }
             } else {
                 // `C.Item`: an associated type (or a type's nested alias).
@@ -1929,8 +1955,17 @@ impl Parser {
                     }
                 }
                 self.expect(&Tok::RParen, "to end tuple pattern")?;
+                // `let (a, b): (Int, String) = e` checks `e` against the type.
+                let ty = if self.eat(&Tok::Colon) { Some(self.type_ref()?) } else { None };
                 self.expect(&Tok::Assign, "after tuple pattern")?;
-                let init = self.expr()?;
+                let mut init = self.expr()?;
+                if let Some(ty) = ty {
+                    let span = init.span;
+                    init = Expr::new(
+                        ExprKind::Cast { value: Box::new(init), kind: CastKind::As, ty, target: Type::Unknown },
+                        span,
+                    );
+                }
                 StmtKind::TupleDecl { mutable, names, init, types: Vec::new() }
             }
             Tok::Let | Tok::Var => {
@@ -2309,6 +2344,21 @@ impl Parser {
                 lhs = Expr::new(ExprKind::Cast { value: Box::new(lhs), kind, ty, target: Type::Unknown }, span);
                 continue;
             }
+            // `a..<b` and `a...b` as values (a range bound by `)`, `]` or
+            // `,` is a one-sided one, which only subscripts take).
+            if matches!(self.peek(), Tok::HalfOpen | Tok::Closed)
+                && PREC_RANGE >= min_prec
+                && !matches!(self.peek_at(1), Tok::RParen | Tok::RBracket | Tok::Comma)
+            {
+                let closed = self.bump().tok == Tok::Closed;
+                let rhs = self.binary(PREC_RANGE + 1)?;
+                let span = lhs.span.to(rhs.span);
+                let name = if closed { "__tsClosedRange" } else { "__tsRange" };
+                let callee = Callee::Name(name.into(), span);
+                let args = vec![Arg { label: None, value: lhs }, Arg { label: None, value: rhs }];
+                lhs = Expr::new(ExprKind::Call { callee, args, target: CallTarget::Unresolved }, span);
+                continue;
+            }
             // `??` is right-associative.
             if *self.peek() == Tok::QuestionQuestion && PREC_COALESCE >= min_prec {
                 self.bump();
@@ -2563,12 +2613,13 @@ impl Parser {
 
     /// `{ params in body }`, after the `{`.
     fn closure(&mut self, start: Span) -> Result<Expr> {
-        if *self.peek() == Tok::LBracket && self.is_capture_list() {
-            return Err(Diagnostic::error(self.span(), "closure capture lists are not supported yet")
-                .with_note("use a local constant (or a 'weak var') outside the closure instead"));
+        let mut capture_list = Vec::new();
+        let listed = *self.peek() == Tok::LBracket && self.is_capture_list();
+        if listed {
+            capture_list = self.capture_list()?;
         }
         let save = self.pos;
-        let header = self.closure_header();
+        let header = if listed && self.eat(&Tok::In) { Some((Vec::new(), None)) } else { self.closure_header() };
         let (params, ret, implicit_params) = match header {
             Some((params, ret)) => (params, ret, false),
             None => {
@@ -2587,11 +2638,43 @@ impl Parser {
             ret,
             body,
             symbol: String::new(),
+            capture_list,
             captures: Vec::new(),
             param_types: Vec::new(),
             ret_type: Type::Unknown,
         };
         Ok(Expr::new(ExprKind::Closure(Box::new(c)), start.to(self.prev_span())))
+    }
+
+    /// `[x, y = e, self]`: the values a closure copies when it is made.
+    fn capture_list(&mut self) -> Result<Vec<(String, Expr)>> {
+        self.bump();
+        let mut list = Vec::new();
+        loop {
+            if let Tok::Ident(w) = self.peek()
+                && (w == "weak" || w == "unowned")
+            {
+                return Err(Diagnostic::error(self.span(), format!("'{w}' captures are not supported yet"))
+                    .with_note("capture the value itself, as in '[x]', or use a local constant outside the closure"));
+            }
+            if *self.peek() == Tok::SelfKw {
+                // `[self]` only allows implicit `self` in the body.
+                self.bump();
+            } else {
+                let (name, span) = self.ident("captured variable name")?;
+                let value =
+                    if self.eat(&Tok::Assign) { self.expr()? } else { Expr::new(ExprKind::Name(name.clone()), span) };
+                if list.iter().any(|(n, _)| *n == name) {
+                    return Err(Diagnostic::error(span, format!("invalid redeclaration of '{name}'")));
+                }
+                list.push((name, value));
+            }
+            if !self.eat(&Tok::Comma) {
+                break;
+            }
+        }
+        self.expect(&Tok::RBracket, "to end the capture list")?;
+        Ok(list)
     }
 
     /// Whether the `[` at the start of a closure begins a capture list
@@ -2608,7 +2691,12 @@ impl Parser {
                 Tok::RBracket => {
                     depth -= 1;
                     if depth == 0 {
-                        return *self.peek_at(i + 1) == Tok::In;
+                        let next = (self.pos + i + 1).min(self.toks.len() - 1);
+                        return match &self.toks[next].tok {
+                            Tok::In | Tok::LParen => true,
+                            Tok::Ident(_) => !self.toks[next].newline_before,
+                            _ => false,
+                        };
                     }
                 }
                 Tok::Eof => return false,
@@ -2865,7 +2953,29 @@ impl Parser {
                 }
                 _ => None,
             };
-            let value = self.expr()?;
+            // An operator as a function: `reduce(0, +)`, `sorted(by: >)`
+            // is `{ $0 op $1 }`.
+            let value = if let Some((op, _)) = Self::binop_info(self.peek())
+                && matches!(self.peek_at(1), Tok::RParen | Tok::Comma)
+            {
+                let span = self.bump().span;
+                let param = |n: &str| Expr::new(ExprKind::Name(n.into()), span);
+                let body = Expr::new(ExprKind::Binary(op, Box::new(param("$0")), Box::new(param("$1"))), span);
+                let c = Closure {
+                    params: Vec::new(),
+                    implicit_params: true,
+                    ret: None,
+                    body: Block { stmts: vec![Stmt { kind: StmtKind::Expr(body), span }] },
+                    symbol: String::new(),
+                    capture_list: Vec::new(),
+                    captures: Vec::new(),
+                    param_types: Vec::new(),
+                    ret_type: Type::Unknown,
+                };
+                Expr::new(ExprKind::Closure(Box::new(c)), span)
+            } else {
+                self.expr()?
+            };
             args.push(Arg { label, value });
             if !self.eat(&Tok::Comma) {
                 break;

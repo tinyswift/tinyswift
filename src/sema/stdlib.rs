@@ -78,6 +78,123 @@ func __tsParseInt(_ text: String, _ radix: Int) -> Int? {
     }
     return digits == 0 ? nil : value
 }
+func __tsCollect<S: Sequence>(_ s: S) -> [S.Element] {
+    var r: [S.Element] = []
+    for x in s {
+        r.append(x)
+    }
+    return r
+}
+struct Range: Sequence, Equatable, CustomStringConvertible {
+    let lowerBound: Int
+    let upperBound: Int
+    var count: Int {
+        return upperBound - lowerBound
+    }
+    var isEmpty: Bool {
+        return lowerBound == upperBound
+    }
+    func contains(_ value: Int) -> Bool {
+        return value >= lowerBound && value < upperBound
+    }
+    func makeIterator() -> __RangeIterator {
+        return __RangeIterator(_next: lowerBound, _last: upperBound - 1, _done: lowerBound == upperBound)
+    }
+    static func == (a: Range, b: Range) -> Bool {
+        return a.lowerBound == b.lowerBound && a.upperBound == b.upperBound
+    }
+    var description: String {
+        return "\(lowerBound)..<\(upperBound)"
+    }
+}
+struct ClosedRange: Sequence, Equatable, CustomStringConvertible {
+    let lowerBound: Int
+    let upperBound: Int
+    var count: Int {
+        return upperBound - lowerBound + 1
+    }
+    var isEmpty: Bool {
+        return false
+    }
+    func contains(_ value: Int) -> Bool {
+        return value >= lowerBound && value <= upperBound
+    }
+    func makeIterator() -> __RangeIterator {
+        return __RangeIterator(_next: lowerBound, _last: upperBound, _done: false)
+    }
+    static func == (a: ClosedRange, b: ClosedRange) -> Bool {
+        return a.lowerBound == b.lowerBound && a.upperBound == b.upperBound
+    }
+    var description: String {
+        return "\(lowerBound)...\(upperBound)"
+    }
+}
+struct __RangeIterator: IteratorProtocol {
+    var _next: Int
+    let _last: Int
+    var _done: Bool
+    mutating func next() -> Int? {
+        if _done {
+            return nil
+        }
+        let v = _next
+        if v == _last {
+            _done = true
+        } else {
+            _next = v + 1
+        }
+        return v
+    }
+}
+func __tsRange(_ lo: Int, _ hi: Int) -> Range {
+    precondition(lo <= hi, "Range requires lowerBound <= upperBound")
+    return Range(lowerBound: lo, upperBound: hi)
+}
+func __tsClosedRange(_ lo: Int, _ hi: Int) -> ClosedRange {
+    precondition(lo <= hi, "Range requires lowerBound <= upperBound")
+    return ClosedRange(lowerBound: lo, upperBound: hi)
+}
+struct StrideTo: Sequence {
+    let _start: Int
+    let _end: Int
+    let _stride: Int
+    let _closed: Bool
+    func makeIterator() -> __StrideIterator {
+        return __StrideIterator(_next: _start, _end: _end, _stride: _stride, _closed: _closed, _done: false)
+    }
+}
+struct __StrideIterator: IteratorProtocol {
+    var _next: Int
+    let _end: Int
+    let _stride: Int
+    let _closed: Bool
+    var _done: Bool
+    mutating func next() -> Int? {
+        if _done {
+            return nil
+        }
+        let v = _next
+        if _stride > 0 ? (_closed ? v > _end : v >= _end) : (_closed ? v < _end : v <= _end) {
+            _done = true
+            return nil
+        }
+        let n = v &+ _stride
+        if _stride > 0 ? n < v : n > v {
+            _done = true
+        } else {
+            _next = n
+        }
+        return v
+    }
+}
+func stride(from start: Int, to end: Int, by stride: Int) -> StrideTo {
+    precondition(stride != 0, "Stride size must not be zero")
+    return StrideTo(_start: start, _end: end, _stride: stride, _closed: false)
+}
+func stride(from start: Int, through end: Int, by stride: Int) -> StrideTo {
+    precondition(stride != 0, "Stride size must not be zero")
+    return StrideTo(_start: start, _end: end, _stride: stride, _closed: true)
+}
 func readLine(strippingNewline: Bool = true) -> String? {
     return __tsReadLine(strippingNewline)
 }

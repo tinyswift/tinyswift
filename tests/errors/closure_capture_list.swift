@@ -3,4 +3,4 @@ class A {
         return { [weak self] in print(self == nil) }
     }
 }
-// expect-error: 3:18: closure capture lists are not supported yet
+// expect-error: 3:19: 'weak' captures are not supported yet

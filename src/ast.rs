@@ -596,6 +596,9 @@ pub struct Closure {
     pub body: Block,
     /// Filled in by the type checker.
     pub symbol: String,
+    /// `[x, y = e]`: values copied when the closure is made (the type
+    /// checker turns these into parameters of an enclosing closure).
+    pub capture_list: Vec<(String, Expr)>,
     pub captures: Vec<Capture>,
     pub param_types: Vec<Type>,
     pub ret_type: Type,

@@ -55,6 +55,17 @@ impl Checker {
         {
             return Ok(t);
         }
+        // A sequence's `Element` and `Iterator`, from its `makeIterator()`.
+        if let Type::Struct(id) | Type::Enum(id) | Type::Class(id) = base
+            && let Some(it) = self.sequence_iterator(id)
+        {
+            let (Type::Struct(i) | Type::Enum(i) | Type::Class(i)) = it else { unreachable!() };
+            match member {
+                "Element" => return Ok(self.iterator_element(i).unwrap()),
+                "Iterator" => return Ok(it),
+                _ => {}
+            }
+        }
         Err(Diagnostic::error(span, format!("'{member}' is not a member type of '{base}'")))
     }
 
