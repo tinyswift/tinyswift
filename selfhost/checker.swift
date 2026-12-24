@@ -4181,7 +4181,7 @@ struct Checker {
             }
         }
         for k in 0..<f.params.count {
-            try declare(f.params[k].name, sig.params[k], f.params[k].isInout)
+            try declare(f.params[k].name, sig.params[k], f.params[k].isInout || f.params[k].convention == "consuming")
             if f.params[k].isInout {
                 scopes[scopes.count - 1][f.params[k].name]!.isInout = true
             }
