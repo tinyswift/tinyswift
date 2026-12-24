@@ -100,7 +100,13 @@ impl Gen {
                 let op = *self.rng.pick(&["<<", ">>"]);
                 format!("({} {op} {})", self.int(depth - 1), self.rng.below(64))
             }
-            7 => format!("({} ? {} : {})", self.cond(depth - 1), self.int(depth - 1), self.int(depth - 1)),
+            // Typed branches keep Swift's solver from picking another integer type.
+            7 => format!(
+                "({} ? ({} as Int) : ({} as Int))",
+                self.cond(depth - 1),
+                self.int(depth - 1),
+                self.int(depth - 1)
+            ),
             8 => {
                 let f = *self.rng.pick(&["min", "max"]);
                 format!("{f}({}, {})", self.int(depth - 1), self.int(depth - 1))
