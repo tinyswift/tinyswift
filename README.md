@@ -141,7 +141,8 @@ memory safety rests on the programmer is easy to find. Set `CC` to use a differe
 `tinyswift lsp` is a language server (LSP over stdin/stdout) with no setup:
 it type-checks the package a file belongs to as you type (unsaved text
 included) and shows the error, and it does formatting, document symbols,
-go-to-definition and hover. Point any LSP client at it for `*.swift`
+go-to-definition, hover and completion (keywords, the package's
+declarations, names in scope, and members after `.`). Point any LSP client at it for `*.swift`
 files, for example in Neovim:
 
 ```lua
