@@ -1027,6 +1027,9 @@ impl<'a> Gen<'a> {
             self.throws_ret.take(),
         );
         (self.indent, self.top_level, self.in_init, self.in_mutating) = (1, false, false, false);
+        if c.throws {
+            self.throws_ret = Some(c.ret_type);
+        }
         self.out.push_str(&format!("{proto} {{\n"));
         self.line("(void)env_;");
         if !c.captures.is_empty() {
@@ -2415,6 +2418,7 @@ impl<'a> Gen<'a> {
             CallTarget::Func(sym) | CallTarget::Method { symbol: sym, .. } | CallTarget::Super(sym) => {
                 self.checked.funcs.get(sym).is_some_and(|s| s.throws.is_some())
             }
+            CallTarget::Closure => matches!(callee, Callee::Value(f) if f.ty.func_throws()),
             _ => false,
         };
         let s = self.call_inner(e, callee, args, target);

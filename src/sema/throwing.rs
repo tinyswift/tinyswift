@@ -68,20 +68,32 @@ impl Checker {
                 target: CallTarget::Func(s) | CallTarget::Method { symbol: s, .. } | CallTarget::Super(s),
                 ..
             } => s,
-            ExprKind::FuncRef(s) => {
-                if self.all_sigs.get(s).is_some_and(|sig| sig.throws.is_some()) {
-                    return Err(Diagnostic::error(e.span, "throwing functions cannot be used as values yet"));
-                }
-                return Ok(());
+            // A call of a closure value of a throwing function type.
+            ExprKind::Call { target: CallTarget::Closure, callee: Callee::Value(f), .. } if f.ty.func_throws() => {
+                let any = self.error_type(e.span)?;
+                return self.try_marked(any, e.span);
             }
             _ => return Ok(()),
         };
         let Some(t) = self.all_sigs.get(sym).and_then(|s| s.throws) else { return Ok(()) };
+        // A `rethrows` function throws only if a function argument throws.
+        if self.all_sigs[sym].rethrows
+            && let ExprKind::Call { args, .. } = &e.kind
+            && !args.iter().any(|a| a.value.ty.optional_inner().unwrap_or(a.value.ty).func_throws())
+        {
+            return Ok(());
+        }
+        self.try_marked(t, e.span)
+    }
+
+    /// A call that throws `t`: it must be marked with `try`, and its errors
+    /// handled.
+    fn try_marked(&mut self, t: Type, span: Span) -> Result<()> {
         if self.try_depth == 0 {
-            return Err(Diagnostic::error(e.span, "call can throw but is not marked with 'try'")
+            return Err(Diagnostic::error(span, "call can throw but is not marked with 'try'")
                 .with_note("mark the call with 'try', or use 'try?' or 'try!'"));
         }
-        self.thrown_ok(t, e.span, true)
+        self.thrown_ok(t, span, true)
     }
 
     /// `try x`, `try? x`, `try! x`.
@@ -220,6 +232,57 @@ impl Checker {
     }
 }
 
+/// Whether a closure body throws: it has a `try` or `throw` that no
+/// exhaustive `do`/`catch` handles (nested closures aside).
+pub(super) fn closure_throws(b: &Block) -> bool {
+    b.stmts.iter().any(stmt_throws)
+}
+
+fn stmt_throws(s: &Stmt) -> bool {
+    let block = |b: &Block| b.stmts.iter().any(stmt_throws);
+    let conds = |cs: &[Cond]| {
+        cs.iter().any(|c| match c {
+            Cond::Expr(e) | Cond::Let { value: e, .. } | Cond::Case { value: e, .. } => expr_throws(e),
+        })
+    };
+    match &s.kind {
+        StmtKind::Throw(_) => true,
+        StmtKind::DoCatch { body, catches, .. } => {
+            let caught = catches.last().is_some_and(|c| {
+                c.ty.is_none()
+                    && c.guard.is_none()
+                    && c.pattern
+                        .as_ref()
+                        .is_none_or(|p| matches!(p.kind, PatternKind::Bind { .. } | PatternKind::Wildcard))
+            });
+            (!caught && block(body)) || catches.iter().any(|c| block(&c.body))
+        }
+        StmtKind::VarDecl { init, .. } => init.as_ref().is_some_and(expr_throws),
+        StmtKind::Assign { target, value, .. } => expr_throws(target) || expr_throws(value),
+        StmtKind::Expr(e) | StmtKind::Return(Some(e)) | StmtKind::TupleDecl { init: e, .. } => expr_throws(e),
+        StmtKind::If { conds: cs, then, els } => conds(cs) || block(then) || els.as_ref().is_some_and(block),
+        StmtKind::Guard { conds: cs, els } => conds(cs) || block(els),
+        StmtKind::While { conds: cs, body } => conds(cs) || block(body),
+        StmtKind::Switch { subject, cases } => {
+            expr_throws(subject) || cases.iter().any(|c| c.guard.as_ref().is_some_and(expr_throws) || block(&c.body))
+        }
+        StmtKind::RepeatWhile { body, cond } => block(body) || expr_throws(cond),
+        StmtKind::ForRange { lo, hi, body, .. } => expr_throws(lo) || expr_throws(hi) || block(body),
+        StmtKind::ForEach { seq, body, .. } => expr_throws(seq) || block(body),
+        StmtKind::Block(b) | StmtKind::Defer(b) => block(b),
+        StmtKind::Labeled { body, .. } => stmt_throws(body),
+        _ => false,
+    }
+}
+
+fn expr_throws(e: &Expr) -> bool {
+    match &e.kind {
+        ExprKind::Try(TryKind::Plain, _) => true,
+        ExprKind::Closure(_) => false,
+        _ => definite::children(e).into_iter().any(expr_throws),
+    }
+}
+
 /// Puts every throwing call at the root of a statement, as the initializer
 /// of a `let` or an expression statement, so that backends can leave for
 /// the error handler right after the call with no temporaries in flight.
@@ -286,8 +349,19 @@ fn unsupported_try(span: Span) -> Diagnostic {
 
 impl Normalizer<'_> {
     fn throwing_call(&self, e: &Expr) -> bool {
-        matches!(&e.kind, ExprKind::Call { target: CallTarget::Func(s) | CallTarget::Method { symbol: s, .. } | CallTarget::Super(s), .. }
-            if self.sigs.get(s).is_some_and(|sig| sig.throws.is_some()))
+        match &e.kind {
+            ExprKind::Call {
+                target: CallTarget::Func(s) | CallTarget::Method { symbol: s, .. } | CallTarget::Super(s),
+                args,
+                ..
+            } => self.sigs.get(s).is_some_and(|sig| {
+                sig.throws.is_some()
+                    && (!sig.rethrows
+                        || args.iter().any(|a| a.value.ty.optional_inner().unwrap_or(a.value.ty).func_throws()))
+            }),
+            ExprKind::Call { target: CallTarget::Closure, callee: Callee::Value(f), .. } => f.ty.func_throws(),
+            _ => false,
+        }
     }
 
     /// Whether evaluating `e` may throw or contains `try?`/`try!` (closure

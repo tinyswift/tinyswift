@@ -130,6 +130,9 @@ fn lower_closure<'a>(cx: &'a Ctx<'a>, c: &'a Closure) -> Result<Function> {
     }
     let rets = cx.leaves_at(c.ret_type, Span::default())?;
     let mut b = FnBuilder::new(cx, c.symbol.clone(), params, rets);
+    if c.throws {
+        b.throws = Some(cx.leaves_at(c.ret_type, Span::default())?);
+    }
     let env = b.f.blocks[0].params[0].0;
     // The captured values, borrowed from the environment.
     let mut slot = 0u32;
@@ -260,6 +263,9 @@ impl<'a> FnBuilder<'a> {
         let out = self.call_fn(&fv, call.vals, &rets);
         self.release(&call.temps);
         self.release(&fv);
+        if f.ty.func_throws() {
+            self.check_error()?;
+        }
         Ok(out)
     }
 }

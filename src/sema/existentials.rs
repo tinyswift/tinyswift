@@ -36,7 +36,7 @@ fn mentions_self(t: &TypeRef) -> bool {
         TypeRefKind::Optional(i) | TypeRefKind::Array(i) => mentions_self(i),
         TypeRefKind::Dict(k, v) => mentions_self(k) || mentions_self(v),
         TypeRefKind::Tuple(es) => es.iter().any(|(_, t)| mentions_self(t)),
-        TypeRefKind::Func(ps, r) => ps.iter().any(mentions_self) || mentions_self(r),
+        TypeRefKind::Func(ps, r, _) => ps.iter().any(mentions_self) || mentions_self(r),
         TypeRefKind::Generic(_, args) => args.iter().any(mentions_self),
         TypeRefKind::Opaque(_) | TypeRefKind::Existential(_) => false,
     }

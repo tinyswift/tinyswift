@@ -443,8 +443,13 @@ Status: ✅ done · 🚧 in progress · ⏳ planned
   existentials passed back through an error slot checked after each call,
   in every backend; the type checker enforces `try` marking, handling and
   typed-throws conversions, and throwing initializers of structs and
-  enums. Still to come: `rethrows`, throwing class initializers, closures
-  and protocol requirements.
+  enums. Throwing closures and function types (`(Int) throws -> Int`,
+  inferred from a body that throws), functions that throw used as values,
+  `rethrows` (a call throws only when a function argument throws), and
+  the array methods (`map`, `filter`, `reduce`, `forEach`, `compactMap`,
+  `contains(where:)`, `first(where:)`, `allSatisfy`) with closures that
+  throw. Still to come: throwing class initializers and protocol
+  requirements, and `try` inside `&&`, `??` and `?:`.
 * ✅ Concurrency, step 1: `async` functions, `await`, `Task` (and
   `Task<T, Never>`), `async let` and actors, type-checked as in Swift
   (await marking, async contexts, actor isolation), with tasks run eagerly
