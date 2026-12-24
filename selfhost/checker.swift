@@ -1934,6 +1934,9 @@ struct Checker {
                 protocols[p.name] = p
                 protocolOrder.append(p.name)
             case .extensionDecl(let e):
+                if e.conforms.contains("Copyable") {
+                    throw Unsupported(what: "conditional Copyable")
+                }
                 extensions.append(e)
             default:
                 kept.append(item)

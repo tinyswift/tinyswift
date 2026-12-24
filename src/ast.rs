@@ -1054,6 +1054,9 @@ pub struct ExtensionDecl {
     pub target: String,
     pub target_span: Span,
     pub conforms: Vec<(String, Span)>,
+    /// `extension Box: Copyable where T: Copyable {}`: the generic
+    /// parameters that must be copyable for the type to be.
+    pub copyable_where: Option<Vec<(String, Span)>>,
     pub fields: Vec<FieldDecl>,
     pub methods: Vec<FuncDecl>,
     pub statics: Vec<StaticDecl>,
