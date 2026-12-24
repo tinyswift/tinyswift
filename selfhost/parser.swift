@@ -7,6 +7,8 @@
 
 indirect enum Expr {
     case int(Int)
+    // An integer literal above `Int.max`, in decimal.
+    case bigInt(String)
     case float
     case str([Piece])
     case bool(Bool)
@@ -24,6 +26,7 @@ indirect enum Expr {
     case ternary(Expr, Expr, Expr)
     case tryExpr(String, Expr)
     case awaitExpr(Expr)
+    case consume(Expr)
     case force(Expr)
     case bind(Expr)
     case optional(Expr)
@@ -406,6 +409,55 @@ func withoutUnderscores(_ text: String) -> String {
     return out
 }
 
+// The decimal digits of an integer literal too big for `Int` (up to
+// 2^128), or nil.
+func bigValue(_ text: String) -> String? {
+    var chars = Array(withoutUnderscores(text))
+    var radix = 10
+    if chars.count > 2 && chars[0] == "0" && (chars[1] == "x" || chars[1] == "b" || chars[1] == "o") {
+        radix = chars[1] == "x" ? 16 : chars[1] == "b" ? 2 : 8
+        chars = Array(chars[2...])
+    }
+    // Little-endian decimal digits.
+    var dec: [Int] = [0]
+    for c in chars {
+        guard let d = Int(String(c), radix: radix) else {
+            return nil
+        }
+        var carry = d
+        for k in 0..<dec.count {
+            let v = dec[k] * radix + carry
+            dec[k] = v % 10
+            carry = v / 10
+        }
+        while carry > 0 {
+            dec.append(carry % 10)
+            carry /= 10
+        }
+    }
+    var out = ""
+    var k = dec.count - 1
+    while k >= 0 {
+        out += String(dec[k])
+        k -= 1
+    }
+    return out
+}
+
+// The decimal text of a literal above `Int.max`, which must fit in a
+// `UInt64` (the lexer's limit).
+func bigLiteral(_ text: String) throws -> String {
+    let hex = text.hasPrefix("0x") || text.hasPrefix("0b") || text.hasPrefix("0o")
+    let tooLarge = ParseError(message: hex ? "invalid integer literal" : "integer literal is too large")
+    guard let v = bigValue(text) else {
+        throw tooLarge
+    }
+    if v.count > 20 || (v.count == 20 && v > "18446744073709551615") {
+        throw tooLarge
+    }
+    return v
+}
+
 // The value of an integer literal's text (`1_000`, `0xFF`, `0b101`, `0o17`).
 func intValue(_ text: String) throws -> Int {
     let digits = withoutUnderscores(text)
@@ -622,7 +674,8 @@ struct Parser {
             _ = bump()
             return .inOut(try unary())
         } else if isIdent("consume") && !identAt(1).isEmpty {
-            throw ParseError(message: "unsupported: consume")
+            _ = bump()
+            return .consume(try postfix())
         } else {
             return try postfix()
         }
@@ -811,7 +864,11 @@ struct Parser {
         let t = bump()
         switch t {
         case .int(let text):
-            return .int(try intValue(text))
+            do {
+                return .int(try intValue(text))
+            } catch {
+                return .bigInt(try bigLiteral(text))
+            }
         case .float:
             return .float
         case .str(let parts):
@@ -2579,6 +2636,8 @@ func sexpr(_ e: Expr) -> String {
     switch e {
     case .int(let v):
         return "(int \(v))"
+    case .bigInt(let v):
+        return "(int \(v))"
     case .float:
         return "(float)"
     case .str(let pieces):
@@ -2628,6 +2687,8 @@ func sexpr(_ e: Expr) -> String {
         return "(\(op) \(sexpr(x)))"
     case .inOut(let x):
         return "(& \(sexpr(x)))"
+    case .consume(let x):
+        return "(consume \(sexpr(x)))"
     case .binary(let op, let a, let b):
         return "(\(op) \(sexpr(a)) \(sexpr(b)))"
     case .coalesce(let a, let b):

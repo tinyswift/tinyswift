@@ -29,6 +29,8 @@ indirect enum Ty {
     case tuple([String], [Ty])
     // `[K: V]`.
     case dict(Ty, Ty)
+    // `UnsafeMutablePointer<T>` (mutable) or `UnsafePointer<T>`.
+    case pointer(Ty, Bool)
 }
 
 // The type as the Rust checker prints it in diagnostics.
@@ -77,6 +79,8 @@ func display(_ t: Ty) -> String {
             parts.append((labels[k].isEmpty ? "" : labels[k] + ": ") + display(ts[k]))
         }
         return "(" + parts.joined(separator: ", ") + ")"
+    case .pointer(let p, let m):
+        return "Unsafe\(m ? "Mutable" : "")Pointer<\(display(p))>"
     }
 }
 
@@ -594,7 +598,7 @@ func mismatch(_ got: Ty, _ want: Ty) -> CheckError {
 // Literal expressions take their type from context.
 func isLiteral(_ e: Expr) -> Bool {
     switch e {
-    case .int, .float:
+    case .int, .bigInt, .float:
         return true
     case .paren(let inner):
         return isLiteral(inner)
@@ -1164,6 +1168,84 @@ struct Checker {
     var resolveSelf: String? = nil
     // Whether the program declares nested types.
     var hasNested = false
+    // Whether the program uses `consume`.
+    var sawConsume = false
+    // Struct pointee types of pointer types.
+    var pointerStructs: [Ty] = []
+
+    // A type C functions take: integers, floating point, Bool and pointers.
+    func isCType(_ t: Ty) -> Bool {
+        if case .pointer = t {
+            return true
+        }
+        return isNumeric(t) || same(t, .bool)
+    }
+
+    // A struct C has too: stored properties of C scalars and such structs.
+    func isCStruct(_ t: Ty) -> Bool {
+        guard case .named(let n) = t, let info = structs[n], !info.isEnum, !info.isClass else {
+            return false
+        }
+        for f in info.fields {
+            guard let ft = f.ty, !f.weak, isNumeric(ft) || same(ft, .bool) || isCStruct(ft) else {
+                return false
+            }
+        }
+        return true
+    }
+
+    // `UnsafeMutablePointer<T>.allocate(capacity: n)` (also as
+    // `.allocate(capacity:)` with a pointer type expected),
+    // `UnsafePointer(p)` and `UnsafeMutablePointer(mutating: p)`.
+    mutating func pointerStaticCall(_ callee: Callee, _ args: [Arg], _ labels: [String], _ expected: Ty?) throws -> Ty? {
+        var pt = Ty.void
+        var name = ""
+        switch callee {
+        case .method(let recv, let m):
+            guard case .typeExpr(let tr) = recv, case .generic(let n, _) = tr,
+                n == "UnsafeMutablePointer" || n == "UnsafePointer"
+            else {
+                return nil
+            }
+            pt = try resolveValue(tr)
+            name = m
+        case .implicit(let m):
+            var want = expected
+            if let t = expected, let inner = optionalInner(t) {
+                want = inner
+            }
+            guard let t = want, case .pointer = t else {
+                return nil
+            }
+            pt = t
+            name = m
+        case .name(let n):
+            if n != "UnsafeMutablePointer" && n != "UnsafePointer" {
+                return nil
+            }
+            let mutable = n == "UnsafeMutablePointer"
+            try expectArgs(n, labels, [mutable ? "mutating" : ""])
+            let at = try expr(args[0].value, nil)
+            guard case .pointer(let p, let m) = at else {
+                throw CheckError(message: "cannot convert value of type '\(display(at))' to a pointer")
+            }
+            if mutable && m {
+                throw CheckError(message: "'UnsafeMutablePointer(mutating:)' takes an 'UnsafePointer'")
+            }
+            return .pointer(p, mutable)
+        default:
+            return nil
+        }
+        guard case .pointer(_, let mutable) = pt else {
+            return nil
+        }
+        if name != "allocate" || !mutable {
+            throw CheckError(message: "type '\(display(pt))' has no member '\(name)'")
+        }
+        try expectArgs("allocate", labels, ["capacity"])
+        try convert(try expr(args[0].value, .int), .int)
+        return pt
+    }
 
     // The full name of the nested type `n` refers to here: `n` declared
     // in the type whose code is being checked (`Outer.n`), or in a type
@@ -2317,7 +2399,7 @@ struct Checker {
     // ---- declarations ----------------------------------------------------
 
     mutating func signature(_ f: FuncDecl, _ owner: String?) throws -> Sig {
-        if (!f.generics.isEmpty && !genericsOK) || f.externC != nil {
+        if !f.generics.isEmpty && !genericsOK {
             throw Unsupported(what: "this function")
         }
         let saved = resolveSelf
@@ -2391,6 +2473,19 @@ struct Checker {
         var sig = Sig(name: f.name, labels: labels, params: params, ret: ret)
         for p in f.params where p.defaultValue != nil {
             sig.defaults = paramDefaults(f)
+        }
+        if f.externC != nil {
+            if !f.generics.isEmpty || throwsType != nil {
+                throw CheckError(message: "an '@_extern(c)' function cannot be generic or throw")
+            }
+            for k in 0..<params.count where inouts[k] || !isCType(params[k]) {
+                throw CheckError(
+                    message: "'@_extern(c)' function parameter of type '\(display(params[k]))' cannot be represented in C")
+            }
+            if !isCType(ret) && !same(ret, .void) {
+                throw CheckError(
+                    message: "'@_extern(c)' function result of type '\(display(ret))' cannot be represented in C")
+            }
         }
         sig.isMutating = f.isMutating
         sig.isAsync = f.isAsync
@@ -2639,6 +2734,21 @@ struct Checker {
                 break
             }
         }
+        // Pass 1c': generic methods are not supported yet.
+        for item in file.items {
+            switch item {
+            case .typeDecl(let d):
+                for m in d.body.methods where !m.generics.isEmpty {
+                    throw CheckError(message: "generic methods are not supported yet")
+                }
+            case .enumDecl(let d):
+                for m in d.body.methods where !m.generics.isEmpty {
+                    throw CheckError(message: "generic methods are not supported yet")
+                }
+            default:
+                break
+            }
+        }
         // Pass 1c: function and method signatures.
         for item in file.items {
             switch item {
@@ -2830,8 +2940,14 @@ struct Checker {
         for (_, info) in structs where info.noncopyable {
             anyNoncopyable = true
         }
-        if anyNoncopyable {
+        if anyNoncopyable || sawConsume {
             try checkMoves(file.items)
+        }
+        for t in pointerStructs where !isCStruct(t) {
+            throw CheckError(
+                message:
+                "pointers to '\(display(t))' are not supported yet (only to integers, floating point, Bool and structs of those)"
+            )
         }
     }
 
@@ -3294,6 +3410,18 @@ struct Checker {
             return .optional(types[0])
         case ("Dictionary", 2):
             return .dict(types[0], types[1])
+        case ("UnsafeMutablePointer", 1), ("UnsafePointer", 1):
+            let t = types[0]
+            if case .named(let n) = t, !structs[n]!.isEnum, !structs[n]!.isClass {
+                // Checked at the end, once every field type is known.
+                pointerStructs.append(t)
+            } else if !(isNumeric(t) || same(t, .bool)) {
+                throw CheckError(
+                    message:
+                    "pointers to '\(display(t))' are not supported yet (only to integers, floating point, Bool and structs of those)"
+                )
+            }
+            return .pointer(t, name == "UnsafeMutablePointer")
         case ("UnsafeMutablePointer", _), ("UnsafePointer", _), ("VolatileMappedRegister", _):
             throw Unsupported(what: "type \(name)")
         default:
@@ -3825,6 +3953,9 @@ struct Checker {
     }
 
     mutating func funcBody(_ f: FuncDecl, _ sig: Sig, _ owner: String?) throws {
+        if f.externC != nil {
+            return // a C function: no body
+        }
         // A subclass initializer must call `super.init`; Swift calls a
         // superclass `init()` implicitly at the end.
         if f.kind == "init", let o = owner, let p = structs[o]!.superclass, !callsSuperInit(f.body) {
@@ -4693,6 +4824,13 @@ struct Checker {
                 return
             }
             let bt = try expr(base, nil)
+            // Memory a pointer points to is not part of the pointer's value.
+            if case .pointer(_, let m) = bt {
+                if !m {
+                    throw CheckError(message: "cannot \(verb) property: 'pointee' is a get-only property")
+                }
+                return
+            }
             if case .tuple = bt {
                 try checkAssignable(base, verb)
                 return
@@ -4740,6 +4878,12 @@ struct Checker {
                 }
             }
         case .subscriptExpr(let base, _), .subscriptDefault(let base, _, _):
+            if case .pointer(_, let m) = try expr(base, nil) {
+                if !m {
+                    throw CheckError(message: "cannot \(verb) through subscript: subscript is get-only")
+                }
+                return
+            }
             do {
                 try checkAssignable(base, verb)
             } catch let err as CheckError {
@@ -4914,7 +5058,27 @@ struct Checker {
     // ---- expressions -----------------------------------------------------
 
     mutating func expr(_ e0: Expr, _ expected: Ty?) throws -> Ty {
-        let e = hasNested ? qualifyNested(e0) : e0
+        var e = hasNested ? qualifyNested(e0) : e0
+        // `Box<Int>.make()`, `Either<Int, String>.left(1)`: the members of
+        // a generic type instance.
+        switch e {
+        case .member(let base, let m):
+            if case .typeExpr(let t) = base {
+                let bt = try resolve(t)
+                if case .named(let n) = bt {
+                    e = .member(.name(n), m)
+                }
+            }
+        case .call(let callee, let args):
+            if case .method(let recv, let m) = callee, case .typeExpr(let t) = recv {
+                let bt = try resolve(t)
+                if case .named(let n) = bt {
+                    e = .call(.method(.name(n), m), args)
+                }
+            }
+        default:
+            break
+        }
         let allowSlice = sliceOK
         sliceOK = false
         // A literal's context looks through optionals.
@@ -4940,6 +5104,17 @@ struct Checker {
                 if v > hi || v < lo {
                     throw CheckError(message: "integer literal '\(v)' overflows when stored into '\(display(t))'")
                 }
+            }
+            return t
+        case .bigInt(let v):
+            var t = Ty.int
+            if let p = plain, isNumeric(p) {
+                t = p
+            }
+            // Only `UInt64` and `UInt` hold values above `Int.max`.
+            let fits = v.count < 20 || (v.count == 20 && v <= "18446744073709551615")
+            if intInfo(t) != nil && !(fits && (same(t, .sized("UInt64")) || same(t, .sized("UInt")))) {
+                throw CheckError(message: "integer literal '\(v)' overflows when stored into '\(display(t))'")
             }
             return t
         case .float:
@@ -5188,6 +5363,10 @@ struct Checker {
                 return bt
             }
             let bt = try expr(base, nil)
+            if case .pointer(let pt, _) = bt {
+                try convert(try expr(index, .int), .int)
+                return pt
+            }
             if case .dict(let k, let v) = bt {
                 try convert(try expr(index, k), k)
                 return .optional(v)
@@ -5248,6 +5427,12 @@ struct Checker {
             }
             if field == "unicodeScalars" && (same(bt, .string) || same(bt, .character)) {
                 return .array(.named("Unicode.Scalar"))
+            }
+            if case .pointer(let pt, _) = bt {
+                if field != "pointee" {
+                    throw CheckError(message: "value of type '\(display(bt))' has no member '\(field)'")
+                }
+                return pt
             }
             switch bt {
             case .character:
@@ -5503,6 +5688,26 @@ struct Checker {
             awaitDepth += 1
             defer { awaitDepth -= 1 }
             return try expr(inner, expected)
+        case .consume(let inner):
+            sawConsume = true
+            let t = try expr(inner, expected)
+            var ok = false
+            switch inner {
+            case .name(let n):
+                var i = scopes.count - 1
+                while i >= 1 && !ok {
+                    ok = scopes[i][n] != nil
+                    i -= 1
+                }
+            case .selfRef:
+                ok = true
+            default:
+                break
+            }
+            if !ok {
+                throw CheckError(message: "'consume' can only be applied to a local variable or parameter")
+            }
+            return t
         default:
             throw Unsupported(what: "this expression")
         }
@@ -5593,6 +5798,18 @@ struct Checker {
             let rchar = (same(lbase, .character) || same(lbase, .named("Unicode.Scalar"))) && isStrLiteral(r)
             rt = try expr(
                 r, isImplicitMember(r) || (isLiteral(r) && isNumeric(lbase)) || isArrayLiteral(r) || rchar ? lt : hint)
+        }
+        // Pointer arithmetic and identity.
+        if case .pointer = lt {
+            if (op == "+" || op == "-") && same(rt, .int) {
+                return lt
+            }
+            if (op == "==" || op == "!=") && same(rt, lt) {
+                return .bool
+            }
+            throw CheckError(
+                message:
+                "binary operator '\(op)' cannot be applied to operands of type '\(display(lt))' and '\(display(rt))'")
         }
         // Integer literals adapt to a floating-point type on the other side.
         if same(lt, .int) && isFloat(rt) && isLiteral(l) {
@@ -6232,6 +6449,9 @@ struct Checker {
         for a in args {
             labels.append(a.label)
         }
+        if let t = try pointerStaticCall(callee, args, labels, expected) {
+            return t
+        }
         var name = ""
         switch callee {
         case .name(let n):
@@ -6829,6 +7049,25 @@ struct Checker {
                 }
                 try unify(r, tr2, names, &bound)
             }
+        case .generic(let g, let refs):
+            // `Node<T>` against an instance `Node<Int>`.
+            guard case .named(let inst) = t, inst.hasPrefix(g + "<"), let members = typeMembers[inst] else {
+                return
+            }
+            var generics: [GenericParam] = []
+            if let d = genericStructs[g] {
+                generics = d.generics
+            } else if let d = genericEnums[g] {
+                generics = d.generics
+            }
+            if generics.count != refs.count {
+                return
+            }
+            for k in 0..<refs.count {
+                if let at = members.params[generics[k].name] {
+                    try unify(refs[k], at, names, &bound)
+                }
+            }
         default:
             return
         }
@@ -7008,6 +7247,31 @@ struct Checker {
         if case .array(let elem) = rt {
             return try arrayMethod(recv, name, args, labels, rt, elem)
         }
+        if case .pointer(let pt, let mutable) = rt {
+            var want: [String] = []
+            var params: [Ty] = []
+            var ret = Ty.void
+            if name == "deallocate" {
+                want = []
+            } else if name == "advanced" {
+                want = ["by"]
+                params = [.int]
+                ret = rt
+            } else if name == "initialize" && mutable && args.count == 2 {
+                want = ["repeating", "count"]
+                params = [pt, .int]
+            } else if name == "initialize" && mutable {
+                want = ["to"]
+                params = [pt]
+            } else {
+                throw CheckError(message: "value of type '\(display(rt))' has no member '\(name)'")
+            }
+            try expectArgs(name, labels, want)
+            for k in 0..<args.count {
+                try convert(try expr(args[k].value, params[k]), params[k])
+            }
+            return ret
+        }
         if same(rt, .character) {
             if name != "uppercased" && name != "lowercased" {
                 throw CheckError(message: "value of type 'Character' has no member '\(name)'")
@@ -7171,7 +7435,7 @@ func rootValueOK(_ e: Expr) -> Bool {
     case .closure(let c):
         return tryPositionsOK(c.body)
     case .tryExpr(_, let x), .paren(let x), .member(let x, _), .field(let x, _), .unary(_, let x),
-            .awaitExpr(let x), .force(let x), .bind(let x), .cast(let x, _, _):
+            .awaitExpr(let x), .force(let x), .bind(let x), .cast(let x, _, _), .consume(let x):
         return rootValueOK(x)
     case .inOut(let x), .optional(let x):
         return !containsTry(x)
@@ -8597,6 +8861,16 @@ struct Mover {
         case .inOut(let x):
             try expr(x, "borrow")
             return
+        case .consume(let x):
+            var name = "self"
+            if case .name(let n) = x {
+                name = n
+            }
+            if ctx == "copy" && nc {
+                throw cannot
+            }
+            _ = try useVar(name, "consume", true)
+            return
         default:
             break
         }
@@ -8632,7 +8906,7 @@ struct Mover {
                 return .named(o)
             }
             return nil
-        case .paren(let x), .tryExpr(_, let x), .awaitExpr(let x):
+        case .paren(let x), .tryExpr(_, let x), .awaitExpr(let x), .consume(let x):
             return moveType(x)
         case .force(let x):
             if let t = moveType(x), case .optional(let inner) = t {
@@ -8732,7 +9006,7 @@ func children(_ e: Expr) -> [Expr] {
         }
         return out
     case .unary(_, let a), .member(let a, _), .field(let a, _), .tryExpr(_, let a), .awaitExpr(let a), .force(let a),
-            .bind(let a), .optional(let a), .paren(let a), .inOut(let a), .cast(let a, _, _):
+            .bind(let a), .optional(let a), .paren(let a), .inOut(let a), .cast(let a, _, _), .consume(let a):
         return [a]
     case .binary(_, let a, let b), .coalesce(let a, let b), .subscriptExpr(let a, let b):
         return [a, b]

@@ -137,7 +137,7 @@ fn sexpr(e: &Expr) -> Option<String> {
     };
     let label = |l: &Option<String>| l.clone().unwrap_or_else(|| "_".into());
     Some(match &e.kind {
-        ExprKind::Int(v) => format!("(int {})", i64::try_from(*v).ok()?),
+        ExprKind::Int(v) => format!("(int {v})"),
         ExprKind::Float(_) => "(float)".into(),
         ExprKind::Bool(b) => format!("(bool {b})"),
         ExprKind::Str(parts) => {
@@ -193,6 +193,7 @@ fn sexpr(e: &Expr) -> Option<String> {
             format!("(try {k} {})", sexpr(x)?)
         }
         ExprKind::Await(x) => format!("(await {})", sexpr(x)?),
+        ExprKind::Consume(x) => format!("(consume {})", sexpr(x)?),
         ExprKind::ForceUnwrap(x) => format!("(force {})", sexpr(x)?),
         ExprKind::BindOptional(x) => format!("(bind {})", sexpr(x)?),
         ExprKind::OptionalEval(x) => format!("(chain {})", sexpr(x)?),
@@ -809,7 +810,7 @@ fn ported_checker_agrees() {
         compared += 1;
         errors += usize::from(want != "ok");
     }
-    assert!(compared >= 308 && errors >= 208, "only {compared} files compared ({errors} with errors)");
+    assert!(compared >= 320 && errors >= 213, "only {compared} files compared ({errors} with errors)");
 }
 
 /// Bootstrap: the ported front end checks its own sources (as one module,
