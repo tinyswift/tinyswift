@@ -3468,6 +3468,8 @@ struct Checker {
         switch t {
         case .void:
             throw CheckError(message: "invalid default value for a stored property")
+        case .null:
+            throw CheckError(message: "'nil' requires a contextual type")
         default:
             break
         }

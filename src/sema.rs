@@ -1698,6 +1698,9 @@ impl Checker {
         if t == Type::Void {
             return Err(Diagnostic::error(d.span, "invalid default value for a stored property"));
         }
+        if t == Type::Nil {
+            return Err(Diagnostic::error(d.span, "'nil' requires a contextual type"));
+        }
         self.structs[id.0 as usize].fields[i].ty = t;
         Ok(())
     }
