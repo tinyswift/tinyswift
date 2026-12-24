@@ -2319,7 +2319,7 @@ struct Checker {
     // ---- declarations ----------------------------------------------------
 
     mutating func signature(_ f: FuncDecl, _ owner: String?) throws -> Sig {
-        if (!f.generics.isEmpty && !genericsOK) || f.externC != nil {
+        if !f.generics.isEmpty && !genericsOK {
             throw Unsupported(what: "this function")
         }
         let saved = resolveSelf
@@ -2393,6 +2393,19 @@ struct Checker {
         var sig = Sig(name: f.name, labels: labels, params: params, ret: ret)
         for p in f.params where p.defaultValue != nil {
             sig.defaults = paramDefaults(f)
+        }
+        if f.externC != nil {
+            if !f.generics.isEmpty || throwsType != nil {
+                throw CheckError(message: "an '@_extern(c)' function cannot be generic or throw")
+            }
+            for k in 0..<params.count where inouts[k] || !(isNumeric(params[k]) || same(params[k], .bool)) {
+                throw CheckError(
+                    message: "'@_extern(c)' function parameter of type '\(display(params[k]))' cannot be represented in C")
+            }
+            if !(isNumeric(ret) || same(ret, .bool) || same(ret, .void)) {
+                throw CheckError(
+                    message: "'@_extern(c)' function result of type '\(display(ret))' cannot be represented in C")
+            }
         }
         sig.isMutating = f.isMutating
         sig.isAsync = f.isAsync
@@ -2637,6 +2650,21 @@ struct Checker {
             switch item {
             case .enumDecl(let d):
                 try declareCases(d.name, d)
+            default:
+                break
+            }
+        }
+        // Pass 1c': generic methods are not supported yet.
+        for item in file.items {
+            switch item {
+            case .typeDecl(let d):
+                for m in d.body.methods where !m.generics.isEmpty {
+                    throw CheckError(message: "generic methods are not supported yet")
+                }
+            case .enumDecl(let d):
+                for m in d.body.methods where !m.generics.isEmpty {
+                    throw CheckError(message: "generic methods are not supported yet")
+                }
             default:
                 break
             }
@@ -3827,6 +3855,9 @@ struct Checker {
     }
 
     mutating func funcBody(_ f: FuncDecl, _ sig: Sig, _ owner: String?) throws {
+        if f.externC != nil {
+            return // a C function: no body
+        }
         // A subclass initializer must call `super.init`; Swift calls a
         // superclass `init()` implicitly at the end.
         if f.kind == "init", let o = owner, let p = structs[o]!.superclass, !callsSuperInit(f.body) {
