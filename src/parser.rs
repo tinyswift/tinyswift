@@ -26,6 +26,9 @@ pub fn parse_source(tokens: Vec<Token>, source: Option<std::rc::Rc<crate::diag::
         nested_aliases: Vec::new(),
         unsafe_spans: Vec::new(),
         inline_arrays: Vec::new(),
+        unchecked: false,
+        unchecked_sendable: Vec::new(),
+        final_classes: Vec::new(),
         nest_prefix: String::new(),
         imports: Vec::new(),
     };
@@ -120,6 +123,12 @@ struct Parser {
     unsafe_spans: Vec<Span>,
     /// The counts of the `InlineArray<N, T>` types written.
     inline_arrays: Vec<u64>,
+    /// Set by `@unchecked Sendable` in a conformance list.
+    unchecked: bool,
+    /// The types declared (or extended) `@unchecked Sendable`.
+    unchecked_sendable: Vec<String>,
+    /// The classes declared `final`.
+    final_classes: Vec<String>,
     /// While parsing a nested type, its enclosing type's name and a dot.
     nest_prefix: String,
     /// Library modules imported so far.
@@ -376,6 +385,8 @@ impl Parser {
             exposes,
             unsafe_spans: std::mem::take(&mut self.unsafe_spans),
             inline_arrays,
+            unchecked_sendable: std::mem::take(&mut self.unchecked_sendable),
+            final_classes: std::mem::take(&mut self.final_classes),
         })
     }
 
@@ -745,13 +756,14 @@ impl Parser {
                 } else if raw_type.is_none() && conforms.is_empty() {
                     raw_type = Some(self.type_ref()?);
                 } else {
-                    conforms.push(self.ident("protocol name")?);
+                    conforms.push(self.protocol_name()?);
                 }
                 if !self.eat(&Tok::Comma) {
                     break;
                 }
             }
         }
+        self.note_unchecked(&name);
         self.alias_owner = Some((name.clone(), !generics.is_empty()));
         let saw_discard = std::mem::take(&mut self.saw_discard);
         let mut body = self.type_body(Kind::Enum)?;
@@ -1443,13 +1455,14 @@ impl Parser {
                     }
                     noncopyable = true;
                 } else {
-                    conforms.push(self.ident("protocol name")?);
+                    conforms.push(self.protocol_name()?);
                 }
                 if !self.eat(&Tok::Comma) {
                     break;
                 }
             }
         }
+        self.note_unchecked(&name);
         self.alias_owner = Some((name.clone(), !generics.is_empty()));
         self.saw_discard = false;
         let mut body = self.type_body(Kind::Struct)?;
@@ -1522,11 +1535,31 @@ impl Parser {
 
     /// `A, B, C`
     fn name_list(&mut self) -> Result<Vec<(String, Span)>> {
-        let mut out = vec![self.ident("type name")?];
+        let mut out = vec![self.protocol_name()?];
         while self.eat(&Tok::Comma) {
-            out.push(self.ident("type name")?);
+            out.push(self.protocol_name()?);
         }
         Ok(out)
+    }
+
+    /// A protocol in a conformance list: `@unchecked Sendable` is
+    /// `Sendable`, noted in `unchecked`.
+    fn protocol_name(&mut self) -> Result<(String, Span)> {
+        if matches!(self.peek(), Tok::Ident(a) if a == "@unchecked")
+            && matches!(self.peek_at(1), Tok::Ident(p) if p == "Sendable")
+        {
+            self.bump();
+            self.unchecked = true;
+        }
+        self.ident("protocol name")
+    }
+
+    /// Records that type `name` was declared `@unchecked Sendable`, if
+    /// its conformance list said so.
+    fn note_unchecked(&mut self, name: &str) {
+        if std::mem::take(&mut self.unchecked) {
+            self.unchecked_sendable.push(name.to_string());
+        }
     }
 
     fn extension_decl(&mut self) -> Result<ExtensionDecl> {
@@ -1546,6 +1579,7 @@ impl Parser {
             ));
         }
         let conforms = if self.eat(&Tok::Colon) { self.name_list()? } else { Vec::new() };
+        self.note_unchecked(&target);
         if *self.peek() == Tok::Where {
             if conforms.len() != 1 || conforms[0].0 != "Copyable" {
                 return Err(Diagnostic::error(self.span(), "constrained extensions are not supported yet"));
@@ -1729,7 +1763,8 @@ impl Parser {
     }
 
     fn class_decl(&mut self) -> Result<StructDecl> {
-        if matches!(self.peek(), Tok::Ident(n) if n == "final") {
+        let is_final = matches!(self.peek(), Tok::Ident(n) if n == "final");
+        if is_final {
             self.bump();
         }
         let is_actor = matches!(self.peek(), Tok::Ident(n) if n == "actor");
@@ -1740,6 +1775,10 @@ impl Parser {
         // `class C: Base, P`: the type checker tells a superclass from a protocol.
         let mut conforms = if self.eat(&Tok::Colon) { self.name_list()? } else { Vec::new() };
         let superclass = if conforms.is_empty() { None } else { Some(conforms.remove(0)) };
+        self.note_unchecked(&name);
+        if is_final {
+            self.final_classes.push(name.clone());
+        }
         self.alias_owner = Some((name.clone(), !generics.is_empty()));
         let body = self.type_body(Kind::Class)?;
         Ok(StructDecl {
@@ -3203,6 +3242,9 @@ impl Parser {
                                 nested_aliases: Vec::new(),
                                 unsafe_spans: Vec::new(),
                                 inline_arrays: Vec::new(),
+                                unchecked: false,
+                                unchecked_sendable: Vec::new(),
+                                final_classes: Vec::new(),
                                 nest_prefix: String::new(),
                                 imports: Vec::new(),
                             };

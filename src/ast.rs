@@ -1111,6 +1111,10 @@ pub struct Program {
     pub unsafe_spans: Vec<Span>,
     /// The counts of the `InlineArray<N, T>` types written, sorted.
     pub inline_arrays: Vec<u64>,
+    /// The types declared (or extended) `@unchecked Sendable`.
+    pub unchecked_sendable: Vec<String>,
+    /// The classes declared `final`.
+    pub final_classes: Vec<String>,
 }
 
 /// A top-level function exported from Wasm under `name`.

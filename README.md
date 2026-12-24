@@ -415,7 +415,10 @@ buf.deallocate()
 as in Swift: async calls and actor-isolated accesses from outside the
 actor must be marked with `await` and made from async code (an `async`
 function, a task's body or top-level code), and only an actor's own
-methods change its state.
+methods change its state. `Sendable` is checked as in Swift 6: structs and
+enums of `Sendable` members (and actors) are `Sendable`, a class declared
+`Sendable` must be `final` with only `let` properties (or say
+`@unchecked Sendable`), and a task's result must be `Sendable`.
 
 ```swift
 actor Counter {

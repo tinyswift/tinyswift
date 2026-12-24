@@ -527,9 +527,14 @@ Status: ✅ done · 🚧 in progress · ⏳ planned
 * ✅ Throwing tasks: a `Task` whose body throws is a `Task<T, any Error>`;
   its `value` is read with `try await` and fire-and-forget errors are
   dropped, as in Swift.
+* ✅ `Sendable`, step 1: the protocol, implicit conformance of structs and
+  enums whose members are `Sendable` (and of actors), checked explicit
+  conformances (a class must be `final` with only `let` properties of
+  `Sendable` types; `@unchecked Sendable` opts out), `T: Sendable`
+  constraints, and `Sendable` task and task group results.
 * Concurrency, next: suspension (`Task.sleep`, continuations), a
-  work-stealing executor (or a single-threaded one on MCUs) and Swift 6
-  `Sendable` data-race checking.
+  work-stealing executor (or a single-threaded one on MCUs), and
+  region-based checks of values sent into tasks and actors.
 * ✅ C interop, step 1: `@_extern(c)` functions with scalar types, called
   with the C ABI by the C and Cranelift backends, and C sources, objects
   and libraries on the command line. The interpreter and Wasm provide the

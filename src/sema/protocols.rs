@@ -10,8 +10,8 @@
 use super::*;
 
 /// Protocols the compiler knows without a declaration.
-pub(super) const BUILTIN_PROTOCOLS: [&str; 6] =
-    ["Equatable", "Hashable", "Comparable", "CustomStringConvertible", "Sequence", "IteratorProtocol"];
+pub(super) const BUILTIN_PROTOCOLS: [&str; 7] =
+    ["Equatable", "Hashable", "Comparable", "CustomStringConvertible", "Sequence", "IteratorProtocol", "Sendable"];
 
 impl Checker {
     /// Collects protocols, merges extensions into their types and copies
@@ -360,11 +360,68 @@ impl Checker {
             "CustomStringConvertible" if self.description_of(id).is_none() => {
                 Err(fail("protocol requires property 'description' with type 'String'".to_string()))
             }
+            "Sendable" => self.check_sendable(id, decl_name, span),
             "Comparable" if self.operator_func("<", t).is_none_or(|s| s.ret != Type::Bool) => {
                 Err(fail(format!("protocol requires function '<' with type '({tname}, {tname}) -> Bool'")))
             }
             _ => Ok(()),
         }
+    }
+
+    /// A type declared `Sendable` must be: its stored members `Sendable`,
+    /// and a class `final` with only `let` properties (unless declared
+    /// `@unchecked Sendable`).
+    fn check_sendable(&self, id: StructId, decl_name: &str, span: Span) -> Result<()> {
+        let info = self.struct_info(id);
+        let base = decl_name.split('<').next().unwrap_or(decl_name);
+        if info.is_actor || self.unchecked_sendable.contains(base) {
+            return Ok(());
+        }
+        let name = &info.name;
+        let kind = if info.is_class {
+            "class"
+        } else if info.is_enum {
+            "enum"
+        } else {
+            "struct"
+        };
+        if info.is_class && !self.final_classes.contains(base) {
+            return Err(Diagnostic::error(
+                span,
+                format!("non-final class '{name}' cannot conform to 'Sendable'; use '@unchecked Sendable'"),
+            ));
+        }
+        for c in &info.cases {
+            for (_, t) in &c.payload {
+                if !self.is_sendable(*t, &mut vec![id]) {
+                    return Err(Diagnostic::error(
+                        span,
+                        format!(
+                            "associated value '{}' of 'Sendable'-conforming enum '{name}' has non-Sendable type '{t}'",
+                            c.name
+                        ),
+                    ));
+                }
+            }
+        }
+        for f in &info.fields {
+            if info.is_class && f.mutable {
+                return Err(Diagnostic::error(
+                    span,
+                    format!("stored property '{}' of 'Sendable'-conforming class '{name}' is mutable", f.name),
+                ));
+            }
+            if !self.is_sendable(f.ty, &mut vec![id]) {
+                return Err(Diagnostic::error(
+                    span,
+                    format!(
+                        "stored property '{}' of 'Sendable'-conforming {kind} '{name}' has non-Sendable type '{}'",
+                        f.name, f.ty
+                    ),
+                ));
+            }
+        }
+        Ok(())
     }
 
     fn check_requirements(&mut self, id: StructId, proto: &str, span: Span) -> Result<()> {
@@ -468,6 +525,9 @@ impl Checker {
 
     /// Whether `t` conforms to protocol `p` (built-in or declared).
     pub(super) fn conforms_to(&self, t: Type, p: &str) -> bool {
+        if p == "Sendable" {
+            return self.is_sendable(t, &mut Vec::new());
+        }
         let (Type::Struct(id) | Type::Enum(id) | Type::Class(id)) = t else {
             return match p {
                 "Equatable" => self.is_equatable(t),
@@ -491,6 +551,51 @@ impl Checker {
             c = self.struct_info(x).superclass;
         }
         false
+    }
+
+    /// Whether values of type `t` may be shared across concurrency
+    /// domains: values of `Sendable` members, actors, and the classes and
+    /// types declared `Sendable`. Structs and enums are implicitly
+    /// `Sendable` when their members are; classes and functions are not.
+    pub(super) fn is_sendable(&self, t: Type, seen: &mut Vec<StructId>) -> bool {
+        if let Some(e) = t.array_elem().or(t.optional_inner()) {
+            return self.is_sendable(e, seen);
+        }
+        if let Some((k, v)) = t.dict_types() {
+            return self.is_sendable(k, seen) && self.is_sendable(v, seen);
+        }
+        if let Some(elems) = t.tuple_elems() {
+            return elems.iter().all(|(_, e)| self.is_sendable(*e, seen));
+        }
+        if let Some(ps) = t.existential_protos() {
+            return self.protocol_closure(ps).iter().any(|p| p == "Sendable" || p == "Error");
+        }
+        let (Type::Struct(id) | Type::Enum(id) | Type::Class(id)) = t else {
+            return t.is_numeric() || matches!(t, Type::Bool | Type::String | Type::Character | Type::Void);
+        };
+        let info = self.struct_info(id);
+        if info.is_actor || seen.contains(&id) {
+            return true;
+        }
+        let mut c = Some(id);
+        while let Some(x) = c {
+            if self.conformances.get(&x).is_some_and(|ps| ps.iter().any(|q| q == "Sendable")) {
+                return true;
+            }
+            c = self.struct_info(x).superclass;
+        }
+        if matches!(t, Type::Class(_)) {
+            return false;
+        }
+        seen.push(id);
+        let members: Vec<Type> = if info.is_enum {
+            info.cases.iter().flat_map(|c| c.payload.iter().map(|p| p.1)).collect()
+        } else {
+            info.fields.iter().map(|f| f.ty).collect()
+        };
+        let ok = members.into_iter().all(|m| self.is_sendable(m, seen));
+        seen.pop();
+        ok
     }
 
     /// The element type of iterator type `id`: what its `next()` returns.
