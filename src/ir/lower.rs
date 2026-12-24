@@ -440,9 +440,30 @@ fn export_wrapper<'a>(cx: &'a Ctx<'a>, e: Export) -> Result<(Function, Export)> 
     // address of its fields (a record, as the canonical ABI lays it out).
     let record = matches!(e.result, Some(Type::Struct(_))) && rets.len() > 1;
     let strings = params.iter().chain(&rets).any(in_memory) || record;
-    let host_params: Vec<Type> =
-        params.iter().flat_map(|t| if in_memory(t) { vec![Type::UInt32; 2] } else { vec![*t] }).collect();
-    let host_rets: Vec<Type> = if record {
+    // Enums (without payloads) travel as their case's index, an `i32`:
+    // how many cases each leaf's enum has, if it is one.
+    let mut tags = Vec::new();
+    for t in &sig.params {
+        match t {
+            Type::Enum(id) => tags.push(Some(cx.info(*id).cases.len())),
+            _ => tags.extend(std::iter::repeat_n(None, cx.count(*t))),
+        }
+    }
+    let enum_result = matches!(e.result, Some(Type::Enum(_)));
+    let host_params: Vec<Type> = params
+        .iter()
+        .zip(&tags)
+        .flat_map(|(t, tag)| {
+            if in_memory(t) {
+                vec![Type::UInt32; 2]
+            } else if tag.is_some() {
+                vec![Type::UInt32]
+            } else {
+                vec![*t]
+            }
+        })
+        .collect();
+    let host_rets: Vec<Type> = if record || enum_result {
         vec![Type::UInt32]
     } else {
         rets.iter().map(|t| if in_memory(t) { Type::UInt32 } else { *t }).collect()
@@ -453,8 +474,15 @@ fn export_wrapper<'a>(cx: &'a Ctx<'a>, e: Export) -> Result<(Function, Export)> 
     let mut args = Vec::new();
     let mut made = Vec::new();
     let mut k = 0;
-    for t in &params {
-        if *t == Type::String {
+    for (t, tag) in params.iter().zip(&tags) {
+        if let Some(n) = tag {
+            let v = b.emit(Type::Int, Op::Convert(ins[k]));
+            k += 1;
+            let n = b.int(*n as i128);
+            let ok = b.emit(Type::Bool, Op::Binary(BinOp::Lt, v, n));
+            b.emit_void(Op::Check(ok, "Fatal error: not a case of the enum".into()));
+            args.push(v);
+        } else if *t == Type::String {
             let ptr = b.emit(Type::Int, Op::Convert(ins[k]));
             let len = b.emit(Type::Int, Op::Convert(ins[k + 1]));
             k += 2;
@@ -522,6 +550,13 @@ fn export_wrapper<'a>(cx: &'a Ctx<'a>, e: Export) -> Result<(Function, Export)> 
     }
     let rs = b.emit_call(&e.func, args, &rets);
     b.release(&made);
+    if enum_result {
+        let out = vec![b.emit(Type::UInt32, Op::Truncate(rs[0]))];
+        b.terminate(Terminator::Return(out));
+        let mut f = b.finish();
+        f.name = name.clone();
+        return Ok((f, Export { func: name, strings, ..e }));
+    }
     if record {
         let area = export_area(&mut b);
         let mut off: u32 = 0;

@@ -1050,12 +1050,21 @@ fn wasm_exports(
             }
             _ => false,
         };
-        let allowed = |t: Type| one(t) || record(t) || t.array_elem().is_some_and(one) || t == Type::Void;
+        // Enums without payloads are enums.
+        let plain_enum = |t: Type| match t {
+            Type::Enum(id) => {
+                let info = &structs[id.0 as usize];
+                !info.cases.is_empty() && !info.noncopyable && info.cases.iter().all(|c| c.payload.is_empty())
+            }
+            _ => false,
+        };
+        let allowed =
+            |t: Type| one(t) || record(t) || plain_enum(t) || t.array_elem().is_some_and(one) || t == Type::Void;
         if let Some(t) = sig.params.iter().chain([&sig.ret]).find(|t| !allowed(**t)) {
             return Err(Diagnostic::error(
                 e.span,
                 format!(
-                    "'@_expose(wasm)' functions may only take and return integers, floating point, 'Bool', 'String', arrays of those and structs of numbers and 'Bool' for now, not '{t}'"
+                    "'@_expose(wasm)' functions may only take and return integers, floating point, 'Bool', 'String', arrays of those, structs of numbers and 'Bool', and enums without payloads for now, not '{t}'"
                 ),
             ));
         }
@@ -1077,11 +1086,15 @@ fn wasm_exports(
         }
         let mut records = Vec::new();
         for t in sig.params.iter().chain([&sig.ret]) {
-            if let Type::Struct(id) = t
+            if let Type::Struct(id) | Type::Enum(id) = t
                 && !records.iter().any(|(r, _, _)| r == t)
             {
                 let info = &structs[id.0 as usize];
-                let fields = info.fields.iter().map(|f| (f.name.clone(), f.ty)).collect();
+                // An enum's cases are listed with type `Void`.
+                let fields = match t {
+                    Type::Enum(_) => info.cases.iter().map(|c| (c.name.clone(), Type::Void)).collect(),
+                    _ => info.fields.iter().map(|f| (f.name.clone(), f.ty)).collect(),
+                };
                 records.push((*t, info.name.clone(), fields));
             }
         }
