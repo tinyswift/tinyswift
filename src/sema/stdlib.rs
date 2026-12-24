@@ -451,6 +451,155 @@ func __tsSpan<Element>(_ items: [Element]) -> Span<Element> {
     return Span<Element>(__items: items)
 }
 
+// `Set`: the keys of a dictionary (iterated in insertion order, one of
+// the orders Swift allows).
+struct Set<Element: Hashable>: Sequence, Equatable, CustomStringConvertible {
+    var __storage: [Element: Bool]
+    init() {
+        __storage = [:]
+    }
+    init(_ elements: [Element]) {
+        __storage = [:]
+        for e in elements {
+            __storage[e] = true
+        }
+    }
+    static func __fromArrayLiteral(_ elements: [Element]) -> Set<Element> {
+        return Set<Element>(elements)
+    }
+    var count: Int {
+        return __storage.count
+    }
+    var isEmpty: Bool {
+        return __storage.isEmpty
+    }
+    var first: Element? {
+        return __storage.keys.first
+    }
+    func contains(_ member: Element) -> Bool {
+        return __storage[member] != nil
+    }
+    mutating func insert(_ newMember: Element) -> (inserted: Bool, memberAfterInsert: Element) {
+        if __storage[newMember] != nil {
+            return (false, newMember)
+        }
+        __storage[newMember] = true
+        return (true, newMember)
+    }
+    mutating func update(with newMember: Element) -> Element? {
+        let old: Element? = __storage[newMember] != nil ? newMember : nil
+        __storage[newMember] = true
+        return old
+    }
+    mutating func remove(_ member: Element) -> Element? {
+        if __storage.removeValue(forKey: member) != nil {
+            return member
+        }
+        return nil
+    }
+    mutating func removeAll() {
+        __storage = [:]
+    }
+    func union(_ other: Set<Element>) -> Set<Element> {
+        var out = self
+        for e in other.__storage.keys {
+            out.__storage[e] = true
+        }
+        return out
+    }
+    func union(_ other: [Element]) -> Set<Element> {
+        return union(Set<Element>(other))
+    }
+    func intersection(_ other: Set<Element>) -> Set<Element> {
+        var out = Set<Element>()
+        for e in __storage.keys where other.contains(e) {
+            out.__storage[e] = true
+        }
+        return out
+    }
+    func intersection(_ other: [Element]) -> Set<Element> {
+        return intersection(Set<Element>(other))
+    }
+    func subtracting(_ other: Set<Element>) -> Set<Element> {
+        var out = Set<Element>()
+        for e in __storage.keys where !other.contains(e) {
+            out.__storage[e] = true
+        }
+        return out
+    }
+    func subtracting(_ other: [Element]) -> Set<Element> {
+        return subtracting(Set<Element>(other))
+    }
+    func symmetricDifference(_ other: Set<Element>) -> Set<Element> {
+        return subtracting(other).union(other.subtracting(self))
+    }
+    mutating func formUnion(_ other: Set<Element>) {
+        self = union(other)
+    }
+    mutating func formUnion(_ other: [Element]) {
+        self = union(other)
+    }
+    mutating func formIntersection(_ other: Set<Element>) {
+        self = intersection(other)
+    }
+    mutating func subtract(_ other: Set<Element>) {
+        self = subtracting(other)
+    }
+    mutating func subtract(_ other: [Element]) {
+        self = subtracting(other)
+    }
+    mutating func formSymmetricDifference(_ other: Set<Element>) {
+        self = symmetricDifference(other)
+    }
+    func isSubset(of other: Set<Element>) -> Bool {
+        for e in __storage.keys where !other.contains(e) {
+            return false
+        }
+        return true
+    }
+    func isStrictSubset(of other: Set<Element>) -> Bool {
+        return count < other.count && isSubset(of: other)
+    }
+    func isSuperset(of other: Set<Element>) -> Bool {
+        return other.isSubset(of: self)
+    }
+    func isStrictSuperset(of other: Set<Element>) -> Bool {
+        return other.isStrictSubset(of: self)
+    }
+    func isDisjoint(with other: Set<Element>) -> Bool {
+        for e in __storage.keys where other.contains(e) {
+            return false
+        }
+        return true
+    }
+    func filter(_ isIncluded: (Element) throws -> Bool) rethrows -> Set<Element> {
+        var out = Set<Element>()
+        for e in __storage.keys where try isIncluded(e) {
+            out.__storage[e] = true
+        }
+        return out
+    }
+    func makeIterator() -> __SetIterator<Element> {
+        return __SetIterator<Element>(__items: Array(__storage.keys), __next: 0)
+    }
+    static func == (a: Set<Element>, b: Set<Element>) -> Bool {
+        return a.count == b.count && a.isSubset(of: b)
+    }
+    var description: String {
+        return "\(Array(__storage.keys))"
+    }
+}
+struct __SetIterator<Element>: IteratorProtocol {
+    let __items: [Element]
+    var __next: Int
+    mutating func next() -> Element? {
+        if __next == __items.count {
+            return nil
+        }
+        __next += 1
+        return __items[__next - 1]
+    }
+}
 // Random numbers: splitmix64, seeded from the clock on first use.
 enum __Random {
     static var state: UInt64 = 0
