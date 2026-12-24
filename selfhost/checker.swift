@@ -29,6 +29,8 @@ indirect enum Ty {
     case tuple([String], [Ty])
     // `[K: V]`.
     case dict(Ty, Ty)
+    // `UnsafeMutablePointer<T>` (mutable) or `UnsafePointer<T>`.
+    case pointer(Ty, Bool)
 }
 
 // The type as the Rust checker prints it in diagnostics.
@@ -77,6 +79,8 @@ func display(_ t: Ty) -> String {
             parts.append((labels[k].isEmpty ? "" : labels[k] + ": ") + display(ts[k]))
         }
         return "(" + parts.joined(separator: ", ") + ")"
+    case .pointer(let p, let m):
+        return "Unsafe\(m ? "Mutable" : "")Pointer<\(display(p))>"
     }
 }
 
@@ -1166,6 +1170,82 @@ struct Checker {
     var hasNested = false
     // Whether the program uses `consume`.
     var sawConsume = false
+    // Struct pointee types of pointer types.
+    var pointerStructs: [Ty] = []
+
+    // A type C functions take: integers, floating point, Bool and pointers.
+    func isCType(_ t: Ty) -> Bool {
+        if case .pointer = t {
+            return true
+        }
+        return isNumeric(t) || same(t, .bool)
+    }
+
+    // A struct C has too: stored properties of C scalars and such structs.
+    func isCStruct(_ t: Ty) -> Bool {
+        guard case .named(let n) = t, let info = structs[n], !info.isEnum, !info.isClass else {
+            return false
+        }
+        for f in info.fields {
+            guard let ft = f.ty, !f.weak, isNumeric(ft) || same(ft, .bool) || isCStruct(ft) else {
+                return false
+            }
+        }
+        return true
+    }
+
+    // `UnsafeMutablePointer<T>.allocate(capacity: n)` (also as
+    // `.allocate(capacity:)` with a pointer type expected),
+    // `UnsafePointer(p)` and `UnsafeMutablePointer(mutating: p)`.
+    mutating func pointerStaticCall(_ callee: Callee, _ args: [Arg], _ labels: [String], _ expected: Ty?) throws -> Ty? {
+        var pt = Ty.void
+        var name = ""
+        switch callee {
+        case .method(let recv, let m):
+            guard case .typeExpr(let tr) = recv, case .generic(let n, _) = tr,
+                n == "UnsafeMutablePointer" || n == "UnsafePointer"
+            else {
+                return nil
+            }
+            pt = try resolveValue(tr)
+            name = m
+        case .implicit(let m):
+            var want = expected
+            if let t = expected, let inner = optionalInner(t) {
+                want = inner
+            }
+            guard let t = want, case .pointer = t else {
+                return nil
+            }
+            pt = t
+            name = m
+        case .name(let n):
+            if n != "UnsafeMutablePointer" && n != "UnsafePointer" {
+                return nil
+            }
+            let mutable = n == "UnsafeMutablePointer"
+            try expectArgs(n, labels, [mutable ? "mutating" : ""])
+            let at = try expr(args[0].value, nil)
+            guard case .pointer(let p, let m) = at else {
+                throw CheckError(message: "cannot convert value of type '\(display(at))' to a pointer")
+            }
+            if mutable && m {
+                throw CheckError(message: "'UnsafeMutablePointer(mutating:)' takes an 'UnsafePointer'")
+            }
+            return .pointer(p, mutable)
+        default:
+            return nil
+        }
+        guard case .pointer(_, let mutable) = pt else {
+            return nil
+        }
+        if name != "allocate" || !mutable {
+            throw CheckError(message: "type '\(display(pt))' has no member '\(name)'")
+        }
+        try expectArgs("allocate", labels, ["capacity"])
+        try convert(try expr(args[0].value, .int), .int)
+        return pt
+    }
 
     // The full name of the nested type `n` refers to here: `n` declared
     // in the type whose code is being checked (`Outer.n`), or in a type
@@ -2398,11 +2478,11 @@ struct Checker {
             if !f.generics.isEmpty || throwsType != nil {
                 throw CheckError(message: "an '@_extern(c)' function cannot be generic or throw")
             }
-            for k in 0..<params.count where inouts[k] || !(isNumeric(params[k]) || same(params[k], .bool)) {
+            for k in 0..<params.count where inouts[k] || !isCType(params[k]) {
                 throw CheckError(
                     message: "'@_extern(c)' function parameter of type '\(display(params[k]))' cannot be represented in C")
             }
-            if !(isNumeric(ret) || same(ret, .bool) || same(ret, .void)) {
+            if !isCType(ret) && !same(ret, .void) {
                 throw CheckError(
                     message: "'@_extern(c)' function result of type '\(display(ret))' cannot be represented in C")
             }
@@ -2862,6 +2942,12 @@ struct Checker {
         }
         if anyNoncopyable || sawConsume {
             try checkMoves(file.items)
+        }
+        for t in pointerStructs where !isCStruct(t) {
+            throw CheckError(
+                message:
+                "pointers to '\(display(t))' are not supported yet (only to integers, floating point, Bool and structs of those)"
+            )
         }
     }
 
@@ -3324,6 +3410,18 @@ struct Checker {
             return .optional(types[0])
         case ("Dictionary", 2):
             return .dict(types[0], types[1])
+        case ("UnsafeMutablePointer", 1), ("UnsafePointer", 1):
+            let t = types[0]
+            if case .named(let n) = t, !structs[n]!.isEnum, !structs[n]!.isClass {
+                // Checked at the end, once every field type is known.
+                pointerStructs.append(t)
+            } else if !(isNumeric(t) || same(t, .bool)) {
+                throw CheckError(
+                    message:
+                    "pointers to '\(display(t))' are not supported yet (only to integers, floating point, Bool and structs of those)"
+                )
+            }
+            return .pointer(t, name == "UnsafeMutablePointer")
         case ("UnsafeMutablePointer", _), ("UnsafePointer", _), ("VolatileMappedRegister", _):
             throw Unsupported(what: "type \(name)")
         default:
@@ -4726,6 +4824,13 @@ struct Checker {
                 return
             }
             let bt = try expr(base, nil)
+            // Memory a pointer points to is not part of the pointer's value.
+            if case .pointer(_, let m) = bt {
+                if !m {
+                    throw CheckError(message: "cannot \(verb) property: 'pointee' is a get-only property")
+                }
+                return
+            }
             if case .tuple = bt {
                 try checkAssignable(base, verb)
                 return
@@ -4773,6 +4878,12 @@ struct Checker {
                 }
             }
         case .subscriptExpr(let base, _), .subscriptDefault(let base, _, _):
+            if case .pointer(_, let m) = try expr(base, nil) {
+                if !m {
+                    throw CheckError(message: "cannot \(verb) through subscript: subscript is get-only")
+                }
+                return
+            }
             do {
                 try checkAssignable(base, verb)
             } catch let err as CheckError {
@@ -5252,6 +5363,10 @@ struct Checker {
                 return bt
             }
             let bt = try expr(base, nil)
+            if case .pointer(let pt, _) = bt {
+                try convert(try expr(index, .int), .int)
+                return pt
+            }
             if case .dict(let k, let v) = bt {
                 try convert(try expr(index, k), k)
                 return .optional(v)
@@ -5312,6 +5427,12 @@ struct Checker {
             }
             if field == "unicodeScalars" && (same(bt, .string) || same(bt, .character)) {
                 return .array(.named("Unicode.Scalar"))
+            }
+            if case .pointer(let pt, _) = bt {
+                if field != "pointee" {
+                    throw CheckError(message: "value of type '\(display(bt))' has no member '\(field)'")
+                }
+                return pt
             }
             switch bt {
             case .character:
@@ -5677,6 +5798,18 @@ struct Checker {
             let rchar = (same(lbase, .character) || same(lbase, .named("Unicode.Scalar"))) && isStrLiteral(r)
             rt = try expr(
                 r, isImplicitMember(r) || (isLiteral(r) && isNumeric(lbase)) || isArrayLiteral(r) || rchar ? lt : hint)
+        }
+        // Pointer arithmetic and identity.
+        if case .pointer = lt {
+            if (op == "+" || op == "-") && same(rt, .int) {
+                return lt
+            }
+            if (op == "==" || op == "!=") && same(rt, lt) {
+                return .bool
+            }
+            throw CheckError(
+                message:
+                "binary operator '\(op)' cannot be applied to operands of type '\(display(lt))' and '\(display(rt))'")
         }
         // Integer literals adapt to a floating-point type on the other side.
         if same(lt, .int) && isFloat(rt) && isLiteral(l) {
@@ -6315,6 +6448,9 @@ struct Checker {
         var labels: [String] = []
         for a in args {
             labels.append(a.label)
+        }
+        if let t = try pointerStaticCall(callee, args, labels, expected) {
+            return t
         }
         var name = ""
         switch callee {
@@ -7110,6 +7246,31 @@ struct Checker {
         }
         if case .array(let elem) = rt {
             return try arrayMethod(recv, name, args, labels, rt, elem)
+        }
+        if case .pointer(let pt, let mutable) = rt {
+            var want: [String] = []
+            var params: [Ty] = []
+            var ret = Ty.void
+            if name == "deallocate" {
+                want = []
+            } else if name == "advanced" {
+                want = ["by"]
+                params = [.int]
+                ret = rt
+            } else if name == "initialize" && mutable && args.count == 2 {
+                want = ["repeating", "count"]
+                params = [pt, .int]
+            } else if name == "initialize" && mutable {
+                want = ["to"]
+                params = [pt]
+            } else {
+                throw CheckError(message: "value of type '\(display(rt))' has no member '\(name)'")
+            }
+            try expectArgs(name, labels, want)
+            for k in 0..<args.count {
+                try convert(try expr(args[k].value, params[k]), params[k])
+            }
+            return ret
         }
         if same(rt, .character) {
             if name != "uppercased" && name != "lowercased" {
