@@ -429,8 +429,9 @@ Status: ✅ done · 🚧 in progress · ⏳ planned
   consume, consuming borrowed values or inside loops, implicit copies).
   Moves hand over references without retain/release in every backend.
   Noncopyable enums (`enum Slot: ~Copyable { case held(Token) }`) may
-  hold noncopyable values; `switch` and `if case` borrow them, and
-  `consuming` methods and parameters take ownership.
+  hold noncopyable values; `switch` borrows them, `if case` consumes
+  them (as in Swift 6.2), and `consuming` methods and parameters take
+  ownership.
   Still to come: noncopyable generics (`T: ~Copyable`), `deinit` in enums,
   optionals of noncopyable types, borrowing captures, partial consumption.
 * ✅ Static exclusivity enforcement: overlapping `inout` arguments, and an

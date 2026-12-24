@@ -1,5 +1,5 @@
-// Noncopyable enums: payloads are moved, switch and if-case borrow, and
-// consuming methods and parameters take ownership.
+// Noncopyable enums: payloads are moved, switch borrows, if case consumes,
+// and consuming methods and parameters take ownership.
 struct Token: ~Copyable {
     let id: Int
     deinit { print("drop token", id) }
@@ -7,7 +7,6 @@ struct Token: ~Copyable {
 enum Slot: ~Copyable {
     case empty
     case held(Token)
-    case pair(Token, Int)
 
     var isEmpty: Bool {
         switch self {
@@ -20,7 +19,6 @@ enum Slot: ~Copyable {
         switch self {
         case .empty: return "empty"
         case .held(let t): return "held \(t.id)"
-        case .pair(let t, let n): return "pair \(t.id) x\(n)"
         }
     }
 
@@ -32,22 +30,31 @@ func take(_ s: consuming Slot) {
     print("took", s.describe())
 }
 func peek(_ s: borrowing Slot) -> Bool {
-    if case .held(let t) = s {
-        return t.id > 1
+    switch s {
+    case .held(let t): return t.id > 1
+    case .empty: return false
     }
-    return false
+}
+func open(_ s: consuming Slot) -> Int {
+    if case .held(let t) = s {
+        print("opened")
+        return t.id
+    }
+    return 0
 }
 func demo() {
     let a = Slot.held(Token(id: 1))
     print(a.describe(), a.isEmpty, peek(a))
     take(a)
-    var b = Slot.pair(Token(id: 2), 3)
+    var b = Slot.held(Token(id: 2))
     print(peek(b))
     b = .held(Token(id: 4))
     print(b.describe())
     b.release()
     let c = Slot.empty
     print(c.describe(), c.isEmpty)
+    print(open(Slot.held(Token(id: 5))))
+    print(open(c))
     print("end")
 }
 demo()

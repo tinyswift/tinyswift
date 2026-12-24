@@ -2310,7 +2310,7 @@ impl<'a> Gen<'a> {
             }
         };
         let mut out = String::new();
-        for op in ["retain", "release", "autorelease"] {
+        for op in ["retain", "release", "autorelease", "take"] {
             let mut body = String::new();
             match t {
                 Type::Struct(id) => {
@@ -2420,6 +2420,16 @@ impl<'a> Gen<'a> {
             return t;
         }
         let v = self.expr(e);
+        if matches!(e.kind, ExprKind::Call { .. }) {
+            // A temporary: take it back from the autorelease pool.
+            return match e.ty {
+                t if is_ref(t) => format!("(({})ts_take({v}))", c_type(t)),
+                t if self.managed(t) && !matches!(t, Type::Func(_) | Type::Existential(_)) => {
+                    format!("ts_take_{}({v})", c_type(t))
+                }
+                t => self.retain_e(t, &v),
+            };
+        }
         self.retain_e(e.ty, &v)
     }
 
@@ -4248,6 +4258,25 @@ static void *ts_autorelease(void *p) {
         if (!ts_arp) ts_fatal("out of memory");
     }
     ts_arp[ts_arp_len++] = p;
+    return p;
+}
+
+/* Ownership of a value just returned (and autoreleased) by a call, for a
+   callee that consumes it: its pool entry is taken back, so the object
+   dies when the callee is done with it, not at the end of the statement. */
+static void *ts_take(void *p) {
+    if (!p) return p;
+    /* Building the value may have retained and autoreleased it again
+       (an enum case around a new object): take back every entry. */
+    size_t found = 0;
+    for (size_t i = ts_arp_len, n = 0; i > 0 && n < 8; i--, n++) {
+        if (ts_arp[i - 1] == p) {
+            ts_arp[i - 1] = NULL;
+            found++;
+        }
+    }
+    if (!found) return ts_retain(p);
+    while (--found) ts_release(p);
     return p;
 }
 

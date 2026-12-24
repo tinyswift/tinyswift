@@ -318,10 +318,32 @@ impl Mover<'_> {
                     self.declare(name, *ty, *name_span)?;
                 }
                 Cond::Case { pattern, value } => {
-                    // Matching borrows the value.
-                    self.expr(value, Ctx::Borrow)?;
-                    self.pattern(pattern)?;
+                    // Unlike `switch`, `if case` consumes a noncopyable value,
+                    // and its bindings own the parts.
+                    if let Err(mut d) = self.expr(value, Ctx::Consume) {
+                        // Swift points at the pattern.
+                        if d.message.ends_with("is borrowed and cannot be consumed") {
+                            d.span = pattern.span;
+                        }
+                        return Err(d);
+                    }
+                    self.pattern_owned(pattern)?;
                 }
+            }
+        }
+        Ok(())
+    }
+
+    /// Like `pattern`, for bindings that own what they bind.
+    fn pattern_owned(&mut self, p: &mut Pattern) -> Result<()> {
+        self.pattern(p)?;
+        let mut names = Vec::new();
+        bound_names(p, &mut names);
+        for n in names {
+            if let Some(v) = self.vars.get_mut(&n)
+                && v.storage == Storage::Borrowed
+            {
+                v.storage = Storage::Owned;
             }
         }
         Ok(())
@@ -768,6 +790,17 @@ impl Mover<'_> {
             }
         });
         res
+    }
+}
+
+/// The variables a pattern binds.
+fn bound_names(p: &Pattern, out: &mut Vec<String>) {
+    match &p.kind {
+        PatternKind::Bind { name, .. } => out.push(name.clone()),
+        PatternKind::EnumCase { subpatterns, .. } => subpatterns.iter().for_each(|(_, p)| bound_names(p, out)),
+        PatternKind::OptionalSome(sub) => bound_names(sub, out),
+        PatternKind::Tuple(elems) => elems.iter().for_each(|p| bound_names(p, out)),
+        _ => {}
     }
 }
 
