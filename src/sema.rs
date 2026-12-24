@@ -392,6 +392,9 @@ fn check_program(mut program: Program, intrinsics: bool) -> Result<Checked> {
         Item::Enum(e) => e.name == "Task",
         _ => false,
     });
+    if !cx.intrinsics && !stdlib::own_names(&program).contains("Span") {
+        check_spans(&program)?;
+    }
     if !cx.intrinsics {
         cx.foundation = program.imports.iter().any(|m| m == "Foundation");
         let volatile = program.imports.iter().any(|m| m == "_Volatile");
@@ -400,6 +403,12 @@ fn check_program(mut program: Program, intrinsics: bool) -> Result<Checked> {
     if !cx.user_task && !cx.intrinsics {
         let own = stdlib::own_names(&program);
         stdlib::add_library(&mut program, &own, concurrency::PRELUDE);
+    }
+    if !cx.intrinsics {
+        let own = stdlib::own_names(&program);
+        for n in program.inline_arrays.clone() {
+            stdlib::add_library(&mut program, &own, &stdlib::inline_array(n));
+        }
     }
     cx.resolve_extensions(&mut program)?;
 
@@ -2425,7 +2434,11 @@ impl Checker {
         if let Some(&id) = self.type_instances.get(&key) {
             return Ok(self.nominal_type(id));
         }
-        let inst_name = format!("{name}<{}>", types.iter().map(|t| swift_type_name(*t)).collect::<Vec<_>>().join(", "));
+        let mut inst_name =
+            format!("{name}<{}>", types.iter().map(|t| swift_type_name(*t)).collect::<Vec<_>>().join(", "));
+        if let Some(n) = inline_array_count(name) {
+            inst_name = format!("InlineArray<{n}, {}>", swift_type_name(types[0]));
+        }
         // Generic types are specialized, so one that holds a bigger
         // instance of itself (`var next: Node<Node>?`) would never end.
         if inst_name.matches('<').count() > 32 {
@@ -3409,8 +3422,11 @@ impl Checker {
         let StmtKind::ForEach { vars, tuple, seq, body, .. } = &mut s.kind else { unreachable!() };
         allow_slice(seq);
         // `for i in a.indices` iterates over `0..<a.count`.
+        // (Other types' `indices`, as the library's `InlineArray` and
+        // `Span` have, are sequences.)
         if let ExprKind::Member(base, field, fspan) = &mut seq.kind
             && field == "indices"
+            && !matches!(self.expr(&mut base.clone(), None), Ok(Type::Struct(_)))
         {
             let bt = self.expr(base, None)?;
             if bt.array_elem().is_none() {
@@ -3866,10 +3882,18 @@ impl Checker {
             };
         }
         // `[.a, .b]` for a type with a `__fromArrayLiteral` (option sets).
-        if let ExprKind::ArrayLit(_) = &e.kind
+        if let ExprKind::ArrayLit(elems) = &e.kind
             && let Some(Type::Struct(id)) = expected
             && self.methods.keys().any(|(sid, n, _)| *sid == id && n.ends_with("__fromArrayLiteral"))
         {
+            if let Some(n) = self.instance_args.get(&id).and_then(|(name, _)| inline_array_count(name))
+                && elems.len() as u64 != n
+            {
+                return Err(Diagnostic::error(
+                    e.span,
+                    format!("expected {n} elements in inline array literal, but got {}", elems.len()),
+                ));
+            }
             let span = e.span;
             let lit = std::mem::replace(&mut e.kind, ExprKind::Nil);
             let base = Expr::new(ExprKind::Name(self.struct_info(id).name.clone()), span);
@@ -4142,7 +4166,8 @@ impl Checker {
                 }
                 // `s.utf8` and `s.unicodeScalars` are checked again as calls,
                 // from the unchecked base.
-                let unchecked = (field == "utf8" || field == "unicodeScalars").then(|| (**base).clone());
+                let unchecked =
+                    (field == "utf8" || field == "unicodeScalars" || field == "span").then(|| (**base).clone());
                 let bt = self.expr(base, None)?;
                 if field == "unicodeScalars"
                     && matches!(bt, Type::String | Type::Character)
@@ -4165,6 +4190,19 @@ impl Checker {
                     e.kind = ExprKind::Call {
                         callee: Callee::Name("__tsUnicodeScalars".into(), span),
                         args: vec![Arg { label: None, value: text }],
+                        target: CallTarget::Unresolved,
+                    };
+                    return self.expr(e, expected);
+                }
+                if bt.array_elem().is_some()
+                    && field == "span"
+                    && let Some(base) = unchecked.clone()
+                {
+                    // A view of the elements (the array, shared).
+                    let span = e.span;
+                    e.kind = ExprKind::Call {
+                        callee: Callee::Name("__tsSpan".into(), span),
+                        args: vec![Arg { label: None, value: base }],
                         target: CallTarget::Unresolved,
                     };
                     return self.expr(e, expected);
@@ -7869,5 +7907,65 @@ fn allow_slice(e: &mut Expr) {
         && n == SLICE_INDEX
     {
         *n = format!("{SLICE_INDEX}Ok");
+    }
+}
+
+/// `N`, for the library's `__InlineArrayN` (`InlineArray<N, Element>`).
+fn inline_array_count(name: &str) -> Option<u64> {
+    name.strip_prefix("__InlineArray")?.parse().ok()
+}
+
+/// Spans are not `Escapable`: they may not outlive the value they view, so
+/// functions do not return them and types do not store them.
+fn check_spans(program: &Program) -> Result<()> {
+    let is_span =
+        |t: &Option<TypeRef>| matches!(t, Some(TypeRef { kind: TypeRefKind::Generic(n, _), .. }) if n == "Span");
+    let func = |f: &FuncDecl| -> Result<()> {
+        if is_span(&f.ret) && !stdlib::is_library(f.name_span) {
+            return Err(Diagnostic::error(
+                f.ret.as_ref().unwrap().span,
+                "a function cannot return a 'Span': a span may not outlive the value it views",
+            ));
+        }
+        Ok(())
+    };
+    for item in &program.items {
+        match item {
+            Item::Func(f) => func(f)?,
+            Item::Struct(d) if !stdlib::is_library(d.name_span) => {
+                for f in &d.fields {
+                    if is_span(&f.ty) {
+                        let kind = if d.is_class { "class" } else { "struct" };
+                        return Err(Diagnostic::error(
+                            f.ty.as_ref().unwrap().span,
+                            format!(
+                                "stored property '{}' of 'Escapable'-conforming {kind} '{}' has non-Escapable type '{}'",
+                                f.name,
+                                d.name,
+                                type_ref_text(f.ty.as_ref().unwrap())
+                            ),
+                        ));
+                    }
+                }
+                for m in &d.methods {
+                    func(m)?;
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+/// How `t` is written: `Span<Int>`.
+fn type_ref_text(t: &TypeRef) -> String {
+    match &t.kind {
+        TypeRefKind::Name(n) => n.clone(),
+        TypeRefKind::Generic(n, args) => {
+            format!("{n}<{}>", args.iter().map(type_ref_text).collect::<Vec<_>>().join(", "))
+        }
+        TypeRefKind::Array(e) => format!("[{}]", type_ref_text(e)),
+        TypeRefKind::Optional(e) => format!("{}?", type_ref_text(e)),
+        _ => "Span".into(),
     }
 }

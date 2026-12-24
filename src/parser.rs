@@ -25,6 +25,7 @@ pub fn parse_source(tokens: Vec<Token>, source: Option<std::rc::Rc<crate::diag::
         alias_owner: None,
         nested_aliases: Vec::new(),
         unsafe_spans: Vec::new(),
+        inline_arrays: Vec::new(),
         nest_prefix: String::new(),
         imports: Vec::new(),
     };
@@ -117,6 +118,8 @@ struct Parser {
     nested_aliases: Vec<Item>,
     /// Expressions marked `unsafe`.
     unsafe_spans: Vec<Span>,
+    /// The counts of the `InlineArray<N, T>` types written.
+    inline_arrays: Vec<u64>,
     /// While parsing a nested type, its enclosing type's name and a dot.
     nest_prefix: String,
     /// Library modules imported so far.
@@ -363,7 +366,17 @@ impl Parser {
         }
         items.append(&mut self.nested_aliases);
         let imports = std::mem::take(&mut self.imports);
-        Ok(Program { items, tests, imports, exposes, unsafe_spans: std::mem::take(&mut self.unsafe_spans) })
+        let mut inline_arrays = std::mem::take(&mut self.inline_arrays);
+        inline_arrays.sort_unstable();
+        inline_arrays.dedup();
+        Ok(Program {
+            items,
+            tests,
+            imports,
+            exposes,
+            unsafe_spans: std::mem::take(&mut self.unsafe_spans),
+            inline_arrays,
+        })
     }
 
     /// `#expect(condition)`: a call of the test runner's `__tsExpect`,
@@ -545,7 +558,27 @@ impl Parser {
             TypeRef { kind: TypeRefKind::Opaque(protos), span: start.to(end) }
         } else {
             let (name, span) = self.ident("type name")?;
-            if name == "Dictionary" && *self.peek() == Tok::Lt && !self.tok().space_before {
+            if name == "InlineArray"
+                && *self.peek() == Tok::Lt
+                && !self.tok().space_before
+                && matches!(self.peek_at(1), Tok::Int(_))
+            {
+                // `InlineArray<3, Int>`: the library's `__InlineArray3<Int>`
+                // (an integer generic parameter, per count used).
+                self.bump();
+                let Tok::Int(n) = self.peek().clone() else { unreachable!() };
+                let n_span = self.tok().span;
+                self.bump();
+                let n = u64::try_from(n)
+                    .ok()
+                    .filter(|n| *n <= 1 << 20)
+                    .ok_or_else(|| Diagnostic::error(n_span, "an 'InlineArray' holds at most 1048576 elements here"))?;
+                self.expect(&Tok::Comma, "between an inline array's count and element type")?;
+                let elem = self.type_ref()?;
+                let end = self.close_angle()?;
+                self.inline_arrays.push(n);
+                TypeRef { kind: TypeRefKind::Generic(format!("__InlineArray{n}"), vec![elem]), span: span.to(end) }
+            } else if name == "Dictionary" && *self.peek() == Tok::Lt && !self.tok().space_before {
                 self.bump();
                 let k = Box::new(self.type_ref()?);
                 self.expect(&Tok::Comma, "between dictionary key and value types")?;
@@ -3169,6 +3202,7 @@ impl Parser {
                                 alias_owner: None,
                                 nested_aliases: Vec::new(),
                                 unsafe_spans: Vec::new(),
+                                inline_arrays: Vec::new(),
                                 nest_prefix: String::new(),
                                 imports: Vec::new(),
                             };
@@ -3269,6 +3303,24 @@ impl Parser {
                 {
                     let save = self.pos;
                     self.pos -= 1;
+                    if let Ok(ty) = self.type_ref()
+                        && *self.peek() == Tok::LBrace
+                        && !self.no_trailing
+                        && !self.tok().newline_before
+                    {
+                        // `Stack<Int> { ... }`: the trailing closure is
+                        // added by the caller.
+                        let span = ty.span;
+                        return Ok(Expr::new(
+                            ExprKind::Call {
+                                callee: Callee::Type(ty),
+                                args: Vec::new(),
+                                target: CallTarget::Unresolved,
+                            },
+                            span,
+                        ));
+                    }
+                    self.pos = save - 1;
                     if let Ok(ty) = self.type_ref()
                         && *self.peek() == Tok::LParen
                         && !self.tok().space_before

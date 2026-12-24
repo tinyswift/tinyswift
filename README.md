@@ -336,6 +336,12 @@ error: 'h' used after consume
 A move costs nothing at run time: backends hand the reference over instead
 of retaining it. See `tests/run/noncopyable.swift`.
 
+Swift 6.2's fixed-size and view types are there too: `InlineArray<3, Int>`
+holds exactly three elements (an array literal must have three, and copies
+are independent values), and `xs.span` (of an array or an inline array) is a
+read-only `Span` that may not outlive what it views: functions do not return
+spans and types do not store them. See `tests/run/inline_arrays.swift`.
+
 ## Error handling
 
 Errors work as in Swift 6: functions are `throws` or use typed throws

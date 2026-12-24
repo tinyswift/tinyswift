@@ -478,7 +478,14 @@ Status: ✅ done · 🚧 in progress · ⏳ planned
   `inout` argument overlapping a `mutating` method's receiver, are compile
   errors (distinct stored properties may be accessed at once; array
   elements may not). Dynamic checks for class properties are still to come.
-* `Span`/`InlineArray`-style safe views over contiguous memory.
+* 🚧 `Span`/`InlineArray`-style safe views over contiguous memory:
+  `InlineArray<N, Element>` (an integer generic parameter: literals are
+  checked against the count; `init(repeating:)`, `init(_:)` from a closure,
+  subscripts, `indices`, `swapAt`; not a `Sequence`, as in Swift) and
+  read-only `Span<Element>` from `array.span` and `inlineArray.span`, which
+  functions may not return and types may not store. Still to come: storage
+  inline rather than in a fixed-size array, `MutableSpan`, `RawSpan`,
+  spans in closures and `@lifetime` dependencies.
 * ✅ `unsafe` constructs behind an explicit opt-in, for FFI and drivers:
   Swift 6.2's `unsafe` expressions are accepted everywhere, and with
   `--strict-memory-safety` every expression that uses a pointer must be

@@ -996,6 +996,11 @@ struct Parser {
                 // `Stack<Int>(...)` calls a generic type's initializer.
                 let save = pos
                 pos -= 1
+                if let ty = try? typeRef(), isPunct("{"), !noTrailing, !token().newlineBefore {
+                    // `Stack<Int> { ... }`: the caller adds the closure.
+                    return .call(.type(ty), [])
+                }
+                pos = save - 1
                 if let ty = try? typeRef(), isPunct("("), !token().spaceBefore {
                     _ = bump()
                     let args = try callArgs()
@@ -1210,7 +1215,25 @@ struct Parser {
         } else {
             let name = try identName()
             let angle = isPunct("<") && !token().spaceBefore
-            if name == "Dictionary" && angle {
+            var count = ""
+            if name == "InlineArray" && angle {
+                switch toks[pos + 1].tok {
+                case .int(let text): count = text
+                default: break
+                }
+            }
+            if !count.isEmpty {
+                // `InlineArray<3, Int>`: the library's `__InlineArray3<Int>`.
+                _ = bump()
+                _ = bump()
+                guard let n = Int(count), n <= 1048576 else {
+                    throw ParseError(message: "an 'InlineArray' holds at most 1048576 elements here")
+                }
+                try expect(",")
+                let elem = try typeRef()
+                try closeAngle()
+                t = .generic("__InlineArray\(n)", [elem])
+            } else if name == "Dictionary" && angle {
                 _ = bump()
                 let k = try typeRef()
                 try expect(",")
