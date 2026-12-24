@@ -344,6 +344,7 @@ fn check_program(mut program: Program, intrinsics: bool) -> Result<Checked> {
         nonescaping_arg: false,
         inout_copies_next: HashSet::new(),
         inout_copies: HashSet::new(),
+        real_self: false,
         method_overloads: HashMap::new(),
         type_params: HashMap::new(),
         instances: HashMap::new(),
@@ -1195,6 +1196,8 @@ struct Checker {
     /// The local copies of `inout` parameters that closures capture: like
     /// the parameters, only non-escaping closures may capture them.
     inout_copies: HashSet<String>,
+    /// The `SelfRef` being checked is the method's own `self`.
+    real_self: bool,
     /// Methods overloaded by parameter type: every signature under the key
     /// (`methods` holds the first).
     method_overloads: HashMap<MethodKey, Vec<FuncSig>>,
@@ -2626,6 +2629,19 @@ impl Checker {
             let StmtKind::Expr(e) = st.kind else { unreachable!() };
             f.body.stmts.push(Stmt { kind: StmtKind::Return(Some(e)), span: st.span });
         }
+        // `self` in a mutating method of a struct or enum, the same way.
+        let mut copied = copied;
+        if let Some((id, true)) = sig.owner
+            && matches!(f.kind, FuncKind::Normal | FuncKind::Setter)
+            && !self.struct_info(id).is_class
+            && !self.struct_info(id).noncopyable
+        {
+            let mut members: HashSet<String> = self.struct_info(id).fields.iter().map(|fi| fi.name.clone()).collect();
+            members.extend(self.methods.keys().filter(|k| k.0 == id).map(|k| k.1.clone()));
+            if inout_capture::self_in_closure(&f.body, &members) {
+                copied.insert(0, ("self".to_string(), f.name_span));
+            }
+        }
         for (name, span) in copied.into_iter().rev() {
             self.inout_copies_next.insert(name.clone());
             let stmts = inout_capture::copy_stmts(&name, span);
@@ -3679,6 +3695,12 @@ impl Checker {
                 }
                 Type::String
             }
+            // A mutating method's own `self`, shadowed by a local copy.
+            ExprKind::Name(n) if n == inout_capture::REAL_SELF => {
+                e.kind = ExprKind::SelfRef;
+                self.real_self = true;
+                return self.expr(e, expected);
+            }
             ExprKind::Name(n) => match self.lookup(n) {
                 Some(Resolved::Var(info)) if info.unique.starts_with("$alias:") => {
                     // A weak or unowned capture: the value in its box.
@@ -3753,7 +3775,9 @@ impl Checker {
                 }
             },
             // `self` captured weakly, or bound by `guard let self = self`.
-            ExprKind::SelfRef if self.scopes[1..].iter().any(|s| s.contains_key("self")) => {
+            ExprKind::SelfRef
+                if !std::mem::take(&mut self.real_self) && self.scopes[1..].iter().any(|s| s.contains_key("self")) =>
+            {
                 e.kind = ExprKind::Name("self".into());
                 return self.expr(e, expected);
             }
@@ -4175,6 +4199,7 @@ impl Checker {
                 }
             }
             ExprKind::Coalesce(l, r) => {
+                self.operator_try(l, r)?;
                 let lt = self.expr(l, expected.map(Type::optional))?;
                 let Some(inner) = lt.optional_inner() else {
                     return Err(Diagnostic::error(
@@ -4283,6 +4308,9 @@ impl Checker {
             }
             ExprKind::Binary(op, l, r) => {
                 let op = *op;
+                if matches!(op, BinOp::And | BinOp::Or) {
+                    self.operator_try(l, r)?;
+                }
                 if is_shift(op) {
                     // `x << n`: `n` may be any integer type; the result has the type of `x`.
                     let lt = self.expr(l, expected.filter(|t| t.is_integer()))?;
@@ -5298,8 +5326,9 @@ impl Checker {
                 .with_note("mark method 'mutating' to make 'self' mutable"));
             }
             self.check_args(args, &sig)?;
+            // Checked like an explicit `self` (a closure captures it).
             let mut recv = Expr::new(ExprKind::SelfRef, name_span);
-            recv.ty = self.nominal_type(id);
+            self.expr(&mut recv, None)?;
             if mutating || self.nc_mutating.contains(&sig.symbol) {
                 receiver_overlap(&recv, args)?;
             }
@@ -5380,6 +5409,9 @@ impl Checker {
                 if !f.mutable && f.has_default {
                     mapping.push(None);
                     continue;
+                }
+                if next + 1 == args.len() && is_trailing_closure(&args[next]) && f.ty.func_parts().is_some() {
+                    args[next].label = Some(f.name.clone());
                 }
                 if next < args.len() && args[next].label.as_deref() == Some(f.name.as_str()) {
                     self.expr(&mut args[next].value, Some(f.ty))?;
@@ -6232,6 +6264,10 @@ impl Checker {
         };
         let inout = self.inout_vars.contains(&info.unique) || self.inout_copies.contains(&info.unique);
         if inout && self.closures.iter().any(|c| c.base > idx && !c.nonescaping) {
+            if name == "self" {
+                return Err(Diagnostic::error(span, "escaping closure captures mutating 'self' parameter")
+                    .with_note("copy the values the closure needs into local constants first"));
+            }
             return Err(Diagnostic::error(span, format!("escaping closure captures 'inout' parameter '{name}'"))
                 .with_note("closures cannot capture 'inout' parameters yet; copy the value into a local first"));
         }
@@ -6465,6 +6501,7 @@ impl Checker {
             implicit_params: false,
             ret: None,
             throws: false,
+            trailing: false,
             body,
             symbol: String::new(),
             capture_list: Vec::new(),
@@ -7000,6 +7037,14 @@ fn fill_defaults(labels: &[Option<String>], defaults: &[Option<Expr>], args: &mu
         if next < args.len() && args[next].label == *l {
             plan.push(Some(next));
             next += 1;
+        } else if next + 1 == args.len()
+            && is_trailing_closure(&args[next])
+            && defaults[i + 1..].iter().all(Option::is_some)
+        {
+            // `t.keep { ... }` for `keep(where:)`.
+            args[next].label.clone_from(l);
+            plan.push(Some(next));
+            next += 1;
         } else if defaults[i].is_some() {
             plan.push(None);
         } else {
@@ -7017,6 +7062,11 @@ fn fill_defaults(labels: &[Option<String>], defaults: &[Option<Expr>], args: &mu
         });
     }
     true
+}
+
+/// An unlabeled closure written after the call's parentheses.
+fn is_trailing_closure(a: &Arg) -> bool {
+    a.label.is_none() && matches!(&a.value.kind, ExprKind::Closure(c) if c.trailing)
 }
 
 fn param_labels(f: &FuncDecl) -> Vec<Option<String>> {

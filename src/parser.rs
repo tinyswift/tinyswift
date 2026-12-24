@@ -2548,7 +2548,10 @@ impl Parser {
                         && matches!(e.kind, ExprKind::Call { .. } | ExprKind::Member(..) | ExprKind::Name(_)) =>
                 {
                     let start = self.bump().span;
-                    let closure = self.trailing(true, |p| p.closure(start))?;
+                    let mut closure = self.trailing(true, |p| p.closure(start))?;
+                    if let ExprKind::Closure(c) = &mut closure.kind {
+                        c.trailing = true;
+                    }
                     let span = e.span.to(closure.span);
                     let arg = Arg { label: None, value: closure };
                     e = match e.kind {
@@ -2659,6 +2662,7 @@ impl Parser {
             implicit_params,
             ret,
             throws,
+            trailing: false,
             body,
             symbol: String::new(),
             capture_list,
@@ -3029,6 +3033,7 @@ impl Parser {
                     implicit_params: true,
                     ret: None,
                     throws: false,
+                    trailing: false,
                     body: Block { stmts: vec![Stmt { kind: StmtKind::Expr(body), span }] },
                     symbol: String::new(),
                     capture_list: Vec::new(),

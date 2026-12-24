@@ -375,6 +375,7 @@ pub fn lower(checked: &Checked, module: &str) -> Result<Module> {
     while i < cx.printed.borrow().len() {
         let (t, span) = cx.printed.borrow()[i];
         m.funcs.push(array::print_function(&cx, i, t, span)?);
+        m.funcs.push(array::describe_function(&cx, i, t, span)?);
         i += 1;
     }
     // Last: lowering registers the object kinds these functions cover.
@@ -795,7 +796,7 @@ struct FnBuilder<'a> {
     owned: Vec<Vec<String>>,
     /// The hidden variable a string being built is in, while printing
     /// appends to it instead of writing to stdout.
-    sink: Option<String>,
+    pub(super) sink: Option<String>,
     /// For a throwing function: the leaf types of its result (returned as
     /// zeros when an error propagates).
     pub(super) throws: Option<Vec<Type>>,
