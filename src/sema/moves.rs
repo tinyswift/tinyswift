@@ -818,6 +818,14 @@ impl Mover<'_> {
                 inner.block(&mut c.body)?;
                 return Ok(());
             }
+            // Like Swift, wrapping a noncopyable variable in an optional
+            // must be marked with `consume`.
+            ExprKind::InjectOptional(x)
+                if self.is_nc(x.ty) && matches!(x.kind, ExprKind::Name(_) | ExprKind::SelfRef) =>
+            {
+                return Err(Diagnostic::error(x.span, format!("implicit conversion to '{}' is consuming", e.ty))
+                    .with_note("add 'consume' to make consumption explicit"));
+            }
             ExprKind::Paren(x)
             | ExprKind::Try(_, x)
             | ExprKind::Await(x)

@@ -8,7 +8,7 @@ struct Token: ~Copyable {
 struct Slot: ~Copyable {
     var held: Token?
     init() { held = nil }
-    mutating func put(_ t: consuming Token) { held = t }
+    mutating func put(_ t: consuming Token) { held = consume t }
     mutating func take() -> Token? { held.take() }
 }
 
