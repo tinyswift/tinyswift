@@ -517,7 +517,7 @@ Status: ✅ done · 🚧 in progress · ⏳ planned
   type checker, ported for the scalar core (scalars, optionals, arrays,
   functions and control flow), structs, enums with `switch`, and classes
   with single inheritance, agrees with `src/sema.rs` on every file it
-  covers (299 of them), now including protocols (requirements,
+  covers (306 of them), now including protocols (requirements,
   refinement, protocol extensions), extensions, `Equatable`
   conformances, computed properties, raw-value enums, static
   members, `any P` existentials, generic functions, labeled
@@ -544,8 +544,9 @@ Status: ✅ done · 🚧 in progress · ⏳ planned
   delegating `self.init`, extension initializers and `Self` in member
   signatures (which the compiler now accepts too), actors, `async`/`await`
   and `Task` (from the compiler's prelude), and closure arguments to
-  generic functions. Next it grows to `Sequence` conformances and
-  pointers. The port has
+  generic functions, user `Sequence` and `IteratorProtocol` types in
+  `for`-`in`, `a.indices`, `s.utf8`, `s.unicodeScalars` and
+  `String(decoding:as:)`. Next it grows to pointers and nested types. The port has
   found ten language gaps so far, and all are closed: declaring
   `let x: T` or `var x: T` without a value and assigning it later
   (checked by a definite-initialization pass, `src/sema/definite.rs`;

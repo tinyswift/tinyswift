@@ -1979,8 +1979,14 @@ struct Checker {
                 if operatorFunc("<", .named(name)) == nil {
                     throw failP
                 }
-            case "Sequence", "IteratorProtocol":
-                throw Unsupported(what: "conformance to \(p)")
+            case "IteratorProtocol":
+                if iteratorElement(name) == nil {
+                    throw failP
+                }
+            case "Sequence":
+                if sequenceIterator(name) == nil {
+                    throw failP
+                }
             default:
                 try checkRequirements(name, p, failP)
             }
@@ -2125,6 +2131,32 @@ struct Checker {
                 }
             }
         }
+    }
+
+    // The element type of iterator type `n`: what its `next()` returns.
+    func iteratorElement(_ n: String) -> Ty? {
+        guard let info = structs[n] else {
+            return nil
+        }
+        for sig in info.methods where sig.name == "next" && sig.labels.isEmpty {
+            return optionalInner(sig.ret)
+        }
+        return nil
+    }
+
+    // The iterator type of sequence type `n`: what `makeIterator()`
+    // returns, or the type itself if it is its own iterator.
+    func sequenceIterator(_ n: String) -> Ty? {
+        guard let info = structs[n] else {
+            return nil
+        }
+        for sig in info.methods where sig.name == "makeIterator" && sig.labels.isEmpty {
+            guard case .named(let it) = sig.ret, iteratorElement(it) != nil else {
+                return nil
+            }
+            return sig.ret
+        }
+        return iteratorElement(n) != nil ? .named(n) : nil
     }
 
     mutating func checkRequirements(_ name: String, _ proto: String, _ fail: CheckError) throws {
@@ -3944,16 +3976,47 @@ struct Checker {
             if !tuple && vars.count != 1 {
                 throw Unsupported(what: "tuple patterns")
             }
-            switch seq {
-            case .member(_, let field):
-                if field == "indices" {
-                    throw Unsupported(what: "indices")
+            // `for i in a.indices` iterates over `0..<a.count`.
+            if case .member(let base, let field) = seq, field == "indices" {
+                let bt = try expr(base, nil)
+                if arrayElem(bt) == nil {
+                    throw CheckError(message: "value of type '\(display(bt))' has no member 'indices'")
                 }
-            default:
-                break
+                if tuple {
+                    throw CheckError(message: "a range's elements are integers, not tuples")
+                }
+                scopes.append([:])
+                if vars[0] != "_" {
+                    try declare(vars[0], .int, false)
+                }
+                try block(body)
+                scopes.removeLast()
+                return
             }
             sliceOK = true
             let st = try expr(seq, nil)
+            if case .named(let n) = st {
+                // A user type conforming to `Sequence`: `var it =
+                // seq.makeIterator(); while let x = it.next() { ... }`.
+                guard let itTy = sequenceIterator(n) else {
+                    throw CheckError(message: "for-in loop requires '\(n)' to conform to 'Sequence'")
+                }
+                if tuple {
+                    throw CheckError(message: "tuple patterns over a custom sequence are not supported yet")
+                }
+                counter += 1
+                let it = "iterator \(counter)"
+                var initial = seq
+                if !same(itTy, st) {
+                    initial = .call(.method(seq, "makeIterator"), [])
+                }
+                counter += 1
+                let name = vars[0] == "_" ? "_unused \(counter)" : vars[0]
+                let next = Expr.call(.method(.name(it), "next"), [])
+                try stmt(
+                        .block([.varDecl(true, it, nil, initial), .whileStmt([.bind(false, name, next)], body)]))
+                return
+            }
             var pairs: Ty? = nil
             if case .dict(let k, let v) = st {
                 pairs = .tuple(["key", "value"], [k, v])
@@ -4785,6 +4848,13 @@ struct Checker {
             }
             return .null
         case .str(let pieces):
+            if let t = plain, same(t, .named("Unicode.Scalar")), pieces.count == 1, case .lit(let text) = pieces[0] {
+                // `let u: Unicode.Scalar = "a"`: a one-scalar literal.
+                if text.unicodeScalars.count != 1 {
+                    throw CheckError(message: "a 'Unicode.Scalar' literal must hold exactly one scalar")
+                }
+                return t
+            }
             if let t = plain, same(t, .character), isStrLiteral(e) {
                 // A Character literal: exactly one grapheme cluster.
                 var text = ""
@@ -5063,11 +5133,15 @@ struct Checker {
             default:
                 break
             }
-            if field == "utf8" || field == "unicodeScalars" {
-                throw Unsupported(what: "member \(field)")
-            }
             sliceOK = ["count", "isEmpty", "first", "last"].contains(field)
             let bt = try expr(base, nil)
+            // The bytes and the scalars, as arrays (Swift's views, copied).
+            if field == "utf8" && same(bt, .string) {
+                return .array(.sized("UInt8"))
+            }
+            if field == "unicodeScalars" && (same(bt, .string) || same(bt, .character)) {
+                return .array(.named("Unicode.Scalar"))
+            }
             switch bt {
             case .character:
                 switch field {
@@ -5404,12 +5478,12 @@ struct Checker {
             // `opt == 2`, `s.first == "a"`: the literal takes the optional's
             // wrapped type.
             let rbase = isLiteral(l) || isStrLiteral(l) ? optionalInner(rt) ?? rt : rt
-            let lchar = same(rbase, .character) && isStrLiteral(l)
+            let lchar = (same(rbase, .character) || same(rbase, .named("Unicode.Scalar"))) && isStrLiteral(l)
             lt = try expr(l, isImplicitMember(l) || isNumeric(rbase) || isArrayLiteral(l) || lchar ? rt : hint)
         } else {
             lt = try expr(l, hint)
             let lbase = isLiteral(r) || isStrLiteral(r) ? optionalInner(lt) ?? lt : lt
-            let rchar = same(lbase, .character) && isStrLiteral(r)
+            let rchar = (same(lbase, .character) || same(lbase, .named("Unicode.Scalar"))) && isStrLiteral(r)
             rt = try expr(
                 r, isImplicitMember(r) || (isLiteral(r) && isNumeric(lbase)) || isArrayLiteral(r) || rchar ? lt : hint)
         }
@@ -6341,6 +6415,21 @@ struct Checker {
                 try convert(try expr(a.value, .bool), .bool)
             }
             return .optional(.string)
+        }
+        if name == "String" && labels == ["decoding", "as"] {
+            var utf8 = false
+            if case .member(let b, let m) = args[1].value, m == "self", case .name(let u) = b, u == "UTF8" {
+                utf8 = true
+            }
+            if !utf8 {
+                throw CheckError(message: "only 'UTF8.self' is supported here")
+            }
+            let bytes = Ty.array(.sized("UInt8"))
+            let t = try expr(args[0].value, bytes)
+            if !same(t, bytes) && !same(t, .named("Data")) {
+                throw CheckError(message: "'String(decoding:as:)' needs '[UInt8]' bytes, not '\(display(t))'")
+            }
+            return .string
         }
         if name == "Int" && labels == ["", "radix"] {
             // The library's `__tsParseInt(_:_:)`.
