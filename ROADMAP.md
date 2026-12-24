@@ -124,6 +124,9 @@ Status: ✅ done · 🚧 in progress · ⏳ planned
 * ✅ A string's sequence methods (`s.map`, `s.filter` (a string),
   `s.enumerated()`, `s.sorted()`, `s.contains(where:)`, ...), and closures
   whose body is a closure (`{ x in { y in x + y } }`).
+* ✅ Multi-statement closures infer their result type from the first
+  `return` (`xs.map { x in let y = x * 2; return y + 1 }`), and
+  `[1.5, 2].reduce(0, +)` takes the integer literal as a `Double`.
 * ✅ Labeled statements (`outer: for`, `break outer`, `continue outer`, labeled
   `if`/`switch`/`do`), `for ... where`.
 * ✅ Integer types `Int8`…`Int64`, `UInt`, `UInt8`…`UInt64`, and `Float`, with
@@ -541,7 +544,7 @@ Status: ✅ done · 🚧 in progress · ⏳ planned
   type checker, ported for the scalar core (scalars, optionals, arrays,
   functions and control flow), structs, enums with `switch`, and classes
   with single inheritance, agrees with `src/sema.rs` on every file it
-  covers (336 of them), now including protocols (requirements,
+  covers (338 of them), now including protocols (requirements,
   refinement, protocol extensions), extensions, `Equatable`
   conformances, computed properties, raw-value enums, static
   members, `any P` existentials, generic functions, labeled
