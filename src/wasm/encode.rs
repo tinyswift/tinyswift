@@ -142,8 +142,11 @@ pub mod op {
     pub const F64_CEIL: u8 = 0x9b;
     pub const F64_FLOOR: u8 = 0x9c;
     pub const F64_TRUNC: u8 = 0x9d;
+    pub const F64_NEAREST: u8 = 0x9e;
     pub const F64_SQRT: u8 = 0x9f;
     pub const F64_ADD: u8 = 0xa0;
+    pub const F64_SUB: u8 = 0xa1;
+    pub const F64_COPYSIGN: u8 = 0xa6;
     pub const I32_WRAP_I64: u8 = 0xa7;
     pub const I64_EXTEND_I32_S: u8 = 0xac;
     pub const I64_EXTEND_I32_U: u8 = 0xad;
@@ -152,6 +155,7 @@ pub mod op {
     pub const F32_CONVERT_I64_S: u8 = 0xb4;
     pub const F32_CONVERT_I64_U: u8 = 0xb5;
     pub const F32_DEMOTE_F64: u8 = 0xb6;
+    pub const F64_CONVERT_I32_U: u8 = 0xb8;
     pub const F64_CONVERT_I64_S: u8 = 0xb9;
     pub const F64_CONVERT_I64_U: u8 = 0xba;
     pub const F64_PROMOTE_F32: u8 = 0xbb;

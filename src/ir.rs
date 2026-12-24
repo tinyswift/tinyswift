@@ -391,6 +391,7 @@ pub fn is_c_math(name: &str) -> bool {
             | "ceil"
             | "trunc"
             | "round"
+            | "rint"
             | "fabs"
             | "sin"
             | "cos"
