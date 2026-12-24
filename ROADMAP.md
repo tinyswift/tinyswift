@@ -443,8 +443,12 @@ Status: ✅ done · 🚧 in progress · ⏳ planned
   and `take()` moves the value out and leaves `nil`. An `inout` parameter
   may be consumed if it is given a new value before the function returns.
   Like Swift 6.2, noncopyable enums cannot have a `deinit` yet.
+  Partial consumption (SE-0429): a stored property of an owned noncopyable
+  struct without a `deinit` may be moved out (`let l = pair.left`, or
+  `return left` in a `consuming` method); the rest stays usable, and, as
+  in Swift, only the whole value may be assigned again.
   Still to come: conditional `Copyable` conformance, borrowing captures,
-  partial consumption, assigning to `self` in noncopyable types.
+  assigning to `self` in noncopyable types.
 * ✅ Static exclusivity enforcement: overlapping `inout` arguments, and an
   `inout` argument overlapping a `mutating` method's receiver, are compile
   errors (distinct stored properties may be accessed at once; array

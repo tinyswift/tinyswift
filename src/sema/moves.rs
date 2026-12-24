@@ -68,6 +68,9 @@ struct Mover<'a> {
     moved: &'a mut HashSet<String>,
     /// Inside a `consuming` method (where `discard self` is allowed).
     consuming_method: bool,
+    /// The variable being used is the base of a stored property access,
+    /// which may be partially consumed.
+    member_base: bool,
 }
 
 pub(super) fn check(
@@ -259,6 +262,7 @@ impl<'a> Mover<'a> {
             depth: 0,
             moved,
             consuming_method: false,
+            member_base: false,
         }
     }
 }
@@ -434,6 +438,30 @@ impl Mover<'_> {
                         // Reinitializes a consumed variable.
                         let n = n.clone();
                         self.consumed.remove(&n);
+                        let prefix = format!("{n}.");
+                        self.consumed.retain(|k, _| !k.starts_with(&prefix));
+                    }
+                    // Like Swift, a partially consumed value may only be
+                    // reinitialized as a whole.
+                    ExprKind::Member(base, field, _)
+                        if field != crate::parser::DISCARDED
+                            && matches!(base.kind, ExprKind::Name(_) | ExprKind::SelfRef) =>
+                    {
+                        let root = match &base.kind {
+                            ExprKind::Name(n) => n.clone(),
+                            _ => "self".to_string(),
+                        };
+                        if self.consumed.contains_key(&format!("{root}.{field}")) {
+                            return Err(Diagnostic::error(
+                                target.span,
+                                format!(
+                                    "cannot partially reinitialize '{}' after it has been consumed; only full \
+                                     reinitialization is allowed",
+                                    source_name(&root)
+                                ),
+                            ));
+                        }
+                        self.expr(target, Ctx::Borrow)?;
                     }
                     ExprKind::Member(base, field, _)
                         if field == crate::parser::DISCARDED && matches!(base.kind, ExprKind::SelfRef) =>
@@ -641,6 +669,29 @@ impl Mover<'_> {
         Ok(())
     }
 
+    /// Whether a stored property of the variable `name` (of type `t`) may
+    /// be consumed on its own (SE-0429): `name` must be owned storage of a
+    /// noncopyable struct without a `deinit`.
+    fn partially_consumable(&self, name: &str, t: Type, span: Span) -> Result<bool> {
+        let Some(v) = self.vars.get(name) else { return Ok(false) };
+        let Type::Class(id) = t else { return Ok(false) };
+        if !self.structs[id.0 as usize].noncopyable || v.storage != Storage::Owned {
+            return Ok(false);
+        }
+        let shown = source_name(name);
+        if self.sigs.values().any(|f| f.kind == FuncKind::Deinit && f.owner.is_some_and(|o| o.0 == id)) {
+            return Err(Diagnostic::error(
+                span,
+                format!("cannot partially consume '{shown}' when it has a deinitializer"),
+            ));
+        }
+        if v.loop_depth < self.loop_depth {
+            return Err(Diagnostic::error(span, format!("'{shown}' consumed in a loop"))
+                .with_note("it would be used again on the next iteration"));
+        }
+        Ok(true)
+    }
+
     /// A use of the variable `name` (`self` for `self`).
     fn use_var(&mut self, name: &str, ctx: Ctx, span: Span, explicit: bool) -> Result<bool> {
         let Some(v) = self.vars.get(name).copied() else { return Ok(false) };
@@ -657,6 +708,15 @@ impl Mover<'_> {
         if self.consumed.contains_key(name) {
             return Err(Diagnostic::error(span, format!("'{shown}' used after consume"))
                 .with_note("assign it a new value first to use it again"));
+        }
+        if !self.member_base {
+            let prefix = format!("{name}.");
+            let mut parts: Vec<&String> = self.consumed.keys().filter(|k| k.starts_with(&prefix)).collect();
+            parts.sort();
+            if let Some(p) = parts.first() {
+                return Err(Diagnostic::error(span, format!("'{shown}' used after partial consume"))
+                    .with_note(format!("'{shown}.{}' was consumed", &p[prefix.len()..])));
+            }
         }
         if ctx == Ctx::Copy && v.noncopyable {
             return Err(Diagnostic::error(span, format!("noncopyable '{shown}' cannot be copied here")));
@@ -742,6 +802,33 @@ impl Mover<'_> {
                 return Ok(());
             }
             ExprKind::Member(base, field, fspan) => {
+                let root = match &base.kind {
+                    ExprKind::Name(n) if self.vars.contains_key(n) => Some(n.clone()),
+                    ExprKind::SelfRef if self.vars.contains_key("self") => Some("self".to_string()),
+                    _ => None,
+                };
+                if let Some(r) = &root {
+                    let path = format!("{r}.{field}");
+                    if self.consumed.contains_key(&path) {
+                        return Err(Diagnostic::error(
+                            e.span,
+                            format!("'{}.{field}' used after consume", source_name(r)),
+                        )
+                        .with_note("assign it a new value first to use it again"));
+                    }
+                    if nc && ctx == Ctx::Consume && self.partially_consumable(r, base.ty, *fspan)? {
+                        self.member_base = true;
+                        let res = self.expr(base, Ctx::Borrow);
+                        self.member_base = false;
+                        res?;
+                        self.consumed.insert(path, e.span);
+                        let inner = std::mem::replace(e, Expr::new(ExprKind::Nil, e.span));
+                        let ty = inner.ty;
+                        *e = Expr::new(ExprKind::Consume(Box::new(inner)), e.span);
+                        e.ty = ty;
+                        return Ok(());
+                    }
+                }
                 if nc && ctx == Ctx::Consume {
                     return Err(Diagnostic::error(
                         *fspan,
@@ -752,7 +839,10 @@ impl Mover<'_> {
                 if nc && ctx == Ctx::Copy {
                     return Err(Diagnostic::error(e.span, format!("noncopyable type '{}' cannot be used here", e.ty)));
                 }
-                return self.expr(base, Ctx::Borrow);
+                self.member_base = root.is_some();
+                let res = self.expr(base, Ctx::Borrow);
+                self.member_base = false;
+                return res;
             }
             ExprKind::Call { callee, args, target } => {
                 match target {

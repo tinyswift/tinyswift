@@ -1,0 +1,19 @@
+drop 2
+took 1
+drop 1
+splitting b
+finish 4
+drop 4
+finish 3
+drop 3
+finish 5
+drop 5
+drop 6
+pair c2 7 8
+drop 7
+drop 8
+finish 9
+drop 9
+left still 8
+drop 8
+done

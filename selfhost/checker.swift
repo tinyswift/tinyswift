@@ -2223,7 +2223,7 @@ struct Checker {
                     continue
                 }
                 if !synthesizedEq.contains(name) {
-                    if operatorFunc("==", .named(name)) == nil {
+                    guard let f = operatorFunc("==", .named(name)), same(f.ret, .bool) else {
                         throw failP
                     }
                     continue
@@ -2264,7 +2264,7 @@ struct Checker {
                     throw failP
                 }
             case "Comparable":
-                if operatorFunc("<", .named(name)) == nil {
+                guard let f = operatorFunc("<", .named(name)), same(f.ret, .bool) else {
                     throw failP
                 }
             case "IteratorProtocol":
@@ -9409,6 +9409,12 @@ struct Mover {
             return
         case .member(let base, let field):
             if nc && ctx == "consume" {
+                switch base {
+                case .name, .selfRef:
+                    throw Unsupported(what: "partial consumption")
+                default:
+                    break
+                }
                 throw CheckError(message: "cannot consume noncopyable stored property '\(field)'")
             }
             if nc && ctx == "copy" {

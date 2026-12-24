@@ -294,7 +294,7 @@ impl Checker {
             "Equatable" if self.synthesized_eq.contains(decl_name) => {
                 synthesized("Equatable", &|t| self.is_equatable(t))
             }
-            "Equatable" if self.operator_func("==", t).is_none() => {
+            "Equatable" if self.operator_func("==", t).is_none_or(|s| s.ret != Type::Bool) => {
                 Err(fail(format!("protocol requires function '==' with type '({tname}, {tname}) -> Bool'")))
             }
             "Hashable" if info.is_simple_enum() => Ok(()),
@@ -312,7 +312,7 @@ impl Checker {
             "CustomStringConvertible" if self.description_of(id).is_none() => {
                 Err(fail("protocol requires property 'description' with type 'String'".to_string()))
             }
-            "Comparable" if self.operator_func("<", t).is_none() => {
+            "Comparable" if self.operator_func("<", t).is_none_or(|s| s.ret != Type::Bool) => {
                 Err(fail(format!("protocol requires function '<' with type '({tname}, {tname}) -> Bool'")))
             }
             _ => Ok(()),
