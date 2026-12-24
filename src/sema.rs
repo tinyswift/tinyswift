@@ -2672,7 +2672,9 @@ impl Checker {
             .collect();
         for (p, ty) in f.params.iter_mut().zip(&sig.params) {
             let source = p.name.clone();
-            p.name = self.declare(&p.name, p.span, *ty, p.inout)?;
+            // `consuming` parameters are mutable, like `var`s.
+            let mutable = p.inout || p.convention == ParamConvention::Consuming;
+            p.name = self.declare(&p.name, p.span, *ty, mutable)?;
             if p.inout {
                 self.inout_vars.insert(p.name.clone());
             }

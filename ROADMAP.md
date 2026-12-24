@@ -450,6 +450,7 @@ Status: ✅ done · 🚧 in progress · ⏳ planned
   Conditional `Copyable` conformance: `extension Box: Copyable where T:
   Copyable {}` makes `Box<Int>` an ordinary copyable value type while
   `Box<Token>` stays noncopyable.
+  `consuming` parameters are mutable bindings, as in Swift.
   Still to come: borrowing captures, assigning to `self` in noncopyable
   types.
 * ✅ Static exclusivity enforcement: overlapping `inout` arguments, and an
