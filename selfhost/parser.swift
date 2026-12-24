@@ -1550,7 +1550,19 @@ struct Parser {
             conforms = try nameList()
         }
         if isPunct("where") {
-            throw ParseError(message: "constrained extensions are not supported yet")
+            if conforms != ["Copyable"] {
+                throw ParseError(message: "constrained extensions are not supported yet")
+            }
+            // A conditional `Copyable` conformance (the checker skips it).
+            _ = bump()
+            while true {
+                _ = try identName()
+                try expect(":")
+                _ = try identName()
+                if !eat(",") {
+                    break
+                }
+            }
         }
         aliasOwner = target
         aliasOwnerGeneric = false

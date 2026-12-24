@@ -20,6 +20,7 @@ impl Checker {
     pub(super) fn resolve_extensions(&mut self, program: &mut Program) -> Result<()> {
         let mut kept = Vec::new();
         let mut extensions = Vec::new();
+        let mut conditional = Vec::new();
         for item in std::mem::take(&mut program.items) {
             match item {
                 Item::Protocol(p) => {
@@ -32,11 +33,58 @@ impl Checker {
                     }
                     self.protocols.insert(p.name.clone(), p);
                 }
+                Item::Extension(e) if e.copyable_where.is_some() => conditional.push(e),
                 Item::Extension(e) => extensions.push(e),
                 other => kept.push(other),
             }
         }
         program.items = kept;
+        for e in conditional {
+            let decl = program.items.iter().find_map(|i| match i {
+                Item::Struct(s) if s.name == e.target && !s.is_class => {
+                    Some((s.noncopyable, s.generics.clone(), s.methods.iter().find(|m| m.kind == FuncKind::Deinit)))
+                }
+                Item::Enum(d) if d.name == e.target => Some((d.noncopyable, d.generics.clone(), None)),
+                _ => None,
+            });
+            let Some((noncopyable, generics, deinit)) = decl else {
+                return Err(Diagnostic::error(
+                    e.target_span,
+                    format!("conditional 'Copyable' conformance requires a generic struct or enum, not '{}'", e.target),
+                ));
+            };
+            if !noncopyable {
+                return Err(Diagnostic::error(
+                    e.target_span,
+                    format!("redundant conformance of '{}' to 'Copyable'", e.target),
+                ));
+            }
+            if let Some(d) = deinit {
+                return Err(Diagnostic::error(
+                    d.name_span,
+                    format!(
+                        "deinitializer cannot be declared in generic struct '{}' that conforms to 'Copyable'",
+                        e.target
+                    ),
+                ));
+            }
+            let params = e.copyable_where.unwrap();
+            for (p, span) in &params {
+                match generics.iter().find(|g| g.name == *p) {
+                    Some(g) if g.noncopyable => {}
+                    Some(_) => {
+                        return Err(Diagnostic::error(*span, format!("generic parameter '{p}' is already 'Copyable'")));
+                    }
+                    None => return Err(Diagnostic::error(*span, format!("cannot find type '{p}' in scope"))),
+                }
+            }
+            if self.conditional_copyable.insert(e.target.clone(), params.into_iter().map(|p| p.0).collect()).is_some() {
+                return Err(Diagnostic::error(
+                    e.target_span,
+                    format!("redundant conformance of '{}' to 'Copyable'", e.target),
+                ));
+            }
+        }
         self.user_types = program
             .items
             .iter()

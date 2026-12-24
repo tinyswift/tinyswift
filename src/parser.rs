@@ -1462,7 +1462,44 @@ impl Parser {
         }
         let conforms = if self.eat(&Tok::Colon) { self.name_list()? } else { Vec::new() };
         if *self.peek() == Tok::Where {
-            return Err(Diagnostic::error(self.span(), "constrained extensions are not supported yet"));
+            if conforms.len() != 1 || conforms[0].0 != "Copyable" {
+                return Err(Diagnostic::error(self.span(), "constrained extensions are not supported yet"));
+            }
+            // Conditional `Copyable` conformance.
+            self.bump();
+            let mut params = Vec::new();
+            loop {
+                let (p, span) = self.ident("generic parameter name")?;
+                self.expect(&Tok::Colon, "after the generic parameter")?;
+                let (c, cspan) = self.ident("protocol name")?;
+                if c != "Copyable" {
+                    return Err(Diagnostic::error(
+                        cspan,
+                        "a conditional 'Copyable' conformance may only require 'Copyable'",
+                    ));
+                }
+                params.push((p, span));
+                if !self.eat(&Tok::Comma) {
+                    break;
+                }
+            }
+            self.expect(&Tok::LBrace, "to start the extension body")?;
+            if *self.peek() != Tok::RBrace {
+                return Err(Diagnostic::error(
+                    self.span(),
+                    "members in a conditional 'Copyable' extension are not supported yet",
+                ));
+            }
+            self.bump();
+            return Ok(ExtensionDecl {
+                target,
+                target_span,
+                conforms,
+                copyable_where: Some(params),
+                fields: Vec::new(),
+                methods: Vec::new(),
+                statics: Vec::new(),
+            });
         }
         self.alias_owner = Some((target.clone(), false));
         let body = self.type_body(Kind::Extension)?;
@@ -1470,6 +1507,7 @@ impl Parser {
             target,
             target_span,
             conforms,
+            copyable_where: None,
             fields: body.fields,
             methods: body.methods,
             statics: body.statics,

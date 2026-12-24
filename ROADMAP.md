@@ -447,8 +447,11 @@ Status: ✅ done · 🚧 in progress · ⏳ planned
   struct without a `deinit` may be moved out (`let l = pair.left`, or
   `return left` in a `consuming` method); the rest stays usable, and, as
   in Swift, only the whole value may be assigned again.
-  Still to come: conditional `Copyable` conformance, borrowing captures,
-  assigning to `self` in noncopyable types.
+  Conditional `Copyable` conformance: `extension Box: Copyable where T:
+  Copyable {}` makes `Box<Int>` an ordinary copyable value type while
+  `Box<Token>` stays noncopyable.
+  Still to come: borrowing captures, assigning to `self` in noncopyable
+  types.
 * ✅ Static exclusivity enforcement: overlapping `inout` arguments, and an
   `inout` argument overlapping a `mutating` method's receiver, are compile
   errors (distinct stored properties may be accessed at once; array

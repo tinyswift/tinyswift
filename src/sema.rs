@@ -353,6 +353,7 @@ fn check_program(mut program: Program, intrinsics: bool) -> Result<Checked> {
         generic_types: HashMap::new(),
         has_nested: false,
         type_instances: HashMap::new(),
+        conditional_copyable: HashMap::new(),
         instance_items: Vec::new(),
         struct_spans: Vec::new(),
         ready: false,
@@ -1237,6 +1238,9 @@ struct Checker {
     has_nested: bool,
     /// Instances of generic types: (name, type arguments) to the instance.
     type_instances: HashMap<(String, Vec<Type>), StructId>,
+    /// Generic noncopyable types that are `Copyable` when these generic
+    /// parameters are (`extension Box: Copyable where T: Copyable {}`).
+    conditional_copyable: HashMap<String, Vec<String>>,
     /// Declarations of generic type instances, in creation order.
     instance_items: Vec<InstanceItem>,
     /// Where each nominal type is declared.
@@ -2221,11 +2225,17 @@ impl Checker {
             }
             return Err(Diagnostic::error(span, format!("cannot find type '{name}' in scope")));
         };
-        let (generics, decl_span, is_enum, is_class, noncopyable) = match &item {
-            Item::Struct(s) => (s.generics.clone(), s.name_span, false, s.is_class || s.noncopyable, s.noncopyable),
+        let (generics, decl_span, is_enum, is_class, mut noncopyable) = match &item {
+            Item::Struct(s) => (s.generics.clone(), s.name_span, false, s.is_class, s.noncopyable),
             Item::Enum(e) => (e.generics.clone(), e.name_span, true, false, e.noncopyable),
             _ => unreachable!(),
         };
+        // Conditionally `Copyable`: copyable when the named parameters are.
+        if noncopyable && let Some(params) = self.conditional_copyable.get(name) {
+            noncopyable = generics.iter().zip(&types).any(|(g, &t)| params.contains(&g.name) && self.is_noncopyable(t));
+        }
+        // Noncopyable structs are represented as classes.
+        let is_class = is_class || (noncopyable && !is_enum);
         if generics.len() != types.len() {
             let how = if types.len() > generics.len() { "many" } else { "few" };
             return Err(Diagnostic::error(
