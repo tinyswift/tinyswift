@@ -109,6 +109,12 @@ Status: ✅ done · 🚧 in progress · ⏳ planned
   classes, enums and generic types, with `g[x, y] = v` and `g[i] += 1`.
   Changing part of a subscript's value (`p[0].x = 1`) is not supported
   yet. `try` may also appear in any condition of an `if` or `guard`.
+* ✅ Ranges as values: `let r = 2..<5`, `Range<Int>`, `ClosedRange<Int>`
+  (`count`, `contains`, `isEmpty`, bounds, printing), `Array(0..<n)`,
+  `(0..<n).map { ... }`, `for i in (0..<n).reversed()`, and
+  `stride(from:to:by:)` / `stride(from:through:by:)`; a user `Sequence`
+  also gets the array methods (`map`, `filter`, `reduce`, ...) and
+  `S.Element`. Only integer ranges so far.
 * ✅ Labeled statements (`outer: for`, `break outer`, `continue outer`, labeled
   `if`/`switch`/`do`), `for ... where`.
 * ✅ Integer types `Int8`…`Int64`, `UInt`, `UInt8`…`UInt64`, and `Float`, with
@@ -526,7 +532,7 @@ Status: ✅ done · 🚧 in progress · ⏳ planned
   type checker, ported for the scalar core (scalars, optionals, arrays,
   functions and control flow), structs, enums with `switch`, and classes
   with single inheritance, agrees with `src/sema.rs` on every file it
-  covers (327 of them), now including protocols (requirements,
+  covers (328 of them), now including protocols (requirements,
   refinement, protocol extensions), extensions, `Equatable`
   conformances, computed properties, raw-value enums, static
   members, `any P` existentials, generic functions, labeled

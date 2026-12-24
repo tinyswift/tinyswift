@@ -377,6 +377,7 @@ enum Prec {
     static let and = 2
     static let cmp = 3
     static let coalesce = 4
+    static let range = 5
     static let add = 6
     static let mul = 7
     static let shift = 8
@@ -637,6 +638,19 @@ struct Parser {
                 lhs = .cast(lhs, kind, try typeRef())
                 continue
             }
+            // `a..<b` and `a...b` as values (a range bound by `)`, `]` or
+            // `,` is a one-sided one, which only subscripts take).
+            if (isPunct("..<") || isPunct("...")) && Prec.range >= minPrec && !isPunctAt(1, ")")
+                && !isPunctAt(1, "]") && !isPunctAt(1, ",")
+            {
+                let closed = isPunct("...")
+                _ = bump()
+                let rhs = try binary(Prec.range + 1)
+                lhs = .call(.name(closed ? "__tsClosedRange" : "__tsRange"), [
+                    Arg(label: "", value: lhs), Arg(label: "", value: rhs),
+                ])
+                continue
+            }
             if isPunct("??") && Prec.coalesce >= minPrec {
                 _ = bump()
                 lhs = .coalesce(lhs, try binary(Prec.coalesce))
@@ -855,6 +869,15 @@ struct Parser {
         var args: [Arg] = []
         if !isPunct("..<") && !isPunct("...") {
             let lo = try expr()
+            // `a[i..<j]` was parsed as a range value.
+            if case .call(let c, let bounds) = lo, case .name(let n) = c, n == "__tsRange" || n == "__tsClosedRange",
+                bounds.count == 2
+            {
+                return .call(.name("__tsSliceIndex"), [
+                    Arg(label: "from", value: bounds[0].value),
+                    Arg(label: n == "__tsRange" ? "upTo" : "through", value: bounds[1].value),
+                ])
+            }
             if !isPunct("..<") && !isPunct("...") {
                 return lo
             }
@@ -1140,6 +1163,13 @@ struct Parser {
                     args.append(try typeRef())
                 }
                 try closeAngle()
+                // The library's ranges hold integers: `Range<Int>` is `Range`.
+                if name == "Range" || name == "ClosedRange" {
+                    guard args.count == 1, case .name(let a) = args[0], a == "Int" else {
+                        throw ParseError(message: "only '\(name)<Int>' is supported yet")
+                    }
+                    return .name(name)
+                }
                 t = .generic(name, args)
             } else {
                 // `C.Item`: an associated or nested type.

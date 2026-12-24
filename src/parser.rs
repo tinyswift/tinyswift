@@ -350,6 +350,23 @@ impl Parser {
         let mut args = Vec::new();
         if !matches!(self.peek(), Tok::HalfOpen | Tok::Closed) {
             let lo = self.expr()?;
+            // `a[i..<j]` was parsed as a range value.
+            if let ExprKind::Call { callee: Callee::Name(n, _), args: bounds, .. } = &lo.kind
+                && (n == "__tsRange" || n == "__tsClosedRange")
+                && bounds.len() == 2
+            {
+                let span = lo.span;
+                let ExprKind::Call { callee: Callee::Name(n, _), args: mut bounds, .. } = lo.kind else {
+                    unreachable!()
+                };
+                let hi = bounds.pop().unwrap().value;
+                let lo = bounds.pop().unwrap().value;
+                let upper = if n == "__tsClosedRange" { "through" } else { "upTo" };
+                let args =
+                    vec![Arg { label: Some("from".into()), value: lo }, Arg { label: Some(upper.into()), value: hi }];
+                let callee = Callee::Name("__tsSliceIndex".into(), span);
+                return Ok(Expr::new(ExprKind::Call { callee, args, target: CallTarget::Unresolved }, span));
+            }
             if !matches!(self.peek(), Tok::HalfOpen | Tok::Closed) {
                 return Ok(lo);
             }
@@ -489,6 +506,15 @@ impl Parser {
                     args.push(self.type_ref()?);
                 }
                 let end = self.close_angle()?;
+                // The library's ranges hold integers: `Range<Int>` is `Range`.
+                if matches!(name.as_str(), "Range" | "ClosedRange")
+                    && matches!(&args[..], [TypeRef { kind: TypeRefKind::Name(a), .. }] if a == "Int")
+                {
+                    return Ok(TypeRef { kind: TypeRefKind::Name(name), span: span.to(end) });
+                }
+                if matches!(name.as_str(), "Range" | "ClosedRange") {
+                    return Err(Diagnostic::error(span.to(end), format!("only '{name}<Int>' is supported yet")));
+                }
                 TypeRef { kind: TypeRefKind::Generic(name, args), span: span.to(end) }
             } else {
                 // `C.Item`: an associated type (or a type's nested alias).
@@ -2307,6 +2333,21 @@ impl Parser {
                 let ty = self.type_ref()?;
                 let span = lhs.span.to(ty.span);
                 lhs = Expr::new(ExprKind::Cast { value: Box::new(lhs), kind, ty, target: Type::Unknown }, span);
+                continue;
+            }
+            // `a..<b` and `a...b` as values (a range bound by `)`, `]` or
+            // `,` is a one-sided one, which only subscripts take).
+            if matches!(self.peek(), Tok::HalfOpen | Tok::Closed)
+                && PREC_RANGE >= min_prec
+                && !matches!(self.peek_at(1), Tok::RParen | Tok::RBracket | Tok::Comma)
+            {
+                let closed = self.bump().tok == Tok::Closed;
+                let rhs = self.binary(PREC_RANGE + 1)?;
+                let span = lhs.span.to(rhs.span);
+                let name = if closed { "__tsClosedRange" } else { "__tsRange" };
+                let callee = Callee::Name(name.into(), span);
+                let args = vec![Arg { label: None, value: lhs }, Arg { label: None, value: rhs }];
+                lhs = Expr::new(ExprKind::Call { callee, args, target: CallTarget::Unresolved }, span);
                 continue;
             }
             // `??` is right-associative.

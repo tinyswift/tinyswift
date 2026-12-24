@@ -217,6 +217,54 @@ pub fn check(program: Program) -> Result<Checked> {
     check_with(program, false)
 }
 
+/// Wraps sequence `e` in `__tsCollect(e)`, an array of its elements.
+fn collect_sequence(e: &mut Expr) {
+    let span = e.span;
+    let seq = std::mem::replace(e, Expr::new(ExprKind::Nil, span));
+    let callee = Callee::Name("__tsCollect".into(), span);
+    let args = vec![Arg { label: None, value: seq }];
+    *e = Expr::new(ExprKind::Call { callee, args, target: CallTarget::Unresolved }, span);
+}
+
+/// Whether checking `e` twice is harmless: no closures, no assignments.
+fn plain_expr(e: &Expr) -> bool {
+    match &e.kind {
+        ExprKind::Int(_) | ExprKind::Float(_) | ExprKind::Bool(_) | ExprKind::Name(_) | ExprKind::SelfRef => true,
+        ExprKind::Str(parts) => parts.iter().all(|p| matches!(p, InterpPart::Lit(_))),
+        ExprKind::Member(b, _, _) | ExprKind::Paren(b) | ExprKind::Unary(_, b) => plain_expr(b),
+        ExprKind::Binary(_, a, b) | ExprKind::Subscript(a, b) => plain_expr(a) && plain_expr(b),
+        ExprKind::Call { callee, args, .. } => {
+            let callee_ok = match callee {
+                Callee::Name(..) | Callee::ImplicitMember(..) | Callee::Type(_) => true,
+                Callee::Method(r, _, _) => plain_expr(r),
+                Callee::Value(_) => false,
+            };
+            callee_ok && args.iter().all(|a| plain_expr(&a.value))
+        }
+        _ => false,
+    }
+}
+
+/// The array methods a `Sequence` gets by collecting its elements.
+const SEQUENCE_METHODS: &[&str] = &[
+    "map",
+    "filter",
+    "reduce",
+    "forEach",
+    "reversed",
+    "sorted",
+    "compactMap",
+    "flatMap",
+    "enumerated",
+    "contains",
+    "allSatisfy",
+    "first",
+    "min",
+    "max",
+    "joined",
+    "shuffled",
+];
+
 impl Checker {
     /// A struct C can have too: its stored properties are C scalars or
     /// such structs. (Not pointers yet: in tinyIR they are linear-memory
@@ -4669,6 +4717,11 @@ impl Checker {
                         "'init' is a member of the type; use 'type(of: ...)' to initialize a new object of the same dynamic type",
                     ));
                 }
+                // A sequence's other methods (`map`, `filter`, `reversed`,
+                // ...) are an array's, on its elements.
+                if SEQUENCE_METHODS.contains(&name.as_str()) && self.is_sequence(recv, Some(name)) {
+                    collect_sequence(recv);
+                }
                 let rt = self.expr(recv, None)?;
                 if matches!(rt, Type::Existential(_)) {
                     let (name, nspan) = (name.clone(), *name_span);
@@ -4750,6 +4803,12 @@ impl Checker {
                             ));
                         }
                     };
+                    let want: &[Option<&str>] =
+                        if name == "append" && args.len() == 1 && args[0].label.as_deref() == Some("contentsOf") {
+                            &[Some("contentsOf")]
+                        } else {
+                            want
+                        };
                     expect_args(&name, args, want, span)?;
                     if name == "append" {
                         self.check_assignable(recv, "use mutating member on immutable")?;
@@ -4875,9 +4934,31 @@ impl Checker {
             }
             Callee::Name(name, name_span) => (name.clone(), *name_span),
         };
+        // `a..<b`: the library's ranges hold integers.
+        if (name == "__tsRange" || name == "__tsClosedRange")
+            && args.len() == 2
+            && let Some(sig) = self.funcs.get(&(name.clone(), vec![None, None], vec![Type::Int, Type::Int])).cloned()
+        {
+            for a in args.iter_mut() {
+                let t = self.expr(&mut a.value, Some(Type::Int))?;
+                if t != Type::Int {
+                    return Err(Diagnostic::error(
+                        a.value.span,
+                        format!("ranges of '{t}' are not supported yet; only ranges of 'Int' are"),
+                    ));
+                }
+            }
+            *target = CallTarget::Func(sig.symbol.clone());
+            e.ty = sig.ret;
+            return Ok(sig.ret);
+        }
 
         // `Array("abc")` (the characters) or `Array(xs)` (a copy).
         if name == "Array" && self.lookup(&name).is_none() && args.len() == 1 && args[0].label.is_none() {
+            if self.is_sequence(&args[0].value, None) {
+                *callee = Callee::Name("__tsCollect".into(), name_span);
+                return self.call(e, expected);
+            }
             let t = self.expr(&mut args[0].value, expected)?;
             let r = match t {
                 Type::String => Type::array(Type::Character),
@@ -6106,6 +6187,20 @@ impl Checker {
             d = d.with_note(format!("found candidate '{c}'"));
         }
         d
+    }
+
+    /// Whether `e` is a value of a user `Sequence` type (without a method
+    /// named `method`), found by checking a copy of it when that is harmless.
+    fn is_sequence(&mut self, e: &Expr, method: Option<&String>) -> bool {
+        if !plain_expr(e) {
+            return false;
+        }
+        let mut probe = e.clone();
+        let Ok(Type::Struct(id) | Type::Enum(id) | Type::Class(id)) = self.expr(&mut probe, None) else {
+            return false;
+        };
+        self.sequence_iterator(id).is_some()
+            && method.is_none_or(|m| !self.methods.keys().any(|k| k.0 == id && k.1 == *m))
     }
 
     fn check_args(&mut self, args: &mut [Arg], sig: &FuncSig) -> Result<()> {

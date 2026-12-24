@@ -896,6 +896,12 @@ func isBuiltinTypeName(_ n: String) -> Bool {
     ].contains(n)
 }
 
+// The array methods a `Sequence` gets by collecting its elements.
+let sequenceMethods = [
+    "map", "filter", "reduce", "forEach", "reversed", "sorted", "compactMap", "flatMap", "enumerated", "contains",
+    "allSatisfy", "first", "min", "max", "joined", "shuffled",
+]
+
 func isBuiltinFuncName(_ n: String) -> Bool {
     return ["print", "abs", "min", "max", "precondition", "fatalError", "Character"].contains(n)
 }
@@ -1413,7 +1419,7 @@ struct Checker {
                     "UnsafeMutablePointer", "UnsafePointer", "UnsafeMutableRawPointer", "UnsafeRawPointer",
                     "OpaquePointer", "Duration", "ContinuousClock", "ContinuousClock.Instant", "Date", "Data",
                     "FileManager", "JSONEncoder", "JSONDecoder", "VolatileMappedRegister", "CommandLine", "Never",
-                    "Task", "Unicode",
+                    "Task", "Unicode", "Range", "ClosedRange", "StrideTo",
                 ]
                 if library.contains(n) || n.hasPrefix("Unsafe") || n.hasPrefix("C") && n.count <= 7 {
                     throw Unsupported(what: "type \(n)")
@@ -6557,6 +6563,9 @@ struct Checker {
         switch callee {
         case .name(let n):
             name = n
+            if n == "__tsRange" || n == "__tsClosedRange" || n == "stride" && !isVariable(n) {
+                throw Unsupported(what: "ranges")
+            }
             // `Task { ... }` (and `Task(priority: p) { ... }`) is a call of
             // `__tsTask`, whose closure supports concurrency.
             if n == "Task" && !userTask && !isVariable(n) {
@@ -6775,6 +6784,9 @@ struct Checker {
             }
             if arrayElem(t) != nil {
                 return t
+            }
+            if case .named(let s) = t, sequenceIterator(s) != nil {
+                throw Unsupported(what: "sequence methods")
             }
             throw CheckError(message: "cannot make an array from '\(display(t))'")
         }
@@ -7485,7 +7497,7 @@ struct Checker {
             case "uppercased", "lowercased":
                 break
             case "append":
-                want = [""]
+                want = labels == ["contentsOf"] ? ["contentsOf"] : [""]
                 r = .void
             case "reversed":
                 r = .array(.character)
@@ -7561,6 +7573,9 @@ struct Checker {
         }
         if named {
             throw CheckError(message: "no '\(name)' accepts the argument labels '(\(labelsText(labels)))'")
+        }
+        if sequenceMethods.contains(name) && sequenceIterator(s) != nil {
+            throw Unsupported(what: "sequence methods")
         }
         throw CheckError(message: "value of type '\(s)' has no member '\(name)'")
     }
