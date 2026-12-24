@@ -1937,6 +1937,9 @@ struct Checker {
             case .typeDecl(let d):
                 userTypes.append(d.name)
             case .enumDecl(let d):
+                if d.noncopyable {
+                    throw Unsupported(what: "noncopyable enums")
+                }
                 userTypes.append(d.name)
             default:
                 break
@@ -3084,7 +3087,7 @@ struct Checker {
                     try m.checkCopyable(t)
                     if isNoncopyable(t) {
                         throw CheckError(
-                            message: "associated value of enum '\(name)' has noncopyable type '\(display(t))'")
+                            message: "associated value '\(cs.name)' of 'Copyable'-conforming enum '\(name)' has non-Copyable type '\(display(t))'")
                     }
                 }
             }

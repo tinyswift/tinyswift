@@ -639,14 +639,39 @@ impl Parser {
         // `enum E: Int, P`: the type checker tells a raw type from a protocol.
         let mut raw_type = None;
         let mut conforms = Vec::new();
+        let mut noncopyable = false;
         if self.eat(&Tok::Colon) {
-            raw_type = Some(self.type_ref()?);
-            while self.eat(&Tok::Comma) {
-                conforms.push(self.ident("protocol name")?);
+            loop {
+                if *self.peek() == Tok::Tilde {
+                    let t = self.bump();
+                    let (p, span) = self.ident("protocol name")?;
+                    if p != "Copyable" {
+                        return Err(Diagnostic::error(
+                            t.span.to(span),
+                            format!("'~{p}' is not supported; only '~Copyable' is"),
+                        ));
+                    }
+                    noncopyable = true;
+                } else if raw_type.is_none() && conforms.is_empty() {
+                    raw_type = Some(self.type_ref()?);
+                } else {
+                    conforms.push(self.ident("protocol name")?);
+                }
+                if !self.eat(&Tok::Comma) {
+                    break;
+                }
             }
         }
         self.alias_owner = Some((name.clone(), !generics.is_empty()));
         let mut body = self.type_body(Kind::Enum)?;
+        if let Some(m) = body.methods.iter().find(|m| m.consuming)
+            && !noncopyable
+        {
+            return Err(Diagnostic::error(
+                m.name_span,
+                "'consuming' methods are only supported in noncopyable structs and enums",
+            ));
+        }
         if indirect {
             for c in &mut body.cases {
                 c.indirect = true;
@@ -658,6 +683,7 @@ impl Parser {
             generics,
             conforms,
             raw_type,
+            noncopyable,
             cases: body.cases,
             methods: body.methods,
             statics: body.statics,
@@ -915,10 +941,10 @@ impl Parser {
                     if (n == "consuming" || n == "borrowing") && !is_static && *self.peek_at(1) == Tok::Func =>
                 {
                     let t = self.bump();
-                    if kind != Kind::Struct {
+                    if kind != Kind::Struct && kind != Kind::Enum {
                         return Err(Diagnostic::error(
                             t.span,
-                            format!("'{n}' methods are only supported in noncopyable structs"),
+                            format!("'{n}' methods are only supported in noncopyable structs and enums"),
                         ));
                     }
                     let mut f = self.func(false)?;
@@ -1336,7 +1362,7 @@ impl Parser {
         {
             return Err(Diagnostic::error(
                 m.name_span,
-                "'consuming' methods are only supported in noncopyable structs",
+                "'consuming' methods are only supported in noncopyable structs and enums",
             ));
         }
         if std::mem::take(&mut self.saw_discard) {

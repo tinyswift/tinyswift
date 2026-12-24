@@ -999,6 +999,8 @@ pub struct EnumDecl {
     pub generics: Vec<GenericParam>,
     pub conforms: Vec<(String, Span)>,
     pub raw_type: Option<TypeRef>,
+    /// `enum E: ~Copyable`: values are moved, never copied.
+    pub noncopyable: bool,
     pub cases: Vec<EnumCaseDecl>,
     pub methods: Vec<FuncDecl>,
     pub statics: Vec<StaticDecl>,

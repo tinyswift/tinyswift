@@ -426,7 +426,7 @@ fn check_program(mut program: Program, intrinsics: bool) -> Result<Checked> {
     for item in &program.items {
         let (name, span, is_enum, is_class, noncopyable, is_actor) = match item {
             Item::Struct(s) => (&s.name, s.name_span, false, s.is_class || s.noncopyable, s.noncopyable, s.is_actor),
-            Item::Enum(e) => (&e.name, e.name_span, true, false, false, false),
+            Item::Enum(e) => (&e.name, e.name_span, true, false, e.noncopyable, false),
             _ => continue,
         };
         if cx.struct_ids.contains_key(name)
@@ -1430,7 +1430,7 @@ impl Checker {
 
     /// Whether `t` is a noncopyable struct.
     fn is_noncopyable(&self, t: Type) -> bool {
-        matches!(t, Type::Class(id) if self.struct_info(id).noncopyable)
+        matches!(t, Type::Class(id) | Type::Enum(id) if self.struct_info(id).noncopyable)
     }
 
     fn nominal_type(&self, id: StructId) -> Type {
@@ -1707,6 +1707,8 @@ impl Checker {
         let labels: Vec<Option<String>> = f.params.iter().map(|p| p.label.clone()).collect();
         let mut symbol = match owner {
             Some((id, _)) => format!("{}.{}", self.struct_info(id).name, member_key(f.kind, &f.name).replace(' ', ".")),
+            // `main` is the program's entry point on the tinyIR backends.
+            None if f.name == "main" && labels.is_empty() => "main$".to_string(),
             None => f.name.clone(),
         };
         for l in &labels {

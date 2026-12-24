@@ -428,7 +428,11 @@ Status: ✅ done · 🚧 in progress · ⏳ planned
   `discard self`, checked by a flow-sensitive move checker (use after
   consume, consuming borrowed values or inside loops, implicit copies).
   Moves hand over references without retain/release in every backend.
-  Still to come: noncopyable enums and generics (`T: ~Copyable`),
+  Noncopyable enums (`enum Slot: ~Copyable { case held(Token) }`) may
+  hold noncopyable values; `switch` borrows them, `if case` consumes
+  them (as in Swift 6.2), and `consuming` methods and parameters take
+  ownership.
+  Still to come: noncopyable generics (`T: ~Copyable`), `deinit` in enums,
   optionals of noncopyable types, borrowing captures, partial consumption.
 * ✅ Static exclusivity enforcement: overlapping `inout` arguments, and an
   `inout` argument overlapping a `mutating` method's receiver, are compile

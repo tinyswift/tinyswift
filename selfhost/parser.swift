@@ -186,6 +186,8 @@ struct EnumDecl {
     let rawType: TypeRef?
     let conforms: [String]
     let body: TypeBody
+    // `enum E: ~Copyable`.
+    var noncopyable = false
 }
 
 struct PropReq {
@@ -1402,10 +1404,22 @@ struct Parser {
         let generics = try genericParams()
         var rawType: TypeRef? = nil
         var conforms: [String] = []
+        var noncopyable = false
         if eat(":") {
-            rawType = try typeRef()
-            while eat(",") {
-                conforms.append(try identName())
+            while true {
+                if eat("~") {
+                    if try identName() != "Copyable" {
+                        throw ParseError(message: "only '~Copyable' is supported")
+                    }
+                    noncopyable = true
+                } else if rawType == nil && conforms.isEmpty {
+                    rawType = try typeRef()
+                } else {
+                    conforms.append(try identName())
+                }
+                if !eat(",") {
+                    break
+                }
             }
         }
         aliasOwner = name
@@ -1416,7 +1430,9 @@ struct Parser {
                 body.cases[i].indirect = true
             }
         }
-        return EnumDecl(name: name, generics: generics, rawType: rawType, conforms: conforms, body: body)
+        var d = EnumDecl(name: name, generics: generics, rawType: rawType, conforms: conforms, body: body)
+        d.noncopyable = noncopyable
+        return d
     }
 
     mutating func structDecl() throws -> TypeDecl {
@@ -1452,7 +1468,7 @@ struct Parser {
             throw ParseError(message: "deinitializer cannot be declared in struct '\(name)' that conforms to 'Copyable'")
         }
         for m in body.methods where m.consuming && !noncopyable {
-            throw ParseError(message: "'consuming' methods are only supported in noncopyable structs")
+            throw ParseError(message: "'consuming' methods are only supported in noncopyable structs and enums")
         }
         if sawDiscard {
             sawDiscard = false
@@ -1850,8 +1866,8 @@ struct Parser {
             } else if (isIdent("consuming") || isIdent("borrowing")) && !isStatic && isPunctAt(1, "func") {
                 let word = identAt(0)
                 _ = bump()
-                if kind != "struct" {
-                    throw ParseError(message: "'\(word)' methods are only supported in noncopyable structs")
+                if kind != "struct" && kind != "enum" {
+                    throw ParseError(message: "'\(word)' methods are only supported in noncopyable structs and enums")
                 }
                 var f = try funcDecl()
                 f.consuming = word == "consuming"
