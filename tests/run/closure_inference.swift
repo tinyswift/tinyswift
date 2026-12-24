@@ -24,3 +24,17 @@ let labels = ["a", "bb", "ccc"].map { word in
 }
 print(labels)
 print([1.5, 2.25].reduce(0, +), [0.5, 4].reduce(1) { $0 * $1 })
+let tens = [1, 2, 3].compactMap { x in
+    if x == 2 {
+        return nil
+    }
+    return x * 10
+}
+print(tens)
+let length = { (s: String) in
+    guard !s.isEmpty else {
+        return nil
+    }
+    return s.count
+}
+print(length("") ?? -1, length("abc") ?? -1)

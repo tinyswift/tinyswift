@@ -1075,31 +1075,36 @@ let opaqueUnknown = Ty.existential(["$opaque"])
 
 // Whether `body` has a `return value` outside nested closures and
 // functions (and labeled statements, as in the Rust checker).
-func hasValueReturn(_ body: [Stmt]) -> Bool {
+func hasValueReturn(_ body: [Stmt], _ onlyNil: Bool = false) -> Bool {
     for s in body {
         switch s {
         case .returnStmt(let v):
-            if v != nil {
-                return true
+            if let e = v {
+                if !onlyNil {
+                    return true
+                }
+                if case .null = e {
+                    return true
+                }
             }
         case .ifStmt(_, let a, let b):
-            if hasValueReturn(a) || hasValueReturn(b ?? []) {
+            if hasValueReturn(a, onlyNil) || hasValueReturn(b ?? [], onlyNil) {
                 return true
             }
         case .guardStmt(_, let b), .whileStmt(_, let b), .repeatWhile(let b, _), .forRange(_, _, _, _, let b),
                 .forEach(_, _, _, let b), .block(let b), .deferStmt(let b):
-            if hasValueReturn(b) {
+            if hasValueReturn(b, onlyNil) {
                 return true
             }
         case .switchStmt(_, let cases):
-            for c in cases where hasValueReturn(c.body) {
+            for c in cases where hasValueReturn(c.body, onlyNil) {
                 return true
             }
         case .doCatch(let b, let catches):
-            if hasValueReturn(b) {
+            if hasValueReturn(b, onlyNil) {
                 return true
             }
-            for c in catches where hasValueReturn(c.body) {
+            for c in catches where hasValueReturn(c.body, onlyNil) {
                 return true
             }
         default:
@@ -1189,6 +1194,8 @@ struct Checker {
     var structs: [String: StructInfo] = [:]
     // The result type of the function being checked; nil at the top level.
     var ret: Ty? = nil
+    // The closure being checked infers its result and has a `return nil`.
+    var nilReturns = false
     // The struct whose method is being checked, and whether `self` is
     // mutable there.
     var selfType: String? = nil
@@ -4401,12 +4408,18 @@ struct Checker {
                 guard let e = value else {
                     throw CheckError(message: "non-void closure should return a value")
                 }
+                if case .null = e, nilReturns {
+                    // Checked against the type a later return gives.
+                    return
+                }
                 let t = try expr(e, nil)
                 switch t {
                 case .null, .void:
                     throw CheckError(message: "'nil' requires a contextual type")
-                default:
+                case .optional:
                     ret = t
+                default:
+                    ret = nilReturns ? .optional(t) : t
                 }
                 return
             }
@@ -6558,6 +6571,8 @@ struct Checker {
         awaitDepth = 0
         defer { (asyncCtx, awaitDepth) = savedAsync }
         let saved = (ret, inInit, throwCtx, tryDepth, optDepth)
+        let savedNil = nilReturns
+        nilReturns = false
         throwCtx = [ThrowCtx(kind: "func")]
         tryDepth = 0
         optDepth = 0
@@ -6584,6 +6599,8 @@ struct Checker {
                     retTy = t
                 } else if hasValueReturn(body) {
                     retTy = closureInferred
+                    // `return nil` somewhere makes the result optional.
+                    nilReturns = hasValueReturn(body, true)
                 }
             }
             var rt = retTy!
@@ -6600,6 +6617,9 @@ struct Checker {
             }
             if case .existential(let ps) = rt, ps == ["$closure"] {
                 rt = ret!
+                if case .existential(let qs) = rt, qs == ["$closure"] {
+                    throw CheckError(message: "'nil' requires a contextual type")
+                }
                 retTy = rt
             }
             if !isVoid && !blockReturns(body) {
@@ -6607,11 +6627,13 @@ struct Checker {
             }
         } catch {
             (ret, inInit, throwCtx, tryDepth, optDepth) = saved
+            nilReturns = savedNil
             scopes.removeLast()
             closureBases.removeLast()
             throw error
         }
         (ret, inInit, throwCtx, tryDepth, optDepth) = saved
+        nilReturns = savedNil
         scopes.removeLast()
         closureBases.removeLast()
         return .function(ptys, retTy!)

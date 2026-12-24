@@ -125,7 +125,8 @@ Status: ✅ done · 🚧 in progress · ⏳ planned
   `s.enumerated()`, `s.sorted()`, `s.contains(where:)`, ...), and closures
   whose body is a closure (`{ x in { y in x + y } }`).
 * ✅ Multi-statement closures infer their result type from the first
-  `return` (`xs.map { x in let y = x * 2; return y + 1 }`), and
+  `return` (`xs.map { x in let y = x * 2; return y + 1 }`; a `return nil`
+  makes it optional, as in `compactMap`), and
   `[1.5, 2].reduce(0, +)` takes the integer literal as a `Double`.
 * ✅ Labeled statements (`outer: for`, `break outer`, `continue outer`, labeled
   `if`/`switch`/`do`), `for ... where`.

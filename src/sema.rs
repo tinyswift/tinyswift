@@ -333,6 +333,7 @@ fn check_program(mut program: Program, intrinsics: bool) -> Result<Checked> {
         generic_funcs: HashMap::new(),
         generic_methods: HashMap::new(),
         hoisted: Vec::new(),
+        nil_returns: false,
         method_overloads: HashMap::new(),
         type_params: HashMap::new(),
         instances: HashMap::new(),
@@ -1031,6 +1032,40 @@ fn assigns_field(b: &Block, field: &str) -> bool {
 }
 
 /// True if `pred` holds for any statement in `b`, recursively.
+/// The values of the `return nil` statements in `b` (outside closures).
+fn nil_returns<'a>(b: &'a mut Block, out: &mut Vec<&'a mut Expr>) {
+    for s in &mut b.stmts {
+        match &mut s.kind {
+            StmtKind::Return(Some(e)) if matches!(e.kind, ExprKind::Nil) => out.push(e),
+            StmtKind::If { then, els, .. } => {
+                nil_returns(then, out);
+                if let Some(e) = els {
+                    nil_returns(e, out);
+                }
+            }
+            StmtKind::Guard { els: b, .. }
+            | StmtKind::While { body: b, .. }
+            | StmtKind::RepeatWhile { body: b, .. }
+            | StmtKind::ForRange { body: b, .. }
+            | StmtKind::ForEach { body: b, .. }
+            | StmtKind::Block(b)
+            | StmtKind::Defer(b) => nil_returns(b, out),
+            StmtKind::Switch { cases, .. } => {
+                for c in cases {
+                    nil_returns(&mut c.body, out);
+                }
+            }
+            StmtKind::DoCatch { body, catches, .. } => {
+                nil_returns(body, out);
+                for c in catches {
+                    nil_returns(&mut c.body, out);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
 fn walk_stmts(b: &Block, pred: &mut dyn FnMut(&Stmt) -> bool) -> bool {
     b.stmts.iter().any(|s| {
         pred(s)
@@ -1169,6 +1204,8 @@ struct Checker {
     generic_methods: HashMap<MethodKey, (FuncDecl, HashMap<String, Type>)>,
     /// Local functions declared in closures, checked (see `stmt`).
     hoisted: Vec<FuncDecl>,
+    /// The closure being checked infers its result and has a `return nil`.
+    nil_returns: bool,
     /// Methods overloaded by parameter type: every signature under the key
     /// (`methods` holds the first).
     method_overloads: HashMap<MethodKey, Vec<FuncSig>>,
@@ -2944,10 +2981,16 @@ impl Checker {
                     let Some(e) = value else {
                         return Err(Diagnostic::error(s.span, "non-void closure should return a value"));
                     };
+                    if matches!(e.kind, ExprKind::Nil) && self.nil_returns {
+                        // Checked against the type a later return gives.
+                        return Ok(());
+                    }
                     let t = self.expr(e, None)?;
                     if matches!(t, Type::Nil | Type::Void) {
                         return Err(Diagnostic::error(e.span, "'nil' requires a contextual type"));
                     }
+                    let t = if self.nil_returns && t.optional_inner().is_none() { Type::optional(t) } else { t };
+                    self.convert(e, t)?;
                     self.ret_ty = Some(t);
                     return Ok(());
                 }
@@ -6128,6 +6171,7 @@ impl Checker {
         self.closures.push(ClosureCtx { base: self.scopes.len(), captures: Vec::new() });
         self.scopes.push(HashMap::new());
         let saved = (self.ret_ty, self.in_init, self.opt_depth);
+        let saved_nil = self.nil_returns;
         let saved_throws = (std::mem::replace(&mut self.throw_ctx, vec![ThrowCtx::Func(None)]), self.try_depth);
         self.try_depth = 0;
         let saved_await = std::mem::replace(&mut self.await_depth, 0);
@@ -6165,7 +6209,14 @@ impl Checker {
                     }
                     // A body with `return value`: the first return's type
                     // (see `stmt`).
-                    _ if walk_stmts(&c.body, &mut |s| matches!(s.kind, StmtKind::Return(Some(_)))) => Type::Unknown,
+                    _ if walk_stmts(&c.body, &mut |s| matches!(s.kind, StmtKind::Return(Some(_)))) => {
+                        // `return nil` somewhere makes the result optional.
+                        self.nil_returns = walk_stmts(
+                            &c.body,
+                            &mut |s| matches!(&s.kind, StmtKind::Return(Some(e)) if matches!(e.kind, ExprKind::Nil)),
+                        );
+                        Type::Unknown
+                    }
                     _ => Type::Void,
                 });
             }
@@ -6180,7 +6231,19 @@ impl Checker {
             self.block_in_current_scope(&mut c.body)?;
             if rt == Type::Unknown {
                 rt = self.ret_ty.unwrap();
+                if rt == Type::Unknown {
+                    return Err(Diagnostic::error(span, "'nil' requires a contextual type"));
+                }
                 ret = Some(rt);
+                // The `return nil`s before the first typed return.
+                let mut nils = Vec::new();
+                nil_returns(&mut c.body, &mut nils);
+                for e in nils {
+                    if e.ty == Type::Unknown {
+                        self.expr(e, Some(rt))?;
+                        self.convert(e, rt)?;
+                    }
+                }
             }
             if rt != Type::Void && !block_returns(&c.body) {
                 return Err(Diagnostic::error(
@@ -6191,6 +6254,7 @@ impl Checker {
             Ok(())
         })();
         (self.ret_ty, self.in_init, self.opt_depth) = saved;
+        self.nil_returns = saved_nil;
         (self.throw_ctx, self.try_depth) = saved_throws;
         self.async_ctx.pop();
         self.await_depth = saved_await;
