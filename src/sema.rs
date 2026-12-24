@@ -283,6 +283,7 @@ fn check_program(mut program: Program, intrinsics: bool) -> Result<Checked> {
         globals: Vec::new(),
         all_sigs: HashMap::new(),
         generic_funcs: HashMap::new(),
+        generic_methods: HashMap::new(),
         method_overloads: HashMap::new(),
         type_params: HashMap::new(),
         instances: HashMap::new(),
@@ -489,13 +490,15 @@ fn check_program(mut program: Program, intrinsics: bool) -> Result<Checked> {
     for item in std::mem::take(&mut program.items) {
         match item {
             Item::Func(f) if !f.generics.is_empty() => cx.declare_generic(f)?,
-            Item::Struct(s) if s.methods.iter().any(|m| !m.generics.is_empty()) => {
-                let m = s.methods.iter().find(|m| !m.generics.is_empty()).unwrap();
-                return Err(Diagnostic::error(m.generics[0].span, "generic methods are not supported yet"));
+            Item::Struct(mut s) => {
+                let id = cx.struct_ids[&s.name];
+                cx.take_generic_methods(id, &mut s.methods, s.is_class, &HashMap::new())?;
+                kept.push(Item::Struct(s));
             }
-            Item::Enum(e) if e.methods.iter().any(|m| !m.generics.is_empty()) => {
-                let m = e.methods.iter().find(|m| !m.generics.is_empty()).unwrap();
-                return Err(Diagnostic::error(m.generics[0].span, "generic methods are not supported yet"));
+            Item::Enum(mut e) => {
+                let id = cx.struct_ids[&e.name];
+                cx.take_generic_methods(id, &mut e.methods, false, &HashMap::new())?;
+                kept.push(Item::Enum(e));
             }
             other => kept.push(other),
         }
@@ -808,6 +811,19 @@ fn check_program(mut program: Program, intrinsics: bool) -> Result<Checked> {
             None => program.items.push(Item::Func(f)),
         }
     }
+    // Instances of generic methods of non-generic types.
+    for item in &mut program.items {
+        let (name, methods) = match item {
+            Item::Struct(s) => (&s.name, &mut s.methods),
+            Item::Enum(e) => (&e.name, &mut e.methods),
+            _ => continue,
+        };
+        if let Some(id) = cx.struct_ids.get(name.as_str())
+            && let Some(ms) = checked_methods.remove(id)
+        {
+            methods.extend(ms);
+        }
+    }
     for inst in std::mem::take(&mut cx.instance_items) {
         let mut item = inst.item;
         let methods = checked_methods.remove(&inst.id).unwrap_or_default();
@@ -1098,6 +1114,9 @@ struct Checker {
     /// Generic functions by name; each call instantiates a copy for its
     /// concrete type arguments (monomorphization).
     generic_funcs: HashMap<String, Vec<FuncDecl>>,
+    /// Generic methods, with the generic parameters of their type's
+    /// instance; each call instantiates a copy, like a generic function.
+    generic_methods: HashMap<MethodKey, (FuncDecl, HashMap<String, Type>)>,
     /// Methods overloaded by parameter type: every signature under the key
     /// (`methods` holds the first).
     method_overloads: HashMap<MethodKey, Vec<FuncSig>>,
@@ -1850,9 +1869,95 @@ impl Checker {
         Ok(())
     }
 
+    /// Moves the generic methods of type `id` out of `methods` into
+    /// `generic_methods`, after checking their signatures with stand-in
+    /// type arguments. `outer` binds the type's own generic parameters.
+    fn take_generic_methods(
+        &mut self,
+        id: StructId,
+        methods: &mut Vec<FuncDecl>,
+        is_class: bool,
+        outer: &HashMap<String, Type>,
+    ) -> Result<()> {
+        let (generic, plain): (Vec<FuncDecl>, Vec<FuncDecl>) =
+            std::mem::take(methods).into_iter().partition(|m| !m.generics.is_empty());
+        *methods = plain;
+        for m in generic {
+            if is_class {
+                return Err(Diagnostic::error(m.generics[0].span, "generic methods in classes are not supported yet"));
+            }
+            if !matches!(m.kind, FuncKind::Normal | FuncKind::Static) {
+                return Err(Diagnostic::error(m.generics[0].span, "generic initializers are not supported yet"));
+            }
+            let mut params = outer.clone();
+            for g in &m.generics {
+                if outer.contains_key(&g.name) {
+                    return Err(Diagnostic::error(
+                        g.span,
+                        format!("generic parameter '{}' shadows the type's generic parameter", g.name),
+                    ));
+                }
+                if params.insert(g.name.clone(), Type::Int).is_some() {
+                    return Err(Diagnostic::error(g.span, format!("invalid redeclaration of '{}'", g.name)));
+                }
+                for (c, span) in &g.constraints {
+                    if !protocols::BUILTIN_PROTOCOLS.contains(&c.as_str()) && !self.protocols.contains_key(c) {
+                        return Err(Diagnostic::error(*span, format!("cannot find type '{c}' in scope")));
+                    }
+                }
+            }
+            let saved = std::mem::replace(&mut self.type_params, params);
+            self.placeholders = m
+                .generics
+                .iter()
+                .map(|g| (g.name.clone(), g.constraints.iter().map(|c| c.0.clone()).collect()))
+                .collect();
+            let r = self.signature(&m, Some((id, m.mutating)));
+            self.placeholders.clear();
+            self.type_params = saved;
+            let sig = r?;
+            let key = (id, member_key(m.kind, &m.name), sig.labels.clone());
+            if self.generic_methods.contains_key(&key) {
+                return Err(Diagnostic::error(m.name_span, format!("invalid redeclaration of '{}'", sig.display())));
+            }
+            self.generic_methods.insert(key, (m, outer.clone()));
+        }
+        Ok(())
+    }
+
+    /// The signature of the instance of generic method `key` for a call
+    /// with `args`, if `key` names a generic method.
+    fn generic_method_call(
+        &mut self,
+        key: &MethodKey,
+        args: &[Arg],
+        expected: Option<Type>,
+        span: Span,
+    ) -> Result<Option<FuncSig>> {
+        let Some((decl, outer)) = self.generic_methods.get(key).cloned() else { return Ok(None) };
+        let owner = Some((key.0, decl.mutating));
+        let symbol = self.instantiate_in(&decl, owner, &outer, args, expected, span)?;
+        Ok(Some(self.all_sigs[&symbol].clone()))
+    }
+
     /// Infers the type arguments of a call to generic function `decl` and
     /// returns the symbol of the matching instance, creating it if needed.
     fn instantiate(&mut self, decl: &FuncDecl, args: &[Arg], expected: Option<Type>, span: Span) -> Result<String> {
+        self.instantiate_in(decl, None, &HashMap::new(), args, expected, span)
+    }
+
+    /// `instantiate` for a function or for a generic method of type `owner`
+    /// (whose own generic parameters, for an instance of a generic type,
+    /// are `outer`).
+    fn instantiate_in(
+        &mut self,
+        decl: &FuncDecl,
+        owner: Option<(StructId, bool)>,
+        outer: &HashMap<String, Type>,
+        args: &[Arg],
+        expected: Option<Type>,
+        span: Span,
+    ) -> Result<String> {
         let names: Vec<String> = decl.generics.iter().map(|g| g.name.clone()).collect();
         let mut bound: HashMap<String, Type> = HashMap::new();
         // Plain arguments first; closures then see the parameter types
@@ -1862,7 +1967,13 @@ impl Checker {
                 if matches!(a.value.kind, ExprKind::Closure(_)) != closures {
                     continue;
                 }
+                let saved_params = self.type_params.clone();
+                self.type_params.extend(outer.iter().map(|(k, v)| (k.clone(), *v)));
+                let new_owner = owner.map(|o| o.0).or(self.sig_owner);
+                let saved_owner = std::mem::replace(&mut self.sig_owner, new_owner);
                 let hint = self.partial_type(&p.ty, &names, &bound).filter(|t| closures || !has_unknown(*t));
+                self.sig_owner = saved_owner;
+                self.type_params = saved_params;
                 let mut probe = match &a.value.kind {
                     ExprKind::InOut(inner) => (**inner).clone(),
                     _ => a.value.clone(),
@@ -1885,9 +1996,14 @@ impl Checker {
             };
             for (c, _) in &g.constraints {
                 if !self.conforms_to(t, c) {
+                    let what = match (owner, decl.kind) {
+                        (None, _) => "global function",
+                        (_, FuncKind::Static) => "static method",
+                        _ => "instance method",
+                    };
                     return Err(Diagnostic::error(
                         span,
-                        format!("global function '{}' requires that '{t}' conform to '{c}'", decl.name),
+                        format!("{what} '{}' requires that '{t}' conform to '{c}'", decl.name),
                     ));
                 }
             }
@@ -1895,7 +2011,11 @@ impl Checker {
         }
         self.check_assoc_reqs(&decl.name, &decl.generics, &bound, span)?;
         let labels = param_labels(decl);
-        let key = (decl.name.clone(), labels, types);
+        let name = match owner {
+            Some((id, _)) => format!("{}.{}", self.struct_info(id).name, member_key(decl.kind, &decl.name)),
+            None => decl.name.clone(),
+        };
+        let key = (name, labels, types);
         if let Some(sym) = self.instances.get(&key) {
             return Ok(sym.clone());
         }
@@ -1907,8 +2027,10 @@ impl Checker {
         }
         let mut inst = decl.clone();
         inst.generics.clear();
-        let saved = std::mem::replace(&mut self.type_params, bound.clone());
-        let r = self.signature(&inst, None);
+        let mut params = outer.clone();
+        params.extend(bound);
+        let saved = std::mem::replace(&mut self.type_params, params.clone());
+        let r = self.signature(&inst, owner);
         self.type_params = saved;
         let mut sig = r?;
         self.counter += 1;
@@ -1916,7 +2038,7 @@ impl Checker {
         inst.symbol = sig.symbol.clone();
         self.all_sigs.insert(sig.symbol.clone(), sig.clone());
         self.instances.insert(key, sig.symbol.clone());
-        self.pending.push((inst, bound, None));
+        self.pending.push((inst, params, owner));
         Ok(sig.symbol)
     }
 
@@ -2058,6 +2180,8 @@ impl Checker {
                 if s.is_class {
                     synthesize_class_inits(&mut s, Vec::new())?;
                 }
+                let params = self.type_params.clone();
+                self.take_generic_methods(id, &mut s.methods, s.is_class, &params)?;
                 self.method_sigs(id, &mut s.methods, &mut declared)?;
                 self.register_conformances(id, template);
                 self.check_conformances(id, template, s.name_span)?;
@@ -2079,6 +2203,8 @@ impl Checker {
                 };
                 self.type_decls.insert(id, decls);
                 self.enum_cases(id, &e)?;
+                let params = self.type_params.clone();
+                self.take_generic_methods(id, &mut e.methods, false, &params)?;
                 self.method_sigs(id, &mut e.methods, &mut declared)?;
                 self.register_conformances(id, template);
                 self.check_conformances(id, template, e.name_span)?;
@@ -4463,6 +4589,14 @@ impl Checker {
                     let (name, nspan) = (name.clone(), *name_span);
                     self.fill_member_defaults(id, &member_key(FuncKind::Static, &name), args, &mut labels);
                     let key = (id, member_key(FuncKind::Static, &name), labels.clone());
+                    if !self.methods.contains_key(&key)
+                        && let Some(sig) = self.generic_method_call(&key, args, expected, span)?
+                    {
+                        self.check_args(args, &sig)?;
+                        *target = CallTarget::Func(sig.symbol.clone());
+                        e.ty = sig.ret;
+                        return Ok(sig.ret);
+                    }
                     if let Some(sig) = self.methods.get(&key).cloned() {
                         let sig = self.overload(&key, sig, args, span)?;
                         self.check_args(args, &sig)?;
@@ -4633,10 +4767,13 @@ impl Checker {
                     e.ty = r;
                     return Ok(r);
                 }
-                let Some(sig) = self.methods.get(&key).cloned() else {
-                    return Err(self.no_method(id, name, &labels, *name_span, span));
+                let sig = match self.methods.get(&key).cloned() {
+                    Some(sig) => self.overload(&key, sig, args, span)?,
+                    None => match self.generic_method_call(&key, args, expected, span)? {
+                        Some(sig) => sig,
+                        None => return Err(self.no_method(id, name, &labels, *name_span, span)),
+                    },
                 };
-                let sig = self.overload(&key, sig, args, span)?;
                 let mutating = sig.owner.unwrap().1;
                 if mutating || self.nc_mutating.contains(&sig.symbol) {
                     self.check_assignable(recv, "use mutating member on immutable")?;
@@ -4757,6 +4894,24 @@ impl Checker {
         }
         if let Some((id, _)) = self.self_ctx {
             self.fill_member_defaults(id, &name, args, &mut labels);
+        }
+        // Generic methods: `f(x)` is `self.f(x)` (or `T.f(x)` in a static
+        // context), which instantiates them.
+        let generic_self = self.self_ctx.filter(|(id, _)| {
+            !self.methods.contains_key(&(*id, name.clone(), labels.clone()))
+                && self.generic_methods.contains_key(&(*id, name.clone(), labels.clone()))
+        });
+        let generic_static = self.static_ctx.filter(|id| {
+            let key = (*id, member_key(FuncKind::Static, &name), labels.clone());
+            !self.methods.contains_key(&key) && self.generic_methods.contains_key(&key)
+        });
+        if generic_self.is_some() || generic_static.is_some() {
+            let recv = match generic_static {
+                Some(id) => ExprKind::Name(self.struct_info(id).name.clone()),
+                None => ExprKind::SelfRef,
+            };
+            *callee = Callee::Method(Box::new(Expr::new(recv, name_span)), name, name_span);
+            return self.call(e, expected);
         }
         if let Some(id) = self.static_ctx
             && let Some(sig) = self.methods.get(&(id, member_key(FuncKind::Static, &name), labels.clone())).cloned()

@@ -1027,6 +1027,12 @@ enum Resolved {
 }
 
 // A generic function's body, to check with these type arguments.
+// A generic method, with the generic parameters of its type's instance.
+struct GenericMethod {
+    let decl: FuncDecl
+    let outer: [String: Ty]
+}
+
 struct PendingBody {
     let decl: FuncDecl
     let sig: Sig
@@ -1170,6 +1176,8 @@ struct Checker {
     var hasNested = false
     // Whether the program uses `consume`.
     var sawConsume = false
+    // Generic methods by type.
+    var genericMethods: [String: [GenericMethod]] = [:]
     // Struct pointee types of pointer types.
     var pointerStructs: [Ty] = []
 
@@ -2590,7 +2598,7 @@ struct Checker {
                 throw Unsupported(what: "associated types")
             }
         }
-        let file = File(items: kept, imports: [], tests: [])
+        var file = File(items: kept, imports: [], tests: [])
         let reserved = [
             "Int", "Double", "Bool", "String", "Character", "Void", "Array", "Optional", "Dictionary",
             "Duration", "ContinuousClock", "Unicode", "Date", "Error",
@@ -2734,21 +2742,31 @@ struct Checker {
                 break
             }
         }
-        // Pass 1c': generic methods are not supported yet.
+        // Pass 1c': generic methods leave their types; each call
+        // instantiates a copy, like a generic function.
+        var stripped: [Item] = []
         for item in file.items {
             switch item {
             case .typeDecl(let d):
-                for m in d.body.methods where !m.generics.isEmpty {
-                    throw CheckError(message: "generic methods are not supported yet")
-                }
+                var body = d.body
+                body.methods = try takeGenericMethods(d.name, d.body.methods, d.kind == "class", [:])
+                stripped.append(
+                        .typeDecl(
+                        TypeDecl(
+                            kind: d.kind, name: d.name, generics: d.generics, superclass: d.superclass,
+                            conforms: d.conforms, noncopyable: d.noncopyable, body: body)))
             case .enumDecl(let d):
-                for m in d.body.methods where !m.generics.isEmpty {
-                    throw CheckError(message: "generic methods are not supported yet")
-                }
+                var body = d.body
+                body.methods = try takeGenericMethods(d.name, d.body.methods, false, [:])
+                stripped.append(
+                        .enumDecl(
+                        EnumDecl(
+                            name: d.name, generics: d.generics, rawType: d.rawType, conforms: d.conforms, body: body)))
             default:
-                break
+                stripped.append(item)
             }
         }
+        file = File(items: stripped, imports: [], tests: [])
         // Pass 1c: function and method signatures.
         for item in file.items {
             switch item {
@@ -3506,6 +3524,7 @@ struct Checker {
                 try declareCases(inst, d)
                 methods = d.body.methods
             }
+            methods = try takeGenericMethods(inst, methods, structs[inst]!.isClass, params)
             try registerMethods(inst, methods)
             if structs[inst]!.isClass && structs[inst]!.inits.isEmpty {
                 structs[inst]!.inits = [Sig(name: "init", labels: [], params: [], ret: .named(inst))]
@@ -6481,7 +6500,7 @@ struct Checker {
                     return try superCall(m, args, labels)
                 }
                 if let t = typeNamed(recv) {
-                    return try staticCall(t, m, args, labels)
+                    return try staticCall(t, m, args, labels, expected)
                 }
             default:
                 break
@@ -6501,7 +6520,7 @@ struct Checker {
                     "'init' is a member of the type; use 'type(of: ...)' to initialize a new object of the same dynamic type"
                 )
             }
-            return try methodCall(recv, m, args, labels)
+            return try methodCall(recv, m, args, labels, expected)
         case .implicit(let m):
             // `.some(x)` where an optional is expected wraps `x`.
             if m == "some" && args.count == 1 && args[0].label.isEmpty, let want = expected,
@@ -6519,7 +6538,7 @@ struct Checker {
                 throw CheckError(message: "cannot infer contextual base in reference to member '\(m)'")
             }
             if caseNamed(structs[n]!, m) == nil {
-                return try staticCall(n, m, args, labels)
+                return try staticCall(n, m, args, labels, expected)
             }
             return try caseCall(n, structs[n]!, m, args, labels)
         case .type(let tr):
@@ -6618,6 +6637,23 @@ struct Checker {
                 if sig.isMutating {
                     try receiverOverlap(["self"], args)
                 }
+                return sig.ret
+            }
+        }
+        // Generic methods: `f(x)` is `self.f(x)` (or `T.f(x)` in a static
+        // context).
+        if let s = staticCtx {
+            if let sig = try genericMethodCall(s, name, true, args, labels, expected) {
+                try checkArgs(args, sig)
+                return sig.ret
+            }
+        }
+        if let s = selfType {
+            if let sig = try genericMethodCall(s, name, false, args, labels, expected) {
+                if sig.isMutating && !selfMutating {
+                    throw CheckError(message: "cannot use mutating member on immutable value: 'self' is immutable")
+                }
+                try checkArgs(args, sig)
                 return sig.ret
             }
         }
@@ -6937,14 +6973,80 @@ struct Checker {
         return .function(pts, partialType(r, bound, names) ?? .null)
     }
 
-    // Infers the type arguments of a call to generic function `g`, and
-    // returns the instance's signature, queueing its body.
-    mutating func instantiate(_ g: FuncDecl, _ args: [Arg], _ expected: Ty?) throws -> Sig {
+    // Moves the generic methods of type `name` out of `methods` into
+    // `genericMethods`, after checking their signatures with stand-in type
+    // arguments. `outer` binds the type's own generic parameters.
+    mutating func takeGenericMethods(_ name: String, _ methods: [FuncDecl], _ isClass: Bool, _ outer: [String: Ty])
+    throws -> [FuncDecl]
+    {
+        var plain: [FuncDecl] = []
+        for m in methods {
+            if m.generics.isEmpty {
+                plain.append(m)
+                continue
+            }
+            if isClass {
+                throw CheckError(message: "generic methods in classes are not supported yet")
+            }
+            if m.kind != "normal" && m.kind != "static" {
+                throw CheckError(message: "generic initializers are not supported yet")
+            }
+            var params = outer
+            for g in m.generics {
+                if outer[g.name] != nil {
+                    throw CheckError(message: "generic parameter '\(g.name)' shadows the type's generic parameter")
+                }
+                if params[g.name] != nil {
+                    throw CheckError(message: "invalid redeclaration of '\(g.name)'")
+                }
+                params[g.name] = .int
+                for c in g.constraints where !isProtocolName(c) {
+                    throw CheckError(message: "cannot find type '\(c)' in scope")
+                }
+            }
+            let saved = (typeParams, placeholders, genericsOK)
+            typeParams = params
+            placeholders = [:]
+            for g in m.generics {
+                placeholders[g.name] = g.constraints
+            }
+            genericsOK = true
+            defer { (typeParams, placeholders, genericsOK) = saved }
+            let sig = try signature(m, name)
+            for other in genericMethods[name] ?? [] where other.decl.kind == m.kind && other.decl.name == m.name {
+                if paramLabels(other.decl) == sig.labels {
+                    throw CheckError(message: "invalid redeclaration of '\(m.name)(\(labelsText(sig.labels)))'")
+                }
+            }
+            genericMethods[name, default: []].append(GenericMethod(decl: m, outer: outer))
+        }
+        return plain
+    }
+
+    // The instance of a generic method `name(labels)` (static or not) of
+    // type `owner` for a call with `args`, if there is such a method.
+    mutating func genericMethodCall(
+        _ owner: String, _ name: String, _ isStatic: Bool, _ args: [Arg], _ labels: [String], _ expected: Ty?
+    ) throws -> Sig? {
+        for g in genericMethods[owner] ?? [] where g.decl.name == name && (g.decl.kind == "static") == isStatic {
+            if paramLabels(g.decl) == labels {
+                return try instantiate(g.decl, args, expected, owner, g.outer)
+            }
+        }
+        return nil
+    }
+
+    // Infers the type arguments of a call to generic function `g` (or a
+    // generic method of `owner`, whose type binds `outer`), and returns
+    // the instance's signature, queueing its body.
+    mutating func instantiate(
+        _ g: FuncDecl, _ args: [Arg], _ expected: Ty?, _ owner: String? = nil, _ outer: [String: Ty] = [:]
+    ) throws -> Sig {
         var names: [String] = []
         for p in g.generics {
             names.append(p.name)
         }
-        var bound: [String: Ty] = [:]
+        var bound = outer
         // Plain arguments first; closures then see the parameter types
         // those fixed, as in `apply(3) { $0 * 2 }`.
         for closures in [false, true] {
@@ -6961,7 +7063,10 @@ struct Checker {
                 if case .inOut(let inner) = probe {
                     probe = inner
                 }
+                let savedSelf = resolveSelf
+                resolveSelf = owner ?? resolveSelf
                 let hint = closures ? closureHint(p, bound, names) : partialType(p, bound, names)
+                resolveSelf = savedSelf
                 let t = try expr(probe, hint)
                 try unify(p, t, names, &bound)
             }
@@ -6976,31 +7081,35 @@ struct Checker {
             }
         }
         var key = "\(g.name)(\(paramLabels(g).joined(separator: ":")))<"
+        if let o = owner {
+            key = o + "." + g.kind + " " + key
+        }
         for p in g.generics {
             guard let t = bound[p.name] else {
                 throw CheckError(message: "generic parameter '\(p.name)' could not be inferred")
             }
+            var what = "global function"
+            if owner != nil {
+                what = g.kind == "static" ? "static method" : "instance method"
+            }
             for c in p.constraints where !conforms(t, c) {
-                throw CheckError(
-                    message: "global function '\(g.name)' requires that '\(display(t))' conform to '\(c)'")
+                throw CheckError(message: "\(what) '\(g.name)' requires that '\(display(t))' conform to '\(c)'")
             }
             key += display(t) + ","
         }
         try checkAssocReqs(g.name, g.generics, bound)
+        let saved = (typeParams, genericsOK)
         typeParams = bound
         genericsOK = true
-        defer {
-            typeParams = [:]
-            genericsOK = false
-        }
-        let sig = try signature(g, nil)
+        defer { (typeParams, genericsOK) = saved }
+        let sig = try signature(g, owner)
         if !instances.contains(key) {
             if instances.count >= 10_000 {
                 throw CheckError(
                     message: "too many generic instantiations (is a generic function recursive on ever larger types?)")
             }
             instances.append(key)
-            pending.append(PendingBody(decl: g, sig: sig, types: bound))
+            pending.append(PendingBody(decl: g, sig: sig, types: bound, owner: owner))
         }
         return sig
     }
@@ -7155,7 +7264,7 @@ struct Checker {
     }
 
     // `T.m(...)`: a static method, an initializer or an enum case.
-    mutating func staticCall(_ t: String, _ name: String, _ args: [Arg], _ labels: [String]) throws -> Ty {
+    mutating func staticCall(_ t: String, _ name: String, _ args: [Arg], _ labels: [String], _ expected: Ty? = nil) throws -> Ty {
         var cands: [Sig] = []
         for sig in structs[t]!.staticMethods where sig.name == name {
             cands.append(sig)
@@ -7163,6 +7272,10 @@ struct Checker {
         let (args, labels) = withDefaults(cands, args, labels)
         for first in structs[t]!.staticMethods where first.name == name && first.labels == labels {
             let sig = try overload(structs[t]!.staticMethods, first, args)
+            try checkArgs(args, sig)
+            return sig.ret
+        }
+        if let sig = try genericMethodCall(t, name, true, args, labels, expected) {
             try checkArgs(args, sig)
             return sig.ret
         }
@@ -7210,7 +7323,7 @@ struct Checker {
         throw CheckError(message: "value of type '\(p)' has no member '\(name)'")
     }
 
-    mutating func methodCall(_ recv: Expr, _ name: String, _ args: [Arg], _ labels: [String]) throws -> Ty {
+    mutating func methodCall(_ recv: Expr, _ name: String, _ args: [Arg], _ labels: [String], _ expected: Ty? = nil) throws -> Ty {
         if case .name(let u) = recv, u == "Unicode", name == "Scalar", !isVariable(u) {
             return try scalarInit(args, labels)
         }
@@ -7353,6 +7466,16 @@ struct Checker {
                 }
                 return sig.ret
             }
+        }
+        if let sig = try genericMethodCall(s, name, false, args, labels, expected) {
+            if sig.isMutating {
+                try checkAssignable(recv, "use mutating member on immutable")
+            }
+            try checkArgs(args, sig)
+            if sig.isMutating {
+                try receiverOverlap(accessPath(recv), args)
+            }
+            return sig.ret
         }
         if named {
             throw CheckError(message: "no '\(name)' accepts the argument labels '(\(labelsText(labels)))'")
