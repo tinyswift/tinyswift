@@ -338,6 +338,7 @@ struct Sig {
     var ret: Ty
     // Methods only: whether it may change `self`.
     var isMutating = false
+    var isAsync = false
     // Existential requirements: "normal" or "getter".
     var kind = "normal"
     // Which parameters are `inout` (empty when none are).
@@ -396,6 +397,8 @@ struct StructInfo {
     var rawType: Ty? = nil
     // A `~Copyable` struct.
     var noncopyable = false
+    // An actor (a class whose state only its own methods touch directly).
+    var isActor = false
 }
 
 func caseNamed(_ info: StructInfo, _ name: String) -> CaseInfo? {
@@ -1100,6 +1103,14 @@ struct Checker {
     var placeholders: [String: [String]] = [:]
     // Types with an initializer in their own body (no memberwise one).
     var ownInit: [String] = []
+    // Concurrency: whether each enclosing function (or task closure)
+    // supports it, how many `await`s enclose the expression, whether it is
+    // an assignment's target, and whether the program declares its own
+    // `Task`.
+    var asyncCtx: [Bool] = [true]
+    var awaitDepth = 0
+    var assignTarget = false
+    var userTask = false
     // Inferred opaque result types by `opaqueKey`, the functions still to
     // infer, and while inferring one: the first return's type.
     var opaque: [String: Ty] = [:]
@@ -1257,6 +1268,10 @@ struct Checker {
             var types: [Ty] = []
             for a in args {
                 types.append(try resolveValue(a))
+            }
+            if n == "Task" && types.count == 2 && !userTask {
+                // `Task<Success, Failure>`: tasks cannot throw yet.
+                return try genericType("Task", [types[0]])
             }
             return try genericType(n, types)
         case .function(let ps, let r):
@@ -1755,7 +1770,7 @@ struct Checker {
             switch item {
             case .typeDecl(let d):
                 name = d.name
-                isClass = d.kind == "class"
+                isClass = d.kind == "class" || d.kind == "actor"
             case .enumDecl(let d):
                 name = d.name
                 for c in d.body.cases where !c.payload.isEmpty {
@@ -2179,7 +2194,7 @@ struct Checker {
     // ---- declarations ----------------------------------------------------
 
     mutating func signature(_ f: FuncDecl, _ owner: String?) throws -> Sig {
-        if (!f.generics.isEmpty && !genericsOK) || f.isAsync || f.externC != nil {
+        if (!f.generics.isEmpty && !genericsOK) || f.externC != nil {
             throw Unsupported(what: "this function")
         }
         let saved = resolveSelf
@@ -2255,6 +2270,7 @@ struct Checker {
             sig.defaults = paramDefaults(f)
         }
         sig.isMutating = f.isMutating
+        sig.isAsync = f.isAsync
         sig.throwsType = throwsType
         if inouts.contains(true) {
             sig.inouts = inouts
@@ -2308,7 +2324,21 @@ struct Checker {
             }
         }
         var kept: [Item] = []
-        for item in try resolveExtensions(source.items) {
+        var items = source.items
+        for item in items {
+            switch item {
+            case .typeDecl(let d) where d.name == "Task":
+                userTask = true
+            case .enumDecl(let d) where d.name == "Task":
+                userTask = true
+            default:
+                break
+            }
+        }
+        if !userTask {
+            items += try taskPrelude()
+        }
+        for item in try resolveExtensions(items) {
             switch item {
             case .typeDecl(let d) where !d.generics.isEmpty:
                 if (d.kind != "struct" && d.kind != "class") || d.noncopyable || !d.body.cases.isEmpty
@@ -2344,14 +2374,15 @@ struct Checker {
         }
         let file = File(items: kept, imports: [], tests: [])
         let reserved = [
-            "Int", "Double", "Bool", "String", "Character", "Void", "Array", "Optional", "Dictionary", "Task",
+            "Int", "Double", "Bool", "String", "Character", "Void", "Array", "Optional", "Dictionary",
             "Duration", "ContinuousClock", "Unicode", "Date", "Error",
         ]
         // Pass 1a: type names.
         for item in file.items {
             switch item {
             case .typeDecl(let d):
-                if (d.kind != "struct" && d.kind != "class") || !d.generics.isEmpty || !d.body.cases.isEmpty || d.name.contains(".")
+                if (d.kind != "struct" && d.kind != "class" && d.kind != "actor") || !d.generics.isEmpty
+                    || !d.body.cases.isEmpty || d.name.contains(".")
                     || reserved.contains(d.name)
                 {
                     throw Unsupported(what: "this type")
@@ -2360,7 +2391,8 @@ struct Checker {
                     throw CheckError(message: "invalid redeclaration of '\(d.name)'")
                 }
                 var info = StructInfo()
-                info.isClass = d.kind == "class"
+                info.isClass = d.kind == "class" || d.kind == "actor"
+                info.isActor = d.kind == "actor"
                 info.noncopyable = d.noncopyable
                 structs[d.name] = info
                 structOrder.append(d.name)
@@ -2749,6 +2781,26 @@ struct Checker {
         }
     }
 
+    // `Task` as a generic struct, the function `Task { ... }` becomes, and
+    // `Never` (for `Task<T, Never>`), as the compiler's prelude declares
+    // them.
+    func taskPrelude() throws -> [Item] {
+        let text = [
+            "enum Never {}",
+            "struct Task<Success> {",
+            "    let value: Success",
+            "    func cancel() {}",
+            "}",
+            "func __tsTask<Success>(_ operation: () -> Success) -> Task<Success> {",
+            "    return Task<Success>(value: operation())",
+            "}",
+        ].joined(separator: "\n")
+        let chars = Array(text)
+        var lexer = Lexer(src: chars, end: chars.count, pos: 0, inner: false)
+        var parser = Parser(toks: try lexer.run(), pos: 0)
+        return try parser.file().items
+    }
+
     // Infers the underlying types of pending `some P` results by checking
     // their bodies, repeating while that makes progress (one opaque
     // function may return another's result). With `last`, a body that
@@ -2762,6 +2814,7 @@ struct Checker {
             for w in work {
                 let savedScopes = scopes
                 let savedHidden = hidden
+                let savedCtx = (throwCtx, tryDepth, asyncCtx, awaitDepth)
                 let saved = (selfType, staticCtx, inInit, ret, optDepth)
                 let savedMutating = selfMutating
                 scopes = [scopes[0]]
@@ -2778,6 +2831,7 @@ struct Checker {
                 let found = inferred
                 scopes = savedScopes
                 hidden = savedHidden
+                (throwCtx, tryDepth, asyncCtx, awaitDepth) = savedCtx
                 (selfType, staticCtx, inInit, ret, optDepth) = saved
                 selfMutating = savedMutating
                 if failure == nil, found == nil {
@@ -3102,7 +3156,7 @@ struct Checker {
             return .optional(types[0])
         case ("Dictionary", 2):
             return .dict(types[0], types[1])
-        case ("UnsafeMutablePointer", _), ("UnsafePointer", _), ("VolatileMappedRegister", _), ("Task", _):
+        case ("UnsafeMutablePointer", _), ("UnsafePointer", _), ("VolatileMappedRegister", _):
             throw Unsupported(what: "type \(name)")
         default:
             break
@@ -3692,7 +3746,12 @@ struct Checker {
         let savedThrows = (throwCtx, tryDepth)
         throwCtx = [ThrowCtx(kind: "func", ty: sig.throwsType)]
         tryDepth = 0
+        let savedAwait = awaitDepth
+        awaitDepth = 0
+        asyncCtx.append(sig.isAsync)
         try block(body)
+        asyncCtx.removeLast()
+        awaitDepth = savedAwait
         (throwCtx, tryDepth) = savedThrows
         selfType = nil
         staticCtx = nil
@@ -4594,7 +4653,15 @@ struct Checker {
                 break
             }
         }
-        let tt = try expr(target, nil)
+        assignTarget = true
+        let tt: Ty
+        do {
+            tt = try expr(target, nil)
+        } catch {
+            assignTarget = false
+            throw error
+        }
+        assignTarget = false
         if try !setterTarget(target) {
             if case .member(let base, let f) = target, f == "$discarded", case .selfRef = base,
                 selfType == nil || !selfMutating
@@ -5067,6 +5134,18 @@ struct Checker {
                     return rt
                 }
                 if let f = fieldNamed(structs[s]!, field), let t = f.ty {
+                    if foreignActor(bt) {
+                        if assignTarget {
+                            throw CheckError(
+                                message: "actor-isolated property '\(field)' can not be mutated from outside the actor")
+                        }
+                        if f.mutable {
+                            try asyncOp("actor-isolated property access")
+                        }
+                    }
+                    if field == "value" && s.hasPrefix("Task<") && !userTask {
+                        try asyncOp("a task's value")
+                    }
                     return t
                 }
                 throw CheckError(message: "value of type '\(s)' has no member '\(field)'")
@@ -5239,6 +5318,10 @@ struct Checker {
                 return t
             }
             return .optional(t)
+        case .awaitExpr(let inner):
+            awaitDepth += 1
+            defer { awaitDepth -= 1 }
+            return try expr(inner, expected)
         default:
             throw Unsupported(what: "this expression")
         }
@@ -5411,6 +5494,32 @@ struct Checker {
     }
 
     mutating func checkArgs(_ args: [Arg], _ sig: Sig) throws {
+        try checkArgsOnly(args, sig)
+        if sig.isAsync {
+            try asyncOp("call")
+        }
+    }
+
+    // Something that must be awaited (an async call, an actor-isolated
+    // access, a task's value).
+    func asyncOp(_ what: String) throws {
+        if !(asyncCtx.last ?? true) {
+            throw CheckError(message: "'async' \(what) in a function that does not support concurrency")
+        }
+        if awaitDepth == 0 {
+            throw CheckError(message: "expression is 'async' but is not marked with 'await'")
+        }
+    }
+
+    // Whether `t` is an actor we are outside of.
+    func foreignActor(_ t: Ty) -> Bool {
+        if case .named(let n) = t, let info = structs[n] {
+            return info.isActor && selfType != n
+        }
+        return false
+    }
+
+    mutating func checkArgsOnly(_ args: [Arg], _ sig: Sig) throws {
         // Two `inout` arguments may not overlap (Swift's exclusivity rule):
         // distinct stored properties are fine, array elements are not.
         var paths: [[String]] = []
@@ -5834,6 +5943,11 @@ struct Checker {
         }
         closureBases.append(scopes.count)
         scopes.append([:])
+        // A task's body supports concurrency; other closures do not.
+        let savedAsync = (asyncCtx, awaitDepth)
+        asyncCtx.append(c.isTask)
+        awaitDepth = 0
+        defer { (asyncCtx, awaitDepth) = savedAsync }
         let saved = (ret, inInit, throwCtx, tryDepth, optDepth)
         throwCtx = [ThrowCtx(kind: "func")]
         tryDepth = 0
@@ -5941,6 +6055,21 @@ struct Checker {
         switch callee {
         case .name(let n):
             name = n
+            // `Task { ... }` (and `Task(priority: p) { ... }`) is a call of
+            // `__tsTask`, whose closure supports concurrency.
+            if n == "Task" && !userTask && !isVariable(n) {
+                var kept: [Arg] = []
+                for a in args where a.label != "priority" {
+                    kept.append(a)
+                }
+                if kept.count == 1, case .closure(let c) = kept[0].value,
+                    kept[0].label.isEmpty || kept[0].label == "operation"
+                {
+                    var task = c
+                    task.isTask = true
+                    return try call(.name("__tsTask"), [Arg(label: "", value: .closure(task))], expected)
+                }
+            }
             if n == "Self" && !isVariable(n), let s = selfType ?? staticCtx {
                 name = s
             }
@@ -6375,6 +6504,23 @@ struct Checker {
         return try? c.resolve(t)
     }
 
+    // The contextual type of a closure argument for parameter type `t`:
+    // its parameter types must be known; an unknown result (`.null`) is
+    // inferred from the closure's body.
+    func closureHint(_ t: TypeRef, _ bound: [String: Ty], _ names: [String]) -> Ty? {
+        guard case .function(let ps, let r) = t else {
+            return partialType(t, bound, names)
+        }
+        var pts: [Ty] = []
+        for p in ps {
+            guard let pt = partialType(p, bound, names) else {
+                return nil
+            }
+            pts.append(pt)
+        }
+        return .function(pts, partialType(r, bound, names) ?? .null)
+    }
+
     // Infers the type arguments of a call to generic function `g`, and
     // returns the instance's signature, queueing its body.
     mutating func instantiate(_ g: FuncDecl, _ args: [Arg], _ expected: Ty?) throws -> Sig {
@@ -6383,17 +6529,26 @@ struct Checker {
             names.append(p.name)
         }
         var bound: [String: Ty] = [:]
-        for k in 0..<args.count {
-            if case .closure = args[k].value {
-                throw Unsupported(what: "closures")
+        // Plain arguments first; closures then see the parameter types
+        // those fixed, as in `apply(3) { $0 * 2 }`.
+        for closures in [false, true] {
+            for k in 0..<args.count {
+                var isClosure = false
+                if case .closure = args[k].value {
+                    isClosure = true
+                }
+                if isClosure != closures {
+                    continue
+                }
+                let p = g.params[k].type
+                var probe = args[k].value
+                if case .inOut(let inner) = probe {
+                    probe = inner
+                }
+                let hint = closures ? closureHint(p, bound, names) : partialType(p, bound, names)
+                let t = try expr(probe, hint)
+                try unify(p, t, names, &bound)
             }
-            let p = g.params[k].type
-            var probe = args[k].value
-            if case .inOut(let inner) = probe {
-                probe = inner
-            }
-            let t = try expr(probe, partialType(p, bound, names))
-            try unify(p, t, names, &bound)
         }
         if let r = g.ret, let want = expected {
             var missing = false
@@ -6730,6 +6885,9 @@ struct Checker {
                     try checkAssignable(recv, "use mutating member on immutable")
                 }
                 try checkArgs(args, sig)
+                if !sig.isAsync && foreignActor(rt) {
+                    try asyncOp("call to an actor-isolated method")
+                }
                 if sig.isMutating {
                     try receiverOverlap(accessPath(recv), args)
                 }

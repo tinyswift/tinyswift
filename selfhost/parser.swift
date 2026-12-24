@@ -43,6 +43,8 @@ struct Closure {
     let implicitParams: Bool
     let ret: TypeRef?
     let body: [Stmt]
+    // The body of `Task { ... }` (set by the type checker).
+    var isTask = false
 }
 
 struct Param {
