@@ -24,3 +24,15 @@ let labels = ["a", "bb", "ccc"].map { word in
 }
 print(labels)
 print([1.5, 2.25].reduce(0, +), [0.5, 4].reduce(1) { $0 * $1 })
+let tens = [1, 2, 3].compactMap { x in
+    if x != 2 {
+        return x * 10
+    }
+    return nil
+}
+print(tens)
+let numbers = ["4", "x", "2"].compactMap { s in
+    let n = Int(s)
+    return n
+}
+print(numbers)

@@ -1075,31 +1075,36 @@ let opaqueUnknown = Ty.existential(["$opaque"])
 
 // Whether `body` has a `return value` outside nested closures and
 // functions (and labeled statements, as in the Rust checker).
-func hasValueReturn(_ body: [Stmt]) -> Bool {
+func hasValueReturn(_ body: [Stmt], _ onlyNil: Bool = false) -> Bool {
     for s in body {
         switch s {
         case .returnStmt(let v):
-            if v != nil {
-                return true
+            if let e = v {
+                if !onlyNil {
+                    return true
+                }
+                if case .null = e {
+                    return true
+                }
             }
         case .ifStmt(_, let a, let b):
-            if hasValueReturn(a) || hasValueReturn(b ?? []) {
+            if hasValueReturn(a, onlyNil) || hasValueReturn(b ?? [], onlyNil) {
                 return true
             }
         case .guardStmt(_, let b), .whileStmt(_, let b), .repeatWhile(let b, _), .forRange(_, _, _, _, let b),
                 .forEach(_, _, _, let b), .block(let b), .deferStmt(let b):
-            if hasValueReturn(b) {
+            if hasValueReturn(b, onlyNil) {
                 return true
             }
         case .switchStmt(_, let cases):
-            for c in cases where hasValueReturn(c.body) {
+            for c in cases where hasValueReturn(c.body, onlyNil) {
                 return true
             }
         case .doCatch(let b, let catches):
-            if hasValueReturn(b) {
+            if hasValueReturn(b, onlyNil) {
                 return true
             }
-            for c in catches where hasValueReturn(c.body) {
+            for c in catches where hasValueReturn(c.body, onlyNil) {
                 return true
             }
         default:
@@ -1189,6 +1194,10 @@ struct Checker {
     var structs: [String: StructInfo] = [:]
     // The result type of the function being checked; nil at the top level.
     var ret: Ty? = nil
+    // The closure being checked infers an optional result (in `compactMap`).
+    var nilReturns = false
+    // Set for the closure argument of `compactMap`.
+    var optionalResult = false
     // The struct whose method is being checked, and whether `self` is
     // mutable there.
     var selfType: String? = nil
@@ -4405,8 +4414,10 @@ struct Checker {
                 switch t {
                 case .null, .void:
                     throw CheckError(message: "'nil' requires a contextual type")
-                default:
+                case .optional:
                     ret = t
+                default:
+                    ret = nilReturns ? .optional(t) : t
                 }
                 return
             }
@@ -6411,7 +6422,18 @@ struct Checker {
             try checkAssignable(recv, "use mutating member on immutable")
         }
         let f = args[args.count - 1].value
-        let ft = try expr(f, want)
+        // A multi-statement closure's inferred result is optional here.
+        if op == "compactMap", case .closure = f {
+            optionalResult = true
+        }
+        let ft: Ty
+        do {
+            ft = try expr(f, want)
+            optionalResult = false
+        } catch {
+            optionalResult = false
+            throw error
+        }
         guard case .function(_, let fr) = ft else {
             throw CheckError(
                 message: "cannot convert value of type '\(display(ft))' to expected argument type '\(display(want))'")
@@ -6475,6 +6497,8 @@ struct Checker {
 
     // `{ (x: T) -> R in ... }`, typed from its annotations and context.
     mutating func closure(_ c0: Closure, _ expected: Ty?) throws -> Ty {
+        let takenOptional = optionalResult
+        optionalResult = false
         var c = c0
         if !c.captureNames.isEmpty {
             // As `{ x, y in { ... in body } }(x, e)`, the values are
@@ -6558,6 +6582,8 @@ struct Checker {
         awaitDepth = 0
         defer { (asyncCtx, awaitDepth) = savedAsync }
         let saved = (ret, inInit, throwCtx, tryDepth, optDepth)
+        let savedNil = nilReturns
+        nilReturns = false
         throwCtx = [ThrowCtx(kind: "func")]
         tryDepth = 0
         optDepth = 0
@@ -6584,6 +6610,8 @@ struct Checker {
                     retTy = t
                 } else if hasValueReturn(body) {
                     retTy = closureInferred
+                    // In `compactMap`, the first return's type made optional.
+                    nilReturns = takenOptional
                 }
             }
             var rt = retTy!
@@ -6600,6 +6628,9 @@ struct Checker {
             }
             if case .existential(let ps) = rt, ps == ["$closure"] {
                 rt = ret!
+                if case .existential(let qs) = rt, qs == ["$closure"] {
+                    throw CheckError(message: "'nil' requires a contextual type")
+                }
                 retTy = rt
             }
             if !isVoid && !blockReturns(body) {
@@ -6607,11 +6638,13 @@ struct Checker {
             }
         } catch {
             (ret, inInit, throwCtx, tryDepth, optDepth) = saved
+            nilReturns = savedNil
             scopes.removeLast()
             closureBases.removeLast()
             throw error
         }
         (ret, inInit, throwCtx, tryDepth, optDepth) = saved
+        nilReturns = savedNil
         scopes.removeLast()
         closureBases.removeLast()
         return .function(ptys, retTy!)

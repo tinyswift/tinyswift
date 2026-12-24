@@ -333,6 +333,8 @@ fn check_program(mut program: Program, intrinsics: bool) -> Result<Checked> {
         generic_funcs: HashMap::new(),
         generic_methods: HashMap::new(),
         hoisted: Vec::new(),
+        nil_returns: false,
+        optional_result: false,
         method_overloads: HashMap::new(),
         type_params: HashMap::new(),
         instances: HashMap::new(),
@@ -1169,6 +1171,10 @@ struct Checker {
     generic_methods: HashMap<MethodKey, (FuncDecl, HashMap<String, Type>)>,
     /// Local functions declared in closures, checked (see `stmt`).
     hoisted: Vec<FuncDecl>,
+    /// The closure being checked infers an optional result (in `compactMap`).
+    nil_returns: bool,
+    /// Set for the closure argument of `compactMap`.
+    optional_result: bool,
     /// Methods overloaded by parameter type: every signature under the key
     /// (`methods` holds the first).
     method_overloads: HashMap<MethodKey, Vec<FuncSig>>,
@@ -2948,6 +2954,8 @@ impl Checker {
                     if matches!(t, Type::Nil | Type::Void) {
                         return Err(Diagnostic::error(e.span, "'nil' requires a contextual type"));
                     }
+                    let t = if self.nil_returns && t.optional_inner().is_none() { Type::optional(t) } else { t };
+                    self.convert(e, t)?;
                     self.ret_ty = Some(t);
                     return Ok(());
                 }
@@ -5494,7 +5502,11 @@ impl Checker {
             self.check_assignable(recv, "use mutating member on immutable")?;
         }
         let f = &mut args.last_mut().unwrap().value;
-        let ft = self.expr(f, Some(want))?;
+        // A multi-statement closure's inferred result is optional here.
+        self.optional_result = op == "Array.compactMap" && matches!(f.kind, ExprKind::Closure(_));
+        let ft = self.expr(f, Some(want));
+        self.optional_result = false;
+        let ft = ft?;
         let Some((_, fr)) = ft.func_parts() else {
             return Err(Diagnostic::error(
                 f.span,
@@ -6078,6 +6090,7 @@ impl Checker {
 
     /// `{ (x: T) -> R in ... }`, typed from its annotations and context.
     fn closure(&mut self, e: &mut Expr, expected: Option<Type>) -> Result<Type> {
+        let optional_result = std::mem::take(&mut self.optional_result);
         let span = e.span;
         let ExprKind::Closure(c) = &mut e.kind else { unreachable!() };
         if !c.capture_list.is_empty() {
@@ -6128,6 +6141,7 @@ impl Checker {
         self.closures.push(ClosureCtx { base: self.scopes.len(), captures: Vec::new() });
         self.scopes.push(HashMap::new());
         let saved = (self.ret_ty, self.in_init, self.opt_depth);
+        let saved_nil = self.nil_returns;
         let saved_throws = (std::mem::replace(&mut self.throw_ctx, vec![ThrowCtx::Func(None)]), self.try_depth);
         self.try_depth = 0;
         let saved_await = std::mem::replace(&mut self.await_depth, 0);
@@ -6165,7 +6179,11 @@ impl Checker {
                     }
                     // A body with `return value`: the first return's type
                     // (see `stmt`).
-                    _ if walk_stmts(&c.body, &mut |s| matches!(s.kind, StmtKind::Return(Some(_)))) => Type::Unknown,
+                    _ if walk_stmts(&c.body, &mut |s| matches!(s.kind, StmtKind::Return(Some(_)))) => {
+                        // In `compactMap`, the first return's type made optional.
+                        self.nil_returns = optional_result;
+                        Type::Unknown
+                    }
                     _ => Type::Void,
                 });
             }
@@ -6180,6 +6198,9 @@ impl Checker {
             self.block_in_current_scope(&mut c.body)?;
             if rt == Type::Unknown {
                 rt = self.ret_ty.unwrap();
+                if rt == Type::Unknown {
+                    return Err(Diagnostic::error(span, "'nil' requires a contextual type"));
+                }
                 ret = Some(rt);
             }
             if rt != Type::Void && !block_returns(&c.body) {
@@ -6191,6 +6212,7 @@ impl Checker {
             Ok(())
         })();
         (self.ret_ty, self.in_init, self.opt_depth) = saved;
+        self.nil_returns = saved_nil;
         (self.throw_ctx, self.try_depth) = saved_throws;
         self.async_ctx.pop();
         self.await_depth = saved_await;
