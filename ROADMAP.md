@@ -281,6 +281,11 @@ Status: ✅ done · 🚧 in progress · ⏳ planned
   `Bool.random()`, `randomElement()`, `shuffled()`, `shuffle()`; splitmix64
   seeded from the clock), `split(separator:maxSplits:omittingEmptySubsequences:)`
   and `split(whereSeparator:)`.
+* ✅ `Set<Element: Hashable>` (a library struct over a dictionary): literals
+  (`let s: Set = [1, 2]`), `Set(sequence)`, `insert`/`remove`/`contains`,
+  union/intersection/subtracting/symmetricDifference (and the `form`
+  versions), subset/superset/disjoint tests, `filter`, iteration and the
+  sequence methods (on a variable or property receiver).
 * ✅ `Sequence`/`IteratorProtocol`: `for x in seq` over user types through
   `makeIterator()` and `next()` (or a type that is its own iterator).
 * ✅ Tuple assignment (`(a, b) = (b, a + b)`).

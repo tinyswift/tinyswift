@@ -3003,6 +3003,25 @@ impl Checker {
     fn stmt(&mut self, s: &mut Stmt) -> Result<()> {
         match &mut s.kind {
             StmtKind::VarDecl { mutable, name, name_span, ty, init, resolved } => {
+                // `let s: Set = [1, 2]`: the element type comes from the literal.
+                if let Some(TypeRef { kind: TypeRefKind::Name(n), span: tspan }) = ty
+                    && n == "Set"
+                    && let Some(i) = init
+                    && matches!(&i.kind, ExprKind::ArrayLit(elems) if !elems.is_empty())
+                    && matches!(self.generic_types.get("Set"), Some(Item::Struct(d)) if stdlib::is_library(d.name_span))
+                {
+                    let span = i.span;
+                    let lit = std::mem::replace(i, Expr::new(ExprKind::Nil, span));
+                    *i = Expr::new(
+                        ExprKind::Call {
+                            callee: Callee::Name("Set".into(), *tspan),
+                            args: vec![Arg { label: None, value: lit }],
+                            target: CallTarget::Unresolved,
+                        },
+                        span,
+                    );
+                    *ty = None;
+                }
                 let annotated = match ty {
                     Some(t) => Some(self.resolve_value_type(t)?),
                     None => None,
@@ -5724,6 +5743,28 @@ impl Checker {
             return Ok(sig.ret);
         }
 
+        // `Set(1...5)`, `Set("abc")`: the set of a sequence's elements.
+        if name == "Set"
+            && self.lookup(&name).is_none()
+            && matches!(self.generic_types.get("Set"), Some(Item::Struct(d)) if stdlib::is_library(d.name_span))
+            && let [a] = args.as_mut_slice()
+            && a.label.is_none()
+            && !matches!(a.value.kind, ExprKind::ArrayLit(_))
+            && !(plain_expr(&a.value)
+                && self.expr(&mut a.value.clone(), None).ok().and_then(Type::array_elem).is_some())
+        {
+            let span = a.value.span;
+            let value = std::mem::replace(&mut a.value, Expr::new(ExprKind::Nil, span));
+            a.value = Expr::new(
+                ExprKind::Call {
+                    callee: Callee::Name("Array".into(), span),
+                    args: vec![Arg { label: None, value }],
+                    target: CallTarget::Unresolved,
+                },
+                span,
+            );
+            return self.call(e, expected);
+        }
         // `String(n, radix: 16)`: a library function.
         if name == "String"
             && self.lookup(&name).is_none()
