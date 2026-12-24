@@ -1250,7 +1250,8 @@ impl Checker {
             return self.member_type(bt, member, t.span);
         }
         if name == "Self" {
-            if let Some(id) = self.self_ctx.map(|c| c.0).or(self.static_ctx) {
+            // In a body, or in a member's signature (`func copy() -> Self`).
+            if let Some(id) = self.self_ctx.map(|c| c.0).or(self.static_ctx).or(self.sig_owner) {
                 return Ok(self.nominal_type(id));
             }
             return Err(Diagnostic::error(t.span, "'Self' is only available in a type"));

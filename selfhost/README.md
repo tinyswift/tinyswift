@@ -137,9 +137,9 @@ On anything else it gives up and reports what it lacks ("skip: ..."), and
 file.
 
 `tests/selfhost.rs` (`ported_checker_agrees`) requires the compiler's
-verdict on every corpus file the port covers. That is 278 files today,
-193 of them error tests. Most of the rest use opaque types, actors,
-pointers or `consume`, which come next.
+verdict on every corpus file the port covers. That is 292 files today,
+201 of them error tests. Most of the rest use actors and `async`,
+pointers, `Sequence` conformances, JSON or `consume`, which come next.
 
 **Bootstrap.** `checkdump --module lexer.swift parser.swift checker.swift
 checkdump/main.swift` checks the port's own sources as one module, as

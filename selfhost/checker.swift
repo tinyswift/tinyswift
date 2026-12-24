@@ -335,7 +335,7 @@ struct Sig {
     let name: String
     let labels: [String]
     let params: [Ty]
-    let ret: Ty
+    var ret: Ty
     // Methods only: whether it may change `self`.
     var isMutating = false
     // Existential requirements: "normal" or "getter".
@@ -1044,6 +1044,27 @@ struct TypeMembers {
     let params: [String: Ty]
 }
 
+// A function or method with an opaque result type (`-> some P`) whose
+// underlying type is still to infer from its body.
+struct OpaqueWork {
+    let f: FuncDecl
+    let owner: String?
+}
+
+// The result type of a `some P` function before its body is inferred.
+let opaqueUnknown = Ty.existential(["$opaque"])
+
+func isOpaqueUnknown(_ t: Ty) -> Bool {
+    if case .existential(let ps) = t, ps == ["$opaque"] {
+        return true
+    }
+    return false
+}
+
+func opaqueKey(_ f: FuncDecl, _ owner: String?) -> String {
+    return (owner ?? "") + "." + f.kind + "." + f.name + "(" + paramLabels(f).joined(separator: ":") + ")"
+}
+
 struct InstanceWork {
     let name: String
     let fields: [Field]
@@ -1077,6 +1098,14 @@ struct Checker {
     var assocBindings: [String: Ty] = [:]
     var assocInferring: [String] = []
     var placeholders: [String: [String]] = [:]
+    // Types with an initializer in their own body (no memberwise one).
+    var ownInit: [String] = []
+    // Inferred opaque result types by `opaqueKey`, the functions still to
+    // infer, and while inferring one: the first return's type.
+    var opaque: [String: Ty] = [:]
+    var opaquePending: [OpaqueWork] = []
+    var inferring = false
+    var inferred: Ty? = nil
     // Local function signatures, by unique name, and the scopes a local
     // function's body cannot see.
     var localSigs: [String: Sig] = [:]
@@ -1180,7 +1209,10 @@ struct Checker {
                     }
                     return try memberType(try resolve(.name(base)), member)
                 }
-                if n == "Self", let s = resolveSelf ?? selfType {
+                if n == "Self" {
+                    guard let s = resolveSelf ?? selfType ?? staticCtx else {
+                        throw CheckError(message: "'Self' is only available in a type")
+                    }
                     return .named(s)
                 }
                 if isProtocolName(n) {
@@ -1233,8 +1265,8 @@ struct Checker {
                 pts.append(try resolveValue(p))
             }
             return .function(pts, try resolve(r))
-        default:
-            throw Unsupported(what: "this type")
+        case .opaque:
+            throw CheckError(message: "'some' types are only supported for function parameters and results")
         }
     }
 
@@ -1676,6 +1708,15 @@ struct Checker {
                 break
             }
         }
+        // Types that declare an initializer in their own body keep no
+        // memberwise initializer; initializers added by extensions keep it.
+        for item in kept {
+            if case .typeDecl(let d) = item {
+                for m in d.body.methods where m.kind == "init" && !ownInit.contains(d.name) {
+                    ownInit.append(d.name)
+                }
+            }
+        }
         var protoMembers: [String: [FuncDecl]] = [:]
         for ext in extensions {
             if !ext.body.fields.isEmpty {
@@ -1699,9 +1740,6 @@ struct Checker {
                     throw Unsupported(what: "nested types")
                 }
                 throw CheckError(message: "cannot find type '\(ext.name)' in scope")
-            }
-            for m in ext.body.methods where m.kind == "init" {
-                throw Unsupported(what: "initializers in extensions")
             }
             methods[ext.name]! += ext.body.methods
             statics[ext.name]! += ext.body.statics
@@ -2159,7 +2197,21 @@ struct Checker {
         }
         var ret = Ty.void
         if let r = f.ret {
-            ret = try resolve(r)
+            if case .opaque(let protos) = r {
+                if !typeParams.isEmpty {
+                    throw CheckError(message: "opaque result types in generic declarations are not supported yet")
+                }
+                for p in protos where !isProtocolName(p) {
+                    if structs[p] != nil || isBuiltinTypeName(p) {
+                        throw CheckError(message: "an 'opaque' type must specify only protocols")
+                    }
+                    throw CheckError(message: "cannot find type '\(p)' in scope")
+                }
+                // Known once the body's return statements are inferred.
+                ret = opaque[opaqueKey(f, owner)] ?? opaqueUnknown
+            } else {
+                ret = try resolve(r)
+            }
         }
         if f.kind == "init", let o = owner {
             ret = .named(o)
@@ -2540,15 +2592,46 @@ struct Checker {
         for name in structOrder {
             try checkConformances(name)
         }
+        // Opaque result types (`-> some P`) come from the functions'
+        // bodies, which may use globals: they are inferred as soon as they
+        // can be.
+        for item in file.items {
+            switch item {
+            case .function(let f) where f.generics.isEmpty:
+                if let r = f.ret, case .opaque = r {
+                    opaquePending.append(OpaqueWork(f: f, owner: nil))
+                }
+            case .typeDecl(let d) where d.generics.isEmpty:
+                for m in d.body.methods {
+                    if let r = m.ret, case .opaque = r {
+                        opaquePending.append(OpaqueWork(f: m, owner: d.name))
+                    }
+                }
+            case .enumDecl(let d) where d.generics.isEmpty:
+                for m in d.body.methods {
+                    if let r = m.ret, case .opaque = r {
+                        opaquePending.append(OpaqueWork(f: m, owner: d.name))
+                    }
+                }
+            default:
+                break
+            }
+        }
+        var globalsSeen = -1
         // Pass 2: top-level statements, whose variables are globals.
         for item in file.items {
             switch item {
             case .statement(let s):
+                if !opaquePending.isEmpty && scopes[0].count != globalsSeen {
+                    globalsSeen = scopes[0].count
+                    try inferOpaque(false)
+                }
                 try stmt(s)
             default:
                 break
             }
         }
+        try inferOpaque(true)
         // Pass 3: function and method bodies.
         var i = 0
         for item in file.items {
@@ -2664,6 +2747,104 @@ struct Checker {
                 break
             }
         }
+    }
+
+    // Infers the underlying types of pending `some P` results by checking
+    // their bodies, repeating while that makes progress (one opaque
+    // function may return another's result). With `last`, a body that
+    // still fails reports its error.
+    mutating func inferOpaque(_ last: Bool) throws {
+        while true {
+            var progress = false
+            var firstErr: Error? = nil
+            let work = opaquePending
+            opaquePending = []
+            for w in work {
+                let savedScopes = scopes
+                let savedHidden = hidden
+                let saved = (selfType, staticCtx, inInit, ret, optDepth)
+                let savedMutating = selfMutating
+                scopes = [scopes[0]]
+                inferring = true
+                inferred = nil
+                var failure: Error? = nil
+                do {
+                    let sig = try signature(w.f, w.owner)
+                    try funcBody(w.f, sig, w.owner)
+                } catch {
+                    failure = error
+                }
+                inferring = false
+                let found = inferred
+                scopes = savedScopes
+                hidden = savedHidden
+                (selfType, staticCtx, inInit, ret, optDepth) = saved
+                selfMutating = savedMutating
+                if failure == nil, found == nil {
+                    throw CheckError(
+                        message:
+                        "function declares an opaque return type, but has no return statements in its body from which to infer an underlying type"
+                    )
+                }
+                guard failure == nil, let t = found, !isOpaqueUnknown(t) else {
+                    if firstErr == nil {
+                        firstErr = failure ?? CheckError(message: "cannot infer the underlying type of this opaque result")
+                    }
+                    opaquePending.append(w)
+                    continue
+                }
+                if let r = w.f.ret, case .opaque(let protos) = r {
+                    for p in protos where !conforms(t, p) {
+                        throw CheckError(message: "return type '\(display(t))' does not conform to protocol '\(p)'")
+                    }
+                }
+                opaque[opaqueKey(w.f, w.owner)] = t
+                setOpaqueResult(w, t)
+                progress = true
+            }
+            if !progress || opaquePending.isEmpty {
+                if last, let e = firstErr {
+                    throw e
+                }
+                return
+            }
+        }
+    }
+
+    // Gives the registered signature of `w` its inferred result type.
+    mutating func setOpaqueResult(_ w: OpaqueWork, _ t: Ty) {
+        let labels = paramLabels(w.f)
+        guard let o = w.owner else {
+            for k in 0..<funcs.count where funcs[k].name == w.f.name && funcs[k].labels == labels {
+                if isOpaqueUnknown(funcs[k].ret) {
+                    funcs[k].ret = t
+                }
+            }
+            return
+        }
+        var info = structs[o]!
+        for k in 0..<info.methods.count where info.methods[k].name == w.f.name && info.methods[k].labels == labels {
+            if isOpaqueUnknown(info.methods[k].ret) {
+                info.methods[k].ret = t
+            }
+        }
+        for k in 0..<info.getters.count where info.getters[k].name == w.f.name {
+            if isOpaqueUnknown(info.getters[k].ret) {
+                info.getters[k].ret = t
+            }
+        }
+        for k in 0..<info.staticMethods.count
+        where info.staticMethods[k].name == w.f.name && info.staticMethods[k].labels == labels {
+            if isOpaqueUnknown(info.staticMethods[k].ret) {
+                info.staticMethods[k].ret = t
+            }
+        }
+        for k in 0..<info.staticGetters.count where info.staticGetters[k].name == w.f.name {
+            if isOpaqueUnknown(info.staticGetters[k].ret) {
+                info.staticGetters[k].ret = t
+            }
+        }
+        structs[o] = info
     }
 
     // Pass 1c for one type: the signatures of its methods, initializers
@@ -3630,23 +3811,15 @@ struct Checker {
                     unwrapping = false
                 }
             }
-            switch inner {
-            case .call(let callee, _):
-                switch callee {
-                case .method(let recv, let name):
-                    if name == "init" {
-                        switch recv {
-                        case .selfRef:
-                            throw Unsupported(what: "self.init")
-                        default:
-                            break
-                        }
-                    }
-                default:
-                    break
+            // `self.init(...)` delegates to another initializer: `self = T(...)`.
+            if case .call(let callee, let args) = inner, case .method(let recv, let name) = callee, name == "init",
+            case .selfRef = recv
+            {
+                guard inInit, let s = selfType else {
+                    throw CheckError(message: "'self.init' can only be called inside an initializer")
                 }
-            default:
-                break
+                try stmt(.assign(.selfRef, "=", .call(.name(s), args)))
+                return
             }
             switch try expr(inner, nil) {
             case .null:
@@ -3748,6 +3921,28 @@ struct Checker {
         case .returnStmt(let value):
             guard let want = ret else {
                 throw CheckError(message: "return invalid outside of a func")
+            }
+            if inferring && isOpaqueUnknown(want) {
+                // Inferring an opaque result type: every return must
+                // produce the same underlying type.
+                guard let e = value else {
+                    throw CheckError(message: "non-void function should return a value")
+                }
+                let t = try expr(e, nil)
+                if isFatalCall(e) {
+                    return
+                }
+                if let first = inferred {
+                    if !same(first, t) {
+                        throw CheckError(
+                            message:
+                            "function declares an opaque return type, but the return statements in its body do not have matching underlying types"
+                        )
+                    }
+                } else {
+                    inferred = t
+                }
+                return
             }
             if let e = value {
                 let t = try expr(e, want)
@@ -4642,7 +4837,22 @@ struct Checker {
             if same(at, bt) {
                 return at
             }
-            throw Unsupported(what: "mixed ternary")
+            if case .null = bt {
+                return optionalInner(at) != nil ? at : .optional(at)
+            }
+            if case .null = at {
+                return optionalInner(bt) != nil ? bt : .optional(bt)
+            }
+            if convertible(bt, at) {
+                try convert(bt, at)
+                return at
+            }
+            if convertible(at, bt) {
+                try convert(at, bt)
+                return bt
+            }
+            throw CheckError(
+                message: "result values in '? :' expression have mismatching types '\(display(at))' and '\(display(bt))'")
         case .coalesce(let l, let r):
             let lt = try expr(l, nil)
             guard let inner = optionalInner(lt) else {
@@ -4662,7 +4872,7 @@ struct Checker {
             }
             let t = try expr(inner, hint)
             guard let i = optionalInner(t) else {
-                throw Unsupported(what: "force unwrap of a non-optional")
+                throw CheckError(message: "cannot force unwrap value of non-optional type '\(display(t))'")
             }
             return i
         case .array(let elems):
@@ -4828,6 +5038,9 @@ struct Checker {
                 }
             case .existential(let ps):
                 return try existentialMember(ps, field, "getter", []).ret
+            case .optional:
+                throw CheckError(
+                    message: "value of optional type '\(display(bt))' must be unwrapped to refer to member '\(field)'")
             case .dict(let k, let v):
                 switch field {
                 case "count":
@@ -5728,6 +5941,9 @@ struct Checker {
         switch callee {
         case .name(let n):
             name = n
+            if n == "Self" && !isVariable(n), let s = selfType ?? staticCtx {
+                name = s
+            }
         case .method(let recv, let m):
             switch recv {
             case .name(let n):
@@ -6295,14 +6511,28 @@ struct Checker {
         }
         var args = args
         var labels = labels
+        var base = ""
+        for ch in name {
+            if ch == "<" {
+                break
+            }
+            base.append(ch)
+        }
+        let keepsMemberwise = !info.isClass && !ownInit.contains(base)
         if !info.inits.isEmpty {
             (args, labels) = withDefaults(info.inits, args, labels)
+            var matching = false
             for sig in info.inits where sig.labels == labels {
-                try checkArgs(args, sig)
-                return .named(name)
+                matching = true
             }
-            throw CheckError(
-                message: "no '\(name)' initializer accepts the argument labels '(\(labelsText(labels)))'")
+            if matching || !keepsMemberwise {
+                for sig in info.inits where sig.labels == labels {
+                    try checkArgs(args, sig)
+                    return .named(name)
+                }
+                throw CheckError(
+                    message: "no '\(name)' initializer accepts the argument labels '(\(labelsText(labels)))'")
+            }
         }
         if info.isEnum {
             throw CheckError(message: "'\(name)' cannot be constructed because it has no accessible initializers")
