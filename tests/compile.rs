@@ -332,9 +332,9 @@ fn wasm_exports() {
         assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
         let expected = std::fs::read_to_string(src.with_extension("out")).unwrap()
             + "exports: memory _start add scale count_words isEven greet welcome count_chars total squares flip \
-               words join_all midpoint norm summarize turn cabi_realloc\n\
+               words join_all midpoint norm summarize turn celsius measure cabi_realloc\n\
                42 -2147483648\n6\nmade 3 words\n3n\n1 0\nhi from Swift\n\
-               Hello, Node 🌍! Hello, Node 🌍! \nHello, ! \n5n\n100n 0n\n0 1 4 9 0\n0 1 1\nNode|is|🌍 0\na, , é\n1 2 25\n3 3 1\n1 0 0\n";
+               Hello, Node 🌍! Hello, Node 🌍! \nHello, ! \n5n\n100n 0n\n0 1 4 9 0\n0 1 1\nNode|is|🌍 0\na, , é\n1 2 25\n3 3 1\n1 0 0\n100 0 21.5 2\n";
         assert_eq!(String::from_utf8_lossy(&out.stdout), expected);
     }
     let wasmtime = Command::new("wasmtime").arg("--version").output().is_ok_and(|o| o.status.success());
@@ -365,6 +365,9 @@ fn wasm_exports() {
         ("summarize([1.0, 2.0, 6.0])", "{count: 3, mean: 3, positive: true}\n"),
         ("flip([true, false])", "[false, true]\n"),
         ("turn(west, true)", "north\n"),
+        ("celsius(fahrenheit(212.0))", "100\n"),
+        ("measure(21.5, true)", "celsius(21.5)\n"),
+        ("measure(21.5, false)", "missing\n"),
     ] {
         let out = Command::new("wasmtime").arg("run").arg("--invoke").arg(call).arg(&wasm).output().unwrap();
         assert!(out.status.success(), "{call}: {}", String::from_utf8_lossy(&out.stderr));

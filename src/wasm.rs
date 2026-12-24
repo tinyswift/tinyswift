@@ -352,10 +352,10 @@ fn component_type(t: Type, records: &[ir::Record]) -> Result<component::CompType
         let mut out = Vec::new();
         let mut cases = Vec::new();
         for (n, f) in fields {
-            if *f == Type::Void {
-                cases.push(component::kebab(n)?);
-            } else {
-                out.push((component::kebab(n)?, component_valtype(*f)));
+            let ty = (*f != Type::Void).then(|| component_valtype(*f));
+            cases.push((component::kebab(n)?, ty));
+            if let Some(ty) = ty {
+                out.push((component::kebab(n)?, ty));
             }
         }
         // `Pair<Int>` is `pair-int`, `Shape.Point` `shape-point`.
@@ -367,7 +367,10 @@ fn component_type(t: Type, records: &[ir::Record]) -> Result<component::CompType
             .join("-");
         let name = component::kebab(&name)?;
         if matches!(t, Type::Enum(_)) {
-            return Ok(component::CompType::Enum(name, cases));
+            if cases.iter().any(|c| c.1.is_some()) {
+                return Ok(component::CompType::Variant(name, cases));
+            }
+            return Ok(component::CompType::Enum(name, cases.into_iter().map(|c| c.0).collect()));
         }
         return Ok(component::CompType::Record(name, out));
     }
@@ -1012,6 +1015,8 @@ impl<'a> FnGen<'a> {
             Op::Bitcast(v) => {
                 if inst.results[0].1 == Type::Double {
                     self.get(*v).op(op::F64_REINTERPRET_I64);
+                } else if inst.results[0].1 == Type::Float {
+                    self.get(*v).op(op::I32_WRAP_I64).op(op::F32_REINTERPRET_I32);
                 } else if self.ty(*v) == Type::Float {
                     self.get(*v).op(op::I32_REINTERPRET_F32).op(op::I64_EXTEND_I32_U);
                 } else {

@@ -63,13 +63,15 @@ pub enum CompType {
     Record(String, Vec<(String, u8)>),
     /// The enum's name and its cases.
     Enum(String, Vec<String>),
+    /// The variant's name and its cases, with their payload's type.
+    Variant(String, Vec<(String, Option<u8>)>),
 }
 
 impl CompType {
     /// A record's or enum's name: those types are nominal.
     pub fn type_name(&self) -> Option<&str> {
         match self {
-            CompType::Record(n, _) | CompType::Enum(n, _) => Some(n),
+            CompType::Record(n, _) | CompType::Enum(n, _) | CompType::Variant(n, _) => Some(n),
             _ => None,
         }
     }
@@ -332,7 +334,9 @@ pub fn wrap(core: &[u8], pages: u32, io: bool, clocks: bool, exports: &[Export])
         let mut lists: Vec<&CompType> = Vec::new();
         for t in exports.iter().flat_map(|e| e.params.iter().map(|p| &p.1).chain(&e.result)) {
             match t {
-                CompType::Record(..) | CompType::Enum(..) if !records.contains(&t) => records.push(t),
+                CompType::Record(..) | CompType::Enum(..) | CompType::Variant(..) if !records.contains(&t) => {
+                    records.push(t)
+                }
                 CompType::List(_) if !lists.contains(&t) => lists.push(t),
                 _ => {}
             }
@@ -354,6 +358,18 @@ pub fn wrap(core: &[u8], pages: u32, io: bool, clocks: bool, exports: &[Export])
                         uleb(&mut rs, cases.len() as u64);
                         for n in cases {
                             name(&mut rs, n);
+                        }
+                    }
+                    CompType::Variant(_, cases) => {
+                        rs.push(0x71);
+                        uleb(&mut rs, cases.len() as u64);
+                        for (n, t) in cases {
+                            name(&mut rs, n);
+                            match t {
+                                Some(t) => rs.extend([0x01, *t]),
+                                None => rs.push(0x00),
+                            }
+                            rs.push(0x00); // no `refines`
                         }
                     }
                     _ => unreachable!(),
@@ -381,7 +397,7 @@ pub fn wrap(core: &[u8], pages: u32, io: bool, clocks: bool, exports: &[Export])
         let valtype = |ts: &mut Vec<u8>, t: &CompType| match t {
             CompType::Prim(p) => ts.push(*p),
             CompType::List(_) => uleb(ts, first_list + lists.iter().position(|x| *x == t).unwrap() as u64),
-            CompType::Record(..) | CompType::Enum(..) => {
+            CompType::Record(..) | CompType::Enum(..) | CompType::Variant(..) => {
                 uleb(ts, exported + records.iter().position(|x| *x == t).unwrap() as u64)
             }
         };
