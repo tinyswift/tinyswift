@@ -741,6 +741,11 @@ fn item_sexpr(item: &Item) -> Option<String> {
 
 /// The ported parser's `--items` output for a whole file.
 fn file_sexpr(p: &tinyswift::ast::Program) -> Option<String> {
+    // The port leaves out `lazy` properties.
+    let lazy = |i: &Item| matches!(i, Item::Struct(d) if d.fields.iter().any(|f| f.name.starts_with("$lazy_")));
+    if p.items.iter().any(lazy) {
+        return None;
+    }
     let mut s = String::from("(file (imports");
     for i in &p.imports {
         write!(s, " {i}").unwrap();

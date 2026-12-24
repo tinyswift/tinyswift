@@ -1698,6 +1698,9 @@ impl Checker {
         if t == Type::Void {
             return Err(Diagnostic::error(d.span, "invalid default value for a stored property"));
         }
+        if t == Type::Nil {
+            return Err(Diagnostic::error(d.span, "'nil' requires a contextual type"));
+        }
         self.structs[id.0 as usize].fields[i].ty = t;
         Ok(())
     }
@@ -5369,8 +5372,9 @@ impl Checker {
                 }
                 // A dictionary's sequence methods check the receiver again
                 // (as a variable or property: cheap to keep a copy of).
-                let unchecked_recv =
-                    matches!(recv.kind, ExprKind::Name(_) | ExprKind::Member(..)).then(|| (**recv).clone());
+                let unchecked_recv = (matches!(recv.kind, ExprKind::Name(_) | ExprKind::Member(..))
+                    || plain_expr(recv))
+                .then(|| (**recv).clone());
                 let rt = self.expr(recv, None)?;
                 if matches!(rt, Type::Existential(_)) {
                     let (name, nspan) = (name.clone(), *name_span);
@@ -5440,6 +5444,38 @@ impl Checker {
                 }
                 if rt == Type::String {
                     let (name, nspan) = (name.clone(), *name_span);
+                    // Library functions taking the string first.
+                    let labels: Vec<Option<&str>> = args.iter().map(|a| a.label.as_deref()).collect();
+                    let library = match (name.as_str(), labels.as_slice()) {
+                        ("dropFirst", [] | [None]) => Some("__tsStrDropFirst"),
+                        ("dropLast", [] | [None]) => Some("__tsStrDropLast"),
+                        ("prefix", [None]) => Some("__tsStrPrefix"),
+                        ("suffix", [None]) => Some("__tsStrSuffix"),
+                        ("starts", [Some("with")]) => Some("__tsStrStarts"),
+                        ("replacing", [None, Some("with")]) => Some("__tsStrReplacing"),
+                        ("trimmingCharacters", [Some("in")]) if self.foundation => Some("__tsStrTrimming"),
+                        ("replacingOccurrences", [Some("of"), Some("with")]) if self.foundation => {
+                            Some("__tsStrReplacingOccurrences")
+                        }
+                        ("components", [Some("separatedBy")]) if self.foundation => Some("__tsStrComponents"),
+                        _ => None,
+                    };
+                    if let Some(f) = library
+                        && let Some(recv) = unchecked_recv
+                    {
+                        let span = e.span;
+                        let mut all = vec![Arg { label: None, value: recv }];
+                        all.append(args);
+                        *e = Expr::new(
+                            ExprKind::Call {
+                                callee: Callee::Name(f.into(), nspan),
+                                args: all,
+                                target: CallTarget::Unresolved,
+                            },
+                            span,
+                        );
+                        return self.expr(e, expected);
+                    }
                     let chars = Type::array(Type::Character);
                     let (want, ret, arg): (&[Option<&str>], Type, Type) = match name.as_str() {
                         "hasPrefix" | "hasSuffix" => (&[None], Type::Bool, Type::String),

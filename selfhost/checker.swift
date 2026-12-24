@@ -3468,6 +3468,8 @@ struct Checker {
         switch t {
         case .void:
             throw CheckError(message: "invalid default value for a stored property")
+        case .null:
+            throw CheckError(message: "'nil' requires a contextual type")
         default:
             break
         }
@@ -8006,6 +8008,9 @@ struct Checker {
                 want = ["separator"]
                 r = .array(.string)
                 arg = .character
+            case "dropFirst", "dropLast", "prefix", "suffix", "starts", "replacing", "trimmingCharacters",
+                    "replacingOccurrences", "components":
+                throw Unsupported(what: "library string methods")
             default:
                 throw CheckError(message: "value of type 'String' has no member '\(name)'")
             }
