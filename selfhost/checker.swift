@@ -4010,6 +4010,195 @@ struct Checker {
         }
     }
 
+    // A method of array type `at`.
+    mutating func arrayMethod(_ recv: Expr, _ name: String, _ args: [Arg], _ labels: [String], _ at: Ty, _ elem: Ty)
+    throws -> Ty
+    {
+        if let r = try arrayClosureMethod(recv, name, args, labels, at, elem) {
+            return r
+        }
+        let opt = Ty.optional(elem)
+        var params: [Ty] = []
+        var r = Ty.void
+        var needs = ""
+        var mutates = false
+        switch (name, labels.joined(separator: ",")) {
+        case ("append", ""):
+            params = [elem]
+            mutates = true
+        case ("append", "contentsOf"):
+            params = [at]
+            mutates = true
+        case ("insert", ",at"):
+            params = [elem, .int]
+            mutates = true
+        case ("remove", "at"):
+            params = [.int]
+            r = elem
+            mutates = true
+        case ("removeFirst", ""), ("removeLast", ""):
+            r = elem
+            mutates = true
+        case ("removeAll", ""):
+            mutates = true
+        case ("popLast", ""):
+            r = opt
+            mutates = true
+        case ("swapAt", ","):
+            params = [.int, .int]
+            mutates = true
+        case ("contains", ""):
+            params = [elem]
+            r = .bool
+            needs = "Equatable"
+        case ("firstIndex", "of"):
+            params = [elem]
+            r = .optional(.int)
+            needs = "Equatable"
+        case ("reversed", ""):
+            r = at
+        case ("sorted", ""):
+            r = at
+            needs = "Comparable"
+        case ("sort", ""):
+            needs = "Comparable"
+            mutates = true
+        case ("min", ""), ("max", ""):
+            r = opt
+            needs = "Comparable"
+        case ("joined", ""), ("joined", "separator"):
+            if !same(elem, .string) {
+                throw CheckError(message: "no 'joined' accepts the argument labels '(\(labelsText(labels)))'")
+            }
+            params = args.isEmpty ? [] : [.string]
+            r = .string
+        case ("enumerated", ""):
+            r = .array(.tuple(["offset", "element"], [.int, elem]))
+        default:
+            let known = [
+                "append", "insert", "remove", "removeFirst", "removeLast", "removeAll", "popLast", "swapAt",
+                "contains", "firstIndex", "reversed", "sorted", "sort", "min", "max", "joined", "enumerated",
+            ]
+            if known.contains(name) {
+                throw CheckError(message: "no '\(name)' accepts the argument labels '(\(labelsText(labels)))'")
+            }
+            throw CheckError(message: "value of type '\(display(at))' has no member '\(name)'")
+        }
+        if params.count != args.count {
+            throw CheckError(message: "no '\(name)' accepts the argument labels '(\(labelsText(labels)))'")
+        }
+        if !needs.isEmpty && !conforms(elem, needs) {
+            throw CheckError(
+                message: "referencing instance method '\(name)' on 'Array' requires that '\(display(elem))' conform to '\(needs)'"
+            )
+        }
+        if mutates {
+            try checkAssignable(recv, "use mutating member on immutable")
+        }
+        for k in 0..<args.count {
+            try convert(try expr(args[k].value, params[k]), params[k])
+        }
+        return r
+    }
+
+    // Array methods that take a closure, such as `map` and `filter`.
+    mutating func arrayClosureMethod(
+        _ recv: Expr, _ name: String, _ args: [Arg], _ labels: [String], _ at: Ty, _ elem: Ty
+    ) throws -> Ty? {
+        let pred = Ty.function([elem], .bool)
+        var isClosure = false
+        if let last = args.last, case .closure = last.value {
+            isClosure = true
+        }
+        var op = ""
+        var want = pred
+        switch (name, labels.joined(separator: ",")) {
+        case ("map", ""), ("compactMap", ""):
+            op = name
+            // `.null` stands for a result type the closure decides.
+            want = .function([elem], .null)
+        case ("filter", ""), ("allSatisfy", ""):
+            op = name
+        case ("forEach", ""):
+            op = name
+            want = .function([elem], .void)
+        case ("contains", "where"):
+            op = "containsWhere"
+        case ("contains", ""):
+            if !isClosure {
+                return nil
+            }
+            op = "containsWhere"
+        case ("first", "where"), ("first", ""):
+            op = "firstWhere"
+        case ("firstIndex", "where"), ("firstIndex", ""):
+            op = "firstIndexWhere"
+        case ("removeAll", "where"), ("removeAll", ""):
+            op = "removeAllWhere"
+        case ("sorted", "by"), ("sorted", ""):
+            op = "sortedBy"
+            want = .function([elem, elem], .bool)
+        case ("sort", "by"), ("sort", ""):
+            op = "sortBy"
+            want = .function([elem, elem], .bool)
+        case ("reduce", ","):
+            let rt = try expr(args[0].value, nil)
+            switch rt {
+            case .null, .void:
+                throw CheckError(message: "'nil' requires a contextual type")
+            default:
+                break
+            }
+            op = "reduce"
+            want = .function([rt, elem], rt)
+        default:
+            return nil
+        }
+        // `removeAll()`, `sorted()` and `first` without a closure are other methods.
+        if args.isEmpty {
+            return nil
+        }
+        if op == "removeAllWhere" || op == "sortBy" {
+            try checkAssignable(recv, "use mutating member on immutable")
+        }
+        let f = args[args.count - 1].value
+        let ft = try expr(f, want)
+        guard case .function(_, let fr) = ft else {
+            throw CheckError(
+                message: "cannot convert value of type '\(display(ft))' to expected argument type '\(display(want))'")
+        }
+        if case .function(_, let wr) = want {
+            if case .null = wr {
+            } else {
+                try convert(ft, want)
+            }
+        }
+        switch op {
+        case "map":
+            if case .void = fr {
+                throw CheckError(message: "'map' needs a closure that returns a value; use 'forEach'")
+            }
+            return .array(fr)
+        case "compactMap":
+            guard let inner = optionalInner(fr) else {
+                throw CheckError(message: "'compactMap' needs a closure that returns an optional, not '\(display(fr))'")
+            }
+            return .array(inner)
+        case "filter", "sortedBy":
+            return at
+        case "forEach", "removeAllWhere", "sortBy":
+            return .void
+        case "allSatisfy", "containsWhere":
+            return .bool
+        case "firstWhere":
+            return .optional(elem)
+        case "firstIndexWhere":
+            return .optional(.int)
+        default:
+            return fr
+        }
+    }
+
     // `self` used inside a closure.
     func selfCapture() throws {
         if !closureBases.isEmpty && selfMutating {
@@ -4046,6 +4235,9 @@ struct Checker {
         if let w = plainWant, case .function(let ps, let r) = w {
             wantParams = ps
             wantRet = r
+            if case .null = r {
+                wantRet = nil
+            }
         }
         var count = c.params.count
         if c.implicitParams {
@@ -4054,8 +4246,16 @@ struct Checker {
         if let wp = wantParams, wp.count != count {
             let s = wp.count == 1 ? "" : "s"
             let verb = count == 1 ? "was" : "were"
+            var shown = display(expected!)
+            if wantRet == nil {
+                var ps: [String] = []
+                for t in wp {
+                    ps.append(display(t))
+                }
+                shown = "(\(ps.joined(separator: ", "))) -> <unknown>"
+            }
             throw CheckError(
-                message: "contextual closure type '\(display(expected!))' expects \(wp.count) argument\(s), but \(count) \(verb) used in closure body"
+                message: "contextual closure type '\(shown)' expects \(wp.count) argument\(s), but \(count) \(verb) used in closure body"
             )
         }
         var ptys: [Ty] = []
@@ -4609,6 +4809,9 @@ struct Checker {
                 try convert(try expr(args[i].value, params[i]), params[i])
             }
             return r
+        }
+        if case .array(let elem) = rt {
+            return try arrayMethod(recv, name, args, labels, rt, elem)
         }
         if case .existential(let ps) = rt {
             let sig = try existentialMember(ps, name, "normal", labels)
