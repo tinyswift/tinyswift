@@ -121,6 +121,9 @@ Status: ✅ done · 🚧 in progress · ⏳ planned
 * ✅ Operators as function arguments (`xs.reduce(0, +)`,
   `xs.sorted(by: >)`) and typed tuple patterns
   (`let (a, b): (Int, String) = ...`).
+* ✅ A string's sequence methods (`s.map`, `s.filter` (a string),
+  `s.enumerated()`, `s.sorted()`, `s.contains(where:)`, ...), and closures
+  whose body is a closure (`{ x in { y in x + y } }`).
 * ✅ Labeled statements (`outer: for`, `break outer`, `continue outer`, labeled
   `if`/`switch`/`do`), `for ... where`.
 * ✅ Integer types `Int8`…`Int64`, `UInt`, `UInt8`…`UInt64`, and `Float`, with
@@ -538,7 +541,7 @@ Status: ✅ done · 🚧 in progress · ⏳ planned
   type checker, ported for the scalar core (scalars, optionals, arrays,
   functions and control flow), structs, enums with `switch`, and classes
   with single inheritance, agrees with `src/sema.rs` on every file it
-  covers (334 of them), now including protocols (requirements,
+  covers (336 of them), now including protocols (requirements,
   refinement, protocol extensions), extensions, `Equatable`
   conformances, computed properties, raw-value enums, static
   members, `any P` existentials, generic functions, labeled

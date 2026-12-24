@@ -2448,7 +2448,9 @@ struct Parser {
             }
             s = isBreak ? .breakStmt(target) : .continueStmt(target)
         } else if isPunct("{") {
-            throw ParseError(message: "closure expression is unused; use 'do { ... }' for a nested scope")
+            // A closure; the checker rejects it unless it is a
+            // single-expression body's value: `{ x in { x + 1 } }`.
+            s = .expr(try expr())
         } else if isPunct("func") {
             return .localFunc(try funcDecl())
         } else if isIdent("defer") && isPunctAt(1, "{") {
