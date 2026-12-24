@@ -71,6 +71,17 @@ func flip(_ bits: [Bool]) -> [Bool] {
     return bits.map { !$0 }
 }
 
+// And arrays of strings, as lists of strings.
+@_expose(wasm)
+func words(_ s: String) -> [String] {
+    return s.split(separator: " ").map { String($0) }
+}
+
+@_expose(wasm, "join_all")
+func joinAll(_ parts: [String], with sep: String) -> String {
+    return parts.joined(separator: sep)
+}
+
 print(add(2, 40))
 print(scale(x: 1.5, by: 4))
 print(countWords(3))
@@ -79,3 +90,4 @@ greet()
 print(welcome("Swift", times: 2))
 print(countChars("héllo"))
 print(total([1, 2, 3]), squares(3), flip([true, false]))
+print(words("a bb  ccc"), joinAll(["x", "", "z"], with: "-"))

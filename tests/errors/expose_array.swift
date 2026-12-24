@@ -1,6 +1,6 @@
-// expect-error: 3:6: '@_expose(wasm)' functions may only take and return integers, floating point, 'Bool', 'String' and arrays of numbers or 'Bool' for now, not '[String]'
+// expect-error: 3:6: '@_expose(wasm)' functions may only take and return integers, floating point, 'Bool', 'String' and arrays of those for now, not '[[Int]]'
 @_expose(wasm)
-func name(_ s: [String]) -> Int {
+func name(_ s: [[Int]]) -> Int {
     return s.count
 }
-print(name(["a"]))
+print(name([[1]]))

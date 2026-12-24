@@ -1037,12 +1037,13 @@ fn wasm_exports(program: &Program, sigs: &HashMap<String, FuncSig>) -> Result<Ve
             ));
         }
         let number = |t: Type| t.int_info().is_some() || matches!(t, Type::Bool | Type::Float | Type::Double);
-        let allowed = |t: Type| number(t) || t == Type::String || t.array_elem().is_some_and(number) || t == Type::Void;
+        let one = |t: Type| number(t) || t == Type::String;
+        let allowed = |t: Type| one(t) || t.array_elem().is_some_and(one) || t == Type::Void;
         if let Some(t) = sig.params.iter().chain([&sig.ret]).find(|t| !allowed(**t)) {
             return Err(Diagnostic::error(
                 e.span,
                 format!(
-                    "'@_expose(wasm)' functions may only take and return integers, floating point, 'Bool', 'String' and arrays of numbers or 'Bool' for now, not '{t}'"
+                    "'@_expose(wasm)' functions may only take and return integers, floating point, 'Bool', 'String' and arrays of those for now, not '{t}'"
                 ),
             ));
         }
