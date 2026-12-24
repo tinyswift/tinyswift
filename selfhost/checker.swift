@@ -1073,6 +1073,45 @@ struct OpaqueWork {
 // The result type of a `some P` function before its body is inferred.
 let opaqueUnknown = Ty.existential(["$opaque"])
 
+// Whether `body` has a `return value` outside nested closures and
+// functions (and labeled statements, as in the Rust checker).
+func hasValueReturn(_ body: [Stmt]) -> Bool {
+    for s in body {
+        switch s {
+        case .returnStmt(let v):
+            if v != nil {
+                return true
+            }
+        case .ifStmt(_, let a, let b):
+            if hasValueReturn(a) || hasValueReturn(b ?? []) {
+                return true
+            }
+        case .guardStmt(_, let b), .whileStmt(_, let b), .repeatWhile(let b, _), .forRange(_, _, _, _, let b),
+                .forEach(_, _, _, let b), .block(let b), .deferStmt(let b):
+            if hasValueReturn(b) {
+                return true
+            }
+        case .switchStmt(_, let cases):
+            for c in cases where hasValueReturn(c.body) {
+                return true
+            }
+        case .doCatch(let b, let catches):
+            if hasValueReturn(b) {
+                return true
+            }
+            for c in catches where hasValueReturn(c.body) {
+                return true
+            }
+        default:
+            break
+        }
+    }
+    return false
+}
+
+// The result type of a closure whose first `return value` gives it.
+let closureInferred = Ty.existential(["$closure"])
+
 func isOpaqueUnknown(_ t: Ty) -> Bool {
     if case .existential(let ps) = t, ps == ["$opaque"] {
         return true
@@ -4357,6 +4396,20 @@ struct Checker {
             guard let want = ret else {
                 throw CheckError(message: "return invalid outside of a func")
             }
+            // The first `return value` of a closure gives its result type.
+            if case .existential(let ps) = want, ps == ["$closure"] {
+                guard let e = value else {
+                    throw CheckError(message: "non-void closure should return a value")
+                }
+                let t = try expr(e, nil)
+                switch t {
+                case .null, .void:
+                    throw CheckError(message: "'nil' requires a contextual type")
+                default:
+                    ret = t
+                }
+                return
+            }
             if inferring && isOpaqueUnknown(want) {
                 // Inferring an opaque result type: every return must
                 // produce the same underlying type.
@@ -6318,7 +6371,27 @@ struct Checker {
             op = "sortBy"
             want = .function([elem, elem], .bool)
         case ("reduce", ","):
-            let rt = try expr(args[0].value, nil)
+            // `[1.5, 2].reduce(0, +)`: an integer literal takes a
+            // floating-point element type.
+            var hint: Ty? = nil
+            var float = false
+            switch elem {
+            case .double:
+                float = true
+            case .sized(let n):
+                float = n == "Float"
+            default:
+                break
+            }
+            switch args[0].value {
+            case .int, .bigInt:
+                if float {
+                    hint = elem
+                }
+            default:
+                break
+            }
+            let rt = try expr(args[0].value, hint)
             switch rt {
             case .null, .void:
                 throw CheckError(message: "'nil' requires a contextual type")
@@ -6509,9 +6582,11 @@ struct Checker {
                         throw CheckError(message: "'nil' requires a contextual type")
                     }
                     retTy = t
+                } else if hasValueReturn(body) {
+                    retTy = closureInferred
                 }
             }
-            let rt = retTy!
+            var rt = retTy!
             var isVoid = false
             if case .void = rt {
                 isVoid = true
@@ -6522,6 +6597,10 @@ struct Checker {
             ret = rt
             for st in body {
                 try stmt(st)
+            }
+            if case .existential(let ps) = rt, ps == ["$closure"] {
+                rt = ret!
+                retTy = rt
             }
             if !isVoid && !blockReturns(body) {
                 throw CheckError(message: "missing return in closure expected to return '\(display(rt))'")

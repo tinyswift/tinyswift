@@ -2939,6 +2939,18 @@ impl Checker {
                 let Some(want) = self.ret_ty else {
                     return Err(Diagnostic::error(s.span, "return invalid outside of a func"));
                 };
+                // The first `return value` of a closure gives its result type.
+                if want == Type::Unknown && !self.closures.is_empty() {
+                    let Some(e) = value else {
+                        return Err(Diagnostic::error(s.span, "non-void closure should return a value"));
+                    };
+                    let t = self.expr(e, None)?;
+                    if matches!(t, Type::Nil | Type::Void) {
+                        return Err(Diagnostic::error(e.span, "'nil' requires a contextual type"));
+                    }
+                    self.ret_ty = Some(t);
+                    return Ok(());
+                }
                 if want == Type::Unknown && self.closures.is_empty() && self.infer_ret.is_some() {
                     // Inferring an opaque result type: every return must
                     // produce the same underlying type.
@@ -5465,7 +5477,11 @@ impl Checker {
                 (if name == "sort" { "sortBy" } else { "sortedBy" }, Type::func(vec![elem, elem], Type::Bool))
             }
             ("reduce", [None, None]) => {
-                let rt = self.expr(&mut args[0].value, None)?;
+                // `[1.5, 2].reduce(0, +)`: an integer literal takes a
+                // floating-point element type.
+                let float = matches!(elem, Type::Double | Type::Float);
+                let hint = (float && matches!(args[0].value.kind, ExprKind::Int(_))).then_some(elem);
+                let rt = self.expr(&mut args[0].value, hint)?;
                 if matches!(rt, Type::Nil | Type::Void) {
                     return Err(Diagnostic::error(args[0].value.span, "'nil' requires a contextual type"));
                 }
@@ -6147,10 +6163,13 @@ impl Checker {
                         }
                         t
                     }
+                    // A body with `return value`: the first return's type
+                    // (see `stmt`).
+                    _ if walk_stmts(&c.body, &mut |s| matches!(s.kind, StmtKind::Return(Some(_)))) => Type::Unknown,
                     _ => Type::Void,
                 });
             }
-            let rt = ret.unwrap();
+            let mut rt = ret.unwrap();
             if single && rt != Type::Void {
                 let st = c.body.stmts.pop().unwrap();
                 let StmtKind::Expr(x) = st.kind else { unreachable!() };
@@ -6159,6 +6178,10 @@ impl Checker {
             self.ret_ty = Some(rt);
             (self.in_init, self.opt_depth) = (false, 0);
             self.block_in_current_scope(&mut c.body)?;
+            if rt == Type::Unknown {
+                rt = self.ret_ty.unwrap();
+                ret = Some(rt);
+            }
             if rt != Type::Void && !block_returns(&c.body) {
                 return Err(Diagnostic::error(
                     Span::new(span.end.saturating_sub(1), span.end),
