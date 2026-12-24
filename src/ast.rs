@@ -1109,6 +1109,8 @@ pub struct Program {
     pub exposes: Vec<Expose>,
     /// The expressions marked `unsafe` (Swift 6.2's strict memory safety).
     pub unsafe_spans: Vec<Span>,
+    /// The counts of the `InlineArray<N, T>` types written, sorted.
+    pub inline_arrays: Vec<u64>,
 }
 
 /// A top-level function exported from Wasm under `name`.

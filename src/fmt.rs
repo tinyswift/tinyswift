@@ -142,6 +142,8 @@ fn generics(toks: &[Token]) -> Vec<bool> {
                 | Tok::Amp
                 | Tok::Op(BinOp::BitAnd)
                 | Tok::Tilde => {}
+                // `InlineArray<3, Int>`: a count.
+                Tok::Int(_) if k == i + 1 => {}
                 _ => break,
             }
             if depth <= 0 {

@@ -147,6 +147,28 @@ final class __UnownedBox<T: AnyObject> {
     unowned let value: T
     init(_ value: T) { self.value = value }
 }
+// A read-only view of an array's elements (`xs.span`), which may not
+// outlive the code that made it.
+struct Span<Element> {
+    let __items: [Element]
+    var count: Int {
+        return __items.count
+    }
+    var isEmpty: Bool {
+        return __items.isEmpty
+    }
+    var indices: Range {
+        return 0..<__items.count
+    }
+    subscript(position: Int) -> Element {
+        return __items[position]
+    }
+}
+
+func __tsSpan<Element>(_ items: [Element]) -> Span<Element> {
+    return Span<Element>(__items: items)
+}
+
 struct Range: Sequence, Equatable, CustomStringConvertible {
     let lowerBound: Int
     let upperBound: Int
@@ -954,6 +976,63 @@ pub(super) fn add_library(program: &mut Program, own: &std::collections::HashSet
     program.items.extend(
         lib.items.into_iter().filter(|i| item_name(i).is_none_or(|n| !own.contains(n.split('.').next().unwrap_or(n)))),
     );
+}
+
+/// The library's `InlineArray<N, Element>`, for one count `N`: a value
+/// of exactly `N` elements (stored in an array that is never resized).
+pub(super) fn inline_array(n: u64) -> String {
+    let name = format!("__InlineArray{n}");
+    format!(
+        r#"struct {name}<Element> {{
+    var __items: [Element]
+    init(repeating value: Element) {{
+        __items = [Element](repeating: value, count: {n})
+    }}
+    init(_ body: (Int) -> Element) {{
+        var items: [Element] = []
+        for i in 0..<{n} {{
+            items.append(body(i))
+        }}
+        __items = items
+    }}
+    init(__items: [Element]) {{
+        self.__items = __items
+    }}
+    static func __fromArrayLiteral(_ elements: [Element]) -> {name}<Element> {{
+        return {name}<Element>(__items: elements)
+    }}
+    var count: Int {{
+        return {n}
+    }}
+    var isEmpty: Bool {{
+        return {n} == 0
+    }}
+    var startIndex: Int {{
+        return 0
+    }}
+    var endIndex: Int {{
+        return {n}
+    }}
+    var indices: Range {{
+        return 0..<{n}
+    }}
+    var span: Span<Element> {{
+        return Span<Element>(__items: __items)
+    }}
+    subscript(position: Int) -> Element {{
+        get {{
+            return __items[position]
+        }}
+        set {{
+            __items[position] = newValue
+        }}
+    }}
+    mutating func swapAt(_ i: Int, _ j: Int) {{
+        __items.swapAt(i, j)
+    }}
+}}
+"#
+    )
 }
 
 /// The names the program's items declare.
