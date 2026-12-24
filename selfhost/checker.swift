@@ -7363,6 +7363,8 @@ struct Checker {
             } else if labels == ["repeating", "count"] {
                 try convert(try expr(args[0].value, .string), .string)
                 try convert(try expr(args[1].value, .int), .int)
+            } else if labels.first == "format" || (labels.count > 1 && labels[1] == "radix") {
+                throw Unsupported(what: "library string initializers")
             } else {
                 throw CheckError(message: "'String' initializers take one value, 'describing:', or 'repeating:count:'")
             }
