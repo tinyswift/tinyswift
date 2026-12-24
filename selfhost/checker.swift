@@ -7625,7 +7625,9 @@ func condsTryOK(_ cs: [Cond]) -> Bool {
         case .expr(let x), .bind(_, _, let x), .match(_, let x):
             e = x
         }
-        if k == 0 ? !rootValueOK(e) : containsTry(e) {
+        // Each condition after the first runs once the ones before hold,
+        // like the first condition of a nested `if`.
+        if !rootValueOK(e) {
             return false
         }
     }
