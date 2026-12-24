@@ -157,6 +157,9 @@ impl<'a> FnBuilder<'a> {
             self.end_place(p);
         }
         self.release(&call.temps);
+        if req.throws.is_some() {
+            self.check_error()?;
+        }
         Ok(r)
     }
 

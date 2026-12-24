@@ -1475,6 +1475,7 @@ impl Parser {
                         ));
                     }
                     let params = self.params()?;
+                    let throws = self.throws_clause()?;
                     let ret = if self.eat(&Tok::Arrow) { Some(self.type_ref()?) } else { None };
                     if *self.peek() == Tok::LBrace {
                         return Err(Diagnostic::error(self.span(), "protocol methods must not have bodies"));
@@ -1482,7 +1483,7 @@ impl Parser {
                     funcs.push(FuncDecl {
                         is_override: false,
                         consuming: false,
-                        throws: None,
+                        throws,
                         extern_c: None,
                         is_async: false,
                         mutating,
@@ -1500,10 +1501,11 @@ impl Parser {
                 Tok::Init if !is_static => {
                     let ispan = self.bump().span;
                     let params = self.params()?;
+                    let throws = self.throws_clause()?;
                     funcs.push(FuncDecl {
                         is_override: false,
                         consuming: false,
-                        throws: None,
+                        throws,
                         extern_c: None,
                         is_async: false,
                         mutating: true,

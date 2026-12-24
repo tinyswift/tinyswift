@@ -2419,6 +2419,7 @@ impl<'a> Gen<'a> {
                 self.checked.funcs.get(sym).is_some_and(|s| s.throws.is_some())
             }
             CallTarget::Closure => matches!(callee, Callee::Value(f) if f.ty.func_throws()),
+            CallTarget::Witness(_) => crate::sema::witness_throws(&self.checked.existentials, e).is_some(),
             _ => false,
         };
         let s = self.call_inner(e, callee, args, target);

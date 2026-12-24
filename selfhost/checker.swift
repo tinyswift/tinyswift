@@ -2473,6 +2473,11 @@ struct Checker {
             if !sameTypes(h.params, want.params) || !same(h.ret, want.ret) || !mutatingOK {
                 throw fail
             }
+            // A requirement that throws may be met by a method that doesn't,
+            // but not the other way around.
+            if h.throwsType != nil && !f.throwing {
+                throw fail
+            }
         }
         for p in decl.props {
             if p.isStatic {

@@ -1535,6 +1535,27 @@ struct Parser {
             body: body)
     }
 
+    // `throws`, `throws(E)`, `rethrows` or nothing: whether the function
+    // throws, and its error type.
+    mutating func throwsClause() throws -> (Bool, TypeRef?) {
+        if isIdent("throws") {
+            _ = bump()
+            if isPunct("(") && !token().spaceBefore {
+                _ = bump()
+                let t = try typeRef()
+                try expect(")")
+                return (true, t)
+            }
+            return (true, nil)
+        }
+        if isIdent("rethrows") {
+            // Marked with the error type name `rethrows`, as the compiler does.
+            _ = bump()
+            return (true, .name("rethrows"))
+        }
+        return (false, nil)
+    }
+
     mutating func protocolDecl() throws -> ProtocolDecl {
         _ = bump()
         let name = try identName()
@@ -1577,6 +1598,7 @@ struct Parser {
                     throw ParseError(message: "generic protocol requirements are not supported yet")
                 }
                 let params = try funcParams()
+                let (throwing, throwsType) = try throwsClause()
                 var ret: TypeRef? = nil
                 if eat("->") {
                     ret = try typeRef()
@@ -1585,7 +1607,7 @@ struct Parser {
                     throw ParseError(message: "protocol methods must not have bodies")
                 }
                 var f = FuncDecl(
-                    name: fname, generics: [], params: params, isAsync: false, throwing: false, throwsType: nil,
+                    name: fname, generics: [], params: params, isAsync: false, throwing: throwing, throwsType: throwsType,
                     ret: ret, body: [])
                 f.isMutating = isMutating
                 f.kind = isStatic ? "static" : "normal"
@@ -1593,8 +1615,9 @@ struct Parser {
             } else if isPunct("init") && !isStatic {
                 _ = bump()
                 let params = try funcParams()
+                let (throwing, throwsType) = try throwsClause()
                 var f = FuncDecl(
-                    name: "init", generics: [], params: params, isAsync: false, throwing: false, throwsType: nil,
+                    name: "init", generics: [], params: params, isAsync: false, throwing: throwing, throwsType: throwsType,
                     ret: nil, body: [])
                 f.isMutating = true
                 f.kind = "init"
@@ -1969,22 +1992,7 @@ struct Parser {
         if isAsync {
             _ = bump()
         }
-        var throwing = false
-        var throwsType: TypeRef? = nil
-        if isIdent("throws") {
-            _ = bump()
-            throwing = true
-            if isPunct("(") && !token().spaceBefore {
-                _ = bump()
-                throwsType = try typeRef()
-                try expect(")")
-            }
-        } else if isIdent("rethrows") {
-            // Marked with the error type name `rethrows`, as the compiler does.
-            _ = bump()
-            throwing = true
-            throwsType = .name("rethrows")
-        }
+        let (throwing, throwsType) = try throwsClause()
         var ret: TypeRef? = nil
         if eat("->") {
             ret = try typeRef()

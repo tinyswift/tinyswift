@@ -73,6 +73,13 @@ impl Checker {
                 let any = self.error_type(e.span)?;
                 return self.try_marked(any, e.span);
             }
+            // A throwing requirement called on an `any P` value.
+            ExprKind::Call { target: CallTarget::Witness(_), .. } => {
+                return match witness_throws(&self.existentials, e) {
+                    Some(t) => self.try_marked(t, e.span),
+                    None => Ok(()),
+                };
+            }
             _ => return Ok(()),
         };
         let Some(t) = self.all_sigs.get(sym).and_then(|s| s.throws) else { return Ok(()) };
@@ -302,13 +309,24 @@ fn expr_throws(e: &Expr) -> bool {
 /// `let`s first, keeping Swift's left-to-right order. `try?` and `try!`
 /// become `do`/`catch` statements.
 /// Returns the hidden variables it declared at top level, which are globals.
+/// The error type thrown by a witness-table call `e` on an `any P` value,
+/// if its requirement throws.
+pub fn witness_throws(existentials: &HashMap<TyId, Vec<Req>>, e: &Expr) -> Option<Type> {
+    let ExprKind::Call { target: CallTarget::Witness(slot), callee: Callee::Method(recv, _, _), .. } = &e.kind else {
+        return None;
+    };
+    let Type::Existential(tid) = recv.ty else { return None };
+    existentials.get(&tid)?.get(*slot)?.throws
+}
+
 pub(super) fn normalize(
     program: &mut Program,
     sigs: &HashMap<String, FuncSig>,
+    existentials: &HashMap<TyId, Vec<Req>>,
     any: Type,
 ) -> Result<Vec<(String, Type)>> {
     let mut globals = Vec::new();
-    let mut n = Normalizer { sigs, counter: 0, any };
+    let mut n = Normalizer { sigs, existentials, counter: 0, any };
     let items = std::mem::take(&mut program.items);
     for mut item in items {
         match &mut item {
@@ -340,6 +358,7 @@ pub(super) fn normalize(
 
 struct Normalizer<'a> {
     sigs: &'a HashMap<String, FuncSig>,
+    existentials: &'a HashMap<TyId, Vec<Req>>,
     counter: usize,
     any: Type,
 }
@@ -352,6 +371,28 @@ enum Eval {
     Maybe,
     /// Storage accessed in place (`&x`, a mutating receiver): left alone.
     Place,
+}
+
+/// The value an optional chain starts from: `x` in `x?.a?.b`.
+fn chain_root(e: &mut Expr) -> Option<&mut Expr> {
+    fn has_bind(e: &Expr) -> bool {
+        match &e.kind {
+            ExprKind::BindOptional(_) => true,
+            ExprKind::OptionalEval(_) | ExprKind::Closure(_) => false,
+            _ => definite::children(e).first().is_some_and(|c| has_bind(c)),
+        }
+    }
+    match &e.kind {
+        ExprKind::BindOptional(a) => {
+            let deeper = has_bind(a);
+            let ExprKind::BindOptional(a) = &mut e.kind else { unreachable!() };
+            return if deeper { chain_root(a) } else { Some(a) };
+        }
+        ExprKind::Closure(_) => return None,
+        _ => {}
+    }
+    let first = children(e).into_iter().next()?;
+    chain_root(first.0)
 }
 
 fn unsupported_try(span: Span) -> Diagnostic {
@@ -372,6 +413,7 @@ impl Normalizer<'_> {
                         || args.iter().any(|a| a.value.ty.optional_inner().unwrap_or(a.value.ty).func_throws()))
             }),
             ExprKind::Call { target: CallTarget::Closure, callee: Callee::Value(f), .. } => f.ty.func_throws(),
+            ExprKind::Call { target: CallTarget::Witness(_), .. } => witness_throws(self.existentials, e).is_some(),
             _ => false,
         }
     }
@@ -507,7 +549,20 @@ impl Normalizer<'_> {
     /// throws move into `let`s, in order.
     fn kids(&mut self, e: &mut Expr, out: &mut Vec<Stmt>) -> Result<()> {
         if matches!(e.kind, ExprKind::OptionalEval(_)) {
-            return Err(unsupported_try(e.span));
+            // The value the chain starts from is always evaluated:
+            // `(try? f())?.name`.
+            if let Some(r) = chain_root(e)
+                && self.effect(r)
+            {
+                self.anf(r, out, false)?;
+                if !trivial(r) {
+                    self.hoist(r, out);
+                }
+            }
+            if self.effect(e) {
+                return Err(unsupported_try(e.span));
+            }
+            return Ok(());
         }
         let mut ks = children(e);
         let Some(last) = (0..ks.len()).rev().find(|&i| self.effect(ks[i].0)) else { return Ok(()) };

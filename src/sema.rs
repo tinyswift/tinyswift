@@ -20,6 +20,7 @@ mod protocols;
 pub mod stdlib;
 mod throwing;
 pub use existentials::{Req, Witness};
+pub use throwing::witness_throws;
 
 /// The hidden enum whose static properties hold the global variables of a
 /// module's files other than `main.swift` (Swift initializes those lazily).
@@ -928,7 +929,7 @@ fn check_program(mut program: Program, intrinsics: bool) -> Result<Checked> {
     {
         let any = cx.error_type(Span::default())?;
         definite::check(&program)?;
-        let hidden = throwing::normalize(&mut program, &cx.all_sigs, any)?;
+        let hidden = throwing::normalize(&mut program, &cx.all_sigs, &cx.existentials, any)?;
         cx.globals.extend(hidden);
     }
     let moved = moves::check(&mut program, &cx.structs, &cx.all_sigs)?;
@@ -4994,7 +4995,7 @@ impl Checker {
                         rethrows: false,
                         owned: vec![false; r.params.len()],
                         consuming_self: false,
-                        throws: None,
+                        throws: r.throws,
                         extern_c: None,
                         is_async: false,
                     };

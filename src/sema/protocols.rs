@@ -366,6 +366,11 @@ impl Checker {
                 if have.params != want.params || have.ret != want.ret || !mutating_ok {
                     return Err(fail(what));
                 }
+                // A requirement that throws may be met by a method that
+                // doesn't, but not the other way around.
+                if have.throws.is_some() && want.throws.is_none() {
+                    return Err(fail(what).with_note("candidate throws, but protocol does not allow it"));
+                }
             }
             for p in &decl.props {
                 let want = self.resolve_value_type(&p.ty)?;
@@ -529,7 +534,8 @@ impl Checker {
 fn func_type(sig: &FuncSig) -> String {
     let ps: Vec<String> = sig.params.iter().map(|t| t.to_string()).collect();
     let ret = if sig.ret == Type::Void { "()".to_string() } else { sig.ret.to_string() };
-    format!("({}) -> {ret}", ps.join(", "))
+    let throws = if sig.throws.is_some() { " throws" } else { "" };
+    format!("({}){throws} -> {ret}", ps.join(", "))
 }
 
 /// How a binary operator on a user type maps onto an operator function.

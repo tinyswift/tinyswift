@@ -452,8 +452,11 @@ Status: ✅ done · 🚧 in progress · ⏳ planned
   `contains(where:)`, `first(where:)`, `allSatisfy`) with closures that
   throw, and `try` where a part runs only sometimes (`try a && f()`,
   `try x ?? g()`, `c ? (try f()) : y`; like Swift, `a && (try f())`
-  without a `try` in front is an error). Still to come: throwing class
-  initializers and protocol requirements.
+  without a `try` in front is an error), and on the value an optional
+  chain starts from (`try f()?.name`). Protocol requirements may throw
+  (`func load() throws -> T`, `init(...) throws`); a method that doesn't
+  throw still meets them, and calls through `any P` check for errors.
+  Still to come: throwing class initializers.
 * ✅ Concurrency, step 1: `async` functions, `await`, `Task` (and
   `Task<T, Never>`), `async let` and actors, type-checked as in Swift
   (await marking, async contexts, actor isolation), with tasks run eagerly
@@ -561,7 +564,7 @@ Status: ✅ done · 🚧 in progress · ⏳ planned
   type checker, ported for the scalar core (scalars, optionals, arrays,
   functions and control flow), structs, enums with `switch`, and classes
   with single inheritance, agrees with `src/sema.rs` on every file it
-  covers (346 of them), now including protocols (requirements,
+  covers (348 of them), now including protocols (requirements,
   refinement, protocol extensions), extensions, `Equatable`
   conformances, computed properties, raw-value enums, static
   members, `any P` existentials, generic functions, labeled
