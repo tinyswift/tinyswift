@@ -3596,6 +3596,14 @@ struct Checker {
         if structs[inst] != nil {
             return .named(inst)
         }
+        // A type that holds a bigger instance of itself would never end.
+        var nesting = 0
+        for ch in inst where ch == "<" {
+            nesting += 1
+        }
+        if nesting > 32 {
+            throw CheckError(message: "generic type '\(name)' is nested too deeply")
+        }
         var params: [String: Ty] = [:]
         for k in 0..<generics.count {
             params[generics[k].name] = types[k]

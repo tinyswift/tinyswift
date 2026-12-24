@@ -2259,6 +2259,12 @@ impl Checker {
             return Ok(self.nominal_type(id));
         }
         let inst_name = format!("{name}<{}>", types.iter().map(|t| swift_type_name(*t)).collect::<Vec<_>>().join(", "));
+        // Generic types are specialized, so one that holds a bigger
+        // instance of itself (`var next: Node<Node>?`) would never end.
+        if inst_name.matches('<').count() > 32 {
+            return Err(Diagnostic::error(span, format!("generic type '{name}' is nested too deeply"))
+                .with_note("a generic type cannot contain an instance of itself with a larger type argument"));
+        }
         let id = StructId(self.structs.len() as u32);
         self.structs.push(StructInfo {
             name: inst_name.clone(),
