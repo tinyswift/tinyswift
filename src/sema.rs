@@ -700,6 +700,23 @@ fn check_program(mut program: Program, intrinsics: bool) -> Result<Checked> {
     for v in overrides.values_mut() {
         v.sort_by_key(|(id, _)| id.0);
     }
+    // A failing class initializer frees its object without running
+    // `deinit`, which Swift runs once all stored properties are set.
+    for &id in &class_order {
+        if !cx.methods.keys().any(|(s, k, _)| *s == id && k == "~deinit") {
+            continue;
+        }
+        let mut anc = Some(id);
+        while let Some(c) = anc {
+            let failing = declared.iter().find(|(key, _, _, kind, _)| {
+                key.0 == c && *kind == FuncKind::Init && cx.methods.get(key).is_some_and(|sig| sig.throws.is_some())
+            });
+            if let Some((_, _, span, _, _)) = failing {
+                return Err(Diagnostic::error(*span, "initializers of classes with a 'deinit' cannot throw yet"));
+            }
+            anc = cx.struct_info(c).superclass;
+        }
+    }
 
     // Pass 1c': static stored properties (globals scoped to their type),
     // and 1d: field default values (and inferred field types). Each may
@@ -1027,7 +1044,13 @@ fn member_key(kind: FuncKind, name: &str) -> String {
 
 fn calls_super_init(b: &Block) -> bool {
     walk_stmts(b, &mut |s| {
-        matches!(&s.kind, StmtKind::Expr(Expr { kind: ExprKind::Call { callee: Callee::Method(recv, name, _), .. }, .. })
+        let StmtKind::Expr(e) = &s.kind else { return false };
+        let mut e: &Expr = e;
+        // `try super.init(...)`
+        while let ExprKind::Try(TryKind::Plain, inner) | ExprKind::Paren(inner) = &e.kind {
+            e = inner;
+        }
+        matches!(&e.kind, ExprKind::Call { callee: Callee::Method(recv, name, _), .. }
             if name == "init" && matches!(&recv.kind, ExprKind::Name(n) if n == "super"))
     })
 }
@@ -1770,10 +1793,6 @@ impl Checker {
                 Some(et)
             }
         };
-        let class_init = f.kind == FuncKind::Init && owner.is_some_and(|(id, _)| self.struct_info(id).is_class);
-        if throws.is_some() && class_init {
-            return Err(Diagnostic::error(f.name_span, "initializers of classes cannot throw yet"));
-        }
         if throws.is_some() && !matches!(f.kind, FuncKind::Normal | FuncKind::Static | FuncKind::Init) {
             return Err(Diagnostic::error(f.name_span, "only functions, methods and initializers can throw yet"));
         }

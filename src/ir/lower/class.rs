@@ -210,6 +210,9 @@ impl<'a> FnBuilder<'a> {
                 self.end_place(p);
             }
             self.release(&call.temps);
+            if sig.throws.is_some() {
+                self.check_error()?;
+            }
             return Ok(vec![]);
         }
         self.call_user_as(sym, sym, call, e.span)

@@ -367,12 +367,21 @@ pub fn generate(checked: &Checked, module: &str) -> String {
             let Type::Class(id) = sig.ret else { unreachable!() };
             let n = struct_c_name(id);
             let args: Vec<String> = f.params.iter().map(|p| var(&p.name)).collect();
+            // A failing initializer frees the new object.
+            let run = if sig.throws.is_some() {
+                "(void){}__i({});\n    if (ts_error.box) {{ ts_release(v_self); return NULL; }}\n    return v_self;"
+            } else {
+                "return {}__i({});"
+            };
+            let run = run
+                .replacen("{}", &func(&sig.symbol), 1)
+                .replacen("{}", &std::iter::once("v_self".to_string()).chain(args).collect::<Vec<_>>().join(", "), 1)
+                .replace("{{", "{")
+                .replace("}}", "}");
             writeln!(
                 g.out,
-                "{proto} {{\n    {n} v_self = ts_alloc(sizeof(struct {n}_obj), ts_destroy_{n});\n    memset((char *)v_self + sizeof(ts_obj), 0, sizeof(*v_self) - sizeof(ts_obj));\n    v_self->cid = {};\n    return {}__i({});\n}}\n",
+                "{proto} {{\n    {n} v_self = ts_alloc(sizeof(struct {n}_obj), ts_destroy_{n});\n    memset((char *)v_self + sizeof(ts_obj), 0, sizeof(*v_self) - sizeof(ts_obj));\n    v_self->cid = {};\n    {run}\n}}\n",
                 id.0,
-                func(&sig.symbol),
-                std::iter::once("v_self".to_string()).chain(args).collect::<Vec<_>>().join(", ")
             )
             .unwrap();
             proto = body_proto;

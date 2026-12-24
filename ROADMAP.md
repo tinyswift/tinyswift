@@ -456,7 +456,9 @@ Status: ✅ done · 🚧 in progress · ⏳ planned
   chain starts from (`try f()?.name`). Protocol requirements may throw
   (`func load() throws -> T`, `init(...) throws`); a method that doesn't
   throw still meets them, and calls through `any P` check for errors.
-  Still to come: throwing class initializers.
+  Class initializers may throw too, also through `try super.init(...)`;
+  a failing one frees the new object (for now not in classes with a
+  `deinit`, which Swift runs once every stored property is set).
 * ✅ Concurrency, step 1: `async` functions, `await`, `Task` (and
   `Task<T, Never>`), `async let` and actors, type-checked as in Swift
   (await marking, async contexts, actor isolation), with tasks run eagerly

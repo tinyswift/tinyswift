@@ -666,6 +666,7 @@ fn lower_func<'a>(cx: &'a Ctx<'a>, f: &'a FuncDecl, body_only: bool) -> Result<F
         }
         if let Type::Class(_) = st {
             vals = vec![b.new_object(id, vals)];
+            b.class_init = true;
         }
         b.write_var("self", vals);
         b.is_init = true;
@@ -786,6 +787,8 @@ struct FnBuilder<'a> {
     /// The innermost optional chain's exit block and its parameter types.
     chains: Vec<(BlockId, Vec<Type>)>,
     is_init: bool,
+    /// In a class initializer (not the body that `super.init` calls).
+    class_init: bool,
     /// Whether this is a `mutating` member (which returns `self` at the end).
     self_out: bool,
     inouts: Vec<String>,
@@ -834,6 +837,7 @@ impl<'a> FnBuilder<'a> {
             defers: Vec::new(),
             chains: Vec::new(),
             is_init: false,
+            class_init: false,
             self_out: false,
             inouts: Vec::new(),
             types: params,
@@ -1371,7 +1375,13 @@ impl<'a> FnBuilder<'a> {
         } else if let Some(tys) = self.throws.clone() {
             self.unwind(0)?;
             let zeros = self.zeros(&tys);
-            let vals = self.epilogue(zeros);
+            let mut vals = self.epilogue(zeros);
+            if self.is_init && self.class_init {
+                // A class initializer that fails frees the new object.
+                let obj = vals[tys.len()];
+                self.release(&[obj]);
+                vals[tys.len()] = self.zeros(&[Type::Object])[0];
+            }
             self.terminate(Terminator::Return(vals));
         } else {
             self.terminate(Terminator::Trap("Fatal error: Error raised at top level".into()));

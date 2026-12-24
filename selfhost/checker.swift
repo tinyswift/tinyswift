@@ -2571,7 +2571,7 @@ struct Checker {
         }
         if throwsType != nil {
             if f.kind == "init", let o = owner, structs[o]!.isClass {
-                throw CheckError(message: "initializers of classes cannot throw yet")
+                throw Unsupported(what: "throwing class initializers")
             }
             if f.kind != "normal" && f.kind != "static" && f.kind != "init" {
                 throw CheckError(message: "only functions, methods and initializers can throw yet")
