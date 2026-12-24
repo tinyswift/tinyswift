@@ -221,6 +221,7 @@ impl Walker<'_> {
             | ExprKind::Consume(a)
             | ExprKind::Try(_, a)
             | ExprKind::Await(a)
+            | ExprKind::Checked(a)
             | ExprKind::Upcast(a) => self.expr(a),
             ExprKind::Cast { value, .. } => self.expr(value),
             ExprKind::InOut(a) => self.expr(a),

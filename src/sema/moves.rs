@@ -985,7 +985,7 @@ fn bound_names(p: &Pattern, out: &mut Vec<String>) {
 }
 
 /// Calls `f` on each direct subexpression of `e` (not of closures).
-fn for_each_child(e: &mut Expr, f: &mut impl FnMut(&mut Expr)) {
+pub(crate) fn for_each_child(e: &mut Expr, f: &mut impl FnMut(&mut Expr)) {
     match &mut e.kind {
         ExprKind::Int(_)
         | ExprKind::Float(_)
@@ -1010,6 +1010,7 @@ fn for_each_child(e: &mut Expr, f: &mut impl FnMut(&mut Expr)) {
         | ExprKind::Consume(a)
         | ExprKind::Try(_, a)
         | ExprKind::Await(a)
+        | ExprKind::Checked(a)
         | ExprKind::RawValue(a)
         | ExprKind::ForceUnwrap(a)
         | ExprKind::BindOptional(a)

@@ -1789,7 +1789,7 @@ impl<'a> Gen<'a> {
     /// needed so that evaluation order matches Swift's left-to-right order.
     fn expr(&mut self, e: &Expr) -> String {
         match &e.kind {
-            ExprKind::Try(_, x) | ExprKind::Await(x) => self.expr(x),
+            ExprKind::Try(_, x) | ExprKind::Await(x) | ExprKind::Checked(x) => self.expr(x),
             ExprKind::Int(v) => {
                 let lit = if e.ty.is_float() {
                     c_double(*v as f64)

@@ -447,6 +447,34 @@ func __tsDictPairs<Key, Value>(_ d: [Key: Value]) -> [(key: Key, value: Value)] 
     return out
 }
 
+func __tsDictMapValues<Key, Value, T>(_ d: [Key: Value], _ transform: (Value) -> T) -> [Key: T] {
+    var out: [Key: T] = [:]
+    for (k, v) in d {
+        out[k] = transform(v)
+    }
+    return out
+}
+
+func __tsDictCompactMapValues<Key, Value, T>(_ d: [Key: Value], _ transform: (Value) -> T?) -> [Key: T] {
+    var out: [Key: T] = [:]
+    for (k, v) in d {
+        if let t = transform(v) {
+            out[k] = t
+        }
+    }
+    return out
+}
+
+func __tsDictFilter<Key, Value>(_ d: [Key: Value], _ isIncluded: ((key: Key, value: Value)) -> Bool) -> [Key: Value] {
+    var out: [Key: Value] = [:]
+    for (k, v) in d {
+        if isIncluded((key: k, value: v)) {
+            out[k] = v
+        }
+    }
+    return out
+}
+
 func __tsSpan<Element>(_ items: [Element]) -> Span<Element> {
     return Span<Element>(__items: items)
 }

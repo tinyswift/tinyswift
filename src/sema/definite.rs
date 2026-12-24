@@ -442,6 +442,7 @@ pub(crate) fn children(e: &Expr) -> Vec<&Expr> {
         | ExprKind::Consume(a)
         | ExprKind::Try(_, a)
         | ExprKind::Await(a)
+        | ExprKind::Checked(a)
         | ExprKind::RawValue(a)
         | ExprKind::ForceUnwrap(a)
         | ExprKind::BindOptional(a)

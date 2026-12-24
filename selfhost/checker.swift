@@ -1512,7 +1512,7 @@ struct Checker {
                     "UnsafeMutablePointer", "UnsafePointer", "UnsafeMutableRawPointer", "UnsafeRawPointer",
                     "OpaquePointer", "Duration", "ContinuousClock", "ContinuousClock.Instant", "Date", "Data",
                     "FileManager", "JSONEncoder", "JSONDecoder", "VolatileMappedRegister", "CommandLine", "Never",
-                    "Task", "Unicode", "Range", "ClosedRange", "StrideTo",
+                    "Task", "Unicode", "Range", "ClosedRange", "StrideTo", "Set", "Result", "Span",
                 ]
                 if library.contains(n) || n.hasPrefix("Unsafe") || n.hasPrefix("C") && n.count <= 7 {
                     throw Unsupported(what: "type \(n)")
