@@ -2766,7 +2766,6 @@ impl Parser {
 
     /// `(a: Int, b) -> R in` or `a, b in`; `None` if there is no header.
     #[allow(clippy::type_complexity)]
-    #[allow(clippy::type_complexity)]
     fn closure_header(&mut self) -> Option<(Vec<(String, Option<TypeRef>, Span)>, Option<TypeRef>, bool)> {
         let mut params = Vec::new();
         let name = |p: &mut Self| -> Option<(String, Span)> {
