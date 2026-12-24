@@ -316,6 +316,50 @@ fn component_tests() {
     });
 }
 
+/// `@_expose(wasm)` functions, called from Node (core module) and from
+/// wasmtime (component, `--invoke`).
+#[test]
+fn wasm_exports() {
+    let dir = temp_dir("exports");
+    std::fs::create_dir_all(&dir).unwrap();
+    let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/run/wasm_exports.swift");
+    if node_available() {
+        let wasm = dir.join("exports.wasm");
+        let out = Command::new(bin()).arg("emit-wasm").arg(&src).arg("-o").arg(&wasm).output().unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        let runner = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/support/wasm_exports.mjs");
+        let out = Command::new("node").arg("--no-warnings").arg(&runner).arg(&wasm).output().unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        let expected = std::fs::read_to_string(src.with_extension("out")).unwrap()
+            + "exports: memory _start add scale count_words isEven greet\n42 -2147483648\n6\nmade 3 words\n3n\n1 0\nhi from Swift\n";
+        assert_eq!(String::from_utf8_lossy(&out.stdout), expected);
+    }
+    let wasmtime = Command::new("wasmtime").arg("--version").output().is_ok_and(|o| o.status.success());
+    if !wasmtime {
+        assert!(std::env::var_os("TINYSWIFT_REQUIRE_WASMTIME").is_none(), "wasmtime is required");
+        return;
+    }
+    let wasm = dir.join("exports.component.wasm");
+    let out = Command::new(bin()).arg("emit-wasm").arg("--component").arg(&src).arg("-o").arg(&wasm).output().unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    // Component names are kebab case.
+    for (call, expected) in [
+        ("add(2, 40)", "42\n"),
+        ("add(2147483647, 1)", "-2147483648\n"),
+        ("scale(1.5, 4.0)", "6\n"),
+        ("count-words(3)", "made 3 words\n3\n"),
+        ("is-even(255)", "false\n"),
+        ("greet()", "hi from Swift\n"),
+    ] {
+        let out = Command::new("wasmtime").arg("run").arg("--invoke").arg(call).arg(&wasm).output().unwrap();
+        assert!(out.status.success(), "{call}: {}", String::from_utf8_lossy(&out.stderr));
+        // wasmtime may print `()` for no result.
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(stdout.starts_with(expected), "{call}: {stdout}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// Compiles every run test with `emit-wasm <flags>` and runs it with `run`;
 /// a trap must exit with `trap_status`.
 fn wasm_suite(

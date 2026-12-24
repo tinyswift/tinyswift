@@ -204,6 +204,8 @@ pub struct Checked {
     pub existentials: HashMap<TyId, Vec<Req>>,
     /// Witness tables: how each concrete type satisfies an `any P` type.
     pub witnesses: HashMap<(StructId, TyId), Vec<Witness>>,
+    /// `@_expose(wasm)` functions.
+    pub wasm_exports: Vec<crate::ir::Export>,
 }
 
 /// A global function: its name, argument labels and parameter types
@@ -962,7 +964,9 @@ fn check_program(mut program: Program, intrinsics: bool) -> Result<Checked> {
             ));
         }
     }
+    let wasm_exports = wasm_exports(&program, &cx.all_sigs)?;
     Ok(Checked {
+        wasm_exports,
         moved,
         program,
         funcs: cx.all_sigs,
@@ -978,6 +982,70 @@ fn check_program(mut program: Program, intrinsics: bool) -> Result<Checked> {
         witnesses: cx.witnesses,
         inout_vars: cx.inout_vars,
     })
+}
+
+/// Resolves the `@_expose(wasm)` functions: each must be a single,
+/// non-generic, non-throwing top-level function whose parameters and
+/// result are integers, floating point or `Bool`.
+fn wasm_exports(program: &Program, sigs: &HashMap<String, FuncSig>) -> Result<Vec<crate::ir::Export>> {
+    let mut out: Vec<crate::ir::Export> = Vec::new();
+    // Only `_start` (or `wasi:cli/run`) runs top-level code, so an export
+    // called on its own would see top-level variables uninitialized.
+    if !program.exposes.is_empty() {
+        let global = program.items.iter().find_map(|i| match i {
+            Item::Stmt(Stmt { kind: StmtKind::VarDecl { name, name_span, .. }, .. })
+                if !name.starts_with('$') && !stdlib::is_library(*name_span) =>
+            {
+                Some(*name_span)
+            }
+            _ => None,
+        });
+        if let Some(span) = global {
+            return Err(Diagnostic::error(
+                span,
+                "a program with '@_expose(wasm)' functions cannot have top-level variables, which only '_start' initializes",
+            )
+            .with_note("a 'static' property or a global in another file is initialized lazily"));
+        }
+    }
+    for e in &program.exposes {
+        let decls: Vec<&FuncDecl> = program
+            .items
+            .iter()
+            .filter_map(|i| match i {
+                Item::Func(f) if f.name == e.func => Some(f),
+                _ => None,
+            })
+            .collect();
+        if decls.len() != 1 {
+            return Err(Diagnostic::error(
+                e.span,
+                format!("'@_expose(wasm)' cannot export overloaded function '{}'", e.func),
+            ));
+        }
+        let f = decls[0];
+        let Some(sig) = sigs.get(&f.symbol) else { continue };
+        if sig.throws.is_some() || sig.is_async || sig.inouts.iter().any(|i| *i) {
+            return Err(Diagnostic::error(
+                e.span,
+                "'@_expose(wasm)' functions cannot throw, be async or take 'inout' parameters",
+            ));
+        }
+        let scalar = |t: Type| t.int_info().is_some() || matches!(t, Type::Bool | Type::Float | Type::Double);
+        if let Some(t) = sig.params.iter().chain([&sig.ret]).find(|t| !scalar(**t) && **t != Type::Void) {
+            return Err(Diagnostic::error(
+                e.span,
+                format!(
+                    "'@_expose(wasm)' functions may only take and return integers, floating point and 'Bool' for now, not '{t}'"
+                ),
+            ));
+        }
+        if e.name == "_start" || e.name == "memory" || out.iter().any(|x| x.name == e.name) {
+            return Err(Diagnostic::error(e.span, format!("duplicate Wasm export name '{}'", e.name)));
+        }
+        out.push(crate::ir::Export { func: f.symbol.clone(), name: e.name.clone(), params: e.params.clone() });
+    }
+    Ok(out)
 }
 
 /// A class without an initializer gets `init()` if every stored property

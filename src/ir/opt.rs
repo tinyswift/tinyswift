@@ -33,6 +33,8 @@ pub fn remove_unused_functions(m: &mut Module) {
     let index: HashMap<&str, &Function> = m.funcs.iter().map(|f| (f.name.as_str(), f)).collect();
     let mut live: HashSet<String> = HashSet::new();
     let mut work = vec!["main".to_string()];
+    // Exported functions are called from outside.
+    work.extend(m.exports.iter().map(|e| e.func.clone()));
     while let Some(n) = work.pop() {
         if !live.insert(n.clone()) {
             continue;

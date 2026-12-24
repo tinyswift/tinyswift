@@ -208,12 +208,56 @@ impl Parser {
     fn program(&mut self) -> Result<Program> {
         let mut items = Vec::new();
         let mut tests = Vec::new();
+        let mut exposes = Vec::new();
         while *self.peek() != Tok::Eof {
             items.append(&mut self.nested_aliases);
             if self.eat(&Tok::Semi) {
                 continue;
             }
             if self.import()? {
+                continue;
+            }
+            if matches!(self.peek(), Tok::Ident(n) if n == "@_expose") {
+                let start = self.bump().span;
+                self.expect(&Tok::LParen, "after '@_expose'")?;
+                let (target, tspan) = self.ident("'wasm'")?;
+                if target != "wasm" {
+                    return Err(Diagnostic::error(
+                        tspan,
+                        format!("unsupported '@_expose' target '{target}' (expected 'wasm')"),
+                    ));
+                }
+                let mut ename = None;
+                if self.eat(&Tok::Comma) {
+                    match self.peek().clone() {
+                        Tok::Str(parts)
+                            if parts.len() == 1 && matches!(&parts[0], StrPart::Lit(n) if !n.is_empty()) =>
+                        {
+                            self.bump();
+                            let Some(StrPart::Lit(n)) = parts.into_iter().next() else { unreachable!() };
+                            ename = Some(n);
+                        }
+                        _ => {
+                            return Err(Diagnostic::error(self.span(), "expected a string literal naming the export"));
+                        }
+                    }
+                }
+                self.expect(&Tok::RParen, "to end '@_expose'")?;
+                if *self.peek() != Tok::Func {
+                    return Err(Diagnostic::error(start, "'@_expose(wasm)' must be followed by a top-level 'func'"));
+                }
+                let f = self.func(false)?;
+                if !f.generics.is_empty() {
+                    return Err(Diagnostic::error(f.name_span, "'@_expose(wasm)' cannot export a generic function"));
+                }
+                exposes.push(Expose {
+                    name: ename.unwrap_or_else(|| f.name.clone()),
+                    func: f.name.clone(),
+                    params: f.params.iter().map(|p| p.name.clone()).collect(),
+                    span: f.name_span,
+                });
+                items.push(Item::Func(f));
+                self.end_of_stmt()?;
                 continue;
             }
             if matches!(self.peek(), Tok::Ident(n) if n == "@_extern") {
@@ -316,7 +360,7 @@ impl Parser {
         }
         items.append(&mut self.nested_aliases);
         let imports = std::mem::take(&mut self.imports);
-        Ok(Program { items, tests, imports })
+        Ok(Program { items, tests, imports, exposes })
     }
 
     /// `#expect(condition)`: a call of the test runner's `__tsExpect`,

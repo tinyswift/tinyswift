@@ -2635,6 +2635,9 @@ struct Checker {
         if !source.tests.isEmpty {
             throw Unsupported(what: "tests")
         }
+        if !source.exposes.isEmpty {
+            throw Unsupported(what: "Wasm exports")
+        }
         foundation = source.imports.contains("Foundation")
         // The library's `CommandLine.arguments`.
         var commandLine = StructInfo()
@@ -9809,9 +9812,11 @@ func checkModule(_ names: [String], _ files: [File]) -> String {
     var items: [Item] = []
     var imports: [String] = []
     var tests: [TestDecl] = []
+    var exposes: [String] = []
     var statics: [StaticDecl] = []
     for k in 0..<files.count {
         imports += files[k].imports
+        exposes += files[k].exposes
         tests += files[k].tests
         for item in files[k].items {
             guard case .statement(let st) = item, k != main else {
@@ -9846,7 +9851,7 @@ func checkModule(_ names: [String], _ files: [File]) -> String {
         body.statics = statics
         items.append(.enumDecl(EnumDecl(name: globalsEnum, generics: [], rawType: nil, conforms: [], body: body)))
     }
-    return checkSource(File(items: items, imports: imports, tests: tests))
+    return checkSource(File(items: items, imports: imports, tests: tests, exposes: exposes))
 }
 
 let globalsEnum = "__tsGlobals"

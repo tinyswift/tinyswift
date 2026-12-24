@@ -1086,6 +1086,19 @@ pub struct Program {
     pub tests: Vec<TestDecl>,
     /// The library modules imported (`Foundation`).
     pub imports: Vec<String>,
+    /// `@_expose(wasm, "name") func f(...)`: functions the Wasm module
+    /// (and component) exports.
+    pub exposes: Vec<Expose>,
+}
+
+/// A top-level function exported from Wasm under `name`.
+#[derive(Clone, Debug)]
+pub struct Expose {
+    pub func: String,
+    pub name: String,
+    /// The parameters' names as written.
+    pub params: Vec<String>,
+    pub span: Span,
 }
 
 /// `@Test func name()` or `@Test("Display name") func name()`.

@@ -298,7 +298,7 @@ pub fn lower(checked: &Checked, module: &str) -> Result<Module> {
         eboxes: Default::default(),
         witness_calls: Default::default(),
     };
-    let mut m = Module::default();
+    let mut m = Module { exports: checked.wasm_exports.clone(), ..Module::default() };
     for (g, t) in &checked.globals {
         let leaves =
             cx.leaves(*t).ok_or_else(|| unsupported(Span::default(), &format!("global variables of type '{t}'")))?;
