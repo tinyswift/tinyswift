@@ -26,7 +26,7 @@ fn match_refs<'a>(req: &TypeRef, have: &'a TypeRef, member: &str) -> Option<&'a 
         (TypeRefKind::Tuple(a), TypeRefKind::Tuple(b)) if a.len() == b.len() => {
             a.iter().zip(b).find_map(|((_, x), (_, y))| match_refs(x, y, member))
         }
-        (TypeRefKind::Func(p1, r1, _), TypeRefKind::Func(p2, r2, _)) if p1.len() == p2.len() => {
+        (TypeRefKind::Func(p1, r1, ..), TypeRefKind::Func(p2, r2, ..)) if p1.len() == p2.len() => {
             p1.iter().zip(p2).find_map(|(x, y)| match_refs(x, y, member)).or_else(|| match_refs(r1, r2, member))
         }
         (TypeRefKind::Generic(n1, a1), TypeRefKind::Generic(n2, a2)) if n1 == n2 && a1.len() == a2.len() => {

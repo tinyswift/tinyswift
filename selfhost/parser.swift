@@ -225,6 +225,8 @@ struct File {
     let tests: [TestDecl]
     // The export names of `@_expose(wasm)` functions.
     var exposes: [String] = []
+    // Whether it has async function types, closures or loops.
+    var asyncCode = false
 }
 
 // Access control (`public`, `private(set)`, ...) changes nothing in one
@@ -516,6 +518,7 @@ struct Parser {
     var imports: [String] = []
     var tests: [TestDecl] = []
     var exposes: [String] = []
+    var asyncCode = false
 
     func peek(_ n: Int) -> Tok {
         let i = pos + n
@@ -1167,6 +1170,11 @@ struct Parser {
                 }
             }
             try expect(")")
+            // `async` is not part of the port's types.
+            if isIdent("async") && (isPunctAt(1, "->") || identAt(1) == "throws") {
+                _ = bump()
+                asyncCode = true
+            }
             if isIdent("throws") && isPunctAt(1, "->") {
                 _ = bump()
                 _ = bump()
@@ -1425,7 +1433,7 @@ struct Parser {
         }
         out += nested
         nested = []
-        return File(items: out, imports: imports, tests: tests, exposes: exposes)
+        return File(items: out, imports: imports, tests: tests, exposes: exposes, asyncCode: asyncCode)
     }
 
     // `import M`; only the modules tinyswift provides parse.
@@ -1695,6 +1703,10 @@ struct Parser {
                     throw ParseError(message: "generic protocol requirements are not supported yet")
                 }
                 let params = try funcParams()
+                let isAsync = isIdent("async")
+                if isAsync {
+                    _ = bump()
+                }
                 let (throwing, throwsType) = try throwsClause()
                 var ret: TypeRef? = nil
                 if eat("->") {
@@ -1704,7 +1716,8 @@ struct Parser {
                     throw ParseError(message: "protocol methods must not have bodies")
                 }
                 var f = FuncDecl(
-                    name: fname, generics: [], params: params, isAsync: false, throwing: throwing, throwsType: throwsType,
+                    name: fname, generics: [], params: params, isAsync: isAsync, throwing: throwing,
+                    throwsType: throwsType,
                     ret: ret, body: [])
                 f.isMutating = isMutating
                 f.kind = isStatic ? "static" : "normal"
@@ -2394,6 +2407,10 @@ struct Parser {
                 }
             }
         }
+        if isIdent("async") && (isPunctAt(1, "->") || isPunctAt(1, "in") || identAt(1) == "throws") {
+            _ = bump()
+            asyncCode = true
+        }
         closureThrows = isIdent("throws") && (isPunctAt(1, "->") || isPunctAt(1, "in"))
         if closureThrows {
             _ = bump()
@@ -2554,7 +2571,24 @@ struct Parser {
         if !label.isEmpty && isPunctAt(1, ":") {
             _ = bump()
             _ = bump()
-            return .labeled(label, try stmt())
+            let body = try stmt()
+            // A `for await` loop is a block around a `while`: the label goes on the loop.
+            switch body {
+            case .block(let stmts):
+                if stmts.count == 2 {
+                    switch stmts[0] {
+                    case .varDecl(_, let name, _, _):
+                        if name == "$asyncIterator" {
+                            return .block([stmts[0], .labeled(label, stmts[1])])
+                        }
+                    default:
+                        break
+                    }
+                }
+            default:
+                break
+            }
+            return .labeled(label, body)
         }
         var s = Stmt.expr(.null)
         if (isPunct("let") || isPunct("var")) && isPunctAt(1, "(") {
@@ -2689,6 +2723,16 @@ struct Parser {
     }
 
     mutating func forStmt() throws -> Stmt {
+        // `for try await x in seq`: an async sequence.
+        let tried = isIdent("try") && identAt(1) == "await"
+        if tried {
+            _ = bump()
+        }
+        let awaited = isIdent("await") && (!identAt(1).isEmpty || isPunctAt(1, "_") || isPunctAt(1, "("))
+        if awaited {
+            _ = bump()
+            asyncCode = true
+        }
         var vars: [String] = []
         var tuple = false
         if eat("(") {
@@ -2737,10 +2781,37 @@ struct Parser {
         if let c = filter {
             body.insert(.ifStmt([.expr(.unary("!", .paren(c)))], [.continueStmt("")], nil), at: 0)
         }
+        if awaited {
+            return try forAwait(tried, vars, tuple, lo, body)
+        }
         if let h = hi {
             return .forRange(vars[0], lo, h, inclusive, body)
         }
         return .forEach(vars, tuple, lo, body)
+    }
+
+    // `for [try] await x in seq { body }` is
+    // `{ var it = seq.makeAsyncIterator(); while let x = [try] await it.next() { body } }`
+    // (with `try`, `while true { guard let x = try await it.next() else { break } ... }`).
+    func forAwait(_ tried: Bool, _ vars: [String], _ tuple: Bool, _ seq: Expr, _ body: [Stmt]) throws -> Stmt {
+        if tuple {
+            throw ParseError(message: "tuple patterns in 'for await' loops are not supported yet")
+        }
+        let it = "$asyncIterator"
+        let make = Expr.call(.method(seq, "makeAsyncIterator"), [])
+        var value = Expr.awaitExpr(.call(.method(.name(it), "next"), []))
+        if tried {
+            value = .tryExpr("plain", value)
+        }
+        let name = vars[0] == "_" ? "$asyncElement" : vars[0]
+        let cond = Cond.bind(false, name, value)
+        var loop: Stmt
+        if tried {
+            loop = .whileStmt([.expr(.bool(true))], [.guardStmt([cond], [.breakStmt("")])] + body)
+        } else {
+            loop = .whileStmt([cond], body)
+        }
+        return .block([.varDecl(true, it, nil, make), loop])
     }
 
     mutating func loopVar() throws -> String {

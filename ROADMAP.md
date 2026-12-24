@@ -503,8 +503,14 @@ Status: ✅ done · 🚧 in progress · ⏳ planned
   `Task<T, Never>`), `async let` and actors, type-checked as in Swift
   (await marking, async contexts, actor isolation), with tasks run eagerly
   on one thread.
-* Concurrency, next: suspension (`Task.sleep`, continuations), task groups,
-  a work-stealing executor (or a single-threaded one on MCUs), throwing
+* ✅ Concurrency, step 2: task groups (`withTaskGroup`,
+  `withThrowingTaskGroup`, groups of `Void` tasks), `for await` /
+  `for try await` over task groups and user `AsyncSequence`s, async
+  function types and async closures (inferred from `await` in the body,
+  checked against synchronous function types), and `return f()` of a
+  `Void` call.
+* Concurrency, next: suspension (`Task.sleep`, continuations), a
+  work-stealing executor (or a single-threaded one on MCUs), throwing
   tasks and Swift 6 `Sendable` data-race checking.
 * ✅ C interop, step 1: `@_extern(c)` functions with scalar types, called
   with the C ABI by the C and Cranelift backends, and C sources, objects

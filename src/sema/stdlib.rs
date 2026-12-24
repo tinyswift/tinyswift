@@ -938,18 +938,27 @@ pub(super) fn add_prelude(program: &mut Program, foundation: bool, volatile: boo
         sources.push(VOLATILE);
     }
     for src in sources {
-        let mut tokens = crate::lexer::lex(src).expect("the standard library lexes");
-        for t in &mut tokens {
-            t.span.start += LIBRARY_BASE;
-            t.span.end += LIBRARY_BASE;
-        }
-        let lib = crate::parser::parse(tokens).expect("the standard library parses");
-        program.items.extend(
-            lib.items
-                .into_iter()
-                .filter(|i| item_name(i).is_none_or(|n| !own.contains(n.split('.').next().unwrap_or(n)))),
-        );
+        add_library(program, &own, src);
     }
+}
+
+/// Appends the declarations of library source `src` that the program does
+/// not declare itself (`own`), with positions past the program's.
+pub(super) fn add_library(program: &mut Program, own: &std::collections::HashSet<String>, src: &str) {
+    let mut tokens = crate::lexer::lex(src).expect("the standard library lexes");
+    for t in &mut tokens {
+        t.span.start += LIBRARY_BASE;
+        t.span.end += LIBRARY_BASE;
+    }
+    let lib = crate::parser::parse(tokens).expect("the standard library parses");
+    program.items.extend(
+        lib.items.into_iter().filter(|i| item_name(i).is_none_or(|n| !own.contains(n.split('.').next().unwrap_or(n)))),
+    );
+}
+
+/// The names the program's items declare.
+pub(super) fn own_names(program: &Program) -> std::collections::HashSet<String> {
+    program.items.iter().filter_map(item_name).map(str::to_string).collect()
 }
 
 /// Foundation's `String(contentsOfFile:encoding:)` and

@@ -489,7 +489,12 @@ impl Parser {
                 }
             }
             let end = self.expect(&Tok::RParen, "to end tuple type")?;
-            // `(A, B) throws -> R`
+            // `(A, B) async throws -> R`
+            let is_async = matches!(self.peek(), Tok::Ident(n) if n == "async")
+                && (*self.peek_at(1) == Tok::Arrow || matches!(self.peek_at(1), Tok::Ident(n) if n == "throws"));
+            if is_async {
+                self.bump();
+            }
             let throws = matches!(self.peek(), Tok::Ident(n) if n == "throws") && *self.peek_at(1) == Tok::Arrow;
             if throws {
                 self.bump();
@@ -499,7 +504,7 @@ impl Parser {
                 let ret = self.type_ref()?;
                 let span = start.to(ret.span);
                 let params = elems.into_iter().map(|(_, t)| t).collect();
-                return Ok(TypeRef { kind: TypeRefKind::Func(params, Box::new(ret), throws), span });
+                return Ok(TypeRef { kind: TypeRefKind::Func(params, Box::new(ret), throws, is_async), span });
             }
             match elems.len() {
                 0 => TypeRef { kind: TypeRefKind::Name("Void".into()), span: start.to(end) },
@@ -1603,6 +1608,7 @@ impl Parser {
                         ));
                     }
                     let params = self.params()?;
+                    let is_async = self.eat_word("async");
                     let throws = self.throws_clause()?;
                     let ret = if self.eat(&Tok::Arrow) { Some(self.type_ref()?) } else { None };
                     if *self.peek() == Tok::LBrace {
@@ -1613,7 +1619,7 @@ impl Parser {
                         consuming: false,
                         throws,
                         extern_c: None,
-                        is_async: false,
+                        is_async,
                         mutating,
                         kind: if is_static { FuncKind::Static } else { FuncKind::Normal },
                         symbol: String::new(),
@@ -2099,8 +2105,18 @@ impl Parser {
             self.labels.push((label.clone(), is_loop));
             let body = self.stmt();
             self.labels.pop();
-            let body = Box::new(body?);
-            return Ok(Stmt { kind: StmtKind::Labeled { label, body }, span: start.to(self.prev_span()) });
+            let mut body = body?;
+            let span = start.to(self.prev_span());
+            // A `for await` loop is a block around a `while`: the label goes on the loop.
+            if let StmtKind::Block(b) = &mut body.kind
+                && let [Stmt { kind: StmtKind::VarDecl { name, .. }, .. }, lp] = b.stmts.as_mut_slice()
+                && name.starts_with("$asyncIterator")
+            {
+                let inner = std::mem::replace(lp, Stmt { kind: StmtKind::Break(None), span });
+                *lp = Stmt { kind: StmtKind::Labeled { label, body: Box::new(inner) }, span };
+                return Ok(body);
+            }
+            return Ok(Stmt { kind: StmtKind::Labeled { label, body: Box::new(body) }, span });
         }
         let kind = match self.peek().clone() {
             Tok::Let | Tok::Var if *self.peek_at(1) == Tok::LParen => {
@@ -2177,6 +2193,18 @@ impl Parser {
             }
             Tok::For => {
                 self.bump();
+                // `for try await x in seq`: an async sequence.
+                let try_span = self.span();
+                let tried = matches!(self.peek(), Tok::Ident(n) if n == "try")
+                    && matches!(self.peek_at(1), Tok::Ident(n) if n == "await");
+                if tried {
+                    self.bump();
+                }
+                let awaited = matches!(self.peek(), Tok::Ident(n) if n == "await")
+                    && matches!(self.peek_at(1), Tok::Ident(_) | Tok::Underscore | Tok::LParen);
+                if awaited {
+                    self.bump();
+                }
                 let loop_var = |p: &mut Self| -> Result<Option<(String, Span)>> {
                     match p.peek().clone() {
                         Tok::Underscore => {
@@ -2252,6 +2280,9 @@ impl Parser {
                         0,
                         Stmt { kind: StmtKind::If { conds: vec![Cond::Expr(not)], then: skip, els: None }, span },
                     );
+                }
+                if awaited {
+                    return self.for_await(start, try_span, tried, vars, tuple, lo, body);
                 }
                 let kind = match (range, hi) {
                     (Some(inclusive), Some(hi)) => {
@@ -2833,6 +2864,75 @@ impl Parser {
     }
 
     /// `{ params in body }`, after the `{`.
+    /// `for [try] await x in seq { body }` is
+    /// `{ var it = seq.makeAsyncIterator(); while let x = [try] await it.next() { body } }`.
+    #[allow(clippy::too_many_arguments)]
+    fn for_await(
+        &mut self,
+        start: Span,
+        try_span: Span,
+        tried: bool,
+        vars: Vec<Option<(String, Span)>>,
+        tuple: bool,
+        seq: Expr,
+        body: Block,
+    ) -> Result<Stmt> {
+        let span = start.to(self.prev_span());
+        if tuple {
+            return Err(Diagnostic::error(span, "tuple patterns in 'for await' loops are not supported yet"));
+        }
+        let it = "$asyncIterator".to_string();
+        let sspan = seq.span;
+        let make = Expr::new(
+            ExprKind::Call {
+                callee: Callee::Method(Box::new(seq), "makeAsyncIterator".into(), sspan),
+                args: Vec::new(),
+                target: CallTarget::Unresolved,
+            },
+            sspan,
+        );
+        let decl = Stmt {
+            kind: StmtKind::VarDecl {
+                mutable: true,
+                name: it.clone(),
+                name_span: sspan,
+                ty: None,
+                init: Some(make),
+                resolved: Type::Unknown,
+            },
+            span: sspan,
+        };
+        let next = Expr::new(
+            ExprKind::Call {
+                callee: Callee::Method(Box::new(Expr::new(ExprKind::Name(it), sspan)), "next".into(), sspan),
+                args: Vec::new(),
+                target: CallTarget::Unresolved,
+            },
+            sspan,
+        );
+        let mut value = Expr::new(ExprKind::Await(Box::new(next)), sspan);
+        if tried {
+            value = Expr::new(ExprKind::Try(TryKind::Plain, Box::new(value)), try_span.to(sspan));
+        }
+        let (name, name_span) = match vars.into_iter().next().flatten() {
+            Some(v) => v,
+            None => ("$asyncElement".to_string(), sspan),
+        };
+        let cond = Cond::Let { mutable: false, name, name_span, value, ty: Type::Unknown };
+        // `try` is not allowed in a `while` condition (yet), but in a `guard`:
+        // `while true { guard let x = try await it.next() else { break } ... }`.
+        let lp = if tried {
+            let brk = Block { stmts: vec![Stmt { kind: StmtKind::Break(None), span }] };
+            let mut stmts = vec![Stmt { kind: StmtKind::Guard { conds: vec![cond], els: brk }, span }];
+            stmts.extend(body.stmts);
+            let yes = Cond::Expr(Expr::new(ExprKind::Bool(true), span));
+            Stmt { kind: StmtKind::While { conds: vec![yes], body: Block { stmts } }, span }
+        } else {
+            Stmt { kind: StmtKind::While { conds: vec![cond], body }, span }
+        };
+        Ok(Stmt { kind: StmtKind::Block(Block { stmts: vec![decl, lp] }), span })
+    }
+
     fn closure(&mut self, start: Span) -> Result<Expr> {
         let mut capture_list = Vec::new();
         let listed = *self.peek() == Tok::LBracket && self.is_capture_list();
@@ -2840,12 +2940,13 @@ impl Parser {
             capture_list = self.capture_list()?;
         }
         let save = self.pos;
-        let header = if listed && self.eat(&Tok::In) { Some((Vec::new(), None, false)) } else { self.closure_header() };
-        let (params, ret, throws, implicit_params) = match header {
-            Some((params, ret, throws)) => (params, ret, throws, false),
+        let header =
+            if listed && self.eat(&Tok::In) { Some((Vec::new(), None, false, false)) } else { self.closure_header() };
+        let (params, ret, throws, is_async, implicit_params) = match header {
+            Some((params, ret, throws, is_async)) => (params, ret, throws, is_async, false),
             None => {
                 self.pos = save;
-                (Vec::new(), None, false, true)
+                (Vec::new(), None, false, false, true)
             }
         };
         let saved = (self.loop_depth, self.switch_depth, std::mem::take(&mut self.labels), self.in_defer);
@@ -2858,6 +2959,7 @@ impl Parser {
             implicit_params,
             ret,
             throws,
+            is_async,
             trailing: false,
             body,
             symbol: String::new(),
@@ -2966,7 +3068,8 @@ impl Parser {
 
     /// `(a: Int, b) -> R in` or `a, b in`; `None` if there is no header.
     #[allow(clippy::type_complexity)]
-    fn closure_header(&mut self) -> Option<(Vec<(String, Option<TypeRef>, Span)>, Option<TypeRef>, bool)> {
+    #[allow(clippy::type_complexity)]
+    fn closure_header(&mut self) -> Option<(Vec<(String, Option<TypeRef>, Span)>, Option<TypeRef>, bool, bool)> {
         let mut params = Vec::new();
         let name = |p: &mut Self| -> Option<(String, Span)> {
             match p.peek().clone() {
@@ -2996,13 +3099,19 @@ impl Parser {
                 }
             }
         }
+        let is_async = matches!(self.peek(), Tok::Ident(n) if n == "async")
+            && (matches!(self.peek_at(1), Tok::Arrow | Tok::In)
+                || matches!(self.peek_at(1), Tok::Ident(n) if n == "throws"));
+        if is_async {
+            self.bump();
+        }
         let throws =
             matches!(self.peek(), Tok::Ident(n) if n == "throws") && matches!(self.peek_at(1), Tok::Arrow | Tok::In);
         if throws {
             self.bump();
         }
         let ret = if self.eat(&Tok::Arrow) { Some(self.type_ref().ok()?) } else { None };
-        self.eat(&Tok::In).then_some((params, ret, throws))
+        self.eat(&Tok::In).then_some((params, ret, throws, is_async))
     }
 
     fn primary_inner(&mut self) -> Result<Expr> {
@@ -3229,6 +3338,7 @@ impl Parser {
                     params: Vec::new(),
                     implicit_params: true,
                     ret: None,
+                    is_async: false,
                     throws: false,
                     trailing: false,
                     body: Block { stmts: vec![Stmt { kind: StmtKind::Expr(body), span }] },

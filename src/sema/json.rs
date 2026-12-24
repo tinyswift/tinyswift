@@ -382,7 +382,7 @@ pub(super) fn explain(mut d: Diagnostic) -> Diagnostic {
 
 /// The type an expression such as `Point`, `[Point]` or `Outer.Inner`
 /// names.
-fn type_ref_of(e: &Expr) -> Option<TypeRef> {
+pub(super) fn type_ref_of(e: &Expr) -> Option<TypeRef> {
     let kind = match &e.kind {
         ExprKind::Name(n) => TypeRefKind::Name(n.clone()),
         ExprKind::Member(base, m, _) => match type_ref_of(base)?.kind {

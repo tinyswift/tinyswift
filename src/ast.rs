@@ -21,9 +21,9 @@ pub enum Composite {
     Tuple(Vec<(Option<String>, Type)>),
     Array(Type),
     Dict(Type, Type),
-    /// A function type: parameter types, result type, and whether it
-    /// `throws`.
-    Func(Vec<Type>, Type, bool),
+    /// A function type: parameter types, result type, whether it
+    /// `throws` and whether it is `async`.
+    Func(Vec<Type>, Type, bool, bool),
     /// `any P & Q`: the protocols, sorted.
     Existential(Vec<String>),
     /// `UnsafeMutablePointer<T>` (mutable) or `UnsafePointer<T>`.
@@ -119,19 +119,34 @@ impl Type {
     }
 
     pub fn func(params: Vec<Type>, ret: Type) -> Type {
-        Type::Func(intern(Composite::Func(params, ret, false)))
+        Type::Func(intern(Composite::Func(params, ret, false, false)))
     }
 
     /// A function type that may be `throws`.
     pub fn func_maybe_throwing(params: Vec<Type>, ret: Type, throws: bool) -> Type {
-        Type::Func(intern(Composite::Func(params, ret, throws)))
+        Type::func_effects(params, ret, throws, false)
+    }
+
+    /// A function type that may be `throws` and `async`.
+    pub fn func_effects(params: Vec<Type>, ret: Type, throws: bool, is_async: bool) -> Type {
+        Type::Func(intern(Composite::Func(params, ret, throws, is_async)))
+    }
+
+    /// Whether this is an `async` function type.
+    pub fn func_is_async(self) -> bool {
+        match self {
+            Type::Func(id) => {
+                COMPOSITES.with(|all| matches!(&all.borrow()[id.0 as usize], Composite::Func(_, _, _, true)))
+            }
+            _ => false,
+        }
     }
 
     /// Whether this is a `throws` function type.
     pub fn func_throws(self) -> bool {
         match self {
             Type::Func(id) => {
-                COMPOSITES.with(|all| matches!(&all.borrow()[id.0 as usize], Composite::Func(_, _, true)))
+                COMPOSITES.with(|all| matches!(&all.borrow()[id.0 as usize], Composite::Func(_, _, true, _)))
             }
             _ => false,
         }
@@ -161,7 +176,7 @@ impl Type {
     pub fn func_parts(self) -> Option<(Vec<Type>, Type)> {
         match self {
             Type::Func(id) => COMPOSITES.with(|all| match &all.borrow()[id.0 as usize] {
-                Composite::Func(p, r, _) => Some((p.clone(), *r)),
+                Composite::Func(p, r, ..) => Some((p.clone(), *r)),
                 _ => unreachable!(),
             }),
             _ => None,
@@ -337,8 +352,9 @@ impl fmt::Display for Type {
                 let (ps, r) = self.func_parts().unwrap();
                 let ps: Vec<String> = ps.iter().map(|p| p.to_string()).collect();
                 let r = if r == Type::Void { "()".to_string() } else { r.to_string() };
+                let is_async = if self.func_is_async() { " async" } else { "" };
                 let throws = if self.func_throws() { " throws" } else { "" };
-                return write!(f, "({}){throws} -> {r}", ps.join(", "));
+                return write!(f, "({}){is_async}{throws} -> {r}", ps.join(", "));
             }
             Type::Dict(_) => {
                 let (k, v) = self.dict_types().unwrap();
@@ -378,9 +394,9 @@ pub enum TypeRefKind {
     Tuple(Vec<(Option<String>, TypeRef)>),
     Array(Box<TypeRef>),
     Dict(Box<TypeRef>, Box<TypeRef>),
-    /// `(A, B) -> R`
-    /// `(A, B) -> R`, or `(A, B) throws -> R` (`true`).
-    Func(Vec<TypeRef>, Box<TypeRef>, bool),
+    /// `(A, B) -> R`, `(A, B) throws -> R` (the first flag) or
+    /// `(A, B) async -> R` (the second).
+    Func(Vec<TypeRef>, Box<TypeRef>, bool, bool),
     /// `Stack<Int>`: a generic type with its arguments.
     Generic(String, Vec<TypeRef>),
     /// `some P & Q`: an opaque result type (in parameter position the
@@ -613,6 +629,8 @@ pub struct Closure {
     pub ret: Option<TypeRef>,
     /// Written `throws`, or (after type checking) a body that throws.
     pub throws: bool,
+    /// Written `async`, or (after type checking) an async closure.
+    pub is_async: bool,
     /// Written after the call's parentheses: `f(x) { ... }`. Such a
     /// closure may stand for a labeled last parameter.
     pub trailing: bool,

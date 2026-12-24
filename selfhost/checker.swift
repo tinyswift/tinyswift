@@ -2638,6 +2638,9 @@ struct Checker {
         if !source.exposes.isEmpty {
             throw Unsupported(what: "Wasm exports")
         }
+        if source.asyncCode {
+            throw Unsupported(what: "async closures")
+        }
         foundation = source.imports.contains("Foundation")
         // The library's `CommandLine.arguments`.
         var commandLine = StructInfo()
@@ -6277,6 +6280,10 @@ struct Checker {
     // Something that must be awaited (an async call, an actor-isolated
     // access, a task's value).
     func asyncOp(_ what: String) throws {
+        if !(asyncCtx.last ?? true) && !closureBases.isEmpty {
+            // A closure that awaits is an async closure.
+            throw Unsupported(what: "async closures")
+        }
         if !(asyncCtx.last ?? true) {
             throw CheckError(message: "'async' \(what) in a function that does not support concurrency")
         }

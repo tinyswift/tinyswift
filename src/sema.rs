@@ -397,9 +397,9 @@ fn check_program(mut program: Program, intrinsics: bool) -> Result<Checked> {
         let volatile = program.imports.iter().any(|m| m == "_Volatile");
         stdlib::add_prelude(&mut program, cx.foundation, volatile);
     }
-    if !cx.user_task {
-        let prelude = crate::lexer::lex(concurrency::PRELUDE).and_then(crate::parser::parse).expect("prelude parses");
-        program.items.extend(prelude.items);
+    if !cx.user_task && !cx.intrinsics {
+        let own = stdlib::own_names(&program);
+        stdlib::add_library(&mut program, &own, concurrency::PRELUDE);
     }
     cx.resolve_extensions(&mut program)?;
 
@@ -1385,12 +1385,12 @@ impl Checker {
             TypeRefKind::Name(n) => n,
             TypeRefKind::Optional(inner) => return Ok(Type::optional(self.resolve_value_type(inner)?)),
             TypeRefKind::Array(elem) => return Ok(Type::array(self.resolve_value_type(elem)?)),
-            TypeRefKind::Func(params, ret, throws) => {
+            TypeRefKind::Func(params, ret, throws, is_async) => {
                 let mut ps = Vec::new();
                 for p in params {
                     ps.push(self.resolve_value_type(p)?);
                 }
-                return Ok(Type::func_maybe_throwing(ps, self.resolve_type(ret)?, *throws));
+                return Ok(Type::func_effects(ps, self.resolve_type(ret)?, *throws, *is_async));
             }
             TypeRefKind::Dict(k, v) => {
                 let kt = self.resolve_value_type(k)?;
@@ -2270,6 +2270,11 @@ impl Checker {
             ("Dictionary", [k, v]) => return Ok(Type::dict(*k, *v)),
             // `Task<Success, Failure>`: tasks cannot throw yet.
             ("Task", [s, _]) if !self.user_task => return self.generic_type("Task", vec![*s], span),
+            // `ThrowingTaskGroup<ChildTaskResult, Failure>`.
+            ("ThrowingTaskGroup", [s, _]) if matches!(self.generic_types.get(name), Some(Item::Struct(d)) if stdlib::is_library(d.name_span)) =>
+            {
+                return self.generic_type(name, vec![*s], span);
+            }
             ("UnsafeMutablePointer" | "UnsafePointer", [t]) => {
                 if matches!(t, Type::Struct(_)) {
                     self.pointer_structs.push((*t, span));
@@ -3281,7 +3286,18 @@ impl Checker {
                     }
                     None => {}
                     Some(e) => {
-                        self.expr(e, Some(want))?;
+                        let t = self.expr(e, Some(want))?;
+                        if want == Type::Void && t == Type::Void {
+                            // `return f()` of a `Void` call is `f(); return`.
+                            let e = value.take().unwrap();
+                            let span = s.span;
+                            let stmts = vec![
+                                Stmt { kind: StmtKind::Expr(e), span },
+                                Stmt { kind: StmtKind::Return(None), span },
+                            ];
+                            s.kind = StmtKind::Block(Block { stmts });
+                            return Ok(());
+                        }
                         if want == Type::Void {
                             return Err(Diagnostic::error(e.span, "unexpected non-void return value in void function"));
                         }
@@ -3628,11 +3644,19 @@ impl Checker {
         if let (Some(hp), Some(wp)) = (have.func_parts(), want.func_parts())
             && hp == wp
         {
-            if have.func_throws() {
+            if have.func_throws() && !want.func_throws() {
                 return Err(Diagnostic::error(
                     e.span,
                     format!(
                         "invalid conversion from throwing function of type '{have}' to non-throwing function type '{want}'"
+                    ),
+                ));
+            }
+            if have.func_is_async() && !want.func_is_async() {
+                return Err(Diagnostic::error(
+                    e.span,
+                    format!(
+                        "invalid conversion from 'async' function of type '{have}' to synchronous function type '{want}'"
                     ),
                 ));
             }
@@ -3791,7 +3815,7 @@ impl Checker {
 
     fn expr_inner(&mut self, e: &mut Expr, expected: Option<Type>) -> Result<Type> {
         self.name_type_exprs(e)?;
-        self.rewrite_task(e);
+        self.rewrite_task(e)?;
         let ty = match &mut e.kind {
             ExprKind::Try(kind, x) => self.try_expr(*kind, x, expected)?,
             ExprKind::Await(x) => self.await_expr(x, expected)?,
@@ -6529,7 +6553,16 @@ impl Checker {
         let saved_throws = (std::mem::replace(&mut self.throw_ctx, vec![ThrowCtx::Func(thrown)]), self.try_depth);
         self.try_depth = 0;
         let saved_await = std::mem::replace(&mut self.await_depth, 0);
-        self.async_ctx.push(self.task_closures.contains(&(e.span.start, e.span.end)));
+        // A closure is async if it says so, its contextual type is, or its
+        // body awaits (outside nested closures). A task's body is an async
+        // context, though the closure is run eagerly as a plain one.
+        let task = self.task_closures.contains(&(e.span.start, e.span.end));
+        let is_async = !task
+            && (c.is_async
+                || expected.map(|t| t.optional_inner().unwrap_or(t)).is_some_and(Type::func_is_async)
+                || concurrency::closure_awaits(&c.body));
+        c.is_async = is_async;
+        self.async_ctx.push(task || is_async);
         let r = (|| -> Result<()> {
             for (i, &pty) in ptys.iter().enumerate() {
                 let (name, sp) = match c.params.get(i) {
@@ -6610,7 +6643,7 @@ impl Checker {
         c.captures = ctx.captures;
         c.param_types = ptys.clone();
         c.ret_type = ret.unwrap();
-        let t = Type::func_maybe_throwing(ptys, c.ret_type, throwing);
+        let t = Type::func_effects(ptys, c.ret_type, throwing, is_async);
         e.ty = t;
         Ok(t)
     }
@@ -6684,6 +6717,7 @@ impl Checker {
             implicit_params: false,
             ret: None,
             throws: false,
+            is_async: false,
             trailing: false,
             body,
             symbol: String::new(),
@@ -7342,9 +7376,17 @@ fn unify(
             }
             _ => Ok(()),
         },
-        TypeRefKind::Func(ps, r, _) => match t.func_parts() {
+        TypeRefKind::Func(ps, r, ..) => match t.func_parts() {
             Some((tps, tr)) if tps.len() == ps.len() => {
                 ps.iter().zip(tps).try_for_each(|(p, t)| unify(p, t, names, bound, span, inst))?;
+                // A closure that returns nothing: `R` is `Void`.
+                if let TypeRefKind::Name(n) = &r.kind
+                    && tr == Type::Void
+                    && names.contains(n)
+                {
+                    bound.entry(n.clone()).or_insert(Type::Void);
+                    return Ok(());
+                }
                 unify(r, tr, names, bound, span, inst)
             }
             _ => Ok(()),
@@ -7578,7 +7620,7 @@ fn sig_params_throw(f: &FuncDecl) -> bool {
             TypeRefKind::Optional(inner) => inner,
             _ => &p.ty,
         };
-        matches!(t.kind, TypeRefKind::Func(_, _, true))
+        matches!(t.kind, TypeRefKind::Func(_, _, true, _))
     })
 }
 
