@@ -1430,7 +1430,10 @@ impl Checker {
 
     /// Whether `t` is a noncopyable struct.
     fn is_noncopyable(&self, t: Type) -> bool {
-        matches!(t, Type::Class(id) | Type::Enum(id) if self.struct_info(id).noncopyable)
+        match t {
+            Type::Class(id) | Type::Enum(id) => self.struct_info(id).noncopyable,
+            _ => t.optional_inner().is_some_and(|i| self.is_noncopyable(i)),
+        }
     }
 
     fn nominal_type(&self, id: StructId) -> Type {
@@ -2256,6 +2259,12 @@ impl Checker {
             return Ok(self.nominal_type(id));
         }
         let inst_name = format!("{name}<{}>", types.iter().map(|t| swift_type_name(*t)).collect::<Vec<_>>().join(", "));
+        // Generic types are specialized, so one that holds a bigger
+        // instance of itself (`var next: Node<Node>?`) would never end.
+        if inst_name.matches('<').count() > 32 {
+            return Err(Diagnostic::error(span, format!("generic type '{name}' is nested too deeply"))
+                .with_note("a generic type cannot contain an instance of itself with a larger type argument"));
+        }
         let id = StructId(self.structs.len() as u32);
         self.structs.push(StructInfo {
             name: inst_name.clone(),
@@ -4964,6 +4973,19 @@ impl Checker {
                         *name_span,
                         "'init' is a member of the type; use 'type(of: ...)' to initialize a new object of the same dynamic type",
                     ));
+                }
+                // `x.take()` on an optional variable: the library's `__tsTake(&x)`.
+                if name == "take"
+                    && args.is_empty()
+                    && plain_expr(recv)
+                    && self.expr(&mut (**recv).clone(), None).ok().and_then(Type::optional_inner).is_some()
+                {
+                    let nspan = *name_span;
+                    let r = std::mem::replace(&mut **recv, Expr::new(ExprKind::Nil, nspan));
+                    let arg = Arg { label: None, value: Expr::new(ExprKind::InOut(Box::new(r)), nspan) };
+                    *callee = Callee::Name("__tsTake".into(), nspan);
+                    *args = vec![arg];
+                    return self.call(e, expected);
                 }
                 // A sequence's other methods (`map`, `filter`, `reversed`,
                 // ...) are an array's, on its elements.

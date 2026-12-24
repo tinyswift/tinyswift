@@ -1,0 +1,16 @@
+token 1
+true
+took 1
+drop 1
+empty true
+drop 2
+using 3
+drop 3
+nothing
+token 4
+slot gave 4
+drop 4
+true
+token 5
+drop 5
+3 0
