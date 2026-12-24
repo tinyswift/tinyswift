@@ -1516,6 +1516,9 @@ impl FnGen<'_, '_, '_> {
                 let fl = MemFlagsData::new();
                 Some(if inst.results[0].1 == Type::Double {
                     self.h.fb.ins().bitcast(F64, fl, x)
+                } else if inst.results[0].1 == Type::Float {
+                    let b = self.h.fb.ins().ireduce(I32, x);
+                    self.h.fb.ins().bitcast(F32, fl, b)
                 } else if self.ty(*v) == Type::Float {
                     let b = self.h.fb.ins().bitcast(I32, fl, x);
                     self.h.fb.ins().uextend(I64, b)

@@ -1050,11 +1050,16 @@ fn wasm_exports(
             }
             _ => false,
         };
-        // Enums without payloads are enums.
+        // Enums are enums, or variants when their cases carry a number or
+        // a `Bool`.
         let plain_enum = |t: Type| match t {
             Type::Enum(id) => {
                 let info = &structs[id.0 as usize];
-                !info.cases.is_empty() && !info.noncopyable && info.cases.iter().all(|c| c.payload.is_empty())
+                !info.cases.is_empty()
+                    && !info.noncopyable
+                    && info.cases.iter().all(|c| {
+                        c.boxed.is_none() && (c.payload.is_empty() || c.payload.len() == 1 && number(c.payload[0].1))
+                    })
             }
             _ => false,
         };
@@ -1064,7 +1069,7 @@ fn wasm_exports(
             return Err(Diagnostic::error(
                 e.span,
                 format!(
-                    "'@_expose(wasm)' functions may only take and return integers, floating point, 'Bool', 'String', arrays of those, structs of numbers and 'Bool', and enums without payloads for now, not '{t}'"
+                    "'@_expose(wasm)' functions may only take and return integers, floating point, 'Bool', 'String', arrays of those, structs of numbers and 'Bool', and enums whose cases carry at most one number or 'Bool' for now, not '{t}'"
                 ),
             ));
         }
@@ -1075,6 +1080,7 @@ fn wasm_exports(
             .map(|t| match t {
                 Type::Struct(id) => structs[id.0 as usize].fields.len(),
                 Type::String | Type::Array(_) => 2,
+                Type::Enum(id) if structs[id.0 as usize].cases.iter().any(|c| !c.payload.is_empty()) => 2,
                 _ => 1,
             })
             .sum();
@@ -1090,9 +1096,14 @@ fn wasm_exports(
                 && !records.iter().any(|(r, _, _)| r == t)
             {
                 let info = &structs[id.0 as usize];
-                // An enum's cases are listed with type `Void`.
+                // An enum's cases are listed with their payload's type, or
+                // `Void`.
                 let fields = match t {
-                    Type::Enum(_) => info.cases.iter().map(|c| (c.name.clone(), Type::Void)).collect(),
+                    Type::Enum(_) => info
+                        .cases
+                        .iter()
+                        .map(|c| (c.name.clone(), c.payload.first().map_or(Type::Void, |p| p.1)))
+                        .collect(),
                     _ => info.fields.iter().map(|f| (f.name.clone(), f.ty)).collect(),
                 };
                 records.push((*t, info.name.clone(), fields));

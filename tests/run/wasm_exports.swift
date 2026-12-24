@@ -132,6 +132,27 @@ func turn(_ d: Direction, clockwise: Bool) -> Direction {
     }
 }
 
+// Enums with payloads are variants.
+enum Reading {
+    case celsius(Double)
+    case fahrenheit(Double)
+    case missing
+}
+
+@_expose(wasm)
+func celsius(_ r: Reading) -> Double {
+    switch r {
+    case .celsius(let c): return c
+    case .fahrenheit(let f): return (f - 32) * 5 / 9
+    case .missing: return -273.15
+    }
+}
+
+@_expose(wasm)
+func measure(_ c: Double, valid: Bool) -> Reading {
+    return valid ? .celsius(c) : .missing
+}
+
 print(add(2, 40))
 print(scale(x: 1.5, by: 4))
 print(countWords(3))
@@ -143,3 +164,4 @@ print(total([1, 2, 3]), squares(3), flip([true, false]))
 print(words("a bb  ccc"), joinAll(["x", "", "z"], with: "-"))
 print(midpoint(Point(x: 0, y: 0), Point(x: 2, y: 4)).y, norm(Point(x: 3, y: 4)), summarize([1, 2, 6]).mean)
 print(turn(.north, clockwise: true), turn(.north, clockwise: false))
+print(celsius(.fahrenheit(212)), measure(5, valid: false))

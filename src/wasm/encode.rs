@@ -156,6 +156,7 @@ pub mod op {
     pub const F64_CONVERT_I64_U: u8 = 0xba;
     pub const F64_PROMOTE_F32: u8 = 0xbb;
     pub const I32_REINTERPRET_F32: u8 = 0xbc;
+    pub const F32_REINTERPRET_I32: u8 = 0xbe;
     pub const I64_REINTERPRET_F64: u8 = 0xbd;
     pub const F64_REINTERPRET_I64: u8 = 0xbf;
     /// Offsets from `F32_ADD`/`F64_ADD` and `F32_EQ`/`F64_EQ`.

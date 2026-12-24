@@ -72,3 +72,10 @@ console.log(take(e.join_all(...passStrings(["a", "", "é"]), ...pass(", "))));
 }
 // Enums: the case's index.
 console.log(e.turn(0, 1), e.turn(3, 1), e.turn(1, 0));
+// Variants: the case's index and a payload; a result in memory.
+{
+    const v = () => new DataView(e.memory.buffer);
+    const r = e.measure(21.5, 1);
+    const [tag, c] = [v().getUint8(r), v().getFloat64(r + 8, true)];
+    console.log(e.celsius(1, 212), tag, c, v().getUint8(e.measure(1, 0)));
+}

@@ -430,6 +430,41 @@ fn canonical_size(t: Type) -> i128 {
 /// the host wrote to memory it got from `cabi_realloc` (freed here); a
 /// `String` result is returned as the address of its bytes' address and
 /// length (`i32`s), as in the component model's canonical ABI.
+/// The type of the value that carries an enum's payloads across a Wasm
+/// export, if its cases have any: the canonical ABI's join of their flat
+/// types (`i32` as `UInt32`, `i64` as `Int`).
+fn variant_slot(cx: &Ctx, id: StructId) -> Option<Type> {
+    let flat = |t: Type| match t {
+        Type::Float | Type::Double => t,
+        _ if t.int_info().is_some_and(|(bits, _)| bits == 64) => Type::Int,
+        _ => Type::UInt32,
+    };
+    cx.info(id).cases.iter().flat_map(|c| c.stored()).map(flat).reduce(|a, b| match (a, b) {
+        _ if a == b => a,
+        (Type::UInt32, Type::Float) | (Type::Float, Type::UInt32) => Type::UInt32,
+        _ => Type::Int,
+    })
+}
+
+/// A payload of type `t` from the value `s` (of type `slot`, see
+/// `variant_slot`) that carries it.
+fn from_slot(b: &mut FnBuilder, s: Value, slot: Type, t: Type) -> Value {
+    match t {
+        _ if t == slot => s,
+        Type::Bool => {
+            let x = b.emit(Type::Int, Op::Truncate(s));
+            let zero = b.int(0);
+            b.emit(Type::Bool, Op::Binary(BinOp::Ne, x, zero))
+        }
+        Type::Float => {
+            let bits = b.emit(Type::UInt32, Op::Truncate(s));
+            b.emit(Type::Float, Op::Bitcast(bits))
+        }
+        Type::Double => b.emit(Type::Double, Op::Bitcast(s)),
+        _ => b.emit(t, Op::Truncate(s)),
+    }
+}
+
 fn export_wrapper<'a>(cx: &'a Ctx<'a>, e: Export) -> Result<(Function, Export)> {
     let sig = &cx.checked.funcs[&e.func];
     let span = Span::new(0, 0);
@@ -440,29 +475,38 @@ fn export_wrapper<'a>(cx: &'a Ctx<'a>, e: Export) -> Result<(Function, Export)> 
     // address of its fields (a record, as the canonical ABI lays it out).
     let record = matches!(e.result, Some(Type::Struct(_))) && rets.len() > 1;
     let strings = params.iter().chain(&rets).any(in_memory) || record;
-    // Enums (without payloads) travel as their case's index, an `i32`:
-    // how many cases each leaf's enum has, if it is one.
+    // Enums travel as their case's index, an `i32`, and their payload, in
+    // a value of a type that holds any case's (a variant, as the canonical
+    // ABI flattens it): the enum starting at each leaf, if one does.
     let mut tags = Vec::new();
     for t in &sig.params {
         match t {
-            Type::Enum(id) => tags.push(Some(cx.info(*id).cases.len())),
+            Type::Enum(id) => {
+                tags.push(Some(*id));
+                tags.extend(std::iter::repeat_n(None, cx.count(*t) - 1));
+            }
             _ => tags.extend(std::iter::repeat_n(None, cx.count(*t))),
         }
     }
     let enum_result = matches!(e.result, Some(Type::Enum(_)));
-    let host_params: Vec<Type> = params
-        .iter()
-        .zip(&tags)
-        .flat_map(|(t, tag)| {
-            if in_memory(t) {
-                vec![Type::UInt32; 2]
-            } else if tag.is_some() {
-                vec![Type::UInt32]
-            } else {
-                vec![*t]
-            }
-        })
-        .collect();
+    let variant_result = matches!(e.result, Some(Type::Enum(id)) if variant_slot(cx, id).is_some());
+    let mut host_params: Vec<Type> = Vec::new();
+    let mut i = 0;
+    while i < params.len() {
+        if let Some(id) = tags[i] {
+            host_params.push(Type::UInt32);
+            host_params.extend(variant_slot(cx, id));
+            i += cx.count(Type::Enum(id));
+            continue;
+        }
+        if in_memory(&params[i]) {
+            host_params.extend([Type::UInt32; 2]);
+        } else {
+            host_params.push(params[i]);
+        }
+        i += 1;
+    }
+    let strings = strings || variant_result;
     let host_rets: Vec<Type> = if record || enum_result {
         vec![Type::UInt32]
     } else {
@@ -474,14 +518,31 @@ fn export_wrapper<'a>(cx: &'a Ctx<'a>, e: Export) -> Result<(Function, Export)> 
     let mut args = Vec::new();
     let mut made = Vec::new();
     let mut k = 0;
+    let mut skip = 0;
     for (t, tag) in params.iter().zip(&tags) {
-        if let Some(n) = tag {
+        if skip > 0 {
+            skip -= 1;
+            continue;
+        }
+        if let Some(id) = tag {
             let v = b.emit(Type::Int, Op::Convert(ins[k]));
             k += 1;
-            let n = b.int(*n as i128);
+            let info = cx.info(*id);
+            let n = b.int(info.cases.len() as i128);
             let ok = b.emit(Type::Bool, Op::Binary(BinOp::Lt, v, n));
             b.emit_void(Op::Check(ok, "Fatal error: not a case of the enum".into()));
             args.push(v);
+            skip = cx.count(Type::Enum(*id)) - 1;
+            // Each case's payload, read from the shared value.
+            if let Some(slot) = variant_slot(cx, *id) {
+                let s = ins[k];
+                k += 1;
+                for c in &info.cases {
+                    for p in c.stored() {
+                        args.push(from_slot(&mut b, s, slot, p));
+                    }
+                }
+            }
         } else if *t == Type::String {
             let ptr = b.emit(Type::Int, Op::Convert(ins[k]));
             let len = b.emit(Type::Int, Op::Convert(ins[k + 1]));
@@ -550,6 +611,34 @@ fn export_wrapper<'a>(cx: &'a Ctx<'a>, e: Export) -> Result<(Function, Export)> 
     }
     let rs = b.emit_call(&e.func, args, &rets);
     b.release(&made);
+    if variant_result {
+        // The case's index in a byte, then its payload.
+        let Some(Type::Enum(id)) = e.result else { unreachable!() };
+        let area = export_area(&mut b);
+        let tag = b.emit(Type::UInt8, Op::Truncate(rs[0]));
+        b.emit_void(Op::Store(area, tag, 0));
+        let cases = &cx.info(id).cases;
+        let at = cases.iter().flat_map(|c| c.stored()).map(|p| canonical_size(p) as u32).max().unwrap_or(1);
+        let mut leaf = 1;
+        for (i, c) in cases.iter().enumerate() {
+            for _ in c.stored() {
+                let n = b.int(i as i128);
+                let is = b.emit(Type::Bool, Op::Binary(BinOp::Eq, rs[0], n));
+                let (store, done) = (b.new_block(), b.new_block());
+                b.branch(is, store, done);
+                b.enter(store);
+                b.emit_void(Op::Store(area, rs[leaf], at));
+                b.jump_with(done, vec![]);
+                b.enter(done);
+                leaf += 1;
+            }
+        }
+        let out = vec![b.emit(Type::UInt32, Op::Truncate(area))];
+        b.terminate(Terminator::Return(out));
+        let mut f = b.finish();
+        f.name = name.clone();
+        return Ok((f, Export { func: name, strings, ..e }));
+    }
     if enum_result {
         let out = vec![b.emit(Type::UInt32, Op::Truncate(rs[0]))];
         b.terminate(Terminator::Return(out));

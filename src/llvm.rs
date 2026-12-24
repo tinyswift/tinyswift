@@ -1045,6 +1045,9 @@ impl<'g, 'm> FnGen<'g, 'm> {
                 let x = self.v(*v);
                 Some(if ty == Type::Double {
                     self.val(format!("bitcast i64 {x} to double"))
+                } else if ty == Type::Float {
+                    let b = self.val(format!("trunc i64 {x} to i32"));
+                    self.val(format!("bitcast i32 {b} to float"))
                 } else if self.ty(*v) == Type::Float {
                     let b = self.val(format!("bitcast float {x} to i32"));
                     self.val(format!("zext i32 {b} to i64"))
