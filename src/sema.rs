@@ -1707,6 +1707,8 @@ impl Checker {
         let labels: Vec<Option<String>> = f.params.iter().map(|p| p.label.clone()).collect();
         let mut symbol = match owner {
             Some((id, _)) => format!("{}.{}", self.struct_info(id).name, member_key(f.kind, &f.name).replace(' ', ".")),
+            // `main` is the program's entry point on the tinyIR backends.
+            None if f.name == "main" && labels.is_empty() => "main$".to_string(),
             None => f.name.clone(),
         };
         for l in &labels {
