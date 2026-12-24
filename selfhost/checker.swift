@@ -211,6 +211,8 @@ struct VarInfo {
     var label: String? = nil
     // A `let` declared without a value, assigned later.
     var deferred = false
+    // An `inout` parameter (closures may not capture it).
+    var isInout = false
 }
 
 struct Sig {
@@ -845,6 +847,8 @@ struct Checker {
     var selfType: String? = nil
     var selfMutating = false
     var throwCtx: [ThrowCtx] = [ThrowCtx(kind: "top")]
+    // For each closure being checked: the number of scopes outside it.
+    var closureBases: [Int] = []
     // How many `try`s enclose the expression being checked.
     var tryDepth = 0
     // The type whose static member is being checked.
@@ -884,6 +888,8 @@ struct Checker {
                 return .bool
             case "String":
                 return .string
+            case "Void":
+                return .void
             default:
                 if structs[n] != nil {
                     return .named(n)
@@ -919,6 +925,12 @@ struct Checker {
                 ts.append(t)
             }
             return .tuple(labels, ts)
+        case .function(let ps, let r):
+            var pts: [Ty] = []
+            for p in ps {
+                pts.append(try resolveValue(p))
+            }
+            return .function(pts, try resolve(r))
         default:
             throw Unsupported(what: "this type")
         }
@@ -2366,6 +2378,9 @@ struct Checker {
         scopes = [scopes[0], [:]]
         for k in 0..<f.params.count {
             try declare(f.params[k].name, sig.params[k], f.params[k].isInout)
+            if f.params[k].isInout {
+                scopes[scopes.count - 1][f.params[k].name]!.isInout = true
+            }
         }
         let isInit = f.kind == "init"
         ret = isInit ? Ty.void : sig.ret
@@ -3322,12 +3337,15 @@ struct Checker {
             guard let s = selfType else {
                 throw CheckError(message: "cannot find 'self' in scope; 'self' is only available in methods")
             }
+            try selfCapture()
             return .named(s)
         case .name(let n):
             switch lookup(n) {
             case .variable(let v):
+                try noteCapture(n, v)
                 return v.ty
             case .selfField(let t):
+                try selfCapture()
                 return t
             case .none:
                 break
@@ -3336,8 +3354,27 @@ struct Checker {
             if n == "rawValue", let st = selfType, let rt = structs[st]!.rawType {
                 return rt
             }
+            // A function used as a value.
+            var cands: [Sig] = []
             for s in funcs where s.name == n {
-                throw Unsupported(what: "functions as values")
+                cands.append(s)
+            }
+            var pick: Sig? = nil
+            if cands.count == 1 {
+                pick = cands[0]
+            } else if let t = plain, case .function(let ps, let r) = t {
+                for c in cands where pick == nil && sameTypes(c.params, ps) && same(c.ret, r) {
+                    pick = c
+                }
+            }
+            if let sig = pick {
+                if !sig.inouts.isEmpty {
+                    throw CheckError(message: "functions with 'inout' parameters cannot be used as values yet ('\(n)')")
+                }
+                if sig.throwsType != nil {
+                    throw CheckError(message: "throwing functions cannot be used as values yet")
+                }
+                return .function(sig.params, sig.ret)
             }
             for g in genericFuncs where g.name == n {
                 throw Unsupported(what: "functions as values")
@@ -3631,6 +3668,8 @@ struct Checker {
             return try caseRef(n, structs[n]!, name)
         case .inOut:
             throw CheckError(message: "'&' may only be used to pass an argument to inout parameter")
+        case .closure(let c):
+            return try closure(c, expected)
         case .tryExpr(let kind, let inner):
             tryDepth += 1
             if kind != "plain" {
@@ -3971,6 +4010,144 @@ struct Checker {
         }
     }
 
+    // `self` used inside a closure.
+    func selfCapture() throws {
+        if !closureBases.isEmpty && selfMutating {
+            throw CheckError(message: "escaping closure captures mutating 'self' parameter")
+        }
+    }
+
+    // A variable used inside a closure: closures cannot capture `inout`
+    // parameters.
+    func noteCapture(_ n: String, _ v: VarInfo) throws {
+        if closureBases.isEmpty || !v.isInout {
+            return
+        }
+        var i = scopes.count - 1
+        while i >= 1 {
+            if scopes[i][n] != nil {
+                break
+            }
+            i -= 1
+        }
+        for b in closureBases where b > i {
+            throw CheckError(message: "escaping closure captures 'inout' parameter '\(n)'")
+        }
+    }
+
+    // `{ (x: T) -> R in ... }`, typed from its annotations and context.
+    mutating func closure(_ c: Closure, _ expected: Ty?) throws -> Ty {
+        var wantParams: [Ty]? = nil
+        var wantRet: Ty? = nil
+        var plainWant = expected
+        if let t = expected, let inner = optionalInner(t) {
+            plainWant = inner
+        }
+        if let w = plainWant, case .function(let ps, let r) = w {
+            wantParams = ps
+            wantRet = r
+        }
+        var count = c.params.count
+        if c.implicitParams {
+            count = wantParams?.count ?? 0
+        }
+        if let wp = wantParams, wp.count != count {
+            let s = wp.count == 1 ? "" : "s"
+            let verb = count == 1 ? "was" : "were"
+            throw CheckError(
+                message: "contextual closure type '\(display(expected!))' expects \(wp.count) argument\(s), but \(count) \(verb) used in closure body"
+            )
+        }
+        var ptys: [Ty] = []
+        for i in 0..<count {
+            if i < c.params.count, let tr = c.params[i].type {
+                ptys.append(try resolveValue(tr))
+            } else if let wp = wantParams {
+                ptys.append(wp[i])
+            } else {
+                let n = i < c.params.count ? c.params[i].name : "$0"
+                throw CheckError(message: "unable to infer type of a closure parameter '\(n)' in the current context")
+            }
+        }
+        var retTy: Ty? = wantRet
+        if let tr = c.ret {
+            retTy = try resolve(tr)
+        }
+        closureBases.append(scopes.count)
+        scopes.append([:])
+        let saved = (ret, inInit, throwCtx, tryDepth)
+        throwCtx = [ThrowCtx(kind: "func")]
+        tryDepth = 0
+        inInit = false
+        do {
+            for i in 0..<count {
+                let name = i < c.params.count ? c.params[i].name : "$\(i)"
+                if name != "_" {
+                    try declare(name, ptys[i], false)
+                }
+            }
+            var body = c.body
+            var single = false
+            if body.count == 1, case .expr = body[0] {
+                single = true
+            }
+            if retTy == nil {
+                retTy = .void
+                if single, case .expr(let x) = body[0] {
+                    let t = try expr(x, nil)
+                    if case .null = t {
+                        throw CheckError(message: "'nil' requires a contextual type")
+                    }
+                    retTy = t
+                }
+            }
+            let rt = retTy!
+            var isVoid = false
+            if case .void = rt {
+                isVoid = true
+            }
+            if single && !isVoid, case .expr(let x) = body[0] {
+                body = [.returnStmt(x)]
+            }
+            ret = rt
+            for st in body {
+                try stmt(st)
+            }
+            if !isVoid && !blockReturns(body) {
+                throw CheckError(message: "missing return in closure expected to return '\(display(rt))'")
+            }
+        } catch {
+            (ret, inInit, throwCtx, tryDepth) = saved
+            scopes.removeLast()
+            closureBases.removeLast()
+            throw error
+        }
+        (ret, inInit, throwCtx, tryDepth) = saved
+        scopes.removeLast()
+        closureBases.removeLast()
+        return .function(ptys, retTy!)
+    }
+
+    // The arguments of a call to a closure of type `ft`.
+    mutating func closureArgs(_ args: [Arg], _ ft: Ty) throws -> Ty {
+        guard case .function(let ps, let r) = ft else {
+            throw Unsupported(what: "this call")
+        }
+        for a in args where !a.label.isEmpty {
+            throw CheckError(message: "extraneous argument label '\(a.label):' in call")
+        }
+        if args.count > ps.count {
+            throw CheckError(message: "extra argument in call")
+        }
+        if args.count < ps.count {
+            throw CheckError(message: "missing argument #\(args.count + 1) in call")
+        }
+        for k in 0..<args.count {
+            try convert(try expr(args[k].value, ps[k]), ps[k])
+        }
+        return r
+    }
+
     // The variable and stored-property path an `inout` argument accesses;
     // a subscript ends the path (any two elements may overlap).
     func accessPath(_ e: Expr) -> [String] {
@@ -4052,11 +4229,28 @@ struct Checker {
                 return try staticCall(n, m, args, labels)
             }
             return try caseCall(n, structs[n]!, m, args, labels)
+        case .value(let f):
+            let ft = try expr(f, nil)
+            guard case .function = ft else {
+                throw CheckError(message: "cannot call value of non-function type '\(display(ft))'")
+            }
+            return try closureArgs(args, ft)
         default:
             throw Unsupported(what: "this call")
         }
-        if isVariable(name) {
+        // A variable or property of function type.
+        switch lookup(name) {
+        case .variable(let v):
+            if case .function = v.ty {
+                return try closureArgs(args, try expr(.name(name), nil))
+            }
             throw Unsupported(what: "calling a variable")
+        case .selfField(let t):
+            if case .function = t {
+                return try closureArgs(args, try expr(.name(name), nil))
+            }
+        case .none:
+            break
         }
         // An unqualified static method inside a static context.
         if let s = staticCtx {
@@ -4425,6 +4619,14 @@ struct Checker {
             throw Unsupported(what: "methods of \(display(rt))")
         }
         let info = structs[s]!
+        // A stored property holding a closure: `obj.handler(x)`.
+        var isMethod = false
+        for sig in info.methods where sig.name == name && sig.labels == labels {
+            isMethod = true
+        }
+        if !isMethod, let f = fieldNamed(info, name), let ft = f.ty, case .function = ft {
+            return try closureArgs(args, ft)
+        }
         var named = false
         for sig in info.methods where sig.name == name {
             named = true
@@ -4517,8 +4719,8 @@ func containsTry(_ e: Expr) -> Bool {
 // ternary branch), an optional chain or an `inout` argument.
 func rootValueOK(_ e: Expr) -> Bool {
     switch e {
-    case .closure:
-        return true
+    case .closure(let c):
+        return tryPositionsOK(c.body)
     case .tryExpr(_, let x), .paren(let x), .member(let x, _), .field(let x, _), .unary(_, let x),
             .awaitExpr(let x), .force(let x), .bind(let x), .cast(let x, _, _):
         return rootValueOK(x)
