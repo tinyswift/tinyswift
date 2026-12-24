@@ -442,8 +442,9 @@ Status: ✅ done · 🚧 in progress · ⏳ planned
   `switch` and `?.` borrow, `== nil` and `!= nil` compare, `??` consumes,
   and `take()` moves the value out and leaves `nil`. An `inout` parameter
   may be consumed if it is given a new value before the function returns.
-  Still to come: `deinit` in enums, conditional `Copyable` conformance,
-  borrowing captures, partial consumption.
+  Like Swift 6.2, noncopyable enums cannot have a `deinit` yet.
+  Still to come: conditional `Copyable` conformance, borrowing captures,
+  partial consumption, assigning to `self` in noncopyable types.
 * ✅ Static exclusivity enforcement: overlapping `inout` arguments, and an
   `inout` argument overlapping a `mutating` method's receiver, are compile
   errors (distinct stored properties may be accessed at once; array
