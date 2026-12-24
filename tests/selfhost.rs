@@ -137,7 +137,7 @@ fn sexpr(e: &Expr) -> Option<String> {
     };
     let label = |l: &Option<String>| l.clone().unwrap_or_else(|| "_".into());
     Some(match &e.kind {
-        ExprKind::Int(v) => format!("(int {})", i64::try_from(*v).ok()?),
+        ExprKind::Int(v) => format!("(int {v})"),
         ExprKind::Float(_) => "(float)".into(),
         ExprKind::Bool(b) => format!("(bool {b})"),
         ExprKind::Str(parts) => {
