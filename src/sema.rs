@@ -984,6 +984,11 @@ fn check_program(mut program: Program, intrinsics: bool) -> Result<Checked> {
     })
 }
 
+/// The builtin that `self = value` in a noncopyable struct becomes:
+/// `__tsSwapContents(self, value)` exchanges the two objects' stored
+/// properties; the value (now holding the old ones) is then destroyed.
+pub const SWAP_CONTENTS: &str = "__tsSwapContents";
+
 /// Resolves the `@_expose(wasm)` functions: each must be a single,
 /// non-generic, non-throwing top-level function whose parameters and
 /// result are integers, floating point or `Bool`.
@@ -3043,13 +3048,37 @@ impl Checker {
                 {
                     return Err(Diagnostic::error(s.span, "'discard self' can only appear in a consuming method"));
                 }
-                if matches!(target.kind, ExprKind::SelfRef) && self.is_noncopyable(tt) {
+                self.check_assignable(target, "assign to")?;
+                // `self = value` in a noncopyable type: the new value's
+                // contents are swapped into `self`'s object, and the old
+                // ones are destroyed with the new value's object.
+                if matches!(target.kind, ExprKind::SelfRef) && self.is_noncopyable(tt) && self.in_init {
                     return Err(Diagnostic::error(
                         target.span,
-                        "assigning to 'self' of a noncopyable struct is not supported yet",
+                        "assigning to 'self' in an initializer of a noncopyable type is not supported yet",
                     ));
                 }
-                self.check_assignable(target, "assign to")?;
+                if matches!(target.kind, ExprKind::SelfRef) && self.is_noncopyable(tt) && matches!(tt, Type::Class(_)) {
+                    self.expr(value, Some(tt))?;
+                    self.convert(value, tt)?;
+                    let mut v = value.clone();
+                    if matches!(v.kind, ExprKind::Name(_)) {
+                        let span = v.span;
+                        v = Expr { kind: ExprKind::Consume(Box::new(v)), span, ty: tt };
+                    }
+                    let span = s.span;
+                    let call = Expr {
+                        kind: ExprKind::Call {
+                            callee: Callee::Name(SWAP_CONTENTS.into(), span),
+                            args: vec![Arg { label: None, value: target.clone() }, Arg { label: None, value: v }],
+                            target: CallTarget::Builtin(SWAP_CONTENTS.into()),
+                        },
+                        span,
+                        ty: Type::Void,
+                    };
+                    s.kind = StmtKind::Expr(call);
+                    return Ok(());
+                }
                 if let AssignOp::Compound(bop) = op {
                     compound_ok(*bop, tt, target.span)?;
                     if is_shift(*bop) {
