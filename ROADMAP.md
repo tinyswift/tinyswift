@@ -277,6 +277,10 @@ Status: ✅ done · 🚧 in progress · ⏳ planned
   `signum()`, `quotientAndRemainder(dividingBy:)`, `String(n, radix:)`;
   Foundation's `floor`, `ceil`, `round`, `sqrt`, `pow`, `sin`, ... (in Wasm
   only those with instructions: `floor`, `ceil`, `round`, `trunc`, `sqrt`).
+* ✅ Random numbers (`Int.random(in:)`, `Double.random(in:)`,
+  `Bool.random()`, `randomElement()`, `shuffled()`, `shuffle()`; splitmix64
+  seeded from the clock), `split(separator:maxSplits:omittingEmptySubsequences:)`
+  and `split(whereSeparator:)`.
 * ✅ `Sequence`/`IteratorProtocol`: `for x in seq` over user types through
   `makeIterator()` and `next()` (or a type that is its own iterator).
 * ✅ Tuple assignment (`(a, b) = (b, a + b)`).
