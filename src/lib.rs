@@ -17,6 +17,7 @@ pub mod package;
 pub mod parser;
 pub mod sema;
 pub mod unicode;
+pub mod unsafety;
 pub mod wasm;
 #[rustfmt::skip]
 mod unicode_tables;

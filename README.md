@@ -131,7 +131,10 @@ func area(w: Int, h: Int) -> Int {
 
 Add `--diagnostics=json` to get errors as JSON lines, for editors and AI
 agents. Add `--no-alloc` to reject anything that would allocate on the heap,
-for firmware and other heapless targets. Set `CC` to use a different C compiler, such as a cross compiler.
+for firmware and other heapless targets. Add `--strict-memory-safety` (Swift
+6.2's strict memory safety) to require `unsafe` in front of every expression
+that uses pointers, as in `let x = unsafe p.pointee`, so that the code where
+memory safety rests on the programmer is easy to find. Set `CC` to use a different C compiler, such as a cross compiler.
 
 ### Editors
 

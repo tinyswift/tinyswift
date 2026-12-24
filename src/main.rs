@@ -40,6 +40,9 @@ OPTIONS:
     -O0 / -O2             Optimization level for the C compiler (default -O2)
     --no-alloc            Reject anything that allocates on the heap (for
                           firmware, kernels and other heapless targets)
+    --strict-memory-safety
+                          Require `unsafe` in front of every expression that
+                          uses pointers (Swift 6.2 strict memory safety)
     --backend=<c|cranelift|llvm>
                           With build and run: generate C and compile it with
                           the C compiler (default), generate machine code
@@ -80,6 +83,7 @@ struct Opts {
     json: bool,
     opt: String,
     no_alloc: bool,
+    strict_memory_safety: bool,
     component: bool,
     backend: String,
     target: Option<String>,
@@ -121,6 +125,7 @@ fn parse_args() -> Result<Opts, String> {
     let mut json = false;
     let mut opt = "-O2".to_string();
     let mut no_alloc = false;
+    let mut strict_memory_safety = false;
     let mut component = false;
     let mut backend = "c".to_string();
     let mut target = None;
@@ -136,6 +141,7 @@ fn parse_args() -> Result<Opts, String> {
             "--diagnostics=text" => json = false,
             "-O0" | "-O1" | "-O2" | "-O3" | "-Os" => opt = a,
             "--no-alloc" => no_alloc = true,
+            "--strict-memory-safety" => strict_memory_safety = true,
             "--component" => component = true,
             "--static" => static_link = true,
             s if s.starts_with("--target=") => target = Some(s["--target=".len()..].to_string()),
@@ -175,6 +181,7 @@ fn parse_args() -> Result<Opts, String> {
         json,
         opt,
         no_alloc,
+        strict_memory_safety,
         component,
         backend,
         target,
@@ -353,6 +360,7 @@ fn main() -> ExitCode {
 
     let checked = match tinyswift::check_module(&file)
         .and_then(|c| if opts.no_alloc { tinyswift::noalloc::check(&c).map(|_| c) } else { Ok(c) })
+        .and_then(|c| if opts.strict_memory_safety { tinyswift::unsafety::check(&c).map(|_| c) } else { Ok(c) })
     {
         Ok(c) => c,
         Err(d) => {

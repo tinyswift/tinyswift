@@ -417,7 +417,7 @@ impl Di {
 }
 
 /// The direct subexpressions of `e`.
-pub(super) fn children(e: &Expr) -> Vec<&Expr> {
+pub(crate) fn children(e: &Expr) -> Vec<&Expr> {
     match &e.kind {
         ExprKind::Int(_)
         | ExprKind::Float(_)

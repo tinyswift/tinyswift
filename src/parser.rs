@@ -24,6 +24,7 @@ pub fn parse_source(tokens: Vec<Token>, source: Option<std::rc::Rc<crate::diag::
         saw_discard: false,
         alias_owner: None,
         nested_aliases: Vec::new(),
+        unsafe_spans: Vec::new(),
         nest_prefix: String::new(),
         imports: Vec::new(),
     };
@@ -114,6 +115,8 @@ struct Parser {
     /// `typealias` members of types, as top-level aliases named
     /// `Type.Name`, and nested types, as top-level types named so.
     nested_aliases: Vec<Item>,
+    /// Expressions marked `unsafe`.
+    unsafe_spans: Vec<Span>,
     /// While parsing a nested type, its enclosing type's name and a dot.
     nest_prefix: String,
     /// Library modules imported so far.
@@ -360,7 +363,7 @@ impl Parser {
         }
         items.append(&mut self.nested_aliases);
         let imports = std::mem::take(&mut self.imports);
-        Ok(Program { items, tests, imports, exposes })
+        Ok(Program { items, tests, imports, exposes, unsafe_spans: std::mem::take(&mut self.unsafe_spans) })
     }
 
     /// `#expect(condition)`: a call of the test runner's `__tsExpect`,
@@ -2346,7 +2349,9 @@ impl Parser {
                 StmtKind::Expr(self.expr()?)
             }
             _ => {
+                let marked = self.unsafe_keyword();
                 let e = self.expr()?;
+                let marked = marked.then(|| self.unsafe_spans.len() - 1);
                 let op = match self.peek() {
                     Tok::Assign => Some(AssignOp::Assign),
                     Tok::PlusEq => Some(AssignOp::Compound(BinOp::Add)),
@@ -2361,6 +2366,10 @@ impl Parser {
                     Some(op) => {
                         self.bump();
                         let value = self.expr()?;
+                        // `unsafe` in front of an assignment covers both sides.
+                        if let Some(i) = marked {
+                            self.unsafe_spans[i] = self.unsafe_spans[i].to(value.span);
+                        }
                         StmtKind::Assign { target: e, op, value }
                     }
                     None => StmtKind::Expr(e),
@@ -2391,7 +2400,43 @@ impl Parser {
 
     /// `try`/`await` in front of an operand parsed by `operand`, as in
     /// `for x in try items() { ... }`.
+    /// Whether the next token is the contextual keyword `unsafe` (Swift
+    /// 6.2) rather than a name: it is followed, on the same line, by the
+    /// start of an expression.
+    fn unsafe_keyword(&self) -> bool {
+        if !matches!(self.peek(), Tok::Ident(n) if n == "unsafe") {
+            return false;
+        }
+        let next = &self.toks[(self.pos + 1).min(self.toks.len() - 1)];
+        !next.newline_before
+            && (matches!(
+                next.tok,
+                Tok::Ident(_)
+                    | Tok::Int(_)
+                    | Tok::Float(_)
+                    | Tok::Str(_)
+                    | Tok::SelfKw
+                    | Tok::True
+                    | Tok::False
+                    | Tok::Nil
+            ) || (matches!(next.tok, Tok::LParen | Tok::LBracket | Tok::Amp) && next.space_before))
+    }
+
+    /// `unsafe e`: the expression is recorded and parsed as `e`.
+    fn unsafe_expr(&mut self, inner: fn(&mut Self) -> Result<Expr>) -> Result<Expr> {
+        let start = self.bump().span;
+        let e = inner(self)?;
+        self.unsafe_spans.push(start.to(e.span));
+        Ok(e)
+    }
+
     fn prefixed(&mut self, operand: fn(&mut Self) -> Result<Expr>) -> Result<Expr> {
+        if self.unsafe_keyword() {
+            let start = self.bump().span;
+            let e = self.prefixed(operand)?;
+            self.unsafe_spans.push(start.to(e.span));
+            return Ok(e);
+        }
         if matches!(self.peek(), Tok::Ident(n) if n == "await") && !self.await_is_name() {
             let start = self.bump().span;
             let inner = self.prefixed(operand)?;
@@ -2417,6 +2462,10 @@ impl Parser {
     }
 
     pub fn expr(&mut self) -> Result<Expr> {
+        if self.unsafe_keyword() {
+            // `unsafe` covers everything to its right.
+            return self.unsafe_expr(Self::expr);
+        }
         if matches!(self.peek(), Tok::Ident(n) if n == "await") && !self.await_is_name() {
             // `await` covers everything to its right.
             let start = self.bump().span;
@@ -3011,6 +3060,7 @@ impl Parser {
                                 saw_discard: false,
                                 alias_owner: None,
                                 nested_aliases: Vec::new(),
+                                unsafe_spans: Vec::new(),
                                 nest_prefix: String::new(),
                                 imports: Vec::new(),
                             };

@@ -11,7 +11,7 @@ use std::collections::{HashMap, HashSet};
 
 mod assoc;
 mod concurrency;
-mod definite;
+pub(crate) mod definite;
 mod existentials;
 mod inout_capture;
 mod json;
