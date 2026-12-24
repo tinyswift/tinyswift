@@ -267,6 +267,10 @@ Status: ✅ done · 🚧 in progress · ⏳ planned
   `@MainActor` (no-op: one thread), `nonisolated` actor members,
   `sending` parameters (no region checks yet), `try? f()` statements on
   calls with no result.
+* ✅ `lazy var` in classes; `String` `dropFirst`/`dropLast`/`prefix`/`suffix`
+  (as `String`s, where Swift has `Substring`s), `starts(with:)`,
+  `replacing(_:with:)`, and with Foundation `trimmingCharacters(in:)`,
+  `replacingOccurrences(of:with:)`, `components(separatedBy:)`.
 * ✅ `Sequence`/`IteratorProtocol`: `for x in seq` over user types through
   `makeIterator()` and `next()` (or a type that is its own iterator).
 * ✅ Tuple assignment (`(a, b) = (b, a + b)`).

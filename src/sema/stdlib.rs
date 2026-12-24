@@ -115,6 +115,69 @@ func __tsFilter<T>(_ xs: [T], _ f: (T) throws -> Bool) rethrows -> [T] {
 func __tsForEach<T>(_ xs: [T], _ f: (T) throws -> Void) rethrows {
     for x in xs { try f(x) }
 }
+func __tsStrDropFirst(_ s: String, _ k: Int = 1) -> String {
+    precondition(k >= 0, "Can't drop a negative number of elements from a collection")
+    return __tsStrRange(s, k, Int.max)
+}
+func __tsStrDropLast(_ s: String, _ k: Int = 1) -> String {
+    precondition(k >= 0, "Can't drop a negative number of elements from a collection")
+    return __tsStrRange(s, 0, s.count - k)
+}
+func __tsStrPrefix(_ s: String, _ k: Int) -> String {
+    precondition(k >= 0, "Can't take a prefix of negative length from a collection")
+    return __tsStrRange(s, 0, k)
+}
+func __tsStrSuffix(_ s: String, _ k: Int) -> String {
+    precondition(k >= 0, "Can't take a suffix of negative length from a collection")
+    return __tsStrRange(s, s.count - k, Int.max)
+}
+func __tsStrRange(_ s: String, _ from: Int, _ to: Int) -> String {
+    var out = ""
+    var i = 0
+    for c in s {
+        if i >= from && i < to {
+            out.append(c)
+        }
+        i += 1
+    }
+    return out
+}
+func __tsStrStarts(_ s: String, with prefix: String) -> Bool {
+    return s.hasPrefix(prefix)
+}
+// Where `target` starts in `cs` at `i`.
+func __tsStrMatches(_ cs: [Character], _ i: Int, _ target: [Character]) -> Bool {
+    if i + target.count > cs.count {
+        return false
+    }
+    var j = 0
+    while j < target.count {
+        if cs[i + j] != target[j] {
+            return false
+        }
+        j += 1
+    }
+    return true
+}
+func __tsStrReplacing(_ s: String, _ target: String, with replacement: String) -> String {
+    let cs = Array(s)
+    let ts = Array(target)
+    if ts.isEmpty {
+        return s
+    }
+    var out = ""
+    var i = 0
+    while i < cs.count {
+        if __tsStrMatches(cs, i, ts) {
+            out += replacement
+            i += ts.count
+        } else {
+            out.append(cs[i])
+            i += 1
+        }
+    }
+    return out
+}
 func __tsMinBy<T>(_ xs: [T], _ less: (T, T) throws -> Bool) rethrows -> T? {
     var best: T? = nil
     for x in xs {
@@ -503,7 +566,86 @@ func __tsUnicodeScalars(_ s: String) -> [Unicode.Scalar] {
 "#;
 
 /// The part of Foundation tinyswift provides.
-const FOUNDATION: &str = r#"struct __FoundationError: Error {
+const FOUNDATION: &str = r#"struct CharacterSet {
+    let _kind: Int
+    static var whitespaces: CharacterSet {
+        return CharacterSet(_kind: 0)
+    }
+    static var whitespacesAndNewlines: CharacterSet {
+        return CharacterSet(_kind: 1)
+    }
+    static var newlines: CharacterSet {
+        return CharacterSet(_kind: 2)
+    }
+    static var decimalDigits: CharacterSet {
+        return CharacterSet(_kind: 3)
+    }
+    static var letters: CharacterSet {
+        return CharacterSet(_kind: 4)
+    }
+    static var alphanumerics: CharacterSet {
+        return CharacterSet(_kind: 5)
+    }
+    static var punctuationCharacters: CharacterSet {
+        return CharacterSet(_kind: 6)
+    }
+    func __has(_ c: Character) -> Bool {
+        switch _kind {
+        case 0:
+            return c.isWhitespace && !c.isNewline
+        case 1:
+            return c.isWhitespace
+        case 2:
+            return c.isNewline
+        case 3:
+            return c.wholeNumberValue != nil
+        case 4:
+            return c.isLetter
+        case 5:
+            return c.isLetter || c.isNumber
+        default:
+            return c.isPunctuation
+        }
+    }
+}
+func __tsStrTrimming(_ s: String, in set: CharacterSet) -> String {
+    let cs = Array(s)
+    var from = 0
+    var to = cs.count
+    while from < to && set.__has(cs[from]) {
+        from += 1
+    }
+    while to > from && set.__has(cs[to - 1]) {
+        to -= 1
+    }
+    return __tsStrRange(s, from, to)
+}
+func __tsStrReplacingOccurrences(_ s: String, of target: String, with replacement: String) -> String {
+    return __tsStrReplacing(s, target, with: replacement)
+}
+func __tsStrComponents(_ s: String, separatedBy separator: String) -> [String] {
+    let cs = Array(s)
+    let ts = Array(separator)
+    if ts.isEmpty {
+        return [s]
+    }
+    var out: [String] = []
+    var current = ""
+    var i = 0
+    while i < cs.count {
+        if __tsStrMatches(cs, i, ts) {
+            out.append(current)
+            current = ""
+            i += ts.count
+        } else {
+            current.append(cs[i])
+            i += 1
+        }
+    }
+    out.append(current)
+    return out
+}
+struct __FoundationError: Error {
     let path: String
 }
 func __tsContentsOfFile(_ path: String) throws -> String {

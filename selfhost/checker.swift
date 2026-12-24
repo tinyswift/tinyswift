@@ -8006,6 +8006,9 @@ struct Checker {
                 want = ["separator"]
                 r = .array(.string)
                 arg = .character
+            case "dropFirst", "dropLast", "prefix", "suffix", "starts", "replacing", "trimmingCharacters",
+                    "replacingOccurrences", "components":
+                throw Unsupported(what: "library string methods")
             default:
                 throw CheckError(message: "value of type 'String' has no member '\(name)'")
             }

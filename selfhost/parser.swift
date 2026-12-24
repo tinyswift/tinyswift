@@ -1928,6 +1928,9 @@ struct Parser {
             if isStatic {
                 _ = bump()
             }
+            if !isStatic && isIdent("lazy") && isPunctAt(1, "var") {
+                throw ParseError(message: "unsupported: lazy properties")
+            }
             var ownership = ""
             if !isStatic && (isIdent("weak") || isIdent("unowned")) && (isPunctAt(1, "var") || isPunctAt(1, "let")) {
                 ownership = identAt(0)

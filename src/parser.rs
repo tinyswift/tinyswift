@@ -963,6 +963,11 @@ impl Parser {
             if is_static {
                 self.bump();
             }
+            if !is_static && matches!(self.peek(), Tok::Ident(n) if n == "lazy") && *self.peek_at(1) == Tok::Var {
+                self.lazy_property(kind == Kind::Class, &mut body)?;
+                self.end_of_stmt()?;
+                continue;
+            }
             // `weak var` / `unowned let` (class properties only).
             let mut ownership = Ownership::Strong;
             if !is_static
@@ -1277,6 +1282,91 @@ impl Parser {
             let g = self.func_body_block()?;
             body.methods.push(self.accessor(&name, name_span, Some(ty), index, g, FuncKind::Getter, is_static, start));
         }
+        Ok(())
+    }
+
+    /// `lazy var name: T = value`: a hidden optional stored property, set
+    /// by a getter the first time it is read.
+    fn lazy_property(&mut self, in_class: bool, body: &mut TypeBody) -> Result<()> {
+        let start = self.bump().span;
+        self.bump(); // var
+        let (name, name_span) = self.ident("property name")?;
+        if !in_class {
+            return Err(Diagnostic::error(start, "'lazy' properties are only supported in classes for now"));
+        }
+        if *self.peek() != Tok::Colon {
+            return Err(Diagnostic::error(self.span(), "a 'lazy' property needs a type annotation here"));
+        }
+        self.bump();
+        let ty = self.type_ref()?;
+        self.expect(&Tok::Assign, "to give the 'lazy' property its value")?;
+        let value = self.expr()?;
+        let span = start.to(self.prev_span());
+        let hidden = format!("$lazy_{name}");
+        let slot =
+            || Expr::new(ExprKind::Member(Box::new(Expr::new(ExprKind::SelfRef, span)), hidden.clone(), span), span);
+        let name_of = |n: &str| Expr::new(ExprKind::Name(n.into()), span);
+        let stmt = |kind: StmtKind| Stmt { kind, span };
+        body.fields.push(FieldDecl {
+            mutable: true,
+            ownership: Ownership::Strong,
+            name: hidden.clone(),
+            ty: Some(TypeRef { kind: TypeRefKind::Optional(Box::new(ty.clone())), span: ty.span }),
+            default: Some(Expr::new(ExprKind::Nil, span)),
+            span,
+        });
+        // if let v = self.$lazy_name { return v }
+        // let v: T = value; self.$lazy_name = v; return v
+        let getter = Block {
+            stmts: vec![
+                stmt(StmtKind::If {
+                    conds: vec![Cond::Let {
+                        mutable: false,
+                        name: "$lazyValue".into(),
+                        name_span: span,
+                        value: slot(),
+                        ty: Type::Unknown,
+                    }],
+                    then: Block { stmts: vec![stmt(StmtKind::Return(Some(name_of("$lazyValue"))))] },
+                    els: None,
+                }),
+                stmt(StmtKind::VarDecl {
+                    mutable: false,
+                    name: "$lazyValue".into(),
+                    name_span: span,
+                    ty: Some(ty.clone()),
+                    init: Some(value),
+                    resolved: Type::Unknown,
+                }),
+                stmt(StmtKind::Assign { target: slot(), op: AssignOp::Assign, value: name_of("$lazyValue") }),
+                stmt(StmtKind::Return(Some(name_of("$lazyValue")))),
+            ],
+        };
+        body.methods.push(self.accessor(
+            &name,
+            name_span,
+            Some(ty.clone()),
+            Vec::new(),
+            getter,
+            FuncKind::Getter,
+            false,
+            start,
+        ));
+        let param = Param {
+            label: None,
+            name: "newValue".into(),
+            ty,
+            span,
+            default: None,
+            inout: false,
+            convention: ParamConvention::Default,
+            escaping: false,
+            variadic: false,
+        };
+        let setter = Block {
+            stmts: vec![stmt(StmtKind::Assign { target: slot(), op: AssignOp::Assign, value: name_of("newValue") })],
+        };
+        body.methods.push(self.accessor(&name, name_span, None, vec![param], setter, FuncKind::Setter, false, start));
         Ok(())
     }
 
