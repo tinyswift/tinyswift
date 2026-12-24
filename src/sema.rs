@@ -1421,7 +1421,9 @@ impl Checker {
                 // by parameter type, except in classes, where overriding
                 // would have to tell the overloads apart.
                 let all = self.method_overloads.get(&key).cloned().unwrap_or_else(|| vec![first.clone()]);
-                if !matches!(m.kind, FuncKind::Normal | FuncKind::Static) || all.iter().any(|s| s.params == sig.params)
+                let subscript = m.name == "subscript" && matches!(m.kind, FuncKind::Getter | FuncKind::Setter);
+                if !(matches!(m.kind, FuncKind::Normal | FuncKind::Static) || subscript)
+                    || all.iter().any(|s| s.params == sig.params)
                 {
                     return Err(Diagnostic::error(
                         m.name_span,
@@ -3036,14 +3038,20 @@ impl Checker {
     /// Lowers an assignment to a computed property (`getter` is the already
     /// checked read of it) into a call of its setter.
     fn setter_call(&mut self, getter: &Expr, sig: &FuncSig, op: AssignOp, value: &mut Expr, ty: Type) -> Result<Expr> {
-        let ExprKind::Call { callee: Callee::Method(recv, name, nspan), .. } = &getter.kind else {
+        let ExprKind::Call { callee: Callee::Method(recv, name, nspan), args: index, .. } = &getter.kind else {
             return Err(Diagnostic::error(
                 getter.span,
                 format!("cannot assign to property: '{}' is a get-only property", sig.name),
             ));
         };
         let (id, _) = sig.owner.unwrap();
-        let Some(setter) = self.methods.get(&(id, member_key(FuncKind::Setter, name), vec![None])).cloned() else {
+        // A subscript's setter takes its index arguments first.
+        let mut labels: Vec<Option<String>> = index.iter().map(|a| a.label.clone()).collect();
+        labels.push(None);
+        let Some(setter) = self.methods.get(&(id, member_key(FuncKind::Setter, name), labels)).cloned() else {
+            if name == "subscript" {
+                return Err(Diagnostic::error(getter.span, "cannot assign through subscript: subscript is get-only"));
+            }
             return Err(Diagnostic::error(
                 *nspan,
                 format!("cannot assign to property: '{name}' is a get-only property"),
@@ -3074,16 +3082,51 @@ impl Checker {
             new_value = Expr::new(ExprKind::Binary(bop, Box::new(getter.clone()), Box::new(new_value)), value.span);
             new_value.ty = ty;
         }
+        let mut args = index.clone();
+        args.push(Arg { label: None, value: new_value });
         let mut call = Expr::new(
             ExprKind::Call {
                 callee: Callee::Method(recv.clone(), name.clone(), *nspan),
-                args: vec![Arg { label: None, value: new_value }],
+                args,
                 target: CallTarget::Method { symbol: setter.symbol.clone(), mutating: in_place },
             },
             getter.span,
         );
         call.ty = Type::Void;
         Ok(call)
+    }
+
+    /// `x[i]` (or `g[a, b]`, `m[row: r]`) of a type with a subscript: a call
+    /// of the subscript's getter. Assigning to it calls its setter.
+    fn user_subscript(&mut self, e: &mut Expr, id: StructId) -> Result<Type> {
+        let span = e.span;
+        let ExprKind::Subscript(base, index) = std::mem::replace(&mut e.kind, ExprKind::Nil) else { unreachable!() };
+        let mut args: Vec<Arg> = match index.kind {
+            ExprKind::Tuple(elems) => elems.into_iter().map(|(label, value)| Arg { label, value }).collect(),
+            _ => vec![Arg { label: None, value: *index }],
+        };
+        let labels: Vec<Option<String>> = args.iter().map(|a| a.label.clone()).collect();
+        let key = (id, "get subscript".to_string(), labels.clone());
+        let Some(sig) = self.methods.get(&key).cloned() else {
+            let shown: Vec<String> = labels.iter().map(|l| format!("{}:", l.as_deref().unwrap_or("_"))).collect();
+            return Err(Diagnostic::error(
+                span,
+                format!(
+                    "no subscript of '{}' accepts the argument labels '({})'",
+                    self.nominal_type(id),
+                    shown.join("")
+                ),
+            ));
+        };
+        let sig = self.overload(&key, sig, &args, span)?;
+        self.check_args(&mut args, &sig)?;
+        e.kind = ExprKind::Call {
+            callee: Callee::Method(base, "subscript".into(), span),
+            args,
+            target: CallTarget::Method { symbol: sig.symbol.clone(), mutating: false },
+        };
+        e.ty = sig.ret;
+        Ok(sig.ret)
     }
 
     /// Checks that an already type-checked expression is a mutable place.
@@ -3173,6 +3216,10 @@ impl Checker {
                     .with_note("change 'let' to 'var' to make it mutable")),
                     (Err(d), _) => Err(d),
                 }
+            }
+            ExprKind::Call { callee: Callee::Method(_, m, _), .. } if m == "subscript" => {
+                Err(Diagnostic::error(e.span, "changing part of a subscript's value is not supported yet")
+                    .with_note("read it into a variable, change that, and assign it back"))
             }
             _ => Err(Diagnostic::error(e.span, format!("cannot {verb} this expression: it is not a variable"))),
         }
@@ -4299,6 +4346,11 @@ impl Checker {
                     self.convert(index, k)?;
                     e.ty = Type::optional(v);
                     return Ok(e.ty);
+                }
+                if let Type::Struct(id) | Type::Enum(id) | Type::Class(id) = bt
+                    && self.methods.keys().any(|(sid, n, _)| *sid == id && n == "get subscript")
+                {
+                    return self.user_subscript(e, id);
                 }
                 let Some(elem) = bt.array_elem() else {
                     let msg = if bt == Type::String {

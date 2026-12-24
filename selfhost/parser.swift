@@ -740,7 +740,30 @@ struct Parser {
             }
             if isPunct("[") && !token().newlineBefore {
                 _ = bump()
-                let index = try subscriptIndex()
+                // `a[i]`, or `g[x, y]` / `m[row: 1]` (a user subscript's
+                // arguments, as a tuple).
+                var label = ""
+                if !identAt(0).isEmpty && isPunctAt(1, ":") {
+                    label = identAt(0)
+                    _ = bump()
+                    _ = bump()
+                }
+                var index = try subscriptIndex()
+                if !label.isEmpty || (isPunct(",") && !isPunctAt(1, "default")) {
+                    var labels = [label]
+                    var elems = [index]
+                    while eat(",") {
+                        var l = ""
+                        if !identAt(0).isEmpty && isPunctAt(1, ":") {
+                            l = identAt(0)
+                            _ = bump()
+                            _ = bump()
+                        }
+                        labels.append(l)
+                        elems.append(try expr())
+                    }
+                    index = .tuple(labels, elems)
+                }
                 if eat(",") {
                     if !isPunct("default") {
                         throw ParseError(message: "expected 'default:' in subscript")
@@ -1708,6 +1731,32 @@ struct Parser {
                         Field(mutable: mutable, ownership: ownership, name: fname, type: ty, defaultValue: value))
                 }
                 try endOfStmt()
+            } else if isIdent("subscript") && isPunctAt(1, "(") {
+                // `subscript(i: Int) -> T { ... }`: a computed property with
+                // parameters, named "subscript".
+                _ = bump()
+                if isStatic {
+                    throw ParseError(message: "static subscripts are not supported yet")
+                }
+                var params: [FuncParam] = []
+                for p in try funcParams() {
+                    if p.isInout || p.defaultValue != nil {
+                        throw ParseError(message: "this subscript parameter is not supported yet")
+                    }
+                    // No argument label unless one is written.
+                    let label = p.label == p.name ? nil : p.label
+                    params.append(
+                        FuncParam(
+                            label: label, name: p.name, type: p.type, defaultValue: nil, isInout: false,
+                            convention: p.convention))
+                }
+                try expect("->")
+                let ty = try typeRef()
+                if !isPunct("{") {
+                    throw ParseError(message: "expected '{' to start subscript body")
+                }
+                try computed(&body, "subscript", ty, false, params)
+                try endOfStmt()
             } else if isPunct("func") {
                 var f = try funcDecl()
                 if isStatic {
@@ -1772,7 +1821,9 @@ struct Parser {
     }
 
     // `var name: T { get-body }` or `{ get { } set { } }`.
-    mutating func computed(_ body: inout TypeBody, _ name: String, _ ty: TypeRef, _ isStatic: Bool) throws {
+    mutating func computed(
+        _ body: inout TypeBody, _ name: String, _ ty: TypeRef, _ isStatic: Bool, _ index: [FuncParam] = []
+    ) throws {
         let accessor = identAt(1) == "get" || identAt(1) == "set"
         if accessor && (isPunctAt(2, "{") || isPunctAt(2, "(")) {
             _ = bump()
@@ -1798,19 +1849,19 @@ struct Parser {
             guard let g = getter else {
                 throw ParseError(message: "computed property must have a getter")
             }
-            body.methods.append(accessorDecl(name, ty, [], g, isStatic ? "staticGetter" : "getter"))
+            body.methods.append(accessorDecl(name, ty, index, g, isStatic ? "staticGetter" : "getter"))
             if let s = setter {
                 if isStatic {
                     throw ParseError(message: "static computed properties with a setter are not supported yet")
                 }
                 let param = FuncParam(
                     label: nil, name: setterName, type: ty, defaultValue: nil, isInout: false, convention: "")
-                var f = accessorDecl(name, nil, [param], s, "setter")
+                var f = accessorDecl(name, nil, index + [param], s, "setter")
                 f.isMutating = true
                 body.methods.append(f)
             }
         } else {
-            body.methods.append(accessorDecl(name, ty, [], try block(), isStatic ? "staticGetter" : "getter"))
+            body.methods.append(accessorDecl(name, ty, index, try block(), isStatic ? "staticGetter" : "getter"))
         }
     }
 

@@ -806,7 +806,7 @@ impl Parser {
                         if !mutable {
                             return Err(Diagnostic::error(start, "'let' declarations cannot be computed properties"));
                         }
-                        self.computed(&mut body, fname, fspan, ty, is_static)?;
+                        self.computed(&mut body, fname, fspan, ty, is_static, Vec::new())?;
                         self.end_of_stmt()?;
                         continue;
                     }
@@ -836,6 +836,32 @@ impl Parser {
                     } else {
                         body.fields.push(FieldDecl { mutable, ownership, name: fname, ty, default, span });
                     }
+                    self.end_of_stmt()?;
+                }
+                // `subscript(i: Int) -> T { ... }`: a computed property with
+                // parameters, named "subscript".
+                Tok::Ident(n) if n == "subscript" && *self.peek_at(1) == Tok::LParen => {
+                    let span = self.bump().span;
+                    if is_static {
+                        return Err(Diagnostic::error(span, "static subscripts are not supported yet"));
+                    }
+                    let mut params = self.params()?;
+                    // Subscript parameters have no argument label unless
+                    // one is written: `subscript(row r: Int)`.
+                    for p in &mut params {
+                        if p.label.as_deref() == Some(p.name.as_str()) {
+                            p.label = None;
+                        }
+                        if p.inout || p.default.is_some() {
+                            return Err(Diagnostic::error(p.span, "this subscript parameter is not supported yet"));
+                        }
+                    }
+                    self.expect(&Tok::Arrow, "after subscript parameters")?;
+                    let ty = self.type_ref()?;
+                    if *self.peek() != Tok::LBrace {
+                        return Err(Diagnostic::error(self.span(), "expected '{' to start subscript body"));
+                    }
+                    self.computed(&mut body, "subscript".into(), span, ty, false, params)?;
                     self.end_of_stmt()?;
                 }
                 Tok::Func => {
@@ -918,6 +944,7 @@ impl Parser {
         name_span: Span,
         ty: TypeRef,
         is_static: bool,
+        index: Vec<Param>,
     ) -> Result<()> {
         let start = self.span();
         let is_accessor = |t: &Tok| matches!(t, Tok::Ident(n) if n == "get" || n == "set");
@@ -955,7 +982,7 @@ impl Parser {
                 &name,
                 name_span,
                 Some(ty.clone()),
-                vec![],
+                index.clone(),
                 g,
                 FuncKind::Getter,
                 is_static,
@@ -977,20 +1004,13 @@ impl Parser {
                     inout: false,
                     convention: ParamConvention::Default,
                 };
-                body.methods.push(self.accessor(
-                    &name,
-                    name_span,
-                    None,
-                    vec![param],
-                    b,
-                    FuncKind::Setter,
-                    is_static,
-                    start,
-                ));
+                let mut params = index;
+                params.push(param);
+                body.methods.push(self.accessor(&name, name_span, None, params, b, FuncKind::Setter, is_static, start));
             }
         } else {
             let g = self.func_body_block()?;
-            body.methods.push(self.accessor(&name, name_span, Some(ty), vec![], g, FuncKind::Getter, is_static, start));
+            body.methods.push(self.accessor(&name, name_span, Some(ty), index, g, FuncKind::Getter, is_static, start));
         }
         Ok(())
     }
@@ -2392,8 +2412,29 @@ impl Parser {
                     continue;
                 }
                 Tok::LBracket if !self.tok().newline_before => {
-                    self.bump();
-                    let index = self.subscript_index()?;
+                    let open = self.bump().span;
+                    // `a[i]`, or `g[x, y]` / `m[row: 1]` (a user subscript's
+                    // arguments, as a tuple).
+                    let mut label = None;
+                    if let (Tok::Ident(l), Tok::Colon) = (self.peek().clone(), self.peek_at(1)) {
+                        self.bump();
+                        self.bump();
+                        label = Some(l);
+                    }
+                    let mut index = self.subscript_index()?;
+                    if label.is_some() || (*self.peek() == Tok::Comma && *self.peek_at(1) != Tok::Default) {
+                        let mut elems = vec![(label, index)];
+                        while self.eat(&Tok::Comma) {
+                            let mut l = None;
+                            if let (Tok::Ident(n), Tok::Colon) = (self.peek().clone(), self.peek_at(1)) {
+                                self.bump();
+                                self.bump();
+                                l = Some(n);
+                            }
+                            elems.push((l, self.expr()?));
+                        }
+                        index = Expr::new(ExprKind::Tuple(elems), open.to(self.prev_span()));
+                    }
                     if self.eat(&Tok::Comma) {
                         match self.bump() {
                             Token { tok: Tok::Default, .. } => {}

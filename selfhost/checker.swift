@@ -3700,8 +3700,17 @@ struct Checker {
                 // A setter changes `self` in a struct or enum, not in a class.
                 sig.isMutating = m.kind == "setter" && !info.isClass
                 let existing = m.kind == "getter" ? info.getters : info.setters
-                for s in existing where s.name == m.name {
-                    throw CheckError(message: "invalid redeclaration of '\(sig.name)(\(labelsText(sig.labels)))'")
+                for s in existing where s.name == m.name && s.labels == sig.labels {
+                    // Subscripts can be overloaded by parameter type.
+                    if m.name != "subscript" || sameTypes(s.params, sig.params) {
+                        throw CheckError(message: "invalid redeclaration of '\(sig.name)(\(labelsText(sig.labels)))'")
+                    }
+                    if info.isClass {
+                        throw CheckError(
+                            message:
+                            "overloading '\(sig.name)(\(labelsText(sig.labels)))' by parameter type is not supported in classes yet"
+                        )
+                    }
                 }
                 if m.kind == "getter" {
                     if fieldNamed(info, m.name) != nil {
@@ -3776,6 +3785,45 @@ struct Checker {
             return g
         }
         return nil
+    }
+
+    func hasSubscript(_ s: String) -> Bool {
+        for g in structs[s]!.getters where g.name == "subscript" {
+            return true
+        }
+        return false
+    }
+
+    // The arguments of a user subscript `x[i]`, `g[a, b]` or `m[row: r]`.
+    func subscriptArgs(_ index: Expr) -> [Arg] {
+        if case .tuple(let labels, let elems) = index {
+            var args: [Arg] = []
+            for k in 0..<elems.count {
+                args.append(Arg(label: labels[k], value: elems[k]))
+            }
+            return args
+        }
+        return [Arg(label: "", value: index)]
+    }
+
+    // `x[i]` of a type with a subscript: a call of the subscript's getter.
+    mutating func userSubscript(_ n: String, _ index: Expr) throws -> Sig {
+        let args = subscriptArgs(index)
+        var labels: [String] = []
+        for a in args {
+            labels.append(a.label)
+        }
+        let getters = structs[n]!.getters
+        for first in getters where first.name == "subscript" && first.labels == labels {
+            let sig = try overload(getters, first, args)
+            try checkArgs(args, sig)
+            return sig
+        }
+        var shown = ""
+        for l in labels {
+            shown += (l.isEmpty ? "_" : l) + ":"
+        }
+        throw CheckError(message: "no subscript of '\(n)' accepts the argument labels '(\(shown))'")
     }
 
     func hasSetter(_ s: String, _ name: String) -> Bool {
@@ -4897,7 +4945,11 @@ struct Checker {
                 }
             }
         case .subscriptExpr(let base, _), .subscriptDefault(let base, _, _):
-            if case .pointer(_, let m) = try expr(base, nil) {
+            let bt = try expr(base, nil)
+            if case .named(let s) = bt, hasSubscript(s) {
+                throw CheckError(message: "changing part of a subscript's value is not supported yet")
+            }
+            if case .pointer(_, let m) = bt {
                 if !m {
                     throw CheckError(message: "cannot \(verb) through subscript: subscript is get-only")
                 }
@@ -4932,6 +4984,33 @@ struct Checker {
     mutating func setterTarget(_ target: Expr) throws -> Bool {
         var base = Expr.selfRef
         var field = ""
+        if case .subscriptExpr(let b, let index) = target, case .named(let s) = try expr(b, nil), hasSubscript(s) {
+            // A subscript's setter takes its index arguments first.
+            var labels: [String] = []
+            for a in subscriptArgs(index) {
+                labels.append(a.label)
+            }
+            labels.append("")
+            var found = false
+            for g in structs[s]!.setters where g.name == "subscript" && g.labels == labels {
+                found = true
+            }
+            if !found {
+                throw CheckError(message: "cannot assign through subscript: subscript is get-only")
+            }
+            if structs[s]!.isClass {
+                return true
+            }
+            do {
+                try checkAssignable(b, "assign to")
+            } catch let err as CheckError {
+                if case .selfRef = b {
+                    throw CheckError(message: "cannot assign to property: 'self' is immutable")
+                }
+                throw err
+            }
+            return true
+        }
         switch target {
         case .member(let b, let f):
             base = b
@@ -5385,6 +5464,9 @@ struct Checker {
             if case .pointer(let pt, _) = bt {
                 try convert(try expr(index, .int), .int)
                 return pt
+            }
+            if case .named(let n) = bt, hasSubscript(n) {
+                return try userSubscript(n, index).ret
             }
             if case .dict(let k, let v) = bt {
                 try convert(try expr(index, k), k)
