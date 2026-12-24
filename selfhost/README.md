@@ -120,7 +120,9 @@ too: method and property requirements, refinement and its cycles,
 protocol extensions copied into conforming types, extensions of user
 types, and `Equatable` (synthesized `==`) and `CustomStringConvertible`
 conformances. Computed properties (getters, setters, overrides, protocol
-requirements) and enums with `Int` or `String` raw values come too. It follows `src/sema.rs` pass by pass:
+requirements) and enums with `Int` or `String` raw values come too,
+and so do generic structs, enums and classes, checked once per
+instance, and local functions. It follows `src/sema.rs` pass by pass:
 function signatures, then top-level statements, then function bodies. It
 gives the same verdict: "ok", or the first error with the same message.
 On anything else it gives up and reports what it lacks ("skip: ..."), and
@@ -128,9 +130,9 @@ On anything else it gives up and reports what it lacks ("skip: ..."), and
 file.
 
 `tests/selfhost.rs` (`ported_checker_agrees`) requires the compiler's
-verdict on every corpus file the port covers. That is 133 files today,
-105 of them error tests. Most of the rest use generic types,
-closures or library types, which
+verdict on every corpus file the port covers. That is 179 files today,
+142 of them error tests. Most of the rest use noncopyable types,
+operator functions or library types, which
 come next. Diagnostics carry no positions yet, because the ported parser
 does not record source spans.
 

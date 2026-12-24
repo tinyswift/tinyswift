@@ -517,16 +517,17 @@ Status: ✅ done · 🚧 in progress · ⏳ planned
   type checker, ported for the scalar core (scalars, optionals, arrays,
   functions and control flow), structs, enums with `switch`, and classes
   with single inheritance, agrees with `src/sema.rs` on every file it
-  covers (171 of them), now including protocols (requirements,
+  covers (179 of them), now including protocols (requirements,
   refinement, protocol extensions), extensions, `Equatable`
   conformances, computed properties, raw-value enums, static
   members, `any P` existentials, generic functions, labeled
   statements, `defer`, tuples, dictionaries, `inout` parameters and
   error handling (`throws`, typed `throws(E)`, `try`/`try?`/`try!`,
   `do`/`catch`), closures, function types, functions used as values and array
-  methods (`map`, `filter`, `reduce`, `sorted(by:)` and the rest).
-  Next it grows
-  to generic types, local functions and noncopyable types. The port has
+  methods (`map`, `filter`, `reduce`, `sorted(by:)` and the rest) and
+  generic structs and enums (instantiated per type argument, with
+  inferred arguments in `Box(value: 3)`), generic classes and local
+  functions. Next it grows to noncopyable types. The port has
   found ten language gaps so far, and all are closed: declaring
   `let x: T` or `var x: T` without a value and assigning it later
   (checked by a definite-initialization pass, `src/sema/definite.rs`;

@@ -823,6 +823,16 @@ struct PendingBody {
     let decl: FuncDecl
     let sig: Sig
     let types: [String: Ty]
+    var owner: String? = nil
+}
+
+// A generic type's instance whose field defaults and method bodies are
+// still to check.
+struct InstanceWork {
+    let name: String
+    let fields: [Field]
+    let methods: [FuncDecl]
+    let types: [String: Ty]
 }
 
 struct Checker {
@@ -836,7 +846,17 @@ struct Checker {
     // to check.
     var instances: [String] = []
     var pending: [PendingBody] = []
+    // Generic struct and enum declarations, by name, and the instances
+    // still to finish.
+    var genericStructs: [String: TypeDecl] = [:]
+    var genericEnums: [String: EnumDecl] = [:]
+    var instanceWork: [InstanceWork] = []
     var genericsOK = false
+    // Local function signatures, by unique name, and the scopes a local
+    // function's body cannot see.
+    var localSigs: [String: Sig] = [:]
+    var hidden: [[[String: VarInfo]]] = []
+    var keepScopes = false
     // Numbers hidden temporaries.
     var counter = 0
     var structs: [String: StructInfo] = [:]
@@ -873,7 +893,7 @@ struct Checker {
 
     // ---- types -----------------------------------------------------------
 
-    func resolve(_ t: TypeRef) throws -> Ty {
+    mutating func resolve(_ t: TypeRef) throws -> Ty {
         switch t {
         case .name(let n):
             if let t = typeParams[n] {
@@ -901,6 +921,9 @@ struct Checker {
                     // A bare protocol name is the existential `any P`.
                     return try existentialType([n])
                 }
+                if genericStructs[n] != nil || genericEnums[n] != nil {
+                    throw CheckError(message: "reference to generic type '\(n)' requires arguments in <...>")
+                }
                 throw Unsupported(what: "type \(n)")
             }
         case .optional(let inner):
@@ -925,6 +948,12 @@ struct Checker {
                 ts.append(t)
             }
             return .tuple(labels, ts)
+        case .generic(let n, let args):
+            var types: [Ty] = []
+            for a in args {
+                types.append(try resolveValue(a))
+            }
+            return try genericType(n, types)
         case .function(let ps, let r):
             var pts: [Ty] = []
             for p in ps {
@@ -1052,7 +1081,7 @@ struct Checker {
     }
 
     // A type that values can have (not `Void`).
-    func resolveValue(_ t: TypeRef) throws -> Ty {
+    mutating func resolveValue(_ t: TypeRef) throws -> Ty {
         let r = try resolve(t)
         if case .void = r {
             throw CheckError(message: "values of type 'Void' are not supported here")
@@ -1681,7 +1710,42 @@ struct Checker {
                 throw Unsupported(what: "this declaration")
             }
         }
-        let file = File(items: try resolveExtensions(source.items), imports: [], tests: [])
+        var kept: [Item] = []
+        for item in try resolveExtensions(source.items) {
+            switch item {
+            case .typeDecl(let d) where !d.generics.isEmpty:
+                if (d.kind != "struct" && d.kind != "class") || d.noncopyable || !d.body.cases.isEmpty
+                    || d.name.contains(".")
+                {
+                    throw Unsupported(what: "this type")
+                }
+                if genericStructs[d.name] != nil {
+                    throw CheckError(message: "invalid redeclaration of '\(d.name)'")
+                }
+                genericStructs[d.name] = d
+            case .enumDecl(let d) where !d.generics.isEmpty:
+                if !d.body.fields.isEmpty || d.name.contains(".") || d.rawType != nil {
+                    throw Unsupported(what: "this type")
+                }
+                if genericEnums[d.name] != nil || genericStructs[d.name] != nil {
+                    throw CheckError(message: "invalid redeclaration of '\(d.name)'")
+                }
+                genericEnums[d.name] = d
+            default:
+                kept.append(item)
+            }
+        }
+        for (_, d) in genericStructs {
+            for g in d.generics where !g.assocReqs.isEmpty {
+                throw Unsupported(what: "associated types")
+            }
+        }
+        for (_, d) in genericEnums {
+            for g in d.generics where !g.assocReqs.isEmpty {
+                throw Unsupported(what: "associated types")
+            }
+        }
+        let file = File(items: kept, imports: [], tests: [])
         let reserved = [
             "Int", "Double", "Bool", "String", "Character", "Void", "Array", "Optional", "Dictionary", "Task",
             "Duration", "ContinuousClock", "Unicode", "Date", "Error",
@@ -1695,7 +1759,7 @@ struct Checker {
                 {
                     throw Unsupported(what: "this type")
                 }
-                if structs[d.name] != nil {
+                if structs[d.name] != nil || genericStructs[d.name] != nil || genericEnums[d.name] != nil {
                     throw CheckError(message: "invalid redeclaration of '\(d.name)'")
                 }
                 var info = StructInfo()
@@ -1768,34 +1832,7 @@ struct Checker {
         for item in file.items {
             switch item {
             case .typeDecl(let d):
-                var info = structs[d.name]!
-                for f in d.body.fields {
-                    if fieldNamed(info, f.name) != nil {
-                        throw CheckError(message: "invalid redeclaration of '\(f.name)'")
-                    }
-                    if f.name.hasPrefix("$") {
-                        throw Unsupported(what: "this field")
-                    }
-                    var ty: Ty? = nil
-                    if let r = f.type {
-                        ty = try resolve(r)
-                    }
-                    if !f.ownership.isEmpty {
-                        guard let t = ty else {
-                            throw Unsupported(what: "this field")
-                        }
-                        try ownership(f.ownership, t)
-                    }
-                    // `var x: T?` starts out `nil`.
-                    var hasDefault = f.defaultValue != nil
-                    if f.mutable && !hasDefault, let t = ty, optionalInner(t) != nil {
-                        hasDefault = true
-                    }
-                    var fi = FieldInfo(name: f.name, ty: ty, mutable: f.mutable, hasDefault: hasDefault)
-                    fi.weak = f.ownership == "weak"
-                    info.fields.append(fi)
-                }
-                structs[d.name] = info
+                try declareFields(d.name, d.body.fields)
             default:
                 break
             }
@@ -1824,66 +1861,7 @@ struct Checker {
         for item in file.items {
             switch item {
             case .enumDecl(let d):
-                var info = structs[d.name]!
-                if let r = d.rawType {
-                    let rt = try resolve(r)
-                    switch rt {
-                    case .int, .string:
-                        info.rawType = rt
-                    default:
-                        throw CheckError(
-                            message: "'\(display(rt))' is not supported as a raw type; use 'Int' or 'String'")
-                    }
-                }
-                var nextInt = 0
-                var raws: [String] = []
-                for c in d.body.cases {
-                    if caseNamed(info, c.name) != nil {
-                        throw CheckError(message: "invalid redeclaration of '\(c.name)'")
-                    }
-                    var payload: [Ty] = []
-                    for p in c.payload {
-                        payload.append(try resolve(p))
-                    }
-                    if info.rawType != nil && !payload.isEmpty {
-                        throw CheckError(message: "enum with raw type cannot have cases with arguments")
-                    }
-                    if info.rawType == nil && c.raw != nil {
-                        throw CheckError(
-                            message: "enum case cannot have a raw value if the enum does not have a raw type")
-                    }
-                    if let rt = info.rawType {
-                        // The raw value, as text: `i3` or `sname`.
-                        var raw = ""
-                        let literal = CheckError(message: "raw value for enum case must be a literal")
-                        if isInteger(rt) {
-                            if let e = c.raw {
-                                guard case .int(let v) = e else {
-                                    throw literal
-                                }
-                                nextInt = v
-                            }
-                            raw = "i\(nextInt)"
-                            nextInt += 1
-                        } else if let e = c.raw {
-                            guard case .str(let pieces) = e, pieces.count == 1, case .lit(let text) = pieces[0] else {
-                                throw literal
-                            }
-                            raw = "s" + text
-                        } else {
-                            raw = "s" + c.name
-                        }
-                        if raws.contains(raw) {
-                            throw CheckError(message: "raw value for enum case is not unique")
-                        }
-                        raws.append(raw)
-                    }
-                    info.cases.append(CaseInfo(name: c.name, labels: c.labels, payload: payload, indirect: c.indirect))
-                }
-                if info.cases.isEmpty && info.rawType != nil {
-                    throw CheckError(message: "an enum with no cases cannot declare a raw type")
-                }
-                structs[d.name] = info
+                try declareCases(d.name, d)
             default:
                 break
             }
@@ -1964,30 +1942,7 @@ struct Checker {
         for item in file.items {
             switch item {
             case .typeDecl(let d):
-                for f in d.body.fields {
-                    guard let value = f.defaultValue else {
-                        continue
-                    }
-                    var info = structs[d.name]!
-                    var k = 0
-                    while info.fields[k].name != f.name {
-                        k += 1
-                    }
-                    let want = info.fields[k].ty
-                    var t = try expr(value, want)
-                    if let w = want {
-                        try convert(t, w)
-                        t = w
-                    }
-                    switch t {
-                    case .void:
-                        throw CheckError(message: "invalid default value for a stored property")
-                    default:
-                        break
-                    }
-                    info.fields[k].ty = t
-                    structs[d.name] = info
-                }
+                try fieldDefaults(d.name, d.body.fields)
             default:
                 break
             }
@@ -2046,10 +2001,12 @@ struct Checker {
             }
         }
         // Pass 4: bodies of generic instances, which may instantiate more.
+        try finishInstances()
         while let p = pending.popLast() {
             typeParams = p.types
-            try funcBody(p.decl, p.sig, nil)
+            try funcBody(p.decl, p.sig, p.owner)
             typeParams = [:]
+            try finishInstances()
         }
         // A struct may not contain itself, except through an array.
         var state: [String: Int] = [:]
@@ -2062,6 +2019,349 @@ struct Checker {
 
     // Pass 1c for one type: the signatures of its methods, initializers
     // and computed properties.
+    // Records the stored properties of struct or class `name`.
+    mutating func declareFields(_ name: String, _ fields: [Field]) throws {
+        var info = structs[name]!
+        for f in fields {
+            if fieldNamed(info, f.name) != nil {
+                throw CheckError(message: "invalid redeclaration of '\(f.name)'")
+            }
+            if f.name.hasPrefix("$") {
+                throw Unsupported(what: "this field")
+            }
+            var ty: Ty? = nil
+            if let r = f.type {
+                ty = try resolve(r)
+            }
+            if !f.ownership.isEmpty {
+                guard let t = ty else {
+                    throw Unsupported(what: "this field")
+                }
+                try ownership(f.ownership, t)
+            }
+            // `var x: T?` starts out `nil`.
+            var hasDefault = f.defaultValue != nil
+            if f.mutable && !hasDefault, let t = ty, optionalInner(t) != nil {
+                hasDefault = true
+            }
+            var fi = FieldInfo(name: f.name, ty: ty, mutable: f.mutable, hasDefault: hasDefault)
+            fi.weak = f.ownership == "weak"
+            info.fields.append(fi)
+        }
+        structs[name] = info
+    }
+
+    // Records the cases (and raw type) of enum `name`.
+    mutating func declareCases(_ name: String, _ d: EnumDecl) throws {
+        var info = structs[name]!
+        if let r = d.rawType {
+            let rt = try resolve(r)
+            switch rt {
+            case .int, .string:
+                info.rawType = rt
+            default:
+                throw CheckError(
+                    message: "'\(display(rt))' is not supported as a raw type; use 'Int' or 'String'")
+            }
+        }
+        var nextInt = 0
+        var raws: [String] = []
+        for c in d.body.cases {
+            if caseNamed(info, c.name) != nil {
+                throw CheckError(message: "invalid redeclaration of '\(c.name)'")
+            }
+            var payload: [Ty] = []
+            for p in c.payload {
+                payload.append(try resolve(p))
+            }
+            if info.rawType != nil && !payload.isEmpty {
+                throw CheckError(message: "enum with raw type cannot have cases with arguments")
+            }
+            if info.rawType == nil && c.raw != nil {
+                throw CheckError(
+                    message: "enum case cannot have a raw value if the enum does not have a raw type")
+            }
+            if let rt = info.rawType {
+                // The raw value, as text: `i3` or `sname`.
+                var raw = ""
+                let literal = CheckError(message: "raw value for enum case must be a literal")
+                if isInteger(rt) {
+                    if let e = c.raw {
+                        guard case .int(let v) = e else {
+                            throw literal
+                        }
+                        nextInt = v
+                    }
+                    raw = "i\(nextInt)"
+                    nextInt += 1
+                } else if let e = c.raw {
+                    guard case .str(let pieces) = e, pieces.count == 1, case .lit(let text) = pieces[0] else {
+                        throw literal
+                    }
+                    raw = "s" + text
+                } else {
+                    raw = "s" + c.name
+                }
+                if raws.contains(raw) {
+                    throw CheckError(message: "raw value for enum case is not unique")
+                }
+                raws.append(raw)
+            }
+            info.cases.append(CaseInfo(name: c.name, labels: c.labels, payload: payload, indirect: c.indirect))
+        }
+        if info.cases.isEmpty && info.rawType != nil {
+            throw CheckError(message: "an enum with no cases cannot declare a raw type")
+        }
+        structs[name] = info
+    }
+
+    // Checks the default values of `name`'s stored properties.
+    mutating func fieldDefaults(_ name: String, _ fields: [Field]) throws {
+        for f in fields {
+            guard let value = f.defaultValue else {
+                continue
+            }
+            var info = structs[name]!
+            var k = 0
+            while info.fields[k].name != f.name {
+                k += 1
+            }
+            let want = info.fields[k].ty
+            var t = try expr(value, want)
+            if let w = want {
+                try convert(t, w)
+                t = w
+            }
+            switch t {
+            case .void:
+                throw CheckError(message: "invalid default value for a stored property")
+            default:
+                break
+            }
+            info.fields[k].ty = t
+            structs[name] = info
+        }
+    }
+
+    // The instance of generic type `name` for `types`, created on first use.
+    mutating func genericType(_ name: String, _ types: [Ty]) throws -> Ty {
+        switch (name, types.count) {
+        case ("Array", 1):
+            return .array(types[0])
+        case ("Optional", 1):
+            return .optional(types[0])
+        case ("Dictionary", 2):
+            return .dict(types[0], types[1])
+        case ("UnsafeMutablePointer", _), ("UnsafePointer", _), ("VolatileMappedRegister", _), ("Task", _):
+            throw Unsupported(what: "type \(name)")
+        default:
+            break
+        }
+        var generics: [GenericParam] = []
+        if let d = genericStructs[name] {
+            generics = d.generics
+        } else if let d = genericEnums[name] {
+            generics = d.generics
+        } else {
+            if structs[name] != nil || isBuiltinTypeName(name) {
+                throw CheckError(message: "cannot specialize non-generic type '\(name)'")
+            }
+            throw Unsupported(what: "type \(name)")
+        }
+        if generics.count != types.count {
+            let how = types.count > generics.count ? "many" : "few"
+            throw CheckError(
+                message: "generic type '\(name)' specialized with too \(how) type parameters (got \(types.count), but expected \(generics.count))"
+            )
+        }
+        for k in 0..<generics.count {
+            for c in generics[k].constraints where !conforms(types[k], c) {
+                throw CheckError(message: "type '\(display(types[k]))' does not conform to protocol '\(c)'")
+            }
+        }
+        var shown: [String] = []
+        for t in types {
+            shown.append(swiftTypeName(t))
+        }
+        let inst = "\(name)<\(shown.joined(separator: ", "))>"
+        if structs[inst] != nil {
+            return .named(inst)
+        }
+        var params: [String: Ty] = [:]
+        for k in 0..<generics.count {
+            params[generics[k].name] = types[k]
+        }
+        params[name] = .named(inst)
+        var info = StructInfo()
+        info.isEnum = genericEnums[name] != nil
+        info.isClass = genericStructs[name]?.kind == "class"
+        structs[inst] = info
+        conformances[inst] = conformances[name]
+        if synthesizedEq.contains(name) {
+            synthesizedEq.append(inst)
+        }
+        let saved = typeParams
+        typeParams = params
+        var fields: [Field] = []
+        var methods: [FuncDecl] = []
+        do {
+            if let d = genericStructs[name] {
+                if d.superclass != nil {
+                    throw CheckError(message: "generic classes cannot have a superclass yet")
+                }
+                if !d.body.statics.isEmpty {
+                    throw CheckError(message: "static stored properties not supported in generic types")
+                }
+                try declareFields(inst, d.body.fields)
+                fields = d.body.fields
+                methods = d.body.methods
+                var hasInit = false
+                for m in methods where m.kind == "init" {
+                    hasInit = true
+                }
+                if d.kind == "class" && !hasInit {
+                    for f in structs[inst]!.fields where !f.hasDefault && !f.weak {
+                        throw CheckError(message: "class '\(inst)' has no initializers")
+                    }
+                }
+            } else if let d = genericEnums[name] {
+                if !d.body.statics.isEmpty {
+                    throw CheckError(message: "static stored properties not supported in generic types")
+                }
+                try declareCases(inst, d)
+                methods = d.body.methods
+            }
+            try registerMethods(inst, methods)
+            if structs[inst]!.isClass && structs[inst]!.inits.isEmpty {
+                structs[inst]!.inits = [Sig(name: "init", labels: [], params: [], ret: .named(inst))]
+            }
+            try checkConformances(inst)
+        } catch {
+            typeParams = saved
+            throw error
+        }
+        typeParams = saved
+        instanceWork.append(InstanceWork(name: inst, fields: fields, methods: methods, types: params))
+        return .named(inst)
+    }
+
+    // Checks new instances' field defaults and queues their method bodies.
+    mutating func finishInstances() throws {
+        while !instanceWork.isEmpty {
+            let w = instanceWork.removeFirst()
+            let savedScopes = scopes
+            scopes = [scopes[0]]
+            let saved = (typeParams, selfType, staticCtx, ret)
+            typeParams = w.types
+            selfType = nil
+            staticCtx = nil
+            do {
+                try fieldDefaults(w.name, w.fields)
+            } catch {
+                (typeParams, selfType, staticCtx, ret) = saved
+                scopes = savedScopes
+                throw error
+            }
+            (typeParams, selfType, staticCtx, ret) = saved
+            scopes = savedScopes
+            let sigs = methodSigs(w.name, w.methods)
+            for k in 0..<w.methods.count {
+                pending.append(PendingBody(decl: w.methods[k], sig: sigs[k], types: w.types, owner: w.name))
+            }
+        }
+    }
+
+    // The instance a call `Name(args)` of generic struct `name` creates,
+    // with type arguments from the expected type or from the arguments.
+    mutating func inferGenericInit(_ name: String, _ args: [Arg], _ labels: [String], _ expected: Ty?) throws -> String {
+        if let e = expected {
+            let t = optionalInner(e) ?? e
+            if case .named(let n) = t, n.hasPrefix(name + "<") {
+                return n
+            }
+        }
+        guard let d = genericStructs[name] else {
+            throw CheckError(message: "generic parameter could not be inferred in '\(name)'")
+        }
+        var names: [String] = []
+        for g in d.generics {
+            names.append(g.name)
+        }
+        var paramTypes: [TypeRef?] = []
+        var found = false
+        for m in d.body.methods where !found && m.kind == "init" && methodLabels(m) == labels {
+            found = true
+            for p in m.params {
+                paramTypes.append(p.type)
+            }
+        }
+        if !found {
+            for l in labels {
+                var t: TypeRef? = nil
+                for f in d.body.fields where f.name == l {
+                    t = f.type
+                }
+                paramTypes.append(t)
+            }
+        }
+        var bound: [String: Ty] = [:]
+        for k in 0..<min(args.count, paramTypes.count) {
+            guard let pt = paramTypes[k] else {
+                continue
+            }
+            let t = try expr(args[k].value, nil)
+            try unify(pt, t, names, &bound)
+        }
+        var types: [Ty] = []
+        for g in d.generics {
+            guard let t = bound[g.name] else {
+                throw CheckError(message: "generic parameter '\(g.name)' could not be inferred")
+            }
+            types.append(t)
+        }
+        guard case .named(let inst) = try genericType(name, types) else {
+            throw Unsupported(what: "this type")
+        }
+        return inst
+    }
+
+    // The signatures of a type's methods, in declaration order.
+    func methodSigs(_ name: String, _ methods: [FuncDecl]) -> [Sig] {
+        let info = structs[name]!
+        var out: [Sig] = []
+        var inits = 0
+        var normal = 0
+        var getters = 0
+        var setters = 0
+        var staticMethods = 0
+        var staticGetters = 0
+        for m in methods {
+            switch m.kind {
+            case "static":
+                out.append(info.staticMethods[staticMethods])
+                staticMethods += 1
+            case "staticGetter":
+                out.append(info.staticGetters[staticGetters])
+                staticGetters += 1
+            case "deinit":
+                out.append(Sig(name: "deinit", labels: [], params: [], ret: .void))
+            case "init":
+                out.append(info.inits[inits])
+                inits += 1
+            case "getter":
+                out.append(info.getters[getters])
+                getters += 1
+            case "setter":
+                out.append(info.setters[setters])
+                setters += 1
+            default:
+                out.append(info.methods[normal])
+                normal += 1
+            }
+        }
+        return out
+    }
+
     mutating func registerMethods(_ name: String, _ methods: [FuncDecl]) throws {
         var info = structs[name]!
         for m in methods {
@@ -2375,7 +2675,12 @@ struct Checker {
             }
         }
         let saved = scopes
-        scopes = [scopes[0], [:]]
+        if keepScopes {
+            keepScopes = false
+            scopes.append([:])
+        } else {
+            scopes = [scopes[0], [:]]
+        }
         for k in 0..<f.params.count {
             try declare(f.params[k].name, sig.params[k], f.params[k].isInout)
             if f.params[k].isInout {
@@ -2680,9 +2985,72 @@ struct Checker {
             try thrownOK(t, false)
         case .doCatch(let body, let catches):
             try doCatch(body, catches)
+        case .localFunc(let f):
+            try localFunc(f)
         default:
             throw Unsupported(what: "this statement")
         }
+    }
+
+    // A nested function: it sees globals and other local functions, but
+    // not the enclosing function's variables.
+    mutating func localFunc(_ f: FuncDecl) throws {
+        if !f.generics.isEmpty {
+            throw CheckError(message: "generic local functions are not supported yet")
+        }
+        if let r = f.ret, case .opaque = r {
+            throw CheckError(message: "opaque result types on local functions are not supported yet")
+        }
+        let sig = try signature(f, nil)
+        let key = "func \(sig.name)(\(labelsText(sig.labels)))"
+        if scopes[scopes.count - 1][key] != nil {
+            throw CheckError(message: "invalid redeclaration of '\(sig.name)(\(labelsText(sig.labels)))'")
+        }
+        counter += 1
+        let unique = "\(sig.name)_\(counter)"
+        localSigs[unique] = sig
+        scopes[scopes.count - 1][key] = VarInfo(ty: .void, mutable: false, label: unique)
+        var visible: [String: VarInfo] = [:]
+        for k in 1..<scopes.count {
+            for (n, v) in scopes[k] where n.hasPrefix("func ") {
+                visible[n] = v
+            }
+        }
+        let outer = Array(scopes[1...])
+        let saved = (selfType, staticCtx, inInit, ret, selfMutating)
+        let savedInit = (assigned, assignedSelf)
+        let savedBases = closureBases
+        scopes = [scopes[0], visible]
+        hidden.append(outer)
+        closureBases = []
+        keepScopes = true
+        var failure: Error? = nil
+        do {
+            try funcBody(f, sig, nil)
+        } catch {
+            failure = error
+        }
+        keepScopes = false
+        closureBases = savedBases
+        (selfType, staticCtx, inInit, ret, selfMutating) = saved
+        (assigned, assignedSelf) = savedInit
+        scopes = [scopes[0]] + hidden.removeLast()
+        if let e = failure {
+            throw e
+        }
+    }
+
+    // The local function `name` with `labels`, innermost first.
+    func localFuncSig(_ name: String, _ labels: [String]) -> Sig? {
+        let key = "func \(name)(\(labelsText(labels)))"
+        var i = scopes.count - 1
+        while i >= 1 {
+            if let v = scopes[i][key], let u = v.label {
+                return localSigs[u]
+            }
+            i -= 1
+        }
+        return nil
     }
 
     // ---- switch and patterns ---------------------------------------------
@@ -3378,6 +3746,11 @@ struct Checker {
             }
             for g in genericFuncs where g.name == n {
                 throw Unsupported(what: "functions as values")
+            }
+            for h in hidden {
+                for sc in h where sc[n] != nil {
+                    throw CheckError(message: "nested functions cannot capture local variable '\(n)' yet")
+                }
             }
             // Type names and the library's hidden helpers are not ported.
             if n.first?.isUppercase == true || n.hasPrefix("__") {
@@ -4429,6 +4802,12 @@ struct Checker {
                 return try staticCall(n, m, args, labels)
             }
             return try caseCall(n, structs[n]!, m, args, labels)
+        case .type(let tr):
+            let t = try resolve(tr)
+            guard case .named(let n) = t, let info = structs[n] else {
+                throw Unsupported(what: "this call")
+            }
+            return try initCall(n, info, args, labels)
         case .value(let f):
             let ft = try expr(f, nil)
             guard case .function = ft else {
@@ -4452,6 +4831,11 @@ struct Checker {
         case .none:
             break
         }
+        // A local function shadows everything else.
+        if let sig = localFuncSig(name, labels) {
+            try checkArgs(args, sig)
+            return sig.ret
+        }
         // An unqualified static method inside a static context.
         if let s = staticCtx {
             for sig in structs[s]!.staticMethods where sig.name == name && sig.labels == labels {
@@ -4474,6 +4858,10 @@ struct Checker {
         }
         if let info = structs[name] {
             return try initCall(name, info, args, labels)
+        }
+        if genericStructs[name] != nil || genericEnums[name] != nil {
+            let inst = try inferGenericInit(name, args, labels, expected)
+            return try initCall(inst, structs[inst]!, args, labels)
         }
         if name == "print" {
             for a in args {
@@ -5098,6 +5486,20 @@ func checkTryPositions(_ items: [Item]) throws {
 }
 
 let anyError = Ty.existential(["Error"])
+
+// How Swift names a type argument in a generic type's name.
+func swiftTypeName(_ t: Ty) -> String {
+    switch t {
+    case .array(let e):
+        return "Array<\(swiftTypeName(e))>"
+    case .optional(let i):
+        return "Optional<\(swiftTypeName(i))>"
+    case .dict(let k, let v):
+        return "Dictionary<\(swiftTypeName(k)), \(swiftTypeName(v))>"
+    default:
+        return display(t)
+    }
+}
 
 // The checker's verdict on a whole file: "ok", "error: <message>", or
 // "skip: <what>" when the file uses something not ported yet.
