@@ -307,8 +307,9 @@ Status: ✅ done · 🚧 in progress · ⏳ planned
   paths). The test suite checks that the interpreter leaves exactly as many
   objects alive at exit as the C backend. Not yet: inheritance, `weak` and
   `unowned`.
-* ✅ tinyIR arrays: copy-on-write buffers (count, capacity, elements in
-  8-byte slots; the empty array is null), literals, `append`,
+* ✅ tinyIR arrays: copy-on-write buffers (count, capacity, elements
+  packed at their natural width for narrow scalars such as `[Bool]` and
+  `[UInt8]`, else in 8-byte slots; the empty array is null), literals, `append`,
   `removeLast`/`popLast`/`removeAll`, subscripts as values and as storage
   (nested `a[i][j] = x`, `a[i].field += 1`, `&a[i]`), `for-in`, `==`,
   `count`/`isEmpty`/`first`/`last`, `[T](repeating:count:)` and printing.
@@ -546,9 +547,9 @@ Status: ✅ done · 🚧 in progress · ⏳ planned
   overflow intrinsics, struct returns, TBAA separating linear memory from
   globals), optimized and compiled by clang with a small C runtime. Every
   run test and the differential tests run on it. On the benchmarks it is up to
-  5× faster than Cranelift and matches or beats the C backend, except where tinyIR's
-  8-byte array elements cost cache space (`[Bool]` sieve): packing array
-  elements is next.
+  5× faster than Cranelift and matches or beats the C backend. Packing
+  narrow array elements made the `[Bool]` sieve 4× faster (2.4 s → 0.6 s,
+  equal to C).
 * 🚧 Standard library: files, JSON and time are done; networking (HTTP
   client/server) is next.
   * ✅ Standard input and arguments: `readLine()`, `CommandLine.arguments`
