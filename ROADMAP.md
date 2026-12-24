@@ -470,7 +470,11 @@ Status: ✅ done · 🚧 in progress · ⏳ planned
   errors (distinct stored properties may be accessed at once; array
   elements may not). Dynamic checks for class properties are still to come.
 * `Span`/`InlineArray`-style safe views over contiguous memory.
-* `unsafe` constructs behind an explicit opt-in, for FFI and drivers.
+* ✅ `unsafe` constructs behind an explicit opt-in, for FFI and drivers:
+  Swift 6.2's `unsafe` expressions are accepted everywhere, and with
+  `--strict-memory-safety` every expression that uses a pointer must be
+  marked `unsafe` (an error rather than Swift's warning). `@unsafe`/`@safe`
+  declarations and `for unsafe` loops are still to come.
 
 ### M7 — Concurrency and the ecosystem 🚧
 

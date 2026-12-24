@@ -604,7 +604,31 @@ struct Parser {
         }
     }
 
+    // Whether `unsafe` (Swift 6.2) is the contextual keyword here: it is
+    // followed, on the same line, by the start of an expression.
+    func unsafeKeyword() -> Bool {
+        if !isIdent("unsafe") || pos + 1 >= toks.count || toks[pos + 1].newlineBefore {
+            return false
+        }
+        switch peek(1) {
+        case .ident, .int, .float, .str:
+            return true
+        case .punct(let p):
+            if p == "self" || p == "true" || p == "false" || p == "nil" {
+                return true
+            }
+            return (p == "(" || p == "[" || p == "&") && toks[pos + 1].spaceBefore
+        default:
+            return false
+        }
+    }
+
     mutating func expr() throws -> Expr {
+        if unsafeKeyword() {
+            // `unsafe` covers everything to its right and changes nothing.
+            _ = bump()
+            return try expr()
+        }
         if isIdent("await") && !awaitIsName() {
             _ = bump()
             return .awaitExpr(try expr())
@@ -2476,6 +2500,10 @@ struct Parser {
 
     /// `try`/`await` in front of a range operand, as in `for x in try items()`.
     mutating func prefixed() throws -> Expr {
+        if unsafeKeyword() {
+            _ = bump()
+            return try prefixed()
+        }
         if isIdent("await") && !awaitIsName() {
             _ = bump()
             return .awaitExpr(try prefixed())

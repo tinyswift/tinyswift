@@ -1089,6 +1089,8 @@ pub struct Program {
     /// `@_expose(wasm, "name") func f(...)`: functions the Wasm module
     /// (and component) exports.
     pub exposes: Vec<Expose>,
+    /// The expressions marked `unsafe` (Swift 6.2's strict memory safety).
+    pub unsafe_spans: Vec<Span>,
 }
 
 /// A top-level function exported from Wasm under `name`.
