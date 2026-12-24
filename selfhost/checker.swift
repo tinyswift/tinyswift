@@ -5795,6 +5795,9 @@ struct Checker {
                     if !integer && ["pi", "infinity", "greatestFiniteMagnitude"].contains(field) {
                         return nt
                     }
+                    if n == "Double" && ["ulpOfOne", "leastNormalMagnitude", "leastNonzeroMagnitude"].contains(field) {
+                        return nt
+                    }
                     throw CheckError(message: "type '\(n)' has no member '\(field)'")
                 }
                 if n == "super" && !isVariable(n) {

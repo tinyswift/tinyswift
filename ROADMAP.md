@@ -289,6 +289,8 @@ Status: ✅ done · 🚧 in progress · ⏳ planned
 * ✅ Foundation's `String(format:)`: `%d %i %u %x %X %o %f %F %e %E %g %G %s
   %@ %c %%` with flags, width, precision and length modifiers, rounding
   like C (from each double's exact decimal expansion).
+* ✅ Hexadecimal float literals (`0x1.8p3`, `0x1p-52`); `Double.ulpOfOne`,
+  `leastNormalMagnitude`, `leastNonzeroMagnitude`.
 * ✅ `Sequence`/`IteratorProtocol`: `for x in seq` over user types through
   `makeIterator()` and `next()` (or a type that is its own iterator).
 * ✅ Tuple assignment (`(a, b) = (b, a + b)`).

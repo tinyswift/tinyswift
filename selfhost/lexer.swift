@@ -238,6 +238,13 @@ struct Lexer {
     }
 
     mutating func number(_ start: Int) throws -> Tok {
+        if peek(0) == "0" && peek(1) == "x", let end = hexFloatEnd() {
+            pos = end
+            if isAlpha(peek(0)) || isDigit(peek(0)) {
+                throw LexError(message: "invalid character in numeric literal", at: start)
+            }
+            return .float(text(start, pos))
+        }
         if peek(0) == "0" && (peek(1) == "x" || peek(1) == "o" || peek(1) == "b") {
             pos += 2
             while isAlpha(peek(0)) || isDigit(peek(0)) || peek(0) == "_" {
@@ -279,6 +286,38 @@ struct Lexer {
             throw LexError(message: "invalid character in numeric literal", at: start)
         }
         return isFloat ? .float(text(start, pos)) : .int(text(start, pos))
+    }
+
+    // Where a hexadecimal float (`0x1.8p3`, which needs the exponent)
+    // starting here ends, if this is one.
+    func hexFloatEnd() -> Int? {
+        var i = 2
+        while isHexDigit(peek(i)) || peek(i) == "_" {
+            i += 1
+        }
+        if i == 2 {
+            return nil
+        }
+        if peek(i) == "." && isHexDigit(peek(i + 1)) {
+            i += 1
+            while isHexDigit(peek(i)) || peek(i) == "_" {
+                i += 1
+            }
+        }
+        if peek(i) != "p" && peek(i) != "P" {
+            return nil
+        }
+        i += 1
+        if peek(i) == "+" || peek(i) == "-" {
+            i += 1
+        }
+        if !isDigit(peek(i)) {
+            return nil
+        }
+        while isDigit(peek(i)) || peek(i) == "_" {
+            i += 1
+        }
+        return pos + i
     }
 
     mutating func string(_ start: Int) throws -> Tok {
