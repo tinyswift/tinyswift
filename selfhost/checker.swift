@@ -564,6 +564,14 @@ func withDefaults(_ cands: [Sig], _ args: [Arg], _ labels: [String]) -> ([Arg], 
     return (args, labels)
 }
 
+// Whether a generic parameter is declared `~Copyable`.
+func hasNoncopyableGenerics(_ gs: [GenericParam]) -> Bool {
+    for g in gs where g.noncopyable {
+        return true
+    }
+    return false
+}
+
 // An unlabeled closure written after the call's parentheses.
 func isTrailingClosure(_ a: Arg) -> Bool {
     if a.label.isEmpty, case .closure(let c) = a.value {
@@ -1934,7 +1942,17 @@ struct Checker {
         var userTypes: [String] = []
         for item in kept {
             switch item {
+            case .function(let f):
+                if hasNoncopyableGenerics(f.generics) {
+                    throw Unsupported(what: "noncopyable generics")
+                }
             case .typeDecl(let d):
+                if hasNoncopyableGenerics(d.generics) {
+                    throw Unsupported(what: "noncopyable generics")
+                }
+                for m in d.body.methods where hasNoncopyableGenerics(m.generics) {
+                    throw Unsupported(what: "noncopyable generics")
+                }
                 userTypes.append(d.name)
             case .enumDecl(let d):
                 if d.noncopyable {
@@ -7547,6 +7565,10 @@ struct Checker {
         for p in g.generics {
             guard let t = bound[p.name] else {
                 throw CheckError(message: "generic parameter '\(p.name)' could not be inferred")
+            }
+            if !p.noncopyable && isNoncopyable(t) {
+                throw CheckError(
+                    message: "noncopyable type '\(display(t))' cannot be substituted for copyable generic parameter '\(p.name)' in '\(g.name)'")
             }
             var what = "global function"
             if owner != nil {

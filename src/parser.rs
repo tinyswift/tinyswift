@@ -431,6 +431,11 @@ impl Parser {
                     }
                     _ => None,
                 };
+                // `(borrowing T) -> R`: closure parameters are borrowed anyway.
+                if matches!(self.peek(), Tok::Ident(w) if w == "borrowing") && matches!(self.peek_at(1), Tok::Ident(_))
+                {
+                    self.bump();
+                }
                 elems.push((label, self.type_ref()?));
                 if !self.eat(&Tok::Comma) {
                     break;
@@ -1396,9 +1401,6 @@ impl Parser {
                     format!("noncopyable struct '{name}' cannot conform to '{p}' yet"),
                 ));
             }
-            if !generics.is_empty() {
-                return Err(Diagnostic::error(name_span, "generic noncopyable structs are not supported yet"));
-            }
             if !body.methods.iter().any(|m| m.kind == FuncKind::Init) {
                 body.methods.push(memberwise_init(&body.fields, name_span));
             }
@@ -1758,6 +1760,7 @@ impl Parser {
                     span: p.ty.span,
                     constraints: protos.clone(),
                     assoc_reqs: Vec::new(),
+                    noncopyable: false,
                 });
                 p.ty.kind = TypeRefKind::Name(name);
             }
@@ -1803,10 +1806,29 @@ impl Parser {
         loop {
             let (name, span) = self.ident("generic parameter name")?;
             let mut constraints = Vec::new();
+            let mut noncopyable = false;
             if self.eat(&Tok::Colon) {
-                constraints = self.protocol_list()?;
+                // `T: ~Copyable`, `T: P & ~Copyable`
+                loop {
+                    if *self.peek() == Tok::Tilde {
+                        let t = self.bump();
+                        let (p, pspan) = self.ident("protocol name")?;
+                        if p != "Copyable" {
+                            return Err(Diagnostic::error(
+                                t.span.to(pspan),
+                                format!("'~{p}' is not supported; only '~Copyable' is"),
+                            ));
+                        }
+                        noncopyable = true;
+                    } else {
+                        constraints.push(self.ident("protocol name")?);
+                    }
+                    if !(self.eat(&Tok::Amp) || self.eat(&Tok::Op(BinOp::BitAnd))) {
+                        break;
+                    }
+                }
             }
-            out.push(GenericParam { name, span, constraints, assoc_reqs: Vec::new() });
+            out.push(GenericParam { name, span, constraints, assoc_reqs: Vec::new(), noncopyable });
             if !self.eat(&Tok::Comma) {
                 break;
             }

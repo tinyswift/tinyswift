@@ -1981,6 +1981,7 @@ impl Checker {
         self.placeholders.clear();
         self.type_params = saved;
         let sig = r?;
+        noncopyable_generic_params(&f)?;
         let same = self.generic_funcs.get(&f.name).is_some_and(|v| v.iter().any(|g| param_labels(g) == sig.labels));
         if same {
             return Err(Diagnostic::error(f.name_span, format!("invalid redeclaration of '{}'", sig.display())));
@@ -2036,6 +2037,7 @@ impl Checker {
             self.placeholders.clear();
             self.type_params = saved;
             let sig = r?;
+            noncopyable_generic_params(&m)?;
             let key = (id, member_key(m.kind, &m.name), sig.labels.clone());
             if self.generic_methods.contains_key(&key) {
                 return Err(Diagnostic::error(m.name_span, format!("invalid redeclaration of '{}'", sig.display())));
@@ -2114,6 +2116,16 @@ impl Checker {
             let Some(&t) = bound.get(&g.name) else {
                 return Err(Diagnostic::error(span, format!("generic parameter '{}' could not be inferred", g.name)));
             };
+            if !g.noncopyable && self.is_noncopyable(t) {
+                return Err(Diagnostic::error(
+                    span,
+                    format!(
+                        "noncopyable type '{t}' cannot be substituted for copyable generic parameter '{}' in '{}'",
+                        g.name, decl.name
+                    ),
+                )
+                .with_note(format!("declare it as '{}: ~Copyable'", g.name)));
+            }
             for (c, _) in &g.constraints {
                 if !self.conforms_to(t, c) {
                     let what = match (owner, decl.kind) {
@@ -2206,9 +2218,9 @@ impl Checker {
             }
             return Err(Diagnostic::error(span, format!("cannot find type '{name}' in scope")));
         };
-        let (generics, decl_span, is_enum, is_class) = match &item {
-            Item::Struct(s) => (s.generics.clone(), s.name_span, false, s.is_class),
-            Item::Enum(e) => (e.generics.clone(), e.name_span, true, false),
+        let (generics, decl_span, is_enum, is_class, noncopyable) = match &item {
+            Item::Struct(s) => (s.generics.clone(), s.name_span, false, s.is_class || s.noncopyable, s.noncopyable),
+            Item::Enum(e) => (e.generics.clone(), e.name_span, true, false, e.noncopyable),
             _ => unreachable!(),
         };
         if generics.len() != types.len() {
@@ -2223,6 +2235,16 @@ impl Checker {
             ));
         }
         for (g, &t) in generics.iter().zip(&types) {
+            if !g.noncopyable && self.is_noncopyable(t) {
+                return Err(Diagnostic::error(
+                    span,
+                    format!(
+                        "noncopyable type '{t}' cannot be substituted for copyable generic parameter '{}' in '{name}'",
+                        g.name
+                    ),
+                )
+                .with_note(format!("declare it as '{}: ~Copyable'", g.name)));
+            }
             for (c, _) in &g.constraints {
                 if !self.conforms_to(t, c) {
                     return Err(Diagnostic::error(span, format!("type '{t}' does not conform to protocol '{c}'")));
@@ -2239,7 +2261,7 @@ impl Checker {
             name: inst_name.clone(),
             is_enum,
             is_class,
-            noncopyable: false,
+            noncopyable,
             is_actor: false,
             fields: Vec::new(),
             cases: Vec::new(),
@@ -7084,6 +7106,26 @@ fn fill_defaults(labels: &[Option<String>], defaults: &[Option<Expr>], args: &mu
         });
     }
     true
+}
+
+/// A parameter whose type is a `~Copyable` generic parameter must say
+/// whether it borrows or consumes the value.
+fn noncopyable_generic_params(f: &FuncDecl) -> Result<()> {
+    for p in &f.params {
+        let TypeRefKind::Name(n) = &p.ty.kind else { continue };
+        if f.generics.iter().any(|g| g.noncopyable && g.name == *n)
+            && !p.inout
+            && p.convention == ParamConvention::Default
+            && !matches!(f.kind, FuncKind::Init | FuncKind::Setter)
+        {
+            return Err(Diagnostic::error(
+                p.ty.span,
+                format!("parameter of noncopyable type '{n}' must specify ownership"),
+            )
+            .with_note("add 'borrowing' for an immutable reference, or 'consuming' to take ownership"));
+        }
+    }
+    Ok(())
 }
 
 /// An unlabeled closure written after the call's parentheses.
