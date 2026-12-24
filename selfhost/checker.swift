@@ -12,6 +12,10 @@ indirect enum Ty {
     case double
     case bool
     case string
+    // One extended grapheme cluster.
+    case character
+    // The other numeric types, by name: Int8 ... UInt64, UInt, Float.
+    case sized(String)
     case void
     case null
     case optional(Ty)
@@ -38,6 +42,10 @@ func display(_ t: Ty) -> String {
         return "Bool"
     case .string:
         return "String"
+    case .character:
+        return "Character"
+    case .sized(let n):
+        return n
     case .void:
         return "Void"
     case .null:
@@ -166,7 +174,7 @@ func arrayElem(_ t: Ty) -> Ty? {
 
 func isNumeric(_ t: Ty) -> Bool {
     switch t {
-    case .int, .double:
+    case .int, .double, .sized:
         return true
     default:
         return false
@@ -177,14 +185,58 @@ func isInteger(_ t: Ty) -> Bool {
     switch t {
     case .int:
         return true
+    case .sized(let n):
+        return n != "Float"
     default:
         return false
     }
 }
 
+func isFloat(_ t: Ty) -> Bool {
+    return same(t, .double) || same(t, .sized("Float"))
+}
+
+// The integer types' bit widths, and whether they are signed.
+func intInfo(_ t: Ty) -> (Int, Bool)? {
+    switch display(t) {
+    case "Int", "Int64":
+        return (64, true)
+    case "Int8":
+        return (8, true)
+    case "Int16":
+        return (16, true)
+    case "Int32":
+        return (32, true)
+    case "UInt", "UInt64":
+        return (64, false)
+    case "UInt8":
+        return (8, false)
+    case "UInt16":
+        return (16, false)
+    case "UInt32":
+        return (32, false)
+    default:
+        return nil
+    }
+}
+
+// The numeric type named `n`, if it is one.
+func numericByName(_ n: String) -> Ty? {
+    switch n {
+    case "Int":
+        return .int
+    case "Double":
+        return .double
+    case "Int8", "Int16", "Int32", "Int64", "UInt", "UInt8", "UInt16", "UInt32", "UInt64", "Float":
+        return .sized(n)
+    default:
+        return nil
+    }
+}
+
 func isEquatable(_ t: Ty) -> Bool {
     switch t {
-    case .int, .double, .bool, .string:
+    case .int, .double, .bool, .string, .character, .sized:
         return true
     case .optional(let inner):
         return isEquatable(inner)
@@ -384,6 +436,21 @@ func labelsText(_ labels: [String]) -> String {
         out += (l.isEmpty ? "_" : l) + ":"
     }
     return out
+}
+
+// The compiler's error for a library method called with the wrong labels.
+func expectArgs(_ name: String, _ labels: [String], _ want: [String]) throws {
+    if labels != want {
+        throw CheckError(message: "call does not match '\(name)(\(labelsText(want)))'")
+    }
+}
+
+// A contextual type without its optional wrapper.
+func plainOf(_ t: Ty?) -> Ty? {
+    if let x = t, let inner = optionalInner(x) {
+        return inner
+    }
+    return t
 }
 
 func mismatch(_ got: Ty, _ want: Ty) -> CheckError {
@@ -828,6 +895,13 @@ struct PendingBody {
 
 // A generic type's instance whose field defaults and method bodies are
 // still to check.
+// A static stored property or a field default value still to check.
+struct Job {
+    let owner: String
+    let staticDecl: StaticDecl?
+    let field: Field?
+}
+
 struct InstanceWork {
     let name: String
     let fields: [Field]
@@ -857,6 +931,13 @@ struct Checker {
     var localSigs: [String: Sig] = [:]
     var hidden: [[[String: VarInfo]]] = []
     var keepScopes = false
+    // Set just before checking an operand where an array slice may stand
+    // for a copy (`Array(xs[1...])`, `xs[..<n].count`).
+    var sliceOK = false
+    // Whether the program imports Foundation.
+    var foundation = false
+    // How many optional chains (`a?.b`) enclose the expression.
+    var optDepth = 0
     // Numbers hidden temporaries.
     var counter = 0
     var structs: [String: StructInfo] = [:]
@@ -908,6 +989,12 @@ struct Checker {
                 return .bool
             case "String":
                 return .string
+            case "Character":
+                return .character
+            case "Unicode.Scalar", "UnicodeScalar":
+                return .named("Unicode.Scalar")
+            case "Int8", "Int16", "Int32", "Int64", "UInt", "UInt8", "UInt16", "UInt32", "UInt64", "Float":
+                return .sized(n)
             case "Void":
                 return .void
             default:
@@ -1092,8 +1179,10 @@ struct Checker {
     // Types usable as dictionary keys.
     func isHashable(_ t: Ty) -> Bool {
         switch t {
-        case .int, .bool, .string:
+        case .int, .bool, .string, .character:
             return true
+        case .sized:
+            return isInteger(t)
         case .named(let n):
             return !structs[n]!.isClass && conformsTo(n, "Hashable")
         default:
@@ -1219,6 +1308,11 @@ struct Checker {
             }
         }
         if let v = scopes[0][name] {
+            return .variable(v)
+        }
+        // Globals declared outside `main.swift`.
+        if let g = structs[globalsEnum], var v = g.statics[name] {
+            v.label = nil
             return .variable(v)
         }
         return .none
@@ -1683,9 +1777,28 @@ struct Checker {
     }
 
     mutating func checkFile(_ source: File) throws {
-        if !source.imports.isEmpty || !source.tests.isEmpty {
-            throw Unsupported(what: "imports and tests")
+        for m in source.imports where m != "Foundation" {
+            throw Unsupported(what: "imports")
         }
+        if !source.tests.isEmpty {
+            throw Unsupported(what: "tests")
+        }
+        foundation = source.imports.contains("Foundation")
+        // The library's `CommandLine.arguments`.
+        var commandLine = StructInfo()
+        commandLine.isEnum = true
+        commandLine.staticGetters = [Sig(name: "arguments", labels: [], params: [], ret: .array(.string))]
+        structs["CommandLine"] = commandLine
+        // The library's `Unicode.Scalar`.
+        var scalar = StructInfo()
+        scalar.fields = [FieldInfo(name: "value", ty: .sized("UInt32"), mutable: false, hasDefault: false)]
+        scalar.inits = [Sig(name: "init", labels: ["_value"], params: [.sized("UInt32")], ret: .named("Unicode.Scalar"))]
+        scalar.getters = [
+            Sig(name: "description", labels: [], params: [], ret: .string),
+            Sig(name: "isASCII", labels: [], params: [], ret: .bool),
+        ]
+        structs["Unicode.Scalar"] = scalar
+        conformances["Unicode.Scalar"] = ["Hashable", "Comparable", "CustomStringConvertible", "Equatable"]
         for item in source.items {
             switch item {
             case .function(let f):
@@ -1899,6 +2012,10 @@ struct Checker {
         }
         try inherit(file)
         // Pass 1c': static stored properties, in declaration order.
+        // Static stored properties and field default values may each need
+        // the other's types, so a value that fails to check is tried again
+        // once others have been checked.
+        var jobs: [Job] = []
         for item in file.items {
             var name = ""
             var statics: [StaticDecl] = []
@@ -1912,40 +2029,43 @@ struct Checker {
             default:
                 continue
             }
-            for st in statics {
-                if structs[name]!.statics[st.name] != nil {
-                    throw CheckError(message: "invalid redeclaration of '\(st.name)'")
+            for j in 0..<statics.count {
+                for k in 0..<j where statics[k].name == statics[j].name {
+                    throw CheckError(message: "invalid redeclaration of '\(statics[j].name)'")
                 }
-                staticCtx = name
-                var annotated: Ty? = nil
-                if let r = st.type {
-                    annotated = try resolve(r)
-                }
-                var t = try expr(st.value, annotated)
-                staticCtx = nil
-                if let want = annotated {
-                    try convert(t, want)
-                    t = want
-                }
-                switch t {
-                case .void, .null:
-                    throw CheckError(message: "invalid initial value for a static property")
-                default:
-                    break
-                }
-                var info = structs[name]!
-                info.statics[st.name] = VarInfo(ty: t, mutable: st.mutable, label: "\(name).\(st.name)")
-                structs[name] = info
+                jobs.append(Job(owner: name, staticDecl: statics[j], field: nil))
             }
         }
-        // Pass 1d: field default values, and inferred field types.
         for item in file.items {
-            switch item {
-            case .typeDecl(let d):
-                try fieldDefaults(d.name, d.body.fields)
-            default:
-                break
+            if case .typeDecl(let d) = item {
+                for f in d.body.fields where f.defaultValue != nil {
+                    jobs.append(Job(owner: d.name, staticDecl: nil, field: f))
+                }
             }
+        }
+        while !jobs.isEmpty {
+            var left: [Job] = []
+            var firstError: Error? = nil
+            for job in jobs {
+                do {
+                    if let st = job.staticDecl {
+                        try staticDecl(job.owner, st)
+                    } else if let f = job.field {
+                        try fieldDefault(job.owner, f)
+                    }
+                } catch {
+                    staticCtx = nil
+                    if firstError == nil {
+                        firstError = error
+                    }
+                    left.append(job)
+                }
+            }
+            // No progress: the first value's error is the answer.
+            if left.count == jobs.count, let e = firstError {
+                throw e
+            }
+            jobs = left
         }
         // Pass 1e: a subclass's stored properties follow its superclass's.
         for name in classOrder {
@@ -2116,30 +2236,76 @@ struct Checker {
     }
 
     // Checks the default values of `name`'s stored properties.
+    // Checks a static stored property's value and records its type.
+    mutating func staticDecl(_ name: String, _ st: StaticDecl) throws {
+        staticCtx = name
+        var annotated: Ty? = nil
+        if let r = st.type {
+            annotated = try resolve(r)
+        }
+        var t = try expr(st.value, annotated)
+        staticCtx = nil
+        if let want = annotated {
+            try convert(t, want)
+            t = want
+        }
+        switch t {
+        case .void, .null:
+            throw CheckError(message: "invalid initial value for a static property")
+        default:
+            break
+        }
+        var info = structs[name]!
+        info.statics[st.name] = VarInfo(ty: t, mutable: st.mutable, label: "\(name).\(st.name)")
+        structs[name] = info
+    }
+
     mutating func fieldDefaults(_ name: String, _ fields: [Field]) throws {
         for f in fields {
-            guard let value = f.defaultValue else {
-                continue
-            }
-            var info = structs[name]!
-            var k = 0
-            while info.fields[k].name != f.name {
-                k += 1
-            }
-            let want = info.fields[k].ty
-            var t = try expr(value, want)
-            if let w = want {
-                try convert(t, w)
-                t = w
-            }
-            switch t {
-            case .void:
-                throw CheckError(message: "invalid default value for a stored property")
-            default:
-                break
-            }
-            info.fields[k].ty = t
-            structs[name] = info
+            try fieldDefault(name, f)
+        }
+    }
+
+    // Checks a stored property's default value (and so infers its type).
+    mutating func fieldDefault(_ name: String, _ f: Field) throws {
+        guard let value = f.defaultValue else {
+            return
+        }
+        var info = structs[name]!
+        var k = 0
+        while info.fields[k].name != f.name {
+            k += 1
+        }
+        let want = info.fields[k].ty
+        var t = try expr(value, want)
+        if let w = want {
+            try convert(t, w)
+            t = w
+        }
+        switch t {
+        case .void:
+            throw CheckError(message: "invalid default value for a stored property")
+        default:
+            break
+        }
+        info.fields[k].ty = t
+        structs[name] = info
+    }
+
+    // `Unicode.Scalar(v)`: failable except from a `UInt8` (the library's
+    // overloads of `__tsScalar`).
+    mutating func scalarInit(_ args: [Arg], _ labels: [String]) throws -> Ty {
+        if labels != [""] {
+            throw Unsupported(what: "this initializer")
+        }
+        let t = try expr(args[0].value, nil)
+        switch display(t) {
+        case "UInt8":
+            return .named("Unicode.Scalar")
+        case "UInt32", "UInt16", "Int":
+            return .optional(.named("Unicode.Scalar"))
+        default:
+            throw Unsupported(what: "this initializer")
         }
     }
 
@@ -2923,10 +3089,14 @@ struct Checker {
             default:
                 break
             }
+            sliceOK = true
             let st = try expr(seq, nil)
             var pairs: Ty? = nil
             if case .dict(let k, let v) = st {
                 pairs = .tuple(["key", "value"], [k, v])
+            }
+            if same(st, .string) {
+                pairs = .character
             }
             guard let et = arrayElem(st) ?? pairs else {
                 throw Unsupported(what: "this sequence")
@@ -3018,7 +3188,8 @@ struct Checker {
         }
         let outer = Array(scopes[1...])
         let saved = (selfType, staticCtx, inInit, ret, selfMutating)
-        let savedInit = (assigned, assignedSelf)
+        let savedInit = (assigned, assignedSelf, optDepth)
+        optDepth = 0
         let savedBases = closureBases
         scopes = [scopes[0], visible]
         hidden.append(outer)
@@ -3033,7 +3204,7 @@ struct Checker {
         keepScopes = false
         closureBases = savedBases
         (selfType, staticCtx, inInit, ret, selfMutating) = saved
-        (assigned, assignedSelf) = savedInit
+        (assigned, assignedSelf, optDepth) = savedInit
         scopes = [scopes[0]] + hidden.removeLast()
         if let e = failure {
             throw e
@@ -3427,6 +3598,8 @@ struct Checker {
     // ("assign to", "use mutating member on immutable").
     mutating func checkAssignable(_ e: Expr, _ verb: String) throws {
         switch e {
+        case .bind:
+            throw Unsupported(what: "mutation through an optional chain")
         case .name(let n):
             switch lookup(n) {
             case .variable(let v):
@@ -3611,13 +3784,18 @@ struct Checker {
                 ok = isNumeric(tt) || display(tt) == "String" || arrayElem(tt) != nil
             case "-", "*", "/":
                 ok = isNumeric(tt)
-            case "<<", ">>":
-                throw Unsupported(what: "shift assignment")
             default:
                 ok = isInteger(tt)
             }
             if !ok {
                 throw CheckError(message: "binary operator '\(op)' cannot be applied to type '\(display(tt))'")
+            }
+            if bop == "<<" || bop == ">>" || bop == "&<<" || bop == "&>>" {
+                let vt = try expr(value, nil)
+                if !isInteger(vt) {
+                    throw CheckError(message: "shift amount must be an integer, found '\(display(vt))'")
+                }
+                return
             }
         }
         let vt = try expr(value, tt)
@@ -3647,8 +3825,8 @@ struct Checker {
                         message: "initializer for conditional binding must have Optional type, not '\(display(t))'")
                 }
                 try declare(name, inner, mutable)
-            default:
-                throw Unsupported(what: "case conditions")
+            case .match(let p, let value):
+                try pattern(p, try expr(value, nil))
             }
         }
     }
@@ -3666,18 +3844,37 @@ struct Checker {
     // ---- expressions -----------------------------------------------------
 
     mutating func expr(_ e: Expr, _ expected: Ty?) throws -> Ty {
+        let allowSlice = sliceOK
+        sliceOK = false
         // A literal's context looks through optionals.
         var plain = expected
         if let t = expected, let inner = optionalInner(t) {
             plain = inner
         }
         switch e {
-        case .int:
-            if let t = plain, isNumeric(t) {
-                return t
+        case .int(let v):
+            var t = Ty.int
+            if let p = plain, isNumeric(p) {
+                t = p
             }
-            return .int
+            if let info = intInfo(t), info.0 < 64 || !info.1 {
+                let bits = info.0
+                let signed = info.1
+                if !signed && v < 0 {
+                    throw CheckError(
+                        message: "negative integer '\(v)' overflows when stored into unsigned type '\(display(t))'")
+                }
+                let hi = bits == 64 ? Int.max : (signed ? (1 << (bits - 1)) - 1 : (1 << bits) - 1)
+                let lo = signed ? -(1 << (bits - 1)) : 0
+                if v > hi || v < lo {
+                    throw CheckError(message: "integer literal '\(v)' overflows when stored into '\(display(t))'")
+                }
+            }
+            return t
         case .float:
+            if let p = plain, same(p, .sized("Float")) {
+                return p
+            }
             return .double
         case .bool:
             return .bool
@@ -3687,6 +3884,19 @@ struct Checker {
             }
             return .null
         case .str(let pieces):
+            if let t = plain, same(t, .character), isStrLiteral(e) {
+                // A Character literal: exactly one grapheme cluster.
+                var text = ""
+                for p in pieces {
+                    if case .lit(let l) = p {
+                        text += l
+                    }
+                }
+                if Array(text).count != 1 {
+                    throw CheckError(message: "cannot convert value of type 'String' to specified type 'Character'")
+                }
+                return .character
+            }
             for p in pieces {
                 switch p {
                 case .interp(let x):
@@ -3764,7 +3974,7 @@ struct Checker {
             var ok = false
             switch op {
             case "-":
-                ok = isNumeric(t)
+                ok = isFloat(t) || intInfo(t)?.1 == true
             case "!":
                 ok = display(t) == "Bool"
             case "~":
@@ -3865,6 +4075,25 @@ struct Checker {
             try convert(try expr(dflt, v), v)
             return v
         case .subscriptExpr(let base, let index):
+            if case .call(let c, let bounds) = index, case .name(let m) = c, m.hasPrefix("__tsSliceIndex") {
+                if !allowSlice {
+                    throw CheckError(message: "slices are only supported where a copy behaves the same")
+                }
+                let bt = try expr(base, nil)
+                if same(bt, .string) {
+                    throw CheckError(
+                        message:
+                        "'subscript(_:)' is unavailable: cannot subscript String with an integer range, use a String.Index range instead"
+                    )
+                }
+                if arrayElem(bt) == nil {
+                    throw CheckError(message: "value of type '\(display(bt))' has no subscripts")
+                }
+                for b in bounds {
+                    try convert(try expr(b.value, .int), .int)
+                }
+                return bt
+            }
             let bt = try expr(base, nil)
             if case .dict(let k, let v) = bt {
                 try convert(try expr(index, k), k)
@@ -3884,6 +4113,20 @@ struct Checker {
         case .member(let base, let field):
             switch base {
             case .name(let n):
+                // `Int.max`, `Double.pi`, ...
+                if !isVariable(n), let nt = numericByName(n) {
+                    let integer = isInteger(nt)
+                    if integer && (field == "max" || field == "min") {
+                        return nt
+                    }
+                    if integer && field == "bitWidth" {
+                        return .int
+                    }
+                    if !integer && ["pi", "infinity", "greatestFiniteMagnitude"].contains(field) {
+                        return nt
+                    }
+                    throw CheckError(message: "type '\(n)' has no member '\(field)'")
+                }
                 if n == "super" && !isVariable(n) {
                     let p = try superclassOfSelf()
                     // An inherited stored property is the same as `self.x`.
@@ -3904,14 +4147,45 @@ struct Checker {
             default:
                 break
             }
+            if field == "utf8" || field == "unicodeScalars" {
+                throw Unsupported(what: "member \(field)")
+            }
+            sliceOK = ["count", "isEmpty", "first", "last"].contains(field)
             let bt = try expr(base, nil)
             switch bt {
-            case .array, .string:
-                if field == "count" {
-                    return .int
-                }
-                if field == "isEmpty" {
+            case .character:
+                switch field {
+                case "isLetter", "isNumber", "isWhitespace", "isUppercase", "isLowercase", "isPunctuation", "isASCII",
+                        "isNewline":
                     return .bool
+                case "wholeNumberValue":
+                    return .optional(.int)
+                case "asciiValue":
+                    return .optional(.sized("UInt8"))
+                default:
+                    throw CheckError(message: "value of type 'Character' has no member '\(field)'")
+                }
+            case .string:
+                switch field {
+                case "count":
+                    return .int
+                case "isEmpty":
+                    return .bool
+                case "first", "last":
+                    return .optional(.character)
+                default:
+                    throw CheckError(message: "value of type 'String' has no member '\(field)'")
+                }
+            case .array(let elem):
+                switch field {
+                case "count":
+                    return .int
+                case "isEmpty":
+                    return .bool
+                case "first", "last":
+                    return .optional(elem)
+                default:
+                    throw CheckError(message: "value of type '\(display(bt))' has no member '\(field)'")
                 }
             case .existential(let ps):
                 return try existentialMember(ps, field, "getter", []).ret
@@ -3949,7 +4223,15 @@ struct Checker {
             }
             throw Unsupported(what: "member \(field)")
         case .call(let callee, let args):
-            return try call(callee, args, expected)
+            if case .method(_, let m) = callee,
+                ["contains", "map", "reduce", "joined", "allSatisfy", "min", "max", "sorted", "forEach", "enumerated"]
+                .contains(m)
+            {
+                sliceOK = true
+            }
+            let t = try call(callee, args, expected)
+            sliceOK = false
+            return t
         case .cast(let value, let kind, let ty):
             let t = try resolve(ty)
             if kind == "as" {
@@ -4079,6 +4361,32 @@ struct Checker {
                 return .optional(r)
             }
             return r
+        case .bind(let inner):
+            if optDepth == 0 {
+                throw CheckError(message: "'?' must be followed by a call, member lookup, or subscript")
+            }
+            let t = try expr(inner, nil)
+            guard let i = optionalInner(t) else {
+                throw CheckError(message: "cannot use optional chaining on non-optional value of type '\(display(t))'")
+            }
+            return i
+        case .optional(let inner):
+            optDepth += 1
+            let t: Ty
+            do {
+                t = try expr(inner, nil)
+            } catch {
+                optDepth -= 1
+                throw error
+            }
+            optDepth -= 1
+            if case .void = t {
+                return t
+            }
+            if optionalInner(t) != nil {
+                return t
+            }
+            return .optional(t)
         default:
             throw Unsupported(what: "this expression")
         }
@@ -4121,8 +4429,12 @@ struct Checker {
     }
 
     mutating func binary(_ op: String, _ l: Expr, _ r: Expr, _ expected: Ty?) throws -> Ty {
-        if op == "<<" || op == ">>" {
-            let lt = try expr(l, nil)
+        if op == "<<" || op == ">>" || op == "&<<" || op == "&>>" {
+            var hint: Ty? = nil
+            if let t = expected, isInteger(t) {
+                hint = t
+            }
+            let lt = try expr(l, hint)
             let rt = try expr(r, nil)
             if !isInteger(lt) || !isInteger(rt) {
                 throw CheckError(
@@ -4132,7 +4444,10 @@ struct Checker {
             }
             return lt
         }
-        if !["+", "-", "*", "/", "%", "==", "!=", "<", "<=", ">", ">=", "&&", "||", "&", "|", "^", "===", "!=="]
+        if ![
+            "+", "-", "*", "/", "%", "==", "!=", "<", "<=", ">", ">=", "&&", "||", "&", "|", "^", "===", "!==", "&+", "&-",
+            "&*",
+        ]
             .contains(op)
         {
             throw Unsupported(what: "operator \(op)")
@@ -4151,18 +4466,22 @@ struct Checker {
             || (isArrayLiteral(l) && !isArrayLiteral(r))
         {
             rt = try expr(r, hint)
-            // `opt == 2`: the literal takes the optional's wrapped type.
-            let rbase = isLiteral(l) ? optionalInner(rt) ?? rt : rt
-            lt = try expr(l, isImplicitMember(l) || isNumeric(rbase) || isArrayLiteral(l) ? rt : hint)
+            // `opt == 2`, `s.first == "a"`: the literal takes the optional's
+            // wrapped type.
+            let rbase = isLiteral(l) || isStrLiteral(l) ? optionalInner(rt) ?? rt : rt
+            let lchar = same(rbase, .character) && isStrLiteral(l)
+            lt = try expr(l, isImplicitMember(l) || isNumeric(rbase) || isArrayLiteral(l) || lchar ? rt : hint)
         } else {
             lt = try expr(l, hint)
-            let lbase = isLiteral(r) ? optionalInner(lt) ?? lt : lt
-            rt = try expr(r, isImplicitMember(r) || (isLiteral(r) && isNumeric(lbase)) || isArrayLiteral(r) ? lt : hint)
+            let lbase = isLiteral(r) || isStrLiteral(r) ? optionalInner(lt) ?? lt : lt
+            let rchar = same(lbase, .character) && isStrLiteral(r)
+            rt = try expr(
+                r, isImplicitMember(r) || (isLiteral(r) && isNumeric(lbase)) || isArrayLiteral(r) || rchar ? lt : hint)
         }
         // Integer literals adapt to a floating-point type on the other side.
-        if isInteger(lt) && display(rt) == "Double" && isLiteral(l) {
+        if same(lt, .int) && isFloat(rt) && isLiteral(l) {
             lt = try expr(l, rt)
-        } else if isInteger(rt) && display(lt) == "Double" && isLiteral(r) {
+        } else if same(rt, .int) && isFloat(lt) && isLiteral(r) {
             rt = try expr(r, lt)
         }
         // `opt == nil`, `opt == value`: the other side becomes optional.
@@ -4207,7 +4526,7 @@ struct Checker {
         case "==", "!=":
             ok = equatable(lt) || (optionalInner(lt) != nil && (isNilLiteral(l) || isNilLiteral(r)))
         case "<", "<=", ">", ">=":
-            ok = isNumeric(lt) || display(lt) == "String"
+            ok = isNumeric(lt) || ["String", "Character", "Unicode.Scalar"].contains(display(lt))
         case "&&", "||":
             ok = display(lt) == "Bool"
         case "===", "!==":
@@ -4648,9 +4967,10 @@ struct Checker {
         }
         closureBases.append(scopes.count)
         scopes.append([:])
-        let saved = (ret, inInit, throwCtx, tryDepth)
+        let saved = (ret, inInit, throwCtx, tryDepth, optDepth)
         throwCtx = [ThrowCtx(kind: "func")]
         tryDepth = 0
+        optDepth = 0
         inInit = false
         do {
             for i in 0..<count {
@@ -4690,12 +5010,12 @@ struct Checker {
                 throw CheckError(message: "missing return in closure expected to return '\(display(rt))'")
             }
         } catch {
-            (ret, inInit, throwCtx, tryDepth) = saved
+            (ret, inInit, throwCtx, tryDepth, optDepth) = saved
             scopes.removeLast()
             closureBases.removeLast()
             throw error
         }
-        (ret, inInit, throwCtx, tryDepth) = saved
+        (ret, inInit, throwCtx, tryDepth, optDepth) = saved
         scopes.removeLast()
         closureBases.removeLast()
         return .function(ptys, retTy!)
@@ -4862,6 +5182,124 @@ struct Checker {
         if genericStructs[name] != nil || genericEnums[name] != nil {
             let inst = try inferGenericInit(name, args, labels, expected)
             return try initCall(inst, structs[inst]!, args, labels)
+        }
+        if name == "Array" && !isVariable(name) && args.count == 1 && labels[0].isEmpty {
+            sliceOK = true
+            let t = try expr(args[0].value, expected)
+            if same(t, .string) {
+                return .array(.character)
+            }
+            if arrayElem(t) != nil {
+                return t
+            }
+            throw CheckError(message: "cannot make an array from '\(display(t))'")
+        }
+        if foundation && name == "String" && labels == ["contentsOfFile", "encoding"] {
+            var utf8 = false
+            switch args[1].value {
+            case .implicitMember(let m), .member(_, let m):
+                utf8 = m == "utf8"
+            default:
+                break
+            }
+            if !utf8 {
+                throw CheckError(message: "only the '.utf8' encoding is supported")
+            }
+            // The library's `__tsContentsOfFile(_:)`.
+            var sig = Sig(name: "__tsContentsOfFile", labels: [""], params: [.string], ret: .string)
+            sig.throwsType = anyError
+            try checkArgs([args[0]], sig)
+            return .string
+        }
+        if name == "abs" {
+            try expectArgs(name, labels, [""])
+            let t = try expr(args[0].value, plainOf(expected))
+            if !(isFloat(t) || intInfo(t)?.1 == true) {
+                throw CheckError(message: "'abs' requires a signed number, found '\(display(t))'")
+            }
+            return t
+        }
+        if name == "min" || name == "max" {
+            try expectArgs(name, labels, ["", ""])
+            let want = plainOf(expected)
+            var ta = try expr(args[0].value, want)
+            var tb = try expr(args[1].value, want)
+            let la = isLiteral(args[0].value)
+            let lb = isLiteral(args[1].value)
+            if !same(ta, tb) && isNumeric(tb) && la && (!lb || (same(ta, .int) && isFloat(tb))) {
+                ta = try expr(args[0].value, tb)
+            } else if !same(ta, tb) && isNumeric(ta) && lb && (!la || (same(tb, .int) && isFloat(ta))) {
+                tb = try expr(args[1].value, ta)
+            }
+            if !same(ta, tb) || !isNumeric(ta) {
+                throw CheckError(
+                    message:
+                    "'\(name)' requires two numbers of the same type, found '\(display(ta))' and '\(display(tb))'")
+            }
+            return ta
+        }
+        if name == "readLine" && (labels.isEmpty || labels == ["strippingNewline"]) {
+            for a in args {
+                try convert(try expr(a.value, .bool), .bool)
+            }
+            return .optional(.string)
+        }
+        if name == "Int" && labels == ["", "radix"] {
+            // The library's `__tsParseInt(_:_:)`.
+            let sig = Sig(name: "__tsParseInt", labels: ["", ""], params: [.string, .int], ret: .optional(.int))
+            try checkArgs(args, sig)
+            return sig.ret
+        }
+        if let target = numericByName(name) {
+            let truncating = args.count == 1 && labels[0] == "truncatingIfNeeded"
+            if args.count != 1 || (!labels[0].isEmpty && !truncating) {
+                throw CheckError(message: "'\(name)(_:)' takes exactly one unlabeled argument")
+            }
+            if truncating && !isInteger(target) {
+                throw CheckError(message: "'\(name)' has no initializer 'init(truncatingIfNeeded:)'")
+            }
+            let t = try expr(args[0].value, truncating ? nil : target)
+            if truncating && !isInteger(t) {
+                throw CheckError(message: "'\(name)(truncatingIfNeeded:)' requires an integer, found '\(display(t))'")
+            }
+            if same(t, .string) && !truncating {
+                // Parsing: `Int("42")` is an optional.
+                return .optional(target)
+            }
+            if !isNumeric(t) {
+                throw CheckError(
+                    message: "no exact matches in call to initializer '\(name)(_:)' for type '\(display(t))'")
+            }
+            return target
+        }
+        if name == "String" {
+            if args.count == 1 && (labels[0].isEmpty || labels[0] == "describing") {
+                sliceOK = labels[0].isEmpty
+                let t = try expr(args[0].value, nil)
+                switch t {
+                case .void, .null:
+                    throw CheckError(message: "cannot convert a value of type '\(display(t))' to 'String'")
+                default:
+                    break
+                }
+            } else if labels == ["repeating", "count"] {
+                try convert(try expr(args[0].value, .string), .string)
+                try convert(try expr(args[1].value, .int), .int)
+            } else {
+                throw CheckError(message: "'String' initializers take one value, 'describing:', or 'repeating:count:'")
+            }
+            return .string
+        }
+        if name == "UnicodeScalar" && !isVariable(name) {
+            return try scalarInit(args, labels)
+        }
+        if name == "Character" {
+            try expectArgs(name, labels, [""])
+            let t = try expr(args[0].value, .character)
+            if !same(t, .character) && !same(t, .string) && !same(t, .named("Unicode.Scalar")) {
+                throw mismatch(t, .character)
+            }
+            return .character
         }
         if name == "print" {
             for a in args {
@@ -5067,11 +5505,11 @@ struct Checker {
         case "Equatable":
             return equatable(t)
         case "Hashable":
-            return equatable(t) && !same(t, .double)
+            return equatable(t) && !isFloat(t)
         case "Comparable":
-            return isNumeric(t) || same(t, .string)
+            return isNumeric(t) || same(t, .string) || same(t, .character)
         case "CustomStringConvertible":
-            return isNumeric(t) || same(t, .string) || same(t, .bool)
+            return isNumeric(t) || same(t, .string) || same(t, .bool) || same(t, .character)
         default:
             return false
         }
@@ -5102,7 +5540,7 @@ struct Checker {
             }
             if next < args.count && args[next].label == f.name {
                 guard let ft = f.ty else {
-                    throw Unsupported(what: "field type")
+                    throw Unsupported(what: "field type \(name).\(f.name)")
                 }
                 let t = try expr(args[next].value, ft)
                 try convert(t, ft)
@@ -5168,6 +5606,9 @@ struct Checker {
     }
 
     mutating func methodCall(_ recv: Expr, _ name: String, _ args: [Arg], _ labels: [String]) throws -> Ty {
+        if case .name(let u) = recv, u == "Unicode", name == "Scalar", !isVariable(u) {
+            return try scalarInit(args, labels)
+        }
         switch recv {
         case .name(let n):
             if !isVariable(n) && n.first?.isUppercase == true {
@@ -5200,6 +5641,48 @@ struct Checker {
         }
         if case .array(let elem) = rt {
             return try arrayMethod(recv, name, args, labels, rt, elem)
+        }
+        if same(rt, .character) {
+            if name != "uppercased" && name != "lowercased" {
+                throw CheckError(message: "value of type 'Character' has no member '\(name)'")
+            }
+            try expectArgs(name, labels, [])
+            return .string
+        }
+        if same(rt, .string) {
+            var want: [String] = []
+            var r = Ty.string
+            var arg = Ty.string
+            switch name {
+            case "hasPrefix", "hasSuffix", "contains":
+                want = [""]
+                r = .bool
+            case "uppercased", "lowercased":
+                break
+            case "append":
+                want = [""]
+                r = .void
+            case "reversed":
+                r = .array(.character)
+            case "split":
+                want = ["separator"]
+                r = .array(.string)
+                arg = .character
+            default:
+                throw CheckError(message: "value of type 'String' has no member '\(name)'")
+            }
+            try expectArgs(name, labels, want)
+            if name == "append" {
+                try checkAssignable(recv, "use mutating member on immutable")
+            }
+            for a in args {
+                // A Character argument is used as a one-character string.
+                let t = try expr(a.value, arg)
+                if !same(t, .character) {
+                    try convert(t, arg)
+                }
+            }
+            return r
         }
         if case .existential(let ps) = rt {
             let sig = try existentialMember(ps, name, "normal", labels)
@@ -6030,6 +6513,74 @@ func checkDefinite(_ items: [Item]) throws {
     }
     try di.body(top)
 }
+
+// The verdict on a module of several files. As in Swift, only the file
+// named `main.swift` may hold top-level code; a global elsewhere is
+// initialized lazily, like a static stored property (of the hidden enum
+// `__tsGlobals`).
+func checkModule(_ names: [String], _ files: [File]) -> String {
+    if files.count == 1 {
+        return checkSource(files[0])
+    }
+    var main = -1
+    for k in 0..<names.count where main < 0 {
+        let parts = names[k].split(separator: "/")
+        if parts.last == "main.swift" {
+            main = k
+        }
+    }
+    var mainGlobals: [String] = []
+    if main >= 0 {
+        for item in files[main].items {
+            if case .statement(let st) = item, case .varDecl(_, let n, _, _) = st {
+                mainGlobals.append(n)
+            }
+        }
+    }
+    var items: [Item] = []
+    var imports: [String] = []
+    var tests: [TestDecl] = []
+    var statics: [StaticDecl] = []
+    for k in 0..<files.count {
+        imports += files[k].imports
+        tests += files[k].tests
+        for item in files[k].items {
+            guard case .statement(let st) = item, k != main else {
+                items.append(item)
+                continue
+            }
+            if main < 0 {
+                return "error: top-level code in a module of several files must be in 'main.swift'"
+            }
+            switch st {
+            case .varDecl(let mutable, let n, let ty, let value):
+                guard let v = value else {
+                    return "error: global variables outside 'main.swift' need an initial value"
+                }
+                var clash = mainGlobals.contains(n)
+                for x in statics where x.name == n {
+                    clash = true
+                }
+                if clash {
+                    return "error: invalid redeclaration of '\(n)'"
+                }
+                statics.append(StaticDecl(mutable: mutable, name: n, type: ty, value: v))
+            case .tupleDecl:
+                return "error: tuple destructuring of global variables outside 'main.swift' is not supported yet"
+            default:
+                return "error: expressions are not allowed at the top level"
+            }
+        }
+    }
+    if !statics.isEmpty {
+        var body = TypeBody()
+        body.statics = statics
+        items.append(.enumDecl(EnumDecl(name: globalsEnum, generics: [], rawType: nil, conforms: [], body: body)))
+    }
+    return checkSource(File(items: items, imports: imports, tests: tests))
+}
+
+let globalsEnum = "__tsGlobals"
 
 func checkSource(_ file: File) -> String {
     var c = Checker()

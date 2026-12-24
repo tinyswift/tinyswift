@@ -122,7 +122,11 @@ types, and `Equatable` (synthesized `==`) and `CustomStringConvertible`
 conformances. Computed properties (getters, setters, overrides, protocol
 requirements) and enums with `Int` or `String` raw values come too,
 and so do generic structs, enums and classes, checked once per
-instance, and local functions. It follows `src/sema.rs` pass by pass:
+instance, local functions, `Character`, the sized integer types
+(`UInt8` ... `Int64`, `Float`) with their conversions and literal
+overflow checks, `Unicode.Scalar`, array slices, optional chaining,
+`if case`, and `import Foundation` (`String(contentsOfFile:encoding:)`,
+`CommandLine.arguments`). It follows `src/sema.rs` pass by pass:
 function signatures, then top-level statements, then function bodies. It
 gives the same verdict: "ok", or the first error with the same message.
 On anything else it gives up and reports what it lacks ("skip: ..."), and
@@ -130,20 +134,28 @@ On anything else it gives up and reports what it lacks ("skip: ..."), and
 file.
 
 `tests/selfhost.rs` (`ported_checker_agrees`) requires the compiler's
-verdict on every corpus file the port covers. That is 179 files today,
-142 of them error tests. Most of the rest use noncopyable types,
-operator functions or library types, which
-come next. Diagnostics carry no positions yet, because the ported parser
+verdict on every corpus file the port covers. That is 223 files today,
+152 of them error tests. Most of the rest use noncopyable types,
+operator functions, opaque types or actors, which
+come next.
+
+**Bootstrap.** `checkdump --module lexer.swift parser.swift checker.swift
+checkdump/main.swift` checks the port's own sources as one module, as
+the compiler builds them (only `main.swift` holds top-level code;
+globals elsewhere are lazy, like static properties), and prints "ok".
+The same test checks mutated copies and requires the compiler's error
+for each. Diagnostics carry no positions yet, because the ported parser
 does not record source spans.
 
 ## Next steps
 
-1. Grow the checker port: classes, protocols and generics, raw-value
-   enums, and the library's types and methods. Record
-   source spans in the ported parser so that diagnostics can be compared
-   with their positions.
-2. Bootstrap: build the tinyswift-in-tinyswift front end with the Rust
-   compiler, then have it check its own sources.
+1. Grow the checker port to the rest of the corpus: noncopyable types
+   (the move checker), operator functions, opaque types, actors and the
+   remaining library members. Record source spans in the ported parser
+   so that diagnostics can be compared with their positions.
+2. Bootstrap, done for checking: the tinyswift-in-tinyswift front end,
+   built by the Rust compiler, checks its own sources. Next, have the
+   self-hosted front end feed tinyIR so it can build itself.
 
 The whole compiler is about 30,000 lines of Rust. A self-hosted front end
 (lexer, parser and checker for the language subset the compiler itself

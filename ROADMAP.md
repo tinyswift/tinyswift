@@ -517,7 +517,7 @@ Status: ✅ done · 🚧 in progress · ⏳ planned
   type checker, ported for the scalar core (scalars, optionals, arrays,
   functions and control flow), structs, enums with `switch`, and classes
   with single inheritance, agrees with `src/sema.rs` on every file it
-  covers (179 of them), now including protocols (requirements,
+  covers (223 of them), now including protocols (requirements,
   refinement, protocol extensions), extensions, `Equatable`
   conformances, computed properties, raw-value enums, static
   members, `any P` existentials, generic functions, labeled
@@ -526,8 +526,14 @@ Status: ✅ done · 🚧 in progress · ⏳ planned
   `do`/`catch`), closures, function types, functions used as values and array
   methods (`map`, `filter`, `reduce`, `sorted(by:)` and the rest) and
   generic structs and enums (instantiated per type argument, with
-  inferred arguments in `Box(value: 3)`), generic classes and local
-  functions. Next it grows to noncopyable types. The port has
+  inferred arguments in `Box(value: 3)`), generic classes, local
+  functions, `Character`, the sized integer types and conversions,
+  `Unicode.Scalar`, slices, optional chaining and `if case`. **The
+  ported front end now checks its own sources**: built by the Rust
+  compiler, it lexes, parses and type-checks `selfhost/` as one module
+  (lazy globals outside `main.swift`, `import Foundation`) and finds it
+  correct, and it reports the compiler's error on mutated copies. Next
+  it grows to noncopyable types and operator functions. The port has
   found ten language gaps so far, and all are closed: declaring
   `let x: T` or `var x: T` without a value and assigning it later
   (checked by a definite-initialization pass, `src/sema/definite.rs`;

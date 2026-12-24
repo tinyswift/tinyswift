@@ -796,6 +796,7 @@ fn ported_checker_agrees() {
     let input = dir.join("files.txt");
     std::fs::write(&input, texts.iter().map(|t| format!("{t}\n@@@@\n")).collect::<String>()).unwrap();
     let out = Command::new(&exe).arg(&input).output().unwrap();
+    self_check(&exe, &dir);
     let _ = std::fs::remove_dir_all(&dir);
     let got: Vec<String> = String::from_utf8_lossy(&out.stdout).lines().map(String::from).collect();
     assert_eq!(got.len(), want.len(), "the ported checker printed {} verdicts for {} files", got.len(), want.len());
@@ -808,7 +809,48 @@ fn ported_checker_agrees() {
         compared += 1;
         errors += usize::from(want != "ok");
     }
-    assert!(compared >= 179 && errors >= 142, "only {compared} files compared ({errors} with errors)");
+    assert!(compared >= 223 && errors >= 152, "only {compared} files compared ({errors} with errors)");
+}
+
+/// Bootstrap: the ported front end checks its own sources (as one module,
+/// like the compiler builds them) and finds them correct. Mutated copies
+/// get the compiler's verdict.
+fn self_check(exe: &Path, dir: &Path) {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("selfhost");
+    let names = ["lexer.swift", "parser.swift", "checker.swift", "checkdump/main.swift"];
+    let sources: Vec<String> = names.iter().map(|n| std::fs::read_to_string(root.join(n)).unwrap()).collect();
+    let mutations = [
+        ("", ""),
+        ("return display(a) == display(b)", "return display(a) == 3"),
+        ("    var live = true", "    var live = 1"),
+        ("        return \"ok\"\n", "        return ok\n"),
+        ("let args = CommandLine.arguments", "let args = CommandLine.arguments\nargs = []"),
+    ];
+    for (from, to) in mutations {
+        let mut files = Vec::new();
+        let mut paths = Vec::new();
+        for (n, src) in names.iter().zip(&sources) {
+            let text = if from.is_empty() { src.clone() } else { src.replacen(from, to, 1) };
+            let path = dir.join(n.replace('/', "_"));
+            let name = if n.ends_with("main.swift") { dir.join("main.swift") } else { path };
+            std::fs::write(&name, &text).unwrap();
+            files.push((name.display().to_string(), text));
+            paths.push(name);
+        }
+        assert!(from.is_empty() || files.iter().any(|f| f.1.contains(to)), "mutation not applied: {from}");
+        let want = match tinyswift::check_module(&tinyswift::diag::SourceFile::concat(files)) {
+            Ok(_) => "ok".to_string(),
+            Err(d) => format!("error: {}", d.message),
+        };
+        if from.is_empty() {
+            assert_eq!(want, "ok");
+        } else {
+            assert_ne!(want, "ok", "mutation {from:?} -> {to:?} is still a correct program");
+        }
+        let out = Command::new(exe).arg("--module").args(&paths).output().unwrap();
+        let got = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        assert_eq!(got, want, "the ported checker's verdict on its own sources (mutation {from:?} -> {to:?})");
+    }
 }
 
 #[test]
