@@ -2223,7 +2223,7 @@ struct Checker {
                     continue
                 }
                 if !synthesizedEq.contains(name) {
-                    if operatorFunc("==", .named(name)) == nil {
+                    guard let f = operatorFunc("==", .named(name)), same(f.ret, .bool) else {
                         throw failP
                     }
                     continue
@@ -2264,7 +2264,7 @@ struct Checker {
                     throw failP
                 }
             case "Comparable":
-                if operatorFunc("<", .named(name)) == nil {
+                guard let f = operatorFunc("<", .named(name)), same(f.ret, .bool) else {
                     throw failP
                 }
             case "IteratorProtocol":
