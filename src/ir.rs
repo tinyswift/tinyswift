@@ -432,7 +432,13 @@ pub struct Export {
     /// Whether strings or arrays cross the boundary (which needs
     /// `cabi_realloc` and the module's memory).
     pub strings: bool,
+    /// The names and fields of the structs among `types` and `result`
+    /// (records).
+    pub records: Vec<Record>,
 }
+
+/// A struct crossing an export's boundary: its type, name and fields.
+pub type Record = (crate::ast::Type, String, Vec<(String, crate::ast::Type)>);
 
 impl Module {
     pub fn func(&self, name: &str) -> Option<&Function> {

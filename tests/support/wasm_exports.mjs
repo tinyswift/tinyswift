@@ -62,3 +62,11 @@ function takeStrings(area) {
 }
 console.log(takeStrings(e.words(...pass("Node is  🌍"))).join("|"), takeStrings(e.words(...pass(""))).length);
 console.log(take(e.join_all(...passStrings(["a", "", "é"]), ...pass(", "))));
+// Records: fields as parameters; a result in memory, each field aligned.
+{
+    const v = () => new DataView(e.memory.buffer);
+    const m = e.midpoint(0, 0, 2, 4);
+    console.log(v().getFloat64(m, true), v().getFloat64(m + 8, true), e.norm(3, 4));
+    const s = e.summarize(...passArray(Float64Array, [1, 2, 6]));
+    console.log(v().getInt32(s, true), v().getFloat64(s + 8, true), v().getUint8(s + 16));
+}
