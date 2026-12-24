@@ -1714,7 +1714,9 @@ struct Checker {
         for item in try resolveExtensions(source.items) {
             switch item {
             case .typeDecl(let d) where !d.generics.isEmpty:
-                if d.kind != "struct" || d.noncopyable || !d.body.cases.isEmpty || d.name.contains(".") {
+                if (d.kind != "struct" && d.kind != "class") || d.noncopyable || !d.body.cases.isEmpty
+                    || d.name.contains(".")
+                {
                     throw Unsupported(what: "this type")
                 }
                 if genericStructs[d.name] != nil {
@@ -2192,6 +2194,7 @@ struct Checker {
         params[name] = .named(inst)
         var info = StructInfo()
         info.isEnum = genericEnums[name] != nil
+        info.isClass = genericStructs[name]?.kind == "class"
         structs[inst] = info
         conformances[inst] = conformances[name]
         if synthesizedEq.contains(name) {
@@ -2203,12 +2206,24 @@ struct Checker {
         var methods: [FuncDecl] = []
         do {
             if let d = genericStructs[name] {
+                if d.superclass != nil {
+                    throw CheckError(message: "generic classes cannot have a superclass yet")
+                }
                 if !d.body.statics.isEmpty {
                     throw CheckError(message: "static stored properties not supported in generic types")
                 }
                 try declareFields(inst, d.body.fields)
                 fields = d.body.fields
                 methods = d.body.methods
+                var hasInit = false
+                for m in methods where m.kind == "init" {
+                    hasInit = true
+                }
+                if d.kind == "class" && !hasInit {
+                    for f in structs[inst]!.fields where !f.hasDefault && !f.weak {
+                        throw CheckError(message: "class '\(inst)' has no initializers")
+                    }
+                }
             } else if let d = genericEnums[name] {
                 if !d.body.statics.isEmpty {
                     throw CheckError(message: "static stored properties not supported in generic types")
@@ -2217,6 +2232,9 @@ struct Checker {
                 methods = d.body.methods
             }
             try registerMethods(inst, methods)
+            if structs[inst]!.isClass && structs[inst]!.inits.isEmpty {
+                structs[inst]!.inits = [Sig(name: "init", labels: [], params: [], ret: .named(inst))]
+            }
             try checkConformances(inst)
         } catch {
             typeParams = saved
