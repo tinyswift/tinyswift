@@ -4642,22 +4642,7 @@ impl Checker {
                 }
                 self.check_args(args, &sig)?;
                 if mutating || self.nc_mutating.contains(&sig.symbol) {
-                    // The receiver is accessed for the whole call, like an
-                    // `inout` argument.
-                    let p = access_path(recv);
-                    for a in args.iter() {
-                        if let ExprKind::InOut(inner) = &a.value.kind {
-                            let q = access_path(inner);
-                            let n = p.len().min(q.len());
-                            if n > 0 && p[..n] == q[..n] {
-                                return Err(Diagnostic::error(
-                                    a.value.span,
-                                    format!("overlapping accesses to '{}'", source_name(&p[0])),
-                                )
-                                .with_note("a mutating method has exclusive access to its receiver"));
-                            }
-                        }
-                    }
+                    receiver_overlap(recv, args)?;
                 }
                 *target = CallTarget::Method { symbol: sig.symbol.clone(), mutating };
                 e.ty = sig.ret;
@@ -4798,6 +4783,9 @@ impl Checker {
             self.check_args(args, &sig)?;
             let mut recv = Expr::new(ExprKind::SelfRef, name_span);
             recv.ty = self.nominal_type(id);
+            if mutating || self.nc_mutating.contains(&sig.symbol) {
+                receiver_overlap(&recv, args)?;
+            }
             *callee = Callee::Method(Box::new(recv), name, name_span);
             *target = CallTarget::Method { symbol: sig.symbol.clone(), mutating };
             e.ty = sig.ret;
@@ -6643,6 +6631,26 @@ fn access_path(e: &Expr) -> Vec<String> {
         ExprKind::Subscript(b, _) | ExprKind::DictDefault(b, _, _) => access_path(b),
         _ => vec![],
     }
+}
+
+/// A mutating method accesses its receiver for the whole call, like an
+/// `inout` argument: no `inout` argument may overlap it.
+fn receiver_overlap(recv: &Expr, args: &[Arg]) -> Result<()> {
+    let p = access_path(recv);
+    for a in args {
+        if let ExprKind::InOut(inner) = &a.value.kind {
+            let q = access_path(inner);
+            let n = p.len().min(q.len());
+            if n > 0 && p[..n] == q[..n] {
+                return Err(Diagnostic::error(
+                    a.value.span,
+                    format!("overlapping accesses to '{}'", source_name(&p[0])),
+                )
+                .with_note("a mutating method has exclusive access to its receiver"));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// True if `f` returns `some P`.

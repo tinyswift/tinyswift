@@ -222,6 +222,18 @@ struct Sig {
     var isMutating = false
     // Existential requirements: "normal" or "getter".
     var kind = "normal"
+    // Which parameters are `inout` (empty when none are).
+    var inouts: [Bool] = []
+    // The error type of a throwing function (`any Error` for `throws`).
+    var throwsType: Ty? = nil
+}
+
+// Where an error thrown at some point goes: "top" (top-level code stops),
+// "func" (propagates as `ty`, or is not allowed when `ty` is nil), or the
+// body of a `do` whose catch clauses are exhaustive ("doAll") or not ("do").
+struct ThrowCtx {
+    let kind: String
+    var ty: Ty? = nil
 }
 
 struct FieldInfo {
@@ -483,6 +495,11 @@ func stmtReturns(_ s: Stmt) -> Bool {
         return false
     case .block(let b):
         return blockReturns(b)
+    case .doCatch(let body, let catches):
+        for c in catches where !blockReturns(c.body) {
+            return false
+        }
+        return blockReturns(body)
     case .whileStmt(let conds, let body):
         return isTrue(conds) && !breaksOut(body, "", true)
     case .switchStmt(_, let cases):
@@ -553,6 +570,13 @@ func breaksOut(_ b: [Stmt], _ label: String, _ unlabeled: Bool) -> Bool {
             }
         case .block(let inner):
             if breaksOut(inner, label, unlabeled) {
+                return true
+            }
+        case .doCatch(let body, let catches):
+            if breaksOut(body, label, unlabeled) {
+                return true
+            }
+            for c in catches where breaksOut(c.body, label, unlabeled) {
                 return true
             }
         case .labeled(_, let body):
@@ -820,6 +844,9 @@ struct Checker {
     // mutable there.
     var selfType: String? = nil
     var selfMutating = false
+    var throwCtx: [ThrowCtx] = [ThrowCtx(kind: "top")]
+    // How many `try`s enclose the expression being checked.
+    var tryDepth = 0
     // The type whose static member is being checked.
     var staticCtx: String? = nil
     var inInit = false
@@ -901,9 +928,6 @@ struct Checker {
     // as a type.
     func existentialType(_ ps: [String]) throws -> Ty {
         for p in ps {
-            if p == "Error" {
-                throw Unsupported(what: "errors")
-            }
             if !isProtocolName(p) {
                 if structs[p] != nil || isBuiltinTypeName(p) {
                     throw CheckError(message: "'any' requires a protocol, but '\(p)' is not one")
@@ -1513,6 +1537,9 @@ struct Checker {
                 throw Unsupported(what: "this requirement")
             }
             var want = try signature(f, nil)
+            if !want.inouts.isEmpty {
+                throw Unsupported(what: "inout requirements")
+            }
             if f.kind == "init" {
                 want = Sig(name: want.name, labels: want.labels, params: want.params, ret: .named(name))
             }
@@ -1553,7 +1580,7 @@ struct Checker {
     // ---- declarations ----------------------------------------------------
 
     mutating func signature(_ f: FuncDecl, _ owner: String?) throws -> Sig {
-        if (!f.generics.isEmpty && !genericsOK) || f.isAsync || f.throwing || f.externC != nil {
+        if (!f.generics.isEmpty && !genericsOK) || f.isAsync || f.externC != nil {
             throw Unsupported(what: "this function")
         }
         let saved = resolveSelf
@@ -1563,12 +1590,14 @@ struct Checker {
         defer { resolveSelf = saved }
         var labels: [String] = []
         var params: [Ty] = []
+        var inouts: [Bool] = []
         for p in f.params {
-            if p.defaultValue != nil || p.isInout || !p.convention.isEmpty {
+            if !p.convention.isEmpty || (p.defaultValue != nil && !p.isInout) {
                 throw Unsupported(what: "this parameter")
             }
             labels.append(p.label ?? "")
             params.append(try resolve(p.type))
+            inouts.append(p.isInout)
         }
         var ret = Ty.void
         if let r = f.ret {
@@ -1577,8 +1606,38 @@ struct Checker {
         if f.kind == "init", let o = owner {
             ret = .named(o)
         }
+        for p in f.params where p.isInout && p.defaultValue != nil {
+            throw CheckError(message: "cannot provide default value to inout parameter")
+        }
+        var throwsType: Ty? = nil
+        if f.throwing {
+            throwsType = anyError
+            if let tr = f.throwsType {
+                if case .name("Never") = tr {
+                    throwsType = nil
+                } else {
+                    let et = try resolve(tr)
+                    if !isErrorType(et) {
+                        throw CheckError(message: "thrown type '\(display(et))' does not conform to the 'Error' protocol")
+                    }
+                    throwsType = et
+                }
+            }
+        }
+        if throwsType != nil {
+            if f.kind == "init", let o = owner, structs[o]!.isClass {
+                throw CheckError(message: "initializers of classes cannot throw yet")
+            }
+            if f.kind != "normal" && f.kind != "static" && f.kind != "init" {
+                throw CheckError(message: "only functions, methods and initializers can throw yet")
+            }
+        }
         var sig = Sig(name: f.name, labels: labels, params: params, ret: ret)
         sig.isMutating = f.isMutating
+        sig.throwsType = throwsType
+        if inouts.contains(true) {
+            sig.inouts = inouts
+        }
         return sig
     }
 
@@ -1986,6 +2045,7 @@ struct Checker {
             try visit(s, &state)
         }
         try checkDefinite(file.items)
+        try checkTryPositions(file.items)
     }
 
     // Pass 1c for one type: the signatures of its methods, initializers
@@ -2305,7 +2365,7 @@ struct Checker {
         let saved = scopes
         scopes = [scopes[0], [:]]
         for k in 0..<f.params.count {
-            try declare(f.params[k].name, sig.params[k], false)
+            try declare(f.params[k].name, sig.params[k], f.params[k].isInout)
         }
         let isInit = f.kind == "init"
         ret = isInit ? Ty.void : sig.ret
@@ -2331,7 +2391,11 @@ struct Checker {
         inInit = isInit
         assigned = []
         assignedSelf = false
+        let savedThrows = (throwCtx, tryDepth)
+        throwCtx = [ThrowCtx(kind: "func", ty: sig.throwsType)]
+        tryDepth = 0
         try block(body)
+        (throwCtx, tryDepth) = savedThrows
         selfType = nil
         staticCtx = nil
         selfMutating = false
@@ -2585,11 +2649,22 @@ struct Checker {
         case .labeled(_, let body):
             try stmt(body)
         case .deferStmt(let b):
+            // Errors cannot leave a `defer` body.
+            throwCtx.append(ThrowCtx(kind: "func"))
+            defer { throwCtx.removeLast() }
             try block(b)
         case .block(let b):
             try block(b)
         case .switchStmt(let subject, let cases):
             try switchStmt(subject, cases)
+        case .throwStmt(let e):
+            let t = try expr(e, nil)
+            if !isErrorType(t) {
+                throw CheckError(message: "thrown expression type '\(display(t))' does not conform to 'Error'")
+            }
+            try thrownOK(t, false)
+        case .doCatch(let body, let catches):
+            try doCatch(body, catches)
         default:
             throw Unsupported(what: "this statement")
         }
@@ -3554,6 +3629,44 @@ struct Checker {
                 return v.ty
             }
             return try caseRef(n, structs[n]!, name)
+        case .inOut:
+            throw CheckError(message: "'&' may only be used to pass an argument to inout parameter")
+        case .tryExpr(let kind, let inner):
+            tryDepth += 1
+            if kind != "plain" {
+                throwCtx.append(ThrowCtx(kind: "doAll"))
+            }
+            var want = expected
+            if kind == "optional" {
+                want = nil
+                if let t = expected {
+                    want = optionalInner(t)
+                }
+            }
+            let r: Ty
+            do {
+                r = try expr(inner, want)
+            } catch {
+                if kind != "plain" {
+                    throwCtx.removeLast()
+                }
+                tryDepth -= 1
+                throw error
+            }
+            if kind != "plain" {
+                throwCtx.removeLast()
+            }
+            tryDepth -= 1
+            if kind == "optional" {
+                if optionalInner(r) != nil {
+                    return r
+                }
+                if case .void = r {
+                    throw CheckError(message: "'try?' on a call without a result is not supported yet")
+                }
+                return .optional(r)
+            }
+            return r
         default:
             throw Unsupported(what: "this expression")
         }
@@ -3700,9 +3813,185 @@ struct Checker {
     }
 
     mutating func checkArgs(_ args: [Arg], _ sig: Sig) throws {
+        // Two `inout` arguments may not overlap (Swift's exclusivity rule):
+        // distinct stored properties are fine, array elements are not.
+        var paths: [[String]] = []
+        for a in args {
+            if case .inOut(let inner) = a.value {
+                paths.append(accessPath(inner))
+            }
+        }
+        for i in 0..<paths.count {
+            for j in (i + 1)..<paths.count where overlaps(paths[i], paths[j]) {
+                throw CheckError(message: "overlapping accesses to '\(paths[i][0])'")
+            }
+        }
         for k in 0..<args.count {
-            let t = try expr(args[k].value, sig.params[k])
-            try convert(t, sig.params[k])
+            let want = sig.params[k]
+            let inout = k < sig.inouts.count && sig.inouts[k]
+            if case .inOut(let inner) = args[k].value {
+                let t = try expr(inner, want)
+                if !inout {
+                    throw CheckError(message: "'&' used with non-inout argument of type '\(display(t))'")
+                }
+                if !same(t, want) {
+                    throw CheckError(
+                        message: "inout argument could be set to a value with a type other than '\(display(t))'; use a value declared as type '\(display(want))' instead"
+                    )
+                }
+                try checkAssignable(inner, "pass immutable")
+                continue
+            }
+            if inout {
+                throw CheckError(message: "passing value of type '\(display(want))' to an inout parameter requires explicit '&'")
+            }
+            let t = try expr(args[k].value, want)
+            try convert(t, want)
+        }
+        // A call of a throwing function must be marked with `try` and its
+        // errors handled.
+        if let tt = sig.throwsType {
+            if tryDepth == 0 {
+                throw CheckError(message: "call can throw but is not marked with 'try'")
+            }
+            try thrownOK(tt, true)
+        }
+    }
+
+    // Whether values of `t` can be thrown.
+    func isErrorType(_ t: Ty) -> Bool {
+        switch t {
+        case .existential(let ps):
+            return ps.count == 1 && ps[0] == "Error"
+        case .named(let n):
+            return conformsTo(n, "Error")
+        default:
+            return false
+        }
+    }
+
+    // Checks that an error of type `t` is handled or may propagate. `call`
+    // tells a throwing call from a `throw` statement.
+    func thrownOK(_ thrown: Ty, _ call: Bool) throws {
+        var t = thrown
+        var viaCatch = false
+        var i = throwCtx.count - 1
+        while i >= 0 {
+            let c = throwCtx[i]
+            i -= 1
+            switch c.kind {
+            case "top", "doAll":
+                return
+            case "do":
+                // The catch clauses rethrow what they do not handle.
+                t = anyError
+                viaCatch = true
+            default:
+                guard let ft = c.ty else {
+                    if viaCatch {
+                        throw CheckError(
+                            message: "errors thrown from here are not handled because the enclosing catch is not exhaustive")
+                    }
+                    if call {
+                        throw CheckError(message: "errors thrown from here are not handled")
+                    }
+                    throw CheckError(message: "error is not handled because the enclosing function is not declared 'throws'")
+                }
+                if same(ft, anyError) || same(ft, t) {
+                    return
+                }
+                throw CheckError(
+                    message: "thrown expression type '\(display(t))' cannot be converted to error type '\(display(ft))'")
+            }
+        }
+    }
+
+    // `do { ... } catch ... { ... }`.
+    mutating func doCatch(_ body: [Stmt], _ catches: [CatchClause]) throws {
+        var exhaustive = false
+        if let last = catches.last, last.type == nil, last.guardExpr == nil {
+            exhaustive = true
+            if let p = last.pattern {
+                switch p {
+                case .bind, .wildcard:
+                    break
+                default:
+                    exhaustive = false
+                }
+            }
+        }
+        throwCtx.append(ThrowCtx(kind: exhaustive ? "doAll" : "do"))
+        do {
+            try block(body)
+        } catch {
+            throwCtx.removeLast()
+            throw error
+        }
+        throwCtx.removeLast()
+        for c in catches {
+            scopes.append([:])
+            defer { scopes.removeLast() }
+            if let tr = c.type {
+                let et = try resolve(tr)
+                if !isErrorType(et) {
+                    throw CheckError(message: "type '\(display(et))' does not conform to the 'Error' protocol")
+                }
+                if let p = c.pattern {
+                    try pattern(p, et)
+                }
+            } else if let p = c.pattern {
+                try pattern(p, anyError)
+            } else {
+                try declare("error", anyError, false)
+            }
+            if let g = c.guardExpr {
+                try cond(g)
+            }
+            for s in c.body {
+                try stmt(s)
+            }
+        }
+        if !exhaustive {
+            do {
+                try thrownOK(anyError, false)
+            } catch {
+                throw CheckError(
+                    message: "errors thrown from here are not handled because the enclosing catch is not exhaustive")
+            }
+        }
+    }
+
+    // A mutating method has exclusive access to its receiver, like an
+    // `inout` argument.
+    func receiverOverlap(_ p: [String], _ args: [Arg]) throws {
+        for a in args {
+            if case .inOut(let inner) = a.value, overlaps(p, accessPath(inner)) {
+                throw CheckError(message: "overlapping accesses to '\(p[0])'")
+            }
+        }
+    }
+
+    // The variable and stored-property path an `inout` argument accesses;
+    // a subscript ends the path (any two elements may overlap).
+    func accessPath(_ e: Expr) -> [String] {
+        switch e {
+        case .name(let n):
+            if case .selfField(_) = lookup(n) {
+                return ["self", n]
+            }
+            return [n]
+        case .selfRef:
+            return ["self"]
+        case .paren(let inner):
+            return accessPath(inner)
+        case .member(let b, let f):
+            var p = accessPath(b)
+            p.append(f)
+            return p
+        case .subscriptExpr(let b, _), .subscriptDefault(let b, _, _):
+            return accessPath(b)
+        default:
+            return []
         }
     }
 
@@ -3783,6 +4072,9 @@ struct Checker {
                     throw CheckError(message: "cannot use mutating member on immutable value: 'self' is immutable")
                 }
                 try checkArgs(args, sig)
+                if sig.isMutating {
+                    try receiverOverlap(["self"], args)
+                }
                 return sig.ret
             }
         }
@@ -4141,6 +4433,9 @@ struct Checker {
                     try checkAssignable(recv, "use mutating member on immutable")
                 }
                 try checkArgs(args, sig)
+                if sig.isMutating {
+                    try receiverOverlap(accessPath(recv), args)
+                }
                 return sig.ret
             }
         }
@@ -4150,6 +4445,254 @@ struct Checker {
         throw CheckError(message: "value of type '\(s)' has no member '\(name)'")
     }
 }
+
+func overlaps(_ p: [String], _ q: [String]) -> Bool {
+    let n = min(p.count, q.count)
+    if n == 0 {
+        return false
+    }
+    for i in 0..<n where p[i] != q[i] {
+        return false
+    }
+    return true
+}
+
+// `src/sema/throwing.rs` moves throwing calls to the root of statements
+// and rejects a `try` it cannot move. The port only accepts a `try` at the
+// root of a statement's value, and skips files with any other.
+func containsTry(_ e: Expr) -> Bool {
+    switch e {
+    case .tryExpr:
+        return true
+    case .closure:
+        return false
+    case .str(let pieces):
+        for p in pieces {
+            if case .interp(let x) = p, containsTry(x) {
+                return true
+            }
+        }
+        return false
+    case .call(let callee, let args):
+        switch callee {
+        case .method(let r, _):
+            if containsTry(r) {
+                return true
+            }
+        case .value(let f):
+            if containsTry(f) {
+                return true
+            }
+        default:
+            break
+        }
+        for a in args where containsTry(a.value) {
+            return true
+        }
+        return false
+    case .member(let x, _), .field(let x, _), .unary(_, let x), .awaitExpr(let x), .force(let x), .bind(let x),
+            .optional(let x), .paren(let x), .cast(let x, _, _), .inOut(let x):
+        return containsTry(x)
+    case .binary(_, let a, let b), .coalesce(let a, let b), .subscriptExpr(let a, let b):
+        return containsTry(a) || containsTry(b)
+    case .ternary(let a, let b, let c), .subscriptDefault(let a, let b, let c):
+        return containsTry(a) || containsTry(b) || containsTry(c)
+    case .array(let xs), .tuple(_, let xs):
+        for x in xs where containsTry(x) {
+            return true
+        }
+        return false
+    case .dict(let ks, let vs):
+        for x in ks + vs where containsTry(x) {
+            return true
+        }
+        return false
+    default:
+        return false
+    }
+}
+
+// A statement's value: a `try` may appear where the value is always
+// evaluated, but not in a branch that runs only sometimes (`&&`, `??`, a
+// ternary branch), an optional chain or an `inout` argument.
+func rootValueOK(_ e: Expr) -> Bool {
+    switch e {
+    case .closure:
+        return true
+    case .tryExpr(_, let x), .paren(let x), .member(let x, _), .field(let x, _), .unary(_, let x),
+            .awaitExpr(let x), .force(let x), .bind(let x), .cast(let x, _, _):
+        return rootValueOK(x)
+    case .inOut(let x), .optional(let x):
+        return !containsTry(x)
+    case .binary(let op, let a, let b):
+        return rootValueOK(a) && (op == "&&" || op == "||" ? !containsTry(b) : rootValueOK(b))
+    case .coalesce(let a, let b):
+        return rootValueOK(a) && !containsTry(b)
+    case .ternary(let c, let a, let b):
+        return rootValueOK(c) && !containsTry(a) && !containsTry(b)
+    case .subscriptExpr(let a, let b):
+        return rootValueOK(a) && rootValueOK(b)
+    case .subscriptDefault(let a, let b, let c):
+        return rootValueOK(a) && rootValueOK(b) && rootValueOK(c)
+    case .str(let pieces):
+        for p in pieces {
+            if case .interp(let x) = p, !rootValueOK(x) {
+                return false
+            }
+        }
+        return true
+    case .call(let callee, let args):
+        switch callee {
+        case .method(let r, _):
+            if !rootValueOK(r) {
+                return false
+            }
+        case .value(let f):
+            if !rootValueOK(f) {
+                return false
+            }
+        default:
+            break
+        }
+        for a in args where !rootValueOK(a.value) {
+            return false
+        }
+        return true
+    case .array(let xs), .tuple(_, let xs):
+        for x in xs where !rootValueOK(x) {
+            return false
+        }
+        return true
+    case .dict(let ks, let vs):
+        for x in ks + vs where !rootValueOK(x) {
+            return false
+        }
+        return true
+    default:
+        return true
+    }
+}
+
+func tryPositionsOK(_ b: [Stmt]) -> Bool {
+    for s in b where !tryPositionOK(s) {
+        return false
+    }
+    return true
+}
+
+func condsTryOK(_ cs: [Cond]) -> Bool {
+    for k in 0..<cs.count {
+        var e = Expr.null
+        switch cs[k] {
+        case .expr(let x), .bind(_, _, let x), .match(_, let x):
+            e = x
+        }
+        if k == 0 ? !rootValueOK(e) : containsTry(e) {
+            return false
+        }
+    }
+    return true
+}
+
+func tryPositionOK(_ s: Stmt) -> Bool {
+    switch s {
+    case .varDecl(_, _, _, let initial):
+        if let e = initial {
+            return rootValueOK(e)
+        }
+        return true
+    case .expr(let e), .throwStmt(let e), .tupleDecl(_, _, let e):
+        return rootValueOK(e)
+    case .assign(let target, _, let value):
+        return rootValueOK(value) && !containsTry(target)
+    case .returnStmt(let e):
+        if let x = e {
+            return rootValueOK(x)
+        }
+        return true
+    case .ifStmt(let conds, let then, let els):
+        return condsTryOK(conds) && tryPositionsOK(then) && tryPositionsOK(els ?? [])
+    case .guardStmt(let conds, let els):
+        return condsTryOK(conds) && tryPositionsOK(els)
+    case .switchStmt(let subject, let cases):
+        if !rootValueOK(subject) {
+            return false
+        }
+        for c in cases {
+            if let g = c.guardExpr, containsTry(g) {
+                return false
+            }
+            if !tryPositionsOK(c.body) {
+                return false
+            }
+        }
+        return true
+    case .whileStmt(let conds, let body):
+        for c in conds {
+            switch c {
+            case .expr(let x), .bind(_, _, let x), .match(_, let x):
+                if containsTry(x) {
+                    return false
+                }
+            }
+        }
+        return tryPositionsOK(body)
+    case .repeatWhile(let body, let c):
+        return !containsTry(c) && tryPositionsOK(body)
+    case .forRange(_, let lo, let hi, _, let body):
+        return rootValueOK(lo) && !containsTry(hi) && tryPositionsOK(body)
+    case .forEach(_, _, let seq, let body):
+        return rootValueOK(seq) && tryPositionsOK(body)
+    case .block(let b), .deferStmt(let b):
+        return tryPositionsOK(b)
+    case .doCatch(let body, let catches):
+        if !tryPositionsOK(body) {
+            return false
+        }
+        for c in catches {
+            if let g = c.guardExpr, containsTry(g) {
+                return false
+            }
+            if !tryPositionsOK(c.body) {
+                return false
+            }
+        }
+        return true
+    case .localFunc(let f):
+        return tryPositionsOK(f.body)
+    case .labeled(_, let inner):
+        return tryPositionOK(inner)
+    default:
+        return true
+    }
+}
+
+func checkTryPositions(_ items: [Item]) throws {
+    for item in items {
+        var bodies: [[Stmt]] = []
+        switch item {
+        case .statement(let s):
+            bodies.append([s])
+        case .function(let f):
+            bodies.append(f.body)
+        case .typeDecl(let d), .extensionDecl(let d):
+            for m in d.body.methods {
+                bodies.append(m.body)
+            }
+        case .enumDecl(let d):
+            for m in d.body.methods {
+                bodies.append(m.body)
+            }
+        default:
+            break
+        }
+        for b in bodies where !tryPositionsOK(b) {
+            throw Unsupported(what: "'try' in this position")
+        }
+    }
+}
+
+let anyError = Ty.existential(["Error"])
 
 // The checker's verdict on a whole file: "ok", "error: <message>", or
 // "skip: <what>" when the file uses something not ported yet.
