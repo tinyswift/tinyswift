@@ -16,3 +16,20 @@ console.log(e.scale(1.5, 4));
 console.log(e.count_words(3n));
 console.log(e.isEven(4), e.isEven(255));
 e.greet();
+// Strings: UTF-8 bytes in memory from `cabi_realloc`; a string result is
+// the address of its bytes' address and length.
+const enc = new TextEncoder();
+const dec = new TextDecoder();
+function pass(s) {
+    const b = enc.encode(s);
+    const p = e.cabi_realloc(0, 0, 1, b.length);
+    new Uint8Array(e.memory.buffer, p, b.length).set(b);
+    return [p, b.length];
+}
+function take(area) {
+    const v = new DataView(e.memory.buffer);
+    return dec.decode(new Uint8Array(e.memory.buffer, v.getUint32(area, true), v.getUint32(area + 4, true)));
+}
+console.log(take(e.welcome(...pass("Node 🌍"), 2)));
+console.log(take(e.welcome(...pass(""), 1)));
+console.log(e.count_chars(...pass("héllo")));

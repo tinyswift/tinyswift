@@ -32,8 +32,25 @@ func greet() {
     print("hi from Swift")
 }
 
+// Strings cross as UTF-8 (the component model's canonical ABI).
+@_expose(wasm)
+func welcome(_ name: String, times: Int32) -> String {
+    var out = ""
+    for _ in 0..<times {
+        out += "Hello, \(name)! "
+    }
+    return out
+}
+
+@_expose(wasm, "count_chars")
+func countChars(_ s: String) -> Int {
+    return s.count
+}
+
 print(add(2, 40))
 print(scale(x: 1.5, by: 4))
 print(countWords(3))
 print(isEven(4), isEven(255))
 greet()
+print(welcome("Swift", times: 2))
+print(countChars("héllo"))

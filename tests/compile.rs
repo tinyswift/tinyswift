@@ -331,7 +331,9 @@ fn wasm_exports() {
         let out = Command::new("node").arg("--no-warnings").arg(&runner).arg(&wasm).output().unwrap();
         assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
         let expected = std::fs::read_to_string(src.with_extension("out")).unwrap()
-            + "exports: memory _start add scale count_words isEven greet\n42 -2147483648\n6\nmade 3 words\n3n\n1 0\nhi from Swift\n";
+            + "exports: memory _start add scale count_words isEven greet welcome count_chars cabi_realloc\n\
+               42 -2147483648\n6\nmade 3 words\n3n\n1 0\nhi from Swift\n\
+               Hello, Node 🌍! Hello, Node 🌍! \nHello, ! \n5n\n";
         assert_eq!(String::from_utf8_lossy(&out.stdout), expected);
     }
     let wasmtime = Command::new("wasmtime").arg("--version").output().is_ok_and(|o| o.status.success());
@@ -350,6 +352,8 @@ fn wasm_exports() {
         ("count-words(3)", "made 3 words\n3\n"),
         ("is-even(255)", "false\n"),
         ("greet()", "hi from Swift\n"),
+        ("welcome(\"Wasm 🌍\", 2)", "\"Hello, Wasm 🌍! Hello, Wasm 🌍! \"\n"),
+        ("count-chars(\"héllo\")", "5\n"),
     ] {
         let out = Command::new("wasmtime").arg("run").arg("--invoke").arg(call).arg(&wasm).output().unwrap();
         assert!(out.status.success(), "{call}: {}", String::from_utf8_lossy(&out.stderr));

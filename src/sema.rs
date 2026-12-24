@@ -1036,19 +1036,27 @@ fn wasm_exports(program: &Program, sigs: &HashMap<String, FuncSig>) -> Result<Ve
                 "'@_expose(wasm)' functions cannot throw, be async or take 'inout' parameters",
             ));
         }
-        let scalar = |t: Type| t.int_info().is_some() || matches!(t, Type::Bool | Type::Float | Type::Double);
+        let scalar =
+            |t: Type| t.int_info().is_some() || matches!(t, Type::Bool | Type::Float | Type::Double | Type::String);
         if let Some(t) = sig.params.iter().chain([&sig.ret]).find(|t| !scalar(**t) && **t != Type::Void) {
             return Err(Diagnostic::error(
                 e.span,
                 format!(
-                    "'@_expose(wasm)' functions may only take and return integers, floating point and 'Bool' for now, not '{t}'"
+                    "'@_expose(wasm)' functions may only take and return integers, floating point, 'Bool' and 'String' for now, not '{t}'"
                 ),
             ));
         }
         if e.name == "_start" || e.name == "memory" || out.iter().any(|x| x.name == e.name) {
             return Err(Diagnostic::error(e.span, format!("duplicate Wasm export name '{}'", e.name)));
         }
-        out.push(crate::ir::Export { func: f.symbol.clone(), name: e.name.clone(), params: e.params.clone() });
+        out.push(crate::ir::Export {
+            func: f.symbol.clone(),
+            name: e.name.clone(),
+            params: e.params.clone(),
+            types: sig.params.clone(),
+            result: (sig.ret != Type::Void).then_some(sig.ret),
+            strings: false,
+        });
     }
     Ok(out)
 }

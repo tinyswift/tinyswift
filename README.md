@@ -264,7 +264,9 @@ wasmtime run robots.wasm
 JavaScript, Rust, Go or Python hosts can call it. In a component it becomes
 a typed export in the component's WIT world, under its name in kebab case
 (`countWords` → `count-words`). Parameters and results are integers,
-floating point and `Bool` for now. Top-level code only runs from `_start`
+floating point, `Bool` and `String`; strings cross as UTF-8, following the
+component model's canonical ABI (the core module exports `cabi_realloc`
+for hosts to allocate them). Top-level code only runs from `_start`
 (`wasi:cli/run`), so a program with exports keeps its state in `static`
 properties or in globals of other files, which are initialized lazily.
 
@@ -277,6 +279,9 @@ func add(_ a: Int32, _ b: Int32) -> Int32 { a &+ b }
 tinyswift emit-wasm --component lib.swift -o lib.wasm
 wasmtime run --invoke 'add(2, 40)' lib.wasm    # 42
 ```
+
+A function taking and returning `String` becomes `greet: func(name:
+string) -> string` in the component's WIT world.
 
 ## Browser playground
 

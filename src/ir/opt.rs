@@ -35,6 +35,9 @@ pub fn remove_unused_functions(m: &mut Module) {
     let mut work = vec!["main".to_string()];
     // Exported functions are called from outside.
     work.extend(m.exports.iter().map(|e| e.func.clone()));
+    if m.exports.iter().any(|e| e.strings) {
+        work.push("$cabi_realloc".into());
+    }
     while let Some(n) = work.pop() {
         if !live.insert(n.clone()) {
             continue;

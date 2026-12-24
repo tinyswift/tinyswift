@@ -426,6 +426,11 @@ pub struct Export {
     pub name: String,
     /// The parameters' names, for the component's function type.
     pub params: Vec<String>,
+    /// The Swift types of the parameters and the result.
+    pub types: Vec<crate::ast::Type>,
+    pub result: Option<crate::ast::Type>,
+    /// Whether strings cross the boundary (which needs `cabi_realloc`).
+    pub strings: bool,
 }
 
 impl Module {

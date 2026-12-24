@@ -318,16 +318,16 @@ pub fn compile_component(m: &ir::Module) -> Result<Vec<u8>, String> {
     let clocks = uses(|op| matches!(op, Op::Now(_)));
     let mut exports = Vec::new();
     for e in &m.exports {
-        let f = m.funcs.iter().find(|f| f.name == e.func).ok_or("an exported function that was not compiled")?;
         let mut params = Vec::new();
-        for (n, t) in e.params.iter().zip(&f.params) {
+        for (n, t) in e.params.iter().zip(&e.types) {
             params.push((component::kebab(n)?, component_valtype(*t)));
         }
         exports.push(component::Export {
             core: e.name.clone(),
             name: component::kebab(&e.name)?,
             params,
-            result: f.ret.first().map(|t| component_valtype(*t)),
+            result: e.result.map(component_valtype),
+            strings: e.strings,
         });
     }
     Ok(component::wrap(&core_module(m, true)?.encode(), ir::interp::INITIAL_PAGES as u32, io, clocks, &exports))
@@ -339,6 +339,7 @@ fn component_valtype(t: Type) -> u8 {
         Type::Bool => 0x7f,
         Type::Float => 0x76,
         Type::Double => 0x75,
+        Type::String => 0x73,
         _ => match t.int_info() {
             Some((8, true)) => 0x7e,
             Some((8, false)) => 0x7d,
@@ -479,6 +480,21 @@ fn core_module(m: &ir::Module, component: bool) -> Result<encode::Module, String
         c.call(RT_FLUSH);
         module.funcs.push(encode::Func { params, results, locals: Vec::new(), code: c });
         module.exports.push((e.name.clone(), FIRST_USER + all.len() as u32 + k as u32));
+    }
+    // `cabi_realloc`, for hosts passing strings to exported functions.
+    if let Some(&realloc) = index.get("$cabi_realloc") {
+        let mut c = Code::default();
+        for i in 0..4 {
+            c.get(i).op(op::I64_EXTEND_I32_U);
+        }
+        c.call(realloc).op(op::I32_WRAP_I64);
+        module.funcs.push(encode::Func {
+            params: vec![ValType::I32; 4],
+            results: vec![ValType::I32],
+            locals: Vec::new(),
+            code: c,
+        });
+        module.exports.push(("cabi_realloc".into(), FIRST_USER + all.len() as u32 + m.exports.len() as u32));
     }
     module.types = sigs;
     module.pages = ir::interp::INITIAL_PAGES as u32;
