@@ -43,4 +43,4 @@ func collect<S: Sequence>(_ s: S) -> [S.Element] {
 }
 print(P().map { $0 * 2 }, collect(P()), Array(P()), P().contains(2))
 let window = 1..<4
-print(window.map { $0 * $0 }, Array(window), window.reversed(), window.contains(0))
+print(window.map { $0 * $0 }, Array(window), Array(window.reversed()), window.contains(0))

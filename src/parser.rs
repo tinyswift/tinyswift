@@ -1955,8 +1955,17 @@ impl Parser {
                     }
                 }
                 self.expect(&Tok::RParen, "to end tuple pattern")?;
+                // `let (a, b): (Int, String) = e` checks `e` against the type.
+                let ty = if self.eat(&Tok::Colon) { Some(self.type_ref()?) } else { None };
                 self.expect(&Tok::Assign, "after tuple pattern")?;
-                let init = self.expr()?;
+                let mut init = self.expr()?;
+                if let Some(ty) = ty {
+                    let span = init.span;
+                    init = Expr::new(
+                        ExprKind::Cast { value: Box::new(init), kind: CastKind::As, ty, target: Type::Unknown },
+                        span,
+                    );
+                }
                 StmtKind::TupleDecl { mutable, names, init, types: Vec::new() }
             }
             Tok::Let | Tok::Var => {
@@ -2944,7 +2953,29 @@ impl Parser {
                 }
                 _ => None,
             };
-            let value = self.expr()?;
+            // An operator as a function: `reduce(0, +)`, `sorted(by: >)`
+            // is `{ $0 op $1 }`.
+            let value = if let Some((op, _)) = Self::binop_info(self.peek())
+                && matches!(self.peek_at(1), Tok::RParen | Tok::Comma)
+            {
+                let span = self.bump().span;
+                let param = |n: &str| Expr::new(ExprKind::Name(n.into()), span);
+                let body = Expr::new(ExprKind::Binary(op, Box::new(param("$0")), Box::new(param("$1"))), span);
+                let c = Closure {
+                    params: Vec::new(),
+                    implicit_params: true,
+                    ret: None,
+                    body: Block { stmts: vec![Stmt { kind: StmtKind::Expr(body), span }] },
+                    symbol: String::new(),
+                    capture_list: Vec::new(),
+                    captures: Vec::new(),
+                    param_types: Vec::new(),
+                    ret_type: Type::Unknown,
+                };
+                Expr::new(ExprKind::Closure(Box::new(c)), span)
+            } else {
+                self.expr()?
+            };
             args.push(Arg { label, value });
             if !self.eat(&Tok::Comma) {
                 break;

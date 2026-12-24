@@ -332,6 +332,7 @@ fn check_program(mut program: Program, intrinsics: bool) -> Result<Checked> {
         all_sigs: HashMap::new(),
         generic_funcs: HashMap::new(),
         generic_methods: HashMap::new(),
+        hoisted: Vec::new(),
         method_overloads: HashMap::new(),
         type_params: HashMap::new(),
         instances: HashMap::new(),
@@ -859,6 +860,7 @@ fn check_program(mut program: Program, intrinsics: bool) -> Result<Checked> {
             None => program.items.push(Item::Func(f)),
         }
     }
+    program.items.extend(std::mem::take(&mut cx.hoisted).into_iter().map(Item::Func));
     // Instances of generic methods of non-generic types.
     for item in &mut program.items {
         let (name, methods) = match item {
@@ -1165,6 +1167,8 @@ struct Checker {
     /// Generic methods, with the generic parameters of their type's
     /// instance; each call instantiates a copy, like a generic function.
     generic_methods: HashMap<MethodKey, (FuncDecl, HashMap<String, Type>)>,
+    /// Local functions declared in closures, checked (see `stmt`).
+    hoisted: Vec<FuncDecl>,
     /// Methods overloaded by parameter type: every signature under the key
     /// (`methods` holds the first).
     method_overloads: HashMap<MethodKey, Vec<FuncSig>>,
@@ -2978,7 +2982,14 @@ impl Checker {
             StmtKind::LocalFunc(f) if !f.generics.is_empty() => {
                 return Err(Diagnostic::error(f.generics[0].span, "generic local functions are not supported yet"));
             }
-            StmtKind::LocalFunc(f) => self.local_func(f)?,
+            StmtKind::LocalFunc(f) => {
+                self.local_func(f)?;
+                // The backends find local functions in function bodies, not
+                // in closures: one declared in a closure becomes a global.
+                if !self.closures.is_empty() {
+                    self.hoisted.push((**f).clone());
+                }
+            }
             StmtKind::Block(b) => self.block(b)?,
             StmtKind::Defer(b) => {
                 // Errors cannot leave a `defer` body.

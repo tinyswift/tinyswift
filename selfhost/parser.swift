@@ -1217,7 +1217,14 @@ struct Parser {
                     _ = bump()
                 }
             }
-            args.append(Arg(label: label, value: try expr()))
+            // An operator as a function: `reduce(0, +)` is `{ $0 + $1 }`.
+            if let op = binaryOperator(), isPunctAt(1, ")") || isPunctAt(1, ",") {
+                _ = bump()
+                let body = Stmt.expr(.binary(op, .name("$0"), .name("$1")))
+                args.append(Arg(label: label, value: .closure(Closure(params: [], implicitParams: true, ret: nil, body: [body]))))
+            } else {
+                args.append(Arg(label: label, value: try expr()))
+            }
             if !eat(",") {
                 break
             }
@@ -2381,8 +2388,17 @@ struct Parser {
                 }
             }
             try expect(")")
+            // `let (a, b): (Int, String) = e` checks `e` against the type.
+            var ty: TypeRef? = nil
+            if eat(":") {
+                ty = try typeRef()
+            }
             try expect("=")
-            s = .tupleDecl(mutable, names, try expr())
+            var e = try expr()
+            if let t = ty {
+                e = .cast(e, "as", t)
+            }
+            s = .tupleDecl(mutable, names, e)
         } else if isPunct("let") || isPunct("var") {
             let mutable = isPunct("var")
             _ = bump()
