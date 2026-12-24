@@ -13,7 +13,7 @@ use super::*;
 
 const COUNT: u32 = 16;
 const CAP: u32 = 24;
-const ITEMS: u32 = 32;
+pub(super) const ITEMS: u32 = 32;
 
 const INDEX_MSG: &str = "Fatal error: Index out of range";
 

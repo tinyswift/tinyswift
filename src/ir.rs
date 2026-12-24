@@ -429,7 +429,8 @@ pub struct Export {
     /// The Swift types of the parameters and the result.
     pub types: Vec<crate::ast::Type>,
     pub result: Option<crate::ast::Type>,
-    /// Whether strings cross the boundary (which needs `cabi_realloc`).
+    /// Whether strings or arrays cross the boundary (which needs
+    /// `cabi_realloc` and the module's memory).
     pub strings: bool,
 }
 

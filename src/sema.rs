@@ -1036,13 +1036,13 @@ fn wasm_exports(program: &Program, sigs: &HashMap<String, FuncSig>) -> Result<Ve
                 "'@_expose(wasm)' functions cannot throw, be async or take 'inout' parameters",
             ));
         }
-        let scalar =
-            |t: Type| t.int_info().is_some() || matches!(t, Type::Bool | Type::Float | Type::Double | Type::String);
-        if let Some(t) = sig.params.iter().chain([&sig.ret]).find(|t| !scalar(**t) && **t != Type::Void) {
+        let number = |t: Type| t.int_info().is_some() || matches!(t, Type::Bool | Type::Float | Type::Double);
+        let allowed = |t: Type| number(t) || t == Type::String || t.array_elem().is_some_and(number) || t == Type::Void;
+        if let Some(t) = sig.params.iter().chain([&sig.ret]).find(|t| !allowed(**t)) {
             return Err(Diagnostic::error(
                 e.span,
                 format!(
-                    "'@_expose(wasm)' functions may only take and return integers, floating point, 'Bool' and 'String' for now, not '{t}'"
+                    "'@_expose(wasm)' functions may only take and return integers, floating point, 'Bool', 'String' and arrays of numbers or 'Bool' for now, not '{t}'"
                 ),
             ));
         }
