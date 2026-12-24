@@ -962,6 +962,37 @@ fn language_server() {
             .starts_with("func area(_ r: Rect) -> Int {\n    return r.w * r.h\n}")
     );
 
+    // Completion: members after `.` (here of a variable initialized by a
+    // call of `Rect`), and names in scope elsewhere.
+    let editing = "let r = Rect(w: 1, h: 1)\nlet total = ar\nprint(r.)\n";
+    send(format!(
+        r#"{{"jsonrpc":"2.0","method":"textDocument/didChange","params":{{"textDocument":{{"uri":{},"version":3}},"contentChanges":[{{"text":{}}}]}}}}"#,
+        esc(&main_uri),
+        esc(editing)
+    ));
+    let labels = |m: &Json| -> Vec<String> {
+        m.get("result")
+            .and_then(Json::as_array)
+            .unwrap()
+            .iter()
+            .filter_map(|i| i.get("label").and_then(Json::as_str).map(String::from))
+            .collect()
+    };
+    let mut complete = |id: u32, line: usize, character: usize| -> Vec<String> {
+        send(format!(
+            r#"{{"jsonrpc":"2.0","id":{id},"method":"textDocument/completion","params":{{"textDocument":{{"uri":{}}},"position":{{"line":{line},"character":{character}}}}}}}"#,
+            esc(&main_uri)
+        ));
+        let mut m = recv();
+        while m.get("id").is_none() {
+            m = recv();
+        }
+        labels(&m)
+    };
+    assert_eq!(complete(10, 2, 8), ["h", "w"]);
+    assert_eq!(complete(11, 1, 14), ["area"]);
+    assert!(complete(12, 2, 1).iter().any(|l| l == "print"));
+
     send(r#"{"jsonrpc":"2.0","id":6,"method":"shutdown"}"#.into());
     let mut bye = recv();
     while bye.get("id").is_none() {

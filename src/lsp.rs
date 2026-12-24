@@ -3,8 +3,8 @@
 //! It keeps the open documents, type-checks the module a document belongs
 //! to (the whole package when it is in one, with the editor's unsaved text)
 //! after every change and publishes the diagnostic, and answers
-//! formatting (`tinyswift fmt`), document symbols, go-to-definition and
-//! hover (the declaration of the name under the cursor).
+//! formatting (`tinyswift fmt`), document symbols, go-to-definition,
+//! hover (the declaration of the name under the cursor) and completion.
 
 use std::collections::{HashMap, HashSet};
 use std::io::{self, BufRead, Write};
@@ -125,6 +125,7 @@ impl Server {
                         ("documentSymbolProvider", Json::Bool(true)),
                         ("definitionProvider", Json::Bool(true)),
                         ("hoverProvider", Json::Bool(true)),
+                        ("completionProvider", Json::obj(vec![("triggerCharacters", Json::Arr(vec![Json::str(".")]))])),
                     ]),
                 ),
                 (
@@ -205,6 +206,18 @@ impl Server {
                                 ("range", range(ftext, span.start, span.end)),
                             ])
                         })
+                        .collect(),
+                ))
+            }
+            "textDocument/completion" => {
+                let text = self.text(&uri)?;
+                let line = params.at(&["position", "line"]).and_then(Json::as_i64).unwrap_or(0) as usize;
+                let col = params.at(&["position", "character"]).and_then(Json::as_i64).unwrap_or(0) as usize;
+                let items = self.complete(&uri, &text, offset(&text, line, col));
+                Some(Json::Arr(
+                    items
+                        .into_iter()
+                        .map(|(label, kind)| Json::obj(vec![("label", Json::str(label)), ("kind", Json::num(kind))]))
                         .collect(),
                 ))
             }
@@ -327,6 +340,327 @@ impl Server {
         }
         out
     }
+}
+
+// LSP CompletionItemKind values.
+const C_METHOD: u32 = 2;
+const C_FUNCTION: u32 = 3;
+const C_VARIABLE: u32 = 6;
+const C_CLASS: u32 = 7;
+const C_INTERFACE: u32 = 8;
+const C_PROPERTY: u32 = 10;
+const C_ENUM: u32 = 13;
+const C_KEYWORD: u32 = 14;
+const C_ENUM_MEMBER: u32 = 20;
+const C_STRUCT: u32 = 22;
+const C_TYPE_PARAMETER: u32 = 25;
+
+const KEYWORDS: &[&str] = &[
+    "actor",
+    "as",
+    "async",
+    "await",
+    "break",
+    "case",
+    "catch",
+    "class",
+    "consume",
+    "consuming",
+    "continue",
+    "default",
+    "defer",
+    "deinit",
+    "do",
+    "else",
+    "enum",
+    "extension",
+    "false",
+    "fileprivate",
+    "for",
+    "func",
+    "guard",
+    "if",
+    "import",
+    "in",
+    "init",
+    "inout",
+    "internal",
+    "is",
+    "let",
+    "mutating",
+    "nil",
+    "private",
+    "protocol",
+    "public",
+    "repeat",
+    "return",
+    "self",
+    "static",
+    "struct",
+    "switch",
+    "throw",
+    "throws",
+    "true",
+    "try",
+    "typealias",
+    "unsafe",
+    "var",
+    "where",
+    "while",
+];
+
+/// Library functions and types every program can use.
+const LIBRARY: &[(&str, u32)] = &[
+    ("print", C_FUNCTION),
+    ("readLine", C_FUNCTION),
+    ("min", C_FUNCTION),
+    ("max", C_FUNCTION),
+    ("abs", C_FUNCTION),
+    ("precondition", C_FUNCTION),
+    ("fatalError", C_FUNCTION),
+    ("Int", C_STRUCT),
+    ("Double", C_STRUCT),
+    ("Float", C_STRUCT),
+    ("Bool", C_STRUCT),
+    ("String", C_STRUCT),
+    ("Character", C_STRUCT),
+    ("Array", C_STRUCT),
+    ("Dictionary", C_STRUCT),
+    ("Task", C_STRUCT),
+];
+
+const STRING_MEMBERS: &[&str] = &[
+    "count",
+    "isEmpty",
+    "first",
+    "last",
+    "uppercased",
+    "lowercased",
+    "hasPrefix",
+    "hasSuffix",
+    "contains",
+    "split",
+    "reversed",
+    "sorted",
+    "map",
+    "filter",
+    "utf8",
+    "unicodeScalars",
+    "append",
+    "indices",
+    "dropFirst",
+    "dropLast",
+    "prefix",
+    "suffix",
+    "starts",
+    "joined",
+];
+
+const ARRAY_MEMBERS: &[&str] = &[
+    "count",
+    "isEmpty",
+    "first",
+    "last",
+    "append",
+    "insert",
+    "remove",
+    "removeLast",
+    "removeFirst",
+    "removeAll",
+    "popLast",
+    "contains",
+    "firstIndex",
+    "map",
+    "compactMap",
+    "flatMap",
+    "filter",
+    "reduce",
+    "forEach",
+    "sorted",
+    "sort",
+    "reversed",
+    "enumerated",
+    "indices",
+    "min",
+    "max",
+    "joined",
+    "allSatisfy",
+    "dropFirst",
+    "dropLast",
+    "prefix",
+    "suffix",
+    "swapAt",
+];
+
+fn completion_kind(symbol_kind: u32) -> u32 {
+    match symbol_kind {
+        CLASS => C_CLASS,
+        METHOD | CONSTRUCTOR => C_METHOD,
+        PROPERTY => C_PROPERTY,
+        ENUM => C_ENUM,
+        INTERFACE => C_INTERFACE,
+        FUNCTION => C_FUNCTION,
+        ENUM_MEMBER => C_ENUM_MEMBER,
+        STRUCT => C_STRUCT,
+        TYPE_PARAMETER => C_TYPE_PARAMETER,
+        _ => C_VARIABLE,
+    }
+}
+
+impl Server {
+    /// Completions at byte `at` of `text` (the document `uri`): after a
+    /// `.`, the members of the receiver's type when it can be told (a type
+    /// name, `self`, or a variable declared with a type or initialized by
+    /// a call of one), else the enum cases; elsewhere the keywords, the
+    /// module's declarations, the names declared earlier in the file and
+    /// the library's. Only names starting with the word being typed.
+    fn complete(&self, uri: &str, text: &str, at: usize) -> Vec<(String, u32)> {
+        let at = at.min(text.len());
+        let word_start = text[..at].rfind(|c: char| !(c.is_alphanumeric() || c == '_')).map_or(0, |i| i + 1);
+        let word = &text[word_start..at];
+        let before = text[..word_start].trim_end_matches([' ', '\t']);
+        // The module's declarations, this document without the line being
+        // edited (which may not parse yet).
+        let (files, modules) = self.module_files(uri);
+        let line_start = text[..at].rfind('\n').map_or(0, |i| i + 1);
+        let line_end = text[at..].find('\n').map_or(text.len(), |i| at + i);
+        let edited = format!("{}{}", &text[..line_start], &text[line_end..]);
+        let mut syms = Vec::new();
+        for (furi, ftext) in &files {
+            syms.extend(symbols(if furi == uri { &edited } else { ftext }, &modules));
+        }
+        let mut out: Vec<(String, u32)> = Vec::new();
+        let mut add = |name: &str, kind: u32| {
+            if name.starts_with(word) && !name.is_empty() && !out.iter().any(|(n, _)| n == name) {
+                out.push((name.to_string(), kind));
+            }
+        };
+        if let Some(recv_end) = before.strip_suffix('.').map(str::len) {
+            let recv_start =
+                before[..recv_end].rfind(|c: char| !(c.is_alphanumeric() || c == '_')).map_or(0, |i| i + 1);
+            let recv = &before[recv_start..recv_end];
+            let ty = if recv.is_empty() {
+                None
+            } else if recv.starts_with(char::is_uppercase) {
+                Some(recv.to_string())
+            } else if recv == "self" {
+                enclosing_type(&text[..at])
+            } else {
+                declared_type(&text[..at], recv)
+            };
+            match ty.as_deref() {
+                Some("String") => STRING_MEMBERS.iter().for_each(|m| add(m, C_METHOD)),
+                Some(t) if t.starts_with('[') => ARRAY_MEMBERS.iter().for_each(|m| add(m, C_METHOD)),
+                Some(t) => {
+                    let ext = format!("extension {t}");
+                    for s in syms.iter().filter(|s| s.name == t || s.name == ext) {
+                        for c in &s.children {
+                            add(&c.name, completion_kind(c.kind));
+                        }
+                    }
+                }
+                // An implicit member (`.north`): the enums' cases.
+                None if recv.is_empty() => {
+                    for s in syms.iter().filter(|s| s.kind == ENUM) {
+                        for c in s.children.iter().filter(|c| c.kind == ENUM_MEMBER) {
+                            add(&c.name, C_ENUM_MEMBER);
+                        }
+                    }
+                }
+                None => {}
+            }
+            out.sort();
+            return out;
+        }
+        for s in &syms {
+            if !s.name.starts_with("extension ") {
+                add(&s.name, completion_kind(s.kind));
+            }
+        }
+        for n in declared_names(&text[..word_start]) {
+            add(&n, C_VARIABLE);
+        }
+        for (n, k) in LIBRARY {
+            add(n, *k);
+        }
+        for k in KEYWORDS {
+            add(k, C_KEYWORD);
+        }
+        out.sort();
+        out
+    }
+}
+
+/// The names declared with `let`/`var`, as parameters or loop variables
+/// in `text` (the document before the cursor).
+fn declared_names(text: &str) -> Vec<String> {
+    let Ok(toks) = lexer::lex(text) else { return Vec::new() };
+    let mut out = Vec::new();
+    for (i, t) in toks.iter().enumerate() {
+        let next = toks.get(i + 1).map(|t| &t.tok);
+        match (&t.tok, next) {
+            (Tok::Let | Tok::Var | Tok::For | Tok::Case, Some(Tok::Ident(n))) => out.push(n.clone()),
+            // `name: Type` in a parameter list.
+            (Tok::Ident(n), Some(Tok::Colon))
+                if matches!(
+                    toks.get(i.wrapping_sub(1)).map(|t| &t.tok),
+                    Some(Tok::LParen | Tok::Comma | Tok::Ident(_) | Tok::Underscore)
+                ) =>
+            {
+                out.push(n.clone())
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+/// The type of variable `name` as written in `text`: `name: Type` or
+/// `name = Type(...)`, the last such declaration.
+fn declared_type(text: &str, name: &str) -> Option<String> {
+    let toks = lexer::lex(text).ok()?;
+    let mut found = None;
+    for (i, t) in toks.iter().enumerate() {
+        if !matches!(&t.tok, Tok::Ident(n) if n == name) {
+            continue;
+        }
+        match (toks.get(i + 1).map(|t| &t.tok), toks.get(i + 2).map(|t| &t.tok)) {
+            (Some(Tok::Colon), Some(Tok::Ident(ty))) => found = Some(ty.clone()),
+            (Some(Tok::Colon), Some(Tok::LBracket)) => found = Some("[".into()),
+            (Some(Tok::Assign), Some(Tok::Ident(ty))) if ty.starts_with(char::is_uppercase) => found = Some(ty.clone()),
+            (Some(Tok::Assign), Some(Tok::Str(_))) => found = Some("String".into()),
+            (Some(Tok::Assign), Some(Tok::LBracket)) => found = Some("[".into()),
+            _ => {}
+        }
+    }
+    found
+}
+
+/// The type whose declaration (or extension) the end of `text` is in.
+fn enclosing_type(text: &str) -> Option<String> {
+    let toks = lexer::lex(text).ok()?;
+    let mut stack: Vec<Option<String>> = Vec::new();
+    let mut pending = None;
+    for (i, t) in toks.iter().enumerate() {
+        match &t.tok {
+            Tok::Struct | Tok::Enum => {
+                if let Some(Tok::Ident(n)) = toks.get(i + 1).map(|t| &t.tok) {
+                    pending = Some(n.clone());
+                }
+            }
+            Tok::Ident(k) if matches!(k.as_str(), "class" | "actor" | "extension" | "protocol") => {
+                if let Some(Tok::Ident(n)) = toks.get(i + 1).map(|t| &t.tok) {
+                    pending = Some(n.clone());
+                }
+            }
+            Tok::LBrace => stack.push(pending.take()),
+            Tok::RBrace => {
+                stack.pop();
+            }
+            _ => {}
+        }
+    }
+    stack.into_iter().rev().flatten().next()
 }
 
 /// The declarations in one file (empty if it does not parse).
@@ -497,5 +831,16 @@ mod tests {
         assert_eq!(position(text, second).to_string(), r#"{"line":1,"character":8}"#);
         assert_eq!(offset(text, 1, 8), second);
         assert_eq!(uri_to_path("file:///tmp/a%20b.swift"), PathBuf::from("/tmp/a b.swift"));
+    }
+
+    #[test]
+    fn completion_context() {
+        let text =
+            "struct P {\n    var x = 0\n    func f(by k: Int) {\n        let s = \"a\"\n        for i in [1] {\n";
+        assert_eq!(enclosing_type(text).as_deref(), Some("P"));
+        assert_eq!(enclosing_type("struct P {}\nfunc g() {\n"), None);
+        assert_eq!(declared_type(text, "s").as_deref(), Some("String"));
+        assert_eq!(declared_type(text, "k").as_deref(), Some("Int"));
+        assert_eq!(declared_names(text), ["x", "k", "s", "i"]);
     }
 }

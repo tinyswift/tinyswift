@@ -537,8 +537,12 @@ Status: ✅ done · 🚧 in progress · ⏳ planned
   hover by name.
 * ✅ MCP server (`tinyswift mcp`): check, run (sandboxed interpreter with a
   step limit), test and format as tools for AI coding agents.
-* Language server, next: completion, fix-its, type-aware hover and
-  references (and the same through MCP).
+* ✅ Language server completion: keywords, the package's declarations,
+  names declared earlier, library functions, and members after `.` for
+  type names, `self`, variables declared with a type or initialized by a
+  call of one, strings and arrays, and enum cases for implicit members.
+* Language server, next: type-aware completion and hover from the
+  checker, fix-its and references (and the same through MCP).
 
 ### M8 — Production 🚧
 
