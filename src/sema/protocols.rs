@@ -853,6 +853,7 @@ fn synthesized_eq(type_name: &str, fields: &[FieldDecl], cases: Option<&[EnumCas
         inout: false,
         convention: ParamConvention::Default,
         escaping: false,
+        variadic: false,
     };
     FuncDecl {
         is_override: false,

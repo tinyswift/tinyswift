@@ -43,6 +43,8 @@ pub struct FuncSig {
     pub inouts: Vec<bool>,
     /// Which parameters are `@escaping` closures.
     pub escaping: Vec<bool>,
+    /// Which parameters are variadic (`Int...`, of type `[Int]`).
+    pub variadic: Vec<bool>,
     /// `rethrows`: a call throws only when a function argument throws.
     pub rethrows: bool,
     /// Which parameters the callee owns (`consuming` parameters of
@@ -213,7 +215,9 @@ pub struct Checked {
 type FuncKey = (String, Vec<Option<String>>, Vec<Type>);
 /// A generic function's name and labels plus its type arguments.
 /// A function's argument labels and default argument values.
-type Overload = (Vec<Option<String>>, Vec<Option<Expr>>);
+/// A candidate's argument labels, default arguments and variadic
+/// parameters.
+type Overload = (Vec<Option<String>>, Vec<Option<Expr>>, Vec<bool>);
 type InstanceKey = (String, Vec<Option<String>>, Vec<Type>);
 /// A generic instance's function or method, its type arguments and its owner.
 type PendingBody = (FuncDecl, HashMap<String, Type>, Option<(StructId, bool)>);
@@ -2006,6 +2010,7 @@ impl Checker {
             defaults,
             inouts,
             escaping: f.params.iter().map(|p| p.escaping).collect(),
+            variadic: f.params.iter().map(|p| p.variadic).collect(),
             rethrows,
             owned,
             consuming_self,
@@ -2445,6 +2450,12 @@ impl Checker {
         if let Some(&id) = self.type_instances.get(&key) {
             return Ok(self.nominal_type(id));
         }
+        // A generic template's signature, checked with stand-in type
+        // arguments (`Int`): only its shape matters, so no instance is
+        // made (`Result<Int, Int>` would not type-check).
+        if !self.placeholders.is_empty() {
+            return Ok(Type::Unknown);
+        }
         let mut inst_name =
             format!("{name}<{}>", types.iter().map(|t| swift_type_name(*t)).collect::<Vec<_>>().join(", "));
         if let Some(n) = inline_array_count(name) {
@@ -2703,7 +2714,7 @@ impl Checker {
         let init = inits.iter().find(|f| {
             filled = args.to_vec();
             let defaults: Vec<Option<Expr>> = f.params.iter().map(|p| p.default.clone()).collect();
-            fill_defaults(&param_labels(f), &defaults, &mut filled)
+            fill_defaults(&param_labels(f), &defaults, &param_variadic(f), &mut filled)
         });
         let args = if init.is_some() { &filled[..] } else { args };
         let param_types: Vec<Option<TypeRef>> = if let Some(init) = init {
@@ -2742,14 +2753,14 @@ impl Checker {
     /// If no member `key` of type `id` takes exactly these argument labels
     /// but one does once its default arguments are filled in, fills them in.
     fn fill_member_defaults(&self, id: StructId, key: &str, args: &mut Vec<Arg>, labels: &mut Vec<Option<String>>) {
-        if self.methods.contains_key(&(id, key.to_string(), labels.clone())) {
+        if self.methods.get(&(id, key.to_string(), labels.clone())).is_some_and(|s| !s.variadic.contains(&true)) {
             return;
         }
         let mut cands: Vec<&FuncSig> =
             self.methods.iter().filter(|((s, k, _), _)| *s == id && k == key).map(|(_, s)| s).collect();
         cands.sort_by(|a, b| a.symbol.cmp(&b.symbol));
         for c in cands {
-            if fill_defaults(&c.labels, &c.defaults, args) {
+            if fill_defaults(&c.labels, &c.defaults, &c.variadic, args) {
                 *labels = c.labels.clone();
                 return;
             }
@@ -2758,19 +2769,26 @@ impl Checker {
 
     /// Like `fill_member_defaults`, for global (and generic) functions.
     fn fill_func_defaults(&self, name: &str, args: &mut Vec<Arg>, labels: &mut Vec<Option<String>>) {
-        if self.funcs.keys().any(|k| k.0 == name && k.1 == *labels)
-            || self.generic_funcs.get(name).is_some_and(|v| v.iter().any(|f| param_labels(f) == *labels))
+        if self.funcs.iter().any(|(k, s)| k.0 == name && k.1 == *labels && !s.variadic.contains(&true))
+            || self
+                .generic_funcs
+                .get(name)
+                .is_some_and(|v| v.iter().any(|f| param_labels(f) == *labels && !f.params.iter().any(|p| p.variadic)))
         {
             return;
         }
-        let mut cands: Vec<Overload> =
-            self.funcs.values().filter(|s| s.name == name).map(|s| (s.labels.clone(), s.defaults.clone())).collect();
+        let mut cands: Vec<Overload> = self
+            .funcs
+            .values()
+            .filter(|s| s.name == name)
+            .map(|s| (s.labels.clone(), s.defaults.clone(), s.variadic.clone()))
+            .collect();
         cands.sort_by(|a, b| a.0.cmp(&b.0));
         for f in self.generic_funcs.get(name).into_iter().flatten() {
-            cands.push((param_labels(f), f.params.iter().map(|p| p.default.clone()).collect()));
+            cands.push((param_labels(f), f.params.iter().map(|p| p.default.clone()).collect(), param_variadic(f)));
         }
-        for (l, d) in cands {
-            if fill_defaults(&l, &d, args) {
+        for (l, d, v) in cands {
+            if fill_defaults(&l, &d, &v, args) {
                 *labels = l;
                 return;
             }
@@ -5324,6 +5342,7 @@ impl Checker {
                         defaults: vec![None; r.params.len()],
                         inouts: vec![false; r.params.len()],
                         escaping: vec![true; r.params.len()],
+                        variadic: vec![false; r.params.len()],
                         rethrows: false,
                         owned: vec![false; r.params.len()],
                         consuming_self: false,
@@ -7373,11 +7392,26 @@ fn compound_ok(op: BinOp, t: Type, span: Span) -> Result<()> {
 
 /// Inserts default values for the parameters a call leaves out, if the
 /// call's labels then match `labels`. Returns whether it did.
-fn fill_defaults(labels: &[Option<String>], defaults: &[Option<Expr>], args: &mut Vec<Arg>) -> bool {
+fn fill_defaults(labels: &[Option<String>], defaults: &[Option<Expr>], variadic: &[bool], args: &mut Vec<Arg>) -> bool {
     let mut plan = Vec::new();
     let mut next = 0;
+    let mut packs: Vec<(usize, Vec<usize>)> = Vec::new();
     for (i, l) in labels.iter().enumerate() {
-        if next < args.len() && args[next].label == *l {
+        if variadic.get(i).copied().unwrap_or(false) {
+            // The argument with its label and the unlabeled ones after it
+            // (none: an empty array).
+            let mut taken = Vec::new();
+            if next < args.len() && args[next].label == *l {
+                taken.push(next);
+                next += 1;
+                while next < args.len() && args[next].label.is_none() && !is_trailing_closure(&args[next]) {
+                    taken.push(next);
+                    next += 1;
+                }
+            }
+            packs.push((i, taken));
+            plan.push(None);
+        } else if next < args.len() && args[next].label == *l {
             plan.push(Some(next));
             next += 1;
         } else if next + 1 == args.len()
@@ -7399,12 +7433,25 @@ fn fill_defaults(labels: &[Option<String>], defaults: &[Option<Expr>], args: &mu
     }
     let mut old: Vec<Option<Arg>> = std::mem::take(args).into_iter().map(Some).collect();
     for (i, p) in plan.into_iter().enumerate() {
+        if let Some((_, taken)) = packs.iter().find(|(j, _)| *j == i) {
+            let elems: Vec<Expr> = taken.iter().map(|k| old[*k].take().unwrap().value).collect();
+            let span = match (elems.first(), elems.last()) {
+                (Some(a), Some(b)) => a.span.to(b.span),
+                _ => Span::default(),
+            };
+            args.push(Arg { label: labels[i].clone(), value: Expr::new(ExprKind::ArrayLit(elems), span) });
+            continue;
+        }
         args.push(match p {
             Some(k) => old[k].take().unwrap(),
             None => Arg { label: labels[i].clone(), value: defaults[i].clone().unwrap() },
         });
     }
     true
+}
+
+fn param_variadic(f: &FuncDecl) -> Vec<bool> {
+    f.params.iter().map(|p| p.variadic).collect()
 }
 
 /// A parameter whose type is a `~Copyable` generic parameter must say

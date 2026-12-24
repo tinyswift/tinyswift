@@ -880,6 +880,9 @@ pub struct Param {
     pub convention: ParamConvention,
     /// `@escaping`: a closure argument may outlive the call.
     pub escaping: bool,
+    /// `xs: Int...`: the arguments in its place are passed as an array
+    /// (the parameter's type, `[Int]`).
+    pub variadic: bool,
 }
 
 /// How a parameter receives its argument.
