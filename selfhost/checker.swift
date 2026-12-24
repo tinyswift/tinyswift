@@ -594,7 +594,7 @@ func mismatch(_ got: Ty, _ want: Ty) -> CheckError {
 // Literal expressions take their type from context.
 func isLiteral(_ e: Expr) -> Bool {
     switch e {
-    case .int, .float:
+    case .int, .bigInt, .float:
         return true
     case .paren(let inner):
         return isLiteral(inner)
@@ -1164,6 +1164,8 @@ struct Checker {
     var resolveSelf: String? = nil
     // Whether the program declares nested types.
     var hasNested = false
+    // Whether the program uses `consume`.
+    var sawConsume = false
 
     // The full name of the nested type `n` refers to here: `n` declared
     // in the type whose code is being checked (`Outer.n`), or in a type
@@ -2830,7 +2832,7 @@ struct Checker {
         for (_, info) in structs where info.noncopyable {
             anyNoncopyable = true
         }
-        if anyNoncopyable {
+        if anyNoncopyable || sawConsume {
             try checkMoves(file.items)
         }
     }
@@ -4914,7 +4916,27 @@ struct Checker {
     // ---- expressions -----------------------------------------------------
 
     mutating func expr(_ e0: Expr, _ expected: Ty?) throws -> Ty {
-        let e = hasNested ? qualifyNested(e0) : e0
+        var e = hasNested ? qualifyNested(e0) : e0
+        // `Box<Int>.make()`, `Either<Int, String>.left(1)`: the members of
+        // a generic type instance.
+        switch e {
+        case .member(let base, let m):
+            if case .typeExpr(let t) = base {
+                let bt = try resolve(t)
+                if case .named(let n) = bt {
+                    e = .member(.name(n), m)
+                }
+            }
+        case .call(let callee, let args):
+            if case .method(let recv, let m) = callee, case .typeExpr(let t) = recv {
+                let bt = try resolve(t)
+                if case .named(let n) = bt {
+                    e = .call(.method(.name(n), m), args)
+                }
+            }
+        default:
+            break
+        }
         let allowSlice = sliceOK
         sliceOK = false
         // A literal's context looks through optionals.
@@ -4940,6 +4962,17 @@ struct Checker {
                 if v > hi || v < lo {
                     throw CheckError(message: "integer literal '\(v)' overflows when stored into '\(display(t))'")
                 }
+            }
+            return t
+        case .bigInt(let v):
+            var t = Ty.int
+            if let p = plain, isNumeric(p) {
+                t = p
+            }
+            // Only `UInt64` and `UInt` hold values above `Int.max`.
+            let fits = v.count < 20 || (v.count == 20 && v <= "18446744073709551615")
+            if intInfo(t) != nil && !(fits && (same(t, .sized("UInt64")) || same(t, .sized("UInt")))) {
+                throw CheckError(message: "integer literal '\(v)' overflows when stored into '\(display(t))'")
             }
             return t
         case .float:
@@ -5503,6 +5536,26 @@ struct Checker {
             awaitDepth += 1
             defer { awaitDepth -= 1 }
             return try expr(inner, expected)
+        case .consume(let inner):
+            sawConsume = true
+            let t = try expr(inner, expected)
+            var ok = false
+            switch inner {
+            case .name(let n):
+                var i = scopes.count - 1
+                while i >= 1 && !ok {
+                    ok = scopes[i][n] != nil
+                    i -= 1
+                }
+            case .selfRef:
+                ok = true
+            default:
+                break
+            }
+            if !ok {
+                throw CheckError(message: "'consume' can only be applied to a local variable or parameter")
+            }
+            return t
         default:
             throw Unsupported(what: "this expression")
         }
@@ -6829,6 +6882,25 @@ struct Checker {
                 }
                 try unify(r, tr2, names, &bound)
             }
+        case .generic(let g, let refs):
+            // `Node<T>` against an instance `Node<Int>`.
+            guard case .named(let inst) = t, inst.hasPrefix(g + "<"), let members = typeMembers[inst] else {
+                return
+            }
+            var generics: [GenericParam] = []
+            if let d = genericStructs[g] {
+                generics = d.generics
+            } else if let d = genericEnums[g] {
+                generics = d.generics
+            }
+            if generics.count != refs.count {
+                return
+            }
+            for k in 0..<refs.count {
+                if let at = members.params[generics[k].name] {
+                    try unify(refs[k], at, names, &bound)
+                }
+            }
         default:
             return
         }
@@ -7171,7 +7243,7 @@ func rootValueOK(_ e: Expr) -> Bool {
     case .closure(let c):
         return tryPositionsOK(c.body)
     case .tryExpr(_, let x), .paren(let x), .member(let x, _), .field(let x, _), .unary(_, let x),
-            .awaitExpr(let x), .force(let x), .bind(let x), .cast(let x, _, _):
+            .awaitExpr(let x), .force(let x), .bind(let x), .cast(let x, _, _), .consume(let x):
         return rootValueOK(x)
     case .inOut(let x), .optional(let x):
         return !containsTry(x)
@@ -8597,6 +8669,16 @@ struct Mover {
         case .inOut(let x):
             try expr(x, "borrow")
             return
+        case .consume(let x):
+            var name = "self"
+            if case .name(let n) = x {
+                name = n
+            }
+            if ctx == "copy" && nc {
+                throw cannot
+            }
+            _ = try useVar(name, "consume", true)
+            return
         default:
             break
         }
@@ -8632,7 +8714,7 @@ struct Mover {
                 return .named(o)
             }
             return nil
-        case .paren(let x), .tryExpr(_, let x), .awaitExpr(let x):
+        case .paren(let x), .tryExpr(_, let x), .awaitExpr(let x), .consume(let x):
             return moveType(x)
         case .force(let x):
             if let t = moveType(x), case .optional(let inner) = t {
@@ -8732,7 +8814,7 @@ func children(_ e: Expr) -> [Expr] {
         }
         return out
     case .unary(_, let a), .member(let a, _), .field(let a, _), .tryExpr(_, let a), .awaitExpr(let a), .force(let a),
-            .bind(let a), .optional(let a), .paren(let a), .inOut(let a), .cast(let a, _, _):
+            .bind(let a), .optional(let a), .paren(let a), .inOut(let a), .cast(let a, _, _), .consume(let a):
         return [a]
     case .binary(_, let a, let b), .coalesce(let a, let b), .subscriptExpr(let a, let b):
         return [a, b]
