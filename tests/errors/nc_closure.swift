@@ -10,4 +10,4 @@ func f() {
     let g = { print(h.n) }
     g()
 }
-// expect-error: 10:13: noncopyable 'h' cannot be captured by a closure yet
+// expect-error: 10:13: noncopyable 'h' cannot be captured by an escaping closure

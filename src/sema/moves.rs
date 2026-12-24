@@ -71,6 +71,12 @@ struct Mover<'a> {
     /// The variable being used is the base of a stored property access,
     /// which may be partially consumed.
     member_base: bool,
+    /// Which parameters of the call whose arguments come next are
+    /// `@escaping` (`None`: unknown, so every closure may escape).
+    arg_escaping: Option<Vec<bool>>,
+    /// The closure being checked is an argument for a non-escaping
+    /// parameter, so it may borrow noncopyable variables.
+    nonescaping_closure: bool,
 }
 
 pub(super) fn check(
@@ -263,6 +269,8 @@ impl<'a> Mover<'a> {
             moved,
             consuming_method: false,
             member_base: false,
+            arg_escaping: None,
+            nonescaping_closure: false,
         }
     }
 }
@@ -754,7 +762,10 @@ impl Mover<'_> {
     }
 
     fn args(&mut self, args: &mut [Arg], owned: Option<&[bool]>) -> Result<()> {
+        let escaping = self.arg_escaping.take();
         for (i, a) in args.iter_mut().enumerate() {
+            self.nonescaping_closure = matches!(a.value.kind, ExprKind::Closure(_))
+                && escaping.as_ref().is_some_and(|e| !e.get(i).copied().unwrap_or(true));
             let ctx = match (&a.value.kind, owned) {
                 (ExprKind::InOut(_), _) => Ctx::Borrow,
                 (_, Some(o)) if o.get(i).copied().unwrap_or(false) => Ctx::Consume,
@@ -855,6 +866,7 @@ impl Mover<'_> {
                         if let Callee::Value(f) = callee {
                             self.expr(f, Ctx::Borrow)?;
                         }
+                        self.arg_escaping = self.sigs.get(sym.as_str()).map(|s| s.escaping.clone());
                         self.args(args, Some(owned.as_deref().unwrap_or(&[])))?;
                     }
                     CallTarget::Method { symbol, .. } | CallTarget::Super(symbol) => {
@@ -864,6 +876,7 @@ impl Mover<'_> {
                                 if sig.as_ref().is_some_and(|s| s.consuming_self) { Ctx::Consume } else { Ctx::Borrow };
                             self.expr(recv, rctx)?;
                         }
+                        self.arg_escaping = sig.as_ref().map(|s| s.escaping.clone());
                         let owned = sig.map(|s| s.owned).unwrap_or_default();
                         self.args(args, Some(&owned))?;
                     }
@@ -894,20 +907,25 @@ impl Mover<'_> {
                 return Ok(());
             }
             ExprKind::Closure(c) => {
+                // A closure passed for a non-escaping parameter borrows the
+                // noncopyable variables it uses for the duration of the call.
+                let nonescaping = std::mem::take(&mut self.nonescaping_closure);
                 for cap in &c.captures {
                     let n = cap.name.clone();
                     self.use_var(&n, Ctx::Borrow, e.span, false)?;
-                    if self.vars.get(&n).is_some_and(|v| v.noncopyable) {
+                    if !nonescaping && self.vars.get(&n).is_some_and(|v| v.noncopyable) {
                         return Err(Diagnostic::error(
                             e.span,
-                            format!("noncopyable '{}' cannot be captured by a closure yet", source_name(&n)),
-                        ));
+                            format!("noncopyable '{}' cannot be captured by an escaping closure", source_name(&n)),
+                        )
+                        .with_note("pass the closure directly to a non-escaping parameter to borrow it"));
                     }
                 }
                 let outer = self.vars.clone();
                 let mut inner = Mover::new(self.structs, self.sigs, self.moved, false);
                 for (name, v) in outer {
-                    inner.vars.insert(name, VarState { storage: Storage::Captured, ..v });
+                    let storage = if v.noncopyable && nonescaping { Storage::Borrowed } else { Storage::Captured };
+                    inner.vars.insert(name, VarState { storage, ..v });
                 }
                 inner.block(&mut c.body)?;
                 return Ok(());
