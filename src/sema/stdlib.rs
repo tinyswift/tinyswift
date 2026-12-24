@@ -115,6 +115,119 @@ func __tsFilter<T>(_ xs: [T], _ f: (T) throws -> Bool) rethrows -> [T] {
 func __tsForEach<T>(_ xs: [T], _ f: (T) throws -> Void) rethrows {
     for x in xs { try f(x) }
 }
+@_extern(c, "round") func __tsCRound(_ x: Double) -> Double
+@_extern(c, "rint") func __tsCRint(_ x: Double) -> Double
+@_extern(c, "floor") func __tsCFloor(_ x: Double) -> Double
+@_extern(c, "ceil") func __tsCCeil(_ x: Double) -> Double
+@_extern(c, "trunc") func __tsCTrunc(_ x: Double) -> Double
+@_extern(c, "sqrt") func __tsCSqrt(_ x: Double) -> Double
+@_extern(c, "fabs") func __tsCFabs(_ x: Double) -> Double
+enum FloatingPointRoundingRule {
+    case toNearestOrAwayFromZero
+    case toNearestOrEven
+    case up
+    case down
+    case towardZero
+    case awayFromZero
+}
+func __tsRounded(_ x: Double) -> Double {
+    return __tsCRound(x)
+}
+func __tsRoundedBy(_ x: Double, _ rule: FloatingPointRoundingRule) -> Double {
+    switch rule {
+    case .toNearestOrAwayFromZero:
+        return __tsCRound(x)
+    case .toNearestOrEven:
+        return __tsCRint(x)
+    case .up:
+        return __tsCCeil(x)
+    case .down:
+        return __tsCFloor(x)
+    case .towardZero:
+        return __tsCTrunc(x)
+    case .awayFromZero:
+        return x < 0 ? __tsCFloor(x) : __tsCCeil(x)
+    }
+}
+func __tsSquareRoot(_ x: Double) -> Double {
+    return __tsCSqrt(x)
+}
+// The exact remainder of x / y truncated toward zero (C's fmod): each
+// step subtracts y * 2^k from r with y * 2^k <= r < y * 2^(k+1), which
+// is exact.
+func __tsTruncatingRemainder(_ x: Double, dividingBy y: Double) -> Double {
+    if x != x || y != y || x == Double.infinity || x == -Double.infinity || y == 0 {
+        let zero = 0.0
+        return zero / zero
+    }
+    var r = __tsCFabs(x)
+    let ay = __tsCFabs(y)
+    while r >= ay {
+        var m = ay
+        while m * 2 <= r && m * 2 != Double.infinity {
+            m = m * 2
+        }
+        r = r - m
+    }
+    return x < 0 ? -r : r
+}
+func __tsIsNaN(_ x: Double) -> Bool {
+    return x != x
+}
+func __tsIsInfinite(_ x: Double) -> Bool {
+    return x == Double.infinity || x == -Double.infinity
+}
+func __tsIsFinite(_ x: Double) -> Bool {
+    return x == x && !__tsIsInfinite(x)
+}
+func __tsIsZero(_ x: Double) -> Bool {
+    return x == 0
+}
+func __tsMagnitude(_ x: Double) -> Double {
+    return __tsCFabs(x)
+}
+func __tsDoubleDescription(_ x: Double) -> String {
+    return "\(x)"
+}
+func __tsIntDescription(_ x: Int) -> String {
+    return "\(x)"
+}
+func __tsIsMultiple(_ x: Int, of other: Int) -> Bool {
+    if other == 0 {
+        return x == 0
+    }
+    if other == -1 {
+        return true
+    }
+    return x % other == 0
+}
+func __tsRadixString(_ value: Int, radix: Int = 10, uppercase: Bool = false) -> String {
+    precondition(radix >= 2 && radix <= 36, "Radix must be between 2 and 36")
+    let digits = Array(uppercase ? "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ" : "0123456789abcdefghijklmnopqrstuvwxyz")
+    if value == 0 {
+        return "0"
+    }
+    var out: [Character] = []
+    var v = value
+    while v != 0 {
+        let d = v % radix
+        out.append(digits[d < 0 ? -d : d])
+        v = v / radix
+    }
+    var s = value < 0 ? "-" : ""
+    var i = out.count - 1
+    while i >= 0 {
+        s.append(out[i])
+        i -= 1
+    }
+    return s
+}
+func __tsSignum(_ x: Int) -> Int {
+    return x > 0 ? 1 : (x < 0 ? -1 : 0)
+}
+func __tsQuotientAndRemainder(_ x: Int, dividingBy other: Int) -> (quotient: Int, remainder: Int) {
+    return (x / other, x % other)
+}
 func __tsStrDropFirst(_ s: String, _ k: Int = 1) -> String {
     precondition(k >= 0, "Can't drop a negative number of elements from a collection")
     return __tsStrRange(s, k, Int.max)
@@ -566,7 +679,23 @@ func __tsUnicodeScalars(_ s: String) -> [Unicode.Scalar] {
 "#;
 
 /// The part of Foundation tinyswift provides.
-const FOUNDATION: &str = r#"struct CharacterSet {
+const FOUNDATION: &str = r#"@_extern(c) func floor(_ x: Double) -> Double
+@_extern(c) func ceil(_ x: Double) -> Double
+@_extern(c) func round(_ x: Double) -> Double
+@_extern(c) func trunc(_ x: Double) -> Double
+@_extern(c) func sqrt(_ x: Double) -> Double
+@_extern(c) func pow(_ x: Double, _ y: Double) -> Double
+@_extern(c) func exp(_ x: Double) -> Double
+@_extern(c) func log(_ x: Double) -> Double
+@_extern(c) func log2(_ x: Double) -> Double
+@_extern(c) func log10(_ x: Double) -> Double
+@_extern(c) func sin(_ x: Double) -> Double
+@_extern(c) func cos(_ x: Double) -> Double
+@_extern(c) func tan(_ x: Double) -> Double
+@_extern(c) func atan2(_ y: Double, _ x: Double) -> Double
+@_extern(c) func hypot(_ x: Double, _ y: Double) -> Double
+@_extern(c) func fmod(_ x: Double, _ y: Double) -> Double
+struct CharacterSet {
     let _kind: Int
     static var whitespaces: CharacterSet {
         return CharacterSet(_kind: 0)

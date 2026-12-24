@@ -885,15 +885,25 @@ impl<'a> FnGen<'a> {
                 let c = name[2..].split('#').next().unwrap_or_default();
                 let x = self.local[args[0].0 as usize];
                 match c {
-                    "sqrt" | "floor" | "ceil" | "trunc" | "fabs" if args.len() == 1 => {
+                    "sqrt" | "floor" | "ceil" | "trunc" | "fabs" | "rint" if args.len() == 1 => {
                         let o = match c {
                             "sqrt" => op::F64_SQRT,
                             "floor" => op::F64_FLOOR,
                             "ceil" => op::F64_CEIL,
                             "trunc" => op::F64_TRUNC,
+                            "rint" => op::F64_NEAREST,
                             _ => op::F64_ABS,
                         };
                         self.code.get(x).op(o);
+                    }
+                    "round" if args.len() == 1 => {
+                        // Halfway cases away from zero:
+                        // trunc(x) + copysign(|x - trunc(x)| >= 0.5 ? 1 : 0, x)
+                        self.code.get(x).op(op::F64_TRUNC);
+                        self.code.get(x).get(x).op(op::F64_TRUNC).op(op::F64_SUB).op(op::F64_ABS);
+                        self.code.f64(0.5);
+                        self.code.op(op::F64_GE).op(op::F64_CONVERT_I32_U);
+                        self.code.get(x).op(op::F64_COPYSIGN).op(op::F64_ADD);
                     }
                     "abs" | "labs" | "llabs" if args.len() == 1 => {
                         // (x ^ (x >> 63)) - (x >> 63)

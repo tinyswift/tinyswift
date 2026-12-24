@@ -4425,6 +4425,31 @@ impl Checker {
                     }
                     return Err(Diagnostic::error(*fspan, format!("value of type '{bt}' has no member '{field}'")));
                 }
+                // Number properties from the library (`x.isNaN`).
+                let library = match (bt, field.as_str()) {
+                    (Type::Double, "isNaN") => Some("__tsIsNaN"),
+                    (Type::Double, "isInfinite") => Some("__tsIsInfinite"),
+                    (Type::Double, "isFinite") => Some("__tsIsFinite"),
+                    (Type::Double, "isZero") => Some("__tsIsZero"),
+                    (Type::Double, "magnitude") => Some("__tsMagnitude"),
+                    (Type::Double, "description") => Some("__tsDoubleDescription"),
+                    (Type::Int, "description") => Some("__tsIntDescription"),
+                    _ => None,
+                };
+                if let Some(f) = library
+                    && let Some(sig) = self.funcs.get(&(f.to_string(), vec![None], vec![bt])).cloned()
+                {
+                    let ExprKind::Member(base, _, nspan) = std::mem::replace(&mut e.kind, ExprKind::SelfRef) else {
+                        unreachable!()
+                    };
+                    e.kind = ExprKind::Call {
+                        callee: Callee::Name(f.into(), nspan),
+                        args: vec![Arg { label: None, value: *base }],
+                        target: CallTarget::Func(sig.symbol.clone()),
+                    };
+                    e.ty = sig.ret;
+                    return Ok(sig.ret);
+                }
                 let (Type::Struct(id) | Type::Class(id)) = bt else {
                     return Err(Diagnostic::error(*fspan, format!("value of type '{bt}' has no member '{field}'")));
                 };
@@ -5560,6 +5585,35 @@ impl Checker {
                     e.ty = ret;
                     return Ok(ret);
                 }
+                // Number methods from the library, taking the number first.
+                let arg_labels: Vec<Option<&str>> = args.iter().map(|a| a.label.as_deref()).collect();
+                let library = match (rt, name.as_str(), arg_labels.as_slice()) {
+                    (Type::Double, "rounded", []) => Some("__tsRounded"),
+                    (Type::Double, "rounded", [None]) => Some("__tsRoundedBy"),
+                    (Type::Double, "squareRoot", []) => Some("__tsSquareRoot"),
+                    (Type::Double, "truncatingRemainder", [Some("dividingBy")]) => Some("__tsTruncatingRemainder"),
+                    (Type::Int, "isMultiple", [Some("of")]) => Some("__tsIsMultiple"),
+                    (Type::Int, "signum", []) => Some("__tsSignum"),
+                    (Type::Int, "quotientAndRemainder", [Some("dividingBy")]) => Some("__tsQuotientAndRemainder"),
+                    _ => None,
+                };
+                if let Some(f) = library
+                    && let Some(recv) = unchecked_recv
+                {
+                    let span = e.span;
+                    let nspan = *name_span;
+                    let mut all = vec![Arg { label: None, value: recv }];
+                    all.append(args);
+                    *e = Expr::new(
+                        ExprKind::Call {
+                            callee: Callee::Name(f.into(), nspan),
+                            args: all,
+                            target: CallTarget::Unresolved,
+                        },
+                        span,
+                    );
+                    return self.expr(e, expected);
+                }
                 let (Type::Struct(id) | Type::Enum(id) | Type::Class(id)) = rt else {
                     return Err(Diagnostic::error(*name_span, format!("value of type '{rt}' has no member '{name}'")));
                 };
@@ -5659,6 +5713,14 @@ impl Checker {
             return Ok(sig.ret);
         }
 
+        // `String(n, radix: 16)`: a library function.
+        if name == "String"
+            && self.lookup(&name).is_none()
+            && matches!(args.as_slice(), [a, b, ..] if a.label.is_none() && b.label.as_deref() == Some("radix"))
+        {
+            *callee = Callee::Name("__tsRadixString".into(), name_span);
+            return self.call(e, expected);
+        }
         // `Array("abc")` (the characters) or `Array(xs)` (a copy).
         if name == "Array" && self.lookup(&name).is_none() && args.len() == 1 && args[0].label.is_none() {
             if self.is_sequence(&args[0].value, None) {

@@ -271,6 +271,12 @@ Status: ✅ done · 🚧 in progress · ⏳ planned
   (as `String`s, where Swift has `Substring`s), `starts(with:)`,
   `replacing(_:with:)`, and with Foundation `trimmingCharacters(in:)`,
   `replacingOccurrences(of:with:)`, `components(separatedBy:)`.
+* ✅ `Double` `rounded()`/`rounded(_:)`, `squareRoot()`,
+  `truncatingRemainder(dividingBy:)`, `isNaN`/`isInfinite`/`isFinite`/
+  `isZero`, `magnitude`, `description`; `Int` `isMultiple(of:)`,
+  `signum()`, `quotientAndRemainder(dividingBy:)`, `String(n, radix:)`;
+  Foundation's `floor`, `ceil`, `round`, `sqrt`, `pow`, `sin`, ... (in Wasm
+  only those with instructions: `floor`, `ceil`, `round`, `trunc`, `sqrt`).
 * ✅ `Sequence`/`IteratorProtocol`: `for x in seq` over user types through
   `makeIterator()` and `next()` (or a type that is its own iterator).
 * ✅ Tuple assignment (`(a, b) = (b, a + b)`).

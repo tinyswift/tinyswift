@@ -634,6 +634,7 @@ fn c_call(name: &str, args: &[Val]) -> Option<Val> {
             "ceil" => f(0)?.ceil(),
             "trunc" => f(0)?.trunc(),
             "round" => f(0)?.round(),
+            "rint" => f(0)?.round_ties_even(),
             "fabs" => f(0)?.abs(),
             "sin" => f(0)?.sin(),
             "cos" => f(0)?.cos(),
