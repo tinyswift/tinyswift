@@ -521,7 +521,77 @@ impl Normalizer<'_> {
         Ok(())
     }
 
+    /// The first condition after the first that may throw, if any.
+    fn later_effect(&self, conds: &mut [Cond]) -> Option<usize> {
+        (1..conds.len()).find(|&i| match &mut conds[i] {
+            Cond::Expr(e) | Cond::Let { value: e, .. } | Cond::Case { value: e, .. } => self.effect(e),
+        })
+    }
+
+    /// `if a, try b { T } else { E }` runs `b` only once `a` holds:
+    /// `var ok = false; if a { if try b { ok = true; T } }; if !ok { E }`.
+    /// `guard a, try b else { E }` becomes `guard a else { E }` followed
+    /// by `guard try b else { E }`.
+    fn split_conds(&mut self, s: Stmt, k: usize, out: &mut Vec<Stmt>) -> Result<()> {
+        let span = s.span;
+        match s.kind {
+            StmtKind::If { mut conds, then, els } => {
+                let inner_conds = conds.split_off(k);
+                let flag = els.as_ref().map(|_| self.fresh());
+                let mut then = then;
+                if let Some(f) = &flag {
+                    let mut t = Expr::new(ExprKind::Bool(true), span);
+                    t.ty = Type::Bool;
+                    let set = Stmt {
+                        kind: StmtKind::Assign {
+                            target: self.name(f, Type::Bool, span),
+                            op: AssignOp::Assign,
+                            value: t,
+                        },
+                        span,
+                    };
+                    then.stmts.insert(0, set);
+                    let mut no = Expr::new(ExprKind::Bool(false), span);
+                    no.ty = Type::Bool;
+                    out.push(Stmt {
+                        kind: StmtKind::VarDecl {
+                            mutable: true,
+                            name: f.clone(),
+                            name_span: span,
+                            ty: None,
+                            init: Some(no),
+                            resolved: Type::Bool,
+                        },
+                        span,
+                    });
+                }
+                let inner = Stmt { kind: StmtKind::If { conds: inner_conds, then, els: None }, span };
+                let outer = Stmt { kind: StmtKind::If { conds, then: Block { stmts: vec![inner] }, els: None }, span };
+                self.stmt(outer, out)?;
+                if let (Some(f), Some(els)) = (flag, els) {
+                    let mut not =
+                        Expr::new(ExprKind::Unary(UnOp::Not, Box::new(self.name(&f, Type::Bool, span))), span);
+                    not.ty = Type::Bool;
+                    let rest = Stmt { kind: StmtKind::If { conds: vec![Cond::Expr(not)], then: els, els: None }, span };
+                    self.stmt(rest, out)?;
+                }
+                Ok(())
+            }
+            StmtKind::Guard { mut conds, els } => {
+                let inner_conds = conds.split_off(k);
+                self.stmt(Stmt { kind: StmtKind::Guard { conds, els: els.clone() }, span }, out)?;
+                self.stmt(Stmt { kind: StmtKind::Guard { conds: inner_conds, els }, span }, out)
+            }
+            _ => unreachable!(),
+        }
+    }
+
     fn stmt(&mut self, mut s: Stmt, out: &mut Vec<Stmt>) -> Result<()> {
+        if let StmtKind::If { conds, .. } | StmtKind::Guard { conds, .. } = &mut s.kind
+            && let Some(k) = self.later_effect(conds)
+        {
+            return self.split_conds(s, k, out);
+        }
         match &mut s.kind {
             StmtKind::VarDecl { init: Some(e), .. } | StmtKind::Expr(e) => self.root(e, out)?,
             StmtKind::VarDecl { init: None, .. } => {}

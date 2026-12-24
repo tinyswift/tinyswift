@@ -104,6 +104,11 @@ Status: ✅ done · 🚧 in progress · ⏳ planned
   assigning `self`), `static` stored properties (lazily initialized like
   Swift's), `static` methods and computed properties, `Self`, `typealias`,
   implicit returns from single-expression bodies.
+* ✅ Subscripts (`subscript(x: Int, y: Int) -> T { get set }`, labeled
+  `subscript(row r: Int)`, overloads by parameter type) in structs,
+  classes, enums and generic types, with `g[x, y] = v` and `g[i] += 1`.
+  Changing part of a subscript's value (`p[0].x = 1`) is not supported
+  yet. `try` may also appear in any condition of an `if` or `guard`.
 * ✅ Labeled statements (`outer: for`, `break outer`, `continue outer`, labeled
   `if`/`switch`/`do`), `for ... where`.
 * ✅ Integer types `Int8`…`Int64`, `UInt`, `UInt8`…`UInt64`, and `Float`, with
@@ -521,7 +526,7 @@ Status: ✅ done · 🚧 in progress · ⏳ planned
   type checker, ported for the scalar core (scalars, optionals, arrays,
   functions and control flow), structs, enums with `switch`, and classes
   with single inheritance, agrees with `src/sema.rs` on every file it
-  covers (322 of them), now including protocols (requirements,
+  covers (327 of them), now including protocols (requirements,
   refinement, protocol extensions), extensions, `Equatable`
   conformances, computed properties, raw-value enums, static
   members, `any P` existentials, generic functions, labeled
