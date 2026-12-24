@@ -5265,10 +5265,14 @@ struct Checker {
             {
                 throw CheckError(message: "'discard self' can only appear in a consuming method")
             }
-            if case .selfRef = target, isNoncopyable(tt) {
-                throw CheckError(message: "assigning to 'self' of a noncopyable struct is not supported yet")
-            }
             try checkAssignable(target, "assign to")
+            if case .selfRef = target, isNoncopyable(tt) {
+                if inInit {
+                    throw CheckError(
+                        message: "assigning to 'self' in an initializer of a noncopyable type is not supported yet")
+                }
+                throw Unsupported(what: "assigning to noncopyable 'self'")
+            }
         }
         if op != "=" {
             let chars = Array(op)

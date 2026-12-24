@@ -1,0 +1,14 @@
+drop ticket 1 of ann
+renewed: 101 ann+
+drop ticket 101 of ann+
+renewed: 201 ann++
+drop ticket 201 of ann++
+drop ticket 2 of bob
+replaced: 3 cy
+drop ticket 3 of cy
+drop ticket 4 of dee
+reissued: 8 office
+drop ticket 8 of office
+drop ticket 5 of eve
+reset: 0 0
+drop ticket 0 of nobody

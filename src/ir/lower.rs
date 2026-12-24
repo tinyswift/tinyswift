@@ -3048,6 +3048,27 @@ impl<'a> FnBuilder<'a> {
             }
         };
         match name {
+            // `self = value` in a noncopyable struct (see `codegen_c`).
+            crate::sema::SWAP_CONTENTS => {
+                let obj = self.one(&args[0].value)?;
+                let v = self.one(&args[1].value)?;
+                let Type::Class(id) = args[0].value.ty else { unreachable!("noncopyable struct") };
+                let mut leaves = Vec::new();
+                for f in &self.cx.info(id).fields {
+                    leaves.extend(self.cx.leaves_at(f.ty, e.span)?);
+                }
+                let at = |addr| Place {
+                    root: Root::Mem { addr, header: CLASS_HEADER, keep: None, offsets: None },
+                    offset: 0,
+                    tys: leaves.clone(),
+                };
+                let (a, b) = (at(obj), at(v));
+                let (x, y) = (self.read_place(&a), self.read_place(&b));
+                self.write_place(&a, y);
+                self.write_place(&b, x);
+                self.release(&[obj, v]);
+                return Ok(None);
+            }
             "__tsUTF8" => {
                 let s = self.one(&args[0].value)?;
                 let n = self.emit_call("rt:_tsStrCount", vec![s], &[Type::Int])[0];

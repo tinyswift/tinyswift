@@ -844,6 +844,10 @@ impl Mover<'_> {
                 self.member_base = false;
                 return res;
             }
+            ExprKind::Call { callee: Callee::Name(n, _), args, .. } if n == crate::sema::SWAP_CONTENTS => {
+                self.expr(&mut args[0].value, Ctx::Borrow)?;
+                return self.expr(&mut args[1].value, Ctx::Consume);
+            }
             ExprKind::Call { callee, args, target } => {
                 match target {
                     CallTarget::Func(sym) => {

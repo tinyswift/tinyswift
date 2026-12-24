@@ -2425,6 +2425,24 @@ impl<'a> Gen<'a> {
         Some(t)
     }
 
+    /// `self = value` in a noncopyable struct: swaps the stored properties
+    /// of `self`'s object and the value's, then destroys the value, which
+    /// now holds the old ones.
+    fn swap_contents(&mut self, args: &[Arg]) -> String {
+        let Type::Class(id) = args[0].value.ty else { unreachable!("noncopyable struct") };
+        let obj = self.expr(&args[0].value);
+        let obj = self.hoist(args[0].value.ty, obj);
+        let v = self.owned_arg(&args[1].value);
+        let v = self.hoist(args[1].value.ty, v);
+        let checked: &'a Checked = self.checked;
+        for f in &checked.structs[id.0 as usize].fields {
+            let (n, t) = (field(&f.name), self.fresh());
+            self.line(&format!("{{ {} {t} = {obj}->{n}; {obj}->{n} = {v}->{n}; {v}->{n} = {t}; }}", c_type(f.ty)));
+        }
+        self.line(&format!("ts_release({v});"));
+        "0".into()
+    }
+
     /// An owned (+1) reference to `e`, for a parameter the callee owns.
     fn owned_arg(&mut self, e: &Expr) -> String {
         if let ExprKind::Consume(x) = &e.kind
@@ -3664,6 +3682,9 @@ impl<'a> Gen<'a> {
     }
 
     fn builtin(&mut self, e: &Expr, name: &str, args: &[Arg]) -> String {
+        if name == crate::sema::SWAP_CONTENTS {
+            return self.swap_contents(args);
+        }
         let vals = self.args(args);
         match name {
             "print" => unreachable!("print is a statement-level builtin"),

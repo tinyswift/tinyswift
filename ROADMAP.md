@@ -456,8 +456,11 @@ Status: ✅ done · 🚧 in progress · ⏳ planned
   Copyable {}` makes `Box<Int>` an ordinary copyable value type while
   `Box<Token>` stays noncopyable.
   `consuming` parameters are mutable bindings, as in Swift.
-  Still to come: borrowing captures, assigning to `self` in noncopyable
-  types.
+  `self = value` in `mutating` and `consuming` methods of noncopyable
+  types: the new value is built first, then the old one is destroyed
+  (implemented by swapping the two objects' stored properties).
+  Still to come: borrowing captures, assigning to `self` in initializers of
+  noncopyable types.
 * ✅ Static exclusivity enforcement: overlapping `inout` arguments, and an
   `inout` argument overlapping a `mutating` method's receiver, are compile
   errors (distinct stored properties may be accessed at once; array
