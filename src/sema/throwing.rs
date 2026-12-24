@@ -531,6 +531,16 @@ impl Normalizer<'_> {
             *e = *inner;
             return self.anf(e, out, at_root);
         }
+        // `try await f()` as a statement: the call stays at the root
+        // (`await` itself does nothing once checked).
+        if at_root
+            && let ExprKind::Await(inner) = &e.kind
+            && self.throwing_call(inner)
+        {
+            let ExprKind::Await(inner) = std::mem::replace(&mut e.kind, ExprKind::Nil) else { unreachable!() };
+            *e = *inner;
+            return self.anf(e, out, at_root);
+        }
         if !self.effect(e) {
             return Ok(());
         }

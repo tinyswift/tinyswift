@@ -2,9 +2,14 @@
 //!
 //! Tasks run eagerly: `Task { ... }` runs its body to completion right
 //! away, and an `async` call runs before the caller continues. With no
-//! suspension points in the language yet (no sleeping, I/O or
-//! continuations), every such program behaves as one of the schedules
-//! Swift allows. What the type checker enforces is Swift's: async calls
+//! suspension points in the language yet (`Task.sleep` waits for the time
+//! to pass; there is no async I/O or continuations), every such program
+//! behaves as one of the schedules Swift allows.
+//!
+//! Global actors (`@MainActor`) change nothing, since everything runs on
+//! one thread; `nonisolated` actor members are used without `await` and
+//! may not touch the actor's mutable state; `sending` is accepted without
+//! region checks. What the type checker enforces is Swift's: async calls
 //! and actor-isolated accesses from outside the actor are marked with
 //! `await` and only made where concurrency is supported (async functions,
 //! task bodies and top-level code), and an actor's mutable state is only
@@ -30,6 +35,31 @@ struct Task<Success: Sendable> {
 }
 func __tsTask<Success>(_ operation: () -> Success) -> Task<Success> {
     return Task<Success>(value: operation())
+}
+struct __VoidTask {
+    func cancel() {}
+    func __value() async {}
+}
+func __tsVoidTask(_ operation: () -> Void) -> __VoidTask {
+    operation()
+    return __VoidTask()
+}
+func __tsTaskIsCancelled() -> Bool {
+    return false
+}
+func __tsTaskCheckCancellation() throws {}
+func __tsTaskYield() async {}
+// Tasks run one after another, so sleeping waits for the time to pass.
+func __tsTaskSleep(nanoseconds duration: UInt64) async throws {
+    __tsSpin(Int(duration))
+}
+func __tsTaskSleepFor(_ duration: Duration) async throws {
+    __tsSpin(duration._nanoseconds)
+}
+func __tsSpin(_ nanoseconds: Int) {
+    let clock = ContinuousClock()
+    let end = clock.now.advanced(by: .nanoseconds(nanoseconds))
+    while clock.now < end {}
 }
 struct __ThrowingTask<Success: Sendable> {
     let __outcome: __TaskOutcome<Success>
@@ -290,7 +320,8 @@ impl Checker {
     /// The actor `t` is, if we are outside it.
     fn foreign_actor(&self, t: Type) -> Option<StructId> {
         let Type::Class(id) = t else { return None };
-        (self.structs[id.0 as usize].is_actor && self.self_ctx.map(|c| c.0) != Some(id)).then_some(id)
+        (self.structs[id.0 as usize].is_actor && (self.nonisolated_ctx || self.self_ctx.map(|c| c.0) != Some(id)))
+            .then_some(id)
     }
 
     /// After checking `e`: async calls and accesses must be awaited.
@@ -310,6 +341,7 @@ impl Checker {
                 }
                 if let Callee::Method(recv, _, _) = callee
                     && sig.kind == FuncKind::Normal
+                    && !self.nonisolated.contains(s)
                     && self.foreign_actor(recv.ty).is_some()
                 {
                     return self.async_op(e.span, "call to an actor-isolated method");
@@ -326,6 +358,18 @@ impl Checker {
                             format!("actor-isolated property '{name}' can not be mutated from outside the actor"),
                         )
                         .with_note("add a method to the actor that changes it"));
+                    }
+                    if f.mutable
+                        && self.nonisolated_ctx
+                        && self.self_ctx.map(|c| c.0) == Some(id)
+                        && !self.async_ctx.last().copied().unwrap_or(true)
+                    {
+                        return Err(Diagnostic::error(
+                            *span,
+                            format!(
+                                "actor-isolated property '{name}' can not be referenced from a nonisolated context"
+                            ),
+                        ));
                     }
                     if f.mutable {
                         return self.async_op(e.span, "actor-isolated property access");
@@ -351,7 +395,7 @@ impl Checker {
         }
         let t = self.expr(&mut (**base).clone(), None)?;
         let is_task = matches!(t, Type::Struct(id)
-            if self.structs[id.0 as usize].name == "__ThrowingVoidTask"
+            if matches!(self.structs[id.0 as usize].name.as_str(), "__ThrowingVoidTask" | "__VoidTask")
                 || self.structs[id.0 as usize].type_args.as_ref().is_some_and(|(n, _)| n == "__ThrowingTask"));
         if is_task {
             let span = *span;
@@ -376,10 +420,41 @@ impl Checker {
     /// `Task { ... }` (and `Task(priority: p) { ... }`) is a call of
     /// `__tsTask`, whose closure is an async context.
     pub(super) fn rewrite_task(&mut self, e: &mut Expr) -> Result<()> {
-        let ExprKind::Call { callee: Callee::Name(name, _), .. } = &mut e.kind else { return Ok(()) };
         if self.user_task {
             return Ok(());
         }
+        // `Task.sleep(for:)`, `Task.isCancelled`, ...: library functions.
+        let task_static = |b: &Expr| matches!(&b.kind, ExprKind::Name(n) if n == "Task");
+        match &mut e.kind {
+            ExprKind::Member(b, name, span) if task_static(b) && name == "isCancelled" => {
+                let span = *span;
+                e.kind = ExprKind::Call {
+                    callee: Callee::Name("__tsTaskIsCancelled".into(), span),
+                    args: Vec::new(),
+                    target: CallTarget::Unresolved,
+                };
+                return Ok(());
+            }
+            ExprKind::Call { callee: Callee::Method(b, name, span), args, .. } if task_static(b) => {
+                let labels: Vec<Option<&str>> = args.iter().map(|a| a.label.as_deref()).collect();
+                let f = match (name.as_str(), labels.as_slice()) {
+                    ("sleep", [Some("nanoseconds")]) => "__tsTaskSleep",
+                    ("sleep", [Some("for")]) => "__tsTaskSleepFor",
+                    ("yield", []) => "__tsTaskYield",
+                    ("checkCancellation", []) => "__tsTaskCheckCancellation",
+                    _ => return Ok(()),
+                };
+                let span = *span;
+                if f == "__tsTaskSleepFor" {
+                    args[0].label = None;
+                }
+                let ExprKind::Call { args, .. } = std::mem::replace(&mut e.kind, ExprKind::Nil) else { unreachable!() };
+                e.kind = ExprKind::Call { callee: Callee::Name(f.into(), span), args, target: CallTarget::Unresolved };
+                return Ok(());
+            }
+            _ => {}
+        }
+        let ExprKind::Call { callee: Callee::Name(name, _), .. } = &mut e.kind else { return Ok(()) };
         if let Some(group) = match name.as_str() {
             "withTaskGroup" => Some("TaskGroup"),
             "withThrowingTaskGroup" => Some("ThrowingTaskGroup"),
@@ -401,17 +476,14 @@ impl Checker {
             // read with `try await`.
             let throws = matches!(&a.value.kind, ExprKind::Closure(c) if c.throws || throwing::closure_throws(&c.body));
             self.task_closures.insert((a.value.span.start, a.value.span.end));
-            *name = if throws {
-                // A `Void` result has nothing to keep (`Void` cannot be a
-                // payload): such tasks have a type of their own.
-                let t = self.expr(&mut a.value.clone(), None)?;
-                if t.func_parts().is_some_and(|(_, r)| r == Type::Void) {
-                    "__tsThrowingVoidTask"
-                } else {
-                    "__tsThrowingTask"
-                }
-            } else {
-                "__tsTask"
+            // A `Void` result has nothing to keep (`Void` cannot be a
+            // payload): such tasks have a type of their own.
+            let void = self.expr(&mut a.value.clone(), None)?.func_parts().is_some_and(|(_, r)| r == Type::Void);
+            *name = match (throws, void) {
+                (true, true) => "__tsThrowingVoidTask",
+                (true, false) => "__tsThrowingTask",
+                (false, true) => "__tsVoidTask",
+                (false, false) => "__tsTask",
             }
             .into();
         }

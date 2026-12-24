@@ -20,7 +20,9 @@ func parseOne(_ text: String) -> (File?, String) {
     }
     var parser = Parser(toks: dropAccessModifiers(tokens), pos: 0)
     do {
-        return (try parser.file(), "")
+        var file = try parser.file()
+        file.isolation = usesIsolation(tokens)
+        return (file, "")
     } catch let e as ParseError {
         // "unsupported: ..." marks what the ported parser lacks.
         return (nil, e.message.hasPrefix("unsupported") ? "skip: syntax" : "error: \(e.message)")

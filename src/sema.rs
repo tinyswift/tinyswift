@@ -381,6 +381,9 @@ fn check_program(mut program: Program, intrinsics: bool) -> Result<Checked> {
         user_span: Span::default(),
         unchecked_sendable: program.unchecked_sendable.iter().cloned().collect(),
         final_classes: program.final_classes.iter().cloned().collect(),
+        nonisolated_spans: program.nonisolated.iter().copied().collect(),
+        nonisolated: HashSet::new(),
+        nonisolated_ctx: false,
     };
     if !program.items.iter().any(|i| matches!(i, Item::Protocol(p) if p.name == "Error")) {
         // `Error` is an ordinary protocol without requirements.
@@ -1451,6 +1454,12 @@ struct Checker {
     unchecked_sendable: HashSet<String>,
     /// Classes declared `final`.
     final_classes: HashSet<String>,
+    /// Where the names of `nonisolated` methods start.
+    nonisolated_spans: HashSet<usize>,
+    /// The symbols of `nonisolated` methods.
+    nonisolated: HashSet<String>,
+    /// Checking a `nonisolated` method: its actor's state is outside.
+    nonisolated_ctx: bool,
 }
 
 struct InstanceItem {
@@ -1948,6 +1957,9 @@ impl Checker {
         let consuming_self = f.consuming && nc_owner;
         if f.mutating && nc_owner && f.kind != FuncKind::Init {
             self.nc_mutating.insert(symbol.clone());
+        }
+        if self.nonisolated_spans.contains(&f.name_span.start) {
+            self.nonisolated.insert(symbol.clone());
         }
         let rethrows = matches!(&f.throws, Some(Some(t)) if matches!(&t.kind, TypeRefKind::Name(n) if n == "rethrows"));
         let throws = match &f.throws {
@@ -2925,9 +2937,11 @@ impl Checker {
             }
         }
         self.in_init = f.kind == FuncKind::Init;
+        self.nonisolated_ctx = self.nonisolated.contains(&sig.symbol);
         // Parameters live in their own scope, so the body may shadow them
         // (`guard let x = x`).
         let r = self.block(&mut f.body);
+        self.nonisolated_ctx = false;
         self.self_ctx = None;
         self.static_ctx = None;
         self.in_init = false;
@@ -3251,6 +3265,28 @@ impl Checker {
                     );
                     let target = Expr::new(ExprKind::SelfRef, recv.span);
                     s.kind = StmtKind::Assign { target, op: AssignOp::Assign, value };
+                    return self.stmt(s);
+                }
+                // A statement `try? f()` ignores the result and any error:
+                // `do { try f() } catch {}` (`f` may return nothing).
+                if let ExprKind::Try(TryKind::Optional, _) = &e.kind {
+                    let span = e.span;
+                    let ExprKind::Try(_, inner) = std::mem::replace(&mut e.kind, ExprKind::Nil) else { unreachable!() };
+                    let body = Block {
+                        stmts: vec![Stmt {
+                            kind: StmtKind::Expr(Expr::new(ExprKind::Try(TryKind::Plain, inner), span)),
+                            span,
+                        }],
+                    };
+                    let catch = CatchClause {
+                        ty: None,
+                        pattern: None,
+                        guard: None,
+                        body: Block { stmts: Vec::new() },
+                        span,
+                        cast: None,
+                    };
+                    s.kind = StmtKind::DoCatch { body, catches: vec![catch], error_var: String::new() };
                     return self.stmt(s);
                 }
                 if self.expr(e, None)? == Type::Nil {
