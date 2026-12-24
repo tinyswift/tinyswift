@@ -98,6 +98,7 @@ pub fn check_module(file: &diag::SourceFile) -> Result<sema::Checked, Diagnostic
                 generics: Vec::new(),
                 conforms: Vec::new(),
                 raw_type: None,
+                noncopyable: false,
                 cases: Vec::new(),
                 methods: Vec::new(),
                 statics,

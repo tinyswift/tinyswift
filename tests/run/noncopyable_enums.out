@@ -1,0 +1,10 @@
+held 1 false false
+took held 1
+drop token 1
+false
+drop token 2
+held 4
+releasing held 4
+drop token 4
+empty true
+end

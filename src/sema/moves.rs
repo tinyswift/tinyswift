@@ -76,17 +76,31 @@ pub(super) fn check(
     sigs: &HashMap<String, FuncSig>,
 ) -> Result<HashSet<String>> {
     let mut moved = HashSet::new();
-    let is_nc = |t: Type| matches!(t, Type::Class(id) if structs[id.0 as usize].noncopyable);
+    let is_nc = |t: Type| matches!(t, Type::Class(id) | Type::Enum(id) if structs[id.0 as usize].noncopyable);
     for s in structs {
         if s.is_enum {
             for c in &s.cases {
                 for (_, t) in &c.payload {
                     check_type(structs, *t, None)?;
-                    if is_nc(*t) {
+                    if is_nc(*t) && !s.noncopyable {
+                        let span = program
+                            .items
+                            .iter()
+                            .find_map(|i| match i {
+                                Item::Enum(e) if e.name == s.name => {
+                                    e.cases.iter().find(|cd| cd.name == c.name).map(|cd| cd.span)
+                                }
+                                _ => None,
+                            })
+                            .unwrap_or_default();
                         return Err(Diagnostic::error(
-                            Span::default(),
-                            format!("associated value of enum '{}' has noncopyable type '{t}'", s.name),
-                        ));
+                            span,
+                            format!(
+                                "associated value '{}' of 'Copyable'-conforming enum '{}' has non-Copyable type '{t}'",
+                                c.name, s.name
+                            ),
+                        )
+                        .with_note(format!("declare the enum as 'enum {}: ~Copyable'", s.name)));
                     }
                 }
             }
@@ -143,7 +157,7 @@ pub(super) fn check(
 /// Rejects noncopyable types inside optionals, collections, tuples and
 /// function types.
 fn check_type(structs: &[StructInfo], t: Type, span: Option<Span>) -> Result<()> {
-    let nc = |t: Type| matches!(t, Type::Class(id) if structs[id.0 as usize].noncopyable);
+    let nc = |t: Type| matches!(t, Type::Class(id) | Type::Enum(id) if structs[id.0 as usize].noncopyable);
     let mut parts: Vec<Type> = Vec::new();
     if let Some(i) = t.optional_inner().or(t.array_elem()) {
         parts.push(i);
@@ -246,7 +260,7 @@ fn join(states: impl IntoIterator<Item = Consumed>) -> Consumed {
 
 impl Mover<'_> {
     fn is_nc(&self, t: Type) -> bool {
-        matches!(t, Type::Class(id) if self.structs[id.0 as usize].noncopyable)
+        matches!(t, Type::Class(id) | Type::Enum(id) if self.structs[id.0 as usize].noncopyable)
     }
 
     fn declare(&mut self, name: &str, t: Type, span: Span) -> Result<()> {
@@ -304,7 +318,8 @@ impl Mover<'_> {
                     self.declare(name, *ty, *name_span)?;
                 }
                 Cond::Case { pattern, value } => {
-                    self.expr(value, Ctx::Copy)?;
+                    // Matching borrows the value.
+                    self.expr(value, Ctx::Borrow)?;
                     self.pattern(pattern)?;
                 }
             }
@@ -314,7 +329,15 @@ impl Mover<'_> {
 
     fn pattern(&mut self, p: &mut Pattern) -> Result<()> {
         match &mut p.kind {
-            PatternKind::Bind { name, ty, .. } => self.declare(name, *ty, p.span),
+            PatternKind::Bind { name, ty, .. } => {
+                self.declare(name, *ty, p.span)?;
+                if self.is_nc(*ty)
+                    && let Some(v) = self.vars.get_mut(name.as_str())
+                {
+                    v.storage = Storage::Borrowed;
+                }
+                Ok(())
+            }
             PatternKind::Expr(e) => self.expr(e, Ctx::Copy),
             PatternKind::Range { lo, hi, .. } => {
                 self.expr(lo, Ctx::Copy)?;
@@ -412,7 +435,8 @@ impl Mover<'_> {
                 self.consumed = after;
             }
             StmtKind::Switch { subject, cases } => {
-                self.expr(subject, Ctx::Copy)?;
+                // `switch` borrows its subject, and bindings borrow parts of it.
+                self.expr(subject, Ctx::Borrow)?;
                 let label = self.pending_label.take();
                 self.loops.push(Loop { label, labeled_only: false, breaks: Vec::new() });
                 let mut states = Vec::new();
@@ -690,6 +714,11 @@ impl Mover<'_> {
                             self.expr(recv, rctx)?;
                         }
                         let owned = sig.map(|s| s.owned).unwrap_or_default();
+                        self.args(args, Some(&owned))?;
+                    }
+                    // An enum case takes ownership of its associated values.
+                    CallTarget::EnumCase(..) => {
+                        let owned = vec![true; args.len()];
                         self.args(args, Some(&owned))?;
                     }
                     _ => {

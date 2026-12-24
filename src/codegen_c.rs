@@ -401,7 +401,8 @@ pub fn generate(checked: &Checked, module: &str) -> String {
         if sig.consuming_self
             && let Some((id, _)) = sig.owner
         {
-            g.register_local("v_self".into(), Type::Class(id));
+            let t = if checked.structs[id.0 as usize].is_enum { Type::Enum(id) } else { Type::Class(id) };
+            g.register_local("v_self".into(), t);
         }
         if g.in_init
             && let Type::Class(id) = sig.ret
