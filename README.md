@@ -449,7 +449,8 @@ print(total)
 ```
 
 For now tasks run eagerly, one at a time: `Task { ... }` runs its body to
-completion when it is created, and so does a group's `addTask`. The language has no suspension points yet
+completion when it is created, and so does a group's `addTask`. A task
+whose body throws keeps its error for `try await task.value`. The language has no suspension points yet
 (no sleeping, I/O or continuations), so this is always one of the
 schedules Swift allows; parallel executors come next.
 

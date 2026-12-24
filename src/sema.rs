@@ -2268,8 +2268,15 @@ impl Checker {
             ("Array", [t]) => return Ok(Type::array(*t)),
             ("Optional", [t]) => return Ok(Type::optional(*t)),
             ("Dictionary", [k, v]) => return Ok(Type::dict(*k, *v)),
-            // `Task<Success, Failure>`: tasks cannot throw yet.
-            ("Task", [s, _]) if !self.user_task => return self.generic_type("Task", vec![*s], span),
+            // `Task<Success, Never>` and throwing `Task<Success, any Error>`.
+            ("Task", [s, f]) if !self.user_task => {
+                let never = matches!(f, Type::Enum(id) if self.structs[id.0 as usize].name == "Never");
+                if !never && *s == Type::Void {
+                    return self.resolve_type(&TypeRef { kind: TypeRefKind::Name("__ThrowingVoidTask".into()), span });
+                }
+                let name = if never { "Task" } else { "__ThrowingTask" };
+                return self.generic_type(name, vec![*s], span);
+            }
             // `ThrowingTaskGroup<ChildTaskResult, Failure>`.
             ("ThrowingTaskGroup", [s, _]) if matches!(self.generic_types.get(name), Some(Item::Struct(d)) if stdlib::is_library(d.name_span)) =>
             {
@@ -3816,6 +3823,9 @@ impl Checker {
     fn expr_inner(&mut self, e: &mut Expr, expected: Option<Type>) -> Result<Type> {
         self.name_type_exprs(e)?;
         self.rewrite_task(e)?;
+        if matches!(&e.kind, ExprKind::Member(_, n, _) if n == "value") {
+            self.throwing_task_value(e)?;
+        }
         let ty = match &mut e.kind {
             ExprKind::Try(kind, x) => self.try_expr(*kind, x, expected)?,
             ExprKind::Await(x) => self.await_expr(x, expected)?,

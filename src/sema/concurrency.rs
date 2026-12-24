@@ -31,6 +31,42 @@ struct Task<Success> {
 func __tsTask<Success>(_ operation: () -> Success) -> Task<Success> {
     return Task<Success>(value: operation())
 }
+struct __ThrowingTask<Success> {
+    let __outcome: __TaskOutcome<Success>
+    func cancel() {}
+    func __value() async throws -> Success {
+        switch __outcome {
+        case .value(let v):
+            return v
+        case .failure(let e):
+            throw e
+        }
+    }
+}
+struct __ThrowingVoidTask {
+    let __errors: [any Error]
+    func cancel() {}
+    func __value() async throws {
+        if !__errors.isEmpty {
+            throw __errors[0]
+        }
+    }
+}
+func __tsThrowingVoidTask(_ operation: () throws -> Void) -> __ThrowingVoidTask {
+    do {
+        try operation()
+        return __ThrowingVoidTask(__errors: [])
+    } catch {
+        return __ThrowingVoidTask(__errors: [error])
+    }
+}
+func __tsThrowingTask<Success>(_ operation: () throws -> Success) -> __ThrowingTask<Success> {
+    do {
+        return __ThrowingTask<Success>(__outcome: .value(try operation()))
+    } catch {
+        return __ThrowingTask<Success>(__outcome: .failure(error))
+    }
+}
 protocol AsyncIteratorProtocol {
     associatedtype Element
     mutating func next() async throws -> Element?
@@ -307,6 +343,28 @@ impl Checker {
         }
     }
 
+    /// `task.value` of a throwing task is a call of its `__value()`.
+    pub(super) fn throwing_task_value(&mut self, e: &mut Expr) -> Result<()> {
+        let ExprKind::Member(base, name, span) = &e.kind else { return Ok(()) };
+        if name != "value" || self.user_task {
+            return Ok(());
+        }
+        let t = self.expr(&mut (**base).clone(), None)?;
+        let is_task = matches!(t, Type::Struct(id)
+            if self.structs[id.0 as usize].name == "__ThrowingVoidTask"
+                || self.structs[id.0 as usize].type_args.as_ref().is_some_and(|(n, _)| n == "__ThrowingTask"));
+        if is_task {
+            let span = *span;
+            let ExprKind::Member(base, _, _) = std::mem::replace(&mut e.kind, ExprKind::Nil) else { unreachable!() };
+            e.kind = ExprKind::Call {
+                callee: Callee::Method(base, "__value".into(), span),
+                args: Vec::new(),
+                target: CallTarget::Unresolved,
+            };
+        }
+        Ok(())
+    }
+
     /// `await x`.
     pub(super) fn await_expr(&mut self, inner: &mut Expr, expected: Option<Type>) -> Result<Type> {
         self.await_depth += 1;
@@ -339,8 +397,23 @@ impl Checker {
             && a.label.as_deref().is_none_or(|l| l == "operation")
         {
             a.label = None;
-            *name = "__tsTask".into();
+            // A body that throws makes a throwing task, whose value is
+            // read with `try await`.
+            let throws = matches!(&a.value.kind, ExprKind::Closure(c) if c.throws || throwing::closure_throws(&c.body));
             self.task_closures.insert((a.value.span.start, a.value.span.end));
+            *name = if throws {
+                // A `Void` result has nothing to keep (`Void` cannot be a
+                // payload): such tasks have a type of their own.
+                let t = self.expr(&mut a.value.clone(), None)?;
+                if t.func_parts().is_some_and(|(_, r)| r == Type::Void) {
+                    "__tsThrowingVoidTask"
+                } else {
+                    "__tsThrowingTask"
+                }
+            } else {
+                "__tsTask"
+            }
+            .into();
         }
         Ok(())
     }
