@@ -382,6 +382,9 @@ pub fn lower(checked: &Checked, module: &str) -> Result<Module> {
     for e in exports {
         let (f, e) = export_wrapper(&cx, e)?;
         m.funcs.push(f);
+        if let Some(t) = e.result.filter(|t| t.array_elem().is_some()) {
+            m.globals.push((format!("{EXPORT_ARRAY}{}", e.name), t));
+        }
         m.exports.push(e);
     }
     if m.exports.iter().any(|e| e.strings) {
@@ -399,6 +402,19 @@ pub fn lower(checked: &Checked, module: &str) -> Result<Module> {
 const EXPORT_STRING: &str = "$export_string";
 /// The 16 bytes the result's address and length are written to.
 const EXPORT_AREA: &str = "$export_area";
+/// `$export_array:<name>`: the array that export returned last.
+const EXPORT_ARRAY: &str = "$export_array:";
+
+/// The size of an element of type `t` in the canonical ABI (which is how
+/// arrays store numbers and `Bool`s too).
+fn canonical_size(t: Type) -> i128 {
+    match t {
+        Type::Bool => 1,
+        Type::Float => 4,
+        Type::Double => 8,
+        _ => t.int_info().map_or(8, |(bits, _)| bits.max(8) as i128 / 8),
+    }
+}
 
 /// `$export:<name>`: an `@_expose(wasm)` function as the host calls it.
 /// A `String` parameter arrives as the address and length of UTF-8 bytes
@@ -409,10 +425,12 @@ fn export_wrapper<'a>(cx: &'a Ctx<'a>, e: Export) -> Result<(Function, Export)> 
     let sig = &cx.checked.funcs[&e.func];
     let span = Span::new(0, 0);
     let (params, rets) = cx.shape(sig, span)?;
-    let strings = params.contains(&Type::String) || rets.contains(&Type::String);
+    // Strings and arrays travel as an address and a length.
+    let in_memory = |t: &Type| *t == Type::String || t.array_elem().is_some();
+    let strings = params.iter().chain(&rets).any(in_memory);
     let host_params: Vec<Type> =
-        params.iter().flat_map(|t| if *t == Type::String { vec![Type::UInt32; 2] } else { vec![*t] }).collect();
-    let host_rets: Vec<Type> = rets.iter().map(|t| if *t == Type::String { Type::UInt32 } else { *t }).collect();
+        params.iter().flat_map(|t| if in_memory(t) { vec![Type::UInt32; 2] } else { vec![*t] }).collect();
+    let host_rets: Vec<Type> = rets.iter().map(|t| if in_memory(t) { Type::UInt32 } else { *t }).collect();
     let name = format!("$export:{}", e.name);
     let mut b = FnBuilder::new(cx, name.clone(), host_params.clone(), host_rets);
     let ins: Vec<Value> = b.f.blocks[0].params.iter().map(|p| p.0).collect();
@@ -436,6 +454,33 @@ fn export_wrapper<'a>(cx: &'a Ctx<'a>, e: Export) -> Result<(Function, Export)> 
             b.enter(done);
             args.push(s);
             made.push(s);
+        } else if let Some(elem) = t.array_elem() {
+            // Elements as the canonical ABI lays them out, copied into a
+            // new array; the host's buffer is freed.
+            let ptr = b.emit(Type::Int, Op::Convert(ins[k]));
+            let len = b.emit(Type::Int, Op::Convert(ins[k + 1]));
+            k += 2;
+            let arr = b.new_array(*t, len);
+            let size = b.int(canonical_size(elem));
+            b.for_index(len, |b, i| {
+                let off = b.emit(Type::Int, Op::Binary(BinOp::WMul, i, size));
+                let at = b.emit(Type::Int, Op::Binary(BinOp::WAdd, ptr, off));
+                let v = b.emit(elem, Op::Load(at, 0));
+                b.store_element(arr, i, elem, &[v]);
+                Ok(())
+            })
+            .expect("copying cannot fail");
+            let zero = b.int(0);
+            let has = b.emit(Type::Bool, Op::Binary(BinOp::Gt, len, zero));
+            let (free, done) = (b.new_block(), b.new_block());
+            b.branch(has, free, done);
+            b.enter(free);
+            let bytes = b.emit(Type::Int, Op::Binary(BinOp::WMul, len, size));
+            b.emit_call("rt:_tsFree", vec![ptr, bytes], &[]);
+            b.jump_with(done, vec![]);
+            b.enter(done);
+            args.push(arr);
+            made.push(arr);
         } else {
             args.push(ins[k]);
             k += 1;
@@ -445,13 +490,14 @@ fn export_wrapper<'a>(cx: &'a Ctx<'a>, e: Export) -> Result<(Function, Export)> 
     b.release(&made);
     let mut out = Vec::new();
     for (r, t) in rs.into_iter().zip(&rets) {
-        if *t != Type::String {
+        if !in_memory(t) {
             out.push(r);
             continue;
         }
-        let old = b.emit(Type::String, Op::LoadGlobal(EXPORT_STRING.into()));
+        let keep = if *t == Type::String { EXPORT_STRING.to_string() } else { format!("{EXPORT_ARRAY}{}", e.name) };
+        let old = b.emit(*t, Op::LoadGlobal(keep.clone()));
         b.release(&[old]);
-        b.emit_void(Op::StoreGlobal(EXPORT_STRING.into(), r));
+        b.emit_void(Op::StoreGlobal(keep, r));
         // The area, allocated by the first call.
         let area = b.emit(Type::Int, Op::LoadGlobal(EXPORT_AREA.into()));
         let zero = b.int(0);
@@ -465,11 +511,12 @@ fn export_wrapper<'a>(cx: &'a Ctx<'a>, e: Export) -> Result<(Function, Export)> 
         b.jump_with(have, vec![]);
         b.enter(have);
         let area = b.emit(Type::Int, Op::LoadGlobal(EXPORT_AREA.into()));
-        // The bytes start 32 bytes into a string object (the empty string
-        // is null: address 0, length 0).
-        let n = b.emit_call("rt:_tsStrCount", vec![r], &[Type::Int])[0];
+        // The bytes (or elements) start 32 bytes into a string (array)
+        // object; the empty string (array) is null: address 0, length 0.
+        let n =
+            if *t == Type::String { b.emit_call("rt:_tsStrCount", vec![r], &[Type::Int])[0] } else { b.array_count(r) };
         let is_null = b.emit(Type::Bool, Op::Binary(BinOp::Eq, r, zero));
-        let thirty_two = b.int(32);
+        let thirty_two = b.int(array::ITEMS as i128);
         let data = b.emit(Type::Int, Op::Binary(BinOp::WAdd, r, thirty_two));
         let data = b.select(is_null, zero, data, Type::Int);
         // Little-endian: the length's store overwrites the address's high
@@ -488,7 +535,16 @@ fn export_wrapper<'a>(cx: &'a Ctx<'a>, e: Export) -> Result<(Function, Export)> 
 /// an exported function's string arguments to.
 fn cabi_realloc<'a>(cx: &'a Ctx<'a>) -> Function {
     let mut b = FnBuilder::new(cx, "$cabi_realloc".into(), vec![Type::Int; 4], vec![Type::Int]);
+    let align = b.f.blocks[0].params[2].0;
     let size = b.f.blocks[0].params[3].0;
+    // Nothing to allocate (an empty list): any aligned address will do.
+    let zero = b.int(0);
+    let empty = b.emit(Type::Bool, Op::Binary(BinOp::Eq, size, zero));
+    let (none, some) = (b.new_block(), b.new_block());
+    b.branch(empty, none, some);
+    b.enter(none);
+    b.terminate(Terminator::Return(vec![align]));
+    b.enter(some);
     let p = b.emit_call("rt:_tsAlloc", vec![size], &[Type::Int])[0];
     b.terminate(Terminator::Return(vec![p]));
     b.finish()

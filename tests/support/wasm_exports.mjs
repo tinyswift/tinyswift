@@ -33,3 +33,16 @@ function take(area) {
 console.log(take(e.welcome(...pass("Node 🌍"), 2)));
 console.log(take(e.welcome(...pass(""), 1)));
 console.log(e.count_chars(...pass("héllo")));
+// Arrays: elements laid out in memory from `cabi_realloc`, like strings.
+function passArray(T, xs) {
+    const p = e.cabi_realloc(0, 0, T.BYTES_PER_ELEMENT, xs.length * T.BYTES_PER_ELEMENT);
+    new T(e.memory.buffer, p, xs.length).set(xs);
+    return [p, xs.length];
+}
+function takeArray(T, area) {
+    const v = new DataView(e.memory.buffer);
+    return Array.from(new T(e.memory.buffer, v.getUint32(area, true), v.getUint32(area + 4, true)));
+}
+console.log(e.total(...passArray(Int32Array, [1, 2, -3, 100])), e.total(0, 0));
+console.log(takeArray(Float64Array, e.squares(4)).join(" "), takeArray(Float64Array, e.squares(0)).length);
+console.log(takeArray(Uint8Array, e.flip(...passArray(Uint8Array, [1, 0, 0]))).join(" "));

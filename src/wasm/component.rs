@@ -46,10 +46,18 @@ const ARGS_END: i32 = 16384;
 pub struct Export {
     pub core: String,
     pub name: String,
-    pub params: Vec<(String, u8)>,
-    pub result: Option<u8>,
+    pub params: Vec<(String, CompType)>,
+    pub result: Option<CompType>,
     /// Strings cross the boundary: lifting needs the memory and `realloc`.
     pub strings: bool,
+}
+
+/// A parameter's or result's type: a primitive value type, or a list of
+/// one (which the function type refers to by its type index).
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum CompType {
+    Prim(u8),
+    List(u8),
 }
 
 /// `name` in the component model's kebab case: `countWords` and
@@ -301,15 +309,33 @@ pub fn wrap(core: &[u8], pages: u32, io: bool, clocks: bool, exports: &[Export])
         if exports.iter().any(|e| e.strings) {
             c.alias_core_export(0x00, 4, "cabi_realloc");
         }
+        // The list types come first, then a function type per export.
+        let mut lists: Vec<u8> = Vec::new();
+        for t in exports.iter().flat_map(|e| e.params.iter().map(|p| p.1).chain(e.result)) {
+            if let CompType::List(el) = t
+                && !lists.contains(&el)
+            {
+                lists.push(el);
+                ts.extend([0x70, el]);
+            }
+        }
+        let funcs = types as u64 + 2 + lists.len() as u64;
+        let valtype = |ts: &mut Vec<u8>, t: CompType| match t {
+            CompType::Prim(p) => ts.push(p),
+            CompType::List(el) => uleb(ts, types as u64 + 2 + lists.iter().position(|x| *x == el).unwrap() as u64),
+        };
         for (k, e) in exports.iter().enumerate() {
             ts.push(0x40);
             uleb(&mut ts, e.params.len() as u64);
             for (n, t) in &e.params {
                 name(&mut ts, n);
-                ts.push(*t);
+                valtype(&mut ts, *t);
             }
             match e.result {
-                Some(t) => ts.extend([0x00, t]),
+                Some(t) => {
+                    ts.push(0x00);
+                    valtype(&mut ts, t);
+                }
                 None => ts.extend([0x01, 0x00]),
             }
             lifts.extend([0x00, 0x00]);
@@ -321,9 +347,9 @@ pub fn wrap(core: &[u8], pages: u32, io: bool, clocks: bool, exports: &[Export])
             } else {
                 lifts.push(0x00);
             }
-            uleb(&mut lifts, types as u64 + 2 + k as u64);
+            uleb(&mut lifts, funcs + k as u64);
         }
-        c.types(exports.len() as u32, ts);
+        c.types((lists.len() + exports.len()) as u32, ts);
         c.section(0x08, exports.len() as u32, lifts);
         let mut s = Vec::new();
         for (k, e) in exports.iter().enumerate() {

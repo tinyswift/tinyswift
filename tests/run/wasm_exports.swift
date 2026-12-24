@@ -47,6 +47,30 @@ func countChars(_ s: String) -> Int {
     return s.count
 }
 
+// Arrays of numbers and Bools cross as lists, laid out as Swift stores them.
+@_expose(wasm)
+func total(_ xs: [Int32]) -> Int64 {
+    var sum: Int64 = 0
+    for x in xs {
+        sum += Int64(x)
+    }
+    return sum
+}
+
+@_expose(wasm)
+func squares(_ n: Int32) -> [Double] {
+    var out: [Double] = []
+    for i in 0..<n {
+        out.append(Double(i) * Double(i))
+    }
+    return out
+}
+
+@_expose(wasm)
+func flip(_ bits: [Bool]) -> [Bool] {
+    return bits.map { !$0 }
+}
+
 print(add(2, 40))
 print(scale(x: 1.5, by: 4))
 print(countWords(3))
@@ -54,3 +78,4 @@ print(isEven(4), isEven(255))
 greet()
 print(welcome("Swift", times: 2))
 print(countChars("héllo"))
+print(total([1, 2, 3]), squares(3), flip([true, false]))

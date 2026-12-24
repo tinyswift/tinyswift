@@ -403,7 +403,9 @@ Status: ✅ done · 🚧 in progress · ⏳ planned
   as a typed function of the component's WIT world (`add: func(a: s32,
   b: s32) -> s32`), so Rust, Go, JS and Python hosts can call tinyswift code.
   Parameters and results may be scalars and `String`s (UTF-8 through the
-  canonical ABI, with `cabi_realloc`); lists and records are next.
+  canonical ABI, with `cabi_realloc`) and arrays of numbers or `Bool`
+  (`list<s32>`, `list<f64>`, ...: Swift stores those elements just as the
+  canonical ABI lays them out). Lists of strings and records are next.
 * Optional Wasm GC lowering for classes in browser targets.
 * ✅ Browser playground (`playground/`): the tinyswift compiler built for
   Wasm (≈1.2 MB, no imports), compiling and running code client-side with a

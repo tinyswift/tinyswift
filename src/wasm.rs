@@ -320,17 +320,26 @@ pub fn compile_component(m: &ir::Module) -> Result<Vec<u8>, String> {
     for e in &m.exports {
         let mut params = Vec::new();
         for (n, t) in e.params.iter().zip(&e.types) {
-            params.push((component::kebab(n)?, component_valtype(*t)));
+            params.push((component::kebab(n)?, component_type(*t)));
         }
         exports.push(component::Export {
             core: e.name.clone(),
             name: component::kebab(&e.name)?,
             params,
-            result: e.result.map(component_valtype),
+            result: e.result.map(component_type),
             strings: e.strings,
         });
     }
     Ok(component::wrap(&core_module(m, true)?.encode(), ir::interp::INITIAL_PAGES as u32, io, clocks, &exports))
+}
+
+/// The component model's value type for `t`: a primitive, or a list of
+/// one (arrays).
+fn component_type(t: Type) -> component::CompType {
+    match t.array_elem() {
+        Some(e) => component::CompType::List(component_valtype(e)),
+        None => component::CompType::Prim(component_valtype(t)),
+    }
 }
 
 /// The component model's primitive value type for `t`.
