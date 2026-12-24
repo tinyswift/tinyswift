@@ -1186,6 +1186,7 @@ impl Parser {
                     inout: false,
                     convention: ParamConvention::Default,
                     escaping: false,
+                    variadic: false,
                 };
                 let mut params = index;
                 params.push(param);
@@ -1849,10 +1850,18 @@ impl Parser {
             }
             // `@escaping`: the closure may outlive the call.
             let escaping = matches!(self.peek(), Tok::Ident(a) if a == "@escaping");
-            let ty = self.type_ref()?;
-            let span = pstart.to(ty.span);
+            let mut ty = self.type_ref()?;
+            let mut span = pstart.to(ty.span);
+            // `xs: Int...`: an array of the arguments.
+            let variadic = *self.peek() == Tok::Closed;
+            if variadic {
+                let end = self.bump().span;
+                span = pstart.to(end);
+                let tspan = ty.span.to(end);
+                ty = TypeRef { kind: TypeRefKind::Array(Box::new(ty)), span: tspan };
+            }
             let default = if self.eat(&Tok::Assign) { Some(self.expr()?) } else { None };
-            params.push(Param { label, name, span, ty, default, inout, convention, escaping });
+            params.push(Param { label, name, span, ty, default, inout, convention, escaping, variadic });
             if !self.eat(&Tok::Comma) {
                 break;
             }
@@ -3513,6 +3522,7 @@ fn memberwise_init(fields: &[FieldDecl], span: Span) -> FuncDecl {
             inout: false,
             convention: ParamConvention::Default,
             escaping: false,
+            variadic: false,
         });
         let target =
             Expr::new(ExprKind::Member(Box::new(Expr::new(ExprKind::SelfRef, f.span)), f.name.clone(), f.span), f.span);

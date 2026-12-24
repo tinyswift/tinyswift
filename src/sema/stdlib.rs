@@ -147,6 +147,48 @@ final class __UnownedBox<T: AnyObject> {
     unowned let value: T
     init(_ value: T) { self.value = value }
 }
+// A success or a failure (Swift requires `Failure: Error`).
+enum Result<Success, Failure> {
+    case success(Success)
+    case failure(Failure)
+
+    func get() throws(Failure) -> Success {
+        switch self {
+        case .success(let value):
+            return value
+        case .failure(let error):
+            throw error
+        }
+    }
+
+    func map<NewSuccess>(_ transform: (Success) -> NewSuccess) -> Result<NewSuccess, Failure> {
+        switch self {
+        case .success(let value):
+            return .success(transform(value))
+        case .failure(let error):
+            return .failure(error)
+        }
+    }
+
+    func mapError<NewFailure>(_ transform: (Failure) -> NewFailure) -> Result<Success, NewFailure> {
+        switch self {
+        case .success(let value):
+            return .success(value)
+        case .failure(let error):
+            return .failure(transform(error))
+        }
+    }
+
+    func flatMap<NewSuccess>(_ transform: (Success) -> Result<NewSuccess, Failure>) -> Result<NewSuccess, Failure> {
+        switch self {
+        case .success(let value):
+            return transform(value)
+        case .failure(let error):
+            return .failure(error)
+        }
+    }
+}
+
 // A read-only view of an array's elements (`xs.span`), which may not
 // outlive the code that made it.
 struct Span<Element> {

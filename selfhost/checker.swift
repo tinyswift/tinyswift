@@ -2646,6 +2646,9 @@ struct Checker {
         if source.sendable {
             throw Unsupported(what: "Sendable")
         }
+        if source.variadic {
+            throw Unsupported(what: "variadic parameters")
+        }
         foundation = source.imports.contains("Foundation")
         // The library's `CommandLine.arguments`.
         var commandLine = StructInfo()

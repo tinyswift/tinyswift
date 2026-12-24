@@ -254,6 +254,9 @@ Status: ✅ done · 🚧 in progress · ⏳ planned
 * ✅ Default argument values (`func f(x: Int, scale: Int = 1)`) for
   functions, methods, initializers and generic functions; each call that
   leaves an argument out gets its own copy of the default.
+* ✅ Variadic parameters (`func sum(_ xs: Int...)`, an array in the body)
+  and the standard `Result<Success, Failure>` (`get()`, `map`, `mapError`,
+  `flatMap`); `throw .case` in a `throws(E)` function.
 * ✅ `Sequence`/`IteratorProtocol`: `for x in seq` over user types through
   `makeIterator()` and `next()` (or a type that is its own iterator).
 * ✅ Tuple assignment (`(a, b) = (b, a + b)`).

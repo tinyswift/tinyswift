@@ -147,7 +147,13 @@ impl Checker {
 
     /// `throw value`.
     pub(super) fn throw_stmt(&mut self, e: &mut Expr, span: Span) -> Result<()> {
-        let t = self.expr(e, None)?;
+        // In a `throws(E)` function, `throw .case` is a case of `E`.
+        let any = self.error_type(span)?;
+        let expected = match self.throw_ctx.last() {
+            Some(ThrowCtx::Func(Some(ft))) if *ft != any => Some(*ft),
+            _ => None,
+        };
+        let t = self.expr(e, expected)?;
         if !self.is_error_type(t) {
             return Err(Diagnostic::error(e.span, format!("thrown expression type '{t}' does not conform to 'Error'")));
         }

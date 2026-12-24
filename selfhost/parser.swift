@@ -229,6 +229,8 @@ struct File {
     var asyncCode = false
     // Whether it names `Sendable`.
     var sendable = false
+    // Whether it has variadic parameters.
+    var variadic = false
 }
 
 // Access control (`public`, `private(set)`, ...) changes nothing in one
@@ -522,6 +524,7 @@ struct Parser {
     var exposes: [String] = []
     var asyncCode = false
     var sendable = false
+    var variadic = false
 
     func peek(_ n: Int) -> Tok {
         let i = pos + n
@@ -1470,7 +1473,7 @@ struct Parser {
         }
         out += nested
         nested = []
-        return File(items: out, imports: imports, tests: tests, exposes: exposes, asyncCode: asyncCode, sendable: sendable)
+        return File(items: out, imports: imports, tests: tests, exposes: exposes, asyncCode: asyncCode, sendable: sendable, variadic: variadic)
     }
 
     // `import M`; only the modules tinyswift provides parse.
@@ -2277,7 +2280,12 @@ struct Parser {
                 _ = bump()
             }
             let escaping = identAt(0) == "@escaping"
-            let ty = try typeRef()
+            var ty = try typeRef()
+            // `xs: Int...`: an array of the arguments.
+            if eat("...") {
+                ty = .array(ty)
+                variadic = true
+            }
             var value: Expr? = nil
             if eat("=") {
                 value = try expr()
