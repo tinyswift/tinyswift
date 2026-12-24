@@ -2405,6 +2405,19 @@ impl<'a> FnBuilder<'a> {
             ExprKind::Int(v) => vec![self.constant(e.ty, Const::Int(*v))],
             ExprKind::Float(v) => vec![self.constant(e.ty, Const::Float(*v))],
             ExprKind::Bool(v) => vec![self.constant(e.ty, Const::Bool(*v))],
+            // A stored property moved out of a noncopyable struct (partial
+            // consumption): the instance no longer holds it.
+            ExprKind::Consume(x)
+                if matches!(&x.kind, ExprKind::Member(base, _, _)
+                    if matches!(base.ty, Type::Class(id) if self.cx.info(id).noncopyable)) =>
+            {
+                let p = self.place(x)?;
+                let v = self.read_place(&p);
+                let z = self.zeros(&p.tys);
+                self.write_place(&p, z);
+                self.end_place(&p);
+                v
+            }
             ExprKind::Consume(x) => {
                 // Moving out of storage this function owns clears it;
                 // anything else is copied.

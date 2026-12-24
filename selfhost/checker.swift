@@ -9409,6 +9409,12 @@ struct Mover {
             return
         case .member(let base, let field):
             if nc && ctx == "consume" {
+                switch base {
+                case .name, .selfRef:
+                    throw Unsupported(what: "partial consumption")
+                default:
+                    break
+                }
                 throw CheckError(message: "cannot consume noncopyable stored property '\(field)'")
             }
             if nc && ctx == "copy" {

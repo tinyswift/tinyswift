@@ -2399,6 +2399,19 @@ impl<'a> Gen<'a> {
     /// For `consume x` of storage this scope owns: moves the value into a
     /// temporary (an owned reference) and clears the storage.
     fn take_owned(&mut self, x: &Expr) -> Option<String> {
+        // A stored property moved out of a noncopyable struct (partial
+        // consumption): the instance no longer holds it.
+        if let ExprKind::Member(base, _, _) = &x.kind
+            && matches!(base.ty, Type::Class(id) if self.checked.structs[id.0 as usize].noncopyable)
+        {
+            if !self.managed(x.ty) {
+                return None;
+            }
+            let c = self.expr(x);
+            let t = self.fresh();
+            self.line(&format!("{} {t} = {c}; memset(&{c}, 0, sizeof {c});", c_type(x.ty)));
+            return Some(t);
+        }
         let c = match &x.kind {
             ExprKind::Name(n) if !self.checked.boxed.contains(n) && !self.checked.inout_vars.contains(n) => var(n),
             ExprKind::SelfRef if !self.in_mutating => "v_self".to_string(),

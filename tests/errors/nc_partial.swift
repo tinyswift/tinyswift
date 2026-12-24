@@ -8,7 +8,7 @@ func look(_ h: borrowing H) {}
 struct Box: ~Copyable {
     var h: H
 }
-func f(_ b: consuming Box) {
+func f(_ b: borrowing Box) {
     take(b.h)
 }
 // expect-error: 12:12: cannot consume noncopyable stored property 'h'
