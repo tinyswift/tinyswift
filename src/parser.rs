@@ -3263,7 +3263,10 @@ impl Parser {
             }
             Tok::Ident(name) => {
                 // `Stack<Int>(...)` calls a generic type's initializer.
-                if *self.peek() == Tok::Lt && !self.tok().space_before && name.starts_with(char::is_uppercase) {
+                if *self.peek() == Tok::Lt
+                    && !self.tok().space_before
+                    && name.trim_start_matches('_').starts_with(char::is_uppercase)
+                {
                     let save = self.pos;
                     self.pos -= 1;
                     if let Ok(ty) = self.type_ref()

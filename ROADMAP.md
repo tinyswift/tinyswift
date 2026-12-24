@@ -509,9 +509,12 @@ Status: ✅ done · 🚧 in progress · ⏳ planned
   function types and async closures (inferred from `await` in the body,
   checked against synchronous function types), and `return f()` of a
   `Void` call.
+* ✅ Throwing tasks: a `Task` whose body throws is a `Task<T, any Error>`;
+  its `value` is read with `try await` and fire-and-forget errors are
+  dropped, as in Swift.
 * Concurrency, next: suspension (`Task.sleep`, continuations), a
-  work-stealing executor (or a single-threaded one on MCUs), throwing
-  tasks and Swift 6 `Sendable` data-race checking.
+  work-stealing executor (or a single-threaded one on MCUs) and Swift 6
+  `Sendable` data-race checking.
 * ✅ C interop, step 1: `@_extern(c)` functions with scalar types, called
   with the C ABI by the C and Cranelift backends, and C sources, objects
   and libraries on the command line. The interpreter and Wasm provide the
