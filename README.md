@@ -425,8 +425,31 @@ let task = Task { await fetch(4) }
 print(await counter.increment(), await task.value)
 ```
 
+Task groups (`withTaskGroup`, `withThrowingTaskGroup`), `for await` and
+`for try await` loops over task groups and your own `AsyncSequence`s, and
+async function types (`(Int) async throws -> Int`, with closures that
+await inferred as async) work too:
+
+```swift
+func square(_ i: Int) async -> Int {
+    return i * i
+}
+
+let total = await withTaskGroup(of: Int.self) { group in
+    for i in 1...4 {
+        group.addTask { await square(i) }
+    }
+    var sum = 0
+    for await v in group {
+        sum += v
+    }
+    return sum
+}
+print(total)
+```
+
 For now tasks run eagerly, one at a time: `Task { ... }` runs its body to
-completion when it is created. The language has no suspension points yet
+completion when it is created, and so does a group's `addTask`. The language has no suspension points yet
 (no sleeping, I/O or continuations), so this is always one of the
 schedules Swift allows; parallel executors come next.
 

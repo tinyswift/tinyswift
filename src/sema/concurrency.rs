@@ -9,11 +9,19 @@
 //! `await` and only made where concurrency is supported (async functions,
 //! task bodies and top-level code), and an actor's mutable state is only
 //! changed by its own methods.
+//!
+//! Task groups are library classes: `addTask` runs the child task right
+//! away and keeps its result, and `next()` hands the results out in the
+//! order the tasks were added (one of the orders Swift allows).
+//! `withTaskGroup(of: T.self) { group in ... }` becomes a call of a generic
+//! library function whose closure parameter has type `TaskGroup<T>`.
 
 use super::*;
 
-/// `Task` as a generic struct, the function `Task { ... }` becomes, and
-/// `Never` (for `Task<T, Never>`).
+/// `Task` as a generic struct, the function `Task { ... }` becomes,
+/// `Never` (for `Task<T, Never>`), task groups and the async sequence
+/// protocols. Library code may call async functions without waiting
+/// (child tasks run eagerly).
 pub(super) const PRELUDE: &str = "\
 enum Never {}
 struct Task<Success> {
@@ -23,12 +31,212 @@ struct Task<Success> {
 func __tsTask<Success>(_ operation: () -> Success) -> Task<Success> {
     return Task<Success>(value: operation())
 }
+protocol AsyncIteratorProtocol {
+    associatedtype Element
+    mutating func next() async throws -> Element?
+}
+protocol AsyncSequence {
+    associatedtype Element
+    associatedtype AsyncIterator: AsyncIteratorProtocol
+    func makeAsyncIterator() -> AsyncIterator
+}
+final class TaskGroup<ChildTaskResult> {
+    var __results: [ChildTaskResult] = []
+    var __taken = 0
+    init() {}
+    var isEmpty: Bool {
+        return __taken == __results.count
+    }
+    var isCancelled: Bool {
+        return false
+    }
+    func addTask(operation: () async -> ChildTaskResult) {
+        __results.append(operation())
+    }
+    func addTaskUnlessCancelled(operation: () async -> ChildTaskResult) -> Bool {
+        __results.append(operation())
+        return true
+    }
+    func next() async -> ChildTaskResult? {
+        if __taken == __results.count {
+            return nil
+        }
+        __taken += 1
+        return __results[__taken - 1]
+    }
+    func waitForAll() async {
+        __taken = __results.count
+    }
+    func cancelAll() {}
+    func makeAsyncIterator() -> TaskGroup<ChildTaskResult> {
+        return self
+    }
+}
+enum __TaskOutcome<T> {
+    case value(T)
+    case failure(any Error)
+}
+final class ThrowingTaskGroup<ChildTaskResult> {
+    var __results: [__TaskOutcome<ChildTaskResult>] = []
+    var __taken = 0
+    init() {}
+    var isEmpty: Bool {
+        return __taken == __results.count
+    }
+    var isCancelled: Bool {
+        return false
+    }
+    func addTask(operation: () async throws -> ChildTaskResult) {
+        do {
+            __results.append(.value(try operation()))
+        } catch {
+            __results.append(.failure(error))
+        }
+    }
+    func addTaskUnlessCancelled(operation: () async throws -> ChildTaskResult) -> Bool {
+        addTask(operation: operation)
+        return true
+    }
+    func next() async throws -> ChildTaskResult? {
+        if __taken == __results.count {
+            return nil
+        }
+        __taken += 1
+        switch __results[__taken - 1] {
+        case .value(let v):
+            return v
+        case .failure(let e):
+            throw e
+        }
+    }
+    func waitForAll() async throws {
+        while __taken < __results.count {
+            _ = try await next()
+        }
+    }
+    func cancelAll() {}
+    func makeAsyncIterator() -> ThrowingTaskGroup<ChildTaskResult> {
+        return self
+    }
+}
+final class __VoidTaskGroup {
+    var __count = 0
+    var __taken = 0
+    init() {}
+    var isEmpty: Bool {
+        return __taken == __count
+    }
+    var isCancelled: Bool {
+        return false
+    }
+    func addTask(operation: () async -> Void) {
+        operation()
+        __count += 1
+    }
+    func addTaskUnlessCancelled(operation: () async -> Void) -> Bool {
+        addTask(operation: operation)
+        return true
+    }
+    func waitForAll() async {
+        __taken = __count
+    }
+    func cancelAll() {}
+}
+final class __VoidThrowingTaskGroup {
+    var __results: [__TaskOutcome<Bool>] = []
+    var __taken = 0
+    init() {}
+    var isEmpty: Bool {
+        return __taken == __results.count
+    }
+    var isCancelled: Bool {
+        return false
+    }
+    func addTask(operation: () async throws -> Void) {
+        do {
+            try operation()
+            __results.append(.value(true))
+        } catch {
+            __results.append(.failure(error))
+        }
+    }
+    func addTaskUnlessCancelled(operation: () async throws -> Void) -> Bool {
+        addTask(operation: operation)
+        return true
+    }
+    func waitForAll() async throws {
+        while __taken < __results.count {
+            __taken += 1
+            if case .failure(let e) = __results[__taken - 1] {
+                throw e
+            }
+        }
+    }
+    func cancelAll() {}
+}
+func __tsWithVoidTaskGroup<R>(_ body: (__VoidTaskGroup) async -> R) async -> R {
+    return await body(__VoidTaskGroup())
+}
+func __tsWithVoidThrowingTaskGroup<R>(_ body: (__VoidThrowingTaskGroup) async throws -> R) async throws -> R {
+    return try await body(__VoidThrowingTaskGroup())
+}
+func __tsWithTaskGroup<T, R>(_ body: (TaskGroup<T>) async -> R) async -> R {
+    return await body(TaskGroup<T>())
+}
+func __tsWithThrowingTaskGroup<T, R>(_ body: (ThrowingTaskGroup<T>) async throws -> R) async throws -> R {
+    return try await body(ThrowingTaskGroup<T>())
+}
 ";
+
+/// Whether a closure body has an `await` outside nested closures.
+pub(super) fn closure_awaits(b: &Block) -> bool {
+    b.stmts.iter().any(stmt_awaits)
+}
+
+fn stmt_awaits(s: &Stmt) -> bool {
+    let block = |b: &Block| b.stmts.iter().any(stmt_awaits);
+    let conds = |cs: &[Cond]| {
+        cs.iter().any(|c| match c {
+            Cond::Expr(e) | Cond::Let { value: e, .. } | Cond::Case { value: e, .. } => expr_awaits(e),
+        })
+    };
+    match &s.kind {
+        StmtKind::DoCatch { body, catches, .. } => block(body) || catches.iter().any(|c| block(&c.body)),
+        StmtKind::VarDecl { init, .. } => init.as_ref().is_some_and(expr_awaits),
+        StmtKind::Assign { target, value, .. } => expr_awaits(target) || expr_awaits(value),
+        StmtKind::Expr(e) | StmtKind::Return(Some(e)) | StmtKind::TupleDecl { init: e, .. } | StmtKind::Throw(e) => {
+            expr_awaits(e)
+        }
+        StmtKind::If { conds: cs, then, els } => conds(cs) || block(then) || els.as_ref().is_some_and(block),
+        StmtKind::Guard { conds: cs, els } => conds(cs) || block(els),
+        StmtKind::While { conds: cs, body } => conds(cs) || block(body),
+        StmtKind::Switch { subject, cases } => {
+            expr_awaits(subject) || cases.iter().any(|c| c.guard.as_ref().is_some_and(expr_awaits) || block(&c.body))
+        }
+        StmtKind::RepeatWhile { body, cond } => block(body) || expr_awaits(cond),
+        StmtKind::ForRange { lo, hi, body, .. } => expr_awaits(lo) || expr_awaits(hi) || block(body),
+        StmtKind::ForEach { seq, body, .. } => expr_awaits(seq) || block(body),
+        StmtKind::Block(b) | StmtKind::Defer(b) => block(b),
+        StmtKind::Labeled { body, .. } => stmt_awaits(body),
+        _ => false,
+    }
+}
+
+fn expr_awaits(e: &Expr) -> bool {
+    match &e.kind {
+        ExprKind::Await(_) => true,
+        ExprKind::Closure(_) => false,
+        _ => definite::children(e).into_iter().any(expr_awaits),
+    }
+}
 
 impl Checker {
     /// Something that must be awaited (an async call, an actor-isolated
     /// access, a task's value).
     fn async_op(&self, span: Span, what: &str) -> Result<()> {
+        if stdlib::is_library(span) {
+            return Ok(());
+        }
         if !self.async_ctx.last().copied().unwrap_or(true) {
             return Err(Diagnostic::error(
                 span,
@@ -52,6 +260,9 @@ impl Checker {
     /// After checking `e`: async calls and accesses must be awaited.
     pub(super) fn check_async(&self, e: &Expr) -> Result<()> {
         match &e.kind {
+            ExprKind::Call { target: CallTarget::Closure, callee: Callee::Value(f), .. } if f.ty.func_is_async() => {
+                self.async_op(e.span, "call")
+            }
             ExprKind::Call {
                 target: CallTarget::Func(s) | CallTarget::Method { symbol: s, .. } | CallTarget::Super(s),
                 callee,
@@ -106,10 +317,21 @@ impl Checker {
 
     /// `Task { ... }` (and `Task(priority: p) { ... }`) is a call of
     /// `__tsTask`, whose closure is an async context.
-    pub(super) fn rewrite_task(&mut self, e: &mut Expr) {
-        let ExprKind::Call { callee: Callee::Name(name, _), args, .. } = &mut e.kind else { return };
-        if name != "Task" || self.user_task {
-            return;
+    pub(super) fn rewrite_task(&mut self, e: &mut Expr) -> Result<()> {
+        let ExprKind::Call { callee: Callee::Name(name, _), .. } = &mut e.kind else { return Ok(()) };
+        if self.user_task {
+            return Ok(());
+        }
+        if let Some(group) = match name.as_str() {
+            "withTaskGroup" => Some("TaskGroup"),
+            "withThrowingTaskGroup" => Some("ThrowingTaskGroup"),
+            _ => None,
+        } {
+            return rewrite_task_group(e, group);
+        }
+        let ExprKind::Call { callee: Callee::Name(name, _), args, .. } = &mut e.kind else { unreachable!() };
+        if name != "Task" {
+            return Ok(());
         }
         args.retain(|a| a.label.as_deref() != Some("priority"));
         if let [a] = args.as_mut_slice()
@@ -120,5 +342,69 @@ impl Checker {
             *name = "__tsTask".into();
             self.task_closures.insert((a.value.span.start, a.value.span.end));
         }
+        Ok(())
     }
+}
+
+/// `withTaskGroup(of: T.self, returning: R.self) { group in ... }` becomes
+/// `__tsWithTaskGroup { (group: TaskGroup<T>) -> R in ... }` (and likewise
+/// for throwing groups).
+fn rewrite_task_group(e: &mut Expr, group: &str) -> Result<()> {
+    let span = e.span;
+    let ExprKind::Call { callee: Callee::Name(name, _), args, .. } = &mut e.kind else { unreachable!() };
+    let mut child = None;
+    let mut result = None;
+    let mut body = None;
+    for a in std::mem::take(args) {
+        match a.label.as_deref() {
+            Some(l @ ("of" | "returning")) => {
+                let t = match &a.value.kind {
+                    ExprKind::Member(base, m, _) if m == "self" => json::type_ref_of(base),
+                    _ => None,
+                };
+                let Some(t) = t else {
+                    return Err(Diagnostic::error(a.value.span, "expected a type, as in 'Int.self'"));
+                };
+                if l == "of" { child = Some(t) } else { result = Some(t) }
+            }
+            None | Some("body") if matches!(a.value.kind, ExprKind::Closure(_)) => body = Some(a.value),
+            Some("isolation") => {}
+            _ => {
+                return Err(Diagnostic::error(a.value.span, format!("unexpected argument in call to '{name}'")));
+            }
+        }
+    }
+    let (Some(child), Some(mut body)) = (child, body) else {
+        return Err(Diagnostic::error(
+            span,
+            format!(
+                "'{name}' takes the child tasks' type and a closure, as in '{name}(of: Int.self) {{ group in ... }}'"
+            ),
+        ));
+    };
+    let ExprKind::Closure(c) = &mut body.kind else { unreachable!() };
+    // Groups of `Void` tasks have no results to keep.
+    let void = match &child.kind {
+        TypeRefKind::Name(n) => n == "Void",
+        TypeRefKind::Tuple(es) => es.is_empty(),
+        _ => false,
+    };
+    let group = if void { format!("__Void{group}") } else { group.to_string() };
+    let group_ty = if void {
+        TypeRef { kind: TypeRefKind::Name(group.clone()), span }
+    } else {
+        TypeRef { kind: TypeRefKind::Generic(group.clone(), vec![child]), span }
+    };
+    if c.implicit_params {
+        c.implicit_params = false;
+        c.params = vec![("$0".into(), Some(group_ty), span)];
+    } else if let [(_, ty @ None, _)] = c.params.as_mut_slice() {
+        *ty = Some(group_ty);
+    }
+    if c.ret.is_none() {
+        c.ret = result;
+    }
+    *name = format!("__tsWith{}", group.trim_start_matches("__"));
+    *args = vec![Arg { label: None, value: body }];
+    Ok(())
 }
