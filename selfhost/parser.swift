@@ -626,7 +626,7 @@ struct Parser {
         }
         _ = bump()
         if (isPunct("-") || isPunct("!") || isPunct("~") || isPunct("+")) && !token().spaceBefore {
-            throw ParseError(message: "unary operators must not be juxtaposed")
+            throw ParseError(message: "unary operators must not be juxtaposed; parenthesize inner expression")
         }
         // `-9223372036854775808` is `Int.min`.
         if op == "-" {
@@ -1307,7 +1307,7 @@ struct Parser {
             deinitIndex = i
         }
         if deinitIndex >= 0 && !noncopyable {
-            throw ParseError(message: "deinitializer cannot be declared in a copyable struct")
+            throw ParseError(message: "deinitializer cannot be declared in struct '\(name)' that conforms to 'Copyable'")
         }
         for m in body.methods where m.consuming && !noncopyable {
             throw ParseError(message: "'consuming' methods are only supported in noncopyable structs")
@@ -1329,8 +1329,8 @@ struct Parser {
             body.methods[deinitIndex] = wrapped
         }
         if noncopyable {
-            if !conforms.isEmpty {
-                throw ParseError(message: "noncopyable structs cannot conform to protocols yet")
+            if let p = conforms.first {
+                throw ParseError(message: "noncopyable struct '\(name)' cannot conform to '\(p)' yet")
             }
             if !generics.isEmpty {
                 throw ParseError(message: "generic noncopyable structs are not supported yet")
@@ -2402,7 +2402,8 @@ struct Parser {
                 }
             }
             if stmts.isEmpty {
-                throw ParseError(message: "a case must have at least one statement")
+                let label = patterns.isEmpty ? "default" : "case"
+                throw ParseError(message: "'\(label)' label in a 'switch' must have at least one executable statement")
             }
             cases.append(SwitchCase(patterns: patterns, guardExpr: guardExpr, body: stmts))
         }

@@ -5,27 +5,34 @@
 // given files together as one module.
 import Foundation
 
-// The parsed file, or nil when the ported front end cannot parse it.
-func parseOne(_ text: String) -> File? {
+// The parsed file, or the verdict on a file the ported front end cannot
+// parse: the lexer's or parser's error.
+func parseOne(_ text: String) -> (File?, String) {
     let chars = Array(text)
     var lexer = Lexer(src: chars, end: chars.count, pos: 0, inner: false)
     var tokens: [Token] = []
     do {
         tokens = try lexer.run()
+    } catch let e as LexError {
+        return (nil, "error: \(e.message)")
     } catch {
-        return nil
+        return (nil, "skip: syntax")
     }
     var parser = Parser(toks: dropAccessModifiers(tokens), pos: 0)
     do {
-        return try parser.file()
+        return (try parser.file(), "")
+    } catch let e as ParseError {
+        // "unsupported: ..." marks what the ported parser lacks.
+        return (nil, e.message.hasPrefix("unsupported") ? "skip: syntax" : "error: \(e.message)")
     } catch {
-        return nil
+        return (nil, "skip: syntax")
     }
 }
 
 func checkOne(_ text: String) -> String {
-    guard let file = parseOne(text) else {
-        return "skip: syntax"
+    let (parsed, verdict) = parseOne(text)
+    guard let file = parsed else {
+        return verdict
     }
     return checkSource(file)
 }
@@ -37,8 +44,9 @@ func checkFiles(_ paths: [String]) -> String {
         guard let text = try? String(contentsOfFile: p, encoding: .utf8) else {
             return "cannot read \(p)"
         }
-        guard let file = parseOne(text) else {
-            return "skip: syntax"
+        let (parsed, verdict) = parseOne(text)
+        guard let file = parsed else {
+            return verdict
         }
         files.append(file)
     }

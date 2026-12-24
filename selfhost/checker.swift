@@ -280,6 +280,8 @@ struct Sig {
     var inouts: [Bool] = []
     // The error type of a throwing function (`any Error` for `throws`).
     var throwsType: Ty? = nil
+    // Default argument values, by parameter (empty when none have one).
+    var defaults: [Expr?] = []
 }
 
 // Where an error thrown at some point goes: "top" (top-level code stops),
@@ -445,6 +447,69 @@ func expectArgs(_ name: String, _ labels: [String], _ want: [String]) throws {
     }
 }
 
+// A function's default argument values, by parameter.
+func paramDefaults(_ f: FuncDecl) -> [Expr?] {
+    var out: [Expr?] = []
+    for p in f.params {
+        out.append(p.defaultValue)
+    }
+    return out
+}
+
+// The arguments of a call with the default values it leaves out filled
+// in, and their labels, from the first candidate the call then matches
+// (unchanged if one matches already).
+func withDefaults(_ cands: [Sig], _ args: [Arg], _ labels: [String]) -> ([Arg], [String]) {
+    for c in cands where c.labels == labels {
+        return (args, labels)
+    }
+    for c in cands where !c.defaults.isEmpty {
+        var out: [Arg] = []
+        var next = 0
+        var ok = true
+        for i in 0..<c.labels.count where ok {
+            if next < args.count && args[next].label == c.labels[i] {
+                out.append(args[next])
+                next += 1
+            } else if let d = c.defaults[i] {
+                out.append(Arg(label: c.labels[i], value: d))
+            } else {
+                ok = false
+            }
+        }
+        if ok && next == args.count {
+            return (out, c.labels)
+        }
+    }
+    return (args, labels)
+}
+
+// Signatures in the order of their argument labels.
+func sortedByLabels(_ sigs: [Sig]) -> [Sig] {
+    var out = sigs
+    var i = 1
+    while i < out.count {
+        var j = i
+        while j > 0 && labelsBefore(out[j].labels, out[j - 1].labels) {
+            out.swapAt(j, j - 1)
+            j -= 1
+        }
+        i += 1
+    }
+    return out
+}
+
+func labelsBefore(_ a: [String], _ b: [String]) -> Bool {
+    var k = 0
+    while k < a.count && k < b.count {
+        if a[k] != b[k] {
+            return a[k] < b[k]
+        }
+        k += 1
+    }
+    return a.count < b.count
+}
+
 // A contextual type without its optional wrapper.
 func plainOf(_ t: Ty?) -> Ty? {
     if let x = t, let inner = optionalInner(x) {
@@ -488,9 +553,10 @@ func isStrLiteral(_ e: Expr) -> Bool {
     }
 }
 
+// An array or dictionary literal.
 func isArrayLiteral(_ e: Expr) -> Bool {
     switch e {
-    case .array:
+    case .array, .dict:
         return true
     case .paren(let inner):
         return isArrayLiteral(inner)
@@ -1614,6 +1680,75 @@ struct Checker {
         return out
     }
 
+    // The operator function `name` taking operands of types `a` and `b`: a
+    // static method of either type (or of a superclass) or a global
+    // function.
+    func operatorFunc(_ name: String, _ a: Ty, _ b: Ty? = nil) -> Sig? {
+        let rhs = b ?? a
+        var types = [a]
+        if !same(a, rhs) {
+            types.append(rhs)
+        }
+        for t in types {
+            guard case .named(let n) = t else {
+                continue
+            }
+            var c: String? = n
+            while let x = c {
+                for sig in structs[x]!.staticMethods where sig.name == name && sig.params.count == 2 {
+                    if (same(a, sig.params[0]) || upcastable(a, sig.params[0]))
+                        && (same(rhs, sig.params[1]) || upcastable(rhs, sig.params[1]))
+                    {
+                        return sig
+                    }
+                }
+                c = structs[x]!.superclass
+            }
+        }
+        for sig in funcs where sig.name == name && sig.params.count == 2 {
+            if (same(a, sig.params[0]) || upcastable(a, sig.params[0]))
+                && (same(rhs, sig.params[1]) || upcastable(rhs, sig.params[1]))
+            {
+                return sig
+            }
+        }
+        return nil
+    }
+
+    // The result type of `a op b` on a user type through an operator
+    // function, deriving `!=`, `>`, `<=` and `>=` from `==` and `<` as
+    // Swift's protocols do.
+    func userOperator(_ op: String, _ t: Ty, _ rt: Ty) -> Ty? {
+        var nominal = false
+        for x in [t, rt] {
+            if case .named = x {
+                nominal = true
+            }
+        }
+        if !nominal {
+            return nil
+        }
+        if !same(t, rt) {
+            return operatorFunc(op, t, rt)?.ret
+        }
+        if let sig = operatorFunc(op, t) {
+            return sig.ret
+        }
+        var base = ""
+        switch op {
+        case "!=":
+            base = "=="
+        case ">", "<=", ">=":
+            base = "<"
+        default:
+            return nil
+        }
+        guard case .named(let n) = t, conformsTo(n, base == "==" ? "Equatable" : "Comparable") else {
+            return nil
+        }
+        return operatorFunc(base, t)?.ret
+    }
+
     // Checks that a type meets the requirements of its protocols.
     mutating func checkConformances(_ name: String) throws {
         let info = structs[name]!
@@ -1630,7 +1765,10 @@ struct Checker {
                     continue
                 }
                 if !synthesizedEq.contains(name) {
-                    throw failP
+                    if operatorFunc("==", .named(name)) == nil {
+                        throw failP
+                    }
+                    continue
                 }
                 var members: [Ty] = []
                 if info.isEnum {
@@ -1653,7 +1791,25 @@ struct Checker {
                     continue
                 }
                 throw failP
-            case "Hashable", "Comparable", "Sequence", "IteratorProtocol":
+            case "Hashable":
+                var simple = info.isEnum
+                for c in info.cases where !c.payload.isEmpty {
+                    simple = false
+                }
+                if simple {
+                    continue
+                }
+                if info.isClass || info.isEnum {
+                    throw CheckError(message: "conformance of '\(name)' to 'Hashable' is not supported yet")
+                }
+                for f in info.fields where !isHashable(f.ty!) {
+                    throw failP
+                }
+            case "Comparable":
+                if operatorFunc("<", .named(name)) == nil {
+                    throw failP
+                }
+            case "Sequence", "IteratorProtocol":
                 throw Unsupported(what: "conformance to \(p)")
             default:
                 try checkRequirements(name, p, failP)
@@ -1727,7 +1883,7 @@ struct Checker {
         var params: [Ty] = []
         var inouts: [Bool] = []
         for p in f.params {
-            if !p.convention.isEmpty || (p.defaultValue != nil && !p.isInout) {
+            if !p.convention.isEmpty {
                 throw Unsupported(what: "this parameter")
             }
             labels.append(p.label ?? "")
@@ -1768,6 +1924,9 @@ struct Checker {
             }
         }
         var sig = Sig(name: f.name, labels: labels, params: params, ret: ret)
+        for p in f.params where p.defaultValue != nil {
+            sig.defaults = paramDefaults(f)
+        }
         sig.isMutating = f.isMutating
         sig.throwsType = throwsType
         if inouts.contains(true) {
@@ -1995,8 +2154,8 @@ struct Checker {
                     continue
                 }
                 let sig = try signature(f, nil)
-                for s in funcs where s.name == f.name {
-                    throw Unsupported(what: "overloads")
+                for s in funcs where s.name == f.name && s.labels == sig.labels && sameTypes(s.params, sig.params) {
+                    throw CheckError(message: "invalid redeclaration of '\(sig.name)(\(labelsText(sig.labels)))'")
                 }
                 for g in genericFuncs where g.name == f.name {
                     throw Unsupported(what: "overloads")
@@ -2292,6 +2451,80 @@ struct Checker {
         structs[name] = info
     }
 
+    // The signature for these arguments among `first` and the other
+    // functions with its name and labels in `all` (overloads by parameter
+    // type).
+    mutating func overload(_ all: [Sig], _ first: Sig, _ args: [Arg]) throws -> Sig {
+        var cands: [Sig] = []
+        for s in all where s.name == first.name && s.labels == first.labels {
+            cands.append(s)
+        }
+        if cands.count < 2 {
+            return first
+        }
+        // A candidate must accept the arguments; among those, the one whose
+        // parameters equal the most of the arguments' own types wins.
+        var natural: [Ty?] = []
+        for a in args {
+            switch a.value {
+            case .closure, .inOut:
+                natural.append(nil)
+            default:
+                do {
+                    natural.append(try expr(a.value, nil))
+                } catch let u as Unsupported {
+                    throw u
+                } catch {
+                    natural.append(nil)
+                }
+            }
+        }
+        var best: [Sig] = []
+        var bestScore = -1
+        for c in cands {
+            do {
+                try checkArgs(args, c)
+            } catch let u as Unsupported {
+                throw u
+            } catch {
+                continue
+            }
+            var score = 0
+            for k in 0..<min(natural.count, c.params.count) {
+                if let n = natural[k], same(n, c.params[k]) {
+                    score += 1
+                }
+            }
+            if score > bestScore {
+                best = [c]
+                bestScore = score
+            } else if score == bestScore {
+                best.append(c)
+            }
+        }
+        if best.count == 1 {
+            return best[0]
+        }
+        if best.isEmpty {
+            throw CheckError(message: "no exact matches in call to '\(first.name)'")
+        }
+        throw CheckError(message: "ambiguous use of '\(first.name)'")
+    }
+
+    // The arguments of an array initializer: `[T]()` or
+    // `[T](repeating:count:)`.
+    mutating func arrayInit(_ args: [Arg], _ labels: [String], _ t: Ty, _ elem: Ty) throws {
+        if args.isEmpty {
+            return
+        }
+        if labels == ["repeating", "count"] {
+            try convert(try expr(args[0].value, elem), elem)
+            try convert(try expr(args[1].value, .int), .int)
+            return
+        }
+        throw CheckError(message: "no '\(display(t))' initializer matches this call")
+    }
+
     // `Unicode.Scalar(v)`: failable except from a `UInt8` (the library's
     // overloads of `__tsScalar`).
     mutating func scalarInit(_ args: [Arg], _ labels: [String]) throws -> Ty {
@@ -2455,10 +2688,17 @@ struct Checker {
         }
         var paramTypes: [TypeRef?] = []
         var found = false
-        for m in d.body.methods where !found && m.kind == "init" && methodLabels(m) == labels {
-            found = true
-            for p in m.params {
-                paramTypes.append(p.type)
+        var args = args
+        for m in d.body.methods where !found && m.kind == "init" {
+            var sig = Sig(name: "init", labels: methodLabels(m), params: [], ret: .void)
+            sig.defaults = paramDefaults(m)
+            let (filled, filledLabels) = withDefaults([sig], args, labels)
+            if filledLabels == sig.labels {
+                found = true
+                args = filled
+                for p in m.params {
+                    paramTypes.append(p.type)
+                }
             }
         }
         if !found {
@@ -2537,7 +2777,7 @@ struct Checker {
             if !["normal", "init", "getter", "setter", "static", "staticGetter"].contains(m.kind) {
                 throw Unsupported(what: "this method")
             }
-            if m.name == "==" || m.name == "<" || m.name.hasPrefix("~") {
+            if m.name.hasPrefix("~") {
                 throw Unsupported(what: "operators")
             }
             var sig = try signature(m, name)
@@ -2547,7 +2787,12 @@ struct Checker {
                     if m.kind == "staticGetter" || sameTypes(s.params, sig.params) {
                         throw CheckError(message: "invalid redeclaration of '\(sig.name)(\(labelsText(sig.labels)))'")
                     }
-                    throw Unsupported(what: "overloads")
+                }
+                for s in existing where s.name == m.name && s.labels == sig.labels && info.isClass {
+                    throw CheckError(
+                        message:
+                        "overloading '\(sig.name)(\(labelsText(sig.labels)))' by parameter type is not supported in classes yet"
+                    )
                 }
                 if m.kind == "static" {
                     info.staticMethods.append(sig)
@@ -2577,13 +2822,14 @@ struct Checker {
                 if m.kind == "init" || sameTypes(s.params, sig.params) {
                     throw CheckError(message: "invalid redeclaration of '\(sig.name)(\(labelsText(sig.labels)))'")
                 }
+            }
+            for s in info.methods where s.name == m.name && s.labels == sig.labels {
                 if info.isClass {
                     throw CheckError(
                         message:
                         "overloading '\(sig.name)(\(labelsText(sig.labels)))' by parameter type is not supported in classes yet"
                     )
                 }
-                throw Unsupported(what: "overloads")
             }
             if m.kind == "init" {
                 info.inits.append(sig)
@@ -2846,6 +3092,13 @@ struct Checker {
             scopes.append([:])
         } else {
             scopes = [scopes[0], [:]]
+        }
+        // Default values are checked here once; each call that uses one
+        // gets its own copy.
+        for k in 0..<f.params.count {
+            if let d = f.params[k].defaultValue {
+                try convert(try expr(d, sig.params[k]), sig.params[k])
+            }
         }
         for k in 0..<f.params.count {
             try declare(f.params[k].name, sig.params[k], f.params[k].isInout)
@@ -4511,11 +4764,26 @@ struct Checker {
         default:
             break
         }
+        var mixed: Ty? = nil
         if !same(lt, rt) {
+            mixed = userOperator(op, lt, rt)
+        }
+        if !same(lt, rt) && mixed == nil {
             throw CheckError(
                 message:
                 "binary operator '\(op)' cannot be applied to operands of type '\(display(lt))' and '\(display(rt))'"
             )
+        }
+        // An operator function on a user type: `a == b` calls `T.==(a, b)`.
+        var simpleEq = false
+        if case .named(let n) = lt, op == "==" || op == "!=" {
+            simpleEq = structs[n]!.isEnum
+            for c in structs[n]!.cases where !c.payload.isEmpty {
+                simpleEq = false
+            }
+        }
+        if !simpleEq, let r = mixed ?? userOperator(op, lt, rt) {
+            return r
         }
         var ok = false
         switch op {
@@ -5123,9 +5391,19 @@ struct Checker {
             }
             return try caseCall(n, structs[n]!, m, args, labels)
         case .type(let tr):
-            let t = try resolve(tr)
+            let t = try resolveValue(tr)
+            if case .dict = t {
+                if !args.isEmpty {
+                    throw CheckError(message: "no '\(display(t))' initializer matches this call")
+                }
+                return t
+            }
+            if case .array(let elem) = t {
+                try arrayInit(args, labels, t, elem)
+                return t
+            }
             guard case .named(let n) = t, let info = structs[n] else {
-                throw Unsupported(what: "this call")
+                throw CheckError(message: "type '\(display(t))' has no initializers here")
             }
             return try initCall(n, info, args, labels)
         case .value(let f):
@@ -5156,16 +5434,33 @@ struct Checker {
             try checkArgs(args, sig)
             return sig.ret
         }
+        var args = args
+        if let s = staticCtx {
+            var cands: [Sig] = []
+            for sig in structs[s]!.staticMethods where sig.name == name {
+                cands.append(sig)
+            }
+            (args, labels) = withDefaults(cands, args, labels)
+        }
+        if let s = selfType {
+            var cands: [Sig] = []
+            for sig in structs[s]!.methods where sig.name == name {
+                cands.append(sig)
+            }
+            (args, labels) = withDefaults(cands, args, labels)
+        }
         // An unqualified static method inside a static context.
         if let s = staticCtx {
-            for sig in structs[s]!.staticMethods where sig.name == name && sig.labels == labels {
+            for first in structs[s]!.staticMethods where first.name == name && first.labels == labels {
+                let sig = try overload(structs[s]!.staticMethods, first, args)
                 try checkArgs(args, sig)
                 return sig.ret
             }
         }
         // Implicit `self.method(...)` inside a method.
         if let s = selfType {
-            for sig in structs[s]!.methods where sig.name == name && sig.labels == labels {
+            for first in structs[s]!.methods where first.name == name && first.labels == labels {
+                let sig = try overload(structs[s]!.methods, first, args)
                 if sig.isMutating && !selfMutating {
                     throw CheckError(message: "cannot use mutating member on immutable value: 'self' is immutable")
                 }
@@ -5182,6 +5477,27 @@ struct Checker {
         if genericStructs[name] != nil || genericEnums[name] != nil {
             let inst = try inferGenericInit(name, args, labels, expected)
             return try initCall(inst, structs[inst]!, args, labels)
+        }
+        if name == "Array" && !isVariable(name) && !(args.count == 1 && labels[0].isEmpty) {
+            // `Array(repeating:count:)`, with the element type from context
+            // or the value.
+            var t: Ty? = nil
+            if let h = plainOf(expected), arrayElem(h) != nil {
+                t = h
+            } else if !args.isEmpty && labels[0] == "repeating" {
+                let et = try expr(args[0].value, nil)
+                switch et {
+                case .null, .void:
+                    throw CheckError(message: "'nil' requires a contextual type")
+                default:
+                    t = .array(et)
+                }
+            }
+            guard let at = t, case .array(let elem) = at else {
+                throw CheckError(message: "generic parameter 'Element' could not be inferred")
+            }
+            try arrayInit(args, labels, at, elem)
+            return at
         }
         if name == "Array" && !isVariable(name) && args.count == 1 && labels[0].isEmpty {
             sliceOK = true
@@ -5323,10 +5639,22 @@ struct Checker {
             }
             return .void
         }
-        var named = false
+        var cands: [Sig] = []
         for s in funcs where s.name == name {
+            cands.append(s)
+        }
+        cands = sortedByLabels(cands)
+        for g in genericFuncs where g.name == name {
+            var sig = Sig(name: name, labels: paramLabels(g), params: [], ret: .void)
+            sig.defaults = paramDefaults(g)
+            cands.append(sig)
+        }
+        (args, labels) = withDefaults(cands, args, labels)
+        var named = false
+        for first in funcs where first.name == name {
             named = true
-            if s.labels == labels {
+            if first.labels == labels {
+                let s = try overload(funcs, first, args)
                 try checkArgs(args, s)
                 return s.ret
             }
@@ -5406,7 +5734,11 @@ struct Checker {
                 throw Unsupported(what: "closures")
             }
             let p = g.params[k].type
-            let t = try expr(args[k].value, partialType(p, bound, names))
+            var probe = args[k].value
+            if case .inOut(let inner) = probe {
+                probe = inner
+            }
+            let t = try expr(probe, partialType(p, bound, names))
             try unify(p, t, names, &bound)
         }
         if let r = g.ret, let want = expected {
@@ -5522,7 +5854,10 @@ struct Checker {
             try convert(t, rt)
             return .optional(.named(name))
         }
+        var args = args
+        var labels = labels
         if !info.inits.isEmpty {
+            (args, labels) = withDefaults(info.inits, args, labels)
             for sig in info.inits where sig.labels == labels {
                 try checkArgs(args, sig)
                 return .named(name)
@@ -5562,7 +5897,13 @@ struct Checker {
 
     // `T.m(...)`: a static method, an initializer or an enum case.
     mutating func staticCall(_ t: String, _ name: String, _ args: [Arg], _ labels: [String]) throws -> Ty {
-        for sig in structs[t]!.staticMethods where sig.name == name && sig.labels == labels {
+        var cands: [Sig] = []
+        for sig in structs[t]!.staticMethods where sig.name == name {
+            cands.append(sig)
+        }
+        let (args, labels) = withDefaults(cands, args, labels)
+        for first in structs[t]!.staticMethods where first.name == name && first.labels == labels {
+            let sig = try overload(structs[t]!.staticMethods, first, args)
             try checkArgs(args, sig)
             return sig.ret
         }
@@ -5592,6 +5933,11 @@ struct Checker {
         let info = structs[p]!
         var named = false
         let candidates = name == "init" ? info.inits : info.methods
+        var cands: [Sig] = []
+        for sig in candidates where sig.name == name {
+            cands.append(sig)
+        }
+        let (args, labels) = withDefaults(cands, args, labels)
         for sig in candidates where sig.name == name {
             named = true
             if sig.labels == labels {
@@ -5693,6 +6039,11 @@ struct Checker {
             throw Unsupported(what: "methods of \(display(rt))")
         }
         let info = structs[s]!
+        var cands: [Sig] = []
+        for sig in info.methods where sig.name == name {
+            cands.append(sig)
+        }
+        let (args, labels) = withDefaults(cands, args, labels)
         // A stored property holding a closure: `obj.handler(x)`.
         var isMethod = false
         for sig in info.methods where sig.name == name && sig.labels == labels {
@@ -5702,9 +6053,10 @@ struct Checker {
             return try closureArgs(args, ft)
         }
         var named = false
-        for sig in info.methods where sig.name == name {
+        for first in info.methods where first.name == name {
             named = true
-            if sig.labels == labels {
+            if first.labels == labels {
+                let sig = try overload(info.methods, first, args)
                 if sig.isMutating {
                     try checkAssignable(recv, "use mutating member on immutable")
                 }
