@@ -687,6 +687,8 @@ func stmtReturns(_ s: Stmt) -> Bool {
     switch s {
     case .returnStmt, .throwStmt:
         return true
+    case .expr(let e):
+        return isFatalCall(e)
     case .ifStmt(_, let then, let els):
         if let e = els {
             return blockReturns(then) && blockReturns(e)
@@ -5826,6 +5828,39 @@ struct Checker {
             }
             return ta
         }
+        if name == "precondition" {
+            var labeled = false
+            for l in labels where !l.isEmpty {
+                labeled = true
+            }
+            if args.isEmpty || args.count > 2 || labeled {
+                throw CheckError(message: "'precondition' takes a condition and an optional message")
+            }
+            try cond(args[0].value)
+            if args.count == 2 {
+                let t = try expr(args[1].value, .string)
+                if !same(t, .string) {
+                    throw mismatch(t, .string)
+                }
+            }
+            return .void
+        }
+        if name == "fatalError" {
+            var labeled = false
+            for l in labels where !l.isEmpty {
+                labeled = true
+            }
+            if args.count > 1 || labeled {
+                throw CheckError(message: "'fatalError' takes an optional message")
+            }
+            if args.count == 1 {
+                let t = try expr(args[0].value, .string)
+                if !same(t, .string) {
+                    throw mismatch(t, .string)
+                }
+            }
+            return .void
+        }
         if name == "readLine" && (labels.isEmpty || labels == ["strippingNewline"]) {
             for a in args {
                 try convert(try expr(a.value, .bool), .bool)
@@ -6642,6 +6677,18 @@ func joinFlows(_ a: Flow, _ b: Flow) -> Flow {
     return out
 }
 
+// `f` without the variables numbered `n` and above.
+func trimFlow(_ f: Flow, _ n: Int) -> Flow {
+    var out = Flow(live: f.live, def: [], maybe: [])
+    for x in f.def where x < n {
+        out.def.append(x)
+    }
+    for x in f.maybe where x < n {
+        out.maybe.append(x)
+    }
+    return out
+}
+
 func sameFlow(_ a: Flow, _ b: Flow) -> Bool {
     if a.live != b.live || a.def.count != b.def.count || a.maybe.count != b.maybe.count {
         return false
@@ -6734,6 +6781,9 @@ struct Definite {
 
     mutating func loopBody(_ label: String, _ b: [Stmt], _ entry: Flow) throws -> (Flow, Flow) {
         targets.append(DITarget(label: label, isLoop: true, unlabeled: true))
+        // Variables declared in the body get the same ids on every pass,
+        // and are out of scope after it.
+        let outer = names.count
         var end = entry
         do {
             try block(b, &end)
@@ -6742,7 +6792,11 @@ struct Definite {
             throw error
         }
         let t = targets.removeLast()
-        return (joinFlows(end, t.continues), t.breaks)
+        while names.count > outer {
+            names.removeLast()
+            mutables.removeLast()
+        }
+        return (trimFlow(joinFlows(end, t.continues), outer), trimFlow(t.breaks, outer))
     }
 
     mutating func stmt(_ s: Stmt, _ st: inout Flow, _ label: String) throws {
@@ -6750,9 +6804,16 @@ struct Definite {
             return
         }
         switch s {
-        case .varDecl(let mutable, let name, _, let initial):
+        case .varDecl(let mutable, let name, let ty, let initial):
+            var startsNil = false
+            if mutable, let t = ty, case .optional = t {
+                // `var x: T?` starts as `nil`.
+                startsNil = true
+            }
             if let e = initial {
                 try expr(e, &st)
+                bind(name)
+            } else if startsNil {
                 bind(name)
             } else {
                 scopes[scopes.count - 1][name] = names.count
