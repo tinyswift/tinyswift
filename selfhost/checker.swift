@@ -209,6 +209,8 @@ struct VarInfo {
     let mutable: Bool
     // How diagnostics name a static property: `S.x`.
     var label: String? = nil
+    // A `let` declared without a value, assigned later.
+    var deferred = false
 }
 
 struct Sig {
@@ -1983,6 +1985,7 @@ struct Checker {
         for s in structOrder where !structs[s]!.isClass {
             try visit(s, &state)
         }
+        try checkDefinite(file.items)
     }
 
     // Pass 1c for one type: the signatures of its methods, initializers
@@ -2380,7 +2383,19 @@ struct Checker {
                 annotated = try resolve(t)
             }
             guard let e = initial else {
-                throw CheckError(message: "declarations without an initial value are not supported yet")
+                guard let want = annotated else {
+                    throw CheckError(message: "type annotation missing in pattern")
+                }
+                if scopes.count == 1 && ret == nil {
+                    throw CheckError(message: "global variables without an initial value are not supported yet")
+                }
+                // `var x: T?` starts as `nil`; other values are assigned
+                // later (`checkDefinite` checks the uses).
+                try declare(name, want, mutable)
+                if !mutable {
+                    scopes[scopes.count - 1][name]!.deferred = true
+                }
+                return
             }
             var actual = try expr(e, annotated)
             if let want = annotated {
@@ -2957,7 +2972,7 @@ struct Checker {
         case .name(let n):
             switch lookup(n) {
             case .variable(let v):
-                if !v.mutable {
+                if !v.mutable && !v.deferred {
                     throw CheckError(message: "cannot \(verb) value: '\(v.label ?? n)' is a 'let' constant")
                 }
             case .selfField:
@@ -3317,7 +3332,7 @@ struct Checker {
             }
             return i
         case .array(let elems):
-            var elem = Ty.void
+            let elem: Ty
             if let t = plain, let h = arrayElem(t) {
                 for x in elems {
                     let xt = try expr(x, h)
@@ -3334,8 +3349,8 @@ struct Checker {
             }
             return .array(elem)
         case .dict(let keys, let values):
-            var k = Ty.void
-            var v = Ty.void
+            let k: Ty
+            let v: Ty
             if let t = plain, case .dict(let hk, let hv) = t {
                 for i in 0..<keys.count {
                     try convert(try expr(keys[i], hk), hk)
@@ -3604,8 +3619,8 @@ struct Checker {
         } else if !comparison, let t = expected {
             hint = optionalInner(t) ?? t
         }
-        var lt = Ty.void
-        var rt = Ty.void
+        var lt: Ty
+        var rt: Ty
         // An implicit member (`.north`) or a literal takes its type from the other side.
         if isImplicitMember(l) || (isLiteral(l) && !isLiteral(r)) || (isStrLiteral(l) && !isStrLiteral(r))
             || (isArrayLiteral(l) && !isArrayLiteral(r))
@@ -4138,6 +4153,534 @@ struct Checker {
 
 // The checker's verdict on a whole file: "ok", "error: <message>", or
 // "skip: <what>" when the file uses something not ported yet.
+// ---- definite initialization (mirrors src/sema/definite.rs) ------------
+
+// What is known at one program point about the variables declared without
+// a value (by id): initialized on every path (`def`) or on some (`maybe`).
+struct Flow {
+    var live = true
+    var def: [Int] = []
+    var maybe: [Int] = []
+}
+
+let deadFlow = Flow(live: false, def: [], maybe: [])
+
+func joinFlows(_ a: Flow, _ b: Flow) -> Flow {
+    if !a.live {
+        return b
+    }
+    if !b.live {
+        return a
+    }
+    var out = Flow()
+    for x in a.def where b.def.contains(x) {
+        out.def.append(x)
+    }
+    out.maybe = a.maybe
+    for x in b.maybe where !a.maybe.contains(x) {
+        out.maybe.append(x)
+    }
+    return out
+}
+
+func sameFlow(_ a: Flow, _ b: Flow) -> Bool {
+    if a.live != b.live || a.def.count != b.def.count || a.maybe.count != b.maybe.count {
+        return false
+    }
+    for x in a.def where !b.def.contains(x) {
+        return false
+    }
+    for x in a.maybe where !b.maybe.contains(x) {
+        return false
+    }
+    return true
+}
+
+struct DITarget {
+    let label: String
+    let isLoop: Bool
+    // An unlabeled `break` leaves this statement (loops and `switch`).
+    let unlabeled: Bool
+    var breaks = deadFlow
+    var continues = deadFlow
+}
+
+func isFatalCall(_ e: Expr) -> Bool {
+    if case .call(.name("fatalError"), _) = e {
+        return true
+    }
+    return false
+}
+
+struct Definite {
+    // Variables declared without a value, by id.
+    var names: [String] = []
+    var mutables: [Bool] = []
+    // Names in scope: an id, or -1 for any other variable.
+    var scopes: [[String: Int]] = [[:]]
+    // Variables of enclosing functions (ids below `base`) are captured.
+    var base = 0
+    var targets: [DITarget] = []
+    // For each enclosing `do` with `catch` clauses: the states where an
+    // error can be thrown.
+    var throwing: [Flow] = []
+
+    func lookup(_ n: String) -> Int {
+        var i = scopes.count - 1
+        while i >= 0 {
+            if let id = scopes[i][n] {
+                return id
+            }
+            i -= 1
+        }
+        return -1
+    }
+
+    mutating func bind(_ n: String) {
+        scopes[scopes.count - 1][n] = -1
+    }
+
+    func what(_ id: Int) -> String {
+        return mutables[id] ? "variable" : "constant"
+    }
+
+    func uninit(_ n: String, _ st: Flow, _ verb: String) throws {
+        let id = lookup(n)
+        if id < 0 || !st.live || st.def.contains(id) {
+            return
+        }
+        let v = id < base ? "captured by a closure" : verb
+        throw CheckError(message: "\(what(id)) '\(n)' \(v) before being initialized")
+    }
+
+    // A whole function body (or the top-level code).
+    mutating func body(_ b: [Stmt]) throws {
+        let saved = (scopes, base, targets, throwing)
+        scopes = [[:]]
+        base = names.count
+        targets = []
+        throwing = []
+        var st = Flow()
+        try block(b, &st)
+        (scopes, base, targets, throwing) = saved
+    }
+
+    mutating func block(_ b: [Stmt], _ st: inout Flow) throws {
+        scopes.append([:])
+        defer { scopes.removeLast() }
+        for s in b {
+            try stmt(s, &st, "")
+        }
+    }
+
+    mutating func loopBody(_ label: String, _ b: [Stmt], _ entry: Flow) throws -> (Flow, Flow) {
+        targets.append(DITarget(label: label, isLoop: true, unlabeled: true))
+        var end = entry
+        do {
+            try block(b, &end)
+        } catch {
+            targets.removeLast()
+            throw error
+        }
+        let t = targets.removeLast()
+        return (joinFlows(end, t.continues), t.breaks)
+    }
+
+    mutating func stmt(_ s: Stmt, _ st: inout Flow, _ label: String) throws {
+        if !st.live {
+            return
+        }
+        switch s {
+        case .varDecl(let mutable, let name, _, let initial):
+            if let e = initial {
+                try expr(e, &st)
+                bind(name)
+            } else {
+                scopes[scopes.count - 1][name] = names.count
+                names.append(name)
+                mutables.append(mutable)
+            }
+        case .tupleDecl(_, let ns, let e):
+            try expr(e, &st)
+            for n in ns {
+                bind(n)
+            }
+        case .assign(let target, let op, let value):
+            try expr(value, &st)
+            guard case .name(let n) = target else {
+                try expr(target, &st)
+                return
+            }
+            let id = lookup(n)
+            if id < 0 {
+                return
+            }
+            if op != "=" {
+                try uninit(n, st, "passed by reference")
+            } else if id < base {
+                try uninit(n, st, "")
+                if !mutables[id] {
+                    throw CheckError(message: "cannot assign to value: '\(n)' is a 'let' constant")
+                }
+            } else {
+                if !mutables[id] && st.maybe.contains(id) {
+                    throw CheckError(message: "immutable value '\(n)' may only be initialized once")
+                }
+                if !st.def.contains(id) {
+                    st.def.append(id)
+                }
+                if !st.maybe.contains(id) {
+                    st.maybe.append(id)
+                }
+            }
+        case .expr(let e):
+            try expr(e, &st)
+            if isFatalCall(e) {
+                st = deadFlow
+            }
+        case .ifStmt(let conds, let then, let els):
+            scopes.append([:])
+            defer { scopes.removeLast() }
+            try self.conds(conds, &st)
+            targets.append(DITarget(label: label, isLoop: false, unlabeled: false))
+            var t = st
+            var e = st
+            do {
+                try block(then, &t)
+                scopes.removeLast()
+                scopes.append([:])
+                if let b = els {
+                    try block(b, &e)
+                }
+            } catch {
+                targets.removeLast()
+                throw error
+            }
+            let target = targets.removeLast()
+            st = joinFlows(joinFlows(t, e), target.breaks)
+        case .guardStmt(let conds, let els):
+            var e = st
+            try block(els, &e)
+            try self.conds(conds, &st)
+        case .switchStmt(let subject, let cases):
+            try expr(subject, &st)
+            let entry = st
+            var ends = deadFlow
+            targets.append(DITarget(label: label, isLoop: false, unlabeled: true))
+            do {
+                for c in cases {
+                    var cs = entry
+                    scopes.append([:])
+                    for p in c.patterns {
+                        try pattern(p, &cs)
+                    }
+                    if let g = c.guardExpr {
+                        try expr(g, &cs)
+                    }
+                    try block(c.body, &cs)
+                    scopes.removeLast()
+                    ends = joinFlows(ends, cs)
+                }
+            } catch {
+                targets.removeLast()
+                throw error
+            }
+            st = joinFlows(ends, targets.removeLast().breaks)
+        case .whileStmt(let conds, let body):
+            var head = st
+            while true {
+                var hs = head
+                scopes.append([:])
+                try self.conds(conds, &hs)
+                let (back, breaks) = try loopBody(label, body, hs)
+                scopes.removeLast()
+                let next = joinFlows(head, back)
+                if sameFlow(next, head) {
+                    st = joinFlows(isTrue(conds) ? deadFlow : hs, breaks)
+                    break
+                }
+                head = next
+            }
+        case .forRange(let v, let lo, let hi, _, let body):
+            try expr(lo, &st)
+            try expr(hi, &st)
+            try headLoop(label, [v], body, &st)
+        case .forEach(let vs, _, let seq, let body):
+            try expr(seq, &st)
+            try headLoop(label, vs, body, &st)
+        case .repeatWhile(let body, let cond):
+            var head = st
+            while true {
+                var (back, breaks) = try loopBody(label, body, head)
+                try expr(cond, &back)
+                let next = joinFlows(head, back)
+                if sameFlow(next, head) {
+                    st = joinFlows(back, breaks)
+                    break
+                }
+                head = next
+            }
+        case .returnStmt(let e):
+            if let x = e {
+                try expr(x, &st)
+            }
+            st = deadFlow
+        case .throwStmt(let e):
+            try expr(e, &st)
+            thrown(st)
+            st = deadFlow
+        case .breakStmt(let l):
+            var i = targets.count - 1
+            while i >= 0 {
+                if l.isEmpty ? targets[i].unlabeled : targets[i].label == l {
+                    targets[i].breaks = joinFlows(targets[i].breaks, st)
+                    break
+                }
+                i -= 1
+            }
+            st = deadFlow
+        case .continueStmt(let l):
+            var i = targets.count - 1
+            while i >= 0 {
+                if targets[i].isLoop && (l.isEmpty || targets[i].label == l) {
+                    targets[i].continues = joinFlows(targets[i].continues, st)
+                    break
+                }
+                i -= 1
+            }
+            st = deadFlow
+        case .block(let b):
+            targets.append(DITarget(label: label, isLoop: false, unlabeled: false))
+            do {
+                try block(b, &st)
+            } catch {
+                targets.removeLast()
+                throw error
+            }
+            st = joinFlows(st, targets.removeLast().breaks)
+        case .deferStmt(let b):
+            // Checked where it is written, which is stricter than Swift.
+            var d = st
+            try block(b, &d)
+        case .doCatch(let body, let catches):
+            var catchAll = false
+            for c in catches where c.type == nil && c.pattern == nil && c.guardExpr == nil {
+                catchAll = true
+            }
+            targets.append(DITarget(label: label, isLoop: false, unlabeled: false))
+            throwing.append(deadFlow)
+            var end = st
+            do {
+                try block(body, &end)
+            } catch {
+                throwing.removeLast()
+                targets.removeLast()
+                throw error
+            }
+            let caught = throwing.removeLast()
+            if !catchAll {
+                thrown(caught)
+            }
+            do {
+                for c in catches {
+                    var cs = caught
+                    scopes.append([:])
+                    if let p = c.pattern {
+                        for n in boundNames(p) {
+                            bind(n)
+                        }
+                    } else {
+                        bind("error")
+                    }
+                    if let g = c.guardExpr {
+                        try expr(g, &cs)
+                    }
+                    try block(c.body, &cs)
+                    scopes.removeLast()
+                    end = joinFlows(end, cs)
+                }
+            } catch {
+                targets.removeLast()
+                throw error
+            }
+            st = joinFlows(end, targets.removeLast().breaks)
+        case .localFunc(let f):
+            bind(f.name)
+            try body(f.body)
+        case .labeled(let l, let inner):
+            try stmt(inner, &st, l)
+        }
+    }
+
+    // A `for` loop: the body may run any number of times.
+    mutating func headLoop(_ label: String, _ vars: [String], _ body: [Stmt], _ st: inout Flow) throws {
+        var head = st
+        while true {
+            scopes.append([:])
+            for v in vars {
+                bind(v)
+            }
+            let (back, breaks) = try loopBody(label, body, head)
+            scopes.removeLast()
+            let next = joinFlows(head, back)
+            if sameFlow(next, head) {
+                st = joinFlows(head, breaks)
+                return
+            }
+            head = next
+        }
+    }
+
+    mutating func thrown(_ st: Flow) {
+        if !throwing.isEmpty {
+            let last = throwing.count - 1
+            throwing[last] = joinFlows(throwing[last], st)
+        }
+    }
+
+    mutating func conds(_ cs: [Cond], _ st: inout Flow) throws {
+        for c in cs {
+            switch c {
+            case .expr(let e):
+                try expr(e, &st)
+            case .bind(_, let n, let e):
+                try expr(e, &st)
+                bind(n)
+            case .match(let p, let e):
+                try expr(e, &st)
+                try pattern(p, &st)
+            }
+        }
+    }
+
+    mutating func pattern(_ p: Pattern, _ st: inout Flow) throws {
+        switch p {
+        case .expr(let e):
+            try expr(e, &st)
+        case .range(let lo, let hi, _):
+            try expr(lo, &st)
+            try expr(hi, &st)
+        case .enumCase(_, _, _, let subs):
+            for sp in subs {
+                try pattern(sp, &st)
+            }
+        case .optionalSome(let sub):
+            try pattern(sub, &st)
+        case .tuple(let elems):
+            for sp in elems {
+                try pattern(sp, &st)
+            }
+        case .bind(_, let n):
+            bind(n)
+        case .wildcard:
+            break
+        }
+    }
+
+    mutating func expr(_ e: Expr, _ st: inout Flow) throws {
+        if !st.live {
+            return
+        }
+        switch e {
+        case .name(let n):
+            try uninit(n, st, "used")
+        case .inOut(let x):
+            if case .name(let n) = x {
+                try uninit(n, st, "passed by reference")
+            } else {
+                try expr(x, &st)
+            }
+        case .tryExpr(_, let x):
+            try expr(x, &st)
+            thrown(st)
+        case .closure(let c):
+            // Variables of the enclosing code are captured: they must be
+            // initialized, and a `let` may not be assigned.
+            let saved = (base, targets, throwing)
+            base = names.count
+            targets = []
+            throwing = []
+            scopes.append([:])
+            for p in c.params {
+                bind(p.name)
+            }
+            var inner = st
+            do {
+                try block(c.body, &inner)
+            } catch {
+                scopes.removeLast()
+                (base, targets, throwing) = saved
+                throw error
+            }
+            scopes.removeLast()
+            (base, targets, throwing) = saved
+        case .str(let pieces):
+            for p in pieces {
+                if case .interp(let x) = p {
+                    try expr(x, &st)
+                }
+            }
+        case .call(let callee, let args):
+            switch callee {
+            case .method(let r, _):
+                try expr(r, &st)
+            case .value(let f):
+                try expr(f, &st)
+            default:
+                break
+            }
+            for a in args {
+                try expr(a.value, &st)
+            }
+        case .member(let x, _), .field(let x, _), .unary(_, let x), .awaitExpr(let x), .force(let x), .bind(let x),
+                .optional(let x), .paren(let x), .cast(let x, _, _):
+            try expr(x, &st)
+        case .binary(_, let a, let b), .coalesce(let a, let b), .subscriptExpr(let a, let b):
+            try expr(a, &st)
+            try expr(b, &st)
+        case .ternary(let a, let b, let c), .subscriptDefault(let a, let b, let c):
+            try expr(a, &st)
+            try expr(b, &st)
+            try expr(c, &st)
+        case .array(let xs), .tuple(_, let xs):
+            for x in xs {
+                try expr(x, &st)
+            }
+        case .dict(let ks, let vs):
+            for k in 0..<ks.count {
+                try expr(ks[k], &st)
+                try expr(vs[k], &st)
+            }
+        default:
+            break
+        }
+    }
+}
+
+func checkDefinite(_ items: [Item]) throws {
+    var di = Definite()
+    var top: [Stmt] = []
+    for item in items {
+        switch item {
+        case .statement(let s):
+            top.append(s)
+        case .function(let f):
+            try di.body(f.body)
+        case .typeDecl(let d), .extensionDecl(let d):
+            for m in d.body.methods {
+                try di.body(m.body)
+            }
+        case .enumDecl(let d):
+            for m in d.body.methods {
+                try di.body(m.body)
+            }
+        default:
+            break
+        }
+    }
+    try di.body(top)
+}
+
 func checkSource(_ file: File) -> String {
     var c = Checker()
     do {

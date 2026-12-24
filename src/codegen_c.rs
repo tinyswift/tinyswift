@@ -1376,8 +1376,8 @@ impl<'a> Gen<'a> {
             StmtKind::VarDecl { name, init: None, resolved, .. } => {
                 // Zero (and so releasable) until assigned. Globals start zeroed.
                 if !self.top_level {
-                    self.line(&format!("{} {} = {{ 0 }};", c_type(*resolved), var(name)));
-                    self.register_local(var(name), *resolved);
+                    let zero = format!("(({}){{ 0 }})", c_type(*resolved));
+                    self.bind(*resolved, name, true, &zero);
                 }
             }
             StmtKind::VarDecl { name, init, resolved, mutable, .. } => {

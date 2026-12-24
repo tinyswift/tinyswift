@@ -11,6 +11,7 @@ use std::collections::{HashMap, HashSet};
 
 mod assoc;
 mod concurrency;
+mod definite;
 mod existentials;
 mod json;
 mod moves;
@@ -253,6 +254,7 @@ fn check_program(mut program: Program, intrinsics: bool) -> Result<Checked> {
         struct_ids: HashMap::new(),
         scopes: vec![HashMap::new()],
         counter: 0,
+        deferred: HashSet::new(),
         ret_ty: None,
         opaque: HashMap::new(),
         existentials: HashMap::new(),
@@ -634,48 +636,81 @@ fn check_program(mut program: Program, intrinsics: bool) -> Result<Checked> {
         v.sort_by_key(|(id, _)| id.0);
     }
 
-    // Pass 1c': static stored properties (globals scoped to their type).
-    for item in &mut program.items {
-        let (name, statics) = match item {
-            Item::Struct(s) => (&s.name, &mut s.statics),
-            Item::Enum(e) => (&e.name, &mut e.statics),
+    // Pass 1c': static stored properties (globals scoped to their type),
+    // and 1d: field default values (and inferred field types). Each may
+    // need the other's types (`static let a = F(live: true)` where
+    // `var live = false`; `var f = S.shared`), so a value that fails to
+    // check is tried again once others have been checked.
+    enum Job {
+        Static(usize, usize),
+        Field(usize, usize),
+    }
+    let mut jobs = Vec::new();
+    for (i, item) in program.items.iter().enumerate() {
+        let statics = match item {
+            Item::Struct(s) => &s.statics,
+            Item::Enum(e) => &e.statics,
             _ => continue,
         };
-        let id = cx.struct_ids[name];
-        for st in statics.iter_mut() {
-            if cx.statics.contains_key(&(id, st.name.clone())) {
+        for (j, st) in statics.iter().enumerate() {
+            if statics[..j].iter().any(|p| p.name == st.name) {
                 return Err(Diagnostic::error(st.name_span, format!("invalid redeclaration of '{}'", st.name)));
             }
-            cx.static_ctx = Some(id);
-            let annotated = match &st.ty {
-                Some(t) => Some(cx.resolve_value_type(t)?),
-                None => None,
-            };
-            let r = cx.expr(&mut st.init, annotated);
-            cx.static_ctx = None;
-            let mut t = r?;
-            if let Some(want) = annotated {
-                cx.convert(&mut st.init, want)?;
-                t = want;
-            }
-            if matches!(t, Type::Void | Type::Nil) {
-                return Err(Diagnostic::error(st.init.span, "invalid initial value for a static property"));
-            }
-            let unique = format!("{}.{}", cx.struct_info(id).name, st.name);
-            st.unique = unique.clone();
-            st.resolved = t;
-            cx.globals.push((unique.clone(), t));
-            cx.statics.insert((id, st.name.clone()), VarInfo { ty: t, mutable: st.mutable, unique });
+            jobs.push(Job::Static(i, j));
         }
+    }
+    for (i, item) in program.items.iter().enumerate() {
+        if let Item::Struct(s) = item {
+            jobs.extend(
+                s.fields.iter().enumerate().filter(|(_, f)| f.default.is_some()).map(|(j, _)| Job::Field(i, j)),
+            );
+        }
+    }
+    loop {
+        let count = jobs.len();
+        let mut left = Vec::new();
+        for job in jobs {
+            let r = match job {
+                Job::Static(i, j) => {
+                    let (name, st) = match &mut program.items[i] {
+                        Item::Struct(s) => (&s.name, &mut s.statics[j]),
+                        Item::Enum(e) => (&e.name, &mut e.statics[j]),
+                        _ => unreachable!(),
+                    };
+                    let id = cx.struct_ids[name];
+                    let saved = st.init.clone();
+                    let r = cx.static_decl(id, st);
+                    if r.is_err() {
+                        st.init = saved;
+                    }
+                    r
+                }
+                Job::Field(i, j) => {
+                    let Item::Struct(s) = &mut program.items[i] else { unreachable!() };
+                    let id = cx.struct_ids[&s.name];
+                    let f = &mut s.fields[j];
+                    let saved = f.default.clone();
+                    let r = cx.field_default(id, j, f);
+                    if r.is_err() {
+                        f.default = saved;
+                    }
+                    r
+                }
+            };
+            if let Err(e) = r {
+                left.push((job, e));
+            }
+        }
+        if left.is_empty() {
+            break;
+        }
+        // No progress: the first value's error is the answer.
+        if left.len() == count {
+            return Err(left.swap_remove(0).1);
+        }
+        jobs = left.into_iter().map(|(j, _)| j).collect();
     }
 
-    // Pass 1d: field default values (and inferred field types).
-    for item in &mut program.items {
-        if let Item::Struct(s) = item {
-            let id = cx.struct_ids[&s.name];
-            cx.field_defaults(id, s)?;
-        }
-    }
     // Pass 1e: a subclass's stored properties follow its superclass's, so a
     // subclass object starts with the layout of its superclass.
     for &id in &class_order {
@@ -814,6 +849,7 @@ fn check_program(mut program: Program, intrinsics: bool) -> Result<Checked> {
     // Also keeps Swift's evaluation order of assignments.
     {
         let any = cx.error_type(Span::default())?;
+        definite::check(&program)?;
         let hidden = throwing::normalize(&mut program, &cx.all_sigs, any)?;
         cx.globals.extend(hidden);
     }
@@ -1006,6 +1042,9 @@ struct Checker {
     struct_ids: HashMap<String, StructId>,
     scopes: Vec<HashMap<String, VarInfo>>,
     counter: usize,
+    /// Unique names of `let` constants declared without a value (assigned
+    /// later; `definite` checks they are assigned exactly once).
+    deferred: HashSet<String>,
     ret_ty: Option<Type>,
     inout_vars: HashSet<String>,
     /// `mutating` methods of noncopyable structs. Their `self` is an object
@@ -1330,22 +1369,20 @@ impl Checker {
     }
 
     /// Checks default values of stored properties, inferring unannotated types.
-    fn field_defaults(&mut self, id: StructId, s: &mut StructDecl) -> Result<()> {
-        for (i, f) in s.fields.iter_mut().enumerate() {
-            if let Some(d) = &mut f.default {
-                let want = self.structs[id.0 as usize].fields[i].ty;
-                let hint = if want == Type::Unknown { None } else { Some(want) };
-                let mut t = self.expr(d, hint)?;
-                if want != Type::Unknown {
-                    self.convert(d, want)?;
-                    t = want;
-                }
-                if t == Type::Void {
-                    return Err(Diagnostic::error(d.span, "invalid default value for a stored property"));
-                }
-                self.structs[id.0 as usize].fields[i].ty = t;
-            }
+    /// Checks the default value of field `i` (and infers its type).
+    fn field_default(&mut self, id: StructId, i: usize, f: &mut FieldDecl) -> Result<()> {
+        let Some(d) = &mut f.default else { return Ok(()) };
+        let want = self.structs[id.0 as usize].fields[i].ty;
+        let hint = if want == Type::Unknown { None } else { Some(want) };
+        let mut t = self.expr(d, hint)?;
+        if want != Type::Unknown {
+            self.convert(d, want)?;
+            t = want;
         }
+        if t == Type::Void {
+            return Err(Diagnostic::error(d.span, "invalid default value for a stored property"));
+        }
+        self.structs[id.0 as usize].fields[i].ty = t;
         Ok(())
     }
 
@@ -1662,6 +1699,31 @@ impl Checker {
             owned,
             consuming_self,
         })
+    }
+
+    /// Checks a static stored property's initial value and registers it.
+    fn static_decl(&mut self, id: StructId, st: &mut StaticDecl) -> Result<()> {
+        self.static_ctx = Some(id);
+        let annotated = match &st.ty {
+            Some(t) => self.resolve_value_type(t).map(Some),
+            None => Ok(None),
+        };
+        let r = annotated.and_then(|a| self.expr(&mut st.init, a).map(|t| (a, t)));
+        self.static_ctx = None;
+        let (annotated, mut t) = r?;
+        if let Some(want) = annotated {
+            self.convert(&mut st.init, want)?;
+            t = want;
+        }
+        if matches!(t, Type::Void | Type::Nil) {
+            return Err(Diagnostic::error(st.init.span, "invalid initial value for a static property"));
+        }
+        let unique = format!("{}.{}", self.struct_info(id).name, st.name);
+        st.unique = unique.clone();
+        st.resolved = t;
+        self.globals.push((unique.clone(), t));
+        self.statics.insert((id, st.name.clone()), VarInfo { ty: t, mutable: st.mutable, unique });
+        Ok(())
     }
 
     fn declare(&mut self, name: &str, span: Span, ty: Type, mutable: bool) -> Result<String> {
@@ -2118,7 +2180,9 @@ impl Checker {
                     Item::Stmt(Stmt { kind: StmtKind::Block(Block::default()), span: Span::default() }),
                 );
                 let r = match &mut item {
-                    Item::Struct(s) => self.field_defaults(id, s),
+                    Item::Struct(s) => {
+                        s.fields.iter_mut().enumerate().try_for_each(|(i, f)| self.field_default(id, i, f))
+                    }
                     _ => Ok(()),
                 };
                 let methods = match &mut item {
@@ -2402,12 +2466,29 @@ impl Checker {
                     Some(t) => Some(self.resolve_value_type(t)?),
                     None => None,
                 };
-                let Some(init) = init else {
-                    return Err(Diagnostic::error(
-                        *name_span,
-                        "declarations without an initial value are not supported yet",
-                    ));
-                };
+                if init.is_none() {
+                    let Some(t) = annotated else {
+                        return Err(Diagnostic::error(*name_span, "type annotation missing in pattern"));
+                    };
+                    if self.scopes.len() == 1 && self.ret_ty.is_none() {
+                        return Err(Diagnostic::error(
+                            *name_span,
+                            "global variables without an initial value are not supported yet",
+                        ));
+                    }
+                    // `var x: T?` starts as `nil`.
+                    if *mutable && t.optional_inner().is_some() {
+                        *init = Some(Expr::new(ExprKind::Nil, *name_span));
+                    } else {
+                        *resolved = t;
+                        *name = self.declare(name, *name_span, t, *mutable)?;
+                        if !*mutable {
+                            self.deferred.insert(name.clone());
+                        }
+                        return Ok(());
+                    }
+                }
+                let init = init.as_mut().unwrap();
                 let mut actual = self.expr(init, annotated)?;
                 if let Some(want) = annotated {
                     self.convert(init, want)?;
@@ -2883,7 +2964,7 @@ impl Checker {
     fn check_assignable(&self, e: &Expr, verb: &str) -> Result<()> {
         match &e.kind {
             ExprKind::Name(unique) => {
-                if !self.var_by_unique(unique).mutable {
+                if !self.var_by_unique(unique).mutable && !self.deferred.contains(unique) {
                     return Err(Diagnostic::error(
                         e.span,
                         format!("cannot {verb} value: '{}' is a 'let' constant", source_name(unique)),
