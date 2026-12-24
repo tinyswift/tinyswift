@@ -196,6 +196,10 @@ Status: ✅ done · 🚧 in progress · ⏳ planned
   initializer arguments (`Pair(first: 1, second: "one")`). Instances print
   like Swift (`Stack<Array<Int>>(...)`, `main.Node<Swift.Int>`), and
   `Array<T>`/`Optional<T>`/`Dictionary<K, V>` spellings work.
+* ✅ Generic methods (`func map<U>(_ f: (Element) -> U) -> Stack<U>`,
+  `static func make<T>(...)`) of structs, enums and generic types,
+  instantiated per call like generic functions, also when called without
+  `self.`. Not yet in classes, and no generic initializers.
 * ✅ Protocols, resolved statically: method, static method, initializer
   and `{ get }`/`{ get set }` property requirements, protocol inheritance,
   conformance in the declaration or in an extension, protocol extensions
@@ -517,7 +521,7 @@ Status: ✅ done · 🚧 in progress · ⏳ planned
   type checker, ported for the scalar core (scalars, optionals, arrays,
   functions and control flow), structs, enums with `switch`, and classes
   with single inheritance, agrees with `src/sema.rs` on every file it
-  covers (320 of them), now including protocols (requirements,
+  covers (322 of them), now including protocols (requirements,
   refinement, protocol extensions), extensions, `Equatable`
   conformances, computed properties, raw-value enums, static
   members, `any P` existentials, generic functions, labeled
