@@ -137,7 +137,7 @@ On anything else it gives up and reports what it lacks ("skip: ..."), and
 file.
 
 `tests/selfhost.rs` (`ported_checker_agrees`) requires the compiler's
-verdict on every corpus file the port covers. That is 346 files today,
+verdict on every corpus file the port covers. That is 348 files today,
 225 of them error tests. The rest use JSON, clocks, dates, files or
 `_Volatile`, the parts of the library the compiler writes in Swift, or
 throwing closures and `rethrows`, which the port skips for now.

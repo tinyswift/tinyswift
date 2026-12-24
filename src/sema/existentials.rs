@@ -16,6 +16,8 @@ pub struct Req {
     pub params: Vec<Type>,
     pub ret: Type,
     pub mutating: bool,
+    /// The error type a throwing method requirement throws.
+    pub throws: Option<Type>,
 }
 
 /// How a concrete type satisfies one requirement.
@@ -94,6 +96,7 @@ impl Checker {
                     params: vec![],
                     ret: Type::String,
                     mutating: false,
+                    throws: None,
                 });
                 continue;
             }
@@ -118,6 +121,7 @@ impl Checker {
                     params: sig.params,
                     ret: sig.ret,
                     mutating: f.mutating,
+                    throws: sig.throws,
                 });
             }
             for pr in decl.props.iter().filter(|p| !p.is_static) {
@@ -132,6 +136,7 @@ impl Checker {
                     params: vec![],
                     ret,
                     mutating: false,
+                    throws: None,
                 });
             }
         }

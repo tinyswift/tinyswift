@@ -2473,6 +2473,11 @@ struct Checker {
             if !sameTypes(h.params, want.params) || !same(h.ret, want.ret) || !mutatingOK {
                 throw fail
             }
+            // A requirement that throws may be met by a method that doesn't,
+            // but not the other way around.
+            if h.throwsType != nil && !f.throwing {
+                throw fail
+            }
         }
         for p in decl.props {
             if p.isStatic {
@@ -2566,7 +2571,7 @@ struct Checker {
         }
         if throwsType != nil {
             if f.kind == "init", let o = owner, structs[o]!.isClass {
-                throw CheckError(message: "initializers of classes cannot throw yet")
+                throw Unsupported(what: "throwing class initializers")
             }
             if f.kind != "normal" && f.kind != "static" && f.kind != "init" {
                 throw CheckError(message: "only functions, methods and initializers can throw yet")
