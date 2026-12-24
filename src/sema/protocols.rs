@@ -424,6 +424,9 @@ impl Checker {
                 _ => false,
             };
         };
+        if p == "AnyObject" {
+            return matches!(t, Type::Class(_)) && !self.struct_info(id).noncopyable;
+        }
         if matches!(p, "Equatable" | "Hashable") && self.struct_info(id).is_simple_enum() {
             return true;
         }
@@ -690,6 +693,7 @@ fn synthesized_eq(type_name: &str, fields: &[FieldDecl], cases: Option<&[EnumCas
         default: None,
         inout: false,
         convention: ParamConvention::Default,
+        escaping: false,
     };
     FuncDecl {
         is_override: false,

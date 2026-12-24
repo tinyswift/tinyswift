@@ -1,6 +1,7 @@
-class Node {
-    var next: Node?
+struct Point {
+    var x = 0
 }
-let n = Node()
-// expect-error: 6:12: 'weak' captures are not supported yet
-let f = { [weak n] in print(n == nil) }
+let p = Point()
+// expect-error: 6:17: 'weak' may only be applied to class and class-bound protocol types, not 'Point'
+let f = { [weak p] in print(p.x) }
+f()

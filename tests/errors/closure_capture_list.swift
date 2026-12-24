@@ -1,6 +1,5 @@
-class A {
-    func f() -> () -> Void {
-        return { [weak self] in print(self == nil) }
-    }
-}
-// expect-error: 3:19: 'weak' captures are not supported yet
+class A {}
+let maybe: A? = A()
+// expect-error: 4:20: 'unowned' may only be applied to class and class-bound protocol types, not 'A?'
+let f = { [unowned maybe] in print(maybe === maybe) }
+f()

@@ -837,6 +837,8 @@ pub struct Param {
     pub inout: bool,
     /// `borrowing T` / `consuming T` (required for noncopyable types).
     pub convention: ParamConvention,
+    /// `@escaping`: a closure argument may outlive the call.
+    pub escaping: bool,
 }
 
 /// How a parameter receives its argument.

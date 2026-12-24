@@ -810,7 +810,7 @@ fn ported_checker_agrees() {
         compared += 1;
         errors += usize::from(want != "ok");
     }
-    assert!(compared >= 338 && errors >= 222, "only {compared} files compared ({errors} with errors)");
+    assert!(compared >= 343 && errors >= 225, "only {compared} files compared ({errors} with errors)");
 }
 
 /// Bootstrap: the ported front end checks its own sources (as one module,
