@@ -68,6 +68,10 @@ const CLASS_HEADER: u32 = 24;
 /// retains and releases of `self` there cannot free them again.
 const DYING: i128 = 1 << 40;
 
+/// The first kind word of the drop boxes of enums with a `deinit` (plus
+/// the enum's id).
+const DROP_KINDS: u32 = 0x3800_0000;
+
 const NIL_MSG: &str = "Fatal error: Unexpectedly found nil while unwrapping an Optional value";
 
 /// Program-wide facts the lowering of every function needs.
@@ -167,6 +171,10 @@ impl<'a> Ctx<'a> {
                             return false;
                         }
                     }
+                }
+                // The drop box of an enum with a `deinit`, last.
+                if self.checked.enum_deinits.contains_key(&id) {
+                    out.push(Type::Object);
                 }
             }
             _ => return false,
@@ -472,6 +480,9 @@ fn arc_functions<'a>(cx: &'a Ctx<'a>) -> Vec<Function> {
         closure_kinds.push(class::WBOX_KIND);
     }
     closure_kinds.extend(cx.ebox_kinds());
+    let mut drops: Vec<(StructId, String)> = cx.checked.enum_deinits.iter().map(|(k, v)| (*k, v.clone())).collect();
+    drops.sort_by_key(|(id, _)| id.0);
+    closure_kinds.extend(drops.iter().map(|(id, _)| DROP_KINDS + id.0));
     // Even a program without objects may release a function value's empty
     // context, so these always exist; unused ones are removed later.
     let first_array = cx.checked.structs.len() as u32;
@@ -551,6 +562,24 @@ fn arc_functions<'a>(cx: &'a Ctx<'a>) -> Vec<Function> {
             }
         }
         let size = b.int(cx.object_size(id));
+        b.emit_call(FREE, vec![p, size], &[]);
+        b.terminate(Terminator::Return(vec![]));
+        out.push(b.finish());
+    }
+    // A drop box runs the enum's `deinit` on its copy of the value, then
+    // releases that copy.
+    for (id, sym) in drops {
+        let tys = cx.leaves(Type::Enum(id)).unwrap_or_default();
+        let n = tys.len() - 1;
+        let mut b = FnBuilder::new(cx, destroy_name(DROP_KINDS + id.0), vec![Type::Object], vec![]);
+        let p = b.f.blocks[0].params[0].0;
+        let mut vals: Vec<Value> =
+            tys[..n].iter().enumerate().map(|(i, t)| b.emit(*t, Op::Load(p, OBJ_HEADER + 8 * i as u32))).collect();
+        let null = b.int(0);
+        vals.push(null);
+        b.emit_call(&sym, vals.clone(), &[]);
+        b.release(&vals[..n]);
+        let size = b.int(OBJ_HEADER as i128 + 8 * n as i128);
         b.emit_call(FREE, vec![p, size], &[]);
         b.terminate(Terminator::Return(vec![]));
         out.push(b.finish());
@@ -2783,6 +2812,23 @@ impl<'a> FnBuilder<'a> {
         let after = start + payload.len();
         out.extend(payload);
         out.extend(self.zeros(&all[after..]));
+        if self.cx.checked.enum_deinits.contains_key(&id) {
+            // The drop box `[rc][kind][leaves]` holds its own copy of the
+            // value (without a box), for the `deinit`.
+            let n = out.len() - 1;
+            let size = self.int(OBJ_HEADER as i128 + 8 * n as i128);
+            let bx = self.emit_call(ALLOC, vec![size], &[Type::Object])[0];
+            let one = self.int(1);
+            self.emit_void(Op::Store(bx, one, 0));
+            let kind = self.int((DROP_KINDS + id.0) as i128);
+            self.emit_void(Op::Store(bx, kind, 8));
+            for (i, x) in out[..n].iter().enumerate() {
+                self.emit_void(Op::Store(bx, *x, OBJ_HEADER + 8 * i as u32));
+            }
+            let copies = out[..n].to_vec();
+            self.retain(&copies);
+            out[n] = bx;
+        }
         out
     }
 

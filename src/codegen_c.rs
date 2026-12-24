@@ -319,6 +319,33 @@ pub fn generate(checked: &Checked, module: &str) -> String {
         );
     }
 
+    // A noncopyable enum with a `deinit`: each value has a drop box holding
+    // a copy of it, which runs the `deinit` when the last copy goes away.
+    let mut drops: Vec<(&StructId, &String)> = checked.enum_deinits.iter().collect();
+    drops.sort_by_key(|(id, _)| id.0);
+    for (id, sym) in drops {
+        let n = struct_c_name(*id);
+        writeln!(
+            g.out,
+            "typedef struct {{ ts_obj h; {n} v; }} TD_{n};
+static void ts_destroy_drop_{n}(ts_obj *o) {{
+    {n} v = ((TD_{n} *)o)->v;
+    o->rc = -1; /* retains and releases inside deinit do nothing */
+    {}(v);
+    ts_release_{n}(v);
+}}
+static {n} ts_drop_{n}({n} v) {{
+    TD_{n} *d = ts_alloc(sizeof(TD_{n}), ts_destroy_drop_{n});
+    d->v = ts_retain_{n}(v);
+    v.drop = ts_autorelease(d);
+    return v;
+}}
+",
+            func(sym)
+        )
+        .unwrap();
+    }
+
     // Static stored properties are initialized lazily, on first use, like Swift's.
     for st in &statics {
         let t = c_type(st.resolved);
@@ -1179,7 +1206,11 @@ impl<'a> Gen<'a> {
             | Type::Existential(_) => true,
             Type::Struct(id) => self.checked.structs[id.0 as usize].fields.iter().any(|f| self.managed(f.ty)),
             Type::Enum(id) => {
-                self.checked.structs[id.0 as usize].cases.iter().any(|c| c.stored().iter().any(|p| self.managed(*p)))
+                self.checked.enum_deinits.contains_key(&id)
+                    || self.checked.structs[id.0 as usize]
+                        .cases
+                        .iter()
+                        .any(|c| c.stored().iter().any(|p| self.managed(*p)))
             }
             Type::Optional(_) => self.managed(t.optional_inner().unwrap()),
             Type::Tuple(_) => t.tuple_elems().unwrap().iter().any(|e| self.managed(e.1)),
@@ -1954,7 +1985,7 @@ impl<'a> Gen<'a> {
                 let b = self.expr(base);
                 format!("{b}.p{i}")
             }
-            ExprKind::EnumLit(id, idx) => format!("(({}){{ .tag = {idx} }})", struct_c_name(*id)),
+            ExprKind::EnumLit(id, idx) => self.with_drop(*id, format!("(({}){{ .tag = {idx} }})", struct_c_name(*id))),
             ExprKind::RawValue(base) => {
                 let Type::Enum(id) = base.ty else { unreachable!() };
                 let b = self.expr(base);
@@ -2345,6 +2376,9 @@ impl<'a> Gen<'a> {
                         }
                     }
                     body.push_str("    }\n");
+                    if self.checked.enum_deinits.contains_key(&id) {
+                        writeln!(body, "    ts_{op}(v.drop);").unwrap();
+                    }
                 }
                 _ => unreachable!(),
             }
@@ -2355,6 +2389,12 @@ impl<'a> Gen<'a> {
             }
         }
         self.out.push_str(&out);
+    }
+
+    /// A new (borrowed) value `v` of enum `id`, given its drop box if the
+    /// enum has a `deinit`.
+    fn with_drop(&self, id: StructId, v: String) -> String {
+        if self.checked.enum_deinits.contains_key(&id) { format!("ts_drop_{}({v})", struct_c_name(id)) } else { v }
     }
 
     fn hoist(&mut self, ty: Type, v: String) -> String {
@@ -2647,12 +2687,13 @@ impl<'a> Gen<'a> {
                     self.line(&format!("{a}->count = 1;"));
                     vals = vec![a];
                 }
-                format!(
+                let v = format!(
                     "(({}){{ .tag = {idx}, .u.{} = {{ {} }} }})",
                     struct_c_name(*id),
                     case_field(&case.name),
                     vals.join(", ")
-                )
+                );
+                self.with_drop(*id, v)
             }
             CallTarget::Witness(slot) => {
                 let Callee::Method(recv, _, _) = callee else { unreachable!() };
@@ -3461,6 +3502,10 @@ impl<'a> Gen<'a> {
                 writeln!(out, " }} {};", case_field(&c.name)).unwrap();
             }
             out.push_str("    } u;\n");
+        }
+        if self.checked.enum_deinits.contains_key(&id) {
+            // The value's drop box (see `Checked::enum_deinits`).
+            out.push_str("    ts_obj *drop;\n");
         }
         writeln!(out, "}} {name};\n").unwrap();
         out.push_str(&self.description_proto(id));

@@ -668,7 +668,22 @@ impl Parser {
             }
         }
         self.alias_owner = Some((name.clone(), !generics.is_empty()));
+        let saw_discard = std::mem::take(&mut self.saw_discard);
         let mut body = self.type_body(Kind::Enum)?;
+        if let Some(m) = body.methods.iter().find(|m| m.kind == FuncKind::Deinit) {
+            if !noncopyable {
+                return Err(Diagnostic::error(
+                    m.name_span,
+                    format!("deinitializer cannot be declared in enum '{name}' that conforms to 'Copyable'"),
+                ));
+            }
+            if raw_type.is_some() {
+                return Err(Diagnostic::error(m.name_span, "enums with raw values cannot have a deinitializer yet"));
+            }
+        }
+        if std::mem::replace(&mut self.saw_discard, saw_discard) {
+            return Err(Diagnostic::error(name_span, "'discard self' is not supported in enums yet"));
+        }
         if let Some(m) = body.methods.iter().find(|m| m.consuming)
             && !noncopyable
         {
@@ -796,7 +811,7 @@ impl Parser {
             match self.peek().clone() {
                 Tok::Ident(n) if n == "deinit" && !is_static => {
                     let start = self.bump().span;
-                    if !matches!(kind, Kind::Class | Kind::Struct) {
+                    if !matches!(kind, Kind::Class | Kind::Struct | Kind::Enum) {
                         return Err(Diagnostic::error(start, "deinitializers may only be declared within a class"));
                     }
                     let body_block = self.func_body_block()?;

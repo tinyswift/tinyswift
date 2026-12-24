@@ -442,8 +442,12 @@ Status: ✅ done · 🚧 in progress · ⏳ planned
   `switch` and `?.` borrow, `== nil` and `!= nil` compare, `??` consumes,
   and `take()` moves the value out and leaves `nil`. An `inout` parameter
   may be consumed if it is given a new value before the function returns.
-  Still to come: `deinit` in enums, conditional `Copyable` conformance,
-  borrowing captures, partial consumption.
+  Noncopyable enums may have a `deinit`, which runs when the value goes
+  away (each value carries a counted drop box holding a copy of it for the
+  `deinit`); `if case` may not take such a value apart.
+  Still to come: conditional `Copyable` conformance, borrowing captures,
+  partial consumption, `discard self` in enums, assigning to `self` in
+  noncopyable types.
 * ✅ Static exclusivity enforcement: overlapping `inout` arguments, and an
   `inout` argument overlapping a `mutating` method's receiver, are compile
   errors (distinct stored properties may be accessed at once; array

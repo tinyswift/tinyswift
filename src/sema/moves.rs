@@ -337,6 +337,22 @@ impl Mover<'_> {
                     self.declare(name, *ty, *name_span)?;
                 }
                 Cond::Case { pattern, value } => {
+                    // Taking a value with a `deinit` apart would skip it.
+                    if let Type::Enum(id) = value.ty
+                        && self.structs[id.0 as usize].noncopyable
+                        && self.sigs.values().any(|f| f.kind == FuncKind::Deinit && f.owner.is_some_and(|o| o.0 == id))
+                    {
+                        let what = match &value.kind {
+                            ExprKind::Name(n) => format!("'{}'", source_name(n)),
+                            ExprKind::SelfRef => "'self'".into(),
+                            _ => format!("a value of type '{}'", value.ty),
+                        };
+                        return Err(Diagnostic::error(
+                            pattern.span,
+                            format!("cannot partially consume {what} when it has a deinitializer"),
+                        )
+                        .with_note("use 'switch', which borrows the value"));
+                    }
                     // Unlike `switch`, `if case` consumes a noncopyable value,
                     // and its bindings own the parts.
                     if let Err(mut d) = self.expr(value, Ctx::Consume) {
