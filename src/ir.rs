@@ -413,6 +413,19 @@ pub struct Module {
     pub funcs: Vec<Function>,
     /// Top-level variables, zero-initialized; `main` assigns them in order.
     pub globals: Vec<(String, Type)>,
+    /// Functions exported from Wasm (`@_expose(wasm)`).
+    pub exports: Vec<Export>,
+}
+
+/// A function exported from Wasm.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Export {
+    /// The function's symbol.
+    pub func: String,
+    /// The core module's export name.
+    pub name: String,
+    /// The parameters' names, for the component's function type.
+    pub params: Vec<String>,
 }
 
 impl Module {

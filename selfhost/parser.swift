@@ -223,6 +223,8 @@ struct File {
     let items: [Item]
     let imports: [String]
     let tests: [TestDecl]
+    // The export names of `@_expose(wasm)` functions.
+    var exposes: [String] = []
 }
 
 // Access control (`public`, `private(set)`, ...) changes nothing in one
@@ -513,6 +515,7 @@ struct Parser {
     var nested: [Item] = []
     var imports: [String] = []
     var tests: [TestDecl] = []
+    var exposes: [String] = []
 
     func peek(_ n: Int) -> Tok {
         let i = pos + n
@@ -1272,6 +1275,39 @@ struct Parser {
             if try importDecl() {
                 continue
             }
+            if isIdent("@_expose") {
+                _ = bump()
+                try expect("(")
+                if try identName() != "wasm" {
+                    throw ParseError(message: "unsupported '@_expose' target")
+                }
+                var ename = ""
+                if eat(",") {
+                    switch bump() {
+                    case .str(let parts) where parts.count == 1:
+                        switch parts[0] {
+                        case .lit(let n) where !n.isEmpty:
+                            ename = n
+                        default:
+                            throw ParseError(message: "expected a string literal naming the export")
+                        }
+                    default:
+                        throw ParseError(message: "expected a string literal naming the export")
+                    }
+                }
+                try expect(")")
+                if !isPunct("func") {
+                    throw ParseError(message: "'@_expose(wasm)' must be followed by a top-level 'func'")
+                }
+                let f = try funcDecl()
+                if !f.generics.isEmpty {
+                    throw ParseError(message: "'@_expose(wasm)' cannot export a generic function")
+                }
+                exposes.append(ename.isEmpty ? f.name : ename)
+                out.append(.function(f))
+                try endOfStmt()
+                continue
+            }
             if isIdent("@_extern") {
                 _ = bump()
                 try expect("(")
@@ -1365,7 +1401,7 @@ struct Parser {
         }
         out += nested
         nested = []
-        return File(items: out, imports: imports, tests: tests)
+        return File(items: out, imports: imports, tests: tests, exposes: exposes)
     }
 
     // `import M`; only the modules tinyswift provides parse.

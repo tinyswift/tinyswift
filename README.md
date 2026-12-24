@@ -257,6 +257,24 @@ tinyswift emit-wasm --component robots.swift -o robots.wasm
 wasmtime run robots.wasm
 ```
 
+`@_expose(wasm)` exports a top-level function, as in Embedded Swift, so
+JavaScript, Rust, Go or Python hosts can call it. In a component it becomes
+a typed export in the component's WIT world, under its name in kebab case
+(`countWords` → `count-words`). Parameters and results are integers,
+floating point and `Bool` for now. Top-level code only runs from `_start`
+(`wasi:cli/run`), so a program with exports keeps its state in `static`
+properties or in globals of other files, which are initialized lazily.
+
+```swift
+@_expose(wasm, "add")
+func add(_ a: Int32, _ b: Int32) -> Int32 { a &+ b }
+```
+
+```
+tinyswift emit-wasm --component lib.swift -o lib.wasm
+wasmtime run --invoke 'add(2, 40)' lib.wasm    # 42
+```
+
 ## Browser playground
 
 `playground/` builds the compiler itself to WebAssembly and runs programs in

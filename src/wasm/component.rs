@@ -41,7 +41,50 @@ const ARGS_END: i32 = 16384;
 /// `core_module(_, true)` that imports its memory of `pages` pages; `io`
 /// when it reads standard input or its arguments, `clocks` when it reads
 /// the time (which implies `io`).
-pub fn wrap(core: &[u8], pages: u32, io: bool, clocks: bool) -> Vec<u8> {
+/// A function the component exports: the core function `core`, lifted
+/// with the given parameter names and primitive value types.
+pub struct Export {
+    pub core: String,
+    pub name: String,
+    pub params: Vec<(String, u8)>,
+    pub result: Option<u8>,
+}
+
+/// `name` in the component model's kebab case: `countWords` and
+/// `count_words` become `count-words`.
+pub fn kebab(name: &str) -> Result<String, String> {
+    let mut out = String::new();
+    let mut prev_lower = false;
+    for ch in name.chars() {
+        if ch == '_' || ch == '-' {
+            if !out.is_empty() && !out.ends_with('-') {
+                out.push('-');
+            }
+            prev_lower = false;
+        } else if ch.is_ascii_uppercase() {
+            if prev_lower {
+                out.push('-');
+            }
+            out.push(ch.to_ascii_lowercase());
+            prev_lower = false;
+        } else if ch.is_ascii_lowercase() || ch.is_ascii_digit() {
+            if ch.is_ascii_digit() && (out.is_empty() || out.ends_with('-')) {
+                return Err(format!("the export name '{name}' in a component (a word may not start with a digit)"));
+            }
+            out.push(ch);
+            prev_lower = true;
+        } else {
+            return Err(format!("the export name '{name}' in a component"));
+        }
+    }
+    let out = out.trim_end_matches('-').to_string();
+    if out.is_empty() {
+        return Err(format!("the export name '{name}' in a component"));
+    }
+    Ok(out)
+}
+
+pub fn wrap(core: &[u8], pages: u32, io: bool, clocks: bool, exports: &[Export]) -> Vec<u8> {
     let io = io || clocks;
     let mut c = Component::default();
     c.out.extend_from_slice(b"\0asm\x0d\x00\x01\x00");
@@ -243,6 +286,40 @@ pub fn wrap(core: &[u8], pages: u32, io: bool, clocks: bool) -> Vec<u8> {
     name(&mut s, &format!("wasi:cli/run{VERSION}"));
     s.extend([0x05, instance, 0x00]);
     c.section(0x0b, 1, s);
+
+    // ---- the `@_expose(wasm)` functions, lifted and exported.
+    if !exports.is_empty() {
+        let mut ts = Vec::new();
+        let mut lifts = Vec::new();
+        for (k, e) in exports.iter().enumerate() {
+            c.alias_core_export(0x00, 4, &e.core); // core func start + 1 + k
+            ts.push(0x40);
+            uleb(&mut ts, e.params.len() as u64);
+            for (n, t) in &e.params {
+                name(&mut ts, n);
+                ts.push(*t);
+            }
+            match e.result {
+                Some(t) => ts.extend([0x00, t]),
+                None => ts.extend([0x01, 0x00]),
+            }
+            lifts.extend([0x00, 0x00]);
+            uleb(&mut lifts, start as u64 + 1 + k as u64);
+            lifts.push(0x00);
+            uleb(&mut lifts, types as u64 + 2 + k as u64);
+        }
+        c.types(exports.len() as u32, ts);
+        c.section(0x08, exports.len() as u32, lifts);
+        let mut s = Vec::new();
+        for (k, e) in exports.iter().enumerate() {
+            s.push(0x00);
+            name(&mut s, &e.name);
+            s.push(0x01);
+            uleb(&mut s, run as u64 + 1 + k as u64);
+            s.push(0x00);
+        }
+        c.section(0x0b, exports.len() as u32, s);
+    }
     c.out
 }
 

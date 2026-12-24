@@ -94,6 +94,18 @@ fn valtype(t: Type) -> ValType {
     }
 }
 
+/// The Wasm type of an exported function's parameter or result of type
+/// `t`, and the instruction that widens it to tinyIR's representation:
+/// integers of up to 32 bits travel as `i32`.
+fn export_valtype(t: Type) -> (ValType, Option<u8>) {
+    match t.int_info() {
+        Some((bits, signed)) if bits <= 32 => {
+            (ValType::I32, Some(if signed { op::I64_EXTEND_I32_S } else { op::I64_EXTEND_I32_U }))
+        }
+        _ => (valtype(t), None),
+    }
+}
+
 /// Traps with `msg` (a line of text for stderr).
 fn trap(c: &mut Code, data: &mut Data, msg: &str) {
     let (p, n) = data.add(&format!("{msg}\n"));
@@ -304,7 +316,40 @@ pub fn compile_component(m: &ir::Module) -> Result<Vec<u8>, String> {
         .flat_map(|b| &b.insts)
         .any(|i| matches!(i.op, Op::ReadMem(..) | Op::ArgsSizes | Op::ArgsGet(_)));
     let clocks = uses(|op| matches!(op, Op::Now(_)));
-    Ok(component::wrap(&core_module(m, true)?.encode(), ir::interp::INITIAL_PAGES as u32, io, clocks))
+    let mut exports = Vec::new();
+    for e in &m.exports {
+        let f = m.funcs.iter().find(|f| f.name == e.func).ok_or("an exported function that was not compiled")?;
+        let mut params = Vec::new();
+        for (n, t) in e.params.iter().zip(&f.params) {
+            params.push((component::kebab(n)?, component_valtype(*t)));
+        }
+        exports.push(component::Export {
+            core: e.name.clone(),
+            name: component::kebab(&e.name)?,
+            params,
+            result: f.ret.first().map(|t| component_valtype(*t)),
+        });
+    }
+    Ok(component::wrap(&core_module(m, true)?.encode(), ir::interp::INITIAL_PAGES as u32, io, clocks, &exports))
+}
+
+/// The component model's primitive value type for `t`.
+fn component_valtype(t: Type) -> u8 {
+    match t {
+        Type::Bool => 0x7f,
+        Type::Float => 0x76,
+        Type::Double => 0x75,
+        _ => match t.int_info() {
+            Some((8, true)) => 0x7e,
+            Some((8, false)) => 0x7d,
+            Some((16, true)) => 0x7c,
+            Some((16, false)) => 0x7b,
+            Some((32, true)) => 0x7a,
+            Some((32, false)) => 0x79,
+            Some((_, false)) => 0x77,
+            _ => 0x78,
+        },
+    }
 }
 
 fn core_module(m: &ir::Module, component: bool) -> Result<encode::Module, String> {
@@ -398,13 +443,42 @@ fn core_module(m: &ir::Module, component: bool) -> Result<encode::Module, String
         module.table = (0..m.funcs.len() as u32).map(|i| FIRST_USER + i).collect();
     }
     let mut sigs = Vec::new();
-    for f in all {
+    for f in &all {
         let g = FnGen::new(f, &index, &globals, &hooks, &strings, &mut data, &mut sigs);
         module.funcs.push(g.run()?);
     }
     let end = DATA_START as usize + data.bytes.len();
     if end > ir::rt::HEAP_START as usize {
         return Err("this much constant data".into());
+    }
+    // `@_expose(wasm)` functions: a wrapper per export converts between
+    // the exported ABI (32-bit integers and `Bool` as `i32`) and tinyIR's
+    // (every integer as `i64`), and flushes printed output.
+    for (k, e) in m.exports.iter().enumerate() {
+        let f = all.iter().find(|f| f.name == e.func).ok_or("an exported function that was not compiled")?;
+        let target = index[e.func.as_str()];
+        let mut c = Code::default();
+        let mut params = Vec::new();
+        for (i, t) in f.params.iter().enumerate() {
+            let (vt, widen) = export_valtype(*t);
+            params.push(vt);
+            c.get(i as u32);
+            if let Some(op) = widen {
+                c.op(op);
+            }
+        }
+        c.call(target);
+        let mut results = Vec::new();
+        if let Some(t) = f.ret.first() {
+            let (vt, widen) = export_valtype(*t);
+            results.push(vt);
+            if widen.is_some() {
+                c.op(op::I32_WRAP_I64);
+            }
+        }
+        c.call(RT_FLUSH);
+        module.funcs.push(encode::Func { params, results, locals: Vec::new(), code: c });
+        module.exports.push((e.name.clone(), FIRST_USER + all.len() as u32 + k as u32));
     }
     module.types = sigs;
     module.pages = ir::interp::INITIAL_PAGES as u32;
