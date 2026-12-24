@@ -111,7 +111,7 @@ func mentionsSelf(_ t: TypeRef) -> Bool {
 func mentionsName(_ t: TypeRef, _ n: String) -> Bool {
     switch t {
     case .name(let m):
-        return m == n
+        return m == n || m.hasPrefix(n + ".")
     case .optional(let inner), .array(let inner):
         return mentionsName(inner, n)
     case .dict(let k, let v):
@@ -129,6 +129,70 @@ func mentionsName(_ t: TypeRef, _ n: String) -> Bool {
     case .opaque, .existential:
         return false
     }
+}
+
+// Where `req` has the bare name `member` (or `Self.member`), the matching
+// part of `have`.
+func matchRefs(_ req: TypeRef, _ have: TypeRef, _ member: String) -> TypeRef? {
+    switch req {
+    case .name(let n):
+        if n == member || n == "Self." + member {
+            return have
+        }
+    case .optional(let a):
+        if case .optional(let b) = have {
+            return matchRefs(a, b, member)
+        }
+    case .array(let a):
+        if case .array(let b) = have {
+            return matchRefs(a, b, member)
+        }
+    case .dict(let k1, let v1):
+        if case .dict(let k2, let v2) = have {
+            return matchRefs(k1, k2, member) ?? matchRefs(v1, v2, member)
+        }
+    case .tuple(_, let a):
+        if case .tuple(_, let b) = have, a.count == b.count {
+            for k in 0..<a.count {
+                if let t = matchRefs(a[k], b[k], member) {
+                    return t
+                }
+            }
+        }
+    case .function(let p1, let r1):
+        if case .function(let p2, let r2) = have, p1.count == p2.count {
+            for k in 0..<p1.count {
+                if let t = matchRefs(p1[k], p2[k], member) {
+                    return t
+                }
+            }
+            return matchRefs(r1, r2, member)
+        }
+    case .generic(let n1, let a1):
+        if case .generic(let n2, let a2) = have, n1 == n2, a1.count == a2.count {
+            for k in 0..<a1.count {
+                if let t = matchRefs(a1[k], a2[k], member) {
+                    return t
+                }
+            }
+        }
+    default:
+        break
+    }
+    return nil
+}
+
+// `Base.Member` split at its last dot, or nil without one.
+func splitLastDot(_ n: String) -> [String]? {
+    let cs = Array(n)
+    var k = cs.count - 1
+    while k > 0 {
+        if cs[k] == "." {
+            return [String(cs[0..<k]), String(cs[(k + 1)...])]
+        }
+        k -= 1
+    }
+    return nil
 }
 
 // A function's argument labels.
@@ -623,6 +687,8 @@ func stmtReturns(_ s: Stmt) -> Bool {
     switch s {
     case .returnStmt, .throwStmt:
         return true
+    case .expr(let e):
+        return isFatalCall(e)
     case .ifStmt(_, let then, let els):
         if let e = els {
             return blockReturns(then) && blockReturns(e)
@@ -968,6 +1034,14 @@ struct Job {
     let field: Field?
 }
 
+// A nominal type's member declarations, kept for inferring its associated
+// types (with the type arguments of a generic instance).
+struct TypeMembers {
+    let methods: [FuncDecl]
+    let fields: [Field]
+    let params: [String: Ty]
+}
+
 struct InstanceWork {
     let name: String
     let fields: [Field]
@@ -992,6 +1066,15 @@ struct Checker {
     var genericEnums: [String: EnumDecl] = [:]
     var instanceWork: [InstanceWork] = []
     var genericsOK = false
+    // Type aliases by full name ("Owner.Name" when nested), member
+    // declarations for associated type inference, the bindings inferred so
+    // far ("Type.Member"), the ones being inferred, and the protocols of
+    // generic parameters checked with stand-in types.
+    var aliases: [String: Ty] = [:]
+    var typeMembers: [String: TypeMembers] = [:]
+    var assocBindings: [String: Ty] = [:]
+    var assocInferring: [String] = []
+    var placeholders: [String: [String]] = [:]
     // Local function signatures, by unique name, and the scopes a local
     // function's body cannot see.
     var localSigs: [String: Sig] = [:]
@@ -1046,6 +1129,9 @@ struct Checker {
             if let t = typeParams[n] {
                 return t
             }
+            if let t = aliases[n] {
+                return t
+            }
             switch n {
             case "Int":
                 return .int
@@ -1067,6 +1153,31 @@ struct Checker {
                 if structs[n] != nil {
                     return .named(n)
                 }
+                if let parts = splitLastDot(n) {
+                    let base = parts[0]
+                    let member = parts[1]
+                    if let protos = placeholders[base] {
+                        // A generic parameter checked with a stand-in type:
+                        // the member must be an associated type of one of
+                        // its protocols.
+                        var has = false
+                        for p in protocolClosure(protos) {
+                            if let d = protocols[p] {
+                                for a in d.assoc where a.name == member {
+                                    has = true
+                                }
+                            }
+                            if member == "Element" && (p == "Sequence" || p == "IteratorProtocol") {
+                                has = true
+                            }
+                        }
+                        if !has {
+                            throw CheckError(message: "'\(member)' is not a member type of type '\(base)'")
+                        }
+                        return .int
+                    }
+                    return try memberType(try resolve(.name(base)), member)
+                }
                 if n == "Self", let s = resolveSelf ?? selfType {
                     return .named(s)
                 }
@@ -1076,6 +1187,13 @@ struct Checker {
                 }
                 if genericStructs[n] != nil || genericEnums[n] != nil {
                     throw CheckError(message: "reference to generic type '\(n)' requires arguments in <...>")
+                }
+                // Inside a type, its associated types and nested aliases.
+                if let owner = resolveSelf ?? selfType {
+                    let bound = try assocBinding(owner, n)
+                    if let t = bound {
+                        return t
+                    }
                 }
                 throw Unsupported(what: "type \(n)")
             }
@@ -1489,9 +1607,6 @@ struct Checker {
                 {
                     throw CheckError(message: "invalid redeclaration of '\(p.name)'")
                 }
-                if !p.assoc.isEmpty {
-                    throw Unsupported(what: "associated types")
-                }
                 protocols[p.name] = p
                 protocolOrder.append(p.name)
             case .extensionDecl(let e):
@@ -1817,12 +1932,157 @@ struct Checker {
         }
     }
 
+    // `base.Member`: an associated type or nested alias of a resolved type.
+    mutating func memberType(_ base: Ty, _ member: String) throws -> Ty {
+        if member == "Element", case .array(let e) = base {
+            return e
+        }
+        if case .named(let n) = base {
+            let bound = try assocBinding(n, member)
+            if let t = bound {
+                return t
+            }
+        }
+        throw CheckError(message: "'\(member)' is not a member type of '\(display(base))'")
+    }
+
+    // The type that type `name` binds to the associated type (or alias)
+    // `member`.
+    mutating func assocBinding(_ name: String, _ member: String) throws -> Ty? {
+        let key = name + "." + member
+        if let t = aliases[key] {
+            return t
+        }
+        if let t = assocBindings[key] {
+            return t
+        }
+        if assocInferring.contains(key) {
+            return nil // inferring it already (a member mentions it)
+        }
+        assocInferring.append(key)
+        var found: Ty? = nil
+        do {
+            found = try inferAssoc(name, member)
+        } catch {
+            assocInferring.removeLast()
+            throw error
+        }
+        assocInferring.removeLast()
+        if let t = found {
+            assocBindings[key] = t
+        }
+        return found
+    }
+
+    // Infers `member` from the members of type `name` that satisfy
+    // requirements mentioning it, in the protocols the type conforms to.
+    mutating func inferAssoc(_ name: String, _ member: String) throws -> Ty? {
+        guard let decls = typeMembers[name] else {
+            return nil
+        }
+        var found: TypeRef? = nil
+        for p in conformances[name] ?? [] {
+            guard let pd = protocols[p] else {
+                continue
+            }
+            var declares = false
+            for a in pd.assoc where a.name == member {
+                declares = true
+            }
+            if !declares {
+                continue
+            }
+            for f in pd.funcs where found == nil {
+                for m in decls.methods where found == nil {
+                    if m.name != f.name || m.kind != f.kind || paramLabels(m) != paramLabels(f)
+                        || m.params.count != f.params.count
+                    {
+                        continue
+                    }
+                    for k in 0..<f.params.count where found == nil {
+                        found = matchRefs(f.params[k].type, m.params[k].type, member)
+                    }
+                    if found == nil, let r = f.ret, let h = m.ret {
+                        found = matchRefs(r, h, member)
+                    }
+                }
+            }
+            for pr in pd.props where found == nil {
+                var have: TypeRef? = nil
+                for fd in decls.fields where fd.name == pr.name && have == nil {
+                    have = fd.type
+                }
+                if have == nil {
+                    for m in decls.methods where m.kind == "getter" && m.name == pr.name && have == nil {
+                        have = m.ret
+                    }
+                }
+                if let h = have {
+                    found = matchRefs(pr.type, h, member)
+                }
+            }
+            if found != nil {
+                break
+            }
+        }
+        guard let tr = found else {
+            return nil
+        }
+        let saved = (typeParams, resolveSelf)
+        typeParams = decls.params
+        resolveSelf = name
+        defer { (typeParams, resolveSelf) = saved }
+        return try resolve(tr)
+    }
+
+    // Checks `where C.Item: P` and `where C.Item == T` for the bound type
+    // arguments of generic function `fname`.
+    mutating func checkAssocReqs(_ fname: String, _ generics: [GenericParam], _ bound: [String: Ty]) throws {
+        for g in generics {
+            let base = bound[g.name]!
+            for req in g.assocReqs {
+                switch req {
+                case .conforms(let m, let protos):
+                    let t = try memberType(base, m)
+                    for p in protos where !conforms(t, p) {
+                        throw CheckError(
+                            message: "global function '\(fname)' requires that '\(display(t))' conform to '\(p)'")
+                    }
+                case .same(let m, let tr):
+                    let t = try memberType(base, m)
+                    let saved = typeParams
+                    typeParams = bound
+                    defer { typeParams = saved }
+                    let other = try resolve(tr)
+                    if !same(t, other) {
+                        throw CheckError(
+                            message:
+                            "global function '\(fname)' requires the types '\(display(t))' and '\(display(other))' be equivalent")
+                    }
+                }
+            }
+        }
+    }
+
     mutating func checkRequirements(_ name: String, _ proto: String, _ fail: CheckError) throws {
         let decl = protocols[proto]!
         let info = structs[name]!
         let saved = resolveSelf
         resolveSelf = name
         defer { resolveSelf = saved }
+        // Each associated type must be bound (by a nested alias or by
+        // inference from the members) to a type meeting its constraints.
+        let savedParams = typeParams
+        defer { typeParams = savedParams }
+        for a in decl.assoc {
+            guard let at = try assocBinding(name, a.name) else {
+                throw fail
+            }
+            for c in a.constraints where !conforms(at, c) {
+                throw fail
+            }
+            typeParams[a.name] = at
+        }
         for f in decl.funcs {
             if f.kind != "normal" && f.kind != "init" {
                 throw Unsupported(what: "this requirement")
@@ -1976,10 +2236,8 @@ struct Checker {
                 for m in d.body.methods {
                     try checkJumps(m.body, false, false)
                 }
-            case .protocolDecl:
+            case .protocolDecl, .typeAlias:
                 break
-            default:
-                throw Unsupported(what: "this declaration")
             }
         }
         var kept: [Item] = []
@@ -2038,6 +2296,7 @@ struct Checker {
                 info.isClass = d.kind == "class"
                 structs[d.name] = info
                 structOrder.append(d.name)
+                typeMembers[d.name] = TypeMembers(methods: d.body.methods, fields: d.body.fields, params: [:])
             case .enumDecl(let d):
                 if !d.generics.isEmpty
                     || !d.body.fields.isEmpty || d.name.contains(".") || reserved.contains(d.name)
@@ -2051,8 +2310,18 @@ struct Checker {
                 info.isEnum = true
                 structs[d.name] = info
                 structOrder.append(d.name)
+                typeMembers[d.name] = TypeMembers(methods: d.body.methods, fields: [], params: [:])
             default:
                 break
+            }
+        }
+        // Pass 1a': type aliases, in order.
+        for item in file.items {
+            if case .typeAlias(let name, let ty) = item {
+                if structs[name] != nil || aliases[name] != nil || isBuiltinTypeName(name) {
+                    throw CheckError(message: "invalid redeclaration of '\(name)'")
+                }
+                aliases[name] = try resolve(ty)
             }
         }
         // Pass 1a'': superclasses, and the classes in parent-first order.
@@ -2596,6 +2865,11 @@ struct Checker {
         info.isClass = genericStructs[name]?.kind == "class"
         structs[inst] = info
         conformances[inst] = conformances[name]
+        if let d = genericStructs[name] {
+            typeMembers[inst] = TypeMembers(methods: d.body.methods, fields: d.body.fields, params: params)
+        } else if let d = genericEnums[name] {
+            typeMembers[inst] = TypeMembers(methods: d.body.methods, fields: [], params: params)
+        }
         if synthesizedEq.contains(name) {
             synthesizedEq.append(inst)
         }
@@ -5554,6 +5828,39 @@ struct Checker {
             }
             return ta
         }
+        if name == "precondition" {
+            var labeled = false
+            for l in labels where !l.isEmpty {
+                labeled = true
+            }
+            if args.isEmpty || args.count > 2 || labeled {
+                throw CheckError(message: "'precondition' takes a condition and an optional message")
+            }
+            try cond(args[0].value)
+            if args.count == 2 {
+                let t = try expr(args[1].value, .string)
+                if !same(t, .string) {
+                    throw mismatch(t, .string)
+                }
+            }
+            return .void
+        }
+        if name == "fatalError" {
+            var labeled = false
+            for l in labels where !l.isEmpty {
+                labeled = true
+            }
+            if args.count > 1 || labeled {
+                throw CheckError(message: "'fatalError' takes an optional message")
+            }
+            if args.count == 1 {
+                let t = try expr(args[0].value, .string)
+                if !same(t, .string) {
+                    throw mismatch(t, .string)
+                }
+            }
+            return .void
+        }
         if name == "readLine" && (labels.isEmpty || labels == ["strippingNewline"]) {
             for a in args {
                 try convert(try expr(a.value, .bool), .bool)
@@ -5687,18 +5994,19 @@ struct Checker {
                 throw CheckError(message: "invalid redeclaration of '\(g.name)'")
             }
             stand[g.name] = .int
-            if !g.assocReqs.isEmpty {
-                throw Unsupported(what: "associated types")
-            }
             for c in g.constraints where !isProtocolName(c) {
                 throw CheckError(message: "cannot find type '\(c)' in scope")
             }
         }
         typeParams = stand
         genericsOK = true
+        for g in f.generics {
+            placeholders[g.name] = g.constraints
+        }
         defer {
             typeParams = [:]
             genericsOK = false
+            placeholders = [:]
         }
         let sig = try signature(f, nil)
         for g in genericFuncs where g.name == f.name && paramLabels(g) == sig.labels {
@@ -5761,6 +6069,7 @@ struct Checker {
             }
             key += display(t) + ","
         }
+        try checkAssocReqs(g.name, g.generics, bound)
         typeParams = bound
         genericsOK = true
         defer {
@@ -6368,6 +6677,18 @@ func joinFlows(_ a: Flow, _ b: Flow) -> Flow {
     return out
 }
 
+// `f` without the variables numbered `n` and above.
+func trimFlow(_ f: Flow, _ n: Int) -> Flow {
+    var out = Flow(live: f.live, def: [], maybe: [])
+    for x in f.def where x < n {
+        out.def.append(x)
+    }
+    for x in f.maybe where x < n {
+        out.maybe.append(x)
+    }
+    return out
+}
+
 func sameFlow(_ a: Flow, _ b: Flow) -> Bool {
     if a.live != b.live || a.def.count != b.def.count || a.maybe.count != b.maybe.count {
         return false
@@ -6460,6 +6781,9 @@ struct Definite {
 
     mutating func loopBody(_ label: String, _ b: [Stmt], _ entry: Flow) throws -> (Flow, Flow) {
         targets.append(DITarget(label: label, isLoop: true, unlabeled: true))
+        // Variables declared in the body get the same ids on every pass,
+        // and are out of scope after it.
+        let outer = names.count
         var end = entry
         do {
             try block(b, &end)
@@ -6468,7 +6792,11 @@ struct Definite {
             throw error
         }
         let t = targets.removeLast()
-        return (joinFlows(end, t.continues), t.breaks)
+        while names.count > outer {
+            names.removeLast()
+            mutables.removeLast()
+        }
+        return (trimFlow(joinFlows(end, t.continues), outer), trimFlow(t.breaks, outer))
     }
 
     mutating func stmt(_ s: Stmt, _ st: inout Flow, _ label: String) throws {
@@ -6476,9 +6804,16 @@ struct Definite {
             return
         }
         switch s {
-        case .varDecl(let mutable, let name, _, let initial):
+        case .varDecl(let mutable, let name, let ty, let initial):
+            var startsNil = false
+            if mutable, let t = ty, case .optional = t {
+                // `var x: T?` starts as `nil`.
+                startsNil = true
+            }
             if let e = initial {
                 try expr(e, &st)
+                bind(name)
+            } else if startsNil {
                 bind(name)
             } else {
                 scopes[scopes.count - 1][name] = names.count
