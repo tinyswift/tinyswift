@@ -6562,6 +6562,9 @@ struct Checker {
             if (name == "min" || name == "max") && args.count == 1 {
                 throw Unsupported(what: "min(by:) and max(by:)")
             }
+            if ["randomElement", "shuffled", "shuffle"].contains(name) {
+                throw Unsupported(what: "random numbers")
+            }
             if known.contains(name) {
                 throw CheckError(message: "no '\(name)' accepts the argument labels '(\(labelsText(labels)))'")
             }
@@ -7908,6 +7911,9 @@ struct Checker {
         if case .name(let u) = recv, u == "Unicode", name == "Scalar", !isVariable(u) {
             return try scalarInit(args, labels)
         }
+        if case .name(let u) = recv, ["Int", "Double", "Bool"].contains(u), name == "random", !isVariable(u) {
+            throw Unsupported(what: "random numbers")
+        }
         switch recv {
         case .name(let n):
             if !isVariable(n) && n.first?.isUppercase == true {
@@ -8004,6 +8010,8 @@ struct Checker {
                 r = .void
             case "reversed":
                 r = .array(.character)
+            case "split" where labels != ["separator"]:
+                throw Unsupported(what: "library string methods")
             case "split":
                 want = ["separator"]
                 r = .array(.string)

@@ -3986,6 +3986,7 @@ impl Checker {
     fn expr_inner(&mut self, e: &mut Expr, expected: Option<Type>) -> Result<Type> {
         self.name_type_exprs(e)?;
         self.rewrite_task(e)?;
+        self.rewrite_random(e);
         if matches!(&e.kind, ExprKind::Member(_, n, _) if n == "value") {
             self.throwing_task_value(e)?;
         }
@@ -5483,6 +5484,16 @@ impl Checker {
                             Some("__tsStrReplacingOccurrences")
                         }
                         ("components", [Some("separatedBy")]) if self.foundation => Some("__tsStrComponents"),
+                        ("split", [Some("separator"), _, ..]) => Some("__tsStrSplit"),
+                        ("split", [.., Some("whereSeparator")]) => Some("__tsStrSplitWhere"),
+                        ("split", [.., None])
+                            if matches!(args.last().map(|a| &a.value.kind), Some(ExprKind::Closure(_))) =>
+                        {
+                            if let Some(a) = args.last_mut() {
+                                a.label = Some("whereSeparator".into());
+                            }
+                            Some("__tsStrSplitWhere")
+                        }
                         _ => None,
                     };
                     if let Some(f) = library
@@ -7114,9 +7125,60 @@ impl Checker {
         plain_expr(recv) && self.expr(&mut recv.clone(), None).ok().and_then(Type::array_elem).is_some()
     }
 
+    /// `Int.random(in: a..<b)`, `Double.random(in: r)`, `Bool.random()`:
+    /// library functions.
+    fn rewrite_random(&mut self, e: &mut Expr) {
+        let ExprKind::Call { callee: Callee::Method(recv, name, nspan), args, .. } = &mut e.kind else { return };
+        // `xs.shuffle()`
+        if name == "shuffle" && args.is_empty() && self.array_receiver(recv) {
+            let recv = std::mem::replace(&mut **recv, Expr::new(ExprKind::Nil, *nspan));
+            let span = recv.span;
+            let arg = Arg { label: None, value: Expr::new(ExprKind::InOut(Box::new(recv)), span) };
+            e.kind = ExprKind::Call {
+                callee: Callee::Name("__tsShuffle".into(), *nspan),
+                args: vec![arg],
+                target: CallTarget::Unresolved,
+            };
+            return;
+        }
+        let ExprKind::Name(t) = &recv.kind else { return };
+        if name != "random" || self.lookup(t).is_some() {
+            return;
+        }
+        let nspan = *nspan;
+        let call = |f: &str, args: Vec<Arg>| ExprKind::Call {
+            callee: Callee::Name(f.into(), nspan),
+            args,
+            target: CallTarget::Unresolved,
+        };
+        let new = match (t.as_str(), args.as_mut_slice()) {
+            ("Bool", []) => call("__tsRandomBool", Vec::new()),
+            ("Int" | "Double", [a]) if a.label.as_deref() == Some("in") => {
+                let f = if t == "Int" { "__tsRandomInt" } else { "__tsRandomDouble" };
+                match &mut a.value.kind {
+                    // A range written out: its bounds.
+                    ExprKind::Call { callee: Callee::Name(r, _), args: bounds, .. }
+                        if (r == "__tsRange" || r == "__tsClosedRange") && bounds.len() == 2 =>
+                    {
+                        let closed = r == "__tsClosedRange";
+                        let mut all = std::mem::take(bounds);
+                        all.push(Arg { label: None, value: Expr::new(ExprKind::Bool(closed), nspan) });
+                        call(f, all)
+                    }
+                    _ if t == "Int" => call("__tsRandomIntIn", vec![Arg { label: None, value: a.value.clone() }]),
+                    _ => return,
+                }
+            }
+            _ => return,
+        };
+        e.kind = new;
+    }
+
     fn throwing_array_method(&mut self, recv: &Expr, name: &str, args: &[Arg]) -> Option<&'static str> {
         let labels: Vec<Option<&str>> = args.iter().map(|a| a.label.as_deref()).collect();
         let f = match (name, labels.as_slice()) {
+            ("randomElement", []) => return self.array_receiver(recv).then_some("__tsRandomElement"),
+            ("shuffled", []) => return self.array_receiver(recv).then_some("__tsShuffled"),
             // (These have no built-in version.)
             ("min", [Some("by")] | [None]) if args.len() == 1 => {
                 return self.array_receiver(recv).then_some("__tsMinBy");

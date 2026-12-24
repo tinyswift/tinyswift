@@ -255,6 +255,39 @@ func __tsStrRange(_ s: String, _ from: Int, _ to: Int) -> String {
     }
     return out
 }
+func __tsStrSplit(
+    _ s: String, separator: Character, maxSplits: Int = Int.max, omittingEmptySubsequences: Bool = true
+) -> [String] {
+    return __tsStrSplitWhere(s, maxSplits: maxSplits, omittingEmptySubsequences: omittingEmptySubsequences) {
+        $0 == separator
+    }
+}
+func __tsStrSplitWhere(
+    _ s: String, maxSplits: Int = Int.max, omittingEmptySubsequences: Bool = true,
+    whereSeparator isSeparator: (Character) throws -> Bool
+) rethrows -> [String] {
+    precondition(maxSplits >= 0, "Must take zero or more splits")
+    var out: [String] = []
+    var current = ""
+    var splitting = maxSplits > 0
+    for c in s {
+        if splitting, try isSeparator(c) {
+            if !(omittingEmptySubsequences && current.isEmpty) {
+                out.append(current)
+                if out.count == maxSplits {
+                    splitting = false
+                }
+            }
+            current = ""
+        } else {
+            current.append(c)
+        }
+    }
+    if !(omittingEmptySubsequences && current.isEmpty) {
+        out.append(current)
+    }
+    return out
+}
 func __tsStrStarts(_ s: String, with prefix: String) -> Bool {
     return s.hasPrefix(prefix)
 }
@@ -418,6 +451,72 @@ func __tsSpan<Element>(_ items: [Element]) -> Span<Element> {
     return Span<Element>(__items: items)
 }
 
+// Random numbers: splitmix64, seeded from the clock on first use.
+enum __Random {
+    static var state: UInt64 = 0
+}
+func __tsRandomNext() -> UInt64 {
+    if __Random.state == 0 {
+        __Random.state = UInt64(truncatingIfNeeded: ContinuousClock().now._nanoseconds) | 1
+    }
+    __Random.state = __Random.state &+ 0x9E37_79B9_7F4A_7C15
+    var z = __Random.state
+    z = (z ^ (z >> 30)) &* 0xBF58_476D_1CE4_E5B9
+    z = (z ^ (z >> 27)) &* 0x94D0_49BB_1331_11EB
+    return z ^ (z >> 31)
+}
+// Uniform in 0..<n (n > 0), without modulo bias.
+func __tsRandomBelow(_ n: UInt64) -> UInt64 {
+    let limit = UInt64.max - UInt64.max % n
+    while true {
+        let v = __tsRandomNext()
+        if v < limit {
+            return v % n
+        }
+    }
+}
+func __tsRandomInt(_ lower: Int, _ upper: Int, _ closed: Bool) -> Int {
+    precondition(closed ? lower <= upper : lower < upper, "Range requires lowerBound <= upperBound")
+    let span = UInt64(truncatingIfNeeded: upper &- lower) &+ UInt64(closed ? 1 : 0)
+    if span == 0 {
+        return Int(truncatingIfNeeded: __tsRandomNext())
+    }
+    return lower &+ Int(truncatingIfNeeded: __tsRandomBelow(span))
+}
+func __tsRandomIntIn(_ range: Range) -> Int {
+    return __tsRandomInt(range.lowerBound, range.upperBound, false)
+}
+func __tsRandomIntIn(_ range: ClosedRange) -> Int {
+    return __tsRandomInt(range.lowerBound, range.upperBound, true)
+}
+func __tsRandomDouble(_ lower: Double, _ upper: Double, _ closed: Bool) -> Double {
+    precondition(closed ? lower <= upper : lower < upper, "Range requires lowerBound <= upperBound")
+    let unit = Double(__tsRandomNext() >> 11) / 9_007_199_254_740_992.0
+    let r = lower + (upper - lower) * unit
+    return !closed && r >= upper ? lower : r
+}
+func __tsRandomBool() -> Bool {
+    return __tsRandomNext() & 1 == 1
+}
+func __tsRandomElement<T>(_ xs: [T]) -> T? {
+    if xs.isEmpty {
+        return nil
+    }
+    return xs[Int(truncatingIfNeeded: __tsRandomBelow(UInt64(truncatingIfNeeded: xs.count)))]
+}
+func __tsShuffled<T>(_ xs: [T]) -> [T] {
+    var out = xs
+    __tsShuffle(&out)
+    return out
+}
+func __tsShuffle<T>(_ xs: inout [T]) {
+    var i = xs.count - 1
+    while i > 0 {
+        let j = Int(truncatingIfNeeded: __tsRandomBelow(UInt64(truncatingIfNeeded: i + 1)))
+        xs.swapAt(i, j)
+        i -= 1
+    }
+}
 struct Range: Sequence, Equatable, CustomStringConvertible {
     let lowerBound: Int
     let upperBound: Int
@@ -429,6 +528,9 @@ struct Range: Sequence, Equatable, CustomStringConvertible {
     }
     func contains(_ value: Int) -> Bool {
         return value >= lowerBound && value < upperBound
+    }
+    func randomElement() -> Int? {
+        return isEmpty ? nil : __tsRandomInt(lowerBound, upperBound, false)
     }
     func makeIterator() -> __RangeIterator {
         return __RangeIterator(_next: lowerBound, _last: upperBound - 1, _done: lowerBound == upperBound)
@@ -451,6 +553,9 @@ struct ClosedRange: Sequence, Equatable, CustomStringConvertible {
     }
     func contains(_ value: Int) -> Bool {
         return value >= lowerBound && value <= upperBound
+    }
+    func randomElement() -> Int? {
+        return __tsRandomInt(lowerBound, upperBound, true)
     }
     func makeIterator() -> __RangeIterator {
         return __RangeIterator(_next: lowerBound, _last: upperBound, _done: false)
