@@ -517,7 +517,7 @@ Status: ✅ done · 🚧 in progress · ⏳ planned
   type checker, ported for the scalar core (scalars, optionals, arrays,
   functions and control flow), structs, enums with `switch`, and classes
   with single inheritance, agrees with `src/sema.rs` on every file it
-  covers (223 of them), now including protocols (requirements,
+  covers (255 of them), now including protocols (requirements,
   refinement, protocol extensions), extensions, `Equatable`
   conformances, computed properties, raw-value enums, static
   members, `any P` existentials, generic functions, labeled
@@ -532,8 +532,11 @@ Status: ✅ done · 🚧 in progress · ⏳ planned
   ported front end now checks its own sources**: built by the Rust
   compiler, it lexes, parses and type-checks `selfhost/` as one module
   (lazy globals outside `main.swift`, `import Foundation`) and finds it
-  correct, and it reports the compiler's error on mutated copies. Next
-  it grows to noncopyable types and operator functions. The port has
+  correct, and it reports the compiler's error on mutated copies. Since
+  then: operator functions (with the derived `!=`, `>`, `<=`, `>=`),
+  `Hashable`/`Comparable` conformances, default argument values,
+  overloading by parameter type, `[T]()` and parse errors. Next it grows
+  to associated types and noncopyable types. The port has
   found ten language gaps so far, and all are closed: declaring
   `let x: T` or `var x: T` without a value and assigning it later
   (checked by a definite-initialization pass, `src/sema/definite.rs`;

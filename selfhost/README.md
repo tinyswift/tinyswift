@@ -125,8 +125,11 @@ and so do generic structs, enums and classes, checked once per
 instance, local functions, `Character`, the sized integer types
 (`UInt8` ... `Int64`, `Float`) with their conversions and literal
 overflow checks, `Unicode.Scalar`, array slices, optional chaining,
-`if case`, and `import Foundation` (`String(contentsOfFile:encoding:)`,
-`CommandLine.arguments`). It follows `src/sema.rs` pass by pass:
+`if case`, `import Foundation` (`String(contentsOfFile:encoding:)`,
+`CommandLine.arguments`), operator functions, `Hashable` and
+`Comparable` conformances, default argument values and overloading by
+parameter type. A file the ported parser rejects gets the parser's
+error, with the compiler's message. It follows `src/sema.rs` pass by pass:
 function signatures, then top-level statements, then function bodies. It
 gives the same verdict: "ok", or the first error with the same message.
 On anything else it gives up and reports what it lacks ("skip: ..."), and
@@ -134,9 +137,9 @@ On anything else it gives up and reports what it lacks ("skip: ..."), and
 file.
 
 `tests/selfhost.rs` (`ported_checker_agrees`) requires the compiler's
-verdict on every corpus file the port covers. That is 223 files today,
-152 of them error tests. Most of the rest use noncopyable types,
-operator functions, opaque types or actors, which
+verdict on every corpus file the port covers. That is 255 files today,
+173 of them error tests. Most of the rest use noncopyable types,
+associated types, opaque types or actors, which
 come next.
 
 **Bootstrap.** `checkdump --module lexer.swift parser.swift checker.swift
