@@ -1224,6 +1224,8 @@ struct Checker {
     var sliceOK = false
     // Whether the program imports Foundation.
     var foundation = false
+    // Whether a protocol has an extension (whose members `any P` values have).
+    var usesProtocolExtensions = false
     // How many optional chains (`a?.b`) enclose the expression.
     var optDepth = 0
     // Numbers hidden temporaries.
@@ -1648,6 +1650,9 @@ struct Checker {
             }
             return r
         }
+        if usesProtocolExtensions {
+            throw Unsupported(what: "protocol extension members on 'any' values")
+        }
         throw CheckError(message: "value of type '\(display(.existential(ps)))' has no member '\(name)'")
     }
 
@@ -2038,6 +2043,7 @@ struct Checker {
                     throw CheckError(message: "static stored properties not supported in protocol extensions")
                 }
                 protoMembers[ext.name] = (protoMembers[ext.name] ?? []) + ext.body.methods
+                usesProtocolExtensions = true
                 continue
             }
             guard methods[ext.name] != nil else {
@@ -6548,6 +6554,9 @@ struct Checker {
                 "append", "insert", "remove", "removeFirst", "removeLast", "removeAll", "popLast", "swapAt",
                 "contains", "firstIndex", "reversed", "sorted", "sort", "min", "max", "joined", "enumerated",
             ]
+            if (name == "min" || name == "max") && args.count == 1 {
+                throw Unsupported(what: "min(by:) and max(by:)")
+            }
             if known.contains(name) {
                 throw CheckError(message: "no '\(name)' accepts the argument labels '(\(labelsText(labels)))'")
             }
@@ -7915,6 +7924,9 @@ struct Checker {
                 r = .optional(v)
             case ("removeAll", ""):
                 break
+            case ("sorted", _), ("map", _), ("compactMap", _), ("flatMap", _), ("forEach", _), ("first", _),
+                    ("reduce", _), ("min", _), ("max", _), ("allSatisfy", _), ("contains", "where"):
+                throw Unsupported(what: "dictionary sequence methods")
             default:
                 throw CheckError(message: "value of type '\(display(rt))' has no member '\(name)'")
             }

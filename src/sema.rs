@@ -245,6 +245,7 @@ fn plain_expr(e: &Expr) -> bool {
         ExprKind::Str(parts) => parts.iter().all(|p| matches!(p, InterpPart::Lit(_))),
         ExprKind::Member(b, _, _) | ExprKind::Paren(b) | ExprKind::Unary(_, b) => plain_expr(b),
         ExprKind::Binary(_, a, b) | ExprKind::Subscript(a, b) => plain_expr(a) && plain_expr(b),
+        ExprKind::ArrayLit(elems) => elems.iter().all(plain_expr),
         ExprKind::Call { callee, args, .. } => {
             let callee_ok = match callee {
                 Callee::Name(..) | Callee::ImplicitMember(..) | Callee::Type(_) => true,
@@ -376,6 +377,7 @@ fn check_program(mut program: Program, intrinsics: bool) -> Result<Checked> {
         assign_target: false,
         task_closures: HashSet::new(),
         user_task: false,
+        proto_ext_members: HashMap::new(),
         user_span: Span::default(),
         unchecked_sendable: program.unchecked_sendable.iter().cloned().collect(),
         final_classes: program.final_classes.iter().cloned().collect(),
@@ -1440,6 +1442,8 @@ struct Checker {
     task_closures: HashSet<(usize, usize)>,
     /// The program declares its own `Task`.
     user_task: bool,
+    /// The members that extensions of each protocol add.
+    proto_ext_members: HashMap<String, Vec<FuncDecl>>,
     /// The user expression being checked: where errors in library code
     /// it uses are reported.
     user_span: Span,
@@ -5327,6 +5331,10 @@ impl Checker {
                     );
                     return self.call(e, expected);
                 }
+                // A dictionary's sequence methods check the receiver again
+                // (as a variable or property: cheap to keep a copy of).
+                let unchecked_recv =
+                    matches!(recv.kind, ExprKind::Name(_) | ExprKind::Member(..)).then(|| (**recv).clone());
                 let rt = self.expr(recv, None)?;
                 if matches!(rt, Type::Existential(_)) {
                     let (name, nspan) = (name.clone(), *name_span);
@@ -5439,6 +5447,24 @@ impl Checker {
                         ("removeValue", [Some("forKey")]) => ("removeValue", vec![k], Type::optional(v)),
                         ("updateValue", [None, Some("forKey")]) => ("updateValue", vec![v, k], Type::optional(v)),
                         ("removeAll", []) => ("removeAll", vec![], Type::Void),
+                        // Sequence methods: over the `(key:, value:)` pairs.
+                        (
+                            "sorted" | "map" | "compactMap" | "flatMap" | "forEach" | "contains" | "first" | "reduce"
+                            | "min" | "max" | "allSatisfy",
+                            _,
+                        ) if !(name == "contains" && labels.is_empty()) && unchecked_recv.is_some() => {
+                            let span = recv.span;
+                            let unchecked_recv = unchecked_recv.unwrap();
+                            **recv = Expr::new(
+                                ExprKind::Call {
+                                    callee: Callee::Name("__tsDictPairs".into(), span),
+                                    args: vec![Arg { label: None, value: unchecked_recv }],
+                                    target: CallTarget::Unresolved,
+                                },
+                                span,
+                            );
+                            return self.expr(e, expected);
+                        }
                         _ => {
                             return Err(Diagnostic::error(
                                 nspan,
@@ -6948,9 +6974,22 @@ impl Checker {
     /// For an array method called with a closure that throws, such as
     /// `try xs.map { try f($0) }`: the library function that does the same
     /// and rethrows (see `stdlib.rs`).
+    /// Whether `recv` is an array (checked on a copy, so it must be one
+    /// that is harmless to check twice).
+    fn array_receiver(&mut self, recv: &Expr) -> bool {
+        plain_expr(recv) && self.expr(&mut recv.clone(), None).ok().and_then(Type::array_elem).is_some()
+    }
+
     fn throwing_array_method(&mut self, recv: &Expr, name: &str, args: &[Arg]) -> Option<&'static str> {
         let labels: Vec<Option<&str>> = args.iter().map(|a| a.label.as_deref()).collect();
         let f = match (name, labels.as_slice()) {
+            // (These have no built-in version.)
+            ("min", [Some("by")] | [None]) if args.len() == 1 => {
+                return self.array_receiver(recv).then_some("__tsMinBy");
+            }
+            ("max", [Some("by")] | [None]) if args.len() == 1 => {
+                return self.array_receiver(recv).then_some("__tsMaxBy");
+            }
             ("map", [None]) => "__tsMap",
             ("compactMap", [None]) => "__tsCompactMap",
             ("filter", [None]) => "__tsFilter",

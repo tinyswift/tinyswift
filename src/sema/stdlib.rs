@@ -115,6 +115,28 @@ func __tsFilter<T>(_ xs: [T], _ f: (T) throws -> Bool) rethrows -> [T] {
 func __tsForEach<T>(_ xs: [T], _ f: (T) throws -> Void) rethrows {
     for x in xs { try f(x) }
 }
+func __tsMinBy<T>(_ xs: [T], _ less: (T, T) throws -> Bool) rethrows -> T? {
+    var best: T? = nil
+    for x in xs {
+        if let b = best {
+            if try less(x, b) { best = x }
+        } else {
+            best = x
+        }
+    }
+    return best
+}
+func __tsMaxBy<T>(_ xs: [T], _ less: (T, T) throws -> Bool) rethrows -> T? {
+    var best: T? = nil
+    for x in xs {
+        if let b = best {
+            if try less(b, x) { best = x }
+        } else {
+            best = x
+        }
+    }
+    return best
+}
 func __tsAllSatisfy<T>(_ xs: [T], _ f: (T) throws -> Bool) rethrows -> Bool {
     for x in xs {
         if !(try f(x)) { return false }
@@ -205,6 +227,15 @@ struct Span<Element> {
     subscript(position: Int) -> Element {
         return __items[position]
     }
+}
+
+// A dictionary's elements, for its `Sequence` methods (`d.sorted(by:)`).
+func __tsDictPairs<Key, Value>(_ d: [Key: Value]) -> [(key: Key, value: Value)] {
+    var out: [(key: Key, value: Value)] = []
+    for (k, v) in d {
+        out.append((key: k, value: v))
+    }
+    return out
 }
 
 func __tsSpan<Element>(_ items: [Element]) -> Span<Element> {

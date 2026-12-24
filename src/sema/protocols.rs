@@ -165,6 +165,7 @@ impl Checker {
                         "static stored properties not supported in protocol extensions",
                     ));
                 }
+                self.proto_ext_members.entry(ext.target.clone()).or_default().extend(ext.methods.iter().cloned());
                 proto_members.entry(ext.target.clone()).or_default().extend(ext.methods);
                 continue;
             }
