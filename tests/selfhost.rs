@@ -250,7 +250,9 @@ fn type_sexpr(t: &TypeRef) -> String {
         }
         TypeRefKind::Array(x) => format!("(array {})", type_sexpr(x)),
         TypeRefKind::Dict(k, v) => format!("(dict {} {})", type_sexpr(k), type_sexpr(v)),
-        TypeRefKind::Func(ps, r) => format!("(func{} -> {})", list(ps), type_sexpr(r)),
+        TypeRefKind::Func(ps, r, throws) => {
+            format!("(func{}{} -> {})", if *throws { " throws" } else { "" }, list(ps), type_sexpr(r))
+        }
         TypeRefKind::Generic(n, args) => format!("(generic {n}{})", list(args)),
         TypeRefKind::Opaque(ps) => format!("(some {})", names(ps)),
         TypeRefKind::Existential(ps) => format!("(any {})", names(ps)),

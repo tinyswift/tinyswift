@@ -437,12 +437,17 @@ impl Parser {
                 }
             }
             let end = self.expect(&Tok::RParen, "to end tuple type")?;
+            // `(A, B) throws -> R`
+            let throws = matches!(self.peek(), Tok::Ident(n) if n == "throws") && *self.peek_at(1) == Tok::Arrow;
+            if throws {
+                self.bump();
+            }
             if self.eat(&Tok::Arrow) {
                 // `(A, B) -> R`
                 let ret = self.type_ref()?;
                 let span = start.to(ret.span);
                 let params = elems.into_iter().map(|(_, t)| t).collect();
-                return Ok(TypeRef { kind: TypeRefKind::Func(params, Box::new(ret)), span });
+                return Ok(TypeRef { kind: TypeRefKind::Func(params, Box::new(ret), throws), span });
             }
             match elems.len() {
                 0 => TypeRef { kind: TypeRefKind::Name("Void".into()), span: start.to(end) },
@@ -1681,7 +1686,12 @@ impl Parser {
                 }
                 Ok(Some(None))
             }
-            Tok::Ident(n) if n == "rethrows" => Err(Diagnostic::error(self.span(), "'rethrows' is not supported yet")),
+            // `rethrows`: marked with the error type name `rethrows` (see
+            // `sema::RETHROWS`).
+            Tok::Ident(n) if n == "rethrows" => {
+                let span = self.bump().span;
+                Ok(Some(Some(TypeRef { kind: TypeRefKind::Name("rethrows".into()), span })))
+            }
             _ => Ok(None),
         }
     }
@@ -2631,12 +2641,12 @@ impl Parser {
             capture_list = self.capture_list()?;
         }
         let save = self.pos;
-        let header = if listed && self.eat(&Tok::In) { Some((Vec::new(), None)) } else { self.closure_header() };
-        let (params, ret, implicit_params) = match header {
-            Some((params, ret)) => (params, ret, false),
+        let header = if listed && self.eat(&Tok::In) { Some((Vec::new(), None, false)) } else { self.closure_header() };
+        let (params, ret, throws, implicit_params) = match header {
+            Some((params, ret, throws)) => (params, ret, throws, false),
             None => {
                 self.pos = save;
-                (Vec::new(), None, true)
+                (Vec::new(), None, false, true)
             }
         };
         let saved = (self.loop_depth, self.switch_depth, std::mem::take(&mut self.labels), self.in_defer);
@@ -2648,6 +2658,7 @@ impl Parser {
             params,
             implicit_params,
             ret,
+            throws,
             body,
             symbol: String::new(),
             capture_list,
@@ -2755,7 +2766,7 @@ impl Parser {
 
     /// `(a: Int, b) -> R in` or `a, b in`; `None` if there is no header.
     #[allow(clippy::type_complexity)]
-    fn closure_header(&mut self) -> Option<(Vec<(String, Option<TypeRef>, Span)>, Option<TypeRef>)> {
+    fn closure_header(&mut self) -> Option<(Vec<(String, Option<TypeRef>, Span)>, Option<TypeRef>, bool)> {
         let mut params = Vec::new();
         let name = |p: &mut Self| -> Option<(String, Span)> {
             match p.peek().clone() {
@@ -2785,8 +2796,13 @@ impl Parser {
                 }
             }
         }
+        let throws =
+            matches!(self.peek(), Tok::Ident(n) if n == "throws") && matches!(self.peek_at(1), Tok::Arrow | Tok::In);
+        if throws {
+            self.bump();
+        }
         let ret = if self.eat(&Tok::Arrow) { Some(self.type_ref().ok()?) } else { None };
-        self.eat(&Tok::In).then_some((params, ret))
+        self.eat(&Tok::In).then_some((params, ret, throws))
     }
 
     fn primary_inner(&mut self) -> Result<Expr> {
@@ -3012,6 +3028,7 @@ impl Parser {
                     params: Vec::new(),
                     implicit_params: true,
                     ret: None,
+                    throws: false,
                     body: Block { stmts: vec![Stmt { kind: StmtKind::Expr(body), span }] },
                     symbol: String::new(),
                     capture_list: Vec::new(),

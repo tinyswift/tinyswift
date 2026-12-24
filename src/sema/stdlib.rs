@@ -85,6 +85,53 @@ func __tsCollect<S: Sequence>(_ s: S) -> [S.Element] {
     }
     return r
 }
+// Array methods called with a closure that throws (see
+// `Checker::throwing_array_method`).
+func __tsMap<T, U>(_ xs: [T], _ f: (T) throws -> U) rethrows -> [U] {
+    var out: [U] = []
+    for x in xs { out.append(try f(x)) }
+    return out
+}
+func __tsCompactMap<T, U>(_ xs: [T], _ f: (T) throws -> U?) rethrows -> [U] {
+    var out: [U] = []
+    for x in xs {
+        if let y = try f(x) { out.append(y) }
+    }
+    return out
+}
+func __tsFilter<T>(_ xs: [T], _ f: (T) throws -> Bool) rethrows -> [T] {
+    var out: [T] = []
+    for x in xs {
+        if try f(x) { out.append(x) }
+    }
+    return out
+}
+func __tsForEach<T>(_ xs: [T], _ f: (T) throws -> Void) rethrows {
+    for x in xs { try f(x) }
+}
+func __tsAllSatisfy<T>(_ xs: [T], _ f: (T) throws -> Bool) rethrows -> Bool {
+    for x in xs {
+        if !(try f(x)) { return false }
+    }
+    return true
+}
+func __tsContainsWhere<T>(_ xs: [T], _ f: (T) throws -> Bool) rethrows -> Bool {
+    for x in xs {
+        if try f(x) { return true }
+    }
+    return false
+}
+func __tsFirstWhere<T>(_ xs: [T], _ f: (T) throws -> Bool) rethrows -> T? {
+    for x in xs {
+        if try f(x) { return x }
+    }
+    return nil
+}
+func __tsReduce<T, R>(_ xs: [T], _ initial: R, _ f: (R, T) throws -> R) rethrows -> R {
+    var acc = initial
+    for x in xs { acc = try f(acc, x) }
+    return acc
+}
 // `[weak x]` and `[unowned x]` captures hold the reference in a box.
 final class __WeakBox<T: AnyObject> {
     weak var value: T?

@@ -798,7 +798,7 @@ struct FnBuilder<'a> {
     sink: Option<String>,
     /// For a throwing function: the leaf types of its result (returned as
     /// zeros when an error propagates).
-    throws: Option<Vec<Type>>,
+    pub(super) throws: Option<Vec<Type>>,
     /// The `catch` dispatch blocks of the enclosing `do` statements, with
     /// the scope depth each one continues at.
     handlers: Vec<(BlockId, usize)>,
@@ -1347,7 +1347,7 @@ impl<'a> FnBuilder<'a> {
 
     /// After a call of a throwing function: leaves for the handler if an
     /// error is in flight.
-    fn check_error(&mut self) -> Result<()> {
+    pub(super) fn check_error(&mut self) -> Result<()> {
         let slot = self.int(super::rt::ERROR_SLOT as i128);
         let bx = self.emit(Type::Int, Op::Load(slot, 0));
         let zero = self.int(0);

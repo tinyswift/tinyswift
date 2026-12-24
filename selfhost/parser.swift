@@ -48,6 +48,8 @@ struct Closure {
     let body: [Stmt]
     // The body of `Task { ... }` (set by the type checker).
     var isTask = false
+    // Written `throws`.
+    var throws = false
     // `[x, y = e]`: values copied when the closure is made.
     var captureNames: [String] = []
     var captureValues: [Expr] = []
@@ -349,6 +351,8 @@ indirect enum TypeRef {
     case array(TypeRef)
     case dict(TypeRef, TypeRef)
     case function([TypeRef], TypeRef)
+    // `(A) throws -> R`.
+    case throwingFunction([TypeRef], TypeRef)
     case generic(String, [TypeRef])
     case opaque([String])
     case existential([String])
@@ -491,6 +495,8 @@ struct Parser {
     // Inside conditions and `switch`/`for` heads, `{` starts the body,
     // not a trailing closure.
     var noTrailing = false
+    // Whether the last closure header said `throws`.
+    var closureThrows = false
     var pendingExtern = false
     var sawDiscard = false
     // The type whose body is being parsed, and whether it is generic.
@@ -1120,6 +1126,11 @@ struct Parser {
                 }
             }
             try expect(")")
+            if isIdent("throws") && isPunctAt(1, "->") {
+                _ = bump()
+                _ = bump()
+                return .throwingFunction(elems, try typeRef())
+            }
             if eat("->") {
                 return .function(elems, try typeRef())
             }
@@ -1846,7 +1857,10 @@ struct Parser {
                         try expect(")")
                     }
                 } else if isIdent("rethrows") {
-                    throw ParseError(message: "'rethrows' is not supported yet")
+                    // Marked with the error type name `rethrows`, as the compiler does.
+                    _ = bump()
+                    throwing = true
+                    throwsType = .name("rethrows")
                 }
                 var f = FuncDecl(
                     name: "init", generics: [], params: params, isAsync: false, throwing: throwing,
@@ -1960,7 +1974,10 @@ struct Parser {
                 try expect(")")
             }
         } else if isIdent("rethrows") {
-            throw ParseError(message: "'rethrows' is not supported yet")
+            // Marked with the error type name `rethrows`, as the compiler does.
+            _ = bump()
+            throwing = true
+            throwsType = .name("rethrows")
         }
         var ret: TypeRef? = nil
         if eat("->") {
@@ -2156,10 +2173,12 @@ struct Parser {
         var params: [Param] = []
         var ret: TypeRef? = nil
         var implicitParams = false
+        var throwing = false
         if listed && eat("in") {
         } else if let header = closureHeader() {
             params = header.0
             ret = header.1
+            throwing = closureThrows
         } else {
             pos = save
             implicitParams = true
@@ -2169,6 +2188,7 @@ struct Parser {
         defer { noTrailing = saved }
         let body = try blockRest()
         var c = Closure(params: params, implicitParams: implicitParams, ret: ret, body: body)
+        c.throws = throwing
         c.captureNames = names
         c.captureValues = values
         return .closure(c)
@@ -2247,6 +2267,10 @@ struct Parser {
                     break
                 }
             }
+        }
+        closureThrows = isIdent("throws") && (isPunctAt(1, "->") || isPunctAt(1, "in"))
+        if closureThrows {
+            _ = bump()
         }
         var ret: TypeRef? = nil
         if eat("->") {
@@ -3230,6 +3254,12 @@ func typeSexpr(_ t: TypeRef) -> String {
         return "(dict \(typeSexpr(k)) \(typeSexpr(v)))"
     case .function(let params, let ret):
         var out = "(func"
+        for p in params {
+            out += " " + typeSexpr(p)
+        }
+        return out + " -> \(typeSexpr(ret)))"
+    case .throwingFunction(let params, let ret):
+        var out = "(func throws"
         for p in params {
             out += " " + typeSexpr(p)
         }

@@ -101,7 +101,7 @@ func mentionsSelf(_ t: TypeRef) -> Bool {
             return true
         }
         return false
-    case .function(let ps, let r):
+    case .function(let ps, let r), .throwingFunction(let ps, let r):
         for x in ps where mentionsSelf(x) {
             return true
         }
@@ -125,7 +125,7 @@ func mentionsName(_ t: TypeRef, _ n: String) -> Bool {
             return true
         }
         return false
-    case .function(let ps, let r):
+    case .function(let ps, let r), .throwingFunction(let ps, let r):
         for x in ps where mentionsName(x, n) {
             return true
         }
@@ -1521,6 +1521,8 @@ struct Checker {
                 pts.append(try resolveValue(p))
             }
             return .function(pts, try resolve(r))
+        case .throwingFunction:
+            throw Unsupported(what: "throwing closures")
         case .opaque:
             throw CheckError(message: "'some' types are only supported for function parameters and results")
         }
@@ -2523,6 +2525,9 @@ struct Checker {
         var throwsType: Ty? = nil
         if f.throwing {
             throwsType = anyError
+            if let tr = f.throwsType, case .name("rethrows") = tr {
+                throw Unsupported(what: "rethrows")
+            }
             if let tr = f.throwsType {
                 if case .name("Never") = tr {
                     throwsType = nil
@@ -6304,6 +6309,8 @@ struct Checker {
                 // The catch clauses rethrow what they do not handle.
                 t = anyError
                 viaCatch = true
+            case "closure":
+                throw Unsupported(what: "throwing closures")
             default:
                 guard let ft = c.ty else {
                     if viaCatch {
@@ -6757,7 +6764,8 @@ struct Checker {
         let saved = (ret, inInit, throwCtx, tryDepth, optDepth)
         let savedNil = nilReturns
         nilReturns = false
-        throwCtx = [ThrowCtx(kind: "func")]
+        // A closure body that throws is not ported yet.
+        throwCtx = [ThrowCtx(kind: "closure")]
         tryDepth = 0
         optDepth = 0
         inInit = false

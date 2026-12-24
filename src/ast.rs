@@ -21,8 +21,9 @@ pub enum Composite {
     Tuple(Vec<(Option<String>, Type)>),
     Array(Type),
     Dict(Type, Type),
-    /// A function type: parameter types and result type.
-    Func(Vec<Type>, Type),
+    /// A function type: parameter types, result type, and whether it
+    /// `throws`.
+    Func(Vec<Type>, Type, bool),
     /// `any P & Q`: the protocols, sorted.
     Existential(Vec<String>),
     /// `UnsafeMutablePointer<T>` (mutable) or `UnsafePointer<T>`.
@@ -118,7 +119,22 @@ impl Type {
     }
 
     pub fn func(params: Vec<Type>, ret: Type) -> Type {
-        Type::Func(intern(Composite::Func(params, ret)))
+        Type::Func(intern(Composite::Func(params, ret, false)))
+    }
+
+    /// A function type that may be `throws`.
+    pub fn func_maybe_throwing(params: Vec<Type>, ret: Type, throws: bool) -> Type {
+        Type::Func(intern(Composite::Func(params, ret, throws)))
+    }
+
+    /// Whether this is a `throws` function type.
+    pub fn func_throws(self) -> bool {
+        match self {
+            Type::Func(id) => {
+                COMPOSITES.with(|all| matches!(&all.borrow()[id.0 as usize], Composite::Func(_, _, true)))
+            }
+            _ => false,
+        }
     }
 
     /// For a function type, returns its parameter and result types.
@@ -145,7 +161,7 @@ impl Type {
     pub fn func_parts(self) -> Option<(Vec<Type>, Type)> {
         match self {
             Type::Func(id) => COMPOSITES.with(|all| match &all.borrow()[id.0 as usize] {
-                Composite::Func(p, r) => Some((p.clone(), *r)),
+                Composite::Func(p, r, _) => Some((p.clone(), *r)),
                 _ => unreachable!(),
             }),
             _ => None,
@@ -321,7 +337,8 @@ impl fmt::Display for Type {
                 let (ps, r) = self.func_parts().unwrap();
                 let ps: Vec<String> = ps.iter().map(|p| p.to_string()).collect();
                 let r = if r == Type::Void { "()".to_string() } else { r.to_string() };
-                return write!(f, "({}) -> {r}", ps.join(", "));
+                let throws = if self.func_throws() { " throws" } else { "" };
+                return write!(f, "({}){throws} -> {r}", ps.join(", "));
             }
             Type::Dict(_) => {
                 let (k, v) = self.dict_types().unwrap();
@@ -362,7 +379,8 @@ pub enum TypeRefKind {
     Array(Box<TypeRef>),
     Dict(Box<TypeRef>, Box<TypeRef>),
     /// `(A, B) -> R`
-    Func(Vec<TypeRef>, Box<TypeRef>),
+    /// `(A, B) -> R`, or `(A, B) throws -> R` (`true`).
+    Func(Vec<TypeRef>, Box<TypeRef>, bool),
     /// `Stack<Int>`: a generic type with its arguments.
     Generic(String, Vec<TypeRef>),
     /// `some P & Q`: an opaque result type (in parameter position the
@@ -593,6 +611,8 @@ pub struct Closure {
     /// No `in` header: parameters are `$0`, `$1`, ...
     pub implicit_params: bool,
     pub ret: Option<TypeRef>,
+    /// Written `throws`, or (after type checking) a body that throws.
+    pub throws: bool,
     pub body: Block,
     /// Filled in by the type checker.
     pub symbol: String,

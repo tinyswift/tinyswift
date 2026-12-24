@@ -42,6 +42,8 @@ pub struct FuncSig {
     pub inouts: Vec<bool>,
     /// Which parameters are `@escaping` closures.
     pub escaping: Vec<bool>,
+    /// `rethrows`: a call throws only when a function argument throws.
+    pub rethrows: bool,
     /// Which parameters the callee owns (`consuming` parameters of
     /// noncopyable type): the caller hands over its reference.
     pub owned: Vec<bool>,
@@ -1271,12 +1273,12 @@ impl Checker {
             TypeRefKind::Name(n) => n,
             TypeRefKind::Optional(inner) => return Ok(Type::optional(self.resolve_value_type(inner)?)),
             TypeRefKind::Array(elem) => return Ok(Type::array(self.resolve_value_type(elem)?)),
-            TypeRefKind::Func(params, ret) => {
+            TypeRefKind::Func(params, ret, throws) => {
                 let mut ps = Vec::new();
                 for p in params {
                     ps.push(self.resolve_value_type(p)?);
                 }
-                return Ok(Type::func(ps, self.resolve_type(ret)?));
+                return Ok(Type::func_maybe_throwing(ps, self.resolve_type(ret)?, *throws));
             }
             TypeRefKind::Dict(k, v) => {
                 let kt = self.resolve_value_type(k)?;
@@ -1739,9 +1741,19 @@ impl Checker {
         if f.mutating && nc_owner && f.kind != FuncKind::Init {
             self.nc_mutating.insert(symbol.clone());
         }
+        let rethrows = matches!(&f.throws, Some(Some(t)) if matches!(&t.kind, TypeRefKind::Name(n) if n == "rethrows"));
         let throws = match &f.throws {
             None => None,
             Some(None) => Some(self.error_type(f.name_span)?),
+            Some(Some(_)) if rethrows => {
+                if !sig_params_throw(f) {
+                    return Err(Diagnostic::error(
+                        f.name_span,
+                        "'rethrows' function must take a throwing function argument",
+                    ));
+                }
+                Some(self.error_type(f.name_span)?)
+            }
             Some(Some(t)) if matches!(&t.kind, TypeRefKind::Name(n) if n == "Never") => None,
             Some(Some(t)) => {
                 let et = self.resolve_value_type(t)?;
@@ -1798,6 +1810,7 @@ impl Checker {
             defaults,
             inouts,
             escaping: f.params.iter().map(|p| p.escaping).collect(),
+            rethrows,
             owned,
             consuming_self,
         })
@@ -3425,6 +3438,22 @@ impl Checker {
         if self.erasable(have, want) {
             return self.erase(e, want);
         }
+        // A function that does not throw can be used where one may.
+        if let (Some(hp), Some(wp)) = (have.func_parts(), want.func_parts())
+            && hp == wp
+        {
+            if have.func_throws() {
+                return Err(Diagnostic::error(
+                    e.span,
+                    format!(
+                        "invalid conversion from throwing function of type '{have}' to non-throwing function type '{want}'"
+                    ),
+                ));
+            }
+            // Both are represented alike; `e` keeps its type, which tells a
+            // `rethrows` call whether it throws.
+            return Ok(());
+        }
         if let Some(inner) = want.optional_inner() {
             if have == Type::Nil {
                 e.ty = want;
@@ -3709,7 +3738,7 @@ impl Checker {
                                 format!("functions with 'inout' parameters cannot be used as values yet ('{n}')"),
                             ));
                         }
-                        let t = Type::func(sig.params.clone(), sig.ret);
+                        let t = Type::func_maybe_throwing(sig.params.clone(), sig.ret, sig.throws.is_some());
                         e.kind = ExprKind::FuncRef(sig.symbol.clone());
                         e.ty = t;
                         return Ok(t);
@@ -4904,6 +4933,21 @@ impl Checker {
                     }
                     return self.call(e, expected);
                 }
+                if let Some(f) = self.throwing_array_method(recv, name, args) {
+                    let span = e.span;
+                    let recv = std::mem::replace(&mut **recv, Expr::new(ExprKind::Nil, span));
+                    let mut all = vec![Arg { label: None, value: recv }];
+                    all.extend(std::mem::take(args).into_iter().map(|a| Arg { label: None, value: a.value }));
+                    *e = Expr::new(
+                        ExprKind::Call {
+                            callee: Callee::Name(f.into(), span),
+                            args: all,
+                            target: CallTarget::Unresolved,
+                        },
+                        span,
+                    );
+                    return self.call(e, expected);
+                }
                 let rt = self.expr(recv, None)?;
                 if matches!(rt, Type::Existential(_)) {
                     let (name, nspan) = (name.clone(), *name_span);
@@ -4919,6 +4963,7 @@ impl Checker {
                         defaults: vec![None; r.params.len()],
                         inouts: vec![false; r.params.len()],
                         escaping: vec![true; r.params.len()],
+                        rethrows: false,
                         owned: vec![false; r.params.len()],
                         consuming_self: false,
                         throws: None,
@@ -6257,7 +6302,12 @@ impl Checker {
         self.scopes.push(HashMap::new());
         let saved = (self.ret_ty, self.in_init, self.opt_depth);
         let saved_nil = self.nil_returns;
-        let saved_throws = (std::mem::replace(&mut self.throw_ctx, vec![ThrowCtx::Func(None)]), self.try_depth);
+        // A closure throws if it says so or its body has a `try` or
+        // `throw` that no `do`/`catch` handles.
+        let throwing = c.throws || throwing::closure_throws(&c.body);
+        c.throws = throwing;
+        let thrown = if throwing { Some(self.error_type(span)?) } else { None };
+        let saved_throws = (std::mem::replace(&mut self.throw_ctx, vec![ThrowCtx::Func(thrown)]), self.try_depth);
         self.try_depth = 0;
         let saved_await = std::mem::replace(&mut self.await_depth, 0);
         self.async_ctx.push(self.task_closures.contains(&(e.span.start, e.span.end)));
@@ -6341,7 +6391,7 @@ impl Checker {
         c.captures = ctx.captures;
         c.param_types = ptys.clone();
         c.ret_type = ret.unwrap();
-        let t = Type::func(ptys, c.ret_type);
+        let t = Type::func_maybe_throwing(ptys, c.ret_type, throwing);
         e.ty = t;
         Ok(t)
     }
@@ -6414,6 +6464,7 @@ impl Checker {
             params,
             implicit_params: false,
             ret: None,
+            throws: false,
             body,
             symbol: String::new(),
             capture_list: Vec::new(),
@@ -6495,6 +6546,34 @@ impl Checker {
 
     /// Whether `e` is a value of a user `Sequence` type (without a method
     /// named `method`), found by checking a copy of it when that is harmless.
+    /// For an array method called with a closure that throws, such as
+    /// `try xs.map { try f($0) }`: the library function that does the same
+    /// and rethrows (see `stdlib.rs`).
+    fn throwing_array_method(&mut self, recv: &Expr, name: &str, args: &[Arg]) -> Option<&'static str> {
+        let labels: Vec<Option<&str>> = args.iter().map(|a| a.label.as_deref()).collect();
+        let f = match (name, labels.as_slice()) {
+            ("map", [None]) => "__tsMap",
+            ("compactMap", [None]) => "__tsCompactMap",
+            ("filter", [None]) => "__tsFilter",
+            ("forEach", [None]) => "__tsForEach",
+            ("allSatisfy", [None]) => "__tsAllSatisfy",
+            ("contains", [Some("where")] | [None]) => "__tsContainsWhere",
+            ("first", [Some("where")] | [None]) => "__tsFirstWhere",
+            ("reduce", [None, None]) => "__tsReduce",
+            _ => return None,
+        };
+        let ExprKind::Closure(c) = &args.last()?.value.kind else { return None };
+        if !c.throws && !throwing::closure_throws(&c.body) {
+            return None;
+        }
+        // The receiver must be an array; one that cannot be checked twice
+        // is assumed to be.
+        if plain_expr(recv) && self.expr(&mut recv.clone(), None).ok().and_then(Type::array_elem).is_none() {
+            return None;
+        }
+        Some(f)
+    }
+
     fn is_sequence(&mut self, e: &Expr, method: Option<&String>) -> bool {
         if !plain_expr(e) {
             return false;
@@ -7010,7 +7089,7 @@ fn unify(
             }
             _ => Ok(()),
         },
-        TypeRefKind::Func(ps, r) => match t.func_parts() {
+        TypeRefKind::Func(ps, r, _) => match t.func_parts() {
             Some((tps, tr)) if tps.len() == ps.len() => {
                 ps.iter().zip(tps).try_for_each(|(p, t)| unify(p, t, names, bound, span, inst))?;
                 unify(r, tr, names, bound, span, inst)
@@ -7237,6 +7316,17 @@ fn contains_bind(e: &Expr) -> bool {
         ExprKind::Subscript(base, _) => contains_bind(base),
         _ => false,
     }
+}
+
+/// Whether a parameter of `f` has a throwing function type.
+fn sig_params_throw(f: &FuncDecl) -> bool {
+    f.params.iter().any(|p| {
+        let t = match &p.ty.kind {
+            TypeRefKind::Optional(inner) => inner,
+            _ => &p.ty,
+        };
+        matches!(t.kind, TypeRefKind::Func(_, _, true))
+    })
 }
 
 fn pattern_binds(p: &Pattern) -> bool {
