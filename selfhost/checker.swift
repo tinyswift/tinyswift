@@ -852,6 +852,11 @@ struct Checker {
     var genericEnums: [String: EnumDecl] = [:]
     var instanceWork: [InstanceWork] = []
     var genericsOK = false
+    // Local function signatures, by unique name, and the scopes a local
+    // function's body cannot see.
+    var localSigs: [String: Sig] = [:]
+    var hidden: [[[String: VarInfo]]] = []
+    var keepScopes = false
     // Numbers hidden temporaries.
     var counter = 0
     var structs: [String: StructInfo] = [:]
@@ -2652,7 +2657,12 @@ struct Checker {
             }
         }
         let saved = scopes
-        scopes = [scopes[0], [:]]
+        if keepScopes {
+            keepScopes = false
+            scopes.append([:])
+        } else {
+            scopes = [scopes[0], [:]]
+        }
         for k in 0..<f.params.count {
             try declare(f.params[k].name, sig.params[k], f.params[k].isInout)
             if f.params[k].isInout {
@@ -2957,9 +2967,72 @@ struct Checker {
             try thrownOK(t, false)
         case .doCatch(let body, let catches):
             try doCatch(body, catches)
+        case .localFunc(let f):
+            try localFunc(f)
         default:
             throw Unsupported(what: "this statement")
         }
+    }
+
+    // A nested function: it sees globals and other local functions, but
+    // not the enclosing function's variables.
+    mutating func localFunc(_ f: FuncDecl) throws {
+        if !f.generics.isEmpty {
+            throw CheckError(message: "generic local functions are not supported yet")
+        }
+        if let r = f.ret, case .opaque = r {
+            throw CheckError(message: "opaque result types on local functions are not supported yet")
+        }
+        let sig = try signature(f, nil)
+        let key = "func \(sig.name)(\(labelsText(sig.labels)))"
+        if scopes[scopes.count - 1][key] != nil {
+            throw CheckError(message: "invalid redeclaration of '\(sig.name)(\(labelsText(sig.labels)))'")
+        }
+        counter += 1
+        let unique = "\(sig.name)_\(counter)"
+        localSigs[unique] = sig
+        scopes[scopes.count - 1][key] = VarInfo(ty: .void, mutable: false, label: unique)
+        var visible: [String: VarInfo] = [:]
+        for k in 1..<scopes.count {
+            for (n, v) in scopes[k] where n.hasPrefix("func ") {
+                visible[n] = v
+            }
+        }
+        let outer = Array(scopes[1...])
+        let saved = (selfType, staticCtx, inInit, ret, selfMutating)
+        let savedInit = (assigned, assignedSelf)
+        let savedBases = closureBases
+        scopes = [scopes[0], visible]
+        hidden.append(outer)
+        closureBases = []
+        keepScopes = true
+        var failure: Error? = nil
+        do {
+            try funcBody(f, sig, nil)
+        } catch {
+            failure = error
+        }
+        keepScopes = false
+        closureBases = savedBases
+        (selfType, staticCtx, inInit, ret, selfMutating) = saved
+        (assigned, assignedSelf) = savedInit
+        scopes = [scopes[0]] + hidden.removeLast()
+        if let e = failure {
+            throw e
+        }
+    }
+
+    // The local function `name` with `labels`, innermost first.
+    func localFuncSig(_ name: String, _ labels: [String]) -> Sig? {
+        let key = "func \(name)(\(labelsText(labels)))"
+        var i = scopes.count - 1
+        while i >= 1 {
+            if let v = scopes[i][key], let u = v.label {
+                return localSigs[u]
+            }
+            i -= 1
+        }
+        return nil
     }
 
     // ---- switch and patterns ---------------------------------------------
@@ -3655,6 +3728,11 @@ struct Checker {
             }
             for g in genericFuncs where g.name == n {
                 throw Unsupported(what: "functions as values")
+            }
+            for h in hidden {
+                for sc in h where sc[n] != nil {
+                    throw CheckError(message: "nested functions cannot capture local variable '\(n)' yet")
+                }
             }
             // Type names and the library's hidden helpers are not ported.
             if n.first?.isUppercase == true || n.hasPrefix("__") {
@@ -4734,6 +4812,11 @@ struct Checker {
             }
         case .none:
             break
+        }
+        // A local function shadows everything else.
+        if let sig = localFuncSig(name, labels) {
+            try checkArgs(args, sig)
+            return sig.ret
         }
         // An unqualified static method inside a static context.
         if let s = staticCtx {
