@@ -137,8 +137,8 @@ On anything else it gives up and reports what it lacks ("skip: ..."), and
 file.
 
 `tests/selfhost.rs` (`ported_checker_agrees`) requires the compiler's
-verdict on every corpus file the port covers. That is 306 files today,
-207 of them error tests. Most of the rest use pointers, nested types,
+verdict on every corpus file the port covers. That is 308 files today,
+208 of them error tests. Most of the rest use pointers,
 C functions, JSON or clocks, which come next.
 
 **Bootstrap.** `checkdump --module lexer.swift parser.swift checker.swift

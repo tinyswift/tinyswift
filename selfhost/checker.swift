@@ -1162,6 +1162,78 @@ struct Checker {
     var synthesizedEq: [String] = []
     // What `Self` means in a signature being resolved.
     var resolveSelf: String? = nil
+    // Whether the program declares nested types.
+    var hasNested = false
+
+    // The full name of the nested type `n` refers to here: `n` declared
+    // in the type whose code is being checked (`Outer.n`), or in a type
+    // enclosing it.
+    func nestedTypeName(_ n: String) -> String? {
+        if !hasNested {
+            return nil
+        }
+        guard var scope = resolveSelf ?? selfType ?? staticCtx else {
+            return nil
+        }
+        while true {
+            let full = scope + "." + n
+            if structs[full] != nil || genericStructs[full] != nil || genericEnums[full] != nil {
+                return full
+            }
+            guard let parts = splitLastDot(scope) else {
+                return nil
+            }
+            scope = parts[0]
+        }
+    }
+
+    // `T.Inner` for a type `T` (no variable shadowing it) with a nested
+    // type `Inner`: the nested type's full name.
+    func nestedMember(_ base: Expr, _ m: String) -> String? {
+        guard case .name(let b) = base, !isVariable(b), structs[b] != nil else {
+            return nil
+        }
+        let full = b + "." + m
+        if structs[full] != nil || genericStructs[full] != nil || genericEnums[full] != nil {
+            return full
+        }
+        return nil
+    }
+
+    // Spells out nested type names in `e`: `Inner` (inside `Outer`) and
+    // `Outer.Inner` both become the name `Outer.Inner`.
+    func qualifyNested(_ e: Expr) -> Expr {
+        switch e {
+        case .name(let n):
+            if !isVariable(n), let full = nestedTypeName(n) {
+                return .name(full)
+            }
+        case .member(let base, let m):
+            let b = qualifyNested(base)
+            if let full = nestedMember(b, m) {
+                return .name(full)
+            }
+            return .member(b, m)
+        case .call(let callee, let args):
+            switch callee {
+            case .name(let n):
+                if !isVariable(n), let full = nestedTypeName(n) {
+                    return .call(.name(full), args)
+                }
+            case .method(let recv, let m):
+                let r = qualifyNested(recv)
+                if let full = nestedMember(r, m) {
+                    return .call(.name(full), args)
+                }
+                return .call(.method(r, m), args)
+            default:
+                break
+            }
+        default:
+            break
+        }
+        return e
+    }
 
     // ---- types -----------------------------------------------------------
 
@@ -1173,6 +1245,13 @@ struct Checker {
             }
             if let t = aliases[n] {
                 return t
+            }
+            if let full = nestedTypeName(n) {
+                // The full name of a nested type.
+                if structs[full] == nil {
+                    throw CheckError(message: "reference to generic type '\(full)' requires arguments in <...>")
+                }
+                return .named(full)
             }
             switch n {
             case "Int":
@@ -1240,7 +1319,16 @@ struct Checker {
                         return t
                     }
                 }
-                throw Unsupported(what: "type \(n)")
+                let library = [
+                    "UnsafeMutablePointer", "UnsafePointer", "UnsafeMutableRawPointer", "UnsafeRawPointer",
+                    "OpaquePointer", "Duration", "ContinuousClock", "ContinuousClock.Instant", "Date", "Data",
+                    "FileManager", "JSONEncoder", "JSONDecoder", "VolatileMappedRegister", "CommandLine", "Never",
+                    "Task", "Unicode",
+                ]
+                if library.contains(n) || n.hasPrefix("Unsafe") || n.hasPrefix("C") && n.count <= 7 {
+                    throw Unsupported(what: "type \(n)")
+                }
+                throw CheckError(message: "cannot find type '\(n)' in scope")
             }
         case .optional(let inner):
             return .optional(try resolve(inner))
@@ -2006,6 +2094,9 @@ struct Checker {
         if member == "Element", case .array(let e) = base {
             return e
         }
+        if case .named(let n) = base, structs[n + "." + member] != nil {
+            return .named(n + "." + member)
+        }
         if case .named(let n) = base {
             let bound = try assocBinding(n, member)
             if let t = bound {
@@ -2409,13 +2500,22 @@ struct Checker {
             "Int", "Double", "Bool", "String", "Character", "Void", "Array", "Optional", "Dictionary",
             "Duration", "ContinuousClock", "Unicode", "Date", "Error",
         ]
+        for item in file.items {
+            switch item {
+            case .typeDecl(let d):
+                hasNested = hasNested || d.name.contains(".")
+            case .enumDecl(let d):
+                hasNested = hasNested || d.name.contains(".")
+            default:
+                break
+            }
+        }
         // Pass 1a: type names.
         for item in file.items {
             switch item {
             case .typeDecl(let d):
                 if (d.kind != "struct" && d.kind != "class" && d.kind != "actor") || !d.generics.isEmpty
-                    || !d.body.cases.isEmpty || d.name.contains(".")
-                    || reserved.contains(d.name)
+                    || !d.body.cases.isEmpty || reserved.contains(d.name)
                 {
                     throw Unsupported(what: "this type")
                 }
@@ -2431,7 +2531,7 @@ struct Checker {
                 typeMembers[d.name] = TypeMembers(methods: d.body.methods, fields: d.body.fields, params: [:])
             case .enumDecl(let d):
                 if !d.generics.isEmpty
-                    || !d.body.fields.isEmpty || d.name.contains(".") || reserved.contains(d.name)
+                    || !d.body.fields.isEmpty || reserved.contains(d.name)
                 {
                     throw Unsupported(what: "this type")
                 }
@@ -2938,6 +3038,9 @@ struct Checker {
     // Records the stored properties of struct or class `name`.
     mutating func declareFields(_ name: String, _ fields: [Field]) throws {
         var info = structs[name]!
+        let savedSelf = resolveSelf
+        resolveSelf = name
+        defer { resolveSelf = savedSelf }
         for f in fields {
             if fieldNamed(info, f.name) != nil {
                 throw CheckError(message: "invalid redeclaration of '\(f.name)'")
@@ -2970,6 +3073,9 @@ struct Checker {
     // Records the cases (and raw type) of enum `name`.
     mutating func declareCases(_ name: String, _ d: EnumDecl) throws {
         var info = structs[name]!
+        let savedSelf = resolveSelf
+        resolveSelf = name
+        defer { resolveSelf = savedSelf }
         if let r = d.rawType {
             let rt = try resolve(r)
             switch rt {
@@ -4807,7 +4913,8 @@ struct Checker {
 
     // ---- expressions -----------------------------------------------------
 
-    mutating func expr(_ e: Expr, _ expected: Ty?) throws -> Ty {
+    mutating func expr(_ e0: Expr, _ expected: Ty?) throws -> Ty {
+        let e = hasNested ? qualifyNested(e0) : e0
         let allowSlice = sliceOK
         sliceOK = false
         // A literal's context looks through optionals.
