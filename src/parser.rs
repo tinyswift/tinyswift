@@ -2143,12 +2143,9 @@ impl Parser {
                 let label = label.map(|l| l.0);
                 if is_break { StmtKind::Break(label) } else { StmtKind::Continue(label) }
             }
-            Tok::LBrace => {
-                return Err(Diagnostic::error(
-                    self.span(),
-                    "closure expression is unused; use 'do { ... }' for a nested scope",
-                ));
-            }
+            // A closure; the type checker rejects it unless it is a
+            // single-expression body's value: `{ x in { x + 1 } }`.
+            Tok::LBrace => StmtKind::Expr(self.expr()?),
             Tok::Ident(ref n) if n == "defer" && *self.peek_at(1) == Tok::LBrace => {
                 self.bump();
                 let saved = (self.loop_depth, self.switch_depth, std::mem::take(&mut self.labels), self.in_defer);

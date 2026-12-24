@@ -4202,6 +4202,9 @@ struct Checker {
         case .assign(let target, let op, let value):
             try assign(target, op, value)
         case .expr(let e):
+            if case .closure = e {
+                throw CheckError(message: "closure expression is unused; use 'do { ... }' for a nested scope")
+            }
             var inner = e
             var unwrapping = true
             while unwrapping {
@@ -7515,6 +7518,19 @@ struct Checker {
             return .string
         }
         if same(rt, .string) {
+            // A string's sequence methods are its characters' (`s.map`,
+            // `s.enumerated()`, ...); `filter` gives a string back.
+            var substringTest = false
+            if name == "contains" && !args.isEmpty && args[0].label.isEmpty {
+                substringTest = true
+                if case .closure = args[0].value {
+                    substringTest = false
+                }
+            }
+            if sequenceMethods.contains(name) && name != "reversed" && name != "joined" && !substringTest {
+                let t = try methodCall(.call(.name("Array"), [Arg(label: "", value: recv)]), name, args, labels, expected)
+                return name == "filter" ? .string : t
+            }
             var want: [String] = []
             var r = Ty.string
             var arg = Ty.string

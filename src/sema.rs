@@ -2809,6 +2809,12 @@ impl Checker {
                 self.expr(value, Some(tt))?;
                 self.convert(value, tt)?;
             }
+            StmtKind::Expr(e) if matches!(e.kind, ExprKind::Closure(_)) => {
+                return Err(Diagnostic::error(
+                    Span::new(e.span.start, e.span.start + 1),
+                    "closure expression is unused; use 'do { ... }' for a nested scope",
+                ));
+            }
             StmtKind::Expr(e) => {
                 // `(print(x))` is `print(x)`: builtins like print are statements.
                 while let ExprKind::Paren(inner) = &mut e.kind {
@@ -4732,6 +4738,41 @@ impl Checker {
                 // ...) are an array's, on its elements.
                 if SEQUENCE_METHODS.contains(&name.as_str()) && self.is_sequence(recv, Some(name)) {
                     collect_sequence(recv);
+                }
+                // A string's sequence methods are its characters' (`s.map`,
+                // `s.enumerated()`, ...); `filter` gives a string back.
+                let substring_test = name == "contains"
+                    && args.first().is_some_and(|a| a.label.is_none() && !matches!(a.value.kind, ExprKind::Closure(_)));
+                if SEQUENCE_METHODS.contains(&name.as_str())
+                    && !matches!(name.as_str(), "reversed" | "joined")
+                    && !substring_test
+                    && plain_expr(recv)
+                    && self.expr(&mut (**recv).clone(), None).ok() == Some(Type::String)
+                {
+                    let span = recv.span;
+                    let s = std::mem::replace(&mut **recv, Expr::new(ExprKind::Nil, span));
+                    let arg = Arg { label: None, value: s };
+                    **recv = Expr::new(
+                        ExprKind::Call {
+                            callee: Callee::Name("Array".into(), span),
+                            args: vec![arg],
+                            target: CallTarget::Unresolved,
+                        },
+                        span,
+                    );
+                    if name == "filter" {
+                        let call = std::mem::replace(e, Expr::new(ExprKind::Nil, span));
+                        let arg = Arg { label: None, value: call };
+                        *e = Expr::new(
+                            ExprKind::Call {
+                                callee: Callee::Name("String".into(), span),
+                                args: vec![arg],
+                                target: CallTarget::Unresolved,
+                            },
+                            span,
+                        );
+                    }
+                    return self.call(e, expected);
                 }
                 let rt = self.expr(recv, None)?;
                 if matches!(rt, Type::Existential(_)) {
