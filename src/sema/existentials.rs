@@ -140,6 +140,31 @@ impl Checker {
                 });
             }
         }
+        // Members a protocol extension adds are called through the same
+        // table: every conforming type has a copy (or its own version).
+        for p in self.protocol_closure(t.existential_protos().unwrap()) {
+            for f in self.proto_ext_members.get(&p).cloned().unwrap_or_default() {
+                let usable = matches!(f.kind, FuncKind::Normal | FuncKind::Getter)
+                    && f.generics.is_empty()
+                    && !f.mutating
+                    && !f.is_async
+                    && !f.params.iter().any(|p| mentions_self(&p.ty) || p.inout || p.variadic)
+                    && !f.ret.as_ref().is_some_and(mentions_self);
+                if !usable {
+                    continue;
+                }
+                let sig = self.signature(&f, None)?;
+                reqs.push(Req {
+                    name: f.name.clone(),
+                    kind: f.kind,
+                    labels: if f.kind == FuncKind::Getter { vec![] } else { sig.labels },
+                    params: if f.kind == FuncKind::Getter { vec![] } else { sig.params },
+                    ret: sig.ret,
+                    mutating: false,
+                    throws: sig.throws,
+                });
+            }
+        }
         let mut seen = HashSet::new();
         reqs.retain(|r| seen.insert((r.kind == FuncKind::Getter, r.name.clone(), r.labels.clone())));
         Ok(reqs)

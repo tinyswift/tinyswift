@@ -257,6 +257,11 @@ Status: ✅ done · 🚧 in progress · ⏳ planned
 * ✅ Variadic parameters (`func sum(_ xs: Int...)`, an array in the body)
   and the standard `Result<Success, Failure>` (`get()`, `map`, `mapError`,
   `flatMap`); `throw .case` in a `throws(E)` function.
+* ✅ A dictionary's `Sequence` methods over `(key:, value:)` pairs
+  (`sorted(by:)`, `map`, `reduce`, `min(by:)`, ...), `min(by:)`/`max(by:)`
+  on arrays, and protocol-extension members on `any P` values (called
+  through the witness table, so a conforming type's own version wins where
+  Swift would call the extension's).
 * ✅ `Sequence`/`IteratorProtocol`: `for x in seq` over user types through
   `makeIterator()` and `next()` (or a type that is its own iterator).
 * ✅ Tuple assignment (`(a, b) = (b, a + b)`).
