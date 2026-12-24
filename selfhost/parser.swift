@@ -50,6 +50,8 @@ struct Closure {
     var isTask = false
     // Written `throws`.
     var throws = false
+    // Written after the call's parentheses: `f(x) { ... }`.
+    var trailing = false
     // `[x, y = e]`: values copied when the closure is made.
     var captureNames: [String] = []
     var captureValues: [Expr] = []
@@ -840,8 +842,12 @@ struct Parser {
                     _ = bump()
                     let saved = noTrailing
                     noTrailing = false
-                    let closure = try closureExpr()
+                    var closure = try closureExpr()
                     noTrailing = saved
+                    if case .closure(var c) = closure {
+                        c.trailing = true
+                        closure = .closure(c)
+                    }
                     args.append(Arg(label: "", value: closure))
                     e = .call(c, args)
                     continue

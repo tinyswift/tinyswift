@@ -5406,6 +5406,9 @@ impl Checker {
                     mapping.push(None);
                     continue;
                 }
+                if next + 1 == args.len() && is_trailing_closure(&args[next]) && f.ty.func_parts().is_some() {
+                    args[next].label = Some(f.name.clone());
+                }
                 if next < args.len() && args[next].label.as_deref() == Some(f.name.as_str()) {
                     self.expr(&mut args[next].value, Some(f.ty))?;
                     self.convert(&mut args[next].value, f.ty)?;
@@ -6494,6 +6497,7 @@ impl Checker {
             implicit_params: false,
             ret: None,
             throws: false,
+            trailing: false,
             body,
             symbol: String::new(),
             capture_list: Vec::new(),
@@ -7029,6 +7033,14 @@ fn fill_defaults(labels: &[Option<String>], defaults: &[Option<Expr>], args: &mu
         if next < args.len() && args[next].label == *l {
             plan.push(Some(next));
             next += 1;
+        } else if next + 1 == args.len()
+            && is_trailing_closure(&args[next])
+            && defaults[i + 1..].iter().all(Option::is_some)
+        {
+            // `t.keep { ... }` for `keep(where:)`.
+            args[next].label.clone_from(l);
+            plan.push(Some(next));
+            next += 1;
         } else if defaults[i].is_some() {
             plan.push(None);
         } else {
@@ -7046,6 +7058,11 @@ fn fill_defaults(labels: &[Option<String>], defaults: &[Option<Expr>], args: &mu
         });
     }
     true
+}
+
+/// An unlabeled closure written after the call's parentheses.
+fn is_trailing_closure(a: &Arg) -> bool {
+    a.label.is_none() && matches!(&a.value.kind, ExprKind::Closure(c) if c.trailing)
 }
 
 fn param_labels(f: &FuncDecl) -> Vec<Option<String>> {

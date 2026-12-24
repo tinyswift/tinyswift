@@ -539,7 +539,7 @@ func withDefaults(_ cands: [Sig], _ args: [Arg], _ labels: [String]) -> ([Arg], 
     for c in cands where c.labels == labels {
         return (args, labels)
     }
-    for c in cands where !c.defaults.isEmpty {
+    for c in cands {
         var out: [Arg] = []
         var next = 0
         var ok = true
@@ -547,7 +547,11 @@ func withDefaults(_ cands: [Sig], _ args: [Arg], _ labels: [String]) -> ([Arg], 
             if next < args.count && args[next].label == c.labels[i] {
                 out.append(args[next])
                 next += 1
-            } else if let d = c.defaults[i] {
+            } else if next + 1 == args.count && isTrailingClosure(args[next]) && restDefaulted(c, i + 1) {
+                // `t.keep { ... }` for `keep(where:)`.
+                out.append(Arg(label: c.labels[i], value: args[next].value))
+                next += 1
+            } else if !c.defaults.isEmpty, let d = c.defaults[i] {
                 out.append(Arg(label: c.labels[i], value: d))
             } else {
                 ok = false
@@ -558,6 +562,26 @@ func withDefaults(_ cands: [Sig], _ args: [Arg], _ labels: [String]) -> ([Arg], 
         }
     }
     return (args, labels)
+}
+
+// An unlabeled closure written after the call's parentheses.
+func isTrailingClosure(_ a: Arg) -> Bool {
+    if a.label.isEmpty, case .closure(let c) = a.value {
+        return c.trailing
+    }
+    return false
+}
+
+// Whether every parameter of `c` from `start` on has a default value.
+func restDefaulted(_ c: Sig, _ start: Int) -> Bool {
+    var i = start
+    while i < c.labels.count {
+        if c.defaults.isEmpty || c.defaults[i] == nil {
+            return false
+        }
+        i += 1
+    }
+    return true
 }
 
 // Signatures in the order of their argument labels.
@@ -7668,6 +7692,9 @@ struct Checker {
         for f in info.fields {
             if !f.mutable && f.hasDefault {
                 continue
+            }
+            if next + 1 == args.count && isTrailingClosure(args[next]), let ft = f.ty, case .function = ft {
+                args[next] = Arg(label: f.name, value: args[next].value)
             }
             if next < args.count && args[next].label == f.name {
                 guard let ft = f.ty else {

@@ -167,7 +167,8 @@ Status: ✅ done · 🚧 in progress · ⏳ planned
   integers, `Bool`, `String` or payload-free enums (until `Hashable` arrives
   with protocols in M3). `x == nil` now works for any optional.
 * ✅ Function types and closures: `(Int) -> Int`, `{ (x: Int) -> Int in }`,
-  `{ x in x * 2 }`, `$0`, trailing closures, single-expression returns and
+  `{ x in x * 2 }`, `$0`, trailing closures (also for a labeled last parameter, as in
+  `t.keep { $0 > 1 }` for `keep(where:)`, and memberwise inits), single-expression returns and
   result inference, functions as values, closures in properties and arrays.
   Captured `let`s are copied; captured `var`s live in a shared heap box, so
   closures and their scope see each other's changes, like Swift. Closure
@@ -559,7 +560,7 @@ Status: ✅ done · 🚧 in progress · ⏳ planned
   type checker, ported for the scalar core (scalars, optionals, arrays,
   functions and control flow), structs, enums with `switch`, and classes
   with single inheritance, agrees with `src/sema.rs` on every file it
-  covers (344 of them), now including protocols (requirements,
+  covers (346 of them), now including protocols (requirements,
   refinement, protocol extensions), extensions, `Equatable`
   conformances, computed properties, raw-value enums, static
   members, `any P` existentials, generic functions, labeled

@@ -613,6 +613,9 @@ pub struct Closure {
     pub ret: Option<TypeRef>,
     /// Written `throws`, or (after type checking) a body that throws.
     pub throws: bool,
+    /// Written after the call's parentheses: `f(x) { ... }`. Such a
+    /// closure may stand for a labeled last parameter.
+    pub trailing: bool,
     pub body: Block,
     /// Filled in by the type checker.
     pub symbol: String,
