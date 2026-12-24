@@ -347,6 +347,9 @@ struct Sig {
     var kind = "normal"
     // Which parameters are `inout` (empty when none are).
     var inouts: [Bool] = []
+    // Which parameters are `@escaping` (empty for a signature without
+    // parameter declarations, where every closure may escape).
+    var escaping: [Bool] = []
     // The error type of a throwing function (`any Error` for `throws`).
     var throwsType: Ty? = nil
     // Default argument values, by parameter (empty when none have one).
@@ -1198,6 +1201,7 @@ struct Checker {
     var nilReturns = false
     // Set for the closure argument of `compactMap`.
     var optionalResult = false
+    var chainedCount = 0
     // The struct whose method is being checked, and whether `self` is
     // mutable there.
     var selfType: String? = nil
@@ -1205,6 +1209,11 @@ struct Checker {
     var throwCtx: [ThrowCtx] = [ThrowCtx(kind: "top")]
     // For each closure being checked: the number of scopes outside it.
     var closureBases: [Int] = []
+    // For each closure in `closureBases`: whether it is a non-escaping
+    // argument, which may use `inout` parameters.
+    var closureNonescaping: [Bool] = []
+    // The next closure is an argument for a parameter that is not `@escaping`.
+    var nonescapingArg = false
     // How many `try`s enclose the expression being checked.
     var tryDepth = 0
     // The type whose static member is being checked.
@@ -2472,10 +2481,12 @@ struct Checker {
         var labels: [String] = []
         var params: [Ty] = []
         var inouts: [Bool] = []
+        var escaping: [Bool] = []
         for p in f.params {
             labels.append(p.label ?? "")
             params.append(try resolve(p.type))
             inouts.append(p.isInout)
+            escaping.append(p.escaping)
         }
         var ret = Ty.void
         if let r = f.ret {
@@ -2555,6 +2566,7 @@ struct Checker {
         if inouts.contains(true) {
             sig.inouts = inouts
         }
+        sig.escaping = escaping
         return sig
     }
 
@@ -4515,10 +4527,11 @@ struct Checker {
         let saved = (selfType, staticCtx, inInit, ret, selfMutating)
         let savedInit = (assigned, assignedSelf, optDepth)
         optDepth = 0
-        let savedBases = closureBases
+        let savedBases = (closureBases, closureNonescaping)
         scopes = [scopes[0], visible]
         hidden.append(outer)
         closureBases = []
+        closureNonescaping = []
         keepScopes = true
         var failure: Error? = nil
         do {
@@ -4527,7 +4540,7 @@ struct Checker {
             failure = error
         }
         keepScopes = false
-        closureBases = savedBases
+        (closureBases, closureNonescaping) = savedBases
         (selfType, staticCtx, inInit, ret, selfMutating) = saved
         (assigned, assignedSelf, optDepth) = savedInit
         scopes = [scopes[0]] + hidden.removeLast()
@@ -5122,6 +5135,37 @@ struct Checker {
     }
 
     mutating func assign(_ target: Expr, _ op: String, _ value: Expr) throws {
+        // `a?.b = v` is `if let t = a { t.b = v }`, writing a struct back
+        // (`if var t = a { t.b = v; a = t }`).
+        if case .optional(let inner) = target {
+            chainedCount += 1
+            let tmp = "chained \(chainedCount)"
+            guard let taken = takeBound(inner, tmp) else {
+                throw CheckError(message: "cannot assign to this expression: it is not a variable")
+            }
+            let (newTarget, base0) = taken
+            let base = containsBind(base0) ? Expr.optional(base0) : base0
+            let bt = try expr(base, nil)
+            var isClass = false
+            if let i = optionalInner(bt), case .named(let n) = i, let info = structs[n], info.isClass {
+                isClass = true
+            }
+            if !isClass && !plainExpr(base) {
+                throw CheckError(message: "assigning through '?' to part of this value is not supported yet")
+            }
+            guard let held = optionalInner(bt) else {
+                throw CheckError(
+                    message: "initializer for conditional binding must have Optional type, not '\(display(bt))'")
+            }
+            scopes.append([:])
+            defer { scopes.removeLast() }
+            try declare(tmp, held, !isClass)
+            try assign(newTarget, op, value)
+            if !isClass {
+                try assign(base, "=", .name(tmp))
+            }
+            return
+        }
         if op == "=" {
             switch target {
             case .name(let n):
@@ -5195,6 +5239,83 @@ struct Checker {
             }
         default:
             break
+        }
+    }
+
+    // Replaces the outermost `x?` in an assignment target's chain with the
+    // variable `tmp`: the new target and `x`.
+    func takeBound(_ e: Expr, _ tmp: String) -> (Expr, Expr)? {
+        switch e {
+        case .bind(let inner):
+            return (.name(tmp), inner)
+        case .member(let b, let f):
+            guard let taken = takeBound(b, tmp) else { return nil }
+            let (nb, x) = taken
+            return (.member(nb, f), x)
+        case .field(let b, let i):
+            guard let taken = takeBound(b, tmp) else { return nil }
+            let (nb, x) = taken
+            return (.field(nb, i), x)
+        case .paren(let b):
+            guard let taken = takeBound(b, tmp) else { return nil }
+            let (nb, x) = taken
+            return (.paren(nb), x)
+        case .subscriptExpr(let b, let i):
+            guard let taken = takeBound(b, tmp) else { return nil }
+            let (nb, x) = taken
+            return (.subscriptExpr(nb, i), x)
+        default:
+            return nil
+        }
+    }
+
+    func containsBind(_ e: Expr) -> Bool {
+        switch e {
+        case .bind(_):
+            return true
+        case .member(let b, _), .field(let b, _), .paren(let b), .subscriptExpr(let b, _):
+            return containsBind(b)
+        default:
+            return false
+        }
+    }
+
+    // Expressions with no side effects and no closures.
+    func plainExpr(_ e: Expr) -> Bool {
+        switch e {
+        case .int(_), .float, .bool(_), .name(_), .selfRef:
+            return true
+        case .str(let pieces):
+            for p in pieces {
+                if case .lit(_) = p {
+                } else {
+                    return false
+                }
+            }
+            return true
+        case .member(let b, _), .paren(let b), .unary(_, let b):
+            return plainExpr(b)
+        case .binary(_, let a, let b), .subscriptExpr(let a, let b):
+            return plainExpr(a) && plainExpr(b)
+        case .call(let callee, let args):
+            switch callee {
+            case .method(let r, _):
+                if !plainExpr(r) {
+                    return false
+                }
+            case .value(_):
+                return false
+            default:
+                break
+            }
+            for a in args {
+                if !plainExpr(a.value) {
+                    return false
+                }
+            }
+            return true
+        default:
+            return false
         }
     }
 
@@ -5336,6 +5457,14 @@ struct Checker {
             }
             return .string
         case .selfRef:
+            // `self` captured weakly, or bound by `guard let self = self`.
+            var k = scopes.count - 1
+            while k >= 1 {
+                if scopes[k]["self"] != nil {
+                    return try expr(.name("self"), expected)
+                }
+                k -= 1
+            }
             guard let s = selfType else {
                 throw CheckError(message: "cannot find 'self' in scope; 'self' is only available in methods")
             }
@@ -6124,7 +6253,17 @@ struct Checker {
             if inout {
                 throw CheckError(message: "passing value of type '\(display(want))' to an inout parameter requires explicit '&'")
             }
-            let t = try expr(args[k].value, want)
+            if case .closure = args[k].value, case .function = want, k < sig.escaping.count, !sig.escaping[k] {
+                nonescapingArg = true
+            }
+            let t: Ty
+            do {
+                t = try expr(args[k].value, want)
+                nonescapingArg = false
+            } catch {
+                nonescapingArg = false
+                throw error
+            }
             try convert(t, want)
         }
         // A call of a throwing function must be marked with `try` and its
@@ -6426,12 +6565,17 @@ struct Checker {
         if op == "compactMap", case .closure = f {
             optionalResult = true
         }
+        if case .closure = f {
+            nonescapingArg = true
+        }
         let ft: Ty
         do {
             ft = try expr(f, want)
             optionalResult = false
+            nonescapingArg = false
         } catch {
             optionalResult = false
+            nonescapingArg = false
             throw error
         }
         guard case .function(_, let fr) = ft else {
@@ -6490,7 +6634,7 @@ struct Checker {
             }
             i -= 1
         }
-        for b in closureBases where b > i {
+        for k in 0..<closureBases.count where closureBases[k] > i && !closureNonescaping[k] {
             throw CheckError(message: "escaping closure captures 'inout' parameter '\(n)'")
         }
     }
@@ -6499,12 +6643,38 @@ struct Checker {
     mutating func closure(_ c0: Closure, _ expected: Ty?) throws -> Ty {
         let takenOptional = optionalResult
         optionalResult = false
+        let takenNonescaping = nonescapingArg
+        nonescapingArg = false
         var c = c0
         if !c.captureNames.isEmpty {
             // As `{ x, y in { ... in body } }(x, e)`, the values are
             // evaluated when the closure is made.
             var types: [Ty] = []
             for v in c.captureValues {
+                // `[weak x]` is an optional reference, `[unowned x]` the
+                // reference itself.
+                if case .call(.name(let marker), let margs) = v,
+                    marker == "__tsWeakCapture" || marker == "__tsUnownedCapture"
+                {
+                    let weak = marker == "__tsWeakCapture"
+                    let t = try expr(margs[0].value, nil)
+                    var held = t
+                    if weak, let inner = optionalInner(t) {
+                        held = inner
+                    }
+                    var isClass = false
+                    if case .named(let n) = held, let info = structs[n], info.isClass, !info.noncopyable {
+                        isClass = true
+                    }
+                    if !isClass {
+                        let w = weak ? "weak" : "unowned"
+                        throw CheckError(
+                            message: "'\(w)' may only be applied to class and class-bound protocol types, not '\(display(held))'"
+                        )
+                    }
+                    types.append(weak ? .optional(held) : held)
+                    continue
+                }
                 let t = try expr(v, nil)
                 switch t {
                 case .null, .void:
@@ -6517,10 +6687,12 @@ struct Checker {
             c.captureNames = []
             c.captureValues = []
             closureBases.append(scopes.count)
+            closureNonescaping.append(takenNonescaping)
             scopes.append([:])
             defer {
                 scopes.removeLast()
                 closureBases.removeLast()
+                closureNonescaping.removeLast()
             }
             for k in 0..<names.count {
                 try declare(names[k], types[k], false)
@@ -6575,6 +6747,7 @@ struct Checker {
             retTy = try resolve(tr)
         }
         closureBases.append(scopes.count)
+        closureNonescaping.append(takenNonescaping)
         scopes.append([:])
         // A task's body supports concurrency; other closures do not.
         let savedAsync = (asyncCtx, awaitDepth)
@@ -6641,12 +6814,14 @@ struct Checker {
             nilReturns = savedNil
             scopes.removeLast()
             closureBases.removeLast()
+            closureNonescaping.removeLast()
             throw error
         }
         (ret, inInit, throwCtx, tryDepth, optDepth) = saved
         nilReturns = savedNil
         scopes.removeLast()
         closureBases.removeLast()
+        closureNonescaping.removeLast()
         return .function(ptys, retTy!)
     }
 

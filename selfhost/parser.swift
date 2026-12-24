@@ -119,6 +119,8 @@ struct FuncParam {
     let defaultValue: Expr?
     let isInout: Bool
     let convention: String
+    // `@escaping`: a closure argument may outlive the call.
+    var escaping = false
 }
 
 // A top-level declaration or statement.
@@ -749,9 +751,10 @@ struct Parser {
                 _ = bump()
                 e = .bind(e)
                 chained = true
-                // `a?.b` or `a?[i]`.
-                if !isPunct(".") && !(isPunct("[") && !token().spaceBefore) {
-                    throw ParseError(message: "expected '.' or '[' after '?' in optional chain")
+                // `a?.b`, `a?[i]` or `f?(x)`.
+                let tightOpen = (isPunct("[") || isPunct("(")) && !token().spaceBefore
+                if !isPunct(".") && !tightOpen {
+                    throw ParseError(message: "expected '.', '[' or '(' after '?' in optional chain")
                 }
                 continue
             }
@@ -2080,6 +2083,7 @@ struct Parser {
                 convention = identAt(0)
                 _ = bump()
             }
+            let escaping = identAt(0) == "@escaping"
             let ty = try typeRef()
             var value: Expr? = nil
             if eat("=") {
@@ -2088,7 +2092,7 @@ struct Parser {
             params.append(
                 FuncParam(
                     label: label, name: name, type: ty, defaultValue: value, isInout: isInout,
-                    convention: convention))
+                    convention: convention, escaping: escaping))
             if !eat(",") {
                 break
             }
@@ -2105,10 +2109,29 @@ struct Parser {
         if listed {
             _ = bump()
             while true {
+                // `[weak x]` and `[unowned x]` wrap the value in a marker
+                // call, as the compiler does.
                 if isIdent("weak") || isIdent("unowned") {
-                    throw ParseError(message: "'\(identAt(0))' captures are not supported yet")
-                }
-                if isPunct("self") {
+                    let marker = isIdent("weak") ? "__tsWeakCapture" : "__tsUnownedCapture"
+                    _ = bump()
+                    if isPunct("(") {
+                        throw ParseError(message: "'unowned(safe)' and 'unowned(unsafe)' are not supported yet")
+                    }
+                    var name = "self"
+                    var value = Expr.selfRef
+                    if !eat("self") {
+                        name = try identName()
+                        value = .name(name)
+                    }
+                    if eat("=") {
+                        value = try expr()
+                    }
+                    if names.contains(name) {
+                        throw ParseError(message: "invalid redeclaration of '\(name)'")
+                    }
+                    names.append(name)
+                    values.append(.call(.name(marker), [Arg(label: "", value: value)]))
+                } else if isPunct("self") {
                     // `[self]` only allows implicit `self` in the body.
                     _ = bump()
                 } else {
@@ -2288,11 +2311,19 @@ struct Parser {
             if isPunct("let") || isPunct("var") {
                 let mutable = isPunct("var")
                 _ = bump()
-                let name = try identName()
+                // `guard let self = self`, in a closure that captures `self`
+                // weakly.
+                var name = "self"
+                if !eat("self") {
+                    name = try identName()
+                }
                 if isPunct(":") {
                     throw ParseError(message: "type annotations in conditions are not supported yet")
                 }
                 var value = Expr.name(name)
+                if name == "self" {
+                    value = .selfRef
+                }
                 if eat("=") {
                     value = try expr()
                 }

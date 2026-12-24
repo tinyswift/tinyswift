@@ -85,6 +85,15 @@ func __tsCollect<S: Sequence>(_ s: S) -> [S.Element] {
     }
     return r
 }
+// `[weak x]` and `[unowned x]` captures hold the reference in a box.
+final class __WeakBox<T: AnyObject> {
+    weak var value: T?
+    init(_ value: T?) { self.value = value }
+}
+final class __UnownedBox<T: AnyObject> {
+    unowned let value: T
+    init(_ value: T) { self.value = value }
+}
 struct Range: Sequence, Equatable, CustomStringConvertible {
     let lowerBound: Int
     let upperBound: Int

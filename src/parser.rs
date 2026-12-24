@@ -415,7 +415,7 @@ impl Parser {
     }
 
     fn type_ref(&mut self) -> Result<TypeRef> {
-        // `@escaping` changes nothing: every closure may escape.
+        // Attributes; a parameter's `@escaping` is read by `params`.
         while matches!(self.peek(), Tok::Ident(a) if a.starts_with('@')) {
             self.bump();
         }
@@ -579,7 +579,13 @@ impl Parser {
             match self.peek() {
                 Tok::Let | Tok::Var => {
                     let mutable = self.bump().tok == Tok::Var;
-                    let (name, name_span) = self.ident("variable name")?;
+                    // `guard let self = self`, in a closure that captures
+                    // `self` weakly.
+                    let (name, name_span) = if *self.peek() == Tok::SelfKw {
+                        ("self".to_string(), self.bump().span)
+                    } else {
+                        self.ident("variable name")?
+                    };
                     if *self.peek() == Tok::Colon {
                         return Err(Diagnostic::error(
                             self.span(),
@@ -588,6 +594,8 @@ impl Parser {
                     }
                     let value = if self.eat(&Tok::Assign) {
                         self.expr()?
+                    } else if name == "self" {
+                        Expr::new(ExprKind::SelfRef, name_span)
                     } else {
                         Expr::new(ExprKind::Name(name.clone()), name_span)
                     };
@@ -1029,6 +1037,7 @@ impl Parser {
                     default: None,
                     inout: false,
                     convention: ParamConvention::Default,
+                    escaping: false,
                 };
                 let mut params = index;
                 params.push(param);
@@ -1625,10 +1634,12 @@ impl Parser {
                 convention = if n == "borrowing" { ParamConvention::Borrowing } else { ParamConvention::Consuming };
                 self.bump();
             }
+            // `@escaping`: the closure may outlive the call.
+            let escaping = matches!(self.peek(), Tok::Ident(a) if a == "@escaping");
             let ty = self.type_ref()?;
             let span = pstart.to(ty.span);
             let default = if self.eat(&Tok::Assign) { Some(self.expr()?) } else { None };
-            params.push(Param { label, name, span, ty, default, inout, convention });
+            params.push(Param { label, name, span, ty, default, inout, convention, escaping });
             if !self.eat(&Tok::Comma) {
                 break;
             }
@@ -2453,8 +2464,12 @@ impl Parser {
                     e = Expr::new(ExprKind::BindOptional(Box::new(e)), span);
                     chained = true;
                     // `a?.b` or `a?[i]`.
-                    if *self.peek() != Tok::Dot && !(*self.peek() == Tok::LBracket && !self.tok().space_before) {
-                        return Err(Diagnostic::error(self.span(), "expected '.' or '[' after '?' in optional chain"));
+                    let tight_open = matches!(self.peek(), Tok::LBracket | Tok::LParen) && !self.tok().space_before;
+                    if *self.peek() != Tok::Dot && !tight_open {
+                        return Err(Diagnostic::error(
+                            self.span(),
+                            "expected '.', '[' or '(' after '?' in optional chain",
+                        ));
                     }
                     continue;
                 }
@@ -2648,13 +2663,48 @@ impl Parser {
         self.bump();
         let mut list = Vec::new();
         loop {
+            // `[weak x]` and `[unowned x]` wrap the value in a marker call
+            // that the type checker lowers to a box holding the reference.
+            let mut ownership = None;
             if let Tok::Ident(w) = self.peek()
                 && (w == "weak" || w == "unowned")
             {
-                return Err(Diagnostic::error(self.span(), format!("'{w}' captures are not supported yet"))
-                    .with_note("capture the value itself, as in '[x]', or use a local constant outside the closure"));
+                ownership = Some(if w == "weak" { "__tsWeakCapture" } else { "__tsUnownedCapture" });
+                self.bump();
+                if *self.peek() == Tok::LParen {
+                    return Err(Diagnostic::error(
+                        self.span(),
+                        "'unowned(safe)' and 'unowned(unsafe)' are not supported yet",
+                    ));
+                }
             }
-            if *self.peek() == Tok::SelfKw {
+            if let Some(marker) = ownership {
+                let (name, span) = if *self.peek() == Tok::SelfKw {
+                    ("self".to_string(), self.bump().span)
+                } else {
+                    self.ident("captured variable name")?
+                };
+                let value = if self.eat(&Tok::Assign) {
+                    self.expr()?
+                } else if name == "self" {
+                    Expr::new(ExprKind::SelfRef, span)
+                } else {
+                    Expr::new(ExprKind::Name(name.clone()), span)
+                };
+                if list.iter().any(|(n, _)| *n == name) {
+                    return Err(Diagnostic::error(span, format!("invalid redeclaration of '{name}'")));
+                }
+                let vspan = value.span;
+                let call = Expr::new(
+                    ExprKind::Call {
+                        callee: Callee::Name(marker.to_string(), span),
+                        args: vec![Arg { label: None, value }],
+                        target: CallTarget::Unresolved,
+                    },
+                    span.to(vspan),
+                );
+                list.push((name, call));
+            } else if *self.peek() == Tok::SelfKw {
                 // `[self]` only allows implicit `self` in the body.
                 self.bump();
             } else {
@@ -3037,6 +3087,7 @@ fn memberwise_init(fields: &[FieldDecl], span: Span) -> FuncDecl {
             default: f.default.clone(),
             inout: false,
             convention: ParamConvention::Default,
+            escaping: false,
         });
         let target =
             Expr::new(ExprKind::Member(Box::new(Expr::new(ExprKind::SelfRef, f.span)), f.name.clone(), f.span), f.span);
