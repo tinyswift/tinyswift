@@ -1431,14 +1431,6 @@ struct Parser {
         aliasOwner = name
         aliasOwnerGeneric = !generics.isEmpty
         var body = try typeBody("enum")
-        for m in body.methods where m.kind == "deinit" {
-            if !noncopyable {
-                throw ParseError(message: "deinitializer cannot be declared in enum '\(name)' that conforms to 'Copyable'")
-            }
-            if rawType != nil {
-                throw ParseError(message: "enums with raw values cannot have a deinitializer yet")
-            }
-        }
         if indirect {
             for i in 0..<body.cases.count {
                 body.cases[i].indirect = true
@@ -1749,7 +1741,7 @@ struct Parser {
             }
             if isIdent("deinit") && !isStatic {
                 _ = bump()
-                if kind != "class" && kind != "struct" && kind != "enum" {
+                if kind != "class" && kind != "struct" {
                     throw ParseError(message: "deinitializers may only be declared within a class")
                 }
                 var f = FuncDecl(

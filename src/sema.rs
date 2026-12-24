@@ -204,10 +204,6 @@ pub struct Checked {
     pub existentials: HashMap<TyId, Vec<Req>>,
     /// Witness tables: how each concrete type satisfies an `any P` type.
     pub witnesses: HashMap<(StructId, TyId), Vec<Witness>>,
-    /// Noncopyable enums with a `deinit`, and its symbol. Each value of
-    /// such an enum carries a counted "drop box" holding a copy of it; the
-    /// box runs the `deinit` when the last copy of the value goes away.
-    pub enum_deinits: HashMap<StructId, String>,
 }
 
 /// A global function: its name, argument labels and parameter types
@@ -965,16 +961,7 @@ fn check_program(mut program: Program, intrinsics: bool) -> Result<Checked> {
             ));
         }
     }
-    let enum_deinits = cx
-        .all_sigs
-        .values()
-        .filter(|f| f.kind == FuncKind::Deinit)
-        .filter_map(|f| {
-            f.owner.filter(|(id, _)| cx.structs[id.0 as usize].is_enum).map(|(id, _)| (id, f.symbol.clone()))
-        })
-        .collect();
     Ok(Checked {
-        enum_deinits,
         moved,
         program,
         funcs: cx.all_sigs,
