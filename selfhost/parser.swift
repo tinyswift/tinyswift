@@ -227,6 +227,8 @@ struct File {
     var exposes: [String] = []
     // Whether it has async function types, closures or loops.
     var asyncCode = false
+    // Whether it names `Sendable`.
+    var sendable = false
 }
 
 // Access control (`public`, `private(set)`, ...) changes nothing in one
@@ -519,6 +521,7 @@ struct Parser {
     var tests: [TestDecl] = []
     var exposes: [String] = []
     var asyncCode = false
+    var sendable = false
 
     func peek(_ n: Int) -> Tok {
         let i = pos + n
@@ -1128,8 +1131,19 @@ struct Parser {
         if n == "try" {
             throw ParseError(message: "keyword 'try' cannot be used as an identifier here")
         }
+        if n == "Sendable" {
+            sendable = true
+        }
         _ = bump()
         return n
+    }
+
+    // A protocol in a conformance list: `@unchecked Sendable` is `Sendable`.
+    mutating func protocolName() throws -> String {
+        if isIdent("@unchecked") && identAt(1) == "Sendable" {
+            _ = bump()
+        }
+        return try identName()
     }
 
     mutating func protocolList() throws -> [String] {
@@ -1456,7 +1470,7 @@ struct Parser {
         }
         out += nested
         nested = []
-        return File(items: out, imports: imports, tests: tests, exposes: exposes, asyncCode: asyncCode)
+        return File(items: out, imports: imports, tests: tests, exposes: exposes, asyncCode: asyncCode, sendable: sendable)
     }
 
     // `import M`; only the modules tinyswift provides parse.
@@ -1484,9 +1498,9 @@ struct Parser {
     }
 
     mutating func nameList() throws -> [String] {
-        var out = [try identName()]
+        var out = [try protocolName()]
         while eat(",") {
-            out.append(try identName())
+            out.append(try protocolName())
         }
         return out
     }
@@ -1512,7 +1526,7 @@ struct Parser {
                 } else if rawType == nil && conforms.isEmpty {
                     rawType = try typeRef()
                 } else {
-                    conforms.append(try identName())
+                    conforms.append(try protocolName())
                 }
                 if !eat(",") {
                     break
@@ -1552,7 +1566,7 @@ struct Parser {
                     }
                     noncopyable = true
                 } else {
-                    conforms.append(try identName())
+                    conforms.append(try protocolName())
                 }
                 if !eat(",") {
                     break

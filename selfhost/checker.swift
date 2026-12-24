@@ -920,7 +920,9 @@ func callsSuperInit(_ b: [Stmt]) -> Bool {
     return false
 }
 
-let builtinProtocols = ["Equatable", "Hashable", "Comparable", "CustomStringConvertible", "Sequence", "IteratorProtocol"]
+let builtinProtocols = [
+    "Equatable", "Hashable", "Comparable", "CustomStringConvertible", "Sequence", "IteratorProtocol", "Sendable",
+]
 
 // Rust's `is_builtin_type`.
 func isBuiltinTypeName(_ n: String) -> Bool {
@@ -2641,6 +2643,9 @@ struct Checker {
         if source.asyncCode {
             throw Unsupported(what: "async closures")
         }
+        if source.sendable {
+            throw Unsupported(what: "Sendable")
+        }
         foundation = source.imports.contains("Foundation")
         // The library's `CommandLine.arguments`.
         var commandLine = StructInfo()
@@ -3183,7 +3188,7 @@ struct Checker {
     func taskPrelude() throws -> [Item] {
         let text = [
             "enum Never {}",
-            "struct Task<Success> {",
+            "struct Task<Success: Sendable> {",
             "    let value: Success",
             "    func cancel() {}",
             "}",
@@ -7691,6 +7696,9 @@ struct Checker {
 
     // Whether any type `t` conforms to protocol `p`.
     func conforms(_ t: Ty, _ p: String) -> Bool {
+        if p == "Sendable" {
+            return isSendable(t, [])
+        }
         if case .named(let n) = t {
             return conformsTo(n, p)
         }
@@ -7705,6 +7713,52 @@ struct Checker {
             return isNumeric(t) || same(t, .string) || same(t, .bool) || same(t, .character)
         default:
             return false
+        }
+    }
+
+    // Whether values of type `t` may cross concurrency domains: values of
+    // `Sendable` members, actors and types declared `Sendable` (classes
+    // and functions are not, implicitly).
+    func isSendable(_ t: Ty, _ seen: [String]) -> Bool {
+        switch t {
+        case .optional(let e), .array(let e):
+            return isSendable(e, seen)
+        case .dict(let k, let v):
+            return isSendable(k, seen) && isSendable(v, seen)
+        case .tuple(_, let ts):
+            for e in ts where !isSendable(e, seen) {
+                return false
+            }
+            return true
+        case .existential(let ps):
+            return ps.contains("Sendable") || ps.contains("Error")
+        case .function, .pointer:
+            return false
+        case .named(let n):
+            guard let info = structs[n] else {
+                return true
+            }
+            if info.isActor || seen.contains(n) || conformsTo(n, "Sendable") {
+                return true
+            }
+            if info.isClass {
+                return false
+            }
+            var members: [Ty] = []
+            for f in info.fields {
+                if let ft = f.ty {
+                    members.append(ft)
+                }
+            }
+            for c in info.cases {
+                members += c.payload
+            }
+            for m in members where !isSendable(m, seen + [n]) {
+                return false
+            }
+            return true
+        default:
+            return true
         }
     }
 

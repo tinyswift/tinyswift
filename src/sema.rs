@@ -372,6 +372,9 @@ fn check_program(mut program: Program, intrinsics: bool) -> Result<Checked> {
         assign_target: false,
         task_closures: HashSet::new(),
         user_task: false,
+        user_span: Span::default(),
+        unchecked_sendable: program.unchecked_sendable.iter().cloned().collect(),
+        final_classes: program.final_classes.iter().cloned().collect(),
     };
     if !program.items.iter().any(|i| matches!(i, Item::Protocol(p) if p.name == "Error")) {
         // `Error` is an ordinary protocol without requirements.
@@ -1433,6 +1436,13 @@ struct Checker {
     task_closures: HashSet<(usize, usize)>,
     /// The program declares its own `Task`.
     user_task: bool,
+    /// The user expression being checked: where errors in library code
+    /// it uses are reported.
+    user_span: Span,
+    /// Types declared `@unchecked Sendable`: not checked.
+    unchecked_sendable: HashSet<String>,
+    /// Classes declared `final`.
+    final_classes: HashSet<String>,
 }
 
 struct InstanceItem {
@@ -2426,6 +2436,7 @@ impl Checker {
             }
             for (c, _) in &g.constraints {
                 if !self.conforms_to(t, c) {
+                    let span = if stdlib::is_library(span) { self.user_span } else { span };
                     return Err(Diagnostic::error(span, format!("type '{t}' does not conform to protocol '{c}'")));
                 }
             }
@@ -3860,6 +3871,9 @@ impl Checker {
     /// Type-checks an expression. `expected` is a contextual type hint used
     /// to give integer literals the type `Double` where needed.
     fn expr(&mut self, e: &mut Expr, expected: Option<Type>) -> Result<Type> {
+        if !stdlib::is_library(e.span) && e.span != Span::default() {
+            self.user_span = e.span;
+        }
         if self.has_nested {
             self.qualify_nested(e);
         }

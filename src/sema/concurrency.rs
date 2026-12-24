@@ -24,14 +24,14 @@ use super::*;
 /// (child tasks run eagerly).
 pub(super) const PRELUDE: &str = "\
 enum Never {}
-struct Task<Success> {
+struct Task<Success: Sendable> {
     let value: Success
     func cancel() {}
 }
 func __tsTask<Success>(_ operation: () -> Success) -> Task<Success> {
     return Task<Success>(value: operation())
 }
-struct __ThrowingTask<Success> {
+struct __ThrowingTask<Success: Sendable> {
     let __outcome: __TaskOutcome<Success>
     func cancel() {}
     func __value() async throws -> Success {
@@ -76,7 +76,7 @@ protocol AsyncSequence {
     associatedtype AsyncIterator: AsyncIteratorProtocol
     func makeAsyncIterator() -> AsyncIterator
 }
-final class TaskGroup<ChildTaskResult> {
+final class TaskGroup<ChildTaskResult: Sendable> {
     var __results: [ChildTaskResult] = []
     var __taken = 0
     init() {}
@@ -112,7 +112,7 @@ enum __TaskOutcome<T> {
     case value(T)
     case failure(any Error)
 }
-final class ThrowingTaskGroup<ChildTaskResult> {
+final class ThrowingTaskGroup<ChildTaskResult: Sendable> {
     var __results: [__TaskOutcome<ChildTaskResult>] = []
     var __taken = 0
     init() {}
