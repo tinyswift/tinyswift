@@ -333,11 +333,11 @@ pub fn compile_component(m: &ir::Module) -> Result<Vec<u8>, String> {
     // Types and functions share the component's names.
     for e in &exports {
         for t in e.params.iter().map(|p| &p.1).chain(&e.result) {
-            if let component::CompType::Record(n, _) = t
-                && exports.iter().any(|f| f.name == *n)
+            if let Some(n) = t.type_name()
+                && exports.iter().any(|f| f.name == n)
             {
                 return Err(format!(
-                    "the Wasm export '{n}' has the name of the record type '{n}' in the component; rename one of them"
+                    "the Wasm export '{n}' has the name of the type '{n}' in the component; rename one of them"
                 ));
             }
         }
@@ -350,8 +350,13 @@ pub fn compile_component(m: &ir::Module) -> Result<Vec<u8>, String> {
 fn component_type(t: Type, records: &[ir::Record]) -> Result<component::CompType, String> {
     if let Some((_, name, fields)) = records.iter().find(|(r, _, _)| *r == t) {
         let mut out = Vec::new();
+        let mut cases = Vec::new();
         for (n, f) in fields {
-            out.push((component::kebab(n)?, component_valtype(*f)));
+            if *f == Type::Void {
+                cases.push(component::kebab(n)?);
+            } else {
+                out.push((component::kebab(n)?, component_valtype(*f)));
+            }
         }
         // `Pair<Int>` is `pair-int`, `Shape.Point` `shape-point`.
         let name = name
@@ -361,6 +366,9 @@ fn component_type(t: Type, records: &[ir::Record]) -> Result<component::CompType
             .collect::<Vec<_>>()
             .join("-");
         let name = component::kebab(&name)?;
+        if matches!(t, Type::Enum(_)) {
+            return Ok(component::CompType::Enum(name, cases));
+        }
         return Ok(component::CompType::Record(name, out));
     }
     Ok(match t.array_elem() {

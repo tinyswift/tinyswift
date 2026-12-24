@@ -407,8 +407,9 @@ Status: ✅ done · 🚧 in progress · ⏳ planned
   (`list<s32>`, `list<f64>`, ...: Swift stores those elements just as the
   canonical ABI lays them out), arrays of strings (`list<string>`) and
   structs of numbers and `Bool`s, which become records exported under
-  their names (`record point { x: f64, y: f64 }`). Variants (enums) are
-  next.
+  their names (`record point { x: f64, y: f64 }`), and enums without
+  payloads, which become enums (`enum direction { north, east, ... }`,
+  passed as the case's index). Enums with payloads (variants) are next.
 * Optional Wasm GC lowering for classes in browser targets.
 * ✅ Browser playground (`playground/`): the tinyswift compiler built for
   Wasm (≈1.2 MB, no imports), compiling and running code client-side with a

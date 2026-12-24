@@ -437,7 +437,8 @@ pub struct Export {
     pub records: Vec<Record>,
 }
 
-/// A struct crossing an export's boundary: its type, name and fields.
+/// A struct crossing an export's boundary: its type, name and fields (or
+/// an enum: its cases, with type `Void`).
 pub type Record = (crate::ast::Type, String, Vec<(String, crate::ast::Type)>);
 
 impl Module {

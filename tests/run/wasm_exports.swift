@@ -114,6 +114,24 @@ func summarize(_ xs: [Double]) -> Stats {
     return Stats(count: Int32(xs.count), mean: mean, positive: mean > 0)
 }
 
+// Enums without payloads are enums, passed as their case's index.
+enum Direction {
+    case north
+    case east
+    case south
+    case west
+}
+
+@_expose(wasm)
+func turn(_ d: Direction, clockwise: Bool) -> Direction {
+    switch d {
+    case .north: return clockwise ? .east : .west
+    case .east: return clockwise ? .south : .north
+    case .south: return clockwise ? .west : .east
+    case .west: return clockwise ? .north : .south
+    }
+}
+
 print(add(2, 40))
 print(scale(x: 1.5, by: 4))
 print(countWords(3))
@@ -124,3 +142,4 @@ print(countChars("héllo"))
 print(total([1, 2, 3]), squares(3), flip([true, false]))
 print(words("a bb  ccc"), joinAll(["x", "", "z"], with: "-"))
 print(midpoint(Point(x: 0, y: 0), Point(x: 2, y: 4)).y, norm(Point(x: 3, y: 4)), summarize([1, 2, 6]).mean)
+print(turn(.north, clockwise: true), turn(.north, clockwise: false))

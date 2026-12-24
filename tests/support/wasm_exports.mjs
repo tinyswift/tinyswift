@@ -70,3 +70,5 @@ console.log(take(e.join_all(...passStrings(["a", "", "é"]), ...pass(", "))));
     const s = e.summarize(...passArray(Float64Array, [1, 2, 6]));
     console.log(v().getInt32(s, true), v().getFloat64(s + 8, true), v().getUint8(s + 16));
 }
+// Enums: the case's index.
+console.log(e.turn(0, 1), e.turn(3, 1), e.turn(1, 0));

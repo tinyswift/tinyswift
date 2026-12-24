@@ -61,6 +61,18 @@ pub enum CompType {
     List(u8),
     /// The record's name and its fields.
     Record(String, Vec<(String, u8)>),
+    /// The enum's name and its cases.
+    Enum(String, Vec<String>),
+}
+
+impl CompType {
+    /// A record's or enum's name: those types are nominal.
+    pub fn type_name(&self) -> Option<&str> {
+        match self {
+            CompType::Record(n, _) | CompType::Enum(n, _) => Some(n),
+            _ => None,
+        }
+    }
 }
 
 /// `name` in the component model's kebab case: `countWords` and
@@ -312,15 +324,15 @@ pub fn wrap(core: &[u8], pages: u32, io: bool, clocks: bool, exports: &[Export])
         if exports.iter().any(|e| e.strings) {
             c.alias_core_export(0x00, 4, "cabi_realloc");
         }
-        // Records are nominal: each is defined, then exported under its
-        // name, and functions refer to the exported type. Then come the
+        // Records and enums are nominal: each is defined, then exported
+        // under its name, and functions refer to the exported type. Then come the
         // list types and a function type per export.
         let base = types as u64 + 2;
         let mut records: Vec<&CompType> = Vec::new();
         let mut lists: Vec<&CompType> = Vec::new();
         for t in exports.iter().flat_map(|e| e.params.iter().map(|p| &p.1).chain(&e.result)) {
             match t {
-                CompType::Record(..) if !records.contains(&t) => records.push(t),
+                CompType::Record(..) | CompType::Enum(..) if !records.contains(&t) => records.push(t),
                 CompType::List(_) if !lists.contains(&t) => lists.push(t),
                 _ => {}
             }
@@ -328,18 +340,29 @@ pub fn wrap(core: &[u8], pages: u32, io: bool, clocks: bool, exports: &[Export])
         if !records.is_empty() {
             let mut rs = Vec::new();
             for r in &records {
-                let CompType::Record(_, fields) = r else { unreachable!() };
-                rs.push(0x72);
-                uleb(&mut rs, fields.len() as u64);
-                for (n, f) in fields {
-                    name(&mut rs, n);
-                    rs.push(*f);
+                match r {
+                    CompType::Record(_, fields) => {
+                        rs.push(0x72);
+                        uleb(&mut rs, fields.len() as u64);
+                        for (n, f) in fields {
+                            name(&mut rs, n);
+                            rs.push(*f);
+                        }
+                    }
+                    CompType::Enum(_, cases) => {
+                        rs.push(0x6d);
+                        uleb(&mut rs, cases.len() as u64);
+                        for n in cases {
+                            name(&mut rs, n);
+                        }
+                    }
+                    _ => unreachable!(),
                 }
             }
             c.types(records.len() as u32, rs);
             let mut s = Vec::new();
             for (i, r) in records.iter().enumerate() {
-                let CompType::Record(n, _) = r else { unreachable!() };
+                let n = r.type_name().unwrap();
                 s.push(0x00);
                 name(&mut s, n);
                 s.push(0x03); // a type
@@ -358,7 +381,9 @@ pub fn wrap(core: &[u8], pages: u32, io: bool, clocks: bool, exports: &[Export])
         let valtype = |ts: &mut Vec<u8>, t: &CompType| match t {
             CompType::Prim(p) => ts.push(*p),
             CompType::List(_) => uleb(ts, first_list + lists.iter().position(|x| *x == t).unwrap() as u64),
-            CompType::Record(..) => uleb(ts, exported + records.iter().position(|x| *x == t).unwrap() as u64),
+            CompType::Record(..) | CompType::Enum(..) => {
+                uleb(ts, exported + records.iter().position(|x| *x == t).unwrap() as u64)
+            }
         };
         for (k, e) in exports.iter().enumerate() {
             ts.push(0x40);
