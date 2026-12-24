@@ -320,26 +320,53 @@ pub fn compile_component(m: &ir::Module) -> Result<Vec<u8>, String> {
     for e in &m.exports {
         let mut params = Vec::new();
         for (n, t) in e.params.iter().zip(&e.types) {
-            params.push((component::kebab(n)?, component_type(*t)));
+            params.push((component::kebab(n)?, component_type(*t, &e.records)?));
         }
         exports.push(component::Export {
             core: e.name.clone(),
             name: component::kebab(&e.name)?,
             params,
-            result: e.result.map(component_type),
+            result: e.result.map(|t| component_type(t, &e.records)).transpose()?,
             strings: e.strings,
         });
+    }
+    // Types and functions share the component's names.
+    for e in &exports {
+        for t in e.params.iter().map(|p| &p.1).chain(&e.result) {
+            if let component::CompType::Record(n, _) = t
+                && exports.iter().any(|f| f.name == *n)
+            {
+                return Err(format!(
+                    "the Wasm export '{n}' has the name of the record type '{n}' in the component; rename one of them"
+                ));
+            }
+        }
     }
     Ok(component::wrap(&core_module(m, true)?.encode(), ir::interp::INITIAL_PAGES as u32, io, clocks, &exports))
 }
 
-/// The component model's value type for `t`: a primitive, or a list of
-/// one (arrays).
-fn component_type(t: Type) -> component::CompType {
-    match t.array_elem() {
+/// The component model's value type for `t`: a primitive, a list of one
+/// (arrays) or a record (structs, whose fields are in `records`).
+fn component_type(t: Type, records: &[ir::Record]) -> Result<component::CompType, String> {
+    if let Some((_, name, fields)) = records.iter().find(|(r, _, _)| *r == t) {
+        let mut out = Vec::new();
+        for (n, f) in fields {
+            out.push((component::kebab(n)?, component_valtype(*f)));
+        }
+        // `Pair<Int>` is `pair-int`, `Shape.Point` `shape-point`.
+        let name = name
+            .replace(['<', '>', ',', ' ', '.'], "-")
+            .split('-')
+            .filter(|p| !p.is_empty())
+            .collect::<Vec<_>>()
+            .join("-");
+        let name = component::kebab(&name)?;
+        return Ok(component::CompType::Record(name, out));
+    }
+    Ok(match t.array_elem() {
         Some(e) => component::CompType::List(component_valtype(e)),
         None => component::CompType::Prim(component_valtype(t)),
-    }
+    })
 }
 
 /// The component model's primitive value type for `t`.

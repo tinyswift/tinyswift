@@ -52,12 +52,15 @@ pub struct Export {
     pub strings: bool,
 }
 
-/// A parameter's or result's type: a primitive value type, or a list of
-/// one (which the function type refers to by its type index).
-#[derive(Clone, Copy, PartialEq, Eq)]
+/// A parameter's or result's type: a primitive value type, a list of one
+/// or a record of named ones (which the function type refers to by their
+/// type index).
+#[derive(Clone, PartialEq, Eq)]
 pub enum CompType {
     Prim(u8),
     List(u8),
+    /// The record's name and its fields.
+    Record(String, Vec<(String, u8)>),
 }
 
 /// `name` in the component model's kebab case: `countWords` and
@@ -309,29 +312,62 @@ pub fn wrap(core: &[u8], pages: u32, io: bool, clocks: bool, exports: &[Export])
         if exports.iter().any(|e| e.strings) {
             c.alias_core_export(0x00, 4, "cabi_realloc");
         }
-        // The list types come first, then a function type per export.
-        let mut lists: Vec<u8> = Vec::new();
-        for t in exports.iter().flat_map(|e| e.params.iter().map(|p| p.1).chain(e.result)) {
-            if let CompType::List(el) = t
-                && !lists.contains(&el)
-            {
-                lists.push(el);
-                ts.extend([0x70, el]);
+        // Records are nominal: each is defined, then exported under its
+        // name, and functions refer to the exported type. Then come the
+        // list types and a function type per export.
+        let base = types as u64 + 2;
+        let mut records: Vec<&CompType> = Vec::new();
+        let mut lists: Vec<&CompType> = Vec::new();
+        for t in exports.iter().flat_map(|e| e.params.iter().map(|p| &p.1).chain(&e.result)) {
+            match t {
+                CompType::Record(..) if !records.contains(&t) => records.push(t),
+                CompType::List(_) if !lists.contains(&t) => lists.push(t),
+                _ => {}
             }
         }
-        let funcs = types as u64 + 2 + lists.len() as u64;
-        let valtype = |ts: &mut Vec<u8>, t: CompType| match t {
-            CompType::Prim(p) => ts.push(p),
-            CompType::List(el) => uleb(ts, types as u64 + 2 + lists.iter().position(|x| *x == el).unwrap() as u64),
+        if !records.is_empty() {
+            let mut rs = Vec::new();
+            for r in &records {
+                let CompType::Record(_, fields) = r else { unreachable!() };
+                rs.push(0x72);
+                uleb(&mut rs, fields.len() as u64);
+                for (n, f) in fields {
+                    name(&mut rs, n);
+                    rs.push(*f);
+                }
+            }
+            c.types(records.len() as u32, rs);
+            let mut s = Vec::new();
+            for (i, r) in records.iter().enumerate() {
+                let CompType::Record(n, _) = r else { unreachable!() };
+                s.push(0x00);
+                name(&mut s, n);
+                s.push(0x03); // a type
+                uleb(&mut s, base + i as u64);
+                s.push(0x00);
+            }
+            c.section(0x0b, records.len() as u32, s);
+        }
+        let exported = base + records.len() as u64;
+        let first_list = exported + records.len() as u64;
+        for l in &lists {
+            let CompType::List(el) = l else { unreachable!() };
+            ts.extend([0x70, *el]);
+        }
+        let funcs = first_list + lists.len() as u64;
+        let valtype = |ts: &mut Vec<u8>, t: &CompType| match t {
+            CompType::Prim(p) => ts.push(*p),
+            CompType::List(_) => uleb(ts, first_list + lists.iter().position(|x| *x == t).unwrap() as u64),
+            CompType::Record(..) => uleb(ts, exported + records.iter().position(|x| *x == t).unwrap() as u64),
         };
         for (k, e) in exports.iter().enumerate() {
             ts.push(0x40);
             uleb(&mut ts, e.params.len() as u64);
             for (n, t) in &e.params {
                 name(&mut ts, n);
-                valtype(&mut ts, *t);
+                valtype(&mut ts, t);
             }
-            match e.result {
+            match &e.result {
                 Some(t) => {
                     ts.push(0x00);
                     valtype(&mut ts, t);

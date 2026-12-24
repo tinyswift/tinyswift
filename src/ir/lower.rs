@@ -436,10 +436,17 @@ fn export_wrapper<'a>(cx: &'a Ctx<'a>, e: Export) -> Result<(Function, Export)> 
     let (params, rets) = cx.shape(sig, span)?;
     // Strings and arrays travel as an address and a length.
     let in_memory = |t: &Type| *t == Type::String || t.array_elem().is_some();
-    let strings = params.iter().chain(&rets).any(in_memory);
+    // A struct of more than one field is returned in memory, through the
+    // address of its fields (a record, as the canonical ABI lays it out).
+    let record = matches!(e.result, Some(Type::Struct(_))) && rets.len() > 1;
+    let strings = params.iter().chain(&rets).any(in_memory) || record;
     let host_params: Vec<Type> =
         params.iter().flat_map(|t| if in_memory(t) { vec![Type::UInt32; 2] } else { vec![*t] }).collect();
-    let host_rets: Vec<Type> = rets.iter().map(|t| if in_memory(t) { Type::UInt32 } else { *t }).collect();
+    let host_rets: Vec<Type> = if record {
+        vec![Type::UInt32]
+    } else {
+        rets.iter().map(|t| if in_memory(t) { Type::UInt32 } else { *t }).collect()
+    };
     let name = format!("$export:{}", e.name);
     let mut b = FnBuilder::new(cx, name.clone(), host_params.clone(), host_rets);
     let ins: Vec<Value> = b.f.blocks[0].params.iter().map(|p| p.0).collect();
@@ -515,6 +522,21 @@ fn export_wrapper<'a>(cx: &'a Ctx<'a>, e: Export) -> Result<(Function, Export)> 
     }
     let rs = b.emit_call(&e.func, args, &rets);
     b.release(&made);
+    if record {
+        let area = export_area(&mut b);
+        let mut off: u32 = 0;
+        for (r, t) in rs.iter().zip(&rets) {
+            let size = canonical_size(*t) as u32;
+            off = off.next_multiple_of(size);
+            b.emit_void(Op::Store(area, *r, off));
+            off += size;
+        }
+        let out = vec![b.emit(Type::UInt32, Op::Truncate(area))];
+        b.terminate(Terminator::Return(out));
+        let mut f = b.finish();
+        f.name = name.clone();
+        return Ok((f, Export { func: name, strings, ..e }));
+    }
     let mut out = Vec::new();
     for (r, t) in rs.into_iter().zip(&rets) {
         if !in_memory(t) {
@@ -525,19 +547,8 @@ fn export_wrapper<'a>(cx: &'a Ctx<'a>, e: Export) -> Result<(Function, Export)> 
         let old = b.emit(*t, Op::LoadGlobal(keep.clone()));
         b.release(&[old]);
         b.emit_void(Op::StoreGlobal(keep, r));
-        // The area, allocated by the first call.
-        let area = b.emit(Type::Int, Op::LoadGlobal(EXPORT_AREA.into()));
+        let area = export_area(&mut b);
         let zero = b.int(0);
-        let none = b.emit(Type::Bool, Op::Binary(BinOp::Eq, area, zero));
-        let (alloc, have) = (b.new_block(), b.new_block());
-        b.branch(none, alloc, have);
-        b.enter(alloc);
-        let sixteen = b.int(16);
-        let a = b.emit_call("rt:_tsAlloc", vec![sixteen], &[Type::Int])[0];
-        b.emit_void(Op::StoreGlobal(EXPORT_AREA.into(), a));
-        b.jump_with(have, vec![]);
-        b.enter(have);
-        let area = b.emit(Type::Int, Op::LoadGlobal(EXPORT_AREA.into()));
         // The bytes (or elements) start 32 bytes into a string (array)
         // object; the empty string (array) is null: address 0, length 0.
         let n =
@@ -559,6 +570,23 @@ fn export_wrapper<'a>(cx: &'a Ctx<'a>, e: Export) -> Result<(Function, Export)> 
     let mut f = b.finish();
     f.name = name.clone();
     Ok((f, Export { func: name, strings, ..e }))
+}
+
+/// The address of the area results are returned in, allocated by the
+/// first call: 256 bytes, enough for 16 fields of 8 bytes, aligned.
+fn export_area(b: &mut FnBuilder<'_>) -> Value {
+    let area = b.emit(Type::Int, Op::LoadGlobal(EXPORT_AREA.into()));
+    let zero = b.int(0);
+    let none = b.emit(Type::Bool, Op::Binary(BinOp::Eq, area, zero));
+    let (alloc, have) = (b.new_block(), b.new_block());
+    b.branch(none, alloc, have);
+    b.enter(alloc);
+    let size = b.int(256);
+    let a = b.emit_call("rt:_tsAlloc", vec![size], &[Type::Int])[0];
+    b.emit_void(Op::StoreGlobal(EXPORT_AREA.into(), a));
+    b.jump_with(have, vec![]);
+    b.enter(have);
+    b.emit(Type::Int, Op::LoadGlobal(EXPORT_AREA.into()))
 }
 
 /// The canonical ABI's `list<string>` for the strings of `[String]` `r`

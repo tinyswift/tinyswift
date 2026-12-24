@@ -82,6 +82,38 @@ func joinAll(_ parts: [String], with sep: String) -> String {
     return parts.joined(separator: sep)
 }
 
+// Structs of numbers and Bools are records.
+struct Point {
+    var x: Double
+    var y: Double
+}
+
+struct Stats {
+    var count: Int32
+    var mean: Double
+    var positive: Bool
+}
+
+@_expose(wasm)
+func midpoint(_ a: Point, _ b: Point) -> Point {
+    return Point(x: (a.x + b.x) / 2, y: (a.y + b.y) / 2)
+}
+
+@_expose(wasm)
+func norm(_ p: Point) -> Double {
+    return p.x * p.x + p.y * p.y
+}
+
+@_expose(wasm)
+func summarize(_ xs: [Double]) -> Stats {
+    var sum = 0.0
+    for x in xs {
+        sum += x
+    }
+    let mean = xs.isEmpty ? 0.0 : sum / Double(xs.count)
+    return Stats(count: Int32(xs.count), mean: mean, positive: mean > 0)
+}
+
 print(add(2, 40))
 print(scale(x: 1.5, by: 4))
 print(countWords(3))
@@ -91,3 +123,4 @@ print(welcome("Swift", times: 2))
 print(countChars("héllo"))
 print(total([1, 2, 3]), squares(3), flip([true, false]))
 print(words("a bb  ccc"), joinAll(["x", "", "z"], with: "-"))
+print(midpoint(Point(x: 0, y: 0), Point(x: 2, y: 4)).y, norm(Point(x: 3, y: 4)), summarize([1, 2, 6]).mean)

@@ -964,7 +964,7 @@ fn check_program(mut program: Program, intrinsics: bool) -> Result<Checked> {
             ));
         }
     }
-    let wasm_exports = wasm_exports(&program, &cx.all_sigs)?;
+    let wasm_exports = wasm_exports(&program, &cx.all_sigs, &cx.structs)?;
     Ok(Checked {
         wasm_exports,
         moved,
@@ -992,7 +992,11 @@ pub const SWAP_CONTENTS: &str = "__tsSwapContents";
 /// Resolves the `@_expose(wasm)` functions: each must be a single,
 /// non-generic, non-throwing top-level function whose parameters and
 /// result are integers, floating point or `Bool`.
-fn wasm_exports(program: &Program, sigs: &HashMap<String, FuncSig>) -> Result<Vec<crate::ir::Export>> {
+fn wasm_exports(
+    program: &Program,
+    sigs: &HashMap<String, FuncSig>,
+    structs: &[StructInfo],
+) -> Result<Vec<crate::ir::Export>> {
     let mut out: Vec<crate::ir::Export> = Vec::new();
     // Only `_start` (or `wasi:cli/run`) runs top-level code, so an export
     // called on its own would see top-level variables uninitialized.
@@ -1038,14 +1042,48 @@ fn wasm_exports(program: &Program, sigs: &HashMap<String, FuncSig>) -> Result<Ve
         }
         let number = |t: Type| t.int_info().is_some() || matches!(t, Type::Bool | Type::Float | Type::Double);
         let one = |t: Type| number(t) || t == Type::String;
-        let allowed = |t: Type| one(t) || t.array_elem().is_some_and(one) || t == Type::Void;
+        // Structs of numbers and `Bool`s are records.
+        let record = |t: Type| match t {
+            Type::Struct(id) => {
+                let info = &structs[id.0 as usize];
+                !info.fields.is_empty() && info.fields.len() <= 16 && info.fields.iter().all(|f| number(f.ty))
+            }
+            _ => false,
+        };
+        let allowed = |t: Type| one(t) || record(t) || t.array_elem().is_some_and(one) || t == Type::Void;
         if let Some(t) = sig.params.iter().chain([&sig.ret]).find(|t| !allowed(**t)) {
             return Err(Diagnostic::error(
                 e.span,
                 format!(
-                    "'@_expose(wasm)' functions may only take and return integers, floating point, 'Bool', 'String' and arrays of those for now, not '{t}'"
+                    "'@_expose(wasm)' functions may only take and return integers, floating point, 'Bool', 'String', arrays of those and structs of numbers and 'Bool' for now, not '{t}'"
                 ),
             ));
+        }
+        // The canonical ABI passes at most 16 values as parameters.
+        let flat: usize = sig
+            .params
+            .iter()
+            .map(|t| match t {
+                Type::Struct(id) => structs[id.0 as usize].fields.len(),
+                Type::String | Type::Array(_) => 2,
+                _ => 1,
+            })
+            .sum();
+        if flat > 16 {
+            return Err(Diagnostic::error(
+                e.span,
+                "'@_expose(wasm)' functions may take at most 16 values (counting each field of a struct, and strings and arrays as 2)",
+            ));
+        }
+        let mut records = Vec::new();
+        for t in sig.params.iter().chain([&sig.ret]) {
+            if let Type::Struct(id) = t
+                && !records.iter().any(|(r, _, _)| r == t)
+            {
+                let info = &structs[id.0 as usize];
+                let fields = info.fields.iter().map(|f| (f.name.clone(), f.ty)).collect();
+                records.push((*t, info.name.clone(), fields));
+            }
         }
         if e.name == "_start" || e.name == "memory" || out.iter().any(|x| x.name == e.name) {
             return Err(Diagnostic::error(e.span, format!("duplicate Wasm export name '{}'", e.name)));
@@ -1057,6 +1095,7 @@ fn wasm_exports(program: &Program, sigs: &HashMap<String, FuncSig>) -> Result<Ve
             types: sig.params.clone(),
             result: (sig.ret != Type::Void).then_some(sig.ret),
             strings: false,
+            records,
         });
     }
     Ok(out)

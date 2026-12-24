@@ -265,8 +265,9 @@ wasmtime run robots.wasm
 JavaScript, Rust, Go or Python hosts can call it. In a component it becomes
 a typed export in the component's WIT world, under its name in kebab case
 (`countWords` → `count-words`). Parameters and results are integers,
-floating point, `Bool`, `String` and arrays of those; strings
-cross as UTF-8 and arrays as lists, following the component model's
+floating point, `Bool`, `String`, arrays of those and structs of numbers
+and `Bool`s; strings cross as UTF-8, arrays as lists and structs as
+records, following the component model's
 canonical ABI (the core module exports `cabi_realloc` for hosts to
 allocate them). Top-level code only runs from `_start`
 (`wasi:cli/run`), so a program with exports keeps its state in `static`

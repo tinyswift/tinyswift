@@ -332,9 +332,9 @@ fn wasm_exports() {
         assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
         let expected = std::fs::read_to_string(src.with_extension("out")).unwrap()
             + "exports: memory _start add scale count_words isEven greet welcome count_chars total squares flip \
-               words join_all cabi_realloc\n\
+               words join_all midpoint norm summarize cabi_realloc\n\
                42 -2147483648\n6\nmade 3 words\n3n\n1 0\nhi from Swift\n\
-               Hello, Node 🌍! Hello, Node 🌍! \nHello, ! \n5n\n100n 0n\n0 1 4 9 0\n0 1 1\nNode|is|🌍 0\na, , é\n";
+               Hello, Node 🌍! Hello, Node 🌍! \nHello, ! \n5n\n100n 0n\n0 1 4 9 0\n0 1 1\nNode|is|🌍 0\na, , é\n1 2 25\n3 3 1\n";
         assert_eq!(String::from_utf8_lossy(&out.stdout), expected);
     }
     let wasmtime = Command::new("wasmtime").arg("--version").output().is_ok_and(|o| o.status.success());
@@ -361,6 +361,8 @@ fn wasm_exports() {
         ("squares(0)", "[]\n"),
         ("words(\"a bb  ccc\")", "[\"a\", \"bb\", \"ccc\"]\n"),
         ("join-all([\"x\", \"\", \"z\"], \"-\")", "\"x--z\"\n"),
+        ("midpoint({x: 0.0, y: 0.0}, {x: 2.0, y: 4.0})", "{x: 1, y: 2}\n"),
+        ("summarize([1.0, 2.0, 6.0])", "{count: 3, mean: 3, positive: true}\n"),
         ("flip([true, false])", "[false, true]\n"),
     ] {
         let out = Command::new("wasmtime").arg("run").arg("--invoke").arg(call).arg(&wasm).output().unwrap();
