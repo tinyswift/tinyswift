@@ -8,9 +8,10 @@ finish 3
 drop 3
 finish 5
 drop 5
-pair c 7 6
-drop 7
 drop 6
+pair c2 7 8
+drop 7
+drop 8
 finish 9
 drop 9
 left still 8

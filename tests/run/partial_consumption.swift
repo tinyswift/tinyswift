@@ -43,7 +43,7 @@ func three() {
     var p = Pair(left: Token(id: 5), right: Token(id: 6), name: "c")
     let l = p.left
     finish(l)
-    p.left = Token(id: 7)
+    p = Pair(left: Token(id: 7), right: Token(id: 8), name: "c2")
     show(p)
 }
 

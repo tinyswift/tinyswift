@@ -445,8 +445,8 @@ Status: ✅ done · 🚧 in progress · ⏳ planned
   Like Swift 6.2, noncopyable enums cannot have a `deinit` yet.
   Partial consumption (SE-0429): a stored property of an owned noncopyable
   struct without a `deinit` may be moved out (`let l = pair.left`, or
-  `return left` in a `consuming` method); the rest stays usable and the
-  property may be assigned again.
+  `return left` in a `consuming` method); the rest stays usable, and, as
+  in Swift, only the whole value may be assigned again.
   Still to come: conditional `Copyable` conformance, borrowing captures,
   assigning to `self` in noncopyable types.
 * ✅ Static exclusivity enforcement: overlapping `inout` arguments, and an

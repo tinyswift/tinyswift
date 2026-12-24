@@ -441,21 +441,27 @@ impl Mover<'_> {
                         let prefix = format!("{n}.");
                         self.consumed.retain(|k, _| !k.starts_with(&prefix));
                     }
-                    // Reinitializes a consumed stored property.
+                    // Like Swift, a partially consumed value may only be
+                    // reinitialized as a whole.
                     ExprKind::Member(base, field, _)
-                        if *op == AssignOp::Assign
-                            && matches!(&base.kind, ExprKind::Name(n) if self.consumed.contains_key(&format!("{n}.{field}"))) =>
+                        if field != crate::parser::DISCARDED
+                            && matches!(base.kind, ExprKind::Name(_) | ExprKind::SelfRef) =>
                     {
-                        let ExprKind::Name(n) = &base.kind else { unreachable!() };
-                        let path = format!("{n}.{field}");
-                        self.consumed.remove(&path);
-                    }
-                    ExprKind::Member(base, field, _)
-                        if *op == AssignOp::Assign
-                            && matches!(base.kind, ExprKind::SelfRef)
-                            && self.consumed.contains_key(&format!("self.{field}")) =>
-                    {
-                        self.consumed.remove(&format!("self.{field}"));
+                        let root = match &base.kind {
+                            ExprKind::Name(n) => n.clone(),
+                            _ => "self".to_string(),
+                        };
+                        if self.consumed.contains_key(&format!("{root}.{field}")) {
+                            return Err(Diagnostic::error(
+                                target.span,
+                                format!(
+                                    "cannot partially reinitialize '{}' after it has been consumed; only full \
+                                     reinitialization is allowed",
+                                    source_name(&root)
+                                ),
+                            ));
+                        }
+                        self.expr(target, Ctx::Borrow)?;
                     }
                     ExprKind::Member(base, field, _)
                         if field == crate::parser::DISCARDED && matches!(base.kind, ExprKind::SelfRef) =>
