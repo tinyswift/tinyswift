@@ -4464,6 +4464,42 @@ impl Checker {
                     }
                     return Err(Diagnostic::error(*fspan, format!("value of type '{bt}' has no member '{field}'")));
                 }
+                // `x.leadingZeroBitCount`, ...: library functions of the
+                // bits (as a `UInt64`) and the width.
+                if let Some((bits, _)) = bt.int_info()
+                    && let Some(f) = match field.as_str() {
+                        "leadingZeroBitCount" => Some("__tsLeadingZeroBits"),
+                        "trailingZeroBitCount" => Some("__tsTrailingZeroBits"),
+                        "nonzeroBitCount" => Some("__tsNonzeroBits"),
+                        "bitWidth" => Some("__tsBitWidth"),
+                        _ => None,
+                    }
+                {
+                    let ExprKind::Member(base, _, nspan) = std::mem::replace(&mut e.kind, ExprKind::SelfRef) else {
+                        unreachable!()
+                    };
+                    let mut checked = Expr::new(ExprKind::Checked(base), nspan);
+                    checked.ty = bt;
+                    let widened = Expr::new(
+                        ExprKind::Call {
+                            callee: Callee::Name("UInt64".into(), nspan),
+                            args: vec![Arg { label: Some("truncatingIfNeeded".into()), value: checked }],
+                            target: CallTarget::Unresolved,
+                        },
+                        nspan,
+                    );
+                    e.kind = ExprKind::Call {
+                        callee: Callee::Name(f.into(), nspan),
+                        args: vec![
+                            Arg { label: None, value: widened },
+                            Arg { label: None, value: Expr::new(ExprKind::Int(bits as _), nspan) },
+                        ],
+                        target: CallTarget::Unresolved,
+                    };
+                    let r = self.expr(e, expected);
+                    strip_checked(e);
+                    return r;
+                }
                 // Number properties from the library (`x.isNaN`).
                 let library = match (bt, field.as_str()) {
                     (Type::Double, "isNaN") => Some("__tsIsNaN"),
@@ -4471,6 +4507,8 @@ impl Checker {
                     (Type::Double, "isFinite") => Some("__tsIsFinite"),
                     (Type::Double, "isZero") => Some("__tsIsZero"),
                     (Type::Double, "magnitude") => Some("__tsMagnitude"),
+                    (Type::Double, "sign") => Some("__tsSign"),
+                    (Type::Double, "bitPattern") => Some("__tsDoubleBitPattern"),
                     (Type::Double, "description") => Some("__tsDoubleDescription"),
                     (Type::Int, "description") => Some("__tsIntDescription"),
                     _ => None,
@@ -5788,6 +5826,16 @@ impl Checker {
             && args.len() == 2
             && let Some(sig) = self.funcs.get(&(name.clone(), vec![None, None], vec![Type::Int, Type::Int])).cloned()
         {
+            // `0.0...1.0`: ranges of `Double` are library structs of their own.
+            let double = args.iter().any(|a| {
+                matches!(a.value.kind, ExprKind::Float(_))
+                    || (plain_expr(&a.value)
+                        && self.expr(&mut a.value.clone(), Some(Type::Int)).ok() == Some(Type::Double))
+            });
+            if double {
+                *callee = Callee::Name(format!("{name}Double"), name_span);
+                return self.call(e, expected);
+            }
             for a in args.iter_mut() {
                 let t = self.expr(&mut a.value, Some(Type::Int))?;
                 if t != Type::Int {
@@ -5825,6 +5873,77 @@ impl Checker {
                 span,
             );
             return self.call(e, expected);
+        }
+        // `max(a, b, c)`: `max(max(a, b), c)`.
+        if matches!(name.as_str(), "max" | "min")
+            && self.lookup(&name).is_none()
+            && args.len() > 2
+            && args.iter().all(|a| a.label.is_none())
+        {
+            let rest = args.split_off(2);
+            let first = std::mem::take(args);
+            let inner = Expr::new(
+                ExprKind::Call {
+                    callee: Callee::Name(name.clone(), name_span),
+                    args: first,
+                    target: CallTarget::Unresolved,
+                },
+                span,
+            );
+            args.push(Arg { label: None, value: inner });
+            args.extend(rest);
+            return self.call(e, expected);
+        }
+        // `Double(bitPattern: u)`: a library function.
+        if name == "Double"
+            && self.lookup(&name).is_none()
+            && matches!(args.as_slice(), [a] if a.label.as_deref() == Some("bitPattern"))
+        {
+            args[0].label = None;
+            *callee = Callee::Name("__tsDoubleFromBitPattern".into(), name_span);
+            return self.call(e, expected);
+        }
+        // `UInt8(clamping: x)`: the nearest representable value.
+        if let Some(target) = Type::numeric_by_name(&name)
+            && target.is_integer()
+            && self.lookup(&name).is_none()
+            && let [a] = args.as_mut_slice()
+            && a.label.as_deref() == Some("clamping")
+        {
+            let st = self.expr(&mut a.value, None)?;
+            let Some((_, signed)) = st.int_info() else {
+                return Err(Diagnostic::error(
+                    a.value.span,
+                    format!("'{name}(clamping:)' requires an integer, found '{st}'"),
+                ));
+            };
+            let (bits, tsigned) = target.int_info().unwrap();
+            let vspan = a.value.span;
+            let inner = std::mem::replace(&mut a.value, Expr::new(ExprKind::Nil, vspan));
+            let mut checked = Expr::new(ExprKind::Checked(Box::new(inner)), vspan);
+            checked.ty = st;
+            let int = |v: i128| Expr::new(ExprKind::Int(v as _), vspan);
+            let call = |f: &str, args: Vec<Arg>| {
+                Expr::new(
+                    ExprKind::Call { callee: Callee::Name(f.into(), vspan), args, target: CallTarget::Unresolved },
+                    vspan,
+                )
+            };
+            let arg = |v: Expr| Arg { label: None, value: v };
+            let widen = |t: &str, v: Expr| call(t, vec![Arg { label: Some("truncatingIfNeeded".into()), value: v }]);
+            let max: i128 = if tsigned { (1i128 << (bits - 1)) - 1 } else { (1i128 << bits) - 1 };
+            let clamped = if signed {
+                let lo = if tsigned { -(1i128 << (bits - 1)) } else { 0 };
+                let hi = max.min(i64::MAX as i128);
+                call("__tsClampSigned", vec![arg(widen("Int", checked)), arg(int(lo)), arg(int(hi))])
+            } else {
+                call("__tsClampUnsigned", vec![arg(widen("UInt64", checked)), arg(int(max))])
+            };
+            a.label = Some("truncatingIfNeeded".into());
+            a.value = clamped;
+            let r = self.call(e, expected);
+            strip_checked(e);
+            return r;
         }
         // `String(n, radix: 16)`: a library function.
         if name == "String"
@@ -7645,11 +7764,17 @@ impl Checker {
                 self.convert(&mut args[0].value, Type::Int)?;
                 Type::Int
             }
-            "_tsDoubleFromBits" if self.intrinsics => {
+            "_tsDoubleFromBits" if self.intrinsics || stdlib::is_library(span) => {
                 expect_args(name, args, &[None], span)?;
                 self.expr(&mut args[0].value, Some(Type::UInt64))?;
                 self.convert(&mut args[0].value, Type::UInt64)?;
                 Type::Double
+            }
+            "_tsDoubleBits" if stdlib::is_library(span) => {
+                expect_args(name, args, &[None], span)?;
+                self.expr(&mut args[0].value, Some(Type::Double))?;
+                self.convert(&mut args[0].value, Type::Double)?;
+                Type::UInt64
             }
             "_tsDoubleBits" | "_tsFloatBits" if self.intrinsics => {
                 expect_args(name, args, &[None], span)?;
