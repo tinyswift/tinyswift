@@ -354,6 +354,8 @@ struct Sig {
     var throwsType: Ty? = nil
     // Default argument values, by parameter (empty when none have one).
     var defaults: [Expr?] = []
+    // An `@_extern(c)` function.
+    var externC = false
 }
 
 // Where an error thrown at some point goes: "top" (top-level code stops),
@@ -1281,6 +1283,35 @@ struct Checker {
     var pointerStructs: [Ty] = []
 
     // A type C functions take: integers, floating point, Bool and pointers.
+    func isFunction(_ t: Ty) -> Bool {
+        if case .function = t {
+            return true
+        }
+        return false
+    }
+
+    // A C function pointer's type: C scalars and raw pointers, optional or
+    // not.
+    func isCCallback(_ t: Ty) -> Bool {
+        guard case .function(let ps, let r) = t else {
+            return false
+        }
+        for p in ps where !isCallbackValue(p) {
+            return false
+        }
+        return same(r, .void) || isCallbackValue(r)
+    }
+
+    func isCallbackValue(_ t: Ty) -> Bool {
+        if case .pointer(.void, _) = t {
+            return true
+        }
+        if case .optional(.pointer(.void, _)) = t {
+            return true
+        }
+        return isNumeric(t) || same(t, .bool)
+    }
+
     func isCType(_ t: Ty) -> Bool {
         if case .pointer = t {
             return true
@@ -2643,7 +2674,11 @@ struct Checker {
             if !f.generics.isEmpty || throwsType != nil {
                 throw CheckError(message: "an '@_extern(c)' function cannot be generic or throw")
             }
-            for k in 0..<params.count where inouts[k] || !(isCType(params[k]) || isCStruct(params[k])) {
+            for k in 0..<params.count where !inouts[k] && isFunction(params[k]) && !isCCallback(params[k]) {
+                throw CheckError(message: "C function pointer type '\(display(params[k]))' cannot be represented in C")
+            }
+            for k in 0..<params.count
+            where inouts[k] || !(isCType(params[k]) || isCStruct(params[k]) || isFunction(params[k])) {
                 throw CheckError(
                     message: "'@_extern(c)' function parameter of type '\(display(params[k]))' cannot be represented in C")
             }
@@ -2654,6 +2689,7 @@ struct Checker {
         }
         sig.isMutating = f.isMutating
         sig.isAsync = f.isAsync
+        sig.externC = f.externC != nil
         sig.throwsType = throwsType
         if inouts.contains(true) {
             sig.inouts = inouts
@@ -6395,6 +6431,17 @@ struct Checker {
                 throw error
             }
             try convert(t, want)
+            if sig.externC, case .function = want {
+                var named = false
+                if case .name(let n) = args[k].value, case .none = lookup(n) {
+                    for f in funcs where f.name == n {
+                        named = true
+                    }
+                }
+                if !named {
+                    throw CheckError(message: "a C function pointer must be the name of a top-level function")
+                }
+            }
         }
         // A call of a throwing function must be marked with `try` and its
         // errors handled.

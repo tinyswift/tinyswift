@@ -623,8 +623,16 @@ impl Parser {
             self.bump();
         }
         // Attributes; a parameter's `@escaping` is read by `params`.
+        // `@convention(c)` marks a C function pointer, which is what a
+        // function type is in an `@_extern(c)` function's parameters.
         while matches!(self.peek(), Tok::Ident(a) if a.starts_with('@')) {
+            let convention = matches!(self.peek(), Tok::Ident(a) if a == "@convention");
             self.bump();
+            if convention && *self.peek() == Tok::LParen && *self.peek_at(2) == Tok::RParen {
+                self.bump();
+                self.bump();
+                self.bump();
+            }
         }
         let start = self.span();
         let mut t = if self.eat(&Tok::LParen) {

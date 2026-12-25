@@ -1012,6 +1012,27 @@ fn import_c_header() {
             String::from_utf8_lossy(&out.stderr)
         );
     }
+    // C function pointers: Swift functions that C calls back (and libc's
+    // `qsort`).
+    let cb = src.join("callback");
+    for backend in ["--backend=c", "--backend=cranelift", "--backend=llvm"] {
+        if cfg!(not(feature = "cranelift")) && backend.ends_with("cranelift") || backend.ends_with("llvm") && !clang {
+            continue;
+        }
+        let out = Command::new(bin())
+            .arg("run")
+            .arg(backend)
+            .args([cb.join("main.swift"), cb.join("callback.c")])
+            .current_dir(&dir)
+            .output()
+            .unwrap();
+        assert_eq!(
+            String::from_utf8_lossy(&out.stdout),
+            "45\n14\ntrue\n9 7 5 3 1\n",
+            "{backend}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
     // Pointers inside C memory (struct fields, pointers to pointers) and
     // nullable typed pointers.
     let ptrs = src.join("ptrs");
