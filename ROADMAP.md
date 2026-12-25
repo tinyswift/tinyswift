@@ -635,7 +635,11 @@ Status: ✅ done · 🚧 in progress · ⏳ planned
 * ✅ Language server rename: every occurrence of a name the module
   declares, in every file (refused for library names and for a new name
   that is not an identifier).
-* Language server, next: fix-its (and the same through MCP).
+* ✅ Fix-its: errors can carry suggested edits ("did you mean 'total'?"
+  for a likely typo of a name in scope, `let` → `var` for an assignment
+  to a constant). They show as `fix-it:` lines, in `--diagnostics=json`
+  (`fixes`), through MCP and as language server quick fixes
+  (`textDocument/codeAction`).
 
 ### M8 — Production 🚧
 

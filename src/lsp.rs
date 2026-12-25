@@ -18,7 +18,13 @@ use crate::package::{MANIFEST, Package};
 
 /// Serves one client until it sends `exit` or closes the input.
 pub fn serve(input: impl BufRead, mut output: impl Write) -> io::Result<()> {
-    let mut server = Server { docs: HashMap::new(), published: HashSet::new(), out: Vec::new(), types: HashMap::new() };
+    let mut server = Server {
+        docs: HashMap::new(),
+        published: HashSet::new(),
+        out: Vec::new(),
+        types: HashMap::new(),
+        actions: Vec::new(),
+    };
     let mut input = input;
     while let Some(msg) = read_message(&mut input)? {
         let Ok(msg) = Json::parse(&msg) else { continue };
@@ -99,6 +105,8 @@ struct Server {
     /// From the last successful check of each file: its text then, and the
     /// types the checker recorded (start, end, type).
     types: HashMap<String, (String, Vec<TypeEntry>)>,
+    /// The quick fixes of the diagnostic showing: its URI and code actions.
+    actions: Vec<(String, Json)>,
 }
 
 /// A recorded type: start and end in the file, and the type.
@@ -144,6 +152,7 @@ impl Server {
                         ("hoverProvider", Json::Bool(true)),
                         ("referencesProvider", Json::Bool(true)),
                         ("renameProvider", Json::Bool(true)),
+                        ("codeActionProvider", Json::Bool(true)),
                         ("completionProvider", Json::obj(vec![("triggerCharacters", Json::Arr(vec![Json::str(".")]))])),
                     ]),
                 ),
@@ -296,6 +305,9 @@ impl Server {
                     .collect();
                 Some(Json::obj(vec![("changes", Json::Obj(changes))]))
             }
+            "textDocument/codeAction" => {
+                Some(Json::Arr(self.actions.iter().filter(|(u, _)| *u == uri).map(|(_, a)| a.clone()).collect()))
+            }
             "textDocument/completion" => {
                 let text = self.text(&uri)?;
                 let line = params.at(&["position", "line"]).and_then(Json::as_i64).unwrap_or(0) as usize;
@@ -405,6 +417,7 @@ impl Server {
         };
         file.modules = modules;
         let mut fresh: Option<(String, Json)> = None;
+        self.actions.clear();
         crate::sema::record_types(true);
         let result = crate::check_module(&file);
         crate::sema::record_types(false);
@@ -446,6 +459,28 @@ impl Server {
                     ("source", Json::str("tinyswift")),
                     ("message", Json::str(message)),
                 ]);
+                for fix in file.fixes(&d) {
+                    let j = file.file_of(fix.span.start);
+                    let Some((fix_uri, fix_text)) = files.iter().find(|(u, _)| u == file.file_name(j)) else {
+                        continue;
+                    };
+                    let base = file.file_start(j);
+                    let edit = Json::obj(vec![
+                        ("range", range(fix_text, fix.span.start - base, fix.span.end - base)),
+                        ("newText", Json::str(fix.text.clone())),
+                    ]);
+                    let action = Json::obj(vec![
+                        ("title", Json::str(fix.title.clone())),
+                        ("kind", Json::str("quickfix")),
+                        ("isPreferred", Json::Bool(true)),
+                        ("diagnostics", Json::Arr(vec![diag.clone()])),
+                        (
+                            "edit",
+                            Json::obj(vec![("changes", Json::Obj(vec![(fix_uri.clone(), Json::Arr(vec![edit]))]))]),
+                        ),
+                    ]);
+                    self.actions.push((furi.clone(), action));
+                }
                 fresh = Some((furi.clone(), diag));
             }
         }

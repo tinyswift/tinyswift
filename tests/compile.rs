@@ -461,6 +461,17 @@ fn json_diagnostics() {
     assert!(!out.status.success());
     assert!(stdout.contains("\"line\":1,\"column\":7"), "{stdout}");
     assert!(stdout.contains("\"message\":\"cannot find 'y' in scope\""), "{stdout}");
+
+    // A likely typo comes with a fix-it.
+    let dir = temp_dir("fixit");
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("main.swift");
+    std::fs::write(&file, "let total = 3\nprint(totl)\n").unwrap();
+    let out = Command::new(bin()).args(["check", "--diagnostics=json"]).arg(&file).output().unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("\"notes\":[\"did you mean 'total'?\"]"), "{stdout}");
+    assert!(stdout.contains("\"line\":2,\"column\":7,\"endLine\":2,\"endColumn\":11,\"text\":\"total\""), "{stdout}");
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -1081,6 +1092,34 @@ fn language_server() {
     assert_eq!(complete(10, 2, 8), ["h", "w"]);
     assert_eq!(complete(11, 1, 14), ["area"]);
     assert!(complete(12, 2, 1).iter().any(|l| l == "print"));
+
+    // An error with a fix-it offers it as a quick fix.
+    send(format!(
+        r#"{{"jsonrpc":"2.0","method":"textDocument/didChange","params":{{"textDocument":{{"uri":{},"version":9}},"contentChanges":[{{"text":{}}}]}}}}"#,
+        esc(&main_uri),
+        esc("let n = 1\nn = 2\nprint(n)\n")
+    ));
+    loop {
+        let m = recv();
+        if m.at(&["params", "uri"]).and_then(Json::as_str) == Some(main_uri.as_str())
+            && m.at(&["params", "diagnostics"]).and_then(Json::as_array).is_some_and(|a| !a.is_empty())
+        {
+            break;
+        }
+    }
+    send(format!(
+        r#"{{"jsonrpc":"2.0","id":13,"method":"textDocument/codeAction","params":{{"textDocument":{{"uri":{}}},"range":{{"start":{{"line":1,"character":0}},"end":{{"line":1,"character":1}}}},"context":{{"diagnostics":[]}}}}}}"#,
+        esc(&main_uri)
+    ));
+    let mut actions = recv();
+    while actions.get("id").is_none() {
+        actions = recv();
+    }
+    let action = &actions.get("result").and_then(Json::as_array).unwrap()[0];
+    assert_eq!(action.get("title").and_then(Json::as_str), Some("Change 'let' to 'var'"));
+    let edit = &action.at(&["edit", "changes"]).and_then(|c| c.get(&main_uri)).and_then(Json::as_array).unwrap()[0];
+    assert_eq!(edit.get("newText").and_then(Json::as_str), Some("var"));
+    assert_eq!(edit.at(&["range", "end", "character"]).and_then(Json::as_i64), Some(3));
 
     send(r#"{"jsonrpc":"2.0","id":6,"method":"shutdown"}"#.into());
     let mut bye = recv();
