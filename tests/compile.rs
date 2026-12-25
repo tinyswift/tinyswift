@@ -770,6 +770,33 @@ fn import_c_header() {
             .unwrap();
         assert_eq!(String::from_utf8_lossy(&out.stdout), want, "{backend}: {}", String::from_utf8_lossy(&out.stderr));
     }
+    // A system header, preprocessed: glibc declares math.h's functions in
+    // `bits/` headers through macros.
+    if cfg!(target_os = "linux") && Path::new("/usr/include/math.h").exists() {
+        std::fs::create_dir_all(dir.join("m")).unwrap();
+        let out = Command::new(bin())
+            .args(["import-c", "/usr/include/math.h", "-o", "m/cmath.swift"])
+            .current_dir(&dir)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        std::fs::write(
+            dir.join("m/main.swift"),
+            "print(hypot(3.0, 4.0), ldexp(1.0, 10), fmaf(2, 3, 1), ilogb(1024.0))\n",
+        )
+        .unwrap();
+        let out = Command::new(bin())
+            .args(["run", "m/main.swift", "m/cmath.swift", "-lm"])
+            .current_dir(&dir)
+            .output()
+            .unwrap();
+        assert_eq!(
+            String::from_utf8_lossy(&out.stdout),
+            "5.0 1024.0 7.0 10\n",
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
     let _ = std::fs::remove_dir_all(&dir);
 }
 

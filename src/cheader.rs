@@ -5,6 +5,11 @@
 //! `bool` and pointer types; structs of those (`struct s {...};` and
 //! `typedef struct {...} s;`); `enum`s and `#define NAME <integer>`.
 //! Anything else becomes a `// skipped:` comment saying why.
+//!
+//! When a C compiler is available the header is preprocessed first
+//! (`cc -E -dD`), so headers that build declarations with macros work, and
+//! the types of the headers it includes are known; only the declarations
+//! of the header itself are imported.
 
 use std::collections::HashMap;
 
@@ -193,6 +198,9 @@ impl Importer {
             if t == CType::Void {
                 return Err("'void *' (raw pointers) is not supported yet".into());
             }
+            if matches!(t, CType::Pointer(..)) {
+                return Err("pointers to pointers are not supported yet".into());
+            }
             t = CType::Pointer(Box::new(t), !const_pointee);
             const_pointee = c;
         }
@@ -227,16 +235,16 @@ impl Importer {
     }
 
     /// `struct tag { fields }` as a Swift struct named `name`.
-    fn structure(&mut self, name: &str, body: &[String]) {
+    fn structure(&mut self, name: &str, body: &[String]) -> bool {
         let mut fields = Vec::new();
         for decl in body.split(|t| t == ";").filter(|d| !d.is_empty()) {
             if decl.iter().any(|t| t == "[" || t == "(" || t == ":" || t == "{") {
                 self.out.push(format!("// skipped: struct {name}: arrays, bit fields, function pointers and nested structs are not supported yet"));
-                return;
+                return false;
             }
             // `int x, y;`
             let parts: Vec<&[String]> = decl.split(|t| t == ",").collect();
-            let Some((words, stars, first)) = Self::declarator(parts[0]) else { return };
+            let Some((words, stars, first)) = Self::declarator(parts[0]) else { return false };
             let mut names = vec![(stars, first)];
             for p in &parts[1..] {
                 let stars = p.iter().filter(|t| *t == "*").map(|_| false).collect();
@@ -246,17 +254,18 @@ impl Importer {
                 match self.ctype(&words, &stars) {
                     Ok(CType::Pointer(..)) => {
                         self.out.push(format!("// skipped: struct {name}: pointer fields are not supported yet"));
-                        return;
+                        return false;
                     }
                     Ok(t) => fields.push(format!("    var {n}: {}", Self::swift(&t))),
                     Err(e) => {
                         self.out.push(format!("// skipped: struct {name}: {e}"));
-                        return;
+                        return false;
                     }
                 }
             }
         }
         self.out.push(format!("struct {name} {{\n{}\n}}", fields.join("\n")));
+        true
     }
 
     fn function(&mut self, toks: &[String]) {
@@ -302,6 +311,29 @@ impl Importer {
     }
 }
 
+/// Replaces the declarations of `swift` (as `import` returns it) that
+/// clash with tinyswift's own library, such as `abs`, with `// skipped:`
+/// comments, so the output always compiles.
+pub fn without_clashes(mut swift: String) -> String {
+    for _ in 0..100 {
+        let Err(d) = crate::check(&swift) else { break };
+        if !(d.message.contains("already declared") || d.message.contains("invalid redeclaration")) {
+            break;
+        }
+        // Declarations are separated by blank lines.
+        let start = swift[..d.span.start].rfind("\n\n").map_or(0, |p| p + 2);
+        let end = swift[d.span.start..].find("\n\n").map_or(swift.len(), |p| d.span.start + p);
+        let name = swift[d.span.start..d.span.end].to_string();
+        swift.replace_range(start..end, &format!("// skipped: {name}: tinyswift's library already declares it"));
+    }
+    swift
+}
+
+/// A name reserved for the C implementation (`__x`, `_X`).
+fn reserved(name: &str) -> bool {
+    name.starts_with("__") || (name.starts_with('_') && name[1..].starts_with(char::is_uppercase))
+}
+
 /// A C name that is a Swift keyword, in backquotes.
 fn swift_ident(n: &str) -> String {
     const KEYWORDS: [&str; 12] =
@@ -309,15 +341,67 @@ fn swift_ident(n: &str) -> String {
     if KEYWORDS.contains(&n) { format!("`{n}`") } else { n.to_string() }
 }
 
-/// The Swift source for the C header `src`.
+/// Marks the start of the imported header's own lines in the token stream.
+const MAIN: &str = "__ts_main_file";
+/// Marks the start of lines from other files (included headers).
+const OTHER: &str = "__ts_other_file";
+
+/// The Swift source for the C header `src`, read as written.
 pub fn import(src: &str, header: &str) -> String {
+    convert(src, header, None)
+}
+
+/// The Swift source for a header from the output of `cc -E -dD` on it
+/// (`cpp`); `path` is the header's path as given to the compiler.
+pub fn import_preprocessed(cpp: &str, path: &str, header: &str) -> String {
+    convert(cpp, header, Some(path))
+}
+
+fn convert(src: &str, header: &str, main_path: Option<&str>) -> String {
     let src = strip_comments(src);
     let mut im = Importer { structs: HashMap::new(), aliases: HashMap::new(), out: Vec::new() };
     let mut code = String::new();
+    let mut in_main = true;
+    let mut stack: Vec<bool> = Vec::new();
+    let mut extra: HashMap<String, String> = HashMap::new();
     for line in src.lines() {
         let l = line.trim_start();
         if let Some(rest) = l.strip_prefix('#') {
             let words: Vec<&str> = rest.split_whitespace().collect();
+            // A line marker, `# 12 "file.h" 2`.
+            if let (Some(path), Some(n)) = (main_path, words.first())
+                && n.chars().all(|c| c.is_ascii_digit())
+            {
+                let file = words.get(1).map_or("", |f| f.trim_matches('"'));
+                // Flag 1 enters an included file, 2 returns to the includer.
+                let flags = &words[2.min(words.len())..];
+                if flags.contains(&"1") {
+                    // glibc puts a header's declarations in `bits/` files it
+                    // includes (`math.h` → `bits/mathcalls.h`): those count
+                    // as the header's own.
+                    let parent = stack.last().copied().unwrap_or(false);
+                    stack.push(parent && file.contains("/bits/") || file == path);
+                } else if flags.contains(&"2") {
+                    stack.pop();
+                } else if let Some(top) = stack.last_mut() {
+                    // A line-number reset within a file, or `<built-in>`.
+                    if file == path || file.starts_with('<') {
+                        *top = file == path;
+                    }
+                } else {
+                    stack.push(file == path);
+                }
+                let now = stack.last().copied().unwrap_or(false);
+                if now != in_main {
+                    code.push_str(if now { MAIN } else { OTHER });
+                    code.push('\n');
+                    in_main = now;
+                }
+                continue;
+            }
+            if !in_main {
+                continue;
+            }
             if let ["define", name, value] = words.as_slice() {
                 let v = value.trim_start_matches('(').trim_end_matches(')');
                 let v = v.trim_end_matches(['u', 'U', 'l', 'L']);
@@ -335,7 +419,20 @@ pub fn import(src: &str, header: &str) -> String {
         code.push_str(line);
         code.push('\n');
     }
-    let toks = without_noise(tokens(&code));
+    // Drop the file markers, remembering which tokens are the header's own.
+    let mut toks = Vec::new();
+    let mut own = Vec::new();
+    let mut main = main_path.is_none();
+    for t in without_noise(tokens(&code)) {
+        match t.as_str() {
+            MAIN => main = true,
+            OTHER => main = false,
+            _ => {
+                toks.push(t);
+                own.push(main);
+            }
+        }
+    }
     let mut i = 0;
     let mut enum_value: i64;
     while i < toks.len() {
@@ -384,6 +481,9 @@ pub fn import(src: &str, header: &str) -> String {
         if decl.is_empty() {
             continue;
         }
+        // Declarations of included headers are read for their types only.
+        let emitted = im.out.len();
+        let keep = own[start];
         let is_typedef = decl[0] == "typedef";
         let d = if is_typedef { &decl[1..] } else { decl };
         match (d.first().map(String::as_str), body) {
@@ -397,7 +497,10 @@ pub fn import(src: &str, header: &str) -> String {
                     im.structs.insert(t.clone(), name.clone());
                 }
                 im.structs.insert(name.clone(), name.clone());
-                im.structure(&name, &d[b + 1..close]);
+                if !im.structure(&name, &d[b + 1..close]) {
+                    // Pointers to it can't be imported either.
+                    im.structs.retain(|_, v| *v != name);
+                }
             }
             (Some("enum"), Some(b)) => {
                 let b = b - (decl.len() - d.len());
@@ -424,7 +527,10 @@ pub fn import(src: &str, header: &str) -> String {
             }
             (_, None) if is_typedef && !d.contains(&"(".to_string()) => {
                 // `typedef unsigned int u32;`, `typedef struct point point_t;`
-                if let Some((words, stars, name)) = Importer::declarator(d) {
+                // Standard names (`size_t`, `int32_t`) keep their Swift mapping.
+                if let Some((words, stars, name)) = Importer::declarator(d)
+                    && scalar(&[name.as_str()]).is_none()
+                {
                     match im.ctype(&words, &stars) {
                         Ok(t @ CType::Named(_)) if im.structs.contains_key(&Importer::swift(&t)) => {
                             im.structs.insert(name, Importer::swift(&t));
@@ -436,10 +542,52 @@ pub fn import(src: &str, header: &str) -> String {
                     }
                 }
             }
-            (_, None) if d.contains(&"(".to_string()) && !is_typedef => im.function(d),
+            (_, None) if d.contains(&"(".to_string()) && !is_typedef => {
+                let name = d.iter().position(|t| t == "(").and_then(|p| p.checked_sub(1)).map(|p| d[p].as_str());
+                if keep && !name.is_some_and(reserved) {
+                    im.function(d)
+                }
+            }
             (_, Some(_)) if d.contains(&"(".to_string()) => {}
             _ => {}
         }
+        if !keep {
+            // Structs of included headers are imported if the header uses them.
+            for line in im.out.drain(emitted..).collect::<Vec<_>>() {
+                if let Some(name) = line.strip_prefix("struct ").and_then(|s| s.split(' ').next()) {
+                    extra.insert(name.to_string(), line);
+                }
+            }
+        }
     }
+    let mut needed: Vec<String> = Vec::new();
+    let mut work: Vec<String> = im.out.clone();
+    while let Some(line) = work.pop() {
+        for word in line.split(|c: char| !(c.is_alphanumeric() || c == '_')) {
+            if let Some(s) = extra.remove(word) {
+                work.push(s.clone());
+                needed.push(s);
+            }
+        }
+    }
+    needed.reverse();
+    needed.append(&mut im.out);
+    im.out = needed;
+    // Names reserved for the implementation are not imported, nor names
+    // declared twice (an enum case and a `#define` of the same constant).
+    let mut lets = std::collections::HashSet::new();
+    im.out.retain(|line| {
+        if let Some(name) = line.strip_prefix("let ").and_then(|s| s.split([':', ' ']).next())
+            && !lets.insert(name.to_string())
+        {
+            return false;
+        }
+        let subject = line
+            .strip_prefix("// skipped: ")
+            .map(|s| s.trim_start_matches("typedef ").trim_start_matches("struct "))
+            .or(line.strip_prefix("let "))
+            .map(|s| s.split([':', ' ']).next().unwrap_or(""));
+        !subject.is_some_and(reserved)
+    });
     format!("// Generated by `tinyswift import-c {header}`.\n\n{}\n", im.out.join("\n\n"))
 }

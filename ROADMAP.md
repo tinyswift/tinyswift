@@ -619,10 +619,11 @@ Status: ✅ done · 🚧 in progress · ⏳ planned
   and typedef'd), enums and integer `#define`s, mapping C types the way
   Swift imports them (`int` → `Int32`, `size_t` → `Int`, `const T *` →
   `UnsafePointer<T>`). It notes what it skips, such as variadics,
-  `void *`, arrays and bit fields. Headers are read without the
-  preprocessor: it drops attribute and declaration macros, but headers
-  that generate declarations with macros (glibc's `math.h`, `zlib.h`)
-  need a preprocessing step, which comes next.
+  `void *`, arrays and bit fields. With a C compiler present the header
+  is preprocessed first (`cc -E -dD`, `-I`/`-D` passed through), so
+  system headers such as glibc's `math.h` work: only the header's own
+  declarations are imported, plus the structs from included headers that
+  it uses. Names that clash with tinyswift's library are skipped.
 * C interop, step 3c: pointer fields and raw pointers (`void *`).
 * ✅ Modules of several files, and packages: `tinyswift new`, a
   `tinyswift.toml` manifest, sources under `Sources/`, and `run`/`build`/

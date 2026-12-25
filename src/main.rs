@@ -330,23 +330,54 @@ fn fmt(args: &[String]) -> ExitCode {
 
 /// `tinyswift import-c header.h [-o out.swift]`.
 fn import_c(args: &[String]) -> ExitCode {
-    let (header, out) = match args {
-        [h] => (h, None),
-        [h, o, p] if o == "-o" => (h, Some(p)),
-        _ => {
-            eprintln!("usage: tinyswift import-c <header.h> [-o <out.swift>]");
-            return ExitCode::from(2);
-        }
+    let usage = || {
+        eprintln!("usage: tinyswift import-c <header.h> [-o <out.swift>] [-I<dir>] [-D<name>[=<value>]] [--no-cpp]");
+        ExitCode::from(2)
     };
-    let src = match std::fs::read_to_string(header) {
+    let (mut header, mut out, mut cpp_flags, mut no_cpp) = (None, None, Vec::new(), false);
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        match a.as_str() {
+            "-o" => match it.next() {
+                Some(p) => out = Some(p),
+                None => return usage(),
+            },
+            "--no-cpp" => no_cpp = true,
+            f if f.starts_with("-I") || f.starts_with("-D") => cpp_flags.push(f.to_string()),
+            f if f.starts_with('-') => return usage(),
+            h if header.is_none() => header = Some(h.to_string()),
+            _ => return usage(),
+        }
+    }
+    let Some(header) = header else { return usage() };
+    let src = match std::fs::read_to_string(&header) {
         Ok(s) => s,
         Err(e) => {
             eprintln!("error: cannot read '{header}': {e}");
             return ExitCode::from(2);
         }
     };
-    let name = Path::new(header).file_name().map_or(header.clone(), |n| n.to_string_lossy().into_owned());
-    let swift = tinyswift::cheader::import(&src, &name);
+    let name = Path::new(&header).file_name().map_or(header.clone(), |n| n.to_string_lossy().into_owned());
+    // Preprocess when a C compiler is available; read the header as
+    // written otherwise.
+    let compiler = std::env::var("CC").unwrap_or_else(|_| "cc".into());
+    let cpp = if no_cpp {
+        None
+    } else {
+        Command::new(&compiler)
+            .args(["-E", "-dD", "-x", "c"])
+            .args(&cpp_flags)
+            .arg(&header)
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+    };
+    let swift = match cpp {
+        Some(cpp) => tinyswift::cheader::import_preprocessed(&cpp, &header, &name),
+        None => tinyswift::cheader::import(&src, &name),
+    };
+    let swift = tinyswift::cheader::without_clashes(swift);
     let swift = tinyswift::fmt::format(&swift).unwrap_or(swift);
     match out {
         Some(p) => {
