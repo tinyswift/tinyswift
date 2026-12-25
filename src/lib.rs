@@ -1,5 +1,6 @@
 //! tinyswift: a small, fast compiler for a subset of Swift.
 
+pub mod access;
 pub mod ast;
 pub mod codegen_c;
 pub mod diag;

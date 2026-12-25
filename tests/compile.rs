@@ -845,7 +845,10 @@ fn package_dependencies() {
         std::fs::write(p, text).unwrap();
     };
     write("Units/tinyswift.toml", "[package]\nname = \"Units\"\n");
-    write("Units/Sources/units.swift", "public func meters(_ x: Double) -> String {\n    return \"\\(x) m\"\n}\n");
+    write(
+        "Units/Sources/units.swift",
+        "public func meters(_ x: Double) -> String {\n    return \"\\(x) \\(suffix())\"\n}\n\nfunc suffix() -> String {\n    return \"m\"\n}\n",
+    );
     write(
         "Geometry/tinyswift.toml",
         "[package]\nname = \"Geometry\"\n\n[dependencies]\nUnits = { path = \"../Units\" }\n",
@@ -895,8 +898,16 @@ fn package_dependencies() {
     assert!(run("update").contains("Greeter"));
     assert_ne!(std::fs::read_to_string(dir.join("App/tinyswift.lock")).unwrap(), lock);
     assert_eq!(run("run"), "square of 2.0 m\nhello v2\n");
-    // Without the import, the dependency's names are still there (one
-    // module), but `import` of a package that is not a dependency fails.
+    // A dependency's declarations without `public` are its own.
+    write("App/Sources/main.swift", "import Geometry\n\nprint(suffix())\n");
+    let out = Command::new(bin()).arg("check").current_dir(dir.join("App")).output().unwrap();
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("'suffix' is inaccessible due to 'internal' protection level"), "{err}");
+    assert!(err.contains("declared in module 'Units' without 'public'"), "{err}");
+    // A local of the same name is the root module's own.
+    write("App/Sources/main.swift", "let suffix = \"own\"\nprint(suffix)\n");
+    assert_eq!(run("run"), "own\n");
+    // `import` of a package that is not a dependency fails.
     write("App/Sources/main.swift", "import Nope\n");
     let out = Command::new(bin()).arg("check").current_dir(dir.join("App")).output().unwrap();
     assert!(String::from_utf8_lossy(&out.stderr).contains("no such module 'Nope'"));

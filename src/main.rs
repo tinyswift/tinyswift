@@ -82,6 +82,8 @@ struct Opts {
     /// The package's dependencies, which `import` may name (their sources
     /// come first in `inputs`).
     modules: Vec<String>,
+    /// The dependencies' source files and their modules.
+    dep_files: Vec<(String, String)>,
     /// The Swift module name.
     module: String,
     /// The default output path, before any extension.
@@ -169,14 +171,14 @@ fn parse_args() -> Result<Opts, String> {
             _ => inputs.push(PathBuf::from(a)),
         }
     }
-    let (inputs, module, out_stem, modules) = match inputs.as_slice() {
+    let (inputs, module, out_stem, modules, dep_files) = match inputs.as_slice() {
         [] => package_inputs(Path::new("."), test)?,
         [d] if d.is_dir() => package_inputs(d, test)?,
         // `emit-wasm` and `emit-obj` write next to the file; `build` writes
         // the executable to the current directory.
-        [f] => (inputs.clone(), tinyswift::module_name(f), f.with_extension(""), Vec::new()),
+        [f] => (inputs.clone(), tinyswift::module_name(f), f.with_extension(""), Vec::new(), Vec::new()),
         // Like swiftc, a module of several files is named `main`.
-        _ => (inputs.clone(), "main".to_string(), PathBuf::from("main"), Vec::new()),
+        _ => (inputs.clone(), "main".to_string(), PathBuf::from("main"), Vec::new(), Vec::new()),
     };
     if library && (cmd != "build" || backend != "c") {
         return Err("error: '--emit-library' works with 'build' and the C backend".into());
@@ -189,6 +191,7 @@ fn parse_args() -> Result<Opts, String> {
         test,
         inputs,
         modules,
+        dep_files,
         module,
         out_stem,
         output,
@@ -208,7 +211,9 @@ fn parse_args() -> Result<Opts, String> {
 
 /// The sources (the dependencies' first), module name, output path and
 /// dependency modules of the package in `dir`.
-fn package_inputs(dir: &Path, with_tests: bool) -> Result<(Vec<PathBuf>, String, PathBuf, Vec<String>), String> {
+type PackageInputs = (Vec<PathBuf>, String, PathBuf, Vec<String>, Vec<(String, String)>);
+
+fn package_inputs(dir: &Path, with_tests: bool) -> Result<PackageInputs, String> {
     if !dir.join(tinyswift::package::MANIFEST).exists() {
         return Err(format!(
             "error: no input files, and no {} in '{}'\n\n{USAGE}",
@@ -226,7 +231,11 @@ fn package_inputs(dir: &Path, with_tests: bool) -> Result<(Vec<PathBuf>, String,
     let sources =
         deps.iter().flat_map(|d| d.package.sources.iter()).chain(&pkg.sources).chain(tests).map(tidy).collect();
     let modules = deps.iter().map(|d| d.module()).collect();
-    Ok((sources, module, build.join(&pkg.manifest.name), modules))
+    let dep_files = deps
+        .iter()
+        .flat_map(|d| d.package.sources.iter().map(move |s| (tidy(s).display().to_string(), d.module())))
+        .collect();
+    Ok((sources, module, build.join(&pkg.manifest.name), modules, dep_files))
 }
 
 /// `tinyswift update`: resolves the dependencies again, ignoring the lock
@@ -389,6 +398,7 @@ fn main() -> ExitCode {
     };
 
     let checked = match tinyswift::check_module(&file)
+        .and_then(|c| tinyswift::access::check(&file, &opts.dep_files).map(|_| c))
         .and_then(|c| if opts.no_alloc { tinyswift::noalloc::check(&c).map(|_| c) } else { Ok(c) })
         .and_then(|c| if opts.strict_memory_safety { tinyswift::unsafety::check(&c).map(|_| c) } else { Ok(c) })
     {

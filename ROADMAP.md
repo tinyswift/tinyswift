@@ -628,8 +628,14 @@ Status: ✅ done · 🚧 in progress · ⏳ planned
 * ✅ Dependencies: path and git (rev/tag/branch) library packages,
   transitive, with cycle and conflict checks, pinned in `tinyswift.lock`;
   `tinyswift update`. Access control modifiers are accepted.
-* Package manager, next: separate modules per dependency (namespaces and
-  enforced `public`), version requirements and a registry, SBOM output.
+* ✅ Access control across packages: a dependency's top-level declarations
+  without `public` (or `open`) can't be used from the modules that import
+  it ("'x' is inaccessible due to 'internal' protection level", naming the
+  module).
+* Package manager, next: a namespace per dependency (dependencies still
+  share one namespace with the root module, so two top-level declarations
+  of one name clash), member-level access control, version requirements,
+  a registry and SBOM output.
 * ✅ Language server, step 1 (`tinyswift lsp`): diagnostics for the whole
   package as you type, formatting, document symbols, go-to-definition and
   hover by name.
