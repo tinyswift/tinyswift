@@ -588,7 +588,12 @@ Status: ✅ done · 🚧 in progress · ⏳ planned
   conformances (a class must be `final` with only `let` properties of
   `Sendable` types; `@unchecked Sendable` opts out), `T: Sendable`
   constraints, and `Sendable` task and task group results.
-* Concurrency, next: suspension (`Task.sleep`, continuations), a
+* ✅ Continuations: `withCheckedContinuation`,
+  `withCheckedThrowingContinuation` and the unsafe forms, for wrapping
+  callback APIs. The result type comes from the context or from the
+  closure parameter's annotation, and resuming twice traps as in Swift.
+  Tasks don't suspend yet, so the body must resume before it returns.
+* Concurrency, next: real suspension (continuations resumed later), a
   work-stealing executor (or a single-threaded one on MCUs), and
   region-based checks of values sent into tasks and actors.
 * ✅ C interop, step 1: `@_extern(c)` functions with scalar types, called
