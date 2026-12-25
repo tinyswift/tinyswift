@@ -488,6 +488,13 @@ Status: ✅ done · 🚧 in progress · ⏳ planned
   binary, the sources, the options, C inputs and `CC`), so an unchanged
   program is not compiled again (a cached `run` of a small program: about
   5 ms instead of 250 ms).
+* ✅ Scaling to big functions: tinyIR lowering's SSA construction keys
+  variables by interned ids, and the optimizer removes block parameters
+  in one pass instead of one at a time (which was quadratic). The
+  self-hosted checker (14,000 lines, functions of 50,000 instructions)
+  now builds with Cranelift in 5.4 s instead of 9.8 s, with identical
+  output. The type checker takes 0.1 s of that; the optimizer's fixpoint
+  loop is the largest remaining cost.
 * Incremental compilation driven by a query-based front end (multi-file
   modules are in, see M7).
 

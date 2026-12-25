@@ -421,14 +421,27 @@ fn replace_uses(f: &mut Function, map: &HashMap<Value, Value>) {
     }
 }
 
-/// Removes parameter `k` of block `b` and the matching argument of every
-/// jump into `b`.
-fn remove_param(f: &mut Function, b: usize, k: usize) {
-    f.blocks[b].params.remove(k);
+/// Removes the parameters marked in `gone` (per block) and the matching
+/// arguments of every jump.
+fn remove_params(f: &mut Function, gone: &[Vec<bool>]) {
+    for (b, blk) in f.blocks.iter_mut().enumerate() {
+        if gone[b].contains(&true) {
+            let mut k = 0;
+            blk.params.retain(|_| {
+                k += 1;
+                !gone[b][k - 1]
+            });
+        }
+    }
     for blk in &mut f.blocks {
         for t in blk.term.targets_mut() {
-            if t.block.0 as usize == b {
-                t.args.remove(k);
+            let g = &gone[t.block.0 as usize];
+            if g.contains(&true) {
+                let mut k = 0;
+                t.args.retain(|_| {
+                    k += 1;
+                    !g[k - 1]
+                });
             }
         }
     }
@@ -459,6 +472,9 @@ fn remove_trivial_params(f: &mut Function) -> bool {
             }
         }
         let mut map = HashMap::new();
+        // Parameters to remove, per block (removed together below: one at a
+        // time is quadratic in big functions).
+        let mut gone: Vec<Vec<bool>> = f.blocks.iter().map(|b| vec![false; b.params.len()]).collect();
         for b in (1..f.blocks.len()).rev() {
             for k in (0..f.blocks[b].params.len()).rev() {
                 if let (Some(v), false) = (incoming[b][k], many[b][k]) {
@@ -473,13 +489,14 @@ fn remove_trivial_params(f: &mut Function) -> bool {
                         continue;
                     }
                     map.insert(p, v);
-                    remove_param(f, b, k);
+                    gone[b][k] = true;
                 }
             }
         }
         if map.is_empty() {
             return changed;
         }
+        remove_params(f, &gone);
         replace_uses(f, &map);
         changed = true;
     }
@@ -531,13 +548,15 @@ fn remove_dead(f: &mut Function) -> bool {
                 }
             }
         }
-        for b in 1..f.blocks.len() {
-            for k in (0..f.blocks[b].params.len()).rev() {
-                if !live.contains(&f.blocks[b].params[k].0) {
-                    remove_param(f, b, k);
-                    removed = true;
-                }
-            }
+        let gone: Vec<Vec<bool>> = f
+            .blocks
+            .iter()
+            .enumerate()
+            .map(|(b, blk)| blk.params.iter().map(|(p, _)| b > 0 && !live.contains(p)).collect())
+            .collect();
+        if gone.iter().flatten().any(|&g| g) {
+            remove_params(f, &gone);
+            removed = true;
         }
         if !removed {
             return changed;
