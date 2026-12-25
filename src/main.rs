@@ -65,6 +65,10 @@ ENVIRONMENT:
     CC                   C compiler to use (default: cc; the LLVM backend
                          uses it if it is a clang, else clang)
     TINYSWIFT_DEBUG_ARC  With run-ir: report objects still alive at exit
+    TINYSWIFT_CACHE_DIR  Where build and run keep executables for reuse
+                         (default: $XDG_CACHE_HOME/tinyswift or
+                         ~/.cache/tinyswift); TINYSWIFT_NO_CACHE turns the
+                         cache off
 ";
 
 struct Opts {
@@ -344,6 +348,21 @@ fn main() -> ExitCode {
             }
         }
     }
+    // An executable built from exactly these inputs and options before is
+    // reused (`build` copies it, `run` runs it).
+    if let Some(entry) = cache_entry(&opts, &files) {
+        if entry.exists() {
+            if opts.cmd == "build" {
+                let (exe, _tmp) = exe_path(&opts);
+                if std::fs::copy(&entry, &exe).is_ok() {
+                    return finish(&opts, &exe);
+                }
+            } else {
+                return finish(&opts, &entry);
+            }
+        }
+        let _ = CACHE_ENTRY.set(entry);
+    }
     let file = if opts.test {
         match tinyswift::test_module(files, &opts.modules) {
             Ok((f, _)) => f,
@@ -422,8 +441,70 @@ fn exe_path(opts: &Opts) -> (PathBuf, Option<TempDir>) {
     }
 }
 
+/// Where this build's executable goes in the build cache, once built.
+static CACHE_ENTRY: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+
+/// The build cache: `$TINYSWIFT_CACHE_DIR`, else `$XDG_CACHE_HOME/tinyswift`
+/// or `~/.cache/tinyswift`; none with `TINYSWIFT_NO_CACHE` set.
+fn cache_dir() -> Option<PathBuf> {
+    if std::env::var_os("TINYSWIFT_NO_CACHE").is_some() {
+        return None;
+    }
+    if let Some(d) = std::env::var_os("TINYSWIFT_CACHE_DIR") {
+        return Some(PathBuf::from(d));
+    }
+    if let Some(d) = std::env::var_os("XDG_CACHE_HOME") {
+        return Some(PathBuf::from(d).join("tinyswift"));
+    }
+    std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".cache").join("tinyswift"))
+}
+
+/// The cache path of the executable for `build`/`run` of `files` with
+/// `opts`: named by a hash of everything that goes into it (this compiler
+/// binary, the sources, the options, the C inputs and `CC`).
+fn cache_entry(opts: &Opts, files: &[(String, String)]) -> Option<PathBuf> {
+    use std::hash::{Hash, Hasher};
+    if !matches!(opts.cmd.as_str(), "build" | "run") {
+        return None;
+    }
+    let dir = cache_dir()?;
+    // Two independently seeded hashes make a 128-bit key.
+    let mut hashers =
+        [std::collections::hash_map::DefaultHasher::new(), std::collections::hash_map::DefaultHasher::new()];
+    "tinyswift-build-cache".hash(&mut hashers[1]);
+    let exe = std::env::current_exe().ok()?;
+    let meta = std::fs::metadata(&exe).ok()?;
+    for h in &mut hashers {
+        env!("CARGO_PKG_VERSION").hash(h);
+        exe.hash(h);
+        meta.len().hash(h);
+        meta.modified().ok().hash(h);
+        files.hash(h);
+        (opts.test, &opts.modules, &opts.module, &opts.opt, opts.no_alloc, opts.strict_memory_safety).hash(h);
+        (&opts.backend, &opts.target, opts.static_link, &opts.link).hash(h);
+        std::env::var("CC").ok().hash(h);
+        for l in &opts.link {
+            // The contents of C sources, objects and libraries.
+            std::fs::read(l).ok().hash(h);
+        }
+    }
+    std::fs::create_dir_all(&dir).ok()?;
+    Some(dir.join(format!("{:016x}{:016x}", hashers[0].finish(), hashers[1].finish())))
+}
+
 /// Runs the executable `build` or `run` produced (for `run`).
 fn finish(opts: &Opts, exe: &Path) -> ExitCode {
+    if let Some(entry) = CACHE_ENTRY.get()
+        && !entry.exists()
+    {
+        // Into the cache under a temporary name, then renamed: a reader
+        // never sees half a file.
+        let tmp = entry.with_extension(format!("tmp{}", std::process::id()));
+        if std::fs::copy(exe, &tmp).is_ok() {
+            let _ = std::fs::rename(&tmp, entry);
+        }
+        let _ = std::fs::remove_file(&tmp);
+    }
     if opts.cmd == "build" {
         return ExitCode::SUCCESS;
     }

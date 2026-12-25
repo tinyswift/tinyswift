@@ -24,15 +24,33 @@ pub struct Diagnostic {
     pub message: String,
     pub span: Span,
     pub notes: Vec<String>,
+    /// Suggested edits that fix the error (for editors and agents).
+    pub fixes: Vec<Fix>,
+}
+
+/// A suggested edit: replace `span` with `text`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Fix {
+    pub title: String,
+    pub span: Span,
+    pub text: String,
+    /// The text `span` must hold for the fix to apply (unchecked if empty).
+    pub old: String,
 }
 
 impl Diagnostic {
     pub fn error(span: Span, message: impl Into<String>) -> Self {
-        Diagnostic { message: message.into(), span, notes: Vec::new() }
+        Diagnostic { message: message.into(), span, notes: Vec::new(), fixes: Vec::new() }
     }
 
     pub fn with_note(mut self, note: impl Into<String>) -> Self {
         self.notes.push(note.into());
+        self
+    }
+
+    /// A fix that replaces `span`, which must hold `old`, with `text`.
+    pub fn with_fix(mut self, title: impl Into<String>, span: Span, old: &str, text: impl Into<String>) -> Self {
+        self.fixes.push(Fix { title: title.into(), span, text: text.into(), old: old.into() });
         self
     }
 }
@@ -143,20 +161,46 @@ impl SourceFile {
         RenderedDiagnostic { file: self, diag: d }.to_string()
     }
 
+    /// The fixes of `d` that apply to this source.
+    pub fn fixes<'a>(&self, d: &'a Diagnostic) -> Vec<&'a Fix> {
+        d.fixes
+            .iter()
+            .filter(|x| {
+                x.span.start <= x.span.end
+                    && self.text.get(x.span.start..x.span.end).is_some_and(|t| x.old.is_empty() || t == x.old)
+            })
+            .collect()
+    }
+
     /// Render as a single-line JSON object (for editors and AI agents).
     pub fn render_json(&self, d: &Diagnostic) -> String {
         let (line, col) = self.line_col(d.span.start);
         let (end_line, end_col) = self.line_col(d.span.end);
         let notes: Vec<String> = d.notes.iter().map(|n| json_str(n)).collect();
+        let fixes: Vec<String> = self
+            .fixes(d)
+            .into_iter()
+            .map(|x| {
+                let (line, col) = self.line_col(x.span.start);
+                let (end_line, end_col) = self.line_col(x.span.end);
+                format!(
+                    "{{\"title\":{},\"file\":{},\"line\":{line},\"column\":{col},\"endLine\":{end_line},\"endColumn\":{end_col},\"text\":{}}}",
+                    json_str(&x.title),
+                    json_str(&self.parts[self.file_of(x.span.start)].name),
+                    json_str(&x.text)
+                )
+            })
+            .collect();
         format!(
-            "{{\"severity\":\"error\",\"file\":{},\"line\":{},\"column\":{},\"endLine\":{},\"endColumn\":{},\"message\":{},\"notes\":[{}]}}",
+            "{{\"severity\":\"error\",\"file\":{},\"line\":{},\"column\":{},\"endLine\":{},\"endColumn\":{},\"message\":{},\"notes\":[{}],\"fixes\":[{}]}}",
             json_str(&self.parts[self.file_of(d.span.start)].name),
             line,
             col,
             end_line,
             end_col,
             json_str(&d.message),
-            notes.join(",")
+            notes.join(","),
+            fixes.join(",")
         )
     }
 }
@@ -197,6 +241,10 @@ impl fmt::Display for RenderedDiagnostic<'_> {
         write!(f, "{:>w$} | {}{}", "", " ".repeat(col - 1), "^".repeat(width), w = gutter)?;
         for note in &self.diag.notes {
             write!(f, "\n{:>w$} = note: {}", "", note, w = gutter)?;
+        }
+        for fix in self.file.fixes(self.diag) {
+            let (line, col) = self.file.line_col(fix.span.start);
+            write!(f, "\n{:>w$} = fix-it: {} (at {line}:{col})", "", fix.title, w = gutter)?;
         }
         Ok(())
     }

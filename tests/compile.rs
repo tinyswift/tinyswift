@@ -461,6 +461,17 @@ fn json_diagnostics() {
     assert!(!out.status.success());
     assert!(stdout.contains("\"line\":1,\"column\":7"), "{stdout}");
     assert!(stdout.contains("\"message\":\"cannot find 'y' in scope\""), "{stdout}");
+
+    // A likely typo comes with a fix-it.
+    let dir = temp_dir("fixit");
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("main.swift");
+    std::fs::write(&file, "let total = 3\nprint(totl)\n").unwrap();
+    let out = Command::new(bin()).args(["check", "--diagnostics=json"]).arg(&file).output().unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("\"notes\":[\"did you mean 'total'?\"]"), "{stdout}");
+    assert!(stdout.contains("\"line\":2,\"column\":7,\"endLine\":2,\"endColumn\":11,\"text\":\"total\""), "{stdout}");
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -962,6 +973,26 @@ fn language_server() {
     want.sort();
     assert_eq!(uris, want);
 
+    // Renaming `area` edits both files; `Int` (not declared here) and a
+    // keyword as the new name are refused.
+    let rename = |id: u32, character: u32, new_name: &str| {
+        format!(
+            r#"{{"jsonrpc":"2.0","id":{id},"method":"textDocument/rename","params":{{"textDocument":{{"uri":{}}},"position":{{"line":0,"character":{character}}},"newName":"{new_name}"}}}}"#,
+            esc(&main_uri)
+        )
+    };
+    send(rename(32, 15, "surface"));
+    let renamed = recv();
+    let changes = renamed.at(&["result", "changes"]).unwrap();
+    for u in [&main_uri, &shapes_uri] {
+        let edits = changes.get(u).and_then(Json::as_array).unwrap();
+        assert!(edits.iter().all(|e| e.get("newText").and_then(Json::as_str) == Some("surface")));
+    }
+    send(rename(33, 15, "while"));
+    assert_eq!(recv().at(&["error", "code"]).and_then(Json::as_i64), Some(-32602));
+    send(rename(34, 8, "Integer"));
+    assert_eq!(recv().at(&["error", "code"]).and_then(Json::as_i64), Some(-32602));
+
     // Hovering a variable shows its type from the checker.
     send(format!(
         r#"{{"jsonrpc":"2.0","id":30,"method":"textDocument/hover","params":{{"textDocument":{{"uri":{}}},"position":{{"line":1,"character":7}}}}}}"#,
@@ -1062,6 +1093,34 @@ fn language_server() {
     assert_eq!(complete(11, 1, 14), ["area"]);
     assert!(complete(12, 2, 1).iter().any(|l| l == "print"));
 
+    // An error with a fix-it offers it as a quick fix.
+    send(format!(
+        r#"{{"jsonrpc":"2.0","method":"textDocument/didChange","params":{{"textDocument":{{"uri":{},"version":9}},"contentChanges":[{{"text":{}}}]}}}}"#,
+        esc(&main_uri),
+        esc("let n = 1\nn = 2\nprint(n)\n")
+    ));
+    loop {
+        let m = recv();
+        if m.at(&["params", "uri"]).and_then(Json::as_str) == Some(main_uri.as_str())
+            && m.at(&["params", "diagnostics"]).and_then(Json::as_array).is_some_and(|a| !a.is_empty())
+        {
+            break;
+        }
+    }
+    send(format!(
+        r#"{{"jsonrpc":"2.0","id":13,"method":"textDocument/codeAction","params":{{"textDocument":{{"uri":{}}},"range":{{"start":{{"line":1,"character":0}},"end":{{"line":1,"character":1}}}},"context":{{"diagnostics":[]}}}}}}"#,
+        esc(&main_uri)
+    ));
+    let mut actions = recv();
+    while actions.get("id").is_none() {
+        actions = recv();
+    }
+    let action = &actions.get("result").and_then(Json::as_array).unwrap()[0];
+    assert_eq!(action.get("title").and_then(Json::as_str), Some("Change 'let' to 'var'"));
+    let edit = &action.at(&["edit", "changes"]).and_then(|c| c.get(&main_uri)).and_then(Json::as_array).unwrap()[0];
+    assert_eq!(edit.get("newText").and_then(Json::as_str), Some("var"));
+    assert_eq!(edit.at(&["range", "end", "character"]).and_then(Json::as_i64), Some(3));
+
     send(r#"{"jsonrpc":"2.0","id":6,"method":"shutdown"}"#.into());
     let mut bye = recv();
     while bye.get("id").is_none() {
@@ -1135,5 +1194,35 @@ fn mcp_server() {
     );
     assert_eq!(text(7), ("let x = 1 + 2\n".to_string(), false));
     assert_eq!(replies[8].at(&["error", "code"]).and_then(Json::as_i64), Some(-32601));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `run` and `build` reuse the executable built from the same inputs:
+/// the second run takes it from the build cache, and a changed source
+/// misses it.
+#[test]
+fn build_cache() {
+    let dir = temp_dir("cache");
+    let cache = dir.join("cache");
+    std::fs::create_dir_all(&dir).unwrap();
+    let src = dir.join("main.swift");
+    std::fs::write(&src, "print(\"fresh\")\n").unwrap();
+    let run = || {
+        let out = Command::new(bin()).arg("run").arg(&src).env("TINYSWIFT_CACHE_DIR", &cache).output().unwrap();
+        String::from_utf8(out.stdout).unwrap()
+    };
+    assert_eq!(run(), "fresh\n");
+    let entries: Vec<_> = std::fs::read_dir(&cache).unwrap().map(|e| e.unwrap().path()).collect();
+    assert_eq!(entries.len(), 1);
+    // Replace the cached executable: the next run must use it.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::write(&entries[0], "#!/bin/sh\necho cached\n").unwrap();
+        std::fs::set_permissions(&entries[0], std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(run(), "cached\n");
+    }
+    std::fs::write(&src, "print(\"changed\")\n").unwrap();
+    assert_eq!(run(), "changed\n");
     let _ = std::fs::remove_dir_all(&dir);
 }

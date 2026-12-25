@@ -322,6 +322,34 @@ impl Checker {
     }
 }
 
+/// The Levenshtein distance between two names.
+fn edit_distance(a: &str, b: &str) -> usize {
+    let b: Vec<char> = b.chars().collect();
+    let mut row: Vec<usize> = (0..=b.len()).collect();
+    for (i, ca) in a.chars().enumerate() {
+        let mut prev = row[0];
+        row[0] = i + 1;
+        for (j, &cb) in b.iter().enumerate() {
+            let cur = row[j + 1];
+            row[j + 1] = (prev + usize::from(ca != cb)).min(row[j] + 1).min(cur + 1);
+            prev = cur;
+        }
+    }
+    row[b.len()]
+}
+
+impl Diagnostic {
+    /// The note (and, with the constant's `let` keyword, the fix-it) for an
+    /// error about changing a constant.
+    fn let_to_var(self, let_keyword: Option<&Span>) -> Diagnostic {
+        let d = self.with_note("change 'let' to 'var' to make it mutable");
+        match let_keyword {
+            Some(&k) => d.with_fix("Change 'let' to 'var'", k, "let", "var"),
+            None => d,
+        }
+    }
+}
+
 /// A type C has too: integers, floating point and `Bool`.
 pub fn is_c_scalar(t: Type) -> bool {
     t.is_numeric() || t == Type::Bool
@@ -344,6 +372,7 @@ fn check_program(mut program: Program, intrinsics: bool) -> Result<Checked> {
         scopes: vec![HashMap::new()],
         counter: 0,
         deferred: HashSet::new(),
+        let_keywords: HashMap::new(),
         ret_ty: None,
         opaque: HashMap::new(),
         existentials: HashMap::new(),
@@ -1345,6 +1374,9 @@ struct Checker {
     /// Unique names of `let` constants declared without a value (assigned
     /// later; `definite` checks they are assigned exactly once).
     deferred: HashSet<String>,
+    /// The `let` keyword of each constant declared by a statement (by
+    /// unique name), for the fix-it that makes it a `var`.
+    let_keywords: HashMap<String, Span>,
     ret_ty: Option<Type>,
     inout_vars: HashSet<String>,
     /// `mutating` methods of noncopyable structs. Their `self` is an object
@@ -2093,6 +2125,24 @@ impl Checker {
         self.globals.push((unique.clone(), t));
         self.statics.insert((id, st.name.clone()), VarInfo { ty: t, mutable: st.mutable, unique });
         Ok(())
+    }
+
+    /// The variable in scope or function whose name is closest to `n`, if
+    /// one is close enough to be a likely typo.
+    fn similar_name(&self, n: &str) -> Option<String> {
+        let vars = self.scopes.iter().flat_map(|s| s.keys().map(String::as_str));
+        let funcs = self.funcs.keys().map(|(f, _, _)| f.as_str());
+        let mut best: Option<(usize, &str)> = None;
+        for cand in vars.chain(funcs) {
+            if cand.starts_with('$') || cand.starts_with("__") || cand == n {
+                continue;
+            }
+            let d = edit_distance(n, cand);
+            if d <= (n.chars().count() / 3).max(1) && best.is_none_or(|(bd, b)| (d, cand) < (bd, b)) {
+                best = Some((d, cand));
+            }
+        }
+        best.map(|(_, c)| c.to_string())
     }
 
     fn declare(&mut self, name: &str, span: Span, ty: Type, mutable: bool) -> Result<String> {
@@ -3038,6 +3088,7 @@ impl Checker {
     }
 
     fn stmt(&mut self, s: &mut Stmt) -> Result<()> {
+        let stmt_start = s.span.start;
         match &mut s.kind {
             StmtKind::VarDecl { mutable, name, name_span, ty, init, resolved } => {
                 // `let s: Set = [1, 2]`: the element type comes from the literal.
@@ -3080,6 +3131,9 @@ impl Checker {
                         *resolved = t;
                         *name = self.declare(name, *name_span, t, *mutable)?;
                         if !*mutable {
+                            self.let_keywords.insert(name.clone(), Span::new(stmt_start, stmt_start + 3));
+                        }
+                        if !*mutable {
                             self.deferred.insert(name.clone());
                         }
                         return Ok(());
@@ -3103,6 +3157,9 @@ impl Checker {
                 *resolved = actual;
                 let copy = self.inout_copies_next.remove(name.as_str());
                 *name = self.declare(name, *name_span, actual, *mutable)?;
+                if !*mutable {
+                    self.let_keywords.insert(name.clone(), Span::new(stmt_start, stmt_start + 3));
+                }
                 if copy {
                     self.inout_copies.insert(name.clone());
                 }
@@ -3751,7 +3808,7 @@ impl Checker {
                         e.span,
                         format!("cannot {verb} value: '{}' is a 'let' constant", source_name(unique)),
                     )
-                    .with_note("change 'let' to 'var' to make it mutable"));
+                    .let_to_var(self.let_keywords.get(unique.as_str())));
                 }
                 Ok(())
             }
@@ -3813,7 +3870,7 @@ impl Checker {
                         e.span,
                         format!("cannot {verb} property: '{}' is a 'let' constant", source_name(u)),
                     )
-                    .with_note("change 'let' to 'var' to make it mutable")),
+                    .let_to_var(self.let_keywords.get(u.as_str()))),
                     (Err(d), _) => Err(d),
                 }
             }
@@ -3825,7 +3882,7 @@ impl Checker {
                         e.span,
                         format!("cannot assign through subscript: '{}' is a 'let' constant", source_name(u)),
                     )
-                    .with_note("change 'let' to 'var' to make it mutable")),
+                    .let_to_var(self.let_keywords.get(u.as_str()))),
                     (Err(d), _) => Err(d),
                 }
             }
@@ -4207,6 +4264,13 @@ impl Checker {
                         d = d.with_note(format!("'{n}' is a function; call it with '{n}(...)'"));
                     } else if self.struct_ids.contains_key(n.as_str()) {
                         d = d.with_note(format!("'{n}' is a type; create a value with '{n}(...)'"));
+                    } else if let Some(near) = self.similar_name(n) {
+                        d = d.with_note(format!("did you mean '{near}'?")).with_fix(
+                            format!("Replace with '{near}'"),
+                            e.span,
+                            n,
+                            near,
+                        );
                     }
                     return Err(d);
                 }
@@ -6380,7 +6444,16 @@ impl Checker {
             }
             let candidates: Vec<String> = self.funcs.values().filter(|s| s.name == name).map(|s| s.display()).collect();
             if candidates.is_empty() {
-                return Err(Diagnostic::error(name_span, format!("cannot find '{name}' in scope")));
+                let d = Diagnostic::error(name_span, format!("cannot find '{name}' in scope"));
+                return Err(match self.similar_name(&name) {
+                    Some(near) => d.with_note(format!("did you mean '{near}'?")).with_fix(
+                        format!("Replace with '{near}'"),
+                        name_span,
+                        &name,
+                        near,
+                    ),
+                    None => d,
+                });
             }
             let mut d =
                 Diagnostic::error(span, format!("no '{name}' accepts the argument labels '({})'", labels_str(&labels)));

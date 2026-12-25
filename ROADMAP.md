@@ -483,6 +483,11 @@ Status: ✅ done · 🚧 in progress · ⏳ planned
 * ✅ Parallel code generation: Cranelift compiles functions on all cores.
   The tinyIR optimizer's passes are linear per round (the test suite runs
   2.7× faster), so a whole build of a test program takes ~60 ms.
+* ✅ Build cache, step 1 of incremental builds: `build` and `run` keep each
+  executable under a hash of everything that went into it (the compiler
+  binary, the sources, the options, C inputs and `CC`), so an unchanged
+  program is not compiled again (a cached `run` of a small program: about
+  5 ms instead of 250 ms).
 * Incremental compilation driven by a query-based front end (multi-file
   modules are in, see M7).
 
@@ -627,7 +632,14 @@ Status: ✅ done · 🚧 in progress · ⏳ planned
   type of `x` when the text alone does not tell.
 * ✅ Language server references: every use of the name under the cursor
   in the module (by name; shadowing is not told apart).
-* Language server, next: fix-its and rename (and the same through MCP).
+* ✅ Language server rename: every occurrence of a name the module
+  declares, in every file (refused for library names and for a new name
+  that is not an identifier).
+* ✅ Fix-its: errors can carry suggested edits ("did you mean 'total'?"
+  for a likely typo of a name in scope, `let` → `var` for an assignment
+  to a constant). They show as `fix-it:` lines, in `--diagnostics=json`
+  (`fixes`), through MCP and as language server quick fixes
+  (`textDocument/codeAction`).
 
 ### M8 — Production 🚧
 
