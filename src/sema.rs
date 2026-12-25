@@ -213,6 +213,9 @@ pub struct Checked {
     /// With `record_types(true)`: the types of names, members and calls in
     /// user code, and of declared variables, by span (for editor hovers).
     pub types: Vec<(Span, String)>,
+    /// The symbol of the library's `__tsCoEntry`, which a task's coroutine
+    /// runs, when the program starts tasks on their own stacks.
+    pub co_entry: Option<String>,
 }
 
 thread_local! {
@@ -562,6 +565,7 @@ fn check_program(mut program: Program, intrinsics: bool) -> Result<Checked> {
         user_types: HashSet::new(),
         synthesized_eq: HashSet::new(),
         pointer_structs: Vec::new(),
+        co_entry: None,
         await_depth: 0,
         async_ctx: vec![true],
         assign_target: false,
@@ -1202,6 +1206,7 @@ fn check_program(mut program: Program, intrinsics: bool) -> Result<Checked> {
         witnesses: cx.witnesses,
         inout_vars: cx.inout_vars,
         types: cx.types,
+        co_entry: cx.co_entry,
     })
 }
 
@@ -1643,6 +1648,8 @@ struct Checker {
     /// Struct pointee types of pointer types, with where they were named:
     /// checked to have a C layout once every struct is resolved.
     pointer_structs: Vec<(Type, Span)>,
+    /// See `Checked::co_entry`.
+    co_entry: Option<String>,
     /// Inside how many `await` expressions.
     await_depth: usize,
     /// Whether each enclosing function or closure supports concurrency
@@ -8228,6 +8235,21 @@ impl Checker {
                 if store { Type::Void } else { t }
             }
             // The standard library's access to the process (see `PRELUDE`).
+            // Tasks on their own stacks (see `crate::coro`): start one, and
+            // let the others run.
+            "__tsCoSpawn" => {
+                expect_args(name, args, &[None], span)?;
+                let t = self.expr(&mut args[0].value, None)?;
+                let Some(entry) = self.funcs.get(&("__tsCoEntry".to_string(), vec![None], vec![t])) else {
+                    return Err(Diagnostic::error(span, "'__tsCoSpawn' takes a '__Coroutine'"));
+                };
+                self.co_entry = Some(entry.symbol.clone());
+                Type::Void
+            }
+            "__tsCoYield" => {
+                expect_args(name, args, &[], span)?;
+                Type::Int
+            }
             "__tsArgCount" | "__tsWallNanos" | "__tsMonotonicNanos" => {
                 expect_args(name, args, &[], span)?;
                 Type::Int

@@ -396,6 +396,12 @@ impl Interp<'_> {
     fn call(&mut self, name: &str, args: Vec<Val>) -> Result<Vec<Val>, Trap> {
         if let Some(c) = name.strip_prefix("c:") {
             let c = c.split('#').next().unwrap_or(c);
+            // No coroutines here: a task runs to completion when it starts.
+            if let ("ts_co_spawn", [Val::Int(f), co]) = (c, args.as_slice()) {
+                let entry = self.m.funcs[*f as usize].name.clone();
+                self.call(&entry, vec![*co])?;
+                return Ok(vec![]);
+            }
             return c_call(c, &args)
                 .map(|v| vec![v])
                 .ok_or_else(|| Trap(format!("Fatal error: the tinyIR interpreter cannot call the C function '{c}'")));
@@ -628,6 +634,7 @@ fn c_call(name: &str, args: &[Val]) -> Option<Val> {
     Some(match (name, args) {
         // One address space: C's addresses are linear-memory ones.
         ("ts_ptr_from_raw" | "ts_ptr_to_raw", [v]) => *v,
+        ("ts_co_yield", []) => Val::Int(0),
         ("abs", [Val::Int(x)]) => Val::Int(wrap(x.abs(), Type::Int32)),
         ("labs" | "llabs", [Val::Int(x)]) => Val::Int(wrap(x.abs(), Type::Int)),
         (_, [_]) => Val::Float(match name {

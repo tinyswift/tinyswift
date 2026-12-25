@@ -1,0 +1,11 @@
+consumer waits
+main resumes it
+consumer got 21
+result 42
+a 0
+b 0
+a 1
+b 1
+a 2
+b 2
+1000 slept

@@ -67,6 +67,7 @@ pub fn generate(checked: &Checked, module: &str) -> String {
         boxes: HashMap::new(),
         done_helpers: HashSet::new(),
         need_unicode: false,
+        need_coro: false,
         need_props: false,
         handlers: Vec::new(),
         throws_ret: None,
@@ -526,6 +527,10 @@ pub fn generate(checked: &Checked, module: &str) -> String {
     if g.need_props {
         unicode.push_str(&crate::unicode::c_props_runtime());
     }
+    if g.need_coro {
+        unicode.push_str("#define TS_CO_ARP 1\n");
+        unicode.push_str(crate::coro::CORO_C);
+    }
     g.out = g.out.replacen("/*TS_UNICODE*/\n", &unicode, 1);
     g.out.replace("/*TS_LITERALS*/\n", &g.lit_defs).replacen("/*TS_CLOSURES*/\n", &closures, 1)
 }
@@ -857,6 +862,8 @@ struct Gen<'a> {
     /// The program uses grapheme clusters / `Character` properties, so the
     /// Unicode tables are emitted.
     need_unicode: bool,
+    /// Whether the program starts tasks on their own stacks (`crate::coro`).
+    need_coro: bool,
     need_props: bool,
     /// Enclosing `do` handlers, innermost last: (C label, scope index).
     handlers: Vec<(String, usize)>,
@@ -1793,8 +1800,8 @@ impl<'a> Gen<'a> {
             }
             flatten_print(v, &mut parts);
         }
-        let exprs = parts.iter().filter(|p| matches!(p, PrintPart::Value(_))).count();
-        let hoist = exprs > 1 && parts.iter().any(|p| matches!(p, PrintPart::Value(e) if contains_call(e)));
+        // A call (which may print) is evaluated before anything prints.
+        let hoist = parts.len() > 1 && parts.iter().any(|p| matches!(p, PrintPart::Value(e) if contains_call(e)));
         let mut lines = Vec::new();
         for p in parts {
             match p {
@@ -3807,6 +3814,15 @@ impl<'a> Gen<'a> {
                 v
             }
             "__tsArgCount" => "(int64_t)ts_argc".into(),
+            "__tsCoSpawn" => {
+                self.need_coro = true;
+                let entry = func(self.checked.co_entry.as_deref().expect("checked spawn"));
+                format!("ts_co_spawn((int64_t)(intptr_t){entry}, (int64_t)(intptr_t){})", vals[0])
+            }
+            "__tsCoYield" => {
+                self.need_coro = true;
+                "ts_co_yield()".into()
+            }
             "__tsUTF8" => self.owned(e.ty, &format!("ts_str_utf8({}, &{})", vals[0], arr_desc(e.ty))),
             "__tsStringFromUTF8" => self.owned(Type::String, &format!("ts_str_from_utf8({})", vals[0])),
             // Memory-mapped hardware registers (`import _Volatile`).

@@ -29,27 +29,74 @@ use super::*;
 /// (child tasks run eagerly).
 pub(super) const PRELUDE: &str = "\
 enum Never {}
-struct Task<Success: Sendable> {
-    let value: Success
-    func cancel() {}
+// Each task runs on its own stack (see `crate::coro`), started at once
+// and running until it finishes or waits; waiting lets the other tasks
+// run. A coroutine object keeps itself alive until its body returns.
+final class __Coroutine {
+    let __body: () -> Void
+    var __done = false
+    var __self: __Coroutine? = nil
+    init(_ body: @escaping () -> Void) {
+        __body = body
+    }
 }
-func __tsTask<Success>(_ operation: () -> Success) -> Task<Success> {
-    return Task<Success>(value: operation())
+func __tsCoEntry(_ co: __Coroutine) {
+    co.__body()
+    co.__done = true
+    co.__self = nil
+}
+func __tsStartTask(_ body: @escaping () -> Void) -> __Coroutine {
+    let co = __Coroutine(body)
+    co.__self = co
+    __tsCoSpawn(co)
+    return co
+}
+// Lets the other tasks run until `ready()`. Outside any task, with no
+// task left to run, nothing can make it ready.
+func __tsWaitUntil(_ ready: () -> Bool) {
+    while !ready() {
+        if __tsCoYield() == 0 && !ready() {
+            fatalError(\"all tasks are waiting (deadlock): nothing can resume the awaited continuation or task\")
+        }
+    }
+}
+final class __TaskBox<T> {
+    var __result: T? = nil
+    init() {}
+}
+struct Task<Success: Sendable> {
+    let __box: __TaskBox<Success>
+    func cancel() {}
+    func __value() async -> Success {
+        let box = __box
+        __tsWaitUntil({ box.__result != nil })
+        return box.__result!
+    }
+}
+func __tsTask<Success>(_ operation: @escaping () -> Success) -> Task<Success> {
+    let box = __TaskBox<Success>()
+    __tsStartTask({ box.__result = operation() })
+    return Task<Success>(__box: box)
 }
 struct __VoidTask {
+    let __co: __Coroutine
     func cancel() {}
-    func __value() async {}
+    func __value() async {
+        let co = __co
+        __tsWaitUntil({ co.__done })
+    }
 }
-func __tsVoidTask(_ operation: () -> Void) -> __VoidTask {
-    operation()
-    return __VoidTask()
+func __tsVoidTask(_ operation: @escaping () -> Void) -> __VoidTask {
+    return __VoidTask(__co: __tsStartTask(operation))
 }
 func __tsTaskIsCancelled() -> Bool {
     return false
 }
 func __tsTaskCheckCancellation() throws {}
-func __tsTaskYield() async {}
-// Tasks run one after another, so sleeping waits for the time to pass.
+func __tsTaskYield() async {
+    __tsCoYield()
+}
+// Sleeping lets the other tasks run until the time has passed.
 func __tsTaskSleep(nanoseconds duration: UInt64) async throws {
     __tsSpin(Int(duration))
 }
@@ -59,13 +106,21 @@ func __tsTaskSleepFor(_ duration: Duration) async throws {
 func __tsSpin(_ nanoseconds: Int) {
     let clock = ContinuousClock()
     let end = clock.now.advanced(by: .nanoseconds(nanoseconds))
-    while clock.now < end {}
+    while clock.now < end {
+        __tsCoYield()
+    }
+}
+final class __OutcomeBox<T> {
+    var __outcome: __TaskOutcome<T>? = nil
+    init() {}
 }
 struct __ThrowingTask<Success: Sendable> {
-    let __outcome: __TaskOutcome<Success>
+    let __box: __OutcomeBox<Success>
     func cancel() {}
     func __value() async throws -> Success {
-        switch __outcome {
+        let box = __box
+        __tsWaitUntil({ box.__outcome != nil })
+        switch box.__outcome! {
         case .value(let v):
             return v
         case .failure(let e):
@@ -73,32 +128,45 @@ struct __ThrowingTask<Success: Sendable> {
         }
     }
 }
+final class __ErrorBox {
+    var __errors: [any Error] = []
+    init() {}
+}
 struct __ThrowingVoidTask {
-    let __errors: [any Error]
+    let __co: __Coroutine
+    let __box: __ErrorBox
     func cancel() {}
     func __value() async throws {
-        if !__errors.isEmpty {
-            throw __errors[0]
+        let co = __co
+        __tsWaitUntil({ co.__done })
+        if !__box.__errors.isEmpty {
+            throw __box.__errors[0]
         }
     }
 }
-func __tsThrowingVoidTask(_ operation: () throws -> Void) -> __ThrowingVoidTask {
-    do {
-        try operation()
-        return __ThrowingVoidTask(__errors: [])
-    } catch {
-        return __ThrowingVoidTask(__errors: [error])
-    }
+func __tsThrowingVoidTask(_ operation: @escaping () throws -> Void) -> __ThrowingVoidTask {
+    let box = __ErrorBox()
+    let co = __tsStartTask({
+        do {
+            try operation()
+        } catch {
+            box.__errors.append(error)
+        }
+    })
+    return __ThrowingVoidTask(__co: co, __box: box)
 }
-func __tsThrowingTask<Success>(_ operation: () throws -> Success) -> __ThrowingTask<Success> {
-    do {
-        return __ThrowingTask<Success>(__outcome: .value(try operation()))
-    } catch {
-        return __ThrowingTask<Success>(__outcome: .failure(error))
-    }
+func __tsThrowingTask<Success>(_ operation: @escaping () throws -> Success) -> __ThrowingTask<Success> {
+    let box = __OutcomeBox<Success>()
+    __tsStartTask({
+        do {
+            box.__outcome = .value(try operation())
+        } catch {
+            box.__outcome = .failure(error)
+        }
+    })
+    return __ThrowingTask<Success>(__box: box)
 }
-// Continuations: the body runs to completion first (tasks are not
-// suspended), so it must resume the continuation before it returns.
+// Continuations: waiting for one lets the other tasks run.
 final class __Continuation<T> {
     var __value: T?
     init() {}
@@ -158,33 +226,29 @@ final class __VoidThrowingContinuation {
 func __tsWithContinuation<T>(_ seed: T?, _ body: (__Continuation<T>) -> Void) async -> T {
     let c = __Continuation<T>()
     body(c)
-    guard let value = c.__value else { fatalError(\"the continuation was not resumed before the body of 'withCheckedContinuation' returned (tinyswift does not suspend tasks yet)\") }
-    return value
+    __tsWaitUntil({ c.__value != nil })
+    return c.__value!
 }
 func __tsWithVoidContinuation(_ body: (__VoidContinuation) -> Void) async {
     let c = __VoidContinuation()
     body(c)
-    if !c.__resumed {
-        fatalError(\"the continuation was not resumed before the body of 'withCheckedContinuation' returned (tinyswift does not suspend tasks yet)\")
-    }
+    __tsWaitUntil({ c.__resumed })
 }
 func __tsWithThrowingContinuation<T>(_ seed: T?, _ body: (__ThrowingContinuation<T>) -> Void) async throws -> T {
     let c = __ThrowingContinuation<T>()
     body(c)
+    __tsWaitUntil({ c.__value != nil || c.__error != nil })
     if let error = c.__error {
         throw error
     }
-    guard let value = c.__value else { fatalError(\"the continuation was not resumed before the body of 'withCheckedContinuation' returned (tinyswift does not suspend tasks yet)\") }
-    return value
+    return c.__value!
 }
 func __tsWithVoidThrowingContinuation(_ body: (__VoidThrowingContinuation) -> Void) async throws {
     let c = __VoidThrowingContinuation()
     body(c)
+    __tsWaitUntil({ c.__resumed })
     if let error = c.__error {
         throw error
-    }
-    if !c.__resumed {
-        fatalError(\"the continuation was not resumed before the body of 'withCheckedContinuation' returned (tinyswift does not suspend tasks yet)\")
     }
 }
 protocol AsyncIteratorProtocol {
@@ -565,7 +629,7 @@ impl Checker {
         }
     }
 
-    /// `task.value` of a throwing task is a call of its `__value()`.
+    /// `task.value` is a call of the task's `__value()`, which waits.
     pub(super) fn throwing_task_value(&mut self, e: &mut Expr) -> Result<()> {
         let ExprKind::Member(base, name, span) = &e.kind else { return Ok(()) };
         if name != "value" || self.user_task {
@@ -574,7 +638,7 @@ impl Checker {
         let t = self.expr(&mut (**base).clone(), None)?;
         let is_task = matches!(t, Type::Struct(id)
             if matches!(self.structs[id.0 as usize].name.as_str(), "__ThrowingVoidTask" | "__VoidTask")
-                || self.structs[id.0 as usize].type_args.as_ref().is_some_and(|(n, _)| n == "__ThrowingTask"));
+                || self.structs[id.0 as usize].type_args.as_ref().is_some_and(|(n, _)| n == "__ThrowingTask" || n == "Task"));
         if is_task {
             let span = *span;
             let ExprKind::Member(base, _, _) = std::mem::replace(&mut e.kind, ExprKind::Nil) else { unreachable!() };

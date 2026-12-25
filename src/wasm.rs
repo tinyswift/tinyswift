@@ -883,6 +883,27 @@ impl<'a> FnGen<'a> {
             Op::Call(name, args) if name.starts_with("c:") => {
                 // The C math functions Wasm has instructions for.
                 let c = name[2..].split('#').next().unwrap_or_default();
+                // No coroutines in Wasm: a task runs to completion when it
+                // starts, and there is never another task to yield to.
+                if c == "ts_co_yield" {
+                    self.code.i64(0);
+                    self.code.set(self.local[inst.results[0].0.0 as usize]);
+                    return Ok(());
+                }
+                if let ("ts_co_spawn", [f, co]) = (c, args.as_slice()) {
+                    self.get(*co);
+                    self.get(*f).op(op::I32_WRAP_I64);
+                    let key = (vec![valtype(self.ty(*co))], vec![]);
+                    let ty = match self.sigs.iter().position(|t| *t == key) {
+                        Some(i) => i,
+                        None => {
+                            self.sigs.push(key);
+                            self.sigs.len() - 1
+                        }
+                    } as u32;
+                    self.code.call_indirect(ty);
+                    return Ok(());
+                }
                 let x = self.local[args[0].0 as usize];
                 match c {
                     "ts_ptr_from_raw" | "ts_ptr_to_raw" => {

@@ -599,10 +599,16 @@ Status: ✅ done · 🚧 in progress · ⏳ planned
   `withCheckedThrowingContinuation` and the unsafe forms, for wrapping
   callback APIs. The result type comes from the context or from the
   closure parameter's annotation, and resuming twice traps as in Swift.
-  Tasks don't suspend yet, so the body must resume before it returns.
-* Concurrency, next: real suspension (continuations resumed later), a
-  work-stealing executor (or a single-threaded one on MCUs), and
-  region-based checks of values sent into tasks and actors.
+* ✅ Real suspension: each task runs on its own stack (`src/coro.rs`: a
+  small C runtime that switches stacks in assembly on x86-64, AArch64
+  and RISC-V 64). A task starts at once and runs until it waits. Waiting
+  for a continuation, another task's value, `Task.sleep` or
+  `Task.yield()` lets the other tasks run, round robin. Wasm, the
+  interpreter and bare metal run each task to completion when it starts.
+* Concurrency, next: group child tasks and async streams that wait, an
+  I/O event loop (tasks waiting on sockets), a work-stealing executor (or a
+  single-threaded one on MCUs), Wasm stack switching, and region-based
+  checks of values sent into tasks and actors.
 * ✅ C interop, step 1: `@_extern(c)` functions with scalar types, called
   with the C ABI by the C and Cranelift backends, and C sources, objects
   and libraries on the command line. The interpreter and Wasm provide the
