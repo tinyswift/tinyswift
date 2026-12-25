@@ -113,6 +113,10 @@ impl<'a> Ctx<'a> {
     fn call_name(&self, sym: &str) -> String {
         let sig = &self.checked.funcs[sym];
         let Some(c) = &sig.extern_c else { return sym.to_string() };
+        // The task runtime's own functions (`ts_co_wait_fd`).
+        if c.starts_with("ts_co_") {
+            self.c_shims.borrow_mut().entry(" coro".into()).or_insert_with(|| crate::coro::CORO_C.into());
+        }
         if sig.params.iter().chain(std::iter::once(&sig.ret)).any(|t| matches!(t, Type::Struct(_))) {
             return self.c_shim(c, &sig.params, sig.ret);
         }

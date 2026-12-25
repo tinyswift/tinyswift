@@ -20,8 +20,13 @@ serveHTTP(port: 8080) { request in
   `read(max:)`, `read(exactly:)`, `readLine()`, `readAll()`, `write(_:)`,
   `write(bytes:)`, `close()`.
 * `HTTPRequest`, `HTTPResponse`, `readRequest(_:)`, `writeResponse(_:_:)`,
-  `serveHTTP(port:limit:_:)` (one connection at a time),
+  `serveHTTP(port:limit:_:)` (a task per connection),
   `fetch(host:port:_:)` and `httpGet(host:port:path:)`.
+
+Accepting, reading and writing wait for the socket to be ready while other
+tasks run, so a server can give each connection its own `Task`, and a
+client that stays silent doesn't hold up the rest. When every task waits
+for I/O, the program sleeps in `poll`.
 
 Hosts are names, resolved with the system's resolver (`resolveIPv4`), or
 IPv4 addresses; IPv6 is not supported yet.

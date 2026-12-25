@@ -9,6 +9,11 @@
 @_extern(c, "read") func c_read(_ fd: Int32, _ buf: UnsafeMutablePointer<UInt8>, _ count: Int) -> Int
 @_extern(c, "write") func c_write(_ fd: Int32, _ buf: UnsafePointer<UInt8>, _ count: Int) -> Int
 @_extern(c, "close") func c_close(_ fd: Int32) -> Int32
+// tinyswift's task runtime: waits until `fd` is ready (1: to read, 4: to
+// write) while other tasks run.
+@_extern(c) func ts_co_wait_fd(_ fd: Int, _ events: Int)
+// Lets the other tasks run; 0 if there are none.
+@_extern(c) func ts_co_yield() -> Int
 @_extern(c, "getaddrinfo") func c_getaddrinfo(
     _ node: UnsafePointer<Int8>,
     _ service: UnsafeRawPointer?,
@@ -137,6 +142,7 @@ public final class TCPConnection {
         }
         let buf = UnsafeMutablePointer<UInt8>.allocate(capacity: max)
         defer { buf.deallocate() }
+        ts_co_wait_fd(Int(fd), 1)
         let n = c_read(fd, buf, max)
         var out: [UInt8] = []
         var i = 0
@@ -210,6 +216,7 @@ public final class TCPConnection {
         }
         var sent = 0
         while sent < bytes.count {
+            ts_co_wait_fd(Int(fd), 4)
             let n = c_write(fd, UnsafePointer(buf + sent), bytes.count - sent)
             if n <= 0 {
                 return false
@@ -270,8 +277,10 @@ public final class TCPListener {
         return nil
     }
 
-    /// The next connection, or nil if accepting failed.
+    /// The next connection, or nil if accepting failed. Other tasks run
+    /// while it waits.
     public func accept() -> TCPConnection? {
+        ts_co_wait_fd(Int(fd), 1)
         let c = c_accept(fd, nil, nil)
         return c < 0 ? nil : TCPConnection(fd: c)
     }
