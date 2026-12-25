@@ -293,6 +293,8 @@ Status: ✅ done · 🚧 in progress · ⏳ planned
   `onTermination`, `finish(throwing:)`), buffered since tasks run eagerly.
 * ✅ Library methods on call receivers (`s.filter { .. }.sorted()`);
   dictionary `mapValues`, `compactMapValues`, `filter`.
+* ✅ `zip`, array `flatMap`, `lastIndex(of:)`, `lastIndex(where:)`,
+  `last(where:)`, `max`/`min` of any `Comparable`, `CaseIterable` enums.
 * ✅ Integer `leadingZeroBitCount` / `trailingZeroBitCount` /
   `nonzeroBitCount` / `bitWidth`, `init(clamping:)`, `Double.bitPattern`,
   `Double(bitPattern:)`, `Double.sign`, floating-point `stride`, variadic

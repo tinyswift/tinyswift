@@ -1881,6 +1881,9 @@ struct Checker {
         if ["Encodable", "Decodable", "Codable"].contains(n) {
             throw Unsupported(what: "Codable")
         }
+        if n == "CaseIterable" {
+            throw Unsupported(what: "CaseIterable")
+        }
         if isProtocolName(n) {
             return
         }

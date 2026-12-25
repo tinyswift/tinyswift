@@ -379,6 +379,58 @@ func __tsStrReplacing(_ s: String, _ target: String, with replacement: String) -
     }
     return out
 }
+func __tsFlatMap<T, U>(_ xs: [T], _ transform: (T) throws -> [U]) rethrows -> [U] {
+    var out: [U] = []
+    for x in xs {
+        out.append(contentsOf: try transform(x))
+    }
+    return out
+}
+func __tsLastIndexOf<T: Equatable>(_ xs: [T], _ x: T) -> Int? {
+    var i = xs.count - 1
+    while i >= 0 {
+        if xs[i] == x {
+            return i
+        }
+        i -= 1
+    }
+    return nil
+}
+func __tsLastIndexWhere<T>(_ xs: [T], _ test: (T) throws -> Bool) rethrows -> Int? {
+    var i = xs.count - 1
+    while i >= 0 {
+        if try test(xs[i]) {
+            return i
+        }
+        i -= 1
+    }
+    return nil
+}
+func __tsLastWhere<T>(_ xs: [T], _ test: (T) throws -> Bool) rethrows -> T? {
+    var i = xs.count - 1
+    while i >= 0 {
+        if try test(xs[i]) {
+            return xs[i]
+        }
+        i -= 1
+    }
+    return nil
+}
+func zip<A, B>(_ a: [A], _ b: [B]) -> [(A, B)] {
+    var out: [(A, B)] = []
+    var i = 0
+    while i < a.count && i < b.count {
+        out.append((a[i], b[i]))
+        i += 1
+    }
+    return out
+}
+func __tsMaxComparable<T: Comparable>(_ a: T, _ b: T) -> T {
+    return b < a ? a : b
+}
+func __tsMinComparable<T: Comparable>(_ a: T, _ b: T) -> T {
+    return b < a ? b : a
+}
 func __tsMinBy<T>(_ xs: [T], _ less: (T, T) throws -> Bool) rethrows -> T? {
     var best: T? = nil
     for x in xs {

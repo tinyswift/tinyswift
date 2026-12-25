@@ -10,8 +10,16 @@
 use super::*;
 
 /// Protocols the compiler knows without a declaration.
-pub(super) const BUILTIN_PROTOCOLS: [&str; 7] =
-    ["Equatable", "Hashable", "Comparable", "CustomStringConvertible", "Sequence", "IteratorProtocol", "Sendable"];
+pub(super) const BUILTIN_PROTOCOLS: [&str; 8] = [
+    "Equatable",
+    "Hashable",
+    "Comparable",
+    "CustomStringConvertible",
+    "Sequence",
+    "IteratorProtocol",
+    "Sendable",
+    "CaseIterable",
+];
 
 impl Checker {
     /// Collects protocols, merges extensions into their types and copies
@@ -258,6 +266,33 @@ impl Checker {
                     }
                 }
             }
+        }
+        // `CaseIterable`: a synthesized `static let allCases`.
+        for item in program.items.iter_mut() {
+            let Item::Enum(e) = item else { continue };
+            let Some(&(_, span)) = e.conforms.iter().find(|(p, _)| p == "CaseIterable") else { continue };
+            if e.statics.iter().any(|s| s.name == "allCases") {
+                continue;
+            }
+            if !e.generics.is_empty() || e.cases.iter().any(|c| !c.payload.is_empty()) {
+                return Err(Diagnostic::error(
+                    span,
+                    format!("type '{}' does not conform to protocol 'CaseIterable'", e.name),
+                )
+                .with_note("only enums whose cases have no payloads get 'allCases'"));
+            }
+            let cases =
+                e.cases.iter().map(|c| Expr::new(ExprKind::ImplicitMember(c.name.clone(), span), span)).collect();
+            let elem = TypeRef { kind: TypeRefKind::Name(e.name.clone()), span };
+            e.statics.push(StaticDecl {
+                mutable: false,
+                name: "allCases".into(),
+                name_span: span,
+                ty: Some(TypeRef { kind: TypeRefKind::Array(Box::new(elem)), span }),
+                init: Expr::new(ExprKind::ArrayLit(cases), span),
+                unique: String::new(),
+                resolved: Type::Unknown,
+            });
         }
         Ok(())
     }
