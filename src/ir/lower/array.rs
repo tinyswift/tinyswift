@@ -850,7 +850,7 @@ impl<'a> FnBuilder<'a> {
             Root::Mem { keep, .. } => keep,
             Root::Var(_) => None,
         };
-        Ok(Place { root: Root::Mem { addr, header: ITEMS, keep, offsets: None }, offset: 0, tys })
+        Ok(Place { root: Root::Mem { addr, header: ITEMS, keep, offsets: None, frozen: false }, offset: 0, tys })
     }
 
     /// `count`, `isEmpty`, `first` and `last`.

@@ -375,6 +375,9 @@ pub struct Function {
     pub blocks: Vec<Block>,
     /// Values are numbered `0..next_value`.
     pub next_value: u32,
+    /// Values loaded from a `let` stored property of an object, and that
+    /// object: they stay alive while the object does.
+    pub frozen: std::collections::HashMap<Value, Value>,
 }
 
 /// C library functions that only compute (the `abs` family and the

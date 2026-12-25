@@ -66,6 +66,8 @@ fn simplify(f: &mut Function) {
             changed |= remove_dead(f);
             changed |= arc_pairs(f);
             changed |= arc_pairs_across(f);
+            changed |= borrow_frozen(f);
+            changed |= dead_stores(f);
             changed |= merge_blocks(f);
             changed |= forward_values(f);
             if !changed {
@@ -419,6 +421,18 @@ fn replace_uses(f: &mut Function, map: &HashMap<Value, Value>) {
         }
         b.term.for_each_operand_mut(|v| *v = resolve(*v));
     }
+    // A replacement is the same reference as the value it replaces.
+    if !f.frozen.is_empty() {
+        let frozen: Vec<(Value, Value)> = f.frozen.iter().map(|(v, o)| (resolve(*v), resolve(*o))).collect();
+        for (v, o) in frozen {
+            if v != o {
+                f.frozen.entry(v).or_insert(o);
+            }
+        }
+        for o in f.frozen.values_mut() {
+            *o = resolve(*o);
+        }
+    }
 }
 
 /// Removes the parameters marked in `gone` (per block) and the matching
@@ -645,8 +659,12 @@ fn fresh_before(insts: &[Inst], i: usize, v: Value) -> bool {
 /// from there on, as long as nothing releases or takes over `v` itself:
 /// the caller (for a parameter), an earlier retain, or the owner of a
 /// fresh allocation.
-fn pinned(params: &HashSet<Value>, insts: &[Inst], i: usize, v: Value) -> bool {
-    params.contains(&v) || retained_before(insts, i, v) || fresh_before(insts, i, v)
+fn pinned(params: &HashSet<Value>, frozen: &HashMap<Value, Value>, insts: &[Inst], i: usize, v: Value) -> bool {
+    params.contains(&v)
+        || retained_before(insts, i, v)
+        || fresh_before(insts, i, v)
+        // Held by a `let` property of an object that is itself held.
+        || frozen.get(&v).is_some_and(|o| *o != v && pinned(params, frozen, insts, i, *o))
 }
 
 /// Whether a jump or branch passes `v` on to a block parameter (an alias
@@ -663,6 +681,7 @@ fn passes_on(t: &Terminator, v: Value) -> bool {
 fn arc_pairs_across(f: &mut Function) -> bool {
     const MAX_BLOCKS: usize = 64;
     let params: HashSet<Value> = f.blocks[0].params.iter().map(|p| p.0).collect();
+    let frozen = f.frozen.clone();
     let mut preds: Vec<Vec<usize>> = vec![Vec::new(); f.blocks.len()];
     for (b, blk) in f.blocks.iter().enumerate() {
         for t in blk.term.targets() {
@@ -678,7 +697,7 @@ fn arc_pairs_across(f: &mut Function) -> bool {
                 i += 1;
                 continue;
             };
-            let pin = pinned(&params, insts, i, v);
+            let pin = pinned(&params, &frozen, insts, i, v);
             let barrier = |inst: &Inst| {
                 arc_op(inst).is_some_and(|(_, w)| w == v)
                     || touches_count(inst)
@@ -761,6 +780,7 @@ fn arc_pairs_across(f: &mut Function) -> bool {
 /// release, so it did not reach zero.
 fn arc_pairs(f: &mut Function) -> bool {
     let params: HashSet<Value> = f.blocks[0].params.iter().map(|p| p.0).collect();
+    let frozen = f.frozen.clone();
     let mut changed = false;
     for b in &mut f.blocks {
         let mut i = 0;
@@ -769,7 +789,7 @@ fn arc_pairs(f: &mut Function) -> bool {
                 i += 1;
                 continue;
             };
-            let mut pinned = first && pinned(&params, &b.insts, i, v);
+            let mut pinned = first && pinned(&params, &frozen, &b.insts, i, v);
             // A later release of `v` in this block, after the one that
             // would pair with the retain, is of a reference held all along:
             // `retain v; f(v); release v; ...; release v`.
@@ -803,6 +823,112 @@ fn arc_pairs(f: &mut Function) -> bool {
                 None => i += 1,
             }
         }
+    }
+    changed
+}
+
+/// Removes a store that a later store of the same type to the same place
+/// overwrites before anything reads memory (as when an initializer's
+/// zeroing is followed by the real values).
+fn dead_stores(f: &mut Function) -> bool {
+    let tys = types(f);
+    let mut changed = false;
+    for b in &mut f.blocks {
+        let mut dead = vec![false; b.insts.len()];
+        for (i, inst) in b.insts.iter().enumerate() {
+            let Op::Store(a, x, off) = inst.op else { continue };
+            for later in &b.insts[i + 1..] {
+                match later.op {
+                    Op::Store(a2, x2, off2) => {
+                        if a2 == a && off2 == off && tys[x2.0 as usize] == tys[x.0 as usize] {
+                            dead[i] = true;
+                            break;
+                        }
+                    }
+                    Op::Const(_)
+                    | Op::Binary(..)
+                    | Op::Unary(..)
+                    | Op::Convert(_)
+                    | Op::Truncate(_)
+                    | Op::Check(..) => {}
+                    _ => break,
+                }
+            }
+        }
+        if dead.contains(&true) {
+            let mut k = 0;
+            b.insts.retain(|_| {
+                k += 1;
+                !dead[k - 1]
+            });
+            changed = true;
+        }
+    }
+    changed
+}
+
+/// Removes the retains and releases of a value read from a `let` property
+/// of a parameter object (or of such a value, recursively): the object
+/// holds it for the whole call. Only when the function merely borrows it
+/// (calls user functions with it, reads its fields, compares it), so that
+/// along every path its retains and releases cancel out.
+fn borrow_frozen(f: &mut Function) -> bool {
+    if f.frozen.is_empty() {
+        return false;
+    }
+    let params: HashSet<Value> = f.blocks[0].params.iter().map(|p| p.0).collect();
+    let held = |mut v: Value| {
+        for _ in 0..8 {
+            match f.frozen.get(&v) {
+                Some(o) if params.contains(o) => return true,
+                Some(o) => v = *o,
+                None => return false,
+            }
+        }
+        false
+    };
+    let mut cands: HashSet<Value> = f.frozen.keys().copied().filter(|v| held(*v)).collect();
+    if cands.is_empty() {
+        return false;
+    }
+    // Anything but a borrow disqualifies.
+    for b in &f.blocks {
+        for inst in &b.insts {
+            if arc_op(inst).is_some() {
+                continue;
+            }
+            match &inst.op {
+                Op::Load(a, off) if *off != 0 => {
+                    let _ = a;
+                }
+                Op::Binary(..) => {}
+                Op::Call(name, args) if !name.starts_with("rt:") && !name.starts_with("c:") => {
+                    for a in args {
+                        if consumes(inst, *a) {
+                            cands.remove(a);
+                        }
+                    }
+                }
+                _ => {
+                    for a in inst.op.operands() {
+                        cands.remove(&a);
+                    }
+                }
+            }
+        }
+        let mut term = b.term.clone();
+        for v in term.operands_mut() {
+            cands.remove(v);
+        }
+    }
+    if cands.is_empty() {
+        return false;
+    }
+    let mut changed = false;
+    for b in &mut f.blocks {
+        let before = b.insts.len();
+        b.insts.retain(|inst| !arc_op(inst).is_some_and(|(_, v)| cands.contains(&v)));
+        changed |= b.insts.len() != before;
     }
     changed
 }
@@ -947,6 +1073,7 @@ fn inline_call(f: &mut Function, b: usize, i: usize, small: &HashMap<String, Fun
     let base = f.next_value;
     f.next_value += g.next_value;
     let val = |v: Value| Value(v.0 + base);
+    f.frozen.extend(g.frozen.iter().map(|(v, o)| (val(*v), val(*o))));
     let cont = f.blocks.len();
     let first = cont + 1;
     let blk = |id: BlockId| BlockId(id.0 + first as u32);

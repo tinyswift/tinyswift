@@ -1281,6 +1281,9 @@ enum Root {
         header: u32,
         keep: Option<Value>,
         offsets: Option<std::rc::Rc<CMemory>>,
+        /// A `let` stored property of the object at `addr`, read outside
+        /// initializers: its value lives as long as the object.
+        frozen: bool,
     },
 }
 
@@ -1292,7 +1295,7 @@ struct CMemory {
 
 impl Root {
     fn obj(obj: Value) -> Root {
-        Root::Mem { addr: obj, header: CLASS_HEADER, keep: Some(obj), offsets: None }
+        Root::Mem { addr: obj, header: CLASS_HEADER, keep: Some(obj), offsets: None, frozen: false }
     }
 
     /// The byte offset of leaf `i` from the address.
@@ -1377,7 +1380,8 @@ impl<'a> FnBuilder<'a> {
         if params.contains(&Type::String) {
             cx.uses_strings.set(true);
         }
-        let mut f = Function { name, params: params.clone(), ret, blocks: Vec::new(), next_value: 0 };
+        let mut f =
+            Function { name, params: params.clone(), ret, blocks: Vec::new(), next_value: 0, frozen: HashMap::new() };
         f.blocks.push(super::Block { params: Vec::new(), insts: Vec::new(), term: Terminator::Unreachable });
         for t in &params {
             let v = Value(f.next_value);
@@ -1802,7 +1806,12 @@ impl<'a> FnBuilder<'a> {
                 let off = self.cx.field_offset(id, idx);
                 if let Type::Class(_) = base.ty {
                     let obj = self.one(base)?;
-                    return Ok(Place { root: Root::obj(obj), offset: off, tys });
+                    let info = self.cx.info(id);
+                    let mut root = Root::obj(obj);
+                    if let Root::Mem { frozen, .. } = &mut root {
+                        *frozen = !info.fields[idx].mutable && !info.noncopyable && !self.is_init;
+                    }
+                    return Ok(Place { root, offset: off, tys });
                 }
                 let p = self.place(base)?;
                 Ok(Place { root: p.root, offset: p.offset + off, tys })
@@ -1828,7 +1837,7 @@ impl<'a> FnBuilder<'a> {
     /// The pointee of pointer type `pt` at `addr`.
     fn pointee_place(&self, pt: Type, addr: Value, tys: Vec<Type>) -> Place {
         let offsets = self.cx.c_memory(pt.pointer_info().expect("pointer type").0);
-        Place { root: Root::Mem { addr, header: 0, keep: None, offsets: Some(offsets) }, offset: 0, tys }
+        Place { root: Root::Mem { addr, header: 0, keep: None, offsets: Some(offsets), frozen: false }, offset: 0, tys }
     }
 
     /// The leaves stored in a place, not retained.
@@ -1838,13 +1847,16 @@ impl<'a> FnBuilder<'a> {
                 let all = self.read_var(var);
                 all[p.offset..p.offset + p.len()].to_vec()
             }
-            Root::Mem { addr, header, offsets, .. } => {
+            Root::Mem { addr, header, offsets, frozen, .. } => {
                 let (addr, header) = (*addr, *header);
                 p.tys
                     .iter()
                     .enumerate()
                     .map(|(i, t)| {
                         let v = self.emit(*t, Op::Load(addr, Root::leaf_offset(header, offsets, p.offset + i)));
+                        if *frozen {
+                            self.f.frozen.insert(v, addr);
+                        }
                         // C memory holds C's addresses.
                         if offsets.as_ref().is_some_and(|o| o.pointers[p.offset + i]) {
                             self.typed_from_c(v)[0]
@@ -3515,8 +3527,11 @@ impl<'a> FnBuilder<'a> {
             call.vals.push(area);
             self.emit_call(name, call.vals, &[]);
             let tys = self.cx.leaves(sig.ret).expect("C struct");
-            let place =
-                Place { root: Root::Mem { addr: area, header: 0, keep: None, offsets: Some(offsets) }, offset: 0, tys };
+            let place = Place {
+                root: Root::Mem { addr: area, header: 0, keep: None, offsets: Some(offsets), frozen: false },
+                offset: 0,
+                tys,
+            };
             let res = self.read_place(&place);
             self.emit_call("rt:_tsFree", vec![area, total], &[]);
             self.release(&call.temps);
@@ -3691,7 +3706,7 @@ impl<'a> FnBuilder<'a> {
                     leaves.extend(self.cx.leaves_at(f.ty, e.span)?);
                 }
                 let at = |addr| Place {
-                    root: Root::Mem { addr, header: CLASS_HEADER, keep: None, offsets: None },
+                    root: Root::Mem { addr, header: CLASS_HEADER, keep: None, offsets: None, frozen: false },
                     offset: 0,
                     tys: leaves.clone(),
                 };
