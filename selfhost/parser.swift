@@ -242,7 +242,7 @@ struct File {
 // Attributes the parser drops, as in the Rust parser.
 let noOpAttributes = [
     "@MainActor", "@Sendable", "@preconcurrency", "@discardableResult", "@inlinable", "@usableFromInline", "@frozen",
-    "@inline",
+    "@inline", "@safe", "@unsafe",
 ]
 
 // Whether the tokens use global actors, `nonisolated` or `sending`, which
@@ -2862,6 +2862,10 @@ struct Parser {
         if awaited {
             _ = bump()
             asyncCode = true
+        }
+        // `for unsafe x in seq`.
+        if isIdent("unsafe") && (!identAt(1).isEmpty || isPunctAt(1, "_") || isPunctAt(1, "(")) {
+            _ = bump()
         }
         var vars: [String] = []
         var tuple = false
