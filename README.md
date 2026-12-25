@@ -467,6 +467,24 @@ whose body throws keeps its error for `try await task.value`. The language has n
 (no sleeping, I/O or continuations), so this is always one of the
 schedules Swift allows; parallel executors come next.
 
+Continuations wrap callback APIs (`withCheckedContinuation`,
+`withCheckedThrowingContinuation` and the unsafe forms). Since tasks don't
+suspend yet, the callback must run before the body returns:
+
+```swift
+func legacyFetch(_ id: Int, completion: (Int?) -> Void) {
+    completion(id > 0 ? id * 10 : nil)
+}
+
+func fetch(_ id: Int) async -> Int {
+    return await withCheckedContinuation { continuation in
+        legacyFetch(id) { value in
+            continuation.resume(returning: value ?? -1)
+        }
+    }
+}
+```
+
 ## Standard library
 
 ### Standard input and arguments

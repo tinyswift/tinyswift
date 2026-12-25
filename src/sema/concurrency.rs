@@ -97,6 +97,96 @@ func __tsThrowingTask<Success>(_ operation: () throws -> Success) -> __ThrowingT
         return __ThrowingTask<Success>(__outcome: .failure(error))
     }
 }
+// Continuations: the body runs to completion first (tasks are not
+// suspended), so it must resume the continuation before it returns.
+final class __Continuation<T> {
+    var __value: T?
+    init() {}
+    func resume(returning value: T) {
+        if __value != nil {
+            fatalError(\"SWIFT TASK CONTINUATION MISUSE: tried to resume its continuation more than once\")
+        }
+        __value = value
+    }
+}
+final class __VoidContinuation {
+    var __resumed = false
+    init() {}
+    func resume() {
+        if __resumed {
+            fatalError(\"SWIFT TASK CONTINUATION MISUSE: tried to resume its continuation more than once\")
+        }
+        __resumed = true
+    }
+}
+final class __ThrowingContinuation<T> {
+    var __value: T?
+    var __error: (any Error)?
+    init() {}
+    func __check() {
+        if __value != nil || __error != nil {
+            fatalError(\"SWIFT TASK CONTINUATION MISUSE: tried to resume its continuation more than once\")
+        }
+    }
+    func resume(returning value: T) {
+        __check()
+        __value = value
+    }
+    func resume(throwing error: any Error) {
+        __check()
+        __error = error
+    }
+}
+final class __VoidThrowingContinuation {
+    var __resumed = false
+    var __error: (any Error)?
+    init() {}
+    func __check() {
+        if __resumed {
+            fatalError(\"SWIFT TASK CONTINUATION MISUSE: tried to resume its continuation more than once\")
+        }
+        __resumed = true
+    }
+    func resume() {
+        __check()
+    }
+    func resume(throwing error: any Error) {
+        __check()
+        __error = error
+    }
+}
+func __tsWithContinuation<T>(_ seed: T?, _ body: (__Continuation<T>) -> Void) async -> T {
+    let c = __Continuation<T>()
+    body(c)
+    guard let value = c.__value else { fatalError(\"the continuation was not resumed before the body of 'withCheckedContinuation' returned (tinyswift does not suspend tasks yet)\") }
+    return value
+}
+func __tsWithVoidContinuation(_ body: (__VoidContinuation) -> Void) async {
+    let c = __VoidContinuation()
+    body(c)
+    if !c.__resumed {
+        fatalError(\"the continuation was not resumed before the body of 'withCheckedContinuation' returned (tinyswift does not suspend tasks yet)\")
+    }
+}
+func __tsWithThrowingContinuation<T>(_ seed: T?, _ body: (__ThrowingContinuation<T>) -> Void) async throws -> T {
+    let c = __ThrowingContinuation<T>()
+    body(c)
+    if let error = c.__error {
+        throw error
+    }
+    guard let value = c.__value else { fatalError(\"the continuation was not resumed before the body of 'withCheckedContinuation' returned (tinyswift does not suspend tasks yet)\") }
+    return value
+}
+func __tsWithVoidThrowingContinuation(_ body: (__VoidThrowingContinuation) -> Void) async throws {
+    let c = __VoidThrowingContinuation()
+    body(c)
+    if let error = c.__error {
+        throw error
+    }
+    if !c.__resumed {
+        fatalError(\"the continuation was not resumed before the body of 'withCheckedContinuation' returned (tinyswift does not suspend tasks yet)\")
+    }
+}
 protocol AsyncIteratorProtocol {
     associatedtype Element
     mutating func next() async throws -> Element?
@@ -507,6 +597,52 @@ impl Checker {
 
     /// `Task { ... }` (and `Task(priority: p) { ... }`) is a call of
     /// `__tsTask`, whose closure is an async context.
+    /// `withCheckedContinuation { c in ... }` (and the throwing and unsafe
+    /// forms) becomes a library call whose closure parameter is a
+    /// continuation of the expected result type (or of the type the
+    /// closure parameter is annotated with).
+    pub(super) fn rewrite_continuation(&mut self, e: &mut Expr, expected: Option<Type>) -> Result<()> {
+        let span = e.span;
+        let ExprKind::Call { callee: Callee::Name(name, nspan), args, .. } = &mut e.kind else { return Ok(()) };
+        let throwing = match name.as_str() {
+            "withCheckedContinuation" | "withUnsafeContinuation" => false,
+            "withCheckedThrowingContinuation" | "withUnsafeThrowingContinuation" => true,
+            _ => return Ok(()),
+        };
+        args.retain(|a| !matches!(a.label.as_deref(), Some("isolation" | "function")));
+        let [a] = args.as_mut_slice() else { return Ok(()) };
+        let ExprKind::Closure(c) = &a.value.kind else { return Ok(()) };
+        a.label = None;
+        // The result type: from the closure parameter's annotation
+        // (`CheckedContinuation<Int, Never>`), else from the context.
+        let annotated = match c.params.first().and_then(|p| p.1.as_ref()) {
+            Some(TypeRef { kind: TypeRefKind::Generic(_, targs), .. }) if !targs.is_empty() => {
+                Some(self.resolve_type(&targs[0])?)
+            }
+            _ => None,
+        };
+        let t = annotated.or(expected.filter(|t| !has_unknown(*t))).unwrap_or(Type::Void);
+        let nspan = *nspan;
+        let f = match (throwing, t == Type::Void) {
+            (false, true) => "__tsWithVoidContinuation",
+            (false, false) => "__tsWithContinuation",
+            (true, true) => "__tsWithVoidThrowingContinuation",
+            (true, false) => "__tsWithThrowingContinuation",
+        };
+        let body = std::mem::replace(&mut a.value, Expr::new(ExprKind::Nil, span));
+        let mut new_args = Vec::new();
+        if t != Type::Void {
+            // A `nil` of type `T?` tells the generic function its `T`.
+            let mut seed = Expr::new(ExprKind::Nil, span);
+            seed.ty = Type::optional(t);
+            new_args.push(Arg { label: None, value: Expr::new(ExprKind::Checked(Box::new(seed)), span) });
+        }
+        new_args.push(Arg { label: None, value: body });
+        e.kind =
+            ExprKind::Call { callee: Callee::Name(f.into(), nspan), args: new_args, target: CallTarget::Unresolved };
+        Ok(())
+    }
+
     pub(super) fn rewrite_task(&mut self, e: &mut Expr) -> Result<()> {
         if self.user_task {
             return Ok(());

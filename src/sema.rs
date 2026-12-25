@@ -1624,8 +1624,15 @@ impl Checker {
             }
             TypeRefKind::Generic(name, args) => {
                 let mut types = Vec::new();
-                for a in args {
-                    types.push(self.resolve_value_type(a)?);
+                // `CheckedContinuation<Void, Never>` maps to a type of its own.
+                let continuation = matches!(name.as_str(), "CheckedContinuation" | "UnsafeContinuation")
+                    && !self.generic_types.contains_key(name.as_str());
+                for (i, a) in args.iter().enumerate() {
+                    types.push(if continuation && i == 0 {
+                        self.resolve_type(a)?
+                    } else {
+                        self.resolve_value_type(a)?
+                    });
                 }
                 return self.generic_type(name, types, t.span);
             }
@@ -2518,6 +2525,21 @@ impl Checker {
                 }
                 let name = if never { "Task" } else { "__ThrowingTask" };
                 return self.generic_type(name, vec![*s], span);
+            }
+            // `CheckedContinuation<T, Never>` and throwing
+            // `CheckedContinuation<T, any Error>` (and the unsafe ones).
+            ("CheckedContinuation" | "UnsafeContinuation", [t, f]) if !self.generic_types.contains_key(name) => {
+                let never = matches!(f, Type::Enum(id) if self.structs[id.0 as usize].name == "Never");
+                let n = match (never, *t == Type::Void) {
+                    (true, true) => "__VoidContinuation",
+                    (true, false) => "__Continuation",
+                    (false, true) => "__VoidThrowingContinuation",
+                    (false, false) => "__ThrowingContinuation",
+                };
+                if *t == Type::Void {
+                    return self.resolve_type(&TypeRef { kind: TypeRefKind::Name(n.into()), span });
+                }
+                return self.generic_type(n, vec![*t], span);
             }
             // `ThrowingTaskGroup<ChildTaskResult, Failure>`.
             ("ThrowingTaskGroup", [s, _]) if matches!(self.generic_types.get(name), Some(Item::Struct(d)) if stdlib::is_library(d.name_span)) =>
@@ -4160,6 +4182,7 @@ impl Checker {
     fn expr_inner(&mut self, e: &mut Expr, expected: Option<Type>) -> Result<Type> {
         self.name_type_exprs(e)?;
         self.rewrite_task(e)?;
+        self.rewrite_continuation(e, expected)?;
         self.rewrite_random(e);
         if matches!(&e.kind, ExprKind::Member(_, n, _) if n == "value") {
             self.throwing_task_value(e)?;
