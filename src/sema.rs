@@ -6109,6 +6109,20 @@ impl Checker {
                     e.ty = ret;
                     return Ok(ret);
                 }
+                // `xs.removeFirst(k)`, `xs.removeLast(k)`: library functions
+                // taking the array `inout`.
+                if rt.array_elem().is_some()
+                    && matches!(name.as_str(), "removeFirst" | "removeLast")
+                    && matches!(args.as_slice(), [a] if a.label.is_none())
+                    && let Some(r) = unchecked_recv.clone()
+                {
+                    let f = if name == "removeFirst" { "__tsArrayRemoveFirstN" } else { "__tsArrayRemoveLastN" };
+                    let (rspan, nspan) = (r.span, *name_span);
+                    let k = args.remove(0);
+                    *args = vec![Arg { label: None, value: Expr::new(ExprKind::InOut(Box::new(r)), rspan) }, k];
+                    *callee = Callee::Name(f.into(), nspan);
+                    return self.expr(e, expected);
+                }
                 if rt.array_elem().is_some() {
                     let (name, nspan) = (name.clone(), *name_span);
                     let (op, ret) = self.array_method(recv, &name, nspan, args, span, rt)?;

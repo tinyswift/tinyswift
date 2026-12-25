@@ -35,6 +35,16 @@ func __tsArraySliceThrough<T>(_ a: [T], _ lo: Int, _ hi: Int) -> [T] {
 func __tsArraySliceFrom<T>(_ a: [T], _ lo: Int) -> [T] {
     return __tsArraySlice(a, lo, a.count)
 }
+func __tsArrayRemoveFirstN<T>(_ a: inout [T], _ k: Int) {
+    precondition(k >= 0, "Number of elements to remove should be non-negative")
+    precondition(a.count >= k, "Can't remove more items from a collection than it contains")
+    a = __tsArraySlice(a, k, a.count)
+}
+func __tsArrayRemoveLastN<T>(_ a: inout [T], _ k: Int) {
+    precondition(k >= 0, "Number of elements to remove should be non-negative")
+    precondition(a.count >= k, "Can't remove more items from a collection than it contains")
+    a = __tsArraySlice(a, 0, a.count - k)
+}
 func __tsParseInt(_ text: String, _ radix: Int) -> Int? {
     precondition(radix >= 2 && radix <= 36, "Radix not in range 2...36")
     var value = 0
