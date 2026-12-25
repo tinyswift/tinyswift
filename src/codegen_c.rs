@@ -2848,6 +2848,9 @@ impl<'a> Gen<'a> {
             if name == "Ptr.fromBits" {
                 return format!("((void *)(uintptr_t)({}))", vals[0]);
             }
+            if name == "Ptr.toRaw" {
+                return format!("((void *)({}))", vals[0]);
+            }
             let pt = c_type(e.ty.pointer_info().unwrap().0);
             return match name {
                 "Ptr.allocate" => {
@@ -2875,6 +2878,7 @@ impl<'a> Gen<'a> {
                 "((void)0)".into()
             }
             "Ptr.advanced" => format!("({r} + {})", vals[0]),
+            "Ptr.fromRaw" => format!("(({} *){r})", c_type(e.ty.pointer_info().unwrap().0)),
             "Ptr.initializeTo" => {
                 self.line(&format!("*{r} = {};", vals[0]));
                 "((void)0)".into()

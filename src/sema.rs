@@ -5527,15 +5527,28 @@ impl Checker {
             {
                 let mutable = n != "UnsafeRawPointer";
                 if args.len() != 1 {
-                    return Err(Diagnostic::error(span, format!("'{n}' takes one raw pointer argument")));
+                    return Err(Diagnostic::error(span, format!("'{n}' takes one pointer argument")));
+                }
+                // `UnsafeMutableRawPointer(bitPattern: address)`: nil for 0.
+                if args[0].label.as_deref() == Some("bitPattern") && n != "OpaquePointer" {
+                    let f = if mutable { "__tsRawFromBitsOpt" } else { "__tsConstRawFromBitsOpt" };
+                    *callee = Callee::Name(f.into(), span);
+                    args[0].label = None;
+                    return self.call(e, expected).map(Some);
                 }
                 let at = self.expr(&mut args[0].value, None)?;
                 let from_mutable = match at.pointer_info() {
                     Some((Type::Void, m)) => m,
+                    // A typed pointer's memory, as C sees it.
+                    Some((_, m)) if n != "OpaquePointer" && (m || !mutable) => {
+                        expect_args(n, args, &[None], span)?;
+                        *target = CallTarget::Builtin("Ptr.toRaw".into());
+                        return Ok(Some(Type::pointer(Type::Void, mutable)));
+                    }
                     _ => {
                         return Err(Diagnostic::error(
                             args[0].value.span,
-                            format!("cannot convert value of type '{at}' to '{n}' (only raw pointers convert)"),
+                            format!("cannot convert value of type '{at}' to '{n}'"),
                         ));
                     }
                 };
@@ -5911,6 +5924,46 @@ impl Checker {
                     *target = CallTarget::Witness(slot);
                     e.ty = r.ret;
                     return Ok(r.ret);
+                }
+                // `raw.assumingMemoryBound(to: T.self)`,
+                // `raw.bindMemory(to: T.self, capacity: n)`: a typed pointer
+                // to memory C handed over.
+                if rt.pointer_info().is_some_and(|(p, _)| p == Type::Void)
+                    && matches!(name.as_str(), "assumingMemoryBound" | "bindMemory")
+                {
+                    let (name, nspan) = (name.clone(), *name_span);
+                    let mutable = rt.pointer_info().is_some_and(|(_, m)| m);
+                    let want: &[Option<&str>] =
+                        if name == "bindMemory" { &[Some("to"), Some("capacity")] } else { &[Some("to")] };
+                    expect_args(&name, args, want, span)?;
+                    let tr = match &args[0].value.kind {
+                        ExprKind::Member(base, m, _) if m == "self" => json::type_ref_of(base),
+                        _ => None,
+                    };
+                    let Some(tr) = tr else {
+                        return Err(Diagnostic::error(args[0].value.span, "expected a type, as in 'UInt8.self'"));
+                    };
+                    let t = self.resolve_type(&tr)?;
+                    if !is_c_scalar(t) && !self.is_c_struct(t) {
+                        return Err(Diagnostic::error(
+                            nspan,
+                            format!(
+                                "pointers to '{t}' are not supported yet (only to integers, floating point, Bool and structs of those)"
+                            ),
+                        ));
+                    }
+                    if let Type::Struct(_) = t {
+                        self.pointer_structs.push((t, nspan));
+                    }
+                    if let Some(c) = args.get_mut(1) {
+                        self.expr(&mut c.value, Some(Type::Int))?;
+                        self.convert(&mut c.value, Type::Int)?;
+                    }
+                    args.clear();
+                    *target = CallTarget::Builtin("Ptr.fromRaw".into());
+                    let ret = Type::pointer(t, mutable);
+                    e.ty = ret;
+                    return Ok(ret);
                 }
                 if let Some((pt, mutable)) = rt.pointer_info()
                     && pt != Type::Void

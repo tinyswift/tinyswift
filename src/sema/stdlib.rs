@@ -35,6 +35,18 @@ func __tsArraySliceThrough<T>(_ a: [T], _ lo: Int, _ hi: Int) -> [T] {
 func __tsArraySliceFrom<T>(_ a: [T], _ lo: Int) -> [T] {
     return __tsArraySlice(a, lo, a.count)
 }
+func __tsRawFromBitsOpt(_ x: Int) -> UnsafeMutableRawPointer? {
+    if x == 0 {
+        return nil
+    }
+    return __tsRawFromBits(x)
+}
+func __tsConstRawFromBitsOpt(_ x: Int) -> UnsafeRawPointer? {
+    if x == 0 {
+        return nil
+    }
+    return UnsafeRawPointer(__tsRawFromBits(x))
+}
 func __tsArrayRemoveFirstN<T>(_ a: inout [T], _ k: Int) {
     precondition(k >= 0, "Number of elements to remove should be non-negative")
     precondition(a.count >= k, "Can't remove more items from a collection than it contains")

@@ -228,6 +228,15 @@ impl<'a> Ctx<'a> {
         format!("c:{name}#{mask}")
     }
 
+    /// Adds the C identity function `name` (`void *name(void *)`) to the
+    /// module's C source.
+    fn raw_shim(&self, name: &str) {
+        self.c_shims
+            .borrow_mut()
+            .entry(name.to_string())
+            .or_insert_with(|| format!("void *{name}(void *p) {{ return p; }}\n\n"));
+    }
+
     fn info(&self, id: StructId) -> &'a crate::sema::StructInfo {
         &self.checked.structs[id.0 as usize]
     }
@@ -2906,6 +2915,17 @@ impl<'a> FnBuilder<'a> {
                 vec![self.emit(Type::Int, Op::Binary(BinOp::WAdd, base, eight))]
             }
             ("Ptr.cast" | "Ptr.bits" | "Ptr.fromBits", _) => vals[0].clone(),
+            // Raw pointers are C's addresses; typed ones address linear
+            // memory in the native backends: C identity functions whose
+            // pointer masks translate between the two.
+            ("Ptr.fromRaw", Some(p)) => {
+                self.cx.raw_shim("ts_ptr_from_raw");
+                self.emit_call("c:ts_ptr_from_raw#.p", vec![p], &[Type::Int])
+            }
+            ("Ptr.toRaw", _) => {
+                self.cx.raw_shim("ts_ptr_to_raw");
+                self.emit_call("c:ts_ptr_to_raw#p.", vec![first.expect("pointer")], &[Type::Int])
+            }
             ("Ptr.deallocate", Some(p)) => {
                 let eight = self.int(8);
                 let base = self.emit(Type::Int, Op::Binary(BinOp::WSub, p, eight));
