@@ -115,6 +115,9 @@ struct Ctx<'a> {
     uses_strings: std::cell::Cell<bool>,
     /// C shims by name, for C functions with struct parameters or results.
     c_shims: std::cell::RefCell<std::collections::BTreeMap<String, String>>,
+    /// Closures passed to C as function pointers (each called through a
+    /// function without the environment parameter).
+    c_callbacks: std::cell::RefCell<Vec<&'a crate::ast::Closure>>,
 }
 
 impl<'a> Ctx<'a> {
@@ -448,6 +451,7 @@ pub fn lower(checked: &Checked, module: &str) -> Result<Module> {
         dicts: Default::default(),
         eboxes: Default::default(),
         witness_calls: Default::default(),
+        c_callbacks: Default::default(),
     };
     let mut m = Module { exports: checked.wasm_exports.clone(), ..Module::default() };
     for (g, t) in &checked.globals {
@@ -3563,6 +3567,19 @@ impl<'a> FnBuilder<'a> {
                 // A C function pointer: the function's own code, which
                 // takes C's arguments as they are.
                 let addr = self.emit(Type::Int, Op::FuncAddr(f.clone()));
+                call.vals.push(addr);
+                continue;
+            }
+            if extern_c && let ExprKind::Closure(c) = &strip(&a.value).kind {
+                // A closure that captures nothing, called through a
+                // function that takes C's arguments.
+                self.closure_value(c)?;
+                let mut all = self.cx.c_callbacks.borrow_mut();
+                if !all.iter().any(|x| x.symbol == c.symbol) {
+                    all.push(c);
+                }
+                drop(all);
+                let addr = self.emit(Type::Int, Op::FuncAddr(closure::c_callback_name(c)));
                 call.vals.push(addr);
                 continue;
             }

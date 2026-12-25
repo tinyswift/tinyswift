@@ -1,4 +1,4 @@
-// expect-error: 8:22: a C function pointer must be the name of a top-level function
+// expect-error: 8:22: a C function pointer cannot be formed from a closure that captures context
 @_extern(c)
 func apply(_ f: @convention(c) (Int64) -> Int64, _ x: Int64) -> Int64
 

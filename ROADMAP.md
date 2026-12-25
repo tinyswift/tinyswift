@@ -679,13 +679,15 @@ Status: ✅ done · 🚧 in progress · ⏳ planned
   Fixed-size arrays in C structs (`double w[4]`) are tuples, as Swift
   imports them, and `import-c` imports them so.
 * ✅ C function pointers: an `@_extern(c)` function's parameter of type
-  `@convention(c) (A, B) -> R` takes a top-level Swift function, which C
-  calls directly (`qsort`'s comparator, callbacks with a `void *`
+  `@convention(c) (A, B) -> R` takes a top-level Swift function or a
+  closure that captures nothing (`qsort(base, n, 8) { a, b in ... }`),
+  which C calls directly (`qsort`'s comparator, callbacks with a `void *`
   context). Its parameters and result are C scalars and raw pointers,
   optional or not: every backend passes those as C does. `import-c`
   imports function pointer parameters (`int (*cmp)(const void *, const
   void *)`) as such types, with `void *` arguments optional as in Swift.
-  Next: closures without captures and typed pointers in callbacks.
+  A closure that captures context is an error, as in Swift. Next: typed
+  pointers in callbacks.
 * ✅ Modules of several files, and packages: `tinyswift new`, a
   `tinyswift.toml` manifest, sources under `Sources/`, and `run`/`build`/
   `check` without file names inside a package (output in `.build/`).

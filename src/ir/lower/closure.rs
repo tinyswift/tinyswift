@@ -64,6 +64,12 @@ impl<'a> Ctx<'a> {
 /// The functions closures need: each closure's code, each thunk, and the
 /// destructors of boxes and environments. Lowering a closure can register
 /// more closures, so this runs until there are no new ones.
+/// The function C calls for the closure `c` (one without the environment
+/// parameter).
+pub(super) fn c_callback_name(c: &Closure) -> String {
+    format!("{}$c", c.symbol)
+}
+
 pub(super) fn functions<'a>(cx: &'a Ctx<'a>) -> Result<Vec<Function>> {
     let mut out = Vec::new();
     let mut done = 0;
@@ -72,6 +78,20 @@ pub(super) fn functions<'a>(cx: &'a Ctx<'a>) -> Result<Vec<Function>> {
         let Some(c) = next else { break };
         out.push(lower_closure(cx, c)?);
         done += 1;
+    }
+    let callbacks = cx.c_callbacks.borrow().clone();
+    for c in callbacks {
+        let mut params = Vec::new();
+        for t in &c.param_types {
+            params.extend(cx.leaves_at(*t, Span::default())?);
+        }
+        let rets = cx.leaves_at(c.ret_type, Span::default())?;
+        let mut b = FnBuilder::new(cx, c_callback_name(c), params, rets.clone());
+        let mut args = vec![b.constant(Type::Object, Const::Int(0))];
+        args.extend(b.f.blocks[0].params.iter().map(|p| p.0));
+        let r = b.emit_call(&c.symbol, args, &rets);
+        b.terminate(Terminator::Return(r));
+        out.push(b.finish());
     }
     let thunks = cx.thunks.borrow().clone();
     for sym in thunks {

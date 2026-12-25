@@ -2747,6 +2747,25 @@ impl<'a> Gen<'a> {
                         if let ExprKind::FuncRef(f) = &x.kind {
                             *v = format!("(void *){}", func(f));
                         }
+                        if let ExprKind::Closure(c) = &x.kind {
+                            // A closure that captures nothing, through a
+                            // function without the environment parameter.
+                            let name = mangle("c_", &c.symbol);
+                            let ps: Vec<String> =
+                                c.param_types.iter().enumerate().map(|(i, t)| format!("{} a{i}", c_type(*t))).collect();
+                            let args: Vec<String> = (0..ps.len()).map(|i| format!(", a{i}")).collect();
+                            let ret = if c.ret_type == Type::Void { "" } else { "return " };
+                            let wrapper = format!(
+                                "static {} {name}_c({}) {{\n    {ret}{name}(NULL{});\n}}\n",
+                                c_type(c.ret_type),
+                                if ps.is_empty() { "void".to_string() } else { ps.join(", ") },
+                                args.concat()
+                            );
+                            if !self.closure_decls.contains(&wrapper) {
+                                self.closure_decls.push_str(&wrapper);
+                            }
+                            *v = format!("(void *){name}_c");
+                        }
                     }
                 }
                 format!("{}({})", func(symbol), vals.join(", "))
