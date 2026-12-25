@@ -698,6 +698,12 @@ Status: ✅ done · 🚧 in progress · ⏳ planned
   equal to C).
 * 🚧 Standard library: files, JSON and time are done; networking (HTTP
   client/server) is next.
+  * ✅ Networking, step 1: sockets through C interop.
+    `examples/http_server.swift` is an HTTP server on POSIX sockets,
+    declared with `@_extern(c)` (with `nil` for C's null pointers),
+    and it runs on the C, Cranelift and LLVM backends on Linux and macOS
+    (CI drives it with a real client). Next: a socket and HTTP library in
+    Swift on top of it, and WASI sockets.
   * ✅ Standard input and arguments: `readLine()`, `CommandLine.arguments`
     on every backend (tinyIR intrinsics `read`, `args.sizes`, `args.get`;
     WASI `fd_read`/`args_get`, adapted to `wasi:cli/stdin` and

@@ -409,6 +409,9 @@ print(buf[15])
 buf.deallocate()
 ```
 
+C's network API works the same way: [examples/http_server.swift](examples/http_server.swift)
+is a small HTTP server on POSIX sockets.
+
 `tinyswift import-c` writes these declarations for you from a C header:
 its functions, structs, enums and integer `#define`s, with C types mapped
 the way Swift imports them. `void *` becomes a raw pointer and a pointer

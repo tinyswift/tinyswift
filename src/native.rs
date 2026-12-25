@@ -200,7 +200,16 @@ impl<'m> Gen<'m> {
     fn new(mut module: ObjectModule, m: &'m ir::Module) -> Result<Self, String> {
         use types::{I8, I32, I64};
         let mut decl = |name: &str, linkage, p: &[cl::Type], r: &[cl::Type]| {
-            let s = sig(&module, p, r);
+            let mut s = sig(&module, p, r);
+            // C's `int` is sign-extended, as `c_call` declares it: a program
+            // may declare the same function (`write`) with `@_extern(c)`.
+            if linkage == Linkage::Import {
+                for a in s.params.iter_mut().chain(s.returns.iter_mut()) {
+                    if a.value_type == I32 {
+                        *a = a.sext();
+                    }
+                }
+            }
             module.declare_function(name, linkage, &s).map_err(err)
         };
         let funcs = Funcs {
