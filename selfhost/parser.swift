@@ -1340,6 +1340,10 @@ struct Parser {
                 try closeAngle()
                 // The library's ranges hold integers: `Range<Int>` is `Range`.
                 if name == "Range" || name == "ClosedRange" {
+                    // Ranges of `Double` are library structs of their own.
+                    if args.count == 1, case .name(let a) = args[0], a == "Double" {
+                        return .name(name == "Range" ? "__DoubleRange" : "__DoubleClosedRange")
+                    }
                     guard args.count == 1, case .name(let a) = args[0], a == "Int" else {
                         throw ParseError(message: "only '\(name)<Int>' is supported yet")
                     }
@@ -1352,6 +1356,10 @@ struct Parser {
                 while isPunct(".") && !token().spaceBefore && identAt(1).first?.isUppercase == true {
                     _ = bump()
                     full += "." + (try identName())
+                }
+                // `String.Index` is the library's `__StringIndex`.
+                if full == "String.Index" || full == "Substring.Index" {
+                    full = "__StringIndex"
                 }
                 t = .name(full)
             }
