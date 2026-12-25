@@ -1111,6 +1111,27 @@ fn destroy_name(kind: u32) -> String {
 }
 
 /// The name of leaf `i` of variable `name` (just the name for scalars).
+/// A fast hasher for small integer keys (the SSA construction's tables).
+#[derive(Default)]
+struct FastHasher(u64);
+
+impl std::hash::Hasher for FastHasher {
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.write_u64(b as u64);
+        }
+    }
+    fn write_u32(&mut self, n: u32) {
+        self.write_u64(n as u64);
+    }
+    fn write_u64(&mut self, n: u64) {
+        self.0 = (self.0.rotate_left(5) ^ n).wrapping_mul(0x51_7c_c1_b7_27_22_0a_95);
+    }
+    fn finish(&self) -> u64 {
+        self.0
+    }
+}
+
 fn leaf_name(name: &str, t: Type, i: usize) -> String {
     if scalar(t) { name.to_string() } else { format!("{name}#{i}") }
 }
@@ -1290,11 +1311,14 @@ struct FnBuilder<'a> {
     done: bool,
     preds: Vec<Vec<BlockId>>,
     sealed: Vec<bool>,
-    defs: HashMap<(String, BlockId), Value>,
-    incomplete: HashMap<BlockId, Vec<(String, Value)>>,
+    /// Each leaf's current value per block, by leaf id (see `leaf_id`).
+    defs: HashMap<(u32, BlockId), Value, std::hash::BuildHasherDefault<FastHasher>>,
+    incomplete: HashMap<BlockId, Vec<(u32, Value)>>,
     /// The type of each local variable, and of each of their leaves.
     var_types: HashMap<String, Type>,
-    leaf_types: HashMap<String, Type>,
+    /// Leaf variable names (`x`, `p#1`) by id, and their types.
+    leaf_ids: HashMap<String, u32>,
+    leaf_tys: Vec<Type>,
     loops: Vec<LoopCtx>,
     /// A label waiting for the loop statement it names.
     pending_label: Option<String>,
@@ -1344,10 +1368,11 @@ impl<'a> FnBuilder<'a> {
             done: false,
             preds: vec![Vec::new()],
             sealed: vec![true],
-            defs: HashMap::new(),
+            defs: HashMap::default(),
             incomplete: HashMap::new(),
             var_types: HashMap::new(),
-            leaf_types: HashMap::new(),
+            leaf_ids: HashMap::new(),
+            leaf_tys: Vec::new(),
             loops: Vec::new(),
             pending_label: None,
             hidden: 0,
@@ -1478,7 +1503,7 @@ impl<'a> FnBuilder<'a> {
     fn seal(&mut self, b: BlockId) {
         while let Some(list) = self.incomplete.remove(&b) {
             for (var, param) in list {
-                self.add_param_operands(&var, b, param);
+                self.add_param_operands(var, b, param);
             }
         }
         self.sealed[b.0 as usize] = true;
@@ -1490,10 +1515,22 @@ impl<'a> FnBuilder<'a> {
         self.switch_to(b);
     }
 
+    /// The id of leaf variable `name`, for the SSA construction's tables.
+    fn leaf_id(&mut self, name: &str) -> u32 {
+        if let Some(id) = self.leaf_ids.get(name) {
+            return *id;
+        }
+        let id = self.leaf_tys.len() as u32;
+        self.leaf_ids.insert(name.to_string(), id);
+        self.leaf_tys.push(Type::Void);
+        id
+    }
+
     fn declare_ty(&mut self, var: &str, t: Type) {
         self.var_types.insert(var.to_string(), t);
         for (i, lt) in self.cx.leaves(t).unwrap_or_default().into_iter().enumerate() {
-            self.leaf_types.insert(leaf_name(var, t, i), lt);
+            let id = self.leaf_id(&leaf_name(var, t, i));
+            self.leaf_tys[id as usize] = lt;
         }
     }
 
@@ -1535,7 +1572,12 @@ impl<'a> FnBuilder<'a> {
                 .map(|(i, lt)| self.emit(*lt, Op::LoadGlobal(leaf_name(var, t, i))))
                 .collect();
         }
-        (0..leaves.len()).map(|i| self.read_leaf(&leaf_name(var, t, i), self.cur)).collect()
+        (0..leaves.len())
+            .map(|i| {
+                let id = self.leaf_id(&leaf_name(var, t, i));
+                self.read_leaf(id, self.cur)
+            })
+            .collect()
     }
 
     fn write_var(&mut self, var: &str, vals: Vec<Value>) {
@@ -1553,7 +1595,8 @@ impl<'a> FnBuilder<'a> {
             if global {
                 self.emit_void(Op::StoreGlobal(leaf_name(var, t, i), v));
             } else {
-                self.defs.insert((leaf_name(var, t, i), self.cur), v);
+                let id = self.leaf_id(&leaf_name(var, t, i));
+                self.defs.insert((id, self.cur), v);
             }
         }
     }
@@ -1565,14 +1608,14 @@ impl<'a> FnBuilder<'a> {
         }
     }
 
-    fn read_leaf(&mut self, var: &str, b: BlockId) -> Value {
-        if let Some(v) = self.defs.get(&(var.to_string(), b)) {
+    fn read_leaf(&mut self, var: u32, b: BlockId) -> Value {
+        if let Some(v) = self.defs.get(&(var, b)) {
             return *v;
         }
-        let ty = self.leaf_types[var];
+        let ty = self.leaf_tys[var as usize];
         let v = if !self.sealed[b.0 as usize] {
             let p = self.add_param(b, ty);
-            self.incomplete.entry(b).or_default().push((var.to_string(), p));
+            self.incomplete.entry(b).or_default().push((var, p));
             p
         } else if self.preds[b.0 as usize].len() == 1 {
             let pred = self.preds[b.0 as usize][0];
@@ -1585,11 +1628,11 @@ impl<'a> FnBuilder<'a> {
             v
         } else {
             let p = self.add_param(b, ty);
-            self.defs.insert((var.to_string(), b), p);
+            self.defs.insert((var, b), p);
             self.add_param_operands(var, b, p);
             p
         };
-        self.defs.insert((var.to_string(), b), v);
+        self.defs.insert((var, b), v);
         v
     }
 
@@ -1600,7 +1643,7 @@ impl<'a> FnBuilder<'a> {
     }
 
     /// Passes the value of `var` along every edge into `b`.
-    fn add_param_operands(&mut self, var: &str, b: BlockId, _param: Value) {
+    fn add_param_operands(&mut self, var: u32, b: BlockId, _param: Value) {
         let preds = self.preds[b.0 as usize].clone();
         let mut seen = HashSet::new();
         for p in preds {
