@@ -483,6 +483,11 @@ Status: ✅ done · 🚧 in progress · ⏳ planned
 * ✅ Parallel code generation: Cranelift compiles functions on all cores.
   The tinyIR optimizer's passes are linear per round (the test suite runs
   2.7× faster), so a whole build of a test program takes ~60 ms.
+* ✅ Build cache, step 1 of incremental builds: `build` and `run` keep each
+  executable under a hash of everything that went into it (the compiler
+  binary, the sources, the options, C inputs and `CC`), so an unchanged
+  program is not compiled again (a cached `run` of a small program: about
+  5 ms instead of 250 ms).
 * Incremental compilation driven by a query-based front end (multi-file
   modules are in, see M7).
 

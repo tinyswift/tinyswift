@@ -1137,3 +1137,33 @@ fn mcp_server() {
     assert_eq!(replies[8].at(&["error", "code"]).and_then(Json::as_i64), Some(-32601));
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// `run` and `build` reuse the executable built from the same inputs:
+/// the second run takes it from the build cache, and a changed source
+/// misses it.
+#[test]
+fn build_cache() {
+    let dir = temp_dir("cache");
+    let cache = dir.join("cache");
+    std::fs::create_dir_all(&dir).unwrap();
+    let src = dir.join("main.swift");
+    std::fs::write(&src, "print(\"fresh\")\n").unwrap();
+    let run = || {
+        let out = Command::new(bin()).arg("run").arg(&src).env("TINYSWIFT_CACHE_DIR", &cache).output().unwrap();
+        String::from_utf8(out.stdout).unwrap()
+    };
+    assert_eq!(run(), "fresh\n");
+    let entries: Vec<_> = std::fs::read_dir(&cache).unwrap().map(|e| e.unwrap().path()).collect();
+    assert_eq!(entries.len(), 1);
+    // Replace the cached executable: the next run must use it.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::write(&entries[0], "#!/bin/sh\necho cached\n").unwrap();
+        std::fs::set_permissions(&entries[0], std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(run(), "cached\n");
+    }
+    std::fs::write(&src, "print(\"changed\")\n").unwrap();
+    assert_eq!(run(), "changed\n");
+    let _ = std::fs::remove_dir_all(&dir);
+}
