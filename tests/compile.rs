@@ -770,6 +770,36 @@ fn import_c_header() {
             .unwrap();
         assert_eq!(String::from_utf8_lossy(&out.stdout), want, "{backend}: {}", String::from_utf8_lossy(&out.stderr));
     }
+    // Handles: incomplete structs as `OpaquePointer`, `void *` as raw pointers.
+    std::fs::create_dir_all(dir.join("db")).unwrap();
+    for f in ["db.h", "db.c", "main.swift"] {
+        std::fs::copy(src.join("db").join(f), dir.join("db").join(f)).unwrap();
+    }
+    let out =
+        Command::new(bin()).args(["import-c", "db/db.h", "-o", "db/db.swift"]).current_dir(&dir).output().unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let swift = std::fs::read_to_string(dir.join("db/db.swift")).unwrap();
+    assert!(swift.contains("func db_cursor(_ d: OpaquePointer) -> OpaquePointer"), "{swift}");
+    assert!(
+        swift.contains("func db_copy(_ dst: UnsafeMutableRawPointer, _ src: UnsafeRawPointer, _ n: Int) -> Int"),
+        "{swift}"
+    );
+    for backend in ["--backend=c", "--backend=cranelift", "--backend=llvm"] {
+        if cfg!(not(feature = "cranelift")) && backend.ends_with("cranelift") || backend.ends_with("llvm") && !clang {
+            continue;
+        }
+        let out = Command::new(bin())
+            .args(["run", backend, "db/main.swift", "db/db.swift", "db/db.c"])
+            .current_dir(&dir)
+            .output()
+            .unwrap();
+        assert_eq!(
+            String::from_utf8_lossy(&out.stdout),
+            "0 0 20 -1\n[1, 2]\ntrue\n",
+            "{backend}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
     // A system header, preprocessed: glibc declares math.h's functions in
     // `bits/` headers through macros.
     if cfg!(target_os = "linux") && Path::new("/usr/include/math.h").exists() {

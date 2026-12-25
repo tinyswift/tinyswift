@@ -411,8 +411,10 @@ buf.deallocate()
 
 `tinyswift import-c` writes these declarations for you from a C header:
 its functions, structs, enums and integer `#define`s, with C types mapped
-the way Swift imports them. What it can't represent yet (variadic
-functions, `void *`, arrays and pointer fields) is listed as
+the way Swift imports them. `void *` becomes a raw pointer and a pointer
+to a struct the header doesn't define becomes an `OpaquePointer`: handles
+you keep and pass back to C. What it can't represent yet (variadic
+functions, pointers to pointers, arrays and pointer fields) is listed as
 `// skipped:` comments.
 
 ```sh

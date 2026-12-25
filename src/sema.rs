@@ -1378,6 +1378,9 @@ fn is_builtin_type(name: &str) -> bool {
             | "Dictionary"
             | "UnsafeMutablePointer"
             | "UnsafePointer"
+            | "UnsafeMutableRawPointer"
+            | "UnsafeRawPointer"
+            | "OpaquePointer"
     ) || Type::numeric_by_name(name).is_some()
 }
 
@@ -1695,6 +1698,11 @@ impl Checker {
             "String" => Type::String,
             "Character" => Type::Character,
             "Void" => Type::Void,
+            // Raw pointers are handles for C code: they can be stored,
+            // compared and passed back to C, but not dereferenced.
+            // `OpaquePointer` is the same type here.
+            "UnsafeMutableRawPointer" | "OpaquePointer" => Type::pointer(Type::Void, true),
+            "UnsafeRawPointer" => Type::pointer(Type::Void, false),
             other => match self.struct_ids.get(other) {
                 Some(id) => self.nominal_type(*id),
                 None if self.protocols.contains_key(other) || protocols::BUILTIN_PROTOCOLS.contains(&other) => {
@@ -4494,7 +4502,7 @@ impl Checker {
                     return self.expr(e, expected);
                 }
                 if let Some((pt, _)) = bt.pointer_info() {
-                    if field != "pointee" {
+                    if field != "pointee" || pt == Type::Void {
                         return Err(Diagnostic::error(*fspan, format!("value of type '{bt}' has no member '{field}'")));
                     }
                     e.ty = pt;
@@ -5053,9 +5061,9 @@ impl Checker {
                     (lt, self.expr(r, rhint)?)
                 };
                 // Pointer arithmetic and identity.
-                if lt.pointer_info().is_some() {
+                if let Some((pt, _)) = lt.pointer_info() {
                     let t = match op {
-                        BinOp::Add | BinOp::Sub if rt == Type::Int => lt,
+                        BinOp::Add | BinOp::Sub if rt == Type::Int && pt != Type::Void => lt,
                         BinOp::Eq | BinOp::Ne if rt == lt => Type::Bool,
                         _ => {
                             return Err(Diagnostic::error(
@@ -5264,6 +5272,12 @@ impl Checker {
             ExprKind::Subscript(base, index) => {
                 let bt = self.expr(base, None)?;
                 if let Some((pt, _)) = bt.pointer_info() {
+                    if pt == Type::Void {
+                        return Err(Diagnostic::error(
+                            e.span,
+                            format!("value of type '{bt}' has no subscripts (raw pointers can only be passed to C)"),
+                        ));
+                    }
                     self.expr(index, Some(Type::Int))?;
                     self.convert(index, Type::Int)?;
                     e.ty = pt;
@@ -5421,6 +5435,28 @@ impl Checker {
                 Some(t @ Type::Pointer(_)) => (t, name.clone()),
                 _ => return Ok(None),
             },
+            // `UnsafeRawPointer(raw)`, `UnsafeMutableRawPointer(mutating: raw)`,
+            // `OpaquePointer(raw)`: raw pointers convert only to each other.
+            Callee::Name(n, _)
+                if matches!(n.as_str(), "UnsafeMutableRawPointer" | "UnsafeRawPointer" | "OpaquePointer")
+                    && self.lookup(n).is_none() =>
+            {
+                let mutable = n != "UnsafeRawPointer";
+                let at = self.expr(&mut args[0].value, None)?;
+                let from_mutable = match at.pointer_info() {
+                    Some((Type::Void, m)) => m,
+                    _ => {
+                        return Err(Diagnostic::error(
+                            args[0].value.span,
+                            format!("cannot convert value of type '{at}' to '{n}' (only raw pointers convert)"),
+                        ));
+                    }
+                };
+                let label = if n == "UnsafeMutableRawPointer" && !from_mutable { Some("mutating") } else { None };
+                expect_args(n, args, &[label], span)?;
+                *target = CallTarget::Builtin("Ptr.cast".into());
+                return Ok(Some(Type::pointer(Type::Void, mutable)));
+            }
             Callee::Name(n, _) if matches!(n.as_str(), "UnsafeMutablePointer" | "UnsafePointer") => {
                 let mutable = n == "UnsafeMutablePointer";
                 let label = if mutable { Some("mutating") } else { None };
@@ -5789,7 +5825,9 @@ impl Checker {
                     e.ty = r.ret;
                     return Ok(r.ret);
                 }
-                if let Some((pt, mutable)) = rt.pointer_info() {
+                if let Some((pt, mutable)) = rt.pointer_info()
+                    && pt != Type::Void
+                {
                     let (name, nspan) = (name.clone(), *name_span);
                     let (want, params, ret): (&[Option<&str>], Vec<Type>, Type) = match name.as_str() {
                         "deallocate" => (&[], vec![], Type::Void),
@@ -6172,6 +6210,22 @@ impl Checker {
             args.push(Arg { label: None, value: inner });
             args.extend(rest);
             return self.call(e, expected);
+        }
+        // `Int(bitPattern: rawPointer)`: the address.
+        if matches!(name.as_str(), "Int" | "UInt")
+            && self.lookup(&name).is_none()
+            && let [a] = args.as_mut_slice()
+            && a.label.as_deref() == Some("bitPattern")
+            && plain_expr(&a.value)
+            && self
+                .expr(&mut a.value.clone(), None)
+                .is_ok_and(|t| t.pointer_info().is_some_and(|(p, _)| p == Type::Void))
+        {
+            self.expr(&mut a.value, None)?;
+            *target = CallTarget::Builtin("Ptr.bits".into());
+            let t = if name == "Int" { Type::Int } else { Type::UInt };
+            e.ty = t;
+            return Ok(t);
         }
         // `Double(bitPattern: u)`: a library function.
         if name == "Double"

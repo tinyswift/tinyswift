@@ -624,7 +624,14 @@ Status: ✅ done · 🚧 in progress · ⏳ planned
   system headers such as glibc's `math.h` work: only the header's own
   declarations are imported, plus the structs from included headers that
   it uses. Names that clash with tinyswift's library are skipped.
-* C interop, step 3c: pointer fields and raw pointers (`void *`).
+* ✅ Raw pointers: `UnsafeMutableRawPointer`, `UnsafeRawPointer` and
+  `OpaquePointer` (the same type here) are handles for C code: they can
+  be stored, compared, converted among each other, turned into an
+  address with `Int(bitPattern:)` and passed back to C, but not
+  dereferenced. `import-c` maps `void *` to them, and pointers to structs
+  a header doesn't define (`sqlite3 *`) to `OpaquePointer`.
+* C interop, step 3d: pointer fields, pointers to pointers, nullable
+  pointers as optionals, typed pointers to and from raw ones.
 * ✅ Modules of several files, and packages: `tinyswift new`, a
   `tinyswift.toml` manifest, sources under `Sources/`, and `run`/`build`/
   `check` without file names inside a package (output in `.build/`).
