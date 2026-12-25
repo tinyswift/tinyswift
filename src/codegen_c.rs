@@ -2845,6 +2845,9 @@ impl<'a> Gen<'a> {
             if name == "Ptr.bits" {
                 return format!("(({})(uintptr_t)({}))", c_type(e.ty), vals[0]);
             }
+            if name == "Ptr.fromBits" {
+                return format!("((void *)(uintptr_t)({}))", vals[0]);
+            }
             let pt = c_type(e.ty.pointer_info().unwrap().0);
             return match name {
                 "Ptr.allocate" => {

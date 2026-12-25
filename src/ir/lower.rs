@@ -2862,7 +2862,7 @@ impl<'a> FnBuilder<'a> {
                 self.emit_void(Op::Store(base, total, 0));
                 vec![self.emit(Type::Int, Op::Binary(BinOp::WAdd, base, eight))]
             }
-            ("Ptr.cast" | "Ptr.bits", _) => vals[0].clone(),
+            ("Ptr.cast" | "Ptr.bits" | "Ptr.fromBits", _) => vals[0].clone(),
             ("Ptr.deallocate", Some(p)) => {
                 let eight = self.int(8);
                 let base = self.emit(Type::Int, Op::Binary(BinOp::WSub, p, eight));

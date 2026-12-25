@@ -628,10 +628,12 @@ Status: ✅ done · 🚧 in progress · ⏳ planned
   `OpaquePointer` (the same type here) are handles for C code: they can
   be stored, compared, converted among each other, turned into an
   address with `Int(bitPattern:)` and passed back to C, but not
-  dereferenced. `import-c` maps `void *` to them, and pointers to structs
-  a header doesn't define (`sqlite3 *`) to `OpaquePointer`.
+  dereferenced. Declared optional (`UnsafeMutableRawPointer?`) in a C
+  function's signature, `nil` is C's null pointer. `import-c` maps
+  `void *` to them, and pointers to structs a header doesn't define
+  (`sqlite3 *`) to `OpaquePointer`.
 * C interop, step 3d: pointer fields, pointers to pointers, nullable
-  pointers as optionals, typed pointers to and from raw ones.
+  typed pointers, typed pointers to and from raw ones.
 * ✅ Modules of several files, and packages: `tinyswift new`, a
   `tinyswift.toml` manifest, sources under `Sources/`, and `run`/`build`/
   `check` without file names inside a package (output in `.build/`).

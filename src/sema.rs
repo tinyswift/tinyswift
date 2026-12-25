@@ -399,6 +399,68 @@ pub fn is_c_scalar(t: Type) -> bool {
     t.is_numeric() || t == Type::Bool
 }
 
+/// C functions taking or returning nullable raw pointers
+/// (`UnsafeMutableRawPointer?`, `OpaquePointer?`): each is renamed
+/// `__c_<name>` with plain pointer types, and the returned Swift wrappers
+/// turn `nil` into C's null pointer and back.
+fn nullable_externs(program: &mut Program) -> String {
+    fn raw_optional(t: &TypeRef) -> bool {
+        matches!(&t.kind, TypeRefKind::Optional(i)
+            if matches!(&i.kind, TypeRefKind::Name(n)
+                if matches!(n.as_str(), "UnsafeMutableRawPointer" | "UnsafeRawPointer" | "OpaquePointer")))
+    }
+    fn unwrapped(t: &TypeRef) -> TypeRef {
+        match &t.kind {
+            TypeRefKind::Optional(i) if raw_optional(t) => (**i).clone(),
+            _ => t.clone(),
+        }
+    }
+    let mut out = String::new();
+    for item in &mut program.items {
+        let Item::Func(f) = item else { continue };
+        if f.extern_c.is_none()
+            || !(f.params.iter().any(|p| raw_optional(&p.ty)) || f.ret.as_ref().is_some_and(raw_optional))
+        {
+            continue;
+        }
+        let Some(params) = f
+            .params
+            .iter()
+            .map(|p| Some(format!("{} a_{}: {}", p.label.as_deref().unwrap_or("_"), p.name, json::type_text(&p.ty)?)))
+            .collect::<Option<Vec<String>>>()
+        else {
+            continue;
+        };
+        let args: Vec<String> = f
+            .params
+            .iter()
+            .map(|p| {
+                if raw_optional(&p.ty) {
+                    format!("a_{} ?? __tsRawFromBits(0)", p.name)
+                } else {
+                    format!("a_{}", p.name)
+                }
+            })
+            .collect();
+        let call = format!("__c_{}({})", f.name, args.join(", "));
+        let (ret, body) = match &f.ret {
+            Some(r) if raw_optional(r) => (
+                format!(" -> {}", json::type_text(r).unwrap_or_default()),
+                format!("let p = {call}\n    if Int(bitPattern: p) == 0 {{\n        return nil\n    }}\n    return p"),
+            ),
+            Some(r) => (format!(" -> {}", json::type_text(r).unwrap_or_default()), format!("return {call}")),
+            None => (String::new(), call),
+        };
+        out.push_str(&format!("func {}({}){ret} {{\n    {body}\n}}\n\n", f.name, params.join(", ")));
+        f.name = format!("__c_{}", f.name);
+        for p in &mut f.params {
+            p.ty = unwrapped(&p.ty);
+        }
+        f.ret = f.ret.as_ref().map(unwrapped);
+    }
+    out
+}
+
 /// Type-checks a program; `intrinsics` enables the low-level built-ins the
 /// runtime library is written with (`_tsLoad8`, `_tsStore64`, ...).
 pub fn check_with(program: Program, intrinsics: bool) -> Result<Checked> {
@@ -518,6 +580,13 @@ fn check_program(mut program: Program, intrinsics: bool) -> Result<Checked> {
     if !cx.user_task && !cx.intrinsics {
         let own = stdlib::own_names(&program);
         stdlib::add_library(&mut program, &own, concurrency::PRELUDE);
+    }
+    if !cx.intrinsics {
+        let wrappers = nullable_externs(&mut program);
+        if !wrappers.is_empty() {
+            let own = stdlib::own_names(&program);
+            stdlib::add_library(&mut program, &own, &wrappers);
+        }
     }
     if !cx.intrinsics {
         let own = stdlib::own_names(&program);
@@ -3990,6 +4059,11 @@ impl Checker {
         if self.erasable(have, want) {
             return self.erase(e, want);
         }
+        // A mutable raw pointer is usable as an immutable one (both are
+        // `void *` addresses).
+        if have.pointer_info() == Some((Type::Void, true)) && want.pointer_info() == Some((Type::Void, false)) {
+            return Ok(());
+        }
         // A function that does not throw can be used where one may.
         if let (Some(hp), Some(wp)) = (have.func_parts(), want.func_parts())
             && hp == wp
@@ -4023,6 +4097,8 @@ impl Checker {
                 || inner.optional_inner().is_some()
                 || self.upcastable(have, inner)
                 || self.erasable(have, inner)
+                || (have.pointer_info() == Some((Type::Void, true))
+                    && inner.pointer_info() == Some((Type::Void, false)))
             {
                 if have != inner {
                     self.convert(e, inner)?;
@@ -5435,6 +5511,14 @@ impl Checker {
                 Some(t @ Type::Pointer(_)) => (t, name.clone()),
                 _ => return Ok(None),
             },
+            // The null pointer for library wrappers of C functions.
+            Callee::Name(n, _) if n == "__tsRawFromBits" && self.lookup(n).is_none() => {
+                expect_args(n, args, &[None], span)?;
+                self.expr(&mut args[0].value, Some(Type::Int))?;
+                self.convert(&mut args[0].value, Type::Int)?;
+                *target = CallTarget::Builtin("Ptr.fromBits".into());
+                return Ok(Some(Type::pointer(Type::Void, true)));
+            }
             // `UnsafeRawPointer(raw)`, `UnsafeMutableRawPointer(mutating: raw)`,
             // `OpaquePointer(raw)`: raw pointers convert only to each other.
             Callee::Name(n, _)

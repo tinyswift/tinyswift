@@ -800,6 +800,26 @@ fn import_c_header() {
             String::from_utf8_lossy(&out.stderr)
         );
     }
+    // Nullable raw pointers: `nil` is C's null pointer.
+    let nullable = src.join("nullable");
+    for backend in ["--backend=c", "--backend=cranelift", "--backend=llvm"] {
+        if cfg!(not(feature = "cranelift")) && backend.ends_with("cranelift") || backend.ends_with("llvm") && !clang {
+            continue;
+        }
+        let out = Command::new(bin())
+            .arg("run")
+            .arg(backend)
+            .args([nullable.join("main.swift"), nullable.join("nullable.c")])
+            .current_dir(&dir)
+            .output()
+            .unwrap();
+        assert_eq!(
+            String::from_utf8_lossy(&out.stdout),
+            "false true 1\n5 7\n",
+            "{backend}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
     // A system header, preprocessed: glibc declares math.h's functions in
     // `bits/` headers through macros.
     if cfg!(target_os = "linux") && Path::new("/usr/include/math.h").exists() {
