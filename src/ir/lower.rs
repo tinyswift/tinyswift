@@ -2895,6 +2895,11 @@ impl<'a> FnBuilder<'a> {
         {
             return self.print_by_function(t, v.to_vec(), span);
         }
+        // So does a value of a type that holds an `any P` of a protocol
+        // it conforms to.
+        if matches!(t, Type::Existential(_)) && nested {
+            return self.print_by_function(t, v.to_vec(), span);
+        }
         self.print_leaves_inline(t, v, nested, span)
     }
 

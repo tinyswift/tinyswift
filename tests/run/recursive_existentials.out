@@ -1,0 +1,4 @@
+Link(value: 1, rest: recursive_existentials.Link(value: 2, rest: recursive_existentials.Leaf(value: 3)))
+1
+[recursive_existentials.Link(value: 1, rest: recursive_existentials.Link(value: 2, rest: recursive_existentials.Leaf(value: 3)))]
+Link(value: 1, rest: recursive_existentials.Link(value: 2, rest: recursive_existentials.Leaf(value: 3)))
