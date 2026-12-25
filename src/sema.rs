@@ -409,6 +409,16 @@ pub fn is_c_scalar(t: Type) -> bool {
     t.is_numeric() || t == Type::Bool
 }
 
+/// Whether C can call a function of type `t` through a pointer: it takes
+/// and returns C scalars and raw pointers (optional or not), which every
+/// backend passes as C does, and neither throws nor is async.
+pub fn is_c_callback(t: Type) -> bool {
+    let Some((params, ret)) = t.func_parts() else { return false };
+    let raw = |t: Type| t.pointer_info().is_some_and(|(p, _)| p == Type::Void);
+    let ok = |t: Type| is_c_scalar(t) || raw(t) || t.optional_inner().is_some_and(raw);
+    !t.func_throws() && !t.func_is_async() && params.iter().all(|p| ok(*p)) && (ret == Type::Void || ok(ret))
+}
+
 /// C functions taking or returning nullable raw pointers
 /// (`UnsafeMutableRawPointer?`, `OpaquePointer?`): each is renamed
 /// `__c_<name>` with plain pointer types, and the returned Swift wrappers
@@ -2235,6 +2245,20 @@ impl Checker {
             let c_type = |t: Type| is_c_scalar(t) || t.pointer_info().is_some() || self.is_c_struct(t);
             for (i, p) in f.params.iter().enumerate() {
                 let (t, io) = (params[i], inouts[i]);
+                if !io && t.func_parts().is_some() {
+                    // A C function pointer (`@convention(c)`): C calls
+                    // it with scalars and raw pointers.
+                    if !is_c_callback(t) {
+                        return Err(Diagnostic::error(
+                            p.ty.span,
+                            format!("C function pointer type '{t}' cannot be represented in C"),
+                        )
+                        .with_note(
+                            "C callbacks take and return integers, floating-point numbers, Bool and raw pointers, and cannot throw or be async",
+                        ));
+                    }
+                    continue;
+                }
                 if io || !c_type(t) {
                     return Err(Diagnostic::error(
                         p.ty.span,
@@ -8038,8 +8062,35 @@ impl Checker {
             self.nonescaping_arg = false;
             r?;
             self.convert(&mut a.value, *want).map_err(|d| d.with_note(format!("in call to '{}'", sig.display())))?;
+            if sig.extern_c.is_some() && want.func_parts().is_some() {
+                self.c_callback_arg(&a.value, *want)?;
+            }
         }
         Ok(())
+    }
+
+    /// A C function pointer argument: C calls it directly, so it must be a
+    /// top-level function of exactly the parameter's type (Swift's own
+    /// rule allows closures without captures too; those are not supported
+    /// yet).
+    fn c_callback_arg(&self, arg: &Expr, want: Type) -> Result<()> {
+        let mut x = arg;
+        while let ExprKind::Paren(inner) = &x.kind {
+            x = inner;
+        }
+        let ok = match &x.kind {
+            ExprKind::FuncRef(sym) => self.all_sigs.get(sym).is_some_and(|s| {
+                s.owner.is_none()
+                    && s.extern_c.is_none()
+                    && Type::func_effects(s.params.clone(), s.ret, s.throws.is_some(), s.is_async) == want
+            }),
+            _ => false,
+        };
+        if ok {
+            return Ok(());
+        }
+        Err(Diagnostic::error(arg.span, "a C function pointer must be the name of a top-level function")
+            .with_note(format!("pass a function of type '{want}' declared at the top level")))
     }
 
     /// An argument for parameter type `want`: `&place` exactly when the

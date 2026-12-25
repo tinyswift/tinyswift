@@ -376,7 +376,11 @@ pub fn generate(checked: &Checked, module: &str) -> String {
             }
             // The C function, declared under a private name bound to its
             // symbol, so that it cannot clash with a header's declaration.
-            let ps: Vec<String> = sig.params.iter().map(|t| c_type(*t)).collect();
+            let ps: Vec<String> = sig
+                .params
+                .iter()
+                .map(|t| if t.func_parts().is_some() { "void *".into() } else { c_type(*t) })
+                .collect();
             let ps = if ps.is_empty() { "void".to_string() } else { ps.join(", ") };
             let args: Vec<String> = f.params.iter().map(|p| var(&p.name)).collect();
             let ret = if sig.ret == Type::Void { "" } else { "return " };
@@ -947,7 +951,10 @@ impl<'a> Gen<'a> {
         }
         for (p, t) in f.params.iter().zip(&sig.params) {
             let star = if p.inout { " *" } else { " " };
-            ps.push(format!("{}{star}{}", c_type(*t), var(&p.name)));
+            // A C function's function pointer parameter.
+            let ct = if sig.extern_c.is_some() && t.func_parts().is_some() { "void".into() } else { c_type(*t) };
+            let star = if ct == "void" { " *" } else { star };
+            ps.push(format!("{ct}{star}{}", var(&p.name)));
         }
         let ps = if ps.is_empty() { "void".to_string() } else { ps.join(", ") };
         format!("static {} {}({})", c_type(sig.ret), func(&sig.symbol), ps)
@@ -2728,7 +2735,20 @@ impl<'a> Gen<'a> {
             CallTarget::Builtin(name) => return self.builtin(e, name, args),
             CallTarget::Func(symbol) => {
                 let owned = self.checked.funcs[symbol].owned.clone();
-                let vals = self.args_owned(args, &owned);
+                let mut vals = self.args_owned(args, &owned);
+                if self.checked.funcs[symbol].extern_c.is_some() {
+                    // C function pointers: the functions themselves, which
+                    // take C's arguments as they are.
+                    for (v, a) in vals.iter_mut().zip(args) {
+                        let mut x = &a.value;
+                        while let ExprKind::Paren(inner) = &x.kind {
+                            x = inner;
+                        }
+                        if let ExprKind::FuncRef(f) = &x.kind {
+                            *v = format!("(void *){}", func(f));
+                        }
+                    }
+                }
                 format!("{}({})", func(symbol), vals.join(", "))
             }
             CallTarget::Init(id, mapping) => {

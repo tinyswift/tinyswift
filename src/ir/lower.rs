@@ -3557,7 +3557,15 @@ impl<'a> FnBuilder<'a> {
     /// Evaluates the arguments of a user function call into `call`.
     fn user_args(&mut self, sym: &str, args: &'a [Arg], call: &mut CallArgs) -> Result<()> {
         let owned = self.cx.checked.funcs.get(sym).map(|s| s.owned.clone()).unwrap_or_default();
+        let extern_c = self.cx.checked.funcs.get(sym).is_some_and(|s| s.extern_c.is_some());
         for (i, a) in args.iter().enumerate() {
+            if extern_c && let ExprKind::FuncRef(f) = &strip(&a.value).kind {
+                // A C function pointer: the function's own code, which
+                // takes C's arguments as they are.
+                let addr = self.emit(Type::Int, Op::FuncAddr(f.clone()));
+                call.vals.push(addr);
+                continue;
+            }
             if let ExprKind::InOut(x) = &a.value.kind {
                 // Moved out of its storage, and back in after the call.
                 let p = self.place(x)?;

@@ -1236,7 +1236,13 @@ struct Parser {
 
     mutating func typeRef() throws -> TypeRef {
         while identAt(0).hasPrefix("@") {
+            let convention = identAt(0) == "@convention"
             _ = bump()
+            if convention && isPunctAt(0, "(") && isPunctAt(2, ")") {
+                _ = bump()
+                _ = bump()
+                _ = bump()
+            }
         }
         // `sending T`
         if isIdent("sending") && (!identAt(1).isEmpty || isPunctAt(1, "(") || isPunctAt(1, "["))
