@@ -6524,6 +6524,12 @@ struct Checker {
             params = [.int]
             r = elem
             mutates = true
+        case ("removeFirst", "") where args.count == 1:
+            params = [.int]
+            mutates = true
+        case ("removeLast", "") where args.count == 1:
+            params = [.int]
+            mutates = true
         case ("removeFirst", ""), ("removeLast", ""):
             r = elem
             mutates = true

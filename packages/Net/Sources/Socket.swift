@@ -83,7 +83,7 @@ public final class TCPConnection {
         if !buffer.isEmpty {
             let n = buffer.count < max ? buffer.count : max
             let out = Array(buffer[0..<n])
-            buffer = Array(buffer[n...])
+            buffer.removeFirst(n)
             return out
         }
         let buf = UnsafeMutablePointer<UInt8>.allocate(capacity: max)
@@ -104,7 +104,7 @@ public final class TCPConnection {
         while true {
             if let end = buffer.firstIndex(of: 10) {
                 var line = Array(buffer[0..<end])
-                buffer = Array(buffer[(end + 1)...])
+                buffer.removeFirst(end + 1)
                 if line.last == 13 {
                     line.removeLast()
                 }
