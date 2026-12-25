@@ -208,6 +208,8 @@ pub struct Checked {
     pub witnesses: HashMap<(StructId, TyId), Vec<Witness>>,
     /// `@_expose(wasm)` functions.
     pub wasm_exports: Vec<crate::ir::Export>,
+    /// `@_cdecl` functions: (C name, symbol).
+    pub c_exports: Vec<(String, String)>,
     /// With `record_types(true)`: the types of names, members and calls in
     /// user code, and of declared variables, by span (for editor hovers).
     pub types: Vec<(Span, String)>,
@@ -307,6 +309,48 @@ const SEQUENCE_METHODS: &[&str] = &[
 ];
 
 impl Checker {
+    /// The `@_cdecl` functions, checked to have a C signature.
+    fn c_exports(&self, program: &Program) -> Result<Vec<(String, String)>> {
+        let mut out: Vec<(String, String)> = Vec::new();
+        for e in &program.cdecls {
+            let decls: Vec<&FuncDecl> = program
+                .items
+                .iter()
+                .filter_map(|i| match i {
+                    Item::Func(f) if f.name == e.func => Some(f),
+                    _ => None,
+                })
+                .collect();
+            if decls.len() != 1 {
+                return Err(Diagnostic::error(
+                    e.span,
+                    format!("'@_cdecl' cannot export overloaded function '{}'", e.func),
+                ));
+            }
+            let f = decls[0];
+            let Some(sig) = self.all_sigs.get(&f.symbol) else { continue };
+            if !f.generics.is_empty() || sig.throws.is_some() || sig.is_async || sig.inouts.iter().any(|i| *i) {
+                return Err(Diagnostic::error(
+                    e.span,
+                    "'@_cdecl' functions cannot be generic, throw, be async or take 'inout' parameters",
+                ));
+            }
+            let c_type = |t: Type| is_c_scalar(t) || t.pointer_info().is_some() || self.is_c_struct(t);
+            if let Some(t) = sig.params.iter().chain([&sig.ret]).find(|t| !c_type(**t) && **t != Type::Void) {
+                return Err(Diagnostic::error(
+                    e.span,
+                    format!("'@_cdecl' function type '{t}' cannot be represented in C"),
+                )
+                .with_note("C functions take integers, floating-point numbers, Bool, pointers and structs of those"));
+            }
+            if out.iter().any(|(n, _)| *n == e.name) {
+                return Err(Diagnostic::error(e.span, format!("two '@_cdecl' functions are named '{}'", e.name)));
+            }
+            out.push((e.name.clone(), f.symbol.clone()));
+        }
+        Ok(out)
+    }
+
     /// A struct C can have too: its stored properties are C scalars or
     /// such structs. (Not pointers yet: in tinyIR they are linear-memory
     /// addresses, which the native backend translates only as arguments.)
@@ -1045,8 +1089,10 @@ fn check_program(mut program: Program, intrinsics: bool) -> Result<Checked> {
         }
     }
     let wasm_exports = wasm_exports(&program, &cx.all_sigs, &cx.structs)?;
+    let c_exports = cx.c_exports(&program)?;
     Ok(Checked {
         wasm_exports,
+        c_exports,
         moved,
         program,
         funcs: cx.all_sigs,

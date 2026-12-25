@@ -605,8 +605,11 @@ Status: ✅ done · 🚧 in progress · ⏳ planned
   native code (Cranelift, LLVM) calls a generated C shim that takes the
   scalar leaves and stores a struct result, so no backend needs the
   platform's struct ABI.
-* C interop, step 3c: pointer fields, raw pointers, a header importer;
-  `@c` exports for libraries.
+* ✅ C libraries: `build --emit-library` compiles a module without
+  top-level code to `lib<name>.a` and writes `<name>.h`, declaring its
+  `@_cdecl("c_name")` functions (scalars, pointers and structs of C
+  scalars) for C and C++ programs to call.
+* C interop, step 3c: pointer fields, raw pointers, a header importer.
 * ✅ Modules of several files, and packages: `tinyswift new`, a
   `tinyswift.toml` manifest, sources under `Sources/`, and `run`/`build`/
   `check` without file names inside a package (output in `.build/`).

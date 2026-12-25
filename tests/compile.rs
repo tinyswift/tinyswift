@@ -734,6 +734,51 @@ fn c_interop() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// `build --emit-library` makes a static library of the `@_cdecl`
+/// functions and a header, which a C program links with.
+#[test]
+fn c_library() {
+    let dir = temp_dir("clib");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("geometry.swift"),
+        "struct Vec2 {\n    var x: Double\n    var y: Double\n}\n\n\
+         @_cdecl(\"geo_add\")\nfunc add(_ a: Vec2, _ b: Vec2) -> Vec2 {\n    return Vec2(x: a.x + b.x, y: a.y + b.y)\n}\n\n\
+         @_cdecl(\"geo_sum\")\nfunc sum(_ p: UnsafePointer<Int32>, _ n: Int) -> Int {\n    var total = 0\n    for i in 0..<n {\n        total += Int(p[i])\n    }\n    return total\n}\n\n\
+         @_cdecl(\"geo_greet\")\nfunc greet(_ times: Int) {\n    for _ in 0..<times {\n        print(\"hello from Swift\")\n    }\n}\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("app.c"),
+        "#include <stdio.h>\n#include \"geometry.h\"\n\
+         int main(void) {\n\
+           Vec2 v = geo_add((Vec2){1, 2}, (Vec2){0.5, 4});\n\
+           int32_t xs[] = {1, 2, 3, 40};\n\
+           printf(\"%g %g %lld\\n\", v.x, v.y, (long long)geo_sum(xs, 4));\n\
+           fflush(stdout);\n\
+           geo_greet(2);\n\
+           return 0;\n\
+         }\n",
+    )
+    .unwrap();
+    let out =
+        Command::new(bin()).args(["build", "--emit-library", "geometry.swift"]).current_dir(&dir).output().unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let header = std::fs::read_to_string(dir.join("geometry.h")).unwrap();
+    assert!(header.contains("Vec2 geo_add(Vec2, Vec2);"), "{header}");
+    let cc = std::env::var("CC").unwrap_or_else(|_| "cc".into());
+    let out =
+        Command::new(&cc).args(["app.c", "-L.", "-lgeometry", "-lm", "-o", "app"]).current_dir(&dir).output().unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let out = Command::new(dir.join("app")).output().unwrap();
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "1.5 6 46\nhello from Swift\nhello from Swift\n");
+    // Top-level code would never run in a library.
+    std::fs::write(dir.join("bad.swift"), "print(1)\n").unwrap();
+    let out = Command::new(bin()).args(["build", "--emit-library", "bad.swift"]).current_dir(&dir).output().unwrap();
+    assert!(String::from_utf8_lossy(&out.stderr).contains("a library cannot have top-level code"));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// Every Swift file in the repository is already formatted, so `fmt`
 /// leaves it alone (and it is a fixed point for real-world code). Error
 /// tests that do not lex are skipped.

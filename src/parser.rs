@@ -259,6 +259,7 @@ impl Parser {
         let mut items = Vec::new();
         let mut tests = Vec::new();
         let mut exposes = Vec::new();
+        let mut cdecls = Vec::new();
         while *self.peek() != Tok::Eof {
             items.append(&mut self.nested_aliases);
             if self.eat(&Tok::Semi) {
@@ -307,6 +308,27 @@ impl Parser {
                     params: f.params.iter().map(|p| p.name.clone()).collect(),
                     span: f.name_span,
                 });
+                items.push(Item::Func(f));
+                self.end_of_stmt()?;
+                continue;
+            }
+            if matches!(self.peek(), Tok::Ident(n) if n == "@_cdecl") {
+                let start = self.bump().span;
+                self.expect(&Tok::LParen, "after '@_cdecl'")?;
+                let cname = match self.peek().clone() {
+                    Tok::Str(parts) if parts.len() == 1 && matches!(&parts[0], StrPart::Lit(n) if !n.is_empty()) => {
+                        self.bump();
+                        let Some(StrPart::Lit(n)) = parts.into_iter().next() else { unreachable!() };
+                        n
+                    }
+                    _ => return Err(Diagnostic::error(self.span(), "expected a string literal naming the C symbol")),
+                };
+                self.expect(&Tok::RParen, "to end '@_cdecl'")?;
+                if *self.peek() != Tok::Func {
+                    return Err(Diagnostic::error(start, "'@_cdecl' must be followed by a top-level 'func'"));
+                }
+                let f = self.func(false)?;
+                cdecls.push(Expose { func: f.name.clone(), name: cname, params: Vec::new(), span: f.name_span });
                 items.push(Item::Func(f));
                 self.end_of_stmt()?;
                 continue;
@@ -419,6 +441,7 @@ impl Parser {
             tests,
             imports,
             exposes,
+            cdecls,
             unsafe_spans: std::mem::take(&mut self.unsafe_spans),
             inline_arrays,
             unchecked_sendable: std::mem::take(&mut self.unchecked_sendable),
