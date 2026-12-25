@@ -1,5 +1,5 @@
 #!/bin/sh
-# Cross-compiles every run test with the Cranelift backend to AArch64 and
+# Cross-compiles every run test (and the task tests) with the Cranelift backend to AArch64 and
 # RISC-V 64 Linux (statically linked, with the GCC cross toolchains as
 # linkers) and runs them under qemu-user, and builds them as static musl
 # executables for x86-64. Needs, on x86-64 Debian/Ubuntu:
@@ -16,7 +16,7 @@ for spec in "aarch64-unknown-linux-gnu aarch64-linux-gnu-gcc qemu-aarch64" \
     "x86_64-unknown-linux-musl musl-gcc env"; do
     set -- $spec
     count=0
-    for f in tests/run/*.swift; do
+    for f in tests/run/*.swift tests/tasks/*.swift; do
         grep -q "// flags:" "$f" && continue
         n=$(basename "$f" .swift)
         count=$((count + 1))
@@ -25,7 +25,7 @@ for spec in "aarch64-unknown-linux-gnu aarch64-linux-gnu-gcc qemu-aarch64" \
         fi
         code=0
         # `name.in` is the program's standard input, `// args:` its arguments.
-        input=tests/run/$n.in
+        input=${f%.swift}.in
         [ -f "$input" ] || input=/dev/null
         # shellcheck disable=SC2046
         "$3" "$tmp/$n" $(sed -n 's|^// args: ||p' "$f") <"$input" >"$tmp/out" 2>"$tmp/err" || code=$?
@@ -37,7 +37,7 @@ for spec in "aarch64-unknown-linux-gnu aarch64-linux-gnu-gcc qemu-aarch64" \
         elif [ $code != 0 ]; then
             echo "FAIL $1 $n: status $code"; cat "$tmp/err"; fail=1
         fi
-        expected=tests/run/$n.out
+        expected=${f%.swift}.out
         [ -f "$expected" ] || expected=/dev/null
         if ! cmp -s "$tmp/out" "$expected"; then
             echo "FAIL $1 $n: stdout differs"; diff "$expected" "$tmp/out" | head -20; fail=1

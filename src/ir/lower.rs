@@ -3747,6 +3747,21 @@ impl<'a> FnBuilder<'a> {
             "__tsVolatileLoad" | "__tsVolatileStore" => {
                 return Err(unsupported(e.span, "memory-mapped registers (they need the C backend)"));
             }
+            // A task's coroutine runs `__tsCoEntry(co)`; the C runtime is
+            // added to the module's C source.
+            "__tsCoSpawn" => {
+                let co = self.one(&args[0].value)?;
+                let entry = self.cx.checked.co_entry.clone().expect("checked spawn");
+                self.cx.c_shims.borrow_mut().entry(" coro".into()).or_insert_with(|| crate::coro::CORO_C.into());
+                let f = self.emit(Type::Int, Op::FuncAddr(entry));
+                self.emit_call("c:ts_co_spawn", vec![f, co], &[]);
+                self.release(&[co]);
+                return Ok(None);
+            }
+            "__tsCoYield" => {
+                self.cx.c_shims.borrow_mut().entry(" coro".into()).or_insert_with(|| crate::coro::CORO_C.into());
+                return Ok(Some(self.emit_call("c:ts_co_yield", vec![], &[Type::Int])[0]));
+            }
             "__tsArgCount" => return Ok(Some(self.emit_call("rt:_tsArgCount", vec![], &[Type::Int])[0])),
             "__tsWallNanos" => return Ok(Some(self.emit(Type::Int, Op::Now(crate::ir::CLOCK_WALL)))),
             "__tsMonotonicNanos" => return Ok(Some(self.emit(Type::Int, Op::Now(crate::ir::CLOCK_MONOTONIC)))),

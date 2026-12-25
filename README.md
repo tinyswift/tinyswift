@@ -481,15 +481,21 @@ let total = await withTaskGroup(of: Int.self) { group in
 print(total)
 ```
 
-For now tasks run eagerly, one at a time: `Task { ... }` runs its body to
-completion when it is created, and so does a group's `addTask`. A task
-whose body throws keeps its error for `try await task.value`. The language has no suspension points yet
-(no sleeping, I/O or continuations), so this is always one of the
-schedules Swift allows; parallel executors come next.
+Each task runs on its own stack, one at a time. `Task { ... }` starts its
+body at once and runs it until it finishes or waits. Waiting lets the
+other tasks run: for a continuation, for another task's `value`, in
+`Task.sleep` or in `Task.yield()`. A task whose body throws keeps its error
+for `try await task.value`. A group's `addTask` still runs its child to
+completion. Stacks switch with a few instructions on x86-64, AArch64 and
+RISC-V 64 (C, Cranelift and LLVM backends). Elsewhere (Wasm, the
+interpreter, bare metal) a task runs to completion when it starts, and a
+wait that nothing can end is reported as a deadlock. Parallel executors
+come next.
 
 Continuations wrap callback APIs (`withCheckedContinuation`,
-`withCheckedThrowingContinuation` and the unsafe forms). Since tasks don't
-suspend yet, the callback must run before the body returns:
+`withCheckedThrowingContinuation` and the unsafe forms). The callback may
+run right away, as here, or later, from another task
+([tests/tasks/suspend.swift](tests/tasks/suspend.swift)):
 
 ```swift
 func legacyFetch(_ id: Int, completion: (Int?) -> Void) {

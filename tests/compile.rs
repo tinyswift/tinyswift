@@ -482,6 +482,27 @@ fn examples_compile() {
     }
 }
 
+/// Tasks that wait (for a continuation resumed later, `Task.yield`,
+/// `Task.sleep`, another task's value) let the others run, on every native
+/// backend: each task has its own stack.
+#[test]
+fn tasks_suspend() {
+    let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/tasks/suspend.swift");
+    let clang = Command::new("clang").arg("--version").output().is_ok();
+    let want = std::fs::read_to_string(src.with_extension("out")).unwrap();
+    for backend in ["c", "cranelift", "llvm"] {
+        if cfg!(not(feature = "cranelift")) && backend == "cranelift" || backend == "llvm" && !clang {
+            continue;
+        }
+        let out = Command::new(bin()).args(["run", &format!("--backend={backend}")]).arg(&src).output().unwrap();
+        assert_eq!(String::from_utf8_lossy(&out.stdout), want, "{backend}: {}", String::from_utf8_lossy(&out.stderr));
+    }
+    // Without coroutines (the interpreter), a wait nothing can end is
+    // reported.
+    let out = Command::new(bin()).arg("run-ir").arg(&src).output().unwrap();
+    assert!(String::from_utf8_lossy(&out.stderr).contains("deadlock"), "{}", String::from_utf8_lossy(&out.stderr));
+}
+
 /// `examples/http_server.swift` serves HTTP over POSIX sockets on every
 /// native backend.
 #[test]
