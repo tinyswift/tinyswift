@@ -296,7 +296,7 @@ Status: ✅ done · 🚧 in progress · ⏳ planned
 * ✅ Integer `leadingZeroBitCount` / `trailingZeroBitCount` /
   `nonzeroBitCount` / `bitWidth`, `init(clamping:)`, `Double.bitPattern`,
   `Double(bitPattern:)`, `Double.sign`, floating-point `stride`, variadic
-  `max`/`min`.
+  `max`/`min`, ranges of `Double` (`0.0...1.0`: `contains`, bounds, `clamped`).
 * ✅ Hexadecimal float literals (`0x1.8p3`, `0x1p-52`); `Double.ulpOfOne`,
   `leastNormalMagnitude`, `leastNonzeroMagnitude`.
 * ✅ `Sequence`/`IteratorProtocol`: `for x in seq` over user types through

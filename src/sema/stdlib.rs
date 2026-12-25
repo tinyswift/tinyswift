@@ -824,6 +824,50 @@ func __tsClosedRange(_ lo: Int, _ hi: Int) -> ClosedRange {
     precondition(lo <= hi, "Range requires lowerBound <= upperBound")
     return ClosedRange(lowerBound: lo, upperBound: hi)
 }
+struct __DoubleRange: CustomStringConvertible {
+    let lowerBound: Double
+    let upperBound: Double
+    var isEmpty: Bool {
+        return lowerBound == upperBound
+    }
+    func contains(_ x: Double) -> Bool {
+        return lowerBound <= x && x < upperBound
+    }
+    func clamped(to limits: __DoubleRange) -> __DoubleRange {
+        let lo = lowerBound < limits.lowerBound ? limits.lowerBound : (lowerBound > limits.upperBound ? limits.upperBound : lowerBound)
+        let hi = upperBound > limits.upperBound ? limits.upperBound : (upperBound < limits.lowerBound ? limits.lowerBound : upperBound)
+        return __DoubleRange(lowerBound: lo, upperBound: hi)
+    }
+    var description: String {
+        return "\(lowerBound)..<\(upperBound)"
+    }
+}
+struct __DoubleClosedRange: CustomStringConvertible {
+    let lowerBound: Double
+    let upperBound: Double
+    var isEmpty: Bool {
+        return false
+    }
+    func contains(_ x: Double) -> Bool {
+        return lowerBound <= x && x <= upperBound
+    }
+    func clamped(to limits: __DoubleClosedRange) -> __DoubleClosedRange {
+        let lo = lowerBound < limits.lowerBound ? limits.lowerBound : (lowerBound > limits.upperBound ? limits.upperBound : lowerBound)
+        let hi = upperBound > limits.upperBound ? limits.upperBound : (upperBound < limits.lowerBound ? limits.lowerBound : upperBound)
+        return __DoubleClosedRange(lowerBound: lo, upperBound: hi)
+    }
+    var description: String {
+        return "\(lowerBound)...\(upperBound)"
+    }
+}
+func __tsRangeDouble(_ lo: Double, _ hi: Double) -> __DoubleRange {
+    precondition(lo <= hi, "Range requires lowerBound <= upperBound")
+    return __DoubleRange(lowerBound: lo, upperBound: hi)
+}
+func __tsClosedRangeDouble(_ lo: Double, _ hi: Double) -> __DoubleClosedRange {
+    precondition(lo <= hi, "Range requires lowerBound <= upperBound")
+    return __DoubleClosedRange(lowerBound: lo, upperBound: hi)
+}
 struct StrideTo: Sequence {
     let _start: Int
     let _end: Int

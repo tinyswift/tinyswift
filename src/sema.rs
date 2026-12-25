@@ -5826,6 +5826,16 @@ impl Checker {
             && args.len() == 2
             && let Some(sig) = self.funcs.get(&(name.clone(), vec![None, None], vec![Type::Int, Type::Int])).cloned()
         {
+            // `0.0...1.0`: ranges of `Double` are library structs of their own.
+            let double = args.iter().any(|a| {
+                matches!(a.value.kind, ExprKind::Float(_))
+                    || (plain_expr(&a.value)
+                        && self.expr(&mut a.value.clone(), Some(Type::Int)).ok() == Some(Type::Double))
+            });
+            if double {
+                *callee = Callee::Name(format!("{name}Double"), name_span);
+                return self.call(e, expected);
+            }
             for a in args.iter_mut() {
                 let t = self.expr(&mut a.value, Some(Type::Int))?;
                 if t != Type::Int {
