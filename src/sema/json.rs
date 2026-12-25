@@ -33,7 +33,7 @@ enum Shape {
     Dict(Box<Shape>, String),
 }
 
-fn type_text(t: &TypeRef) -> Option<String> {
+pub(crate) fn type_text(t: &TypeRef) -> Option<String> {
     Some(match &t.kind {
         TypeRefKind::Name(n) => n.clone(),
         TypeRefKind::Optional(i) => format!("{}?", type_text(i)?),

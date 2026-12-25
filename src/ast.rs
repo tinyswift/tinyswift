@@ -346,7 +346,11 @@ impl fmt::Display for Type {
             Type::Existential(_) => return write!(f, "any {}", self.existential_protos().unwrap().join(" & ")),
             Type::Pointer(_) => {
                 let (t, m) = self.pointer_info().unwrap();
-                return write!(f, "Unsafe{}Pointer<{t}>", if m { "Mutable" } else { "" });
+                let m = if m { "Mutable" } else { "" };
+                if t == Type::Void {
+                    return write!(f, "Unsafe{m}RawPointer");
+                }
+                return write!(f, "Unsafe{m}Pointer<{t}>");
             }
             Type::Func(_) => {
                 let (ps, r) = self.func_parts().unwrap();

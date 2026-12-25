@@ -117,8 +117,9 @@ impl<'a> Ctx<'a> {
             return self.c_shim(c, &sig.params, sig.ret);
         }
         // `c:name#mask` marks pointer parameters and results ('p'), which
-        // native code translates to and from real addresses.
-        let ptr = |t: &Type| if t.pointer_info().is_some() { 'p' } else { '.' };
+        // native code translates to and from real addresses. Raw pointers
+        // are C's own addresses, passed through as they are.
+        let ptr = |t: &Type| if t.pointer_info().is_some_and(|(p, _)| p != Type::Void) { 'p' } else { '.' };
         let mask: String = sig.params.iter().chain(std::iter::once(&sig.ret)).map(ptr).collect();
         if mask.contains('p') { format!("c:{c}#{mask}") } else { format!("c:{c}") }
     }
@@ -183,7 +184,7 @@ impl<'a> Ctx<'a> {
             leaves.extend(self.leaves(*p).expect("C type"));
         }
         let struct_ret = matches!(ret, Type::Struct(_));
-        let ptr = |t: &Type| if t.pointer_info().is_some() { 'p' } else { '.' };
+        let ptr = |t: &Type| if t.pointer_info().is_some_and(|(p, _)| p != Type::Void) { 'p' } else { '.' };
         let mut mask: String = leaves.iter().map(ptr).collect();
         // The out address, then the result.
         if struct_ret {
@@ -2861,7 +2862,7 @@ impl<'a> FnBuilder<'a> {
                 self.emit_void(Op::Store(base, total, 0));
                 vec![self.emit(Type::Int, Op::Binary(BinOp::WAdd, base, eight))]
             }
-            ("Ptr.cast", _) => vals[0].clone(),
+            ("Ptr.cast" | "Ptr.bits" | "Ptr.fromBits", _) => vals[0].clone(),
             ("Ptr.deallocate", Some(p)) => {
                 let eight = self.int(8);
                 let base = self.emit(Type::Int, Op::Binary(BinOp::WSub, p, eight));

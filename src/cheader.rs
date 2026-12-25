@@ -19,6 +19,10 @@ enum CType {
     Void,
     Named(String),
     Pointer(Box<CType>, bool),
+    /// `void *` (mutable) or `const void *`; `OpaquePointer` for pointers
+    /// to structs the header doesn't define.
+    Raw(bool),
+    Opaque,
 }
 
 struct Importer {
@@ -26,6 +30,10 @@ struct Importer {
     structs: HashMap<String, String>,
     /// `typedef <scalar> name;`
     aliases: HashMap<String, CType>,
+    /// Struct tags with a definition, even one that couldn't be imported.
+    complete: std::collections::HashSet<String>,
+    /// `typedef struct tag alias;` seen before the struct: alias → tag.
+    forward: HashMap<String, String>,
     out: Vec<String>,
 }
 
@@ -177,12 +185,24 @@ impl Importer {
         {
             match self.structs.get(*name) {
                 Some(s) => CType::Named(s.clone()),
-                None => return Err(format!("struct '{name}' is not defined in this header")),
+                // A pointer to an incomplete struct: a handle.
+                None if !stars.is_empty() && !self.complete.contains(*name) => {
+                    return if stars.len() == 1 {
+                        Ok(CType::Opaque)
+                    } else {
+                        Err("pointers to pointers are not supported yet".into())
+                    };
+                }
+                None => return Err(format!("struct '{name}' is not supported")),
             }
         } else if let [name] = words.as_slice()
             && let Some(s) = self.structs.get(*name)
         {
             CType::Named(s.clone())
+        } else if let [name] = words.as_slice()
+            && let Some(tag) = self.forward.get(*name)
+        {
+            return self.ctype(&["struct", tag], stars);
         } else if let [name] = words.as_slice()
             && let Some(a) = self.aliases.get(*name)
         {
@@ -196,9 +216,11 @@ impl Importer {
         let mut const_pointee = is_const;
         for &c in stars {
             if t == CType::Void {
-                return Err("'void *' (raw pointers) is not supported yet".into());
+                t = CType::Raw(!const_pointee);
+                const_pointee = c;
+                continue;
             }
-            if matches!(t, CType::Pointer(..)) {
+            if matches!(t, CType::Pointer(..) | CType::Raw(_) | CType::Opaque) {
                 return Err("pointers to pointers are not supported yet".into());
             }
             t = CType::Pointer(Box::new(t), !const_pointee);
@@ -213,6 +235,9 @@ impl Importer {
             CType::Named(n) => n.clone(),
             CType::Pointer(p, true) => format!("UnsafeMutablePointer<{}>", Self::swift(p)),
             CType::Pointer(p, false) => format!("UnsafePointer<{}>", Self::swift(p)),
+            CType::Raw(true) => "UnsafeMutableRawPointer".into(),
+            CType::Raw(false) => "UnsafeRawPointer".into(),
+            CType::Opaque => "OpaquePointer".into(),
         }
     }
 
@@ -252,7 +277,7 @@ impl Importer {
             }
             for (stars, n) in names {
                 match self.ctype(&words, &stars) {
-                    Ok(CType::Pointer(..)) => {
+                    Ok(CType::Pointer(..) | CType::Raw(_) | CType::Opaque) => {
                         self.out.push(format!("// skipped: struct {name}: pointer fields are not supported yet"));
                         return false;
                     }
@@ -359,7 +384,13 @@ pub fn import_preprocessed(cpp: &str, path: &str, header: &str) -> String {
 
 fn convert(src: &str, header: &str, main_path: Option<&str>) -> String {
     let src = strip_comments(src);
-    let mut im = Importer { structs: HashMap::new(), aliases: HashMap::new(), out: Vec::new() };
+    let mut im = Importer {
+        structs: HashMap::new(),
+        aliases: HashMap::new(),
+        complete: std::collections::HashSet::new(),
+        forward: HashMap::new(),
+        out: Vec::new(),
+    };
     let mut code = String::new();
     let mut in_main = true;
     let mut stack: Vec<bool> = Vec::new();
@@ -495,7 +526,9 @@ fn convert(src: &str, header: &str, main_path: Option<&str>) -> String {
                 let Some(name) = alias.clone().or(tag.clone()) else { continue };
                 if let Some(t) = &tag {
                     im.structs.insert(t.clone(), name.clone());
+                    im.complete.insert(t.clone());
                 }
+                im.complete.insert(name.clone());
                 im.structs.insert(name.clone(), name.clone());
                 if !im.structure(&name, &d[b + 1..close]) {
                     // Pointers to it can't be imported either.
@@ -531,6 +564,15 @@ fn convert(src: &str, header: &str, main_path: Option<&str>) -> String {
                 if let Some((words, stars, name)) = Importer::declarator(d)
                     && scalar(&[name.as_str()]).is_none()
                 {
+                    // `typedef struct tag alias;` before (or without) the
+                    // struct's definition.
+                    if let ["struct", tag] = words.as_slice()
+                        && stars.is_empty()
+                        && !im.structs.contains_key(*tag)
+                    {
+                        im.forward.insert(name, tag.to_string());
+                        continue;
+                    }
                     match im.ctype(&words, &stars) {
                         Ok(t @ CType::Named(_)) if im.structs.contains_key(&Importer::swift(&t)) => {
                             im.structs.insert(name, Importer::swift(&t));
