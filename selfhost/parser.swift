@@ -1223,7 +1223,12 @@ struct Parser {
     // The `>` closing generic arguments, splitting a `>>` token.
     mutating func closeAngle() throws {
         if isPunct(">>") {
-            toks[pos] = Token(tok: .punct(">"), newlineBefore: toks[pos].newlineBefore, spaceBefore: false)
+            // Two tokens from now on, so that parsing again from an earlier
+            // position sees both.
+            let first = Token(tok: .punct(">"), newlineBefore: toks[pos].newlineBefore, spaceBefore: toks[pos].spaceBefore)
+            toks[pos] = Token(tok: .punct(">"), newlineBefore: false, spaceBefore: false)
+            toks.insert(first, at: pos)
+            pos += 1
             return
         }
         try expect(">")

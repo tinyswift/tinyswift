@@ -762,13 +762,20 @@ impl Parser {
 
     fn close_angle(&mut self) -> Result<Span> {
         if *self.peek() == Tok::Op(BinOp::Shr) {
+            // Two tokens from now on, so that parsing again from an earlier
+            // position sees both.
+            let mut first = self.toks[self.pos].clone();
+            first.tok = Tok::Gt;
+            first.span.end = first.span.start + 1;
             let t = &mut self.toks[self.pos];
             t.tok = Tok::Gt;
-            let mut first = t.span;
-            first.end = first.start + 1;
             t.span.start += 1;
             t.space_before = false;
-            return Ok(first);
+            t.newline_before = false;
+            let span = first.span;
+            self.toks.insert(self.pos, first);
+            self.pos += 1;
+            return Ok(span);
         }
         self.expect(&Tok::Gt, "to end generic argument list")
     }

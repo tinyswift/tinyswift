@@ -902,6 +902,37 @@ fn import_c_header() {
             String::from_utf8_lossy(&out.stderr)
         );
     }
+    // Pointer fields (a linked list), pointers to pointers (`char **`,
+    // `struct handle **`).
+    std::fs::create_dir_all(dir.join("list")).unwrap();
+    for f in ["list.h", "list.c", "main.swift"] {
+        std::fs::copy(src.join("list").join(f), dir.join("list").join(f)).unwrap();
+    }
+    let out = Command::new(bin())
+        .args(["import-c", "list/list.h", "-o", "list/list.swift"])
+        .current_dir(&dir)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let swift = std::fs::read_to_string(dir.join("list/list.swift")).unwrap();
+    assert!(swift.contains("var next: UnsafeMutablePointer<node>"), "{swift}");
+    assert!(swift.contains("_ out: UnsafeMutablePointer<OpaquePointer>"), "{swift}");
+    for backend in ["--backend=c", "--backend=cranelift", "--backend=llvm"] {
+        if cfg!(not(feature = "cranelift")) && backend.ends_with("cranelift") || backend.ends_with("llvm") && !clang {
+            continue;
+        }
+        let out = Command::new(bin())
+            .args(["run", backend, "list/main.swift", "list/list.swift", "list/list.c"])
+            .current_dir(&dir)
+            .output()
+            .unwrap();
+        assert_eq!(
+            String::from_utf8_lossy(&out.stdout),
+            "8\n3 5 97\ntrue\n13\n2\n1 true\n",
+            "{backend}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
     // Memory C hands over through raw pointers, read and written as typed
     // pointers, and typed pointers passed as raw ones.
     let raw = src.join("raw");
@@ -919,6 +950,27 @@ fn import_c_header() {
         assert_eq!(
             String::from_utf8_lossy(&out.stdout),
             "10 40\n105\n1.5 -2.5\n7 7\n6\ntrue false\n",
+            "{backend}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+    // Pointers inside C memory (struct fields, pointers to pointers) and
+    // nullable typed pointers.
+    let ptrs = src.join("ptrs");
+    for backend in ["--backend=c", "--backend=cranelift", "--backend=llvm"] {
+        if cfg!(not(feature = "cranelift")) && backend.ends_with("cranelift") || backend.ends_with("llvm") && !clang {
+            continue;
+        }
+        let out = Command::new(bin())
+            .arg("run")
+            .arg(backend)
+            .args([ptrs.join("main.swift"), ptrs.join("ptrs.c")])
+            .current_dir(&dir)
+            .output()
+            .unwrap();
+        assert_eq!(
+            String::from_utf8_lossy(&out.stdout),
+            "fixed 3 6\n26 3\n5 2\nab 2\n10 three\nhello\nfound 2\ntrue -1 2\n",
             "{backend}: {}",
             String::from_utf8_lossy(&out.stderr)
         );

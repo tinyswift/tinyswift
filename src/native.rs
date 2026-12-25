@@ -923,6 +923,22 @@ impl FnGen<'_, '_, '_> {
         self.h.fb.switch_to_block(ok);
     }
 
+    /// The real address of the linear-memory address `a`; null stays null.
+    fn native_addr(&mut self, a: Value) -> cl::Value {
+        let v = self.v(a);
+        let p = self.addr(a);
+        let zero = self.h.fb.ins().iconst(types::I64, 0);
+        self.h.fb.ins().select(v, p, zero)
+    }
+
+    /// The linear-memory address of the real address `p`; null stays null.
+    fn linear_addr(&mut self, p: cl::Value) -> cl::Value {
+        let base = self.base.expect("base loaded");
+        let v = self.h.fb.ins().isub(p, base);
+        let zero = self.h.fb.ins().iconst(types::I64, 0);
+        self.h.fb.ins().select(p, v, zero)
+    }
+
     fn addr(&mut self, a: Value) -> cl::Value {
         let a = self.v(a);
         let base = self.base.expect("base loaded");
@@ -1327,6 +1343,14 @@ impl FnGen<'_, '_, '_> {
         args: &[Value],
         results: &[(Value, Type)],
     ) -> Result<Vec<cl::Value>, String> {
+        match name {
+            "ts_ptr_from_raw" => {
+                let v = self.v(args[0]);
+                return Ok(vec![self.linear_addr(v)]);
+            }
+            "ts_ptr_to_raw" => return Ok(vec![self.native_addr(args[0])]),
+            _ => {}
+        }
         let ctype = |t: Type| match t.int_info() {
             Some((bits, signed)) if bits < 64 => {
                 let p = AbiParam::new(cl::Type::int(bits as u16).unwrap());
@@ -1345,7 +1369,7 @@ impl FnGen<'_, '_, '_> {
         let mut vals = Vec::new();
         for (k, (a, p)) in args.iter().zip(&sig.params).enumerate() {
             if mask.get(k) == Some(&b'p') {
-                vals.push(self.addr(*a));
+                vals.push(self.native_addr(*a));
                 continue;
             }
             let v = self.v(*a);
@@ -1361,8 +1385,7 @@ impl FnGen<'_, '_, '_> {
             self.h.call(self.h.funcs.fflush, &[null]);
         }
         if mask.last() == Some(&b'p') && !results.is_empty() {
-            let base = self.base.expect("base loaded");
-            return Ok(vec![self.h.fb.ins().isub(rs[0], base)]);
+            return Ok(vec![self.linear_addr(rs[0])]);
         }
         Ok(rs
             .into_iter()

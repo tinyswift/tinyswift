@@ -626,6 +626,8 @@ fn c_call(name: &str, args: &[Val]) -> Option<Val> {
         _ => None,
     };
     Some(match (name, args) {
+        // One address space: C's addresses are linear-memory ones.
+        ("ts_ptr_from_raw" | "ts_ptr_to_raw", [v]) => *v,
         ("abs", [Val::Int(x)]) => Val::Int(wrap(x.abs(), Type::Int32)),
         ("labs" | "llabs", [Val::Int(x)]) => Val::Int(wrap(x.abs(), Type::Int)),
         (_, [_]) => Val::Float(match name {

@@ -181,7 +181,7 @@ impl<'a> Ctx<'a> {
         let name = format!("ts_shim_{c}");
         let mut leaves = Vec::new();
         for p in params {
-            leaves.extend(self.leaves(*p).expect("C type"));
+            leaves.extend(self.c_leaves(*p));
         }
         let struct_ret = matches!(ret, Type::Struct(_));
         let ptr = |t: &Type| if t.pointer_info().is_some_and(|(p, _)| p != Type::Void) { 'p' } else { '.' };
@@ -226,15 +226,6 @@ impl<'a> Ctx<'a> {
             shims.insert(name.clone(), src);
         }
         format!("c:{name}#{mask}")
-    }
-
-    /// Adds the C identity function `name` (`void *name(void *)`) to the
-    /// module's C source.
-    fn raw_shim(&self, name: &str) {
-        self.c_shims
-            .borrow_mut()
-            .entry(name.to_string())
-            .or_insert_with(|| format!("void *{name}(void *p) {{ return p; }}\n\n"));
     }
 
     fn info(&self, id: StructId) -> &'a crate::sema::StructInfo {
@@ -318,6 +309,23 @@ impl<'a> Ctx<'a> {
                 (n, n, vec![0])
             }
         }
+    }
+
+    /// The leaves of a C type (a C scalar, pointer or struct of those),
+    /// keeping pointer types (which are `Int` among `leaves`).
+    fn c_leaves(&self, t: Type) -> Vec<Type> {
+        match t {
+            Type::Struct(id) => self.info(id).fields.iter().flat_map(|f| self.c_leaves(f.ty)).collect(),
+            _ => vec![t],
+        }
+    }
+
+    /// The layout of C memory holding a `t`: each leaf's offset, and
+    /// whether it is a typed pointer (stored as C's address).
+    fn c_memory(&self, t: Type) -> std::rc::Rc<CMemory> {
+        let offsets = self.c_layout(t).2;
+        let pointers = self.c_leaves(t).into_iter().map(typed_pointer).collect();
+        std::rc::Rc::new(CMemory { offsets, pointers })
     }
 
     /// The size in bytes of a pointer type's pointee.
@@ -1272,8 +1280,14 @@ enum Root {
         addr: Value,
         header: u32,
         keep: Option<Value>,
-        offsets: Option<std::rc::Rc<Vec<u32>>>,
+        offsets: Option<std::rc::Rc<CMemory>>,
     },
+}
+
+/// Memory laid out as in C.
+struct CMemory {
+    offsets: Vec<u32>,
+    pointers: Vec<bool>,
 }
 
 impl Root {
@@ -1282,9 +1296,9 @@ impl Root {
     }
 
     /// The byte offset of leaf `i` from the address.
-    fn leaf_offset(header: u32, offsets: &Option<std::rc::Rc<Vec<u32>>>, i: usize) -> u32 {
+    fn leaf_offset(header: u32, offsets: &Option<std::rc::Rc<CMemory>>, i: usize) -> u32 {
         match offsets {
-            Some(o) => o[i],
+            Some(o) => o.offsets[i],
             None => header + 8 * i as u32,
         }
     }
@@ -1813,12 +1827,8 @@ impl<'a> FnBuilder<'a> {
 
     /// The pointee of pointer type `pt` at `addr`.
     fn pointee_place(&self, pt: Type, addr: Value, tys: Vec<Type>) -> Place {
-        let (_, _, offsets) = self.cx.c_layout(pt.pointer_info().expect("pointer type").0);
-        Place {
-            root: Root::Mem { addr, header: 0, keep: None, offsets: Some(std::rc::Rc::new(offsets)) },
-            offset: 0,
-            tys,
-        }
+        let offsets = self.cx.c_memory(pt.pointer_info().expect("pointer type").0);
+        Place { root: Root::Mem { addr, header: 0, keep: None, offsets: Some(offsets) }, offset: 0, tys }
     }
 
     /// The leaves stored in a place, not retained.
@@ -1833,7 +1843,15 @@ impl<'a> FnBuilder<'a> {
                 p.tys
                     .iter()
                     .enumerate()
-                    .map(|(i, t)| self.emit(*t, Op::Load(addr, Root::leaf_offset(header, offsets, p.offset + i))))
+                    .map(|(i, t)| {
+                        let v = self.emit(*t, Op::Load(addr, Root::leaf_offset(header, offsets, p.offset + i)));
+                        // C memory holds C's addresses.
+                        if offsets.as_ref().is_some_and(|o| o.pointers[p.offset + i]) {
+                            self.typed_from_c(v)[0]
+                        } else {
+                            v
+                        }
+                    })
                     .collect()
             }
         }
@@ -1857,6 +1875,11 @@ impl<'a> FnBuilder<'a> {
             Root::Mem { addr, header, offsets, .. } => {
                 let (addr, header) = (*addr, *header);
                 for (i, v) in vals.into_iter().enumerate() {
+                    let v = if offsets.as_ref().is_some_and(|o| o.pointers[p.offset + i]) {
+                        self.typed_to_c(v)[0]
+                    } else {
+                        v
+                    };
                     self.emit_void(Op::Store(addr, v, Root::leaf_offset(header, offsets, p.offset + i)));
                 }
             }
@@ -2885,6 +2908,17 @@ impl<'a> FnBuilder<'a> {
         self.emit(Type::Int, Op::Binary(op, p, bytes))
     }
 
+    /// The typed pointer for the C address `p`: the native backends turn it
+    /// into a linear-memory address (others have one address space).
+    fn typed_from_c(&mut self, p: Value) -> Vec<Value> {
+        self.emit_call("c:ts_ptr_from_raw", vec![p], &[Type::Int])
+    }
+
+    /// The C address of the typed pointer `p`.
+    fn typed_to_c(&mut self, p: Value) -> Vec<Value> {
+        self.emit_call("c:ts_ptr_to_raw", vec![p], &[Type::Int])
+    }
+
     /// Pointer operations. A block from `allocate` starts with its size,
     /// 8 bytes before the address, for `deallocate`.
     fn pointer_call(&mut self, e: &'a Expr, name: &str, callee: &'a Callee, args: &'a [Arg]) -> Result<Vec<Value>> {
@@ -2918,14 +2952,8 @@ impl<'a> FnBuilder<'a> {
             // Raw pointers are C's addresses; typed ones address linear
             // memory in the native backends: C identity functions whose
             // pointer masks translate between the two.
-            ("Ptr.fromRaw", Some(p)) => {
-                self.cx.raw_shim("ts_ptr_from_raw");
-                self.emit_call("c:ts_ptr_from_raw#.p", vec![p], &[Type::Int])
-            }
-            ("Ptr.toRaw", _) => {
-                self.cx.raw_shim("ts_ptr_to_raw");
-                self.emit_call("c:ts_ptr_to_raw#p.", vec![first.expect("pointer")], &[Type::Int])
-            }
+            ("Ptr.fromRaw", Some(p)) => self.typed_from_c(p),
+            ("Ptr.toRaw", _) => self.typed_to_c(first.expect("pointer")),
             ("Ptr.deallocate", Some(p)) => {
                 let eight = self.int(8);
                 let base = self.emit(Type::Int, Op::Binary(BinOp::WSub, p, eight));
@@ -3480,17 +3508,15 @@ impl<'a> FnBuilder<'a> {
         let sig = &self.cx.checked.funcs[sym];
         if sig.extern_c.is_some() && matches!(sig.ret, Type::Struct(_)) {
             // Through the shim, which stores the struct in a scratch block.
-            let (size, _, offsets) = self.cx.c_layout(sig.ret);
+            let size = self.cx.c_layout(sig.ret).0;
+            let offsets = self.cx.c_memory(sig.ret);
             let total = self.int(size.next_multiple_of(8) as i128);
             let area = self.emit_call(ALLOC, vec![total], &[Type::Int])[0];
             call.vals.push(area);
             self.emit_call(name, call.vals, &[]);
             let tys = self.cx.leaves(sig.ret).expect("C struct");
-            let place = Place {
-                root: Root::Mem { addr: area, header: 0, keep: None, offsets: Some(std::rc::Rc::new(offsets)) },
-                offset: 0,
-                tys,
-            };
+            let place =
+                Place { root: Root::Mem { addr: area, header: 0, keep: None, offsets: Some(offsets) }, offset: 0, tys };
             let res = self.read_place(&place);
             self.emit_call("rt:_tsFree", vec![area, total], &[]);
             self.release(&call.temps);
@@ -3892,4 +3918,10 @@ fn literal(e: &Expr) -> Option<String> {
         }
         _ => None,
     }
+}
+
+/// Whether `t` is a typed pointer: an address in linear memory, which the
+/// native backends translate to and from C's addresses.
+fn typed_pointer(t: Type) -> bool {
+    t.pointer_info().is_some_and(|(p, _)| p != Type::Void)
 }

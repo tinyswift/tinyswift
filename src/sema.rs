@@ -351,18 +351,17 @@ impl Checker {
         Ok(out)
     }
 
-    /// A struct C can have too: its stored properties are C scalars or
-    /// such structs. (Not pointers yet: in tinyIR they are linear-memory
-    /// addresses, which the native backend translates only as arguments.)
+    /// A struct C can have too: its stored properties are C scalars,
+    /// pointers or such structs.
     pub fn is_c_struct(&self, t: Type) -> bool {
         let Type::Struct(id) = t else { return false };
         let info = &self.structs[id.0 as usize];
         !info.is_enum
             && !info.is_class
-            && info
-                .fields
-                .iter()
-                .all(|f| f.ownership == Ownership::Strong && (is_c_scalar(f.ty) || self.is_c_struct(f.ty)))
+            && info.fields.iter().all(|f| {
+                f.ownership == Ownership::Strong
+                    && (is_c_scalar(f.ty) || f.ty.pointer_info().is_some() || self.is_c_struct(f.ty))
+            })
     }
 }
 
@@ -407,7 +406,20 @@ fn nullable_externs(program: &mut Program) -> String {
     fn raw_optional(t: &TypeRef) -> bool {
         matches!(&t.kind, TypeRefKind::Optional(i)
             if matches!(&i.kind, TypeRefKind::Name(n)
-                if matches!(n.as_str(), "UnsafeMutableRawPointer" | "UnsafeRawPointer" | "OpaquePointer")))
+                if matches!(n.as_str(), "UnsafeMutableRawPointer" | "UnsafeRawPointer" | "OpaquePointer"))
+            || typed_optional(t).is_some())
+    }
+    /// `UnsafeMutablePointer<T>?`: whether it is mutable, and `T`.
+    fn typed_optional(t: &TypeRef) -> Option<(bool, &TypeRef)> {
+        let TypeRefKind::Optional(i) = &t.kind else { return None };
+        match &i.kind {
+            TypeRefKind::Generic(n, args)
+                if args.len() == 1 && (n == "UnsafeMutablePointer" || n == "UnsafePointer") =>
+            {
+                Some((n == "UnsafeMutablePointer", &args[0]))
+            }
+            _ => None,
+        }
     }
     fn unwrapped(t: &TypeRef) -> TypeRef {
         match &t.kind {
@@ -431,22 +443,35 @@ fn nullable_externs(program: &mut Program) -> String {
         else {
             continue;
         };
-        let args: Vec<String> = f
+        let Some(args) = f
             .params
             .iter()
             .map(|p| {
-                if raw_optional(&p.ty) {
-                    format!("a_{} ?? __tsRawFromBits(0)", p.name)
+                if let Some((mutable, t)) = typed_optional(&p.ty) {
+                    let null = format!("__tsRawFromBits(0).assumingMemoryBound(to: {}.self)", json::type_text(t)?);
+                    Some(if mutable {
+                        format!("a_{} ?? {null}", p.name)
+                    } else {
+                        format!("a_{} ?? UnsafePointer({null})", p.name)
+                    })
+                } else if raw_optional(&p.ty) {
+                    Some(format!("a_{} ?? __tsRawFromBits(0)", p.name))
                 } else {
-                    format!("a_{}", p.name)
+                    Some(format!("a_{}", p.name))
                 }
             })
-            .collect();
+            .collect::<Option<Vec<String>>>()
+        else {
+            continue;
+        };
         let call = format!("__c_{}({})", f.name, args.join(", "));
         let (ret, body) = match &f.ret {
             Some(r) if raw_optional(r) => (
                 format!(" -> {}", json::type_text(r).unwrap_or_default()),
-                format!("let p = {call}\n    if Int(bitPattern: p) == 0 {{\n        return nil\n    }}\n    return p"),
+                format!(
+                    "let p = {call}\n    if Int(bitPattern: {}) == 0 {{\n        return nil\n    }}\n    return p",
+                    if typed_optional(r).is_some() { "UnsafeRawPointer(p)" } else { "p" }
+                ),
             ),
             Some(r) => (format!(" -> {}", json::type_text(r).unwrap_or_default()), format!("return {call}")),
             None => (String::new(), call),
@@ -1151,8 +1176,8 @@ fn check_program(mut program: Program, intrinsics: bool) -> Result<Checked> {
             return Err(Diagnostic::error(
                 span,
                 format!(
-                    "pointers to '{t}' are not supported yet (only to integers, floating point, Bool and structs of \
-                     those)"
+                    "pointers to '{t}' are not supported yet (only to integers, floating point, Bool, pointers \
+                     and structs of those)"
                 ),
             ));
         }
@@ -2626,12 +2651,12 @@ impl Checker {
             ("UnsafeMutablePointer" | "UnsafePointer", [t]) => {
                 if matches!(t, Type::Struct(_)) {
                     self.pointer_structs.push((*t, span));
-                } else if !is_c_scalar(*t) && !has_unknown(*t) {
+                } else if !is_c_scalar(*t) && t.pointer_info().is_none() && !has_unknown(*t) {
                     return Err(Diagnostic::error(
                         span,
                         format!(
-                            "pointers to '{t}' are not supported yet (only to integers, floating point, Bool \
-                             and structs of those)"
+                            "pointers to '{t}' are not supported yet (only to integers, floating point, Bool, \
+                             pointers and structs of those)"
                         ),
                     ));
                 }
@@ -5944,11 +5969,11 @@ impl Checker {
                         return Err(Diagnostic::error(args[0].value.span, "expected a type, as in 'UInt8.self'"));
                     };
                     let t = self.resolve_type(&tr)?;
-                    if !is_c_scalar(t) && !self.is_c_struct(t) {
+                    if !is_c_scalar(t) && t.pointer_info().is_none() && !self.is_c_struct(t) {
                         return Err(Diagnostic::error(
                             nspan,
                             format!(
-                                "pointers to '{t}' are not supported yet (only to integers, floating point, Bool and structs of those)"
+                                "pointers to '{t}' are not supported yet (only to integers, floating point, Bool, pointers and structs of those)"
                             ),
                         ));
                     }
