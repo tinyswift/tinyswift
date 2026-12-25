@@ -4238,6 +4238,9 @@ impl Checker {
                         ("infinity", None) => ExprKind::Float(f64::INFINITY),
                         ("greatestFiniteMagnitude", None) if nt == Type::Double => ExprKind::Float(f64::MAX),
                         ("greatestFiniteMagnitude", None) => ExprKind::Float(f32::MAX as f64),
+                        ("ulpOfOne", None) if nt == Type::Double => ExprKind::Float(f64::EPSILON),
+                        ("leastNormalMagnitude", None) if nt == Type::Double => ExprKind::Float(f64::MIN_POSITIVE),
+                        ("leastNonzeroMagnitude", None) if nt == Type::Double => ExprKind::Float(5e-324),
                         _ => {
                             return Err(Diagnostic::error(fspan, format!("type '{nt}' has no member '{field}'")));
                         }
@@ -5750,6 +5753,8 @@ impl Checker {
             && let [a] = args.as_mut_slice()
             && a.label.is_none()
             && !matches!(a.value.kind, ExprKind::ArrayLit(_))
+            // Already wrapped (an error inside `Array(...)` must not wrap again).
+            && !matches!(&a.value.kind, ExprKind::Call { callee: Callee::Name(n, _), .. } if n == "Array")
             && !(plain_expr(&a.value)
                 && self.expr(&mut a.value.clone(), None).ok().and_then(Type::array_elem).is_some())
         {

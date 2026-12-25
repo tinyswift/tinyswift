@@ -466,6 +466,11 @@ impl<'a> Lexer<'a> {
             (b'0', b'b') => 2,
             _ => 10,
         };
+        if radix == 16
+            && let Some(tok) = self.hex_float(start)?
+        {
+            return Ok(tok);
+        }
         if radix != 10 {
             self.pos += 2;
             let s = self.pos;
@@ -522,6 +527,76 @@ impl<'a> Lexer<'a> {
                 .map(Tok::Int)
                 .ok_or_else(|| self.err(start, "integer literal is too large"))
         }
+    }
+
+    /// `0x1.8p3`, `0x1p-53`: a hexadecimal float (which needs the
+    /// exponent); `None`, consuming nothing, for anything else.
+    fn hex_float(&mut self, start: usize) -> Result<Option<Tok>> {
+        let save = self.pos;
+        let hex = |c: u8| c.is_ascii_hexdigit() || c == b'_';
+        let mut i = save + 2;
+        let at = |i: usize| self.src.get(i).copied().unwrap_or(0);
+        while hex(at(i)) {
+            i += 1;
+        }
+        let int_end = i;
+        let mut frac_end = i;
+        if at(i) == b'.' && at(i + 1).is_ascii_hexdigit() {
+            let mut j = i + 1;
+            while hex(at(j)) {
+                j += 1;
+            }
+            frac_end = j;
+        }
+        let p = frac_end;
+        if !matches!(at(p), b'p' | b'P') || int_end == save + 2 {
+            return Ok(None);
+        }
+        let mut k = p + 1;
+        let negative = at(k) == b'-';
+        if matches!(at(k), b'+' | b'-') {
+            k += 1;
+        }
+        if !at(k).is_ascii_digit() {
+            return Ok(None);
+        }
+        let exp_start = k;
+        while at(k).is_ascii_digit() || at(k) == b'_' {
+            k += 1;
+        }
+        self.pos = k;
+        let digits = |a: usize, b: usize| -> String { self.text[a..b].chars().filter(|&c| c != '_').collect() };
+        let int_digits = digits(save + 2, int_end);
+        let frac_digits = if frac_end > int_end { digits(int_end + 1, frac_end) } else { String::new() };
+        let mut mantissa: u128 = 0;
+        let mut shift: i64 = 0;
+        for c in int_digits.chars().chain(frac_digits.chars()) {
+            let d = c.to_digit(16).unwrap() as u128;
+            if mantissa >> 120 == 0 {
+                mantissa = mantissa * 16 + d;
+            } else {
+                // Beyond 30 digits: only the exponent grows (the rest is
+                // far below a double's precision).
+                shift += 4;
+            }
+        }
+        shift -= 4 * frac_digits.len() as i64;
+        let exp: i64 = digits(exp_start, k).parse().unwrap_or(i64::MAX / 4);
+        let exp = if negative { -exp } else { exp };
+        let mut v = mantissa as f64;
+        let mut e = exp.saturating_add(shift);
+        while e > 0 && v.is_finite() {
+            v *= 2.0;
+            e -= 1;
+        }
+        while e < 0 && v != 0.0 {
+            v /= 2.0;
+            e += 1;
+        }
+        if self.peek().is_ascii_alphanumeric() {
+            return Err(self.err(start, "invalid character in numeric literal"));
+        }
+        Ok(Some(Tok::Float(v)))
     }
 
     fn string(&mut self, start: usize) -> Result<Tok> {
@@ -654,6 +729,8 @@ mod tests {
         assert_eq!(toks("1..<3"), vec![Tok::Int(1), Tok::HalfOpen, Tok::Int(3), Tok::Eof]);
         assert_eq!(toks("1.5e3"), vec![Tok::Float(1500.0), Tok::Eof]);
         assert_eq!(toks("0xff_ff"), vec![Tok::Int(0xffff), Tok::Eof]);
+        assert_eq!(toks("0x1.8p3"), vec![Tok::Float(12.0), Tok::Eof]);
+        assert_eq!(toks("0x1p-2"), vec![Tok::Float(0.25), Tok::Eof]);
     }
 
     #[test]

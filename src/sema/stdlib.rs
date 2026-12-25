@@ -933,6 +933,434 @@ func __tsUnicodeScalars(_ s: String) -> [Unicode.Scalar] {
 "#;
 
 /// The part of Foundation tinyswift provides.
+/// `String(format:)`: printf's conversions, with C's exact rounding (the
+/// exact decimal expansion of each double, rounded half to even).
+const FORMAT: &str = r##"enum __FormatArg {
+    case int(Int)
+    case double(Double)
+    case string(String)
+}
+func __tsFormatArg(_ value: Int) -> __FormatArg {
+    return .int(value)
+}
+func __tsFormatArg(_ value: Double) -> __FormatArg {
+    return .double(value)
+}
+func __tsFormatArg(_ value: Float) -> __FormatArg {
+    return .double(Double(value))
+}
+func __tsFormatArg(_ value: Int32) -> __FormatArg {
+    return .int(Int(value))
+}
+func __tsFormatArg(_ value: Int64) -> __FormatArg {
+    return .int(Int(value))
+}
+func __tsFormatArg(_ value: UInt) -> __FormatArg {
+    return .int(Int(truncatingIfNeeded: value))
+}
+func __tsFormatArg(_ value: UInt32) -> __FormatArg {
+    return .int(Int(value))
+}
+func __tsFormatArg(_ value: UInt64) -> __FormatArg {
+    return .int(Int(truncatingIfNeeded: value))
+}
+func __tsFormatArg(_ value: UInt8) -> __FormatArg {
+    return .int(Int(value))
+}
+func __tsFormatArg(_ value: String) -> __FormatArg {
+    return .string(value)
+}
+// The exact decimal digits of |x| (finite), most significant first, and
+// how many of them follow the decimal point.
+func __tsExactDecimal(_ x: Double) -> ([Int], Int) {
+    var v = x < 0 ? -x : x
+    if v == 0 {
+        return ([0], 0)
+    }
+    // v = m * 2^e with 2^52 <= m < 2^53 (scaling by 2 is exact).
+    var e = 0
+    while v >= 9_007_199_254_740_992.0 {
+        v = v / 2
+        e += 1
+    }
+    while v < 4_503_599_627_370_496.0 {
+        v = v * 2
+        e -= 1
+    }
+    var m = Int(v)
+    // Drop trailing zero bits to keep the numbers small.
+    while m % 2 == 0 && e < 0 {
+        m = m / 2
+        e += 1
+    }
+    // Base 10^9 limbs, least significant first.
+    var limbs: [Int] = [m % 1_000_000_000, m / 1_000_000_000 % 1_000_000_000, m / 1_000_000_000_000_000_000]
+    let factor = e < 0 ? 5 : 2
+    var times = e < 0 ? -e : e
+    while times > 0 {
+        let step = times >= 13 ? 13 : times
+        var mul = 1
+        for _ in 0..<step {
+            mul *= factor
+        }
+        times -= step
+        var carry = 0
+        for i in 0..<limbs.count {
+            let p = limbs[i] * mul + carry
+            limbs[i] = p % 1_000_000_000
+            carry = p / 1_000_000_000
+        }
+        while carry > 0 {
+            limbs.append(carry % 1_000_000_000)
+            carry = carry / 1_000_000_000
+        }
+    }
+    var digits: [Int] = []
+    var i = limbs.count - 1
+    while i >= 0 {
+        var chunk: [Int] = []
+        var l = limbs[i]
+        for _ in 0..<9 {
+            chunk.append(l % 10)
+            l = l / 10
+        }
+        var j = 8
+        while j >= 0 {
+            if !(digits.isEmpty && chunk[j] == 0) {
+                digits.append(chunk[j])
+            }
+            j -= 1
+        }
+        i -= 1
+    }
+    if digits.isEmpty {
+        digits = [0]
+    }
+    return (digits, e < 0 ? -e : 0)
+}
+// The first `keep` digits, rounded half to even by the rest (which may
+// carry into a new leading digit).
+func __tsRoundDigits(_ digits: [Int], _ keep: Int) -> [Int] {
+    if keep >= digits.count {
+        return digits
+    }
+    var out: [Int] = []
+    for i in 0..<keep {
+        out.append(digits[i])
+    }
+    let next = digits[keep]
+    var rest = false
+    var k = keep + 1
+    while k < digits.count && !rest {
+        rest = digits[k] != 0
+        k += 1
+    }
+    let lastOdd = keep > 0 && digits[keep - 1] % 2 == 1
+    if next > 5 || (next == 5 && (rest || lastOdd)) {
+        var i = out.count - 1
+        var carry = true
+        while carry && i >= 0 {
+            if out[i] == 9 {
+                out[i] = 0
+                i -= 1
+            } else {
+                out[i] += 1
+                carry = false
+            }
+        }
+        if carry {
+            out.insert(1, at: 0)
+        }
+    }
+    return out
+}
+func __tsDigitString(_ digits: [Int], from: Int, to: Int) -> String {
+    var s = ""
+    var i = from
+    while i < to {
+        s += "\(digits[i])"
+        i += 1
+    }
+    return s
+}
+// `%.<precision>f` of |x|.
+func __tsFixed(_ x: Double, _ precision: Int) -> String {
+    let (exact, frac) = __tsExactDecimal(x)
+    var digits = exact
+    // At least one digit before the point.
+    while digits.count <= frac {
+        digits.insert(0, at: 0)
+    }
+    var r: [Int]
+    if frac > precision {
+        r = __tsRoundDigits(digits, digits.count - (frac - precision))
+    } else {
+        r = digits
+        for _ in 0..<(precision - frac) {
+            r.append(0)
+        }
+    }
+    var start = 0
+    while start < r.count - precision - 1 && r[start] == 0 {
+        start += 1
+    }
+    var s = __tsDigitString(r, from: start, to: r.count - precision)
+    if precision > 0 {
+        s += "." + __tsDigitString(r, from: r.count - precision, to: r.count)
+    }
+    return s
+}
+// The `precision + 1` significant digits of |x| and its decimal exponent.
+func __tsScientificDigits(_ x: Double, _ precision: Int) -> ([Int], Int) {
+    let (exact, frac) = __tsExactDecimal(x)
+    var start = 0
+    while start < exact.count - 1 && exact[start] == 0 {
+        start += 1
+    }
+    var digits: [Int] = []
+    for i in start..<exact.count {
+        digits.append(exact[i])
+    }
+    if digits == [0] {
+        var zeros: [Int] = []
+        for _ in 0...precision {
+            zeros.append(0)
+        }
+        return (zeros, 0)
+    }
+    var exponent = digits.count - 1 - frac
+    var r = __tsRoundDigits(digits, precision + 1)
+    if r.count > precision + 1 {
+        r.removeLast()
+        exponent += 1
+    }
+    while r.count < precision + 1 {
+        r.append(0)
+    }
+    return (r, exponent)
+}
+func __tsScientific(_ x: Double, _ precision: Int, _ upper: Bool) -> String {
+    let (r, exponent) = __tsScientificDigits(x, precision)
+    var s = "\(r[0])"
+    if precision > 0 {
+        s += "." + __tsDigitString(r, from: 1, to: r.count)
+    }
+    let ae = exponent < 0 ? -exponent : exponent
+    s += (upper ? "E" : "e") + (exponent < 0 ? "-" : "+") + (ae < 10 ? "0" : "") + "\(ae)"
+    return s
+}
+func __tsGeneral(_ x: Double, _ precision: Int, _ upper: Bool, _ alternate: Bool) -> String {
+    let p = precision == 0 ? 1 : precision
+    let (_, exponent) = __tsScientificDigits(x, p - 1)
+    var s: String
+    if p > exponent && exponent >= -4 {
+        s = __tsFixed(x, p - 1 - exponent)
+    } else {
+        s = __tsScientific(x, p - 1, upper)
+    }
+    if alternate {
+        return s
+    }
+    // Drop trailing zeros of the fraction (before any exponent).
+    var mantissa = Array(s)
+    var tail: [Character] = []
+    if let e = mantissa.firstIndex(where: { $0 == "e" || $0 == "E" }) {
+        tail = Array(mantissa[e...])
+        mantissa = Array(mantissa[..<e])
+    }
+    if mantissa.contains(".") {
+        while mantissa.last == "0" {
+            mantissa.removeLast()
+        }
+        if mantissa.last == "." {
+            mantissa.removeLast()
+        }
+    }
+    return String(mantissa) + String(tail)
+}
+func __tsUnsignedString(_ v: UInt64, _ radix: UInt64, _ upper: Bool) -> String {
+    let digits = Array(upper ? "0123456789ABCDEF" : "0123456789abcdef")
+    if v == 0 {
+        return "0"
+    }
+    var out: [Character] = []
+    var n = v
+    while n > 0 {
+        out.insert(digits[Int(n % radix)], at: 0)
+        n = n / radix
+    }
+    return String(out)
+}
+func __tsFormat(_ format: String, _ args: [__FormatArg]) -> String {
+    let f = Array(format)
+    var out = ""
+    var next = 0
+    var i = 0
+    while i < f.count {
+        let c = f[i]
+        if c != "%" {
+            out.append(c)
+            i += 1
+            continue
+        }
+        i += 1
+        if i < f.count && f[i] == "%" {
+            out += "%"
+            i += 1
+            continue
+        }
+        var left = false
+        var zero = false
+        var plus = false
+        var space = false
+        var alternate = false
+        while i < f.count && (f[i] == "-" || f[i] == "0" || f[i] == "+" || f[i] == " " || f[i] == "#") {
+            switch f[i] {
+            case "-":
+                left = true
+            case "0":
+                zero = true
+            case "+":
+                plus = true
+            case " ":
+                space = true
+            default:
+                alternate = true
+            }
+            i += 1
+        }
+        var width = 0
+        while i < f.count, let d = f[i].wholeNumberValue {
+            width = width * 10 + d
+            i += 1
+        }
+        var precision = -1
+        if i < f.count && f[i] == "." {
+            precision = 0
+            i += 1
+            while i < f.count, let d = f[i].wholeNumberValue {
+                precision = precision * 10 + d
+                i += 1
+            }
+        }
+        var long = false
+        while i < f.count && (f[i] == "l" || f[i] == "h" || f[i] == "q" || f[i] == "z" || f[i] == "j" || f[i] == "t" || f[i] == "L") {
+            long = long || f[i] == "l" || f[i] == "q" || f[i] == "z" || f[i] == "j" || f[i] == "t"
+            i += 1
+        }
+        if i >= f.count {
+            break
+        }
+        let conv = f[i]
+        i += 1
+        var arg = __FormatArg.int(0)
+        if next < args.count {
+            arg = args[next]
+        }
+        next += 1
+        var intValue = 0
+        var doubleValue = 0.0
+        var stringValue = ""
+        switch arg {
+        case .int(let v):
+            intValue = v
+            doubleValue = Double(v)
+            stringValue = "\(v)"
+        case .double(let v):
+            intValue = v != v || v >= 9.2e18 || v <= -9.2e18 ? 0 : Int(v)
+            doubleValue = v
+            stringValue = "\(v)"
+        case .string(let v):
+            stringValue = v
+        }
+        var sign = ""
+        var body = ""
+        var numeric = true
+        switch conv {
+        case "d", "i":
+            let v = long ? intValue : Int(Int32(truncatingIfNeeded: intValue))
+            body = v < 0 ? __tsUnsignedString(UInt64(truncatingIfNeeded: 0 &- v), 10, false) : "\(v)"
+            sign = v < 0 ? "-" : (plus ? "+" : (space ? " " : ""))
+            if precision >= 0 {
+                while body.count < precision {
+                    body = "0" + body
+                }
+                if precision == 0 && v == 0 {
+                    body = ""
+                }
+            }
+        case "u", "x", "X", "o":
+            let bits = long ? UInt64(truncatingIfNeeded: intValue) : UInt64(UInt32(truncatingIfNeeded: intValue))
+            let radix: UInt64 = conv == "o" ? 8 : (conv == "u" ? 10 : 16)
+            body = __tsUnsignedString(bits, radix, conv == "X")
+            if precision >= 0 {
+                while body.count < precision {
+                    body = "0" + body
+                }
+            }
+            if alternate && bits != 0 {
+                if conv == "x" {
+                    sign = "0x"
+                } else if conv == "X" {
+                    sign = "0X"
+                } else if conv == "o" && !body.hasPrefix("0") {
+                    body = "0" + body
+                }
+            }
+        case "f", "F", "e", "E", "g", "G":
+            let v = doubleValue
+            let negative = v < 0 || (v == 0 && 1 / v < 0)
+            sign = negative ? "-" : (plus ? "+" : (space ? " " : ""))
+            let upper = conv == "F" || conv == "E" || conv == "G"
+            if v != v {
+                body = upper ? "NAN" : "nan"
+                sign = plus ? "+" : (space ? " " : "")
+                zero = false
+            } else if v == Double.infinity || v == -Double.infinity {
+                body = upper ? "INF" : "inf"
+                zero = false
+            } else {
+                let p = precision < 0 ? 6 : precision
+                if conv == "f" || conv == "F" {
+                    body = __tsFixed(v, p)
+                    if alternate && p == 0 {
+                        body += "."
+                    }
+                } else if conv == "e" || conv == "E" {
+                    body = __tsScientific(v, p, upper)
+                } else {
+                    body = __tsGeneral(v, p, upper, alternate)
+                }
+            }
+        case "s", "@":
+            numeric = false
+            body = stringValue
+            if precision >= 0 && body.count > precision {
+                body = String(Array(body)[..<precision])
+            }
+        case "c":
+            numeric = false
+            body = String(Character(Unicode.Scalar(UInt8(truncatingIfNeeded: intValue))))
+        default:
+            numeric = false
+            body = "%" + String(conv)
+            next -= 1
+        }
+        let length = sign.count + body.count
+        if length >= width {
+            out += sign + body
+        } else if left {
+            out += sign + body + String(repeating: " ", count: width - length)
+        } else if zero && numeric && !(precision >= 0 && conv != "f" && conv != "F" && conv != "e" && conv != "E" && conv != "g" && conv != "G") {
+            out += sign + String(repeating: "0", count: width - length) + body
+        } else {
+            out += String(repeating: " ", count: width - length) + sign + body
+        }
+    }
+    return out
+}
+"##;
+
 const FOUNDATION: &str = r#"@_extern(c) func floor(_ x: Double) -> Double
 @_extern(c) func ceil(_ x: Double) -> Double
 @_extern(c) func round(_ x: Double) -> Double
@@ -1550,7 +1978,7 @@ pub(super) fn add_prelude(program: &mut Program, foundation: bool, volatile: boo
         program.items.iter().filter_map(item_name).map(str::to_string).collect();
     let mut sources = vec![PRELUDE];
     if foundation {
-        sources.extend([FOUNDATION, JSON, FOUNDATION_JSON]);
+        sources.extend([FOUNDATION, FORMAT, JSON, FOUNDATION_JSON]);
     } else if uses_codable(program) {
         sources.push(JSON);
     }
@@ -1669,6 +2097,35 @@ pub(super) fn foundation_call(e: &mut Expr) -> Result<()> {
             *target = CallTarget::Unresolved;
             return Ok(());
         }
+    }
+    // `String(format: f, a, b)`: `__tsFormat(f, [__tsFormatArg(a), ...])`.
+    if let Callee::Name(n, span) = callee
+        && n == "String"
+        && labels.first() == Some(&Some("format"))
+        && labels[1..].iter().all(Option::is_none)
+    {
+        let span = *span;
+        let mut all = std::mem::take(args);
+        let rest: Vec<Expr> = all
+            .drain(1..)
+            .map(|a| {
+                let s = a.value.span;
+                Expr::new(
+                    ExprKind::Call {
+                        callee: Callee::Name("__tsFormatArg".into(), s),
+                        args: vec![Arg { label: None, value: a.value }],
+                        target: CallTarget::Unresolved,
+                    },
+                    s,
+                )
+            })
+            .collect();
+        all[0].label = None;
+        all.push(Arg { label: None, value: Expr::new(ExprKind::ArrayLit(rest), span) });
+        *args = all;
+        *callee = Callee::Name("__tsFormat".into(), span);
+        *target = CallTarget::Unresolved;
+        return Ok(());
     }
     let (func, span, recv) = match callee {
         Callee::Name(n, span) if n == "String" && labels == [Some("contentsOfFile"), Some("encoding")] => {
