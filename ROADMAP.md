@@ -755,8 +755,9 @@ Status: ✅ done · 🚧 in progress · ⏳ planned
     `HTTPResponse`, `serveHTTP` and the client `fetch`/`httpGet`.
     `examples/web` is a service built on it; CI runs the package's tests
     and drives the service with its own client on the C and Cranelift
-    backends. Host names resolve through `getaddrinfo` (`resolveIPv4`).
-    Connections are served concurrently, a task each. Next: IPv6, TLS through a
+    backends. Host names resolve through `getaddrinfo`, to IPv4 or IPv6
+    addresses; clients connect and servers listen over either.
+    Connections are served concurrently, a task each. Next: TLS through a
     C library, WASI sockets.
   * ✅ Standard input and arguments: `readLine()`, `CommandLine.arguments`
     on every backend (tinyIR intrinsics `read`, `args.sizes`, `args.get`;

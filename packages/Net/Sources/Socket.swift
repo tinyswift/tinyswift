@@ -43,6 +43,133 @@ func socketAddress(_ ip: [UInt8], _ port: Int, bsd: Bool) -> UnsafeMutablePointe
     return addr
 }
 
+/// The ways to make an IPv6 socket: `AF_INET6` is 10 on Linux, 30 on
+/// macOS and 28 on FreeBSD (whose addresses start with a length byte).
+let ipv6Families: [(Int32, Bool)] = [(10, false), (30, true), (28, true)]
+
+/// An IPv6 address and port, as `struct sockaddr_in6` bytes (28).
+func socketAddress6(_ ip: [UInt8], _ port: Int, family: Int32, bsd: Bool) -> UnsafeMutablePointer<UInt8> {
+    let addr = UnsafeMutablePointer<UInt8>.allocate(capacity: 28)
+    for i in 0..<28 {
+        addr[i] = 0
+    }
+    if bsd {
+        addr[0] = 28
+        addr[1] = UInt8(family)
+    } else {
+        addr[0] = UInt8(family)
+    }
+    addr[2] = UInt8((port >> 8) & 0xff)
+    addr[3] = UInt8(port & 0xff)
+    for i in 0..<16 {
+        addr[8 + i] = ip[i]
+    }
+    return addr
+}
+
+/// A socket of `ip`'s family (4 bytes: IPv4, 16: IPv6) at `port`, set up
+/// by `attach` (`bind` or `connect`), or -1. Tries each system's layout.
+func openSocket(_ ip: [UInt8], _ port: Int, _ attach: (Int32, UnsafePointer<UInt8>, UInt32) -> Bool) -> Int32 {
+    var ways: [(Int32, Bool)] = [(2, false), (2, true)]
+    if ip.count == 16 {
+        ways = ipv6Families
+    }
+    for (family, bsd) in ways {
+        let fd = c_socket(family, 1, 0)
+        if fd < 0 {
+            continue
+        }
+        let addr = ip.count == 16 ? socketAddress6(ip, port, family: family, bsd: bsd) : socketAddress(ip, port, bsd: bsd)
+        let ok = attach(fd, UnsafePointer(addr), ip.count == 16 ? 28 : 16)
+        addr.deallocate()
+        if ok {
+            return fd
+        }
+        _ = c_close(fd)
+    }
+    return -1
+}
+
+/// Whether this system can make IPv6 sockets at all.
+public func hasIPv6() -> Bool {
+    for (family, _) in ipv6Families {
+        let fd = c_socket(family, 1, 0)
+        if fd >= 0 {
+            _ = c_close(fd)
+            return true
+        }
+    }
+    return false
+}
+
+/// `"::1"`, `"fe80::1:2"` or `"2001:db8:0:0:0:0:0:1"` as sixteen bytes
+/// (`::` stands for a run of zero groups; a last part may be an IPv4
+/// address, as in `"::ffff:10.0.0.1"`), or nil.
+public func parseIPv6(_ text: String) -> [UInt8]? {
+    // Split at `::`.
+    var halves: [String] = [""]
+    var previous: Character = " "
+    for c in text {
+        if c == ":" && previous == ":" {
+            halves[halves.count - 1] = String(halves[halves.count - 1].dropLast())
+            halves.append("")
+            previous = " "
+            continue
+        }
+        halves[halves.count - 1].append(c)
+        previous = c
+    }
+    if halves.count > 2 {
+        return nil
+    }
+    // The 16-bit groups before and after `::`.
+    var sides: [[Int]] = []
+    for (h, half) in halves.enumerated() {
+        var groups: [Int] = []
+        if half.isEmpty {
+            sides.append(groups)
+            continue
+        }
+        let parts = half.split(separator: ":", omittingEmptySubsequences: false)
+        for (i, p) in parts.enumerated() {
+            let part = String(p)
+            if h == halves.count - 1 && i == parts.count - 1 && part.contains(".") {
+                guard let v4 = parseIPv4(part) else {
+                    return nil
+                }
+                groups.append(Int(v4[0]) << 8 | Int(v4[1]))
+                groups.append(Int(v4[2]) << 8 | Int(v4[3]))
+                continue
+            }
+            guard part.count >= 1, part.count <= 4, let g = Int(part, radix: 16) else {
+                return nil
+            }
+            groups.append(g)
+        }
+        sides.append(groups)
+    }
+    var groups = sides[0]
+    if sides.count == 2 {
+        let zeros = 8 - sides[0].count - sides[1].count
+        if zeros < 1 {
+            return nil
+        }
+        for _ in 0..<zeros {
+            groups.append(0)
+        }
+        groups += sides[1]
+    }
+    if groups.count != 8 {
+        return nil
+    }
+    var bytes: [UInt8] = []
+    for g in groups {
+        bytes.append(UInt8(g >> 8))
+        bytes.append(UInt8(g & 0xff))
+    }
+    return bytes
+}
+
 /// `"127.0.0.1"` as four bytes, or nil.
 public func parseIPv4(_ text: String) -> [UInt8]? {
     let parts = text.split(separator: ".")
@@ -62,6 +189,22 @@ public func parseIPv4(_ text: String) -> [UInt8]? {
 /// The IPv4 address of `host` (a name, or an address in dots), from the
 /// system's resolver (`getaddrinfo`), or nil.
 public func resolveIPv4(_ host: String) -> [UInt8]? {
+    return resolve(host, family: 2)
+}
+
+/// An address of `host`: an IPv4 address (4 bytes) or an IPv6 one (16),
+/// written out or from the system's resolver (which is asked for IPv4
+/// first, so `localhost` is 127.0.0.1), or nil.
+public func resolveAddress(_ host: String) -> [UInt8]? {
+    if let ip = parseIPv6(host) {
+        return ip
+    }
+    return resolve(host, family: 2) ?? resolve(host, family: 0)
+}
+
+/// The first address of `host` from `getaddrinfo` for `family` (2: IPv4,
+/// 0: any).
+func resolve(_ host: String, family: Int32) -> [UInt8]? {
     if let ip = parseIPv4(host) {
         return ip
     }
@@ -76,7 +219,7 @@ public func resolveIPv4(_ host: String) -> [UInt8]? {
     for i in 0..<12 {
         hints[i] = 0
     }
-    hints[1] = 2
+    hints[1] = family
     hints[2] = 1
     let result = UnsafeMutablePointer<Int>.allocate(capacity: 1)
     result[0] = 0
@@ -92,10 +235,20 @@ public func resolveIPv4(_ host: String) -> [UInt8]? {
     // `ai_canonname` (null here) there and `ai_addr` at 32.
     let words = info.assumingMemoryBound(to: Int.self)
     let addr = words[3] != 0 ? words[3] : words[4]
+    // `ai_family` is the int at offset 4.
+    let found = info.assumingMemoryBound(to: Int32.self)[1]
     var ip: [UInt8]? = nil
     if let sockaddr = UnsafeRawPointer(bitPattern: addr) {
         let b = sockaddr.assumingMemoryBound(to: UInt8.self)
-        ip = [b[4], b[5], b[6], b[7]]
+        if found == 2 {
+            ip = [b[4], b[5], b[6], b[7]]
+        } else {
+            var v6: [UInt8] = []
+            for i in 8..<24 {
+                v6.append(b[i])
+            }
+            ip = v6
+        }
     }
     c_freeaddrinfo(info)
     return ip
@@ -111,25 +264,13 @@ public final class TCPConnection {
         self.fd = fd
     }
 
-    /// Connects to `host` (a name or an IPv4 address) on `port`.
+    /// Connects to `host` (a name, or an IPv4 or IPv6 address) on `port`.
     public static func connect(host: String, port: Int) -> TCPConnection? {
-        guard let ip = resolveIPv4(host) else {
+        guard let ip = resolveAddress(host) else {
             return nil
         }
-        for bsd in [false, true] {
-            let fd = c_socket(2, 1, 0)
-            if fd < 0 {
-                return nil
-            }
-            let addr = socketAddress(ip, port, bsd: bsd)
-            let ok = c_connect(fd, UnsafePointer(addr), 16) == 0
-            addr.deallocate()
-            if ok {
-                return TCPConnection(fd: fd)
-            }
-            _ = c_close(fd)
-        }
-        return nil
+        let fd = openSocket(ip, port) { fd, addr, size in c_connect(fd, addr, size) == 0 }
+        return fd < 0 ? nil : TCPConnection(fd: fd)
     }
 
     /// Up to `max` bytes; empty at the end of the stream.
@@ -249,32 +390,23 @@ public final class TCPListener {
         self.port = port
     }
 
-    /// Listens on `port` on every interface, or nil.
-    public static func listen(port: Int, backlog: Int = 64) -> TCPListener? {
-        let fd = c_socket(2, 1, 0)
-        if fd < 0 {
+    /// Listens on `port` at `address` (by default every IPv4 interface;
+    /// `"::"` is every IPv6 one, `"::1"` IPv6 loopback), or nil.
+    public static func listen(port: Int, address: String = "0.0.0.0", backlog: Int = 64) -> TCPListener? {
+        guard let ip = parseIPv4(address) ?? parseIPv6(address) else {
             return nil
         }
-        // SO_REUSEADDR: Linux's numbers, then BSD's.
-        let one = UnsafeMutablePointer<Int32>.allocate(capacity: 1)
-        one.pointee = 1
-        if c_setsockopt(fd, 1, 2, UnsafePointer(one), 4) != 0 {
-            _ = c_setsockopt(fd, 0xffff, 4, UnsafePointer(one), 4)
-        }
-        one.deallocate()
-        for bsd in [false, true] {
-            let addr = socketAddress([0, 0, 0, 0], port, bsd: bsd)
-            let ok = c_bind(fd, UnsafePointer(addr), 16) == 0
-            addr.deallocate()
-            if ok {
-                if c_listen(fd, Int32(backlog)) != 0 {
-                    break
-                }
-                return TCPListener(fd: fd, port: port)
+        let fd = openSocket(ip, port) { fd, addr, size in
+            // SO_REUSEADDR: Linux's numbers, then BSD's.
+            let one = UnsafeMutablePointer<Int32>.allocate(capacity: 1)
+            one.pointee = 1
+            if c_setsockopt(fd, 1, 2, UnsafePointer(one), 4) != 0 {
+                _ = c_setsockopt(fd, 0xffff, 4, UnsafePointer(one), 4)
             }
+            one.deallocate()
+            return c_bind(fd, addr, size) == 0 && c_listen(fd, Int32(backlog)) == 0
         }
-        _ = c_close(fd)
-        return nil
+        return fd < 0 ? nil : TCPListener(fd: fd, port: port)
     }
 
     /// The next connection, or nil if accepting failed. Other tasks run
