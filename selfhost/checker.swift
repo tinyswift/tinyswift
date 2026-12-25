@@ -1296,12 +1296,22 @@ struct Checker {
         return false
     }
 
+    // A pointer that may be NULL, as C struct fields may hold.
+    func isOptionalPointer(_ t: Ty) -> Bool {
+        if case .optional(let p) = t {
+            return isPointer(p)
+        }
+        return false
+    }
+
     func isCStruct(_ t: Ty) -> Bool {
         guard case .named(let n) = t, let info = structs[n], !info.isEnum, !info.isClass else {
             return false
         }
         for f in info.fields {
-            guard let ft = f.ty, !f.weak, isNumeric(ft) || same(ft, .bool) || isPointer(ft) || isCStruct(ft) else {
+            guard let ft = f.ty, !f.weak, isNumeric(ft) || same(ft, .bool) || isPointer(ft) || isOptionalPointer(ft)
+                || isCStruct(ft)
+            else {
                 return false
             }
         }

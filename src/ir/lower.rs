@@ -332,6 +332,8 @@ impl<'a> Ctx<'a> {
     fn c_leaves(&self, t: Type) -> Vec<Type> {
         match t {
             Type::Struct(id) => self.info(id).fields.iter().flat_map(|f| self.c_leaves(f.ty)).collect(),
+            // An optional pointer is the pointer, 0 for `nil`.
+            Type::Optional(_) => vec![t.optional_inner().unwrap()],
             _ => vec![t],
         }
     }

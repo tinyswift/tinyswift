@@ -664,8 +664,9 @@ Status: ✅ done · 🚧 in progress · ⏳ planned
   (`UnsafeMutablePointer<T>?`) in C functions. The native backends keep
   C's addresses in C memory and translate them on load and store; null
   stays null. `import-c` imports pointer fields and pointers to pointers.
-  Next: optional pointer fields (a null `next`), arrays in structs,
-  function pointers.
+  Optional pointer fields (`var next: UnsafeMutablePointer<Link>?`, NULL
+  for `nil`) work too: optional pointers are one word on every backend.
+  Next: arrays in structs, function pointers.
 * ✅ Modules of several files, and packages: `tinyswift new`, a
   `tinyswift.toml` manifest, sources under `Sources/`, and `run`/`build`/
   `check` without file names inside a package (output in `.build/`).

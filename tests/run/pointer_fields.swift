@@ -28,3 +28,24 @@ grid.deallocate()
 node.deallocate()
 table.deallocate()
 cells.deallocate()
+
+// A C-style linked list: `next` is NULL at the end.
+struct Link {
+    var value: Int
+    var next: UnsafeMutablePointer<Link>?
+}
+
+let links = UnsafeMutablePointer<Link>.allocate(capacity: 3)
+for i in 0..<3 {
+    links[i] = Link(value: (i + 1) * 100, next: nil)
+}
+links[0].next = links + 1
+links[1].next = links + 2
+var at: UnsafeMutablePointer<Link>? = links
+var total = 0
+while let p = at {
+    total += p.pointee.value
+    at = p.pointee.next
+}
+print(total, links[2].next == nil)
+links.deallocate()

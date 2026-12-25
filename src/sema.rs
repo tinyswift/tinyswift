@@ -363,7 +363,11 @@ impl Checker {
             && !info.is_class
             && info.fields.iter().all(|f| {
                 f.ownership == Ownership::Strong
-                    && (is_c_scalar(f.ty) || f.ty.pointer_info().is_some() || self.is_c_struct(f.ty))
+                    && (is_c_scalar(f.ty)
+                        || f.ty.pointer_info().is_some()
+                        // `UnsafeMutablePointer<T>?`: a pointer that may be NULL.
+                        || f.ty.optional_inner().is_some_and(|p| p.pointer_info().is_some())
+                        || self.is_c_struct(f.ty))
             })
     }
 }
