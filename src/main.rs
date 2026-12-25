@@ -8,6 +8,9 @@ tinyswift — a small, fast compiler for a subset of Swift
 
 USAGE:
     tinyswift new <name>                       Create a package in directory <name>
+    tinyswift import-c <header.h> [-o <out>]   Swift declarations (@_extern(c)
+                                               functions, structs, constants)
+                                               for a C header
     tinyswift run <file.swift> [-- args...]    Compile and run
     tinyswift build <file.swift> [-o <out>]    Compile to a native executable
     tinyswift test [files...]                  Run the @Test functions (of the
@@ -325,6 +328,38 @@ fn fmt(args: &[String]) -> ExitCode {
     code
 }
 
+/// `tinyswift import-c header.h [-o out.swift]`.
+fn import_c(args: &[String]) -> ExitCode {
+    let (header, out) = match args {
+        [h] => (h, None),
+        [h, o, p] if o == "-o" => (h, Some(p)),
+        _ => {
+            eprintln!("usage: tinyswift import-c <header.h> [-o <out.swift>]");
+            return ExitCode::from(2);
+        }
+    };
+    let src = match std::fs::read_to_string(header) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("error: cannot read '{header}': {e}");
+            return ExitCode::from(2);
+        }
+    };
+    let name = Path::new(header).file_name().map_or(header.clone(), |n| n.to_string_lossy().into_owned());
+    let swift = tinyswift::cheader::import(&src, &name);
+    let swift = tinyswift::fmt::format(&swift).unwrap_or(swift);
+    match out {
+        Some(p) => {
+            if let Err(e) = std::fs::write(p, swift) {
+                eprintln!("error: cannot write '{p}': {e}");
+                return ExitCode::FAILURE;
+            }
+        }
+        None => print!("{swift}"),
+    }
+    ExitCode::SUCCESS
+}
+
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.first().is_some_and(|a| a == "fmt") {
@@ -332,6 +367,9 @@ fn main() -> ExitCode {
     }
     if args.len() == 1 && args[0] == "update" {
         return update();
+    }
+    if args.first().is_some_and(|a| a == "import-c") {
+        return import_c(&args[1..]);
     }
     if args.len() == 1 && args[0] == "mcp" {
         return match tinyswift::mcp::serve(std::io::stdin().lock(), std::io::stdout().lock()) {

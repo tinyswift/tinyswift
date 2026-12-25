@@ -734,6 +734,45 @@ fn c_interop() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// `import-c` turns a C header into Swift declarations that every native
+/// backend can call (`tests/cheader`).
+#[test]
+fn import_c_header() {
+    let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/cheader");
+    let dir = temp_dir("cheader");
+    std::fs::create_dir_all(&dir).unwrap();
+    for f in ["vec.h", "vec.c", "main.swift"] {
+        std::fs::copy(src.join(f), dir.join(f)).unwrap();
+    }
+    let out = Command::new(bin()).args(["import-c", "vec.h", "-o", "vec.swift"]).current_dir(&dir).output().unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let swift = std::fs::read_to_string(dir.join("vec.swift")).unwrap();
+    for want in [
+        "struct vec2 {\n    var x: Double\n    var y: Double\n}",
+        "func vec2_dot(_ a: UnsafePointer<vec2>, _ b: UnsafePointer<vec2>) -> Double",
+        "let VEC_ERR_OTHER: Int32 = -1",
+        "// skipped: vec_printf: variadic C functions are not supported",
+        "func vec_ready(_ arg0: Int32) -> Bool",
+    ] {
+        assert!(swift.contains(want), "missing {want:?} in:\n{swift}");
+    }
+    assert!(!swift.contains("vec_twice"), "{swift}");
+    let want = "4.0 6.0 11.0\n28 3 256\ntrue true 0.25 3.0\n1099511627776 true false\n";
+    let clang = Command::new("clang").arg("--version").output().is_ok();
+    for backend in ["--backend=c", "--backend=cranelift", "--backend=llvm"] {
+        if cfg!(not(feature = "cranelift")) && backend.ends_with("cranelift") || backend.ends_with("llvm") && !clang {
+            continue;
+        }
+        let out = Command::new(bin())
+            .args(["run", backend, "main.swift", "vec.swift", "vec.c"])
+            .current_dir(&dir)
+            .output()
+            .unwrap();
+        assert_eq!(String::from_utf8_lossy(&out.stdout), want, "{backend}: {}", String::from_utf8_lossy(&out.stderr));
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// `build --emit-library` makes a static library of the `@_cdecl`
 /// functions and a header, which a C program links with.
 #[test]

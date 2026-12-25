@@ -1,0 +1,445 @@
+//! `tinyswift import-c header.h`: Swift declarations for a C header's
+//! functions, structs and integer constants, so C libraries can be called
+//! without writing `@_extern(c)` declarations by hand. It understands the
+//! common subset of headers: prototypes with integer, floating-point,
+//! `bool` and pointer types; structs of those (`struct s {...};` and
+//! `typedef struct {...} s;`); `enum`s and `#define NAME <integer>`.
+//! Anything else becomes a `// skipped:` comment saying why.
+
+use std::collections::HashMap;
+
+/// A C type, as far as Swift can represent it.
+#[derive(Clone, Debug, PartialEq)]
+enum CType {
+    Void,
+    Named(String),
+    Pointer(Box<CType>, bool),
+}
+
+struct Importer {
+    /// Struct tags and typedef names: their Swift names.
+    structs: HashMap<String, String>,
+    /// `typedef <scalar> name;`
+    aliases: HashMap<String, CType>,
+    out: Vec<String>,
+}
+
+/// Removes comments and joins continued lines.
+fn strip_comments(src: &str) -> String {
+    let mut out = String::with_capacity(src.len());
+    let b = src.as_bytes();
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'/' && b.get(i + 1) == Some(&b'*') {
+            i += 2;
+            while i + 1 < b.len() && !(b[i] == b'*' && b[i + 1] == b'/') {
+                i += 1;
+            }
+            i += 2;
+            out.push(' ');
+        } else if b[i] == b'/' && b.get(i + 1) == Some(&b'/') {
+            while i < b.len() && b[i] != b'\n' {
+                i += 1;
+            }
+        } else if b[i] == b'\\' && b.get(i + 1) == Some(&b'\n') {
+            i += 2;
+        } else {
+            out.push(b[i] as char);
+            i += 1;
+        }
+    }
+    out
+}
+
+/// Splits C source into identifiers, numbers and punctuation.
+fn tokens(src: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let cs: Vec<char> = src.chars().collect();
+    let mut i = 0;
+    while i < cs.len() {
+        let c = cs[i];
+        if c.is_whitespace() {
+            i += 1;
+        } else if c.is_alphanumeric() || c == '_' {
+            let s = i;
+            while i < cs.len() && (cs[i].is_alphanumeric() || cs[i] == '_') {
+                i += 1;
+            }
+            out.push(cs[s..i].iter().collect());
+        } else {
+            out.push(c.to_string());
+            i += 1;
+        }
+    }
+    out
+}
+
+/// Drops what system headers wrap declarations in: attributes and asm
+/// labels with their arguments, `restrict`, and all-capitals macros such as
+/// `__BEGIN_DECLS` and `__THROW` (headers are read without the
+/// preprocessor).
+fn without_noise(toks: Vec<String>) -> Vec<String> {
+    let with_args = |t: &str| {
+        matches!(t, "__attribute__" | "__attribute" | "__asm__" | "__asm" | "asm" | "__declspec")
+            || t.starts_with("__attr_")
+            || t.starts_with("__nonnull")
+            || t.starts_with("__fortified_attr")
+    };
+    let dropped = |t: &str| {
+        matches!(t, "__restrict" | "restrict" | "__restrict__" | "__extension__" | "_Noreturn" | "__inline" | "__wur")
+            || (t.starts_with("__")
+                && t.len() > 2
+                && t[2..].chars().all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_'))
+    };
+    let mut out = Vec::with_capacity(toks.len());
+    let mut i = 0;
+    while i < toks.len() {
+        let t = toks[i].as_str();
+        if with_args(t) && toks.get(i + 1).is_some_and(|n| n == "(") {
+            let mut depth = 0;
+            i += 1;
+            while i < toks.len() {
+                match toks[i].as_str() {
+                    "(" => depth += 1,
+                    ")" => {
+                        depth -= 1;
+                        if depth == 0 {
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+                i += 1;
+            }
+            i += 1;
+            continue;
+        }
+        if dropped(t) || with_args(t) {
+            i += 1;
+            continue;
+        }
+        out.push(toks[i].clone());
+        i += 1;
+    }
+    out
+}
+
+/// The Swift name of a C scalar type, as Swift imports it.
+fn scalar(words: &[&str]) -> Option<&'static str> {
+    let unsigned = words.contains(&"unsigned");
+    let rest: Vec<&str> = words.iter().copied().filter(|w| !matches!(*w, "unsigned" | "signed" | "int")).collect();
+    let has_int = words.contains(&"int");
+    Some(match (unsigned, rest.as_slice()) {
+        (_, ["void"]) => return None,
+        (false, ["char"]) => "Int8",
+        (true, ["char"]) => "UInt8",
+        (false, ["short"]) => "Int16",
+        (true, ["short"]) => "UInt16",
+        (false, []) if has_int || words.contains(&"signed") => "Int32",
+        (true, []) => "UInt32",
+        (false, ["long"]) => "Int",
+        (true, ["long"]) => "UInt",
+        (false, ["long", "long"]) => "Int64",
+        (true, ["long", "long"]) => "UInt64",
+        (_, ["float"]) => "Float",
+        (_, ["double"]) => "Double",
+        (_, ["bool"] | ["_Bool"]) => "Bool",
+        (_, ["int8_t"]) => "Int8",
+        (_, ["int16_t"]) => "Int16",
+        (_, ["int32_t"]) => "Int32",
+        (_, ["int64_t"]) => "Int64",
+        (_, ["uint8_t"]) => "UInt8",
+        (_, ["uint16_t"]) => "UInt16",
+        (_, ["uint32_t"]) => "UInt32",
+        (_, ["uint64_t"]) => "UInt64",
+        (_, ["size_t"] | ["ssize_t"] | ["ptrdiff_t"] | ["intptr_t"]) => "Int",
+        (_, ["uintptr_t"]) => "UInt",
+        _ => return None,
+    })
+}
+
+impl Importer {
+    /// The type spelled by `words` (`const unsigned int`, `struct point`)
+    /// followed by `stars` pointer levels (`consts[i]`: pointee is const).
+    fn ctype(&self, words: &[&str], stars: &[bool]) -> Result<CType, String> {
+        let is_const = words.contains(&"const");
+        let words: Vec<&str> =
+            words.iter().copied().filter(|w| !matches!(*w, "const" | "volatile" | "extern")).collect();
+        let mut t = if words == ["void"] {
+            CType::Void
+        } else if let [tag, name] = words.as_slice()
+            && *tag == "struct"
+        {
+            match self.structs.get(*name) {
+                Some(s) => CType::Named(s.clone()),
+                None => return Err(format!("struct '{name}' is not defined in this header")),
+            }
+        } else if let [name] = words.as_slice()
+            && let Some(s) = self.structs.get(*name)
+        {
+            CType::Named(s.clone())
+        } else if let [name] = words.as_slice()
+            && let Some(a) = self.aliases.get(*name)
+        {
+            a.clone()
+        } else {
+            match scalar(&words) {
+                Some(s) => CType::Named(s.into()),
+                None => return Err(format!("type '{}' is not supported", words.join(" "))),
+            }
+        };
+        let mut const_pointee = is_const;
+        for &c in stars {
+            if t == CType::Void {
+                return Err("'void *' (raw pointers) is not supported yet".into());
+            }
+            t = CType::Pointer(Box::new(t), !const_pointee);
+            const_pointee = c;
+        }
+        Ok(t)
+    }
+
+    fn swift(t: &CType) -> String {
+        match t {
+            CType::Void => "Void".into(),
+            CType::Named(n) => n.clone(),
+            CType::Pointer(p, true) => format!("UnsafeMutablePointer<{}>", Self::swift(p)),
+            CType::Pointer(p, false) => format!("UnsafePointer<{}>", Self::swift(p)),
+        }
+    }
+
+    /// Splits `const char *name` into type words, pointer levels and name.
+    fn declarator(toks: &[String]) -> Option<(Vec<&str>, Vec<bool>, String)> {
+        let name = toks.last()?.clone();
+        if !name.chars().next().is_some_and(|c| c.is_alphabetic() || c == '_') {
+            return None;
+        }
+        let mut words = Vec::new();
+        let mut stars = Vec::new();
+        for t in &toks[..toks.len() - 1] {
+            match t.as_str() {
+                "*" => stars.push(false),
+                "const" if !stars.is_empty() => *stars.last_mut().unwrap() = true,
+                w => words.push(w),
+            }
+        }
+        Some((words, stars, name))
+    }
+
+    /// `struct tag { fields }` as a Swift struct named `name`.
+    fn structure(&mut self, name: &str, body: &[String]) {
+        let mut fields = Vec::new();
+        for decl in body.split(|t| t == ";").filter(|d| !d.is_empty()) {
+            if decl.iter().any(|t| t == "[" || t == "(" || t == ":" || t == "{") {
+                self.out.push(format!("// skipped: struct {name}: arrays, bit fields, function pointers and nested structs are not supported yet"));
+                return;
+            }
+            // `int x, y;`
+            let parts: Vec<&[String]> = decl.split(|t| t == ",").collect();
+            let Some((words, stars, first)) = Self::declarator(parts[0]) else { return };
+            let mut names = vec![(stars, first)];
+            for p in &parts[1..] {
+                let stars = p.iter().filter(|t| *t == "*").map(|_| false).collect();
+                names.push((stars, p.last().cloned().unwrap_or_default()));
+            }
+            for (stars, n) in names {
+                match self.ctype(&words, &stars) {
+                    Ok(CType::Pointer(..)) => {
+                        self.out.push(format!("// skipped: struct {name}: pointer fields are not supported yet"));
+                        return;
+                    }
+                    Ok(t) => fields.push(format!("    var {n}: {}", Self::swift(&t))),
+                    Err(e) => {
+                        self.out.push(format!("// skipped: struct {name}: {e}"));
+                        return;
+                    }
+                }
+            }
+        }
+        self.out.push(format!("struct {name} {{\n{}\n}}", fields.join("\n")));
+    }
+
+    fn function(&mut self, toks: &[String]) {
+        let Some(open) = toks.iter().position(|t| t == "(") else { return };
+        let Some((words, stars, name)) = Self::declarator(&toks[..open]) else { return };
+        if words.contains(&"static") || words.contains(&"inline") {
+            return;
+        }
+        let close = toks.iter().rposition(|t| t == ")").unwrap_or(toks.len());
+        let ret = match self.ctype(&words, &stars) {
+            Ok(t) => t,
+            Err(e) => return self.out.push(format!("// skipped: {name}: {e}")),
+        };
+        let inner = &toks[open + 1..close];
+        let mut params = Vec::new();
+        if !(inner.is_empty() || inner == ["void"]) {
+            for (i, p) in inner.split(|t| t == ",").enumerate() {
+                if p == ["."; 3] {
+                    return self.out.push(format!("// skipped: {name}: variadic C functions are not supported"));
+                }
+                // A parameter may be unnamed (`int`, `char *`).
+                let last = p.last().map(String::as_str).unwrap_or("");
+                let type_word = |w: &str| {
+                    matches!(w, "*" | "const" | "volatile" | "unsigned" | "signed" | "int" | "long" | "short" | "char")
+                        || scalar(&[w]).is_some()
+                        || self.aliases.contains_key(w)
+                        || self.structs.contains_key(w)
+                };
+                let named = p.len() > 1 && !type_word(last) && p[p.len() - 2] != "struct";
+                let owned: Vec<String> = if named { p.to_vec() } else { [p, &["_".to_string()]].concat() };
+                let Some((words, stars, pname)) = Self::declarator(&owned) else { return };
+                match self.ctype(&words, &stars) {
+                    Ok(t) => {
+                        let n = if pname.is_empty() || pname == "_" { format!("arg{i}") } else { pname };
+                        params.push(format!("_ {}: {}", swift_ident(&n), Self::swift(&t)));
+                    }
+                    Err(e) => return self.out.push(format!("// skipped: {name}: {e}")),
+                }
+            }
+        }
+        let ret = if ret == CType::Void { String::new() } else { format!(" -> {}", Self::swift(&ret)) };
+        self.out.push(format!("@_extern(c)\nfunc {}({}){ret}", name, params.join(", ")));
+    }
+}
+
+/// A C name that is a Swift keyword, in backquotes.
+fn swift_ident(n: &str) -> String {
+    const KEYWORDS: [&str; 12] =
+        ["in", "func", "var", "let", "self", "class", "struct", "protocol", "inout", "is", "as", "where"];
+    if KEYWORDS.contains(&n) { format!("`{n}`") } else { n.to_string() }
+}
+
+/// The Swift source for the C header `src`.
+pub fn import(src: &str, header: &str) -> String {
+    let src = strip_comments(src);
+    let mut im = Importer { structs: HashMap::new(), aliases: HashMap::new(), out: Vec::new() };
+    let mut code = String::new();
+    for line in src.lines() {
+        let l = line.trim_start();
+        if let Some(rest) = l.strip_prefix('#') {
+            let words: Vec<&str> = rest.split_whitespace().collect();
+            if let ["define", name, value] = words.as_slice() {
+                let v = value.trim_start_matches('(').trim_end_matches(')');
+                let v = v.trim_end_matches(['u', 'U', 'l', 'L']);
+                let int = v.parse::<i64>().is_ok()
+                    || v.strip_prefix("0x")
+                        .or(v.strip_prefix("0X"))
+                        .is_some_and(|h| i64::from_str_radix(h, 16).is_ok())
+                    || v.strip_prefix('-').is_some_and(|d| d.parse::<i64>().is_ok());
+                if int {
+                    im.out.push(format!("let {name} = {}", v.replace("0X", "0x")));
+                }
+            }
+            continue;
+        }
+        code.push_str(line);
+        code.push('\n');
+    }
+    let toks = without_noise(tokens(&code));
+    let mut i = 0;
+    let mut enum_value: i64;
+    while i < toks.len() {
+        // `extern "C" {` (C++ guards).
+        if toks[i] == "extern" && toks.get(i + 1).is_some_and(|t| t == "\"") {
+            let mut j = i + 2;
+            while j < toks.len() && toks[j] != "\"" {
+                j += 1;
+            }
+            i = j + 1;
+            if toks.get(i).is_some_and(|t| t == "{") {
+                i += 1;
+            }
+            continue;
+        }
+        if toks[i] == "}" {
+            i += 1;
+            continue;
+        }
+        // One declaration, up to `;` at depth 0 (or a function body).
+        let start = i;
+        let mut depth = 0;
+        let mut body = None;
+        while i < toks.len() {
+            match toks[i].as_str() {
+                "{" => {
+                    if depth == 0 {
+                        body = Some(i - start);
+                    }
+                    depth += 1;
+                }
+                "}" => {
+                    depth -= 1;
+                    if depth == 0 && toks[start..start + body.unwrap_or(0)].contains(&")".to_string()) {
+                        // An inline function's body.
+                        break;
+                    }
+                }
+                ";" if depth == 0 => break,
+                _ => {}
+            }
+            i += 1;
+        }
+        let decl = &toks[start..i.min(toks.len())];
+        i += 1;
+        if decl.is_empty() {
+            continue;
+        }
+        let is_typedef = decl[0] == "typedef";
+        let d = if is_typedef { &decl[1..] } else { decl };
+        match (d.first().map(String::as_str), body) {
+            (Some("struct"), Some(b)) if !decl[..b].contains(&"(".to_string()) => {
+                let b = b - (decl.len() - d.len());
+                let tag = if b >= 2 { Some(d[1].clone()) } else { None };
+                let close = d.iter().rposition(|t| t == "}").unwrap_or(d.len());
+                let alias = if is_typedef { d.get(close + 1).cloned() } else { None };
+                let Some(name) = alias.clone().or(tag.clone()) else { continue };
+                if let Some(t) = &tag {
+                    im.structs.insert(t.clone(), name.clone());
+                }
+                im.structs.insert(name.clone(), name.clone());
+                im.structure(&name, &d[b + 1..close]);
+            }
+            (Some("enum"), Some(b)) => {
+                let b = b - (decl.len() - d.len());
+                let close = d.iter().rposition(|t| t == "}").unwrap_or(d.len());
+                enum_value = 0;
+                for case in d[b + 1..close].split(|t| t == ",").filter(|c| !c.is_empty()) {
+                    let name = &case[0];
+                    if case.len() >= 3 && case[1] == "=" {
+                        let (neg, num) = if case[2] == "-" { (true, case.get(3)) } else { (false, case.get(2)) };
+                        match num.and_then(|n| n.parse::<i64>().ok()) {
+                            Some(n) => enum_value = if neg { -n } else { n },
+                            None => {
+                                im.out.push(format!("// skipped: {name}: only integer enum values are supported"));
+                                continue;
+                            }
+                        }
+                    }
+                    im.out.push(format!("let {name}: Int32 = {enum_value}"));
+                    enum_value += 1;
+                }
+                if is_typedef && let Some(alias) = d.get(close + 1) {
+                    im.aliases.insert(alias.clone(), CType::Named("Int32".into()));
+                }
+            }
+            (_, None) if is_typedef && !d.contains(&"(".to_string()) => {
+                // `typedef unsigned int u32;`, `typedef struct point point_t;`
+                if let Some((words, stars, name)) = Importer::declarator(d) {
+                    match im.ctype(&words, &stars) {
+                        Ok(t @ CType::Named(_)) if im.structs.contains_key(&Importer::swift(&t)) => {
+                            im.structs.insert(name, Importer::swift(&t));
+                        }
+                        Ok(t) => {
+                            im.aliases.insert(name, t);
+                        }
+                        Err(e) => im.out.push(format!("// skipped: typedef {name}: {e}")),
+                    }
+                }
+            }
+            (_, None) if d.contains(&"(".to_string()) && !is_typedef => im.function(d),
+            (_, Some(_)) if d.contains(&"(".to_string()) => {}
+            _ => {}
+        }
+    }
+    format!("// Generated by `tinyswift import-c {header}`.\n\n{}\n", im.out.join("\n\n"))
+}

@@ -614,7 +614,16 @@ Status: ✅ done · 🚧 in progress · ⏳ planned
   top-level code to `lib<name>.a` and writes `<name>.h`, declaring its
   `@_cdecl("c_name")` functions (scalars, pointers and structs of C
   scalars) for C and C++ programs to call.
-* C interop, step 3c: pointer fields, raw pointers, a header importer.
+* ✅ C header importer: `tinyswift import-c header.h` writes Swift
+  declarations for a header's prototypes (`@_extern(c)`), structs (tagged
+  and typedef'd), enums and integer `#define`s, mapping C types the way
+  Swift imports them (`int` → `Int32`, `size_t` → `Int`, `const T *` →
+  `UnsafePointer<T>`). It notes what it skips, such as variadics,
+  `void *`, arrays and bit fields. Headers are read without the
+  preprocessor: it drops attribute and declaration macros, but headers
+  that generate declarations with macros (glibc's `math.h`, `zlib.h`)
+  need a preprocessing step, which comes next.
+* C interop, step 3c: pointer fields and raw pointers (`void *`).
 * ✅ Modules of several files, and packages: `tinyswift new`, a
   `tinyswift.toml` manifest, sources under `Sources/`, and `run`/`build`/
   `check` without file names inside a package (output in `.build/`).
