@@ -47,8 +47,14 @@ Each cell gives the run time first, then the build time.
     Pairing more retains with releases brought LLVM from 0.70 s to about
     0.61 s. Two changes did this: stores into fresh objects, and a borrowed
     call between a retain and a release of a value the function holds
-    anyway. Arena or stack allocation for objects that don't escape is
-    the next step.
+    anyway. Values read from a `let` property of a borrowed object are no
+    longer retained at all, because the object keeps them alive (`check`
+    now does no reference counting). Stores that an initializer overwrites
+    are also dropped. On a rerun in a noisier container, these took LLVM
+    from about 0.63 s to 0.58 s. What remains is mostly memory: a `Node`
+    takes 56 bytes, because each `Node?` is a flag and a pointer. Storing
+    optional references as one nullable word, then arena or stack
+    allocation for objects that don't escape, are the next steps.
   - The C backend, generated from the AST rather than tinyIR, doesn't get
     tinyIR's optimizations.
 

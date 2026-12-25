@@ -564,7 +564,7 @@ impl<'a> FnBuilder<'a> {
             Root::Var(_) => None,
         };
         Ok(Place {
-            root: Root::Mem { addr, header: ENTRIES + 16 + 8 * nk as u32, keep, offsets: None },
+            root: Root::Mem { addr, header: ENTRIES + 16 + 8 * nk as u32, keep, offsets: None, frozen: false },
             offset: 0,
             tys,
         })
