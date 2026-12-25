@@ -1,0 +1,48 @@
+# Benchmarks
+
+The same five programs in tinyswift (Swift), Go and Rust, written the
+straightforward way in each language. `scripts/bench.sh` builds each
+program with every tinyswift backend, `go build` and `rustc -C opt-level=3`.
+It times the build and the run, and prints the best of three.
+
+| program | what it exercises |
+|---|---|
+| `fib` | recursive calls (`fib(40)`) |
+| `sieve` | a 20-million-element `[Bool]`, loops, bounds checks |
+| `nbody` | structs of `Double`s in an array, floating point (5 million steps) |
+| `trees` | allocating and freeing 10 million class instances (ARC in Swift, `Rc` in Rust, GC in Go) |
+| `words` | string concatenation and a dictionary with 2 million updates |
+
+## Results
+
+These were measured on 2026-12-25 on a 4-core Intel Xeon at 2.1 GHz under
+Linux. The toolchains were tinyswift at this commit (release build), GCC 13
+for the C backend, clang 18 for the LLVM backend, Go 1.24 and Rust 1.97.
+Each cell gives the run time first, then the build time.
+
+| benchmark | tinyswift (C) | tinyswift (LLVM) | tinyswift (Cranelift) | Go | Rust |
+|---|---|---|---|---|---|
+| fib | 0.66 s (build 0.09 s) | 0.44 s (build 0.17 s) | 0.51 s (build 0.05 s) | 0.46 s (build 0.04 s) | 0.31 s (build 0.11 s) |
+| sieve | 0.18 s (build 0.12 s) | 0.16 s (build 0.23 s) | 0.25 s (build 0.06 s) | 0.13 s (build 0.04 s) | 0.13 s (build 0.13 s) |
+| nbody | 1.14 s (build 0.19 s) | 0.62 s (build 0.31 s) | 1.55 s (build 0.07 s) | 0.68 s (build 0.04 s) | 0.19 s (build 0.17 s) |
+| trees | 0.89 s (build 0.14 s) | 0.70 s (build 0.21 s) | 0.79 s (build 0.06 s) | 0.35 s (build 0.04 s) | 0.47 s (build 0.13 s) |
+| words | 0.14 s (build 0.22 s) | 0.13 s (build 0.27 s) | 0.19 s (build 0.06 s) | 0.10 s (build 0.04 s) | 0.13 s (build 0.26 s) |
+
+### What the numbers say
+
+- **Build times:** Cranelift builds as fast as Go does with a warm build
+  cache (about 0.05 s), and faster than `rustc`. Go's times rely on its
+  build cache. tinyswift's build cache (on by default, turned off here)
+  brings a rebuild of an unchanged program down to a few milliseconds.
+- **Run times:** the LLVM backend is on par with Go for calls, arrays and
+  dictionaries (`fib`, `sieve`, `words`).
+- **Gaps:**
+  - In `nbody`, Rust is three times faster. It keeps the bodies in
+    registers and vectorizes the loop, while tinyswift reloads array
+    elements through bounds and exclusivity checks.
+  - In `trees`, allocation and ARC cost twice what Go's GC does.
+
+  These two gaps are the next performance work: hoisting checks out of
+  loops, and arena or stack allocation for objects that don't escape.
+
+Run `scripts/bench.sh fib nbody` to measure some of them.

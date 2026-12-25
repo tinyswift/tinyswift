@@ -766,6 +766,7 @@ Status: ✅ done · 🚧 in progress · ⏳ planned
   must also compile and produce the same output with the official `swiftc`.
   CI will check this once Swift is added to the CI image.
 * **Benchmarks:** build-time and run-time benchmarks against Go and Rust
-  versions of the same programs, tracked per release.
+  versions of the same programs (`benchmarks/`, `scripts/bench.sh`), with
+  results in `benchmarks/README.md`, tracked per release.
 * **Diagnostics are a feature:** every user-facing error has a test in
   `tests/errors`.

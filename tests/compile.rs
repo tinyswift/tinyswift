@@ -476,7 +476,7 @@ fn json_diagnostics() {
 
 #[test]
 fn examples_compile() {
-    for file in swift_files("examples") {
+    for file in swift_files("examples").into_iter().chain(swift_files("benchmarks")) {
         let out = Command::new(bin()).arg("check").arg(&file).output().unwrap();
         assert!(out.status.success(), "{}: {}", file.display(), String::from_utf8_lossy(&out.stderr));
     }
@@ -786,7 +786,7 @@ fn c_library() {
 fn sources_are_formatted() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
     let mut files = Vec::new();
-    for dir in ["tests/run", "tests/errors", "tests/packages", "examples", "selfhost"] {
+    for dir in ["tests/run", "tests/errors", "tests/packages", "examples", "selfhost", "benchmarks"] {
         tinyswift::package::collect_swift(&root.join(dir), &mut files).unwrap();
     }
     files.push(root.join("src/ir/runtime.swift"));

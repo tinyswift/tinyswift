@@ -31,7 +31,7 @@ for f in tests/run/*.swift; do
         echo "ok: $f"
     fi
 done
-for f in examples/*.swift; do
+for f in examples/*.swift benchmarks/*.swift; do
     swiftc -typecheck "$f" || { echo "FAIL (typecheck): $f"; status=1; }
 done
 exit $status
