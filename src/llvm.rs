@@ -805,6 +805,22 @@ impl<'g, 'm> FnGen<'g, 'm> {
     }
 
     /// The real address of linear-memory address `a` plus `off`.
+    /// The real address of the linear-memory address `a`; null stays null.
+    fn native_addr(&mut self, a: Value) -> String {
+        let v = self.v(a);
+        let p = self.addr(a, 0);
+        let null = self.val(format!("icmp eq i64 {v}, 0"));
+        self.val(format!("select i1 {null}, ptr null, ptr {p}"))
+    }
+
+    /// The linear-memory address of the real address `p`; null stays null.
+    fn linear_addr(&mut self, p: &str) -> String {
+        let i = self.val(format!("ptrtoint ptr {p} to i64"));
+        let d = self.val(format!("sub i64 {i}, %basei"));
+        let null = self.val(format!("icmp eq i64 {i}, 0"));
+        self.val(format!("select i1 {null}, i64 0, i64 {d}"))
+    }
+
     fn addr(&mut self, a: Value, off: u32) -> String {
         let a = self.v(a);
         let p = self.val(format!("getelementptr i8, ptr %base, i64 {a}"));
@@ -846,6 +862,18 @@ impl<'g, 'm> FnGen<'g, 'm> {
     /// but the math functions). `mask` marks pointer parameters, then the
     /// result, with `p`.
     fn c_call(&mut self, name: &str, mask: &[u8], args: &[Value], results: &[(Value, Type)]) {
+        if let ("ts_ptr_from_raw" | "ts_ptr_to_raw", [a], [(v, _)]) = (name, args, results) {
+            let x = if name == "ts_ptr_to_raw" {
+                let p = self.native_addr(*a);
+                self.val(format!("ptrtoint ptr {p} to i64"))
+            } else {
+                let x = self.v(*a);
+                let p = self.val(format!("inttoptr i64 {x} to ptr"));
+                self.linear_addr(&p)
+            };
+            self.vals[v.0 as usize] = x;
+            return;
+        }
         let ctype = |t: Type| match t.int_info() {
             Some((bits, signed)) if bits < 64 => format!("i{bits} {}", if signed { "signext" } else { "zeroext" }),
             _ if t == Type::Bool => "i1 zeroext".into(),
@@ -879,7 +907,7 @@ impl<'g, 'm> FnGen<'g, 'm> {
         let mut vals = Vec::new();
         for (k, a) in args.iter().enumerate() {
             if mask.get(k) == Some(&b'p') {
-                let p = self.addr(*a, 0);
+                let p = self.native_addr(*a);
                 vals.push(format!("ptr {p}"));
                 continue;
             }
@@ -897,8 +925,7 @@ impl<'g, 'm> FnGen<'g, 'm> {
         }
         let Some((v, t)) = results.first() else { return };
         let x = if ret_ptr {
-            let i = self.val(format!("ptrtoint ptr {r} to i64"));
-            self.val(format!("sub i64 {i}, %basei"))
+            self.linear_addr(&r)
         } else {
             match t.int_info() {
                 Some((bits, true)) if bits < 64 => self.val(format!("sext i{bits} {r} to i64")),

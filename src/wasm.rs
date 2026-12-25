@@ -885,6 +885,9 @@ impl<'a> FnGen<'a> {
                 let c = name[2..].split('#').next().unwrap_or_default();
                 let x = self.local[args[0].0 as usize];
                 match c {
+                    "ts_ptr_from_raw" | "ts_ptr_to_raw" => {
+                        self.code.get(x);
+                    }
                     "sqrt" | "floor" | "ceil" | "trunc" | "fabs" | "rint" if args.len() == 1 => {
                         let o = match c {
                             "sqrt" => op::F64_SQRT,

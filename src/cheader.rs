@@ -2,7 +2,7 @@
 //! functions, structs and integer constants, so C libraries can be called
 //! without writing `@_extern(c)` declarations by hand. It understands the
 //! common subset of headers: prototypes with integer, floating-point,
-//! `bool` and pointer types; structs of those (`struct s {...};` and
+//! `bool` and pointer types (pointers to pointers too); structs of those (`struct s {...};` and
 //! `typedef struct {...} s;`); `enum`s and `#define NAME <integer>`.
 //! Anything else becomes a `// skipped:` comment saying why.
 //!
@@ -187,11 +187,13 @@ impl Importer {
                 Some(s) => CType::Named(s.clone()),
                 // A pointer to an incomplete struct: a handle.
                 None if !stars.is_empty() && !self.complete.contains(*name) => {
-                    return if stars.len() == 1 {
-                        Ok(CType::Opaque)
-                    } else {
-                        Err("pointers to pointers are not supported yet".into())
-                    };
+                    let mut t = CType::Opaque;
+                    let mut const_pointee = stars[0];
+                    for &c in &stars[1..] {
+                        t = CType::Pointer(Box::new(t), !const_pointee);
+                        const_pointee = c;
+                    }
+                    return Ok(t);
                 }
                 None => return Err(format!("struct '{name}' is not supported")),
             }
@@ -219,9 +221,6 @@ impl Importer {
                 t = CType::Raw(!const_pointee);
                 const_pointee = c;
                 continue;
-            }
-            if matches!(t, CType::Pointer(..) | CType::Raw(_) | CType::Opaque) {
-                return Err("pointers to pointers are not supported yet".into());
             }
             t = CType::Pointer(Box::new(t), !const_pointee);
             const_pointee = c;
@@ -277,10 +276,6 @@ impl Importer {
             }
             for (stars, n) in names {
                 match self.ctype(&words, &stars) {
-                    Ok(CType::Pointer(..) | CType::Raw(_) | CType::Opaque) => {
-                        self.out.push(format!("// skipped: struct {name}: pointer fields are not supported yet"));
-                        return false;
-                    }
                     Ok(t) => fields.push(format!("    var {n}: {}", Self::swift(&t))),
                     Err(e) => {
                         self.out.push(format!("// skipped: struct {name}: {e}"));

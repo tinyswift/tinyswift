@@ -1,4 +1,4 @@
-// expect-error: 6:9: pointers to 'Named' are not supported yet (only to integers, floating point, Bool and structs of those)
+// expect-error: 6:9: pointers to 'Named' are not supported yet (only to integers, floating point, Bool, pointers and structs of those)
 struct Named {
     var id: Int
     var name: String

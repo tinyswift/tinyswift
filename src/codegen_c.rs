@@ -138,6 +138,32 @@ pub fn generate(checked: &Checked, module: &str) -> String {
     }
     g.out.push('\n');
 
+    // Pointers, before the structs that hold them: pointers to structs by
+    // the struct's tag, pointers to pointers after their pointee's.
+    let mut pointers: Vec<(u32, Type)> = concrete_composites()
+        .into_iter()
+        .filter_map(|(id, c)| match c {
+            Composite::Pointer(t, _) => Some((id.0, t)),
+            _ => None,
+        })
+        .collect();
+    let depth = |mut t: Type| {
+        let mut d = 0;
+        while let Some((p, _)) = t.pointer_info() {
+            d += 1;
+            t = p;
+        }
+        d
+    };
+    pointers.sort_by_key(|(id, t)| (depth(*t), *id));
+    for (id, t) in pointers {
+        let pointee = match t {
+            Type::Struct(s) => format!("struct {}", struct_c_name(s)),
+            _ => c_type(t),
+        };
+        writeln!(g.out, "typedef {pointee} *TP_{id};").unwrap();
+    }
+
     // Type definitions, innermost first, each with a print function.
     for id in &checked.struct_order {
         let info = &checked.structs[id.0 as usize];
@@ -151,8 +177,7 @@ pub fn generate(checked: &Checked, module: &str) -> String {
         g.ensure_type(t);
     }
     for (id, c) in concrete_composites() {
-        if let Composite::Pointer(t, _) = c {
-            writeln!(g.out, "typedef {} *TP_{};", c_type(t), id.0).unwrap();
+        if let Composite::Pointer(..) = c {
             continue;
         }
         g.ensure_type(match c {

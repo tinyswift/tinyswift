@@ -1289,12 +1289,19 @@ struct Checker {
     }
 
     // A struct C has too: stored properties of C scalars and such structs.
+    func isPointer(_ t: Ty) -> Bool {
+        if case .pointer = t {
+            return true
+        }
+        return false
+    }
+
     func isCStruct(_ t: Ty) -> Bool {
         guard case .named(let n) = t, let info = structs[n], !info.isEnum, !info.isClass else {
             return false
         }
         for f in info.fields {
-            guard let ft = f.ty, !f.weak, isNumeric(ft) || same(ft, .bool) || isCStruct(ft) else {
+            guard let ft = f.ty, !f.weak, isNumeric(ft) || same(ft, .bool) || isPointer(ft) || isCStruct(ft) else {
                 return false
             }
         }
@@ -3114,7 +3121,7 @@ struct Checker {
         for t in pointerStructs where !isCStruct(t) {
             throw CheckError(
                 message:
-                "pointers to '\(display(t))' are not supported yet (only to integers, floating point, Bool and structs of those)"
+                "pointers to '\(display(t))' are not supported yet (only to integers, floating point, Bool, pointers and structs of those)"
             )
         }
     }
@@ -3585,10 +3592,10 @@ struct Checker {
             if case .named(let n) = t, !structs[n]!.isEnum, !structs[n]!.isClass {
                 // Checked at the end, once every field type is known.
                 pointerStructs.append(t)
-            } else if !(isNumeric(t) || same(t, .bool)) {
+            } else if !(isNumeric(t) || same(t, .bool) || isPointer(t)) {
                 throw CheckError(
                     message:
-                    "pointers to '\(display(t))' are not supported yet (only to integers, floating point, Bool and structs of those)"
+                    "pointers to '\(display(t))' are not supported yet (only to integers, floating point, Bool, pointers and structs of those)"
                 )
             }
             return .pointer(t, name == "UnsafeMutablePointer")

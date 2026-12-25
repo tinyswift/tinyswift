@@ -645,8 +645,13 @@ Status: ✅ done · 🚧 in progress · ⏳ planned
   where C takes `void *`, and `UnsafeMutableRawPointer(bitPattern:)`
   makes one from an address (nil for 0). The native backends translate
   between C's addresses and linear memory with C identity functions.
-* C interop, step 3d: pointer fields, pointers to pointers, nullable
-  typed pointers.
+* ✅ C interop, step 3d: pointers stored in memory (fields of C structs,
+  pointers to pointers such as `char **`) and nullable typed pointers
+  (`UnsafeMutablePointer<T>?`) in C functions. The native backends keep
+  C's addresses in C memory and translate them on load and store; null
+  stays null. `import-c` imports pointer fields and pointers to pointers.
+  Next: optional pointer fields (a null `next`), arrays in structs,
+  function pointers.
 * ✅ Modules of several files, and packages: `tinyswift new`, a
   `tinyswift.toml` manifest, sources under `Sources/`, and `run`/`build`/
   `check` without file names inside a package (output in `.build/`).

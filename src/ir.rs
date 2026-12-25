@@ -383,7 +383,9 @@ pub struct Function {
 pub fn is_c_math(name: &str) -> bool {
     matches!(
         name,
-        "abs"
+        "ts_ptr_from_raw"
+            | "ts_ptr_to_raw"
+            | "abs"
             | "labs"
             | "llabs"
             | "sqrt"
