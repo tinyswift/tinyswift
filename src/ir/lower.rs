@@ -103,6 +103,8 @@ struct Ctx<'a> {
     statics: HashSet<String>,
     /// Whether the program handles strings (and needs their destructor).
     uses_strings: std::cell::Cell<bool>,
+    /// C shims by name, for C functions with struct parameters or results.
+    c_shims: std::cell::RefCell<std::collections::BTreeMap<String, String>>,
 }
 
 impl<'a> Ctx<'a> {
@@ -111,11 +113,118 @@ impl<'a> Ctx<'a> {
     fn call_name(&self, sym: &str) -> String {
         let sig = &self.checked.funcs[sym];
         let Some(c) = &sig.extern_c else { return sym.to_string() };
+        if sig.params.iter().chain(std::iter::once(&sig.ret)).any(|t| matches!(t, Type::Struct(_))) {
+            return self.c_shim(c, &sig.params, sig.ret);
+        }
         // `c:name#mask` marks pointer parameters and results ('p'), which
         // native code translates to and from real addresses.
         let ptr = |t: &Type| if t.pointer_info().is_some() { 'p' } else { '.' };
         let mask: String = sig.params.iter().chain(std::iter::once(&sig.ret)).map(ptr).collect();
         if mask.contains('p') { format!("c:{c}#{mask}") } else { format!("c:{c}") }
+    }
+
+    /// The C type of a C function's parameter or result.
+    fn c_decl_type(&self, t: Type) -> String {
+        match t {
+            Type::Struct(id) => format!("struct ts_c{}", id.0),
+            Type::Void => "void".into(),
+            Type::Bool => "bool".into(),
+            Type::Float => "float".into(),
+            Type::Double => "double".into(),
+            _ if t.pointer_info().is_some() => "void *".into(),
+            _ => match t.int_info() {
+                Some((bits, true)) => format!("int{bits}_t"),
+                Some((bits, false)) => format!("uint{bits}_t"),
+                None => "int64_t".into(),
+            },
+        }
+    }
+
+    /// The C definition of struct `id` (with the structs it holds first),
+    /// unless in `done`.
+    fn c_struct_decl(&self, id: u32, done: &mut HashSet<u32>) -> String {
+        if !done.insert(id) {
+            return String::new();
+        }
+        let mut out = String::new();
+        let mut fields = String::new();
+        for (i, f) in self.info(StructId(id)).fields.iter().enumerate() {
+            if let Type::Struct(inner) = f.ty {
+                out.push_str(&self.c_struct_decl(inner.0, done));
+            }
+            fields.push_str(&format!(" {} f{i};", self.c_decl_type(f.ty)));
+        }
+        out.push_str(&format!("struct ts_c{id} {{{fields} }};\n"));
+        out
+    }
+
+    /// The C expression that builds a value of type `t` from the shim's
+    /// parameters, from `next` on.
+    fn c_build(&self, t: Type, next: &mut usize) -> String {
+        match t {
+            Type::Struct(id) => {
+                let parts: Vec<String> = self.info(id).fields.iter().map(|f| self.c_build(f.ty, next)).collect();
+                format!("(struct ts_c{}){{{}}}", id.0, parts.join(", "))
+            }
+            _ => {
+                *next += 1;
+                format!("a{}", *next - 1)
+            }
+        }
+    }
+
+    /// The shim through which C function `c` with struct parameters or
+    /// result is called: it takes every scalar leaf, and the address to
+    /// store a struct result at, so that native code needs no struct ABI.
+    fn c_shim(&self, c: &str, params: &[Type], ret: Type) -> String {
+        let name = format!("ts_shim_{c}");
+        let mut leaves = Vec::new();
+        for p in params {
+            leaves.extend(self.leaves(*p).expect("C type"));
+        }
+        let struct_ret = matches!(ret, Type::Struct(_));
+        let ptr = |t: &Type| if t.pointer_info().is_some() { 'p' } else { '.' };
+        let mut mask: String = leaves.iter().map(ptr).collect();
+        // The out address, then the result.
+        if struct_ret {
+            mask.push_str("p.");
+        } else {
+            mask.push(ptr(&ret));
+        }
+        let mut shims = self.c_shims.borrow_mut();
+        if !shims.contains_key(&name) {
+            let mut src = String::new();
+            for t in params.iter().chain(std::iter::once(&ret)) {
+                if let Type::Struct(id) = t {
+                    src.push_str(&format!("// struct {}\n", id.0));
+                }
+            }
+            let decl_params: Vec<String> = params.iter().map(|t| self.c_decl_type(*t)).collect();
+            let decl_params = if decl_params.is_empty() { "void".to_string() } else { decl_params.join(", ") };
+            src.push_str(&format!("{} {c}({decl_params});\n", self.c_decl_type(ret)));
+            let mut shim_params: Vec<String> =
+                leaves.iter().enumerate().map(|(i, t)| format!("{} a{i}", self.c_decl_type(*t))).collect();
+            if struct_ret {
+                shim_params.push("void *out".into());
+            }
+            let shim_params = if shim_params.is_empty() { "void".to_string() } else { shim_params.join(", ") };
+            let mut next = 0;
+            let args: Vec<String> = params.iter().map(|t| self.c_build(*t, &mut next)).collect();
+            let call = format!("{c}({})", args.join(", "));
+            let (shim_ret, body) = if struct_ret {
+                (
+                    "void".to_string(),
+                    format!("{} r = {call}; __builtin_memcpy(out, &r, sizeof r);", self.c_decl_type(ret)),
+                )
+            } else if ret == Type::Void {
+                ("void".to_string(), format!("{call};"))
+            } else {
+                (self.c_decl_type(ret), format!("return {call};"))
+            };
+            src.push_str(&format!("{shim_ret} {name}({shim_params}) {{ {body} }}\n\n"));
+            shims.insert(name.clone(), src);
+        }
+        format!("c:{name}#{mask}")
     }
 
     fn info(&self, id: StructId) -> &'a crate::sema::StructInfo {
@@ -288,6 +397,7 @@ pub fn lower(checked: &Checked, module: &str) -> Result<Module> {
         arrays: Default::default(),
         statics: HashSet::new(),
         uses_strings: Default::default(),
+        c_shims: Default::default(),
         sorted: Default::default(),
         printed: Default::default(),
         sorted_by: Default::default(),
@@ -398,6 +508,18 @@ pub fn lower(checked: &Checked, module: &str) -> Result<Module> {
     }
     // Last: lowering registers the object kinds these functions cover.
     m.funcs.extend(arc_functions(&cx));
+    let shims = cx.c_shims.borrow();
+    if !shims.is_empty() {
+        m.c_source = "#include <stdint.h>\n#include <stdbool.h>\n\n".to_string();
+        let mut done = HashSet::new();
+        for t in shims.values().flat_map(|s| s.lines().filter_map(|l| l.strip_prefix("// struct "))) {
+            m.c_source.push_str(&cx.c_struct_decl(t.parse().unwrap_or(0), &mut done));
+        }
+        for s in shims.values() {
+            m.c_source.push_str(s);
+        }
+    }
+    drop(shims);
     Ok(m)
 }
 
@@ -3288,8 +3410,26 @@ impl<'a> FnBuilder<'a> {
     }
 
     /// Calls the function named `name` with the signature of `sym`.
-    fn call_user_as(&mut self, sym: &str, name: &str, call: CallArgs, span: Span) -> Result<Vec<Value>> {
+    fn call_user_as(&mut self, sym: &str, name: &str, mut call: CallArgs, span: Span) -> Result<Vec<Value>> {
         let sig = &self.cx.checked.funcs[sym];
+        if sig.extern_c.is_some() && matches!(sig.ret, Type::Struct(_)) {
+            // Through the shim, which stores the struct in a scratch block.
+            let (size, _, offsets) = self.cx.c_layout(sig.ret);
+            let total = self.int(size.next_multiple_of(8) as i128);
+            let area = self.emit_call(ALLOC, vec![total], &[Type::Int])[0];
+            call.vals.push(area);
+            self.emit_call(name, call.vals, &[]);
+            let tys = self.cx.leaves(sig.ret).expect("C struct");
+            let place = Place {
+                root: Root::Mem { addr: area, header: 0, keep: None, offsets: Some(std::rc::Rc::new(offsets)) },
+                offset: 0,
+                tys,
+            };
+            let res = self.read_place(&place);
+            self.emit_call("rt:_tsFree", vec![area, total], &[]);
+            self.release(&call.temps);
+            return Ok(res);
+        }
         let (_, rets) = self.cx.shape(sig, span)?;
         let res = self.emit_call(name, call.vals, &rets);
         let n = self.cx.count(sig.ret);

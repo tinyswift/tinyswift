@@ -657,7 +657,8 @@ fn llvm(opts: &Opts, file: &SourceFile, m: &tinyswift::ir::Module) -> ExitCode {
     let (exe, _tmp) = exe_path(opts);
     let ll_path = exe.with_extension("ll");
     let rt_path = exe.with_extension("rt.c");
-    let written = std::fs::write(&ll_path, ll).and_then(|_| std::fs::write(&rt_path, tinyswift::llvm::RUNTIME_C));
+    let written = std::fs::write(&ll_path, ll)
+        .and_then(|_| std::fs::write(&rt_path, format!("{}\n{}", tinyswift::llvm::RUNTIME_C, m.c_source)));
     if let Err(e) = written {
         eprintln!("error: cannot write '{}': {e}", ll_path.display());
         return ExitCode::FAILURE;
@@ -721,7 +722,7 @@ fn native(opts: &Opts, file: &SourceFile, m: &tinyswift::ir::Module) -> ExitCode
         return ExitCode::SUCCESS;
     }
     let (exe, _tmp) = exe_path(opts);
-    if let Err(e) = link(&obj, &exe, opts) {
+    if let Err(e) = link(&obj, &m.c_source, &exe, opts) {
         eprintln!("{e}");
         return ExitCode::FAILURE;
     }
@@ -736,10 +737,17 @@ fn native(_: &Opts, _: &SourceFile, _: &tinyswift::ir::Module) -> ExitCode {
 
 /// Links an object file into an executable with the C compiler driver.
 #[cfg(feature = "cranelift")]
-fn link(obj: &[u8], exe: &Path, opts: &Opts) -> Result<(), String> {
+fn link(obj: &[u8], c_source: &str, exe: &Path, opts: &Opts) -> Result<(), String> {
     let o_path = exe.with_extension("o");
     std::fs::write(&o_path, obj).map_err(|e| format!("error: cannot write '{}': {e}", o_path.display()))?;
     let (compiler, mut cmd) = c_compiler(opts);
+    // The shims for C functions with struct parameters or results.
+    let shim_path = exe.with_extension("shim.c");
+    if !c_source.is_empty() {
+        std::fs::write(&shim_path, c_source)
+            .map_err(|e| format!("error: cannot write '{}': {e}", shim_path.display()))?;
+        cmd.args([opts.opt.as_str(), "-w"]).arg(&shim_path);
+    }
     let out = cmd
         .arg("-o")
         .arg(exe)
@@ -749,6 +757,7 @@ fn link(obj: &[u8], exe: &Path, opts: &Opts) -> Result<(), String> {
         .output()
         .map_err(|e| format!("error: cannot run the linker '{compiler}': {e} (set CC to choose one)"))?;
     let _ = std::fs::remove_file(&o_path);
+    let _ = std::fs::remove_file(&shim_path);
     if !out.status.success() {
         return Err(format!("error: linking failed\n{}", String::from_utf8_lossy(&out.stderr)));
     }

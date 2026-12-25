@@ -2062,7 +2062,7 @@ impl Checker {
             if !f.generics.is_empty() || throws.is_some() {
                 return Err(Diagnostic::error(f.name_span, "an '@_extern(c)' function cannot be generic or throw"));
             }
-            let c_type = |t: Type| is_c_scalar(t) || t.pointer_info().is_some();
+            let c_type = |t: Type| is_c_scalar(t) || t.pointer_info().is_some() || self.is_c_struct(t);
             for (i, p) in f.params.iter().enumerate() {
                 let (t, io) = (params[i], inouts[i]);
                 if io || !c_type(t) {
@@ -2070,7 +2070,9 @@ impl Checker {
                         p.ty.span,
                         format!("'@_extern(c)' function parameter of type '{t}' cannot be represented in C"),
                     )
-                    .with_note("C functions take integers, floating-point numbers, Bool and pointers"));
+                    .with_note(
+                        "C functions take integers, floating-point numbers, Bool, pointers and structs of those",
+                    ));
                 }
             }
             if !c_type(ret) && ret != Type::Void {
