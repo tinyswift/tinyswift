@@ -702,8 +702,14 @@ Status: ✅ done · 🚧 in progress · ⏳ planned
     `examples/http_server.swift` is an HTTP server on POSIX sockets,
     declared with `@_extern(c)` (with `nil` for C's null pointers),
     and it runs on the C, Cranelift and LLVM backends on Linux and macOS
-    (CI drives it with a real client). Next: a socket and HTTP library in
-    Swift on top of it, and WASI sockets.
+    (CI drives it with a real client).
+  * ✅ Networking, step 2: the `Net` package (`packages/Net`), TCP sockets
+    and HTTP/1.1 in Swift: `TCPListener`, `TCPConnection`, `HTTPRequest`,
+    `HTTPResponse`, `serveHTTP` and the client `fetch`/`httpGet`.
+    `examples/web` is a service built on it; CI runs the package's tests
+    and drives the service with its own client on the C and Cranelift
+    backends. Next: DNS, concurrent connections (once tasks suspend), TLS
+    through a C library, WASI sockets.
   * ✅ Standard input and arguments: `readLine()`, `CommandLine.arguments`
     on every backend (tinyIR intrinsics `read`, `args.sizes`, `args.get`;
     WASI `fd_read`/`args_get`, adapted to `wasi:cli/stdin` and
