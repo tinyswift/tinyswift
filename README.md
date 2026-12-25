@@ -409,6 +409,18 @@ print(buf[15])
 buf.deallocate()
 ```
 
+`tinyswift import-c` writes these declarations for you from a C header:
+its functions, structs, enums and integer `#define`s, with C types mapped
+the way Swift imports them. What it can't represent yet (variadic
+functions, `void *`, arrays and pointer fields) is listed as
+`// skipped:` comments.
+
+```sh
+tinyswift import-c vec.h -o vec.swift
+tinyswift import-c /usr/include/math.h -o cmath.swift
+tinyswift run main.swift vec.swift vec.c
+```
+
 ## Concurrency
 
 `async` functions, `await`, `Task`, `async let` and actors are type-checked

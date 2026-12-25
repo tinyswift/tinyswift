@@ -8,6 +8,9 @@ tinyswift — a small, fast compiler for a subset of Swift
 
 USAGE:
     tinyswift new <name>                       Create a package in directory <name>
+    tinyswift import-c <header.h> [-o <out>]   Swift declarations (@_extern(c)
+                                               functions, structs, constants)
+                                               for a C header
     tinyswift run <file.swift> [-- args...]    Compile and run
     tinyswift build <file.swift> [-o <out>]    Compile to a native executable
     tinyswift test [files...]                  Run the @Test functions (of the
@@ -82,6 +85,8 @@ struct Opts {
     /// The package's dependencies, which `import` may name (their sources
     /// come first in `inputs`).
     modules: Vec<String>,
+    /// The dependencies' source files and their modules.
+    dep_files: Vec<(String, String)>,
     /// The Swift module name.
     module: String,
     /// The default output path, before any extension.
@@ -169,14 +174,14 @@ fn parse_args() -> Result<Opts, String> {
             _ => inputs.push(PathBuf::from(a)),
         }
     }
-    let (inputs, module, out_stem, modules) = match inputs.as_slice() {
+    let (inputs, module, out_stem, modules, dep_files) = match inputs.as_slice() {
         [] => package_inputs(Path::new("."), test)?,
         [d] if d.is_dir() => package_inputs(d, test)?,
         // `emit-wasm` and `emit-obj` write next to the file; `build` writes
         // the executable to the current directory.
-        [f] => (inputs.clone(), tinyswift::module_name(f), f.with_extension(""), Vec::new()),
+        [f] => (inputs.clone(), tinyswift::module_name(f), f.with_extension(""), Vec::new(), Vec::new()),
         // Like swiftc, a module of several files is named `main`.
-        _ => (inputs.clone(), "main".to_string(), PathBuf::from("main"), Vec::new()),
+        _ => (inputs.clone(), "main".to_string(), PathBuf::from("main"), Vec::new(), Vec::new()),
     };
     if library && (cmd != "build" || backend != "c") {
         return Err("error: '--emit-library' works with 'build' and the C backend".into());
@@ -189,6 +194,7 @@ fn parse_args() -> Result<Opts, String> {
         test,
         inputs,
         modules,
+        dep_files,
         module,
         out_stem,
         output,
@@ -208,7 +214,9 @@ fn parse_args() -> Result<Opts, String> {
 
 /// The sources (the dependencies' first), module name, output path and
 /// dependency modules of the package in `dir`.
-fn package_inputs(dir: &Path, with_tests: bool) -> Result<(Vec<PathBuf>, String, PathBuf, Vec<String>), String> {
+type PackageInputs = (Vec<PathBuf>, String, PathBuf, Vec<String>, Vec<(String, String)>);
+
+fn package_inputs(dir: &Path, with_tests: bool) -> Result<PackageInputs, String> {
     if !dir.join(tinyswift::package::MANIFEST).exists() {
         return Err(format!(
             "error: no input files, and no {} in '{}'\n\n{USAGE}",
@@ -226,7 +234,11 @@ fn package_inputs(dir: &Path, with_tests: bool) -> Result<(Vec<PathBuf>, String,
     let sources =
         deps.iter().flat_map(|d| d.package.sources.iter()).chain(&pkg.sources).chain(tests).map(tidy).collect();
     let modules = deps.iter().map(|d| d.module()).collect();
-    Ok((sources, module, build.join(&pkg.manifest.name), modules))
+    let dep_files = deps
+        .iter()
+        .flat_map(|d| d.package.sources.iter().map(move |s| (tidy(s).display().to_string(), d.module())))
+        .collect();
+    Ok((sources, module, build.join(&pkg.manifest.name), modules, dep_files))
 }
 
 /// `tinyswift update`: resolves the dependencies again, ignoring the lock
@@ -316,6 +328,69 @@ fn fmt(args: &[String]) -> ExitCode {
     code
 }
 
+/// `tinyswift import-c header.h [-o out.swift]`.
+fn import_c(args: &[String]) -> ExitCode {
+    let usage = || {
+        eprintln!("usage: tinyswift import-c <header.h> [-o <out.swift>] [-I<dir>] [-D<name>[=<value>]] [--no-cpp]");
+        ExitCode::from(2)
+    };
+    let (mut header, mut out, mut cpp_flags, mut no_cpp) = (None, None, Vec::new(), false);
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        match a.as_str() {
+            "-o" => match it.next() {
+                Some(p) => out = Some(p),
+                None => return usage(),
+            },
+            "--no-cpp" => no_cpp = true,
+            f if f.starts_with("-I") || f.starts_with("-D") => cpp_flags.push(f.to_string()),
+            f if f.starts_with('-') => return usage(),
+            h if header.is_none() => header = Some(h.to_string()),
+            _ => return usage(),
+        }
+    }
+    let Some(header) = header else { return usage() };
+    let src = match std::fs::read_to_string(&header) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("error: cannot read '{header}': {e}");
+            return ExitCode::from(2);
+        }
+    };
+    let name = Path::new(&header).file_name().map_or(header.clone(), |n| n.to_string_lossy().into_owned());
+    // Preprocess when a C compiler is available; read the header as
+    // written otherwise.
+    let compiler = std::env::var("CC").unwrap_or_else(|_| "cc".into());
+    let cpp = if no_cpp {
+        None
+    } else {
+        Command::new(&compiler)
+            .args(["-E", "-dD", "-x", "c"])
+            .args(&cpp_flags)
+            .arg(&header)
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+    };
+    let swift = match cpp {
+        Some(cpp) => tinyswift::cheader::import_preprocessed(&cpp, &header, &name),
+        None => tinyswift::cheader::import(&src, &name),
+    };
+    let swift = tinyswift::cheader::without_clashes(swift);
+    let swift = tinyswift::fmt::format(&swift).unwrap_or(swift);
+    match out {
+        Some(p) => {
+            if let Err(e) = std::fs::write(p, swift) {
+                eprintln!("error: cannot write '{p}': {e}");
+                return ExitCode::FAILURE;
+            }
+        }
+        None => print!("{swift}"),
+    }
+    ExitCode::SUCCESS
+}
+
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.first().is_some_and(|a| a == "fmt") {
@@ -323,6 +398,9 @@ fn main() -> ExitCode {
     }
     if args.len() == 1 && args[0] == "update" {
         return update();
+    }
+    if args.first().is_some_and(|a| a == "import-c") {
+        return import_c(&args[1..]);
     }
     if args.len() == 1 && args[0] == "mcp" {
         return match tinyswift::mcp::serve(std::io::stdin().lock(), std::io::stdout().lock()) {
@@ -389,6 +467,7 @@ fn main() -> ExitCode {
     };
 
     let checked = match tinyswift::check_module(&file)
+        .and_then(|c| tinyswift::access::check(&file, &opts.dep_files).map(|_| c))
         .and_then(|c| if opts.no_alloc { tinyswift::noalloc::check(&c).map(|_| c) } else { Ok(c) })
         .and_then(|c| if opts.strict_memory_safety { tinyswift::unsafety::check(&c).map(|_| c) } else { Ok(c) })
     {

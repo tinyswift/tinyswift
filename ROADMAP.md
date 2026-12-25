@@ -614,7 +614,17 @@ Status: ✅ done · 🚧 in progress · ⏳ planned
   top-level code to `lib<name>.a` and writes `<name>.h`, declaring its
   `@_cdecl("c_name")` functions (scalars, pointers and structs of C
   scalars) for C and C++ programs to call.
-* C interop, step 3c: pointer fields, raw pointers, a header importer.
+* ✅ C header importer: `tinyswift import-c header.h` writes Swift
+  declarations for a header's prototypes (`@_extern(c)`), structs (tagged
+  and typedef'd), enums and integer `#define`s, mapping C types the way
+  Swift imports them (`int` → `Int32`, `size_t` → `Int`, `const T *` →
+  `UnsafePointer<T>`). It notes what it skips, such as variadics,
+  `void *`, arrays and bit fields. With a C compiler present the header
+  is preprocessed first (`cc -E -dD`, `-I`/`-D` passed through), so
+  system headers such as glibc's `math.h` work: only the header's own
+  declarations are imported, plus the structs from included headers that
+  it uses. Names that clash with tinyswift's library are skipped.
+* C interop, step 3c: pointer fields and raw pointers (`void *`).
 * ✅ Modules of several files, and packages: `tinyswift new`, a
   `tinyswift.toml` manifest, sources under `Sources/`, and `run`/`build`/
   `check` without file names inside a package (output in `.build/`).
@@ -628,8 +638,14 @@ Status: ✅ done · 🚧 in progress · ⏳ planned
 * ✅ Dependencies: path and git (rev/tag/branch) library packages,
   transitive, with cycle and conflict checks, pinned in `tinyswift.lock`;
   `tinyswift update`. Access control modifiers are accepted.
-* Package manager, next: separate modules per dependency (namespaces and
-  enforced `public`), version requirements and a registry, SBOM output.
+* ✅ Access control across packages: a dependency's top-level declarations
+  without `public` (or `open`) can't be used from the modules that import
+  it ("'x' is inaccessible due to 'internal' protection level", naming the
+  module).
+* Package manager, next: a namespace per dependency (dependencies still
+  share one namespace with the root module, so two top-level declarations
+  of one name clash), member-level access control, version requirements,
+  a registry and SBOM output.
 * ✅ Language server, step 1 (`tinyswift lsp`): diagnostics for the whole
   package as you type, formatting, document symbols, go-to-definition and
   hover by name.
