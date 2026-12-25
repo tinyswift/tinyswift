@@ -610,6 +610,43 @@ fn concrete_composites() -> Vec<(TyId, Composite)> {
         .collect()
 }
 
+/// Whether an optional is one nullable pointer (a class reference or a
+/// pointer): its C struct holds only `val`, which is NULL for `nil`.
+/// Other optionals hold a `has` flag too.
+fn nullable(t: Type) -> bool {
+    matches!(t.optional_inner(), Some(Type::Class(_) | Type::Pointer(_)))
+}
+
+/// Whether the optional (of type `t`) `x` has a value.
+fn opt_has(t: Type, x: &str) -> String {
+    if nullable(t) { format!("({x}.val != NULL)") } else { format!("{x}.has") }
+}
+
+/// An optional of type `t` holding `v`.
+fn opt_some(t: Type, v: &str) -> String {
+    if nullable(t) {
+        format!("(({}){{ .val = {v} }})", c_type(t))
+    } else {
+        format!("(({}){{ .has = true, .val = {v} }})", c_type(t))
+    }
+}
+
+/// An optional of type `t` from a flag and a value (NULL when the flag
+/// is false, for nullable ones).
+fn opt_make(t: Type, has: &str, v: &str) -> String {
+    if nullable(t) {
+        format!("(({}){{ .val = {v} }})", c_type(t))
+    } else {
+        format!("(({}){{ .has = {has}, .val = {v} }})", c_type(t))
+    }
+}
+
+/// The statement that marks the optional `r` as holding a value, before
+/// its `val` is set.
+fn opt_set_has(t: Type, r: &str) -> String {
+    if nullable(t) { String::new() } else { format!("{r}.has = true;") }
+}
+
 fn c_type(t: Type) -> String {
     match t {
         Type::Int | Type::Int64 => "int64_t".into(),
@@ -1397,7 +1434,7 @@ impl<'a> Gen<'a> {
                 Cond::Let { mutable, name, value, ty, .. } => {
                     let v = self.expr(value);
                     let t = self.hoist(value.ty, v);
-                    self.line(&format!("if (!{t}.has) {{ {undo}{fail} }}"));
+                    self.line(&format!("if (!{}) {{ {undo}{fail} }}", opt_has(value.ty, &t)));
                     self.bind(*ty, name, *mutable, &format!("{t}.val"));
                     if !self.top_level && self.managed(*ty) {
                         bound.push((var(name), *ty));
@@ -1456,7 +1493,8 @@ impl<'a> Gen<'a> {
                     let b = self.place(base);
                     let td = dict_desc(base.ty);
                     self.line(&format!(
-                        "if ({v}.has) ts_dict_set(&{b}, &{td}, &{k}, &{v}.val); else ts_dict_remove(&{b}, &{td}, &{k}, NULL);"
+                        "if ({}) ts_dict_set(&{b}, &{td}, &{k}, &{v}.val); else ts_dict_remove(&{b}, &{td}, &{k}, NULL);",
+                        opt_has(target.ty, &v)
                     ));
                     return;
                 }
@@ -1912,13 +1950,14 @@ impl<'a> Gen<'a> {
             ExprKind::Nil => format!("(({}){{ 0 }})", c_type(e.ty)),
             ExprKind::InjectOptional(x) => {
                 let v = self.expr(x);
-                format!("(({}){{ .has = true, .val = {v} }})", c_type(e.ty))
+                opt_some(e.ty, &v)
             }
             ExprKind::ForceUnwrap(x) => {
                 let v = self.expr(x);
                 let t = self.hoist(x.ty, v);
                 self.line(&format!(
-                    "if (!{t}.has) ts_fatal(\"Unexpectedly found nil while unwrapping an Optional value\");"
+                    "if (!{}) ts_fatal(\"Unexpectedly found nil while unwrapping an Optional value\");",
+                    opt_has(x.ty, &t)
                 ));
                 format!("{t}.val")
             }
@@ -1926,7 +1965,7 @@ impl<'a> Gen<'a> {
                 let v = self.expr(x);
                 let t = self.hoist(x.ty, v);
                 let label = self.opt_labels.last().expect("optional chain label").clone();
-                self.line(&format!("if (!{t}.has) goto {label};"));
+                self.line(&format!("if (!{}) goto {label};", opt_has(x.ty, &t)));
                 format!("{t}.val")
             }
             ExprKind::OptionalEval(inner) => {
@@ -1945,7 +1984,7 @@ impl<'a> Gen<'a> {
                 } else if inner.ty == e.ty {
                     self.line(&format!("{res} = {v};"));
                 } else {
-                    self.line(&format!("{res} = ({}){{ .has = true, .val = {v} }};", c_type(e.ty)));
+                    self.line(&format!("{res} = {};", opt_some(e.ty, &v)));
                 }
                 self.indent -= 1;
                 self.line("}");
@@ -1958,7 +1997,7 @@ impl<'a> Gen<'a> {
                 let res = self.fresh();
                 self.line(&format!("{} {res};", c_type(e.ty)));
                 let take = if e.ty == l.ty { t.clone() } else { format!("{t}.val") };
-                self.line(&format!("if ({t}.has) {{ {res} = {take}; }} else {{"));
+                self.line(&format!("if ({}) {{ {res} = {take}; }} else {{", opt_has(l.ty, &t)));
                 self.indent += 1;
                 let rv = self.expr(r);
                 self.line(&format!("{res} = {rv};"));
@@ -2027,7 +2066,7 @@ impl<'a> Gen<'a> {
                         self.need_unicode = true;
                         let c = self.fresh();
                         self.line(&format!("ts_str {c} = ts_autorelease(ts_str_{name}({b}));"));
-                        format!("(({}){{ .has = {c} != NULL, .val = {c} }})", c_type(e.ty))
+                        opt_make(e.ty, &format!("{c} != NULL"), &c)
                     }
                     _ => format!("({b}->len == 0)"),
                 }
@@ -2098,7 +2137,8 @@ impl<'a> Gen<'a> {
                         let (ot, ct) = (c_type(e.ty), c_type(base.ty.array_elem().unwrap()));
                         let idx = if name == "first" { "0".to_string() } else { format!("ts_arr_count({b}) - 1") };
                         format!(
-                            "(ts_arr_count({b}) ? ({ot}){{ .has = true, .val = *({ct} *)ts_arr_at({b}, {idx}) }} : ({ot}){{ 0 }})"
+                            "(ts_arr_count({b}) ? {} : ({ot}){{ 0 }})",
+                            opt_some(e.ty, &format!("*({ct} *)ts_arr_at({b}, {idx})"))
                         )
                     }
                 }
@@ -2111,7 +2151,7 @@ impl<'a> Gen<'a> {
                     let inner = f.ty.optional_inner().unwrap();
                     let t = self.fresh();
                     self.line(&format!("{} {t} = ts_weak_get({b}->{});", c_type(inner), field(name)));
-                    return format!("(({}){{ .has = {t} != NULL, .val = {t} }})", c_type(e.ty));
+                    return opt_make(e.ty, &format!("{t} != NULL"), &t);
                 }
                 format!("{b}->{}", field(name))
             }
@@ -2149,7 +2189,7 @@ impl<'a> Gen<'a> {
                 let q = self.fresh();
                 self.line(&format!("const void *{q} = ts_dict_get({b}, &{k});"));
                 let ot = c_type(e.ty);
-                format!("({q} ? ({ot}){{ .has = true, .val = *(const {} *){q} }} : ({ot}){{ 0 }})", c_type(vt))
+                format!("({q} ? {} : ({ot}){{ 0 }})", opt_some(e.ty, &format!("*(const {} *){q}", c_type(vt))))
             }
             ExprKind::DictDefault(base, index, dflt) => {
                 let kt = index.ty;
@@ -2227,7 +2267,7 @@ impl<'a> Gen<'a> {
                     let x = if is_nil_lit(l) { r } else { l };
                     let v = self.expr(x);
                     let not = if *op == BinOp::Eq { "!" } else { "" };
-                    return format!("({not}({v}).has)");
+                    return format!("({not}{})", opt_has(x.ty, &format!("({v})")));
                 }
                 let lv = self.expr(l);
                 if matches!(op, BinOp::Identical | BinOp::NotIdentical) && l.ty.optional_inner().is_some() {
@@ -2236,7 +2276,8 @@ impl<'a> Gen<'a> {
                     let rv = self.expr(r);
                     let rt = self.hoist(r.ty, rv);
                     let eq = if *op == BinOp::Identical { "==" } else { "!=" };
-                    return format!("(({lt}.has ? (void *){lt}.val : NULL) {eq} ({rt}.has ? (void *){rt}.val : NULL))");
+                    let (lh, rh) = (opt_has(l.ty, &lt), opt_has(r.ty, &rt));
+                    return format!("(({lh} ? (void *){lt}.val : NULL) {eq} ({rh} ? (void *){rt}.val : NULL))");
                 }
                 let lv = if contains_call(r) { self.hoist(l.ty, lv) } else { lv };
                 let rv = self.expr(r);
@@ -2271,7 +2312,7 @@ impl<'a> Gen<'a> {
                     None => format!("(({}){v})", c_type(e.ty)),
                     Some(t) => {
                         let o = self.hoist(inner.ty, v);
-                        format!("(({}){{ .has = {o}.has, .val = ({}){o}.val }})", c_type(e.ty), c_type(t))
+                        opt_make(e.ty, &opt_has(inner.ty, &o), &format!("({}){o}.val", c_type(t)))
                     }
                 }
             }
@@ -2292,7 +2333,7 @@ impl<'a> Gen<'a> {
                     CastKind::Is => test,
                     CastKind::AsOptional => {
                         let o = c_type(e.ty);
-                        format!("({test} ? ({o}){{ .has = true, .val = {val} }} : ({o}){{ 0 }})")
+                        format!("({test} ? {} : ({o}){{ 0 }})", opt_some(e.ty, &val))
                     }
                     _ => {
                         let msg = c_string(&format!("Could not cast value of type '{}' to '{}'", value.ty, target));
@@ -2306,15 +2347,17 @@ impl<'a> Gen<'a> {
                 let v = self.expr(value);
                 let v = self.hoist(value.ty, v);
                 let optional = value.ty.optional_inner().is_some();
-                let (has, obj) = if optional { (format!("{v}.has"), format!("{v}.val")) } else { ("true".into(), v) };
+                let (has, obj) =
+                    if optional { (opt_has(value.ty, &v), format!("{v}.val")) } else { ("true".into(), v) };
                 let tc = c_type(*target);
                 match kind {
                     CastKind::Is => format!("({has} && ts_is_a({obj}, {}))", to.0),
                     CastKind::AsOptional => {
                         let o = c_type(e.ty);
                         format!(
-                            "(({has} && ts_is_a({obj}, {})) ? ({o}){{ .has = true, .val = ({tc}){obj} }} : ({o}){{ 0 }})",
-                            to.0
+                            "(({has} && ts_is_a({obj}, {})) ? {} : ({o}){{ 0 }})",
+                            to.0,
+                            opt_some(e.ty, &format!("({tc}){obj}"))
                         )
                     }
                     _ => {
@@ -2376,7 +2419,7 @@ impl<'a> Gen<'a> {
                 }
                 Type::Optional(_) => {
                     let s = component(self, op, t.optional_inner().unwrap(), "v.val".into()).unwrap();
-                    writeln!(body, "    if (v.has) {s}").unwrap();
+                    writeln!(body, "    if ({}) {s}", opt_has(t, "v")).unwrap();
                 }
                 Type::Enum(id) => {
                     body.push_str("    switch (v.tag) {\n");
@@ -2585,7 +2628,7 @@ impl<'a> Gen<'a> {
                 Some(cast) => {
                     let v = self.expr(cast);
                     let t = self.hoist(cast.ty, v);
-                    (format!("{t}.val"), cast.ty.optional_inner().expect("optional cast"), format!("{t}.has"))
+                    (format!("{t}.val"), cast.ty.optional_inner().expect("optional cast"), opt_has(cast.ty, &t))
                 }
                 None => (ev.clone(), Type::existential(vec!["Error".to_string()]), "1".to_string()),
             };
@@ -2980,7 +3023,8 @@ impl<'a> Gen<'a> {
                 "Array.popLast" => {
                     let (r, ot) = (self.fresh(), c_type(e.ty));
                     self.line(&format!(
-                        "{ot} {r} = {{ 0 }}; if (ts_arr_count({p})) {{ ts_arr_remove(&{p}, &{td}, ts_arr_count({p}) - 1, &{r}.val, NULL); {r}.has = true; }}"
+                        "{ot} {r} = {{ 0 }}; if (ts_arr_count({p})) {{ ts_arr_remove(&{p}, &{td}, ts_arr_count({p}) - 1, &{r}.val, NULL); {} }}",
+                        opt_set_has(e.ty, &r)
                     ));
                     return self.owned(e.ty, &r);
                 }
@@ -3034,7 +3078,7 @@ impl<'a> Gen<'a> {
                 let sign = if name == "Array.min" { 1 } else { -1 };
                 self.line(&format!("const int64_t {k} = ts_arr_extreme({r}, ts_cmp_{ta}, {sign});"));
                 let ot = c_type(e.ty);
-                format!("({k} >= 0 ? ({ot}){{ .has = true, .val = *({ct} *)ts_arr_at({r}, {k}) }} : ({ot}){{ 0 }})")
+                format!("({k} >= 0 ? {} : ({ot}){{ 0 }})", opt_some(e.ty, &format!("*({ct} *)ts_arr_at({r}, {k})")))
             }
             "Array.reversed" => self.owned(at, &format!("ts_arr_reversed(&{td}, {r})")),
             "Array.sorted" => self.owned(at, &format!("ts_arr_sorted(&{td}, {r}, ts_cmp_{ta})")),
@@ -3102,7 +3146,7 @@ impl<'a> Gen<'a> {
                 let add = if name == "Array.map" {
                     format!("ts_arr_append(&{res}, &{rd}, &{y});")
                 } else {
-                    format!("if ({y}.has) ts_arr_append(&{res}, &{rd}, &{y}.val);")
+                    format!("if ({}) ts_arr_append(&{res}, &{rd}, &{y}.val);", opt_has(fr, &y))
                 };
                 self.line(&format!("{head} {{ {} {y} = {call}; {add} {rel} }}", c_type(fr)));
                 self.line(&format!("ts_release({a});"));
@@ -3145,9 +3189,7 @@ impl<'a> Gen<'a> {
                         let item = format!("(({ct} *){a}->items)[{k}]");
                         let item = self.retain_e(at.array_elem().unwrap(), &item);
                         let v = self.fresh();
-                        self.line(&format!(
-                            "{o} {v} = {k} >= 0 ? ({o}){{ .has = true, .val = {item} }} : ({o}){{ 0 }};"
-                        ));
+                        self.line(&format!("{o} {v} = {k} >= 0 ? {} : ({o}){{ 0 }};", opt_some(rt, &item)));
                         self.line(&format!("ts_release({a});"));
                         return self.owned(rt, &v);
                     }
@@ -3192,7 +3234,11 @@ impl<'a> Gen<'a> {
                 let k = self.hoist(args[0].value.ty, vals[0].clone());
                 let r = self.fresh();
                 self.line(&format!("{} {r} = {{ 0 }};", c_type(e.ty)));
-                self.line(&format!("{r}.has = ts_dict_remove(&{p}, &{td}, &{k}, &{r}.val);"));
+                if nullable(e.ty) {
+                    self.line(&format!("ts_dict_remove(&{p}, &{td}, &{k}, &{r}.val);"));
+                } else {
+                    self.line(&format!("{r}.has = ts_dict_remove(&{p}, &{td}, &{k}, &{r}.val);"));
+                }
                 self.owned(e.ty, &r)
             }
             _ => {
@@ -3203,7 +3249,7 @@ impl<'a> Gen<'a> {
                 self.line(&format!("{} {r} = {{ 0 }};", c_type(e.ty)));
                 self.line(&format!("const void *{q} = ts_dict_get({p}, &{k});"));
                 let old = self.retain_e(vt, &format!("*(const {} *){q}", c_type(vt)));
-                self.line(&format!("if ({q}) {{ {r}.has = true; {r}.val = {old}; }}"));
+                self.line(&format!("if ({q}) {{ {} {r}.val = {old}; }}", opt_set_has(e.ty, &r)));
                 self.line(&format!("ts_dict_set(&{p}, &{td}, &{k}, &{v});"));
                 self.owned(e.ty, &r)
             }
@@ -3475,7 +3521,7 @@ impl<'a> Gen<'a> {
         match f.ownership {
             Ownership::Weak => {
                 let t = self.hoist(f.ty, v.to_string());
-                self.line(&format!("ts_weak_assign(&{place}, {t}.has ? {t}.val : NULL);"));
+                self.line(&format!("ts_weak_assign(&{place}, {t}.val);"));
             }
             Ownership::Unowned => self.line(&format!("{place} = {v};")),
             Ownership::Strong if fresh => {
@@ -3490,10 +3536,15 @@ impl<'a> Gen<'a> {
         let inner = t.optional_inner().unwrap();
         let name = c_type(t);
         let mut out = String::new();
-        writeln!(out, "typedef struct {name} {{ bool has; {} val; }} {name};\n", c_type(inner)).unwrap();
+        if nullable(t) {
+            // One nullable pointer: NULL is nil.
+            writeln!(out, "typedef struct {name} {{ {} val; }} {name};\n", c_type(inner)).unwrap();
+        } else {
+            writeln!(out, "typedef struct {name} {{ bool has; {} val; }} {name};\n", c_type(inner)).unwrap();
+        }
         writeln!(out, "static void ts_print_{name}({name} v, bool qualified) {{").unwrap();
         out.push_str("    (void)qualified;\n");
-        out.push_str("    if (!v.has) { ts_print_cstr(\"nil\"); return; }\n");
+        writeln!(out, "    if (!{}) {{ ts_print_cstr(\"nil\"); return; }}", opt_has(t, "v")).unwrap();
         out.push_str("    ts_print_cstr(\"Optional(\");\n");
         writeln!(out, "    {};", print_call(inner, true, "v.val")).unwrap();
         out.push_str("    ts_print_cstr(\")\");\n}\n\n");
@@ -3501,7 +3552,9 @@ impl<'a> Gen<'a> {
             let eq = binary_c(BinOp::Eq, inner, inner, "a.val", "b.val");
             writeln!(
                 out,
-                "static inline bool ts_eq_{name}({name} a, {name} b) {{\n    return a.has == b.has && (!a.has || {eq});\n}}\n"
+                "static inline bool ts_eq_{name}({name} a, {name} b) {{\n    return {ah} == {bh} && (!{ah} || {eq});\n}}\n",
+                ah = opt_has(t, "a"),
+                bh = opt_has(t, "b")
             )
             .unwrap();
         }
@@ -3709,9 +3762,10 @@ impl<'a> Gen<'a> {
             PatternKind::EnumCase { resolved: None, .. } => unreachable!(),
             PatternKind::OptionalSome(sub) => {
                 let c = self.pattern_cond(sub, &format!("{acc}.val"), ty.optional_inner().unwrap());
-                if c == "1" { format!("{acc}.has") } else { format!("({acc}.has && {c})") }
+                let has = opt_has(ty, acc);
+                if c == "1" { has } else { format!("({has} && {c})") }
             }
-            PatternKind::OptionalNone => format!("!{acc}.has"),
+            PatternKind::OptionalNone => format!("!{}", opt_has(ty, acc)),
             PatternKind::Tuple(elems) => {
                 let mut conds = Vec::new();
                 for (k, (sp, (_, t))) in elems.iter().zip(ty.tuple_elems().unwrap()).enumerate() {

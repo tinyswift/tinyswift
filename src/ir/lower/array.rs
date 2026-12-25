@@ -690,10 +690,9 @@ impl<'a> FnBuilder<'a> {
                         let (some, none) = (self.new_block(), self.new_block());
                         self.branch(fd, some, none);
                         self.enter(some);
-                        let mut v = vec![self.boolean(true)];
                         let x = self.load_element(p, i, elem);
                         self.retain(&x);
-                        v.extend(x);
+                        let v = self.opt_some(rt, x);
                         self.jump_with(join, v);
                         self.enter(none);
                         let z = self.zeros(&tys);
@@ -878,9 +877,9 @@ impl<'a> FnBuilder<'a> {
                     let one = self.int(1);
                     self.emit(Type::Int, Op::Binary(BinOp::WSub, n, one))
                 };
-                let mut v = vec![self.boolean(true)];
-                v.extend(self.load_element(p, i, elem));
-                self.retain(&v);
+                let x = self.load_element(p, i, elem);
+                self.retain(&x);
+                let v = self.opt_some(e.ty, x);
                 self.jump_with(join, v);
                 self.enter(none);
                 let z = self.zeros(&tys);
@@ -995,7 +994,7 @@ impl<'a> FnBuilder<'a> {
                 self.emit_void(Op::Store(p, last, COUNT));
                 self.write_place(&pl, vec![p]);
                 if name == "Array.popLast" {
-                    v.insert(0, self.boolean(true));
+                    v = self.opt_some(e.ty, v);
                 }
                 self.jump_with(join, v);
                 self.enter(join);
@@ -1227,10 +1226,9 @@ impl<'a> FnBuilder<'a> {
                 self.branch(has, some, none);
                 self.enter(some);
                 let k = self.read_var(&best)[0];
-                let mut v = vec![self.boolean(true)];
                 let x = self.load_element(p, k, elem);
                 self.retain(&x);
-                v.extend(x);
+                let v = self.opt_some(e.ty, x);
                 self.jump_with(join, v);
                 self.enter(none);
                 let z = self.zeros(&tys);

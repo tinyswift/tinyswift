@@ -497,13 +497,7 @@ impl<'a> FnBuilder<'a> {
         self.enter(some);
         let v = self.dict_value(t, d, i);
         self.retain(&v);
-        let v = if dflt.is_some() {
-            v
-        } else {
-            let mut o = vec![self.boolean(true)];
-            o.extend(v);
-            o
-        };
+        let v = if dflt.is_some() { v } else { self.opt_some(e.ty, v) };
         self.jump_with(join, v);
         self.enter(none);
         let z = match dflt {
@@ -576,14 +570,15 @@ impl<'a> FnBuilder<'a> {
         let k = self.expr(key)?;
         let (join, _) = self.join_block(&[]);
         let (set, remove) = (self.new_block(), self.new_block());
-        self.branch(v[0], set, remove);
+        let (has, payload) = self.opt_parts(value.ty, &v);
+        self.branch(has, set, remove);
         self.enter(set);
-        let old = self.dict_set(base, &k, v[1..].to_vec(), key.span)?;
-        self.release(&old[1..]);
+        let old = self.dict_set(base, &k, payload, key.span)?;
+        self.release(&old);
         self.jump(join);
         self.enter(remove);
         let old = self.dict_remove(base, &k, key.span)?;
-        self.release(&old[1..]);
+        self.release(&old);
         self.jump(join);
         self.enter(join);
         self.release(&k);
@@ -602,8 +597,8 @@ impl<'a> FnBuilder<'a> {
         let yes = self.boolean(true);
         let d = self.emit_call(&unique_name(kind), vec![d, yes], &[t])[0];
         let (i, h) = self.dict_find(t, d, k, span)?;
-        let mut otys = vec![Type::Bool];
-        otys.extend(self.cx.leaves_at(vt, span)?);
+        let ot = Type::optional(vt);
+        let otys = self.cx.leaves_at(ot, span)?;
         let (join, ps) = self.join_block(&otys);
         let zero = self.int(0);
         let found = self.emit(Type::Bool, Op::Binary(BinOp::Ge, i, zero));
@@ -615,8 +610,7 @@ impl<'a> FnBuilder<'a> {
         for (j, x) in v.iter().enumerate() {
             self.emit_void(Op::Store(e, *x, ENTRIES + 16 + 8 * (nk + j) as u32));
         }
-        let mut o = vec![self.boolean(true)];
-        o.extend(old);
+        let o = self.opt_some(ot, old);
         self.jump_with(join, o);
         self.enter(add);
         self.retain(k);
@@ -638,8 +632,8 @@ impl<'a> FnBuilder<'a> {
         let kind = self.cx.dict_kind(t);
         let (_, vt) = t.dict_types().unwrap();
         let (nk, _, esize) = self.cx.dict_shape(t);
-        let mut otys = vec![Type::Bool];
-        otys.extend(self.cx.leaves_at(vt, span)?);
+        let ot = Type::optional(vt);
+        let otys = self.cx.leaves_at(ot, span)?;
         let pb = self.place(base)?;
         let d = self.read_place(&pb)[0];
         let (i, h) = self.dict_find(t, d, k, span)?;
@@ -670,8 +664,7 @@ impl<'a> FnBuilder<'a> {
         let c1 = self.emit(Type::Int, Op::Binary(BinOp::WSub, c, one));
         self.emit_void(Op::Store(d2, c1, COUNT));
         let _ = nk;
-        let mut o = vec![self.boolean(true)];
-        o.extend(v);
+        let o = self.opt_some(ot, v);
         self.jump_with(join, o);
         self.enter(join);
         self.end_place(&pb);

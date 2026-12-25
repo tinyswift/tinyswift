@@ -204,6 +204,9 @@ impl<'a> FnBuilder<'a> {
             let z = self.zeros(&tys);
             self.jump_with(join, z);
             self.enter(join);
+            if super::nullable(e.ty) {
+                return Ok(ps);
+            }
             let mut out = vec![ok];
             out.extend(ps);
             return Ok(out);
