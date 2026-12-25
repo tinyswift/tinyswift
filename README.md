@@ -561,6 +561,13 @@ Like Swift, tinyswift traps instead of continuing with a wrong value: integer
 overflow, division by zero, invalid ranges and failed preconditions all stop
 the program with a clear message.
 
+## Benchmarks
+
+[benchmarks/](benchmarks/README.md) has the same programs in tinyswift, Go
+and Rust, with build and run times for each backend (`scripts/bench.sh`).
+Cranelift builds as fast as Go, and the LLVM backend runs calls, arrays and
+dictionaries at Go's speed.
+
 ## Development
 
 ```sh
