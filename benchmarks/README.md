@@ -25,7 +25,7 @@ Each cell gives the run time first, then the build time.
 | fib | 0.66 s (build 0.09 s) | 0.44 s (build 0.17 s) | 0.51 s (build 0.05 s) | 0.46 s (build 0.04 s) | 0.31 s (build 0.11 s) |
 | sieve | 0.18 s (build 0.12 s) | 0.16 s (build 0.23 s) | 0.25 s (build 0.06 s) | 0.13 s (build 0.04 s) | 0.13 s (build 0.13 s) |
 | nbody | 1.14 s (build 0.19 s) | 0.34 s (build 0.31 s) | 0.85 s (build 0.08 s) | 0.68 s (build 0.04 s) | 0.19 s (build 0.17 s) |
-| trees | 0.89 s (build 0.14 s) | 0.70 s (build 0.21 s) | 0.79 s (build 0.06 s) | 0.35 s (build 0.04 s) | 0.47 s (build 0.13 s) |
+| trees | 0.94 s (build 0.20 s) | 0.37 s (build 0.26 s) | 0.46 s (build 0.12 s) | 0.39 s (build 0.05 s) | 0.60 s (build 0.15 s) |
 | words | 0.14 s (build 0.22 s) | 0.13 s (build 0.27 s) | 0.19 s (build 0.06 s) | 0.10 s (build 0.04 s) | 0.13 s (build 0.26 s) |
 
 ### What the numbers say
@@ -51,10 +51,11 @@ Each cell gives the run time first, then the build time.
     longer retained at all, because the object keeps them alive (`check`
     now does no reference counting). Stores that an initializer overwrites
     are also dropped. On a rerun in a noisier container, these took LLVM
-    from about 0.63 s to 0.58 s. What remains is mostly memory: a `Node`
-    takes 56 bytes, because each `Node?` is a flag and a pointer. Storing
-    optional references as one nullable word, then arena or stack
-    allocation for objects that don't escape, are the next steps.
+    from about 0.63 s to 0.58 s. Then optional class references became
+    one nullable word instead of a flag and a pointer, so a `Node` takes
+    40 bytes instead of 56. That brought LLVM to about 0.37 s, on par with
+    Go (the `trees` row above is from that run). Arena or stack allocation
+    for objects that don't escape is the next step.
   - The C backend, generated from the AST rather than tinyIR, doesn't get
     tinyIR's optimizations.
 

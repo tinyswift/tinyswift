@@ -139,7 +139,12 @@ impl<'a> FnBuilder<'a> {
         let Type::Class(from) = from else {
             return Err(unsupported(e.span, &format!("casts from '{}'", value.ty)));
         };
-        let (has, p) = if optional { (v[0], v[1]) } else { (self.boolean(true), v[0]) };
+        let (has, p) = if optional {
+            let (has, payload) = self.opt_parts(value.ty, &v);
+            (has, payload[0])
+        } else {
+            (self.boolean(true), v[0])
+        };
         let ok = self.is_instance(has, p, to);
         match kind {
             CastKind::Is => {
@@ -151,7 +156,7 @@ impl<'a> FnBuilder<'a> {
                 let kept = self.select(ok, p, zero, Type::Class(to));
                 let dropped = self.select(ok, zero, p, Type::Class(to));
                 self.release(&[dropped]);
-                Ok(vec![ok, kept])
+                Ok(if super::nullable(e.ty) { vec![kept] } else { vec![ok, kept] })
             }
             CastKind::As | CastKind::AsForced => {
                 let (fail, go) = (self.new_block(), self.new_block());
@@ -250,8 +255,8 @@ impl<'a> FnBuilder<'a> {
 // allocated when the first weak reference to the object is made, is an
 // object [rc][WBOX_KIND][target] shared by all weak references to it; the
 // object holds one reference to it and clears `target` when it is
-// destroyed. A `weak` stored property keeps its optional's leaves, with
-// the box in the reference leaf. An `unowned` one holds the object without
+// destroyed. A `weak` stored property (a nullable reference, like any
+// optional class reference) holds the box instead. An `unowned` one holds the object without
 // counting a reference.
 
 /// The kind word of weak boxes.
@@ -310,10 +315,10 @@ impl<'a> FnBuilder<'a> {
         let off = self.cx.field_offset(id, idx);
         let inner = t.optional_inner().expect("weak properties are optional");
         let obj = self.one(base)?;
-        let bx = self.emit(Type::Object, Op::Load(obj, CLASS_HEADER + 8 * (off as u32 + 1)));
+        let bx = self.emit(Type::Object, Op::Load(obj, CLASS_HEADER + 8 * off as u32));
         self.release(&[obj]);
         let zero = self.int(0);
-        let (join, ps) = self.join_block(&[Type::Bool, inner]);
+        let (join, ps) = self.join_block(&[inner]);
         let (some, none, live) = (self.new_block(), self.new_block(), self.new_block());
         let has_box = self.emit(Type::Bool, Op::Binary(BinOp::Ne, bx, zero));
         self.branch(has_box, some, none);
@@ -323,12 +328,10 @@ impl<'a> FnBuilder<'a> {
         self.branch(alive, live, none);
         self.enter(live);
         self.retain(&[target]);
-        let yes = self.boolean(true);
-        self.jump_with(join, vec![yes, target]);
+        self.jump_with(join, vec![target]);
         self.enter(none);
-        let no = self.boolean(false);
         let null = self.constant(inner, Const::Int(0));
-        self.jump_with(join, vec![no, null]);
+        self.jump_with(join, vec![null]);
         self.enter(join);
         Ok(ps)
     }
@@ -336,9 +339,10 @@ impl<'a> FnBuilder<'a> {
     /// Stores the owned optional `v` into the `weak` property at `p`.
     pub(super) fn weak_assign(&mut self, p: &Place, v: Vec<Value>) {
         let Root::Mem { addr, .. } = p.root else { unreachable!("weak properties live in objects") };
-        let at = CLASS_HEADER + 8 * (p.offset as u32 + 1);
-        let (has, obj) = (v[0], v[1]);
+        let at = CLASS_HEADER + 8 * p.offset as u32;
+        let obj = v[0];
         let zero = self.int(0);
+        let has = self.emit(Type::Bool, Op::Binary(BinOp::Ne, obj, zero));
         let (join, ps) = self.join_block(&[Type::Object]);
         let (some, none) = (self.new_block(), self.new_block());
         self.branch(has, some, none);

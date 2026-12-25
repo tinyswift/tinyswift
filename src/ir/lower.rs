@@ -9,7 +9,8 @@
 //!
 //! Value types are taken apart into their scalar leaves ("scalar
 //! replacement of aggregates"): a struct is its fields' leaves in order, a
-//! tuple its elements', an optional a `Bool` flag followed by its payload,
+//! tuple its elements', an optional a `Bool` flag followed by its payload
+//! (an optional class reference is just the reference, null for `nil`),
 //! and an enum an `Int` tag followed by the payload of every case. tinyIR
 //! itself only knows scalars, so values of these types live in SSA values
 //! and never touch memory. Functions take and return leaves; `inout`
@@ -55,6 +56,14 @@ fn scalar(t: Type) -> bool {
 /// Whether values of type `t` are counted references to heap objects.
 fn is_ref(t: Type) -> bool {
     matches!(t, Type::Class(_) | Type::Array(_) | Type::Dict(_) | Type::String | Type::Character | Type::Object)
+}
+
+/// Whether an optional is one nullable reference, `nil` being null (as
+/// `Node?` is). Other optionals are a flag followed by the payload.
+fn nullable(t: Type) -> bool {
+    // Empty strings, arrays and dictionaries are null references, so only
+    // class instances leave null free.
+    matches!(t.optional_inner(), Some(Type::Class(_)))
 }
 
 /// Where the first stored property of a class instance is, after the
@@ -263,7 +272,9 @@ impl<'a> Ctx<'a> {
                 }
             }
             Type::Optional(_) => {
-                out.push(Type::Bool);
+                if !nullable(t) {
+                    out.push(Type::Bool);
+                }
                 return self.collect_leaves(t.optional_inner().unwrap(), out, depth + 1);
             }
             Type::Struct(id) => {
@@ -1492,6 +1503,37 @@ impl<'a> FnBuilder<'a> {
         tys.iter().map(|t| self.constant(*t, Self::zero_const(*t))).collect()
     }
 
+    /// Whether the optional (of type `t`) `v` has a value, and its payload.
+    fn opt_parts(&mut self, t: Type, v: &[Value]) -> (Value, Vec<Value>) {
+        if nullable(t) { (self.non_null(t, v[0]), v.to_vec()) } else { (v[0], v[1..].to_vec()) }
+    }
+
+    /// Whether the optional `v` has a value.
+    fn opt_has(&mut self, t: Type, v: &[Value]) -> Value {
+        if nullable(t) { self.non_null(t, v[0]) } else { v[0] }
+    }
+
+    /// The payload of the optional `v`.
+    fn opt_payload(t: Type, v: &[Value]) -> &[Value] {
+        if nullable(t) { v } else { &v[1..] }
+    }
+
+    fn non_null(&mut self, t: Type, r: Value) -> Value {
+        let ty = t.optional_inner().unwrap();
+        let null = self.constant(ty, Const::Int(0));
+        self.emit(Type::Bool, Op::Binary(BinOp::Ne, r, null))
+    }
+
+    /// An optional of type `t` holding `payload`.
+    fn opt_some(&mut self, t: Type, payload: Vec<Value>) -> Vec<Value> {
+        if nullable(t) {
+            return payload;
+        }
+        let mut v = vec![self.boolean(true)];
+        v.extend(payload);
+        v
+    }
+
     /// Ends the current block. Code after a `return` or `break` is
     /// unreachable; it goes into a fresh block with no predecessors.
     fn terminate(&mut self, term: Terminator) {
@@ -2031,12 +2073,13 @@ impl<'a> FnBuilder<'a> {
                     self.write_var(&hidden, cv.clone());
                     self.own(&hidden);
                     let (ok, fail) = (self.new_block(), self.new_block());
-                    self.branch(cv[0], ok, fail);
+                    let (has, payload) = self.opt_parts(cast.ty, &cv);
+                    self.branch(has, ok, fail);
                     self.enter(fail);
                     self.release(&cv);
                     self.jump(next);
                     self.enter(ok);
-                    (cv[1..].to_vec(), inner)
+                    (payload, inner)
                 }
                 None => (err.clone(), any),
             };
@@ -2364,8 +2407,9 @@ impl<'a> FnBuilder<'a> {
                 }
                 Cond::Let { value, .. } => {
                     let v = self.expr(value)?;
-                    self.branch(v[0], next, fail);
-                    Some(v[1..].to_vec())
+                    let (has, payload) = self.opt_parts(value.ty, &v);
+                    self.branch(has, next, fail);
+                    Some(payload)
                 }
                 Cond::Case { pattern, value } => {
                     // The value is a temporary: the bindings copy its parts.
@@ -2585,11 +2629,15 @@ impl<'a> FnBuilder<'a> {
             PatternKind::EnumCase { resolved: None, .. } => return Err(unsupported(p.span, "this pattern")),
             PatternKind::OptionalSome(sub) => {
                 let ok = self.new_block();
-                self.branch(vals[0], ok, fail);
+                let (has, payload) = self.opt_parts(t, vals);
+                self.branch(has, ok, fail);
                 self.enter(ok);
-                return self.pattern(sub, &vals[1..], t.optional_inner().unwrap(), fail);
+                return self.pattern(sub, &payload, t.optional_inner().unwrap(), fail);
             }
-            PatternKind::OptionalNone => self.emit(Type::Bool, Op::Unary(UnaryOp::Not, vals[0])),
+            PatternKind::OptionalNone => {
+                let has = self.opt_has(t, vals);
+                self.emit(Type::Bool, Op::Unary(UnaryOp::Not, has))
+            }
             PatternKind::Tuple(elems) => {
                 for (k, (sp, (_, et))) in elems.iter().zip(t.tuple_elems().unwrap()).enumerate() {
                     let at = self.cx.tuple_offset(t, k);
@@ -2624,7 +2672,9 @@ impl<'a> FnBuilder<'a> {
                     at += n;
                 }
             }
-            PatternKind::OptionalSome(sub) => self.bind_pattern(sub, &vals[1..], t.optional_inner().unwrap(), bound)?,
+            PatternKind::OptionalSome(sub) => {
+                self.bind_pattern(sub, Self::opt_payload(t, vals), t.optional_inner().unwrap(), bound)?
+            }
             PatternKind::Tuple(elems) => {
                 for (k, (sp, (_, et))) in elems.iter().zip(t.tuple_elems().unwrap()).enumerate() {
                     let at = self.cx.tuple_offset(t, k);
@@ -2866,13 +2916,14 @@ impl<'a> FnBuilder<'a> {
             Type::Optional(_) => {
                 let inner = t.optional_inner().unwrap();
                 let (some, none, end) = (self.new_block(), self.new_block(), self.new_block());
-                self.branch(v[0], some, none);
+                let (has, payload) = self.opt_parts(t, v);
+                self.branch(has, some, none);
                 self.enter(none);
                 self.text("nil");
                 self.jump(end);
                 self.enter(some);
                 self.text("Optional(");
-                self.print_leaves(inner, &v[1..], true, span)?;
+                self.print_leaves(inner, &payload, true, span)?;
                 self.text(")");
                 self.jump(end);
                 self.enter(end);
@@ -3305,28 +3356,26 @@ impl<'a> FnBuilder<'a> {
                 out
             }
             ExprKind::EnumLit(id, idx) => self.enum_value(*id, *idx, vec![]),
-            ExprKind::Nil => {
-                let mut out = vec![self.boolean(false)];
-                out.extend(self.zeros(&tys[1..]));
-                out
-            }
+            // All zeros: no flag, or a null reference.
+            ExprKind::Nil => self.zeros(&tys),
             ExprKind::InjectOptional(x) => {
-                let mut out = vec![self.boolean(true)];
-                out.extend(self.expr(x)?);
-                out
+                let v = self.expr(x)?;
+                self.opt_some(e.ty, v)
             }
             ExprKind::ForceUnwrap(x) => {
                 let v = self.expr(x)?;
-                self.emit_void(Op::Check(v[0], NIL_MSG.into()));
-                v[1..].to_vec()
+                let (has, payload) = self.opt_parts(x.ty, &v);
+                self.emit_void(Op::Check(has, NIL_MSG.into()));
+                payload
             }
             ExprKind::Coalesce(l, r) => {
                 let lv = self.expr(l)?;
                 let (some, none) = (self.new_block(), self.new_block());
                 let (join, ps) = self.join_block(&tys);
-                self.branch(lv[0], some, none);
+                let (has, payload) = self.opt_parts(l.ty, &lv);
+                self.branch(has, some, none);
                 self.enter(some);
-                let take = if e.ty == l.ty { lv.clone() } else { lv[1..].to_vec() };
+                let take = if e.ty == l.ty { lv.clone() } else { payload };
                 self.jump_with(join, take);
                 self.enter(none);
                 let rv = self.expr(r)?;
@@ -3339,13 +3388,7 @@ impl<'a> FnBuilder<'a> {
                 self.chains.push((exit, tys.clone()));
                 let v = self.expr(inner)?;
                 self.chains.pop();
-                let res = if e.ty == Type::Void || inner.ty == e.ty {
-                    v
-                } else {
-                    let mut r = vec![self.boolean(true)];
-                    r.extend(v);
-                    r
-                };
+                let res = if e.ty == Type::Void || inner.ty == e.ty { v } else { self.opt_some(e.ty, v) };
                 self.jump_with(exit, res);
                 self.enter(exit);
                 ps
@@ -3354,12 +3397,13 @@ impl<'a> FnBuilder<'a> {
                 let v = self.expr(x)?;
                 let (exit, exit_tys) = self.chains.last().cloned().expect("optional chain");
                 let (ok, nil) = (self.new_block(), self.new_block());
-                self.branch(v[0], ok, nil);
+                let (has, payload) = self.opt_parts(x.ty, &v);
+                self.branch(has, ok, nil);
                 self.enter(nil);
                 let z = self.zeros(&exit_tys);
                 self.jump_with(exit, z);
                 self.enter(ok);
-                v[1..].to_vec()
+                payload
             }
             ExprKind::RawValue(x) => {
                 let Type::Enum(id) = x.ty else { unreachable!() };
@@ -3449,16 +3493,38 @@ impl<'a> FnBuilder<'a> {
             Type::Array(_) => self.arrays_equal(t, a[0], b[0], span),
             Type::Dict(_) => self.dicts_equal(t, a[0], b[0], span),
             Type::String | Type::Character => Ok(self.emit_call("rt:_tsStrEq", vec![a[0], b[0]], &[Type::Bool])[0]),
-            Type::Tuple(_) | Type::Optional(_) => {
-                // Component by component, stopping at the first difference;
-                // for optionals, payloads only matter when both have one.
+            Type::Optional(_) => {
+                // Equal when both are nil, or both have equal payloads.
+                let (ha, pa) = self.opt_parts(t, a);
+                let (hb, pb) = self.opt_parts(t, b);
                 let (join, ps) = self.join_block(&[Type::Bool]);
-                let parts: Vec<Type> = match t {
-                    Type::Tuple(_) => t.tuple_elems().unwrap().into_iter().map(|e| e.1).collect(),
-                    _ => vec![Type::Bool, t.optional_inner().unwrap()],
-                };
+                let same = self.emit(Type::Bool, Op::Binary(BinOp::Eq, ha, hb));
+                let (next, more) = (self.new_block(), self.new_block());
+                let f = self.boolean(false);
+                self.terminate(Terminator::Branch(
+                    same,
+                    Target { block: next, args: vec![] },
+                    Target { block: join, args: vec![f] },
+                ));
+                self.enter(next);
+                let tr = self.boolean(true);
+                self.terminate(Terminator::Branch(
+                    ha,
+                    Target { block: more, args: vec![] },
+                    Target { block: join, args: vec![tr] },
+                ));
+                self.enter(more);
+                let eq = self.equal(t.optional_inner().unwrap(), &pa, &pb, span)?;
+                self.jump_with(join, vec![eq]);
+                self.enter(join);
+                Ok(ps[0])
+            }
+            Type::Tuple(_) => {
+                // Component by component, stopping at the first difference.
+                let (join, ps) = self.join_block(&[Type::Bool]);
+                let parts: Vec<Type> = t.tuple_elems().unwrap().into_iter().map(|e| e.1).collect();
                 let mut at = 0;
-                for (i, pt) in parts.iter().enumerate() {
+                for pt in parts.iter() {
                     let n = self.cx.count(*pt);
                     let eq = self.equal(*pt, &a[at..at + n], &b[at..at + n], span)?;
                     let next = self.new_block();
@@ -3469,17 +3535,6 @@ impl<'a> FnBuilder<'a> {
                         Target { block: join, args: vec![f] },
                     ));
                     self.enter(next);
-                    if i == 0 && matches!(t, Type::Optional(_)) {
-                        // Both nil: equal.
-                        let more = self.new_block();
-                        let tr = self.boolean(true);
-                        self.terminate(Terminator::Branch(
-                            a[0],
-                            Target { block: more, args: vec![] },
-                            Target { block: join, args: vec![tr] },
-                        ));
-                        self.enter(more);
-                    }
                     at += n;
                 }
                 let tr = self.boolean(true);
