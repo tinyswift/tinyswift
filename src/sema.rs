@@ -5903,6 +5903,17 @@ impl Checker {
             *callee = Callee::Name("__tsDoubleFromBitPattern".into(), name_span);
             return self.call(e, expected);
         }
+        // `max(a, b)` of other `Comparable` values (strings, user types).
+        if matches!(name.as_str(), "max" | "min")
+            && self.lookup(&name).is_none()
+            && args.len() == 2
+            && args.iter().all(|a| a.label.is_none() && plain_expr(&a.value))
+            && self.expr(&mut args[0].value.clone(), None).is_ok_and(|t| !t.is_numeric() && t != Type::Nil)
+        {
+            let f = if name == "max" { "__tsMaxComparable" } else { "__tsMinComparable" };
+            *callee = Callee::Name(f.into(), name_span);
+            return self.call(e, expected);
+        }
         // `UInt8(clamping: x)`: the nearest representable value.
         if let Some(target) = Type::numeric_by_name(&name)
             && target.is_integer()
@@ -7080,6 +7091,9 @@ impl Checker {
         if infer_optional {
             ret = None;
             optional_result = true;
+        } else if c.ret.is_none() && ret.is_some_and(has_unknown) {
+            // `[U]` while inferring `U` (`flatMap`): the body's type.
+            ret = None;
         }
 
         // The body is checked like a function's, in a scope of its own.
@@ -7407,6 +7421,14 @@ impl Checker {
         let f = match (name, labels.as_slice()) {
             ("randomElement", []) => return self.array_receiver(recv).then_some("__tsRandomElement"),
             ("shuffled", []) => return self.array_receiver(recv).then_some("__tsShuffled"),
+            ("flatMap", [None]) => return self.array_receiver(recv).then_some("__tsFlatMap"),
+            ("lastIndex", [Some("of")]) => return self.array_receiver(recv).then_some("__tsLastIndexOf"),
+            ("lastIndex", [Some("where")] | [None]) => {
+                return self.array_receiver(recv).then_some("__tsLastIndexWhere");
+            }
+            ("last", [Some("where")] | [None]) if args.len() == 1 => {
+                return self.array_receiver(recv).then_some("__tsLastWhere");
+            }
             // (These have no built-in version.)
             ("min", [Some("by")] | [None]) if args.len() == 1 => {
                 return self.array_receiver(recv).then_some("__tsMinBy");
