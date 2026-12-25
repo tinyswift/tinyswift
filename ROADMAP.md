@@ -621,8 +621,11 @@ Status: ✅ done · 🚧 in progress · ⏳ planned
   names declared earlier, library functions, and members after `.` for
   type names, `self`, variables declared with a type or initialized by a
   call of one, strings and arrays, and enum cases for implicit members.
-* Language server, next: type-aware completion and hover from the
-  checker, fix-its and references (and the same through MCP).
+* ✅ Language server, types from the checker: the last successful check
+  records the types of names, members, calls and declared variables;
+  hover shows `name: Type`, and completion after `x.` uses the checked
+  type of `x` when the text alone does not tell.
+* Language server, next: fix-its and references (and the same through MCP).
 
 ### M8 — Production 🚧
 

@@ -944,6 +944,15 @@ fn language_server() {
     let hover = recv();
     assert_eq!(hover.at(&["result", "contents", "value"]).and_then(Json::as_str), Some("```swift\nstruct Rect\n```"));
 
+    // Hovering a variable shows its type from the checker.
+    send(format!(
+        r#"{{"jsonrpc":"2.0","id":30,"method":"textDocument/hover","params":{{"textDocument":{{"uri":{}}},"position":{{"line":1,"character":7}}}}}}"#,
+        esc(&main_uri)
+    ));
+    let hover = recv();
+    let value = hover.at(&["result", "contents", "value"]).and_then(Json::as_str).unwrap_or_default().to_string();
+    assert!(value.starts_with("```swift\nn: Int\n```"), "{value}");
+
     send(format!(
         r#"{{"jsonrpc":"2.0","id":4,"method":"textDocument/documentSymbol","params":{{"textDocument":{{"uri":{}}}}}}}"#,
         esc(&shapes_uri)
@@ -975,6 +984,34 @@ fn language_server() {
             .unwrap()
             .starts_with("func area(_ r: Rect) -> Int {\n    return r.w * r.h\n}")
     );
+
+    // A receiver whose type only the checker knows: the last good check's.
+    for text in [
+        "let made = [Rect(w: 1, h: 2)].first!\nprint(made.w)\n",
+        "let made = [Rect(w: 1, h: 2)].first!\nprint(made.)\n",
+    ] {
+        send(format!(
+            r#"{{"jsonrpc":"2.0","method":"textDocument/didChange","params":{{"textDocument":{{"uri":{},"version":3}},"contentChanges":[{{"text":{}}}]}}}}"#,
+            esc(&main_uri),
+            esc(text)
+        ));
+    }
+    send(format!(
+        r#"{{"jsonrpc":"2.0","id":13,"method":"textDocument/completion","params":{{"textDocument":{{"uri":{}}},"position":{{"line":1,"character":11}}}}}}"#,
+        esc(&main_uri)
+    ));
+    let mut m = recv();
+    while m.get("id").is_none() {
+        m = recv();
+    }
+    let got: Vec<&str> = m
+        .get("result")
+        .and_then(Json::as_array)
+        .unwrap()
+        .iter()
+        .filter_map(|i| i.get("label").and_then(Json::as_str))
+        .collect();
+    assert_eq!(got, ["h", "w"]);
 
     // Completion: members after `.` (here of a variable initialized by a
     // call of `Rect`), and names in scope elsewhere.
