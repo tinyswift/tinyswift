@@ -1296,16 +1296,32 @@ struct Checker {
         return false
     }
 
+    // A pointer that may be NULL, as C struct fields may hold.
+    func isOptionalPointer(_ t: Ty) -> Bool {
+        if case .optional(let p) = t {
+            return isPointer(p)
+        }
+        return false
+    }
+
     func isCStruct(_ t: Ty) -> Bool {
         guard case .named(let n) = t, let info = structs[n], !info.isEnum, !info.isClass else {
             return false
         }
         for f in info.fields {
-            guard let ft = f.ty, !f.weak, isNumeric(ft) || same(ft, .bool) || isPointer(ft) || isCStruct(ft) else {
+            guard let ft = f.ty, !f.weak, isCField(ft) else {
                 return false
             }
         }
         return true
+    }
+
+    // What a C struct may hold; C arrays are tuples.
+    func isCField(_ t: Ty) -> Bool {
+        if case .tuple(_, let elems) = t {
+            return !elems.isEmpty && elems.allSatisfy { isCField($0) }
+        }
+        return isNumeric(t) || same(t, .bool) || isPointer(t) || isOptionalPointer(t) || isCStruct(t)
     }
 
     // `UnsafeMutablePointer<T>.allocate(capacity: n)` (also as

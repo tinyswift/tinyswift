@@ -304,10 +304,14 @@ impl<'a> Ctx<'a> {
     /// stride, alignment and the byte offset of each leaf.
     fn c_layout(&self, t: Type) -> (u32, u32, Vec<u32>) {
         match t {
-            Type::Struct(id) => {
+            Type::Struct(_) | Type::Tuple(_) => {
                 let (mut size, mut align, mut offsets) = (0u32, 1u32, Vec::new());
-                for f in &self.info(id).fields {
-                    let (s, a, o) = self.c_layout(f.ty);
+                let parts: Vec<Type> = match t {
+                    Type::Struct(id) => self.info(id).fields.iter().map(|f| f.ty).collect(),
+                    _ => t.tuple_elems().unwrap().into_iter().map(|e| e.1).collect(),
+                };
+                for ft in parts {
+                    let (s, a, o) = self.c_layout(ft);
                     size = size.next_multiple_of(a);
                     offsets.extend(o.iter().map(|x| x + size));
                     size += s;
@@ -332,6 +336,9 @@ impl<'a> Ctx<'a> {
     fn c_leaves(&self, t: Type) -> Vec<Type> {
         match t {
             Type::Struct(id) => self.info(id).fields.iter().flat_map(|f| self.c_leaves(f.ty)).collect(),
+            Type::Tuple(_) => t.tuple_elems().unwrap().into_iter().flat_map(|e| self.c_leaves(e.1)).collect(),
+            // An optional pointer is the pointer, 0 for `nil`.
+            Type::Optional(_) => vec![t.optional_inner().unwrap()],
             _ => vec![t],
         }
     }
