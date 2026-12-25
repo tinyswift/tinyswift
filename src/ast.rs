@@ -1121,6 +1121,8 @@ pub struct Program {
     pub cdecls: Vec<Expose>,
     /// The expressions marked `unsafe` (Swift 6.2's strict memory safety).
     pub unsafe_spans: Vec<Span>,
+    /// The names of the functions and initializers declared `@unsafe`.
+    pub unsafe_decls: Vec<Span>,
     /// The counts of the `InlineArray<N, T>` types written, sorted.
     pub inline_arrays: Vec<u64>,
     /// The types declared (or extended) `@unchecked Sendable`.

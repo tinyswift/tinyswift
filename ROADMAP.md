@@ -552,8 +552,9 @@ Status: ✅ done · 🚧 in progress · ⏳ planned
 * ✅ `unsafe` constructs behind an explicit opt-in, for FFI and drivers:
   Swift 6.2's `unsafe` expressions are accepted everywhere, and with
   `--strict-memory-safety` every expression that uses a pointer must be
-  marked `unsafe` (an error rather than Swift's warning). `@unsafe`/`@safe`
-  declarations and `for unsafe` loops are still to come.
+  marked `unsafe` (an error rather than Swift's warning), and so must
+  every call of a function or initializer declared `@unsafe`. `@safe`
+  declarations and `for unsafe` loops are accepted.
 
 ### M7 — Concurrency and the ecosystem 🚧
 

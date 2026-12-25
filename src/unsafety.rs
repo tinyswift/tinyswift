@@ -2,8 +2,9 @@
 //! every use of an unsafe construct must be marked with `unsafe`.
 //!
 //! Unsafe constructs are values of `UnsafePointer`/`UnsafeMutablePointer`
-//! type: creating them, and reading or writing through them, which the
-//! compiler cannot check. Marking them makes every place where memory
+//! type (creating them, and reading or writing through them, which the
+//! compiler cannot check) and calls of functions declared `@unsafe`.
+//! `@safe` declarations and `for unsafe` loops are accepted. Marking them makes every place where memory
 //! safety rests on the programmer easy to find, which is what drivers and
 //! FFI code want; without the flag, `unsafe` is accepted and changes
 //! nothing, as in Swift.
@@ -13,7 +14,24 @@ use crate::diag::{Diagnostic, Result, Span};
 use crate::sema::Checked;
 
 pub fn check(checked: &Checked) -> Result<()> {
-    let w = Walker { marked: &checked.program.unsafe_spans };
+    let mut unsafe_funcs = std::collections::HashMap::new();
+    let decls = &checked.program.unsafe_decls;
+    let mut note = |owner: &str, f: &FuncDecl| {
+        if decls.contains(&f.name_span) {
+            let name = if owner.is_empty() { f.name.clone() } else { format!("{owner}.{}", f.name) };
+            unsafe_funcs.insert(f.symbol.clone(), name);
+        }
+    };
+    for item in &checked.program.items {
+        match item {
+            Item::Func(f) => note("", f),
+            Item::Struct(s) => s.methods.iter().for_each(|f| note(&s.name, f)),
+            Item::Enum(e) => e.methods.iter().for_each(|f| note(&e.name, f)),
+            Item::Extension(x) => x.methods.iter().for_each(|f| note(&x.target, f)),
+            _ => {}
+        }
+    }
+    let w = Walker { marked: &checked.program.unsafe_spans, unsafe_funcs };
     for item in &checked.program.items {
         match item {
             Item::Func(f) if crate::sema::stdlib::is_library(f.name_span) => {}
@@ -50,6 +68,8 @@ pub fn check(checked: &Checked) -> Result<()> {
 
 struct Walker<'a> {
     marked: &'a [Span],
+    /// The symbols of `@unsafe` functions, and their names.
+    unsafe_funcs: std::collections::HashMap<String, String>,
 }
 
 impl Walker<'_> {
@@ -128,6 +148,11 @@ impl Walker<'_> {
     fn unsafe_use(&self, e: &Expr) -> Option<String> {
         if e.ty.pointer_info().is_some() {
             return Some(format!("a value of unsafe type '{}'", e.ty));
+        }
+        if let ExprKind::Call { target: CallTarget::Func(sym) | CallTarget::Method { symbol: sym, .. }, .. } = &e.kind
+            && let Some(name) = self.unsafe_funcs.get(sym)
+        {
+            return Some(format!("'{name}', which is declared '@unsafe'"));
         }
         None
     }

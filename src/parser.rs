@@ -11,6 +11,7 @@ pub fn parse(tokens: Vec<Token>) -> Result<Program> {
 /// Parses with the source at hand, which `#expect` quotes in its messages.
 pub fn parse_source(tokens: Vec<Token>, source: Option<std::rc::Rc<crate::diag::SourceFile>>) -> Result<Program> {
     let tokens = drop_access_modifiers(tokens);
+    let (tokens, unsafe_decls) = take_safety_attributes(tokens);
     let mut p = Parser {
         pending_extern: None,
         source,
@@ -33,7 +34,53 @@ pub fn parse_source(tokens: Vec<Token>, source: Option<std::rc::Rc<crate::diag::
         nest_prefix: String::new(),
         imports: Vec::new(),
     };
-    p.program()
+    let mut program = p.program()?;
+    program.unsafe_decls = unsafe_decls;
+    Ok(program)
+}
+
+/// Drops `@safe` and `@unsafe` (SE-0458), returning the name of each
+/// function or initializer declared `@unsafe`: with
+/// `--strict-memory-safety`, calls of those must be marked `unsafe`.
+fn take_safety_attributes(tokens: Vec<Token>) -> (Vec<Token>, Vec<Span>) {
+    let is = |t: &Token, a: &str| matches!(&t.tok, Tok::Ident(n) if n == a);
+    if !tokens.iter().any(|t| is(t, "@unsafe") || is(t, "@safe")) {
+        return (tokens, Vec::new());
+    }
+    let mut decls = Vec::new();
+    let mut out: Vec<Token> = Vec::with_capacity(tokens.len());
+    let mut newline = false;
+    for (i, t) in tokens.iter().enumerate() {
+        if is(t, "@unsafe") || is(t, "@safe") {
+            if is(t, "@unsafe") {
+                // The declaration's name: after `func`, or `init` itself,
+                // before its body starts.
+                for (j, d) in tokens.iter().enumerate().skip(i + 1) {
+                    match d.tok {
+                        Tok::Func => {
+                            if let Some(n) = tokens.get(j + 1) {
+                                decls.push(n.span);
+                            }
+                            break;
+                        }
+                        Tok::Init => {
+                            decls.push(d.span);
+                            break;
+                        }
+                        Tok::LBrace | Tok::RBrace | Tok::Var | Tok::Let | Tok::Struct | Tok::Enum => break,
+                        _ => {}
+                    }
+                }
+            }
+            newline |= t.newline_before;
+            continue;
+        }
+        let mut t = t.clone();
+        t.newline_before |= newline;
+        newline = false;
+        out.push(t);
+    }
+    (out, decls)
 }
 
 /// Access control (`public`, `private(set)`, ...) changes nothing in a
@@ -443,6 +490,7 @@ impl Parser {
             exposes,
             cdecls,
             unsafe_spans: std::mem::take(&mut self.unsafe_spans),
+            unsafe_decls: Vec::new(),
             inline_arrays,
             unchecked_sendable: std::mem::take(&mut self.unchecked_sendable),
             final_classes: std::mem::take(&mut self.final_classes),
@@ -2496,6 +2544,14 @@ impl Parser {
                 let awaited = matches!(self.peek(), Tok::Ident(n) if n == "await")
                     && matches!(self.peek_at(1), Tok::Ident(_) | Tok::Underscore | Tok::LParen);
                 if awaited {
+                    self.bump();
+                }
+                // `for unsafe x in seq` (SE-0458): iterating uses unsafe
+                // code. The sequence itself is checked as any expression.
+                if matches!(self.peek(), Tok::Ident(n) if n == "unsafe")
+                    && matches!(self.peek_at(1), Tok::Ident(_) | Tok::Underscore | Tok::LParen)
+                    && *self.peek_at(1) != Tok::In
+                {
                     self.bump();
                 }
                 let loop_var = |p: &mut Self| -> Result<Option<(String, Span)>> {
