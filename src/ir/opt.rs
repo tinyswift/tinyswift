@@ -214,8 +214,10 @@ fn forward_values(f: &mut Function) -> bool {
                     }
                 }
                 Op::Store(p, v, off) => {
-                    // Any other word may be the same memory.
-                    k.mem.clear();
+                    // Words at other addresses may be the same memory,
+                    // unless they are at least 8 bytes away from the same
+                    // base (no value is wider).
+                    k.mem.retain(|(q, o, _), _| q == p && o.abs_diff(*off) >= 8);
                     k.mem.insert((*p, *off, tys[v.0 as usize]), *v);
                 }
                 Op::Check(c, _) => {
@@ -249,6 +251,19 @@ fn forward_values(f: &mut Function) -> bool {
                             k.unique.insert(r);
                         }
                     }
+                }
+                // Counting nil does nothing.
+                Op::Call(name, args)
+                    if (name == "$retain" || name == "$release") && args.len() == 1 && zero.contains(&args[0]) =>
+                {
+                    changed = true;
+                    continue;
+                }
+                // A retain writes only the object's count (offset 0), but
+                // the object may be an array known to be unique.
+                Op::Call(name, args) if name == "$retain" && args.len() == 1 => {
+                    k.mem.retain(|(_, off, _), _| *off != 0);
+                    k.unique.clear();
                 }
                 Op::Call(name, _) if name.starts_with("c:") && crate::ir::is_c_math(&name[2..]) => {}
                 Op::FuncAddr(_) | Op::StrConst(_) | Op::MemorySize => {}
@@ -735,7 +750,13 @@ fn arc_pairs(f: &mut Function) -> bool {
                 i += 1;
                 continue;
             };
-            let pinned = first && pinned(&params, &b.insts, i, v);
+            let mut pinned = first && pinned(&params, &b.insts, i, v);
+            // A later release of `v` in this block, after the one that
+            // would pair with the retain, is of a reference held all along:
+            // `retain v; f(v); release v; ...; release v`.
+            if first && !pinned {
+                pinned = released_later(&b.insts, i, v);
+            }
             let mut found = None;
             for (j, inst) in b.insts.iter().enumerate().skip(i + 1) {
                 if let Some((kind, w)) = arc_op(inst)
@@ -746,7 +767,11 @@ fn arc_pairs(f: &mut Function) -> bool {
                     }
                     break;
                 }
-                if touches_count(inst) || consumes(inst, v) || (may_release(inst) && !pinned) {
+                // Storing an unpinned `v` hands the retained reference on;
+                // that is safe without the pair, because a release through
+                // an alias (a call) ends the search anyway.
+                let stored = matches!(inst.op, Op::Store(..)) && !pinned;
+                if touches_count(inst) || (consumes(inst, v) && !stored) || (may_release(inst) && !pinned) {
                     break;
                 }
             }
@@ -761,6 +786,31 @@ fn arc_pairs(f: &mut Function) -> bool {
         }
     }
     changed
+}
+
+/// Whether, after the retain of `v` at `insts[i]`, a release of `v` pairs
+/// with it and a second release of `v` follows, with no other counting of
+/// `v`, consumption of it or count check in between: the second release
+/// is of a reference that keeps `v` alive across the pair.
+fn released_later(insts: &[Inst], i: usize, v: Value) -> bool {
+    let mut releases = 0;
+    for inst in &insts[i + 1..] {
+        match arc_op(inst) {
+            Some((false, w)) if w == v => {
+                releases += 1;
+                if releases == 2 {
+                    return true;
+                }
+                continue;
+            }
+            Some((true, w)) if w == v => return false,
+            _ => {}
+        }
+        if touches_count(inst) || consumes(inst, v) {
+            return false;
+        }
+    }
+    false
 }
 
 /// Merges a block into its predecessor when that predecessor ends with an

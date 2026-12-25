@@ -43,9 +43,12 @@ Each cell gives the run time first, then the build time.
   (`opt::forward_values`). Rust is still faster: it keeps the bodies in
   registers and vectorizes the loop.
 - **Gaps:**
-  - In `trees`, allocation and ARC cost twice what Go's GC does. Arena or
-    stack allocation for objects that don't escape is the next
-    performance work.
+  - In `trees`, allocation and ARC cost about twice what Go's GC does.
+    Pairing more retains with releases brought LLVM from 0.70 s to about
+    0.61 s. Two changes did this: stores into fresh objects, and a borrowed
+    call between a retain and a release of a value the function holds
+    anyway. Arena or stack allocation for objects that don't escape is
+    the next step.
   - The C backend, generated from the AST rather than tinyIR, doesn't get
     tinyIR's optimizations.
 
