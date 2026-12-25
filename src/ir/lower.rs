@@ -2017,10 +2017,17 @@ impl<'a> FnBuilder<'a> {
             }
             StmtKind::Guard { conds, els } => {
                 let (ok, fail) = (self.new_block(), self.new_block());
+                let before = self.owned.last().map_or(0, Vec::len);
                 self.conds(conds, ok, fail)?;
                 self.seal(ok);
                 self.enter(fail);
+                // The names the conditions bind do not exist in `else` (a
+                // `break` there must not release them).
+                let bound = self.owned.last_mut().map(|s| s.split_off(before.min(s.len())));
                 self.block(els)?;
+                if let (Some(s), Some(bound)) = (self.owned.last_mut(), bound) {
+                    s.extend(bound);
+                }
                 self.terminate(Terminator::Unreachable);
                 self.switch_to(ok);
             }

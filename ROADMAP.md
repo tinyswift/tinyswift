@@ -289,6 +289,10 @@ Status: ✅ done · 🚧 in progress · ⏳ planned
 * ✅ Foundation's `String(format:)`: `%d %i %u %x %X %o %f %F %e %E %g %G %s
   %@ %c %%` with flags, width, precision and length modifiers, rounding
   like C (from each double's exact decimal expansion).
+* ✅ `AsyncStream` / `AsyncThrowingStream` (`makeStream(of:)`,
+  `onTermination`, `finish(throwing:)`), buffered since tasks run eagerly.
+* ✅ Library methods on call receivers (`s.filter { .. }.sorted()`);
+  dictionary `mapValues`, `compactMapValues`, `filter`.
 * ✅ Hexadecimal float literals (`0x1.8p3`, `0x1p-52`); `Double.ulpOfOne`,
   `leastNormalMagnitude`, `leastNonzeroMagnitude`.
 * ✅ `Sequence`/`IteratorProtocol`: `for x in seq` over user types through
