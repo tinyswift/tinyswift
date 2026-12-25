@@ -495,8 +495,18 @@ Status: ✅ done · 🚧 in progress · ⏳ planned
   now builds with Cranelift in 5.4 s instead of 9.8 s, with identical
   output. The type checker takes 0.1 s of that; the optimizer's fixpoint
   loop is the largest remaining cost.
+* ✅ Incremental code generation, step 2: Cranelift builds keep the
+  machine code of each function in the build cache (Cranelift's
+  incremental cache, the same one Wasmtime uses), keyed by a hash of the
+  function's Cranelift IR. Rebuilding after an edit compiles only the
+  functions whose code changed: for the self-hosted checker, code
+  generation goes from 1.6 s to 0.22 s. `TINYSWIFT_TIME_PASSES=1` prints
+  how long each phase took and how many functions were reused.
+* ✅ Parallel optimization: the tinyIR optimizer simplifies functions on
+  all cores (inlining stays sequential), with identical output. The
+  self-hosted checker's optimization phase: 2.2 s → 0.7 s on 4 cores.
 * Incremental compilation driven by a query-based front end (multi-file
-  modules are in, see M7).
+  modules are in, see M7), and caching optimized tinyIR per function.
 
 ### M6 — Ownership and safety 🚧
 

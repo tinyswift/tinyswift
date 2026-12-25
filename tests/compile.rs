@@ -1649,6 +1649,44 @@ fn mcp_server() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Cranelift builds reuse the machine code of the functions that did not
+/// change since the last build of the same output.
+#[test]
+#[cfg(feature = "cranelift")]
+fn function_cache() {
+    let dir = temp_dir("function-cache");
+    let cache = dir.join("cache");
+    std::fs::create_dir_all(&dir).unwrap();
+    let src = dir.join("main.swift");
+    let program = |n: i32| {
+        format!(
+            "func twice(_ x: Int) -> Int {{\n    return x * 2\n}}\n\nfunc offset(_ x: Int) -> Int {{\n    return x + {n}\n}}\n\nprint(twice(offset(Int(CommandLine.arguments.count))))\n"
+        )
+    };
+    let run = |n: i32| {
+        std::fs::write(&src, program(n)).unwrap();
+        let out = Command::new(bin())
+            .args(["run", "--backend=cranelift"])
+            .arg(&src)
+            .env("TINYSWIFT_CACHE_DIR", &cache)
+            .env("TINYSWIFT_TIME_PASSES", "1")
+            .output()
+            .unwrap();
+        let err = String::from_utf8(out.stderr).unwrap();
+        let line = err.lines().find(|l| l.starts_with("reused")).unwrap_or_else(|| panic!("{err}")).to_string();
+        let words: Vec<&str> = line.split(' ').collect();
+        (String::from_utf8(out.stdout).unwrap(), words[4].parse::<usize>().unwrap(), words[6].parse::<usize>().unwrap())
+    };
+    let (out, reused, total) = run(10);
+    assert_eq!((out.as_str(), reused), ("22\n", 0));
+    // One function changed: the rest come from the cache.
+    let (out, reused, again) = run(20);
+    assert_eq!(out, "42\n");
+    assert_eq!(again, total);
+    assert!(reused > 0 && reused < total, "reused {reused} of {total}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// `run` and `build` reuse the executable built from the same inputs:
 /// the second run takes it from the build cache, and a changed source
 /// misses it.
