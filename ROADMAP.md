@@ -600,8 +600,16 @@ Status: ✅ done · 🚧 in progress · ⏳ planned
   backend translates linear-memory addresses).
 * ✅ C interop, step 3a: pointers to structs of C scalars, laid out as in C
   in every backend, so C code reads and writes them.
-* C interop, step 3b: structs by value and pointer fields across the C
-  boundary, raw pointers, a header importer; `@c` exports for libraries.
+* ✅ C interop, step 3b: structs of C scalars by value, as parameters and
+  results of `@_extern(c)` functions. The C backend passes them directly;
+  native code (Cranelift, LLVM) calls a generated C shim that takes the
+  scalar leaves and stores a struct result, so no backend needs the
+  platform's struct ABI.
+* ✅ C libraries: `build --emit-library` compiles a module without
+  top-level code to `lib<name>.a` and writes `<name>.h`, declaring its
+  `@_cdecl("c_name")` functions (scalars, pointers and structs of C
+  scalars) for C and C++ programs to call.
+* C interop, step 3c: pointer fields, raw pointers, a header importer.
 * ✅ Modules of several files, and packages: `tinyswift new`, a
   `tinyswift.toml` manifest, sources under `Sources/`, and `run`/`build`/
   `check` without file names inside a package (output in `.build/`).

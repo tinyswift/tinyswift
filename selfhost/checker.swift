@@ -2620,11 +2620,11 @@ struct Checker {
             if !f.generics.isEmpty || throwsType != nil {
                 throw CheckError(message: "an '@_extern(c)' function cannot be generic or throw")
             }
-            for k in 0..<params.count where inouts[k] || !isCType(params[k]) {
+            for k in 0..<params.count where inouts[k] || !(isCType(params[k]) || isCStruct(params[k])) {
                 throw CheckError(
                     message: "'@_extern(c)' function parameter of type '\(display(params[k]))' cannot be represented in C")
             }
-            if !isCType(ret) && !same(ret, .void) {
+            if !isCType(ret) && !isCStruct(ret) && !same(ret, .void) {
                 throw CheckError(
                     message: "'@_extern(c)' function result of type '\(display(ret))' cannot be represented in C")
             }

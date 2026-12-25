@@ -665,7 +665,12 @@ fn c_interop() {
            for (int64_t i = 0; i < n; i++) { p[i].pos.x += p[i].id; p[i].mass *= 2; p[i].alive = !p[i].alive; }\n\
          }\n\
          static struct particle origin = { 42, { -1, -2 }, 0.25, true };\n\
-         struct particle *get_origin(void) { return &origin; }\n",
+         struct particle *get_origin(void) { return &origin; }\n\
+         struct vec2 { double x, y; };\n\
+         struct vec2 vadd(struct vec2 a, struct vec2 b) { return (struct vec2){ a.x + b.x, a.y + b.y }; }\n\
+         double vlen2(struct vec2 v) { return v.x * v.x + v.y * v.y; }\n\
+         struct particle spawn(uint8_t id, struct vec2 at) { return (struct particle){ id, { (int32_t)at.x, (int32_t)at.y }, at.x * at.y, true }; }\n\
+         int64_t weigh(struct particle p, int64_t k) { return (int64_t)(p.mass * k) + p.pos.y + p.id + p.alive; }\n",
     )
     .unwrap();
     std::fs::write(
@@ -703,12 +708,21 @@ fn c_interop() {
          ps.deallocate()\n\
          let o = getOrigin()\n\
          o.pointee.pos.y -= 1\n\
-         print(o.pointee.id, o.pointee.pos.x, o.pointee.pos.y, o.pointee.mass, o.pointee.alive)\n",
+         print(o.pointee.id, o.pointee.pos.x, o.pointee.pos.y, o.pointee.mass, o.pointee.alive)\n\
+         struct Vec2 { var x: Double; var y: Double }\n\
+         @_extern(c) func vadd(_ a: Vec2, _ b: Vec2) -> Vec2\n\
+         @_extern(c) func vlen2(_ v: Vec2) -> Double\n\
+         @_extern(c) func spawn(_ id: UInt8, _ at: Vec2) -> Particle\n\
+         @_extern(c) func weigh(_ p: Particle, _ k: Int) -> Int\n\
+         let v = vadd(Vec2(x: 1, y: 2), Vec2(x: 0.5, y: 4))\n\
+         let sp = spawn(9, Vec2(x: 3, y: 7))\n\
+         print(v.x, v.y, vlen2(v), sp.id, sp.pos.x, sp.pos.y, sp.mass, sp.alive, weigh(sp, 2))\n",
     )
     .unwrap();
-    let want = "before\nhello from C 7\n321 0 255 42\ntrue false 3.0 1.4142135623730951\n10 13 146\n0.5 3.0 2.5\n13 15 20 3.0 false\n42 -1 -3 0.25 true\n";
-    for backend in ["--backend=c", "--backend=cranelift"] {
-        if cfg!(not(feature = "cranelift")) && backend.ends_with("cranelift") {
+    let want = "before\nhello from C 7\n321 0 255 42\ntrue false 3.0 1.4142135623730951\n10 13 146\n0.5 3.0 2.5\n13 15 20 3.0 false\n42 -1 -3 0.25 true\n1.5 6.0 38.25 9 3 7 21.0 true 59\n";
+    let clang = Command::new("clang").arg("--version").output().is_ok();
+    for backend in ["--backend=c", "--backend=cranelift", "--backend=llvm"] {
+        if cfg!(not(feature = "cranelift")) && backend.ends_with("cranelift") || backend.ends_with("llvm") && !clang {
             continue;
         }
         let out = Command::new(bin()).args(["run", backend, "main.swift", "vec.c"]).current_dir(&dir).output().unwrap();
@@ -717,6 +731,51 @@ fn c_interop() {
     // The interpreter has only the math functions.
     let out = Command::new(bin()).args(["run-ir", "main.swift"]).current_dir(&dir).output().unwrap();
     assert!(String::from_utf8_lossy(&out.stderr).contains("cannot call the C function 'hello'"));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `build --emit-library` makes a static library of the `@_cdecl`
+/// functions and a header, which a C program links with.
+#[test]
+fn c_library() {
+    let dir = temp_dir("clib");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("geometry.swift"),
+        "struct Vec2 {\n    var x: Double\n    var y: Double\n}\n\n\
+         @_cdecl(\"geo_add\")\nfunc add(_ a: Vec2, _ b: Vec2) -> Vec2 {\n    return Vec2(x: a.x + b.x, y: a.y + b.y)\n}\n\n\
+         @_cdecl(\"geo_sum\")\nfunc sum(_ p: UnsafePointer<Int32>, _ n: Int) -> Int {\n    var total = 0\n    for i in 0..<n {\n        total += Int(p[i])\n    }\n    return total\n}\n\n\
+         @_cdecl(\"geo_greet\")\nfunc greet(_ times: Int) {\n    for _ in 0..<times {\n        print(\"hello from Swift\")\n    }\n}\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("app.c"),
+        "#include <stdio.h>\n#include \"geometry.h\"\n\
+         int main(void) {\n\
+           Vec2 v = geo_add((Vec2){1, 2}, (Vec2){0.5, 4});\n\
+           int32_t xs[] = {1, 2, 3, 40};\n\
+           printf(\"%g %g %lld\\n\", v.x, v.y, (long long)geo_sum(xs, 4));\n\
+           fflush(stdout);\n\
+           geo_greet(2);\n\
+           return 0;\n\
+         }\n",
+    )
+    .unwrap();
+    let out =
+        Command::new(bin()).args(["build", "--emit-library", "geometry.swift"]).current_dir(&dir).output().unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let header = std::fs::read_to_string(dir.join("geometry.h")).unwrap();
+    assert!(header.contains("Vec2 geo_add(Vec2, Vec2);"), "{header}");
+    let cc = std::env::var("CC").unwrap_or_else(|_| "cc".into());
+    let out =
+        Command::new(&cc).args(["app.c", "-L.", "-lgeometry", "-lm", "-o", "app"]).current_dir(&dir).output().unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let out = Command::new(dir.join("app")).output().unwrap();
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "1.5 6 46\nhello from Swift\nhello from Swift\n");
+    // Top-level code would never run in a library.
+    std::fs::write(dir.join("bad.swift"), "print(1)\n").unwrap();
+    let out = Command::new(bin()).args(["build", "--emit-library", "bad.swift"]).current_dir(&dir).output().unwrap();
+    assert!(String::from_utf8_lossy(&out.stderr).contains("a library cannot have top-level code"));
     let _ = std::fs::remove_dir_all(&dir);
 }
 

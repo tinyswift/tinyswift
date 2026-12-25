@@ -55,6 +55,9 @@ OPTIONS:
                           so set CC to a cross linker such as `zig cc` or
                           clang
     --static              Link a static executable
+    --emit-library        With build: a static C library (lib<name>.a) of the
+                          functions marked @_cdecl(\"c_name\"), and a header
+                          (<name>.h) declaring them
     x.c x.o libx.a -lx -Ldir
                           C sources, objects and libraries to link with,
                           for functions declared with @_extern(c)
@@ -92,6 +95,8 @@ struct Opts {
     backend: String,
     target: Option<String>,
     static_link: bool,
+    /// `build --emit-library`: a static C library and header.
+    library: bool,
     /// C sources, objects and libraries (`x.c`, `x.o`, `x.a`, `-lname`,
     /// `-Ldir`), passed to the C compiler when linking.
     link: Vec<String>,
@@ -134,6 +139,7 @@ fn parse_args() -> Result<Opts, String> {
     let mut backend = "c".to_string();
     let mut target = None;
     let mut static_link = false;
+    let mut library = false;
     let mut run_args = Vec::new();
     let mut link = Vec::new();
     while let Some(a) = args.next() {
@@ -148,6 +154,7 @@ fn parse_args() -> Result<Opts, String> {
             "--strict-memory-safety" => strict_memory_safety = true,
             "--component" => component = true,
             "--static" => static_link = true,
+            "--emit-library" => library = true,
             s if s.starts_with("--target=") => target = Some(s["--target=".len()..].to_string()),
             s if s.starts_with("--backend=") => {
                 backend = s["--backend=".len()..].to_string();
@@ -171,6 +178,9 @@ fn parse_args() -> Result<Opts, String> {
         // Like swiftc, a module of several files is named `main`.
         _ => (inputs.clone(), "main".to_string(), PathBuf::from("main"), Vec::new()),
     };
+    if library && (cmd != "build" || backend != "c") {
+        return Err("error: '--emit-library' works with 'build' and the C backend".into());
+    }
     if cmd == "run" && target.is_some() {
         return Err("error: 'run' cannot run a cross-compiled program; use 'build'".into());
     }
@@ -190,6 +200,7 @@ fn parse_args() -> Result<Opts, String> {
         backend,
         target,
         static_link,
+        library,
         link,
         run_args,
     })
@@ -416,12 +427,84 @@ fn main() -> ExitCode {
         return ExitCode::SUCCESS;
     }
 
+    if opts.library {
+        return library(&opts, &file, &checked, &c_src);
+    }
     let (exe, _tmp) = exe_path(&opts);
     if let Err(e) = cc(&c_src, &exe, &opts) {
         eprintln!("{e}");
         return ExitCode::FAILURE;
     }
     finish(&opts, &exe)
+}
+
+/// `build --emit-library`: `lib<name>.a` with the module's `@_cdecl`
+/// functions, and `<name>.h` declaring them.
+fn library(opts: &Opts, file: &SourceFile, checked: &tinyswift::sema::Checked, c_src: &str) -> ExitCode {
+    use tinyswift::ast::Item;
+    let top = checked.program.items.iter().find_map(|i| match i {
+        Item::Stmt(s) if !tinyswift::sema::stdlib::is_library(s.span) && s.span != Default::default() => Some(s.span),
+        _ => None,
+    });
+    if let Some(span) = top {
+        let d = tinyswift::diag::Diagnostic::error(
+            span,
+            "a library cannot have top-level code, which only runs in a program",
+        )
+        .with_note("move it into a function, or into a static property, which is initialized on first use");
+        eprintln!("{}", file.render(&d));
+        return ExitCode::FAILURE;
+    }
+    if checked.c_exports.is_empty() {
+        eprintln!("warning: the library exports no functions (mark them '@_cdecl(\"name\")')");
+    }
+    let (exe, _tmp) = exe_path(opts);
+    let name = exe.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "main".into());
+    let dir = exe.parent().map(Path::to_path_buf).unwrap_or_default();
+    let (lib, header, obj, c_path) = (
+        dir.join(format!("lib{name}.a")),
+        dir.join(format!("{name}.h")),
+        dir.join(format!("{name}.o")),
+        dir.join(format!("{name}.lib.c")),
+    );
+    let result = (|| -> Result<(), String> {
+        std::fs::write(&c_path, c_src).map_err(|e| format!("error: cannot write '{}': {e}", c_path.display()))?;
+        let (compiler, mut cmd) = c_compiler(opts);
+        let out = cmd
+            .args([opts.opt.as_str(), "-std=c11", "-w", "-DTS_NO_MAIN", "-c", "-o"])
+            .arg(&obj)
+            .arg(&c_path)
+            .output()
+            .map_err(|e| format!("error: cannot run C compiler '{compiler}': {e} (set CC to choose one)"))?;
+        if !out.status.success() {
+            return Err(format!(
+                "internal error: the C compiler rejected generated code; please report this\n{}",
+                String::from_utf8_lossy(&out.stderr)
+            ));
+        }
+        let ar = std::env::var("AR").unwrap_or_else(|_| "ar".into());
+        let _ = std::fs::remove_file(&lib);
+        let out = Command::new(&ar)
+            .arg("rcs")
+            .arg(&lib)
+            .arg(&obj)
+            .output()
+            .map_err(|e| format!("error: cannot run '{ar}': {e} (set AR to choose an archiver)"))?;
+        if !out.status.success() {
+            return Err(format!("error: '{ar}' failed\n{}", String::from_utf8_lossy(&out.stderr)));
+        }
+        std::fs::write(&header, tinyswift::codegen_c::c_header(checked, &name))
+            .map_err(|e| format!("error: cannot write '{}': {e}", header.display()))
+    })();
+    let _ = std::fs::remove_file(&obj);
+    let _ = std::fs::remove_file(&c_path);
+    match result {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("{e}");
+            ExitCode::FAILURE
+        }
+    }
 }
 
 /// Where `build` and `run` put the executable (`run` in a temporary
@@ -464,7 +547,7 @@ fn cache_dir() -> Option<PathBuf> {
 /// binary, the sources, the options, the C inputs and `CC`).
 fn cache_entry(opts: &Opts, files: &[(String, String)]) -> Option<PathBuf> {
     use std::hash::{Hash, Hasher};
-    if !matches!(opts.cmd.as_str(), "build" | "run") {
+    if !matches!(opts.cmd.as_str(), "build" | "run") || opts.library {
         return None;
     }
     let dir = cache_dir()?;
@@ -657,7 +740,8 @@ fn llvm(opts: &Opts, file: &SourceFile, m: &tinyswift::ir::Module) -> ExitCode {
     let (exe, _tmp) = exe_path(opts);
     let ll_path = exe.with_extension("ll");
     let rt_path = exe.with_extension("rt.c");
-    let written = std::fs::write(&ll_path, ll).and_then(|_| std::fs::write(&rt_path, tinyswift::llvm::RUNTIME_C));
+    let written = std::fs::write(&ll_path, ll)
+        .and_then(|_| std::fs::write(&rt_path, format!("{}\n{}", tinyswift::llvm::RUNTIME_C, m.c_source)));
     if let Err(e) = written {
         eprintln!("error: cannot write '{}': {e}", ll_path.display());
         return ExitCode::FAILURE;
@@ -721,7 +805,7 @@ fn native(opts: &Opts, file: &SourceFile, m: &tinyswift::ir::Module) -> ExitCode
         return ExitCode::SUCCESS;
     }
     let (exe, _tmp) = exe_path(opts);
-    if let Err(e) = link(&obj, &exe, opts) {
+    if let Err(e) = link(&obj, &m.c_source, &exe, opts) {
         eprintln!("{e}");
         return ExitCode::FAILURE;
     }
@@ -736,10 +820,17 @@ fn native(_: &Opts, _: &SourceFile, _: &tinyswift::ir::Module) -> ExitCode {
 
 /// Links an object file into an executable with the C compiler driver.
 #[cfg(feature = "cranelift")]
-fn link(obj: &[u8], exe: &Path, opts: &Opts) -> Result<(), String> {
+fn link(obj: &[u8], c_source: &str, exe: &Path, opts: &Opts) -> Result<(), String> {
     let o_path = exe.with_extension("o");
     std::fs::write(&o_path, obj).map_err(|e| format!("error: cannot write '{}': {e}", o_path.display()))?;
     let (compiler, mut cmd) = c_compiler(opts);
+    // The shims for C functions with struct parameters or results.
+    let shim_path = exe.with_extension("shim.c");
+    if !c_source.is_empty() {
+        std::fs::write(&shim_path, c_source)
+            .map_err(|e| format!("error: cannot write '{}': {e}", shim_path.display()))?;
+        cmd.args([opts.opt.as_str(), "-w"]).arg(&shim_path);
+    }
     let out = cmd
         .arg("-o")
         .arg(exe)
@@ -749,6 +840,7 @@ fn link(obj: &[u8], exe: &Path, opts: &Opts) -> Result<(), String> {
         .output()
         .map_err(|e| format!("error: cannot run the linker '{compiler}': {e} (set CC to choose one)"))?;
     let _ = std::fs::remove_file(&o_path);
+    let _ = std::fs::remove_file(&shim_path);
     if !out.status.success() {
         return Err(format!("error: linking failed\n{}", String::from_utf8_lossy(&out.stderr)));
     }

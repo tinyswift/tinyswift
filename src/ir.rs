@@ -416,6 +416,9 @@ pub struct Module {
     pub globals: Vec<(String, Type)>,
     /// Functions exported from Wasm (`@_expose(wasm)`).
     pub exports: Vec<Export>,
+    /// C source that native code links with: shims through which C
+    /// functions taking or returning structs by value are called.
+    pub c_source: String,
 }
 
 /// A function exported from Wasm.
