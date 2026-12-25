@@ -293,6 +293,10 @@ Status: ✅ done · 🚧 in progress · ⏳ planned
   `onTermination`, `finish(throwing:)`), buffered since tasks run eagerly.
 * ✅ Library methods on call receivers (`s.filter { .. }.sorted()`);
   dictionary `mapValues`, `compactMapValues`, `filter`.
+* ✅ `String.Index` (`startIndex`, `endIndex`, `index(after:)`,
+  `index(_:offsetBy:limitedBy:)`, `distance`, `firstIndex`, `lastIndex`,
+  `s[i]`, index ranges, `prefix(upTo:)`, `suffix(from:)`), Foundation
+  `capitalized`, `Optional.map`/`flatMap`, `Range<Double>` annotations.
 * ✅ `zip`, array `flatMap`, `lastIndex(of:)`, `lastIndex(where:)`,
   `last(where:)`, `max`/`min` of any `Comparable`, `CaseIterable` enums.
 * ✅ Integer `leadingZeroBitCount` / `trailingZeroBitCount` /

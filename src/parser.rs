@@ -683,6 +683,13 @@ impl Parser {
                 {
                     return Ok(TypeRef { kind: TypeRefKind::Name(name), span: span.to(end) });
                 }
+                // Ranges of `Double` are library structs of their own.
+                if matches!(name.as_str(), "Range" | "ClosedRange")
+                    && matches!(&args[..], [TypeRef { kind: TypeRefKind::Name(a), .. }] if a == "Double")
+                {
+                    let lib = if name == "Range" { "__DoubleRange" } else { "__DoubleClosedRange" };
+                    return Ok(TypeRef { kind: TypeRefKind::Name(lib.into()), span: span.to(end) });
+                }
                 if matches!(name.as_str(), "Range" | "ClosedRange") {
                     return Err(Diagnostic::error(span.to(end), format!("only '{name}<Int>' is supported yet")));
                 }
@@ -699,6 +706,10 @@ impl Parser {
                     let (m, mspan) = self.ident("member type name")?;
                     name = format!("{name}.{m}");
                     span = span.to(mspan);
+                }
+                // `String.Index` is the library's `__StringIndex`.
+                if name == "String.Index" || name == "Substring.Index" {
+                    name = "__StringIndex".into();
                 }
                 TypeRef { kind: TypeRefKind::Name(name), span }
             }

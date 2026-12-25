@@ -310,6 +310,106 @@ func __tsStrRange(_ s: String, _ from: Int, _ to: Int) -> String {
     }
     return out
 }
+// `String.Index`: a character offset (indices of a string and of its
+// substrings are not shared, a known difference from Swift).
+struct __StringIndex: Comparable {
+    let _offset: Int
+    static func < (a: __StringIndex, b: __StringIndex) -> Bool {
+        return a._offset < b._offset
+    }
+    static func == (a: __StringIndex, b: __StringIndex) -> Bool {
+        return a._offset == b._offset
+    }
+}
+func __tsStrStartIndex(_ s: String) -> __StringIndex {
+    return __StringIndex(_offset: 0)
+}
+func __tsStrEndIndex(_ s: String) -> __StringIndex {
+    return __StringIndex(_offset: s.count)
+}
+func __tsStrIndexAfter(_ s: String, after i: __StringIndex) -> __StringIndex {
+    precondition(i._offset < s.count, "String index is out of bounds")
+    return __StringIndex(_offset: i._offset + 1)
+}
+func __tsStrIndexBefore(_ s: String, before i: __StringIndex) -> __StringIndex {
+    precondition(i._offset > 0, "String index is out of bounds")
+    return __StringIndex(_offset: i._offset - 1)
+}
+func __tsStrIndexOffset(_ s: String, _ i: __StringIndex, offsetBy n: Int) -> __StringIndex {
+    let o = i._offset + n
+    precondition(o >= 0 && o <= s.count, "String index is out of bounds")
+    return __StringIndex(_offset: o)
+}
+func __tsStrIndexOffsetLimited(
+    _ s: String, _ i: __StringIndex, offsetBy n: Int, limitedBy limit: __StringIndex
+) -> __StringIndex? {
+    let o = i._offset + n
+    if n >= 0 ? (i._offset <= limit._offset && o > limit._offset) : (i._offset >= limit._offset && o < limit._offset) {
+        return nil
+    }
+    precondition(o >= 0 && o <= s.count, "String index is out of bounds")
+    return __StringIndex(_offset: o)
+}
+func __tsStrDistance(_ s: String, from a: __StringIndex, to b: __StringIndex) -> Int {
+    return b._offset - a._offset
+}
+func __tsStrCharAt(_ s: String, _ i: __StringIndex) -> Character {
+    var k = 0
+    for c in s {
+        if k == i._offset {
+            return c
+        }
+        k += 1
+    }
+    fatalError("String index is out of bounds")
+}
+func __tsStrFirstIndexOf(_ s: String, of x: Character) -> __StringIndex? {
+    var k = 0
+    for c in s {
+        if c == x {
+            return __StringIndex(_offset: k)
+        }
+        k += 1
+    }
+    return nil
+}
+func __tsStrFirstIndexWhere(_ s: String, where test: (Character) throws -> Bool) rethrows -> __StringIndex? {
+    var k = 0
+    for c in s {
+        if try test(c) {
+            return __StringIndex(_offset: k)
+        }
+        k += 1
+    }
+    return nil
+}
+func __tsStrLastIndexOf(_ s: String, of x: Character) -> __StringIndex? {
+    var found: __StringIndex? = nil
+    var k = 0
+    for c in s {
+        if c == x {
+            found = __StringIndex(_offset: k)
+        }
+        k += 1
+    }
+    return found
+}
+func __tsStrSliceIndex(_ s: String, _ lo: __StringIndex, _ hi: __StringIndex) -> String {
+    precondition(lo._offset >= 0 && lo._offset <= hi._offset && hi._offset <= s.count, "String index range is out of bounds")
+    return __tsStrRange(s, lo._offset, hi._offset)
+}
+func __tsStrSliceThrough(_ s: String, _ lo: __StringIndex, _ hi: __StringIndex) -> String {
+    return __tsStrSliceIndex(s, lo, __StringIndex(_offset: hi._offset + 1))
+}
+func __tsStrPrefixUpTo(_ s: String, upTo i: __StringIndex) -> String {
+    return __tsStrSliceIndex(s, __StringIndex(_offset: 0), i)
+}
+func __tsStrPrefixThrough(_ s: String, through i: __StringIndex) -> String {
+    return __tsStrSliceIndex(s, __StringIndex(_offset: 0), __StringIndex(_offset: i._offset + 1))
+}
+func __tsStrSuffixFrom(_ s: String, from i: __StringIndex) -> String {
+    return __tsStrSliceIndex(s, i, __StringIndex(_offset: s.count))
+}
 func __tsStrSplit(
     _ s: String, separator: Character, maxSplits: Int = Int.max, omittingEmptySubsequences: Bool = true
 ) -> [String] {
@@ -378,6 +478,18 @@ func __tsStrReplacing(_ s: String, _ target: String, with replacement: String) -
         }
     }
     return out
+}
+func __tsOptionalMap<T, U>(_ x: T?, _ transform: (T) throws -> U) rethrows -> U? {
+    if let v = x {
+        return try transform(v)
+    }
+    return nil
+}
+func __tsOptionalFlatMap<T, U>(_ x: T?, _ transform: (T) throws -> U?) rethrows -> U? {
+    if let v = x {
+        return try transform(v)
+    }
+    return nil
 }
 func __tsFlatMap<T, U>(_ xs: [T], _ transform: (T) throws -> [U]) rethrows -> [U] {
     var out: [U] = []
@@ -1631,6 +1743,24 @@ struct CharacterSet {
             return c.isPunctuation
         }
     }
+}
+// `capitalized`: each word's first character uppercased and the rest
+// lowercased, words being separated by whitespace.
+func __tsStrCapitalized(_ s: String) -> String {
+    var out = ""
+    var start = true
+    for c in s {
+        if c == " " || c == "\t" || c == "\n" || c == "\r" {
+            out.append(c)
+            start = true
+        } else if start {
+            out += c.uppercased()
+            start = false
+        } else {
+            out += c.lowercased()
+        }
+    }
+    return out
 }
 func __tsStrTrimming(_ s: String, in set: CharacterSet) -> String {
     let cs = Array(s)

@@ -5859,6 +5859,8 @@ struct Checker {
                     return .bool
                 case "first", "last":
                     return .optional(.character)
+                case "startIndex", "endIndex", "capitalized":
+                    throw Unsupported(what: "string indices")
                 default:
                     throw CheckError(message: "value of type 'String' has no member '\(field)'")
                 }
@@ -8025,7 +8027,7 @@ struct Checker {
                 r = .array(.string)
                 arg = .character
             case "dropFirst", "dropLast", "prefix", "suffix", "starts", "replacing", "trimmingCharacters",
-                    "replacingOccurrences", "components":
+                    "replacingOccurrences", "components", "index", "distance", "firstIndex", "lastIndex":
                 throw Unsupported(what: "library string methods")
             default:
                 throw CheckError(message: "value of type 'String' has no member '\(name)'")

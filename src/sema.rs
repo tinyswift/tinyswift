@@ -4280,8 +4280,11 @@ impl Checker {
                 }
                 // `s.utf8` and `s.unicodeScalars` are checked again as calls,
                 // from the unchecked base.
-                let unchecked =
-                    (field == "utf8" || field == "unicodeScalars" || field == "span").then(|| (**base).clone());
+                let unchecked = matches!(
+                    field.as_str(),
+                    "utf8" | "unicodeScalars" | "span" | "startIndex" | "endIndex" | "capitalized"
+                )
+                .then(|| (**base).clone());
                 let bt = self.expr(base, None)?;
                 if field == "unicodeScalars"
                     && matches!(bt, Type::String | Type::Character)
@@ -4396,6 +4399,24 @@ impl Checker {
                     let span = e.span;
                     e.kind = ExprKind::Call {
                         callee: Callee::Name("__tsUTF8".into(), span),
+                        args: vec![Arg { label: None, value: base }],
+                        target: CallTarget::Unresolved,
+                    };
+                    return self.expr(e, expected);
+                }
+                if bt == Type::String
+                    && (matches!(field.as_str(), "startIndex" | "endIndex")
+                        || (field == "capitalized" && self.foundation))
+                    && let Some(base) = unchecked
+                {
+                    let span = e.span;
+                    let f = match field.as_str() {
+                        "startIndex" => "__tsStrStartIndex",
+                        "endIndex" => "__tsStrEndIndex",
+                        _ => "__tsStrCapitalized",
+                    };
+                    e.kind = ExprKind::Call {
+                        callee: Callee::Name(f.into(), span),
                         args: vec![Arg { label: None, value: base }],
                         target: CallTarget::Unresolved,
                     };
@@ -5090,6 +5111,29 @@ impl Checker {
                 {
                     return self.user_subscript(e, id);
                 }
+                // `s[i]` with a `String.Index`: a library function.
+                if bt == Type::String
+                    && let Ok(Type::Struct(id)) = self.expr(index, None)
+                    && self.struct_info(id).name == "__StringIndex"
+                {
+                    let span = e.span;
+                    let ExprKind::Subscript(base, index) = std::mem::replace(&mut e.kind, ExprKind::Nil) else {
+                        unreachable!()
+                    };
+                    let (bspan, ispan, ity) = (base.span, index.span, index.ty);
+                    let mut b = Expr::new(ExprKind::Checked(base), bspan);
+                    b.ty = Type::String;
+                    let mut i = Expr::new(ExprKind::Checked(index), ispan);
+                    i.ty = ity;
+                    e.kind = ExprKind::Call {
+                        callee: Callee::Name("__tsStrCharAt".into(), span),
+                        args: vec![Arg { label: None, value: b }, Arg { label: None, value: i }],
+                        target: CallTarget::Unresolved,
+                    };
+                    let r = self.expr(e, expected);
+                    strip_checked(e);
+                    return r;
+                }
                 let Some(elem) = bt.array_elem() else {
                     let msg = if bt == Type::String {
                         "'subscript(_:)' is unavailable: cannot subscript String with an Int".to_string()
@@ -5122,6 +5166,37 @@ impl Checker {
         let span = e.span;
         let ExprKind::Subscript(base, index) = &mut e.kind else { unreachable!() };
         let ExprKind::Call { callee: Callee::Name(marker, _), args, .. } = &mut index.kind else { unreachable!() };
+        // `s[i..<j]`, `s[i...]`, ... with `String.Index` bounds: a copy (a
+        // `Substring` is a `String` here).
+        if plain_expr(base) && self.expr(&mut base.clone(), None).ok() == Some(Type::String) {
+            if args
+                .iter()
+                .any(|a| plain_expr(&a.value) && self.expr(&mut a.value.clone(), None).is_ok_and(|t| t.is_integer()))
+            {
+                return Err(Diagnostic::error(
+                    span,
+                    "'subscript(_:)' is unavailable: cannot subscript String with an integer range, use a String.Index range instead",
+                ));
+            }
+            let mut bounds = std::mem::take(args);
+            let labels: Vec<String> = bounds.iter().map(|a| a.label.clone().unwrap_or_default()).collect();
+            let labels: Vec<&str> = labels.iter().map(String::as_str).collect();
+            let (f, new_labels): (&str, &[Option<&str>]) = match labels.as_slice() {
+                ["from"] => ("__tsStrSuffixFrom", &[Some("from")]),
+                ["upTo"] => ("__tsStrPrefixUpTo", &[Some("upTo")]),
+                ["through"] => ("__tsStrPrefixThrough", &[Some("through")]),
+                [_, "through"] => ("__tsStrSliceThrough", &[None, None]),
+                _ => ("__tsStrSliceIndex", &[None, None]),
+            };
+            for (a, l) in bounds.iter_mut().zip(new_labels) {
+                a.label = l.map(str::to_string);
+            }
+            let base = std::mem::replace(base, Box::new(Expr::new(ExprKind::Nil, span)));
+            bounds.insert(0, Arg { label: None, value: *base });
+            e.kind =
+                ExprKind::Call { callee: Callee::Name(f.into(), span), args: bounds, target: CallTarget::Unresolved };
+            return self.expr(e, None);
+        }
         if marker == SLICE_INDEX {
             return Err(Diagnostic::error(span, "slices are only supported where a copy behaves the same").with_note(
                 format!("use the slice in 'Array(...)', 'String(...)', a 'for' loop, or with {SLICE_MEMBERS}"),
@@ -5498,6 +5573,26 @@ impl Checker {
                     || plain_expr(recv))
                 .then(|| (**recv).clone());
                 let rt = self.expr(recv, None)?;
+                // `opt.map { .. }`, `opt.flatMap { .. }`: library functions.
+                if rt.optional_inner().is_some()
+                    && matches!(name.as_str(), "map" | "flatMap")
+                    && matches!(args.as_slice(), [a] if a.label.is_none())
+                    && let Some(r) = unchecked_recv.clone()
+                {
+                    let f = if name == "map" { "__tsOptionalMap" } else { "__tsOptionalFlatMap" };
+                    let (span, nspan) = (e.span, *name_span);
+                    let mut all = vec![Arg { label: None, value: r }];
+                    all.append(args);
+                    *e = Expr::new(
+                        ExprKind::Call {
+                            callee: Callee::Name(f.into(), nspan),
+                            args: all,
+                            target: CallTarget::Unresolved,
+                        },
+                        span,
+                    );
+                    return self.expr(e, expected);
+                }
                 if matches!(rt, Type::Existential(_)) {
                     let (name, nspan) = (name.clone(), *name_span);
                     let (slot, r) = self.existential_member(rt, &name, FuncKind::Normal, &labels, nspan)?;
@@ -5574,6 +5669,21 @@ impl Checker {
                         ("prefix", [None]) => Some("__tsStrPrefix"),
                         ("suffix", [None]) => Some("__tsStrSuffix"),
                         ("starts", [Some("with")]) => Some("__tsStrStarts"),
+                        ("index", [Some("after")]) => Some("__tsStrIndexAfter"),
+                        ("index", [Some("before")]) => Some("__tsStrIndexBefore"),
+                        ("index", [None, Some("offsetBy")]) => Some("__tsStrIndexOffset"),
+                        ("index", [None, Some("offsetBy"), Some("limitedBy")]) => Some("__tsStrIndexOffsetLimited"),
+                        ("distance", [Some("from"), Some("to")]) => Some("__tsStrDistance"),
+                        ("firstIndex", [Some("of")]) => Some("__tsStrFirstIndexOf"),
+                        ("firstIndex", [Some("where")]) => Some("__tsStrFirstIndexWhere"),
+                        ("firstIndex", [None]) if matches!(args[0].value.kind, ExprKind::Closure(_)) => {
+                            args[0].label = Some("where".into());
+                            Some("__tsStrFirstIndexWhere")
+                        }
+                        ("lastIndex", [Some("of")]) => Some("__tsStrLastIndexOf"),
+                        ("prefix", [Some("upTo")]) => Some("__tsStrPrefixUpTo"),
+                        ("prefix", [Some("through")]) => Some("__tsStrPrefixThrough"),
+                        ("suffix", [Some("from")]) => Some("__tsStrSuffixFrom"),
                         ("replacing", [None, Some("with")]) => Some("__tsStrReplacing"),
                         ("trimmingCharacters", [Some("in")]) if self.foundation => Some("__tsStrTrimming"),
                         ("replacingOccurrences", [Some("of"), Some("with")]) if self.foundation => {
