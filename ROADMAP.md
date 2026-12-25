@@ -502,10 +502,11 @@ Status: ✅ done · 🚧 in progress · ⏳ planned
   functions whose code changed: for the self-hosted checker, code
   generation goes from 1.6 s to 0.22 s. `TINYSWIFT_TIME_PASSES=1` prints
   how long each phase took and how many functions were reused.
+* ✅ Parallel optimization: the tinyIR optimizer simplifies functions on
+  all cores (inlining stays sequential), with identical output. The
+  self-hosted checker's optimization phase: 2.2 s → 0.7 s on 4 cores.
 * Incremental compilation driven by a query-based front end (multi-file
-  modules are in, see M7), and caching optimized tinyIR per function (the
-  optimizer, 2.3 s of the self-hosted checker's build, is now the largest
-  cost of a rebuild).
+  modules are in, see M7), and caching optimized tinyIR per function.
 
 ### M6 — Ownership and safety 🚧
 

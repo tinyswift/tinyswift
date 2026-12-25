@@ -18,10 +18,34 @@ pub fn optimize(m: &mut Module) {
         if round > 0 {
             inline(m);
         }
-        for f in &mut m.funcs {
-            simplify(f);
-        }
+        for_each_parallel(&mut m.funcs, simplify);
     }
+}
+
+/// Runs `work` on each function, on all cores: the functions are
+/// independent, and a shared queue hands the next one to whichever thread
+/// is free (sizes vary a lot).
+fn for_each_parallel(funcs: &mut [Function], work: fn(&mut Function)) {
+    let threads = if cfg!(target_family = "wasm") {
+        1
+    } else {
+        std::thread::available_parallelism().map_or(1, |n| n.get()).min(funcs.len())
+    };
+    if threads <= 1 {
+        funcs.iter_mut().for_each(work);
+        return;
+    }
+    let queue = std::sync::Mutex::new(funcs.iter_mut());
+    let next = || queue.lock().unwrap_or_else(|e| e.into_inner()).next();
+    std::thread::scope(|s| {
+        for _ in 0..threads {
+            s.spawn(|| {
+                while let Some(f) = next() {
+                    work(f);
+                }
+            });
+        }
+    });
 }
 
 /// Drops the functions that `main` cannot reach by calls or addresses
