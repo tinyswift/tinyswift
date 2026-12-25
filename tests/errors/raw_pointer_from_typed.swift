@@ -1,4 +1,4 @@
-// expect-error: 4:33: cannot convert value of type 'UnsafeMutablePointer<Int>' to 'UnsafeMutableRawPointer' (only raw pointers convert)
-@_extern(c) func handle() -> UnsafeMutableRawPointer
+// expect-error: 4:33: cannot convert value of type 'UnsafePointer<Int>' to 'UnsafeMutableRawPointer'
 let p = UnsafeMutablePointer<Int>.allocate(capacity: 1)
-let r = UnsafeMutableRawPointer(p)
+let q = UnsafePointer(p)
+let r = UnsafeMutableRawPointer(q)

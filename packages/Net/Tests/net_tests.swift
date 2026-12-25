@@ -24,6 +24,12 @@ func fail(_ what: String) {
     #expect(parseIPv4("1.2.3") == nil)
 }
 
+@Test func resolvesNames() {
+    #expect(resolveIPv4("localhost") == [127, 0, 0, 1])
+    #expect(resolveIPv4("10.1.2.3") == [10, 1, 2, 3])
+    #expect(resolveIPv4("no-such-host.invalid") == nil)
+}
+
 @Test func echoesOverTCP() {
     guard let listener = freePort(23000) else {
         fail("setup")

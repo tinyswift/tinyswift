@@ -553,7 +553,7 @@ fn net_package() {
     let out = Command::new(bin()).arg("test").current_dir(dir.join("packages/Net")).output().unwrap();
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(out.status.success(), "{stdout}{}", String::from_utf8_lossy(&out.stderr));
-    assert!(stdout.contains("Test run with 3 tests passed"), "{stdout}");
+    assert!(stdout.contains("Test run with 4 tests passed"), "{stdout}");
     let web = dir.join("examples/web");
     let backends: &[&str] = if cfg!(feature = "cranelift") { &["c", "cranelift"] } else { &["c"] };
     for backend in backends {
@@ -898,6 +898,27 @@ fn import_c_header() {
         assert_eq!(
             String::from_utf8_lossy(&out.stdout),
             "0 0 20 -1\n[1, 2]\ntrue\n",
+            "{backend}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+    // Memory C hands over through raw pointers, read and written as typed
+    // pointers, and typed pointers passed as raw ones.
+    let raw = src.join("raw");
+    for backend in ["--backend=c", "--backend=cranelift", "--backend=llvm"] {
+        if cfg!(not(feature = "cranelift")) && backend.ends_with("cranelift") || backend.ends_with("llvm") && !clang {
+            continue;
+        }
+        let out = Command::new(bin())
+            .arg("run")
+            .arg(backend)
+            .args([raw.join("main.swift"), raw.join("raw.c")])
+            .current_dir(&dir)
+            .output()
+            .unwrap();
+        assert_eq!(
+            String::from_utf8_lossy(&out.stdout),
+            "10 40\n105\n1.5 -2.5\n7 7\n6\ntrue false\n",
             "{backend}: {}",
             String::from_utf8_lossy(&out.stderr)
         );

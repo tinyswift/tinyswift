@@ -9,6 +9,13 @@
 @_extern(c, "read") func c_read(_ fd: Int32, _ buf: UnsafeMutablePointer<UInt8>, _ count: Int) -> Int
 @_extern(c, "write") func c_write(_ fd: Int32, _ buf: UnsafePointer<UInt8>, _ count: Int) -> Int
 @_extern(c, "close") func c_close(_ fd: Int32) -> Int32
+@_extern(c, "getaddrinfo") func c_getaddrinfo(
+    _ node: UnsafePointer<Int8>,
+    _ service: UnsafeRawPointer?,
+    _ hints: UnsafeRawPointer,
+    _ res: UnsafeMutablePointer<Int>
+) -> Int32
+@_extern(c, "freeaddrinfo") func c_freeaddrinfo(_ ai: UnsafeMutableRawPointer)
 
 /// An IPv4 address and port, as `struct sockaddr_in` bytes. Linux starts
 /// it with a 16-bit family; BSD and macOS with a length and a family byte.
@@ -47,6 +54,48 @@ public func parseIPv4(_ text: String) -> [UInt8]? {
     return bytes
 }
 
+/// The IPv4 address of `host` (a name, or an address in dots), from the
+/// system's resolver (`getaddrinfo`), or nil.
+public func resolveIPv4(_ host: String) -> [UInt8]? {
+    if let ip = parseIPv4(host) {
+        return ip
+    }
+    let bytes = Array(host.utf8)
+    let name = UnsafeMutablePointer<Int8>.allocate(capacity: bytes.count + 1)
+    for (i, b) in bytes.enumerated() {
+        name[i] = Int8(truncatingIfNeeded: b)
+    }
+    name[bytes.count] = 0
+    // `struct addrinfo` hints: IPv4 (`ai_family` at 4), TCP (`ai_socktype` at 8).
+    let hints = UnsafeMutablePointer<Int32>.allocate(capacity: 12)
+    for i in 0..<12 {
+        hints[i] = 0
+    }
+    hints[1] = 2
+    hints[2] = 1
+    let result = UnsafeMutablePointer<Int>.allocate(capacity: 1)
+    result[0] = 0
+    let status = c_getaddrinfo(UnsafePointer(name), nil, UnsafeRawPointer(hints), result)
+    name.deallocate()
+    hints.deallocate()
+    let list = result[0]
+    result.deallocate()
+    guard status == 0, let info = UnsafeMutableRawPointer(bitPattern: list) else {
+        return nil
+    }
+    // `ai_addr` is the pointer at offset 24 on Linux; BSD and macOS put
+    // `ai_canonname` (null here) there and `ai_addr` at 32.
+    let words = info.assumingMemoryBound(to: Int.self)
+    let addr = words[3] != 0 ? words[3] : words[4]
+    var ip: [UInt8]? = nil
+    if let sockaddr = UnsafeRawPointer(bitPattern: addr) {
+        let b = sockaddr.assumingMemoryBound(to: UInt8.self)
+        ip = [b[4], b[5], b[6], b[7]]
+    }
+    c_freeaddrinfo(info)
+    return ip
+}
+
 /// A connected TCP socket.
 public final class TCPConnection {
     public let fd: Int32
@@ -57,9 +106,9 @@ public final class TCPConnection {
         self.fd = fd
     }
 
-    /// Connects to `host` (an IPv4 address; `localhost` works too) on `port`.
+    /// Connects to `host` (a name or an IPv4 address) on `port`.
     public static func connect(host: String, port: Int) -> TCPConnection? {
-        guard let ip = parseIPv4(host == "localhost" ? "127.0.0.1" : host) else {
+        guard let ip = resolveIPv4(host) else {
             return nil
         }
         for bsd in [false, true] {

@@ -639,8 +639,14 @@ Status: ✅ done · 🚧 in progress · ⏳ planned
   function's signature, `nil` is C's null pointer. `import-c` maps
   `void *` to them, and pointers to structs a header doesn't define
   (`sqlite3 *`) to `OpaquePointer`.
+* ✅ Memory through raw pointers: `raw.assumingMemoryBound(to: T.self)`
+  (and `bindMemory(to:capacity:)`) gives a typed pointer to memory C
+  handed over, `UnsafeMutableRawPointer(typed)` passes a typed pointer
+  where C takes `void *`, and `UnsafeMutableRawPointer(bitPattern:)`
+  makes one from an address (nil for 0). The native backends translate
+  between C's addresses and linear memory with C identity functions.
 * C interop, step 3d: pointer fields, pointers to pointers, nullable
-  typed pointers, typed pointers to and from raw ones.
+  typed pointers.
 * ✅ Modules of several files, and packages: `tinyswift new`, a
   `tinyswift.toml` manifest, sources under `Sources/`, and `run`/`build`/
   `check` without file names inside a package (output in `.build/`).
@@ -708,8 +714,9 @@ Status: ✅ done · 🚧 in progress · ⏳ planned
     `HTTPResponse`, `serveHTTP` and the client `fetch`/`httpGet`.
     `examples/web` is a service built on it; CI runs the package's tests
     and drives the service with its own client on the C and Cranelift
-    backends. Next: DNS, concurrent connections (once tasks suspend), TLS
-    through a C library, WASI sockets.
+    backends. Host names resolve through `getaddrinfo` (`resolveIPv4`).
+    Next: concurrent connections (once tasks suspend), IPv6, TLS through a
+    C library, WASI sockets.
   * ✅ Standard input and arguments: `readLine()`, `CommandLine.arguments`
     on every backend (tinyIR intrinsics `read`, `args.sizes`, `args.get`;
     WASI `fd_read`/`args_get`, adapted to `wasi:cli/stdin` and
