@@ -31,6 +31,9 @@ pub fn serve(input: impl BufRead, mut output: impl Write) -> io::Result<()> {
         let result = server.handle(&method, &params);
         if let Some(id) = id {
             let reply = match result {
+                Some(Json::Obj(f)) if f.len() == 1 && f[0].0 == RPC_ERROR => {
+                    Json::obj(vec![("jsonrpc", Json::str("2.0")), ("id", id), ("error", f[0].1.clone())])
+                }
                 Some(r) => Json::obj(vec![("jsonrpc", Json::str("2.0")), ("id", id), ("result", r)]),
                 None => Json::obj(vec![
                     ("jsonrpc", Json::str("2.0")),
@@ -53,6 +56,14 @@ pub fn serve(input: impl BufRead, mut output: impl Write) -> io::Result<()> {
         output.flush()?;
     }
     Ok(())
+}
+
+/// The key of the one field of a reply from `handle` that is an error.
+const RPC_ERROR: &str = "$rpc_error";
+
+/// An error reply for `handle` to return.
+fn rpc_error(code: i64, message: &str) -> Json {
+    Json::obj(vec![(RPC_ERROR, Json::obj(vec![("code", Json::num(code as f64)), ("message", Json::str(message))]))])
 }
 
 fn read_message(input: &mut impl BufRead) -> io::Result<Option<String>> {
@@ -132,6 +143,7 @@ impl Server {
                         ("definitionProvider", Json::Bool(true)),
                         ("hoverProvider", Json::Bool(true)),
                         ("referencesProvider", Json::Bool(true)),
+                        ("renameProvider", Json::Bool(true)),
                         ("completionProvider", Json::obj(vec![("triggerCharacters", Json::Arr(vec![Json::str(".")]))])),
                     ]),
                 ),
@@ -236,16 +248,53 @@ impl Server {
                 let col = params.at(&["position", "character"]).and_then(Json::as_i64).unwrap_or(0) as usize;
                 let Some(name) = name_at(&text, offset(&text, line, col)) else { return Some(Json::Arr(vec![])) };
                 let mut out = Vec::new();
-                for (furi, ftext) in self.module_files(&uri).0 {
-                    let Ok(toks) = lexer::lex(&ftext) else { continue };
-                    for t in toks.iter().filter(|t| matches!(&t.tok, Tok::Ident(n) if *n == name)) {
+                for (furi, ftext, spans) in self.occurrences(&uri, &name) {
+                    for s in spans {
                         out.push(Json::obj(vec![
                             ("uri", Json::str(furi.clone())),
-                            ("range", range(&ftext, t.span.start, t.span.end)),
+                            ("range", range(&ftext, s.start, s.end)),
                         ]));
                     }
                 }
                 Some(Json::Arr(out))
+            }
+            "textDocument/rename" => {
+                // Every occurrence of a name the module declares, renamed
+                // (by name, like references).
+                let text = self.text(&uri)?;
+                let line = params.at(&["position", "line"]).and_then(Json::as_i64).unwrap_or(0) as usize;
+                let col = params.at(&["position", "character"]).and_then(Json::as_i64).unwrap_or(0) as usize;
+                let new_name = params.get("newName").and_then(Json::as_str).unwrap_or("");
+                let Some(name) = name_at(&text, offset(&text, line, col)) else {
+                    return Some(rpc_error(-32602, "there is no name here to rename"));
+                };
+                if !matches!(lexer::lex(new_name).as_deref(), Ok([t, _]) if matches!(&t.tok, Tok::Ident(n) if n == new_name))
+                {
+                    return Some(rpc_error(-32602, &format!("'{new_name}' is not a valid identifier")));
+                }
+                let declared = !self.lookup(&uri, &name).is_empty()
+                    || self.module_files(&uri).0.iter().any(|(_, t)| declared_names(t).contains(&name));
+                if !declared {
+                    return Some(rpc_error(-32602, &format!("'{name}' is not declared in this module")));
+                }
+                let changes = self
+                    .occurrences(&uri, &name)
+                    .into_iter()
+                    .filter(|(_, _, spans)| !spans.is_empty())
+                    .map(|(furi, ftext, spans)| {
+                        let edits = spans
+                            .iter()
+                            .map(|s| {
+                                Json::obj(vec![
+                                    ("range", range(&ftext, s.start, s.end)),
+                                    ("newText", Json::str(new_name)),
+                                ])
+                            })
+                            .collect();
+                        (furi, Json::Arr(edits))
+                    })
+                    .collect();
+                Some(Json::obj(vec![("changes", Json::Obj(changes))]))
             }
             "textDocument/completion" => {
                 let text = self.text(&uri)?;
@@ -262,6 +311,17 @@ impl Server {
             _ if method.starts_with("$/") || params.get("textDocument").is_some() => Some(Json::Null),
             _ => None,
         }
+    }
+
+    /// The spans of identifier `name` in each file of the module of `uri`.
+    fn occurrences(&self, uri: &str, name: &str) -> Vec<(String, String, Vec<Span>)> {
+        let mut out = Vec::new();
+        for (furi, ftext) in self.module_files(uri).0 {
+            let Ok(toks) = lexer::lex(&ftext) else { continue };
+            let spans = toks.iter().filter(|t| matches!(&t.tok, Tok::Ident(n) if n == name)).map(|t| t.span).collect();
+            out.push((furi, ftext, spans));
+        }
+        out
     }
 
     /// An open document's text, or the file's.

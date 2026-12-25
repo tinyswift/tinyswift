@@ -962,6 +962,26 @@ fn language_server() {
     want.sort();
     assert_eq!(uris, want);
 
+    // Renaming `area` edits both files; `Int` (not declared here) and a
+    // keyword as the new name are refused.
+    let rename = |id: u32, character: u32, new_name: &str| {
+        format!(
+            r#"{{"jsonrpc":"2.0","id":{id},"method":"textDocument/rename","params":{{"textDocument":{{"uri":{}}},"position":{{"line":0,"character":{character}}},"newName":"{new_name}"}}}}"#,
+            esc(&main_uri)
+        )
+    };
+    send(rename(32, 15, "surface"));
+    let renamed = recv();
+    let changes = renamed.at(&["result", "changes"]).unwrap();
+    for u in [&main_uri, &shapes_uri] {
+        let edits = changes.get(u).and_then(Json::as_array).unwrap();
+        assert!(edits.iter().all(|e| e.get("newText").and_then(Json::as_str) == Some("surface")));
+    }
+    send(rename(33, 15, "while"));
+    assert_eq!(recv().at(&["error", "code"]).and_then(Json::as_i64), Some(-32602));
+    send(rename(34, 8, "Integer"));
+    assert_eq!(recv().at(&["error", "code"]).and_then(Json::as_i64), Some(-32602));
+
     // Hovering a variable shows its type from the checker.
     send(format!(
         r#"{{"jsonrpc":"2.0","id":30,"method":"textDocument/hover","params":{{"textDocument":{{"uri":{}}},"position":{{"line":1,"character":7}}}}}}"#,

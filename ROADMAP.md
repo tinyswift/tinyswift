@@ -632,7 +632,10 @@ Status: ✅ done · 🚧 in progress · ⏳ planned
   type of `x` when the text alone does not tell.
 * ✅ Language server references: every use of the name under the cursor
   in the module (by name; shadowing is not told apart).
-* Language server, next: fix-its and rename (and the same through MCP).
+* ✅ Language server rename: every occurrence of a name the module
+  declares, in every file (refused for library names and for a new name
+  that is not an identifier).
+* Language server, next: fix-its (and the same through MCP).
 
 ### M8 — Production 🚧
 
