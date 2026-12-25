@@ -950,6 +950,7 @@ fn children(e: &mut Expr) -> Vec<(&mut Expr, Eval)> {
         | ExprKind::Upcast(a)
         | ExprKind::Erase(a)
         | ExprKind::Try(_, a)
+        | ExprKind::Checked(a)
         | ExprKind::Await(a) => vec![(a, Always)],
         ExprKind::OptionalEval(a) => vec![(a, Maybe)],
         ExprKind::Consume(a) | ExprKind::InOut(a) => vec![(a, Place)],

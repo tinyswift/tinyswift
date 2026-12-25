@@ -238,14 +238,30 @@ fn collect_sequence(e: &mut Expr) {
     *e = Expr::new(ExprKind::Call { callee, args, target: CallTarget::Unresolved }, span);
 }
 
+/// Replaces each `Checked(x)` in `e` (outside closures) with `x`.
+fn strip_checked(e: &mut Expr) {
+    if let ExprKind::Checked(inner) = &mut e.kind {
+        let inner = std::mem::replace(&mut **inner, Expr::new(ExprKind::Nil, e.span));
+        *e = inner;
+        return;
+    }
+    moves::for_each_child(e, &mut |c| strip_checked(c));
+}
+
 /// Whether checking `e` twice is harmless: no closures, no assignments.
 fn plain_expr(e: &Expr) -> bool {
     match &e.kind {
-        ExprKind::Int(_) | ExprKind::Float(_) | ExprKind::Bool(_) | ExprKind::Name(_) | ExprKind::SelfRef => true,
+        ExprKind::Int(_)
+        | ExprKind::Float(_)
+        | ExprKind::Bool(_)
+        | ExprKind::Name(_)
+        | ExprKind::SelfRef
+        | ExprKind::Checked(_) => true,
         ExprKind::Str(parts) => parts.iter().all(|p| matches!(p, InterpPart::Lit(_))),
         ExprKind::Member(b, _, _) | ExprKind::Paren(b) | ExprKind::Unary(_, b) => plain_expr(b),
         ExprKind::Binary(_, a, b) | ExprKind::Subscript(a, b) => plain_expr(a) && plain_expr(b),
         ExprKind::ArrayLit(elems) => elems.iter().all(plain_expr),
+        ExprKind::DictLit(pairs) => pairs.iter().all(|(k, v)| plain_expr(k) && plain_expr(v)),
         ExprKind::Call { callee, args, .. } => {
             let callee_ok = match callee {
                 Callee::Name(..) | Callee::ImplicitMember(..) | Callee::Type(_) => true,
@@ -4516,6 +4532,7 @@ impl Checker {
             | ExprKind::Upcast(_)
             | ExprKind::Erase(_)
             | ExprKind::FuncRef(_) => e.ty,
+            ExprKind::Checked(inner) => inner.ty,
             ExprKind::Closure(_) => return self.closure(e, expected),
             ExprKind::Cast { value, kind, ty, target } => {
                 let t = self.resolve_value_type(ty)?;
@@ -4646,6 +4663,8 @@ impl Checker {
             }
             ExprKind::Ternary(c, a, b) => {
                 self.cond(c)?;
+                // A placeholder (`T?` while inferring `T`) says nothing.
+                let expected = expected.filter(|t| !has_unknown(*t));
                 let at = self.expr(a, expected)?;
                 let bt = self.expr(b, expected.or(Some(at)))?;
                 let want = expected.filter(|w| self.convertible(at, *w) && self.convertible(bt, *w));
@@ -5246,6 +5265,23 @@ impl Checker {
     }
 
     fn call(&mut self, e: &mut Expr, expected: Option<Type>) -> Result<Type> {
+        // `xs.filter { .. }.sorted()`: the library rewrites of a method call
+        // may check its receiver more than once, which only plain receivers
+        // allow; so a call receiver is checked first, once.
+        if let ExprKind::Call { callee: Callee::Method(recv, _, _), .. } = &mut e.kind
+            && matches!(recv.kind, ExprKind::Call { .. })
+            && !plain_expr(recv)
+        {
+            self.expr(recv, None)?;
+            let span = recv.span;
+            let inner = std::mem::replace(&mut **recv, Expr::new(ExprKind::Nil, span));
+            let ty = inner.ty;
+            **recv = Expr::new(ExprKind::Checked(Box::new(inner)), span);
+            recv.ty = ty;
+            let r = self.call(e, expected);
+            strip_checked(e);
+            return r;
+        }
         if self.foundation {
             stdlib::foundation_call(e)?;
             if self.json_call(e)? {
@@ -5577,6 +5613,26 @@ impl Checker {
                         ("removeValue", [Some("forKey")]) => ("removeValue", vec![k], Type::optional(v)),
                         ("updateValue", [None, Some("forKey")]) => ("updateValue", vec![v, k], Type::optional(v)),
                         ("removeAll", []) => ("removeAll", vec![], Type::Void),
+                        // `d.mapValues { .. }`, `d.filter { .. }`: library functions.
+                        ("mapValues" | "compactMapValues" | "filter", [None]) if unchecked_recv.is_some() => {
+                            let span = e.span;
+                            let f = match name.as_str() {
+                                "mapValues" => "__tsDictMapValues",
+                                "compactMapValues" => "__tsDictCompactMapValues",
+                                _ => "__tsDictFilter",
+                            };
+                            let mut new_args = vec![Arg { label: None, value: unchecked_recv.unwrap() }];
+                            new_args.append(args);
+                            *e = Expr::new(
+                                ExprKind::Call {
+                                    callee: Callee::Name(f.into(), nspan),
+                                    args: new_args,
+                                    target: CallTarget::Unresolved,
+                                },
+                                span,
+                            );
+                            return self.expr(e, expected);
+                        }
                         // Sequence methods: over the `(key:, value:)` pairs.
                         (
                             "sorted" | "map" | "compactMap" | "flatMap" | "forEach" | "contains" | "first" | "reduce"
@@ -6853,7 +6909,7 @@ impl Checker {
 
     /// `{ (x: T) -> R in ... }`, typed from its annotations and context.
     fn closure(&mut self, e: &mut Expr, expected: Option<Type>) -> Result<Type> {
-        let optional_result = std::mem::take(&mut self.optional_result);
+        let mut optional_result = std::mem::take(&mut self.optional_result);
         let aliases = std::mem::take(&mut self.capture_aliases);
         let nonescaping = std::mem::take(&mut self.nonescaping_arg);
         let span = e.span;
@@ -6899,6 +6955,13 @@ impl Checker {
             Some(tr) => Some(self.resolve_type(tr)?),
             None => want.as_ref().map(|w| w.1).filter(|t| *t != Type::Unknown),
         };
+        // `T?` while inferring `T` (`compactMapValues`): an optional of
+        // what the body gives.
+        let infer_optional = c.ret.is_none() && ret.is_some_and(|t| t.optional_inner() == Some(Type::Unknown));
+        if infer_optional {
+            ret = None;
+            optional_result = true;
+        }
 
         // The body is checked like a function's, in a scope of its own.
         self.counter += 1;
@@ -6958,7 +7021,7 @@ impl Checker {
                         if t == Type::Nil {
                             return Err(Diagnostic::error(x.span, "'nil' requires a contextual type"));
                         }
-                        t
+                        if infer_optional && t.optional_inner().is_none() { Type::optional(t) } else { t }
                     }
                     // A body with `return value`: the first return's type
                     // (see `stmt`).

@@ -550,6 +550,9 @@ pub enum ExprKind {
     Try(TryKind, Box<Expr>),
     /// `await x`: marks the async calls in `x`.
     Await(Box<Expr>),
+    /// An expression the type checker has already checked (its `ty` is
+    /// set); only exists while checking the call it is part of.
+    Checked(Box<Expr>),
     /// `.name`, resolved from the contextual type.
     ImplicitMember(String, Span),
     /// An enum case without associated values (set by the type checker).

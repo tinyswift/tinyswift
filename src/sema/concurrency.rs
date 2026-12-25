@@ -106,6 +106,94 @@ protocol AsyncSequence {
     associatedtype AsyncIterator: AsyncIteratorProtocol
     func makeAsyncIterator() -> AsyncIterator
 }
+enum __AsyncStreamTermination {
+    case finished
+    case cancelled
+}
+final class __AsyncStreamContinuation<Element> {
+    var __items: [Element] = []
+    var __finished = false
+    var onTermination: ((__AsyncStreamTermination) -> Void)? = nil
+    init() {}
+    func yield(_ value: Element) {
+        if !__finished {
+            __items.append(value)
+        }
+    }
+    func finish() {
+        if !__finished {
+            __finished = true
+            if let f = onTermination {
+                onTermination = nil
+                f(.finished)
+            }
+        }
+    }
+}
+// Tasks run eagerly, so a stream buffers what its producer yields and
+// its consumer drains the buffer.
+final class AsyncStream<Element> {
+    let __continuation = __AsyncStreamContinuation<Element>()
+    var __taken = 0
+    init(_ build: (__AsyncStreamContinuation<Element>) -> Void) {
+        build(__continuation)
+    }
+    init(__empty: Bool) {}
+    func next() async -> Element? {
+        if __taken == __continuation.__items.count {
+            return nil
+        }
+        __taken += 1
+        return __continuation.__items[__taken - 1]
+    }
+    func makeAsyncIterator() -> AsyncStream<Element> {
+        return self
+    }
+}
+func __tsMakeStream<Element>(_ stream: AsyncStream<Element>) -> (stream: AsyncStream<Element>, continuation: __AsyncStreamContinuation<Element>) {
+    return (stream: stream, continuation: stream.__continuation)
+}
+final class __AsyncThrowingStreamContinuation<Element> {
+    var __items: [Element] = []
+    var __finished = false
+    var __error: (any Error)? = nil
+    init() {}
+    func yield(_ value: Element) {
+        if !__finished {
+            __items.append(value)
+        }
+    }
+    func finish() {
+        __finished = true
+    }
+    func finish(throwing error: any Error) {
+        if !__finished {
+            __error = error
+        }
+        __finished = true
+    }
+}
+final class AsyncThrowingStream<Element, Failure> {
+    let __continuation = __AsyncThrowingStreamContinuation<Element>()
+    var __taken = 0
+    init(_ build: (__AsyncThrowingStreamContinuation<Element>) -> Void) {
+        build(__continuation)
+    }
+    func next() async throws -> Element? {
+        if __taken == __continuation.__items.count {
+            if let e = __continuation.__error {
+                __continuation.__error = nil
+                throw e
+            }
+            return nil
+        }
+        __taken += 1
+        return __continuation.__items[__taken - 1]
+    }
+    func makeAsyncIterator() -> AsyncThrowingStream<Element, Failure> {
+        return self
+    }
+}
 final class TaskGroup<ChildTaskResult: Sendable> {
     var __results: [ChildTaskResult] = []
     var __taken = 0
@@ -454,6 +542,9 @@ impl Checker {
             }
             _ => {}
         }
+        if let Some(()) = rewrite_stream(e)? {
+            return Ok(());
+        }
         let ExprKind::Call { callee: Callee::Name(name, _), .. } = &mut e.kind else { return Ok(()) };
         if let Some(group) = match name.as_str() {
             "withTaskGroup" => Some("TaskGroup"),
@@ -488,6 +579,60 @@ impl Checker {
             .into();
         }
         Ok(())
+    }
+}
+
+/// `AsyncStream(Int.self) { .. }` becomes `AsyncStream<Int> { .. }`, and
+/// `AsyncStream.makeStream(of: Int.self)` becomes
+/// `__tsMakeStream(AsyncStream<Int>(__empty: true))`.
+fn rewrite_stream(e: &mut Expr) -> Result<Option<()>> {
+    let type_of = |x: &Expr| match &x.kind {
+        ExprKind::Member(base, m, _) if m == "self" => json::type_ref_of(base),
+        _ => None,
+    };
+    let span = e.span;
+    let ExprKind::Call { callee, args, .. } = &mut e.kind else { return Ok(None) };
+    match callee {
+        Callee::Name(n, nspan) if matches!(n.as_str(), "AsyncStream" | "AsyncThrowingStream") => {
+            let Some(t) = args.first().filter(|a| a.label.is_none()).and_then(|a| type_of(&a.value)) else {
+                return Ok(None);
+            };
+            args.remove(0);
+            // `bufferingPolicy:` does not matter: nothing is dropped.
+            args.retain(|a| a.label.as_deref() != Some("bufferingPolicy"));
+            if let Some(a) = args.iter_mut().find(|a| a.label.as_deref() == Some("throwing")) {
+                return Err(Diagnostic::error(a.value.span, "typed stream failures are not supported yet"));
+            }
+            let mut targs = vec![t];
+            if n == "AsyncThrowingStream" {
+                targs.push(TypeRef { kind: TypeRefKind::Name("Error".into()), span: *nspan });
+            }
+            *callee = Callee::Type(TypeRef { kind: TypeRefKind::Generic(n.clone(), targs), span: *nspan });
+            Ok(Some(()))
+        }
+        Callee::Method(b, m, mspan)
+            if m == "makeStream" && matches!(&b.kind, ExprKind::Name(n) if n == "AsyncStream") =>
+        {
+            let Some(t) = args.iter().find(|a| a.label.as_deref() == Some("of")).and_then(|a| type_of(&a.value)) else {
+                return Err(Diagnostic::error(span, "expected the element type, as in 'makeStream(of: Int.self)'"));
+            };
+            let mspan = *mspan;
+            let stream = Expr::new(
+                ExprKind::Call {
+                    callee: Callee::Type(TypeRef {
+                        kind: TypeRefKind::Generic("AsyncStream".into(), vec![t]),
+                        span: mspan,
+                    }),
+                    args: vec![Arg { label: Some("__empty".into()), value: Expr::new(ExprKind::Bool(true), mspan) }],
+                    target: CallTarget::Unresolved,
+                },
+                span,
+            );
+            *callee = Callee::Name("__tsMakeStream".into(), mspan);
+            *args = vec![Arg { label: None, value: stream }];
+            Ok(Some(()))
+        }
+        _ => Ok(None),
     }
 }
 
