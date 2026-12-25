@@ -1,10 +1,11 @@
 //! `async`/`await`, `Task` and actors.
 //!
-//! Tasks run eagerly: `Task { ... }` runs its body to completion right
-//! away, and an `async` call runs before the caller continues. With no
-//! suspension points in the language yet (`Task.sleep` waits for the time
-//! to pass; there is no async I/O or continuations), every such program
-//! behaves as one of the schedules Swift allows.
+//! Each task (`Task { ... }`, a group's child task) is a coroutine on one
+//! thread (see `crate::coro`): it runs until it waits for something (a
+//! task's value, a continuation, a group's next result, a stream element,
+//! a socket, `Task.yield`) and then lets the other tasks run. An `async`
+//! call runs before the caller continues. The interpreter and Wasm have
+//! no coroutines and run each task to completion when it starts.
 //!
 //! Global actors (`@MainActor`) change nothing, since everything runs on
 //! one thread; `nonisolated` actor members are used without `await` and
@@ -25,8 +26,7 @@ use super::*;
 
 /// `Task` as a generic struct, the function `Task { ... }` becomes,
 /// `Never` (for `Task<T, Never>`), task groups and the async sequence
-/// protocols. Library code may call async functions without waiting
-/// (child tasks run eagerly).
+/// protocols. Library code may call async functions without `await`.
 pub(super) const PRELUDE: &str = "\
 enum Never {}
 // Each task runs on its own stack (see `crate::coro`), started at once
@@ -284,8 +284,8 @@ final class __AsyncStreamContinuation<Element> {
         }
     }
 }
-// Tasks run eagerly, so a stream buffers what its producer yields and
-// its consumer drains the buffer.
+// A stream buffers what its producer yields; its consumer waits for the
+// next element or the end.
 final class AsyncStream<Element> {
     let __continuation = __AsyncStreamContinuation<Element>()
     var __taken = 0
@@ -294,6 +294,9 @@ final class AsyncStream<Element> {
     }
     init(__empty: Bool) {}
     func next() async -> Element? {
+        let c = __continuation
+        let s = self
+        __tsWaitUntil({ s.__taken < c.__items.count || c.__finished })
         if __taken == __continuation.__items.count {
             return nil
         }
@@ -334,6 +337,9 @@ final class AsyncThrowingStream<Element, Failure> {
         build(__continuation)
     }
     func next() async throws -> Element? {
+        let c = __continuation
+        let s = self
+        __tsWaitUntil({ s.__taken < c.__items.count || c.__finished })
         if __taken == __continuation.__items.count {
             if let e = __continuation.__error {
                 __continuation.__error = nil
@@ -348,24 +354,38 @@ final class AsyncThrowingStream<Element, Failure> {
         return self
     }
 }
+// A group's child tasks run as tasks; their results arrive in the order
+// they finish.
 final class TaskGroup<ChildTaskResult: Sendable> {
     var __results: [ChildTaskResult] = []
     var __taken = 0
+    var __running = 0
     init() {}
+    func __drain() {
+        let g = self
+        __tsWaitUntil({ g.__running == 0 })
+    }
     var isEmpty: Bool {
-        return __taken == __results.count
+        return __taken == __results.count && __running == 0
     }
     var isCancelled: Bool {
         return false
     }
-    func addTask(operation: () async -> ChildTaskResult) {
-        __results.append(operation())
+    func addTask(operation: @escaping () async -> ChildTaskResult) {
+        __running += 1
+        let g = self
+        __tsStartTask({
+            g.__results.append(operation())
+            g.__running -= 1
+        })
     }
-    func addTaskUnlessCancelled(operation: () async -> ChildTaskResult) -> Bool {
-        __results.append(operation())
+    func addTaskUnlessCancelled(operation: @escaping () async -> ChildTaskResult) -> Bool {
+        addTask(operation: operation)
         return true
     }
     func next() async -> ChildTaskResult? {
+        let g = self
+        __tsWaitUntil({ g.__taken < g.__results.count || g.__running == 0 })
         if __taken == __results.count {
             return nil
         }
@@ -373,6 +393,7 @@ final class TaskGroup<ChildTaskResult: Sendable> {
         return __results[__taken - 1]
     }
     func waitForAll() async {
+        __drain()
         __taken = __results.count
     }
     func cancelAll() {}
@@ -387,25 +408,37 @@ enum __TaskOutcome<T> {
 final class ThrowingTaskGroup<ChildTaskResult: Sendable> {
     var __results: [__TaskOutcome<ChildTaskResult>] = []
     var __taken = 0
+    var __running = 0
     init() {}
+    func __drain() {
+        let g = self
+        __tsWaitUntil({ g.__running == 0 })
+    }
     var isEmpty: Bool {
-        return __taken == __results.count
+        return __taken == __results.count && __running == 0
     }
     var isCancelled: Bool {
         return false
     }
-    func addTask(operation: () async throws -> ChildTaskResult) {
-        do {
-            __results.append(.value(try operation()))
-        } catch {
-            __results.append(.failure(error))
-        }
+    func addTask(operation: @escaping () async throws -> ChildTaskResult) {
+        __running += 1
+        let g = self
+        __tsStartTask({
+            do {
+                g.__results.append(.value(try operation()))
+            } catch {
+                g.__results.append(.failure(error))
+            }
+            g.__running -= 1
+        })
     }
-    func addTaskUnlessCancelled(operation: () async throws -> ChildTaskResult) -> Bool {
+    func addTaskUnlessCancelled(operation: @escaping () async throws -> ChildTaskResult) -> Bool {
         addTask(operation: operation)
         return true
     }
     func next() async throws -> ChildTaskResult? {
+        let g = self
+        __tsWaitUntil({ g.__taken < g.__results.count || g.__running == 0 })
         if __taken == __results.count {
             return nil
         }
@@ -418,6 +451,7 @@ final class ThrowingTaskGroup<ChildTaskResult: Sendable> {
         }
     }
     func waitForAll() async throws {
+        __drain()
         while __taken < __results.count {
             _ = try await next()
         }
@@ -430,22 +464,33 @@ final class ThrowingTaskGroup<ChildTaskResult: Sendable> {
 final class __VoidTaskGroup {
     var __count = 0
     var __taken = 0
+    var __running = 0
     init() {}
+    func __drain() {
+        let g = self
+        __tsWaitUntil({ g.__running == 0 })
+    }
     var isEmpty: Bool {
-        return __taken == __count
+        return __taken == __count && __running == 0
     }
     var isCancelled: Bool {
         return false
     }
-    func addTask(operation: () async -> Void) {
-        operation()
-        __count += 1
+    func addTask(operation: @escaping () async -> Void) {
+        __running += 1
+        let g = self
+        __tsStartTask({
+            operation()
+            g.__count += 1
+            g.__running -= 1
+        })
     }
-    func addTaskUnlessCancelled(operation: () async -> Void) -> Bool {
+    func addTaskUnlessCancelled(operation: @escaping () async -> Void) -> Bool {
         addTask(operation: operation)
         return true
     }
     func waitForAll() async {
+        __drain()
         __taken = __count
     }
     func cancelAll() {}
@@ -453,26 +498,37 @@ final class __VoidTaskGroup {
 final class __VoidThrowingTaskGroup {
     var __results: [__TaskOutcome<Bool>] = []
     var __taken = 0
+    var __running = 0
     init() {}
+    func __drain() {
+        let g = self
+        __tsWaitUntil({ g.__running == 0 })
+    }
     var isEmpty: Bool {
-        return __taken == __results.count
+        return __taken == __results.count && __running == 0
     }
     var isCancelled: Bool {
         return false
     }
-    func addTask(operation: () async throws -> Void) {
-        do {
-            try operation()
-            __results.append(.value(true))
-        } catch {
-            __results.append(.failure(error))
-        }
+    func addTask(operation: @escaping () async throws -> Void) {
+        __running += 1
+        let g = self
+        __tsStartTask({
+            do {
+                try operation()
+                g.__results.append(.value(true))
+            } catch {
+                g.__results.append(.failure(error))
+            }
+            g.__running -= 1
+        })
     }
-    func addTaskUnlessCancelled(operation: () async throws -> Void) -> Bool {
+    func addTaskUnlessCancelled(operation: @escaping () async throws -> Void) -> Bool {
         addTask(operation: operation)
         return true
     }
     func waitForAll() async throws {
+        __drain()
         while __taken < __results.count {
             __taken += 1
             if case .failure(let e) = __results[__taken - 1] {
@@ -482,17 +538,34 @@ final class __VoidThrowingTaskGroup {
     }
     func cancelAll() {}
 }
+// A group's scope ends once its child tasks have finished.
 func __tsWithVoidTaskGroup<R>(_ body: (__VoidTaskGroup) async -> R) async -> R {
-    return await body(__VoidTaskGroup())
+    let g = __VoidTaskGroup()
+    defer {
+        g.__drain()
+    }
+    return await body(g)
 }
 func __tsWithVoidThrowingTaskGroup<R>(_ body: (__VoidThrowingTaskGroup) async throws -> R) async throws -> R {
-    return try await body(__VoidThrowingTaskGroup())
+    let g = __VoidThrowingTaskGroup()
+    defer {
+        g.__drain()
+    }
+    return try await body(g)
 }
 func __tsWithTaskGroup<T, R>(_ body: (TaskGroup<T>) async -> R) async -> R {
-    return await body(TaskGroup<T>())
+    let g = TaskGroup<T>()
+    defer {
+        g.__drain()
+    }
+    return await body(g)
 }
 func __tsWithThrowingTaskGroup<T, R>(_ body: (ThrowingTaskGroup<T>) async throws -> R) async throws -> R {
-    return try await body(ThrowingTaskGroup<T>())
+    let g = ThrowingTaskGroup<T>()
+    defer {
+        g.__drain()
+    }
+    return try await body(g)
 }
 ";
 

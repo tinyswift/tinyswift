@@ -290,7 +290,7 @@ Status: ✅ done · 🚧 in progress · ⏳ planned
   %@ %c %%` with flags, width, precision and length modifiers, rounding
   like C (from each double's exact decimal expansion).
 * ✅ `AsyncStream` / `AsyncThrowingStream` (`makeStream(of:)`,
-  `onTermination`, `finish(throwing:)`), buffered since tasks run eagerly.
+  `onTermination`, `finish(throwing:)`); the consumer waits for each element.
 * ✅ Library methods on call receivers (`s.filter { .. }.sorted()`);
   dictionary `mapValues`, `compactMapValues`, `filter`.
 * ✅ `String.Index` (`startIndex`, `endIndex`, `index(after:)`,
@@ -609,8 +609,11 @@ Status: ✅ done · 🚧 in progress · ⏳ planned
   descriptor is ready. When only such tasks are left, the scheduler blocks
   in `poll`. The Net package waits this way in `accept`, `read` and
   `write`, and `serveHTTP` serves each connection in its own task.
-* Concurrency, next: group child tasks and async streams that wait, a
-  work-stealing executor (or a
+* ✅ Task groups and async streams wait too: each child task runs as a
+  task, `next()` hands back results in the order they finish, a group's
+  scope ends once its children have, and a stream's consumer waits for
+  each element.
+* Concurrency, next: a work-stealing executor (or a
   single-threaded one on MCUs), Wasm stack switching, and region-based
   checks of values sent into tasks and actors.
 * ✅ C interop, step 1: `@_extern(c)` functions with scalar types, called
