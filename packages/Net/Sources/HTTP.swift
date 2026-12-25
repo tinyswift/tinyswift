@@ -125,23 +125,35 @@ public func writeResponse(_ c: TCPConnection, _ r: HTTPResponse) {
 /// connection at a time. Stops after `limit` requests if given. Returns
 /// false if it could not listen.
 @discardableResult
-public func serveHTTP(port: Int, limit: Int? = nil, _ handler: (HTTPRequest) -> HTTPResponse) -> Bool {
+public func serveHTTP(port: Int, limit: Int? = nil, _ handler: @escaping (HTTPRequest) -> HTTPResponse) -> Bool {
     guard let listener = TCPListener.listen(port: port) else {
         return false
     }
+    // Each connection is served by its own task, so a slow client doesn't
+    // hold up the others.
+    let pending = ConnectionCount()
     var served = 0
     while limit == nil || served < limit! {
         guard let c = listener.accept() else {
             continue
         }
-        if let request = readRequest(c) {
-            writeResponse(c, handler(request))
-            served += 1
+        served += 1
+        pending.count += 1
+        Task {
+            if let request = readRequest(c) {
+                writeResponse(c, handler(request))
+            }
+            c.close()
+            pending.count -= 1
         }
-        c.close()
     }
     listener.close()
+    while pending.count > 0 && ts_co_yield() > 0 {}
     return true
+}
+
+final class ConnectionCount {
+    var count = 0
 }
 
 /// Sends `request` to `host:port` and reads the response, or nil.

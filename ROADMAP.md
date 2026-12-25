@@ -605,8 +605,12 @@ Status: ✅ done · 🚧 in progress · ⏳ planned
   for a continuation, another task's value, `Task.sleep` or
   `Task.yield()` lets the other tasks run, round robin. Wasm, the
   interpreter and bare metal run each task to completion when it starts.
-* Concurrency, next: group child tasks and async streams that wait, an
-  I/O event loop (tasks waiting on sockets), a work-stealing executor (or a
+* ✅ Tasks waiting on I/O: `ts_co_wait_fd` parks a task until its file
+  descriptor is ready. When only such tasks are left, the scheduler blocks
+  in `poll`. The Net package waits this way in `accept`, `read` and
+  `write`, and `serveHTTP` serves each connection in its own task.
+* Concurrency, next: group child tasks and async streams that wait, a
+  work-stealing executor (or a
   single-threaded one on MCUs), Wasm stack switching, and region-based
   checks of values sent into tasks and actors.
 * ✅ C interop, step 1: `@_extern(c)` functions with scalar types, called
@@ -726,7 +730,7 @@ Status: ✅ done · 🚧 in progress · ⏳ planned
     `examples/web` is a service built on it; CI runs the package's tests
     and drives the service with its own client on the C and Cranelift
     backends. Host names resolve through `getaddrinfo` (`resolveIPv4`).
-    Next: concurrent connections (once tasks suspend), IPv6, TLS through a
+    Connections are served concurrently, a task each. Next: IPv6, TLS through a
     C library, WASI sockets.
   * ✅ Standard input and arguments: `readLine()`, `CommandLine.arguments`
     on every backend (tinyIR intrinsics `read`, `args.sizes`, `args.get`;

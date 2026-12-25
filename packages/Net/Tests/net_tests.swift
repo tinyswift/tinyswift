@@ -54,6 +54,40 @@ func fail(_ what: String) {
     listener.close()
 }
 
+@Test func servesConnectionsConcurrently() {
+    guard let listener = freePort(23400) else {
+        fail("setup")
+        return
+    }
+    // The server: a task per connection.
+    Task {
+        while true {
+            guard let c = listener.accept() else {
+                break
+            }
+            Task {
+                let line = c.readLine() ?? ""
+                c.write("echo \(line)\n")
+                c.close()
+            }
+        }
+    }
+    // A client that connects and stays silent doesn't hold up the next.
+    guard let idle = TCPConnection.connect(host: "localhost", port: listener.port),
+        let busy = TCPConnection.connect(host: "localhost", port: listener.port)
+    else {
+        fail("setup")
+        return
+    }
+    busy.write("hi\n")
+    #expect(busy.readLine() == "echo hi")
+    idle.write("late\n")
+    #expect(idle.readLine() == "echo late")
+    busy.close()
+    idle.close()
+    listener.close()
+}
+
 @Test func servesHTTP() {
     guard let listener = freePort(23200) else {
         fail("setup")

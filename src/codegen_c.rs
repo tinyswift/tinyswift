@@ -370,6 +370,10 @@ pub fn generate(checked: &Checked, module: &str) -> String {
     for f in &funcs {
         let sig = &checked.funcs[&f.symbol];
         if let Some(cname) = &sig.extern_c {
+            // The task runtime's own functions (`ts_co_wait_fd`).
+            if cname.starts_with("ts_co_") {
+                g.need_coro = true;
+            }
             // The C function, declared under a private name bound to its
             // symbol, so that it cannot clash with a header's declaration.
             let ps: Vec<String> = sig.params.iter().map(|t| c_type(*t)).collect();
