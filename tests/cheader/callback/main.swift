@@ -45,3 +45,16 @@ for (i, v) in [3, 9, 1, 7, 5].enumerated() {
 qsort(UnsafeMutableRawPointer(xs), 5, 8, descending)
 print(xs[0], xs[1], xs[2], xs[3], xs[4])
 xs.deallocate()
+// Closures that capture nothing work too.
+print(apply_twice({ x in x + 1 }, 5))
+let ys = UnsafeMutablePointer<Int>.allocate(capacity: 4)
+for (i, v) in [4, 2, 8, 6].enumerated() {
+    ys[i] = v
+}
+qsort(UnsafeMutableRawPointer(ys), 4, 8) { a, b in
+    let x = a!.assumingMemoryBound(to: Int.self).pointee
+    let y = b!.assumingMemoryBound(to: Int.self).pointee
+    return x < y ? -1 : (x > y ? 1 : 0)
+}
+print(ys[0], ys[1], ys[2], ys[3])
+ys.deallocate()

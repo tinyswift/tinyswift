@@ -1247,6 +1247,10 @@ struct Checker {
     var throwCtx: [ThrowCtx] = [ThrowCtx(kind: "top")]
     // For each closure being checked: the number of scopes outside it.
     var closureBases: [Int] = []
+    // For each closure in `closureBases`: whether it captures anything.
+    var closureCaptures: [Bool] = []
+    // Whether the closure checked last captures anything.
+    var lastClosureCaptured = false
     // For each closure in `closureBases`: whether it is a non-escaping
     // argument, which may use `inout` parameters.
     var closureNonescaping: [Bool] = []
@@ -4680,11 +4684,12 @@ struct Checker {
         let saved = (selfType, staticCtx, inInit, ret, selfMutating)
         let savedInit = (assigned, assignedSelf, optDepth)
         optDepth = 0
-        let savedBases = (closureBases, closureNonescaping)
+        let savedBases = (closureBases, closureNonescaping, closureCaptures)
         scopes = [scopes[0], visible]
         hidden.append(outer)
         closureBases = []
         closureNonescaping = []
+        closureCaptures = []
         keepScopes = true
         var failure: Error? = nil
         do {
@@ -4693,7 +4698,7 @@ struct Checker {
             failure = error
         }
         keepScopes = false
-        (closureBases, closureNonescaping) = savedBases
+        (closureBases, closureNonescaping, closureCaptures) = savedBases
         (selfType, staticCtx, inInit, ret, selfMutating) = saved
         (assigned, assignedSelf, optDepth) = savedInit
         scopes = [scopes[0]] + hidden.removeLast()
@@ -6431,7 +6436,11 @@ struct Checker {
                 throw error
             }
             try convert(t, want)
-            if sig.externC, case .function = want {
+            if sig.externC, case .function = want, case .closure = args[k].value {
+                if lastClosureCaptured {
+                    throw CheckError(message: "a C function pointer cannot be formed from a closure that captures context")
+                }
+            } else if sig.externC, case .function = want {
                 var named = false
                 if case .name(let n) = args[k].value, case .none = lookup(n) {
                     for f in funcs where f.name == n {
@@ -6439,7 +6448,7 @@ struct Checker {
                     }
                 }
                 if !named {
-                    throw CheckError(message: "a C function pointer must be the name of a top-level function")
+                    throw CheckError(message: "a C function pointer can only be formed from a reference to a 'func' or a literal closure")
                 }
             }
         }
@@ -6806,7 +6815,10 @@ struct Checker {
     }
 
     // `self` used inside a closure.
-    func selfCapture() throws {
+    mutating func selfCapture() throws {
+        for k in 0..<closureCaptures.count {
+            closureCaptures[k] = true
+        }
         if !closureBases.isEmpty && selfMutating {
             // A mutating method works on a copy of `self` that non-escaping
             // closures may use (not an initializer or a noncopyable type).
@@ -6822,8 +6834,8 @@ struct Checker {
 
     // A variable used inside a closure: closures cannot capture `inout`
     // parameters.
-    func noteCapture(_ n: String, _ v: VarInfo) throws {
-        if closureBases.isEmpty || !v.isInout {
+    mutating func noteCapture(_ n: String, _ v: VarInfo) throws {
+        if closureBases.isEmpty {
             return
         }
         var i = scopes.count - 1
@@ -6832,6 +6844,13 @@ struct Checker {
                 break
             }
             i -= 1
+        }
+        // Globals (scope 0) are not captured.
+        for k in 0..<closureBases.count where closureBases[k] > i && i > 0 {
+            closureCaptures[k] = true
+        }
+        if !v.isInout {
+            return
         }
         for k in 0..<closureBases.count where closureBases[k] > i && !closureNonescaping[k] {
             throw CheckError(message: "escaping closure captures 'inout' parameter '\(n)'")
@@ -6887,11 +6906,13 @@ struct Checker {
             c.captureValues = []
             closureBases.append(scopes.count)
             closureNonescaping.append(takenNonescaping)
+            closureCaptures.append(false)
             scopes.append([:])
             defer {
                 scopes.removeLast()
                 closureBases.removeLast()
                 closureNonescaping.removeLast()
+                closureCaptures.removeLast()
             }
             for k in 0..<names.count {
                 try declare(names[k], types[k], false)
@@ -6947,6 +6968,7 @@ struct Checker {
         }
         closureBases.append(scopes.count)
         closureNonescaping.append(takenNonescaping)
+        closureCaptures.append(false)
         scopes.append([:])
         // A task's body supports concurrency; other closures do not.
         let savedAsync = (asyncCtx, awaitDepth)
@@ -7015,6 +7037,7 @@ struct Checker {
             scopes.removeLast()
             closureBases.removeLast()
             closureNonescaping.removeLast()
+            closureCaptures.removeLast()
             throw error
         }
         (ret, inInit, throwCtx, tryDepth, optDepth) = saved
@@ -7022,6 +7045,7 @@ struct Checker {
         scopes.removeLast()
         closureBases.removeLast()
         closureNonescaping.removeLast()
+        lastClosureCaptured = closureCaptures.removeLast()
         return .function(ptys, retTy!)
     }
 

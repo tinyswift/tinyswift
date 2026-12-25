@@ -8070,9 +8070,8 @@ impl Checker {
     }
 
     /// A C function pointer argument: C calls it directly, so it must be a
-    /// top-level function of exactly the parameter's type (Swift's own
-    /// rule allows closures without captures too; those are not supported
-    /// yet).
+    /// top-level function of exactly the parameter's type, or a closure
+    /// that captures nothing (as in Swift).
     fn c_callback_arg(&self, arg: &Expr, want: Type) -> Result<()> {
         let mut x = arg;
         while let ExprKind::Paren(inner) = &x.kind {
@@ -8084,13 +8083,23 @@ impl Checker {
                     && s.extern_c.is_none()
                     && Type::func_effects(s.params.clone(), s.ret, s.throws.is_some(), s.is_async) == want
             }),
+            ExprKind::Closure(c) if !c.captures.is_empty() => {
+                return Err(Diagnostic::error(
+                    arg.span,
+                    "a C function pointer cannot be formed from a closure that captures context",
+                ));
+            }
+            ExprKind::Closure(c) => !c.throws && !c.is_async,
             _ => false,
         };
         if ok {
             return Ok(());
         }
-        Err(Diagnostic::error(arg.span, "a C function pointer must be the name of a top-level function")
-            .with_note(format!("pass a function of type '{want}' declared at the top level")))
+        Err(Diagnostic::error(
+            arg.span,
+            "a C function pointer can only be formed from a reference to a 'func' or a literal closure",
+        )
+        .with_note(format!("pass a function of type '{want}' declared at the top level")))
     }
 
     /// An argument for parameter type `want`: `&place` exactly when the

@@ -1040,7 +1040,7 @@ fn import_c_header() {
             .unwrap();
         assert_eq!(
             String::from_utf8_lossy(&out.stdout),
-            "45\n14\ntrue\n9 7 5 3 1\n",
+            "45\n14\ntrue\n9 7 5 3 1\n7\n2 4 6 8\n",
             "{backend}: {}",
             String::from_utf8_lossy(&out.stderr)
         );
