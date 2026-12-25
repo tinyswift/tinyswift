@@ -1,0 +1,13 @@
+done 1
+got 10
+done 2
+got 20
+done 3
+got 30
+total 60
+done 0
+child 0
+done 2
+child 20
+void group done
+failed with -1
