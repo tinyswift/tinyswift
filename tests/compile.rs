@@ -542,6 +542,48 @@ fn http_server_example() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// The Net package (`packages/Net`): its own tests, and the `examples/web`
+/// service built on it, driven by its own HTTP client.
+#[test]
+fn net_package() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let dir = temp_dir("net");
+    copy_tree(&root.join("packages/Net"), &dir.join("packages/Net"));
+    copy_tree(&root.join("examples/web"), &dir.join("examples/web"));
+    let out = Command::new(bin()).arg("test").current_dir(dir.join("packages/Net")).output().unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(out.status.success(), "{stdout}{}", String::from_utf8_lossy(&out.stderr));
+    assert!(stdout.contains("Test run with 3 tests passed"), "{stdout}");
+    let web = dir.join("examples/web");
+    let backends: &[&str] = if cfg!(feature = "cranelift") { &["c", "cranelift"] } else { &["c"] };
+    for backend in backends {
+        let out =
+            Command::new(bin()).args(["build", &format!("--backend={backend}")]).current_dir(&web).output().unwrap();
+        assert!(out.status.success(), "{backend}: {}", String::from_utf8_lossy(&out.stderr));
+        let exe = web.join(".build/web");
+        let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port().to_string();
+        let server =
+            Command::new(&exe).args(["serve", &port, "3"]).stdout(std::process::Stdio::piped()).spawn().unwrap();
+        let client = |args: &[&str]| {
+            for _ in 0..100 {
+                let out = Command::new(&exe).args(args).output().unwrap();
+                let s = String::from_utf8_lossy(&out.stdout).into_owned();
+                if !s.starts_with("cannot reach") {
+                    return s;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            panic!("{backend}: the server did not start");
+        };
+        assert_eq!(client(&["get", &port, "/hello"]), "200 Hello, tinyswift!\n", "{backend}");
+        assert_eq!(client(&["post", &port, "/reverse", "tiny"]), "200 ynit", "{backend}");
+        assert_eq!(client(&["get", &port, "/nope"]), "404 no route for GET /nope\n", "{backend}");
+        let out = server.wait_with_output().unwrap();
+        assert_eq!(String::from_utf8_lossy(&out.stdout), format!("serving on port {port}\n"), "{backend}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// The firmware examples compile without allocating, to C whose register
 /// accesses are volatile (`scripts/embedded.sh` builds and runs them).
 /// Backends without physical addresses reject them.
