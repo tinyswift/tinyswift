@@ -79,6 +79,19 @@ impl Os {
 /// Compiles `m` to an object file that defines `main`, for `target` (a
 /// target triple such as `aarch64-unknown-linux-gnu`) or the host.
 pub fn compile(m: &ir::Module, opt: OptLevel, target: Option<&str>) -> Result<Vec<u8>, String> {
+    compile_cached(m, opt, target, None)
+}
+
+/// `compile`, with a cache of machine code per function in the file
+/// `cache`: a function whose Cranelift IR is unchanged since the build
+/// that wrote it is not compiled again. The file keeps the functions of
+/// the latest build.
+pub fn compile_cached(
+    m: &ir::Module,
+    opt: OptLevel,
+    target: Option<&str>,
+    cache: Option<&std::path::Path>,
+) -> Result<Vec<u8>, String> {
     let mut flags = settings::builder();
     let set = |f: &mut settings::Builder, k: &str, v: &str| f.set(k, v).map_err(|e| e.to_string());
     set(&mut flags, "opt_level", if opt == OptLevel::Speed { "speed" } else { "none" })?;
@@ -93,6 +106,7 @@ pub fn compile(m: &ir::Module, opt: OptLevel, target: Option<&str>) -> Result<Ve
     let builder = ObjectBuilder::new(isa, "tinyswift", default_libcall_names()).map_err(|e| e.to_string())?;
     let mut g = Gen::new(ObjectModule::new(builder), m)?;
     g.os = os;
+    g.code_cache = cache.map(|p| (p.to_path_buf(), CodeCache::load(p)));
     g.funcs.clock_ids = [os.clock_id(ir::CLOCK_WALL), os.clock_id(ir::CLOCK_MONOTONIC)];
     g.overflow_ops = !triple.starts_with("riscv");
     g.runtime()?;
@@ -115,6 +129,86 @@ fn valty(t: Type) -> cl::Type {
 
 fn err(e: impl std::fmt::Display) -> String {
     e.to_string()
+}
+
+/// Machine code of functions from an earlier build, by Cranelift's cache
+/// key (a hash of the function's IR and the target).
+#[derive(Default)]
+struct CodeCache(HashMap<Vec<u8>, Vec<u8>>);
+
+impl CodeCache {
+    /// Reads a cache file: entries of a 4-byte little-endian key length, the
+    /// key, a 4-byte value length and the value. A damaged file reads as
+    /// the entries before the damage.
+    fn load(path: &std::path::Path) -> Self {
+        let mut map = HashMap::new();
+        let Ok(data) = std::fs::read(path) else { return Self(map) };
+        let mut rest = &data[..];
+        let take = |rest: &mut &[u8]| -> Option<Vec<u8>> {
+            let n = u32::from_le_bytes(rest.get(..4)?.try_into().ok()?) as usize;
+            let v = rest.get(4..4 + n)?.to_vec();
+            *rest = &rest[4 + n..];
+            Some(v)
+        };
+        while let (Some(k), Some(v)) = (take(&mut rest), take(&mut rest)) {
+            map.insert(k, v);
+        }
+        Self(map)
+    }
+
+    /// Writes the entries this build used or made, replacing the file
+    /// atomically (a concurrent build reads the old file or the new one).
+    fn save(&self, path: &std::path::Path, views: Vec<CacheView>) {
+        let mut out = Vec::new();
+        let mut put = |k: &[u8], v: &[u8]| {
+            for part in [k, v] {
+                out.extend_from_slice(&(part.len() as u32).to_le_bytes());
+                out.extend_from_slice(part);
+            }
+        };
+        let mut any_new = false;
+        let mut used = 0;
+        for view in views {
+            for k in view.used.into_inner() {
+                if let Some(v) = self.0.get(&k) {
+                    put(&k, v);
+                    used += 1;
+                }
+            }
+            for (k, v) in view.new {
+                put(&k, &v);
+                any_new = true;
+            }
+        }
+        if !any_new && used == self.0.len() {
+            return; // unchanged
+        }
+        let tmp = path.with_extension(format!("tmp{}", std::process::id()));
+        if std::fs::write(&tmp, &out).is_ok() {
+            let _ = std::fs::rename(&tmp, path);
+        }
+        let _ = std::fs::remove_file(&tmp);
+    }
+}
+
+/// One code generation thread's view of the cache: lookups in the shared
+/// entries, and the entries it used and made.
+struct CacheView<'a> {
+    shared: Option<&'a CodeCache>,
+    used: std::cell::RefCell<Vec<Vec<u8>>>,
+    new: Vec<(Vec<u8>, Vec<u8>)>,
+}
+
+impl cranelift_codegen::incremental_cache::CacheKvStore for CacheView<'_> {
+    fn get(&self, key: &[u8]) -> Option<std::borrow::Cow<'_, [u8]>> {
+        let v = self.shared?.0.get(key)?;
+        self.used.borrow_mut().push(key.to_vec());
+        Some(std::borrow::Cow::Borrowed(v))
+    }
+
+    fn insert(&mut self, key: &[u8], val: Vec<u8>) {
+        self.new.push((key.to_vec(), val));
+    }
 }
 
 /// Imported C library functions and the runtime helpers defined here.
@@ -168,6 +262,8 @@ struct Gen<'m> {
     blob: Vec<u8>,
     /// Functions built but not yet compiled to machine code.
     pending: Vec<(FuncId, cl::Function, String)>,
+    /// The machine code cache file and its entries (`compile_cached`).
+    code_cache: Option<(std::path::PathBuf, CodeCache)>,
     os: Os,
     overflow_ops: bool,
 }
@@ -280,6 +376,7 @@ impl<'m> Gen<'m> {
             strings,
             blob,
             pending: Vec::new(),
+            code_cache: None,
             os: Os::Linux,
             overflow_ops: true,
         })
@@ -323,23 +420,46 @@ impl<'m> Gen<'m> {
             chunks[i % threads].push(job);
         }
         let isa = self.module.isa();
-        let compile = |(id, func, what): (FuncId, cl::Function, String)| -> Result<Compiled, String> {
-            let mut ctx = cranelift_codegen::Context::for_function(func);
-            let code = ctx.compile(isa, &mut Default::default()).map_err(|e| format!("{what}: {:?}", e.inner))?;
-            let align = code.buffer.min_alignment as u64;
-            let bytes = code.buffer.data().to_vec();
-            let relocs = code.buffer.relocs().to_vec();
-            let relocs = relocs.iter().map(|r| ModuleReloc::from_mach_reloc(r, &ctx.func, id)).collect();
-            Ok((id, align, bytes, relocs))
-        };
-        let results: Vec<Result<Compiled, String>> = std::thread::scope(|s| {
+        let cache = self.code_cache.as_ref().map(|(_, c)| c);
+        let compile =
+            |store: &mut CacheView, (id, func, what): (FuncId, cl::Function, String)| -> Result<Compiled, String> {
+                let mut ctx = cranelift_codegen::Context::for_function(func);
+                let code = if store.shared.is_some() {
+                    ctx.compile_with_cache(isa, store, &mut Default::default()).map(|(code, _)| code)
+                } else {
+                    ctx.compile(isa, &mut Default::default())
+                }
+                .map_err(|e| format!("{what}: {:?}", e.inner))?;
+                let align = code.buffer.min_alignment as u64;
+                let bytes = code.buffer.data().to_vec();
+                let relocs = code.buffer.relocs().to_vec();
+                let relocs = relocs.iter().map(|r| ModuleReloc::from_mach_reloc(r, &ctx.func, id)).collect();
+                Ok((id, align, bytes, relocs))
+            };
+        let (results, views): (Vec<Vec<Result<Compiled, String>>>, Vec<CacheView>) = std::thread::scope(|s| {
             let handles: Vec<_> = chunks
                 .into_iter()
-                .map(|chunk| s.spawn(move || chunk.into_iter().map(compile).collect::<Vec<_>>()))
+                .map(|chunk| {
+                    s.spawn(move || {
+                        let mut store = CacheView { shared: cache, used: Default::default(), new: Vec::new() };
+                        let out = chunk.into_iter().map(|job| compile(&mut store, job)).collect::<Vec<_>>();
+                        (out, store)
+                    })
+                })
                 .collect();
-            handles.into_iter().flat_map(|h| h.join().expect("code generation thread")).collect()
+            handles.into_iter().map(|h| h.join().expect("code generation thread")).unzip()
         });
-        for r in results {
+        if let Some((path, cache)) = &self.code_cache {
+            if std::env::var_os("TINYSWIFT_TIME_PASSES").is_some() {
+                let reused: usize = views.iter().map(|v| v.used.borrow().len()).sum();
+                eprintln!(
+                    "reused machine code of {reused} of {} functions",
+                    results.iter().map(Vec::len).sum::<usize>()
+                );
+            }
+            cache.save(path, views);
+        }
+        for r in results.into_iter().flatten() {
             let (id, align, bytes, relocs) = r?;
             self.module.define_function_bytes(id, align, &bytes, &relocs).map_err(err)?;
         }

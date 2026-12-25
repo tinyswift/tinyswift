@@ -466,7 +466,7 @@ fn main() -> ExitCode {
         file
     };
 
-    let checked = match tinyswift::check_module(&file)
+    let checked = match timed("front end", || tinyswift::check_module(&file))
         .and_then(|c| tinyswift::access::check(&file, &opts.dep_files).map(|_| c))
         .and_then(|c| if opts.no_alloc { tinyswift::noalloc::check(&c).map(|_| c) } else { Ok(c) })
         .and_then(|c| if opts.strict_memory_safety { tinyswift::unsafety::check(&c).map(|_| c) } else { Ok(c) })
@@ -654,6 +654,20 @@ fn cache_entry(opts: &Opts, files: &[(String, String)]) -> Option<PathBuf> {
     Some(dir.join(format!("{:016x}{:016x}", hashers[0].finish(), hashers[1].finish())))
 }
 
+/// The machine code cache file of a Cranelift build: one per output (and
+/// target and optimization level), so rebuilding a program after an edit
+/// compiles only the functions that changed.
+#[cfg(feature = "cranelift")]
+fn code_cache(opts: &Opts) -> Option<PathBuf> {
+    use std::hash::{Hash, Hasher};
+    let dir = cache_dir()?.join("functions");
+    std::fs::create_dir_all(&dir).ok()?;
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    let out = opts.output.clone().unwrap_or_else(|| opts.out_stem.clone());
+    (std::path::absolute(out).ok(), &opts.target, &opts.opt, opts.cmd == "emit-obj").hash(&mut h);
+    Some(dir.join(format!("{:016x}", h.finish())))
+}
+
 /// Runs the executable `build` or `run` produced (for `run`).
 fn finish(opts: &Opts, exe: &Path) -> ExitCode {
     if let Some(entry) = CACHE_ENTRY.get()
@@ -715,7 +729,7 @@ fn finish_tests(opts: &Opts, exe: &Path) -> ExitCode {
 /// far fail with exit code 3 (so tools can tell that from a compile error).
 fn ir_command(opts: &Opts, file: &SourceFile, checked: &tinyswift::sema::Checked) -> ExitCode {
     use tinyswift::ir;
-    let mut m = match ir::lower::lower(checked, &opts.module) {
+    let mut m = match timed("lowering", || ir::lower::lower(checked, &opts.module)) {
         Ok(m) => m,
         Err(d) => {
             eprintln!("{}", file.render(&d));
@@ -727,8 +741,10 @@ fn ir_command(opts: &Opts, file: &SourceFile, checked: &tinyswift::sema::Checked
         return ExitCode::FAILURE;
     }
     if opts.opt != "-O0" {
-        ir::opt::optimize(&mut m);
-        ir::opt::remove_unused_functions(&mut m);
+        timed("optimization", || {
+            ir::opt::optimize(&mut m);
+            ir::opt::remove_unused_functions(&mut m);
+        });
         if let Err(e) = ir::verify(&m) {
             eprintln!("internal error: invalid tinyIR after optimization: {e}\n{m}");
             return ExitCode::FAILURE;
@@ -863,12 +879,25 @@ fn llvm(opts: &Opts, file: &SourceFile, m: &tinyswift::ir::Module) -> ExitCode {
     finish(opts, &exe)
 }
 
+/// Runs one phase of the compiler; with `TINYSWIFT_TIME_PASSES` set, also
+/// prints how long it took to stderr.
+fn timed<T>(phase: &str, f: impl FnOnce() -> T) -> T {
+    if std::env::var_os("TINYSWIFT_TIME_PASSES").is_none() {
+        return f();
+    }
+    let start = std::time::Instant::now();
+    let r = f();
+    eprintln!("{phase:>16}: {:8.1} ms", start.elapsed().as_secs_f64() * 1000.0);
+    r
+}
+
 /// `build` and `run` with the Cranelift backend.
 #[cfg(feature = "cranelift")]
 fn native(opts: &Opts, file: &SourceFile, m: &tinyswift::ir::Module) -> ExitCode {
-    use tinyswift::native::{OptLevel, compile};
+    use tinyswift::native::{OptLevel, compile_cached};
     let level = if opts.opt == "-O0" { OptLevel::None } else { OptLevel::Speed };
-    let obj = match compile(m, level, opts.target.as_deref()) {
+    let cache = code_cache(opts);
+    let obj = match timed("code generation", || compile_cached(m, level, opts.target.as_deref(), cache.as_deref())) {
         Ok(o) => o,
         Err(what) => {
             eprintln!("{}: error: the Cranelift backend does not support {what} yet", file.name);
@@ -884,7 +913,7 @@ fn native(opts: &Opts, file: &SourceFile, m: &tinyswift::ir::Module) -> ExitCode
         return ExitCode::SUCCESS;
     }
     let (exe, _tmp) = exe_path(opts);
-    if let Err(e) = link(&obj, &m.c_source, &exe, opts) {
+    if let Err(e) = timed("linking", || link(&obj, &m.c_source, &exe, opts)) {
         eprintln!("{e}");
         return ExitCode::FAILURE;
     }

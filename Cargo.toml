@@ -20,7 +20,7 @@ cranelift = [
 
 [dependencies]
 # Every target tinyswift can cross-compile to, not just the host.
-cranelift-codegen = { version = "0.138", optional = true, features = ["x86", "arm64", "riscv64"] }
+cranelift-codegen = { version = "0.138", optional = true, features = ["x86", "arm64", "riscv64", "incremental-cache"] }
 cranelift-frontend = { version = "0.138", optional = true }
 cranelift-module = { version = "0.138", optional = true }
 cranelift-native = { version = "0.138", optional = true }
