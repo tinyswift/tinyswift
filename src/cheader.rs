@@ -323,9 +323,20 @@ impl Importer {
         let inner = &toks[open + 1..close];
         let mut params = Vec::new();
         if !(inner.is_empty() || inner == ["void"]) {
-            for (i, p) in inner.split(|t| t == ",").enumerate() {
+            for (i, p) in split_top(inner).into_iter().enumerate() {
                 if p == ["."; 3] {
                     return self.out.push(format!("// skipped: {name}: variadic C functions are not supported"));
+                }
+                // A function pointer: `int (*cmp)(const void *, const void *)`.
+                if p.iter().any(|t| t == "(") {
+                    match self.callback(p) {
+                        Ok((n, t)) => {
+                            let n = if n.is_empty() { format!("arg{i}") } else { n };
+                            params.push(format!("_ {}: {t}", swift_ident(&n)));
+                            continue;
+                        }
+                        Err(e) => return self.out.push(format!("// skipped: {name}: {e}")),
+                    }
                 }
                 // A parameter may be unnamed (`int`, `char *`).
                 let last = p.last().map(String::as_str).unwrap_or("");
@@ -350,6 +361,79 @@ impl Importer {
         let ret = if ret == CType::Void { String::new() } else { format!(" -> {}", Self::swift(&ret)) };
         self.out.push(format!("@_extern(c)\nfunc {}({}){ret}", name, params.join(", ")));
     }
+
+    /// A function pointer parameter, `ret (*name)(params)`: its name and
+    /// its Swift type, `@convention(c) (A, B) -> R`. Like Swift, `void *`
+    /// arguments become optional raw pointers; C callbacks only take C
+    /// scalars and raw pointers.
+    fn callback(&self, p: &[String]) -> Result<(String, String), String> {
+        let unsupported = || "function pointers of this form are not supported".to_string();
+        let open = p.iter().position(|t| t == "(").ok_or_else(unsupported)?;
+        let close = p[open..].iter().position(|t| t == ")").map(|i| i + open).ok_or_else(unsupported)?;
+        if p.get(open + 1).map(String::as_str) != Some("*")
+            || p.get(close + 1).map(String::as_str) != Some("(")
+            || p.last().map(String::as_str) != Some(")")
+        {
+            return Err(unsupported());
+        }
+        let name = if close == open + 3 { p[open + 2].clone() } else { String::new() };
+        let value = |toks: &[String]| -> Result<String, String> {
+            let mut words = Vec::new();
+            let mut stars = Vec::new();
+            for t in toks {
+                match t.as_str() {
+                    "*" => stars.push(false),
+                    "const" if !stars.is_empty() => *stars.last_mut().unwrap() = true,
+                    w => words.push(w),
+                }
+            }
+            let t = self.ctype(&words, &stars)?;
+            Ok(match t {
+                CType::Void => "Void".into(),
+                CType::Raw(_) | CType::Opaque => format!("{}?", Self::swift(&t)),
+                CType::Pointer(..) => return Err("callbacks taking typed pointers are not supported yet".into()),
+                _ => Self::swift(&t),
+            })
+        };
+        let ret = value(&p[..open])?;
+        let inner = &p[close + 2..p.len() - 1];
+        let mut params = Vec::new();
+        if !(inner.is_empty() || inner == ["void"]) {
+            for q in split_top(inner) {
+                // Drop a parameter name: the last word, after a type.
+                let named = q.len() > 1
+                    && q.last().is_some_and(|w| w.chars().all(|c| c.is_alphanumeric() || c == '_'))
+                    && scalar(&[q.last().unwrap().as_str()]).is_none()
+                    && !matches!(
+                        q.last().unwrap().as_str(),
+                        "int" | "long" | "short" | "char" | "void" | "unsigned" | "signed"
+                    )
+                    && !self.aliases.contains_key(q.last().unwrap().as_str())
+                    && !self.structs.contains_key(q.last().unwrap().as_str());
+                params.push(value(if named { &q[..q.len() - 1] } else { q })?);
+            }
+        }
+        Ok((name, format!("@convention(c) ({}) -> {ret}", params.join(", "))))
+    }
+}
+
+/// Splits a parameter list at its top-level commas.
+fn split_top(toks: &[String]) -> Vec<&[String]> {
+    let mut out = Vec::new();
+    let (mut depth, mut start) = (0, 0);
+    for (i, t) in toks.iter().enumerate() {
+        match t.as_str() {
+            "(" => depth += 1,
+            ")" => depth -= 1,
+            "," if depth == 0 => {
+                out.push(&toks[start..i]);
+                start = i + 1;
+            }
+            _ => {}
+        }
+    }
+    out.push(&toks[start..]);
+    out
 }
 
 /// Replaces the declarations of `swift` (as `import` returns it) that

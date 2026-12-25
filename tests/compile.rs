@@ -1015,6 +1015,18 @@ fn import_c_header() {
     // C function pointers: Swift functions that C calls back (and libc's
     // `qsort`).
     let cb = src.join("callback");
+    let out = Command::new(bin()).arg("import-c").arg(cb.join("callback.h")).output().unwrap();
+    let swift = String::from_utf8_lossy(&out.stdout);
+    for want in [
+        "func each(_ n: Int64, _ visit: @convention(c) (UnsafeMutableRawPointer?, Int64) -> Void, _ ctx: UnsafeMutableRawPointer)",
+        "func integrate(_ arg0: @convention(c) (Double) -> Double, _ a: Double, _ b: Double, _ steps: Int32) -> Double",
+        "// skipped: visit_ints: callbacks taking typed pointers are not supported yet",
+    ] {
+        assert!(swift.contains(want), "missing {want:?} in:\n{swift}");
+    }
+    std::fs::write(dir.join("callback_decls.swift"), swift.as_bytes()).unwrap();
+    let out = Command::new(bin()).arg("check").arg(dir.join("callback_decls.swift")).output().unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
     for backend in ["--backend=c", "--backend=cranelift", "--backend=llvm"] {
         if cfg!(not(feature = "cranelift")) && backend.ends_with("cranelift") || backend.ends_with("llvm") && !clang {
             continue;
