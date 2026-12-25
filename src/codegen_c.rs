@@ -3732,6 +3732,8 @@ impl<'a> Gen<'a> {
                     format!("ts_from_u64_{sfx}((uint64_t)({v}))")
                 }
             }
+            "_tsDoubleBits" => format!("ts_double_bits({})", vals[0]),
+            "_tsDoubleFromBits" => format!("ts_double_from_bits({})", vals[0]),
             "abs" if e.ty.is_integer() => format!("ts_abs_{}({})", int_suffix(e.ty), vals[0]),
             "abs" if e.ty == Type::Float => format!("fabsf({})", vals[0]),
             "abs" => format!("fabs({})", vals[0]),
@@ -4126,6 +4128,8 @@ __attribute__((noreturn, cold)) static void ts_fatal_conv(const char *src, const
 }
 
 static inline int64_t ts_clamp_u64(uint64_t n) { return n > INT64_MAX ? INT64_MAX : (int64_t)n; }
+static inline uint64_t ts_double_bits(double d) { uint64_t u; memcpy(&u, &d, 8); return u; }
+static inline double ts_double_from_bits(uint64_t u) { double d; memcpy(&d, &u, 8); return d; }
 
 /* Checked, wrapping and shift operations for every integer type. */
 #define TS_INT_OPS(S, T, BITS, SIGNED, MIN, MAX) \

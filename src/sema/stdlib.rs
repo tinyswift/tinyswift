@@ -222,6 +222,61 @@ func __tsRadixString(_ value: Int, radix: Int = 10, uppercase: Bool = false) -> 
     }
     return s
 }
+func __tsBitsOf(_ x: UInt64, _ width: Int) -> UInt64 {
+    return width == 64 ? x : x & ((UInt64(1) << UInt64(width)) - 1)
+}
+func __tsLeadingZeroBits(_ x: UInt64, _ width: Int) -> Int {
+    var v = __tsBitsOf(x, width)
+    var significant = 0
+    while v != 0 {
+        significant += 1
+        v = v >> 1
+    }
+    return width - significant
+}
+func __tsTrailingZeroBits(_ x: UInt64, _ width: Int) -> Int {
+    var v = __tsBitsOf(x, width)
+    if v == 0 {
+        return width
+    }
+    var n = 0
+    while v & 1 == 0 {
+        n += 1
+        v = v >> 1
+    }
+    return n
+}
+func __tsNonzeroBits(_ x: UInt64, _ width: Int) -> Int {
+    var v = __tsBitsOf(x, width)
+    var n = 0
+    while v != 0 {
+        n += Int(v & 1)
+        v = v >> 1
+    }
+    return n
+}
+func __tsBitWidth(_ x: UInt64, _ width: Int) -> Int {
+    return width
+}
+func __tsClampSigned(_ x: Int, _ lo: Int, _ hi: Int) -> Int {
+    return x < lo ? lo : (x > hi ? hi : x)
+}
+func __tsClampUnsigned(_ x: UInt64, _ hi: UInt64) -> UInt64 {
+    return x > hi ? hi : x
+}
+func __tsDoubleBitPattern(_ x: Double) -> UInt64 {
+    return _tsDoubleBits(x)
+}
+func __tsDoubleFromBitPattern(_ bits: UInt64) -> Double {
+    return _tsDoubleFromBits(bits)
+}
+enum FloatingPointSign {
+    case plus
+    case minus
+}
+func __tsSign(_ x: Double) -> FloatingPointSign {
+    return x < 0 || (x == 0 && 1.0 / x < 0) ? .minus : .plus
+}
 func __tsSignum(_ x: Int) -> Int {
     return x > 0 ? 1 : (x < 0 ? -1 : 0)
 }
@@ -809,6 +864,40 @@ func stride(from start: Int, to end: Int, by stride: Int) -> StrideTo {
 func stride(from start: Int, through end: Int, by stride: Int) -> StrideTo {
     precondition(stride != 0, "Stride size must not be zero")
     return StrideTo(_start: start, _end: end, _stride: stride, _closed: true)
+}
+// Floating-point strides: each element is `start + i * stride` (no
+// accumulated rounding error), as in Swift.
+struct __DoubleStride: Sequence {
+    let _start: Double
+    let _end: Double
+    let _stride: Double
+    let _closed: Bool
+    func makeIterator() -> __DoubleStrideIterator {
+        return __DoubleStrideIterator(_start: _start, _end: _end, _stride: _stride, _closed: _closed, _index: 0)
+    }
+}
+struct __DoubleStrideIterator: IteratorProtocol {
+    let _start: Double
+    let _end: Double
+    let _stride: Double
+    let _closed: Bool
+    var _index: Int
+    mutating func next() -> Double? {
+        let v = _start + Double(_index) * _stride
+        if _stride > 0 ? (_closed ? v > _end : v >= _end) : (_closed ? v < _end : v <= _end) {
+            return nil
+        }
+        _index += 1
+        return v
+    }
+}
+func stride(from start: Double, to end: Double, by stride: Double) -> __DoubleStride {
+    precondition(stride != 0, "Stride size must not be zero")
+    return __DoubleStride(_start: start, _end: end, _stride: stride, _closed: false)
+}
+func stride(from start: Double, through end: Double, by stride: Double) -> __DoubleStride {
+    precondition(stride != 0, "Stride size must not be zero")
+    return __DoubleStride(_start: start, _end: end, _stride: stride, _closed: true)
 }
 func readLine(strippingNewline: Bool = true) -> String? {
     return __tsReadLine(strippingNewline)
