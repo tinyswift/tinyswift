@@ -131,6 +131,7 @@ impl Server {
                         ("documentSymbolProvider", Json::Bool(true)),
                         ("definitionProvider", Json::Bool(true)),
                         ("hoverProvider", Json::Bool(true)),
+                        ("referencesProvider", Json::Bool(true)),
                         ("completionProvider", Json::obj(vec![("triggerCharacters", Json::Arr(vec![Json::str(".")]))])),
                     ]),
                 ),
@@ -226,6 +227,25 @@ impl Server {
                         })
                         .collect(),
                 ))
+            }
+            "textDocument/references" => {
+                // Every use of the name under the cursor in the module (by
+                // name: shadowing is not told apart).
+                let text = self.text(&uri)?;
+                let line = params.at(&["position", "line"]).and_then(Json::as_i64).unwrap_or(0) as usize;
+                let col = params.at(&["position", "character"]).and_then(Json::as_i64).unwrap_or(0) as usize;
+                let Some(name) = name_at(&text, offset(&text, line, col)) else { return Some(Json::Arr(vec![])) };
+                let mut out = Vec::new();
+                for (furi, ftext) in self.module_files(&uri).0 {
+                    let Ok(toks) = lexer::lex(&ftext) else { continue };
+                    for t in toks.iter().filter(|t| matches!(&t.tok, Tok::Ident(n) if *n == name)) {
+                        out.push(Json::obj(vec![
+                            ("uri", Json::str(furi.clone())),
+                            ("range", range(&ftext, t.span.start, t.span.end)),
+                        ]));
+                    }
+                }
+                Some(Json::Arr(out))
             }
             "textDocument/completion" => {
                 let text = self.text(&uri)?;

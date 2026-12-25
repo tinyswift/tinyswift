@@ -944,6 +944,24 @@ fn language_server() {
     let hover = recv();
     assert_eq!(hover.at(&["result", "contents", "value"]).and_then(Json::as_str), Some("```swift\nstruct Rect\n```"));
 
+    // References to `area`: its declaration and its use, in two files.
+    send(format!(
+        r#"{{"jsonrpc":"2.0","id":31,"method":"textDocument/references","params":{{"textDocument":{{"uri":{}}},"position":{{"line":0,"character":15}},"context":{{"includeDeclaration":true}}}}}}"#,
+        esc(&main_uri)
+    ));
+    let refs = recv();
+    let mut uris: Vec<&str> = refs
+        .get("result")
+        .and_then(Json::as_array)
+        .unwrap()
+        .iter()
+        .filter_map(|l| l.get("uri").and_then(Json::as_str))
+        .collect();
+    uris.sort();
+    let mut want = vec![main_uri.as_str(), shapes_uri.as_str()];
+    want.sort();
+    assert_eq!(uris, want);
+
     // Hovering a variable shows its type from the checker.
     send(format!(
         r#"{{"jsonrpc":"2.0","id":30,"method":"textDocument/hover","params":{{"textDocument":{{"uri":{}}},"position":{{"line":1,"character":7}}}}}}"#,

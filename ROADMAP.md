@@ -625,7 +625,9 @@ Status: ✅ done · 🚧 in progress · ⏳ planned
   records the types of names, members, calls and declared variables;
   hover shows `name: Type`, and completion after `x.` uses the checked
   type of `x` when the text alone does not tell.
-* Language server, next: fix-its and references (and the same through MCP).
+* ✅ Language server references: every use of the name under the cursor
+  in the module (by name; shadowing is not told apart).
+* Language server, next: fix-its and rename (and the same through MCP).
 
 ### M8 — Production 🚧
 
