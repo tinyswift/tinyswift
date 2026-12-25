@@ -58,12 +58,13 @@ fn is_ref(t: Type) -> bool {
     matches!(t, Type::Class(_) | Type::Array(_) | Type::Dict(_) | Type::String | Type::Character | Type::Object)
 }
 
-/// Whether an optional is one nullable reference, `nil` being null (as
-/// `Node?` is). Other optionals are a flag followed by the payload.
+/// Whether an optional is one nullable word, `nil` being 0: a class
+/// reference (as `Node?` is) or a pointer. Other optionals are a flag
+/// followed by the payload.
 fn nullable(t: Type) -> bool {
     // Empty strings, arrays and dictionaries are null references, so only
     // class instances leave null free.
-    matches!(t.optional_inner(), Some(Type::Class(_)))
+    matches!(t.optional_inner(), Some(Type::Class(_) | Type::Pointer(_)))
 }
 
 /// Where the first stored property of a class instance is, after the
@@ -1505,12 +1506,12 @@ impl<'a> FnBuilder<'a> {
 
     /// Whether the optional (of type `t`) `v` has a value, and its payload.
     fn opt_parts(&mut self, t: Type, v: &[Value]) -> (Value, Vec<Value>) {
-        if nullable(t) { (self.non_null(t, v[0]), v.to_vec()) } else { (v[0], v[1..].to_vec()) }
+        if nullable(t) { (self.non_null(v[0]), v.to_vec()) } else { (v[0], v[1..].to_vec()) }
     }
 
     /// Whether the optional `v` has a value.
     fn opt_has(&mut self, t: Type, v: &[Value]) -> Value {
-        if nullable(t) { self.non_null(t, v[0]) } else { v[0] }
+        if nullable(t) { self.non_null(v[0]) } else { v[0] }
     }
 
     /// The payload of the optional `v`.
@@ -1518,8 +1519,8 @@ impl<'a> FnBuilder<'a> {
         if nullable(t) { v } else { &v[1..] }
     }
 
-    fn non_null(&mut self, t: Type, r: Value) -> Value {
-        let ty = t.optional_inner().unwrap();
+    fn non_null(&mut self, r: Value) -> Value {
+        let ty = self.types[r.0 as usize];
         let null = self.constant(ty, Const::Int(0));
         self.emit(Type::Bool, Op::Binary(BinOp::Ne, r, null))
     }

@@ -54,7 +54,8 @@ Each cell gives the run time first, then the build time.
     from about 0.63 s to 0.58 s. Then optional class references became
     one nullable word instead of a flag and a pointer, so a `Node` takes
     40 bytes instead of 56. That brought LLVM to about 0.37 s, on par with
-    Go (the `trees` row above is from that run). Arena or stack allocation
+    Go (the `trees` row above is from that run). The C backend does the
+    same for its optional references. Arena or stack allocation
     for objects that don't escape is the next step.
   - The C backend, generated from the AST rather than tinyIR, doesn't get
     tinyIR's optimizations.
