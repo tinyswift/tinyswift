@@ -28,6 +28,9 @@ tasks run, so a server can give each connection its own `Task`, and a
 client that stays silent doesn't hold up the rest. When every task waits
 for I/O, the program sleeps in `poll`.
 
-Hosts are names, resolved with the system's resolver (`resolveIPv4`), or
-IPv4 addresses; IPv6 is not supported yet.
+Hosts are names, resolved with the system's resolver (`resolveAddress`,
+which prefers IPv4), or IPv4 or IPv6 addresses (`parseIPv6` reads `::1`,
+`2001:db8::1` and `::ffff:10.0.0.1`). `TCPListener.listen(port:address:)`
+listens on IPv4 by default; `address: "::"` listens on IPv6. The socket
+layouts of Linux, macOS and FreeBSD are all handled.
 [examples/web](../../examples/web) is a small service built on it.
