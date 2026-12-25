@@ -208,6 +208,18 @@ pub struct Checked {
     pub witnesses: HashMap<(StructId, TyId), Vec<Witness>>,
     /// `@_expose(wasm)` functions.
     pub wasm_exports: Vec<crate::ir::Export>,
+    /// With `record_types(true)`: the types of names, members and calls in
+    /// user code, and of declared variables, by span (for editor hovers).
+    pub types: Vec<(Span, String)>,
+}
+
+thread_local! {
+    static RECORD_TYPES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Makes `check` record the types of user expressions (`Checked::types`).
+pub fn record_types(on: bool) {
+    RECORD_TYPES.with(|r| r.set(on));
 }
 
 /// A global function: its name, argument labels and parameter types
@@ -363,6 +375,8 @@ fn check_program(mut program: Program, intrinsics: bool) -> Result<Checked> {
         generic_methods: HashMap::new(),
         hoisted: Vec::new(),
         nil_returns: false,
+        types: Vec::new(),
+        record: RECORD_TYPES.with(|r| r.get()),
         optional_result: false,
         capture_aliases: Vec::new(),
         nonescaping_arg: false,
@@ -1018,6 +1032,7 @@ fn check_program(mut program: Program, intrinsics: bool) -> Result<Checked> {
         existentials: cx.existentials,
         witnesses: cx.witnesses,
         inout_vars: cx.inout_vars,
+        types: cx.types,
     })
 }
 
@@ -1390,6 +1405,9 @@ struct Checker {
     hoisted: Vec<FuncDecl>,
     /// The closure being checked infers an optional result (in `compactMap`).
     nil_returns: bool,
+    /// See `Checked::types`; filled only when `record`.
+    types: Vec<(Span, String)>,
+    record: bool,
     /// Set for the closure argument of `compactMap`.
     optional_result: bool,
     /// For the next closure: names that stand for the value held by a
@@ -2078,6 +2096,9 @@ impl Checker {
     }
 
     fn declare(&mut self, name: &str, span: Span, ty: Type, mutable: bool) -> Result<String> {
+        if self.record && !stdlib::is_library(span) && span != Span::default() {
+            self.types.push((span, format!("{ty}")));
+        }
         let scope = self.scopes.last_mut().unwrap();
         if scope.contains_key(name) {
             return Err(Diagnostic::error(span, format!("invalid redeclaration of '{name}'")));
@@ -3967,6 +3988,19 @@ impl Checker {
     /// Type-checks an expression. `expected` is a contextual type hint used
     /// to give integer literals the type `Double` where needed.
     fn expr(&mut self, e: &mut Expr, expected: Option<Type>) -> Result<Type> {
+        if !self.record {
+            return self.expr_unrecorded(e, expected);
+        }
+        let kind_ok = matches!(e.kind, ExprKind::Name(_) | ExprKind::Member(..) | ExprKind::Call { .. });
+        let span = e.span;
+        let t = self.expr_unrecorded(e, expected)?;
+        if kind_ok && !stdlib::is_library(span) && span != Span::default() {
+            self.types.push((span, format!("{t}")));
+        }
+        Ok(t)
+    }
+
+    fn expr_unrecorded(&mut self, e: &mut Expr, expected: Option<Type>) -> Result<Type> {
         if !stdlib::is_library(e.span) && e.span != Span::default() {
             self.user_span = e.span;
         }

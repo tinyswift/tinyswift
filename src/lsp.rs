@@ -18,7 +18,7 @@ use crate::package::{MANIFEST, Package};
 
 /// Serves one client until it sends `exit` or closes the input.
 pub fn serve(input: impl BufRead, mut output: impl Write) -> io::Result<()> {
-    let mut server = Server { docs: HashMap::new(), published: HashSet::new(), out: Vec::new() };
+    let mut server = Server { docs: HashMap::new(), published: HashSet::new(), out: Vec::new(), types: HashMap::new() };
     let mut input = input;
     while let Some(msg) = read_message(&mut input)? {
         let Ok(msg) = Json::parse(&msg) else { continue };
@@ -85,7 +85,13 @@ struct Server {
     published: HashSet<String>,
     /// Messages to send.
     out: Vec<Json>,
+    /// From the last successful check of each file: its text then, and the
+    /// types the checker recorded (start, end, type).
+    types: HashMap<String, (String, Vec<TypeEntry>)>,
 }
+
+/// A recorded type: start and end in the file, and the type.
+type TypeEntry = (usize, usize, String);
 
 /// A declaration, for symbols, definitions and hover.
 struct Symbol {
@@ -125,6 +131,7 @@ impl Server {
                         ("documentSymbolProvider", Json::Bool(true)),
                         ("definitionProvider", Json::Bool(true)),
                         ("hoverProvider", Json::Bool(true)),
+                        ("referencesProvider", Json::Bool(true)),
                         ("completionProvider", Json::obj(vec![("triggerCharacters", Json::Arr(vec![Json::str(".")]))])),
                     ]),
                 ),
@@ -185,16 +192,28 @@ impl Server {
                 let Some(name) = name_at(&text, offset(&text, line, col)) else { return Some(Json::Null) };
                 let found = self.lookup(&uri, &name);
                 if method == "textDocument/hover" {
-                    let Some((_, ftext, span)) = found.first() else { return Some(Json::Null) };
+                    let at = offset(&text, line, col);
+                    let typed = self.type_at(&uri, &text, at, &name);
+                    let Some((_, ftext, span)) = found.first() else {
+                        let Some(t) = typed else { return Some(Json::Null) };
+                        return Some(Json::obj(vec![(
+                            "contents",
+                            Json::obj(vec![
+                                ("kind", Json::str("markdown")),
+                                ("value", Json::str(format!("```swift\n{name}: {t}\n```"))),
+                            ]),
+                        )]));
+                    };
                     let line_start = ftext[..span.start].rfind('\n').map_or(0, |i| i + 1);
                     let line_end = ftext[span.start..].find('\n').map_or(ftext.len(), |i| span.start + i);
                     let decl = ftext[line_start..line_end].trim().trim_end_matches('{').trim_end();
+                    let value = match typed {
+                        Some(t) => format!("```swift\n{name}: {t}\n```\n```swift\n{decl}\n```"),
+                        None => format!("```swift\n{decl}\n```"),
+                    };
                     return Some(Json::obj(vec![(
                         "contents",
-                        Json::obj(vec![
-                            ("kind", Json::str("markdown")),
-                            ("value", Json::str(format!("```swift\n{decl}\n```"))),
-                        ]),
+                        Json::obj(vec![("kind", Json::str("markdown")), ("value", Json::str(value))]),
                     )]));
                 }
                 Some(Json::Arr(
@@ -208,6 +227,25 @@ impl Server {
                         })
                         .collect(),
                 ))
+            }
+            "textDocument/references" => {
+                // Every use of the name under the cursor in the module (by
+                // name: shadowing is not told apart).
+                let text = self.text(&uri)?;
+                let line = params.at(&["position", "line"]).and_then(Json::as_i64).unwrap_or(0) as usize;
+                let col = params.at(&["position", "character"]).and_then(Json::as_i64).unwrap_or(0) as usize;
+                let Some(name) = name_at(&text, offset(&text, line, col)) else { return Some(Json::Arr(vec![])) };
+                let mut out = Vec::new();
+                for (furi, ftext) in self.module_files(&uri).0 {
+                    let Ok(toks) = lexer::lex(&ftext) else { continue };
+                    for t in toks.iter().filter(|t| matches!(&t.tok, Tok::Ident(n) if *n == name)) {
+                        out.push(Json::obj(vec![
+                            ("uri", Json::str(furi.clone())),
+                            ("range", range(&ftext, t.span.start, t.span.end)),
+                        ]));
+                    }
+                }
+                Some(Json::Arr(out))
             }
             "textDocument/completion" => {
                 let text = self.text(&uri)?;
@@ -264,6 +302,36 @@ impl Server {
         (files, deps.iter().map(|d| d.module()).collect())
     }
 
+    /// The type of `name` at byte `at` of `text`, from the last successful
+    /// check of the file (if its text is unchanged): the smallest recorded
+    /// expression or declaration that is the name or ends in `.name`.
+    fn type_at(&self, uri: &str, text: &str, at: usize, name: &str) -> Option<String> {
+        let (checked_text, entries) = self.types.get(uri)?;
+        if checked_text != text {
+            return None;
+        }
+        let member = format!(".{name}");
+        entries
+            .iter()
+            .filter(|(s, e, _)| {
+                let Some(src) = text.get(*s..*e) else { return false };
+                *s <= at && at <= *e && (src == name || (src.ends_with(&member) && at >= e - name.len()))
+            })
+            .min_by_key(|(s, e, _)| e - s)
+            .map(|(_, _, t)| t.clone())
+    }
+
+    /// The type the last successful check gave `name` nearest before byte
+    /// `before` (the text may have changed since, as while typing `x.`).
+    fn checked_type_of(&self, uri: &str, name: &str, before: usize) -> Option<String> {
+        let (checked_text, entries) = self.types.get(uri)?;
+        entries
+            .iter()
+            .filter(|(s, e, _)| *s <= before && checked_text.get(*s..*e) == Some(name))
+            .max_by_key(|(s, _, _)| *s)
+            .map(|(_, _, t)| t.clone())
+    }
+
     /// Type-checks the module of `uri` and publishes its diagnostic.
     fn check(&mut self, uri: &str) {
         let (files, modules) = self.module_files(uri);
@@ -277,7 +345,33 @@ impl Server {
         };
         file.modules = modules;
         let mut fresh: Option<(String, Json)> = None;
-        if let Err(d) = crate::check_module(&file) {
+        crate::sema::record_types(true);
+        let result = crate::check_module(&file);
+        crate::sema::record_types(false);
+        if let Ok(checked) = &result {
+            let mut by_file: HashMap<String, Vec<TypeEntry>> = HashMap::new();
+            for (span, ty) in &checked.types {
+                if span.end > file.text.len() || span.start >= span.end {
+                    continue;
+                }
+                let i = file.file_of(span.start);
+                let start = file.file_start(i);
+                let end = if i + 1 < file.file_count() { file.file_start(i + 1) } else { file.text.len() };
+                if span.end > end {
+                    continue;
+                }
+                by_file.entry(file.file_name(i).to_string()).or_default().push((
+                    span.start - start,
+                    span.end - start,
+                    ty.clone(),
+                ));
+            }
+            for (furi, ftext) in &files {
+                let entries = by_file.remove(furi).unwrap_or_default();
+                self.types.insert(furi.clone(), (ftext.clone(), entries));
+            }
+        }
+        if let Err(d) = result {
             let i = file.file_of(d.span.start);
             if let Some((furi, ftext)) = files.iter().find(|(u, _)| u == file.file_name(i)) {
                 let start = file.file_start(i);
@@ -546,7 +640,7 @@ impl Server {
             } else if recv == "self" {
                 enclosing_type(&text[..at])
             } else {
-                declared_type(&text[..at], recv)
+                self.checked_type_of(uri, recv, recv_start).or_else(|| declared_type(&text[..at], recv))
             };
             match ty.as_deref() {
                 Some("String") => STRING_MEMBERS.iter().for_each(|m| add(m, C_METHOD)),
