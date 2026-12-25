@@ -67,11 +67,216 @@ fn simplify(f: &mut Function) {
             changed |= arc_pairs(f);
             changed |= arc_pairs_across(f);
             changed |= merge_blocks(f);
+            changed |= forward_values(f);
             if !changed {
                 break;
             }
         }
     }
+}
+
+/// A pure instruction with its operands and result type.
+#[derive(Clone, PartialEq, Eq, Hash)]
+enum PureKey {
+    Int(i128, Type),
+    Float(u64, Type),
+    Bool(bool),
+    Binary(crate::ast::BinOp, Value, Value, Type),
+    Unary(crate::ir::UnaryOp, Value, Type),
+    Convert(Value, Type),
+    Truncate(Value, Type),
+    Bitcast(Value, Type),
+}
+
+fn pure_key(op: &Op, t: Type) -> Option<PureKey> {
+    Some(match op {
+        Op::Const(Const::Int(n)) => PureKey::Int(*n, t),
+        Op::Const(Const::Float(x)) => PureKey::Float(x.to_bits(), t),
+        Op::Const(Const::Bool(b)) => PureKey::Bool(*b),
+        Op::Binary(o, a, b) => PureKey::Binary(*o, *a, *b, t),
+        Op::Unary(o, a) => PureKey::Unary(*o, *a, t),
+        Op::Convert(a) => PureKey::Convert(*a, t),
+        Op::Truncate(a) => PureKey::Truncate(*a, t),
+        Op::Bitcast(a) => PureKey::Bitcast(*a, t),
+        _ => return None,
+    })
+}
+
+/// What is known at a point of a function: the values of globals and of
+/// memory words loaded or stored since the last instruction that could
+/// change them, the pure instructions computed, and the arrays known to be
+/// uniquely referenced.
+#[derive(Clone, Default)]
+struct Known {
+    globals: HashMap<String, Value>,
+    mem: HashMap<(Value, u32, Type), Value>,
+    pure: HashMap<PureKey, Value>,
+    checked: HashSet<Value>,
+    unique: HashSet<Value>,
+    /// Branches to one block with different arguments (selects), by
+    /// condition and arguments: the parameters they bound.
+    selects: HashMap<String, Vec<Value>>,
+}
+
+/// Redundant loads, pure instructions and checks, removed along chains of
+/// blocks where each block has the one before as its only predecessor (so
+/// the earlier values dominate): a global or memory word loaded again
+/// without a store or call in between, an operation computed again, a
+/// condition checked again, and an array made unique again by
+/// `$arr_reserve(a, 0)` (copy on write) with nothing in between that could
+/// have retained it.
+fn forward_values(f: &mut Function) -> bool {
+    let n = f.blocks.len();
+    let mut preds = vec![0usize; n];
+    let mut only_pred = vec![usize::MAX; n];
+    for (b, blk) in f.blocks.iter().enumerate() {
+        let mut seen = HashSet::new();
+        for t in blk.term.targets() {
+            let t = t.block.0 as usize;
+            if seen.insert(t) {
+                preds[t] += 1;
+                only_pred[t] = b;
+            }
+        }
+    }
+    let tys = types(f);
+    let mut zero: HashSet<Value> = HashSet::new();
+    for blk in &f.blocks {
+        for inst in &blk.insts {
+            if let (Op::Const(Const::Int(0)), Some((r, _))) = (&inst.op, inst.results.first()) {
+                zero.insert(*r);
+            }
+        }
+    }
+    let mut at_end: Vec<Option<Known>> = vec![None; n];
+    let mut map: HashMap<Value, Value> = HashMap::new();
+    let resolve = |map: &HashMap<Value, Value>, mut v: Value| {
+        while let Some(x) = map.get(&v) {
+            v = *x;
+        }
+        v
+    };
+    let mut changed = false;
+    for b in 0..n {
+        let mut k = if b > 0 && preds[b] == 1 && only_pred[b] < b {
+            at_end[only_pred[b]].clone().unwrap_or_default()
+        } else {
+            Known::default()
+        };
+        // A select the same as one before binds the same values.
+        if b > 0
+            && preds[b] == 1
+            && only_pred[b] < b
+            && let Terminator::Branch(c, t1, t2) = &f.blocks[only_pred[b]].term
+            && t1.block.0 as usize == b
+            && t2.block.0 as usize == b
+        {
+            let key = format!("{:?}|{:?}|{:?}", c, t1.args, t2.args);
+            let params: Vec<Value> = f.blocks[b].params.iter().map(|(v, _)| *v).collect();
+            match k.selects.get(&key) {
+                Some(earlier) => {
+                    for (p, e) in params.iter().zip(earlier) {
+                        map.insert(*p, *e);
+                    }
+                    changed = true;
+                }
+                None => {
+                    k.selects.insert(key, params);
+                }
+            }
+        }
+        let insts = std::mem::take(&mut f.blocks[b].insts);
+        let mut kept = Vec::with_capacity(insts.len());
+        for mut inst in insts {
+            inst.op.for_each_operand_mut(|v| *v = resolve(&map, *v));
+            let result = inst.results.first().map(|(r, t)| (*r, *t));
+            let mut redundant = None;
+            match &inst.op {
+                Op::LoadGlobal(g) => match k.globals.get(g) {
+                    Some(v) => redundant = Some(*v),
+                    None => {
+                        if let Some((r, _)) = result {
+                            k.globals.insert(g.clone(), r);
+                        }
+                    }
+                },
+                Op::StoreGlobal(g, v) => {
+                    k.globals.insert(g.clone(), *v);
+                }
+                Op::Load(p, off) => {
+                    if let Some((r, t)) = result {
+                        match k.mem.get(&(*p, *off, t)) {
+                            Some(v) => redundant = Some(*v),
+                            None => {
+                                k.mem.insert((*p, *off, t), r);
+                            }
+                        }
+                    }
+                }
+                Op::Store(p, v, off) => {
+                    // Any other word may be the same memory.
+                    k.mem.clear();
+                    k.mem.insert((*p, *off, tys[v.0 as usize]), *v);
+                }
+                Op::Check(c, _) => {
+                    if !k.checked.insert(*c) {
+                        changed = true;
+                        continue;
+                    }
+                }
+                Op::Const(_) | Op::Binary(..) | Op::Unary(..) | Op::Convert(_) | Op::Truncate(_) | Op::Bitcast(_) => {
+                    if let Some((r, t)) = result
+                        && let Some(key) = pure_key(&inst.op, t)
+                    {
+                        match k.pure.get(&key) {
+                            Some(v) => redundant = Some(*v),
+                            None => {
+                                k.pure.insert(key, r);
+                            }
+                        }
+                    }
+                }
+                Op::Call(name, args)
+                    if name.starts_with("$arr_reserve") && args.len() == 2 && zero.contains(&args[1]) =>
+                {
+                    if k.unique.contains(&args[0]) {
+                        redundant = Some(args[0]);
+                    } else {
+                        k.mem.clear();
+                        k.globals.clear();
+                        k.unique.clear();
+                        if let Some((r, _)) = result {
+                            k.unique.insert(r);
+                        }
+                    }
+                }
+                Op::Call(name, _) if name.starts_with("c:") && crate::ir::is_c_math(&name[2..]) => {}
+                Op::FuncAddr(_) | Op::StrConst(_) | Op::MemorySize => {}
+                _ => {
+                    k = Known {
+                        pure: std::mem::take(&mut k.pure),
+                        checked: std::mem::take(&mut k.checked),
+                        selects: std::mem::take(&mut k.selects),
+                        ..Known::default()
+                    }
+                }
+            }
+            match (redundant, result) {
+                (Some(v), Some((r, _))) if v != r => {
+                    map.insert(r, v);
+                    changed = true;
+                }
+                _ => kept.push(inst),
+            }
+        }
+        f.blocks[b].insts = kept;
+        f.blocks[b].term.for_each_operand_mut(|v| *v = resolve(&map, *v));
+        at_end[b] = Some(k);
+    }
+    if changed {
+        replace_uses(f, &map);
+    }
+    changed
 }
 
 fn types(f: &Function) -> Vec<Type> {

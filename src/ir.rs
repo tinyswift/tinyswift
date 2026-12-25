@@ -33,7 +33,7 @@ pub enum Const {
 }
 
 /// Unary operations.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum UnaryOp {
     /// Integer negation traps on overflow; float negation flips the sign.
     Neg,
