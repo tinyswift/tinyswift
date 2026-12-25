@@ -5526,6 +5526,9 @@ impl Checker {
                     && self.lookup(n).is_none() =>
             {
                 let mutable = n != "UnsafeRawPointer";
+                if args.len() != 1 {
+                    return Err(Diagnostic::error(span, format!("'{n}' takes one raw pointer argument")));
+                }
                 let at = self.expr(&mut args[0].value, None)?;
                 let from_mutable = match at.pointer_info() {
                     Some((Type::Void, m)) => m,
