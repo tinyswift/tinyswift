@@ -361,14 +361,18 @@ impl Checker {
         let info = &self.structs[id.0 as usize];
         !info.is_enum
             && !info.is_class
-            && info.fields.iter().all(|f| {
-                f.ownership == Ownership::Strong
-                    && (is_c_scalar(f.ty)
-                        || f.ty.pointer_info().is_some()
-                        // `UnsafeMutablePointer<T>?`: a pointer that may be NULL.
-                        || f.ty.optional_inner().is_some_and(|p| p.pointer_info().is_some())
-                        || self.is_c_struct(f.ty))
-            })
+            && info.fields.iter().all(|f| f.ownership == Ownership::Strong && self.is_c_field(f.ty))
+    }
+
+    /// Whether a C struct may hold a `t`.
+    fn is_c_field(&self, t: Type) -> bool {
+        is_c_scalar(t)
+            || t.pointer_info().is_some()
+            // `UnsafeMutablePointer<T>?`: a pointer that may be NULL.
+            || t.optional_inner().is_some_and(|p| p.pointer_info().is_some())
+            // A C array (`int32_t v[4]`), as Swift imports it: a tuple.
+            || t.tuple_elems().is_some_and(|es| !es.is_empty() && es.iter().all(|(_, e)| self.is_c_field(*e)))
+            || self.is_c_struct(t)
     }
 }
 

@@ -262,8 +262,29 @@ impl Importer {
     fn structure(&mut self, name: &str, body: &[String]) -> bool {
         let mut fields = Vec::new();
         for decl in body.split(|t| t == ";").filter(|d| !d.is_empty()) {
+            // `int32_t v[4]`: a C array, imported as Swift does, as a tuple.
+            if let [rest @ .., open, n, close] = decl
+                && open == "["
+                && close == "]"
+                && !rest.iter().any(|t| t == "," || t == "[")
+                && let Ok(n) = n.parse::<usize>()
+                && (1..=64).contains(&n)
+                && let Some((words, stars, field)) = Self::declarator(rest)
+            {
+                match self.ctype(&words, &stars) {
+                    Ok(t) => {
+                        let elem = Self::swift(&t);
+                        fields.push(format!("    var {field}: ({})", vec![elem; n].join(", ")));
+                        continue;
+                    }
+                    Err(e) => {
+                        self.out.push(format!("// skipped: struct {name}: {e}"));
+                        return false;
+                    }
+                }
+            }
             if decl.iter().any(|t| t == "[" || t == "(" || t == ":" || t == "{") {
-                self.out.push(format!("// skipped: struct {name}: arrays, bit fields, function pointers and nested structs are not supported yet"));
+                self.out.push(format!("// skipped: struct {name}: multi-dimensional or large arrays, bit fields, function pointers and nested structs are not supported yet"));
                 return false;
             }
             // `int x, y;`

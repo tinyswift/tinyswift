@@ -1309,13 +1309,19 @@ struct Checker {
             return false
         }
         for f in info.fields {
-            guard let ft = f.ty, !f.weak, isNumeric(ft) || same(ft, .bool) || isPointer(ft) || isOptionalPointer(ft)
-                || isCStruct(ft)
-            else {
+            guard let ft = f.ty, !f.weak, isCField(ft) else {
                 return false
             }
         }
         return true
+    }
+
+    // What a C struct may hold; C arrays are tuples.
+    func isCField(_ t: Ty) -> Bool {
+        if case .tuple(_, let elems) = t {
+            return !elems.isEmpty && elems.allSatisfy { isCField($0) }
+        }
+        return isNumeric(t) || same(t, .bool) || isPointer(t) || isOptionalPointer(t) || isCStruct(t)
     }
 
     // `UnsafeMutablePointer<T>.allocate(capacity: n)` (also as

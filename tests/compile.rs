@@ -962,6 +962,35 @@ fn import_c_header() {
             String::from_utf8_lossy(&out.stderr)
         );
     }
+    // Arrays in C structs, as tuples.
+    std::fs::create_dir_all(dir.join("arrays")).unwrap();
+    for f in ["arrays.h", "arrays.c", "main.swift"] {
+        std::fs::copy(src.join("arrays").join(f), dir.join("arrays").join(f)).unwrap();
+    }
+    let out = Command::new(bin())
+        .args(["import-c", "arrays/arrays.h", "-o", "arrays/arrays.swift"])
+        .current_dir(&dir)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let swift = std::fs::read_to_string(dir.join("arrays/arrays.swift")).unwrap();
+    assert!(swift.contains("var weights: (Double, Double, Double, Double)"), "{swift}");
+    for backend in ["--backend=c", "--backend=cranelift", "--backend=llvm"] {
+        if cfg!(not(feature = "cranelift")) && backend.ends_with("cranelift") || backend.ends_with("llvm") && !clang {
+            continue;
+        }
+        let out = Command::new(bin())
+            .args(["run", backend, "arrays/main.swift", "arrays/arrays.swift", "arrays/arrays.c"])
+            .current_dir(&dir)
+            .output()
+            .unwrap();
+        assert_eq!(
+            String::from_utf8_lossy(&out.stdout),
+            "7 (1, 2, 3) 1.5 -1\n122.0\n",
+            "{backend}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
     // Memory C hands over through raw pointers, read and written as typed
     // pointers, and typed pointers passed as raw ones.
     let raw = src.join("raw");
