@@ -406,7 +406,7 @@ pub enum TypeRefKind {
     Existential(Vec<(String, Span)>),
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum BinOp {
     Add,
     Sub,

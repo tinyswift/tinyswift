@@ -24,7 +24,7 @@ Each cell gives the run time first, then the build time.
 |---|---|---|---|---|---|
 | fib | 0.66 s (build 0.09 s) | 0.44 s (build 0.17 s) | 0.51 s (build 0.05 s) | 0.46 s (build 0.04 s) | 0.31 s (build 0.11 s) |
 | sieve | 0.18 s (build 0.12 s) | 0.16 s (build 0.23 s) | 0.25 s (build 0.06 s) | 0.13 s (build 0.04 s) | 0.13 s (build 0.13 s) |
-| nbody | 1.14 s (build 0.19 s) | 0.62 s (build 0.31 s) | 1.55 s (build 0.07 s) | 0.68 s (build 0.04 s) | 0.19 s (build 0.17 s) |
+| nbody | 1.14 s (build 0.19 s) | 0.34 s (build 0.31 s) | 0.85 s (build 0.08 s) | 0.68 s (build 0.04 s) | 0.19 s (build 0.17 s) |
 | trees | 0.89 s (build 0.14 s) | 0.70 s (build 0.21 s) | 0.79 s (build 0.06 s) | 0.35 s (build 0.04 s) | 0.47 s (build 0.13 s) |
 | words | 0.14 s (build 0.22 s) | 0.13 s (build 0.27 s) | 0.19 s (build 0.06 s) | 0.10 s (build 0.04 s) | 0.13 s (build 0.26 s) |
 
@@ -35,14 +35,21 @@ Each cell gives the run time first, then the build time.
   build cache. tinyswift's build cache (on by default, turned off here)
   brings a rebuild of an unchanged program down to a few milliseconds.
 - **Run times:** the LLVM backend is on par with Go for calls, arrays and
-  dictionaries (`fib`, `sieve`, `words`).
+  dictionaries (`fib`, `sieve`, `words`), and twice as fast as Go on
+  `nbody`.
+- `nbody` was 0.62 s with LLVM and 1.55 s with Cranelift. Then tinyIR
+  learned to drop repeated loads of globals and memory, repeated bounds
+  checks and repeated copy-on-write uniqueness checks
+  (`opt::forward_values`). Rust is still faster: it keeps the bodies in
+  registers and vectorizes the loop.
 - **Gaps:**
-  - In `nbody`, Rust is three times faster. It keeps the bodies in
-    registers and vectorizes the loop, while tinyswift reloads array
-    elements through bounds and exclusivity checks.
-  - In `trees`, allocation and ARC cost twice what Go's GC does.
-
-  These two gaps are the next performance work: hoisting checks out of
-  loops, and arena or stack allocation for objects that don't escape.
+  - In `trees`, allocation and ARC cost about twice what Go's GC does.
+    Pairing more retains with releases brought LLVM from 0.70 s to about
+    0.61 s. Two changes did this: stores into fresh objects, and a borrowed
+    call between a retain and a release of a value the function holds
+    anyway. Arena or stack allocation for objects that don't escape is
+    the next step.
+  - The C backend, generated from the AST rather than tinyIR, doesn't get
+    tinyIR's optimizations.
 
 Run `scripts/bench.sh fib nbody` to measure some of them.
