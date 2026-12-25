@@ -482,6 +482,66 @@ fn examples_compile() {
     }
 }
 
+/// `examples/http_server.swift` serves HTTP over POSIX sockets on every
+/// native backend.
+#[test]
+fn http_server_example() {
+    use std::io::{Read, Write};
+    let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/http_server.swift");
+    let dir = temp_dir("http");
+    std::fs::create_dir_all(&dir).unwrap();
+    let clang = Command::new("clang").arg("--version").output().is_ok();
+    for backend in ["c", "cranelift", "llvm"] {
+        if cfg!(not(feature = "cranelift")) && backend == "cranelift" || backend == "llvm" && !clang {
+            continue;
+        }
+        let exe = dir.join(format!("server-{backend}"));
+        let out = Command::new(bin())
+            .args(["build", &format!("--backend={backend}")])
+            .arg(&src)
+            .arg("-o")
+            .arg(&exe)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{backend}: {}", String::from_utf8_lossy(&out.stderr));
+        let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        let mut server = Command::new(&exe)
+            .args([port.to_string(), "1".into()])
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut stream = None;
+        for _ in 0..100 {
+            match std::net::TcpStream::connect(("127.0.0.1", port)) {
+                Ok(s) => {
+                    stream = Some(s);
+                    break;
+                }
+                Err(_) => std::thread::sleep(std::time::Duration::from_millis(50)),
+            }
+        }
+        let Some(mut stream) = stream else {
+            let _ = server.kill();
+            panic!("{backend}: the server did not start listening");
+        };
+        stream.write_all(b"GET /hello HTTP/1.1\r\nHost: localhost\r\n\r\n").unwrap();
+        let mut response = String::new();
+        stream.read_to_string(&mut response).unwrap();
+        assert!(response.starts_with("HTTP/1.1 200 OK\r\n"), "{backend}: {response}");
+        assert!(
+            response.ends_with("\r\n\r\nHello from tinyswift! You asked for: GET /hello HTTP/1.1\n"),
+            "{backend}: {response}"
+        );
+        let out = server.wait_with_output().unwrap();
+        assert_eq!(
+            String::from_utf8_lossy(&out.stdout),
+            format!("listening on port {port}\nserved 1 requests\n"),
+            "{backend}"
+        );
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// The firmware examples compile without allocating, to C whose register
 /// accesses are volatile (`scripts/embedded.sh` builds and runs them).
 /// Backends without physical addresses reject them.

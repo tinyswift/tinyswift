@@ -32,6 +32,8 @@ for f in tests/run/*.swift; do
     fi
 done
 for f in examples/*.swift benchmarks/*.swift; do
-    swiftc -typecheck "$f" || { echo "FAIL (typecheck): $f"; status=1; }
+    flags=$(sed -n 's|^// swift-flags: ||p' "$f")
+    # shellcheck disable=SC2086
+    swiftc -typecheck $flags "$f" || { echo "FAIL (typecheck): $f"; status=1; }
 done
 exit $status
