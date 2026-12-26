@@ -2401,7 +2401,7 @@ pub(super) fn add_library(program: &mut Program, own: &std::collections::HashSet
 
 /// The library's `InlineArray<N, Element>`, for one count `N`: a value
 /// of exactly `N` elements (stored in an array that is never resized).
-pub(super) fn inline_array(n: u64) -> String {
+pub(super) fn inline_array(n: impl std::fmt::Display) -> String {
     let name = format!("__InlineArray{n}");
     format!(
         r#"struct {name}<Element> {{
@@ -2454,6 +2454,24 @@ pub(super) fn inline_array(n: u64) -> String {
 }}
 "#
     )
+}
+
+/// The library's sources, each under a line `// === <name> ===`, for the
+/// self-hosted checker (`tinyswift library-source`). In `inlineArray`,
+/// `$N` stands for the count.
+pub(super) fn sources() -> String {
+    let sections = [
+        ("prelude", PRELUDE),
+        ("foundation", FOUNDATION),
+        ("format", FORMAT),
+        ("json", JSON),
+        ("foundationJSON", FOUNDATION_JSON),
+        ("volatile", VOLATILE),
+        ("synchronization", SYNCHRONIZATION),
+        ("concurrency", super::concurrency::PRELUDE),
+        ("inlineArray", &inline_array("$N")),
+    ];
+    sections.iter().map(|(name, text)| format!("// === {name} ===\n{}\n", text.trim_end())).collect()
 }
 
 /// The names the program's items declare.

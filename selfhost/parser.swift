@@ -26,6 +26,8 @@ indirect enum Expr {
     case ternary(Expr, Expr, Expr)
     case tryExpr(String, Expr)
     case awaitExpr(Expr)
+    // The value of an `async let`, which a task works out.
+    case asyncLet(Expr)
     case consume(Expr)
     case force(Expr)
     case bind(Expr)
@@ -39,12 +41,23 @@ indirect enum Expr {
     case cast(Expr, String, TypeRef)
     case typeExpr(TypeRef)
     case closure(Closure)
+    // A value the type checker has already checked: the index of its type
+    // in `Checker.checkedTypes`. (Never made by the parser.)
+    case checked(Int)
+}
+
+// Whether `name` is written like a type (`Box`, or the library's `__Box`).
+func startsUppercase(_ name: String) -> Bool {
+    for c in name where c != "_" {
+        return c.isUppercase
+    }
+    return false
 }
 
 struct Closure {
-    let params: [Param]
-    let implicitParams: Bool
-    let ret: TypeRef?
+    var params: [Param]
+    var implicitParams: Bool
+    var ret: TypeRef?
     let body: [Stmt]
     // The body of `Task { ... }` (set by the type checker).
     var isTask = false
@@ -94,6 +107,8 @@ struct FuncDecl {
     var isMutating = false
     var isOverride = false
     var consuming = false
+    // `nonisolated`: an actor member used without `await`.
+    var nonisolated = false
     // The C symbol of an `@_extern(c)` function.
     var externC: String? = nil
     let name: String
@@ -229,10 +244,13 @@ struct File {
     let tests: [TestDecl]
     // The export names of `@_expose(wasm)` functions.
     var exposes: [String] = []
-    // Whether it names `Sendable`.
-    var sendable = false
-    // Whether it uses global actors, `nonisolated`, `sending` or `async let`.
-    var isolation = false
+    // The functions they export.
+    var exposed: [String] = []
+    // The types declared `@unchecked Sendable`, and the `final` classes.
+    var uncheckedSendable: [String] = []
+    var finalClasses: [String] = []
+    // The counts of the `InlineArray` types it names.
+    var inlineArrays: [Int] = []
 }
 
 // Access control (`public`, `private(set)`, ...) changes nothing in one
@@ -244,30 +262,6 @@ let noOpAttributes = [
     "@MainActor", "@Sendable", "@preconcurrency", "@discardableResult", "@inlinable", "@usableFromInline", "@frozen",
     "@inline", "@safe", "@unsafe",
 ]
-
-// Whether the tokens use global actors, `nonisolated`, `sending` or
-// `async let`, which the ported checker leaves out.
-func usesIsolation(_ tokens: [Token]) -> Bool {
-    var afterAsync = false
-    for t in tokens {
-        let isAsync = afterAsync
-        afterAsync = false
-        switch t.tok {
-        case .punct("let"):
-            if isAsync {
-                return true
-            }
-        case .ident(let n):
-            afterAsync = n == "async"
-            if n == "@MainActor" || n == "nonisolated" || n == "sending" {
-                return true
-            }
-        default:
-            break
-        }
-    }
-    return false
-}
 
 func dropAccessModifiers(_ tokens: [Token]) -> [Token] {
     let modifiers = ["public", "private", "fileprivate", "internal", "open", "package"]
@@ -300,31 +294,6 @@ func dropAccessModifiers(_ tokens: [Token]) -> [Token] {
             newline = newline || t.newlineBefore
             i = next
             continue
-        }
-        // `nonisolated` and `nonisolated(unsafe)` before a declaration.
-        if modifier == "nonisolated" {
-            var next = i + 1
-            if i + 3 < tokens.count && isPunctToken(tokens[i + 1], "(") && isIdentToken(tokens[i + 2], "unsafe")
-                && isPunctToken(tokens[i + 3], ")")
-            {
-                next = i + 4
-            }
-            if next < tokens.count && !tokens[next].newlineBefore {
-                var starts = false
-                switch tokens[next].tok {
-                case .punct(let p):
-                    starts = ["func", "var", "let", "init"].contains(p)
-                case .ident(let n):
-                    starts = ["static", "subscript", "final"].contains(n)
-                default:
-                    break
-                }
-                if starts {
-                    newline = newline || t.newlineBefore
-                    i = next
-                    continue
-                }
-            }
         }
         if modifiers.contains(modifier) {
             // `private(set)`
@@ -594,7 +563,13 @@ struct Parser {
     var imports: [String] = []
     var tests: [TestDecl] = []
     var exposes: [String] = []
-    var sendable = false
+    var exposed: [String] = []
+    // Whether the conformance list just read said `@unchecked Sendable`.
+    var unchecked = false
+    var uncheckedSendable: [String] = []
+    var finalClasses: [String] = []
+    // The counts of the `InlineArray` types read.
+    var inlineArrays: [Int] = []
 
     func peek(_ n: Int) -> Tok {
         let i = pos + n
@@ -1068,7 +1043,7 @@ struct Parser {
             if name == "#expect" {
                 throw ParseError(message: "unsupported: #expect")
             }
-            if isPunct("<") && !token().spaceBefore && name.first!.isUppercase {
+            if isPunct("<") && !token().spaceBefore && startsUppercase(name) {
                 // `Stack<Int>(...)` calls a generic type's initializer.
                 let save = pos
                 pos -= 1
@@ -1204,9 +1179,6 @@ struct Parser {
         if n == "try" {
             throw ParseError(message: "keyword 'try' cannot be used as an identifier here")
         }
-        if n == "Sendable" {
-            sendable = true
-        }
         _ = bump()
         return n
     }
@@ -1215,8 +1187,38 @@ struct Parser {
     mutating func protocolName() throws -> String {
         if isIdent("@unchecked") && identAt(1) == "Sendable" {
             _ = bump()
+            unchecked = true
         }
         return try identName()
+    }
+
+    // Records that type `name` was declared `@unchecked Sendable`, if its
+    // conformance list said so.
+    mutating func noteUnchecked(_ name: String) {
+        if unchecked {
+            unchecked = false
+            uncheckedSendable.append(name)
+        }
+    }
+
+    // `nonisolated` or `nonisolated(unsafe)` before a declaration: "",
+    // "nonisolated" or "unsafe".
+    mutating func nonisolatedModifier() -> String {
+        if !isIdent("nonisolated") {
+            return ""
+        }
+        let unsafe = isPunctAt(1, "(") && identAt(2) == "unsafe" && isPunctAt(3, ")")
+        let next = unsafe ? 4 : 1
+        let decl =
+            ["func", "var", "let", "init"].contains(punctAt(next))
+            || ["static", "subscript", "final"].contains(identAt(next))
+        if !decl || toks[pos + next].newlineBefore {
+            return ""
+        }
+        for _ in 0..<next {
+            _ = bump()
+        }
+        return unsafe ? "unsafe" : "nonisolated"
     }
 
     mutating func protocolList() throws -> [String] {
@@ -1336,6 +1338,9 @@ struct Parser {
                 let elem = try typeRef()
                 try closeAngle()
                 t = .generic("__InlineArray\(n)", [elem])
+                if !inlineArrays.contains(n) {
+                    inlineArrays.append(n)
+                }
             } else if name == "Dictionary" && angle {
                 _ = bump()
                 let k = try typeRef()
@@ -1470,6 +1475,7 @@ struct Parser {
                     throw ParseError(message: "'@_expose(wasm)' cannot export a generic function")
                 }
                 exposes.append(ename.isEmpty ? f.name : ename)
+                exposed.append(f.name)
                 out.append(.function(f))
                 try endOfStmt()
                 continue
@@ -1567,7 +1573,9 @@ struct Parser {
         }
         out += nested
         nested = []
-        return File(items: out, imports: imports, tests: tests, exposes: exposes, sendable: sendable)
+        return File(
+            items: out, imports: imports, tests: tests, exposes: exposes, exposed: exposed,
+            uncheckedSendable: uncheckedSendable, finalClasses: finalClasses, inlineArrays: inlineArrays)
     }
 
     // `import M`; only the modules tinyswift provides parse.
@@ -1630,6 +1638,7 @@ struct Parser {
                 }
             }
         }
+        noteUnchecked(name)
         aliasOwner = name
         aliasOwnerGeneric = !generics.isEmpty
         var body = try typeBody("enum")
@@ -1670,6 +1679,7 @@ struct Parser {
                 }
             }
         }
+        noteUnchecked(name)
         aliasOwner = name
         aliasOwnerGeneric = !generics.isEmpty
         sawDiscard = false
@@ -1714,12 +1724,16 @@ struct Parser {
     }
 
     mutating func classDecl() throws -> TypeDecl {
-        if isIdent("final") {
+        let isFinal = isIdent("final")
+        if isFinal {
             _ = bump()
         }
         let kind = identAt(0)
         _ = bump()
         let name = nestPrefix + (try identName())
+        if isFinal {
+            finalClasses.append(name)
+        }
         let generics = try genericParams()
         var conforms: [String] = []
         if eat(":") {
@@ -1729,6 +1743,7 @@ struct Parser {
         if !conforms.isEmpty {
             superclass = conforms.removeFirst()
         }
+        noteUnchecked(name)
         aliasOwner = name
         aliasOwnerGeneric = !generics.isEmpty
         let body = try typeBody("class")
@@ -1766,6 +1781,7 @@ struct Parser {
                 }
             }
         }
+        noteUnchecked(target)
         aliasOwner = target
         aliasOwnerGeneric = false
         let body = try typeBody("extension")
@@ -1891,11 +1907,49 @@ struct Parser {
         return ProtocolDecl(name: name, parents: parents, funcs: funcs, props: props, assoc: assoc)
     }
 
+    // `lazy var x: T = e` in a class becomes a hidden `T?` property and a
+    // computed one, which works the value out when it is first read.
+    mutating func lazyProperty(_ inClass: Bool, _ body: inout TypeBody) throws {
+        _ = bump()
+        _ = bump()
+        let name = try identName()
+        if !inClass {
+            throw ParseError(message: "'lazy' properties are only supported in classes for now")
+        }
+        if !isPunct(":") {
+            throw ParseError(message: "a 'lazy' property needs a type annotation here")
+        }
+        _ = bump()
+        let ty = try typeRef()
+        try expect("=")
+        let value = try expr()
+        let slot = Expr.member(.selfRef, "$lazy_" + name)
+        let made = Expr.name("$lazyValue")
+        body.fields.append(
+            Field(mutable: true, ownership: "", name: "$lazy_" + name, type: .optional(ty), defaultValue: .null))
+        let getter: [Stmt] = [
+                .ifStmt([.bind(false, "$lazyValue", slot)], [.returnStmt(made)], nil),
+                .varDecl(false, "$lazyValue", ty, value),
+                .assign(slot, "=", made),
+                .returnStmt(made),
+        ]
+        body.methods.append(accessorDecl(name, ty, [], getter, "getter"))
+        let param = FuncParam(
+            label: nil, name: "newValue", type: ty, defaultValue: nil, isInout: false, convention: "")
+        var setter = accessorDecl(name, nil, [param], [.assign(slot, "=", .name("newValue"))], "setter")
+        setter.isMutating = true
+        body.methods.append(setter)
+    }
+
     // The `{ members }` of a struct, class, enum or extension.
     mutating func typeBody(_ kind: String) throws -> TypeBody {
         try expect("{")
         var body = TypeBody()
         var overriding = -1
+        // Whether the previous member was `nonisolated`, and what it starts at.
+        var nonisolated = ""
+        var firstMethod = 0
+        var firstField = 0
         var indirectCase = false
         while true {
             // Mark what the previous member (if it had `override`) declared.
@@ -1905,6 +1959,14 @@ struct Parser {
                 }
                 overriding = -1
             }
+            if !nonisolated.isEmpty {
+                for k in firstField..<body.fields.count where body.fields[k].mutable && nonisolated != "unsafe" {
+                    throw ParseError(message: "'nonisolated' cannot be applied to mutable stored properties")
+                }
+                for k in firstMethod..<body.methods.count {
+                    body.methods[k].nonisolated = true
+                }
+            }
             var isOverride = false
             while kind == "class" && (isIdent("final") || isIdent("override")) {
                 isOverride = isOverride || isIdent("override")
@@ -1913,6 +1975,9 @@ struct Parser {
             if isOverride {
                 overriding = body.methods.count
             }
+            nonisolated = nonisolatedModifier()
+            firstMethod = body.methods.count
+            firstField = body.fields.count
             if isIdent("typealias") {
                 _ = bump()
                 let name = try identName()
@@ -1954,7 +2019,9 @@ struct Parser {
                 _ = bump()
             }
             if !isStatic && isIdent("lazy") && isPunctAt(1, "var") {
-                throw ParseError(message: "unsupported: lazy properties")
+                try lazyProperty(kind == "class", &body)
+                try endOfStmt()
+                continue
             }
             var ownership = ""
             if !isStatic && (isIdent("weak") || isIdent("unowned")) && (isPunctAt(1, "var") || isPunctAt(1, "let")) {
@@ -2699,7 +2766,7 @@ struct Parser {
             switch s {
             case .varDecl(let m, let n, let ty, let initial):
                 if let e = initial {
-                    return .varDecl(m, n, ty, .awaitExpr(e))
+                    return .varDecl(m, n, ty, .asyncLet(e))
                 }
                 return s
             default:
@@ -3172,6 +3239,8 @@ struct Parser {
 // The S-expression form that tests/selfhost.rs prints for the Rust AST.
 func sexpr(_ e: Expr) -> String {
     switch e {
+    case .checked(_):
+        return ""
     case .int(let v):
         return "(int \(v))"
     case .bigInt(let v):
@@ -3235,7 +3304,7 @@ func sexpr(_ e: Expr) -> String {
         return "(?: \(sexpr(c)) \(sexpr(a)) \(sexpr(b)))"
     case .tryExpr(let kind, let x):
         return "(try \(kind) \(sexpr(x)))"
-    case .awaitExpr(let x):
+    case .awaitExpr(let x), .asyncLet(let x):
         return "(await \(sexpr(x)))"
     case .force(let x):
         return "(force \(sexpr(x)))"

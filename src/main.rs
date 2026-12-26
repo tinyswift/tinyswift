@@ -447,6 +447,11 @@ fn main() -> ExitCode {
             }
         };
     }
+    if args.len() == 1 && args[0] == "library-source" {
+        // For the self-hosted checker (see selfhost/README.md).
+        print!("{}", tinyswift::sema::library_source());
+        return ExitCode::SUCCESS;
+    }
     if args.len() == 1 && args[0] == "lsp" {
         return match tinyswift::lsp::serve(std::io::stdin().lock(), std::io::stdout().lock()) {
             Ok(()) => ExitCode::SUCCESS,
