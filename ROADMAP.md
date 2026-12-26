@@ -540,7 +540,7 @@ Status: ✅ done · 🚧 in progress · ⏳ planned
   kinds come from their names, so a new type no longer renumbers those
   after it. Adding a class in front of the checker's sources recompiles 5
   functions instead of 209.
-* Next: lowering (0.23 s of the 0.85 s a rebuild of the checker takes, on
+* Next: lowering (0.24 s of the 0.87 s a rebuild of the checker takes, on
   one core). The front end takes 0.09 s for 14,000 lines, so making it
   query-based would gain little yet.
 
