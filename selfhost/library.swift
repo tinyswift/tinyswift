@@ -14,7 +14,7 @@ struct Library {
 
 func parseItems(_ text: String) throws -> [Item] {
     let chars = Array(text)
-    var lexer = Lexer(src: chars, end: chars.count, pos: 0, inner: false)
+    var lexer = Lexer(src: chars, end: chars.count, pos: 0, inner: false, library: true)
     var parser = Parser(toks: dropAccessModifiers(try lexer.run()), pos: 0)
     return try parser.file().items
 }
@@ -65,11 +65,11 @@ func checkSpans(_ items: [Item]) throws {
             try checkSpanResult(f)
         case .typeDecl(let d):
             for f in d.body.fields {
-                if let t = f.type, case .generic(let n, _) = t, n == "Span" || n == "MutableSpan" {
+                if let t = f.type, case .generic(let n, _) = t.kind, n == "Span" || n == "MutableSpan" {
                     let kind = d.kind == "struct" ? "struct" : "class"
                     throw CheckError(
                         message:
-                        "stored property '\(f.name)' of 'Escapable'-conforming \(kind) '\(d.name)' has non-Escapable type '\(typeText(t))'"
+                        "stored property '\(f.name)' of 'Escapable'-conforming \(kind) '\(d.name)' has non-Escapable type '\(typeText(t))'", at: t.at
                     )
                 }
             }
@@ -83,14 +83,15 @@ func checkSpans(_ items: [Item]) throws {
 }
 
 func checkSpanResult(_ f: FuncDecl) throws {
-    if let t = f.ret, case .generic(let n, _) = t, n == "Span" || n == "MutableSpan" {
-        throw CheckError(message: "a function cannot return a '\(n)': a span may not outlive the value it views")
+    if let t = f.ret, case .generic(let n, _) = t.kind, n == "Span" || n == "MutableSpan" {
+        throw CheckError(
+            message: "a function cannot return a '\(n)': a span may not outlive the value it views", at: t.at)
     }
 }
 
 // How `t` is written: `Span<Int>`.
 func typeText(_ t: TypeRef) -> String {
-    switch t {
+    switch t.kind {
     case .name(let n):
         return n
     case .generic(let n, let args):
@@ -110,20 +111,20 @@ func typeText(_ t: TypeRef) -> String {
 
 // The type `T` of the expression `T.self`.
 func typeSelf(_ e: Expr) -> TypeRef? {
-    guard case .member(let base, "self") = e else {
+    guard case .member(let base, "self") = e.kind else {
         return nil
     }
     return typeRefOf(base)
 }
 
 func typeRefOf(_ e: Expr) -> TypeRef? {
-    switch e {
+    switch e.kind {
     case .name(let n):
-        return .name(n)
+        return TypeRef.name(n).placed(e.at)
     case .typeExpr(let t):
         return t
     case .member(let base, let m):
-        if let t = typeRefOf(base), case .name(let n) = t {
+        if let t = typeRefOf(base), case .name(let n) = t.kind {
             return .name(n + "." + m)
         }
         return nil
@@ -138,7 +139,7 @@ func typeRefOf(_ e: Expr) -> TypeRef? {
 }
 
 func isVoidRef(_ t: TypeRef) -> Bool {
-    switch t {
+    switch t.kind {
     case .name(let n):
         return n == "Void"
     case .tuple(_, let ts):
@@ -149,7 +150,7 @@ func isVoidRef(_ t: TypeRef) -> Bool {
 }
 
 func isClosure(_ e: Expr) -> Bool {
-    if case .closure = e {
+    if case .closure = e.kind {
         return true
     }
     return false
@@ -305,7 +306,7 @@ extension Checker {
                 conforms = d.conforms + [d.superclass ?? ""]
             case .enumDecl(let d):
                 conforms = d.conforms
-                if let r = d.rawType, case .name(let n) = r {
+                if let r = d.rawType, case .name(let n) = r.kind {
                     conforms.append(n)
                 }
             case .extensionDecl(let d):
@@ -380,9 +381,9 @@ extension Checker {
     }
 
     // An expression for a value of type `t` that has been checked.
-    mutating func checked(_ t: Ty) -> Expr {
+    mutating func checked(_ t: Ty, _ place: Int) -> Expr {
         checkedTypes.append(t)
-        return .checked(checkedTypes.count - 1)
+        return Expr.checked(checkedTypes.count - 1).placed(place)
     }
 
     // The type of library type `name`, for a value of type `t` if it is
@@ -401,7 +402,7 @@ extension Checker {
         for a in args where a.label != "priority" {
             kept.append(a)
         }
-        guard kept.count == 1, case .closure(let c) = kept[0].value, kept[0].label.isEmpty || kept[0].label == "operation"
+        guard kept.count == 1, case .closure(let c) = kept[0].value.kind, kept[0].label.isEmpty || kept[0].label == "operation"
         else {
             return nil
         }
@@ -413,6 +414,16 @@ extension Checker {
         let throwing = effects.hasSuffix("throws")
         if case .void = r {
             return .named(throwing ? "__ThrowingVoidTask" : "__VoidTask")
+        }
+        // Where the task's value is.
+        typeAt = kept[0].value.at
+        if let last = c.body.last {
+            switch last.kind {
+            case .expr(let e), .returnStmt(.some(let e)):
+                typeAt = e.at
+            default:
+                break
+            }
         }
         return try genericType(throwing ? "__ThrowingTask" : "Task", [r])
     }
@@ -443,14 +454,14 @@ extension Checker {
         for a in args where a.label != "isolation" && a.label != "function" {
             kept.append(a)
         }
-        guard kept.count == 1, case .closure(let c) = kept[0].value else {
+        guard kept.count == 1, case .closure(let c) = kept[0].value.kind else {
             return nil
         }
         var t = Ty.void
         if let want = expected, !hasUnknown(want) {
             t = want
         }
-        if let p = c.params.first, let pt = p.type, case .generic(_, let targs) = pt, !targs.isEmpty {
+        if let p = c.params.first, let pt = p.type, case .generic(_, let targs) = pt.kind, !targs.isEmpty {
             t = try resolve(targs[0])
         }
         let throwing = name.contains("Throwing") ? "Throwing" : ""
@@ -458,7 +469,7 @@ extension Checker {
             return try call(.name("__tsWithVoid\(throwing)Continuation"), [unlabeled(kept[0].value)], nil)
         }
         // A value of type `T?` tells the generic function its `T`.
-        let seed = checked(.optional(t))
+        let seed = checked(.optional(t), args[0].value.at)
         return try call(
                 .name("__tsWith\(throwing)Continuation"), [unlabeled(seed), unlabeled(kept[0].value)], nil)
     }
@@ -472,17 +483,17 @@ extension Checker {
         for a in args {
             if a.label == "of" || a.label == "returning" {
                 guard let t = typeSelf(a.value) else {
-                    throw CheckError(message: "expected a type, as in 'Int.self'")
+                    throw CheckError(message: "expected a type, as in 'Int.self'", at: a.value.at)
                 }
                 if a.label == "of" {
                     child = t
                 } else {
                     result = t
                 }
-            } else if case .closure(let c) = a.value, a.label.isEmpty || a.label == "body" {
+            } else if case .closure(let c) = a.value.kind, a.label.isEmpty || a.label == "body" {
                 body = c
             } else if a.label != "isolation" {
-                throw CheckError(message: "unexpected argument in call to '\(name)'")
+                throw CheckError(message: "unexpected argument in call to '\(name)'", at: a.value.at)
             }
         }
         guard let element = child, var c = body else {
@@ -515,7 +526,7 @@ extension Checker {
         var kept: [Arg] = []
         for k in 1..<args.count where args[k].label != "bufferingPolicy" {
             if args[k].label == "throwing" {
-                throw CheckError(message: "typed stream failures are not supported yet")
+                throw CheckError(message: "typed stream failures are not supported yet", at: args[k].value.at)
             }
             kept.append(args[k])
         }
@@ -530,7 +541,7 @@ extension Checker {
     mutating func makeStream(_ args: [Arg]) throws -> Ty {
         for a in args where a.label == "of" {
             if let t = typeSelf(a.value) {
-                let stream = checked(try resolve(.generic("AsyncStream", [t])))
+                let stream = checked(try resolve(.generic("AsyncStream", [t])), a.value.at)
                 return try call(.name("__tsMakeStream"), [unlabeled(stream)], nil)
             }
         }
@@ -545,7 +556,7 @@ extension Checker {
         if (type != "Int" && type != "Double") || labels != ["in"] {
             return nil
         }
-        if case .call(.name(let r), let bounds) = args[0].value, r == "__tsRange" || r == "__tsClosedRange",
+        if case .call(.name(let r), let bounds) = args[0].value.kind, r == "__tsRange" || r == "__tsClosedRange",
             bounds.count == 2
         {
             let f = type == "Int" ? "__tsRandomInt" : "__tsRandomDouble"
@@ -561,7 +572,7 @@ extension Checker {
     mutating func rangeCall(_ name: String, _ args: [Arg]) throws -> Ty {
         for a in args {
             var double = false
-            if case .float = a.value {
+            if case .float = a.value.kind {
                 double = true
             } else if plainExpr(a.value), let t = try? expr(a.value, .int) {
                 double = same(t, .double)
@@ -575,7 +586,8 @@ extension Checker {
             if same(t, .int) {
                 continue
             }
-            throw CheckError(message: "ranges of '\(display(t))' are not supported yet; only ranges of 'Int' are")
+            throw CheckError(
+                message: "ranges of '\(display(t))' are not supported yet; only ranges of 'Int' are", at: a.value.at)
         }
         return .named(name == "__tsRange" ? "Range" : "ClosedRange")
     }
@@ -613,13 +625,13 @@ extension Checker {
         }
         if n == "Set" && isLibraryType("Set") && labels == [""] {
             // `Set(1...5)`, `Set("abc")`: the set of a sequence's elements.
-            if case .array = args[0].value {
+            if case .array = args[0].value.kind {
                 return nil
             }
             let t = try expr(args[0].value, nil)
             if arrayElem(t) == nil {
-                let elems = try call(.name("Array"), [unlabeled(checked(t))], nil)
-                return try call(.name("Set"), [unlabeled(checked(elems))], expected)
+                let elems = try call(.name("Array"), [unlabeled(checked(t, args[0].value.at))], nil)
+                return try call(.name("Set"), [unlabeled(checked(elems, args[0].value.at))], expected)
             }
         }
         if (n == "max" || n == "min") && args.count >= 2 && labels.allSatisfy({ $0.isEmpty }) {
@@ -652,7 +664,8 @@ extension Checker {
         if let target = numericByName(n), isInteger(target), labels == ["clamping"] {
             let t = try expr(args[0].value, nil)
             if !isInteger(t) {
-                throw CheckError(message: "'\(n)(clamping:)' requires an integer, found '\(display(t))'")
+                throw CheckError(
+                    message: "'\(n)(clamping:)' requires an integer, found '\(display(t))'", at: args[0].value.at)
             }
             return target
         }
@@ -667,7 +680,7 @@ extension Checker {
 
     // Foundation's initializers of `Data` and `String`.
     mutating func foundationCall(_ n: String, _ args: [Arg], _ labels: [String]) throws -> Ty? {
-        if n == "Data" && labels == [""], case .member(let text, "utf8") = args[0].value {
+        if n == "Data" && labels == [""], case .member(let text, "utf8") = args[0].value.kind {
             return try call(.name("Data"), [Arg(label: "_string", value: text)], nil)
         }
         if n == "String" && labels == ["data", "encoding"] {
@@ -679,7 +692,7 @@ extension Checker {
             }
             var parts: [Expr] = []
             for k in 1..<args.count {
-                parts.append(.call(.name("__tsFormatArg"), [unlabeled(args[k].value)]))
+                parts.append(Expr.call(.name("__tsFormatArg"), [unlabeled(args[k].value)]).placed(args[k].value.at))
             }
             return try call(.name("__tsFormat"), [unlabeled(args[0].value), unlabeled(.array(parts))], nil)
         }
@@ -691,7 +704,7 @@ extension Checker {
     mutating func libraryMethod(
         _ recv: Expr, _ name: String, _ args: [Arg], _ labels: [String], _ expected: Ty?
     ) throws -> Ty? {
-        if case .name(let u) = recv, !isVariable(u) {
+        if case .name(let u) = recv.kind, !isVariable(u) {
             if name == "random", let t = try random(u, args, labels) {
                 return t
             }
@@ -713,11 +726,11 @@ extension Checker {
     }
 
     func utf8Encoding(_ e: Expr) throws {
-        switch e {
+        switch e.kind {
         case .implicitMember("utf8"), .member(_, "utf8"):
             break
         default:
-            throw CheckError(message: "only the '.utf8' encoding is supported")
+            throw CheckError(message: "only the '.utf8' encoding is supported", at: e.at)
         }
     }
 
@@ -735,7 +748,7 @@ extension Checker {
             }
             if (name == "map" || name == "flatMap") && labels == [""] {
                 let f = name == "map" ? "__tsOptionalMap" : "__tsOptionalFlatMap"
-                return try call(.name(f), [unlabeled(checked(rt))] + args, expected)
+                return try call(.name(f), [unlabeled(checked(rt, recv.at))] + args, expected)
             }
         case .array:
             if name == "shuffle" && args.isEmpty {
@@ -746,11 +759,11 @@ extension Checker {
                 return try call(.name(f), [unlabeled(.inOut(recv))] + args, nil)
             }
             if let f = arrayLibraryMethod(name, key, args.count) {
-                return try call(.name(f), [unlabeled(checked(rt))] + withoutLabels(args), expected)
+                return try call(.name(f), [unlabeled(checked(rt, recv.at))] + withoutLabels(args), expected)
             }
             if let f = rethrowingArrayMethod(name, key), let last = args.last, throwsErrors(last.value) {
                 let changes = f == "__tsRemoveAllWhere" || f == "__tsSortBy"
-                let first = changes ? Expr.inOut(recv) : checked(rt)
+                let first = changes ? Expr.inOut(recv) : checked(rt, recv.at)
                 return try call(.name(f), [unlabeled(first)] + withoutLabels(args), expected)
             }
         case .string:
@@ -776,24 +789,24 @@ extension Checker {
                 }
             }
             if let f = f {
-                return try call(.name(f), [unlabeled(checked(rt))] + all, expected)
+                return try call(.name(f), [unlabeled(checked(rt, recv.at))] + all, expected)
             }
         case .dict:
             switch (name, key) {
             case ("mapValues", "") where args.count == 1:
-                return try call(.name("__tsDictMapValues"), [unlabeled(checked(rt))] + args, expected)
+                return try call(.name("__tsDictMapValues"), [unlabeled(checked(rt, recv.at))] + args, expected)
             case ("compactMapValues", "") where args.count == 1:
-                return try call(.name("__tsDictCompactMapValues"), [unlabeled(checked(rt))] + args, expected)
+                return try call(.name("__tsDictCompactMapValues"), [unlabeled(checked(rt, recv.at))] + args, expected)
             case ("filter", "") where args.count == 1:
-                return try call(.name("__tsDictFilter"), [unlabeled(checked(rt))] + args, expected)
+                return try call(.name("__tsDictFilter"), [unlabeled(checked(rt, recv.at))] + args, expected)
             case ("sorted", _), ("map", _), ("compactMap", _), ("flatMap", _), ("forEach", _), ("first", _),
                     ("reduce", _), ("min", _), ("max", _), ("allSatisfy", _), ("contains", _):
                 if name == "contains" && args.isEmpty {
                     return nil
                 }
                 // Over the `(key:, value:)` pairs.
-                let pairs = try call(.name("__tsDictPairs"), [unlabeled(checked(rt))], nil)
-                return try methodCall(checked(pairs), name, args, labels, expected)
+                let pairs = try call(.name("__tsDictPairs"), [unlabeled(checked(rt, recv.at))], nil)
+                return try methodCall(checked(pairs, recv.at), name, args, labels, expected)
             default:
                 break
             }
@@ -802,22 +815,22 @@ extension Checker {
             case ("rounded", "") where args.isEmpty:
                 return .double
             case ("rounded", ""):
-                return try call(.name("__tsRoundedBy"), [unlabeled(checked(rt))] + args, nil)
+                return try call(.name("__tsRoundedBy"), [unlabeled(checked(rt, recv.at))] + args, nil)
             case ("squareRoot", "") where args.isEmpty:
                 return .double
             case ("truncatingRemainder", "dividingBy"):
-                return try call(.name("__tsTruncatingRemainder"), [unlabeled(checked(rt))] + args, nil)
+                return try call(.name("__tsTruncatingRemainder"), [unlabeled(checked(rt, recv.at))] + args, nil)
             default:
                 break
             }
         case .int:
             switch (name, key) {
             case ("isMultiple", "of"):
-                return try call(.name("__tsIsMultiple"), [unlabeled(checked(rt))] + args, nil)
+                return try call(.name("__tsIsMultiple"), [unlabeled(checked(rt, recv.at))] + args, nil)
             case ("signum", "") where args.isEmpty:
                 return .int
             case ("quotientAndRemainder", "dividingBy"):
-                return try call(.name("__tsQuotientAndRemainder"), [unlabeled(checked(rt))] + args, nil)
+                return try call(.name("__tsQuotientAndRemainder"), [unlabeled(checked(rt, recv.at))] + args, nil)
             default:
                 break
             }
@@ -826,7 +839,7 @@ extension Checker {
                 return t
             }
             if name == "withLock" && isInstance(rt, "Mutex") && labels == [""],
-            case .closure(let c) = args[0].value
+            case .closure(let c) = args[0].value.kind
             {
                 return try withLock(rt, c, expected)
             }
@@ -835,8 +848,8 @@ extension Checker {
                 for sig in structs[s]!.methods where sig.name == name {
                     return nil
                 }
-                let elems = try call(.name("__tsCollect"), [unlabeled(checked(rt))], nil)
-                return try methodCall(checked(elems), name, args, labels, expected)
+                let elems = try call(.name("__tsCollect"), [unlabeled(checked(rt, recv.at))], nil)
+                return try methodCall(checked(elems, recv.at), name, args, labels, expected)
             }
         default:
             break
@@ -871,7 +884,7 @@ extension Checker {
 
     // Whether `f` is a function that throws.
     mutating func throwsErrors(_ f: Expr) -> Bool {
-        if case .closure(let c) = f {
+        if case .closure(let c) = f.kind {
             return c.throws || blockThrows(c.body)
         }
         if plainExpr(f), let t = try? expr(f, nil), case .function(_, _, let effects) = t {
@@ -922,7 +935,7 @@ extension Checker {
             // `task.value` waits for the task.
             if field == "value" && !userTask {
                 for n in ["Task", "__VoidTask", "__ThrowingTask", "__ThrowingVoidTask"] where isInstance(bt, n) {
-                    return try methodCall(checked(bt), "__value", [], [])
+                    return try methodCall(checked(bt, noPlace), "__value", [], [])
                 }
             }
         default:
@@ -980,14 +993,14 @@ extension Checker {
         }
         let at = try expr(args[0].value, nil)
         guard case .pointer(let p, let m) = at else {
-            throw CheckError(message: "cannot convert value of type '\(display(at))' to '\(n)'")
+            throw CheckError(message: "cannot convert value of type '\(display(at))' to '\(n)'", at: args[0].value.at)
         }
         var raw = false
         if case .void = p {
             raw = true
         }
         if !raw && (n == "OpaquePointer" || (!m && mutable)) {
-            throw CheckError(message: "cannot convert value of type '\(display(at))' to '\(n)'")
+            throw CheckError(message: "cannot convert value of type '\(display(at))' to '\(n)'", at: args[0].value.at)
         }
         try expectArgs(n, labels, [raw && n == "UnsafeMutableRawPointer" && !m ? "mutating" : ""])
         return .pointer(.void, mutable)
@@ -998,17 +1011,17 @@ extension Checker {
     mutating func bindMemory(_ name: String, _ mutable: Bool, _ args: [Arg], _ labels: [String]) throws -> Ty {
         try expectArgs(name, labels, name == "bindMemory" ? ["to", "capacity"] : ["to"])
         guard let tr = typeSelf(args[0].value) else {
-            throw CheckError(message: "expected a type, as in 'UInt8.self'")
+            throw CheckError(message: "expected a type, as in 'UInt8.self'", at: args[0].value.at)
         }
         let t = try resolve(tr)
         if !isNumeric(t) && !same(t, .bool) && !isPointer(t) && !isCStruct(t) {
             throw CheckError(
                 message:
-                "pointers to '\(display(t))' are not supported yet (only to integers, floating point, Bool, pointers and structs of those)"
+                "pointers to '\(display(t))' are not supported yet (only to integers, floating point, Bool, pointers and structs of those)", at: namePlace
             )
         }
         if args.count > 1 {
-            try convert(try expr(args[1].value, .int), .int)
+            try exprOf(args[1].value, .int)
         }
         return .pointer(t, mutable)
     }
@@ -1041,7 +1054,7 @@ extension Checker {
             }
         }
         for b in bounds {
-            try convert(try expr(b.value, .named("__StringIndex")), .named("__StringIndex"))
+            try exprOf(b.value, .named("__StringIndex"))
         }
         return .string
     }
@@ -1059,12 +1072,12 @@ let sharedHandles = [
 extension Checker {
     // `async let name = value`: a task works the value out, as the closure
     // `{ await value }` would; reading `name` waits for it.
-    mutating func asyncLet(_ name: String, _ ty: TypeRef?, _ value: Expr) throws {
+    mutating func asyncLet(_ name: String, _ ty: TypeRef?, _ value: Expr, _ place: Int) throws {
         if !(asyncCtx.last ?? true) {
-            throw CheckError(message: "'async let' in a function that does not support concurrency")
+            throw CheckError(message: "'async let' in a function that does not support concurrency", at: place)
         }
         var ret = ty
-        if let t = ty, case .name("Void") = t {
+        if let t = ty, case .name("Void") = t.kind {
             ret = nil
         }
         func operation(_ e: Expr, _ throwing: Bool, _ ret: TypeRef?) -> Closure {
@@ -1094,7 +1107,7 @@ extension Checker {
         guard case .function(_, let t, _) = result else {
             return
         }
-        try declare(name, t, false)
+        try declare(name, t, false, place)
         scopes[scopes.count - 1][name]!.asyncLet = throwing ? "async throws" : "async"
     }
 
@@ -1143,28 +1156,28 @@ extension Checker {
 
     // Whether JSON can hold a property written with type `t`.
     func checkShape(_ t: TypeRef) throws {
-        switch t {
+        switch t.kind {
         case .name(let n):
             if ["Int", "Double", "Bool", "String"].contains(n) {
                 return
             }
             if n.first?.isUppercase != true || numericNamed(n) {
-                throw codableError("'\(n)'")
+                throw codableError("'\(n)'").within(t.at)
             }
         case .optional(let inner):
             try checkShape(inner)
-            if case .optional = inner {
-                throw codableError("a nested optional")
+            if case .optional = inner.kind {
+                throw codableError("a nested optional").within(t.at)
             }
         case .array(let e):
             try checkShape(e)
         case .dict(let k, let v):
-            guard case .name("String") = k else {
-                throw codableError("a dictionary key other than 'String'")
+            guard case .name("String") = k.kind else {
+                throw codableError("a dictionary key other than 'String'").within(k.at)
             }
             try checkShape(v)
         default:
-            throw codableError("this type")
+            throw codableError("this type").within(t.at)
         }
     }
 
@@ -1177,7 +1190,7 @@ extension Checker {
 
     // Decoding a collection has no `null` elements.
     func checkDecoded(_ t: TypeRef, _ inside: Bool) throws {
-        switch t {
+        switch t.kind {
         case .optional(let inner):
             if inside {
                 throw codableError("an optional inside a collection")
@@ -1198,14 +1211,14 @@ extension Checker {
         switch item {
         case .typeDecl(let d):
             if d.kind != "struct" {
-                throw CheckError(message: "Codable classes are not supported yet")
+                throw CheckError(message: "Codable classes are not supported yet", at: d.nameAt)
             }
             if !d.generics.isEmpty {
-                throw CheckError(message: "generic Codable types are not supported yet")
+                throw CheckError(message: "generic Codable types are not supported yet", at: d.nameAt)
             }
             for f in d.body.fields {
                 guard let t = f.type else {
-                    throw CheckError(message: "add a type annotation to '\(f.name)' to encode it")
+                    throw CheckError(message: "add a type annotation to '\(f.name)' to encode it", at: f.at)
                 }
                 try checkShape(t)
             }
@@ -1213,15 +1226,20 @@ extension Checker {
                 return
             }
             for m in methods where m.kind == "init" {
-                throw CheckError(message: "Decodable structs with their own initializers are not supported yet")
+                throw CheckError(
+                    message: "Decodable structs with their own initializers are not supported yet", at: d.nameAt)
             }
             // `let x: T = value` is encoded, never decoded.
             for f in d.body.fields where f.mutable || f.defaultValue == nil {
-                try checkDecoded(f.type!, false)
+                do {
+                    try checkDecoded(f.type!, false)
+                } catch let error as CheckError {
+                    throw error.within(f.type!.at)
+                }
             }
         case .enumDecl(let d):
-            guard let r = d.rawType, case .name(let n) = r, n == "String" || n == "Int" else {
-                throw CheckError(message: "Codable enums need 'String' or 'Int' raw values yet")
+            guard let r = d.rawType, case .name(let n) = r.kind, n == "String" || n == "Int" else {
+                throw CheckError(message: "Codable enums need 'String' or 'Int' raw values yet", at: d.nameAt)
             }
         default:
             break
@@ -1230,7 +1248,7 @@ extension Checker {
 
     // The named types in `t` must conform to `proto` themselves.
     mutating func checkCodedType(_ t: TypeRef, _ proto: String) throws {
-        switch t {
+        switch t.kind {
         case .optional(let inner), .array(let inner), .dict(_, let inner):
             try checkCodedType(inner, proto)
         case .name(let n):
@@ -1247,7 +1265,7 @@ extension Checker {
         if case .named(let s) = t, (conformances[s] ?? []).contains(proto) {
             return
         }
-        throw CheckError(message: "type '\(display(t))' does not conform to protocol '\(proto)'")
+        throw CheckError(message: "type '\(display(t))' does not conform to protocol '\(proto)'", at: namePlace)
     }
 
     mutating func checkCoded(_ name: String, _ proto: String) throws {
@@ -1269,25 +1287,25 @@ extension Checker {
     mutating func jsonCall(_ coder: String, _ name: String, _ args: [Arg], _ labels: [String]) throws -> Ty? {
         if coder == "JSONEncoder" && name == "encode" && labels == [""] {
             let t = try expr(args[0].value, nil)
-            try checkJSON(t, "Encodable", false)
+            try checkJSON(t, "Encodable", false, args[0].value.at)
             try tryMarked(anyError)
             return .named("Data")
         }
         if coder == "JSONDecoder" && name == "decode" && labels == ["", "from"] {
-            guard case .member(let base, "self") = args[0].value, let r = typeRefOf(base) else {
-                throw CheckError(message: "expected a type, as in 'T.self'")
+            guard case .member(let base, "self") = args[0].value.kind, let r = typeRefOf(base) else {
+                throw CheckError(message: "expected a type, as in 'T.self'", at: args[0].value.at)
             }
             let t = try resolveValue(r)
-            try checkJSON(t, "Decodable", false)
+            try checkJSON(t, "Decodable", false, args[0].value.at)
             let data = try expr(args[1].value, .named("Data"))
-            try convert(data, .named("Data"))
+            try convert(data, .named("Data"), args[1].value.at)
             try tryMarked(anyError)
             return t
         }
         return nil
     }
 
-    func checkJSON(_ t: Ty, _ proto: String, _ inside: Bool) throws {
+    func checkJSON(_ t: Ty, _ proto: String, _ inside: Bool, _ place: Int) throws {
         switch t {
         case .int, .double, .bool, .string:
             return
@@ -1298,21 +1316,21 @@ extension Checker {
                 return
             }
         case .optional(let inner):
-            try checkJSON(inner, proto, true)
+            try checkJSON(inner, proto, true, place)
             if proto == "Decodable" {
-                throw codableError("an optional inside a collection")
+                throw codableError("an optional inside a collection").within(place)
             }
             return
         case .array(let e):
-            try checkJSON(e, proto, true)
+            try checkJSON(e, proto, true, place)
             return
         case .dict(.string, let v):
-            try checkJSON(v, proto, true)
+            try checkJSON(v, proto, true, place)
             return
         default:
             break
         }
-        throw CheckError(message: "type '\(display(t))' does not conform to protocol 'Codable'")
+        throw CheckError(message: "type '\(display(t))' does not conform to protocol 'Codable'", at: place)
     }
 }
 
@@ -1373,33 +1391,34 @@ extension Checker {
             return
         }
         for item in source.items {
-            if case .statement(let s) = item, case .varDecl(_, let n, _, _) = s, !n.hasPrefix("$") {
+            if case .statement(let s) = item, case .varDecl(_, let n, _, _) = s.kind, !n.hasPrefix("$") {
                 throw CheckError(
                     message:
-                    "a program with '@_expose(wasm)' functions cannot have top-level variables, which only '_start' initializes"
+                    "a program with '@_expose(wasm)' functions cannot have top-level variables, which only '_start' initializes", at: placeAt(s.namesAt, 0)
                 )
             }
         }
         var names: [String] = []
         for k in 0..<source.exposed.count {
             let name = source.exposed[k]
+            let place = placeAt(source.exposedAt, k)
             var decls: [Sig] = []
             for s in funcs where s.name == name {
                 decls.append(s)
             }
             guard decls.count == 1 else {
-                throw CheckError(message: "'@_expose(wasm)' cannot export overloaded function '\(name)'")
+                throw CheckError(message: "'@_expose(wasm)' cannot export overloaded function '\(name)'", at: place)
             }
             let sig = decls[0]
             if sig.throwsType != nil || sig.isAsync || sig.inouts.contains(true) {
                 throw CheckError(
-                    message: "'@_expose(wasm)' functions cannot throw, be async or take 'inout' parameters")
+                    message: "'@_expose(wasm)' functions cannot throw, be async or take 'inout' parameters", at: place)
             }
             var flat = 0
             for t in sig.params + [sig.ret] where !canExport(t) {
                 throw CheckError(
                     message:
-                    "'@_expose(wasm)' functions may only take and return integers, floating point, 'Bool', 'String', arrays of those, structs of numbers and 'Bool', and enums whose cases carry at most one number or 'Bool' for now, not '\(display(t))'"
+                    "'@_expose(wasm)' functions may only take and return integers, floating point, 'Bool', 'String', arrays of those, structs of numbers and 'Bool', and enums whose cases carry at most one number or 'Bool' for now, not '\(display(t))'", at: place
                 )
             }
             for t in sig.params {
@@ -1408,12 +1427,12 @@ extension Checker {
             if flat > 16 {
                 throw CheckError(
                     message:
-                    "'@_expose(wasm)' functions may take at most 16 values (counting each field of a struct, and strings and arrays as 2)"
+                    "'@_expose(wasm)' functions may take at most 16 values (counting each field of a struct, and strings and arrays as 2)", at: place
                 )
             }
             let export = source.exposes[k]
             if export == "_start" || export == "memory" || names.contains(export) {
-                throw CheckError(message: "duplicate Wasm export name '\(export)'")
+                throw CheckError(message: "duplicate Wasm export name '\(export)'", at: place)
             }
             names.append(export)
         }

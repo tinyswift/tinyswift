@@ -1572,3 +1572,79 @@ class K {
     deinit { print("a") }
     deinit { print("b") }
 }
+
+@@@@
+struct S {
+    deinit {}
+    deinit {}
+}
+@@@@
+func change(_ n: inout Int, _ then: () = Void) {
+    n += 1
+}
+@@@@
+func f() {
+    var a = 1
+    var b = 2
+    (a, b) = (b, "even")
+    print(a, b)
+}
+@@@@
+func f() async -> Int {
+    return await withTaskGroup(of: take.self) { group in
+        return 1
+    }
+}
+@@@@
+func f() {
+    var xs = [1]
+    var view = xs.mutableSpan
+    (xs)
+    view[0] = 2
+}
+f()
+@@@@
+final class Node {
+    let name = "a"
+}
+let head: Node? = Node()
+head?.next = 3
+@@@@
+let a = 1
+
+let c = a.pointee.y
+@@@@
+final class Buffer {
+    var x = 1
+}
+let t = Task { Buffer() }
+@@@@
+protocol Box {
+    associatedtype Item
+    func get() -> Item
+}
+struct IntBox: Box {
+    func get() -> Int { 1 }
+}
+func eq<A: Box>(_ a: A) -> Bool where A.Thing: Equatable {
+    return true
+}
+print(eq(IntBox()))
+@@@@
+import Foundation
+let price = "a"
+print(String(format: "%.2f", price))
+@@@@
+var s = "x"
+s.append(contentsOf: 2)
+@@@@
+func f() {
+    print("f")
+}
+func g(_ n: Int) {
+    if n == 0 {
+        return f()
+    }
+    return 1
+}
+g(0)

@@ -11,6 +11,7 @@ use tinyswift::ast::{
     AssignOp, AssocReq, Block, Callee, CastKind, Cond, Expr, ExprKind, FuncDecl, FuncKind, InterpPart, Item, Ownership,
     ParamConvention, Pattern, PatternKind, Stmt, StmtKind, TryKind, TypeRef, TypeRefKind, UnOp,
 };
+use tinyswift::diag::SourceFile;
 use tinyswift::lexer::{StrPart, Tok, Token, lex};
 
 /// The ported lexer's output format: flags, kind and text per token.
@@ -786,8 +787,8 @@ fn ported_parser_agrees_on_files() {
 /// The ported checker's sources.
 const CHECKER: [&str; 5] = ["lexer.swift", "parser.swift", "checker.swift", "library.swift", "checkdump/main.swift"];
 
-/// The ported checker's verdict ("ok" or the first error's message) is
-/// the compiler's on every file of the corpus it covers, and on the small
+/// The ported checker's verdict ("ok", or the first error's line, column
+/// and message) is the compiler's on every file of the corpus it covers, and on the small
 /// programs of `tests/selfhost_probes.txt` (separated by `@@@@` lines).
 #[test]
 fn ported_checker_agrees() {
@@ -798,7 +799,10 @@ fn ported_checker_agrees() {
     sources.extend(include_str!("selfhost_probes.txt").split("\n@@@@\n").map(String::from));
     let verdict = |src: &str| match tinyswift::check(src) {
         Ok(_) => "ok".to_string(),
-        Err(d) => format!("error: {}", d.message),
+        Err(d) => {
+            let (line, column) = SourceFile::new("", src).line_col(d.span.start);
+            format!("{line}:{column}: error: {}", d.message)
+        }
     };
     // Test threads have 2 MB of stack, which nested closures use up in a
     // debug build; the compiler runs on the main thread, with 8 MB.
@@ -830,7 +834,7 @@ fn ported_checker_agrees() {
         compared += 1;
         errors += usize::from(want != "ok");
     }
-    assert!(compared >= 706 && errors >= 440, "only {compared} files compared ({errors} with errors)");
+    assert!(compared >= 717 && errors >= 450, "only {compared} files compared ({errors} with errors)");
 }
 
 /// Bootstrap: the ported front end checks its own sources (as one module,
@@ -858,9 +862,12 @@ fn self_check(exe: &Path, library: &Path, dir: &Path) {
             paths.push(name);
         }
         assert!(from.is_empty() || files.iter().any(|f| f.1.contains(to)), "mutation not applied: {from}");
-        let want = match tinyswift::check_module(&tinyswift::diag::SourceFile::concat(files)) {
+        let module = SourceFile::concat(files);
+        let want = match tinyswift::check_module(&module) {
             Ok(_) => "ok".to_string(),
-            Err(d) => format!("error: {}", d.message),
+            Err(d) => {
+                format!("{}: error: {}", module.location(d.span.start), d.message)
+            }
         };
         if from.is_empty() {
             assert_eq!(want, "ok");

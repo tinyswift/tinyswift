@@ -22,14 +22,37 @@ struct Token {
     let tok: Tok
     let newlineBefore: Bool
     let spaceBefore: Bool
+    // Where it starts: an index into the source's characters.
+    var at = noPlace
 }
+
+// The position of what the compiler made up, or took from its library.
+let noPlace = -1
 
 struct LexError: Error {
     let message: String
     let at: Int
 }
 
-// Token tables (globals outside main.swift are not supported yet).
+// The line and column of the character at `at`, counted from 1 as the
+// compiler does (in Unicode scalars), in the file whose text starts at
+// `start` in `src`.
+func lineColumn(_ src: [Character], _ start: Int, _ at: Int) -> (Int, Int) {
+    var line = 1
+    var column = 1
+    for i in start..<at {
+        // A "\r\n" is one Character.
+        if src[i] == "\n" || src[i] == "\r\n" {
+            line += 1
+            column = 1
+        } else {
+            column += String(src[i]).unicodeScalars.count
+        }
+    }
+    return (line, column)
+}
+
+// Token tables.
 enum Syntax {
     static let keywords: [String] = [
         "func", "let", "var", "if", "else", "while", "for", "in", "return", "break", "continue", "true", "false", "_",
@@ -109,9 +132,15 @@ struct Lexer {
     // An interpolation's lexer (which, like the Rust one, neither marks
     // its first token as starting a line nor reads tuple indexes).
     let inner: Bool
+    // The library's text: its tokens have no position in the program.
+    var library = false
 
     func peek(_ n: Int) -> Character {
         return pos + n < end ? src[pos + n] : "\0"
+    }
+
+    func place(_ at: Int) -> Int {
+        return library ? noPlace : at
     }
 
     func text(_ from: Int, _ to: Int) -> String {
@@ -183,7 +212,7 @@ struct Lexer {
             let newline = try skipTrivia() || (out.isEmpty && !inner)
             let space = pos != before || out.isEmpty
             if pos >= end {
-                out.append(Token(tok: .eof, newlineBefore: true, spaceBefore: true))
+                out.append(Token(tok: .eof, newlineBefore: true, spaceBefore: true, at: place(pos)))
                 return out
             }
             let start = pos
@@ -203,7 +232,7 @@ struct Lexer {
             default:
                 afterDot = false
             }
-            out.append(Token(tok: tok, newlineBefore: newline, spaceBefore: space))
+            out.append(Token(tok: tok, newlineBefore: newline, spaceBefore: space, at: place(start)))
         }
     }
 
@@ -404,7 +433,7 @@ struct Lexer {
                     cur = ""
                 }
                 let close = try interpolationEnd(escStart)
-                var sub = Lexer(src: src, end: close, pos: pos, inner: true)
+                var sub = Lexer(src: src, end: close, pos: pos, inner: true, library: library)
                 parts.append(.interp(try sub.run()))
                 pos = close + 1
             } else if e == "u" && peek(0) == "{" {

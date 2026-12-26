@@ -92,22 +92,17 @@ pub(super) fn check(
     let is_nc = |t: Type| nc_type(structs, t);
     for s in structs {
         if s.is_enum {
+            let decl = program.items.iter().find_map(|i| match i {
+                Item::Enum(e) if e.name == s.name => Some(e),
+                _ => None,
+            });
             for c in &s.cases {
+                let span = decl.and_then(|e| e.cases.iter().find(|cd| cd.name == c.name)).map(|cd| cd.span);
                 for (_, t) in &c.payload {
-                    check_type(structs, *t, None)?;
+                    check_type(structs, *t, span)?;
                     if is_nc(*t) && !s.noncopyable {
-                        let span = program
-                            .items
-                            .iter()
-                            .find_map(|i| match i {
-                                Item::Enum(e) if e.name == s.name => {
-                                    e.cases.iter().find(|cd| cd.name == c.name).map(|cd| cd.span)
-                                }
-                                _ => None,
-                            })
-                            .unwrap_or_default();
                         return Err(Diagnostic::error(
-                            span,
+                            span.unwrap_or_default(),
                             format!(
                                 "associated value '{}' of 'Copyable'-conforming enum '{}' has non-Copyable type '{t}'",
                                 c.name, s.name

@@ -4,7 +4,8 @@
 usage: scripts/selfhost-fuzz.py [SEED [COUNT]]
 
 Changes one token, name or line in programs of the test suite, and prints
-those for which the two give different verdicts (kept in the directory
+those for which the two give different verdicts: the first error, with
+its line and column (kept in the directory
 that is printed first). Build the compiler first: cargo build --release.
 """
 import concurrent.futures
@@ -70,8 +71,8 @@ def verdict(path):
     r = subprocess.run([tinyswift, "check", path], capture_output=True, text=True)
     if r.returncode == 0:
         return "ok"
-    m = re.search(r"error: (.*)", r.stderr + r.stdout)
-    return "error: " + m.group(1) if m else "crash: " + r.stderr[-200:]
+    m = re.search(r":(\d+:\d+: error: .*)", r.stderr + r.stdout)
+    return m.group(1) if m else "crash: " + r.stderr[-200:]
 
 
 files = []

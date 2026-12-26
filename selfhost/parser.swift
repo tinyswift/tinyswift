@@ -5,7 +5,7 @@
 // Closures, casts and generic type expressions are not ported yet; they
 // make the parser give up on an expression ("skip").
 
-indirect enum Expr {
+indirect enum ExprKind {
     case int(Int)
     // An integer literal above `Int.max`, in decimal.
     case bigInt(String)
@@ -46,6 +46,164 @@ indirect enum Expr {
     case checked(Int)
 }
 
+// An expression. `Expr.name("x")` makes one without a position.
+struct Expr {
+    let kind: ExprKind
+    // Where it starts in the source.
+    var at = noPlace
+    // Where the name of a member, or of the function called, starts (the
+    // operator in `a && b` and the like).
+    var nameAt = noPlace
+
+    // At `place`, with its name at `name`, unless it has positions already.
+    func placed(_ place: Int, _ name: Int = noPlace) -> Expr {
+        var x = self
+        if x.at == noPlace {
+            x.at = place
+        }
+        if x.nameAt == noPlace {
+            x.nameAt = name
+        }
+        return x
+    }
+
+    static func int(_ a: Int) -> Expr {
+        return Expr(kind: .int(a))
+    }
+
+    static func bigInt(_ a: String) -> Expr {
+        return Expr(kind: .bigInt(a))
+    }
+
+    static var float: Expr {
+        return Expr(kind: .float)
+    }
+
+    static func str(_ a: [Piece]) -> Expr {
+        return Expr(kind: .str(a))
+    }
+
+    static func bool(_ a: Bool) -> Expr {
+        return Expr(kind: .bool(a))
+    }
+
+    static var null: Expr {
+        return Expr(kind: .null)
+    }
+
+    static var selfRef: Expr {
+        return Expr(kind: .selfRef)
+    }
+
+    static func name(_ a: String) -> Expr {
+        return Expr(kind: .name(a))
+    }
+
+    static func call(_ a: Callee, _ b: [Arg]) -> Expr {
+        return Expr(kind: .call(a, b))
+    }
+
+    static func member(_ a: Expr, _ b: String) -> Expr {
+        return Expr(kind: .member(a, b))
+    }
+
+    static func field(_ a: Expr, _ b: Int) -> Expr {
+        return Expr(kind: .field(a, b))
+    }
+
+    static func implicitMember(_ a: String) -> Expr {
+        return Expr(kind: .implicitMember(a))
+    }
+
+    static func unary(_ a: String, _ b: Expr) -> Expr {
+        return Expr(kind: .unary(a, b))
+    }
+
+    static func inOut(_ a: Expr) -> Expr {
+        return Expr(kind: .inOut(a))
+    }
+
+    static func binary(_ a: String, _ b: Expr, _ c: Expr) -> Expr {
+        return Expr(kind: .binary(a, b, c))
+    }
+
+    static func coalesce(_ a: Expr, _ b: Expr) -> Expr {
+        return Expr(kind: .coalesce(a, b))
+    }
+
+    static func ternary(_ a: Expr, _ b: Expr, _ c: Expr) -> Expr {
+        return Expr(kind: .ternary(a, b, c))
+    }
+
+    static func tryExpr(_ a: String, _ b: Expr) -> Expr {
+        return Expr(kind: .tryExpr(a, b))
+    }
+
+    static func awaitExpr(_ a: Expr) -> Expr {
+        return Expr(kind: .awaitExpr(a))
+    }
+
+    static func asyncLet(_ a: Expr) -> Expr {
+        return Expr(kind: .asyncLet(a))
+    }
+
+    static func consume(_ a: Expr) -> Expr {
+        return Expr(kind: .consume(a))
+    }
+
+    static func force(_ a: Expr) -> Expr {
+        return Expr(kind: .force(a))
+    }
+
+    static func bind(_ a: Expr) -> Expr {
+        return Expr(kind: .bind(a))
+    }
+
+    static func optional(_ a: Expr) -> Expr {
+        return Expr(kind: .optional(a))
+    }
+
+    static func subscriptExpr(_ a: Expr, _ b: Expr) -> Expr {
+        return Expr(kind: .subscriptExpr(a, b))
+    }
+
+    static func subscriptDefault(_ a: Expr, _ b: Expr, _ c: Expr) -> Expr {
+        return Expr(kind: .subscriptDefault(a, b, c))
+    }
+
+    static func array(_ a: [Expr]) -> Expr {
+        return Expr(kind: .array(a))
+    }
+
+    static func dict(_ a: [Expr], _ b: [Expr]) -> Expr {
+        return Expr(kind: .dict(a, b))
+    }
+
+    static func paren(_ a: Expr) -> Expr {
+        return Expr(kind: .paren(a))
+    }
+
+    static func tuple(_ a: [String], _ b: [Expr]) -> Expr {
+        return Expr(kind: .tuple(a, b))
+    }
+
+    static func cast(_ a: Expr, _ b: String, _ c: TypeRef) -> Expr {
+        return Expr(kind: .cast(a, b, c))
+    }
+
+    static func typeExpr(_ a: TypeRef) -> Expr {
+        return Expr(kind: .typeExpr(a))
+    }
+
+    static func closure(_ a: Closure) -> Expr {
+        return Expr(kind: .closure(a))
+    }
+
+    static func checked(_ a: Int) -> Expr {
+        return Expr(kind: .checked(a))
+    }
+}
+
 // Whether `name` is written like a type (`Box`, or the library's `__Box`).
 func startsUppercase(_ name: String) -> Bool {
     for c in name where c != "_" {
@@ -70,14 +228,17 @@ struct Closure {
     // `[x, y = e]`: values copied when the closure is made.
     var captureNames: [String] = []
     var captureValues: [Expr] = []
+    // Its closing brace.
+    var endAt = noPlace
 }
 
 struct Param {
     let name: String
     let type: TypeRef?
+    var at = noPlace
 }
 
-indirect enum Stmt {
+indirect enum StmtKind {
     case varDecl(Bool, String, TypeRef?, Expr?)
     case tupleDecl(Bool, [String], Expr)
     case assign(Expr, String, Expr)
@@ -100,6 +261,104 @@ indirect enum Stmt {
     case localFunc(FuncDecl)
 }
 
+// A statement.
+struct Stmt {
+    let kind: StmtKind
+    // Where it starts in the source.
+    var at = noPlace
+    // Where the names a declaration or loop introduces start.
+    var namesAt: [Int] = []
+
+    // At `place`, unless it has a position already.
+    func placed(_ place: Int) -> Stmt {
+        var x = self
+        if x.at == noPlace {
+            x.at = place
+        }
+        return x
+    }
+
+    static func varDecl(_ a: Bool, _ b: String, _ c: TypeRef?, _ d: Expr?) -> Stmt {
+        return Stmt(kind: .varDecl(a, b, c, d))
+    }
+
+    static func tupleDecl(_ a: Bool, _ b: [String], _ c: Expr) -> Stmt {
+        return Stmt(kind: .tupleDecl(a, b, c))
+    }
+
+    static func assign(_ a: Expr, _ b: String, _ c: Expr) -> Stmt {
+        return Stmt(kind: .assign(a, b, c))
+    }
+
+    static func expr(_ a: Expr) -> Stmt {
+        return Stmt(kind: .expr(a))
+    }
+
+    static func ifStmt(_ a: [Cond], _ b: [Stmt], _ c: [Stmt]?) -> Stmt {
+        return Stmt(kind: .ifStmt(a, b, c))
+    }
+
+    static func guardStmt(_ a: [Cond], _ b: [Stmt]) -> Stmt {
+        return Stmt(kind: .guardStmt(a, b))
+    }
+
+    static func switchStmt(_ a: Expr, _ b: [SwitchCase]) -> Stmt {
+        return Stmt(kind: .switchStmt(a, b))
+    }
+
+    static func repeatWhile(_ a: [Stmt], _ b: Expr) -> Stmt {
+        return Stmt(kind: .repeatWhile(a, b))
+    }
+
+    static func whileStmt(_ a: [Cond], _ b: [Stmt]) -> Stmt {
+        return Stmt(kind: .whileStmt(a, b))
+    }
+
+    static func forRange(_ a: String, _ b: Expr, _ c: Expr, _ d: Bool, _ e: [Stmt]) -> Stmt {
+        return Stmt(kind: .forRange(a, b, c, d, e))
+    }
+
+    static func forEach(_ a: [String], _ b: Bool, _ c: Expr, _ d: [Stmt]) -> Stmt {
+        return Stmt(kind: .forEach(a, b, c, d))
+    }
+
+    static func returnStmt(_ a: Expr?) -> Stmt {
+        return Stmt(kind: .returnStmt(a))
+    }
+
+    static func breakStmt(_ a: String) -> Stmt {
+        return Stmt(kind: .breakStmt(a))
+    }
+
+    static func continueStmt(_ a: String) -> Stmt {
+        return Stmt(kind: .continueStmt(a))
+    }
+
+    static func block(_ a: [Stmt]) -> Stmt {
+        return Stmt(kind: .block(a))
+    }
+
+    static func deferStmt(_ a: [Stmt]) -> Stmt {
+        return Stmt(kind: .deferStmt(a))
+    }
+
+    static func throwStmt(_ a: Expr) -> Stmt {
+        return Stmt(kind: .throwStmt(a))
+    }
+
+    static func doCatch(_ a: [Stmt], _ b: [CatchClause]) -> Stmt {
+        return Stmt(kind: .doCatch(a, b))
+    }
+
+    static func labeled(_ a: String, _ b: Stmt) -> Stmt {
+        return Stmt(kind: .labeled(a, b))
+    }
+
+    static func localFunc(_ a: FuncDecl) -> Stmt {
+        return Stmt(kind: .localFunc(a))
+    }
+}
+
 struct FuncDecl {
     // "normal", "static", "init", "getter", "staticGetter", "setter" or
     // "deinit".
@@ -120,6 +379,10 @@ struct FuncDecl {
     let throwsType: TypeRef?
     let ret: TypeRef?
     let body: [Stmt]
+    // Where it starts, where its name does, and its last character.
+    var at = noPlace
+    var nameAt = noPlace
+    var endAt = noPlace
 }
 
 struct GenericParam {
@@ -128,11 +391,14 @@ struct GenericParam {
     var assocReqs: [AssocReq]
     // `T: ~Copyable`.
     var noncopyable = false
+    var at = noPlace
+    var constraintsAt: [Int] = []
 }
 
+// The `Int` is where the member's name starts.
 enum AssocReq {
-    case conforms(String, [String])
-    case same(String, TypeRef)
+    case conforms(String, Int, [String])
+    case same(String, Int, TypeRef)
 }
 
 struct FuncParam {
@@ -146,12 +412,14 @@ struct FuncParam {
     var escaping = false
     // `xs: T...`, of type `[T]`.
     var variadic = false
+    var at = noPlace
 }
 
 // A top-level declaration or statement.
 enum Item {
     case function(FuncDecl)
-    case typeAlias(String, TypeRef)
+    // The name, the type, and where the name starts.
+    case typeAlias(String, TypeRef, Int)
     case statement(Stmt)
     case typeDecl(TypeDecl)
     case enumDecl(EnumDecl)
@@ -165,12 +433,16 @@ struct TypeDecl {
     let kind: String
     let name: String
     let generics: [GenericParam]
-    let superclass: String?
-    let conforms: [String]
+    var superclass: String?
+    var conforms: [String]
     let noncopyable: Bool
-    let body: TypeBody
+    var body: TypeBody
     // `extension T: Copyable where P: Copyable`: the parameters it names.
     var copyableWhere: [String]? = nil
+    var copyableAt: [Int] = []
+    var nameAt = noPlace
+    var superclassAt = noPlace
+    var conformsAt: [Int] = []
 }
 
 struct TypeBody {
@@ -186,6 +458,7 @@ struct Field {
     let name: String
     let type: TypeRef?
     let defaultValue: Expr?
+    var at = noPlace
 }
 
 struct StaticDecl {
@@ -193,6 +466,7 @@ struct StaticDecl {
     let name: String
     let type: TypeRef?
     let value: Expr
+    var nameAt = noPlace
 }
 
 struct EnumCase {
@@ -201,16 +475,19 @@ struct EnumCase {
     let payload: [TypeRef]
     let raw: Expr?
     var indirect: Bool
+    var at = noPlace
 }
 
 struct EnumDecl {
     let name: String
     let generics: [GenericParam]
-    let rawType: TypeRef?
-    let conforms: [String]
-    let body: TypeBody
+    var rawType: TypeRef?
+    var conforms: [String]
+    var body: TypeBody
     // `enum E: ~Copyable`.
     var noncopyable = false
+    var nameAt = noPlace
+    var conformsAt: [Int] = []
 }
 
 struct PropReq {
@@ -218,11 +495,14 @@ struct PropReq {
     let type: TypeRef
     let settable: Bool
     let isStatic: Bool
+    var at = noPlace
 }
 
 struct AssocType {
     let name: String
     let constraints: [String]
+    var at = noPlace
+    var constraintsAt: [Int] = []
 }
 
 struct ProtocolDecl {
@@ -231,6 +511,8 @@ struct ProtocolDecl {
     let funcs: [FuncDecl]
     let props: [PropReq]
     let assoc: [AssocType]
+    var nameAt = noPlace
+    var parentsAt: [Int] = []
 }
 
 struct TestDecl {
@@ -248,6 +530,7 @@ struct File {
     var exposes: [String] = []
     // The functions they export.
     var exposed: [String] = []
+    var exposedAt: [Int] = []
     // The types declared `@unchecked Sendable`, and the `final` classes.
     var uncheckedSendable: [String] = []
     var finalClasses: [String] = []
@@ -326,7 +609,8 @@ func dropAccessModifiers(_ tokens: [Token]) -> [Token] {
                 }
             }
         }
-        out.append(Token(tok: t.tok, newlineBefore: t.newlineBefore || newline, spaceBefore: t.spaceBefore))
+        out.append(Token(tok: t.tok, newlineBefore: t.newlineBefore || newline, spaceBefore: t.spaceBefore,
+            at: t.at))
         newline = false
         i += 1
     }
@@ -334,7 +618,7 @@ func dropAccessModifiers(_ tokens: [Token]) -> [Token] {
 }
 
 // The memberwise initializer of a noncopyable struct without one.
-func memberwiseInit(_ fields: [Field]) -> FuncDecl {
+func memberwiseInit(_ fields: [Field], _ place: Int) -> FuncDecl {
     var params: [FuncParam] = []
     var stmts: [Stmt] = []
     for f in fields where f.name != "$discarded" && !(f.defaultValue != nil && !f.mutable) {
@@ -342,12 +626,13 @@ func memberwiseInit(_ fields: [Field]) -> FuncDecl {
             continue
         }
         params.append(
-            FuncParam(label: f.name, name: f.name, type: ty, defaultValue: f.defaultValue, isInout: false, convention: ""))
-        stmts.append(.assign(.member(.selfRef, f.name), "=", .name(f.name)))
+            FuncParam(label: f.name, name: f.name, type: ty, defaultValue: f.defaultValue, isInout: false, convention: "",
+                at: f.at))
+        stmts.append(Stmt.assign(.member(.selfRef, f.name), "=", .name(f.name)).placed(f.at))
     }
     var f = FuncDecl(
         name: "init", generics: [], params: params, isAsync: false, throwing: false, throwsType: nil, ret: nil,
-        body: stmts)
+        body: stmts, at: place, nameAt: place, endAt: place)
     f.kind = "init"
     f.isMutating = true
     return f
@@ -381,6 +666,7 @@ struct SwitchCase {
     let patterns: [Pattern]
     let guardExpr: Expr?
     let body: [Stmt]
+    var at = noPlace
 }
 
 struct CatchClause {
@@ -388,9 +674,10 @@ struct CatchClause {
     let pattern: Pattern?
     let guardExpr: Expr?
     let body: [Stmt]
+    var at = noPlace
 }
 
-indirect enum Pattern {
+indirect enum PatternKind {
     case wildcard
     case bind(Bool, String)
     case expr(Expr)
@@ -400,7 +687,51 @@ indirect enum Pattern {
     case tuple([Pattern])
 }
 
-indirect enum TypeRef {
+// A pattern.
+struct Pattern {
+    let kind: PatternKind
+    // Where it starts in the source.
+    var at = noPlace
+
+    // At `place`, unless it has a position already.
+    func placed(_ place: Int) -> Pattern {
+        var x = self
+        if x.at == noPlace {
+            x.at = place
+        }
+        return x
+    }
+
+    static var wildcard: Pattern {
+        return Pattern(kind: .wildcard)
+    }
+
+    static func bind(_ a: Bool, _ b: String) -> Pattern {
+        return Pattern(kind: .bind(a, b))
+    }
+
+    static func expr(_ a: Expr) -> Pattern {
+        return Pattern(kind: .expr(a))
+    }
+
+    static func range(_ a: Expr, _ b: Expr, _ c: Bool) -> Pattern {
+        return Pattern(kind: .range(a, b, c))
+    }
+
+    static func enumCase(_ a: String, _ b: String, _ c: [String], _ d: [Pattern]) -> Pattern {
+        return Pattern(kind: .enumCase(a, b, c, d))
+    }
+
+    static func optionalSome(_ a: Pattern) -> Pattern {
+        return Pattern(kind: .optionalSome(a))
+    }
+
+    static func tuple(_ a: [Pattern]) -> Pattern {
+        return Pattern(kind: .tuple(a))
+    }
+}
+
+indirect enum TypeRefKind {
     case name(String)
     case optional(TypeRef)
     case tuple([String], [TypeRef])
@@ -412,6 +743,60 @@ indirect enum TypeRef {
     case generic(String, [TypeRef])
     case opaque([String])
     case existential([String])
+}
+
+// A type, as written.
+struct TypeRef {
+    let kind: TypeRefKind
+    // Where it starts in the source.
+    var at = noPlace
+    // Where the protocols of an `any` or `some` type start.
+    var namesAt: [Int] = []
+
+    // At `place`, unless it has a position already.
+    func placed(_ place: Int) -> TypeRef {
+        var x = self
+        if x.at == noPlace {
+            x.at = place
+        }
+        return x
+    }
+
+    static func name(_ a: String) -> TypeRef {
+        return TypeRef(kind: .name(a))
+    }
+
+    static func optional(_ a: TypeRef) -> TypeRef {
+        return TypeRef(kind: .optional(a))
+    }
+
+    static func tuple(_ a: [String], _ b: [TypeRef]) -> TypeRef {
+        return TypeRef(kind: .tuple(a, b))
+    }
+
+    static func array(_ a: TypeRef) -> TypeRef {
+        return TypeRef(kind: .array(a))
+    }
+
+    static func dict(_ a: TypeRef, _ b: TypeRef) -> TypeRef {
+        return TypeRef(kind: .dict(a, b))
+    }
+
+    static func function(_ a: [TypeRef], _ b: TypeRef, _ c: String) -> TypeRef {
+        return TypeRef(kind: .function(a, b, c))
+    }
+
+    static func generic(_ a: String, _ b: [TypeRef]) -> TypeRef {
+        return TypeRef(kind: .generic(a, b))
+    }
+
+    static func opaque(_ a: [String]) -> TypeRef {
+        return TypeRef(kind: .opaque(a))
+    }
+
+    static func existential(_ a: [String]) -> TypeRef {
+        return TypeRef(kind: .existential(a))
+    }
 }
 
 enum Piece {
@@ -434,6 +819,8 @@ struct Arg {
 
 struct ParseError: Error {
     let message: String
+    // Where, if not at the parser's next token.
+    var at = noPlace
 }
 
 // Binary operators: precedence, in the Rust parser's numbering.
@@ -559,6 +946,9 @@ struct JumpContext {
 struct Parser {
     var toks: [Token]
     var pos: Int
+    // Where the last name read starts, and the names of the last list.
+    var nameAt = noPlace
+    var namesAt: [Int] = []
     // Inside conditions and `switch`/`for` heads, `{` starts the body,
     // not a trailing closure.
     var noTrailing = false
@@ -579,6 +969,7 @@ struct Parser {
     var tests: [TestDecl] = []
     var exposes: [String] = []
     var exposed: [String] = []
+    var exposedAt: [Int] = []
     // Whether the conformance list just read said `@unchecked Sendable`.
     var unchecked = false
     var uncheckedSendable: [String] = []
@@ -593,6 +984,16 @@ struct Parser {
 
     func token() -> Token {
         return toks[pos < toks.count ? pos : toks.count - 1]
+    }
+
+    // Where the next token starts.
+    func here() -> Int {
+        return token().at
+    }
+
+    // Where the last token read starts.
+    func lastPlace() -> Int {
+        return toks[pos > 0 ? pos - 1 : 0].at
     }
 
     mutating func bump() -> Tok {
@@ -711,6 +1112,11 @@ struct Parser {
     }
 
     mutating func expr() throws -> Expr {
+        let at = here()
+        return try exprInner().placed(at)
+    }
+
+    mutating func exprInner() throws -> Expr {
         if unsafeKeyword() {
             // `unsafe` covers everything to its right and changes nothing.
             _ = bump()
@@ -766,7 +1172,7 @@ struct Parser {
                         kind = "as!"
                     }
                 }
-                lhs = .cast(lhs, kind, try typeRef())
+                lhs = Expr.cast(lhs, kind, try typeRef()).placed(lhs.at)
                 continue
             }
             // `a..<b` and `a...b` as values (a range bound by `)`, `]` or
@@ -777,14 +1183,14 @@ struct Parser {
                 let closed = isPunct("...")
                 _ = bump()
                 let rhs = try binary(Prec.range + 1)
-                lhs = .call(.name(closed ? "__tsClosedRange" : "__tsRange"), [
-                    Arg(label: "", value: lhs), Arg(label: "", value: rhs),
-                ])
+                let ends = [Arg(label: "", value: lhs), Arg(label: "", value: rhs)]
+                lhs = Expr.call(.name(closed ? "__tsClosedRange" : "__tsRange"), ends).placed(lhs.at)
                 continue
             }
             if isPunct("??") && Prec.coalesce >= minPrec {
+                let opAt = here()
                 _ = bump()
-                lhs = .coalesce(lhs, try binary(Prec.coalesce))
+                lhs = Expr.coalesce(lhs, try binary(Prec.coalesce)).placed(lhs.at, opAt)
                 continue
             }
             guard let op = binaryOperator() else {
@@ -794,17 +1200,24 @@ struct Parser {
             if prec < minPrec {
                 break
             }
+            let opAt = here()
             _ = bump()
             let rhs = try binary(prec + 1)
             if prec == Prec.cmp, let next = binaryOperator(), binaryPrecedence(next) == Prec.cmp {
-                throw ParseError(message: "adjacent operators are in non-associative precedence group 'ComparisonPrecedence'")
+                throw ParseError(
+                    message: "adjacent operators are in non-associative precedence group 'ComparisonPrecedence'")
             }
-            lhs = .binary(op, lhs, rhs)
+            lhs = Expr.binary(op, lhs, rhs).placed(lhs.at, opAt)
         }
         return lhs
     }
 
     mutating func unary() throws -> Expr {
+        let at = here()
+        return try unaryInner().placed(at)
+    }
+
+    mutating func unaryInner() throws -> Expr {
         var op = ""
         if isPunct("-") {
             op = "-"
@@ -824,9 +1237,11 @@ struct Parser {
         } else {
             return try postfix()
         }
+        let start = here()
         _ = bump()
         if (isPunct("-") || isPunct("!") || isPunct("~") || isPunct("+")) && !token().spaceBefore {
-            throw ParseError(message: "unary operators must not be juxtaposed; parenthesize inner expression")
+            throw ParseError(
+                message: "unary operators must not be juxtaposed; parenthesize inner expression", at: start)
         }
         // `-9223372036854775808` is `Int.min`.
         if op == "-" {
@@ -847,7 +1262,7 @@ struct Parser {
         }
         let operand = try unary()
         if op == "-" {
-            switch operand {
+            switch operand.kind {
             case .int(let v):
                 return .int(-v)
             case .float:
@@ -870,12 +1285,12 @@ struct Parser {
             let tight = !token().spaceBefore
             if isPunct("!") && tight {
                 _ = bump()
-                e = .force(e)
+                e = Expr.force(e).placed(e.at)
                 continue
             }
             if isPunct("?") && tight {
                 _ = bump()
-                e = .bind(e)
+                e = Expr.bind(e).placed(e.at)
                 chained = true
                 // `a?.b`, `a?[i]` or `f?(x)`.
                 let tightOpen = (isPunct("[") || isPunct("(")) && !token().spaceBefore
@@ -885,6 +1300,7 @@ struct Parser {
                 continue
             }
             if isPunct("[") && !token().newlineBefore {
+                let open = here()
                 _ = bump()
                 // `a[i]`, or `g[x, y]` / `m[row: 1]` (a user subscript's
                 // arguments, as a tuple).
@@ -908,7 +1324,7 @@ struct Parser {
                         labels.append(l)
                         elems.append(try expr())
                     }
-                    index = .tuple(labels, elems)
+                    index = Expr.tuple(labels, elems).placed(open)
                 }
                 if eat(",") {
                     if !isPunct("default") {
@@ -918,16 +1334,16 @@ struct Parser {
                     try expect(":", "after 'default'")
                     let dflt = try expr()
                     try expect("]", "to end subscript")
-                    e = .subscriptDefault(e, index, dflt)
+                    e = Expr.subscriptDefault(e, index, dflt).placed(e.at)
                     continue
                 }
                 try expect("]", "to end subscript")
-                e = .subscriptExpr(e, index)
+                e = Expr.subscriptExpr(e, index).placed(e.at)
                 continue
             }
             if isPunct("(") && !token().newlineBefore {
                 var isName = false
-                switch e {
+                switch e.kind {
                 case .name:
                     isName = true
                 default:
@@ -939,13 +1355,13 @@ struct Parser {
                 _ = bump()
                 let args = try callArgs()
                 try expect(")", "to end argument list")
-                e = .call(.value(e), args)
+                e = Expr.call(.value(e), args).placed(e.at)
                 continue
             }
             if isPunct("{") && !noTrailing && !token().newlineBefore {
                 var callee: Callee? = nil
                 var args: [Arg] = []
-                switch e {
+                switch e.kind {
                 case .call(let c, let a):
                     callee = c
                     args = a
@@ -958,16 +1374,18 @@ struct Parser {
                 }
                 if let c = callee {
                     _ = bump()
+                    let open = lastPlace()
                     let saved = noTrailing
                     noTrailing = false
                     var closure = try closureExpr()
                     noTrailing = saved
-                    if case .closure(var c) = closure {
+                    if case .closure(var c) = closure.kind {
                         c.trailing = true
-                        closure = .closure(c)
+                        closure = Expr.closure(c)
                     }
+                    closure.at = open
                     args.append(Arg(label: "", value: closure))
-                    e = .call(c, args)
+                    e = Expr(kind: .call(c, args), at: e.at, nameAt: e.nameAt)
                     continue
                 }
             }
@@ -977,37 +1395,43 @@ struct Parser {
             _ = bump()
             var name = ""
             let next = found()
+            let start = here()
             switch bump() {
             case .int(let text):
-                e = .field(e, try intValue(text))
+                e = Expr.field(e, try intValue(text)).placed(e.at, start)
                 continue
             case .ident(let n):
                 name = n
             case .punct(let p) where p == "init" || p == "default" || p == "self":
                 name = p
             default:
-                throw ParseError(message: "expected member name following '.', found \(next)")
+                throw ParseError(message: "expected member name following '.', found \(next)", at: start)
             }
             if isPunct("(") && !token().newlineBefore {
                 _ = bump()
                 let args = try callArgs()
                 try expect(")", "to end argument list")
-                e = .call(.method(e, name), args)
+                e = Expr(kind: .call(.method(e, name), args), at: e.at, nameAt: start)
             } else {
-                e = .member(e, name)
+                e = Expr(kind: .member(e, name), at: e.at, nameAt: start)
             }
         }
-        return chained ? .optional(e) : e
+        return chained ? Expr.optional(e).placed(e.at) : e
     }
 
     // `a[i]`, or a range (`i..<j`, `i...j`, `i...`, `..<j`, `...j`): a call
     // of the marker `__tsSliceIndex`, as in the Rust parser.
     mutating func subscriptIndex() throws -> Expr {
+        let at = here()
+        return try subscriptIndexInner().placed(at)
+    }
+
+    mutating func subscriptIndexInner() throws -> Expr {
         var args: [Arg] = []
         if !isPunct("..<") && !isPunct("...") {
             let lo = try expr()
             // `a[i..<j]` was parsed as a range value.
-            if case .call(let c, let bounds) = lo, case .name(let n) = c, n == "__tsRange" || n == "__tsClosedRange",
+            if case .call(let c, let bounds) = lo.kind, case .name(let n) = c, n == "__tsRange" || n == "__tsClosedRange",
                 bounds.count == 2
             {
                 return .call(.name("__tsSliceIndex"), [
@@ -1033,6 +1457,11 @@ struct Parser {
     }
 
     mutating func primary() throws -> Expr {
+        let at = here()
+        return try primaryParts().placed(at)
+    }
+
+    mutating func primaryParts() throws -> Expr {
         // Inside brackets and parentheses, `{` is a closure again.
         if isPunct("(") || isPunct("[") || isPunct("{") {
             let saved = noTrailing
@@ -1063,13 +1492,16 @@ struct Parser {
                 case .interp(let inner):
                     var sub = Parser(toks: inner, pos: 0)
                     if sub.atEnd() {
-                        throw ParseError(message: "expected expression in interpolation")
+                        throw ParseError(message: "expected expression in interpolation", at: sub.here())
                     }
-                    let e = try sub.expr()
+                    do {
+                        pieces.append(.interp(try sub.expr()))
+                    } catch let e as ParseError {
+                        throw ParseError(message: e.message, at: e.at == noPlace ? sub.here() : e.at)
+                    }
                     if !sub.atEnd() {
-                        throw ParseError(message: "expected ')' in interpolation, found \(sub.found())")
+                        throw ParseError(message: "expected ')' in interpolation, found \(sub.found())", at: sub.here())
                     }
-                    pieces.append(.interp(e))
                 }
             }
             return .str(pieces)
@@ -1108,7 +1540,7 @@ struct Parser {
         case .punct(let p):
             return try primaryPunct(p)
         case .eof:
-            throw ParseError(message: "expected expression, found end of file")
+            throw ParseError(message: "expected expression, found end of file", at: here())
         }
     }
 
@@ -1126,6 +1558,7 @@ struct Parser {
             return try closureExpr()
         case ".":
             let name = identAt(0)
+            let start = here()
             if name.isEmpty {
                 throw ParseError(message: "expected member name following '.', found \(found())")
             }
@@ -1134,12 +1567,13 @@ struct Parser {
                 _ = bump()
                 let args = try callArgs()
                 try expect(")", "to end argument list")
-                return .call(.implicit(name), args)
+                return Expr(kind: .call(.implicit(name), args), nameAt: start)
             }
-            return .implicitMember(name)
+            return Expr(kind: .implicitMember(name), nameAt: start)
         case "[":
             return try collection()
         case "(":
+            let open = lastPlace()
             var labels: [String] = []
             var elems: [Expr] = []
             while true {
@@ -1160,11 +1594,11 @@ struct Parser {
                 return .paren(elems[0])
             }
             if elems.count == 1 {
-                throw ParseError(message: "cannot create a single-element tuple with an element label")
+                throw ParseError(message: "cannot create a single-element tuple with an element label", at: open)
             }
             return .tuple(labels, elems)
         default:
-            throw ParseError(message: "expected expression, found '\(p)'")
+            throw ParseError(message: "expected expression, found '\(p)'", at: lastPlace())
         }
     }
 
@@ -1213,6 +1647,7 @@ struct Parser {
         if n == "try" {
             throw ParseError(message: "keyword 'try' cannot be used as an identifier here")
         }
+        nameAt = here()
         _ = bump()
         return n
     }
@@ -1257,9 +1692,12 @@ struct Parser {
 
     mutating func protocolList() throws -> [String] {
         var out = [try identName("protocol name")]
+        var places = [nameAt]
         while eat("&") {
             out.append(try identName("protocol name"))
+            places.append(nameAt)
         }
+        namesAt = places
         return out
     }
 
@@ -1268,8 +1706,11 @@ struct Parser {
         if isPunct(">>") {
             // Two tokens from now on, so that parsing again from an earlier
             // position sees both.
-            let first = Token(tok: .punct(">"), newlineBefore: toks[pos].newlineBefore, spaceBefore: toks[pos].spaceBefore)
-            toks[pos] = Token(tok: .punct(">"), newlineBefore: false, spaceBefore: false)
+            let first = Token(
+                tok: .punct(">"), newlineBefore: toks[pos].newlineBefore, spaceBefore: toks[pos].spaceBefore,
+                at: toks[pos].at)
+            let next = first.at == noPlace ? noPlace : first.at + 1
+            toks[pos] = Token(tok: .punct(">"), newlineBefore: false, spaceBefore: false, at: next)
             toks.insert(first, at: pos)
             pos += 1
             return
@@ -1278,6 +1719,11 @@ struct Parser {
     }
 
     mutating func typeRef() throws -> TypeRef {
+        let at = here()
+        return try typeRefInner().placed(at)
+    }
+
+    mutating func typeRefInner() throws -> TypeRef {
         while identAt(0).hasPrefix("@") {
             let convention = identAt(0) == "@convention"
             _ = bump()
@@ -1293,6 +1739,7 @@ struct Parser {
         {
             _ = bump()
         }
+        let start = here()
         var t = TypeRef.name("")
         if eat("(") {
             var labels: [String] = []
@@ -1325,14 +1772,14 @@ struct Parser {
                 effects += effects.isEmpty ? "throws" : " throws"
             }
             if eat("->") {
-                return .function(elems, try typeRef(), effects)
+                return TypeRef.function(elems, try typeRef(), effects).placed(start)
             }
             if elems.isEmpty {
                 t = .name("Void")
             } else if elems.count == 1 && labels[0].isEmpty {
                 t = elems[0]
             } else if elems.count == 1 {
-                throw ParseError(message: "cannot create a single-element tuple with an element label")
+                throw ParseError(message: "cannot create a single-element tuple with an element label", at: start)
             } else {
                 t = .tuple(labels, elems)
             }
@@ -1351,6 +1798,7 @@ struct Parser {
             _ = bump()
             let protocols = try protocolList()
             t = any ? .existential(protocols) : .opaque(protocols)
+            t.namesAt = namesAt
         } else {
             let name = try identName("type name")
             let angle = isPunct("<") && !token().spaceBefore
@@ -1366,7 +1814,8 @@ struct Parser {
                 _ = bump()
                 _ = bump()
                 guard let n = Int(count), n <= 1048576 else {
-                    throw ParseError(message: "an 'InlineArray' holds at most 1048576 elements here")
+                    throw ParseError(
+                        message: "an 'InlineArray' holds at most 1048576 elements here", at: lastPlace())
                 }
                 try expect(",", "between an inline array's count and element type")
                 let elem = try typeRef()
@@ -1397,13 +1846,13 @@ struct Parser {
                 // The library's ranges hold integers: `Range<Int>` is `Range`.
                 if name == "Range" || name == "ClosedRange" {
                     // Ranges of `Double` are library structs of their own.
-                    if args.count == 1, case .name(let a) = args[0], a == "Double" {
-                        return .name(name == "Range" ? "__DoubleRange" : "__DoubleClosedRange")
+                    if args.count == 1, case .name(let a) = args[0].kind, a == "Double" {
+                        return TypeRef.name(name == "Range" ? "__DoubleRange" : "__DoubleClosedRange").placed(start)
                     }
-                    guard args.count == 1, case .name(let a) = args[0], a == "Int" else {
-                        throw ParseError(message: "only '\(name)<Int>' is supported yet")
+                    guard args.count == 1, case .name(let a) = args[0].kind, a == "Int" else {
+                        throw ParseError(message: "only '\(name)<Int>' is supported yet", at: start)
                     }
-                    return .name(name)
+                    return TypeRef.name(name).placed(start)
                 }
                 t = .generic(name, args)
             } else {
@@ -1420,14 +1869,15 @@ struct Parser {
                 t = .name(full)
             }
         }
+        t = t.placed(start)
         // `Int??` lexes as the `??` operator.
         while (isPunct("?") || isPunct("??")) && !token().spaceBefore {
             let double = isPunct("??")
             _ = bump()
             if double {
-                t = .optional(t)
+                t = TypeRef.optional(t).placed(start)
             }
-            t = .optional(t)
+            t = TypeRef.optional(t).placed(start)
         }
         return t
     }
@@ -1455,9 +1905,11 @@ struct Parser {
             }
             // An operator as a function: `reduce(0, +)` is `{ $0 + $1 }`.
             if let op = binaryOperator(), isPunctAt(1, ")") || isPunctAt(1, ",") {
+                let start = here()
                 _ = bump()
-                let body = Stmt.expr(.binary(op, .name("$0"), .name("$1")))
-                args.append(Arg(label: label, value: .closure(Closure(params: [], implicitParams: true, ret: nil, body: [body]))))
+                let body = Stmt.expr(.binary(op, .name("$0"), .name("$1"))).placed(start)
+                let function = Closure(params: [], implicitParams: true, ret: nil, body: [body])
+                args.append(Arg(label: label, value: Expr.closure(function).placed(start)))
             } else {
                 args.append(Arg(label: label, value: try expr()))
             }
@@ -1482,11 +1934,12 @@ struct Parser {
             }
             _ = nonisolatedModifier()
             if isIdent("@_expose") {
+                let start = here()
                 _ = bump()
                 try expect("(", "after '@_expose'")
                 let target = try identName("'wasm'")
                 if target != "wasm" {
-                    throw ParseError(message: "unsupported '@_expose' target '\(target)' (expected 'wasm')")
+                    throw ParseError(message: "unsupported '@_expose' target '\(target)' (expected 'wasm')", at: nameAt)
                 }
                 var ename = ""
                 if eat(",") {
@@ -1496,32 +1949,36 @@ struct Parser {
                         case .lit(let n) where !n.isEmpty:
                             ename = n
                         default:
-                            throw ParseError(message: "expected a string literal naming the export")
+                            throw ParseError(message: "expected a string literal naming the export", at: lastPlace())
                         }
                     default:
-                        throw ParseError(message: "expected a string literal naming the export")
+                        throw ParseError(message: "expected a string literal naming the export", at: lastPlace())
                     }
                 }
                 try expect(")", "to end '@_expose'")
                 if !isPunct("func") {
-                    throw ParseError(message: "'@_expose(wasm)' must be followed by a top-level 'func'")
+                    throw ParseError(message: "'@_expose(wasm)' must be followed by a top-level 'func'", at: start)
                 }
                 let f = try funcDecl()
                 if !f.generics.isEmpty {
-                    throw ParseError(message: "'@_expose(wasm)' cannot export a generic function")
+                    throw ParseError(message: "'@_expose(wasm)' cannot export a generic function", at: f.nameAt)
                 }
                 exposes.append(ename.isEmpty ? f.name : ename)
                 exposed.append(f.name)
+                exposedAt.append(f.nameAt)
                 out.append(.function(f))
                 try endOfStmt()
                 continue
             }
             if isIdent("@_extern") {
+                let start = here()
                 _ = bump()
                 try expect("(", "after '@_extern'")
                 let convention = try identName("'c' or 'wasm'")
                 if convention != "c" {
-                    throw ParseError(message: "unsupported '@_extern' convention '\(convention)' (expected 'c' or 'wasm')")
+                    throw ParseError(
+                        message: "unsupported '@_extern' convention '\(convention)' (expected 'c' or 'wasm')",
+                        at: nameAt)
                 }
                 var cname = ""
                 if eat(",") {
@@ -1531,15 +1988,15 @@ struct Parser {
                         case .lit(let n) where !n.isEmpty:
                             cname = n
                         default:
-                            throw ParseError(message: "expected a string literal naming the C symbol")
+                            throw ParseError(message: "expected a string literal naming the C symbol", at: lastPlace())
                         }
                     default:
-                        throw ParseError(message: "expected a string literal naming the C symbol")
+                        throw ParseError(message: "expected a string literal naming the C symbol", at: lastPlace())
                     }
                 }
                 try expect(")", "to end '@_extern'")
                 if !isPunct("func") {
-                    throw ParseError(message: "'@_extern(c)' must be followed by a top-level 'func'")
+                    throw ParseError(message: "'@_extern(c)' must be followed by a top-level 'func'", at: start)
                 }
                 pendingExtern = true
                 var f = try funcDecl()
@@ -1547,6 +2004,7 @@ struct Parser {
                 out.append(.function(f))
                 try endOfStmt()
             } else if isIdent("@Test") {
+                let start = here()
                 _ = bump()
                 var display: String? = nil
                 if eat("(") {
@@ -1558,20 +2016,20 @@ struct Parser {
                             case .lit(let s):
                                 display = s
                             case .interp:
-                                throw ParseError(message: "expected a string literal naming the test")
+                                throw ParseError(message: "expected a string literal naming the test", at: lastPlace())
                             }
                         }
                     default:
-                        throw ParseError(message: "expected a string literal naming the test")
+                        throw ParseError(message: "expected a string literal naming the test", at: lastPlace())
                     }
                     try expect(")", "to end '@Test' arguments")
                 }
                 if !isPunct("func") {
-                    throw ParseError(message: "'@Test' must be followed by a top-level 'func'")
+                    throw ParseError(message: "'@Test' must be followed by a top-level 'func'", at: start)
                 }
                 let f = try funcDecl()
                 if !f.params.isEmpty || !f.generics.isEmpty {
-                    throw ParseError(message: "a test function cannot take parameters")
+                    throw ParseError(message: "a test function cannot take parameters", at: f.nameAt)
                 }
                 tests.append(TestDecl(name: f.name, display: display, throwing: f.throwing))
                 out.append(.function(f))
@@ -1584,8 +2042,9 @@ struct Parser {
             } else if isIdent("typealias") {
                 _ = bump()
                 let name = try identName("type alias name")
+                let place = nameAt
                 try expect("=", "in type alias")
-                out.append(.typeAlias(name, try typeRef()))
+                out.append(.typeAlias(name, try typeRef(), place))
                 try endOfStmt()
             } else if isIdent("protocol") {
                 out.append(.protocolDecl(try protocolDecl()))
@@ -1611,7 +2070,7 @@ struct Parser {
         out += nested
         nested = []
         return File(
-            items: out, imports: imports, tests: tests, exposes: exposes, exposed: exposed,
+            items: out, imports: imports, tests: tests, exposes: exposes, exposed: exposed, exposedAt: exposedAt,
             uncheckedSendable: uncheckedSendable, finalClasses: finalClasses, inlineArrays: inlineArrays)
     }
 
@@ -1629,7 +2088,7 @@ struct Parser {
         if name == "Foundation" || name == "_Volatile" || name == "Synchronization" {
             imports.append(name)
         } else if !testable && name != "Testing" {
-            throw ParseError(message: "no such module '\(name)'")
+            throw ParseError(message: "no such module '\(name)'", at: nameAt)
         }
         try endOfStmt()
         return true
@@ -1641,9 +2100,12 @@ struct Parser {
 
     mutating func nameList() throws -> [String] {
         var out = [try protocolName()]
+        var places = [nameAt]
         while eat(",") {
             out.append(try protocolName())
+            places.append(nameAt)
         }
+        namesAt = places
         return out
     }
 
@@ -1654,6 +2116,8 @@ struct Parser {
         }
         try expect("enum")
         let name = nestPrefix + (try identName("enum name"))
+        let start = nameAt
+        var conformsAt: [Int] = []
         let generics = try genericParams()
         var rawType: TypeRef? = nil
         var conforms: [String] = []
@@ -1661,15 +2125,17 @@ struct Parser {
         if eat(":") {
             while true {
                 if eat("~") {
+                    let start = lastPlace()
                     let p = try identName("protocol name")
                     if p != "Copyable" {
-                        throw ParseError(message: "'~\(p)' is not supported; only '~Copyable' is")
+                        throw ParseError(message: "'~\(p)' is not supported; only '~Copyable' is", at: start)
                     }
                     noncopyable = true
                 } else if rawType == nil && conforms.isEmpty {
                     rawType = try typeRef()
                 } else {
                     conforms.append(try protocolName())
+                    conformsAt.append(nameAt)
                 }
                 if !eat(",") {
                     break
@@ -1682,9 +2148,11 @@ struct Parser {
         var body = try typeBody("enum")
         for m in body.methods where m.kind == "deinit" {
             if noncopyable {
-                throw ParseError(message: "deinitializers are not yet supported on noncopyable enums")
+                throw ParseError(
+                    message: "deinitializers are not yet supported on noncopyable enums", at: m.nameAt)
             }
-            throw ParseError(message: "deinitializer cannot be declared in enum '\(name)' that conforms to 'Copyable'")
+            throw ParseError(
+                message: "deinitializer cannot be declared in enum '\(name)' that conforms to 'Copyable'", at: m.nameAt)
         }
         if indirect {
             for i in 0..<body.cases.count {
@@ -1693,25 +2161,31 @@ struct Parser {
         }
         var d = EnumDecl(name: name, generics: generics, rawType: rawType, conforms: conforms, body: body)
         d.noncopyable = noncopyable
+        d.nameAt = start
+        d.conformsAt = conformsAt
         return d
     }
 
     mutating func structDecl() throws -> TypeDecl {
         try expect("struct")
         let name = nestPrefix + (try identName("struct name"))
+        let start = nameAt
+        var conformsAt: [Int] = []
         let generics = try genericParams()
         var conforms: [String] = []
         var noncopyable = false
         if eat(":") {
             while true {
                 if eat("~") {
+                    let start = lastPlace()
                     let p = try identName("protocol name")
                     if p != "Copyable" {
-                        throw ParseError(message: "'~\(p)' is not supported; only '~Copyable' is")
+                        throw ParseError(message: "'~\(p)' is not supported; only '~Copyable' is", at: start)
                     }
                     noncopyable = true
                 } else {
                     conforms.append(try protocolName())
+                    conformsAt.append(nameAt)
                 }
                 if !eat(",") {
                     break
@@ -1725,44 +2199,52 @@ struct Parser {
         sawReplacedSelf = false
         var body = try typeBody("struct")
         var deinitIndex = -1
-        for i in 0..<body.methods.count where body.methods[i].kind == "deinit" {
+        for i in 0..<body.methods.count where deinitIndex < 0 && body.methods[i].kind == "deinit" {
             deinitIndex = i
         }
         if deinitIndex >= 0 && !noncopyable {
-            throw ParseError(message: "deinitializer cannot be declared in struct '\(name)' that conforms to 'Copyable'")
+            throw ParseError(
+                message: "deinitializer cannot be declared in struct '\(name)' that conforms to 'Copyable'",
+                at: body.methods[deinitIndex].nameAt)
         }
         for m in body.methods where m.consuming && !noncopyable {
-            throw ParseError(message: "'consuming' methods are only supported in noncopyable structs and enums")
+            throw ParseError(
+                message: "'consuming' methods are only supported in noncopyable structs and enums", at: m.nameAt)
         }
         let replaced = sawReplacedSelf && noncopyable && deinitIndex >= 0
         sawReplacedSelf = false
         if sawDiscard || replaced {
             sawDiscard = false
             if deinitIndex < 0 {
-                throw ParseError(message: "'discard' requires a deinitializer in '\(name)'")
+                throw ParseError(message: "'discard' requires a deinitializer in '\(name)'", at: start)
             }
             // `discard self` sets a hidden flag that the deinitializer checks first.
-            body.fields.append(
-                Field(mutable: true, ownership: "", name: "$discarded", type: .name("Bool"), defaultValue: .bool(false)))
             let old = body.methods[deinitIndex]
-            let check = Stmt.ifStmt([.expr(.unary("!", .member(.selfRef, "$discarded")))], old.body, nil)
+            body.fields.append(
+                Field(
+                    mutable: true, ownership: "", name: "$discarded", type: .name("Bool"), defaultValue: .bool(false),
+                    at: old.at))
+            let flag = Expr.unary("!", .member(.selfRef, "$discarded")).placed(old.at)
+            let check = Stmt.ifStmt([.expr(flag)], old.body, nil).placed(old.at)
             var wrapped = FuncDecl(
                 name: old.name, generics: old.generics, params: old.params, isAsync: old.isAsync,
-                throwing: old.throwing, throwsType: old.throwsType, ret: old.ret, body: [check])
+                throwing: old.throwing, throwsType: old.throwsType, ret: old.ret, body: [check],
+                at: old.at, nameAt: old.nameAt, endAt: old.endAt)
             wrapped.kind = old.kind
             body.methods[deinitIndex] = wrapped
         }
         if noncopyable {
             if let p = conforms.first {
-                throw ParseError(message: "noncopyable struct '\(name)' cannot conform to '\(p)' yet")
+                throw ParseError(
+                    message: "noncopyable struct '\(name)' cannot conform to '\(p)' yet", at: conformsAt[0])
             }
             if !body.methods.contains(where: { $0.kind == "init" }) {
-                body.methods.append(memberwiseInit(body.fields))
+                body.methods.append(memberwiseInit(body.fields, start))
             }
         }
         return TypeDecl(
             kind: "struct", name: name, generics: generics, superclass: nil, conforms: conforms,
-            noncopyable: noncopyable, body: body)
+            noncopyable: noncopyable, body: body, nameAt: start, conformsAt: conformsAt)
     }
 
     mutating func classDecl() throws -> TypeDecl {
@@ -1773,6 +2255,9 @@ struct Parser {
         let kind = identAt(0)
         _ = bump()
         let name = nestPrefix + (try identName("class name"))
+        let start = nameAt
+        var superclassAt = noPlace
+        var conformsAt: [Int] = []
         if isFinal {
             finalClasses.append(name)
         }
@@ -1784,6 +2269,8 @@ struct Parser {
         var superclass: String? = nil
         if !conforms.isEmpty {
             superclass = conforms.removeFirst()
+            conformsAt = namesAt
+            superclassAt = conformsAt.removeFirst()
         }
         noteUnchecked(name)
         aliasOwner = name
@@ -1791,12 +2278,14 @@ struct Parser {
         let body = try typeBody("class")
         return TypeDecl(
             kind: kind, name: name, generics: generics, superclass: superclass, conforms: conforms,
-            noncopyable: false, body: body)
+            noncopyable: false, body: body, nameAt: start, superclassAt: superclassAt, conformsAt: conformsAt)
     }
 
     mutating func extensionDecl() throws -> TypeDecl {
         _ = bump()
         var target = try identName("type name")
+        let start = nameAt
+        var conformsAt: [Int] = []
         while isPunct(".") && !identAt(1).isEmpty {
             _ = bump()
             target += "." + (try identName("type name"))
@@ -1807,6 +2296,7 @@ struct Parser {
         var conforms: [String] = []
         if eat(":") {
             conforms = try nameList()
+            conformsAt = namesAt
         }
         noteUnchecked(target)
         if isPunct("where") {
@@ -1814,13 +2304,16 @@ struct Parser {
                 throw ParseError(message: "constrained extensions are not supported yet")
             }
             // A conditional `Copyable` conformance.
+            var paramsAt: [Int] = []
             _ = bump()
             var params: [String] = []
             while true {
                 params.append(try identName("generic parameter name"))
+                paramsAt.append(nameAt)
                 try expect(":", "after the generic parameter")
                 if try identName("protocol name") != "Copyable" {
-                    throw ParseError(message: "a conditional 'Copyable' conformance may only require 'Copyable'")
+                    throw ParseError(
+                        message: "a conditional 'Copyable' conformance may only require 'Copyable'", at: nameAt)
                 }
                 if !eat(",") {
                     break
@@ -1833,14 +2326,16 @@ struct Parser {
             _ = bump()
             return TypeDecl(
                 kind: "extension", name: target, generics: [], superclass: nil, conforms: conforms,
-                noncopyable: false, body: TypeBody(), copyableWhere: params)
+                noncopyable: false, body: TypeBody(), copyableWhere: params, copyableAt: paramsAt,
+                nameAt: start,
+                conformsAt: conformsAt)
         }
         aliasOwner = target
         aliasOwnerGeneric = false
         let body = try typeBody("extension")
         return TypeDecl(
             kind: "extension", name: target, generics: [], superclass: nil, conforms: conforms, noncopyable: false,
-            body: body)
+            body: body, nameAt: start, conformsAt: conformsAt)
     }
 
     // `throws`, `throws(E)`, `rethrows` or nothing: whether the function
@@ -1859,7 +2354,7 @@ struct Parser {
         if isIdent("rethrows") {
             // Marked with the error type name `rethrows`, as the compiler does.
             _ = bump()
-            return (true, .name("rethrows"))
+            return (true, TypeRef.name("rethrows").placed(lastPlace()))
         }
         return (false, nil)
     }
@@ -1867,9 +2362,12 @@ struct Parser {
     mutating func protocolDecl() throws -> ProtocolDecl {
         _ = bump()
         let name = try identName("protocol name")
+        let start = nameAt
+        var parentsAt: [Int] = []
         var parents: [String] = []
         if eat(":") {
             parents = try nameList()
+            parentsAt = namesAt
         }
         try expect("{", "to start protocol body")
         var funcs: [FuncDecl] = []
@@ -1885,6 +2383,8 @@ struct Parser {
             if isIdent("associatedtype") {
                 _ = bump()
                 let aname = try identName("associated type name")
+                let place = nameAt
+                namesAt = []
                 var constraints: [String] = []
                 if eat(":") {
                     constraints = try protocolList()
@@ -1892,7 +2392,7 @@ struct Parser {
                 if isPunct("=") {
                     throw ParseError(message: "default associated types are not supported yet")
                 }
-                assoc.append(AssocType(name: aname, constraints: constraints))
+                assoc.append(AssocType(name: aname, constraints: constraints, at: place, constraintsAt: namesAt))
                 continue
             }
             let isStatic = isIdent("static")
@@ -1901,7 +2401,9 @@ struct Parser {
             }
             let isMutating = eat("mutating")
             if eat("func") {
+                let start = lastPlace()
                 let fname = try identName("function name")
+                let place = nameAt
                 if isPunct("<") {
                     throw ParseError(message: "generic protocol requirements are not supported yet")
                 }
@@ -1920,23 +2422,24 @@ struct Parser {
                 }
                 var f = FuncDecl(
                     name: fname, generics: [], params: params, isAsync: isAsync, throwing: throwing,
-                    throwsType: throwsType,
-                    ret: ret, body: [])
+                    throwsType: throwsType, ret: ret, body: [], at: start, nameAt: place)
                 f.isMutating = isMutating
                 f.kind = isStatic ? "static" : "normal"
                 funcs.append(f)
             } else if isPunct("init") && !isStatic {
+                let start = here()
                 _ = bump()
                 let params = try funcParams()
                 let (throwing, throwsType) = try throwsClause()
                 var f = FuncDecl(
                     name: "init", generics: [], params: params, isAsync: false, throwing: throwing, throwsType: throwsType,
-                    ret: nil, body: [])
+                    ret: nil, body: [], at: start, nameAt: start)
                 f.isMutating = true
                 f.kind = "init"
                 funcs.append(f)
             } else if eat("var") {
                 let pname = try identName("property name")
+                let place = nameAt
                 try expect(":", "after property name")
                 let ty = try typeRef()
                 try expect("{", "for property requirement ('{ get }' or '{ get set }')")
@@ -1951,7 +2454,7 @@ struct Parser {
                     _ = bump()
                 }
                 try expect("}", "to end property requirement")
-                props.append(PropReq(name: pname, type: ty, settable: settable, isStatic: isStatic))
+                props.append(PropReq(name: pname, type: ty, settable: settable, isStatic: isStatic, at: place))
             } else if isPunct("let") {
                 throw ParseError(
                     message:
@@ -1962,17 +2465,19 @@ struct Parser {
             }
             try endOfStmt()
         }
-        return ProtocolDecl(name: name, parents: parents, funcs: funcs, props: props, assoc: assoc)
+        return ProtocolDecl(name: name, parents: parents, funcs: funcs, props: props, assoc: assoc, nameAt: start, parentsAt: parentsAt)
     }
 
     // `lazy var x: T = e` in a class becomes a hidden `T?` property and a
     // computed one, which works the value out when it is first read.
     mutating func lazyProperty(_ inClass: Bool, _ body: inout TypeBody) throws {
+        let start = here()
         _ = bump()
         _ = bump()
         let name = try identName("property name")
+        let place = nameAt
         if !inClass {
-            throw ParseError(message: "'lazy' properties are only supported in classes for now")
+            throw ParseError(message: "'lazy' properties are only supported in classes for now", at: start)
         }
         if !isPunct(":") {
             throw ParseError(message: "a 'lazy' property needs a type annotation here")
@@ -1981,20 +2486,22 @@ struct Parser {
         let ty = try typeRef()
         try expect("=", "to give the 'lazy' property its value")
         let value = try expr()
-        let slot = Expr.member(.selfRef, "$lazy_" + name)
-        let made = Expr.name("$lazyValue")
+        let slot = Expr.member(.selfRef, "$lazy_" + name).placed(start)
+        let made = Expr.name("$lazyValue").placed(start)
         body.fields.append(
-            Field(mutable: true, ownership: "", name: "$lazy_" + name, type: .optional(ty), defaultValue: .null))
+            Field(mutable: true, ownership: "", name: "$lazy_" + name, type: TypeRef.optional(ty).placed(ty.at),
+                defaultValue: .null, at: start))
         let getter: [Stmt] = [
                 .ifStmt([.bind(false, "$lazyValue", slot)], [.returnStmt(made)], nil),
                 .varDecl(false, "$lazyValue", ty, value),
                 .assign(slot, "=", made),
                 .returnStmt(made),
         ]
-        body.methods.append(accessorDecl(name, ty, [], getter, "getter"))
+        body.methods.append(accessorDecl(name, ty, [], getter, "getter", start, place))
         let param = FuncParam(
-            label: nil, name: "newValue", type: ty, defaultValue: nil, isInout: false, convention: "")
-        var setter = accessorDecl(name, nil, [param], [.assign(slot, "=", .name("newValue"))], "setter")
+            label: nil, name: "newValue", type: ty, defaultValue: nil, isInout: false, convention: "", at: start)
+        let store = Stmt.assign(slot, "=", .name("newValue")).placed(start)
+        var setter = accessorDecl(name, nil, [param], [store], "setter", start, place)
         setter.isMutating = true
         body.methods.append(setter)
     }
@@ -2019,7 +2526,8 @@ struct Parser {
             }
             if !nonisolated.isEmpty {
                 for k in firstField..<body.fields.count where body.fields[k].mutable && nonisolated != "unsafe" {
-                    throw ParseError(message: "'nonisolated' cannot be applied to mutable stored properties")
+                    throw ParseError(
+                        message: "'nonisolated' cannot be applied to mutable stored properties", at: body.fields[k].at)
                 }
                 for k in firstMethod..<body.methods.count {
                     body.methods[k].nonisolated = true
@@ -2037,14 +2545,16 @@ struct Parser {
             firstMethod = body.methods.count
             firstField = body.fields.count
             if isIdent("typealias") {
+                let start = here()
                 _ = bump()
                 let name = try identName("type alias name")
+                let place = nameAt
                 try expect("=", "in type alias")
                 let ty = try typeRef()
                 if aliasOwner.isEmpty || aliasOwnerGeneric {
-                    throw ParseError(message: "type aliases inside generic types are not supported yet")
+                    throw ParseError(message: "type aliases inside generic types are not supported yet", at: start)
                 }
-                nested.append(.typeAlias(aliasOwner + "." + name, ty))
+                nested.append(.typeAlias(aliasOwner + "." + name, ty, place))
                 continue
             }
             let nestedClass = (isIdent("class") || isIdent("actor")) && !identAt(1).isEmpty
@@ -2088,20 +2598,22 @@ struct Parser {
                 ownership = identAt(0)
                 _ = bump()
                 if kind != "class" {
-                    throw ParseError(message: "'\(ownership)' properties are only supported in classes for now")
+                    throw ParseError(
+                        message: "'\(ownership)' properties are only supported in classes for now", at: lastPlace())
                 }
                 if ownership == "weak" && isPunct("let") {
-                    throw ParseError(message: "'weak' must be a mutable variable")
+                    throw ParseError(message: "'weak' must be a mutable variable, because it may change at runtime")
                 }
             }
             if isIdent("deinit") && !isStatic {
+                let start = here()
                 _ = bump()
                 if kind != "class" && kind != "struct" && kind != "enum" {
-                    throw ParseError(message: "deinitializers may only be declared within a class")
+                    throw ParseError(message: "deinitializers may only be declared within a class", at: start)
                 }
                 var f = FuncDecl(
                     name: "deinit", generics: [], params: [], isAsync: false, throwing: false, throwsType: nil,
-                    ret: nil, body: try functionBody())
+                    ret: nil, body: try functionBody(), at: start, nameAt: start, endAt: lastPlace())
                 f.kind = "deinit"
                 body.methods.append(f)
                 try endOfStmt()
@@ -2120,6 +2632,7 @@ struct Parser {
                 indirectCase = false
                 while true {
                     let cname = try identName("enum case name")
+                    let place = nameAt
                     var labels: [String] = []
                     var payload: [TypeRef] = []
                     if isPunct("(") && !token().newlineBefore {
@@ -2144,7 +2657,7 @@ struct Parser {
                         raw = try unary()
                     }
                     body.cases.append(
-                        EnumCase(name: cname, labels: labels, payload: payload, raw: raw, indirect: indirect))
+                        EnumCase(name: cname, labels: labels, payload: payload, raw: raw, indirect: indirect, at: place))
                     if !eat(",") {
                         break
                     }
@@ -2152,20 +2665,22 @@ struct Parser {
                 try endOfStmt()
             } else if isPunct("let") || isPunct("var") {
                 let mutable = isPunct("var")
+                let start = here()
                 _ = bump()
                 let fname = try identName("property name")
+                let place = nameAt
                 var ty: TypeRef? = nil
                 if eat(":") {
                     ty = try typeRef()
                 }
                 if isPunct("{") {
                     guard let t = ty else {
-                        throw ParseError(message: "computed property must have an explicit type")
+                        throw ParseError(message: "computed property must have an explicit type", at: place)
                     }
                     if !mutable {
-                        throw ParseError(message: "'let' declarations cannot be computed properties")
+                        throw ParseError(message: "'let' declarations cannot be computed properties", at: start)
                     }
-                    try computed(&body, fname, t, isStatic)
+                    try computed(&body, fname, place, t, isStatic)
                     try endOfStmt()
                     continue
                 }
@@ -2174,45 +2689,48 @@ struct Parser {
                     value = try expr()
                 }
                 if ty == nil && value == nil {
-                    throw ParseError(message: "type annotation missing in pattern")
+                    throw ParseError(message: "type annotation missing in pattern", at: place)
                 }
                 if isStatic {
                     guard let v = value else {
-                        throw ParseError(message: "'static var' declaration requires an initializer expression")
+                        throw ParseError(
+                            message: "'static var' declaration requires an initializer expression", at: place)
                     }
-                    body.statics.append(StaticDecl(mutable: mutable, name: fname, type: ty, value: v))
+                    body.statics.append(StaticDecl(mutable: mutable, name: fname, type: ty, value: v, nameAt: place))
                 } else if kind == "enum" {
-                    throw ParseError(message: "enums must not contain stored properties")
+                    throw ParseError(message: "enums must not contain stored properties", at: start)
                 } else {
                     body.fields.append(
-                        Field(mutable: mutable, ownership: ownership, name: fname, type: ty, defaultValue: value))
+                        Field(mutable: mutable, ownership: ownership, name: fname, type: ty, defaultValue: value,
+                            at: start))
                 }
                 try endOfStmt()
             } else if isIdent("subscript") && isPunctAt(1, "(") {
                 // `subscript(i: Int) -> T { ... }`: a computed property with
                 // parameters, named "subscript".
+                let start = here()
                 _ = bump()
                 if isStatic {
-                    throw ParseError(message: "static subscripts are not supported yet")
+                    throw ParseError(message: "static subscripts are not supported yet", at: start)
                 }
                 var params: [FuncParam] = []
                 for p in try funcParams() {
                     if p.isInout || p.defaultValue != nil {
-                        throw ParseError(message: "this subscript parameter is not supported yet")
+                        throw ParseError(message: "this subscript parameter is not supported yet", at: p.at)
                     }
                     // No argument label unless one is written.
                     let label = p.label == p.name ? nil : p.label
                     params.append(
                         FuncParam(
                             label: label, name: p.name, type: p.type, defaultValue: nil, isInout: false,
-                            convention: p.convention))
+                            convention: p.convention, at: p.at))
                 }
                 try expect("->", "after subscript parameters")
                 let ty = try typeRef()
                 if !isPunct("{") {
                     throw ParseError(message: "expected '{' to start subscript body")
                 }
-                try computed(&body, "subscript", ty, false, params)
+                try computed(&body, "subscript", start, ty, false, params)
                 try endOfStmt()
             } else if isPunct("func") {
                 var f = try funcDecl()
@@ -2225,7 +2743,8 @@ struct Parser {
                 let word = identAt(0)
                 _ = bump()
                 if kind != "struct" && kind != "enum" {
-                    throw ParseError(message: "'\(word)' methods are only supported in noncopyable structs and enums")
+                    throw ParseError(
+                        message: "'\(word)' methods are only supported in noncopyable structs and enums", at: lastPlace())
                 }
                 var f = try funcDecl()
                 f.consuming = word == "consuming"
@@ -2234,7 +2753,7 @@ struct Parser {
             } else if isPunct("mutating") && !isStatic {
                 _ = bump()
                 if kind == "class" {
-                    throw ParseError(message: "'mutating' is not valid on methods in classes")
+                    throw ParseError(message: "'mutating' is not valid on methods in classes", at: lastPlace())
                 }
                 if !isPunct("func") {
                     throw ParseError(message: "expected 'func' after 'mutating'")
@@ -2244,6 +2763,7 @@ struct Parser {
                 body.methods.append(f)
                 try endOfStmt()
             } else if isPunct("init") && !isStatic {
+                let start = here()
                 _ = bump()
                 if isPunct("?") || isPunct("!") {
                     throw ParseError(message: "failable initializers are not supported yet")
@@ -2257,17 +2777,18 @@ struct Parser {
                     if isPunct("(") && !token().spaceBefore {
                         _ = bump()
                         throwsType = try typeRef()
-                        try expect(")", "to end tuple pattern")
+                        try expect(")", "after thrown error type")
                     }
                 } else if isIdent("rethrows") {
                     // Marked with the error type name `rethrows`, as the compiler does.
                     _ = bump()
                     throwing = true
-                    throwsType = .name("rethrows")
+                    throwsType = TypeRef.name("rethrows").placed(lastPlace())
                 }
                 var f = FuncDecl(
                     name: "init", generics: [], params: params, isAsync: false, throwing: throwing,
-                    throwsType: throwsType, ret: nil, body: try functionBody())
+                    throwsType: throwsType, ret: nil, body: try functionBody(), at: start, nameAt: start,
+                    endAt: lastPlace())
                 f.kind = "init"
                 f.isMutating = kind != "class"
                 body.methods.append(f)
@@ -2282,8 +2803,12 @@ struct Parser {
 
     // `var name: T { get-body }` or `{ get { } set { } }`.
     mutating func computed(
-        _ body: inout TypeBody, _ name: String, _ ty: TypeRef, _ isStatic: Bool, _ index: [FuncParam] = []
+        _ body: inout TypeBody, _ name: String, _ place: Int, _ ty: TypeRef, _ isStatic: Bool, _ index: [FuncParam] = []
     ) throws {
+        let start = here()
+        var getterEnd = noPlace
+        var setterEnd = noPlace
+        var setterAt = noPlace
         let accessor = identAt(1) == "get" || identAt(1) == "set"
         if accessor && (isPunctAt(2, "{") || isPunctAt(2, "(")) {
             _ = bump()
@@ -2294,49 +2819,61 @@ struct Parser {
                 let acc = try identName("'get' or 'set'")
                 if acc == "get" {
                     getter = try functionBody()
+                    getterEnd = lastPlace()
                 } else if acc == "set" {
+                    setterAt = nameAt
                     if eat("(") {
                         setterName = try identName("setter parameter name")
                         try expect(")", "after setter parameter")
                     }
                     setter = try functionBody()
+                    setterEnd = lastPlace()
                 } else {
-                    throw ParseError(message: "expected 'get' or 'set' accessor")
+                    throw ParseError(message: "expected 'get' or 'set' accessor", at: nameAt)
                 }
                 _ = eat(";")
             }
             _ = bump()
             guard let g = getter else {
-                throw ParseError(message: "computed property must have a getter")
+                throw ParseError(message: "computed property must have a getter", at: start)
             }
-            body.methods.append(accessorDecl(name, ty, index, g, isStatic ? "staticGetter" : "getter"))
+            body.methods.append(accessorDecl(name, ty, index, g, isStatic ? "staticGetter" : "getter", start, place))
+            body.methods[body.methods.count - 1].endAt = getterEnd
             if let s = setter {
                 if isStatic {
-                    throw ParseError(message: "static computed properties with a setter are not supported yet")
+                    throw ParseError(
+                        message: "static computed properties with a setter are not supported yet", at: setterAt)
                 }
                 let param = FuncParam(
-                    label: nil, name: setterName, type: ty, defaultValue: nil, isInout: false, convention: "")
-                var f = accessorDecl(name, nil, index + [param], s, "setter")
+                    label: nil, name: setterName, type: ty, defaultValue: nil, isInout: false, convention: "",
+                    at: setterAt)
+                var f = accessorDecl(name, nil, index + [param], s, "setter", start, place)
+                f.endAt = setterEnd
                 f.isMutating = true
                 body.methods.append(f)
             }
         } else {
-            body.methods.append(accessorDecl(name, ty, index, try functionBody(), isStatic ? "staticGetter" : "getter"))
+            let stmts = try functionBody()
+            var f = accessorDecl(name, ty, index, stmts, isStatic ? "staticGetter" : "getter", start, place)
+            f.endAt = lastPlace()
+            body.methods.append(f)
         }
     }
 
-    func accessorDecl(_ name: String, _ ret: TypeRef?, _ params: [FuncParam], _ body: [Stmt], _ kind: String)
-        -> FuncDecl
-    {
+    func accessorDecl(
+        _ name: String, _ ret: TypeRef?, _ params: [FuncParam], _ body: [Stmt], _ kind: String, _ at: Int, _ nameAt: Int
+    ) -> FuncDecl {
         var f = FuncDecl(
             name: name, generics: [], params: params, isAsync: false, throwing: false, throwsType: nil, ret: ret,
-            body: body)
+            body: body, at: at, nameAt: nameAt)
         f.kind = kind
         return f
     }
 
     mutating func funcDecl() throws -> FuncDecl {
+        let start = here()
         try expect("func")
+        let place = here()
         // `static func == (lhs: T, rhs: T) -> Bool` defines an operator.
         let op = punctAt(0)
         var name = ""
@@ -2350,14 +2887,16 @@ struct Parser {
         var params = try funcParams()
         // `x: some P` is shorthand for a generic parameter `<T: P>`.
         for i in 0..<params.count {
-            switch params[i].type {
+            switch params[i].type.kind {
             case .opaque(let protocols):
                 var g = "some " + protocols.joined(separator: " & ")
                 while generics.contains(where: { $0.name == g }) {
                     g += " "
                 }
-                generics.append(GenericParam(name: g, constraints: protocols, assocReqs: []))
-                params[i].type = .name(g)
+                let t = params[i].type
+                generics.append(
+                    GenericParam(name: g, constraints: protocols, assocReqs: [], at: t.at, constraintsAt: t.namesAt))
+                params[i].type = TypeRef.name(g).placed(t.at)
             default:
                 break
             }
@@ -2383,7 +2922,7 @@ struct Parser {
         }
         return FuncDecl(
             name: name, generics: generics, params: params, isAsync: isAsync, throwing: throwing,
-            throwsType: throwsType, ret: ret, body: body)
+            throwsType: throwsType, ret: ret, body: body, at: start, nameAt: place, endAt: lastPlace())
     }
 
     // `<T, U: P & Q>` after a declaration's name, if present.
@@ -2394,18 +2933,22 @@ struct Parser {
         }
         while true {
             let name = try identName("generic parameter name")
+            let place = nameAt
+            var constraintsAt: [Int] = []
             var constraints: [String] = []
             var noncopyable = false
             if eat(":") {
                 while true {
                     if eat("~") {
+                        let start = lastPlace()
                         let p = try identName("protocol name")
                         if p != "Copyable" {
-                            throw ParseError(message: "'~\(p)' is not supported; only '~Copyable' is")
+                            throw ParseError(message: "'~\(p)' is not supported; only '~Copyable' is", at: start)
                         }
                         noncopyable = true
                     } else {
                         constraints.append(try identName("protocol name"))
+                        constraintsAt.append(nameAt)
                     }
                     if !eat("&") {
                         break
@@ -2414,6 +2957,8 @@ struct Parser {
             }
             var g = GenericParam(name: name, constraints: constraints, assocReqs: [])
             g.noncopyable = noncopyable
+            g.at = place
+            g.constraintsAt = constraintsAt
             out.append(g)
             if !eat(",") {
                 break
@@ -2430,25 +2975,28 @@ struct Parser {
         }
         while true {
             let name = try identName("generic parameter name")
+            let place = nameAt
             var member = ""
             if eat(".") {
                 member = try identName("associated type name")
             }
+            let memberAt = nameAt
             var index = -1
             for i in 0..<generics.count where index < 0 && generics[i].name == name {
                 index = i
             }
             if index < 0 {
-                throw ParseError(message: "cannot find type '\(name)' in scope")
+                throw ParseError(message: "cannot find type '\(name)' in scope", at: place)
             }
             if member.isEmpty {
                 try expect(":", "in 'where' requirement")
                 generics[index].constraints += try protocolList()
+                generics[index].constraintsAt += namesAt
             } else if eat("==") {
-                generics[index].assocReqs.append(.same(member, try typeRef()))
+                generics[index].assocReqs.append(.same(member, memberAt, try typeRef()))
             } else {
                 try expect(":", "in 'where' requirement")
-                generics[index].assocReqs.append(.conforms(member, try protocolList()))
+                generics[index].assocReqs.append(.conforms(member, memberAt, try protocolList()))
             }
             if !eat(",") {
                 return
@@ -2473,6 +3021,7 @@ struct Parser {
         var params: [FuncParam] = []
         while !isPunct(")") {
             // `label name: T`, `_ name: T`, or `name: T`
+            let start = here()
             var first: String? = nil
             if eat("_") {
             } else if !identAt(0).isEmpty {
@@ -2509,7 +3058,7 @@ struct Parser {
             // `xs: Int...`: an array of the arguments.
             let variadic = eat("...")
             if variadic {
-                ty = .array(ty)
+                ty = TypeRef.array(ty).placed(ty.at)
             }
             var value: Expr? = nil
             if eat("=") {
@@ -2518,7 +3067,7 @@ struct Parser {
             params.append(
                 FuncParam(
                     label: label, name: name, type: ty, defaultValue: value, isInout: isInout,
-                    convention: convention, escaping: escaping, variadic: variadic))
+                    convention: convention, escaping: escaping, variadic: variadic, at: start))
             if !eat(",") {
                 break
             }
@@ -2544,30 +3093,33 @@ struct Parser {
                         throw ParseError(message: "'unowned(safe)' and 'unowned(unsafe)' are not supported yet")
                     }
                     var name = "self"
+                    let place = here()
                     var value = Expr.selfRef
                     if !eat("self") {
                         name = try identName("captured variable name")
                         value = .name(name)
                     }
+                    value.at = place
                     if eat("=") {
                         value = try expr()
                     }
                     if names.contains(name) {
-                        throw ParseError(message: "invalid redeclaration of '\(name)'")
+                        throw ParseError(message: "invalid redeclaration of '\(name)'", at: place)
                     }
                     names.append(name)
-                    values.append(.call(.name(marker), [Arg(label: "", value: value)]))
+                    values.append(Expr.call(.name(marker), [Arg(label: "", value: value)]).placed(place))
                 } else if isPunct("self") {
                     // `[self]` only allows implicit `self` in the body.
                     _ = bump()
                 } else {
                     let name = try identName("captured variable name")
-                    var value = Expr.name(name)
+                    let place = nameAt
+                    var value = Expr.name(name).placed(place)
                     if eat("=") {
                         value = try expr()
                     }
                     if names.contains(name) {
-                        throw ParseError(message: "invalid redeclaration of '\(name)'")
+                        throw ParseError(message: "invalid redeclaration of '\(name)'", at: place)
                     }
                     names.append(name)
                     values.append(value)
@@ -2608,6 +3160,7 @@ struct Parser {
         c.isAsync = isAsync
         c.captureNames = names
         c.captureValues = values
+        c.endAt = lastPlace()
         return .closure(c)
     }
 
@@ -2656,6 +3209,7 @@ struct Parser {
         var params: [Param] = []
         if eat("(") {
             while !isPunct(")") {
+                let place = here()
                 guard let n = closureParamName() else {
                     return nil
                 }
@@ -2666,7 +3220,7 @@ struct Parser {
                     }
                     ty = t
                 }
-                params.append(Param(name: n, type: ty))
+                params.append(Param(name: n, type: ty, at: place))
                 if !eat(",") {
                     break
                 }
@@ -2676,10 +3230,11 @@ struct Parser {
             }
         } else {
             while true {
+                let place = here()
                 guard let n = closureParamName() else {
                     return nil
                 }
-                params.append(Param(name: n, type: nil))
+                params.append(Param(name: n, type: nil, at: place))
                 if !eat(",") {
                     break
                 }
@@ -2723,22 +3278,22 @@ struct Parser {
 
     // `break` or `continue` (to `label`, unless that is empty) must have
     // a place to go.
-    func checkJump(_ isBreak: Bool, _ label: String) throws {
+    func checkJump(_ isBreak: Bool, _ label: String, _ place: Int, _ labelAt: Int) throws {
         let word = isBreak ? "break" : "continue"
         let known = label.isEmpty ? jumps.inLoop || (isBreak && jumps.inSwitch) : jumps.labels.contains(label)
         if known {
             if !isBreak && !label.isEmpty && !jumps.loopLabels.contains(label) {
-                throw ParseError(message: "'continue' label '\(label)' does not refer to a loop")
+                throw ParseError(message: "'continue' label '\(label)' does not refer to a loop", at: labelAt)
             }
             return
         }
         if jumps.inDefer {
-            throw ParseError(message: "'\(word)' cannot transfer control out of a defer statement")
+            throw ParseError(message: "'\(word)' cannot transfer control out of a defer statement", at: place)
         }
         if label.isEmpty {
-            throw ParseError(message: "'\(word)' is only allowed inside a loop")
+            throw ParseError(message: "'\(word)' is only allowed inside a loop", at: place)
         }
-        throw ParseError(message: "cannot find label '\(label)' in scope")
+        throw ParseError(message: "cannot find label '\(label)' in scope", at: labelAt)
     }
 
     mutating func block() throws -> [Stmt] {
@@ -2796,6 +3351,7 @@ struct Parser {
                 _ = bump()
                 // `guard let self = self`, in a closure that captures `self`
                 // weakly.
+                let place = here()
                 var name = "self"
                 if !eat("self") {
                     name = try identName("variable name")
@@ -2807,6 +3363,7 @@ struct Parser {
                 if name == "self" {
                     value = .selfRef
                 }
+                value.at = place
                 if eat("=") {
                     value = try expr()
                 }
@@ -2833,6 +3390,11 @@ struct Parser {
 
     /// `try`/`await` in front of a range operand, as in `for x in try items()`.
     mutating func prefixed() throws -> Expr {
+        let at = here()
+        return try prefixedInner().placed(at)
+    }
+
+    mutating func prefixedInner() throws -> Expr {
         if unsafeKeyword() {
             _ = bump()
             return try prefixed()
@@ -2864,13 +3426,18 @@ struct Parser {
     }
 
     mutating func stmt() throws -> Stmt {
+        let at = here()
+        return try stmtInner().placed(at)
+    }
+
+    mutating func stmtInner() throws -> Stmt {
         if isIdent("async") && isPunctAt(1, "let") {
             _ = bump()
             let s = try stmt()
-            switch s {
+            switch s.kind {
             case .varDecl(let m, let n, let ty, let initial):
                 if let e = initial {
-                    return .varDecl(m, n, ty, .asyncLet(e))
+                    return Stmt(kind: .varDecl(m, n, ty, Expr.asyncLet(e).placed(e.at)), at: s.at, namesAt: s.namesAt)
                 }
                 return s
             default:
@@ -2886,14 +3453,16 @@ struct Parser {
         if isPunct("self") && (isPunctAt(1, "=") || (isPunctAt(1, ".") && isPunctAt(2, "init"))) {
             sawReplacedSelf = true
         }
+        let start = here()
         let label = identAt(0)
         if !label.isEmpty && isPunctAt(1, ":") {
             let isLoop = isPunctAt(2, "while") || isPunctAt(2, "for") || isPunctAt(2, "repeat")
             if !isLoop && !isPunctAt(2, "switch") && !isPunctAt(2, "if") && identAt(2) != "do" {
-                throw ParseError(message: "labels are only valid on loops, 'if', 'switch' and 'do' statements")
+                throw ParseError(
+                    message: "labels are only valid on loops, 'if', 'switch' and 'do' statements", at: start)
             }
             if jumps.labels.contains(label) {
-                throw ParseError(message: "label '\(label)' cannot be reused on an inner statement")
+                throw ParseError(message: "label '\(label)' cannot be reused on an inner statement", at: start)
             }
             _ = bump()
             _ = bump()
@@ -2905,13 +3474,13 @@ struct Parser {
             }
             let body = try stmt()
             // A `for await` loop is a block around a `while`: the label goes on the loop.
-            switch body {
+            switch body.kind {
             case .block(let stmts):
                 if stmts.count == 2 {
-                    switch stmts[0] {
+                    switch stmts[0].kind {
                     case .varDecl(_, let name, _, _):
                         if name == "$asyncIterator" {
-                            return .block([stmts[0], .labeled(label, stmts[1])])
+                            return Stmt.block([stmts[0], .labeled(label, stmts[1])]).placed(body.at)
                         }
                     default:
                         break
@@ -2927,8 +3496,10 @@ struct Parser {
             let mutable = isPunct("var")
             _ = bump()
             _ = bump()
+            var places: [Int] = []
             var names: [String] = []
             while !isPunct(")") {
+                places.append(here())
                 if eat("_") {
                     names.append("_")
                 } else {
@@ -2947,13 +3518,15 @@ struct Parser {
             try expect("=", "after tuple pattern")
             var e = try expr()
             if let t = ty {
-                e = .cast(e, "as", t)
+                e = Expr.cast(e, "as", t).placed(e.at)
             }
             s = .tupleDecl(mutable, names, e)
+            s.namesAt = places
         } else if isPunct("let") || isPunct("var") {
             let mutable = isPunct("var")
             _ = bump()
             let name = try identName("variable name")
+            let place = nameAt
             var ty: TypeRef? = nil
             if eat(":") {
                 ty = try typeRef()
@@ -2963,9 +3536,10 @@ struct Parser {
                 initial = try expr()
             }
             if ty == nil && initial == nil {
-                throw ParseError(message: "type annotation missing in pattern")
+                throw ParseError(message: "type annotation missing in pattern", at: place)
             }
             s = .varDecl(mutable, name, ty, initial)
+            s.namesAt = [place]
         } else if isPunct("if") {
             return try ifStmt()
         } else if isPunct("switch") {
@@ -2985,7 +3559,7 @@ struct Parser {
             return try forStmt()
         } else if eat("return") {
             if jumps.inDefer {
-                throw ParseError(message: "'return' cannot transfer control out of a defer statement")
+                throw ParseError(message: "'return' cannot transfer control out of a defer statement", at: start)
             }
             if token().newlineBefore || isPunct("}") || isPunct(";") || atEnd() {
                 s = .returnStmt(nil)
@@ -2994,13 +3568,15 @@ struct Parser {
             }
         } else if isPunct("break") || isPunct("continue") {
             let isBreak = isPunct("break")
+            let start = here()
             _ = bump()
+            let labelAt = here()
             var target = ""
             if !identAt(0).isEmpty && !token().newlineBefore {
                 target = identAt(0)
                 _ = bump()
             }
-            try checkJump(isBreak, target)
+            try checkJump(isBreak, target, start, labelAt)
             s = isBreak ? .breakStmt(target) : .continueStmt(target)
         } else if isPunct("{") {
             // A closure; the checker rejects it unless it is a
@@ -3046,6 +3622,11 @@ struct Parser {
     }
 
     mutating func ifStmt() throws -> Stmt {
+        let at = here()
+        return try ifStmtInner().placed(at)
+    }
+
+    mutating func ifStmtInner() throws -> Stmt {
         try expect("if")
         let cs = try conds()
         let then = try block()
@@ -3061,6 +3642,7 @@ struct Parser {
     }
 
     mutating func forStmt() throws -> Stmt {
+        let start = lastPlace()
         // `for try await x in seq`: an async sequence.
         let tried = isIdent("try") && identAt(1) == "await"
         if tried {
@@ -3074,16 +3656,21 @@ struct Parser {
         if isIdent("unsafe") && (!identAt(1).isEmpty || isPunctAt(1, "_") || isPunctAt(1, "(")) {
             _ = bump()
         }
+        let varsAt = here()
+        var places: [Int] = []
         var vars: [String] = []
         var tuple = false
         if eat("(") {
             tuple = true
+            places.append(here())
             vars.append(try loopVar())
             while eat(",") {
+                places.append(here())
                 vars.append(try loopVar())
             }
             try expect(")", "to end tuple pattern")
         } else {
+            places.append(here())
             vars.append(try loopVar())
         }
         try expect("in", "after for-in pattern")
@@ -3101,13 +3688,13 @@ struct Parser {
             _ = bump()
             let a = try exprNoTrailing()
             try expect(":", "in ternary expression")
-            lo = .ternary(lo, a, try exprNoTrailing())
+            lo = Expr.ternary(lo, a, try exprNoTrailing()).placed(lo.at)
         }
         var hi: Expr? = nil
         var inclusive = false
         if isPunct("..<") || isPunct("...") {
             if tuple {
-                throw ParseError(message: "a range's elements are integers, not tuples")
+                throw ParseError(message: "a range's elements are integers, not tuples", at: varsAt)
             }
             inclusive = isPunct("...")
             _ = bump()
@@ -3120,27 +3707,33 @@ struct Parser {
         var body = try loopBody()
         // `for x in r where c { ... }` runs the body only when `c` holds.
         if let c = filter {
-            body.insert(.ifStmt([.expr(.unary("!", .paren(c)))], [.continueStmt("")], nil), at: 0)
+            let skip = Stmt.ifStmt([.expr(Expr.unary("!", .paren(c)).placed(c.at))], [.continueStmt("")], nil)
+            body.insert(skip.placed(c.at), at: 0)
         }
         if awaited {
-            return try forAwait(tried, vars, tuple, lo, body)
+            return try forAwait(start, tried, vars, tuple, lo, body)
         }
+        var s = Stmt.forEach(vars, tuple, lo, body)
         if let h = hi {
-            return .forRange(vars[0], lo, h, inclusive, body)
+            s = .forRange(vars[0], lo, h, inclusive, body)
         }
-        return .forEach(vars, tuple, lo, body)
+        s.at = start
+        s.namesAt = places
+        return s
     }
 
     // `for [try] await x in seq { body }` is
     // `{ var it = seq.makeAsyncIterator(); while let x = [try] await it.next() { body } }`
     // (with `try`, `while true { guard let x = try await it.next() else { break } ... }`).
-    func forAwait(_ tried: Bool, _ vars: [String], _ tuple: Bool, _ seq: Expr, _ body: [Stmt]) throws -> Stmt {
+    func forAwait(
+        _ start: Int, _ tried: Bool, _ vars: [String], _ tuple: Bool, _ seq: Expr, _ body: [Stmt]
+    ) throws -> Stmt {
         if tuple {
-            throw ParseError(message: "tuple patterns in 'for await' loops are not supported yet")
+            throw ParseError(message: "tuple patterns in 'for await' loops are not supported yet", at: start)
         }
         let it = "$asyncIterator"
-        let make = Expr.call(.method(seq, "makeAsyncIterator"), [])
-        var value = Expr.awaitExpr(.call(.method(.name(it), "next"), []))
+        let make = Expr.call(.method(seq, "makeAsyncIterator"), []).placed(seq.at)
+        var value = Expr.awaitExpr(.call(.method(.name(it), "next"), [])).placed(seq.at)
         if tried {
             value = .tryExpr("plain", value)
         }
@@ -3152,7 +3745,7 @@ struct Parser {
         } else {
             loop = .whileStmt([cond], body)
         }
-        return .block([.varDecl(true, it, nil, make), loop])
+        return .block([Stmt.varDecl(true, it, nil, make).placed(seq.at), loop.placed(start)])
     }
 
     mutating func loopVar() throws -> String {
@@ -3167,6 +3760,7 @@ struct Parser {
     }
 
     mutating func switchStmt() throws -> Stmt {
+        let start = here()
         try expect("switch")
         let subject = try exprNoTrailing()
         try expect("{", "after 'switch' subject")
@@ -3175,6 +3769,7 @@ struct Parser {
         defer { jumps = saved }
         var cases: [SwitchCase] = []
         while !isPunct("}") {
+            let place = here()
             var patterns: [Pattern] = []
             var guardExpr: Expr? = nil
             if eat("default") {
@@ -3192,7 +3787,8 @@ struct Parser {
                 if atEnd() {
                     throw ParseError(message: "expected '}' at end of 'switch'")
                 }
-                throw ParseError(message: "all statements inside a switch must be covered by a 'case' or 'default', found \(found())")
+                throw ParseError(
+                    message: "all statements inside a switch must be covered by a 'case' or 'default', found \(found())")
             }
             try expect(":", "after case pattern")
             var stmts: [Stmt] = []
@@ -3203,13 +3799,15 @@ struct Parser {
             }
             if stmts.isEmpty {
                 let label = patterns.isEmpty ? "default" : "case"
-                throw ParseError(message: "'\(label)' label in a 'switch' must have at least one executable statement")
+                throw ParseError(
+                    message: "'\(label)' label in a 'switch' must have at least one executable statement", at: place)
             }
-            cases.append(SwitchCase(patterns: patterns, guardExpr: guardExpr, body: stmts))
+            cases.append(SwitchCase(patterns: patterns, guardExpr: guardExpr, body: stmts, at: place))
         }
         _ = bump()
         if cases.isEmpty {
-            throw ParseError(message: "'switch' statement body must have at least one 'case' or 'default' block")
+            throw ParseError(
+                message: "'switch' statement body must have at least one 'case' or 'default' block", at: start)
         }
         return .switchStmt(subject, cases)
     }
@@ -3217,21 +3815,26 @@ struct Parser {
     // A pattern; `bind` is "let" or "var" inside one, where bare names
     // introduce variables, and "" outside.
     mutating func pattern(_ bind: String) throws -> Pattern {
+        let at = here()
+        return try patternInner(bind).placed(at)
+    }
+
+    mutating func patternInner(_ bind: String) throws -> Pattern {
         var p = try patternBase(bind)
         // `let x?` matches a non-nil optional.
         while (isPunct("?") || isPunct("??")) && !token().spaceBefore && optionalBase(p) {
             let double = isPunct("??")
             _ = bump()
             if double {
-                p = .optionalSome(p)
+                p = Pattern.optionalSome(p).placed(p.at)
             }
-            p = .optionalSome(p)
+            p = Pattern.optionalSome(p).placed(p.at)
         }
         return p
     }
 
     func optionalBase(_ p: Pattern) -> Bool {
-        switch p {
+        switch p.kind {
         case .wildcard, .bind, .enumCase, .optionalSome:
             return true
         default:
@@ -3240,6 +3843,11 @@ struct Parser {
     }
 
     mutating func patternBase(_ bind: String) throws -> Pattern {
+        let at = here()
+        return try patternBaseInner(bind).placed(at)
+    }
+
+    mutating func patternBaseInner(_ bind: String) throws -> Pattern {
         if eat("_") {
             return .wildcard
         }
@@ -3259,7 +3867,7 @@ struct Parser {
                 }
             }
             try expect(")", "to end tuple pattern")
-            return elems.count == 1 ? elems[0] : .tuple(elems)
+            return elems.count == 1 ? Pattern(kind: elems[0].kind) : .tuple(elems)
         }
         if eat(".") {
             let c = try identName("enum case name")
@@ -3339,6 +3947,7 @@ struct Parser {
     }
 
     mutating func catchClause() throws -> CatchClause {
+        let start = here()
         _ = bump()
         var ty: TypeRef? = nil
         var pat: Pattern? = nil
@@ -3355,11 +3964,13 @@ struct Parser {
                 pat = p
             } else {
                 let p = try pattern("")
-                switch p {
+                switch p.kind {
                 case .enumCase(let typeName, _, _, _) where !typeName.isEmpty:
-                    ty = .name(typeName)
+                    ty = TypeRef.name(typeName).placed(p.at)
                 default:
-                    throw ParseError(message: "this 'catch' pattern is not supported yet; use 'catch Type.case' or 'catch let e as Type'")
+                    throw ParseError(
+                        message: "this 'catch' pattern is not supported yet; use 'catch Type.case' or 'catch let e as Type'",
+                        at: p.at)
                 }
                 pat = p
             }
@@ -3368,13 +3979,13 @@ struct Parser {
         if eat("where") {
             guardExpr = try expr()
         }
-        return CatchClause(type: ty, pattern: pat, guardExpr: guardExpr, body: try block())
+        return CatchClause(type: ty, pattern: pat, guardExpr: guardExpr, body: try block(), at: start)
     }
 }
 
 // The S-expression form that tests/selfhost.rs prints for the Rust AST.
 func sexpr(_ e: Expr) -> String {
-    switch e {
+    switch e.kind {
     case .checked(_):
         return ""
     case .int(let v):
@@ -3524,7 +4135,7 @@ func condsSexpr(_ conds: [Cond]) -> String {
 }
 
 func patternSexpr(_ p: Pattern) -> String {
-    switch p {
+    switch p.kind {
     case .wildcard:
         return "_"
     case .bind(let mutable, let name):
@@ -3551,7 +4162,7 @@ func patternSexpr(_ p: Pattern) -> String {
 }
 
 func stmtSexpr(_ s: Stmt) -> String {
-    switch s {
+    switch s.kind {
     case .varDecl(let mutable, let name, let ty, let initial):
         var value = "_"
         if let e = initial {
@@ -3631,9 +4242,9 @@ func funcSexpr(_ f: FuncDecl) -> String {
         }
         for r in g.assocReqs {
             switch r {
-            case .conforms(let m, let ps):
+            case .conforms(let m, _, let ps):
                 out += " (conforms \(m) \(ps.joined(separator: " ")))"
-            case .same(let m, let ty):
+            case .same(let m, _, let ty):
                 out += " (same \(m) \(typeSexpr(ty)))"
             }
         }
@@ -3753,7 +4364,7 @@ func itemSexpr(_ item: Item) -> String {
         return enumSexpr(d)
     case .protocolDecl(let p):
         return protocolSexpr(p)
-    case .typeAlias(let name, let ty):
+    case .typeAlias(let name, let ty, _):
         return "(typealias \(name) \(typeSexpr(ty)))"
     case .statement(let s):
         return stmtSexpr(s)
@@ -3791,7 +4402,7 @@ func protocolSexpr(_ p: ProtocolDecl) -> String {
 }
 
 func typeSexpr(_ t: TypeRef) -> String {
-    switch t {
+    switch t.kind {
     case .name(let n):
         return n
     case .optional(let x):
