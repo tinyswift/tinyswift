@@ -1,8 +1,9 @@
 # Self-hosting study
 
-Can tinyswift compile a compiler written in tinyswift? This directory is
-the experiment that answers it, one compiler stage at a time, with each
-port checked against the Rust original.
+Can tinyswift compile a compiler written in tinyswift? Yes: this directory
+is the compiler's front end in tinyswift, from source text to tinyIR, and it
+compiles itself. It was ported one stage at a time, with each port checked
+against the Rust original.
 
 ## Step 1: the lexer (done)
 
@@ -97,7 +98,7 @@ of an enum, written before globals worked there. The port also found a formatter
 refused to reindent a file whose string interpolations moved, since it
 compared their source positions.
 
-## Step 3: the type checker (started)
+## Step 3: the type checker (done)
 
 [`checker.swift`](checker.swift) ports the type checker for the scalar
 core: `Int`, `Double`, `Bool` and `String` values, optionals and arrays
@@ -162,7 +163,7 @@ variables in scope and works out the types again; `CallRecord` is how it
 tells them what a call resolved to.
 
 **Bootstrap.** `checkdump library.txt --module lexer.swift parser.swift
-checker.swift library.swift checkdump/main.swift` checks the port's own sources as one module, as
+checker.swift library.swift checkdump/main.swift` checks its own sources as one module, as
 the compiler builds them (only `main.swift` holds top-level code;
 globals elsewhere are lazy, like static properties), and prints "ok".
 The same test checks mutated copies and requires the compiler's error
@@ -176,12 +177,46 @@ expression or statement around it (`CheckError.within`), and `namePlace`
 stands for that expression's `nameAt`. Only starts are recorded: the port
 has no ends, notes or fixes.
 
+## Step 4: lowering to tinyIR (done for itself)
+
+`class Lower` ([`lower.swift`](lower.swift) and the four files next to it)
+walks the checked syntax tree, asks the checker again for the types and
+what each call resolved to, and prints tinyIR as text. The Rust compiler
+optimizes that and generates code from it (`tinyswift build
+--backend=cranelift program.tir`). [`irdump/main.swift`](irdump/main.swift)
+is the program: `irdump library.txt selfhost/ file.swift ...`.
+
+**It compiles itself.** `irdump`, built by the Rust compiler, compiles its
+own sources (this directory and the parts of the library it uses) to
+5.7 MB of tinyIR. Built from that, it compiles the same sources to the
+same bytes. `ported_compiler_compiles_itself` in `tests/selfhost.rs`
+checks this, and that the port's code for the run tests prints what it
+should: 171 of the 184 programs today, the others by name in the test.
+
+How the code differs from what `src/ir/lower.rs` makes:
+
+* The Rust compiler passes a struct as its fields. The port keeps structs,
+  tuples, enums with payloads and optional numbers in counted objects,
+  copied on write. It is simpler, and for this program, whose structs are
+  large, faster: `irdump` compiles itself in 0.7 s when built by itself,
+  against 7 s or more when built by the Rust compiler, with a 2.2 MB binary
+  instead of 36 MB. Small structs in tight loops will be slower.
+* Every object starts with its count and the address of the function that
+  destroys it, which also tells its type (`is`, `as?`, protocol calls).
+* Retains, strings, arrays and dictionaries are in
+  [`support.swift`](support.swift), Swift with a few `__ir` intrinsics, and
+  [`support.tir`](support.tir). Only what a program uses is compiled.
+
+Not lowered: C pointers and `strictMemorySafety`, `MutableSpan`, `async
+let`, JSON coding and `#if`. The checks at run time for overlapping
+accesses are not made. When an argument or element throws, those before it
+are leaked.
+
 ## Next steps
 
-1. Bootstrap, done for checking: the tinyswift-in-tinyswift front end,
-   built by the Rust compiler, checks its own sources. Next, have the
-   self-hosted front end feed tinyIR so it can build itself.
+1. The missing parts above.
+2. The driver: files, packages and options in tinyswift, so that the Rust
+   side is only the optimizer and the back ends.
 
-The whole compiler is about 30,000 lines of Rust. A self-hosted front end
-(lexer, parser and checker for the language subset the compiler itself
-uses) is the realistic goal. The backends can stay in Rust behind tinyIR.
+A self-hosted front end was the goal. The back ends can stay in Rust behind
+tinyIR.

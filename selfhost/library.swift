@@ -319,6 +319,9 @@ extension Checker {
             }
         }
         var names = ["prelude"]
+        if keepBodies {
+            names.append("lowering")
+        }
         if foundation {
             names += ["foundation", "format", "json", "foundationJSON"]
         } else if codable {
@@ -372,7 +375,7 @@ extension Checker {
         defer { (typeParams, selfType, staticCtx, resolveSelf) = saved }
         for f in fs {
             if f.generics.isEmpty {
-                funcs.append(try signature(f, nil))
+                funcs.append(keep(f, try signature(f, nil), nil))
             } else {
                 genericFuncs.append(f)
                 libraryGenerics[f.name] = true
@@ -380,10 +383,28 @@ extension Checker {
         }
     }
 
-    // An expression for a value of type `t` that has been checked.
-    mutating func checked(_ t: Ty, _ place: Int) -> Expr {
+    // An expression for the value of `source`, of type `t`, that has been
+    // checked.
+    mutating func checked(_ t: Ty, _ source: Expr) -> Expr {
         checkedTypes.append(t)
-        return Expr.checked(checkedTypes.count - 1).placed(place)
+        checkedSources.append(source)
+        return Expr.checked(checkedTypes.count - 1).placed(source.at)
+    }
+
+    // The expression being checked stands for this call, which the lowering
+    // to tinyIR uses in its place. The outermost redirection is noted last.
+    mutating func redirect(_ callee: Callee, _ args: [Arg], _ expected: Ty?) throws -> Ty {
+        let t = try call(callee, args, expected)
+        rewrite = Rewrite(depth: exprDepth, expr: .call(callee, args), expected: expected)
+        return t
+    }
+
+    mutating func redirectMethod(
+        _ recv: Expr, _ name: String, _ args: [Arg], _ labels: [String], _ expected: Ty? = nil
+    ) throws -> Ty {
+        let t = try methodCall(recv, name, args, labels, expected)
+        rewrite = Rewrite(depth: exprDepth, expr: .call(.method(recv, name), args), expected: expected)
+        return t
     }
 
     // The type of library type `name`, for a value of type `t` if it is
@@ -434,13 +455,13 @@ extension Checker {
         case ("detached", _):
             return try startTask(args)
         case ("sleep", "nanoseconds"):
-            return try call(.name("__tsTaskSleep"), args, nil)
+            return try redirect(.name("__tsTaskSleep"), args, nil)
         case ("sleep", "for"):
-            return try call(.name("__tsTaskSleepFor"), withoutLabels(args), nil)
+            return try redirect(.name("__tsTaskSleepFor"), withoutLabels(args), nil)
         case ("yield", "") where args.isEmpty:
-            return try call(.name("__tsTaskYield"), [], nil)
+            return try redirect(.name("__tsTaskYield"), [], nil)
         case ("checkCancellation", "") where args.isEmpty:
-            return try call(.name("__tsTaskCheckCancellation"), [], nil)
+            return try redirect(.name("__tsTaskCheckCancellation"), [], nil)
         default:
             return nil
         }
@@ -466,11 +487,11 @@ extension Checker {
         }
         let throwing = name.contains("Throwing") ? "Throwing" : ""
         if case .void = t {
-            return try call(.name("__tsWithVoid\(throwing)Continuation"), [unlabeled(kept[0].value)], nil)
+            return try redirect(.name("__tsWithVoid\(throwing)Continuation"), [unlabeled(kept[0].value)], nil)
         }
         // A value of type `T?` tells the generic function its `T`.
-        let seed = checked(.optional(t), args[0].value.at)
-        return try call(
+        let seed = checked(.optional(t), Expr.null.placed(args[0].value.at))
+        return try redirect(
                 .name("__tsWith\(throwing)Continuation"), [unlabeled(seed), unlabeled(kept[0].value)], nil)
     }
 
@@ -515,7 +536,7 @@ extension Checker {
             c.params = [Param(name: c.params[0].name, type: type)]
         }
         c.ret = c.ret ?? result
-        return try call(.name("__tsWith" + group), [unlabeled(.closure(c))], nil)
+        return try redirect(.name("__tsWith" + group), [unlabeled(.closure(c))], nil)
     }
 
     // `AsyncStream(Int.self) { ... }`.
@@ -534,15 +555,15 @@ extension Checker {
         if name == "AsyncThrowingStream" {
             targs.append(.name("Error"))
         }
-        return try call(.type(.generic(name, targs)), kept, expected)
+        return try redirect(.type(.generic(name, targs)), kept, expected)
     }
 
     // `AsyncStream.makeStream(of: Int.self)`.
     mutating func makeStream(_ args: [Arg]) throws -> Ty {
         for a in args where a.label == "of" {
             if let t = typeSelf(a.value) {
-                let stream = checked(try resolve(.generic("AsyncStream", [t])), a.value.at)
-                return try call(.name("__tsMakeStream"), [unlabeled(stream)], nil)
+                let stream = checked(try resolve(.generic("AsyncStream", [t])), a.value)
+                return try redirect(.name("__tsMakeStream"), [unlabeled(stream)], nil)
             }
         }
         throw CheckError(message: "expected the element type, as in 'makeStream(of: Int.self)'")
@@ -560,10 +581,10 @@ extension Checker {
             bounds.count == 2
         {
             let f = type == "Int" ? "__tsRandomInt" : "__tsRandomDouble"
-            return try call(.name(f), bounds + [unlabeled(.bool(r == "__tsClosedRange"))], nil)
+            return try redirect(.name(f), bounds + [unlabeled(.bool(r == "__tsClosedRange"))], nil)
         }
         if type == "Int" {
-            return try call(.name("__tsRandomIntIn"), withoutLabels(args), nil)
+            return try redirect(.name("__tsRandomIntIn"), withoutLabels(args), nil)
         }
         return nil
     }
@@ -578,7 +599,7 @@ extension Checker {
                 double = same(t, .double)
             }
             if double {
-                return try call(.name(name + "Double"), args, nil)
+                return try redirect(.name(name + "Double"), args, nil)
             }
         }
         for a in args {
@@ -630,8 +651,8 @@ extension Checker {
             }
             let t = try expr(args[0].value, nil)
             if arrayElem(t) == nil {
-                let elems = try call(.name("Array"), [unlabeled(checked(t, args[0].value.at))], nil)
-                return try call(.name("Set"), [unlabeled(checked(elems, args[0].value.at))], expected)
+                let elems = try redirect(.name("Array"), [unlabeled(checked(t, args[0].value))], nil)
+                return try redirect(.name("Set"), [unlabeled(checked(elems, Expr.call(.name("Array"), args).placed(args[0].value.at)))], expected)
             }
         }
         if (n == "max" || n == "min") && args.count >= 2 && labels.allSatisfy({ $0.isEmpty }) {
@@ -641,7 +662,7 @@ extension Checker {
                 for k in 2..<args.count {
                     rest.append(args[k])
                 }
-                return try call(.name(n), rest, expected)
+                return try redirect(.name(n), rest, expected)
             }
             // `max(a, b)` of other `Comparable` values.
             if plainExpr(args[0].value) && plainExpr(args[1].value) {
@@ -651,12 +672,12 @@ extension Checker {
                     number = true
                 }
                 if !number {
-                    return try call(.name(n == "max" ? "__tsMaxComparable" : "__tsMinComparable"), args, expected)
+                    return try redirect(.name(n == "max" ? "__tsMaxComparable" : "__tsMinComparable"), args, expected)
                 }
             }
         }
         if n == "Double" && labels == ["bitPattern"] {
-            return try call(.name("__tsDoubleFromBitPattern"), withoutLabels(args), expected)
+            return try redirect(.name("__tsDoubleFromBitPattern"), withoutLabels(args), expected)
         }
         if (n == "Int" || n == "UInt") && labels == ["bitPattern"], case .pointer(.void, _) = try expr(args[0].value, nil) {
             return n == "Int" ? .int : .sized("UInt")
@@ -670,10 +691,10 @@ extension Checker {
             return target
         }
         if n == "String" && labels.count > 1 && labels[0].isEmpty && labels[1] == "radix" {
-            return try call(.name("__tsRadixString"), args, expected)
+            return try redirect(.name("__tsRadixString"), args, expected)
         }
         if n == "Unicode.Scalar" || n == "UnicodeScalar", labels == [""] {
-            return try call(.name("__tsScalar"), args, expected)
+            return try redirect(.name("__tsScalar"), args, expected)
         }
         return nil
     }
@@ -681,10 +702,10 @@ extension Checker {
     // Foundation's initializers of `Data` and `String`.
     mutating func foundationCall(_ n: String, _ args: [Arg], _ labels: [String]) throws -> Ty? {
         if n == "Data" && labels == [""], case .member(let text, "utf8") = args[0].value.kind {
-            return try call(.name("Data"), [Arg(label: "_string", value: text)], nil)
+            return try redirect(.name("Data"), [Arg(label: "_string", value: text)], nil)
         }
         if n == "String" && labels == ["data", "encoding"] {
-            return try call(.name("__tsStringFromData"), [unlabeled(args[0].value)], nil)
+            return try redirect(.name("__tsStringFromData"), [unlabeled(args[0].value)], nil)
         }
         if n == "String" && labels.first == "format" {
             for k in 1..<labels.count where !labels[k].isEmpty {
@@ -694,7 +715,7 @@ extension Checker {
             for k in 1..<args.count {
                 parts.append(Expr.call(.name("__tsFormatArg"), [unlabeled(args[k].value)]).placed(args[k].value.at))
             }
-            return try call(.name("__tsFormat"), [unlabeled(args[0].value), unlabeled(.array(parts))], nil)
+            return try redirect(.name("__tsFormat"), [unlabeled(args[0].value), unlabeled(.array(parts))], nil)
         }
         return nil
     }
@@ -720,7 +741,7 @@ extension Checker {
         }
         if foundation && name == "write" && labels == ["toFile", "atomically", "encoding"] {
             try utf8Encoding(args[2].value)
-            return try call(.name("__tsWriteString"), [unlabeled(recv), unlabeled(args[0].value)], nil)
+            return try redirect(.name("__tsWriteString"), [unlabeled(recv), unlabeled(args[0].value)], nil)
         }
         return nil
     }
@@ -744,27 +765,27 @@ extension Checker {
         case .optional:
             // `x.take()` on an optional variable.
             if name == "take" && args.isEmpty && plainExpr(recv) {
-                return try call(.name("__tsTake"), [unlabeled(.inOut(recv))], expected)
+                return try redirect(.name("__tsTake"), [unlabeled(.inOut(recv))], expected)
             }
             if (name == "map" || name == "flatMap") && labels == [""] {
                 let f = name == "map" ? "__tsOptionalMap" : "__tsOptionalFlatMap"
-                return try call(.name(f), [unlabeled(checked(rt, recv.at))] + args, expected)
+                return try redirect(.name(f), [unlabeled(checked(rt, recv))] + args, expected)
             }
         case .array:
             if name == "shuffle" && args.isEmpty {
-                return try call(.name("__tsShuffle"), [unlabeled(.inOut(recv))], nil)
+                return try redirect(.name("__tsShuffle"), [unlabeled(.inOut(recv))], nil)
             }
             if (name == "removeFirst" || name == "removeLast") && labels == [""] {
                 let f = name == "removeFirst" ? "__tsArrayRemoveFirstN" : "__tsArrayRemoveLastN"
-                return try call(.name(f), [unlabeled(.inOut(recv))] + args, nil)
+                return try redirect(.name(f), [unlabeled(.inOut(recv))] + args, nil)
             }
             if let f = arrayLibraryMethod(name, key, args.count) {
-                return try call(.name(f), [unlabeled(checked(rt, recv.at))] + withoutLabels(args), expected)
+                return try redirect(.name(f), [unlabeled(checked(rt, recv))] + withoutLabels(args), expected)
             }
             if let f = rethrowingArrayMethod(name, key), let last = args.last, throwsErrors(last.value) {
                 let changes = f == "__tsRemoveAllWhere" || f == "__tsSortBy"
-                let first = changes ? Expr.inOut(recv) : checked(rt, recv.at)
-                return try call(.name(f), [unlabeled(first)] + withoutLabels(args), expected)
+                let first = changes ? Expr.inOut(recv) : checked(rt, recv)
+                return try redirect(.name(f), [unlabeled(first)] + withoutLabels(args), expected)
             }
         case .string:
             var all = args
@@ -789,24 +810,24 @@ extension Checker {
                 }
             }
             if let f = f {
-                return try call(.name(f), [unlabeled(checked(rt, recv.at))] + all, expected)
+                return try redirect(.name(f), [unlabeled(checked(rt, recv))] + all, expected)
             }
         case .dict:
             switch (name, key) {
             case ("mapValues", "") where args.count == 1:
-                return try call(.name("__tsDictMapValues"), [unlabeled(checked(rt, recv.at))] + args, expected)
+                return try redirect(.name("__tsDictMapValues"), [unlabeled(checked(rt, recv))] + args, expected)
             case ("compactMapValues", "") where args.count == 1:
-                return try call(.name("__tsDictCompactMapValues"), [unlabeled(checked(rt, recv.at))] + args, expected)
+                return try redirect(.name("__tsDictCompactMapValues"), [unlabeled(checked(rt, recv))] + args, expected)
             case ("filter", "") where args.count == 1:
-                return try call(.name("__tsDictFilter"), [unlabeled(checked(rt, recv.at))] + args, expected)
+                return try redirect(.name("__tsDictFilter"), [unlabeled(checked(rt, recv))] + args, expected)
             case ("sorted", _), ("map", _), ("compactMap", _), ("flatMap", _), ("forEach", _), ("first", _),
                     ("reduce", _), ("min", _), ("max", _), ("allSatisfy", _), ("contains", _):
                 if name == "contains" && args.isEmpty {
                     return nil
                 }
                 // Over the `(key:, value:)` pairs.
-                let pairs = try call(.name("__tsDictPairs"), [unlabeled(checked(rt, recv.at))], nil)
-                return try methodCall(checked(pairs, recv.at), name, args, labels, expected)
+                let pairs = try redirect(.name("__tsDictPairs"), [unlabeled(checked(rt, recv))], nil)
+                return try redirectMethod(checked(pairs, Expr.call(.name("__tsDictPairs"), [unlabeled(recv)]).placed(recv.at)), name, args, labels, expected)
             default:
                 break
             }
@@ -815,22 +836,22 @@ extension Checker {
             case ("rounded", "") where args.isEmpty:
                 return .double
             case ("rounded", ""):
-                return try call(.name("__tsRoundedBy"), [unlabeled(checked(rt, recv.at))] + args, nil)
+                return try redirect(.name("__tsRoundedBy"), [unlabeled(checked(rt, recv))] + args, nil)
             case ("squareRoot", "") where args.isEmpty:
                 return .double
             case ("truncatingRemainder", "dividingBy"):
-                return try call(.name("__tsTruncatingRemainder"), [unlabeled(checked(rt, recv.at))] + args, nil)
+                return try redirect(.name("__tsTruncatingRemainder"), [unlabeled(checked(rt, recv))] + args, nil)
             default:
                 break
             }
         case .int:
             switch (name, key) {
             case ("isMultiple", "of"):
-                return try call(.name("__tsIsMultiple"), [unlabeled(checked(rt, recv.at))] + args, nil)
+                return try redirect(.name("__tsIsMultiple"), [unlabeled(checked(rt, recv))] + args, nil)
             case ("signum", "") where args.isEmpty:
                 return .int
             case ("quotientAndRemainder", "dividingBy"):
-                return try call(.name("__tsQuotientAndRemainder"), [unlabeled(checked(rt, recv.at))] + args, nil)
+                return try redirect(.name("__tsQuotientAndRemainder"), [unlabeled(checked(rt, recv))] + args, nil)
             default:
                 break
             }
@@ -848,8 +869,8 @@ extension Checker {
                 for sig in structs[s]!.methods where sig.name == name {
                     return nil
                 }
-                let elems = try call(.name("__tsCollect"), [unlabeled(checked(rt, recv.at))], nil)
-                return try methodCall(checked(elems, recv.at), name, args, labels, expected)
+                let elems = try redirect(.name("__tsCollect"), [unlabeled(checked(rt, recv))], nil)
+                return try redirectMethod(checked(elems, Expr.call(.name("__tsCollect"), [unlabeled(recv)]).placed(recv.at)), name, args, labels, expected)
             }
         default:
             break
@@ -894,7 +915,10 @@ extension Checker {
     }
 
     // Members of a value of type `bt` that stand for library calls, or nil.
-    mutating func libraryMember(_ bt: Ty, _ field: String) throws -> Ty? {
+    mutating func libraryMember(_ bt: Ty, _ base: Expr, _ field: String) throws -> Ty? {
+        // Its calls are not the call around it.
+        callDepth += 1
+        defer { callDepth -= 1 }
         switch bt {
         case .array(let elem):
             if field == "span" {
@@ -935,7 +959,7 @@ extension Checker {
             // `task.value` waits for the task.
             if field == "value" && !userTask {
                 for n in ["Task", "__VoidTask", "__ThrowingTask", "__ThrowingVoidTask"] where isInstance(bt, n) {
-                    return try methodCall(checked(bt, noPlace), "__value", [], [])
+                    return try redirectMethod(checked(bt, base), "__value", [], [])
                 }
             }
         default:
@@ -989,7 +1013,7 @@ extension Checker {
         }
         if labels == ["bitPattern"] && n != "OpaquePointer" {
             let f = mutable ? "__tsRawFromBitsOpt" : "__tsConstRawFromBitsOpt"
-            return try call(.name(f), withoutLabels(args), nil)
+            return try redirect(.name(f), withoutLabels(args), nil)
         }
         let at = try expr(args[0].value, nil)
         guard case .pointer(let p, let m) = at else {

@@ -1,0 +1,1233 @@
+// Lowers calls, and the places that assignments and `inout` arguments
+// change, to tinyIR (see lower.swift).
+
+// Where a value is stored: a variable, or part of one.
+struct Place {
+    var root: Root
+    var steps: [Step] = []
+    var ty: Ty
+    // What must stay alive while it is used.
+    var holds: [Val] = []
+}
+
+enum Root {
+    case local(Int)
+    case global(String)
+    // A reference to an object, or a pointer.
+    case value(Val)
+}
+
+enum Step {
+    // A slot of a struct or tuple, or of an object.
+    case field(Int, Ty)
+    case objectField(Int, Ty)
+    // A `weak` or `unowned` property, by its class and name.
+    case reference(String, String)
+    // An array's element (the array's and element's types).
+    case element(Int, Ty)
+    // A dictionary's value for a key: `Value?`, or `Value` given one to
+    // use where there is none.
+    case key(Val, Ty, Ty)
+    case keyDefault(Val, Val, Ty, Ty)
+    // The value in an optional.
+    case force(Ty)
+    // A computed property or subscript of a type.
+    case computed(Sig, Sig, [Val], String)
+}
+
+// Where a place's value is while it is used.
+enum Slot {
+    case local(Int)
+    case global(String)
+    case memory(Int, Int)
+    // In `Lower.temps`, to be stored back.
+    case temp(Int)
+}
+
+// What storing a value back takes, in the slot of what holds it.
+enum Writeback {
+    // The dictionary's, the key, their types, the value in `Lower.temps`,
+    // and whether that isn't an optional.
+    case key(Slot, Val, Ty, Ty, Int, Bool)
+    case setter(Slot, Sig, [Val], String, Int)
+}
+
+struct Opened {
+    var slot: Slot
+    var back: [Writeback] = []
+}
+
+extension Lower {
+    // ---- places ----------------------------------------------------------
+
+    func readSlot(_ s: Slot, _ t: Ty) -> Val {
+        switch s {
+        case .local(let uid):
+            return read(uid)
+        case .global(let n):
+            return Val(id: op(irType(t), "load \(irName(n))"), ty: t, risk: 2)
+        case .memory(let p, let offset):
+            return Val(id: load(t, p, offset), ty: t, risk: 2)
+        case .temp(let k):
+            return Val(id: temps[k], ty: t, risk: 1)
+        }
+    }
+
+    // Replaces a slot's value, without releasing the old one.
+    func writeSlot(_ s: Slot, _ v: Int) {
+        switch s {
+        case .local(let uid):
+            write(uid, v)
+        case .global(let n):
+            emit("store \(irName(n)), %\(v)")
+        case .memory(let p, let offset):
+            store(p, offset, v)
+        case .temp(let k):
+            temps[k] = v
+        }
+    }
+
+    // Where `e` is. Its indices are worked out, and nothing has changed yet.
+    func place(_ e0: Expr) throws -> Place {
+        let e = c.hasNested ? c.qualifyNested(e0) : e0
+        switch e.kind {
+        case .paren(let x):
+            return try place(x)
+        case .selfRef:
+            let uid = localNamed("self")!
+            return Place(root: .local(uid), ty: locals[uid].ty)
+        case .name(let n):
+            if let uid = localNamed(n) {
+                return Place(root: .local(uid), ty: locals[uid].ty)
+            }
+            if case .selfField = c.lookup(n) {
+                return try place(.member(.selfRef, n))
+            }
+            let t = try typeOf(e, nil)
+            if let g = try globalNamed(n) {
+                return Place(root: .global(g.name), ty: t)
+            }
+        case .checked(let i):
+            return try place(c.checkedSources[i])
+        case .force(let x):
+            var p = try place(x)
+            guard let inner = optionalInner(p.ty) else {
+                throw missing("this place")
+            }
+            p.steps.append(.force(inner))
+            p.ty = inner
+            return p
+        case .field(let base, let k):
+            let t = try typeOf(e, nil)
+            var p = try place(base)
+            p.steps.append(.field(16 + 8 * k, p.ty))
+            p.ty = t
+            return p
+        case .member(let base, let field):
+            if case .name("super") = base.kind {
+                return try place(.member(.selfRef, field))
+            }
+            if let o = typeNamed(base) {
+                return Place(root: .global(try staticGlobal(o, field)), ty: try typeOf(e, nil))
+            }
+            return try memberPlace(base, field)
+        case .subscriptDefault(let base, let key, let other):
+            var p = try place(base)
+            guard case .dict(let k, let v) = p.ty else {
+                throw missing("this place")
+            }
+            let x = own(try value(key, k))
+            let y = own(try value(other, v))
+            p.steps.append(.keyDefault(x, y, k, v))
+            p.holds.append(x)
+            p.ty = v
+            return p
+        case .subscriptExpr(let base, let index):
+            return try subscriptPlace(e, base, index)
+        default:
+            break
+        }
+        // A value that is changed and forgotten, such as a library call's
+        // copy.
+        let v = own(try lower(e, nil))
+        return Place(root: .local(local("", v, true)), ty: v.ty)
+    }
+
+    func memberPlace(_ base: Expr, _ field: String) throws -> Place {
+        let bt = try typeOf(base, nil)
+        switch bt {
+        case .tuple(let labels, let ts):
+            let k = labels.firstIndex(of: field)!
+            var p = try place(base)
+            p.steps.append(.field(16 + 8 * k, bt))
+            p.ty = ts[k]
+            return p
+        case .named(let n):
+            let isClass = info(n).isClass
+            var p: Place
+            if isClass {
+                let v = own(try lower(base, nil))
+                p = Place(root: .value(v), ty: bt, holds: [v])
+            } else {
+                p = try place(base)
+            }
+            if let g = c.getterNamed(n, field) {
+                var set = g
+                for s in info(n).setters where s.name == field {
+                    set = s
+                }
+                p.steps.append(.computed(g, set, [], n))
+                p.ty = g.ret
+                return p
+            }
+            guard let f = fieldNamed(info(n), field), let t = f.ty else {
+                throw missing("this place")
+            }
+            if !ownership(n, field).isEmpty {
+                p.steps.append(.reference(n, field))
+                p.ty = t
+                return p
+            }
+            p.steps.append(isClass ? .objectField(offset(n, field), t) : .field(offset(n, field), bt))
+            p.ty = t
+            return p
+        default:
+            throw missing("this place")
+        }
+    }
+
+    func subscriptPlace(_ e: Expr, _ base: Expr, _ index: Expr) throws -> Place {
+        c.lastSubscript = nil
+        let t = try typeOf(e, nil)
+        let user = c.lastSubscript
+        let bt = try typeOf(base, nil)
+        if case .named(let n) = bt, let r = user, let get = r.sig {
+            var p: Place
+            if info(n).isClass {
+                let v = own(try lower(base, nil))
+                p = Place(root: .value(v), ty: bt, holds: [v])
+            } else {
+                p = try place(base)
+            }
+            var vals: [Val] = []
+            for k in 0..<r.args.count {
+                let v = own(try value(r.args[k].value, get.params[k]))
+                vals.append(v)
+                p.holds.append(v)
+            }
+            var set = get
+            for s in info(n).setters where s.name == "subscript" && s.params.count == get.params.count + 1 {
+                if sameTypes(Array(s.params[..<get.params.count]), get.params)
+                    && Array(s.labels[..<get.params.count]) == get.labels
+                {
+                    set = s
+                }
+            }
+            p.steps.append(.computed(get, set, vals, n))
+            p.ty = t
+            return p
+        }
+        var p = try place(base)
+        switch bt {
+        case .array:
+            let i = try value(index, .int)
+            p.steps.append(.element(i.id, bt))
+        case .dict(let k, let v):
+            let x = own(try value(index, k))
+            p.steps.append(.key(x, k, v))
+            p.holds.append(x)
+        default:
+            throw missing("this place")
+        }
+        p.ty = t
+        return p
+    }
+
+    // The slot of the place's value, making what holds it unique on the way
+    // there. The value may be moved out until `close`.
+    func open(_ p: Place, _ count: Int) throws -> Opened {
+        var o: Opened
+        var object = -1
+        switch p.root {
+        case .local(let uid):
+            o = Opened(slot: .local(uid))
+        case .global(let n):
+            o = Opened(slot: .global(n))
+        case .value(let v):
+            object = v.id
+            temps.append(v.id)
+            o = Opened(slot: .temp(temps.count - 1))
+        }
+        for i in 0..<count {
+            switch p.steps[i] {
+            case .field(let offset, let holder):
+                let old = readSlot(o.slot, holder)
+                let unique = callRaw(helper("own", holder), [old.id], ["Int"])[0]
+                writeSlot(o.slot, unique)
+                o.slot = .memory(unique, offset)
+            case .objectField(let offset, _):
+                o.slot = .memory(object, offset)
+            case .reference:
+                throw missing("this use of a weak or unowned property")
+            case .element(let index, let array):
+                let old = readSlot(o.slot, array)
+                let unique = reserve(old.id, 0, array)
+                writeSlot(o.slot, unique)
+                o.slot = .memory(callRaw("$at", [unique, index], ["Int"])[0], 32)
+            case .key(let key, let k, let v):
+                let old = readSlot(o.slot, .dict(k, v))
+                let r = try libraryRaw("__dictTake", [k, v], [old.id, key.id])
+                writeSlot(o.slot, r[1])
+                temps.append(r[0])
+                o.back.append(.key(o.slot, key, k, v, temps.count - 1, false))
+                o.slot = .temp(temps.count - 1)
+            case .keyDefault(let key, let other, let k, let v):
+                let old = readSlot(o.slot, .dict(k, v))
+                let r = try libraryRaw("__dictTakeOr", [k, v], [old.id, key.id, other.id])
+                drop(other)
+                writeSlot(o.slot, r[1])
+                temps.append(r[0])
+                o.back.append(.key(o.slot, key, k, v, temps.count - 1, true))
+                o.slot = .temp(temps.count - 1)
+            case .force(let inner):
+                let old = readSlot(o.slot, .optional(inner))
+                check(isSome(old), "Unexpectedly found nil while unwrapping an Optional value")
+                if isBoxed(inner) {
+                    let unique = callRaw(helper("own", .optional(inner)), [old.id], ["Int"])[0]
+                    writeSlot(o.slot, unique)
+                    o.slot = .memory(unique, 16)
+                }
+            case .computed(let get, let set, let args, let n):
+                let holder = readSlot(o.slot, .named(n))
+                var ids = [holder.id]
+                for a in args {
+                    ids.append(a.id)
+                }
+                let r = callRaw(method(get, "getter", n), ids, [irType(get.ret)])[0]
+                temps.append(r)
+                o.back.append(.setter(o.slot, set, args, n, temps.count - 1))
+                o.slot = .temp(temps.count - 1)
+            }
+        }
+        return o
+    }
+
+    // Stores what had to be moved out of its place back.
+    func close(_ o: Opened) throws {
+        for b in o.back.reversed() {
+            switch b {
+            case .key(let slot, let key, let k, let v, let temp, let plain):
+                var x = Val(id: temps[temp], ty: plain ? v : .optional(v), owned: true)
+                if plain {
+                    x = wrap(x)
+                }
+                let old = readSlot(slot, .dict(k, v))
+                writeSlot(slot, try libraryRaw("__dictSet", [k, v], [old.id, key.id, x.id])[0])
+                drop(x)
+            case .setter(let slot, let set, let args, let n, let temp):
+                try callSetter(slot, set, args, n, Val(id: temps[temp], ty: set.params.last ?? .void, owned: true))
+            }
+        }
+    }
+
+    func callSetter(_ slot: Slot, _ set: Sig, _ args: [Val], _ n: String, _ v: Val) throws {
+        let holder = readSlot(slot, .named(n))
+        var ids = [holder.id]
+        for a in args {
+            ids.append(a.id)
+        }
+        ids.append(v.id)
+        let target = method(set, "setter", n)
+        if info(n).isClass {
+            _ = callRaw(target, ids, [])
+        } else {
+            writeSlot(slot, callRaw(target, ids, ["Int"])[0])
+        }
+        drop(v)
+    }
+
+    func releaseHeld(_ p: Place) {
+        for v in p.holds {
+            drop(v)
+        }
+    }
+
+    // Stores `v` (owned) in the place.
+    func assign(_ p: Place, _ v: Val) throws {
+        if let last = p.steps.last {
+            switch last {
+            case .key(let key, let k, let x):
+                let o = try open(p, p.steps.count - 1)
+                let old = readSlot(o.slot, .dict(k, x))
+                writeSlot(o.slot, try libraryRaw("__dictSet", [k, x], [old.id, key.id, v.id])[0])
+                drop(v)
+                try close(o)
+                releaseHeld(p)
+                return
+            case .reference(let n, let field):
+                if case .value(let object) = p.root {
+                    let old = load(.int, object.id, offset(n, field))
+                    storeProperty(object.id, n, field, v)
+                    if ownership(n, field) == "weak" {
+                        release(old)
+                    }
+                }
+                releaseHeld(p)
+                return
+            case .computed(_, let set, let args, let n):
+                let o = try open(p, p.steps.count - 1)
+                try callSetter(o.slot, set, args, n, v)
+                try close(o)
+                releaseHeld(p)
+                return
+            default:
+                break
+            }
+        }
+        let o = try open(p, p.steps.count)
+        let old = readSlot(o.slot, p.ty)
+        writeSlot(o.slot, v.id)
+        try close(o)
+        if isCounted(p.ty) {
+            if c.inInit, p.steps.isEmpty, c.isNoncopyable(p.ty), case .local(let uid) = p.root, uid == localNamed("self") {
+                // What an initializer starts with is not a value yet.
+                var gone = old
+                gone.owned = true
+                discard(gone)
+            } else {
+                release(old.id)
+            }
+        }
+        releaseHeld(p)
+    }
+
+    // An array with room for `extra` more items that nothing else holds.
+    func reserve(_ a: Int, _ extra: Int, _ t: Ty) -> Int {
+        let elem = arrayElem(t)!
+        let kind = op("Int", "addr \(irName(helper("destroy", t)))")
+        return callRaw("$reserve", [a, int(extra), int(isCounted(elem) ? 1 : 0), kind], ["Int"])[0]
+    }
+
+    // ---- calls -----------------------------------------------------------
+
+    // Calls `target` for `sig`: on `recv`, or on `place`, which it changes.
+    // `recv` is released.
+    func invoke(
+        _ target: String, _ recv: Val?, _ place: Place?, _ sig: Sig, _ args: [Arg], _ result: Ty? = nil,
+        _ made: Val? = nil
+    ) throws -> Val {
+        var simple = true
+        for a in args {
+            var x = a.value
+            if case .inOut(let inner) = x.kind {
+                x = inner
+                simple = false
+            }
+            simple = simple && isSimple(x)
+        }
+        var ids: [Int] = []
+        var done: [Val] = []
+        var places: [(Place, Int)] = []
+        if let r = recv {
+            if sig.consumingSelf {
+                ids.append(own(r).id)
+            } else {
+                let v = r.risk == 2 || !simple ? hold(r) : r
+                ids.append(v.id)
+                done.append(v)
+            }
+        }
+        if let p = place {
+            places.append((p, ids.count))
+            ids.append(-1)
+        }
+        for k in 0..<args.count {
+            if case .inOut(let x) = args[k].value.kind {
+                places.append((try self.place(x), ids.count))
+                ids.append(-1)
+                continue
+            }
+            var v = try value(args[k].value, sig.params[k])
+            if k < sig.owned.count && sig.owned[k] {
+                // The function releases it.
+                ids.append(own(v).id)
+                continue
+            }
+            if v.risk == 2 || !simple {
+                v = hold(v)
+            }
+            ids.append(v.id)
+            done.append(v)
+        }
+        var opened: [Opened] = []
+        var finals: [Ty] = []
+        for (p, k) in places {
+            let o = try open(p, p.steps.count)
+            ids[k] = readSlot(o.slot, p.ty).id
+            opened.append(o)
+            finals.append(p.ty)
+        }
+        let ret = result ?? sig.ret
+        var results = callText("\(target)(\(list(ids)))", resultTypes(ret, finals))
+        var r = voidVal
+        if case .void = ret {
+        } else {
+            r = Val(id: results.removeFirst(), ty: ret, owned: true)
+        }
+        for k in 0..<places.count {
+            writeSlot(opened[k].slot, results[k])
+        }
+        for o in opened.reversed() {
+            try close(o)
+        }
+        for (p, _) in places {
+            releaseHeld(p)
+        }
+        for v in done.reversed() {
+            drop(v)
+        }
+        if sig.throwsType != nil {
+            var new = made
+            if r.id >= 0 && sig.name == "init" {
+                new = r
+            }
+            try checkError(new)
+        }
+        return r
+    }
+
+    func callClosure(_ v: Val, _ args: [Arg]) throws -> Val {
+        guard case .function(let ps, let ret, let effects) = v.ty else {
+            throw missing("this call")
+        }
+        var sig = Sig(name: "", labels: [], params: ps, ret: ret)
+        if effects.hasSuffix("throws") {
+            sig.throwsType = anyError
+        }
+        let fv = hold(v)
+        let code = op("Int", "load [%\(fv.id) + 16]")
+        return try invoke("call_indirect %\(code)", fv, nil, sig, args)
+    }
+
+    // The call of `callee`, which `record` resolves, of type `t`.
+    func call(_ callee: Callee, _ args: [Arg], _ record: CallRecord?, _ t: Ty, _ expected: Ty?) throws -> Val
+    {
+        if let r = record, let sig = r.sig {
+            return try callSig(callee, r, sig, t)
+        }
+        if let v = try startTask(callee, args, t) {
+            return v
+        }
+        switch callee {
+        case .name(let n):
+            if c.isVariable(n) {
+                return try callClosure(lower(.name(n), nil), args)
+            }
+            if case .named(let s) = t, c.structs[n] != nil || c.genericStructs[n] != nil || n == "Self" {
+                return try memberwise(s, record?.args ?? args)
+            }
+            if c.structs[n] != nil {
+                return try fromRaw(t, args)
+            }
+            return try builtin(n, args, t, expected)
+        case .method(let recv, let m):
+            if case .name("Bool") = recv.kind, m == "random", !c.isVariable("Bool") {
+                return try library("__tsRandomBool", [])
+            }
+            if let o = typeNamed(recv) {
+                if m == "init" {
+                    if case .named = t {
+                        return try memberwise(o, record?.args ?? args)
+                    }
+                    return try fromRaw(t, args)
+                }
+                return try enumCase(t, m, args)
+            }
+            return try builtinMethod(recv, m, args, t)
+        case .implicit(let m):
+            if let inner = optionalInner(t) {
+                return try coerce(value(args[0].value, inner), t)
+            }
+            if case .named(let n) = t, caseNamed(info(n), m) == nil {
+                return try memberwise(n, record?.args ?? args)
+            }
+            return try enumCase(t, m, args)
+        case .type:
+            switch t {
+            case .dict:
+                return Val(id: int(0), ty: t)
+            case .array:
+                return try arrayInit(args, t)
+            case .named(let n):
+                return try memberwise(n, record?.args ?? args)
+            default:
+                return try fromRaw(t, args)
+            }
+        case .value(let x):
+            return try callClosure(lower(x, nil), args)
+        }
+    }
+
+    // `Task { ... }` and `Task.detached { ... }`, of the library type `t`.
+    func startTask(_ callee: Callee, _ args: [Arg], _ t: Ty) throws -> Val? {
+        var isTask = false
+        switch callee {
+        case .name("Task"):
+            isTask = !c.userTask && !c.isVariable("Task")
+        case .method(let recv, "detached"):
+            if case .name("Task") = recv.kind {
+                isTask = !c.userTask && !c.isVariable("Task")
+            }
+        default:
+            break
+        }
+        guard isTask, case .named(let n) = t, let last = args.last, case .closure(let x) = last.value.kind else {
+            return nil
+        }
+        let base = c.genericBase(n)
+        let names = [
+            "Task": "__tsTask", "__VoidTask": "__tsVoidTask", "__ThrowingTask": "__tsThrowingTask",
+            "__ThrowingVoidTask": "__tsThrowingVoidTask",
+        ]
+        var types: [Ty] = []
+        if let s = c.typeMembers[n]?.params["Success"] {
+            types.append(s)
+        }
+        let sig = try libraryFunc(names[base]!, types)
+        var body = x
+        body.isTask = true
+        return try invoke(
+            "call " + irName(need(sig.symbol)), nil, nil, sig, [unlabeled(.closure(body)), unlabeled(.bool(false))])
+    }
+
+    func callSig(_ callee: Callee, _ r: CallRecord, _ sig: Sig, _ t: Ty) throws -> Val {
+        if !sig.unique.isEmpty {
+            guard let uid = localFuncs[sig.unique] else {
+                throw missing("this local function")
+            }
+            return try invoke("call " + irName(localNames[sig.unique]!), read(uid), nil, sig, r.args)
+        }
+        if sig.symbol.isEmpty {
+            if sig.name == "init", case .named(let n) = t {
+                return newObject(n)
+            }
+            if sig.name == "init", case .void = t {
+                // `super.init()` of a class without initializers.
+                initialize(info(c.selfType!).superclass!, raw(localNamed("self")!))
+                return voidVal
+            }
+            if case .method(let recv, _) = callee {
+                let v = try lower(recv, nil)
+                if case .existential = v.ty {
+                    return try invoke("call " + irName(dispatcher("method", v.ty, sig)), v, nil, sig, r.args)
+                }
+            }
+            return try lower(.call(.name(sig.name), withoutLabels(r.args)), nil)
+        }
+        let b = c.bodies[sig.symbol]!
+        let d = b.decl
+        if let symbol = d.externC {
+            return try invoke("call @c:" + symbol, nil, nil, sig, r.args)
+        }
+        guard let owner = b.owner else {
+            if let v = try intrinsic(sig, r.args, t) {
+                return v
+            }
+            return try invoke("call " + irName(need(sig.symbol)), nil, nil, sig, r.args)
+        }
+        if d.kind == "static" {
+            return try invoke("call " + irName(need(sig.symbol)), nil, nil, sig, r.args)
+        }
+        var isSuper = false
+        var recv = Expr.selfRef
+        if case .method(let x, _) = callee {
+            recv = x
+            if case .name("super") = x.kind, !c.isVariable("super") {
+                isSuper = true
+                recv = .selfRef
+            }
+        }
+        if d.kind == "init" {
+            let target = "call " + irName(need(sig.symbol))
+            if isSuper {
+                return try invoke(target, read(localNamed("self")!), nil, sig, r.args, .void)
+            }
+            guard case .named(let n) = t else {
+                throw missing("this initializer")
+            }
+            if info(n).isClass {
+                let v = Val(id: callRaw(helper("new", t), [], ["Int"])[0], ty: t, owned: true)
+                var borrowed = v
+                borrowed.owned = false
+                // Subclasses that inherit the initializer.
+                var from = n
+                while from != owner {
+                    _ = callRaw(helper("defaults", .named(from)), [v.id], [])
+                    from = info(from).superclass!
+                }
+                _ = try invoke(target, borrowed, nil, sig, r.args, .void, v)
+                return v
+            }
+            return try invoke(target, nil, nil, sig, r.args, t)
+        }
+        if !info(owner).isClass && sig.isMutating {
+            let p = try place(recv)
+            return try invoke("call " + irName(need(sig.symbol)), nil, p, sig, r.args)
+        }
+        let v = isSuper ? read(localNamed("self")!) : try lower(recv, nil)
+        var target = need(sig.symbol)
+        if !isSuper, case .named(let n) = v.ty {
+            target = method(sig, "method", n)
+        }
+        return try invoke("call " + irName(target), v, nil, sig, r.args)
+    }
+
+    // `C()` for a class without initializers.
+    func newObject(_ n: String) -> Val {
+        let p = callRaw(helper("new", .named(n)), [], ["Int"])[0]
+        initialize(n, p)
+        return Val(id: p, ty: .named(n), owned: true)
+    }
+
+    // `S(x: 1, y: 2)` for a struct without an initializer.
+    func memberwise(_ n: String, _ args: [Arg]) throws -> Val {
+        let i = info(n)
+        let t = Ty.named(n)
+        if i.isClass {
+            return newObject(n)
+        }
+        if i.isEnum {
+            throw missing("this initializer")
+        }
+        var slots: [Int] = []
+        var next = 0
+        for f in i.fields {
+            if next < args.count && args[next].label == f.name && (f.mutable || !f.hasDefault) {
+                slots.append(own(try value(args[next].value, f.ty!)).id)
+                next += 1
+            } else {
+                slots.append(try defaultValue(n, f).id)
+            }
+        }
+        return Val(id: object(helper("destroy", t), slots), ty: t, owned: true)
+    }
+
+    // `E(rawValue: x)`
+    func fromRaw(_ t: Ty, _ args: [Arg]) throws -> Val {
+        guard let inner = optionalInner(t), case .named(let n) = inner, let raw = info(n).rawType else {
+            throw missing("this initializer")
+        }
+        let v = try value(args[0].value, raw)
+        let r = callRaw(helper("fromRaw", inner), [v.id], ["Int"])[0]
+        drop(v)
+        return Val(id: r, ty: t)
+    }
+
+    func enumCase(_ t: Ty, _ name: String, _ args: [Arg]) throws -> Val {
+        guard case .named(let n) = t, let k = caseNamed(info(n), name) else {
+            throw missing("this enum case")
+        }
+        var slots = [int(2 + caseIndex(n, name))]
+        for i in 0..<args.count {
+            slots.append(own(try value(args[i].value, k.payload[i])).id)
+        }
+        return Val(id: object(helper("destroy", t), slots), ty: t, owned: true)
+    }
+
+    func arrayInit(_ args: [Arg], _ t: Ty) throws -> Val {
+        if args.isEmpty {
+            return Val(id: int(0), ty: t)
+        }
+        if args.count == 1 {
+            return try value(args[0].value, t)
+        }
+        let x = hold(try value(args[0].value, arrayElem(t)!))
+        let n = try value(args[1].value, .int)
+        return try library("__arrRepeating", [x, n], t)
+    }
+
+    // The library functions that are single instructions, and those of the
+    // runtime library (whose names start with `_ts`).
+    func intrinsic(_ sig: Sig, _ args: [Arg], _ t: Ty) throws -> Val? {
+        if sig.name == "_tsDoubleBits" || sig.name == "_tsDoubleFromBits" {
+            let v = try value(args[0].value, sig.params[0])
+            return Val(id: op(irType(t), "bitcast %\(v.id)"), ty: t)
+        }
+        if sig.name.hasPrefix("_ts") {
+            var vals: [Val] = []
+            for k in 0..<args.count {
+                vals.append(hold(try value(args[k].value, sig.params[k])))
+            }
+            var ids: [Int] = []
+            for v in vals {
+                ids.append(v.id)
+            }
+            var types: [Ty] = [t]
+            var pair = false
+            if case .tuple(_, let ts) = t {
+                types = ts
+                pair = true
+            } else if case .void = t {
+                types = []
+            }
+            let r = callRaw("rt:" + sig.name, ids, resultTypes(.void, types))
+            for v in vals {
+                drop(v)
+            }
+            if pair {
+                return Val(id: object(helper("destroy", t), r), ty: t, owned: true)
+            }
+            return r.isEmpty ? voidVal : Val(id: r[0], ty: t, owned: true)
+        }
+        if !sig.name.hasPrefix("__ir") {
+            return nil
+        }
+        switch sig.name {
+        case "__irTake":
+            guard case .inOut(let x) = args[0].value.kind else {
+                return nil
+            }
+            let p = try place(x)
+            let o = try open(p, p.steps.count)
+            let v = readSlot(o.slot, p.ty)
+            writeSlot(o.slot, zero(p.ty))
+            try close(o)
+            releaseHeld(p)
+            return Val(id: v.id, ty: t, owned: true)
+        case "__irAppendByte", "__irRepairUTF8", "__irDropLast":
+            guard case .inOut(let x) = args[0].value.kind else {
+                return nil
+            }
+            let p = try place(x)
+            let o = try open(p, p.steps.count)
+            let v = readSlot(o.slot, p.ty)
+            if sig.name == "__irAppendByte" {
+                let b = try value(args[1].value, .sized("UInt8"))
+                writeSlot(o.slot, callRaw("rt:_tsStrAppendByte", [v.id, b.id], ["Int"])[0])
+            } else if sig.name == "__irRepairUTF8" {
+                writeSlot(o.slot, callRaw("rt:_tsStrRepairUTF8", [v.id], ["Int"])[0])
+            } else if let elem = arrayElem(p.ty) {
+                let a = reserve(v.id, 0, p.ty)
+                let last = binary("Int", "wsub", op("Int", "load [%\(a) + 16]"), int(1))
+                let gone = Val(id: load(elem, element(a, last), 32), ty: elem, owned: true)
+                store(a, 16, last)
+                writeSlot(o.slot, a)
+                drop(gone)
+            }
+            try close(o)
+            releaseHeld(p)
+            return voidVal
+        case "__irNow":
+            guard case .bool(let wall) = args[0].value.kind else {
+                return nil
+            }
+            return Val(id: op("Int", "now \(wall ? 0 : 1)"), ty: .int)
+        default:
+            break
+        }
+        var vals: [Val] = []
+        for k in 0..<args.count {
+            vals.append(try value(args[k].value, sig.params[k]))
+        }
+        let a = vals[0]
+        switch sig.name {
+        case "__irCast":
+            return Val(id: a.id, ty: t, owned: a.owned, risk: a.risk)
+        case "__irIsZero":
+            let r = binary("Bool", "eq", a.id, int(0))
+            drop(a)
+            return Val(id: r, ty: .bool)
+        case "__irShow":
+            // The string is handed over.
+            return Val(id: try show(own(a).id, vals[1], true), ty: .string, owned: true)
+        case "__irEqual":
+            let r = try equal(a, vals[1])
+            drop(a)
+            drop(vals[1])
+            return Val(id: r, ty: .bool)
+        case "__irByte":
+            let r = op("UInt8", "load [%\(binary("Int", "wadd", a.id, vals[1].id)) + 32]")
+            drop(a)
+            return Val(id: r, ty: t)
+        case "__irHash":
+            let r = try hash(a)
+            drop(a)
+            return Val(id: r, ty: .int)
+        default:
+            throw missing(sig.name)
+        }
+    }
+
+    // ---- functions the compiler provides ---------------------------------
+
+    // `x` for `Int8(x)`, `Double(x)` and the like.
+    func convertNumber(_ v: Val, _ t: Ty, _ truncating: Bool) -> Val {
+        if same(v.ty, t) {
+            return v
+        }
+        return Val(id: op(irType(t), "\(truncating ? "truncate" : "convert") %\(v.id)"), ty: t)
+    }
+
+    // `Int8(clamping: x)`
+    func clamp(_ v: Val, _ t: Ty) throws -> Val {
+        var x = v
+        let depth = f.env.count
+        for bound in ["min", "max"] {
+            // Compared as what holds both: a negative number is below
+            // every unsigned one.
+            let limit = numericConstant(t, bound)
+            let source = intInfo(x.ty)!
+            let range = intInfo(t)!
+            if bound == "min" && (!source.1 || (range.1 && range.0 >= source.0)) {
+                continue
+            }
+            if bound == "max" && range.0 - (range.1 ? 1 : 0) >= source.0 - (source.1 ? 1 : 0) {
+                continue
+            }
+            let l = op(irType(x.ty), "const " + limit)
+            let inside = branch(binary("Bool", bound == "min" ? "lt" : "gt", x.id, l))
+            let end = edge(l)
+            resume(inside)
+            x.id = join([end, edge(x.id)], depth, irType(x.ty))
+        }
+        return convertNumber(x, t, true)
+    }
+
+    func builtin(_ n: String, _ args: [Arg], _ t: Ty, _ expected: Ty?) throws -> Val {
+        if let target = numericByName(n) {
+            if args[0].label == "clamping" {
+                return try clamp(lower(args[0].value, nil), target)
+            }
+            let truncating = args[0].label == "truncatingIfNeeded"
+            let v = try lower(args[0].value, truncating ? nil : target)
+            if case .string = v.ty {
+                return try parseNumber(v, target)
+            }
+            return convertNumber(v, target, truncating)
+        }
+        switch n {
+        case "__tsRange", "__tsClosedRange":
+            let lo = try value(args[0].value, .int)
+            let hi = try value(args[1].value, .int)
+            return Val(id: try libraryRaw(n, [], [lo.id, hi.id])[0], ty: t, owned: true)
+        case "print":
+            return try printCall(args)
+        case "Array":
+            if args.count != 1 {
+                return try arrayInit(args, t)
+            }
+            let v = try lower(args[0].value, expected)
+            if case .string = v.ty {
+                return try library("__strCharacters", [v])
+            }
+            return try coerce(v, t)
+        case "String":
+            if args[0].label == "repeating" {
+                let s = hold(try value(args[0].value, .string))
+                let k = try value(args[1].value, .int)
+                let r = callRaw("rt:_tsStrRepeat", [s.id, k.id], ["Int"])[0]
+                drop(s)
+                return Val(id: r, ty: .string, owned: true)
+            }
+            if args[0].label == "decoding" {
+                let v = try lower(args[0].value, .array(.sized("UInt8")))
+                return try library(same(v.ty, .named("Data")) ? "__tsStringDecoding" : "__strDecoding", [v])
+            }
+            let v = try lower(args[0].value, nil)
+            switch v.ty {
+            case .string, .character:
+                return Val(id: v.id, ty: .string, owned: v.owned, risk: v.risk)
+            case .array(.character) where args[0].label.isEmpty:
+                return try library("__strFromCharacters", [v])
+            default:
+                break
+            }
+            let r = try show(int(0), v, false)
+            drop(v)
+            return Val(id: r, ty: .string, owned: true)
+        case "Character":
+            let v = try lower(args[0].value, .character)
+            if case .named = v.ty {
+                let r = try show(int(0), v, false)
+                drop(v)
+                return Val(id: r, ty: .character, owned: true)
+            }
+            if case .character = v.ty {
+                return v
+            }
+            if isPlainString(args[0].value) {
+                return Val(id: v.id, ty: .character)
+            }
+            return try library("__strToCharacter", [v])
+        case "abs":
+            let v = try value(args[0].value, t)
+            if case .double = t {
+                return Val(id: callRaw("c:fabs", [v.id], ["Double"])[0], ty: t)
+            }
+            let depth = f.env.count
+            let positive = branch(binary("Bool", "lt", v.id, zero(t)))
+            let negated = edge(op(irType(t), "neg %\(v.id)"))
+            resume(positive)
+            return Val(id: join([negated, edge(v.id)], depth, irType(t)), ty: t)
+        case "min", "max":
+            let a = try value(args[0].value, t)
+            let b = try value(args[1].value, t)
+            let depth = f.env.count
+            // The first of two equal numbers for `min`, the second for `max`.
+            let other = branch(n == "min" ? binary("Bool", "lt", b.id, a.id) : binary("Bool", "ge", b.id, a.id))
+            let second = edge(b.id)
+            resume(other)
+            return Val(id: join([second, edge(a.id)], depth, irType(t)), ty: t)
+        case "precondition":
+            let depth = f.env.count
+            let no = try test(args[0].value)
+            if no.isEmpty {
+                return voidVal
+            }
+            let good = edge()
+            _ = join(no, depth)
+            var message = "Precondition failed"
+            if args.count == 2, case .str(let pieces) = args[1].value.kind, pieces.count == 1,
+            case .lit(let s) = pieces[0]
+            {
+                message += ": " + s
+            }
+            trap(message)
+            resume(good)
+            return voidVal
+        case "fatalError":
+            var message = ""
+            if args.count == 1, case .str(let pieces) = args[0].value.kind, pieces.count == 1, case .lit(let s) = pieces[0]
+            {
+                message = s
+            }
+            trap(message)
+            return voidVal
+        default:
+            throw missing("'\(n)'")
+        }
+    }
+
+    func printCall(_ args: [Arg]) throws -> Val {
+        var parts: [Val] = []
+        var separator = Expr.str([.lit(" ")])
+        var end = Val(id: -1, ty: .void)
+        for a in args {
+            if a.label == "separator" {
+                separator = a.value
+            } else if a.label == "terminator" {
+                end = hold(try value(a.value, .string))
+            } else {
+                parts.append(hold(try lower(a.value, nil)))
+            }
+        }
+        var line = int(0)
+        for k in 0..<parts.count {
+            if k > 0 {
+                let s = try value(separator, .string)
+                line = append(line, s.id)
+                drop(s)
+            }
+            line = try show(line, parts[k], false)
+        }
+        if end.id < 0 {
+            line = append(line, text("\n"))
+        } else {
+            line = append(line, end.id)
+            drop(end)
+        }
+        _ = callRaw("rt:_tsWriteString", [line], [])
+        release(line)
+        for v in parts {
+            drop(v)
+        }
+        return voidVal
+    }
+
+    // `Int("42")`
+    func parseNumber(_ s: Val, _ t: Ty) throws -> Val {
+        var r: [Int] = []
+        let v = hold(s)
+        if let i = intInfo(t) {
+            if i.1 {
+                let lo = op("Int", "const " + numericConstant(t, "min"))
+                let hi = op("Int", "const " + numericConstant(t, "max"))
+                r = callRaw("rt:_tsParseInt", [v.id, lo, hi], ["Bool", "Int"])
+            } else {
+                let hi = op("UInt64", "const " + numericConstant(t, "max"))
+                r = callRaw("rt:_tsParseUInt", [v.id, hi], ["Bool", "UInt64"])
+            }
+        } else {
+            r = callRaw("rt:_tsParseDouble", [v.id], ["Bool", "Double"])
+        }
+        drop(v)
+        let wide: Ty = isFloat(t) ? .double : intInfo(t)!.1 ? .int : .sized("UInt64")
+        let depth = f.env.count
+        let bad = branch(r[0])
+        let x = wrap(convertNumber(Val(id: r[1], ty: wide), t, false))
+        let good = edge(x.id)
+        resume(bad)
+        let none = nilValue(t)
+        return Val(id: join([good, edge(none.id)], depth, "Int"), ty: .optional(t), owned: true)
+    }
+
+    // Methods of strings, arrays, dictionaries and characters.
+    func builtinMethod(_ recv: Expr, _ m: String, _ args: [Arg], _ t: Ty) throws -> Val {
+        let rt = try typeOf(recv, nil)
+        switch rt {
+        case .character:
+            let v = hold(try lower(recv, nil))
+            let upper = op("Bool", "const \(m == "uppercased")")
+            let r = callRaw("rt:_tsStrMapCase", [v.id, upper], ["Int"])[0]
+            drop(v)
+            return Val(id: r, ty: .string, owned: true)
+        case .string:
+            return try stringMethod(recv, m, args, t)
+        case .array(let elem):
+            return try arrayMethod(recv, m, args, elem, rt, t)
+        case .dict(let k, let v):
+            let p = try place(recv)
+            var name = "__dictRemove"
+            var vals: [Val] = []
+            if m == "updateValue" {
+                name = "__dictUpdate"
+                vals = [hold(try value(args[1].value, k)), hold(try value(args[0].value, v))]
+            } else if m == "removeValue" {
+                vals = [hold(try value(args[0].value, k))]
+            } else {
+                try assign(p, Val(id: int(0), ty: rt, owned: true))
+                return voidVal
+            }
+            let o = try open(p, p.steps.count)
+            var ids = [readSlot(o.slot, rt).id]
+            for x in vals {
+                ids.append(x.id)
+            }
+            let r = try libraryRaw(name, [k, v], ids)
+            writeSlot(o.slot, r[1])
+            try close(o)
+            releaseHeld(p)
+            for x in vals {
+                drop(x)
+            }
+            return Val(id: r[0], ty: t, owned: true)
+        case .named:
+            return try callClosure(lower(.member(recv, m), nil), args)
+        case .int where m == "signum":
+            return try library("__intSignum", [lower(recv, nil)])
+        case .double where m == "rounded" || m == "squareRoot":
+            let v = try lower(recv, nil)
+            return Val(id: callRaw(m == "rounded" ? "c:round" : "c:sqrt", [v.id], ["Double"])[0], ty: rt)
+        default:
+            throw missing("'\(display(rt)).\(m)'")
+        }
+    }
+
+    func stringMethod(_ recv: Expr, _ m: String, _ args: [Arg], _ t: Ty) throws -> Val {
+        switch m {
+        case "append":
+            let p = try place(recv)
+            let v = try lower(args[0].value, .string)
+            let o = try open(p, p.steps.count)
+            writeSlot(o.slot, append(readSlot(o.slot, .string).id, v.id))
+            try close(o)
+            drop(v)
+            releaseHeld(p)
+            return voidVal
+        case "hasPrefix", "hasSuffix", "contains":
+            let names = ["hasPrefix": "HasPrefix", "hasSuffix": "HasSuffix", "contains": "Contains"]
+            let s = hold(try lower(recv, nil))
+            let x = try lower(args[0].value, .string)
+            let r = callRaw("rt:_tsStr" + names[m]!, [s.id, x.id], ["Bool"])[0]
+            drop(x)
+            drop(s)
+            return Val(id: r, ty: .bool)
+        case "uppercased", "lowercased":
+            let s = hold(try lower(recv, nil))
+            let r = callRaw("rt:_tsStrMapCase", [s.id, op("Bool", "const \(m == "uppercased")")], ["Int"])[0]
+            drop(s)
+            return Val(id: r, ty: .string, owned: true)
+        case "reversed":
+            return try library("__arrReversed", [library("__strCharacters", [lower(recv, nil)])])
+        case "split":
+            let s = hold(try lower(recv, nil))
+            let x = try value(args[0].value, .character)
+            return try library("__strSplit", [s, x])
+        default:
+            throw missing("'String.\(m)'")
+        }
+    }
+
+    func arrayMethod(_ recv: Expr, _ m: String, _ args: [Arg], _ elem: Ty, _ at: Ty, _ t: Ty) throws -> Val {
+        var labels = ""
+        for a in args {
+            labels += a.label + ":"
+        }
+        if m == "append" {
+            // The value may use the array, so it comes first.
+            let p = try place(recv)
+            if labels == "contentsOf:" {
+                let v = hold(try value(args[0].value, at))
+                let o = try open(p, p.steps.count)
+                writeSlot(o.slot, try libraryRaw("__arrAppendAll", [elem], [readSlot(o.slot, at).id, v.id])[0])
+                try close(o)
+                drop(v)
+            } else {
+                let v = own(try value(args[0].value, elem))
+                let o = try open(p, p.steps.count)
+                let a = reserve(readSlot(o.slot, at).id, 1, at)
+                let n = op("Int", "load [%\(a) + 16]")
+                store(element(a, n), 32, v.id)
+                store(a, 16, binary("Int", "wadd", n, int(1)))
+                writeSlot(o.slot, a)
+                try close(o)
+            }
+            releaseHeld(p)
+            return voidVal
+        }
+        // The library's functions, whose first parameter is the array:
+        // `inout` for the first group.
+        let changing = [
+            "insert::at:": "__arrInsert", "remove:at:": "__arrRemove", "removeFirst:": "__arrRemoveFirst",
+            "removeLast:": "__arrRemoveLast", "removeAll:": "__arrRemoveAll", "popLast:": "__arrPopLast",
+            "swapAt:::": "__arrSwap", "sort:": "__arrSort", "removeAll::": "__tsRemoveAllWhere",
+            "removeAll:where:": "__tsRemoveAllWhere", "sort::": "__tsSortBy", "sort:by:": "__tsSortBy",
+            "removeFirst::": "__tsArrayRemoveFirstN", "removeLast::": "__tsArrayRemoveLastN",
+        ]
+        let others = [
+            "contains::": "__arrContains", "firstIndex:of:": "__arrFirstIndex", "reversed:": "__arrReversed",
+            "sorted:": "__arrSorted", "min:": "__arrMin", "max:": "__arrMax", "joined:": "__arrJoined",
+            "joined:separator:": "__arrJoined", "enumerated:": "__arrEnumerated", "map::": "__tsMap",
+            "compactMap::": "__tsCompactMap", "filter::": "__tsFilter", "forEach::": "__tsForEach",
+            "allSatisfy::": "__tsAllSatisfy", "contains:where:": "__tsContainsWhere", "first:where:": "__tsFirstWhere",
+            "first::": "__tsFirstWhere", "firstIndex:where:": "__arrFirstIndexWhere",
+            "firstIndex::": "__arrFirstIndexWhere", "sorted:by:": "__tsSortedBy", "sorted::": "__tsSortedBy",
+            "reduce:::": "__tsReduce",
+        ]
+        let key = m + ":" + labels
+        var all = args
+        for k in 0..<all.count {
+            all[k] = unlabeled(all[k].value)
+        }
+        if let n = changing[key] {
+            return try lower(.call(.name(n), [unlabeled(.inOut(recv))] + all), nil)
+        }
+        guard var n = others[key] else {
+            throw missing("'Array.\(m)'")
+        }
+        if key == "contains::" {
+            if case .closure = args[0].value.kind {
+                n = "__tsContainsWhere"
+            } else if c.isFunction(try typeOf(args[0].value, elem)) {
+                n = "__tsContainsWhere"
+            }
+        }
+        let v = try lower(recv, nil)
+        if m == "map" || m == "compactMap" || m == "reduce" {
+            // The closure's type depends on the result's.
+            let sig = try libraryFunc(n, [elem, m == "reduce" ? t : arrayElem(t)!])
+            return try invoke("call " + irName(need(sig.symbol)), nil, nil, sig, [unlabeled(held(v))] + all)
+        }
+        return try lower(.call(.name(n), [unlabeled(held(v))] + all), nil)
+    }
+}

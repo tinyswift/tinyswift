@@ -24,3 +24,5 @@ func floats() {
 
 doubles()
 floats()
+let tenth: Float = 0.1
+print(Double(tenth))

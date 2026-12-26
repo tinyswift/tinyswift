@@ -957,7 +957,7 @@ Status: ✅ done · 🚧 in progress · ⏳ planned
   `run-ir`, `emit-wasm`, `emit-llvm`), so another front end can use the
   optimizer and the back ends. The ported front end in `selfhost/` is the
   one it is for.
-* 🚧 Self-hosting study (`selfhost/`): step 1 done. The lexer ported to
+* ✅ Self-hosting study (`selfhost/`): step 1 done. The lexer ported to
   tinyswift lexes every test program exactly like the Rust lexer
   (`tests/selfhost.rs`). The port found and fixed a bug with types that
   contain themselves through arrays, and listed the language gaps to close
@@ -1022,6 +1022,14 @@ Status: ✅ done · 🚧 in progress · ⏳ planned
   .b(let x):`; a `where` clause now belongs to the last pattern only, as
   in Swift), assigning through a force unwrap (`d[k]!.x = v`), and a crash
   on a type named `try` that the fuzzer found.
+* ✅ **The front end compiles itself.** Step 4 of `selfhost/` lowers the
+  checked program to tinyIR text, which the Rust side optimizes and turns
+  into code. Built by the Rust compiler, it compiles its own sources; built
+  from that, it compiles them to the same bytes again, in 0.7 s
+  (`ported_compiler_compiles_itself` in `tests/selfhost.rs`). It also
+  compiles 171 of the 184 test programs so that they print what they
+  should. Left: C pointers, `MutableSpan`, `async let`, JSON coding, `#if`
+  and the run-time checks for overlapping accesses.
 
 ## How we keep it honest
 

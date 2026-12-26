@@ -1,0 +1,275 @@
+func @$retain(Int) -> () {
+b0(%0: Int):
+    %1: Int = const 4096
+    %2: Bool = lt %0, %1
+    branch %2, b2, b1
+b1:
+    %3: Int = load [%0]
+    %4: Int = const 1
+    %5: Int = wadd %3, %4
+    store [%0], %5
+    jump b2
+b2:
+    return
+}
+
+func @$release(Int) -> () {
+b0(%0: Int):
+    %1: Int = const 4096
+    %2: Bool = lt %0, %1
+    branch %2, b4, b1
+b1:
+    %3: Int = load [%0]
+    %4: Int = const 1
+    %5: Bool = eq %3, %4
+    branch %5, b2, b3
+b2:
+    call @$free(%0)
+    return
+b3:
+    %6: Int = wsub %3, %4
+    store [%0], %6
+    return
+b4:
+    return
+}
+
+func @$free(Int) -> () {
+b0(%0: Int):
+    %1: Int = load [%0 + 8]
+    %2: Int = const 2147483647
+    %3: Bool = eq %1, %2
+    branch %3, b1, b2
+b1:
+    %4: Int = load [%0 + 24]
+    %5: Int = const 32
+    %6: Int = wadd %4, %5
+    call @rt:_tsFree(%0, %6)
+    return
+b2:
+    call_indirect %1(%0)
+    return
+}
+
+func @$count(Int) -> (Int) {
+b0(%0: Int):
+    %1: Int = const 0
+    %2: Bool = eq %0, %1
+    branch %2, b2, b1
+b1:
+    %3: Int = load [%0 + 16]
+    return %3
+b2:
+    return %1
+}
+
+func @$tag(Int) -> (Int) {
+b0(%0: Int):
+    %1: Int = const 4096
+    %2: Bool = lt %0, %1
+    branch %2, b2, b1
+b1:
+    %3: Int = load [%0 + 16]
+    return %3
+b2:
+    return %0
+}
+
+func @$at(Int, Int) -> (Int) {
+b0(%0: Int, %1: Int):
+    %2: Int = call @$count(%0)
+    %3: Int = const 0
+    %4: Bool = le %3, %1
+    check %4, "Fatal error: Index out of range"
+    %5: Bool = lt %1, %2
+    check %5, "Fatal error: Index out of range"
+    %6: Int = const 8
+    %7: Int = wmul %1, %6
+    %8: Int = wadd %0, %7
+    return %8
+}
+
+func @$destroyArray(Int, Int) -> () {
+b0(%0: Int, %1: Int):
+    %2: Int = load [%0 + 16]
+    %3: Int = const 0
+    %4: Int = const 1
+    %5: Int = const 8
+    %6: Bool = eq %1, %4
+    branch %6, b1(%3), b3
+b1(%7: Int):
+    %8: Bool = lt %7, %2
+    branch %8, b2, b3
+b2:
+    %9: Int = wmul %7, %5
+    %10: Int = wadd %0, %9
+    %11: Int = load [%10 + 32]
+    call @$release(%11)
+    %12: Int = wadd %7, %4
+    jump b1(%12)
+b3:
+    %13: Int = load [%0 + 24]
+    %14: Int = wmul %13, %5
+    %15: Int = const 32
+    %16: Int = wadd %14, %15
+    call @rt:_tsFree(%0, %16)
+    return
+}
+
+func @$reserve(Int, Int, Int, Int) -> (Int) {
+b0(%0: Int, %1: Int, %2: Int, %3: Int):
+    %4: Int = const 0
+    %5: Bool = eq %0, %4
+    branch %5, b1, b2
+b1:
+    %6: Bool = eq %1, %4
+    branch %6, b3, b5
+b2:
+    %7: Int = load [%0]
+    %8: Int = const 1
+    %9: Bool = eq %7, %8
+    branch %9, b4, b5
+b3:
+    return %0
+b4:
+    %10: Int = load [%0 + 16]
+    %11: Int = load [%0 + 24]
+    %12: Int = wadd %10, %1
+    %13: Bool = le %12, %11
+    branch %13, b3, b5
+b5:
+    %14: Int = call @$grow(%0, %1, %2, %3)
+    return %14
+}
+
+func @$grow(Int, Int, Int, Int) -> (Int) {
+b0(%0: Int, %1: Int, %2: Int, %3: Int):
+    %4: Int = const 0
+    %5: Int = const 1
+    %6: Int = const 8
+    %7: Int = const 32
+    %8: Int = call @$count(%0)
+    %9: Int = wadd %8, %1
+    %10: Bool = eq %1, %4
+    branch %10, b3(%8), b1
+b1:
+    %11: Int = wadd %8, %8
+    %12: Bool = lt %9, %11
+    branch %12, b2(%11), b2(%9)
+b2(%13: Int):
+    %14: Int = const 4
+    %15: Bool = lt %13, %14
+    branch %15, b3(%14), b3(%13)
+b3(%16: Int):
+    %17: Int = wmul %16, %6
+    %18: Int = wadd %17, %7
+    %19: Int = call @rt:_tsAlloc(%18)
+    store [%19], %5
+    store [%19 + 8], %3
+    store [%19 + 16], %8
+    store [%19 + 24], %16
+    jump b4(%4)
+b4(%20: Int):
+    %21: Bool = lt %20, %8
+    branch %21, b5, b6
+b5:
+    %22: Int = wmul %20, %6
+    %23: Int = wadd %0, %22
+    %24: Int = wadd %19, %22
+    %25: Int = load [%23 + 32]
+    store [%24 + 32], %25
+    %26: Int = wadd %20, %5
+    jump b4(%26)
+b6:
+    %27: Bool = eq %0, %4
+    branch %27, b13, b7
+b7:
+    %28: Int = load [%0]
+    %29: Bool = eq %28, %5
+    branch %29, b8, b9
+b8:
+    %30: Int = load [%0 + 24]
+    %31: Int = wmul %30, %6
+    %32: Int = wadd %31, %7
+    call @rt:_tsFree(%0, %32)
+    return %19
+b9:
+    %33: Bool = eq %2, %5
+    branch %33, b10(%4), b12
+b10(%34: Int):
+    %35: Bool = lt %34, %8
+    branch %35, b11, b12
+b11:
+    %36: Int = wmul %34, %6
+    %37: Int = wadd %19, %36
+    %38: Int = load [%37 + 32]
+    call @$retain(%38)
+    %39: Int = wadd %34, %5
+    jump b10(%39)
+b12:
+    call @$release(%0)
+    return %19
+b13:
+    return %19
+}
+
+func @$weakRead(Int) -> (Int) {
+b0(%0: Int):
+    %1: Int = const 0
+    %2: Bool = eq %0, %1
+    branch %2, b2, b1
+b1:
+    %3: Int = load [%0 + 16]
+    call @$retain(%3)
+    return %3
+b2:
+    return %1
+}
+
+func @$weakBox(Int) -> (Int) {
+b0(%0: Int):
+    %1: Int = const 0
+    %2: Bool = eq %0, %1
+    branch %2, b2, b1
+b1:
+    %3: Int = load [%0 + 16]
+    %4: Bool = eq %3, %1
+    branch %4, b3, b4
+b2:
+    return %1
+b3:
+    %5: Int = const 24
+    %6: Int = call @rt:_tsAlloc(%5)
+    %7: Int = const 1
+    store [%6], %7
+    %8: Int = addr @$destroyWeakBox
+    store [%6 + 8], %8
+    store [%6 + 16], %0
+    store [%0 + 16], %6
+    call @$retain(%6)
+    return %6
+b4:
+    call @$retain(%3)
+    return %3
+}
+
+func @$clearWeak(Int) -> () {
+b0(%0: Int):
+    %1: Int = const 0
+    %2: Int = load [%0 + 16]
+    %3: Bool = eq %2, %1
+    branch %3, b2, b1
+b1:
+    store [%2 + 16], %1
+    call @$release(%2)
+    return
+b2:
+    return
+}
+
+func @$destroyWeakBox(Int) -> () {
+b0(%0: Int):
+    %1: Int = const 24
+    call @rt:_tsFree(%0, %1)
+    return
+}

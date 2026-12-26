@@ -9,7 +9,8 @@ indirect enum ExprKind {
     case int(Int)
     // An integer literal above `Int.max`, in decimal.
     case bigInt(String)
-    case float
+    // A floating-point literal, in decimal.
+    case float(String)
     case str([Piece])
     case bool(Bool)
     case null
@@ -75,8 +76,8 @@ struct Expr {
         return Expr(kind: .bigInt(a))
     }
 
-    static var float: Expr {
-        return Expr(kind: .float)
+    static func float(_ a: String) -> Expr {
+        return Expr(kind: .float(a))
     }
 
     static func str(_ a: [Piece]) -> Expr {
@@ -1266,8 +1267,8 @@ struct Parser {
             switch operand.kind {
             case .int(let v):
                 return .int(-v)
-            case .float:
-                return .float
+            case .float(let v):
+                return .float("-" + v)
             default:
                 break
             }
@@ -1482,8 +1483,8 @@ struct Parser {
             } catch {
                 return .bigInt(try bigLiteral(text))
             }
-        case .float:
-            return .float
+        case .float(let v):
+            return .float(v)
         case .str(let parts):
             var pieces: [Piece] = []
             for p in parts {
