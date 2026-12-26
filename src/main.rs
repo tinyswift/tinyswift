@@ -174,15 +174,16 @@ fn parse_args() -> Result<Opts, String> {
             _ => inputs.push(PathBuf::from(a)),
         }
     }
-    let (inputs, module, out_stem, modules, dep_files) = match inputs.as_slice() {
+    let (inputs, module, out_stem, modules, dep_files, libs) = match inputs.as_slice() {
         [] => package_inputs(Path::new("."), test)?,
         [d] if d.is_dir() => package_inputs(d, test)?,
         // `emit-wasm` and `emit-obj` write next to the file; `build` writes
         // the executable to the current directory.
-        [f] => (inputs.clone(), tinyswift::module_name(f), f.with_extension(""), Vec::new(), Vec::new()),
+        [f] => (inputs.clone(), tinyswift::module_name(f), f.with_extension(""), Vec::new(), Vec::new(), Vec::new()),
         // Like swiftc, a module of several files is named `main`.
-        _ => (inputs.clone(), "main".to_string(), PathBuf::from("main"), Vec::new(), Vec::new()),
+        _ => (inputs.clone(), "main".to_string(), PathBuf::from("main"), Vec::new(), Vec::new(), Vec::new()),
     };
+    link.extend(libs);
     if library && (cmd != "build" || backend != "c") {
         return Err("error: '--emit-library' works with 'build' and the C backend".into());
     }
@@ -214,7 +215,8 @@ fn parse_args() -> Result<Opts, String> {
 
 /// The sources (the dependencies' first), module name, output path and
 /// dependency modules of the package in `dir`.
-type PackageInputs = (Vec<PathBuf>, String, PathBuf, Vec<String>, Vec<(String, String)>);
+/// The last part is the `-l` options for the C libraries they link with.
+type PackageInputs = (Vec<PathBuf>, String, PathBuf, Vec<String>, Vec<(String, String)>, Vec<String>);
 
 fn package_inputs(dir: &Path, with_tests: bool) -> Result<PackageInputs, String> {
     if !dir.join(tinyswift::package::MANIFEST).exists() {
@@ -238,7 +240,14 @@ fn package_inputs(dir: &Path, with_tests: bool) -> Result<PackageInputs, String>
         .iter()
         .flat_map(|d| d.package.sources.iter().map(move |s| (tidy(s).display().to_string(), d.module())))
         .collect();
-    Ok((sources, module, build.join(&pkg.manifest.name), modules, dep_files))
+    let mut libs: Vec<String> = Vec::new();
+    for l in deps.iter().flat_map(|d| &d.package.manifest.link).chain(&pkg.manifest.link) {
+        let flag = format!("-l{l}");
+        if !libs.contains(&flag) {
+            libs.push(flag);
+        }
+    }
+    Ok((sources, module, build.join(&pkg.manifest.name), modules, dep_files, libs))
 }
 
 /// `tinyswift update`: resolves the dependencies again, ignoring the lock

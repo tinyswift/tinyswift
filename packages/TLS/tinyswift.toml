@@ -1,0 +1,7 @@
+[package]
+name = "TLS"
+version = "0.1.0"
+link = ["ssl", "crypto"]
+
+[dependencies]
+Net = { path = "../Net" }
