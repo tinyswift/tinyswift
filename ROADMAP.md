@@ -923,7 +923,7 @@ Status: ✅ done · 🚧 in progress · ⏳ planned
   type checker, ported for the scalar core (scalars, optionals, arrays,
   functions and control flow), structs, enums with `switch`, and classes
   with single inheritance, agrees with `src/sema.rs` on every file it
-  covers (348 of them), now including protocols (requirements,
+  covers (471 of 497), now including protocols (requirements,
   refinement, protocol extensions), extensions, `Equatable`
   conformances, computed properties, raw-value enums, static
   members, `any P` existentials, generic functions, labeled
@@ -954,8 +954,14 @@ Status: ✅ done · 🚧 in progress · ⏳ planned
   `for`-`in`, `a.indices`, `s.utf8`, `s.unicodeScalars` and
   `String(decoding:as:)`, nested types, members of generic type
   instances (`Box<Int>.make()`), `consume`, integer literals above
-  `Int.max`, `@_extern(c)` functions and unsafe pointers. What is left
-  is the library written in Swift (JSON, clocks, dates, files). The port has
+  `Int.max`, `@_extern(c)` functions and unsafe pointers. The
+  library the compiler writes in Swift is read from the compiler itself
+  (`tinyswift library-source`), so clocks, dates, files, JSON coding,
+  `Set`, string and number methods, tasks, streams and `Mutex` are checked
+  too, and so are throwing and async function types, `rethrows`,
+  variadics, `Sendable`, `nonisolated`, `async let`, `lazy` properties and
+  `@_expose(wasm)`. What is left is noncopyable enums, optionals, generics
+  and captures, and partial consumption. The port has
   found ten language gaps so far, and all are closed: declaring
   `let x: T` or `var x: T` without a value and assigning it later
   (checked by a definite-initialization pass, `src/sema/definite.rs`;

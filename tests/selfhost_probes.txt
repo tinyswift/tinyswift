@@ -1,0 +1,134 @@
+actor A {
+    var n = 0
+    let k = 3
+    nonisolated func f() -> Int { return k }
+    nonisolated func g() async -> Int { return await n }
+    nonisolated func h() async { await bump() }
+    func bump() { n += 1 }
+}
+let a = A()
+print(a.f(), await a.g())
+@@@@
+actor A {
+    var n = 0
+    func bump() { n += 1 }
+    nonisolated func h() { bump() }
+}
+@@@@
+actor A { var n = 0
+    nonisolated var d: Int { return n } }
+@@@@
+struct E1: Error {}
+func f() async throws -> Int { throw E1() }
+func g() async throws -> Int {
+    async let x = f()
+    async let y = f()
+    return try await x + y
+}
+do { print(try await g()) } catch { print("e") }
+@@@@
+struct E1: Error {}
+func f() async throws -> Int { throw E1() }
+func g() async -> Int {
+    async let x = f()
+    return await x
+}
+print(await g())
+@@@@
+import Foundation
+struct In: Codable { var a: [Int?] }
+@@@@
+import Foundation
+struct P { var x: Int }
+struct Q: Encodable { var b: Int; var p: [P] }
+@@@@
+import Foundation
+struct P: Encodable { var x: Int }
+let d = Data("{}".utf8)
+let p = try JSONDecoder().decode(P.self, from: d)
+@@@@
+import Foundation
+struct P: Codable { var x: Int32 }
+@@@@
+import Foundation
+struct P: Codable { let x: Int; var o: String?; var m: [String: [Double]] }
+let e = JSONEncoder()
+e.outputFormatting = [.sortedKeys, .prettyPrinted]
+let d = e.encode(P(x: 1, o: nil, m: [:]))
+@@@@
+import Foundation
+enum K: String, Codable, CaseIterable { case a, b }
+struct P: Codable, Equatable { let k: K; var o: [K]? }
+let d = try JSONEncoder().encode([P(k: .a, o: nil)])
+let q = try JSONDecoder().decode([P].self, from: d)
+for c in K.allCases { print(c.rawValue, q.count) }
+@@@@
+enum K: CaseIterable { case a(Int), b }
+@@@@
+class Node {}
+enum K: Sendable { case a(Node), b }
+@@@@
+class Node {}
+struct S: @unchecked Sendable { var n: Node }
+final class T: Sendable { let s: S; init(s: S) { self.s = s } }
+final class U: @unchecked Sendable { var n = 0 }
+let u = U()
+Task { u.n += 1 }
+print(T(s: S(n: Node())).s.n === Node())
+@@@@
+class Node { var n = 0 }
+let u: any Error & Sendable
+struct F: Sendable { var f: () -> Int }
+@@@@
+protocol P { var n: Int { get } }
+extension P { func twice() -> Int { return n * 2 }
+  var half: Int { return n / 2 }
+  func same(_ o: Self) -> Bool { return true } }
+struct S: P { var n: Int }
+let xs: [any P] = [S(n: 3)]
+for x in xs { print(x.twice(), x.half) }
+print(xs[0].same(S(n: 1)))
+@@@@
+@_expose(wasm) func f(_ a: Int, _ b: [String]) -> Double { return 1 }
+struct P { var x: Int; var y: String }
+@_expose(wasm) func g(_ a: P) {}
+@@@@
+final class C { lazy var x: Int = "a" }
+@@@@
+final class C { lazy var x = 3 }
+@@@@
+final class C { lazy var x: Int = self.y + 1
+ let y = 2 }
+let c = C()
+c.x += 1
+print(c.x)
+c.x = "s"
+@@@@
+func f() async {}
+func g() async -> Int {
+  async let v: Void = f()
+  async let n: Double = 3
+  await v
+  let t = Task { await n }
+  return Int(await n)
+}
+print(await g())
+@@@@
+func f() async -> Int { return 1 }
+async let n = f()
+let k = { n + 1 }
+@@@@
+enum E1: Error { case a, b }
+func f(_ n: Int) throws(E1) -> Int { if n > 1 { throw .a }
+  do { throw .b } catch { print(error) }
+  return 1 }
+@@@@
+import Foundation
+class C: Codable { var a = 1 }
+@@@@
+import Foundation
+struct S: Codable { var a: Int
+ init(a: Int) { self.a = a } }
+@@@@
+struct S: CaseIterable, Sendable { var a: Int }
+print(S(a: 1).a)
