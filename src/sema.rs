@@ -2507,8 +2507,9 @@ impl Checker {
         }
     }
 
-    /// A local function used as a value: a closure that calls it.
-    fn local_func_value(&self, name: &str, span: Span, expected: Option<Type>) -> Option<Result<Expr>> {
+    /// A local function used as a value: a closure that calls it, and its
+    /// type.
+    fn local_func_value(&self, name: &str, span: Span, expected: Option<Type>) -> Option<Result<(Expr, Type)>> {
         let cands = self.local_funcs(name);
         if cands.is_empty() {
             return None;
@@ -2556,7 +2557,8 @@ impl Checker {
             param_types: sig.params.clone(),
             ret_type: sig.ret,
         };
-        Some(Ok(new(ExprKind::Closure(Box::new(closure)))))
+        let t = Type::func_effects(sig.params.clone(), sig.ret, sig.throws.is_some(), sig.is_async);
+        Some(Ok((new(ExprKind::Closure(Box::new(closure))), t)))
     }
 
     /// Records a generic function template after checking what can be
@@ -4611,9 +4613,10 @@ impl Checker {
                 None => {
                     if let Some(closure) = self.local_func_value(n, e.span, expected) {
                         let nonescaping = self.nonescaping_arg;
-                        *e = closure?;
+                        let t;
+                        (*e, t) = closure?;
                         self.nonescaping_arg = nonescaping;
-                        return self.expr(e, expected);
+                        return self.expr(e, Some(t));
                     }
                     // `rawValue` inside an enum with raw values means `self.rawValue`.
                     if n == "rawValue"
@@ -6078,7 +6081,11 @@ impl Checker {
                 }
                 if let Some(f) = self.throwing_array_method(recv, name, args) {
                     let span = e.span;
-                    let recv = std::mem::replace(&mut **recv, Expr::new(ExprKind::Nil, span));
+                    let mut recv = std::mem::replace(&mut **recv, Expr::new(ExprKind::Nil, span));
+                    if matches!(f, "__tsRemoveAllWhere" | "__tsSortBy") {
+                        let span = recv.span;
+                        recv = Expr::new(ExprKind::InOut(Box::new(recv)), span);
+                    }
                     let mut all = vec![Arg { label: None, value: recv }];
                     all.extend(std::mem::take(args).into_iter().map(|a| Arg { label: None, value: a.value }));
                     *e = Expr::new(
@@ -8119,11 +8126,6 @@ impl Checker {
         d
     }
 
-    /// Whether `e` is a value of a user `Sequence` type (without a method
-    /// named `method`), found by checking a copy of it when that is harmless.
-    /// For an array method called with a closure that throws, such as
-    /// `try xs.map { try f($0) }`: the library function that does the same
-    /// and rethrows (see `stdlib.rs`).
     /// Whether `recv` is an array (checked on a copy, so it must be one
     /// that is harmless to check twice).
     fn array_receiver(&mut self, recv: &Expr) -> bool {
@@ -8179,6 +8181,9 @@ impl Checker {
         e.kind = new;
     }
 
+    /// For an array method called with a closure that throws, such as
+    /// `try xs.map { try f($0) }`: the library function that does the same
+    /// and rethrows (see `stdlib.rs`).
     fn throwing_array_method(&mut self, recv: &Expr, name: &str, args: &[Arg]) -> Option<&'static str> {
         let labels: Vec<Option<&str>> = args.iter().map(|a| a.label.as_deref()).collect();
         let f = match (name, labels.as_slice()) {
@@ -8207,10 +8212,17 @@ impl Checker {
             ("contains", [Some("where")] | [None]) => "__tsContainsWhere",
             ("first", [Some("where")] | [None]) => "__tsFirstWhere",
             ("reduce", [None, None]) => "__tsReduce",
+            ("removeAll", [Some("where")] | [None]) => "__tsRemoveAllWhere",
+            ("sort", [Some("by")] | [None]) => "__tsSortBy",
+            ("sorted", [Some("by")] | [None]) => "__tsSortedBy",
             _ => return None,
         };
-        let ExprKind::Closure(c) = &args.last()?.value.kind else { return None };
-        if !c.throws && !throwing::closure_throws(&c.body) {
+        let value = &args.last()?.value;
+        let throws = match &value.kind {
+            ExprKind::Closure(c) => c.throws || throwing::closure_throws(&c.body),
+            _ => plain_expr(value) && self.expr(&mut value.clone(), None).is_ok_and(Type::func_throws),
+        };
+        if !throws {
             return None;
         }
         // The receiver must be an array; one that cannot be checked twice
@@ -8221,6 +8233,8 @@ impl Checker {
         Some(f)
     }
 
+    /// Whether `e` is a value of a user `Sequence` type (without a method
+    /// named `method`), found by checking a copy of it when that is harmless.
     fn is_sequence(&mut self, e: &Expr, method: Option<&String>) -> bool {
         if !plain_expr(e) {
             return false;

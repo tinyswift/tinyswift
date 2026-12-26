@@ -134,6 +134,37 @@ func __tsFilter<T>(_ xs: [T], _ f: (T) throws -> Bool) rethrows -> [T] {
     }
     return out
 }
+func __tsRemoveAllWhere<T>(_ xs: inout [T], _ f: (T) throws -> Bool) rethrows {
+    var kept: [T] = []
+    for x in xs { if !(try f(x)) { kept.append(x) } }
+    xs = kept
+}
+func __tsSortBy<T>(_ xs: inout [T], _ less: (T, T) throws -> Bool) rethrows {
+    xs = try __tsSortedBy(xs, less)
+}
+func __tsSortedBy<T>(_ xs: [T], _ less: (T, T) throws -> Bool) rethrows -> [T] {
+    var from = xs
+    var width = 1
+    while width < xs.count {
+        var to: [T] = []
+        var start = 0
+        while start < xs.count {
+            let middle = min(start + width, xs.count)
+            let end = min(start + 2 * width, xs.count)
+            var i = start
+            var j = middle
+            while i < middle || j < end {
+                var second = i == middle
+                if i < middle && j < end { second = try less(from[j], from[i]) }
+                if second { to.append(from[j]); j += 1 } else { to.append(from[i]); i += 1 }
+            }
+            start = end
+        }
+        from = to
+        width *= 2
+    }
+    return from
+}
 func __tsForEach<T>(_ xs: [T], _ f: (T) throws -> Void) rethrows {
     for x in xs { try f(x) }
 }
