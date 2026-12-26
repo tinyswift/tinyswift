@@ -169,6 +169,8 @@ struct TypeDecl {
     let conforms: [String]
     let noncopyable: Bool
     let body: TypeBody
+    // `extension T: Copyable where P: Copyable`: the parameters it names.
+    var copyableWhere: [String]? = nil
 }
 
 struct TypeBody {
@@ -1770,22 +1772,33 @@ struct Parser {
         if eat(":") {
             conforms = try nameList()
         }
+        noteUnchecked(target)
         if isPunct("where") {
             if conforms != ["Copyable"] {
                 throw ParseError(message: "constrained extensions are not supported yet")
             }
-            // A conditional `Copyable` conformance (the checker skips it).
+            // A conditional `Copyable` conformance.
             _ = bump()
+            var params: [String] = []
             while true {
-                _ = try identName()
+                params.append(try identName())
                 try expect(":")
-                _ = try identName()
+                if try identName() != "Copyable" {
+                    throw ParseError(message: "a conditional 'Copyable' conformance may only require 'Copyable'")
+                }
                 if !eat(",") {
                     break
                 }
             }
+            try expect("{")
+            if !isPunct("}") {
+                throw ParseError(message: "members in a conditional 'Copyable' extension are not supported yet")
+            }
+            _ = bump()
+            return TypeDecl(
+                kind: "extension", name: target, generics: [], superclass: nil, conforms: conforms,
+                noncopyable: false, body: TypeBody(), copyableWhere: params)
         }
-        noteUnchecked(target)
         aliasOwner = target
         aliasOwnerGeneric = false
         let body = try typeBody("extension")
