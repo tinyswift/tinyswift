@@ -1422,6 +1422,13 @@ struct InstanceWork {
     let types: [String: Ty]
 }
 
+// The library function that starts the task of an `async let`, and what the
+// task does.
+struct AsyncTask {
+    let start: String
+    let operation: Closure
+}
+
 struct Checker {
     var scopes: [[String: VarInfo]] = [[:]]
     var funcs: [Sig] = []
@@ -1478,6 +1485,8 @@ struct Checker {
     // expressions enclose the one being checked; the types a binary
     // operator's operands were given; and how a subscript was resolved.
     var keepBodies = false
+    // The last `async let`, or nothing.
+    var asyncTask: [AsyncTask] = []
     var bodies: [String: PendingBody] = [:]
     // The static properties, by full name, and enums' raw values (as text:
     // `i3` or `sname`).
@@ -2144,6 +2153,9 @@ struct Checker {
         if same(have, want) || upcastable(have, want) || erasable(have, want) {
             return true
         }
+        if case .pointer(.void, true) = have, case .pointer(.void, false) = want {
+            return true
+        }
         guard let inner = optionalInner(want) else {
             return false
         }
@@ -2529,6 +2541,10 @@ struct Checker {
                 seen.append(p)
             }
             var ms = methods[name]!
+            let codable = closure.contains("Encodable") || closure.contains("Decodable")
+            if keepBodies && codable && !isLibraryType(name) {
+                ms += try codingMembers(item, closure.contains("Encodable"), closure.contains("Decodable"))
+            }
             for p in closure {
                 for m in protoMembers[p] ?? [] {
                     var own = false
@@ -7159,6 +7175,7 @@ struct Checker {
         }
         // Pointer arithmetic and identity.
         if case .pointer = lt {
+            operands = (lt, rt)
             if (op == "+" || op == "-") && same(rt, .int) {
                 return lt
             }
@@ -8146,6 +8163,9 @@ struct Checker {
         case .paren(let b), .subscriptDefault(let b, _, _), .subscriptExpr(let b, _):
             return try isLocalPlace(b)
         case .member(let b, _):
+            if typeNamed(b) != nil {
+                return false
+            }
             if case .named(let n) = try expr(b, nil), let info = structs[n], info.isClass {
                 return false
             }

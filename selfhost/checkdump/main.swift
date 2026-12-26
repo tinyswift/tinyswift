@@ -21,8 +21,9 @@ func parseOne(_ chars: [Character], _ start: Int, _ end: Int) throws -> File {
     } catch let e as LexError {
         throw Failure(message: e.message, at: e.at)
     }
-    var parser = Parser(toks: dropAccessModifiers(tokens), pos: 0)
+    var parser = Parser(toks: [], pos: 0)
     do {
+        parser = Parser(toks: try parserTokens(tokens), pos: 0)
         return try parser.file()
     } catch let e as ParseError {
         // "unsupported: ..." marks what the ported parser lacks.

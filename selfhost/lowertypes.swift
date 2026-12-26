@@ -541,8 +541,8 @@ extension Lower {
         for n in dynamicTypes(d.ty) {
             let t = Ty.named(n)
             let i = info(n)
-            let address = op("Int", "addr \(irName(helper(i.isEnum ? "destroyAny" : "destroy", t)))")
-            let next = branch(binary("Bool", "eq", kind, address))
+            let kinds = self.address(helper(i.isEnum ? "destroyAny" : "destroy", t))
+            let next = branch(binary("Bool", "eq", kind, kinds))
             var v = Val(id: p, ty: t)
             if i.isEnum && d.kind != "is" {
                 v.id = load(t, p, 16)

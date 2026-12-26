@@ -190,8 +190,8 @@ is the program: `irdump library.txt selfhost/ file.swift ...`.
 own sources (this directory and the parts of the library it uses) to
 5.7 MB of tinyIR. Built from that, it compiles the same sources to the
 same bytes. `ported_compiler_compiles_itself` in `tests/selfhost.rs`
-checks this, and that the port's code for the run tests prints what it
-should: 171 of the 184 programs today, the others by name in the test.
+checks this, and that the port's code for every run test prints what it
+should and stops where it should.
 
 How the code differs from what `src/ir/lower.rs` makes:
 
@@ -207,16 +207,24 @@ How the code differs from what `src/ir/lower.rs` makes:
   [`support.swift`](support.swift), Swift with a few `__ir` intrinsics, and
   [`support.tir`](support.tir). Only what a program uses is compiled.
 
-Not lowered: C pointers and `strictMemorySafety`, `MutableSpan`, `async
-let`, JSON coding and `#if`. The checks at run time for overlapping
-accesses are not made. When an argument or element throws, those before it
-are leaked.
+* Overlapping accesses are found on the finished code
+  ([`access.swift`](access.swift)): every use of a global, a property or a
+  captured variable is noted, and becomes a check only where a call in
+  progress may reach another use.
+
+The code for JSON coding is written as Swift source, as in the Rust
+compiler ([`json.swift`](json.swift)), and `#if` is decided before parsing
+([`conditional.swift`](conditional.swift)). Tasks run to their end when they
+start, as in the interpreter.
+
+Not lowered: C functions that take or return structs or function pointers,
+`@_expose(wasm)`, volatile registers, and tasks that wait for each other.
 
 ## Next steps
 
-1. The missing parts above.
-2. The driver: files, packages and options in tinyswift, so that the Rust
+1. The driver: files, packages and options in tinyswift, so that the Rust
    side is only the optimizer and the back ends.
+2. Real tasks, on the runtime the Rust compiler uses.
 
 A self-hosted front end was the goal. The back ends can stay in Rust behind
 tinyIR.

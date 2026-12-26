@@ -42,6 +42,8 @@ struct Val {
     var risk = 0
     // Where a borrowed noncopyable value may be moved out of.
     var origin: Slot? = nil
+    // Of a noncopyable value: the storage it is part of (see access.swift).
+    var storage: Storage? = nil
 }
 
 let voidVal = Val(id: -1, ty: .void)
@@ -60,6 +62,7 @@ struct Local {
     // "weak": the variable holds the object's weak box. "unowned": it
     // holds the object without counting a reference.
     var ownership = ""
+    var name = ""
 }
 
 // Mirrors one of the checker's scopes.
@@ -102,6 +105,8 @@ struct Loop {
 // Where errors go: the catch clauses of a `do`, or a `try?`.
 struct Handler {
     let scopes: Int
+    // How many values of `Frame.pending` were there before it.
+    let pending: Int
     var edges: [Edge] = []
 }
 
@@ -119,6 +124,9 @@ struct Frame {
     var env: [Int] = []
     var loops: [Loop] = []
     var handlers: [Handler] = []
+    // The owned values already worked out for the expressions around this
+    // one, which are released if it throws.
+    var pending: [Val] = []
     // The jumps out of the optional chains around the expression.
     var chains: [[Edge]] = []
     // The scopes outside the function.
@@ -137,6 +145,12 @@ struct Frame {
     var isMain = false
     // The error type of `throws(E)`.
     var errorType: Ty? = nil
+    // For access.swift: the functions it calls, the accesses noted in it,
+    // the calls made during some of them, and whether one is being made.
+    var calls: [String: Bool] = [:]
+    var accesses: [Int] = []
+    var sites: [Site] = []
+    var inSite = false
 }
 
 // A function made for a type, by what it does.
@@ -221,8 +235,8 @@ final class Lower {
     // Every local variable so far.
     var locals: [Local] = []
     var scopes: [Scope] = [Scope()]
-    // The finished functions' text, and the globals'.
-    var out: [String] = []
+    // The finished functions, and the globals' text.
+    var out: [Code] = []
     var globals: [String] = []
     // The functions to lower, by symbol, and those already asked for.
     var work: [String] = []
@@ -255,6 +269,15 @@ final class Lower {
     var ownerships: [String: String] = [:]
     // What the closure lowered last captures.
     var lastCaptured: [Int] = []
+    // Every access noted, numbers for the globals used, and the functions
+    // whose addresses are taken (see access.swift).
+    var accesses: [Access] = []
+    // The variables that closures may keep, by `Storage.key`, and whether
+    // the closure lowered next is only passed to a call.
+    var escaped: [String: Bool] = [:]
+    var passing = false
+    var globalNumbers: [String: Int] = [:]
+    var addressed: [String: Bool] = [:]
 
     init(_ checker: Checker, _ module: String) {
         c = checker
@@ -403,7 +426,9 @@ final class Lower {
 
     // A call of a function with results of types `types`.
     func callRaw(_ name: String, _ args: [Int], _ types: [String]) -> [Int] {
-        return callText("call \(irName(name))(\(list(args)))", types)
+        let n = irName(name)
+        calls(n)
+        return callText("call \(n)(\(list(args)))", types)
     }
 
     func callText(_ text: String, _ types: [String]) -> [Int] {
@@ -550,6 +575,7 @@ final class Lower {
     }
 
     func release(_ v: Int) {
+        calls("@$release")
         emit("call @$release(%\(v))")
     }
 
@@ -603,11 +629,17 @@ final class Lower {
     func object(_ destroy: String, _ slots: [Int]) -> Int {
         let p = callRaw("rt:_tsAlloc", [int(16 + 8 * slots.count)], ["Int"])[0]
         store(p, 0, int(1))
-        store(p, 8, op("Int", "addr \(irName(destroy))"))
+        store(p, 8, address(destroy))
         for k in 0..<slots.count {
             store(p, 16 + 8 * k, slots[k])
         }
         return p
+    }
+
+    func address(_ function: String) -> Int {
+        let n = irName(function)
+        addressed[n] = true
+        return op("Int", "addr \(n)")
     }
 
     // The function `kind` does for type `t`.
@@ -631,6 +663,7 @@ final class Lower {
             return v
         }
         v.risk = changes ? 2 : base.risk
+        v.storage = base.storage
         return v
     }
 
@@ -788,7 +821,8 @@ final class Lower {
         }
         let uid = locals.count
         locals.append(
-            Local(ty: value.ty, mutable: mutable, cell: cell, owned: v.owned, frame: f.id, index: f.env.count))
+            Local(ty: value.ty, mutable: mutable, cell: cell, owned: v.owned, frame: f.id, index: f.env.count,
+                name: name))
         f.live.append(uid)
         f.env.append(v.id)
         scopes[scopes.count - 1].locals.append(uid)
@@ -880,21 +914,19 @@ final class Lower {
             defs.append("%\(k): \(params[k])")
         }
         f.blocks[0].params = defs.joined(separator: ", ")
-        var text = "func \(irName(f.name))(\(params.joined(separator: ", "))) -> (\(results.joined(separator: ", "))) {\n"
+        let name = irName(f.name)
+        var lines = ["func \(name)(\(params.joined(separator: ", "))) -> (\(results.joined(separator: ", "))) {"]
         for k in 0..<f.blocks.count {
             let b = f.blocks[k]
-            text += "b\(k)" + (b.params.isEmpty ? "" : "(\(b.params))") + ":\n"
+            lines.append("b\(k)" + (b.params.isEmpty ? "" : "(\(b.params))") + ":")
             if k == 0 {
-                for l in f.prologue {
-                    text += l + "\n"
-                }
+                lines += f.prologue
             }
-            for l in b.lines {
-                text += l + "\n"
-            }
-            text += (b.term.isEmpty ? "    unreachable" : b.term) + "\n"
+            lines += b.lines
+            lines.append(b.term.isEmpty ? "    unreachable" : b.term)
         }
-        out.append(text + "}\n")
+        lines.append("}\n")
+        out.append(Code(name: name, lines: lines, next: f.next, calls: f.calls, accesses: f.accesses, sites: f.sites))
     }
 
     // The types a function returns: its result, then the variables handed
@@ -1169,10 +1201,28 @@ final class Lower {
         }
     }
 
+    // Keeps the value `v` in mind while others are worked out. Returns it.
+    func wait(_ v: Val) -> Val {
+        f.pending.append(v)
+        return v
+    }
+
+    // Forgets the values kept in mind since there were `n`.
+    func forget(_ n: Int) {
+        while f.pending.count > n {
+            f.pending.removeLast()
+        }
+    }
+
     // Goes to the code that handles the error in `$error`.
     func propagate() throws {
         if f.dead {
             return
+        }
+        var k = f.pending.count
+        while k > f.handlers.last?.pending ?? 0 {
+            k -= 1
+            drop(f.pending[k])
         }
         if let h = f.handlers.last {
             try unwind(h.scopes)
@@ -1221,7 +1271,7 @@ final class Lower {
         }
         allGlobals = c.scopes[0]
         var dispatched = -1
-        var dispatchText: [String] = []
+        var dispatchText: [Code] = []
         while true {
             while !work.isEmpty || !helpers.isEmpty || !staticWork.isEmpty {
                 if let s = staticWork.popLast() {
@@ -1245,7 +1295,13 @@ final class Lower {
             out = Array(out[..<finished])
         }
         out += dispatchText
-        return globals.joined(separator: "\n") + "\n\n" + out.joined(separator: "\n")
+        placeChecks()
+        var text = globals
+        text.append("")
+        for code in out {
+            text += code.lines
+        }
+        return text.joined(separator: "\n")
     }
 }
 

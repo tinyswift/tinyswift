@@ -17,8 +17,8 @@ func parseOne(_ text: String, _ mode: String) -> String {
     } catch {
         return "error"
     }
-    var parser = Parser(toks: dropAccessModifiers(tokens), pos: 0)
     do {
+        var parser = Parser(toks: try parserTokens(tokens), pos: 0)
         if mode == "--stmts" {
             return blockSexpr(try parser.statements())
         }

@@ -94,7 +94,7 @@ while len(paths) < count:
 
 checker = os.path.join(work, "checker")
 port = [os.path.join(root, "selfhost", f) for f in
-        ("lexer.swift", "parser.swift", "checker.swift", "library.swift", "checkdump/main.swift")]
+        ("lexer.swift", "conditional.swift", "parser.swift", "checker.swift", "library.swift", "json.swift", "checkdump/main.swift")]
 subprocess.run([tinyswift, "build", "--backend=cranelift", *port, "-o", checker], check=True)
 library = os.path.join(work, "library.txt")
 with open(library, "wb") as out:

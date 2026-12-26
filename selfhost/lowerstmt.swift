@@ -144,6 +144,15 @@ extension Lower {
     }
 
     func variable(_ mutable: Bool, _ name: String, _ ty: TypeRef?, _ initial: Expr?) throws {
+        if let e = initial, !c.userTask, case .asyncLet(let value) = e.kind {
+            // Tasks run to their end when they start, so nothing waits for
+            // this one at the end of the scope.
+            try c.asyncLet(name, ty, value, 0)
+            let t = c.asyncTask[0]
+            let task = try lower(.call(.name(t.start), [Arg(label: "operation", value: .closure(t.operation))]), nil)
+            try declare("task of " + name, task, false)
+            return
+        }
         var value = initial
         var annotated = ty
         if let e = initial, let t = ty, case .array(let elems) = e.kind, !elems.isEmpty, case .name("Set") = t.kind,
@@ -222,6 +231,7 @@ extension Lower {
             let name = String(o.dropLast())
             let isShift = name.hasSuffix("<<") || name.hasSuffix(">>")
             let v = hold(isShift ? try lower(value, nil) : try self.value(value, tt))
+            used(storage(p), true)
             let at = try open(p, p.steps.count)
             let old = readSlot(at.slot, tt)
             var new = old.id
@@ -729,7 +739,7 @@ extension Lower {
         let label = nextLabel
         nextLabel = ""
         let depth = f.env.count
-        f.handlers.append(Handler(scopes: scopes.count))
+        f.handlers.append(Handler(scopes: scopes.count, pending: f.pending.count))
         try block(body)
         let h = f.handlers.removeLast()
         var ends = [edge()]

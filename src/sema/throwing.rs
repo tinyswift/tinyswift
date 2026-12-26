@@ -931,6 +931,8 @@ fn trivial(e: &Expr) -> bool {
         | ExprKind::FuncRef(_)
         | ExprKind::TypeExpr(_) => true,
         ExprKind::Str(parts) => parts.iter().all(|p| matches!(p, InterpPart::Lit(_))),
+        // The type in `E.some(try f())`.
+        ExprKind::Name(_) | ExprKind::Member(..) => e.ty == Type::Unknown,
         _ => false,
     }
 }
