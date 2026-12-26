@@ -19,6 +19,43 @@ pub mod rt;
 use crate::ast::{BinOp, Type};
 use std::fmt::{self, Write};
 
+/// A fast hasher for the compiler's own tables, mostly keyed by small
+/// integers (no table is keyed by anything an attacker could choose, so
+/// the standard library's SipHash is wasted time here).
+#[derive(Default)]
+pub struct FastHasher(u64);
+
+impl std::hash::Hasher for FastHasher {
+    fn write(&mut self, bytes: &[u8]) {
+        let (words, rest) = bytes.as_chunks::<8>();
+        for w in words {
+            self.write_u64(u64::from_le_bytes(*w));
+        }
+        for &b in rest {
+            self.write_u64(b as u64);
+        }
+    }
+    fn write_u8(&mut self, n: u8) {
+        self.write_u64(n as u64);
+    }
+    fn write_u32(&mut self, n: u32) {
+        self.write_u64(n as u64);
+    }
+    fn write_u64(&mut self, n: u64) {
+        self.0 = (self.0.rotate_left(5) ^ n).wrapping_mul(0x51_7c_c1_b7_27_22_0a_95);
+    }
+    fn write_usize(&mut self, n: usize) {
+        self.write_u64(n as u64);
+    }
+    fn finish(&self) -> u64 {
+        // The tables index by the low bits; the high ones are mixed best.
+        self.0.rotate_left(26)
+    }
+}
+
+pub type FastMap<K, V> = std::collections::HashMap<K, V, std::hash::BuildHasherDefault<FastHasher>>;
+pub type FastSet<K> = std::collections::HashSet<K, std::hash::BuildHasherDefault<FastHasher>>;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct Value(pub u32);
 
@@ -405,7 +442,7 @@ pub struct Function {
     pub next_value: u32,
     /// Values loaded from a `let` stored property of an object, and that
     /// object: they stay alive while the object does.
-    pub frozen: std::collections::HashMap<Value, Value>,
+    pub frozen: FastMap<Value, Value>,
 }
 
 /// C library functions that only compute (the `abs` family and the
@@ -646,6 +683,10 @@ impl fmt::Display for Module {
 /// where its definition dominates, jump arguments match block parameters,
 /// and called functions exist with matching arity.
 pub fn verify(m: &Module) -> Result<(), String> {
+    let mut funcs: FastMap<&str, &Function> = FastMap::default();
+    for f in &m.funcs {
+        funcs.entry(&f.name).or_insert(f);
+    }
     for f in &m.funcs {
         let mut defined = vec![false; f.next_value as usize];
         let mut def = |v: Value, what: &str| -> Result<(), String> {
@@ -677,12 +718,12 @@ pub fn verify(m: &Module) -> Result<(), String> {
                     }
                 }
                 if let Op::FuncAddr(name) = &inst.op
-                    && m.func(name).is_none()
+                    && !funcs.contains_key(name.as_str())
                 {
                     return Err(format!("@{}: address of unknown function @{name}", f.name));
                 }
                 if let Op::Call(name, args) = &inst.op {
-                    match m.func(name) {
+                    match funcs.get(name.as_str()) {
                         Some(callee) if callee.params.len() == args.len() && callee.ret.len() == inst.results.len() => {
                         }
                         Some(_) => return Err(format!("@{}: call @{name} does not match its signature", f.name)),

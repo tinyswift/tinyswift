@@ -1929,6 +1929,49 @@ fn function_cache() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Changing a string literal, or adding a global variable, moves the ones
+/// after it: the functions that use those must still come from the cache.
+#[cfg(feature = "cranelift")]
+#[test]
+fn moved_data_keeps_code_cached() {
+    let dir = temp_dir("moved_data");
+    let cache = dir.join("cache");
+    std::fs::create_dir_all(&dir).unwrap();
+    let src = dir.join("main.swift");
+    let run = |global: &str, text: &str| {
+        let program = format!(
+            "struct A {{\n    static let first = 1\n{global}\n    static let last = 7\n}}\n\
+             func a(_ n: Int) -> String {{ return n == 0 ? \"{text}\" : a(n - 1) }}\n\
+             func b(_ n: Int) -> String {{ return n == 0 ? \"other\" : b(n - 1) }}\n\
+             func c(_ n: Int) -> Int {{ return n == 0 ? A.last : c(n - 1) }}\n\
+             print(a(1), b(1), c(1), A.first)\n"
+        );
+        std::fs::write(&src, program).unwrap();
+        let out = Command::new(bin())
+            .args(["run", "--backend=cranelift"])
+            .arg(&src)
+            .env("TINYSWIFT_CACHE_DIR", &cache)
+            .env("TINYSWIFT_TIME_PASSES", "1")
+            .output()
+            .unwrap();
+        let err = String::from_utf8(out.stderr).unwrap();
+        let line = err.lines().find(|l| l.starts_with("reused machine code")).unwrap_or_else(|| panic!("{err}"));
+        let words: Vec<&str> = line.split(' ').collect();
+        let (reused, total) = (words[4].parse::<usize>().unwrap(), words[6].parse::<usize>().unwrap());
+        (String::from_utf8(out.stdout).unwrap(), total - reused)
+    };
+    assert_eq!(run("", "short").0, "short other 7 1\n");
+    // Only `main` is compiled again, which copies the (longer) data.
+    let (out, compiled) = run("", "a much longer text than before");
+    assert_eq!(out, "a much longer text than before other 7 1\n");
+    assert!(compiled <= 1, "compiled {compiled} functions");
+    // The new global's initializer is new code.
+    let (out, compiled) = run("    static let middle = 3", "a much longer text than before");
+    assert_eq!(out, "a much longer text than before other 7 1\n");
+    assert!(compiled <= 2, "compiled {compiled} functions");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// `run` and `build` reuse the executable built from the same inputs:
 /// the second run takes it from the build cache, and a changed source
 /// misses it.

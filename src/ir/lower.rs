@@ -80,6 +80,9 @@ const DYING: i128 = 1 << 40;
 
 const NIL_MSG: &str = "Fatal error: Unexpectedly found nil while unwrapping an Optional value";
 
+/// The scalar leaves of a type.
+type Leaves = std::rc::Rc<[Type]>;
+
 /// Program-wide facts the lowering of every function needs.
 struct Ctx<'a> {
     checked: &'a Checked,
@@ -115,6 +118,8 @@ struct Ctx<'a> {
     uses_strings: std::cell::Cell<bool>,
     /// C shims by name, for C functions with struct parameters or results.
     c_shims: std::cell::RefCell<std::collections::BTreeMap<String, String>>,
+    /// The leaves of each type looked up so far (see `leaves`).
+    leaves: std::cell::RefCell<FastMap<Type, Option<Leaves>>>,
     /// Closures passed to C as function pointers (each called through a
     /// function without the environment parameter).
     c_callbacks: std::cell::RefCell<Vec<&'a crate::ast::Closure>>,
@@ -253,8 +258,18 @@ impl<'a> Ctx<'a> {
 
     /// The scalar leaves of `t`, or `None` when tinyIR cannot hold it yet.
     fn leaves(&self, t: Type) -> Option<Vec<Type>> {
+        self.shared_leaves(t).map(|l| l.to_vec())
+    }
+
+    /// `leaves`, computed once per type.
+    fn shared_leaves(&self, t: Type) -> Option<Leaves> {
+        if let Some(known) = self.leaves.borrow().get(&t) {
+            return known.clone();
+        }
         let mut out = Vec::new();
-        self.collect_leaves(t, &mut out, 0).then_some(out)
+        let l = self.collect_leaves(t, &mut out, 0).then(|| out.into());
+        self.leaves.borrow_mut().insert(t, l.clone());
+        l
     }
 
     fn collect_leaves(&self, t: Type, out: &mut Vec<Type>, depth: usize) -> bool {
@@ -366,7 +381,7 @@ impl<'a> Ctx<'a> {
     }
 
     fn count(&self, t: Type) -> usize {
-        self.leaves(t).map_or(0, |l| l.len())
+        self.shared_leaves(t).map_or(0, |l| l.len())
     }
 
     /// Where field `idx` of struct `id` starts among its leaves.
@@ -453,6 +468,7 @@ pub fn lower(checked: &Checked, module: &str) -> Result<Module> {
         dicts: Default::default(),
         eboxes: Default::default(),
         witness_calls: Default::default(),
+        leaves: Default::default(),
         c_callbacks: Default::default(),
     };
     let mut m = Module { exports: checked.wasm_exports.clone(), parallel: checked.parallel, ..Module::default() };
@@ -1210,27 +1226,6 @@ fn destroy_name(kind: u32) -> String {
 }
 
 /// The name of leaf `i` of variable `name` (just the name for scalars).
-/// A fast hasher for small integer keys (the SSA construction's tables).
-#[derive(Default)]
-struct FastHasher(u64);
-
-impl std::hash::Hasher for FastHasher {
-    fn write(&mut self, bytes: &[u8]) {
-        for &b in bytes {
-            self.write_u64(b as u64);
-        }
-    }
-    fn write_u32(&mut self, n: u32) {
-        self.write_u64(n as u64);
-    }
-    fn write_u64(&mut self, n: u64) {
-        self.0 = (self.0.rotate_left(5) ^ n).wrapping_mul(0x51_7c_c1_b7_27_22_0a_95);
-    }
-    fn finish(&self) -> u64 {
-        self.0
-    }
-}
-
 fn leaf_name(name: &str, t: Type, i: usize) -> String {
     if scalar(t) { name.to_string() } else { format!("{name}#{i}") }
 }
@@ -1420,13 +1415,15 @@ struct FnBuilder<'a> {
     preds: Vec<Vec<BlockId>>,
     sealed: Vec<bool>,
     /// Each leaf's current value per block, by leaf id (see `leaf_id`).
-    defs: HashMap<(u32, BlockId), Value, std::hash::BuildHasherDefault<FastHasher>>,
+    defs: FastMap<(u32, BlockId), Value>,
     incomplete: HashMap<BlockId, Vec<(u32, Value)>>,
     /// The type of each local variable, and of each of their leaves.
-    var_types: HashMap<String, Type>,
+    var_types: FastMap<String, Type>,
     /// Leaf variable names (`x`, `p#1`) by id, and their types.
-    leaf_ids: HashMap<String, u32>,
+    leaf_ids: FastMap<String, u32>,
     leaf_tys: Vec<Type>,
+    /// The leaf ids of each local variable, as last declared.
+    var_leaves: FastMap<String, std::rc::Rc<[u32]>>,
     loops: Vec<LoopCtx>,
     /// A label waiting for the loop statement it names.
     pending_label: Option<String>,
@@ -1462,8 +1459,14 @@ impl<'a> FnBuilder<'a> {
         if params.contains(&Type::String) {
             cx.uses_strings.set(true);
         }
-        let mut f =
-            Function { name, params: params.clone(), ret, blocks: Vec::new(), next_value: 0, frozen: HashMap::new() };
+        let mut f = Function {
+            name,
+            params: params.clone(),
+            ret,
+            blocks: Vec::new(),
+            next_value: 0,
+            frozen: FastMap::default(),
+        };
         f.blocks.push(super::Block { params: Vec::new(), insts: Vec::new(), term: Terminator::Unreachable });
         for t in &params {
             let v = Value(f.next_value);
@@ -1477,11 +1480,12 @@ impl<'a> FnBuilder<'a> {
             done: false,
             preds: vec![Vec::new()],
             sealed: vec![true],
-            defs: HashMap::default(),
+            defs: FastMap::default(),
             incomplete: HashMap::new(),
-            var_types: HashMap::new(),
-            leaf_ids: HashMap::new(),
+            var_types: FastMap::default(),
+            leaf_ids: FastMap::default(),
             leaf_tys: Vec::new(),
+            var_leaves: FastMap::default(),
             loops: Vec::new(),
             pending_label: None,
             hidden: 0,
@@ -1668,14 +1672,18 @@ impl<'a> FnBuilder<'a> {
 
     fn declare_ty(&mut self, var: &str, t: Type) {
         self.var_types.insert(var.to_string(), t);
-        for (i, lt) in self.cx.leaves(t).unwrap_or_default().into_iter().enumerate() {
+        let leaves = self.cx.shared_leaves(t).unwrap_or_default();
+        let ids = leaves.iter().enumerate().map(|(i, lt)| {
             let id = self.leaf_id(&leaf_name(var, t, i));
-            self.leaf_tys[id as usize] = lt;
-        }
+            self.leaf_tys[id as usize] = *lt;
+            id
+        });
+        let ids = ids.collect();
+        self.var_leaves.insert(var.to_string(), ids);
     }
 
     fn declare(&mut self, var: &str, t: Type, span: Span) -> Result<()> {
-        if self.cx.leaves(t).is_none() {
+        if self.cx.shared_leaves(t).is_none() {
             return Err(unsupported(span, &format!("variables of type '{t}'")));
         }
         self.declare_ty(var, t);
@@ -1695,7 +1703,7 @@ impl<'a> FnBuilder<'a> {
 
     fn read_var(&mut self, var: &str) -> Vec<Value> {
         let t = self.var_type(var).expect("declared variable");
-        let leaves = self.cx.leaves(t).unwrap();
+        let leaves = self.cx.shared_leaves(t).unwrap();
         if self.is_boxed(var) {
             let bx = self.read_var(&closure::box_var(var))[0];
             return leaves
@@ -1712,12 +1720,8 @@ impl<'a> FnBuilder<'a> {
                 .map(|(i, lt)| self.emit(*lt, Op::LoadGlobal(leaf_name(var, t, i))))
                 .collect();
         }
-        (0..leaves.len())
-            .map(|i| {
-                let id = self.leaf_id(&leaf_name(var, t, i));
-                self.read_leaf(id, self.cur)
-            })
-            .collect()
+        let ids = self.var_leaves[var].clone();
+        ids.iter().map(|id| self.read_leaf(*id, self.cur)).collect()
     }
 
     fn write_var(&mut self, var: &str, vals: Vec<Value>) {
@@ -1731,13 +1735,15 @@ impl<'a> FnBuilder<'a> {
         }
         let global = self.is_global(var);
         self.init_static(var);
-        for (i, v) in vals.into_iter().enumerate() {
-            if global {
+        if global {
+            for (i, v) in vals.into_iter().enumerate() {
                 self.emit_void(Op::StoreGlobal(leaf_name(var, t, i), v));
-            } else {
-                let id = self.leaf_id(&leaf_name(var, t, i));
-                self.defs.insert((id, self.cur), v);
             }
+            return;
+        }
+        let ids = self.var_leaves[var].clone();
+        for (id, v) in ids.iter().zip(vals) {
+            self.defs.insert((*id, self.cur), v);
         }
     }
 
@@ -1785,7 +1791,7 @@ impl<'a> FnBuilder<'a> {
     /// Passes the value of `var` along every edge into `b`.
     fn add_param_operands(&mut self, var: u32, b: BlockId, _param: Value) {
         let preds = self.preds[b.0 as usize].clone();
-        let mut seen = HashSet::new();
+        let mut seen = FastSet::default();
         for p in preds {
             if !seen.insert(p) {
                 continue; // a branch with both edges into `b`

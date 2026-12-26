@@ -250,7 +250,7 @@ struct Gen<'m> {
     /// The program's functions, by name.
     user: HashMap<&'m str, FuncId>,
     /// Data objects: linear memory's base address, its size in pages, the
-    /// output buffer and its fill, the module's globals.
+    /// output buffer and its fill.
     base: DataId,
     pages: DataId,
     buf: DataId,
@@ -260,11 +260,16 @@ struct Gen<'m> {
     thread_base: Option<DataId>,
     /// `argc` and `argv`, as `main` received them.
     args: DataId,
-    globals: DataId,
-    global_index: HashMap<&'m str, (u32, Type)>,
+    /// Each global variable is a data object of its own: its offset in a
+    /// common one would be part of the code that uses it, which would then
+    /// not be reused from the code cache once another global is added.
+    globals: HashMap<&'m str, (DataId, Type)>,
     /// Read-only byte strings (messages and printed text).
     texts: HashMap<String, DataId>,
-    strings: HashMap<String, u32>,
+    /// For each string literal, a word that holds its object's address in
+    /// linear memory. Code loads it from there because the addresses move
+    /// when any literal in the program changes (see `globals`).
+    strings: HashMap<String, DataId>,
     blob: Vec<u8>,
     /// Functions built but not yet compiled to machine code.
     pending: Vec<(FuncId, cl::Function, String)>,
@@ -368,14 +373,27 @@ impl<'m> Gen<'m> {
         let buf = zeroed("ts_out_buf", OUT_BUF_SIZE as usize)?;
         let outpos = zeroed("ts_out_pos", 8)?;
         let args = zeroed("ts_args", 16)?;
-        let globals = zeroed("ts_globals", 8 * m.globals.len())?;
+        let mut globals = HashMap::new();
+        for (i, (g, t)) in m.globals.iter().enumerate() {
+            globals.insert(g.as_str(), (zeroed(&format!("ts_global{i}"), 8)?, *t));
+        }
         let thread_base = if m.parallel {
             Some(module.declare_data("ts_thread_base", Linkage::Import, true, true).map_err(err)?)
         } else {
             None
         };
-        let global_index = m.globals.iter().enumerate().map(|(i, (g, t))| (g.as_str(), (8 * i as u32, *t))).collect();
-        let (blob, strings) = ir::rt::string_objects(m);
+        let (blob, addresses) = ir::rt::string_objects(m);
+        let mut addresses: Vec<(String, u32)> = addresses.into_iter().collect();
+        addresses.sort_by_key(|(_, at)| *at);
+        let mut strings = HashMap::new();
+        for (i, (s, at)) in addresses.into_iter().enumerate() {
+            let id = module.declare_data(&format!("ts_str{i}"), Linkage::Local, false, false).map_err(err)?;
+            let mut d = DataDescription::new();
+            d.define((at as u64).to_le_bytes().into());
+            d.set_align(8);
+            module.define_data(id, &d).map_err(err)?;
+            strings.insert(s, id);
+        }
         Ok(Gen {
             module,
             ctx: cranelift_codegen::Context::new(),
@@ -389,7 +407,6 @@ impl<'m> Gen<'m> {
             thread_base,
             args,
             globals,
-            global_index,
             texts: HashMap::new(),
             strings,
             blob,
@@ -843,8 +860,7 @@ impl<'m> Gen<'m> {
             user: &self.user,
             hooks,
             texts: &texts,
-            globals: self.globals,
-            global_index: &self.global_index,
+            globals: &self.globals,
             pages: self.pages,
             thread_base: self.thread_base,
             base_data: self.base,
@@ -986,12 +1002,11 @@ struct FnGen<'a, 'b, 'm> {
     user: &'a HashMap<&'m str, FuncId>,
     hooks: (Option<FuncId>, Option<FuncId>),
     texts: &'a HashMap<String, DataId>,
-    globals: DataId,
-    global_index: &'a HashMap<&'m str, (u32, Type)>,
+    globals: &'a HashMap<&'m str, (DataId, Type)>,
     pages: DataId,
     thread_base: Option<DataId>,
     base_data: DataId,
-    strings: &'a HashMap<String, u32>,
+    strings: &'a HashMap<String, DataId>,
     sigs: HashMap<(Vec<cl::Type>, Vec<cl::Type>), cl::SigRef>,
 }
 
@@ -1101,9 +1116,8 @@ impl FnGen<'_, '_, '_> {
     }
 
     fn global_addr(&mut self, g: &str) -> (cl::Value, Type) {
-        let (off, t) = self.global_index[g];
-        let p = self.h.data_addr(self.globals);
-        (self.h.fb.ins().iadd_imm_s(p, off as i64), t)
+        let (id, t) = self.globals[g];
+        (self.h.data_addr(id), t)
     }
 
     fn terminator(&mut self, b: usize) -> Result<(), String> {
@@ -1697,7 +1711,11 @@ impl FnGen<'_, '_, '_> {
                 let id = self.thread_base.expect("a multi-threaded module");
                 Some(self.h.load_thread_data(id))
             }
-            Op::StrConst(t) => Some(self.h.fb.ins().iconst(I64, self.strings[t] as i64)),
+            Op::StrConst(t) => {
+                let at = self.h.data_addr(self.strings[t]);
+                let flags = MemFlagsData::trusted().with_readonly(true);
+                Some(self.h.fb.ins().load(I64, flags, at, 0))
+            }
             Op::MemorySize => Some(self.h.load_data(self.pages, I64)),
             Op::MemoryGrow(n) => {
                 let n = self.v(*n);

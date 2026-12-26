@@ -8,8 +8,8 @@
 
 use super::interp::{self, Val};
 use super::*;
+use super::{FastMap as HashMap, FastSet as HashSet};
 use crate::ast::Type;
-use std::collections::{HashMap, HashSet};
 
 /// Optimizes every function until nothing changes, inlining small
 /// functions along the way.
@@ -55,7 +55,7 @@ pub fn remove_unused_functions(m: &mut Module) {
         return;
     }
     let index: HashMap<&str, &Function> = m.funcs.iter().map(|f| (f.name.as_str(), f)).collect();
-    let mut live: HashSet<String> = HashSet::new();
+    let mut live: HashSet<String> = HashSet::default();
     let mut work = vec!["main".to_string()];
     // Exported functions are called from outside.
     work.extend(m.exports.iter().map(|e| e.func.clone()));
@@ -146,7 +146,7 @@ struct Known {
     unique: HashSet<Value>,
     /// Branches to one block with different arguments (selects), by
     /// condition and arguments: the parameters they bound.
-    selects: HashMap<String, Vec<Value>>,
+    selects: HashMap<(Value, Vec<Value>, Vec<Value>), Vec<Value>>,
 }
 
 /// Redundant loads, pure instructions and checks, removed along chains of
@@ -161,7 +161,7 @@ fn forward_values(f: &mut Function) -> bool {
     let mut preds = vec![0usize; n];
     let mut only_pred = vec![usize::MAX; n];
     for (b, blk) in f.blocks.iter().enumerate() {
-        let mut seen = HashSet::new();
+        let mut seen = HashSet::default();
         for t in blk.term.targets() {
             let t = t.block.0 as usize;
             if seen.insert(t) {
@@ -171,7 +171,7 @@ fn forward_values(f: &mut Function) -> bool {
         }
     }
     let tys = types(f);
-    let mut zero: HashSet<Value> = HashSet::new();
+    let mut zero: HashSet<Value> = HashSet::default();
     for blk in &f.blocks {
         for inst in &blk.insts {
             if let (Op::Const(Const::Int(0)), Some((r, _))) = (&inst.op, inst.results.first()) {
@@ -180,7 +180,7 @@ fn forward_values(f: &mut Function) -> bool {
         }
     }
     let mut at_end: Vec<Option<Known>> = vec![None; n];
-    let mut map: HashMap<Value, Value> = HashMap::new();
+    let mut map: HashMap<Value, Value> = HashMap::default();
     let resolve = |map: &HashMap<Value, Value>, mut v: Value| {
         while let Some(x) = map.get(&v) {
             v = *x;
@@ -202,7 +202,7 @@ fn forward_values(f: &mut Function) -> bool {
             && t1.block.0 as usize == b
             && t2.block.0 as usize == b
         {
-            let key = format!("{:?}|{:?}|{:?}", c, t1.args, t2.args);
+            let key = (*c, t1.args.clone(), t2.args.clone());
             let params: Vec<Value> = f.blocks[b].params.iter().map(|(v, _)| *v).collect();
             match k.selects.get(&key) {
                 Some(earlier) => {
@@ -362,7 +362,7 @@ fn to_const(v: Val) -> Option<Const> {
 /// into jumps.
 fn fold(f: &mut Function) -> bool {
     let types = types(f);
-    let mut consts: HashMap<Value, Const> = HashMap::new();
+    let mut consts: HashMap<Value, Const> = HashMap::default();
     let mut changed = false;
     for b in &mut f.blocks {
         for inst in &mut b.insts {
@@ -514,7 +514,7 @@ fn remove_trivial_params(f: &mut Function) -> bool {
                 }
             }
         }
-        let mut map = HashMap::new();
+        let mut map = HashMap::default();
         // Parameters to remove, per block (removed together below: one at a
         // time is quadratic in big functions).
         let mut gone: Vec<Vec<bool>> = f.blocks.iter().map(|b| vec![false; b.params.len()]).collect();
@@ -550,7 +550,7 @@ fn remove_trivial_params(f: &mut Function) -> bool {
 fn remove_dead(f: &mut Function) -> bool {
     let mut changed = false;
     loop {
-        let mut used = HashSet::new();
+        let mut used = HashSet::default();
         for b in &mut f.blocks {
             for inst in &b.insts {
                 inst.op.for_each_operand(|v| {
@@ -568,7 +568,7 @@ fn remove_dead(f: &mut Function) -> bool {
             removed |= b.insts.len() != before;
         }
         // A parameter is dead if only jumps pass it along to itself.
-        let mut live: HashSet<Value> = HashSet::new();
+        let mut live: HashSet<Value> = HashSet::default();
         for blk in &f.blocks {
             for inst in &blk.insts {
                 inst.op.for_each_operand(|v| {
@@ -640,13 +640,10 @@ fn may_release(inst: &Inst) -> bool {
 fn consumes(inst: &Inst, v: Value) -> bool {
     match &inst.op {
         Op::Store(_, x, _) => *x == v,
+        Op::Call(_, args) if !args.contains(&v) => false,
         Op::Call(name, args) if name.starts_with("rt:") => args.first() == Some(&v),
-        Op::Call(name, args) => {
-            args.contains(&v)
-                && (name.starts_with("$arr")
-                    || name.starts_with("$dict")
-                    || name.starts_with("$destroy")
-                    || name == "$release")
+        Op::Call(name, _) => {
+            name.starts_with("$arr") || name.starts_with("$dict") || name.starts_with("$destroy") || name == "$release"
         }
         Op::CallIndirect(_, args) => args.contains(&v),
         _ => false,
@@ -726,12 +723,13 @@ fn arc_pairs_across(f: &mut Function) -> bool {
                 i += 1;
                 continue;
             };
-            let pin = pinned(&params, &frozen, insts, i, v);
+            // Only looked up if something on the way may release objects.
+            let pin = std::cell::LazyCell::new(|| pinned(&params, &frozen, insts, i, v));
             let barrier = |inst: &Inst| {
                 arc_op(inst).is_some_and(|(_, w)| w == v)
                     || touches_count(inst)
                     || consumes(inst, v)
-                    || (may_release(inst) && !pin)
+                    || (may_release(inst) && !*pin)
             };
             let found = (|| {
                 if insts[i + 1..].iter().any(barrier) || passes_on(&f.blocks[x].term, v) {
@@ -996,7 +994,7 @@ fn merge_blocks(f: &mut Function) -> bool {
             preds[t.block.0 as usize] += 1;
         }
     }
-    let mut map = HashMap::new();
+    let mut map = HashMap::default();
     let mut changed = false;
     for x in 0..f.blocks.len() {
         // Keep absorbing successors into `x` while it ends in a jump to a
@@ -1064,7 +1062,7 @@ fn inline(m: &mut Module) {
         }
         // Blocks copied from callees are not searched again this round, so
         // that (mutually) recursive functions do not unfold indefinitely.
-        let mut copied = HashSet::new();
+        let mut copied = HashSet::default();
         let mut b = 0;
         while b < f.blocks.len() {
             let size: usize = f.blocks.iter().map(|b| b.insts.len()).sum();
