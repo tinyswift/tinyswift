@@ -14,6 +14,7 @@ func __irShow<T>(_ out: String, _ x: T) -> String { fatalError() }
 func __irEqual<T>(_ a: T, _ b: T) -> Bool { fatalError() }
 func __irHash<T>(_ x: T) -> Int { fatalError() }
 func __irAccesses(_ new: Int) -> Int { fatalError() }
+func __irSetShared<T>(_ a: [T], _ i: Int, _ x: T) { fatalError() }
 func __irNow(_ wall: Bool) -> Int { fatalError() }
 func __irByte(_ s: String, _ i: Int) -> UInt8 { fatalError() }
 func __irAppendByte(_ s: inout String, _ b: UInt8) { fatalError() }
@@ -176,6 +177,16 @@ func __strToCharacter(_ s: String) -> Character {
         fatalError("Can't form a Character from a String containing more than one extended grapheme cluster")
     }
     return __irCast(s)
+}
+
+// The library's `UnsafeMutableRawPointer(bitPattern:)` checks for 0.
+func __tsRawFromBits(_ x: Int) -> UnsafeMutableRawPointer {
+    return __irCast(x)
+}
+
+// Changes an element of an array that a `MutableSpan` shares.
+func __tsSetShared<T>(_ a: [T], _ i: Int, _ x: T) {
+    __irSetShared(a, i, x)
 }
 
 // ---- tasks ---------------------------------------------------------------

@@ -2153,6 +2153,9 @@ struct Checker {
         if same(have, want) || upcastable(have, want) || erasable(have, want) {
             return true
         }
+        if case .pointer(.void, true) = have, case .pointer(.void, false) = want {
+            return true
+        }
         guard let inner = optionalInner(want) else {
             return false
         }
@@ -2538,6 +2541,10 @@ struct Checker {
                 seen.append(p)
             }
             var ms = methods[name]!
+            let codable = closure.contains("Encodable") || closure.contains("Decodable")
+            if keepBodies && codable && !isLibraryType(name) {
+                ms += try codingMembers(item, closure.contains("Encodable"), closure.contains("Decodable"))
+            }
             for p in closure {
                 for m in protoMembers[p] ?? [] {
                     var own = false
@@ -7168,6 +7175,7 @@ struct Checker {
         }
         // Pointer arithmetic and identity.
         if case .pointer = lt {
+            operands = (lt, rt)
             if (op == "+" || op == "-") && same(rt, .int) {
                 return lt
             }

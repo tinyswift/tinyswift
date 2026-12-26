@@ -1015,10 +1015,11 @@ Status: ✅ done · 🚧 in progress · ⏳ planned
   checked program to tinyIR text, which the Rust side optimizes and turns
   into code. Built by the Rust compiler, it compiles its own sources; built
   from that, it compiles them to the same bytes again, in 0.7 s
-  (`ported_compiler_compiles_itself` in `tests/selfhost.rs`). It also
-  compiles 171 of the 184 test programs so that they print what they
-  should. Left: C pointers, `MutableSpan`, `async let`, JSON coding, `#if`
-  and the run-time checks for overlapping accesses.
+  (`ported_compiler_compiles_itself` in `tests/selfhost.rs`). Every test
+  program it compiles prints what it should, including those with C
+  pointers, JSON coding, `#if` and checks for overlapping accesses. Left:
+  C functions with structs or callbacks, volatile registers, Wasm exports,
+  tasks that wait for each other, and the driver.
 
 ## How we keep it honest
 

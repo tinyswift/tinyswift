@@ -789,8 +789,15 @@ fn ported_parser_agrees_on_files() {
 }
 
 /// The ported checker's sources.
-const CHECKER: [&str; 6] =
-    ["lexer.swift", "conditional.swift", "parser.swift", "checker.swift", "library.swift", "checkdump/main.swift"];
+const CHECKER: [&str; 7] = [
+    "lexer.swift",
+    "conditional.swift",
+    "parser.swift",
+    "checker.swift",
+    "library.swift",
+    "json.swift",
+    "checkdump/main.swift",
+];
 
 /// The ported checker's verdict ("ok", or the first error's line, column
 /// and message) is the compiler's on every file of the corpus it covers, and on the small
@@ -887,24 +894,22 @@ fn self_check(exe: &Path, library: &Path, dir: &Path) {
 }
 
 /// The ported front end with the lowering to tinyIR.
-const COMPILER: [&str; 12] = [
+const COMPILER: [&str; 14] = [
     "lexer.swift",
     "conditional.swift",
     "parser.swift",
     "checker.swift",
     "library.swift",
+    "json.swift",
     "lower.swift",
     "lowerexpr.swift",
     "lowercall.swift",
     "lowerstmt.swift",
     "lowertypes.swift",
     "access.swift",
+    "lowerpointers.swift",
     "irdump/main.swift",
 ];
-
-/// What the ported compiler does not lower yet, by test program.
-const NOT_LOWERED: [&str; 6] =
-    ["json", "mutable_spans", "pointer_fields", "pointer_structs", "pointers", "strict_memory_safety"];
 
 /// The tinyIR that the compiler `exe` makes of `files`.
 fn lower(exe: &Path, library: &Path, files: &[PathBuf]) -> String {
@@ -923,10 +928,7 @@ fn runs_programs(exe: &Path, library: &Path, dir: &Path) {
         let name = file.file_stem().unwrap().to_str().unwrap();
         let ir = lower(exe, library, std::slice::from_ref(file));
         let lowered = !ir.starts_with("skip:") && !ir.starts_with("error:");
-        assert_eq!(lowered, !NOT_LOWERED.contains(&name), "{name}: {}", ir.lines().next().unwrap_or_default());
-        if !lowered {
-            return;
-        }
+        assert!(lowered, "{name}: {}", ir.lines().next().unwrap_or_default());
         // The programs may write files.
         let work = dir.join(name);
         std::fs::create_dir_all(&work).unwrap();

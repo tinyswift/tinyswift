@@ -102,6 +102,8 @@ func typeText(_ t: TypeRef) -> String {
         return "\(n)<\(parts.joined(separator: ", "))>"
     case .array(let e):
         return "[\(typeText(e))]"
+    case .dict(let k, let v):
+        return "[\(typeText(k)): \(typeText(v))]"
     case .optional(let e):
         return typeText(e) + "?"
     default:

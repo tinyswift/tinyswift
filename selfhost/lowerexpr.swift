@@ -231,8 +231,11 @@ extension Lower {
             }
             var d = int(0)
             for i in 0..<keys.count {
-                let key = hold(try value(keys[i], k))
+                let mark = f.pending.count
+                _ = wait(Val(id: d, ty: t, owned: true))
+                let key = wait(hold(try value(keys[i], k)))
                 let x = hold(try value(values[i], v))
+                forget(mark)
                 d = try libraryRaw("__dictAdd", [k, v], [d, key.id, x.id])[0]
                 drop(x)
                 drop(key)
@@ -268,9 +271,11 @@ extension Lower {
                 throw missing("this tuple")
             }
             var slots: [Int] = []
+            let mark = f.pending.count
             for k in 0..<elems.count {
-                slots.append(own(try value(elems[k], ts[k])).id)
+                slots.append(wait(own(try value(elems[k], ts[k]))).id)
             }
+            forget(mark)
             return Val(id: object(helper("destroy", t), slots), ty: t, owned: true)
         case .implicitMember(let name):
             if let inner = optionalInner(t), name == "none" {
@@ -328,7 +333,10 @@ extension Lower {
                     out = append(out, text(s))
                 }
             case .interp(let x):
+                let mark = f.pending.count
+                _ = wait(Val(id: out, ty: .string, owned: true))
                 let v = try lower(x, nil)
+                forget(mark)
                 out = try show(out, v, false)
                 drop(v)
             }
@@ -412,20 +420,20 @@ extension Lower {
         }
         for sig in c.funcs where sig.name == n {
             if case .function(let ps, let r, _) = t, sameTypes(ps, sig.params), same(r, sig.ret) {
-                return Val(id: object(helper("destroy", t), [address(thunk(sig))]), ty: t, owned: true)
+                return Val(id: object(helper("destroy", t), [address(try thunk(sig))]), ty: t, owned: true)
             }
         }
         throw missing("the value '\(n)'")
     }
 
     // A function that a closure object calls for the function `sig`.
-    func thunk(_ sig: Sig) -> String {
+    func thunk(_ sig: Sig) throws -> String {
         let name = "$thunk:" + sig.symbol
         if asked[name] == nil {
             asked[name] = true
             var target = "call "
             if let e = c.bodies[sig.symbol]!.decl.externC {
-                target += "@c:" + e
+                target += try cFunction(e, sig)
             } else {
                 target += irName(need(sig.symbol))
             }
@@ -583,8 +591,17 @@ extension Lower {
         if let o = typeNamed(base) {
             return try staticMember(o, field, t)
         }
+        if field == "mutableSpan" {
+            var place = base
+            if case .named = try typeOf(base, nil) {
+                place = .member(base, "__items")
+            }
+            return try lower(.call(.name("__tsMutableSpan"), [unlabeled(.inOut(place))]), nil)
+        }
         let v = try lower(base, nil)
         switch v.ty {
+        case .pointer(let to, _):
+            return loadC(to, v.id, 0)
         case .string:
             switch field {
             case "count":
@@ -640,8 +657,6 @@ extension Lower {
                 return Val(id: binary("Bool", "eq", n, int(0)), ty: t)
             case "span":
                 return try library("__tsSpan", [v])
-            case "mutableSpan":
-                throw missing("mutable spans")
             default:
                 let n = callRaw("$count", [v.id], ["Int"])[0]
                 let depth = f.env.count
@@ -804,7 +819,10 @@ extension Lower {
         if !isSimple(r) {
             a = hold(a)
         }
+        let mark = f.pending.count
+        a = wait(a)
         let b = try value(r, rt)
+        forget(mark)
         return try operate(o, a, b, t)
     }
 
@@ -823,6 +841,9 @@ extension Lower {
         }
         if !(plain && (o == "==" || o == "!=")) && c.userOperator(o, a.ty, b.ty) != nil {
             return try userOperator(o, a, b)
+        }
+        if case .pointer = a.ty, o == "+" || o == "-" {
+            return Val(id: moved(a.ty, a.id, b.id, o == "+" ? "wadd" : "wsub"), ty: a.ty)
         }
         switch o {
         case "===":
@@ -972,7 +993,7 @@ extension Lower {
             }
         }
         let depth = f.env.count
-        f.handlers.append(Handler(scopes: scopes.count))
+        f.handlers.append(Handler(scopes: scopes.count, pending: f.pending.count))
         var v = try lower(e, want)
         let h = f.handlers.removeLast()
         if kind != "optional" {
@@ -1097,9 +1118,11 @@ extension Lower {
             return Val(id: int(0), ty: t)
         }
         var ids: [Int] = []
+        let mark = f.pending.count
         for e in elems {
-            ids.append(own(try value(e, elem)).id)
+            ids.append(wait(own(try value(e, elem))).id)
         }
+        forget(mark)
         let n = int(ids.count)
         let p = callRaw("rt:_tsAlloc", [int(32 + 8 * ids.count)], ["Int"])[0]
         store(p, 0, int(1))
@@ -1136,6 +1159,9 @@ extension Lower {
         switch bt {
         case .dict:
             return try dictGet(base, index)
+        case .pointer:
+            let p = try pointee(base, index)
+            return try readSlot(open(p, 0).slot, t)
         case .string:
             return try lower(.call(.name("__tsStrCharAt"), [unlabeled(base), unlabeled(index)]), nil)
         case .array(let elem):

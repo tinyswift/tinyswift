@@ -739,7 +739,7 @@ extension Lower {
         let label = nextLabel
         nextLabel = ""
         let depth = f.env.count
-        f.handlers.append(Handler(scopes: scopes.count))
+        f.handlers.append(Handler(scopes: scopes.count, pending: f.pending.count))
         try block(body)
         let h = f.handlers.removeLast()
         var ends = [edge()]

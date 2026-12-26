@@ -105,6 +105,8 @@ struct Loop {
 // Where errors go: the catch clauses of a `do`, or a `try?`.
 struct Handler {
     let scopes: Int
+    // How many values of `Frame.pending` were there before it.
+    let pending: Int
     var edges: [Edge] = []
 }
 
@@ -122,6 +124,9 @@ struct Frame {
     var env: [Int] = []
     var loops: [Loop] = []
     var handlers: [Handler] = []
+    // The owned values already worked out for the expressions around this
+    // one, which are released if it throws.
+    var pending: [Val] = []
     // The jumps out of the optional chains around the expression.
     var chains: [[Edge]] = []
     // The scopes outside the function.
@@ -1196,10 +1201,28 @@ final class Lower {
         }
     }
 
+    // Keeps the value `v` in mind while others are worked out. Returns it.
+    func wait(_ v: Val) -> Val {
+        f.pending.append(v)
+        return v
+    }
+
+    // Forgets the values kept in mind since there were `n`.
+    func forget(_ n: Int) {
+        while f.pending.count > n {
+            f.pending.removeLast()
+        }
+    }
+
     // Goes to the code that handles the error in `$error`.
     func propagate() throws {
         if f.dead {
             return
+        }
+        var k = f.pending.count
+        while k > f.handlers.last?.pending ?? 0 {
+            k -= 1
+            drop(f.pending[k])
         }
         if let h = f.handlers.last {
             try unwind(h.scopes)

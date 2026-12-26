@@ -8,6 +8,21 @@ struct Place {
     var ty: Ty
     // What must stay alive while it is used.
     var holds: [Val] = []
+
+    // The type of what is in C memory.
+    var holder: Ty {
+        if let first = steps.first {
+            switch first {
+            case .force(let t):
+                return .optional(t)
+            case .computed(_, _, _, let n):
+                return .named(n)
+            default:
+                break
+            }
+        }
+        return ty
+    }
 }
 
 enum Root {
@@ -15,6 +30,8 @@ enum Root {
     case global(String)
     // A reference to an object, or a pointer.
     case value(Val)
+    // C memory, and an offset.
+    case memory(Int, Int)
 }
 
 enum Step {
@@ -41,6 +58,8 @@ enum Slot {
     case local(Int)
     case global(String)
     case memory(Int, Int)
+    // C memory (see lowerpointers.swift).
+    case foreign(Int, Int, Ty)
     // In `Lower.temps`, to be stored back.
     case temp(Int)
 }
@@ -69,6 +88,9 @@ extension Lower {
             return Val(id: op(irType(t), "load \(irName(n))"), ty: t, risk: 2)
         case .memory(let p, let offset):
             return Val(id: load(t, p, offset), ty: t, risk: 2)
+        case .foreign(let p, let offset, _):
+            // A struct is a copy, which whoever changes the slot lets go of.
+            return loadC(t, p, offset)
         case .temp(let k):
             return Val(id: temps[k], ty: t, risk: 1)
         }
@@ -83,6 +105,11 @@ extension Lower {
             emit("store \(irName(n)), %\(v)")
         case .memory(let p, let offset):
             store(p, offset, v)
+        case .foreign(let p, let offset, let t):
+            storeC(t, p, offset, v)
+            if isCounted(t) {
+                release(v)
+            }
         case .temp(let k):
             temps[k] = v
         }
@@ -121,6 +148,9 @@ extension Lower {
         case .field(let base, let k):
             let t = try typeOf(e, nil)
             var p = try place(base)
+            if case .memory(let at, let offset) = p.root, p.steps.isEmpty {
+                return Place(root: .memory(at, offset + cLayout(p.ty).offsets[k]), ty: t)
+            }
             p.steps.append(.field(16 + 8 * k, p.ty))
             p.ty = t
             return p
@@ -157,9 +187,14 @@ extension Lower {
     func memberPlace(_ base: Expr, _ field: String) throws -> Place {
         let bt = try typeOf(base, nil)
         switch bt {
+        case .pointer:
+            return try pointee(base, nil)
         case .tuple(let labels, let ts):
             let k = labels.firstIndex(of: field)!
             var p = try place(base)
+            if case .memory(let at, let offset) = p.root, p.steps.isEmpty {
+                return Place(root: .memory(at, offset + cLayout(bt).offsets[k]), ty: ts[k])
+            }
             p.steps.append(.field(16 + 8 * k, bt))
             p.ty = ts[k]
             return p
@@ -183,6 +218,10 @@ extension Lower {
             }
             guard let f = fieldNamed(info(n), field), let t = f.ty else {
                 throw missing("this place")
+            }
+            if case .memory(let at, let offset) = p.root, p.steps.isEmpty {
+                let k = (self.offset(n, field) - 16) / 8
+                return Place(root: .memory(at, offset + cLayout(bt).offsets[k]), ty: t)
             }
             if !ownership(n, field).isEmpty {
                 p.steps.append(.reference(n, field))
@@ -228,6 +267,9 @@ extension Lower {
             p.ty = t
             return p
         }
+        if case .pointer = bt {
+            return try pointee(base, index)
+        }
         var p = try place(base)
         switch bt {
         case .array:
@@ -254,6 +296,9 @@ extension Lower {
             o = Opened(slot: .local(uid))
         case .global(let n):
             o = Opened(slot: .global(n))
+        case .memory(let at, let offset):
+            // Its other steps are part of the offset, but for a setter or `!`.
+            o = Opened(slot: .foreign(at, offset, p.holder))
         case .value(let v):
             object = v.id
             temps.append(v.id)
@@ -305,6 +350,9 @@ extension Lower {
                     ids.append(a.id)
                 }
                 let r = callRaw(method(get, "getter", n), ids, [irType(get.ret)])[0]
+                if case .foreign = o.slot {
+                    drop(holder)
+                }
                 temps.append(r)
                 o.back.append(.setter(o.slot, set, args, n, temps.count - 1))
                 o.slot = .temp(temps.count - 1)
@@ -430,22 +478,26 @@ extension Lower {
         var ids: [Int] = []
         var done: [Val] = []
         var places: [(Place, Int)] = []
+        let mark = f.pending.count
         if let r = recv {
             if sig.consumingSelf {
-                ids.append(own(r).id)
+                ids.append(wait(own(r)).id)
             } else {
-                let v = r.risk == 2 || !simple ? hold(r) : r
+                let v = wait(r.risk == 2 || !simple ? hold(r) : r)
                 ids.append(v.id)
                 done.append(v)
             }
         }
         if let p = place {
+            f.pending += p.holds
             places.append((p, ids.count))
             ids.append(-1)
         }
         for k in 0..<args.count {
             if case .inOut(let x) = args[k].value.kind {
-                places.append((try self.place(x), ids.count))
+                let p = try self.place(x)
+                f.pending += p.holds
+                places.append((p, ids.count))
                 ids.append(-1)
                 continue
             }
@@ -455,15 +507,16 @@ extension Lower {
             var v = try value(args[k].value, sig.params[k])
             if k < sig.owned.count && sig.owned[k] {
                 // The function releases it.
-                ids.append(own(v).id)
+                ids.append(wait(own(v)).id)
                 continue
             }
             if v.risk == 2 || !simple {
                 v = hold(v)
             }
-            ids.append(v.id)
+            ids.append(wait(v).id)
             done.append(v)
         }
+        forget(mark)
         var lasting: [(Storage, Bool)] = []
         for (p, _) in places {
             if let s = storage(p) {
@@ -535,6 +588,9 @@ extension Lower {
             return try callSig(callee, r, sig, t)
         }
         if let v = try startTask(callee, args, t) {
+            return v
+        }
+        if c.isPointer(optionalInner(t) ?? t), let v = try pointerCall(callee, args, t) {
             return v
         }
         switch callee {
@@ -646,7 +702,7 @@ extension Lower {
         let b = c.bodies[sig.symbol]!
         let d = b.decl
         if let symbol = d.externC {
-            return try invoke("call @c:" + symbol, nil, nil, sig, r.args)
+            return try invoke("call " + (try cFunction(symbol, sig)), nil, nil, sig, r.args)
         }
         guard let owner = b.owner else {
             if let v = try intrinsic(sig, r.args, t) {
@@ -720,14 +776,16 @@ extension Lower {
         }
         var slots: [Int] = []
         var next = 0
+        let mark = f.pending.count
         for f in i.fields {
             if next < args.count && args[next].label == f.name && (f.mutable || !f.hasDefault) {
-                slots.append(own(try value(args[next].value, f.ty!)).id)
+                slots.append(wait(own(try value(args[next].value, f.ty!))).id)
                 next += 1
             } else {
-                slots.append(try defaultValue(n, f).id)
+                slots.append(wait(try defaultValue(n, f)).id)
             }
         }
+        forget(mark)
         return Val(id: object(helper("destroy", t), slots), ty: t, owned: true)
     }
 
@@ -747,9 +805,11 @@ extension Lower {
             throw missing("this enum case")
         }
         var slots = [int(2 + caseIndex(n, name))]
+        let mark = f.pending.count
         for i in 0..<args.count {
-            slots.append(own(try value(args[i].value, k.payload[i])).id)
+            slots.append(wait(own(try value(args[i].value, k.payload[i]))).id)
         }
+        forget(mark)
         return Val(id: object(helper("destroy", t), slots), ty: t, owned: true)
     }
 
@@ -862,6 +922,15 @@ extension Lower {
         switch sig.name {
         case "__irCast":
             return Val(id: a.id, ty: t, owned: a.owned, risk: a.risk)
+        case "__irSetShared":
+            // Other references to the array see the change.
+            let at = callRaw("$at", [a.id, vals[1].id], ["Int"])[0]
+            let old = load(vals[2].ty, at, 32)
+            store(at, 32, own(vals[2]).id)
+            if isCounted(vals[2].ty) {
+                release(old)
+            }
+            return voidVal
         case "__irIsZero":
             let r = binary("Bool", "eq", a.id, int(0))
             drop(a)
@@ -928,7 +997,12 @@ extension Lower {
                 return try clamp(lower(args[0].value, nil), target)
             }
             let truncating = args[0].label == "truncatingIfNeeded"
-            let v = try lower(args[0].value, truncating ? nil : target)
+            var v = try lower(args[0].value, truncating ? nil : target)
+            if c.isPointer(v.ty) {
+                // `Int(bitPattern: raw)`
+                v.ty = .int
+                return convertNumber(v, target, true)
+            }
             if case .string = v.ty {
                 return try parseNumber(v, target)
             }
@@ -1114,6 +1188,8 @@ extension Lower {
             return try stringMethod(recv, m, args, t)
         case .array(let elem):
             return try arrayMethod(recv, m, args, elem, rt, t)
+        case .pointer:
+            return try pointerMethod(recv, m, args, rt, t)
         case .dict(let k, let v):
             let p = try place(recv)
             var name = "__dictRemove"
@@ -1141,6 +1217,11 @@ extension Lower {
                 drop(x)
             }
             return Val(id: r[0], ty: t, owned: true)
+        case .named("JSONEncoder"):
+            let x = args[0].value
+            return try lower(codingCall(recv, display(try typeOf(x, nil)), x, true), nil)
+        case .named("JSONDecoder"):
+            return try lower(codingCall(recv, display(t), args[1].value, false), nil)
         case .named:
             return try callClosure(lower(.member(recv, m), nil), args)
         case .int where m == "signum":
