@@ -1166,6 +1166,14 @@ pub struct AccessMark {
     pub explicit: bool,
 }
 
+impl AccessMark {
+    /// Whether the declaration (or its setter) is for a part of its module
+    /// only.
+    pub fn restricted(&self) -> bool {
+        self.level.min(self.set) < AccessLevel::Internal
+    }
+}
+
 impl Default for AccessMark {
     fn default() -> AccessMark {
         AccessMark { level: AccessLevel::Internal, set: AccessLevel::Internal, explicit: false }
@@ -1184,8 +1192,11 @@ pub struct Program {
     /// The access levels of declarations, by where their keywords and their
     /// names start; what is not here is `internal`.
     pub access: HashMap<usize, AccessMark>,
-    /// Where the files of a program with dependencies start, and their
-    /// modules.
+    /// Where the bodies of types, protocols and extensions are, each with
+    /// where its type's name starts (without access modifiers, none).
+    pub bodies: Vec<(usize, Span)>,
+    /// Where the program's files start, and their modules (without a name
+    /// if there are no dependencies).
     pub file_modules: Vec<(usize, String)>,
     /// Names that stand for functions of several modules (or of a module
     /// and the library), which are overloads of each other: the functions'

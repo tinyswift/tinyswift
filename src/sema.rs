@@ -17,6 +17,7 @@ mod exclusivity;
 mod existentials;
 mod inout_capture;
 mod json;
+mod members;
 mod moves;
 mod parallel;
 mod protocols;
@@ -558,6 +559,7 @@ fn check_program(mut program: Program, intrinsics: bool) -> Result<Checked> {
     let access = access::Access::new(&mut program);
     let mut cx = Checker {
         access,
+        names: HashMap::new(),
         intrinsics,
         foundation: false,
         funcs: HashMap::new(),
@@ -915,6 +917,8 @@ fn check_program(mut program: Program, intrinsics: bool) -> Result<Checked> {
         }
     }
 
+    access::redeclared(&cx)?;
+
     // Pass 1c'': inheritance. Each subclass checks its overrides against
     // its superclass, then inherits the members it does not override.
     for &id in &class_order {
@@ -964,6 +968,10 @@ fn check_program(mut program: Program, intrinsics: bool) -> Result<Checked> {
                                 .with_note(format!("the superclass declares '{}' with different types", psig.display()))
                         };
                         return Err(d);
+                    }
+                    if *kind != FuncKind::Init {
+                        let what = if what == "method" { "instance method" } else { what };
+                        cx.access.check_override(what, psig.decl, *span)?;
                     }
                 }
                 None if *is_override => {
@@ -1705,6 +1713,8 @@ enum Resolved {
 
 struct Checker {
     access: access::Access,
+    /// Members that share a name with one they cannot see.
+    names: members::Names,
     funcs: HashMap<FuncKey, FuncSig>,
     methods: HashMap<MethodKey, FuncSig>,
     all_sigs: HashMap<String, FuncSig>,
@@ -3639,6 +3649,8 @@ impl Checker {
         {
             let mut members: HashSet<String> = self.struct_info(id).fields.iter().map(|fi| fi.name.clone()).collect();
             members.extend(self.methods.keys().filter(|k| k.0 == id).map(|k| k.1.clone()));
+            let written: Vec<String> = members.iter().map(|m| crate::modules::plain(m).into_owned()).collect();
+            members.extend(written);
             if inout_capture::self_in_closure(&f.body, &members) {
                 copied.insert(0, ("self".to_string(), f.name_span));
             }
@@ -4769,6 +4781,11 @@ impl Checker {
         if self.has_nested {
             self.qualify_nested(e);
         }
+        if let ExprKind::Name(n) = &mut e.kind
+            && let Some(real) = self.implicit_member_name(n, None, e.span.start)
+        {
+            *n = real;
+        }
         allow_slices(e);
         // `let u: Unicode.Scalar = "a"`: a one-scalar literal.
         if let ExprKind::Str(parts) = &e.kind
@@ -5034,6 +5051,9 @@ impl Checker {
                 if matches!(&base.kind, ExprKind::Name(n) if n == "super") && self.lookup("super").is_none() =>
             {
                 let (id, pid) = self.super_ctx(base.span)?;
+                if let Some(real) = self.member_name(pid, false, field, None, fspan.start) {
+                    *field = real;
+                }
                 if self.struct_info(pid).field(field).is_some() {
                     // An inherited stored property is the same as `self.x`.
                     base.kind = ExprKind::SelfRef;
@@ -5087,7 +5107,10 @@ impl Checker {
                 }
                 // `Type.staticMember` or `EnumType.case`
                 if let Some(id) = self.type_name_expr(base) {
-                    let (field, fspan) = (field.clone(), *fspan);
+                    let (mut field, fspan) = (field.clone(), *fspan);
+                    if let Some(real) = self.member_name(id, true, &field, None, fspan.start) {
+                        field = real;
+                    }
                     if let Some(v) = self.statics.get(&(id, field.clone())) {
                         e.kind = ExprKind::Name(v.unique.clone());
                         e.ty = v.ty;
@@ -5298,6 +5321,11 @@ impl Checker {
                         format!("value of optional type '{bt}' must be unwrapped to refer to member '{field}'"),
                     )
                     .with_note("use '?.' to access the member only when the value is not nil"));
+                }
+                if let Type::Struct(id) | Type::Enum(id) | Type::Class(id) = bt
+                    && let Some(real) = self.member_name(id, false, field, None, fspan.start)
+                {
+                    *field = real;
                 }
                 if let Type::Struct(id) | Type::Enum(id) | Type::Class(id) = bt
                     && let Some(sig) = self.methods.get(&(id, member_key(FuncKind::Getter, field), vec![])).cloned()
@@ -6351,6 +6379,7 @@ impl Checker {
                             "'super.init' cannot be called outside of an initializer",
                         ));
                     }
+                    let name = self.member_name(pid, false, &name, Some(&labels), nspan.start).unwrap_or(name);
                     self.fill_member_defaults(pid, &name, args, &mut labels);
                     let Some(sig) = self.methods.get(&(pid, name.clone(), labels.clone())).cloned() else {
                         return Err(self.no_method(pid, &name, &labels, nspan, span));
@@ -6365,6 +6394,7 @@ impl Checker {
                 }
                 if let Some(id) = self.type_name_expr(recv) {
                     let (name, nspan) = (name.clone(), *name_span);
+                    let name = self.member_name(id, true, &name, Some(&labels), nspan.start).unwrap_or(name);
                     self.fill_member_defaults(id, &member_key(FuncKind::Static, &name), args, &mut labels);
                     let key = (id, member_key(FuncKind::Static, &name), labels.clone());
                     if !self.methods.contains_key(&key)
@@ -6820,6 +6850,9 @@ impl Checker {
                 let (Type::Struct(id) | Type::Enum(id) | Type::Class(id)) = rt else {
                     return Err(Diagnostic::error(*name_span, format!("value of type '{rt}' has no member '{name}'")));
                 };
+                if let Some(real) = self.member_name(id, false, name, Some(&labels), name_span.start) {
+                    *name = real;
+                }
                 self.fill_member_defaults(id, name, args, &mut labels);
                 let key = (id, name.clone(), labels.clone());
                 // A stored property holding a closure: `obj.handler(x)`.
@@ -7101,6 +7134,7 @@ impl Checker {
             _ => name,
         };
 
+        let name = self.implicit_member_name(&name, Some(&labels), name_span.start).unwrap_or(name);
         // A variable or property of function type.
         let fn_valued = match self.lookup(&name) {
             Some(Resolved::Var(v)) => v.ty.func_parts().is_some(),
@@ -7250,7 +7284,7 @@ impl Checker {
                     name_span,
                     format!("'{name}' cannot be constructed because it has no accessible initializers"),
                 )
-                .with_note("its superclass has none that are public; declare them 'public'"));
+                .with_note("its superclass has none that this class can use"));
             }
             if info.is_enum {
                 return Err(Diagnostic::error(

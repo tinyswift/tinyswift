@@ -177,6 +177,8 @@ impl Checker {
             }
         }
 
+        self.separate(program, &mut extensions);
+
         // Merge extensions.
         let mut proto_members: HashMap<String, Vec<FuncDecl>> = HashMap::new();
         for ext in extensions {
