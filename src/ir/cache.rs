@@ -79,15 +79,16 @@ pub struct Reused {
     pub total: usize,
 }
 
-/// [`opt::optimize`], with the results of earlier builds in the file
+/// [`opt::optimize_program`], with the results of earlier builds in the file
 /// `path`. `salt` identifies the compiler: another compiler's results are
 /// not used. The file keeps the functions of the latest build.
 pub fn optimize(m: &mut Module, path: &Path, salt: &[u8]) -> Reused {
+    opt::remove_unused_functions(m);
     let total = m.funcs.len();
     let index: FastMap<&str, usize> = m.funcs.iter().enumerate().map(|(i, f)| (f.name.as_str(), i)).collect();
     let labels = Labels::new();
     let (Some(labels), true) = (labels, index.len() == total) else {
-        opt::optimize(m);
+        opt::optimize_program(m);
         return Reused { reused: 0, total };
     };
     let mut store = Store::load(path, salt);
@@ -144,6 +145,7 @@ pub fn optimize(m: &mut Module, path: &Path, salt: &[u8]) -> Reused {
     let old = std::mem::replace(&mut m.funcs, done.into_iter().map(|f| f.expect("cached or made")).collect());
     // Freeing a big program's functions takes a while; nothing waits for it.
     std::thread::spawn(move || drop((old, rounds)));
+    opt::remove_unused_functions(m);
     Reused { reused: total - missing.len(), total }
 }
 

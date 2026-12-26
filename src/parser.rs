@@ -36,6 +36,7 @@ pub fn parse_source(tokens: Vec<Token>, source: Option<std::rc::Rc<crate::diag::
         unchecked_sendable: Vec::new(),
         final_classes: Vec::new(),
         nonisolated: Vec::new(),
+        async_lets: Vec::new(),
         nest_prefix: String::new(),
         imports: Vec::new(),
     };
@@ -221,6 +222,8 @@ struct Parser {
     final_classes: Vec<String>,
     /// Where the names of the methods declared `nonisolated` start.
     nonisolated: Vec<usize>,
+    /// Where the names of the constants declared `async let` start.
+    async_lets: Vec<usize>,
     /// While parsing a nested type, its enclosing type's name and a dot.
     nest_prefix: String,
     /// Library modules imported so far.
@@ -512,6 +515,7 @@ impl Parser {
             unchecked_sendable: std::mem::take(&mut self.unchecked_sendable),
             final_classes: std::mem::take(&mut self.final_classes),
             nonisolated: std::mem::take(&mut self.nonisolated),
+            async_lets: std::mem::take(&mut self.async_lets),
             main_actor: false,
         })
     }
@@ -2448,12 +2452,13 @@ impl Parser {
 
     fn stmt(&mut self) -> Result<Stmt> {
         let start = self.span();
-        // `async let x = f()`: the work runs right away (tasks run eagerly),
-        // so it is an ordinary `let`.
+        // `async let x = f()`: a `let` whose value a task works out
+        // (`sema::concurrency::async_let`).
         if matches!(self.peek(), Tok::Ident(n) if n == "async") && *self.peek_at(1) == Tok::Let {
             self.bump();
             let mut s = self.stmt()?;
-            if let StmtKind::VarDecl { init: Some(init), .. } = &mut s.kind {
+            if let StmtKind::VarDecl { init: Some(init), name_span, .. } = &mut s.kind {
+                self.async_lets.push(name_span.start);
                 let span = init.span;
                 let e = std::mem::replace(init, Expr::new(ExprKind::Nil, span));
                 *init = Expr::new(ExprKind::Await(Box::new(e)), span);
@@ -3571,6 +3576,7 @@ impl Parser {
                                 unchecked: false,
                                 unchecked_sendable: Vec::new(),
                                 final_classes: Vec::new(),
+                                async_lets: Vec::new(),
                                 nonisolated: Vec::new(),
                                 nest_prefix: String::new(),
                                 imports: Vec::new(),

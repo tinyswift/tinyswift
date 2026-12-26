@@ -22,7 +22,11 @@ pub(super) const BUILTIN_PROTOCOLS: [&str; 8] = [
 ];
 
 /// Library types that tasks may share.
-const SHARED_HANDLES: [&str; 12] = [
+const SHARED_HANDLES: [&str; 16] = [
+    "__AsyncLet",
+    "__VoidAsyncLet",
+    "__ThrowingAsyncLet",
+    "__ThrowingVoidAsyncLet",
     "Task",
     "__VoidTask",
     "__ThrowingTask",

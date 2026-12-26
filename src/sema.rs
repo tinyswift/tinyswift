@@ -614,6 +614,8 @@ fn check_program(mut program: Program, intrinsics: bool) -> Result<Checked> {
         final_classes: program.final_classes.iter().cloned().collect(),
         nonisolated_spans: program.nonisolated.iter().copied().collect(),
         nonisolated: HashSet::new(),
+        async_let_spans: program.async_lets.iter().copied().collect(),
+        global_async_lets: Vec::new(),
         nonisolated_ctx: false,
     };
     if !program.items.iter().any(|i| matches!(i, Item::Protocol(p) if p.name == "Error")) {
@@ -1119,9 +1121,16 @@ fn check_program(mut program: Program, intrinsics: bool) -> Result<Checked> {
                 globals_seen = cx.scopes[0].len();
                 cx.infer_opaque(false)?;
             }
+            let wait = cx.async_let(s)?;
             cx.stmt(s)?;
+            if let Some(mut wait) = wait {
+                cx.stmt(&mut wait)?;
+                cx.global_async_lets.push(wait);
+            }
         }
     }
+    let waits = std::mem::take(&mut cx.global_async_lets);
+    program.items.extend(waits.into_iter().rev().map(Item::Stmt));
     cx.infer_opaque(true)?;
 
     // Pass 3: function and method bodies, which may refer to any global.
@@ -1726,6 +1735,10 @@ struct Checker {
     final_classes: HashSet<String>,
     /// Where the names of `nonisolated` methods start.
     nonisolated_spans: HashSet<usize>,
+    /// Where the names of `async let` constants start.
+    async_let_spans: HashSet<usize>,
+    /// Statements that wait for the tasks of top-level `async let`s.
+    global_async_lets: Vec<Stmt>,
     /// The symbols of `nonisolated` methods.
     nonisolated: HashSet<String>,
     /// Checking a `nonisolated` method: its actor's state is outside.
@@ -2403,7 +2416,14 @@ impl Checker {
 
     fn declare(&mut self, name: &str, span: Span, ty: Type, mutable: bool) -> Result<String> {
         if self.record && !stdlib::is_library(span) && span != Span::default() {
-            self.types.push((span, format!("{ty}")));
+            // An `async let` has the type of its value.
+            let shown = match ty {
+                Type::Class(id) if self.is_async_let(ty) => {
+                    self.struct_info(id).type_args.as_ref().map_or(Type::Void, |(_, a)| a[0])
+                }
+                _ => ty,
+            };
+            self.types.push((span, format!("{shown}")));
         }
         let scope = self.scopes.last_mut().unwrap();
         if scope.contains_key(name) {
@@ -3352,8 +3372,15 @@ impl Checker {
     }
 
     fn block_in_current_scope(&mut self, b: &mut Block) -> Result<()> {
-        for s in &mut b.stmts {
+        let mut i = 0;
+        while let Some(s) = b.stmts.get_mut(i) {
+            let wait = self.async_let(s)?;
             self.stmt(s)?;
+            i += 1;
+            if let Some(wait) = wait {
+                let body = Block { stmts: vec![wait] };
+                b.stmts.insert(i, Stmt { span: b.stmts[i - 1].span, kind: StmtKind::Defer(body) });
+            }
         }
         Ok(())
     }
@@ -4474,7 +4501,27 @@ impl Checker {
                 self.real_self = true;
                 return self.expr(e, expected);
             }
-            ExprKind::Name(n) => match self.lookup(n) {
+            ExprKind::Name(n) => match self.lookup(n.strip_prefix(concurrency::TASK_OF).unwrap_or(n)) {
+                Some(Resolved::Var(info))
+                    if !n.starts_with(concurrency::TASK_OF)
+                        && !stdlib::is_library(e.span)
+                        && self.is_async_let(info.ty) =>
+                {
+                    // The value of an `async let`.
+                    self.note_capture(n, &info, e.span)?;
+                    let span = e.span;
+                    let task = Expr { kind: ExprKind::Name(info.unique), span, ty: info.ty };
+                    e.kind = ExprKind::Call {
+                        callee: Callee::Method(
+                            Box::new(Expr::new(ExprKind::Checked(Box::new(task)), span)),
+                            "__value".into(),
+                            span,
+                        ),
+                        args: Vec::new(),
+                        target: CallTarget::Unresolved,
+                    };
+                    return self.expr(e, expected);
+                }
                 Some(Resolved::Var(info)) if info.unique.starts_with("$alias:") => {
                     // A weak or unowned capture: the value in its box.
                     let bx = info.unique["$alias:".len()..].to_string();
