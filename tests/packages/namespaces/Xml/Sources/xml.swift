@@ -14,7 +14,7 @@ public struct Value: Node {
     }
 }
 
-public class Reader {
+open class Reader {
     public init() {}
 }
 

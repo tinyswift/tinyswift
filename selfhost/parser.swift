@@ -551,8 +551,9 @@ let noOpAttributes = [
 func dropAccessModifiers(_ tokens: [Token]) -> [Token] {
     let modifiers = ["public", "private", "fileprivate", "internal", "open", "package"]
     let declWords = [
-        "class", "protocol", "extension", "typealias", "static", "final", "override", "subscript", "convenience",
-        "required", "deinit", "weak", "unowned", "nonmutating", "indirect",
+        "class", "actor", "protocol", "extension", "typealias", "static", "final", "override", "subscript",
+        "convenience", "required", "deinit", "weak", "unowned", "lazy", "nonisolated", "consuming", "borrowing",
+        "nonmutating", "indirect",
     ]
     var out: [Token] = []
     var newline = false

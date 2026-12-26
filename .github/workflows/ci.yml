@@ -108,6 +108,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: scripts/swift-compat.sh
+      - run: scripts/swift-access.sh
 
   sanitizers:
     name: Sanitizers (ASan + UBSan)

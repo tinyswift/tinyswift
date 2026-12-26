@@ -836,7 +836,18 @@ Status: ✅ done · 🚧 in progress · ⏳ planned
   see only the modules they import, and a dependency no longer sees the
   names of the package that uses it. Next: two versions of one package in
   a program.
-* Package manager, next: member-level access control, SBOM output,
+* ✅ Access control for members (`src/sema/access.rs`): properties,
+  methods, initializers (the memberwise one and a class's implicit
+  `init()` are internal), subscripts, static members, setters
+  (`private(set)`) and nested types of a dependency are checked where they
+  are used; subclassing and overriding across packages need `open`; and in
+  every program a public declaration can only name public types, and what
+  implements a public protocol's requirement must be public.
+  `scripts/swift-access.sh` compares the errors with Swift's in CI. Not
+  done: inside a module `private` and `fileprivate` are accepted but not
+  checked, and a member may not have the name and labels of one of a
+  dependency's that it cannot see.
+* Package manager, next: `private` within a module, SBOM output,
   publishing to a registry over the network, signed packages, and a public
   registry.
 * ✅ Language server, step 1 (`tinyswift lsp`): diagnostics for the whole
