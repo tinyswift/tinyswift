@@ -1648,3 +1648,58 @@ func g(_ n: Int) {
     return 1
 }
 g(0)
+@@@@
+enum S {
+    static var xs = [1, 2]
+}
+func change(_ a: inout Int, _ f: () -> Void) {
+    a += 1
+    f()
+}
+change(&S.xs[0]) { S.xs.append(1) }
+@@@@
+#if A
+let x = 1
+@@@@
+let x = 1
+#endif
+@@@@
+#if A
+#else
+#else
+#endif
+@@@@
+#if
+#endif
+@@@@
+#if os(Linux
+#endif
+@@@@
+#if A B
+#endif
+@@@@
+#if vendor(x)
+#endif
+@@@@
+let x = 1 #if A
+#endif
+@@@@
+#if swift(>=5.10) && compiler(<6.3) && !swift(>=7)
+print(1)
+#elseif os(1)
+#endif
+@@@@
+#if swift(6)
+#endif
+@@@@
+#if (true || A) && canImport(Foundation)
+let a: Int = "x"
+#else
+let b: Int = 1.5
+#endif
+@@@@
+#if swift(>=6.2.1)
+let a: Int = "x"
+#else
+let b: Int = 1.5
+#endif

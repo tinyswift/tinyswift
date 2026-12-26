@@ -94,11 +94,8 @@ fn corpus() -> Vec<PathBuf> {
     ] {
         swift_files(&root.join(d), &mut files);
     }
-    // Conditional compilation and Wasm imports are not ported.
-    files.retain(|f| {
-        let src = std::fs::read_to_string(f).unwrap();
-        !src.contains("\n#if ") && !src.contains("@_extern(wasm")
-    });
+    // Wasm imports are not ported.
+    files.retain(|f| !std::fs::read_to_string(f).unwrap().contains("@_extern(wasm"));
     files.sort();
     files
 }
@@ -792,7 +789,8 @@ fn ported_parser_agrees_on_files() {
 }
 
 /// The ported checker's sources.
-const CHECKER: [&str; 5] = ["lexer.swift", "parser.swift", "checker.swift", "library.swift", "checkdump/main.swift"];
+const CHECKER: [&str; 6] =
+    ["lexer.swift", "conditional.swift", "parser.swift", "checker.swift", "library.swift", "checkdump/main.swift"];
 
 /// The ported checker's verdict ("ok", or the first error's line, column
 /// and message) is the compiler's on every file of the corpus it covers, and on the small
@@ -889,8 +887,9 @@ fn self_check(exe: &Path, library: &Path, dir: &Path) {
 }
 
 /// The ported front end with the lowering to tinyIR.
-const COMPILER: [&str; 10] = [
+const COMPILER: [&str; 12] = [
     "lexer.swift",
+    "conditional.swift",
     "parser.swift",
     "checker.swift",
     "library.swift",
@@ -899,28 +898,13 @@ const COMPILER: [&str; 10] = [
     "lowercall.swift",
     "lowerstmt.swift",
     "lowertypes.swift",
+    "access.swift",
     "irdump/main.swift",
 ];
 
-/// What the ported compiler does not lower yet, by test program. Those of
-/// the second list run, but without a check that traps.
-const NOT_LOWERED: [&str; 8] = [
-    "async_actors",
-    "conditional_compilation",
-    "json",
-    "mutable_spans",
-    "pointer_fields",
-    "pointer_structs",
-    "pointers",
-    "strict_memory_safety",
-];
-const NOT_CHECKED: [&str; 5] = [
-    "trap_exclusive_closure",
-    "trap_exclusive_global",
-    "trap_exclusive_property",
-    "trap_exclusive_sort",
-    "trap_exclusive_two",
-];
+/// What the ported compiler does not lower yet, by test program.
+const NOT_LOWERED: [&str; 6] =
+    ["json", "mutable_spans", "pointer_fields", "pointer_structs", "pointers", "strict_memory_safety"];
 
 /// The tinyIR that the compiler `exe` makes of `files`.
 fn lower(exe: &Path, library: &Path, files: &[PathBuf]) -> String {
@@ -937,9 +921,6 @@ fn runs_programs(exe: &Path, library: &Path, dir: &Path) {
     files.sort();
     let check = |file: &PathBuf| {
         let name = file.file_stem().unwrap().to_str().unwrap();
-        if NOT_CHECKED.contains(&name) {
-            return;
-        }
         let ir = lower(exe, library, std::slice::from_ref(file));
         let lowered = !ir.starts_with("skip:") && !ir.starts_with("error:");
         assert_eq!(lowered, !NOT_LOWERED.contains(&name), "{name}: {}", ir.lines().next().unwrap_or_default());
@@ -1077,7 +1058,7 @@ fn parse_stmts(text: &str) -> Option<Block> {
 /// Runs the ported parser on `snippets`, in the given mode.
 fn run_port(name: &str, mode: Option<&str>, snippets: &[String]) -> Vec<String> {
     let dir = work_dir(name);
-    let exe = build(&dir, "parser", &["lexer.swift", "parser.swift", "parsedump/main.swift"]);
+    let exe = build(&dir, "parser", &["lexer.swift", "conditional.swift", "parser.swift", "parsedump/main.swift"]);
     let input = dir.join("snippets.txt");
     let mut text = String::new();
     for s in snippets {

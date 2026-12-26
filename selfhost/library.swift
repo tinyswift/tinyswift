@@ -15,7 +15,7 @@ struct Library {
 func parseItems(_ text: String) throws -> [Item] {
     let chars = Array(text)
     var lexer = Lexer(src: chars, end: chars.count, pos: 0, inner: false, library: true)
-    var parser = Parser(toks: dropAccessModifiers(try lexer.run()), pos: 0)
+    var parser = Parser(toks: try parserTokens(try lexer.run()), pos: 0)
     return try parser.file().items
 }
 
@@ -1111,8 +1111,9 @@ extension Checker {
         var throwing = exprThrows(value)
         let saved = self
         var result = Ty.void
+        var task = operation(.awaitExpr(value), throwing, ret)
         do {
-            result = try closure(operation(.awaitExpr(value), throwing, ret), nil)
+            result = try closure(task, nil)
         } catch {
             // `try` may be left out here: an error is thrown where the value
             // is used.
@@ -1123,7 +1124,8 @@ extension Checker {
             }
             throwing = true
             do {
-                result = try closure(operation(.tryExpr("plain", .awaitExpr(value)), true, ret), nil)
+                task = operation(.tryExpr("plain", .awaitExpr(value)), true, ret)
+                result = try closure(task, nil)
             } catch {
                 throw first
             }
@@ -1133,6 +1135,11 @@ extension Checker {
         }
         try declare(name, t, false, place)
         scopes[scopes.count - 1][name]!.asyncLet = throwing ? "async throws" : "async"
+        var start = throwing ? "__tsThrowing" : "__ts"
+        if case .void = t {
+            start += "Void"
+        }
+        asyncTask = [AsyncTask(start: start + "AsyncLet", operation: task)]
     }
 
     // A type declared `Sendable` must be: its stored members `Sendable`,

@@ -20,7 +20,8 @@ enum Root {
 enum Step {
     // A slot of a struct or tuple, or of an object.
     case field(Int, Ty)
-    case objectField(Int, Ty)
+    // One of an object also has its class and name.
+    case objectField(Int, Ty, String, String)
     // A `weak` or `unowned` property, by its class and name.
     case reference(String, String)
     // An array's element (the array's and element's types).
@@ -188,7 +189,7 @@ extension Lower {
                 p.ty = t
                 return p
             }
-            p.steps.append(isClass ? .objectField(offset(n, field), t) : .field(offset(n, field), bt))
+            p.steps.append(isClass ? .objectField(offset(n, field), t, n, field) : .field(offset(n, field), bt))
             p.ty = t
             return p
         default:
@@ -265,7 +266,7 @@ extension Lower {
                 let unique = callRaw(helper("own", holder), [old.id], ["Int"])[0]
                 writeSlot(o.slot, unique)
                 o.slot = .memory(unique, offset)
-            case .objectField(let offset, _):
+            case .objectField(let offset, _, _, _):
                 o.slot = .memory(object, offset)
             case .reference:
                 throw missing("this use of a weak or unowned property")
@@ -354,6 +355,7 @@ extension Lower {
 
     // Stores `v` (owned) in the place.
     func assign(_ p: Place, _ v: Val) throws {
+        used(storage(p), true)
         if let last = p.steps.last {
             switch last {
             case .key(let key, let k, let x):
@@ -404,7 +406,7 @@ extension Lower {
     // An array with room for `extra` more items that nothing else holds.
     func reserve(_ a: Int, _ extra: Int, _ t: Ty) -> Int {
         let elem = arrayElem(t)!
-        let kind = op("Int", "addr \(irName(helper("destroy", t)))")
+        let kind = address(helper("destroy", t))
         return callRaw("$reserve", [a, int(extra), int(isCounted(elem) ? 1 : 0), kind], ["Int"])[0]
     }
 
@@ -447,6 +449,9 @@ extension Lower {
                 ids.append(-1)
                 continue
             }
+            if case .closure = args[k].value.kind {
+                passing = k < sig.escaping.count && !sig.escaping[k]
+            }
             var v = try value(args[k].value, sig.params[k])
             if k < sig.owned.count && sig.owned[k] {
                 // The function releases it.
@@ -459,6 +464,18 @@ extension Lower {
             ids.append(v.id)
             done.append(v)
         }
+        var lasting: [(Storage, Bool)] = []
+        for (p, _) in places {
+            if let s = storage(p) {
+                lasting.append((s, true))
+            }
+        }
+        for v in done {
+            if let s = v.storage {
+                lasting.append((s, false))
+            }
+        }
+        beginSite(lasting)
         var opened: [Opened] = []
         var finals: [Ty] = []
         for (p, k) in places {
@@ -468,7 +485,9 @@ extension Lower {
             finals.append(p.ty)
         }
         let ret = result ?? sig.ret
+        calls(target.hasPrefix("call_indirect") ? "*" : String(target.dropFirst(5)))
         var results = callText("\(target)(\(list(ids)))", resultTypes(ret, finals))
+        endSite()
         var r = voidVal
         if case .void = ret {
         } else {
@@ -788,6 +807,7 @@ extension Lower {
                 return nil
             }
             let p = try place(x)
+            used(storage(p), true)
             let o = try open(p, p.steps.count)
             let v = readSlot(o.slot, p.ty)
             writeSlot(o.slot, zero(p.ty))
@@ -799,6 +819,7 @@ extension Lower {
                 return nil
             }
             let p = try place(x)
+            used(storage(p), true)
             let o = try open(p, p.steps.count)
             let v = readSlot(o.slot, p.ty)
             if sig.name == "__irAppendByte" {
@@ -817,6 +838,14 @@ extension Lower {
             try close(o)
             releaseHeld(p)
             return voidVal
+        case "__irAccesses":
+            // The accesses in progress (`ACCESSES` in src/ir/rt.rs), and
+            // others in their place.
+            let new = try value(args[0].value, .int)
+            let at = int(5136)
+            let old = op("Int", "load [%\(at)]")
+            emit("store [%\(at)], %\(new.id)")
+            return Val(id: old, ty: .int)
         case "__irNow":
             guard case .bool(let wall) = args[0].value.kind else {
                 return nil
@@ -1098,6 +1127,7 @@ extension Lower {
                 try assign(p, Val(id: int(0), ty: rt, owned: true))
                 return voidVal
             }
+            used(storage(p), true)
             let o = try open(p, p.steps.count)
             var ids = [readSlot(o.slot, rt).id]
             for x in vals {
@@ -1128,6 +1158,7 @@ extension Lower {
         case "append":
             let p = try place(recv)
             let v = try lower(args[0].value, .string)
+            used(storage(p), true)
             let o = try open(p, p.steps.count)
             writeSlot(o.slot, append(readSlot(o.slot, .string).id, v.id))
             try close(o)
@@ -1168,12 +1199,14 @@ extension Lower {
             let p = try place(recv)
             if labels == "contentsOf:" {
                 let v = hold(try value(args[0].value, at))
+                used(storage(p), true)
                 let o = try open(p, p.steps.count)
                 writeSlot(o.slot, try libraryRaw("__arrAppendAll", [elem], [readSlot(o.slot, at).id, v.id])[0])
                 try close(o)
                 drop(v)
             } else {
                 let v = own(try value(args[0].value, elem))
+                used(storage(p), true)
                 let o = try open(p, p.steps.count)
                 let a = reserve(readSlot(o.slot, at).id, 1, at)
                 let n = op("Int", "load [%\(a) + 16]")

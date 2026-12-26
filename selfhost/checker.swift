@@ -1422,6 +1422,13 @@ struct InstanceWork {
     let types: [String: Ty]
 }
 
+// The library function that starts the task of an `async let`, and what the
+// task does.
+struct AsyncTask {
+    let start: String
+    let operation: Closure
+}
+
 struct Checker {
     var scopes: [[String: VarInfo]] = [[:]]
     var funcs: [Sig] = []
@@ -1478,6 +1485,8 @@ struct Checker {
     // expressions enclose the one being checked; the types a binary
     // operator's operands were given; and how a subscript was resolved.
     var keepBodies = false
+    // The last `async let`, or nothing.
+    var asyncTask: [AsyncTask] = []
     var bodies: [String: PendingBody] = [:]
     // The static properties, by full name, and enums' raw values (as text:
     // `i3` or `sname`).
@@ -8146,6 +8155,9 @@ struct Checker {
         case .paren(let b), .subscriptDefault(let b, _, _), .subscriptExpr(let b, _):
             return try isLocalPlace(b)
         case .member(let b, _):
+            if typeNamed(b) != nil {
+                return false
+            }
             if case .named(let n) = try expr(b, nil), let info = structs[n], info.isClass {
                 return false
             }

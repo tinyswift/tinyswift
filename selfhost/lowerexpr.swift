@@ -377,8 +377,18 @@ extension Lower {
     // ---- names and members -----------------------------------------------
 
     func name(_ n: String, _ t: Ty) throws -> Val {
+        if !c.asyncTask.isEmpty, case .variable(let v) = c.lookup(n), !v.asyncLet.isEmpty {
+            // Waits for the task.
+            return try lower(.tryExpr("plain", .call(.method(.name("task of " + n), "__value"), [])), nil)
+        }
         if let uid = localNamed(n) {
-            return read(uid)
+            let s = localStorage(uid)
+            used(s)
+            var v = read(uid)
+            if c.isNoncopyable(t) {
+                v.storage = s
+            }
+            return v
         }
         switch c.lookup(n) {
         case .variable:
@@ -402,7 +412,7 @@ extension Lower {
         }
         for sig in c.funcs where sig.name == n {
             if case .function(let ps, let r, _) = t, sameTypes(ps, sig.params), same(r, sig.ret) {
-                return Val(id: object(helper("destroy", t), [op("Int", "addr \(irName(thunk(sig)))")]), ty: t, owned: true)
+                return Val(id: object(helper("destroy", t), [address(thunk(sig))]), ty: t, owned: true)
             }
         }
         throw missing("the value '\(n)'")
@@ -429,9 +439,16 @@ extension Lower {
             }
             let results = resultTypes(sig.ret, [])
             let result = results.isEmpty ? "" : "%\(args.count + 1)"
+            let n = irName(name)
             out.append(
-                "func \(irName(name))(\(types.joined(separator: ", "))) -> (\(results.joined(separator: ", "))) {\nb0(\(params.joined(separator: ", "))):\n    \(results.isEmpty ? "" : "\(result): \(results[0]) = ")\(target)(\(list(args)))\n    return\(results.isEmpty ? "" : " " + result)\n}\n"
-            )
+                Code(
+                    name: n,
+                    lines: [
+                        "func \(n)(\(types.joined(separator: ", "))) -> (\(results.joined(separator: ", "))) {",
+                        "b0(\(params.joined(separator: ", "))):",
+                        "    \(results.isEmpty ? "" : "\(result): \(results[0]) = ")\(target)(\(list(args)))",
+                        "    return\(results.isEmpty ? "" : " " + result)", "}\n",
+                    ], next: 0, calls: [String(target.dropFirst(5)): true], accesses: [], sites: []))
         }
         return name
     }
@@ -463,7 +480,15 @@ extension Lower {
     }
 
     func loadGlobal(_ name: String, _ mutable: Bool, _ t: Ty) -> Val {
-        return movable(Val(id: op(irType(t), "load \(irName(name))"), ty: t, risk: mutable ? 2 : 0), .global(name))
+        var v = movable(Val(id: op(irType(t), "load \(irName(name))"), ty: t, risk: mutable ? 2 : 0), .global(name))
+        if mutable {
+            let s = globalStorage(name)
+            used(s)
+            if c.isNoncopyable(t) {
+                v.storage = s
+            }
+        }
+        return v
     }
 
     // The global that holds the static property `owner.n`, with its value
@@ -712,8 +737,14 @@ extension Lower {
             drop(v)
             return Val(id: x, ty: t, owned: true)
         }
-        let constant = info(n).isClass && fieldNamed(info(n), field)!.mutable
-        return slot(v, offset(n, field), t, constant)
+        let changes = info(n).isClass && fieldNamed(info(n), field)!.mutable
+        let s = changes ? propertyStorage(v.id, n, field) : v.storage
+        if changes {
+            used(s)
+        }
+        var x = slot(v, offset(n, field), t, changes)
+        x.storage = c.isNoncopyable(t) ? s : nil
+        return x
     }
 
     // The function to call for `sig`, a member of kind `kind`, on a value
@@ -1072,7 +1103,7 @@ extension Lower {
         let n = int(ids.count)
         let p = callRaw("rt:_tsAlloc", [int(32 + 8 * ids.count)], ["Int"])[0]
         store(p, 0, int(1))
-        store(p, 8, op("Int", "addr \(irName(helper("destroy", t)))"))
+        store(p, 8, address(helper("destroy", t)))
         store(p, 16, n)
         store(p, 24, n)
         for k in 0..<ids.count {
@@ -1160,6 +1191,8 @@ extension Lower {
 
     func closure(_ x: Closure, _ t: Ty) throws -> Val {
         var x = x
+        let keeps = !passing
+        passing = false
         guard case .function(let params, let ret, _) = t else {
             throw missing("this closure")
         }
@@ -1191,6 +1224,7 @@ extension Lower {
             }
             x.captureNames = []
             x.captureValues = []
+            passing = !keeps
             let r = try closure(x, t)
             try pop()
             return r
@@ -1206,12 +1240,15 @@ extension Lower {
             single = true
         }
         try closureBody(name, names, params, [], ret, x.body, single, -1)
+        for uid in lastCaptured where keeps {
+            escaped["var \(uid)"] = true
+        }
         return closureObject(name, t)
     }
 
     // The object for the closure whose function was just lowered.
     func closureObject(_ name: String, _ t: Ty) -> Val {
-        var slots = [op("Int", "addr \(irName(name))")]
+        var slots = [address(name)]
         var counted: [Ty] = []
         for uid in lastCaptured {
             let l = locals[uid]

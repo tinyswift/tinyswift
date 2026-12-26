@@ -8,7 +8,7 @@ import Foundation
 func parseFile(_ text: String) throws -> File {
     let chars = Array(text)
     var lexer = Lexer(src: chars, end: chars.count, pos: 0, inner: false)
-    var parser = Parser(toks: dropAccessModifiers(try lexer.run()), pos: 0)
+    var parser = Parser(toks: try parserTokens(try lexer.run()), pos: 0)
     return try parser.file()
 }
 
