@@ -24,6 +24,9 @@ actor Gate {
     }
 }
 
+// On the main actor: across threads, a late wake-up of one thread could
+// change the order.
+@MainActor
 func nap(_ ms: UInt64) async -> UInt64 {
     try? await Task.sleep(nanoseconds: ms * 1_000_000)
     return ms
