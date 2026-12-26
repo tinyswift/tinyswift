@@ -5236,6 +5236,9 @@ struct Checker {
             if let e = value {
                 let t = try expr(e, want)
                 switch want {
+                case .void where same(t, .void):
+                    // `return f()` of a function without a result.
+                    break
                 case .void:
                     throw CheckError(message: "unexpected non-void return value in void function", at: e.at)
                 default:

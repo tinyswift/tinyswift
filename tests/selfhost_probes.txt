@@ -1637,3 +1637,14 @@ print(String(format: "%.2f", price))
 @@@@
 var s = "x"
 s.append(contentsOf: 2)
+@@@@
+func f() {
+    print("f")
+}
+func g(_ n: Int) {
+    if n == 0 {
+        return f()
+    }
+    return 1
+}
+g(0)
