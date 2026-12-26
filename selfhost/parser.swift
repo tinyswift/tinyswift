@@ -231,7 +231,7 @@ struct File {
     var sendable = false
     // Whether it has variadic parameters.
     var variadic = false
-    // Whether it uses global actors, `nonisolated` or `sending`.
+    // Whether it uses global actors, `nonisolated`, `sending` or `async let`.
     var isolation = false
 }
 
@@ -245,12 +245,20 @@ let noOpAttributes = [
     "@inline", "@safe", "@unsafe",
 ]
 
-// Whether the tokens use global actors, `nonisolated` or `sending`, which
-// the ported checker leaves out.
+// Whether the tokens use global actors, `nonisolated`, `sending` or
+// `async let`, which the ported checker leaves out.
 func usesIsolation(_ tokens: [Token]) -> Bool {
+    var afterAsync = false
     for t in tokens {
+        let isAsync = afterAsync
+        afterAsync = false
         switch t.tok {
+        case .punct("let"):
+            if isAsync {
+                return true
+            }
         case .ident(let n):
+            afterAsync = n == "async"
             if n == "@MainActor" || n == "nonisolated" || n == "sending" {
                 return true
             }

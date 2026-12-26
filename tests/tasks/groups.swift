@@ -61,3 +61,20 @@ func run() async {
 
 let t = Task { await run() }
 await t.value
+
+// Results that nobody takes end with the group.
+final class Part: Sendable {
+    let n: Int
+    init(_ n: Int) {
+        self.n = n
+    }
+    deinit {
+        print("part", n, "gone")
+    }
+}
+for i in 0..<3 {
+    await withTaskGroup(of: Part.self) { group in
+        group.addTask { Part(i) }
+    }
+    print("group over", i)
+}

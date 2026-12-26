@@ -931,7 +931,7 @@ impl<'g, 'm> FnGen<'g, 'm> {
             vals.push(format!("{ty} {v}"));
         }
         let r = self.call(&bare(&ret), &format!("@{name}"), &vals.join(", "));
-        if !pure {
+        if !pure && !crate::coro::is_runtime(name) {
             self.emit("call i32 @fflush(ptr null)");
         }
         let Some((v, t)) = results.first() else { return };

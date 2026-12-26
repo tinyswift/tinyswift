@@ -30,6 +30,14 @@ pub fn optimize(m: &mut Module) {
     }
 }
 
+/// [`optimize`] for a program: only what `main` reaches, which most of the
+/// library isn't, before (to save the work) and after inlining.
+pub fn optimize_program(m: &mut Module) {
+    remove_unused_functions(m);
+    optimize(m);
+    remove_unused_functions(m);
+}
+
 /// How many threads to share `jobs` pieces of work among.
 fn threads(jobs: usize) -> usize {
     if cfg!(target_family = "wasm") { 1 } else { std::thread::available_parallelism().map_or(1, |n| n.get()).min(jobs) }
