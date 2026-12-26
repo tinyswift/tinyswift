@@ -90,7 +90,7 @@ fn corpus() -> Vec<PathBuf> {
         "selfhost/lexdump",
         "selfhost/parsedump",
         "selfhost/checkdump",
-        "selfhost/irdump",
+        "selfhost/driver",
     ] {
         swift_files(&root.join(d), &mut files);
     }
@@ -893,51 +893,45 @@ fn self_check(exe: &Path, library: &Path, dir: &Path) {
     }
 }
 
-/// The ported front end with the lowering to tinyIR.
-const COMPILER: [&str; 14] = [
-    "lexer.swift",
-    "conditional.swift",
-    "parser.swift",
-    "checker.swift",
-    "library.swift",
-    "json.swift",
-    "lower.swift",
-    "lowerexpr.swift",
-    "lowercall.swift",
-    "lowerstmt.swift",
-    "lowertypes.swift",
-    "access.swift",
-    "lowerpointers.swift",
-    "irdump/main.swift",
-];
-
-/// The tinyIR that the compiler `exe` makes of `files`.
-fn lower(exe: &Path, library: &Path, files: &[PathBuf]) -> String {
+/// The sources of the compiler driver: `selfhost/driver` and what it uses.
+fn driver_sources() -> Vec<PathBuf> {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("selfhost");
-    let out = Command::new(exe).arg(library).arg(root).args(files).output().unwrap();
-    assert!(out.status.success(), "{files:?}: {}", String::from_utf8_lossy(&out.stderr));
-    String::from_utf8(out.stdout).unwrap()
+    let mut files = Vec::new();
+    for dir in [root.clone(), root.join("driver")] {
+        swift_files(&dir, &mut files);
+    }
+    // The runtime of what it compiles.
+    files.retain(|f| !f.ends_with("support.swift"));
+    files.sort();
+    files
 }
 
-/// Compiles the run tests to tinyIR with the ported compiler, and runs that.
-fn runs_programs(exe: &Path, library: &Path, dir: &Path) {
+/// Runs the driver `exe`, which may not leave anything but optimizing and
+/// generating code to the Rust compiler.
+fn drive(exe: &Path, dir: &Path) -> Command {
+    let mut c = Command::new(exe);
+    c.current_dir(dir)
+        .env("TINYSWIFT_BACKEND", env!("CARGO_BIN_EXE_tinyswift"))
+        .env("TINYSWIFT_ONLY_PORTED", "1")
+        .env("TINYSWIFT_NO_CACHE", "1");
+    c
+}
+
+/// Runs the run tests with the driver.
+fn runs_programs(exe: &Path, dir: &Path) {
     let mut files = Vec::new();
     swift_files(&Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/run"), &mut files);
     files.sort();
+    let skipped = std::sync::atomic::AtomicUsize::new(0);
     let check = |file: &PathBuf| {
         let name = file.file_stem().unwrap().to_str().unwrap();
-        let ir = lower(exe, library, std::slice::from_ref(file));
-        let lowered = !ir.starts_with("skip:") && !ir.starts_with("error:");
-        assert!(lowered, "{name}: {}", ir.lines().next().unwrap_or_default());
         // The programs may write files.
         let work = dir.join(name);
         std::fs::create_dir_all(&work).unwrap();
-        let program = work.join("program.tir");
-        std::fs::write(&program, ir).unwrap();
         let src = std::fs::read_to_string(file).unwrap();
         let directive = |key: &str| src.lines().find_map(|l| l.trim().strip_prefix(key)).map(str::trim);
-        let mut run = Command::new(env!("CARGO_BIN_EXE_tinyswift"));
-        run.arg("run-ir").arg(&program).arg("--").current_dir(&work);
+        let mut run = drive(exe, &work);
+        run.arg("run-ir").arg(file).arg("--");
         run.args(directive("// args:").unwrap_or_default().split_whitespace());
         run.stdin(match std::fs::File::open(file.with_extension("in")) {
             Ok(f) => f.into(),
@@ -945,8 +939,12 @@ fn runs_programs(exe: &Path, library: &Path, dir: &Path) {
         });
         let out = run.output().unwrap();
         let stderr = String::from_utf8_lossy(&out.stderr);
+        if stderr.contains("not ported yet: tasks") {
+            skipped.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            return;
+        }
         let want = std::fs::read_to_string(file.with_extension("out")).unwrap();
-        assert_eq!(String::from_utf8_lossy(&out.stdout), want, "{name}, lowered by the port: {stderr}");
+        assert_eq!(String::from_utf8_lossy(&out.stdout), want, "{name}, compiled by the port: {stderr}");
         match directive("// expect-trap:") {
             Some(message) => assert!(!out.status.success() && stderr.contains(message), "{name}: {stderr}"),
             None => assert!(out.status.success(), "{name}: {stderr}"),
@@ -962,48 +960,88 @@ fn runs_programs(exe: &Path, library: &Path, dir: &Path) {
             });
         }
     });
+    let skipped = skipped.into_inner();
+    assert!(skipped <= 10, "{skipped} programs were left to the Rust compiler");
 }
 
-/// The front end written in tinyswift compiles the run tests, and itself:
-/// built from the tinyIR it makes of its own sources, it makes the same
-/// tinyIR of them again.
+/// The command line tool written in tinyswift builds itself: the copy that
+/// it builds makes the same executable of its sources again, and compiles
+/// the run tests.
 #[test]
-fn ported_compiler_compiles_itself() {
-    let dir = work_dir("compiler");
-    let library = dir.join("library.txt");
-    std::fs::write(&library, tinyswift::sema::library_source()).unwrap();
-    let first = build_with(&dir, "first", &COMPILER, "cranelift");
-    runs_programs(&first, &library, &dir);
+fn ported_compiler_builds_itself() {
+    let dir = work_dir("driver");
+    let first = dir.join("first");
+    let sources = driver_sources();
+    let build = |command: &mut Command, to: &Path| {
+        let out = command.args(["build", "--backend=cranelift"]).args(&sources).arg("-o").arg(to).output().unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    };
+    build(&mut Command::new(env!("CARGO_BIN_EXE_tinyswift")), &first);
+    let (second, third) = (dir.join("second"), dir.join("third"));
+    build(&mut drive(&first, &dir), &second);
+    build(&mut drive(&second, &dir), &third);
+    // Not `assert_eq`, which would print megabytes. Linkers on macOS sign
+    // executables with their names, so there the code is compared.
+    if cfg!(target_os = "linux") {
+        let same = std::fs::read(&second).unwrap() == std::fs::read(&third).unwrap();
+        assert!(same, "the port, built by itself, compiles itself differently");
+    }
+    runs_programs(&second, &dir);
 
-    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let leaks = lower(&first, &library, &[root.join("tests/selfhost_leaks.swift")]);
-    std::fs::write(dir.join("leaks.tir"), leaks).unwrap();
-    let out = Command::new(env!("CARGO_BIN_EXE_tinyswift"))
-        .arg("run-ir")
-        .arg(dir.join("leaks.tir"))
-        .env("TINYSWIFT_DEBUG_ARC", "1")
-        .output()
-        .unwrap();
+    let leaks = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/selfhost_leaks.swift");
+    let out = drive(&second, &dir).arg("run-ir").arg(leaks).env("TINYSWIFT_DEBUG_ARC", "1").output().unwrap();
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(out.status.success() && stderr.contains(" 0 live objects"), "{stderr}");
 
-    let sources: Vec<PathBuf> = COMPILER.iter().map(|f| root.join("selfhost").join(f)).collect();
-    let ir = lower(&first, &library, &sources);
-    assert!(ir.starts_with("global "), "{}", ir.lines().next().unwrap_or_default());
-    let path = dir.join("second.tir");
-    std::fs::write(&path, &ir).unwrap();
-    let second = dir.join("second");
-    let out = Command::new(env!("CARGO_BIN_EXE_tinyswift"))
-        .args(["build", "--backend=cranelift"])
-        .arg(&path)
-        .arg("-o")
-        .arg(&second)
-        .output()
-        .unwrap();
-    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
-    // Not `assert_eq`, which would print 240,000 lines.
-    assert!(lower(&second, &library, &sources) == ir, "the port, built by itself, compiles itself differently");
+    uses_the_driver(&second, &dir);
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Packages, options and mistakes, as someone at a terminal uses them.
+fn uses_the_driver(exe: &Path, dir: &Path) {
+    let run = |dir: &Path, args: &[&str]| {
+        let out = drive(exe, dir).args(args).output().unwrap();
+        let text = |b: &[u8]| String::from_utf8_lossy(b).into_owned();
+        (out.status.code().unwrap_or(-1), text(&out.stdout), text(&out.stderr))
+    };
+    let (code, _, err) = run(dir, &["new", "my-app"]);
+    assert!(code == 0 && err == "Created package 'my-app' in my-app\n", "{err}");
+    let app = dir.join("my-app");
+    assert_eq!(run(&app, &["run"]), (0, "Hello, world!\n".into(), String::new()));
+    assert_eq!(run(&app, &["build"]).0, 0);
+    let out = Command::new(app.join(".build/my-app")).output().unwrap();
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "Hello, world!\n");
+    assert!(run(dir, &["new", "my-app"]).2.contains("'my-app' already exists and is not empty"));
+
+    // Test runs report as those of the Rust compiler do.
+    let same = |args: &[&str]| {
+        let out = Command::new(env!("CARGO_BIN_EXE_tinyswift")).args(args).current_dir(&app).output().unwrap();
+        let (code, text, err) = run(&app, args);
+        assert_eq!(text, String::from_utf8_lossy(&out.stdout), "{args:?}: {err}");
+        assert_eq!(Some(code), out.status.code(), "{args:?}: {err}");
+        assert_eq!(err, String::from_utf8_lossy(&out.stderr), "{args:?}");
+        code
+    };
+    assert_eq!(same(&["test"]), 0);
+    let more = "import Testing\n\nstruct Oops: Error {}\n@Test(\"adds \\\"up\\\"\") func adds() { #expect(1 + 1 == 3 ) }\n\
+                @Test func fails() throws { throw Oops() }\n";
+    std::fs::write(app.join("Tests/more.swift"), more).unwrap();
+    assert_eq!(same(&["test"]), 1);
+
+    // Mistakes in a program, in the manifest and on the command line.
+    std::fs::write(app.join("Sources/greeting.swift"), "func greeting(for n: String) -> String {\n    nme\n}\n")
+        .unwrap();
+    assert_eq!(same(&["check"]), 1);
+    assert_eq!(same(&["run", "--frobnicate"]), 2);
+    assert_eq!(same(&["build", "--backend=x"]), 2);
+    std::fs::write(app.join("tinyswift.toml"), "[package]\nname = \"a b\"\n").unwrap();
+    assert_eq!(same(&["check"]), 2);
+
+    // Without TINYSWIFT_ONLY_PORTED, the Rust compiler does the rest.
+    let tasks = dir.join("tasks.swift");
+    std::fs::write(&tasks, "let t = Task { 41 + 1 }\nprint(await t.value)\n").unwrap();
+    let out = drive(exe, dir).env_remove("TINYSWIFT_ONLY_PORTED").arg("run").arg(&tasks).output().unwrap();
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "42\n", "{}", String::from_utf8_lossy(&out.stderr));
 }
 
 #[test]

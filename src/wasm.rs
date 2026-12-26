@@ -1184,6 +1184,7 @@ impl<'a> FnGen<'a> {
             Op::MemoryGrow(n) => {
                 self.get(*n).op(op::I32_WRAP_I64).op(op::MEMORY_GROW).op(0).op(op::I64_EXTEND_I32_S);
             }
+            Op::Take(_) => unreachable!("removed when the runtime library is linked"),
             Op::Bitcast(v) => {
                 if inst.results[0].1 == Type::Double {
                     self.get(*v).op(op::F64_REINTERPRET_I64);

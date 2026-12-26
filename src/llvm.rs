@@ -1088,6 +1088,7 @@ impl<'g, 'm> FnGen<'g, 'm> {
                 self.emit(format!("store i64 {kept}, ptr @ts_pages, !tbaa !5"));
                 Some(self.val(format!("select i1 {bad}, i64 -1, i64 {old}")))
             }
+            Op::Take(_) => unreachable!("removed when the runtime library is linked"),
             Op::Bitcast(v) => {
                 let x = self.v(*v);
                 Some(if ty == Type::Double {

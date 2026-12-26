@@ -308,7 +308,7 @@ extension Lower {
             switch p.steps[i] {
             case .field(let offset, let holder):
                 let old = readSlot(o.slot, holder)
-                let unique = callRaw(helper("own", holder), [old.id], ["Int"])[0]
+                let unique = callRaw(helper("own", holder), [handOver(old.id, holder)], ["Int"])[0]
                 writeSlot(o.slot, unique)
                 o.slot = .memory(unique, offset)
             case .objectField(let offset, _, _, _):
@@ -339,7 +339,7 @@ extension Lower {
                 let old = readSlot(o.slot, .optional(inner))
                 check(isSome(old), "Unexpectedly found nil while unwrapping an Optional value")
                 if isBoxed(inner) {
-                    let unique = callRaw(helper("own", .optional(inner)), [old.id], ["Int"])[0]
+                    let unique = callRaw(helper("own", .optional(inner)), [handOver(old.id, .optional(inner))], ["Int"])[0]
                     writeSlot(o.slot, unique)
                     o.slot = .memory(unique, 16)
                 }
@@ -381,7 +381,7 @@ extension Lower {
 
     func callSetter(_ slot: Slot, _ set: Sig, _ args: [Val], _ n: String, _ v: Val) throws {
         let holder = readSlot(slot, .named(n))
-        var ids = [holder.id]
+        var ids = [info(n).isClass ? holder.id : handOver(holder.id, holder.ty)]
         for a in args {
             ids.append(a.id)
         }
@@ -455,7 +455,7 @@ extension Lower {
     func reserve(_ a: Int, _ extra: Int, _ t: Ty) -> Int {
         let elem = arrayElem(t)!
         let kind = address(helper("destroy", t))
-        return callRaw("$reserve", [a, int(extra), int(isCounted(elem) ? 1 : 0), kind], ["Int"])[0]
+        return callRaw("$reserve", [handOver(a, t), int(extra), int(isCounted(elem) ? 1 : 0), kind], ["Int"])[0]
     }
 
     // ---- calls -----------------------------------------------------------
@@ -466,7 +466,9 @@ extension Lower {
         _ target: String, _ recv: Val?, _ place: Place?, _ sig: Sig, _ args: [Arg], _ result: Ty? = nil,
         _ made: Val? = nil
     ) throws -> Val {
-        var simple = true
+        // Whether nothing the call changes, and no other argument, can change
+        // what an argument is part of.
+        var simple = place == nil
         for a in args {
             var x = a.value
             if case .inOut(let inner) = x.kind {
@@ -481,7 +483,8 @@ extension Lower {
         let mark = f.pending.count
         if let r = recv {
             if sig.consumingSelf {
-                ids.append(wait(own(r)).id)
+                let v = wait(own(r))
+                ids.append(handOver(v.id, v.ty))
             } else {
                 let v = wait(r.risk == 2 || !simple ? hold(r) : r)
                 ids.append(v.id)
@@ -507,7 +510,8 @@ extension Lower {
             var v = try value(args[k].value, sig.params[k])
             if k < sig.owned.count && sig.owned[k] {
                 // The function releases it.
-                ids.append(wait(own(v)).id)
+                v = wait(own(v))
+                ids.append(handOver(v.id, v.ty))
                 continue
             }
             if v.risk == 2 || !simple {
@@ -533,7 +537,7 @@ extension Lower {
         var finals: [Ty] = []
         for (p, k) in places {
             let o = try open(p, p.steps.count)
-            ids[k] = readSlot(o.slot, p.ty).id
+            ids[k] = handOver(readSlot(o.slot, p.ty).id, p.ty)
             opened.append(o)
             finals.append(p.ty)
         }

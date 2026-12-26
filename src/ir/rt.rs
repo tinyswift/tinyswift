@@ -200,6 +200,8 @@ impl StaticData {
 
 /// Adds the runtime library's functions to `m`.
 pub fn link(m: &mut Module) {
+    // Unoptimized programs still have these.
+    m.funcs.iter_mut().for_each(opt::finish);
     m.funcs.extend(functions(m.parallel).iter().cloned());
     if m.parallel {
         m.c_source =

@@ -1297,34 +1297,37 @@ fn lower_func<'a>(cx: &'a Ctx<'a>, f: &'a FuncDecl, body_only: bool) -> Result<F
         b.throws = Some(cx.leaves_at(ret, f.name_span)?);
     }
     let mut next = 0;
-    let mut take = |b: &mut FnBuilder, name: &str, t: Type| {
+    let mut take = |b: &mut FnBuilder, name: &str, t: Type, handed_over: bool| {
         let n = cx.count(t);
-        let vals: Vec<Value> = b.f.blocks[0].params[next..next + n].iter().map(|p| p.0).collect();
+        let mut vals: Vec<Value> = b.f.blocks[0].params[next..next + n].iter().map(|p| p.0).collect();
         next += n;
+        if handed_over {
+            vals = b.hand_over(vals);
+        }
         b.declare_ty(name, t);
         b.write_var(name, vals);
     };
     // The variables of enclosing functions, or their boxes.
     for cap in &sig.captures {
         if cap.boxed {
-            take(&mut b, &closure::box_var(&cap.name), Type::Object);
+            take(&mut b, &closure::box_var(&cap.name), Type::Object, false);
             b.declare_ty(&cap.name, cap.ty);
         } else {
-            take(&mut b, &cap.name, cap.ty);
+            take(&mut b, &cap.name, cap.ty, false);
         }
     }
     if body_only {
-        take(&mut b, "self", sig.ret);
+        take(&mut b, "self", sig.ret, false);
     } else if Ctx::takes_self(sig) {
         let (id, mutating) = sig.owner.unwrap();
         let st = cx.self_type(id);
-        take(&mut b, "self", st);
+        take(&mut b, "self", st, mutating || sig.consuming_self);
         if mutating {
             b.self_out = true;
         }
     }
-    for (p, t) in f.params.iter().zip(&sig.params) {
-        take(&mut b, &p.name, *t);
+    for (i, (p, t)) in f.params.iter().zip(&sig.params).enumerate() {
+        take(&mut b, &p.name, *t, p.inout || sig.owned.get(i).copied().unwrap_or(false));
         if p.inout {
             b.inouts.push(p.name.clone());
         }
@@ -1898,6 +1901,16 @@ impl<'a> FnBuilder<'a> {
                 self.emit_call(RETAIN, vec![*v], &[]);
             }
         }
+    }
+
+    /// `vals`, whose references are handed over to a function.
+    fn hand_over(&mut self, vals: Vec<Value>) -> Vec<Value> {
+        vals.into_iter()
+            .map(|v| {
+                let t = self.types[v.0 as usize];
+                if is_ref(t) { self.emit(t, Op::Take(v)) } else { v }
+            })
+            .collect()
     }
 
     /// Releases the class references among `vals`.
@@ -3892,9 +3905,12 @@ impl<'a> FnBuilder<'a> {
                 inouts.push((call.vals.len(), x, p));
             } else {
                 let v = self.expr(&a.value)?;
-                call.vals.extend(&v);
                 // A parameter the callee owns takes over the reference.
-                if !owned.get(i).copied().unwrap_or(false) {
+                if owned.get(i).copied().unwrap_or(false) {
+                    let v = self.hand_over(v);
+                    call.vals.extend(v);
+                } else {
+                    call.vals.extend(&v);
                     call.temps.extend(v);
                 }
             }
@@ -3910,6 +3926,7 @@ impl<'a> FnBuilder<'a> {
         let mut added = 0;
         for (at, p) in places {
             let v = self.read_place(&p);
+            let v = self.hand_over(v);
             let at = at + added;
             added += v.len();
             call.vals.splice(at..at, v);
@@ -4001,15 +4018,18 @@ impl<'a> FnBuilder<'a> {
                     let mut args_call = CallArgs::default();
                     self.user_args(symbol, args, &mut args_call)?;
                     let p = self.place(recv)?;
-                    call.vals = self.read_place(&p);
+                    let v = self.read_place(&p);
+                    call.vals = self.hand_over(v);
                     call.recv = Some(p);
                     call.vals.extend(args_call.vals);
                     call.temps = args_call.temps;
                     call.places = args_call.places;
                 } else {
                     let v = self.expr(recv)?;
-                    call.vals.extend(&v);
-                    if !self.cx.checked.funcs[symbol].consuming_self {
+                    if self.cx.checked.funcs[symbol].consuming_self {
+                        call.vals = self.hand_over(v);
+                    } else {
+                        call.vals.extend(&v);
                         call.temps.extend(v);
                     }
                     self.user_args(symbol, args, &mut call)?;

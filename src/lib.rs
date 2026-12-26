@@ -145,9 +145,8 @@ pub fn test_module(
     Ok((file, tests.len()))
 }
 
-fn test_runner(tests: &[ast::TestDecl]) -> String {
-    let mut s = String::from(
-        r#"var __tsIssues = 0
+/// The first part of a test run's `main.swift`.
+pub(crate) const TEST_RUNNER: &str = r#"var __tsIssues = 0
 var __tsTestIssues = 0
 var __tsFailed = 0
 var __tsCurrent = ""
@@ -174,8 +173,10 @@ func __tsFinish() {
     }
 }
 print("◇ Test run started.")
-"#,
-    );
+"#;
+
+fn test_runner(tests: &[ast::TestDecl]) -> String {
+    let mut s = String::from(TEST_RUNNER);
     for t in tests {
         let name = match &t.display {
             Some(d) => format!("\\\"{}\\\"", d.replace('\\', "\\\\").replace('"', "\\\"")),

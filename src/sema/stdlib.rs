@@ -2533,8 +2533,10 @@ pub(super) fn inline_array(n: impl std::fmt::Display) -> String {
 }
 
 /// The library's sources, each under a line `// === <name> ===`, for the
-/// self-hosted checker (`tinyswift library-source`). In `inlineArray`,
-/// `$N` stands for the count.
+/// self-hosted compiler (`tinyswift library-source`). In `inlineArray`,
+/// `$N` stands for the count; `lowering` and `runtime` (tinyIR) are the
+/// runtime of the code that compiler makes, and `testRunner` starts the
+/// main file of a test run.
 pub(super) fn sources() -> String {
     let sections = [
         ("prelude", PRELUDE),
@@ -2546,6 +2548,9 @@ pub(super) fn sources() -> String {
         ("synchronization", SYNCHRONIZATION),
         ("concurrency", super::concurrency::PRELUDE),
         ("inlineArray", &inline_array("$N")),
+        ("lowering", include_str!("../../selfhost/support.swift")),
+        ("runtime", include_str!("../../selfhost/support.tir")),
+        ("testRunner", crate::TEST_RUNNER),
     ];
     sections.iter().map(|(name, text)| format!("// === {name} ===\n{}\n", text.trim_end())).collect()
 }

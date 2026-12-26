@@ -526,7 +526,7 @@ struct TestDecl {
 struct File {
     let items: [Item]
     let imports: [String]
-    let tests: [TestDecl]
+    var tests: [TestDecl]
     // The export names of `@_expose(wasm)` functions.
     var exposes: [String] = []
     // The functions they export.
@@ -945,9 +945,24 @@ struct JumpContext {
     var inDefer = false
 }
 
+// A file being parsed, which `#expect` quotes in its messages.
+final class SourceText {
+    let name: String
+    let chars: [Character]
+    // Where the file starts in `chars`.
+    let start: Int
+
+    init(_ name: String, _ chars: [Character], _ start: Int) {
+        self.name = name
+        self.chars = chars
+        self.start = start
+    }
+}
+
 struct Parser {
     var toks: [Token]
     var pos: Int
+    var source: SourceText? = nil
     // Where the last name read starts, and the names of the last list.
     var nameAt = noPlace
     var namesAt: [Int] = []
@@ -1509,7 +1524,7 @@ struct Parser {
             return .str(pieces)
         case .ident(let name):
             if name == "#expect" {
-                throw ParseError(message: "unsupported: #expect")
+                return try expectMacro()
             }
             if isPunct("<") && !token().spaceBefore && startsUppercase(name) {
                 // `Stack<Int>(...)` calls a generic type's initializer.
@@ -1544,6 +1559,29 @@ struct Parser {
         case .eof:
             throw ParseError(message: "expected expression, found end of file", at: here())
         }
+    }
+
+    // `#expect(condition)`: a call of the test runner's `__tsExpect`, which
+    // also gets the condition's source text and location.
+    mutating func expectMacro() throws -> Expr {
+        let start = lastPlace()
+        try expect("(", "after '#expect'")
+        let from = here()
+        let cond = try expr()
+        var to = here()
+        try expect(")", "to end '#expect'")
+        var text = ""
+        var location = ""
+        if let s = source {
+            while to > from && s.chars[to - 1].isWhitespace {
+                to -= 1
+            }
+            text = String(s.chars[from..<to])
+            let (line, column) = lineColumn(s.chars, s.start, start)
+            location = "\(s.name):\(line):\(column)"
+        }
+        let args = [cond, Expr.str([.lit(text)]), Expr.str([.lit(location)])]
+        return .call(.name("__tsExpect"), args.map { Arg(label: "", value: $0) })
     }
 
     mutating func primaryPunct(_ p: String) throws -> Expr {
@@ -1977,6 +2015,9 @@ struct Parser {
                 _ = bump()
                 try expect("(", "after '@_extern'")
                 let convention = try identName("'c' or 'wasm'")
+                if convention == "wasm" {
+                    throw ParseError(message: "unsupported: WebAssembly imports")
+                }
                 if convention != "c" {
                     throw ParseError(
                         message: "unsupported '@_extern' convention '\(convention)' (expected 'c' or 'wasm')",

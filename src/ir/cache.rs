@@ -136,7 +136,8 @@ pub fn optimize(m: &mut Module, path: &Path, salt: &[u8]) -> Reused {
     let mut done: Vec<Option<Function>> =
         opt::map_parallel(&all, |&i| decode(store.body(&keys[i])?, &labels).filter(|f| f.name == raw[i].name));
     let missing: Vec<usize> = all.iter().copied().filter(|i| done[*i].is_none()).collect();
-    let made = compute(raw, &index, &summaries, &mut rounds, last, &missing);
+    let mut made = compute(raw, &index, &summaries, &mut rounds, last, &missing);
+    made.iter_mut().for_each(opt::finish);
     let bytes = opt::map_parallel(&made, |f| encode(f, &labels));
     store.finish(path, salt, &keys, missing.iter().copied().zip(bytes).collect());
     for (i, f) in missing.iter().zip(made) {
@@ -644,6 +645,7 @@ fn encode_op(w: &mut Writer, op: &Op) {
         Op::MemorySize => tagged(21, &[]),
         Op::MemoryGrow(n) => tagged(22, &[*n]),
         Op::Bitcast(v) => tagged(23, &[*v]),
+        Op::Take(v) => tagged(37, &[*v]),
         Op::WriteMem(a, n) => tagged(24, &[*a, *n]),
         Op::ReadMem(a, n) => tagged(25, &[*a, *n]),
         Op::ArgsSizes => tagged(26, &[]),
@@ -695,6 +697,7 @@ fn decode_op(r: &mut Reader) -> Option<Op> {
         21 => Op::MemorySize,
         22 => Op::MemoryGrow(r.value()?),
         23 => Op::Bitcast(r.value()?),
+        37 => Op::Take(r.value()?),
         24 => Op::WriteMem(r.value()?, r.value()?),
         25 => Op::ReadMem(r.value()?, r.value()?),
         26 => Op::ArgsSizes,

@@ -424,6 +424,13 @@ final class Lower {
         return parts.joined(separator: ", ")
     }
 
+    // The value `v` of type `t`, whose reference a function takes over (an
+    // `inout` argument's, or one that it releases): the optimizer must not
+    // count on that reference to keep the value any more.
+    func handOver(_ v: Int, _ t: Ty) -> Int {
+        return isCounted(t) ? op("Int", "take %\(v)") : v
+    }
+
     // A call of a function with results of types `types`.
     func callRaw(_ name: String, _ args: [Int], _ types: [String]) -> [Int] {
         let n = irName(name)
@@ -1005,7 +1012,8 @@ final class Lower {
             params.append(irType(t))
             values.append(fresh())
         }
-        if let v = this {
+        if var v = this {
+            v.id = v.owned ? handOver(v.id, v.ty) : v.id
             let uid = local("self", v, v.owned)
             if returnsSelf {
                 finals.append(uid)
@@ -1017,7 +1025,8 @@ final class Lower {
         }
         for k in 0..<d.params.count {
             let p = d.params[k]
-            let v = Val(id: values[k], ty: sig.params[k], owned: p.isInout || (k < sig.owned.count && sig.owned[k]))
+            var v = Val(id: values[k], ty: sig.params[k], owned: p.isInout || (k < sig.owned.count && sig.owned[k]))
+            v.id = v.owned ? handOver(v.id, v.ty) : v.id
             if p.isInout {
                 c.scopes[1][p.name] = VarInfo(ty: v.ty, mutable: true)
                 finals.append(local(p.name, v, true))
