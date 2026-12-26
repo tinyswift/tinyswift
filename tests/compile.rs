@@ -297,6 +297,35 @@ fn wasm_tests() {
     });
 }
 
+/// Calls in tail position are Wasm tail calls: deep tail recursion runs
+/// in constant stack space (it overflows the stack without them).
+#[test]
+fn wasm_tail_calls() {
+    if !node_available() {
+        return;
+    }
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let dir = temp_dir("tail-calls");
+    std::fs::create_dir_all(&dir).unwrap();
+    let wasm = dir.join("tail_calls.wasm");
+    let out = Command::new(bin())
+        .arg("emit-wasm")
+        .arg(root.join("tests/wasm/tail_calls.swift"))
+        .arg("-o")
+        .arg(&wasm)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let out = Command::new("node")
+        .arg("--no-warnings")
+        .arg(root.join("tests/support/wasi_run.mjs"))
+        .arg(&wasm)
+        .output()
+        .unwrap();
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "8999997\n", "{}", String::from_utf8_lossy(&out.stderr));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// WASI 0.2 components (`emit-wasm --component`), run with wasmtime
 /// (skipped when it is missing, unless `TINYSWIFT_REQUIRE_WASMTIME` is set,
 /// as in CI). `wasi:cli/exit` only reports failure, so a trap exits with 1.

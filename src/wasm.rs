@@ -771,10 +771,12 @@ impl<'a> FnGen<'a> {
     fn within(&mut self, b: usize, merges: &[usize]) -> Result<(), String> {
         match merges.split_first() {
             None => {
-                for i in 0..self.f.blocks[b].insts.len() {
+                let n = self.f.blocks[b].insts.len();
+                let tail = self.is_tail_call(b);
+                for i in 0..n - usize::from(tail) {
                     self.inst(&self.f.blocks[b].insts[i])?;
                 }
-                self.terminator(b)
+                if tail { self.tail_call(&self.f.blocks[b].insts[n - 1]) } else { self.terminator(b) }
             }
             Some((&y, rest)) => {
                 self.code.block();
@@ -785,6 +787,42 @@ impl<'a> FnGen<'a> {
                 self.tree(y)
             }
         }
+    }
+
+    /// Whether block `b` ends in a call whose results it returns as they
+    /// are: a tail call, which reuses the frame (so tail recursion runs in
+    /// constant stack space).
+    fn is_tail_call(&self, b: usize) -> bool {
+        let block = &self.f.blocks[b];
+        let (Some(last), Terminator::Return(vals)) = (block.insts.last(), &block.term) else {
+            return false;
+        };
+        let direct = matches!(&last.op, Op::Call(name, _) if !name.starts_with("c:"));
+        (direct || matches!(last.op, Op::CallIndirect(..)))
+            && last.results.len() == vals.len()
+            && last.results.iter().zip(vals).all(|(r, v)| r.0 == *v)
+    }
+
+    fn tail_call(&mut self, inst: &ir::Inst) -> Result<(), String> {
+        match &inst.op {
+            Op::Call(name, args) => {
+                for a in args {
+                    self.get(*a);
+                }
+                let idx = *self.index.get(name.as_str()).ok_or_else(|| format!("unknown function {name}"))?;
+                self.code.return_call(idx);
+            }
+            Op::CallIndirect(callee, args) => {
+                for a in args {
+                    self.get(*a);
+                }
+                self.get(*callee).op(op::I32_WRAP_I64);
+                let ty = self.sig_index(args, &inst.results);
+                self.code.return_call_indirect(ty);
+            }
+            _ => unreachable!(),
+        }
+        Ok(())
     }
 
     fn depth(&self, f: Frame) -> u32 {
@@ -840,6 +878,20 @@ impl<'a> FnGen<'a> {
             }
         }
         Ok(())
+    }
+
+    /// The index of the function type of an indirect call.
+    fn sig_index(&mut self, args: &[Value], results: &[(Value, Type)]) -> u32 {
+        let params: Vec<ValType> = args.iter().map(|a| valtype(self.ty(*a))).collect();
+        let results: Vec<ValType> = results.iter().map(|r| valtype(r.1)).collect();
+        let key = (params, results);
+        (match self.sigs.iter().position(|t| *t == key) {
+            Some(i) => i,
+            None => {
+                self.sigs.push(key);
+                self.sigs.len() - 1
+            }
+        }) as u32
     }
 
     fn get(&mut self, v: Value) -> &mut Code {
@@ -961,16 +1013,7 @@ impl<'a> FnGen<'a> {
                     self.get(*a);
                 }
                 self.get(*callee).op(op::I32_WRAP_I64);
-                let params: Vec<ValType> = args.iter().map(|a| valtype(self.ty(*a))).collect();
-                let results: Vec<ValType> = inst.results.iter().map(|r| valtype(r.1)).collect();
-                let key = (params, results);
-                let ty = match self.sigs.iter().position(|t| *t == key) {
-                    Some(i) => i,
-                    None => {
-                        self.sigs.push(key);
-                        self.sigs.len() - 1
-                    }
-                } as u32;
+                let ty = self.sig_index(args, &inst.results);
                 self.code.call_indirect(ty);
                 for (r, _) in inst.results.iter().rev() {
                     self.code.set(self.local[r.0 as usize]);

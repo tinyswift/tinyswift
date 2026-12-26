@@ -63,6 +63,8 @@ pub mod op {
     pub const RETURN: u8 = 0x0f;
     pub const CALL: u8 = 0x10;
     pub const CALL_INDIRECT: u8 = 0x11;
+    pub const RETURN_CALL: u8 = 0x12;
+    pub const RETURN_CALL_INDIRECT: u8 = 0x13;
     pub const DROP: u8 = 0x1a;
     pub const SELECT: u8 = 0x1b;
     pub const LOCAL_GET: u8 = 0x20;
@@ -229,6 +231,13 @@ impl Code {
         self
     }
 
+    /// A tail call (Wasm 3.0): returns what `f` returns, reusing the frame.
+    pub fn return_call(&mut self, f: u32) -> &mut Self {
+        self.bytes.push(op::RETURN_CALL);
+        self.calls.push((self.bytes.len(), f));
+        self
+    }
+
     /// The bytes with call sites filled in.
     fn finish(&self, remap: &impl Fn(u32) -> u32) -> Vec<u8> {
         let mut out = Vec::with_capacity(self.bytes.len() + 2 * self.calls.len());
@@ -245,6 +254,13 @@ impl Code {
     /// Calls the function at the table index on the stack, of type `ty`.
     pub fn call_indirect(&mut self, ty: u32) -> &mut Self {
         self.idx(op::CALL_INDIRECT, ty);
+        self.bytes.push(0);
+        self
+    }
+
+    /// `call_indirect` as a tail call.
+    pub fn return_call_indirect(&mut self, ty: u32) -> &mut Self {
+        self.idx(op::RETURN_CALL_INDIRECT, ty);
         self.bytes.push(0);
         self
     }

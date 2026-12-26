@@ -463,7 +463,18 @@ Status: ✅ done · 🚧 in progress · ⏳ planned
   case's index) or, when cases carry a number or `Bool`, variants
   (`variant reading { celsius(f64), missing }`). Cases with several
   payloads (tuples) and payloads of strings, arrays or structs are next.
-* Optional Wasm GC lowering for classes in browser targets.
+* ✅ Wasm 3.0 tail calls: a call whose results the function returns as
+  they are becomes `return_call` (or `return_call_indirect`), reusing the
+  frame, so tail recursion runs in constant stack space (3,000,000 calls
+  deep in the test; it overflowed before). Node 20+, wasmtime and current
+  browsers run them by default.
+* Wasm GC lowering for classes: on hold. Swift's classes have
+  deterministic `deinit` and weak references, which ARC gives and a
+  tracing GC does not, and strings and arrays (and the runtime written in
+  Swift) live in linear memory, so GC objects would mix with linear-memory
+  references. It would pay off for passing objects to JavaScript without
+  copying; worth revisiting with the JS embedding API (`externref`)
+  rather than as the default lowering.
 * ✅ Browser playground (`playground/`): the tinyswift compiler built for
   Wasm (≈1.2 MB, no imports), compiling and running code client-side with a
   tiny WASI host. CI builds it and runs every run test through it.
