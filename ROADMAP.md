@@ -643,10 +643,15 @@ Status: ✅ done · 🚧 in progress · ⏳ planned
   (`TINYSWIFT_THREADS` sets another number); the others take turns on the
   thread that started them. On 4 cores, 250,000 tiny tasks take 0.06 s
   (goroutines: 0.17 s).
+* ✅ Actors on several cores: in programs whose tasks run in parallel, an
+  actor's methods, the tasks they start and reads of its variables from
+  outside hold the actor's lock, and give it up while they wait. An actor
+  that exchanges values with others that aren't `Sendable` stays, with the
+  tasks that use it, on one thread. `static let`s are set once, by
+  whichever thread needs them first.
 * 🚧 Tasks on several CPU cores, for the rest of what may run in
-  parallel: tasks that use actors, `static let`s or `@MainActor` code
-  (they stay on one thread for now), `async let`, `Task.detached` and
-  locks. The design:
+  parallel: programs with `@MainActor` code (they stay on one thread for
+  now), `async let`, `Task.detached` and locks. The design:
   * **What runs in parallel** is what Swift runs off the main actor: task
     group children and `async let`, then `Task.detached` and tasks started
     outside any actor. Tasks started by top-level code stay on the main

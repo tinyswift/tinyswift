@@ -16,6 +16,41 @@
 //! first 16 KiB, which are the main thread's; `ts_thread_base` is its
 //! address.
 
+/// Setting each `static let` once, for all native backends. For static
+/// property number `i`, `ts_par_once(i)` returns 1 to the first thread that
+/// asks, which sets it and calls `ts_par_once_done(i)`; others wait. An
+/// initializer that uses its own property finds it not set yet.
+pub const ONCE_C: &str = r#"
+#include <pthread.h>
+#include <stdint.h>
+static unsigned char ts_par_set[65536]; /* 1 being set, 2 set */
+static pthread_mutex_t ts_par_once_lock;
+static pthread_once_t ts_par_once_ready = PTHREAD_ONCE_INIT;
+static void ts_par_once_init(void) {
+    pthread_mutexattr_t a;
+    pthread_mutexattr_init(&a);
+    pthread_mutexattr_settype(&a, PTHREAD_MUTEX_RECURSIVE);
+    pthread_mutex_init(&ts_par_once_lock, &a);
+}
+int64_t ts_par_once(int64_t i) {
+    if (__atomic_load_n(&ts_par_set[i], __ATOMIC_ACQUIRE) == 2) return 0;
+    pthread_once(&ts_par_once_ready, ts_par_once_init);
+    pthread_mutex_lock(&ts_par_once_lock);
+    if (ts_par_set[i] == 0) {
+        __atomic_store_n(&ts_par_set[i], 1, __ATOMIC_RELAXED);
+        return 1; /* with the lock */
+    }
+    pthread_mutex_unlock(&ts_par_once_lock);
+    return 0;
+}
+void ts_par_once_done(int64_t i) {
+    __atomic_store_n(&ts_par_set[i], 2, __ATOMIC_RELEASE);
+    pthread_mutex_unlock(&ts_par_once_lock);
+}
+"#;
+/// The most static properties a multi-threaded program can have.
+pub const MAX_STATICS: usize = 65536;
+
 /// The runtime's C source.
 pub const PARALLEL_C: &str = r#"
 #include <pthread.h>

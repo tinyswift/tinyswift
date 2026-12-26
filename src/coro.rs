@@ -885,6 +885,8 @@ int64_t ts_co_yield(void) { return 0; }
 int64_t ts_co_run(void) { return 0; }
 void ts_co_lock(int64_t key) { (void)key; }
 void ts_co_unlock(int64_t key) { (void)key; }
+int64_t ts_co_actor_enter(int64_t *lock) { (void)lock; return 0; }
+void ts_co_actor_leave(int64_t *lock, int64_t before) { (void)lock; (void)before; }
 int64_t ts_co_park(int64_t key) { (void)key; return 0; }
 void ts_co_wake(int64_t key) { (void)key; }
 int64_t ts_co_sleep(int64_t ns) { (void)ns; return 0; }
@@ -900,8 +902,15 @@ pub const KEYED: [(&str, &str); 4] = [
     ("__tsCoWake", "ts_co_wake"),
 ];
 
+/// The builtins that move the running task to an actor, whose lock it then
+/// holds, and back to where it was (see `sema::parallel`).
+pub const ACTOR_ENTER: &str = "__tsActorEnter";
+pub const ACTOR_LEAVE: &str = "__tsActorLeave";
+/// The hidden stored property of an actor that is its lock.
+pub const ACTOR_LOCK: &str = "$lock";
+
 /// Whether C function `name` belongs to this runtime and never waits, so
 /// that native code need not write out its buffered output before calling it.
 pub fn is_quiet(name: &str) -> bool {
-    matches!(name, "ts_co_lock" | "ts_co_unlock" | "ts_co_wake")
+    matches!(name, "ts_co_lock" | "ts_co_unlock" | "ts_co_wake" | "ts_par_once" | "ts_par_once_done")
 }

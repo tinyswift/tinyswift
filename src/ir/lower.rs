@@ -502,8 +502,8 @@ pub fn lower(checked: &Checked, module: &str) -> Result<Module> {
     funcs.extend(local);
     funcs.retain(|f| f.extern_c.is_none());
     let cx = cx;
-    for st in statics {
-        m.funcs.push(static_init(&cx, st)?);
+    for (i, st) in statics.into_iter().enumerate() {
+        m.funcs.push(static_init(&cx, st, i)?);
     }
     for f in funcs {
         m.funcs.push(lower_func(&cx, f, false)?);
@@ -997,23 +997,37 @@ fn static_init_name(unique: &str) -> String {
 
 /// The function that initializes a static stored property on first use,
 /// as Swift does.
-fn static_init<'a>(cx: &'a Ctx<'a>, st: &'a crate::ast::StaticDecl) -> Result<Function> {
+fn static_init<'a>(cx: &'a Ctx<'a>, st: &'a crate::ast::StaticDecl, index: usize) -> Result<Function> {
     let mut b = FnBuilder::new(cx, static_init_name(&st.unique), vec![], vec![]);
     let done = static_done(&st.unique);
-    let set = b.emit(Type::Bool, Op::LoadGlobal(done.clone()));
+    let parallel = cx.checked.parallel;
+    let index = b.int(index as i128);
     let (ret, go) = (b.new_block(), b.new_block());
-    b.branch(set, ret, go);
+    if parallel {
+        let first = b.emit_call("c:ts_par_once", vec![index], &[Type::Int])[0];
+        let zero = b.int(0);
+        let set = b.emit(Type::Bool, Op::Binary(BinOp::Eq, first, zero));
+        b.branch(set, ret, go);
+    } else {
+        let set = b.emit(Type::Bool, Op::LoadGlobal(done.clone()));
+        b.branch(set, ret, go);
+    }
     b.enter(ret);
     b.terminate(Terminator::Return(vec![]));
     b.enter(go);
-    let t = b.boolean(true);
-    b.emit_void(Op::StoreGlobal(done, t));
+    if !parallel {
+        let t = b.boolean(true);
+        b.emit_void(Op::StoreGlobal(done, t));
+    }
     b.push_scope();
     let v = b.expr(&st.init)?;
     for (i, v) in v.into_iter().enumerate() {
         b.emit_void(Op::StoreGlobal(leaf_name(&st.unique, st.resolved, i), v));
     }
     b.pop_scope()?;
+    if parallel {
+        b.emit_call("c:ts_par_once_done", vec![index], &[]);
+    }
     b.terminate(Terminator::Return(vec![]));
     Ok(b.finish())
 }
@@ -3923,6 +3937,25 @@ impl<'a> FnBuilder<'a> {
                 let r = self.emit_call(&format!("c:{f}"), vec![obj], results);
                 self.release(&[obj]);
                 return Ok(r.first().copied());
+            }
+            crate::coro::ACTOR_ENTER | crate::coro::ACTOR_LEAVE => {
+                if !self.cx.checked.parallel {
+                    return Ok(Some(self.int(0))); // one thread: tasks take turns anyway
+                }
+                let Type::Class(id) = args[0].value.ty else { unreachable!("an actor") };
+                let (field, _) = self.cx.info(id).field(crate::coro::ACTOR_LOCK).expect("an actor's lock");
+                let obj = self.one(&args[0].value)?;
+                let offset = self.int(CLASS_HEADER as i128 + 8 * self.cx.field_offset(id, field) as i128);
+                let lock = self.emit(Type::Int, Op::Binary(BinOp::WAdd, obj, offset));
+                let mut results = vec![];
+                if name == crate::coro::ACTOR_ENTER {
+                    results = self.emit_call("c:ts_co_actor_enter#p.", vec![lock], &[Type::Int]);
+                } else {
+                    let before = self.one(&args[1].value)?;
+                    self.emit_call("c:ts_co_actor_leave#p..", vec![lock, before], &[]);
+                }
+                self.release(&[obj]);
+                return Ok(results.first().copied());
             }
             "__tsArgCount" => return Ok(Some(self.emit_call("rt:_tsArgCount", vec![], &[Type::Int])[0])),
             "__tsWallNanos" => return Ok(Some(self.emit(Type::Int, Op::Now(crate::ir::CLOCK_WALL)))),

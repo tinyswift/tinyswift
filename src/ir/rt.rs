@@ -153,7 +153,8 @@ pub fn string_objects(m: &Module) -> (Vec<u8>, std::collections::HashMap<String,
 pub fn link(m: &mut Module) {
     m.funcs.extend(functions(m.parallel).iter().cloned());
     if m.parallel {
-        m.c_source = format!("#define TS_PARALLEL 1\n{}{}", m.c_source, crate::parallel::PARALLEL_C);
+        m.c_source =
+            format!("#define TS_PARALLEL 1\n{}{}{}", m.c_source, crate::parallel::PARALLEL_C, crate::parallel::ONCE_C);
     }
     // Only what the program uses.
     opt::remove_unused_functions(m);

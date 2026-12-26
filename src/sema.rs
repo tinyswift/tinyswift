@@ -519,6 +519,7 @@ pub fn check_with(program: Program, intrinsics: bool) -> Result<Checked> {
 }
 
 fn check_program(mut program: Program, intrinsics: bool) -> Result<Checked> {
+    parallel::add_actor_locks(&mut program);
     let mut cx = Checker {
         intrinsics,
         foundation: false,
@@ -1219,6 +1220,9 @@ fn check_program(mut program: Program, intrinsics: bool) -> Result<Checked> {
         .cloned()
         .collect();
     let parallel = parallel::mark_tasks(&mut program, &cx, &overrides, &implicit);
+    if parallel {
+        parallel::lock_actors(&mut program, &mut cx);
+    }
     let wasm_exports = wasm_exports(&program, &cx.all_sigs, &cx.structs)?;
     let c_exports = cx.c_exports(&program)?;
     Ok(Checked {

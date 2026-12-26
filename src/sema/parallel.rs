@@ -5,8 +5,8 @@
 //!
 //! - it captures only `Sendable` values, none of them by reference;
 //! - nothing it can call belongs to the main thread: global and static
-//!   variables, the program's input and arguments, and (for now) actors,
-//!   which count on tasks taking turns, and lazily set `static let`s.
+//!   variables, the program's input and arguments, and actors that are
+//!   handed (or hand out) values that aren't `Sendable`.
 //!
 //! Any other child task runs on the thread that started it, taking turns
 //! with its other tasks. The library's `addTask` has a hidden parameter
@@ -15,9 +15,15 @@
 //! compared and what a stored property starts as aren't followed to the
 //! tasks they run in: if any of those need the main thread, all tasks stay
 //! on it.
+//!
+//! In a program with tasks on several threads, an actor has a lock, which
+//! its methods hold while they run (`lock_actors`). A task holds the lock
+//! of one actor at a time, and none while it waits (see `crate::coro`).
 
 use super::moves::for_each_child;
 use super::*;
+use crate::coro::{ACTOR_ENTER, ACTOR_LEAVE, ACTOR_LOCK};
+use std::cell::RefCell;
 
 /// The hidden parameter of `addTask` (its first).
 const FLAG: &str = "__parallel";
@@ -36,35 +42,100 @@ struct Finder<'a> {
     constants: HashSet<String>,
     /// All other globals.
     variables: HashSet<String>,
+    /// The `static let`s, which are set on first use.
+    lazy: HashSet<String>,
+    /// Actors that share values with others that aren't `Sendable`, or
+    /// whose variables are changed from outside.
+    leaky: RefCell<HashSet<StructId>>,
+}
+
+/// The name under which `Facts` has the initializer of a `static let`.
+fn initializer(unique: &str) -> String {
+    format!("$init {unique}")
 }
 
 impl Finder<'_> {
-    fn is_actor(&self, t: Type) -> bool {
-        matches!(t, Type::Class(id) if self.cx.struct_info(id).is_actor)
+    fn sendable(&self, t: Type) -> bool {
+        self.cx.is_sendable(t, &mut Vec::new())
+    }
+
+    /// The actor whose member `symbol` is.
+    fn actor_of(&self, symbol: &str) -> Option<StructId> {
+        let id = self.cx.all_sigs.get(symbol)?.owner?.0;
+        self.cx.struct_info(id).is_actor.then_some(id)
+    }
+
+    /// Notes a use of actor member `symbol` from outside.
+    fn outside_call(&self, symbol: &str) {
+        let Some(id) = self.actor_of(symbol) else { return };
+        let sig = &self.cx.all_sigs[symbol];
+        let init = sig.kind == FuncKind::Init;
+        if !sig.params.iter().all(|p| self.sendable(*p)) || !(init || self.sendable(sig.ret)) {
+            self.leaky.borrow_mut().insert(id);
+        }
+    }
+
+    /// Notes that the place `e` is changed.
+    fn changed(&self, e: &Expr) {
+        match &e.kind {
+            ExprKind::Member(base, ..) => match actor(self.cx, base) {
+                Some(id) => {
+                    self.leaky.borrow_mut().insert(id);
+                }
+                None => self.changed(base),
+            },
+            ExprKind::Subscript(a, _)
+            | ExprKind::DictDefault(a, ..)
+            | ExprKind::TupleField(a, _)
+            | ExprKind::ForceUnwrap(a)
+            | ExprKind::BindOptional(a)
+            | ExprKind::OptionalEval(a)
+            | ExprKind::InOut(a)
+            | ExprKind::Paren(a) => self.changed(a),
+            _ => {}
+        }
     }
 
     fn expr(&self, e: &mut Expr, facts: &mut Facts) {
         let ty = e.ty;
         match &mut e.kind {
             ExprKind::Name(n) => {
-                facts.needs_main |= self.variables.contains(n)
-                    || (self.constants.contains(n) && !self.cx.is_sendable(ty, &mut Vec::new()));
+                let constant = self.constants.contains(n) || self.lazy.contains(n);
+                facts.needs_main |= self.variables.contains(n) || (constant && !self.sendable(ty));
+                if self.lazy.contains(n) {
+                    facts.calls.insert(initializer(n));
+                }
             }
             ExprKind::FuncRef(s) => {
+                self.outside_call(s);
                 facts.calls.insert(s.clone());
             }
             // A closure kept in an object may come from anywhere.
             ExprKind::Member(base, ..) => {
                 let f = ty.optional_inner().unwrap_or(ty);
-                facts.needs_main |=
-                    self.is_actor(base.ty) || (matches!(f, Type::Func(_)) && matches!(base.ty, Type::Class(_)));
+                facts.needs_main |= matches!(f, Type::Func(_)) && matches!(base.ty, Type::Class(_));
+                if let Some(id) = actor(self.cx, base)
+                    && !self.sendable(ty)
+                {
+                    self.leaky.borrow_mut().insert(id);
+                }
             }
+            ExprKind::InOut(place) => self.changed(place),
             ExprKind::Closure(c) => self.block(&mut c.body, facts),
             ExprKind::Call { callee, target, .. } => match target {
                 CallTarget::Func(s) | CallTarget::Super(s) => {
+                    self.outside_call(s);
                     facts.calls.insert(s.clone());
                 }
-                CallTarget::Method { symbol, .. } => {
+                CallTarget::Method { symbol, mutating } => {
+                    if let Callee::Method(recv, ..) = callee {
+                        if !matches!(recv.kind, ExprKind::SelfRef) {
+                            self.outside_call(symbol);
+                        }
+                        if *mutating {
+                            self.changed(recv);
+                        }
+                    }
                     facts.calls.insert(symbol.clone());
                     facts.calls.extend(self.overrides.get(symbol).into_iter().flatten().map(|o| o.1.clone()));
                 }
@@ -74,9 +145,16 @@ impl Finder<'_> {
                 CallTarget::Witness(slot) => {
                     let Callee::Method(r, ..) = callee else { return facts.needs_main = true };
                     let Type::Existential(p) = r.ty else { return facts.needs_main = true };
-                    for (_, w) in self.cx.witnesses.iter().filter(|(k, _)| k.1 == p) {
-                        if let Some(existentials::Witness::Method(s)) = w.get(*slot) {
-                            facts.calls.insert(s.clone());
+                    for ((id, _), w) in self.cx.witnesses.iter().filter(|(k, _)| k.1 == p) {
+                        match w.get(*slot) {
+                            Some(existentials::Witness::Method(s)) => {
+                                self.outside_call(s);
+                                facts.calls.insert(s.clone());
+                            }
+                            _ if self.cx.struct_info(*id).is_actor => {
+                                self.leaky.borrow_mut().insert(*id);
+                            }
+                            _ => {}
                         }
                     }
                 }
@@ -89,12 +167,13 @@ impl Finder<'_> {
     }
 
     fn block(&self, b: &mut Block, facts: &mut Facts) {
+        for_each_change(b, &mut |place| self.changed(place));
         for_each_expr(b, &mut |e| self.expr(e, facts));
     }
 
     /// Whether closure `c` may be handed to another thread.
     fn can_move(&self, c: &mut Closure, main: &HashSet<String>) -> bool {
-        if c.captures.iter().any(|v| v.boxed || !self.cx.is_sendable(v.ty, &mut Vec::new())) {
+        if c.captures.iter().any(|v| v.boxed || !self.sendable(v.ty)) {
             return false;
         }
         let mut facts = Facts::default();
@@ -126,6 +205,49 @@ impl Finder<'_> {
             }
         }
         any
+    }
+}
+
+/// The actor `base` refers to, unless it is `self`.
+fn actor(cx: &Checker, base: &Expr) -> Option<StructId> {
+    match base.ty {
+        Type::Class(id) if cx.struct_info(id).is_actor && !matches!(base.kind, ExprKind::SelfRef) => Some(id),
+        _ => None,
+    }
+}
+
+/// Calls `f` on the target of every assignment in `b` (outside closures).
+fn for_each_change(b: &mut Block, f: &mut dyn FnMut(&Expr)) {
+    for s in &mut b.stmts {
+        if let StmtKind::Assign { target, .. } = &s.kind {
+            f(target);
+        }
+        for_each_block(s, &mut |b| for_each_change(b, f));
+    }
+}
+
+/// Calls `f` on the blocks directly in `s`.
+fn for_each_block(s: &mut Stmt, f: &mut dyn FnMut(&mut Block)) {
+    match &mut s.kind {
+        StmtKind::If { then, els, .. } => {
+            f(then);
+            els.iter_mut().for_each(f);
+        }
+        StmtKind::Guard { els: b, .. }
+        | StmtKind::While { body: b, .. }
+        | StmtKind::RepeatWhile { body: b, .. }
+        | StmtKind::ForRange { body: b, .. }
+        | StmtKind::ForEach { body: b, .. }
+        | StmtKind::Block(b)
+        | StmtKind::Defer(b) => f(b),
+        StmtKind::Switch { cases, .. } => cases.iter_mut().for_each(|c| f(&mut c.body)),
+        StmtKind::DoCatch { body, catches, .. } => {
+            f(body);
+            catches.iter_mut().for_each(|c| f(&mut c.body));
+        }
+        StmtKind::LocalFunc(d) => f(&mut d.body),
+        StmtKind::Labeled { body, .. } => for_each_block(body, f),
+        _ => {}
     }
 }
 
@@ -240,6 +362,7 @@ pub(super) fn mark_tasks(
         return false;
     }
     let mut constants = HashSet::new();
+    let mut lazy = HashSet::new();
     let mut variables: HashSet<String> = cx.globals.iter().map(|g| g.0.clone()).collect();
     for item in &program.items {
         match item {
@@ -250,13 +373,18 @@ pub(super) fn mark_tasks(
                 constants.extend(names.iter().flatten().map(|n| n.0.clone()));
             }
             Item::Struct(StructDecl { statics, .. }) | Item::Enum(EnumDecl { statics, .. }) => {
-                variables.extend(statics.iter().map(|s| s.unique.clone()));
+                for s in statics {
+                    if s.mutable { &mut variables } else { &mut lazy }.insert(s.unique.clone());
+                }
             }
             _ => {}
         }
     }
-    variables.retain(|v| !constants.contains(v));
-    let finder = Finder { cx, overrides, constants, variables };
+    variables.retain(|v| !constants.contains(v) && !lazy.contains(v));
+    if lazy.len() + variables.len() > crate::parallel::MAX_STATICS {
+        return false;
+    }
+    let finder = Finder { cx, overrides, constants, variables, lazy, leaky: RefCell::default() };
 
     let mut all: HashMap<String, Facts> = HashMap::new();
     let mut unseen = Facts::default();
@@ -267,16 +395,30 @@ pub(super) fn mark_tasks(
                 finder.expr(d, &mut unseen);
             }
         }
+        if let Item::Struct(StructDecl { statics, .. }) | Item::Enum(EnumDecl { statics, .. }) = item {
+            for s in statics {
+                let mut facts = Facts::default();
+                finder.expr(&mut s.init, &mut facts);
+                all.insert(initializer(&s.unique), facts);
+            }
+        }
         for f in functions(item) {
             let mut facts = Facts::default();
             finder.block(&mut f.body, &mut facts);
             if f.kind == FuncKind::Deinit {
                 unseen.calls.insert(f.symbol.clone());
-            } else if cx.all_sigs.get(&f.symbol).and_then(|s| s.owner).is_some_and(|o| cx.struct_info(o.0).is_actor) {
-                facts.needs_main = true;
             }
             all.insert(f.symbol.clone(), facts);
         }
+        // Top-level code, for the actors it shares values with.
+        if let Item::Stmt(s) = item {
+            let mut block = Block { stmts: vec![s.clone()] };
+            finder.block(&mut block, &mut Facts::default());
+        }
+    }
+    let leaky = finder.leaky.borrow().clone();
+    for (symbol, facts) in &mut all {
+        facts.needs_main |= finder.actor_of(symbol).is_some_and(|id| leaky.contains(&id));
     }
     // The functions that need the main thread, themselves or through others.
     let mut callers: HashMap<&str, Vec<&str>> = HashMap::new();
@@ -307,6 +449,200 @@ pub(super) fn mark_tasks(
     any
 }
 
+/// Gives each actor a lock: a hidden stored property, 0 when it is free.
+pub(super) fn add_actor_locks(program: &mut Program) {
+    for item in &mut program.items {
+        if let Item::Struct(s) = item
+            && s.is_actor
+        {
+            let span = s.name_span;
+            s.fields.push(FieldDecl {
+                mutable: true,
+                ownership: Ownership::Strong,
+                name: ACTOR_LOCK.into(),
+                ty: Some(TypeRef { kind: TypeRefKind::Name("Int".into()), span }),
+                default: Some(Expr::new(ExprKind::Int(0), span)),
+                span,
+            });
+        }
+    }
+}
+
+/// The library functions that start a task which stays on the actor that
+/// starts it.
+const TASK_STARTERS: [&str; 4] = ["__tsTask", "__tsVoidTask", "__tsThrowingTask", "__tsThrowingVoidTask"];
+
+struct Locker<'a> {
+    cx: &'a Checker,
+    /// The outside reads of actors' variables, which become calls of
+    /// getters: the actor, the variable, its type.
+    reads: Vec<(StructId, String, Type)>,
+}
+
+/// The symbol of the getter for outside reads of a variable of an actor.
+fn getter(cx: &Checker, id: StructId, name: &str) -> String {
+    format!("{}.$read {name}", cx.struct_info(id).name)
+}
+
+/// Runs `body` on the actor `self`, whose type is `t`:
+/// `let before = enter(self); defer { leave(self, before) }`.
+fn on_actor(body: &mut Block, t: Type, span: Span) {
+    let expr = |kind, ty| Expr { kind, span, ty };
+    let call = |name: &str, args: Vec<Expr>, ty| {
+        let args = args.into_iter().map(|value| Arg { label: None, value }).collect();
+        let target = CallTarget::Builtin(name.into());
+        expr(ExprKind::Call { callee: Callee::Name(name.into(), span), args, target }, ty)
+    };
+    let before = "$actor before".to_string();
+    let me = || expr(ExprKind::SelfRef, t);
+    let enter = StmtKind::VarDecl {
+        mutable: false,
+        name: before.clone(),
+        name_span: span,
+        ty: None,
+        init: Some(call(ACTOR_ENTER, vec![me()], Type::Int)),
+        resolved: Type::Int,
+    };
+    let leave = call(ACTOR_LEAVE, vec![me(), expr(ExprKind::Name(before), Type::Int)], Type::Void);
+    let leave = StmtKind::Defer(Block { stmts: vec![Stmt { kind: StmtKind::Expr(leave), span }] });
+    body.stmts.splice(0..0, [Stmt { kind: enter, span }, Stmt { kind: leave, span }]);
+}
+
+impl Locker<'_> {
+    fn block(&mut self, b: &mut Block) {
+        for_each_expr(b, &mut |e| self.expr(e));
+    }
+
+    fn expr(&mut self, e: &mut Expr) {
+        for_each_child(e, &mut |c| self.expr(c));
+        let (span, ty) = (e.span, e.ty);
+        match &mut e.kind {
+            ExprKind::Closure(c) => self.block(&mut c.body),
+            ExprKind::Call { target, args, .. } => {
+                let stays = matches!(target, CallTarget::Func(s)
+                    if self.cx.all_sigs.get(s).is_some_and(|f| TASK_STARTERS.contains(&f.name.as_str())));
+                let group = args.first().is_some_and(|a| a.label.as_deref() == Some(FLAG));
+                for a in args.iter_mut().filter(|_| stays || group) {
+                    let ExprKind::Closure(c) = &mut a.value.kind else { continue };
+                    let Some(me) = c.captures.iter().find(|v| v.name == "self").map(|v| v.ty) else { continue };
+                    let Type::Class(id) = me else { continue };
+                    if self.cx.struct_info(id).is_actor && (stays || self.uses_state(&mut c.body, id)) {
+                        on_actor(&mut c.body, me, span);
+                    }
+                }
+            }
+            ExprKind::Member(base, name, at) => {
+                if let Some(id) = actor(self.cx, base)
+                    && self.cx.struct_info(id).field(name).is_some_and(|f| f.1.mutable)
+                {
+                    let read = (id, name.clone(), ty);
+                    let symbol = getter(self.cx, id, name);
+                    if !self.reads.contains(&read) {
+                        self.reads.push(read);
+                    }
+                    let base = std::mem::replace(&mut **base, Expr::new(ExprKind::Nil, span));
+                    e.kind = ExprKind::Call {
+                        callee: Callee::Method(Box::new(base), std::mem::take(name), *at),
+                        args: Vec::new(),
+                        target: CallTarget::Method { symbol, mutating: false },
+                    };
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Whether `b` uses the variables of `self`, actor `id`, directly.
+    fn uses_state(&self, b: &mut Block, id: StructId) -> bool {
+        fn uses(info: &StructInfo, e: &mut Expr) -> bool {
+            let mut any = matches!(&e.kind, ExprKind::Member(base, name, _)
+                if matches!(base.kind, ExprKind::SelfRef) && info.field(name).is_some_and(|f| f.1.mutable));
+            if let ExprKind::Closure(c) = &mut e.kind {
+                for_each_expr(&mut c.body, &mut |x| any |= uses(info, x));
+            }
+            for_each_child(e, &mut |c| any |= uses(info, c));
+            any
+        }
+        let mut any = false;
+        for_each_expr(b, &mut |e| any |= uses(self.cx.struct_info(id), e));
+        any
+    }
+}
+
+/// Makes tasks take turns on each actor: its methods, the tasks they start
+/// and reads of its variables from outside hold its lock.
+pub(super) fn lock_actors(program: &mut Program, cx: &mut Checker) {
+    let mut locker = Locker { cx, reads: Vec::new() };
+    for item in &mut program.items {
+        if let Item::Stmt(s) = item {
+            stmt_exprs(s, &mut |e| locker.expr(e));
+        }
+        for f in functions(item) {
+            locker.block(&mut f.body);
+            let Some((id, _)) = locker.cx.all_sigs.get(&f.symbol).and_then(|s| s.owner) else { continue };
+            let isolated = matches!(f.kind, FuncKind::Normal | FuncKind::Getter | FuncKind::Setter)
+                && !locker.cx.nonisolated.contains(&f.symbol);
+            if isolated && locker.cx.struct_info(id).is_actor {
+                on_actor(&mut f.body, Type::Class(id), f.name_span);
+            }
+        }
+    }
+    let reads = locker.reads;
+    for (id, name, ty) in reads {
+        let symbol = getter(cx, id, &name);
+        let Some(decl) = program.items.iter_mut().find_map(|i| match i {
+            Item::Struct(s) if s.name == cx.struct_info(id).name => Some(s),
+            _ => None,
+        }) else {
+            unreachable!("an actor's declaration")
+        };
+        let span = decl.name_span;
+        let me = Expr { kind: ExprKind::SelfRef, span, ty: Type::Class(id) };
+        let read = Expr { kind: ExprKind::Member(Box::new(me), name.clone(), span), span, ty };
+        let mut body = Block { stmts: vec![Stmt { kind: StmtKind::Return(Some(read)), span }] };
+        on_actor(&mut body, Type::Class(id), span);
+        decl.methods.push(FuncDecl {
+            is_override: false,
+            consuming: false,
+            extern_c: None,
+            is_async: false,
+            throws: None,
+            mutating: false,
+            kind: FuncKind::Getter,
+            symbol: symbol.clone(),
+            name: name.clone(),
+            name_span: span,
+            generics: Vec::new(),
+            params: Vec::new(),
+            ret: None,
+            body,
+            span,
+        });
+        cx.all_sigs.insert(
+            symbol.clone(),
+            FuncSig {
+                name,
+                labels: Vec::new(),
+                params: Vec::new(),
+                ret: ty,
+                owner: Some((id, false)),
+                kind: FuncKind::Getter,
+                symbol,
+                defaults: Vec::new(),
+                inouts: Vec::new(),
+                escaping: Vec::new(),
+                variadic: Vec::new(),
+                rethrows: false,
+                owned: Vec::new(),
+                consuming_self: false,
+                throws: None,
+                extern_c: None,
+                is_async: false,
+            },
+        );
+    }
+}
+
 #[cfg(test)]
 mod tests {
     /// Whether a group's child task with body `task` may run on any thread,
@@ -330,6 +666,14 @@ mod tests {
         assert!(moves("", "let xs = [1, 2]", "xs.map { $0 + 1 }.count"));
         assert!(moves("var hits = 0", "hits += 1", "1"));
         assert!(moves("func f() -> Int { return 1 }", "", "f()"));
+        assert!(moves("enum E { static let n = [1] }", "", "E.n.count"));
+        let actor = "actor A { var n = 0\nfunc hit() -> Int { n += 1; return n } }";
+        assert!(moves(actor, "let a = A()", "await a.hit()"));
+        assert!(moves(actor, "let a = A()", "await a.n"));
+        let own = "final class C { var n = 1 }\nactor A { var c = C()\nfunc set(_ x: C) { c = x }\n\
+                   func reset() -> Int { set(C()); return c.n } }";
+        assert!(moves(own, "let a = A()", "await a.reset()"));
+        assert!(moves("", "let t = Task { 1 }", "await t.value"));
     }
 
     #[test]
@@ -352,7 +696,8 @@ mod tests {
         ));
         assert!(!moves(&format!("{hits}struct S {{ var a = hit() }}"), "", "S().a"));
         assert!(!moves("enum E { static var n = 0 }", "", "E.n"));
-        assert!(!moves("enum E { static let n = [1] }", "", "E.n.count"));
+        assert!(!moves(&format!("{hits}enum E {{ static let n = hit() }}"), "", "E.n"));
+        assert!(!moves("final class C { var n = 1 }\nenum E { static let c = C() }", "", "E.c.n"));
         assert!(!moves(hits, "", "switch 3 { case hit(): return 1\ndefault: return 2 }"));
         // Overrides and protocol requirements.
         let animals =
@@ -371,12 +716,21 @@ mod tests {
         // Tasks inside tasks.
         let inner = "await withTaskGroup(of: Int.self) { g in g.addTask { hit() }\nreturn await g.next()! }";
         assert!(!moves(hits, "", inner));
-        // Actors, the main actor, input.
+        // Actors that share values that aren't Sendable.
+        let class = "final class C { var n = 1 }";
+        let keep = "actor A { var c = C()\nfunc keep(_ x: C) { c = x }\nfunc n() -> Int { return c.n } }";
+        assert!(!moves(&format!("{class}\n{keep}"), "let a = A()\nlet c = C()\nawait a.keep(c)", "await a.n()"));
+        let give = "actor A { var c = C()\nfunc give() -> C { return c }\nfunc n() -> Int { return c.n } }";
+        assert!(!moves(&format!("{class}\n{give}"), "let a = A()\nlet c = await a.give()\nc.n += 1", "await a.n()"));
+        assert!(!moves(&format!("{class}\n{give}"), "let a = A()\nlet c = await a.c\nc.n += 1", "await a.n()"));
+        let made = "actor A { var c: C\ninit(_ c: C) { self.c = c }\nfunc n() -> Int { return c.n } }";
+        assert!(!moves(&format!("{class}\n{made}"), "let a = A(C())", "await a.n()"));
         assert!(!moves(
-            "actor A { var n = 0\nfunc hit() -> Int { n += 1; return n } }",
+            &format!("{hits}actor A {{ func f() -> Int {{ return hit() }} }}"),
             "let a = A()",
-            "await a.hit()"
+            "await a.f()"
         ));
+        // The main actor, input.
         assert!(!moves("@MainActor func f() -> Int { return 1 }", "", "1"));
         assert!(!moves("", "", "readLine()?.count ?? 0"));
         assert!(!moves("", "", "Int.random(in: 0..<3)"));

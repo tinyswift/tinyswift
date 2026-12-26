@@ -54,7 +54,10 @@ let crowd = Task { () -> Int in
             }
         }
         group.addTask {
-            _ = await nap(10)
+            // Until everyone waits.
+            while await gate.waiting.count < 1000 {
+                _ = await nap(1)
+            }
             print("released", await gate.release())
             return 0
         }

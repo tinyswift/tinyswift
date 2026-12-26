@@ -296,11 +296,11 @@ pub fn generate(checked: &Checked, module: &str) -> String {
             }
         }
     }
-    g.out.push_str("/*TS_CLOSURES*/\n");
     for st in &statics {
         g.statics.insert(st.unique.clone());
         writeln!(g.out, "static {} *{}(void);", c_type(st.resolved), static_accessor(&st.unique)).unwrap();
     }
+    g.out.push_str("/*TS_CLOSURES*/\n");
     g.out.push('\n');
 
     // Destroying a class instance runs its `deinit`, then releases its properties.
@@ -346,20 +346,28 @@ pub fn generate(checked: &Checked, module: &str) -> String {
     }
 
     // Static stored properties are initialized lazily, on first use, like Swift's.
-    for st in &statics {
+    for (i, st) in statics.iter().enumerate() {
         let t = c_type(st.resolved);
         writeln!(g.out, "static {t} *{}(void) {{", static_accessor(&st.unique)).unwrap();
         g.indent = 1;
-        g.line("static bool done = false;");
-        g.line("if (!done) {");
-        g.indent = 2;
-        g.line("done = true;");
+        if checked.parallel {
+            g.line(&format!("if (ts_par_once({i})) {{"));
+            g.indent = 2;
+        } else {
+            g.line("static bool done = false;");
+            g.line("if (!done) {");
+            g.indent = 2;
+            g.line("done = true;");
+        }
         g.push_scope(ScopeKind::Function);
         let v = g.expr(&st.init);
         let v = g.retain_e(st.resolved, &v);
         g.line(&format!("{} = {v};", var(&st.unique)));
         g.cleanup_from(0);
         g.scopes.clear();
+        if checked.parallel {
+            g.line(&format!("ts_par_once_done({i});"));
+        }
         g.indent = 1;
         g.line("}");
         g.line(&format!("return &{};", var(&st.unique)));
@@ -538,6 +546,9 @@ pub fn generate(checked: &Checked, module: &str) -> String {
     if g.need_coro {
         unicode.push_str("#define TS_CO_ARP 1\n");
         unicode.push_str(crate::coro::CORO_C);
+    }
+    if checked.parallel && !statics.is_empty() {
+        unicode.push_str(crate::parallel::ONCE_C);
     }
     if checked.parallel {
         let weak = checked.structs.iter().any(|s| s.fields.iter().any(|f| f.ownership == Ownership::Weak));
@@ -3944,6 +3955,13 @@ impl<'a> Gen<'a> {
                 self.need_coro = true;
                 let f = crate::coro::KEYED.iter().find(|k| k.0 == name).expect("listed").1;
                 format!("{f}((int64_t)(intptr_t){})", vals[0])
+            }
+            crate::coro::ACTOR_ENTER => {
+                self.need_coro = true;
+                format!("ts_co_actor_enter(&{}->{})", vals[0], field(crate::coro::ACTOR_LOCK))
+            }
+            crate::coro::ACTOR_LEAVE => {
+                format!("ts_co_actor_leave(&{}->{}, {})", vals[0], field(crate::coro::ACTOR_LOCK), vals[1])
             }
             "__tsUTF8" => self.owned(e.ty, &format!("ts_str_utf8({}, &{})", vals[0], arr_desc(e.ty))),
             "__tsStringFromUTF8" => self.owned(Type::String, &format!("ts_str_from_utf8({})", vals[0])),
