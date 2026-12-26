@@ -9,3 +9,9 @@ store size 3, a:1 b:1 c:1 2 3 a 3
 t#9 psst u!
 8 4
 Tom meow 1 Tom animal ... 1
+["store helper 1", "store helper 2/store tag", "store tag", "store make", "store kind"]
+["main helper 5", "main helper 3", "main tag", "main make", "main kind"]
+square note, shape note 4shape note 4
+2 ["cache bump 1"] 2 3 1
+108 2 big step
+big bump 7 big 4.5 [1, 2, 3] never, big step

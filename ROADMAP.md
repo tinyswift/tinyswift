@@ -850,8 +850,12 @@ Status: ✅ done · 🚧 in progress · ⏳ planned
   it and its extensions in the same file, and a memberwise initializer is
   as private as the properties it sets (one that has a value and is left
   out does not count, as from Swift 6.4 on). A declaration cannot show a
-  type that is less visible than itself. Not done: a member may not have
-  the name and labels of another one that it cannot see.
+  type that is less visible than itself.
+* ✅ Members that cannot see each other may share a name
+  (`src/sema/members.rs`): private helpers in two files' extensions, a
+  subclass's `private var` like its superclass's, or a program's method
+  called like an internal one of a dependency. Not done for initializers
+  and subscripts.
 * Package manager, next: SBOM output,
   publishing to a registry over the network, signed packages, and a public
   registry.

@@ -109,7 +109,9 @@ for the types its users create.
 
 Inside a package, `fileprivate` declarations are for one file and `private`
 members for their type and its extensions in the same file. Several files
-can have private functions, types and variables of the same name.
+can have private functions, types and variables of the same name, and a
+member can share its name with one it cannot see, in another file or in a
+dependency.
 
 ### Package registries
 

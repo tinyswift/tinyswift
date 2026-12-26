@@ -165,3 +165,80 @@ class Cat: Animal {
         name = named
     }
 }
+
+// Members of one name that do not see each other: main.swift has the rest.
+
+extension Store {
+    private func helper(_ n: Int = 1) -> String {
+        return "store helper \(n)"
+    }
+    private var tag: String {
+        return "store tag"
+    }
+    private static func make() -> String {
+        return "store make"
+    }
+    private static var kind: String {
+        return "store kind"
+    }
+    func fromStore() -> [String] {
+        let closure = { self.helper(2) + "/" + tag }
+        return [helper(), closure(), self.tag, Store.make(), Self.kind]
+    }
+}
+
+protocol Shape {
+    var sides: Int { get }
+}
+
+extension Shape {
+    private func note() -> String {
+        return "shape note \(sides)"
+    }
+    func noted() -> String {
+        return note() + self.note()
+    }
+}
+
+class Cache {
+    private var hits = 0
+    private var log: [String] = []
+    private var on: (Int) -> Int = { $0 + 1 }
+    private lazy var watched: Int = hits + 1
+    private func bump(_ n: Int) {
+        hits += n
+        self.log.append("cache bump \(n)")
+        watched += 1
+    }
+    private static var made = 0
+    init() {
+        hits = 1
+        Cache.made += 1
+    }
+    func use() -> String {
+        bump(1)
+        return "\(hits) \(log) \(on(1)) \(self.on(2)) \(Cache.made)"
+    }
+    fileprivate func step() -> Int {
+        return 1
+    }
+    func steps() -> Int {
+        return step()
+    }
+}
+
+// In this file, `step` can be overridden.
+class SmallCache: Cache {
+    private var hits = 100
+    override fileprivate func step() -> Int {
+        return 2
+    }
+    private func bump(_ n: Int) {
+        hits += n
+    }
+    func useSmall() -> Int {
+        bump(5)
+        self.bump(1)
+        return hits + super.steps()
+    }
+}

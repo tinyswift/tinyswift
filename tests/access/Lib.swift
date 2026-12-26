@@ -47,6 +47,11 @@ public struct Counter {
     mutating func reset() {
         count = 0
     }
+    public mutating func clear() -> Int {
+        reset()
+        self.reset()
+        return half
+    }
     public func describe(_ x: Int) -> String {
         return "Int \(x)"
     }
@@ -162,6 +167,9 @@ open class Shape {
     }
     func internalOnly() -> String {
         return "internal"
+    }
+    public func both() -> String {
+        return internalOnly() + " \(area)"
     }
 }
 

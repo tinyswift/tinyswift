@@ -44,3 +44,57 @@ print(Token(name: "t", id: 9).shown(), shout(Token(name: "u", id: 1)))
 print(Sealed.make(4).doubled, lines(3).width)
 let cat = Cat(named: "Tom")
 print(cat.speak(), cat.name, Animal().speak())
+
+extension Store {
+    private func helper(_ n: Int = 5) -> String {
+        return "main helper \(n)"
+    }
+    private var tag: String {
+        return "main tag"
+    }
+    private static func make() -> String {
+        return "main make"
+    }
+    private static var kind: String {
+        return "main kind"
+    }
+    func fromMain() -> [String] {
+        return [helper(), helper(3), tag, Store.make(), Store.kind]
+    }
+}
+
+struct Square: Shape {
+    let sides = 4
+    private func note() -> String {
+        return "square note"
+    }
+    func both() -> String {
+        return note() + ", " + noted()
+    }
+}
+
+class BigCache: SmallCache {
+    private var hits = "big"
+    private var log = 3.5
+    private var watched = [1, 2]
+    private static var made = "never"
+    private func bump(_ n: Int) -> String {
+        return "big bump \(n) \(hits) \(log) \(watched) \(BigCache.made)"
+    }
+    func step() -> String {
+        return "big step"
+    }
+    func useBig() -> String {
+        log += 1
+        watched.append(3)
+        return bump(7) + ", " + step()
+    }
+}
+
+print(store.fromStore())
+print(store.fromMain())
+print(Square().both())
+let cache = BigCache()
+print(cache.use())
+print(cache.useSmall(), cache.steps(), cache.step())
+print(cache.useBig())

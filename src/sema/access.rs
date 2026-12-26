@@ -200,8 +200,39 @@ impl Access {
         }
     }
 
-    fn allows(&self, decl: usize, level: AccessLevel, at: usize) -> bool {
+    pub(super) fn allows(&self, decl: usize, level: AccessLevel, at: usize) -> bool {
         self.hidden(decl, level, at).is_none()
+    }
+
+    pub(super) fn checks(&self) -> bool {
+        self.checks
+    }
+
+    pub(super) fn level(&self, at: usize) -> AccessLevel {
+        self.mark(at).level
+    }
+
+    /// Whether `at` is in the program's own code.
+    pub(super) fn is_user(&self, at: usize) -> bool {
+        at != 0 && self.module(at).is_some()
+    }
+
+    /// Whether the member declared at `decl` is another module's addition
+    /// to the type `ty`, which is from the module of the code at `at`.
+    pub(super) fn is_later(&self, at: usize, decl: usize, ty: &str) -> bool {
+        let module = self.module(at);
+        self.module(decl) != module && self.types.get(ty).is_some_and(|t| self.module(t.start) == module)
+    }
+
+    /// Records the new names of stored properties.
+    pub(super) fn add_renamed(&mut self, names: &members::Names) {
+        for ((ty, _, name), all) in names {
+            let plain = self.fields.remove(&(ty.clone(), name.clone()));
+            let of = plain.filter(|at| all.iter().all(|n| n.at != *at)).map(|at| (name, at));
+            for (real, at) in all.iter().map(|n| (&n.real, n.at)).chain(of) {
+                self.fields.insert((ty.clone(), real.clone()), at);
+            }
+        }
     }
 
     /// Where something with this level that is declared at `decl` can be
@@ -675,7 +706,7 @@ impl Declarations<'_> {
 
 impl Checker {
     /// Whether protocol `p` itself requires this member.
-    fn requires(&self, p: &str, kind: FuncKind, name: &str, labels: &[Option<String>]) -> bool {
+    pub(super) fn requires(&self, p: &str, kind: FuncKind, name: &str, labels: &[Option<String>]) -> bool {
         let Some(d) = self.protocols.get(p) else {
             return match kind {
                 FuncKind::Static => matches!((p, name), ("Equatable", "==") | ("Comparable", "<" | "<=" | ">" | ">=")),
