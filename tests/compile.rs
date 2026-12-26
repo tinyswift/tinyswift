@@ -2033,6 +2033,16 @@ fn moved_data_keeps_code_cached() {
     let (out, compiled) = run("    static let middle = 3", "a much longer text than before");
     assert_eq!(out, "a much longer text than before other 7 1\n");
     assert!(compiled <= 2, "compiled {compiled} functions");
+    // New types renumber none of the object kinds in use: new are the
+    // helpers of `B`, `[B]` and `$release`, which dispatches on the kinds.
+    let types = "    static let middle = 3\n}\nfinal class B { var x = 1 }\nfunc many(_ b: B) -> [B] { return [b, b] }\n\
+                 print(many(B()).count)\nfinal class D { var y = [\"d\"] }\nlet d = D()\nextension A {";
+    let (_, before) =
+        run("    static let middle = 3\n}\nfinal class D { var y = [\"d\"] }\nlet d = D()\nextension A {", "text");
+    assert!(before > 0);
+    let (out, compiled) = run(types, "text");
+    assert_eq!(out, "2\ntext other 7 1\n");
+    assert!(compiled <= 8, "compiled {compiled} functions");
     let _ = std::fs::remove_dir_all(&dir);
 }
 

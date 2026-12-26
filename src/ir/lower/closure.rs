@@ -33,7 +33,7 @@ impl<'a> Ctx<'a> {
             all.push(t);
             all.len() - 1
         });
-        BOX_KINDS + i as u32
+        self.numbers.get(BOX_KINDS, i as u32, || t.to_string())
     }
 
     /// The object kind of the environments of closure `c` (registering
@@ -44,7 +44,7 @@ impl<'a> Ctx<'a> {
             all.push(c);
             all.len() - 1
         });
-        ENV_KINDS + i as u32
+        self.numbers.get(ENV_KINDS, i as u32, || c.symbol.clone())
     }
 
     /// The leaf types of closure `c`'s environment slots.
@@ -114,9 +114,10 @@ pub(super) fn destructors<'a>(cx: &'a Ctx<'a>) -> Vec<Function> {
     let mut out = Vec::new();
     let boxes = cx.boxes.borrow().clone();
     let mut kinds: Vec<(u32, Vec<Type>)> =
-        boxes.iter().enumerate().map(|(i, t)| (BOX_KINDS + i as u32, cx.leaves(*t).unwrap_or_default())).collect();
-    for (i, c) in cx.closures.borrow().iter().enumerate() {
-        kinds.push((ENV_KINDS + i as u32, cx.env_slots(c)));
+        boxes.iter().map(|t| (cx.box_kind(*t), cx.leaves(*t).unwrap_or_default())).collect();
+    let closures = cx.closures.borrow().clone();
+    for c in closures {
+        kinds.push((cx.env_kind(c), cx.env_slots(c)));
     }
     for (kind, slots) in kinds {
         let mut b = FnBuilder::new(cx, destroy_name(kind), vec![Type::Object], vec![]);
@@ -137,9 +138,9 @@ pub(super) fn destructors<'a>(cx: &'a Ctx<'a>) -> Vec<Function> {
 
 /// The object kinds `$release` must dispatch on for closures.
 pub(super) fn kinds(cx: &Ctx) -> Vec<u32> {
-    let boxes = cx.boxes.borrow().len() as u32;
-    let envs = cx.closures.borrow().len() as u32;
-    (BOX_KINDS..BOX_KINDS + boxes).chain(ENV_KINDS..ENV_KINDS + envs).collect()
+    let boxes = cx.boxes.borrow().clone();
+    let envs = cx.closures.borrow().clone();
+    boxes.into_iter().map(|t| cx.box_kind(t)).chain(envs.into_iter().map(|c| cx.env_kind(c))).collect()
 }
 
 /// A closure's function: the environment, then the parameters' leaves.
