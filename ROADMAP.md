@@ -521,6 +521,13 @@ Status: ✅ done · 🚧 in progress · ⏳ planned
 * ✅ Parallel optimization: the tinyIR optimizer simplifies functions on
   all cores (inlining stays sequential), with identical output. The
   self-hosted checker's optimization phase: 2.2 s → 0.7 s on 4 cores.
+* ✅ Edits that move data keep code cached: generated code finds string
+  literals and global variables through relocations, so a longer literal
+  no longer recompiles every function that uses a later one (it did 90 of
+  the self-hosted checker's 750, the largest ones). With faster hashing in
+  the optimizer, a linear verifier and leaf lookups remembered during
+  lowering, rebuilding the checker after editing a message went from
+  2.75 s to 1.4 s.
 * Incremental compilation driven by a query-based front end (multi-file
   modules are in, see M7), and caching optimized tinyIR per function.
 
