@@ -655,6 +655,9 @@ fn encode_op(w: &mut Writer, op: &Op) {
             w.u64(33);
             w.u64(*clock as u64);
         }
+        Op::AtomicLoad(a) => tagged(34, &[*a]),
+        Op::AtomicAdd(a, n) => tagged(35, &[*a, *n]),
+        Op::ThreadBase => tagged(36, &[]),
     }
 }
 
@@ -700,6 +703,9 @@ fn decode_op(r: &mut Reader) -> Option<Op> {
         31 => Op::FileClose(r.value()?),
         32 => Op::FileRemove(r.value()?, r.value()?),
         33 => Op::Now(r.u64()?.try_into().ok()?),
+        34 => Op::AtomicLoad(r.value()?),
+        35 => Op::AtomicAdd(r.value()?, r.value()?),
+        36 => Op::ThreadBase,
         _ => return None,
     })
 }
