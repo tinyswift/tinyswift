@@ -89,3 +89,15 @@ for i in 0..<3 {
 }
 async let last = fib(15)
 print(await last)
+
+// A finished task has let go of what it captured and of its result.
+func scoped(_ i: Int) async {
+    let log = Log(name: "scope \(i)")
+    async let made = Log(name: "result \(i)")
+    async let length = log.name.count
+    print(await made.name, await length)
+}
+for i in 0..<3 {
+    await scoped(i)
+    print("after", i)
+}

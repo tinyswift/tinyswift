@@ -9,3 +9,15 @@ log a closed
 2 2 1
 8 2 2
 610
+result 0 7
+log result 0 closed
+log scope 0 closed
+after 0
+result 1 7
+log result 1 closed
+log scope 1 closed
+after 1
+result 2 7
+log result 2 closed
+log scope 2 closed
+after 2

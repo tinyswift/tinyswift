@@ -114,8 +114,8 @@ impl Finder<'_> {
             ExprKind::Member(base, ..) => {
                 let f = ty.optional_inner().unwrap_or(ty);
                 // (A task's own is judged where the task starts.)
-                facts.needs_main |= matches!(f, Type::Func(_))
-                    && matches!(base.ty, Type::Class(id) if self.cx.struct_info(id).name != "__Coroutine");
+                facts.needs_main |=
+                    matches!(f, Type::Func(_)) && matches!(base.ty, Type::Class(id) if !holds_task(self.cx, id));
                 if let Some(id) = actor(self.cx, base)
                     && !self.sendable(ty)
                 {
@@ -208,6 +208,26 @@ impl Finder<'_> {
         }
         any
     }
+}
+
+/// Whether objects of class `id` hold what a task runs (`concurrency`).
+fn holds_task(cx: &Checker, id: StructId) -> bool {
+    let info = cx.struct_info(id);
+    let name = info.type_args.as_ref().map_or(info.name.as_str(), |(n, _)| n.as_str());
+    matches!(
+        name,
+        "__Coroutine"
+            | "__TaskBox"
+            | "__OutcomeBox"
+            | "__AsyncLet"
+            | "__VoidAsyncLet"
+            | "__ThrowingAsyncLet"
+            | "__ThrowingVoidAsyncLet"
+            | "__Child"
+            | "__VoidChild"
+            | "__ThrowingChild"
+            | "__ThrowingVoidChild"
+    )
 }
 
 /// The actor `base` refers to, unless it is `self`.
@@ -681,6 +701,42 @@ mod tests {
         assert!(moves("", "", group));
         let split = "func f(_ n: Int) async -> Int {\nif n < 2 { return n }\nasync let a = f(n - 1)\nreturn await a }";
         assert!(moves(split, "", "await f(3)"));
+    }
+
+    #[test]
+    fn every_kind_of_task_moves() {
+        let runs = |body: &str| {
+            let src = format!(
+                "struct E: Error {{}}\nfunc f() async -> Int {{ return 1 }}\nfunc g() async throws -> Int {{ throw E() }}\n\
+                 func v() async {{}}\nfunc w() async throws {{ throw E() }}\n\
+                 func run() async throws {{\n{body}\n}}\ntry? await run()\n"
+            );
+            let program = crate::parser::parse(crate::lexer::lex(&src).unwrap()).unwrap();
+            crate::sema::check(program).unwrap_or_else(|d| panic!("{}\n{src}", d.message)).parallel
+        };
+        assert!(runs("async let x = f()\nprint(await x)"));
+        assert!(runs("async let x = g()\nprint(try await x)"));
+        assert!(runs("async let x: Void = v()\nawait x"));
+        assert!(runs("async let x: Void = w()\ntry await x"));
+        assert!(runs("print(await Task.detached { await f() }.value)"));
+        assert!(runs("print(try await Task.detached { try await g() }.value)"));
+        assert!(runs("await Task.detached { await v() }.value"));
+        assert!(runs("try await Task.detached { try await w() }.value"));
+        for (kind, result, child) in [
+            ("", "Int", "await f()"),
+            ("Throwing", "Int", "try await g()"),
+            ("", "Void", "await v()"),
+            ("Throwing", "Void", "try await w()"),
+        ] {
+            let wait = if kind.is_empty() { "await" } else { "try await" };
+            assert!(
+                runs(&format!(
+                    "{wait} with{kind}TaskGroup(of: {result}.self) {{ group in\n\
+                 group.addTask {{ {child} }}\n{wait} group.waitForAll()\n}}"
+                )),
+                "{kind} {result}"
+            );
+        }
     }
 
     #[test]
