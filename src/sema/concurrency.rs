@@ -43,15 +43,18 @@ enum Never {}
 // and running until it finishes or waits; waiting lets the other tasks
 // run. A coroutine object keeps itself alive until its body returns.
 final class __Coroutine {
-    let __body: () -> Void
+    var __body: (() -> Void)?
     var __done = false
     var __self: __Coroutine? = nil
     init(_ body: @escaping () -> Void) {
         __body = body
     }
 }
+// A finished task lets go of what its operation captured, and of its own
+// reference to the result, before it wakes the tasks that wait for it: they
+// may be on other threads, and the objects end when they expect.
 func __tsCoEntry(_ co: __Coroutine) {
-    co.__body()
+    __tsCoRun(co)
     __tsCoLock(co)
     co.__done = true
     __tsCoWake(co)
@@ -62,6 +65,11 @@ func __tsCoEntry(_ co: __Coroutine) {
     __tsCoEnd(last)
 }
 func __tsCoEnd(_ co: __Coroutine?) {}
+func __tsCoRun(_ co: __Coroutine) {
+    let body = co.__body!
+    co.__body = nil
+    body()
+}
 // With `parallel`, any thread may run the task (see `parallel.rs`).
 func __tsStartTask(_ body: @escaping () -> Void, parallel: Bool = false) -> __Coroutine {
     let co = __Coroutine(body)
@@ -85,11 +93,20 @@ func __tsWaitUntil<O>(_ object: O, _ ready: () -> Bool) {
     __tsCoUnlock(object)
 }
 final class __TaskBox<T> {
+    var __operation: (() -> T)?
     var __result: T? = nil
-    init() {}
-    func __set(_ value: T) {
+    var __done = false
+    init(_ operation: @escaping () -> T) {
+        __operation = operation
+    }
+    func __run() {
+        let operation = __operation!
+        __operation = nil
+        __result = operation()
+    }
+    func __finish() {
         __tsCoLock(self)
-        __result = value
+        __done = true
         __tsCoWake(self)
         __tsCoUnlock(self)
     }
@@ -99,13 +116,16 @@ struct Task<Success: Sendable> {
     func cancel() {}
     func __value() async -> Success {
         let box = __box
-        __tsWaitUntil(box, { box.__result != nil })
+        __tsWaitUntil(box, { box.__done })
         return box.__result!
     }
 }
 func __tsTask<Success>(_ operation: @escaping () -> Success, parallel: Bool = false) -> Task<Success> {
-    let box = __TaskBox<Success>()
-    __tsStartTask({ box.__set(operation()) }, parallel: parallel)
+    let box = __TaskBox<Success>(operation)
+    __tsStartTask({
+        box.__run()
+        box.__finish()
+    }, parallel: parallel)
     return Task<Success>(__box: box)
 }
 struct __VoidTask {
@@ -142,11 +162,24 @@ func __tsSpin(_ nanoseconds: Int) {
     while clock.now < end {}
 }
 final class __OutcomeBox<T> {
+    var __operation: (() throws -> T)?
     var __outcome: __TaskOutcome<T>? = nil
-    init() {}
-    func __set(_ outcome: __TaskOutcome<T>) {
+    var __done = false
+    init(_ operation: @escaping () throws -> T) {
+        __operation = operation
+    }
+    func __run() {
+        let operation = __operation!
+        __operation = nil
+        do {
+            __outcome = .value(try operation())
+        } catch {
+            __outcome = .failure(error)
+        }
+    }
+    func __finish() {
         __tsCoLock(self)
-        __outcome = outcome
+        __done = true
         __tsCoWake(self)
         __tsCoUnlock(self)
     }
@@ -156,7 +189,7 @@ struct __ThrowingTask<Success: Sendable> {
     func cancel() {}
     func __value() async throws -> Success {
         let box = __box
-        __tsWaitUntil(box, { box.__outcome != nil })
+        __tsWaitUntil(box, { box.__done })
         switch box.__outcome! {
         case .value(let v):
             return v
@@ -193,13 +226,10 @@ func __tsThrowingVoidTask(_ operation: @escaping () throws -> Void, parallel: Bo
     return __ThrowingVoidTask(__co: co, __box: box)
 }
 func __tsThrowingTask<Success>(_ operation: @escaping () throws -> Success, parallel: Bool = false) -> __ThrowingTask<Success> {
-    let box = __OutcomeBox<Success>()
+    let box = __OutcomeBox<Success>(operation)
     __tsStartTask({
-        do {
-            box.__set(.value(try operation()))
-        } catch {
-            box.__set(.failure(error))
-        }
+        box.__run()
+        box.__finish()
     }, parallel: parallel)
     return __ThrowingTask<Success>(__box: box)
 }
@@ -442,6 +472,63 @@ final class AsyncThrowingStream<Element, Failure> {
         return self
     }
 }
+// A group's child task: its operation, then its result, then nothing.
+final class __Child<T> {
+    var __operation: (() async -> T)?
+    var __result: T? = nil
+    init(_ operation: @escaping () async -> T) {
+        __operation = operation
+    }
+    func __run() {
+        let operation = __operation!
+        __operation = nil
+        __result = operation()
+    }
+}
+final class __ThrowingChild<T> {
+    var __operation: (() async throws -> T)?
+    var __outcome: __TaskOutcome<T>? = nil
+    init(_ operation: @escaping () async throws -> T) {
+        __operation = operation
+    }
+    func __run() {
+        let operation = __operation!
+        __operation = nil
+        do {
+            __outcome = .value(try operation())
+        } catch {
+            __outcome = .failure(error)
+        }
+    }
+}
+final class __VoidChild {
+    var __operation: (() async -> Void)?
+    init(_ operation: @escaping () async -> Void) {
+        __operation = operation
+    }
+    func __run() {
+        let operation = __operation!
+        __operation = nil
+        operation()
+    }
+}
+final class __ThrowingVoidChild {
+    var __operation: (() async throws -> Void)?
+    var __outcome: __TaskOutcome<Bool>? = nil
+    init(_ operation: @escaping () async throws -> Void) {
+        __operation = operation
+    }
+    func __run() {
+        let operation = __operation!
+        __operation = nil
+        do {
+            try operation()
+            __outcome = .value(true)
+        } catch {
+            __outcome = .failure(error)
+        }
+    }
+}
 // A group's child tasks run as tasks; their results arrive in the order
 // they finish.
 final class TaskGroup<ChildTaskResult: Sendable> {
@@ -454,9 +541,10 @@ final class TaskGroup<ChildTaskResult: Sendable> {
         __running += 1
         __tsCoUnlock(self)
     }
-    func __finished(_ result: ChildTaskResult) {
+    func __finished(_ child: __Child<ChildTaskResult>) {
         __tsCoLock(self)
-        __results.append(result)
+        __results.append(child.__result!)
+        child.__result = nil
         __running -= 1
         __tsCoWake(self)
         __tsCoUnlock(self)
@@ -464,6 +552,10 @@ final class TaskGroup<ChildTaskResult: Sendable> {
     func __drain() {
         let g = self
         __tsWaitUntil(g, { g.__running == 0 })
+    }
+    func __end() {
+        __drain()
+        __results = []
     }
     var isEmpty: Bool {
         __tsCoLock(self)
@@ -478,8 +570,10 @@ final class TaskGroup<ChildTaskResult: Sendable> {
     func addTask(__parallel: Bool = false, operation: @escaping () async -> ChildTaskResult) {
         __starting()
         let g = self
+        let child = __Child<ChildTaskResult>(operation)
         __tsStartTask({
-            g.__finished(operation())
+            child.__run()
+            g.__finished(child)
         }, parallel: __parallel)
     }
     func addTaskUnlessCancelled(__parallel: Bool = false, operation: @escaping () async -> ChildTaskResult) -> Bool {
@@ -512,34 +606,21 @@ enum __TaskOutcome<T> {
     case failure(any Error)
 }
 // `async let x = f()`: `x` holds the task that works out the value. Uses
-// of `x` wait for it, and so does the end of its scope.
+// of `x` wait for it, and so does the end of its scope, which also lets go
+// of the value: the task may still hold this object for a moment.
 final class __AsyncLet<T> {
+    var __operation: (() async -> T)?
     var __result: T? = nil
-    init() {}
-    func __set(_ value: T) {
-        __tsCoLock(self)
-        __result = value
-        __tsCoWake(self)
-        __tsCoUnlock(self)
-    }
-    func __wait() {
-        let t = self
-        __tsWaitUntil(t, { t.__result != nil })
-    }
-    func __value() async -> T {
-        __wait()
-        return __result!
-    }
-}
-func __tsAsyncLet<T>(__parallel: Bool = false, operation: @escaping () async -> T) -> __AsyncLet<T> {
-    let t = __AsyncLet<T>()
-    __tsStartTask({ t.__set(operation()) }, parallel: __parallel)
-    return t
-}
-final class __VoidAsyncLet {
     var __done = false
-    init() {}
-    func __set() {
+    init(_ operation: @escaping () async -> T) {
+        __operation = operation
+    }
+    func __run() {
+        let operation = __operation!
+        __operation = nil
+        __result = operation()
+    }
+    func __finish() {
         __tsCoLock(self)
         __done = true
         __tsCoWake(self)
@@ -549,30 +630,88 @@ final class __VoidAsyncLet {
         let t = self
         __tsWaitUntil(t, { t.__done })
     }
-    func __value() async {
+    func __end() {
         __wait()
+        __result = nil
+    }
+    func __value() async -> T {
+        __wait()
+        return __result!
     }
 }
-func __tsVoidAsyncLet(__parallel: Bool = false, operation: @escaping () async -> Void) -> __VoidAsyncLet {
-    let t = __VoidAsyncLet()
+func __tsAsyncLet<T>(__parallel: Bool = false, operation: @escaping () async -> T) -> __AsyncLet<T> {
+    let t = __AsyncLet<T>(operation)
     __tsStartTask({
-        operation()
-        t.__set()
+        t.__run()
+        t.__finish()
     }, parallel: __parallel)
     return t
 }
-final class __ThrowingAsyncLet<T> {
-    var __outcome: __TaskOutcome<T>? = nil
-    init() {}
-    func __set(_ outcome: __TaskOutcome<T>) {
+final class __VoidAsyncLet {
+    var __operation: (() async -> Void)?
+    var __done = false
+    init(_ operation: @escaping () async -> Void) {
+        __operation = operation
+    }
+    func __run() {
+        let operation = __operation!
+        __operation = nil
+        operation()
+    }
+    func __finish() {
         __tsCoLock(self)
-        __outcome = outcome
+        __done = true
         __tsCoWake(self)
         __tsCoUnlock(self)
     }
     func __wait() {
         let t = self
-        __tsWaitUntil(t, { t.__outcome != nil })
+        __tsWaitUntil(t, { t.__done })
+    }
+    func __end() {
+        __wait()
+    }
+    func __value() async {
+        __wait()
+    }
+}
+func __tsVoidAsyncLet(__parallel: Bool = false, operation: @escaping () async -> Void) -> __VoidAsyncLet {
+    let t = __VoidAsyncLet(operation)
+    __tsStartTask({
+        t.__run()
+        t.__finish()
+    }, parallel: __parallel)
+    return t
+}
+final class __ThrowingAsyncLet<T> {
+    var __operation: (() async throws -> T)?
+    var __outcome: __TaskOutcome<T>? = nil
+    var __done = false
+    init(_ operation: @escaping () async throws -> T) {
+        __operation = operation
+    }
+    func __run() {
+        let operation = __operation!
+        __operation = nil
+        do {
+            __outcome = .value(try operation())
+        } catch {
+            __outcome = .failure(error)
+        }
+    }
+    func __finish() {
+        __tsCoLock(self)
+        __done = true
+        __tsCoWake(self)
+        __tsCoUnlock(self)
+    }
+    func __wait() {
+        let t = self
+        __tsWaitUntil(t, { t.__done })
+    }
+    func __end() {
+        __wait()
+        __outcome = nil
     }
     func __value() async throws -> T {
         __wait()
@@ -585,28 +724,43 @@ final class __ThrowingAsyncLet<T> {
     }
 }
 func __tsThrowingAsyncLet<T>(__parallel: Bool = false, operation: @escaping () async throws -> T) -> __ThrowingAsyncLet<T> {
-    let t = __ThrowingAsyncLet<T>()
+    let t = __ThrowingAsyncLet<T>(operation)
     __tsStartTask({
-        do {
-            t.__set(.value(try operation()))
-        } catch {
-            t.__set(.failure(error))
-        }
+        t.__run()
+        t.__finish()
     }, parallel: __parallel)
     return t
 }
 final class __ThrowingVoidAsyncLet {
+    var __operation: (() async throws -> Void)?
     var __outcome: __TaskOutcome<Bool>? = nil
-    init() {}
-    func __set(_ outcome: __TaskOutcome<Bool>) {
+    var __done = false
+    init(_ operation: @escaping () async throws -> Void) {
+        __operation = operation
+    }
+    func __run() {
+        let operation = __operation!
+        __operation = nil
+        do {
+            try operation()
+            __outcome = .value(true)
+        } catch {
+            __outcome = .failure(error)
+        }
+    }
+    func __finish() {
         __tsCoLock(self)
-        __outcome = outcome
+        __done = true
         __tsCoWake(self)
         __tsCoUnlock(self)
     }
     func __wait() {
         let t = self
-        __tsWaitUntil(t, { t.__outcome != nil })
+        __tsWaitUntil(t, { t.__done })
+    }
+    func __end() {
+        __wait()
+        __outcome = nil
     }
     func __value() async throws {
         __wait()
@@ -616,14 +770,10 @@ final class __ThrowingVoidAsyncLet {
     }
 }
 func __tsThrowingVoidAsyncLet(__parallel: Bool = false, operation: @escaping () async throws -> Void) -> __ThrowingVoidAsyncLet {
-    let t = __ThrowingVoidAsyncLet()
+    let t = __ThrowingVoidAsyncLet(operation)
     __tsStartTask({
-        do {
-            try operation()
-            t.__set(.value(true))
-        } catch {
-            t.__set(.failure(error))
-        }
+        t.__run()
+        t.__finish()
     }, parallel: __parallel)
     return t
 }
@@ -637,9 +787,10 @@ final class ThrowingTaskGroup<ChildTaskResult: Sendable> {
         __running += 1
         __tsCoUnlock(self)
     }
-    func __finished(_ result: __TaskOutcome<ChildTaskResult>) {
+    func __finished(_ child: __ThrowingChild<ChildTaskResult>) {
         __tsCoLock(self)
-        __results.append(result)
+        __results.append(child.__outcome!)
+        child.__outcome = nil
         __running -= 1
         __tsCoWake(self)
         __tsCoUnlock(self)
@@ -647,6 +798,10 @@ final class ThrowingTaskGroup<ChildTaskResult: Sendable> {
     func __drain() {
         let g = self
         __tsWaitUntil(g, { g.__running == 0 })
+    }
+    func __end() {
+        __drain()
+        __results = []
     }
     var isEmpty: Bool {
         __tsCoLock(self)
@@ -661,12 +816,10 @@ final class ThrowingTaskGroup<ChildTaskResult: Sendable> {
     func addTask(__parallel: Bool = false, operation: @escaping () async throws -> ChildTaskResult) {
         __starting()
         let g = self
+        let child = __ThrowingChild<ChildTaskResult>(operation)
         __tsStartTask({
-            do {
-                g.__finished(.value(try operation()))
-            } catch {
-                g.__finished(.failure(error))
-            }
+            child.__run()
+            g.__finished(child)
         }, parallel: __parallel)
     }
     func addTaskUnlessCancelled(__parallel: Bool = false, operation: @escaping () async throws -> ChildTaskResult) -> Bool {
@@ -735,8 +888,9 @@ final class __VoidTaskGroup {
     func addTask(__parallel: Bool = false, operation: @escaping () async -> Void) {
         __starting()
         let g = self
+        let child = __VoidChild(operation)
         __tsStartTask({
-            operation()
+            child.__run()
             g.__finished()
         }, parallel: __parallel)
     }
@@ -760,9 +914,10 @@ final class __VoidThrowingTaskGroup {
         __running += 1
         __tsCoUnlock(self)
     }
-    func __finished(_ result: __TaskOutcome<Bool>) {
+    func __finished(_ child: __ThrowingVoidChild) {
         __tsCoLock(self)
-        __results.append(result)
+        __results.append(child.__outcome!)
+        child.__outcome = nil
         __running -= 1
         __tsCoWake(self)
         __tsCoUnlock(self)
@@ -770,6 +925,10 @@ final class __VoidThrowingTaskGroup {
     func __drain() {
         let g = self
         __tsWaitUntil(g, { g.__running == 0 })
+    }
+    func __end() {
+        __drain()
+        __results = []
     }
     var isEmpty: Bool {
         __tsCoLock(self)
@@ -784,13 +943,10 @@ final class __VoidThrowingTaskGroup {
     func addTask(__parallel: Bool = false, operation: @escaping () async throws -> Void) {
         __starting()
         let g = self
+        let child = __ThrowingVoidChild(operation)
         __tsStartTask({
-            do {
-                try operation()
-                g.__finished(.value(true))
-            } catch {
-                g.__finished(.failure(error))
-            }
+            child.__run()
+            g.__finished(child)
         }, parallel: __parallel)
     }
     func addTaskUnlessCancelled(__parallel: Bool = false, operation: @escaping () async throws -> Void) -> Bool {
@@ -808,7 +964,8 @@ final class __VoidThrowingTaskGroup {
     }
     func cancelAll() {}
 }
-// A group's scope ends once its child tasks have finished.
+// A group's scope ends once its child tasks have finished, and the results
+// nobody took end with it (a task may still hold the group for a moment).
 func __tsWithVoidTaskGroup<R>(_ body: (__VoidTaskGroup) async -> R) async -> R {
     let g = __VoidTaskGroup()
     defer {
@@ -819,21 +976,21 @@ func __tsWithVoidTaskGroup<R>(_ body: (__VoidTaskGroup) async -> R) async -> R {
 func __tsWithVoidThrowingTaskGroup<R>(_ body: (__VoidThrowingTaskGroup) async throws -> R) async throws -> R {
     let g = __VoidThrowingTaskGroup()
     defer {
-        g.__drain()
+        g.__end()
     }
     return try await body(g)
 }
 func __tsWithTaskGroup<T, R>(_ body: (TaskGroup<T>) async -> R) async -> R {
     let g = TaskGroup<T>()
     defer {
-        g.__drain()
+        g.__end()
     }
     return await body(g)
 }
 func __tsWithThrowingTaskGroup<T, R>(_ body: (ThrowingTaskGroup<T>) async throws -> R) async throws -> R {
     let g = ThrowingTaskGroup<T>()
     defer {
-        g.__drain()
+        g.__end()
     }
     return try await body(g)
 }
@@ -1115,7 +1272,7 @@ impl Checker {
         };
         let task = Expr::new(ExprKind::Name(format!("{TASK_OF}{name}")), *name_span);
         let wait = ExprKind::Call {
-            callee: Callee::Method(Box::new(task), "__wait".into(), *name_span),
+            callee: Callee::Method(Box::new(task), "__end".into(), *name_span),
             args: Vec::new(),
             target: CallTarget::Unresolved,
         };

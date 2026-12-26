@@ -11,26 +11,43 @@ use super::*;
 use super::{FastMap as HashMap, FastSet as HashSet};
 use crate::ast::Type;
 
+/// How often functions are simplified, with calls of small functions
+/// inlined in between.
+pub(super) const ROUNDS: usize = 3;
+
 /// Optimizes every function until nothing changes, inlining small
-/// functions along the way.
+/// functions along the way. (`cache::optimize` does the same, but keeps
+/// results between builds: it relies on what each round looks at.)
 pub fn optimize(m: &mut Module) {
-    for round in 0..3 {
-        if round > 0 {
-            inline(m);
-        }
-        for_each_parallel(&mut m.funcs, simplify);
+    for_each_parallel(&mut m.funcs, simplify);
+    for _ in 1..ROUNDS {
+        let small: HashMap<String, Function> =
+            m.funcs.iter().filter(|g| inlinable(g)).map(|g| (g.name.clone(), g.clone())).collect();
+        for_each_parallel(&mut m.funcs, |f| {
+            inline(f, &|name| small.get(name));
+            simplify(f);
+        });
     }
+}
+
+/// [`optimize`] for a program: only what `main` reaches, which most of the
+/// library isn't, before (to save the work) and after inlining.
+pub fn optimize_program(m: &mut Module) {
+    remove_unused_functions(m);
+    optimize(m);
+    remove_unused_functions(m);
+}
+
+/// How many threads to share `jobs` pieces of work among.
+fn threads(jobs: usize) -> usize {
+    if cfg!(target_family = "wasm") { 1 } else { std::thread::available_parallelism().map_or(1, |n| n.get()).min(jobs) }
 }
 
 /// Runs `work` on each function, on all cores: the functions are
 /// independent, and a shared queue hands the next one to whichever thread
 /// is free (sizes vary a lot).
-fn for_each_parallel(funcs: &mut [Function], work: fn(&mut Function)) {
-    let threads = if cfg!(target_family = "wasm") {
-        1
-    } else {
-        std::thread::available_parallelism().map_or(1, |n| n.get()).min(funcs.len())
-    };
+fn for_each_parallel(funcs: &mut [Function], work: impl Fn(&mut Function) + Sync) {
+    let threads = threads(funcs.len());
     if threads <= 1 {
         funcs.iter_mut().for_each(work);
         return;
@@ -48,45 +65,80 @@ fn for_each_parallel(funcs: &mut [Function], work: fn(&mut Function)) {
     });
 }
 
+/// `work` of each item, in order, computed on all cores.
+pub(super) fn map_parallel<'a, T: Sync, R: Send>(items: &'a [T], work: impl Fn(&'a T) -> R + Sync) -> Vec<R> {
+    let threads = threads(items.len());
+    if threads <= 1 {
+        return items.iter().map(work).collect();
+    }
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let run = || {
+        let mut out = Vec::new();
+        while let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            && let Some(item) = items.get(i)
+        {
+            out.push((i, work(item)));
+        }
+        out
+    };
+    let mut all: Vec<(usize, R)> = std::thread::scope(|s| {
+        let handles: Vec<_> = (0..threads).map(|_| s.spawn(run)).collect();
+        handles.into_iter().flat_map(|h| h.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic))).collect()
+    });
+    all.sort_unstable_by_key(|(i, _)| *i);
+    all.into_iter().map(|(_, r)| r).collect()
+}
+
 /// Drops the functions that `main` cannot reach by calls or addresses
 /// (for a program; the runtime library has no meaningful `main`).
 pub fn remove_unused_functions(m: &mut Module) {
     if !m.funcs.iter().any(|f| f.name == "main") {
         return;
     }
-    let index: HashMap<&str, &Function> = m.funcs.iter().map(|f| (f.name.as_str(), f)).collect();
-    let mut live: HashSet<String> = HashSet::default();
-    let mut work = vec!["main".to_string()];
-    // Exported functions are called from outside.
-    work.extend(m.exports.iter().map(|e| e.func.clone()));
-    if m.exports.iter().any(|e| e.strings) {
-        work.push("$cabi_realloc".into());
-    }
-    while let Some(n) = work.pop() {
-        if !live.insert(n.clone()) {
-            continue;
-        }
-        let Some(f) = index.get(n.as_str()) else { continue };
-        let tys = types(f);
+    let index: HashMap<&str, usize> = m.funcs.iter().enumerate().map(|(i, f)| (f.name.as_str(), i)).collect();
+    // What each function calls or takes the address of.
+    let uses = map_parallel(&m.funcs, |f| {
+        let mut uses: HashSet<&str> = HashSet::default();
+        let mut tys = None;
         for inst in f.blocks.iter().flat_map(|b| &b.insts) {
             match &inst.op {
                 Op::Call(c, _) | Op::FuncAddr(c) => {
-                    work.push(c.clone());
-                    if crate::wasm::import_allocates(c) {
-                        work.push("$cabi_realloc".into());
+                    if uses.insert(c) && crate::wasm::import_allocates(c) {
+                        uses.insert("$cabi_realloc");
                     }
                 }
                 // The Wasm backend prints floating-point values with these.
-                Op::Print(v) if tys[v.0 as usize] == Type::Double => work.push("rt:_tsPrintDouble".into()),
-                Op::Print(v) if tys[v.0 as usize] == Type::Float => work.push("rt:_tsPrintFloat".into()),
+                Op::Print(v) => {
+                    match tys.get_or_insert_with(|| types(f))[v.0 as usize] {
+                        Type::Double => uses.insert("rt:_tsPrintDouble"),
+                        Type::Float => uses.insert("rt:_tsPrintFloat"),
+                        _ => false,
+                    };
+                }
                 _ => {}
             }
         }
+        uses
+    });
+    let mut work = vec!["main"];
+    // Exported functions are called from outside.
+    work.extend(m.exports.iter().map(|e| e.func.as_str()));
+    if m.exports.iter().any(|e| e.strings) {
+        work.push("$cabi_realloc");
     }
-    m.funcs.retain(|f| live.contains(&f.name));
+    let mut live = vec![false; m.funcs.len()];
+    while let Some(n) = work.pop() {
+        if let Some(&i) = index.get(n)
+            && !std::mem::replace(&mut live[i], true)
+        {
+            work.extend(&uses[i]);
+        }
+    }
+    let mut live = live.into_iter();
+    m.funcs.retain(|_| live.next() == Some(true));
 }
 
-fn simplify(f: &mut Function) {
+pub(super) fn simplify(f: &mut Function) {
     {
         for _ in 0..16 {
             let mut changed = fold(f);
@@ -1039,7 +1091,7 @@ const INLINE_LIMIT: usize = 24;
 const GROWTH_LIMIT: usize = 4000;
 
 /// Whether calls of `g` may be replaced by its body.
-fn inlinable(g: &Function) -> bool {
+pub(super) fn inlinable(g: &Function) -> bool {
     let size: usize = g.blocks.iter().map(|b| b.insts.len() + 1).sum();
     !g.name.starts_with('$')
         && !g.name.starts_with("rt:")
@@ -1049,43 +1101,37 @@ fn inlinable(g: &Function) -> bool {
         && !g.blocks.iter().flat_map(|b| &b.insts).any(|i| matches!(&i.op, Op::Call(c, _) if *c == g.name))
 }
 
-/// Replaces calls of small functions by their bodies.
-fn inline(m: &mut Module) {
-    let small: HashMap<String, Function> =
-        m.funcs.iter().filter(|g| inlinable(g)).map(|g| (g.name.clone(), g.clone())).collect();
-    if small.is_empty() {
+/// Replaces calls of small functions by their bodies: those `small` finds,
+/// by name.
+pub(super) fn inline<'a>(f: &mut Function, small: &impl Fn(&str) -> Option<&'a Function>) {
+    if f.name.starts_with("rt:") {
         return;
     }
-    for f in &mut m.funcs {
-        if f.name.starts_with("rt:") {
-            continue;
+    // Blocks copied from callees are not searched again this round, so
+    // that (mutually) recursive functions do not unfold indefinitely.
+    let mut copied = HashSet::default();
+    let mut b = 0;
+    while b < f.blocks.len() {
+        let size: usize = f.blocks.iter().map(|b| b.insts.len()).sum();
+        if size > GROWTH_LIMIT {
+            break;
         }
-        // Blocks copied from callees are not searched again this round, so
-        // that (mutually) recursive functions do not unfold indefinitely.
-        let mut copied = HashSet::default();
-        let mut b = 0;
-        while b < f.blocks.len() {
-            let size: usize = f.blocks.iter().map(|b| b.insts.len()).sum();
-            if size > GROWTH_LIMIT {
-                break;
+        let at = if copied.contains(&b) {
+            None
+        } else {
+            f.blocks[b].insts.iter().position(|i| match &i.op {
+                Op::Call(c, _) => *c != f.name && small(c).is_some(),
+                _ => false,
+            })
+        };
+        match at {
+            Some(i) => {
+                let n = f.blocks.len();
+                inline_call(f, b, i, small);
+                // Block `n` holds the rest of `b`; the callee's follow.
+                copied.extend(n + 1..f.blocks.len());
             }
-            let at = if copied.contains(&b) {
-                None
-            } else {
-                f.blocks[b].insts.iter().position(|i| match &i.op {
-                    Op::Call(c, _) => *c != f.name && small.contains_key(c),
-                    _ => false,
-                })
-            };
-            match at {
-                Some(i) => {
-                    let n = f.blocks.len();
-                    inline_call(f, b, i, &small);
-                    // Block `n` holds the rest of `b`; the callee's follow.
-                    copied.extend(n + 1..f.blocks.len());
-                }
-                None => b += 1,
-            }
+            None => b += 1,
         }
     }
 }
@@ -1093,10 +1139,10 @@ fn inline(m: &mut Module) {
 /// Inlines the call at instruction `i` of block `b`: the block ends with
 /// a jump into a copy of the callee, whose returns jump to a new block
 /// that holds the rest of `b` and takes the call's results.
-fn inline_call(f: &mut Function, b: usize, i: usize, small: &HashMap<String, Function>) {
+fn inline_call<'a>(f: &mut Function, b: usize, i: usize, small: &impl Fn(&str) -> Option<&'a Function>) {
     let call = f.blocks[b].insts[i].clone();
     let Op::Call(name, args) = &call.op else { unreachable!() };
-    let g = &small[name];
+    let g = small(name).expect("a small function");
     let base = f.next_value;
     f.next_value += g.next_value;
     let val = |v: Value| Value(v.0 + base);

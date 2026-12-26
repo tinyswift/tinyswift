@@ -677,13 +677,9 @@ fn cache_entry(opts: &Opts, files: &[(String, String)]) -> Option<PathBuf> {
     let mut hashers =
         [std::collections::hash_map::DefaultHasher::new(), std::collections::hash_map::DefaultHasher::new()];
     "tinyswift-build-cache".hash(&mut hashers[1]);
-    let exe = std::env::current_exe().ok()?;
-    let meta = std::fs::metadata(&exe).ok()?;
+    let compiler = compiler_identity()?;
     for h in &mut hashers {
-        env!("CARGO_PKG_VERSION").hash(h);
-        exe.hash(h);
-        meta.len().hash(h);
-        meta.modified().ok().hash(h);
+        compiler.hash(h);
         files.hash(h);
         (opts.test, &opts.modules, &opts.module, &opts.opt, opts.no_alloc, opts.strict_memory_safety).hash(h);
         (&opts.backend, &opts.target, opts.static_link, &opts.link, &opts.defines).hash(h);
@@ -698,18 +694,29 @@ fn cache_entry(opts: &Opts, files: &[(String, String)]) -> Option<PathBuf> {
     Some(dir.join(format!("{:016x}{:016x}", hashers[0].finish(), hashers[1].finish())))
 }
 
-/// The machine code cache file of a Cranelift build: one per output (and
-/// target and optimization level), so rebuilding a program after an edit
-/// compiles only the functions that changed.
-#[cfg(feature = "cranelift")]
-fn code_cache(opts: &Opts) -> Option<PathBuf> {
+/// What tells this compiler from others: its version, and its executable's
+/// path, size and time.
+fn compiler_identity() -> Option<Vec<u8>> {
+    let exe = std::env::current_exe().ok()?;
+    let meta = std::fs::metadata(&exe).ok()?;
+    Some(format!("{} {exe:?} {} {:?}", env!("CARGO_PKG_VERSION"), meta.len(), meta.modified().ok()).into_bytes())
+}
+
+/// The cache file of a build's functions: one per output (and target and
+/// optimization level), so rebuilding a program after an edit does again
+/// only what changed. `kind` (the extension) is "ir" for optimized tinyIR,
+/// and empty for Cranelift's machine code.
+fn function_cache(opts: &Opts, kind: &str) -> Option<PathBuf> {
     use std::hash::{Hash, Hasher};
+    if !matches!(opts.cmd.as_str(), "build" | "run" | "emit-obj") {
+        return None;
+    }
     let dir = cache_dir()?.join("functions");
     std::fs::create_dir_all(&dir).ok()?;
     let mut h = std::collections::hash_map::DefaultHasher::new();
     let out = opts.output.clone().unwrap_or_else(|| opts.out_stem.clone());
     (std::path::absolute(out).ok(), &opts.target, &opts.opt, opts.cmd == "emit-obj").hash(&mut h);
-    Some(dir.join(format!("{:016x}", h.finish())))
+    Some(dir.join(format!("{:016x}", h.finish())).with_extension(kind))
 }
 
 /// Runs the executable `build` or `run` produced (for `run`).
@@ -785,9 +792,14 @@ fn ir_command(opts: &Opts, file: &SourceFile, checked: &tinyswift::sema::Checked
         return ExitCode::FAILURE;
     }
     if opts.opt != "-O0" {
-        timed("optimization", || {
-            ir::opt::optimize(&mut m);
-            ir::opt::remove_unused_functions(&mut m);
+        timed("optimization", || match function_cache(opts, "ir").zip(compiler_identity()) {
+            Some((path, compiler)) => {
+                let r = ir::cache::optimize(&mut m, &path, &compiler);
+                if std::env::var_os("TINYSWIFT_TIME_PASSES").is_some() {
+                    eprintln!("reused optimized IR of {} of {} functions", r.reused, r.total);
+                }
+            }
+            None => ir::opt::optimize_program(&mut m),
         });
         if let Err(e) = ir::verify(&m) {
             eprintln!("internal error: invalid tinyIR after optimization: {e}\n{m}");
@@ -942,7 +954,7 @@ fn timed<T>(phase: &str, f: impl FnOnce() -> T) -> T {
 fn native(opts: &Opts, file: &SourceFile, m: &tinyswift::ir::Module) -> ExitCode {
     use tinyswift::native::{OptLevel, compile_cached};
     let level = if opts.opt == "-O0" { OptLevel::None } else { OptLevel::Speed };
-    let cache = code_cache(opts);
+    let cache = function_cache(opts, "");
     let obj = match timed("code generation", || compile_cached(m, level, opts.target.as_deref(), cache.as_deref())) {
         Ok(o) => o,
         Err(what) => {

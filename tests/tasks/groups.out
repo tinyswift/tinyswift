@@ -11,3 +11,9 @@ done 2
 child 20
 void group done
 failed with -1
+part 0 gone
+group over 0
+part 1 gone
+group over 1
+part 2 gone
+group over 2
