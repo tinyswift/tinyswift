@@ -13,10 +13,20 @@ trap 'rm -rf "$tmp"' EXIT
 fail=0
 for spec in "aarch64-unknown-linux-gnu aarch64-linux-gnu-gcc qemu-aarch64" \
     "riscv64gc-unknown-linux-gnu riscv64-linux-gnu-gcc qemu-riscv64" \
-    "x86_64-unknown-linux-musl musl-gcc env"; do
+    "x86_64-unknown-linux-musl musl-gcc env" \
+    "aarch64-unknown-linux-gnu aarch64-linux-gnu-gcc qemu-aarch64 parallel" \
+    "riscv64gc-unknown-linux-gnu riscv64-linux-gnu-gcc qemu-riscv64 parallel" \
+    "x86_64-unknown-linux-musl musl-gcc env parallel"; do
     set -- $spec
     count=0
-    for f in tests/run/*.swift tests/tasks/*.swift; do
+    files="tests/run/*.swift tests/tasks/*.swift"
+    # The runtime of multi-threaded programs, on the tests that lean on it.
+    unset TINYSWIFT_PARALLEL
+    if [ "${4:-}" = parallel ]; then
+        export TINYSWIFT_PARALLEL=1
+        files="tests/run/*weak*.swift tests/run/*throw*.swift tests/run/dict*.swift tests/run/str*.swift tests/tasks/*.swift"
+    fi
+    for f in $files; do
         grep -q "// flags:" "$f" && continue
         n=$(basename "$f" .swift)
         count=$((count + 1))
@@ -43,6 +53,6 @@ for spec in "aarch64-unknown-linux-gnu aarch64-linux-gnu-gcc qemu-aarch64" \
             echo "FAIL $1 $n: stdout differs"; diff "$expected" "$tmp/out" | head -20; fail=1
         fi
     done
-    echo "$1: $count programs"
+    echo "$1${4:+ ($4)}: $count programs"
 done
 exit $fail

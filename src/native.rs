@@ -17,7 +17,7 @@
 use crate::ast::{BinOp, Type};
 use crate::ir::{self, Const, Op, Terminator, UnaryOp, Value};
 use cranelift_codegen::ir::condcodes::{FloatCC, IntCC};
-use cranelift_codegen::ir::{self as cl, AbiParam, BlockArg, InstBuilder, MemFlagsData, TrapCode, types};
+use cranelift_codegen::ir::{self as cl, AbiParam, AtomicRmwOp, BlockArg, InstBuilder, MemFlagsData, TrapCode, types};
 use cranelift_codegen::settings::{self, Configurable};
 use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext};
 use cranelift_module::{DataDescription, DataId, FuncId, Linkage, Module as _, ModuleReloc, default_libcall_names};
@@ -100,6 +100,9 @@ pub fn compile_cached(
         Some(t) => cranelift_codegen::isa::lookup_by_name(t).map_err(|e| format!("the target '{t}' ({e})"))?,
         None => cranelift_native::builder().map_err(|e| format!("this host ({e})"))?,
     };
+    // How the running thread's variables are found (`Op::ThreadBase`).
+    let macho = Os::of(&builder.triple().to_string()) == Ok(Os::MacOs);
+    set(&mut flags, "tls_model", if macho { "macho" } else { "elf_gd" })?;
     let isa = builder.finish(settings::Flags::new(flags)).map_err(|e| e.to_string())?;
     let triple = isa.triple().to_string();
     let os = Os::of(&triple)?;
@@ -252,6 +255,9 @@ struct Gen<'m> {
     pages: DataId,
     buf: DataId,
     outpos: DataId,
+    /// With several threads: the thread-local address of the running
+    /// thread's runtime state (`Op::ThreadBase`).
+    thread_base: Option<DataId>,
     /// `argc` and `argv`, as `main` received them.
     args: DataId,
     /// Each global variable is a data object of its own: its offset in a
@@ -313,6 +319,12 @@ impl<'m> Gen<'m> {
             }
             module.declare_function(name, linkage, &s).map_err(err)
         };
+        // Threads share the output (`crate::parallel`).
+        let (flush, out, linkage) = if m.parallel {
+            ("ts_par_flush", "ts_par_out", Linkage::Import)
+        } else {
+            ("ts_rt_flush", "ts_rt_out", Linkage::Local)
+        };
         let funcs = Funcs {
             write: decl("write", Linkage::Import, &[I32, I64, I64], &[I64])?,
             read: decl("read", Linkage::Import, &[I32, I64, I64], &[I64])?,
@@ -331,8 +343,8 @@ impl<'m> Gen<'m> {
             memcpy: decl("memcpy", Linkage::Import, &[I64, I64, I64], &[I64])?,
             abort: decl("abort", Linkage::Import, &[], &[])?,
             fflush: decl("fflush", Linkage::Import, &[I64], &[I32])?,
-            flush: decl("ts_rt_flush", Linkage::Local, &[], &[])?,
-            out: decl("ts_rt_out", Linkage::Local, &[I64, I64], &[])?,
+            flush: decl(flush, linkage, &[], &[])?,
+            out: decl(out, linkage, &[I64, I64], &[])?,
             print_u64: decl("ts_rt_print_u64", Linkage::Local, &[I64], &[])?,
             print_i64: decl("ts_rt_print_i64", Linkage::Local, &[I64], &[])?,
             print_bool: decl("ts_rt_print_bool", Linkage::Local, &[I8], &[])?,
@@ -365,6 +377,11 @@ impl<'m> Gen<'m> {
         for (i, (g, t)) in m.globals.iter().enumerate() {
             globals.insert(g.as_str(), (zeroed(&format!("ts_global{i}"), 8)?, *t));
         }
+        let thread_base = if m.parallel {
+            Some(module.declare_data("ts_thread_base", Linkage::Import, true, true).map_err(err)?)
+        } else {
+            None
+        };
         let (blob, addresses) = ir::rt::string_objects(m);
         let mut addresses: Vec<(String, u32)> = addresses.into_iter().collect();
         addresses.sort_by_key(|(_, at)| *at);
@@ -387,6 +404,7 @@ impl<'m> Gen<'m> {
             pages,
             buf,
             outpos,
+            thread_base,
             args,
             globals,
             texts: HashMap::new(),
@@ -483,13 +501,9 @@ impl<'m> Gen<'m> {
         Ok(())
     }
 
-    /// The output helpers and the trap reporter.
-    fn runtime(&mut self) -> Result<(), String> {
-        use types::{I8, I32, I64};
-        let cfg = self.module.isa().frontend_config();
-        let msg_true = self.text("true")?;
-        let msg_false = self.text("false")?;
-
+    /// `flush` and `out`: buffered output for programs with one thread.
+    fn output(&mut self, cfg: cranelift_codegen::isa::TargetFrontendConfig) -> Result<(), String> {
+        use types::{I32, I64};
         // flush(): write the buffered bytes to stdout.
         self.ctx.func.signature = sig(&self.module, &[], &[]);
         {
@@ -548,7 +562,19 @@ impl<'m> Gen<'m> {
             drop(h);
             fb.finalize(cfg);
         }
-        self.define(self.funcs.out, "out")?;
+        self.define(self.funcs.out, "out")
+    }
+
+    /// The output helpers and the trap reporter.
+    fn runtime(&mut self) -> Result<(), String> {
+        use types::{I8, I32, I64};
+        let cfg = self.module.isa().frontend_config();
+        let msg_true = self.text("true")?;
+        let msg_false = self.text("false")?;
+
+        if self.thread_base.is_none() {
+            self.output(cfg)?;
+        }
 
         // print_u64(v): decimal digits, written backwards into a stack slot.
         self.ctx.func.signature = sig(&self.module, &[I64], &[]);
@@ -836,6 +862,7 @@ impl<'m> Gen<'m> {
             texts: &texts,
             globals: &self.globals,
             pages: self.pages,
+            thread_base: self.thread_base,
             base_data: self.base,
             strings: &self.strings,
             sigs: HashMap::new(),
@@ -946,6 +973,13 @@ impl<'a, 'b> Helpers<'a, 'b> {
         self.fb.ins().load(t, MemFlagsData::trusted(), p, 0)
     }
 
+    /// The running thread's value of a thread-local word.
+    fn load_thread_data(&mut self, d: DataId) -> cl::Value {
+        let gv = *self.data_refs.entry(d).or_insert_with(|| self.module.declare_data_in_func(d, self.fb.func));
+        let p = self.fb.ins().tls_value(types::I64, gv);
+        self.fb.ins().load(types::I64, MemFlagsData::trusted(), p, 0)
+    }
+
     fn store_data(&mut self, d: DataId, v: cl::Value) {
         let p = self.data_addr(d);
         self.fb.ins().store(MemFlagsData::trusted(), v, p, 0);
@@ -970,6 +1004,7 @@ struct FnGen<'a, 'b, 'm> {
     texts: &'a HashMap<String, DataId>,
     globals: &'a HashMap<&'m str, (DataId, Type)>,
     pages: DataId,
+    thread_base: Option<DataId>,
     base_data: DataId,
     strings: &'a HashMap<String, DataId>,
     sigs: HashMap<(Vec<cl::Type>, Vec<cl::Type>), cl::SigRef>,
@@ -1496,7 +1531,7 @@ impl FnGen<'_, '_, '_> {
         sig.params.extend(args.iter().map(|a| ctype(self.ty(*a))));
         sig.returns.extend(results.iter().map(|r| ctype(r.1)));
         let id = self.h.module.declare_function(name, Linkage::Import, &sig).map_err(err)?;
-        let pure = crate::ir::is_c_math(name);
+        let pure = crate::ir::is_c_math(name) || crate::coro::is_quiet(name);
         if !pure {
             self.h.call(self.h.funcs.flush, &[]);
         }
@@ -1662,6 +1697,19 @@ impl FnGen<'_, '_, '_> {
                     _ => ins.store(fl, x, p, off),
                 };
                 None
+            }
+            Op::AtomicLoad(a) => {
+                let p = self.addr(*a);
+                Some(self.h.fb.ins().atomic_load(I64, MemFlagsData::trusted(), p))
+            }
+            Op::AtomicAdd(a, n) => {
+                let p = self.addr(*a);
+                let n = self.v(*n);
+                Some(self.h.fb.ins().atomic_rmw(I64, MemFlagsData::trusted(), AtomicRmwOp::Add, p, n))
+            }
+            Op::ThreadBase => {
+                let id = self.thread_base.expect("a multi-threaded module");
+                Some(self.h.load_thread_data(id))
             }
             Op::StrConst(t) => {
                 let at = self.h.data_addr(self.strings[t]);

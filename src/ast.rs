@@ -1131,6 +1131,8 @@ pub struct Program {
     pub final_classes: Vec<String>,
     /// Where the names of the methods declared `nonisolated` start.
     pub nonisolated: Vec<usize>,
+    /// Whether anything is marked `@MainActor`.
+    pub main_actor: bool,
 }
 
 /// A top-level function exported from Wasm under `name`.

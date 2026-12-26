@@ -1,9 +1,11 @@
 // Child tasks of a group run as tasks: they take turns at each `await`,
-// and the group hands back their results in the order they finish.
+// and the group hands back their results in the order they finish. On the
+// main actor they share one thread.
 struct Failure: Error {
     let code: Int
 }
 
+@MainActor
 func work(_ n: Int) async -> Int {
     for _ in 0..<n {
         await Task.yield()

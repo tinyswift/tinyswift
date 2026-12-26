@@ -152,6 +152,15 @@ pub enum Op {
     /// The time in nanoseconds: since the Unix epoch for [`CLOCK_WALL`],
     /// since an unspecified start for [`CLOCK_MONOTONIC`].
     Now(u8),
+    /// In programs that run tasks on several threads (`Checked::parallel`):
+    /// the reference count at an address, read so that what other threads
+    /// did before lowering it is seen, ...
+    AtomicLoad(Value),
+    /// ... an amount added to it atomically: the count before, ...
+    AtomicAdd(Value, Value),
+    /// ... and the address of the running thread's runtime state, which
+    /// is laid out like memory from 0 (the main thread's).
+    ThreadBase,
 }
 
 /// The clocks of [`Op::Now`], numbered as WASI numbers them.
@@ -168,6 +177,7 @@ impl Op {
             | Op::Load(..)
             | Op::Bitcast(_)
             | Op::MemorySize
+            | Op::ThreadBase
             | Op::FuncAddr(_)
             | Op::StrConst(_) => false,
             Op::Binary(op, ..) => {
@@ -185,6 +195,7 @@ impl Op {
             | Op::LoadGlobal(_)
             | Op::PrintStr(_)
             | Op::MemorySize
+            | Op::ThreadBase
             | Op::ArgsSizes
             | Op::Now(_)
             | Op::StrConst(_)
@@ -198,8 +209,13 @@ impl Op {
             | Op::Bitcast(a)
             | Op::MemoryGrow(a)
             | Op::ArgsGet(a)
+            | Op::AtomicLoad(a)
             | Op::FileClose(a) => vec![*a],
-            Op::Store(a, b, _) | Op::WriteMem(a, b) | Op::ReadMem(a, b) | Op::FileRemove(a, b) => vec![*a, *b],
+            Op::Store(a, b, _)
+            | Op::AtomicAdd(a, b)
+            | Op::WriteMem(a, b)
+            | Op::ReadMem(a, b)
+            | Op::FileRemove(a, b) => vec![*a, *b],
             Op::FileOpen(a, b, c) | Op::FileRead(a, b, c) | Op::FileWrite(a, b, c) => vec![*a, *b, *c],
             Op::Call(_, args) => args.clone(),
             Op::CallIndirect(f, args) => std::iter::once(*f).chain(args.iter().copied()).collect(),
@@ -213,12 +229,14 @@ impl Op {
             | Op::LoadGlobal(_)
             | Op::PrintStr(_)
             | Op::MemorySize
+            | Op::ThreadBase
             | Op::ArgsSizes
             | Op::Now(_)
             | Op::StrConst(_)
             | Op::FuncAddr(_) => {}
             Op::Binary(_, a, b)
             | Op::Store(a, b, _)
+            | Op::AtomicAdd(a, b)
             | Op::WriteMem(a, b)
             | Op::ReadMem(a, b)
             | Op::FileRemove(a, b) => {
@@ -236,6 +254,7 @@ impl Op {
             | Op::Bitcast(a)
             | Op::MemoryGrow(a)
             | Op::ArgsGet(a)
+            | Op::AtomicLoad(a)
             | Op::FileClose(a) => f(*a),
             Op::Call(_, args) => args.iter().for_each(|a| f(*a)),
             Op::CallIndirect(c, args) => {
@@ -252,12 +271,14 @@ impl Op {
             | Op::LoadGlobal(_)
             | Op::PrintStr(_)
             | Op::MemorySize
+            | Op::ThreadBase
             | Op::ArgsSizes
             | Op::Now(_)
             | Op::StrConst(_)
             | Op::FuncAddr(_) => {}
             Op::Binary(_, a, b)
             | Op::Store(a, b, _)
+            | Op::AtomicAdd(a, b)
             | Op::WriteMem(a, b)
             | Op::ReadMem(a, b)
             | Op::FileRemove(a, b) => {
@@ -275,6 +296,7 @@ impl Op {
             | Op::Bitcast(a)
             | Op::MemoryGrow(a)
             | Op::ArgsGet(a)
+            | Op::AtomicLoad(a)
             | Op::FileClose(a) => f(a),
             Op::Call(_, args) => args.iter_mut().for_each(f),
             Op::CallIndirect(c, args) => {
@@ -290,6 +312,7 @@ impl Op {
             | Op::LoadGlobal(_)
             | Op::PrintStr(_)
             | Op::MemorySize
+            | Op::ThreadBase
             | Op::ArgsSizes
             | Op::Now(_)
             | Op::StrConst(_)
@@ -303,8 +326,13 @@ impl Op {
             | Op::Bitcast(a)
             | Op::MemoryGrow(a)
             | Op::ArgsGet(a)
+            | Op::AtomicLoad(a)
             | Op::FileClose(a) => vec![a],
-            Op::Store(a, b, _) | Op::WriteMem(a, b) | Op::ReadMem(a, b) | Op::FileRemove(a, b) => vec![a, b],
+            Op::Store(a, b, _)
+            | Op::AtomicAdd(a, b)
+            | Op::WriteMem(a, b)
+            | Op::ReadMem(a, b)
+            | Op::FileRemove(a, b) => vec![a, b],
             Op::FileOpen(a, b, c) | Op::FileRead(a, b, c) | Op::FileWrite(a, b, c) => vec![a, b, c],
             Op::Call(_, args) => args.iter_mut().collect(),
             Op::CallIndirect(f, args) => std::iter::once(f).chain(args.iter_mut()).collect(),
@@ -462,6 +490,8 @@ pub struct Module {
     /// C source that native code links with: shims through which C
     /// functions taking or returning structs by value are called.
     pub c_source: String,
+    /// See `Checked::parallel`.
+    pub parallel: bool,
 }
 
 /// A function exported from Wasm.
@@ -545,6 +575,9 @@ impl fmt::Display for Op {
             Op::Store(a, v, 0) => write!(f, "store [{a}], {v}"),
             Op::Store(a, v, o) => write!(f, "store [{a} + {o}], {v}"),
             Op::MemorySize => write!(f, "memory.size"),
+            Op::AtomicLoad(p) => write!(f, "atomic.load [{p}]"),
+            Op::AtomicAdd(p, n) => write!(f, "atomic.add [{p}], {n}"),
+            Op::ThreadBase => write!(f, "thread.base"),
             Op::StrConst(t) => write!(f, "string {t:?}"),
             Op::MemoryGrow(n) => write!(f, "memory.grow {n}"),
             Op::Bitcast(v) => write!(f, "bitcast {v}"),

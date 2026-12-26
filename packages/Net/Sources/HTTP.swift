@@ -148,7 +148,7 @@ public func serveHTTP(port: Int, limit: Int? = nil, _ handler: @escaping (HTTPRe
         }
     }
     listener.close()
-    while pending.count > 0 && ts_co_yield() > 0 {}
+    while pending.count > 0 && ts_co_run() > 0 {}
     return true
 }
 

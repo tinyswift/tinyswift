@@ -471,7 +471,7 @@ pub fn lower(checked: &Checked, module: &str) -> Result<Module> {
         leaves: Default::default(),
         c_callbacks: Default::default(),
     };
-    let mut m = Module { exports: checked.wasm_exports.clone(), ..Module::default() };
+    let mut m = Module { exports: checked.wasm_exports.clone(), parallel: checked.parallel, ..Module::default() };
     for (g, t) in &checked.globals {
         let leaves =
             cx.leaves(*t).ok_or_else(|| unsupported(Span::default(), &format!("global variables of type '{t}'")))?;
@@ -520,8 +520,8 @@ pub fn lower(checked: &Checked, module: &str) -> Result<Module> {
     funcs.extend(local);
     funcs.retain(|f| f.extern_c.is_none());
     let cx = cx;
-    for st in statics {
-        m.funcs.push(static_init(&cx, st)?);
+    for (i, st) in statics.into_iter().enumerate() {
+        m.funcs.push(static_init(&cx, st, i)?);
     }
     for f in funcs {
         m.funcs.push(lower_func(&cx, f, false)?);
@@ -1032,23 +1032,37 @@ fn static_init_name(unique: &str) -> String {
 
 /// The function that initializes a static stored property on first use,
 /// as Swift does.
-fn static_init<'a>(cx: &'a Ctx<'a>, st: &'a crate::ast::StaticDecl) -> Result<Function> {
+fn static_init<'a>(cx: &'a Ctx<'a>, st: &'a crate::ast::StaticDecl, index: usize) -> Result<Function> {
     let mut b = FnBuilder::new(cx, static_init_name(&st.unique), vec![], vec![]);
     let done = static_done(&st.unique);
-    let set = b.emit(Type::Bool, Op::LoadGlobal(done.clone()));
+    let parallel = cx.checked.parallel;
+    let index = b.int(index as i128);
     let (ret, go) = (b.new_block(), b.new_block());
-    b.branch(set, ret, go);
+    if parallel {
+        let first = b.emit_call("c:ts_par_once", vec![index], &[Type::Int])[0];
+        let zero = b.int(0);
+        let set = b.emit(Type::Bool, Op::Binary(BinOp::Eq, first, zero));
+        b.branch(set, ret, go);
+    } else {
+        let set = b.emit(Type::Bool, Op::LoadGlobal(done.clone()));
+        b.branch(set, ret, go);
+    }
     b.enter(ret);
     b.terminate(Terminator::Return(vec![]));
     b.enter(go);
-    let t = b.boolean(true);
-    b.emit_void(Op::StoreGlobal(done, t));
+    if !parallel {
+        let t = b.boolean(true);
+        b.emit_void(Op::StoreGlobal(done, t));
+    }
     b.push_scope();
     let v = b.expr(&st.init)?;
     for (i, v) in v.into_iter().enumerate() {
         b.emit_void(Op::StoreGlobal(leaf_name(&st.unique, st.resolved, i), v));
     }
     b.pop_scope()?;
+    if parallel {
+        b.emit_call("c:ts_par_once_done", vec![index], &[]);
+    }
     b.terminate(Terminator::Return(vec![]));
     Ok(b.finish())
 }
@@ -1083,22 +1097,44 @@ fn arc_functions<'a>(cx: &'a Ctx<'a>) -> Vec<Function> {
     b.if_nonnull(p);
     let rc = b.emit(Type::Int, Op::Load(p, 0));
     let one = b.int(1);
-    let n = b.emit(Type::Int, Op::Binary(BinOp::WAdd, rc, one));
-    b.emit_void(Op::Store(p, n, 0));
+    if cx.checked.parallel {
+        b.return_if_uncounted(rc);
+        b.emit(Type::Int, Op::AtomicAdd(p, one));
+    } else {
+        let n = b.emit(Type::Int, Op::Binary(BinOp::WAdd, rc, one));
+        b.emit_void(Op::Store(p, n, 0));
+    }
     b.terminate(Terminator::Return(vec![]));
     out.push(b.finish());
 
     let mut b = FnBuilder::new(cx, RELEASE.into(), vec![Type::Int], vec![]);
     let p = b.f.blocks[0].params[0].0;
     b.if_nonnull(p);
-    let rc = b.emit(Type::Int, Op::Load(p, 0));
+    let rc = b.load_count(p);
     let one = b.int(1);
-    let last = b.emit(Type::Bool, Op::Binary(BinOp::Eq, rc, one));
     let (dec, destroy) = (b.new_block(), b.new_block());
-    b.branch(last, destroy, dec);
+    if cx.checked.parallel && cx.uses_weak() {
+        // A weak reference may be turned into a strong one at any time, so
+        // even the last reference is given up atomically (`weak_read`).
+        b.jump(dec);
+    } else {
+        // The last reference: no other thread has the object.
+        let last = b.emit(Type::Bool, Op::Binary(BinOp::Eq, rc, one));
+        b.branch(last, destroy, dec);
+    }
     b.enter(dec);
-    let n = b.emit(Type::Int, Op::Binary(BinOp::WSub, rc, one));
-    b.emit_void(Op::Store(p, n, 0));
+    if cx.checked.parallel {
+        b.return_if_uncounted(rc);
+        let minus = b.int(-1);
+        let before = b.emit(Type::Int, Op::AtomicAdd(p, minus));
+        let last = b.emit(Type::Bool, Op::Binary(BinOp::Eq, before, one));
+        let keep = b.new_block();
+        b.branch(last, destroy, keep);
+        b.enter(keep);
+    } else {
+        let n = b.emit(Type::Int, Op::Binary(BinOp::WSub, rc, one));
+        b.emit_void(Op::Store(p, n, 0));
+    }
     b.terminate(Terminator::Return(vec![]));
     b.enter(destroy);
     let dying = b.int(DYING);
@@ -1771,6 +1807,11 @@ impl<'a> FnBuilder<'a> {
 
     // ---- reference counting ---------------------------------------------
 
+    /// The reference count of `p`, to find out whether it is unique.
+    fn load_count(&mut self, p: Value) -> Value {
+        self.emit(Type::Int, if self.cx.checked.parallel { Op::AtomicLoad(p) } else { Op::Load(p, 0) })
+    }
+
     /// Retains the class references among `vals`.
     fn retain(&mut self, vals: &[Value]) {
         for v in vals {
@@ -1787,6 +1828,19 @@ impl<'a> FnBuilder<'a> {
                 self.emit_call(RELEASE, vec![*v], &[]);
             }
         }
+    }
+
+    /// Returns from the function when `rc` is the count of an object that
+    /// is not counted: a string literal, which all threads share, or one
+    /// whose `deinit` runs.
+    fn return_if_uncounted(&mut self, rc: Value) {
+        let limit = self.int(DYING / 2);
+        let skip = self.emit(Type::Bool, Op::Binary(BinOp::Ge, rc, limit));
+        let (ret, go) = (self.new_block(), self.new_block());
+        self.branch(skip, ret, go);
+        self.enter(ret);
+        self.terminate(Terminator::Return(vec![]));
+        self.enter(go);
     }
 
     /// Returns from the function when the reference `p` is null.
@@ -2037,10 +2091,20 @@ impl<'a> FnBuilder<'a> {
 
     // ---- errors ---------------------------------------------------------
 
+    /// The address of the (running thread's) error slot.
+    fn error_slot(&mut self) -> Value {
+        let slot = self.int(super::rt::ERROR_SLOT as i128);
+        if !self.cx.checked.parallel {
+            return slot;
+        }
+        let base = self.emit(Type::Int, Op::ThreadBase);
+        self.emit(Type::Int, Op::Binary(BinOp::WAdd, base, slot))
+    }
+
     /// After a call of a throwing function: leaves for the handler if an
     /// error is in flight.
     pub(super) fn check_error(&mut self) -> Result<()> {
-        let slot = self.int(super::rt::ERROR_SLOT as i128);
+        let slot = self.error_slot();
         let bx = self.emit(Type::Int, Op::Load(slot, 0));
         let zero = self.int(0);
         let failed = self.emit(Type::Bool, Op::Binary(BinOp::Ne, bx, zero));
@@ -2086,7 +2150,7 @@ impl<'a> FnBuilder<'a> {
         self.enter(handler);
         // The scope owns the error, taken out of the slot.
         self.push_scope();
-        let slot = self.int(super::rt::ERROR_SLOT as i128);
+        let slot = self.error_slot();
         let bx = self.emit(Type::Object, Op::Load(slot, 0));
         let id = self.emit(Type::Int, Op::Load(slot, 8));
         let zero = self.int(0);
@@ -2384,7 +2448,7 @@ impl<'a> FnBuilder<'a> {
             StmtKind::Block(b) => self.block(b)?,
             StmtKind::Throw(e) => {
                 let v = self.expr(e)?;
-                let slot = self.int(super::rt::ERROR_SLOT as i128);
+                let slot = self.error_slot();
                 self.emit_void(Op::Store(slot, v[0], 0));
                 self.emit_void(Op::Store(slot, v[1], 8));
                 self.raise()?;
@@ -3876,13 +3940,47 @@ impl<'a> FnBuilder<'a> {
                 let entry = self.cx.checked.co_entry.clone().expect("checked spawn");
                 self.cx.c_shims.borrow_mut().entry(" coro".into()).or_insert_with(|| crate::coro::CORO_C.into());
                 let f = self.emit(Type::Int, Op::FuncAddr(entry));
-                self.emit_call("c:ts_co_spawn", vec![f, co], &[]);
+                let parallel = self.one(&args[1].value)?;
+                self.emit_call("c:ts_co_spawn", vec![f, co, parallel], &[]);
                 self.release(&[co]);
                 return Ok(None);
             }
             "__tsCoYield" => {
                 self.cx.c_shims.borrow_mut().entry(" coro".into()).or_insert_with(|| crate::coro::CORO_C.into());
                 return Ok(Some(self.emit_call("c:ts_co_yield", vec![], &[Type::Int])[0]));
+            }
+            "__tsCoSleep" => {
+                let ns = self.one(&args[0].value)?;
+                self.cx.c_shims.borrow_mut().entry(" coro".into()).or_insert_with(|| crate::coro::CORO_C.into());
+                return Ok(Some(self.emit_call("c:ts_co_sleep", vec![ns], &[Type::Int])[0]));
+            }
+            "__tsCoLock" | "__tsCoUnlock" | "__tsCoPark" | "__tsCoWake" => {
+                let obj = self.one(&args[0].value)?;
+                self.cx.c_shims.borrow_mut().entry(" coro".into()).or_insert_with(|| crate::coro::CORO_C.into());
+                let f = crate::coro::KEYED.iter().find(|k| k.0 == name).expect("listed").1;
+                let results: &[Type] = if name == "__tsCoPark" { &[Type::Int] } else { &[] };
+                let r = self.emit_call(&format!("c:{f}"), vec![obj], results);
+                self.release(&[obj]);
+                return Ok(r.first().copied());
+            }
+            crate::coro::ACTOR_ENTER | crate::coro::ACTOR_LEAVE => {
+                if !self.cx.checked.parallel {
+                    return Ok(Some(self.int(0))); // one thread: tasks take turns anyway
+                }
+                let Type::Class(id) = args[0].value.ty else { unreachable!("an actor") };
+                let (field, _) = self.cx.info(id).field(crate::coro::ACTOR_LOCK).expect("an actor's lock");
+                let obj = self.one(&args[0].value)?;
+                let offset = self.int(CLASS_HEADER as i128 + 8 * self.cx.field_offset(id, field) as i128);
+                let lock = self.emit(Type::Int, Op::Binary(BinOp::WAdd, obj, offset));
+                let mut results = vec![];
+                if name == crate::coro::ACTOR_ENTER {
+                    results = self.emit_call("c:ts_co_actor_enter#p.", vec![lock], &[Type::Int]);
+                } else {
+                    let before = self.one(&args[1].value)?;
+                    self.emit_call("c:ts_co_actor_leave#p..", vec![lock, before], &[]);
+                }
+                self.release(&[obj]);
+                return Ok(results.first().copied());
             }
             "__tsArgCount" => return Ok(Some(self.emit_call("rt:_tsArgCount", vec![], &[Type::Int])[0])),
             "__tsWallNanos" => return Ok(Some(self.emit(Type::Int, Op::Now(crate::ir::CLOCK_WALL)))),
@@ -4027,6 +4125,18 @@ impl<'a> FnBuilder<'a> {
             "_tsFileRemove" => Some(self.emit(Type::Int, Op::FileRemove(vals[0], vals[1]))),
             "_tsArgsGet" => {
                 self.emit_void(Op::ArgsGet(vals[0]));
+                None
+            }
+            "_tsParallel" => Some(self.boolean(self.cx.checked.parallel)),
+            "_tsThread" if self.cx.checked.parallel => Some(self.emit(Type::Int, Op::ThreadBase)),
+            "_tsThread" => Some(self.int(0)),
+            "_tsHeapRefill" => Some(self.emit_call("c:ts_par_refill#p..", vec![vals[0], vals[1]], &[Type::Int])[0]),
+            "_tsHeapSpill" => {
+                self.emit_call("c:ts_par_spill#p..", vec![vals[0], vals[1]], &[]);
+                None
+            }
+            "_tsHeapFree" => {
+                self.emit_call("c:ts_par_free#p...", vec![vals[0], vals[1], vals[2]], &[]);
                 None
             }
             "_tsMemoryGrow" => Some(self.emit(Type::Int, Op::MemoryGrow(vals[0]))),

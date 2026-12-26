@@ -196,7 +196,7 @@ fn call(name: &str, args: &Json) -> Option<(String, bool)> {
                 Err(e) => return Some((e, true)),
             };
             let checked = match crate::check_module(&file) {
-                Ok(c) => c,
+                Ok(c) => c.one_thread(),
                 Err(d) => return Some((file.render(&d), name != "check")),
             };
             if name == "check" {

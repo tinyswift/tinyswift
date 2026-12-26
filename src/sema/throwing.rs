@@ -814,6 +814,25 @@ impl Normalizer<'_> {
         {
             return self.split_conds(s, k, out);
         }
+        // `await print(x)` is `print(x)`, which the back ends only take as a
+        // statement, and `c ? print(x) : print(y)` is an `if`.
+        if let StmtKind::Expr(e) = &mut s.kind {
+            while let ExprKind::Paren(x)
+            | ExprKind::Await(x)
+            | ExprKind::Checked(x)
+            | ExprKind::Try(TryKind::Plain, x) = &mut e.kind
+            {
+                *e = std::mem::replace(&mut **x, Expr::new(ExprKind::Nil, e.span));
+            }
+            if e.ty == Type::Void
+                && let ExprKind::Ternary(..) = &e.kind
+            {
+                let ExprKind::Ternary(c, x, y) = std::mem::replace(&mut e.kind, ExprKind::Nil) else { unreachable!() };
+                let block = |e: Expr| Block { stmts: vec![Stmt { span: e.span, kind: StmtKind::Expr(e) }] };
+                s.kind = StmtKind::If { conds: vec![Cond::Expr(*c)], then: block(*x), els: Some(block(*y)) };
+                return self.stmt(s, out);
+            }
+        }
         match &mut s.kind {
             StmtKind::VarDecl { init: Some(e), .. } | StmtKind::Expr(e) => self.root(e, out)?,
             StmtKind::VarDecl { init: None, .. } => {}

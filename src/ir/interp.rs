@@ -402,7 +402,7 @@ impl Interp<'_> {
             }
             let c = c.split('#').next().unwrap_or(c);
             // No coroutines here: a task runs to completion when it starts.
-            if let ("ts_co_spawn", [Val::Int(f), co]) = (c, args.as_slice()) {
+            if let ("ts_co_spawn", [Val::Int(f), co, _]) = (c, args.as_slice()) {
                 let entry = self.m.funcs[*f as usize].name.clone();
                 self.call(&entry, vec![*co])?;
                 return Ok(vec![]);
@@ -543,6 +543,10 @@ impl Interp<'_> {
                         };
                         Val::Int(got as i128)
                     }
+                    // One thread: `Checked::parallel` is for native code.
+                    Op::AtomicLoad(_) | Op::AtomicAdd(..) | Op::ThreadBase => {
+                        panic!("multi-threaded code in the interpreter")
+                    }
                     Op::Now(clock) => Val::Int(now(*clock)),
                     Op::ArgsSizes => {
                         let args = &self.process.args;
@@ -639,7 +643,8 @@ fn c_call(name: &str, args: &[Val]) -> Option<Val> {
     Some(match (name, args) {
         // One address space: C's addresses are linear-memory ones.
         ("ts_ptr_from_raw" | "ts_ptr_to_raw", [v]) => *v,
-        ("ts_co_yield", []) => Val::Int(0),
+        ("ts_co_yield" | "ts_co_run", []) | ("ts_co_park" | "ts_co_sleep", [_]) => Val::Int(0),
+        ("ts_co_lock" | "ts_co_unlock" | "ts_co_wake", [_]) => Val::Void,
         ("ts_co_wait_fd", [_, _]) => Val::Void,
         ("abs", [Val::Int(x)]) => Val::Int(wrap(x.abs(), Type::Int32)),
         ("labs" | "llabs", [Val::Int(x)]) => Val::Int(wrap(x.abs(), Type::Int)),

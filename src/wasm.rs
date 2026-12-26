@@ -1037,12 +1037,15 @@ impl<'a> FnGen<'a> {
                 let c = name[2..].split('#').next().unwrap_or_default();
                 // No coroutines in Wasm: a task runs to completion when it
                 // starts, and there is never another task to yield to.
-                if c == "ts_co_yield" {
+                if crate::coro::is_quiet(c) {
+                    return Ok(());
+                }
+                if matches!(c, "ts_co_yield" | "ts_co_run" | "ts_co_park" | "ts_co_sleep") {
                     self.code.i64(0);
                     self.code.set(self.local[inst.results[0].0.0 as usize]);
                     return Ok(());
                 }
-                if let ("ts_co_spawn", [f, co]) = (c, args.as_slice()) {
+                if let ("ts_co_spawn", [f, co, _]) = (c, args.as_slice()) {
                     self.get(*co);
                     self.get(*f).op(op::I32_WRAP_I64);
                     let key = (vec![valtype(self.ty(*co))], vec![]);
@@ -1215,6 +1218,7 @@ impl<'a> FnGen<'a> {
                 self.code.i32(0).i32(IOVEC).i32(1).i32(NWRITTEN).call(FD_READ).op(op::DROP);
                 self.code.i32(NWRITTEN).mem(op::I32_LOAD, 2, 0).op(op::I64_EXTEND_I32_U);
             }
+            Op::AtomicLoad(_) | Op::AtomicAdd(..) | Op::ThreadBase => return Err("threads".into()),
             Op::Now(clock) => {
                 self.code.i32(*clock as i32).i64(1).i32(IOVEC).call(CLOCK_TIME_GET).op(op::DROP);
                 self.code.i32(IOVEC).mem(op::I64_LOAD, 3, 0);
