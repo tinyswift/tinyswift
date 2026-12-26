@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Checks tests/access with the official Swift toolchain: Lib.swift as a
-# module of its own, main.swift using it, and that Swift rejects each
-# program of uses.swift and declarations.swift with the error they name.
+# module of its own, main.swift using it, the module in private/, and that
+# Swift rejects each program of uses.swift, private_uses.swift and
+# declarations.swift with the error they name.
 set -euo pipefail
 cd "$(dirname "$0")/../tests/access"
 work=$(mktemp -d)
@@ -14,6 +15,13 @@ if diff <("$work/main") main.out; then
     echo "ok: main.swift"
 else
     echo "FAIL (output differs): main.swift"
+    status=1
+fi
+swiftc -module-name Main private/*.swift -o "$work/private"
+if diff <("$work/private") private/main.out; then
+    echo "ok: private"
+else
+    echo "FAIL (output differs): private"
     status=1
 fi
 check() { # file, number, swiftc options
@@ -30,18 +38,18 @@ check() { # file, number, swiftc options
         echo "ok: $1 $2"
     fi
 }
-for file in uses declarations; do
+for file in uses private_uses declarations; do
     count=$(grep -c '^// ---$' $file.swift)
     for n in $(seq "$count"); do
         {
             if [ $file = uses ]; then echo "import Lib"; fi
             awk -v n="$n" '/^\/\/ ---$/ { i++; next } i == n' $file.swift
         } >"$work/main.swift"
-        if [ $file = uses ]; then
-            check $file "$n" -I "$work"
-        else
-            check $file "$n" -parse-as-library
-        fi
+        case $file in
+        uses) check $file "$n" -I "$work" ;;
+        private_uses) check $file "$n" private/store.swift ;;
+        *) check $file "$n" -parse-as-library ;;
+        esac
     done
 done
 exit $status

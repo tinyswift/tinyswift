@@ -1,31 +1,87 @@
-//! Access control for members, between the packages of a program (what
-//! modules may name at the top level is up to `crate::modules`), and what
-//! declarations may expose.
+//! Access control for members, in a module and between the packages of a
+//! program (what may be named at the top level is up to `crate::modules`),
+//! and what declarations may expose.
 //!
 //! A program's packages are compiled together, so where a declaration and
-//! its use are says which modules they belong to. Swift's rules:
+//! its use are says which modules, files and types they belong to. Swift's
+//! rules:
 //!
 //! * a property, method, initializer, subscript or static member without
 //!   `public` cannot be used from another module, nor can the initializers
 //!   the compiler writes (memberwise ones, and `init()` of a class);
+//! * a `fileprivate` one cannot be used from another file, and a `private`
+//!   one only in the type that declares it (types nested in it included)
+//!   and that type's extensions in the same file. A memberwise initializer
+//!   that sets such a property is as private;
 //! * `public private(set) var` can be read but not changed there;
-//! * only `open` classes and members can be subclassed and overridden there;
-//! * a public declaration names only public types, and what a public type
-//!   implements of a public protocol is public.
+//! * only `open` classes and members can be subclassed and overridden in
+//!   another module;
+//! * a declaration names only types that are visible wherever it is, and
+//!   what a type implements of a protocol is visible wherever both are.
 //!
 //! `declarations` checks the last of these before types are checked,
 //! `check` the uses of members afterwards, when it is known which
 //! declaration each use means.
 
 use super::*;
-use crate::modules::inaccessible;
+use crate::modules::{MARK, PRIVATE, inaccessible, is_inside, plain};
+
+/// Where a declaration can be used, from its level and those of the types
+/// around it.
+#[derive(Clone, Debug, PartialEq)]
+enum Scope {
+    /// In this type, and its extensions in the same file.
+    Type(String),
+    File,
+    Module,
+    Package,
+    Public,
+}
+
+impl Scope {
+    fn rank(&self) -> u8 {
+        match self {
+            Scope::Type(_) => 0,
+            Scope::File => 1,
+            Scope::Module => 2,
+            Scope::Package => 3,
+            Scope::Public => 4,
+        }
+    }
+
+    /// Whether all of this scope is in `other`. (Of the scopes around one
+    /// place, one of any two is in the other.)
+    fn within(&self, other: &Scope) -> bool {
+        match (self, other) {
+            (Scope::Type(a), Scope::Type(b)) => is_inside(a, b),
+            _ => self.rank() <= other.rank(),
+        }
+    }
+
+    /// The level that a declaration in this scope is asked to have.
+    fn word(&self) -> &'static str {
+        match self {
+            Scope::Type(_) => "private",
+            Scope::File => "fileprivate",
+            Scope::Module => "internal",
+            Scope::Package => "package",
+            Scope::Public => "public",
+        }
+    }
+}
 
 /// What the checker knows about declarations' access levels.
 #[derive(Default)]
 pub(super) struct Access {
     marks: HashMap<usize, AccessMark>,
-    /// Where files start, and their modules (none without dependencies).
-    modules: Vec<(usize, String)>,
+    /// Whether some uses can be errors: there are several modules, or
+    /// something is `private` or `fileprivate`.
+    checks: bool,
+    /// Where files start, and their modules.
+    files: Vec<(usize, String)>,
+    /// Where the innermost type (by declared name) around the code changes,
+    /// and to what.
+    around: Vec<(usize, Option<String>)>,
     /// Where types and protocols (by declared name) are named.
     types: HashMap<String, Span>,
     /// Where stored properties, static or not, are declared.
@@ -39,9 +95,11 @@ impl Access {
     pub(super) fn new(program: &mut Program) -> Access {
         let mut a = Access {
             marks: std::mem::take(&mut program.access),
-            modules: std::mem::take(&mut program.file_modules),
+            files: std::mem::take(&mut program.file_modules),
             ..Access::default()
         };
+        a.checks = a.files.iter().any(|(_, m)| *m != a.files[0].1) || a.marks.values().any(AccessMark::restricted);
+        let mut named: HashMap<usize, String> = HashMap::new();
         let mut fields = |ty: &str, fields: &[FieldDecl], statics: &[StaticDecl]| {
             let stored = fields.iter().map(|f| (&f.name, f.span.start));
             for (name, at) in stored.chain(statics.iter().map(|s| (&s.name, s.name_span.start))) {
@@ -60,15 +118,40 @@ impl Access {
                 }
                 Item::Extension(e) => {
                     fields(&e.target, &[], &e.statics);
+                    named.insert(e.target_span.start, e.target.clone());
                     continue;
                 }
                 Item::Protocol(p) => (&p.name, p.name_span),
                 Item::TypeAlias { name, name_span, .. } => (name, *name_span),
                 Item::Func(_) | Item::Stmt(_) => continue,
             };
+            named.insert(span.start, name.clone());
             a.types.insert(name.clone(), span);
         }
+        let mut open: Vec<(usize, Option<String>)> = Vec::new();
+        for (name, body) in std::mem::take(&mut program.bodies) {
+            while let Some((end, _)) = open.pop_if(|(end, _)| *end <= body.start) {
+                a.around.push((end, open.last().and_then(|(_, n)| n.clone())));
+            }
+            let name = named.get(&name).cloned();
+            a.around.push((body.start, name.clone()));
+            open.push((body.end, name));
+        }
+        while let Some((end, _)) = open.pop() {
+            a.around.push((end, open.last().and_then(|(_, n)| n.clone())));
+        }
         a
+    }
+
+    /// The type whose body, or an extension of which, the code at `at` is
+    /// in.
+    fn owner(&self, at: usize) -> Option<&str> {
+        let i = self.around.partition_point(|(start, _)| *start <= at);
+        self.around.get(i.checked_sub(1)?)?.1.as_deref()
+    }
+
+    fn file(&self, at: usize) -> usize {
+        self.files.partition_point(|(start, _)| *start <= at)
     }
 
     /// The module of the code at `at`: `None` for the library's.
@@ -76,8 +159,7 @@ impl Access {
         if stdlib::is_library(Span::new(at, at)) {
             return None;
         }
-        let i = self.modules.partition_point(|(start, _)| *start <= at);
-        Some(self.modules.get(i.saturating_sub(1)).map_or("", |(_, m)| m))
+        Some(self.files.get(self.file(at).saturating_sub(1)).map_or("", |(_, m)| m))
     }
 
     fn mark(&self, at: usize) -> AccessMark {
@@ -88,15 +170,85 @@ impl Access {
         self.marks.get(&at).copied().unwrap_or_default()
     }
 
-    /// Whether what is declared at `decl`, with this level, can be used at
-    /// `at`. (The levels below `internal` are not checked in a module.)
-    fn allows(&self, decl: usize, level: AccessLevel, at: usize) -> bool {
-        level >= AccessLevel::Public || self.modules.is_empty() || self.module(decl) == self.module(at)
+    /// Whether something with this level that is declared at `decl` cannot
+    /// be used at `at`, leaving aside what is around it.
+    fn hides(&self, decl: usize, level: AccessLevel, at: usize) -> bool {
+        // Library code, and code the compiler writes, sees everything.
+        if !self.checks || at == 0 || self.module(at).is_none() {
+            return false;
+        }
+        match level {
+            AccessLevel::Public | AccessLevel::Open => false,
+            AccessLevel::Internal | AccessLevel::Package => self.module(decl) != self.module(at),
+            AccessLevel::FilePrivate => self.file(decl) != self.file(at),
+            AccessLevel::Private => {
+                self.file(decl) != self.file(at)
+                    || self.owner(decl).is_some_and(|o| !self.owner(at).is_some_and(|x| is_inside(x, o)))
+            }
+        }
     }
 
-    /// The level of the type or protocol called `name`.
-    fn type_level(&self, name: &str) -> AccessLevel {
-        self.types.get(name).map_or(AccessLevel::Open, |s| self.mark(s.start).level)
+    /// The level that keeps what is declared at `decl` from being used at
+    /// `at`, if one does: its own (`level`), or a type's around it.
+    fn hidden(&self, mut decl: usize, mut level: AccessLevel, at: usize) -> Option<AccessLevel> {
+        loop {
+            if self.hides(decl, level, at) {
+                return Some(level);
+            }
+            decl = self.types.get(self.owner(decl).filter(|_| self.checks)?)?.start;
+            level = self.mark(decl).level;
+        }
+    }
+
+    fn allows(&self, decl: usize, level: AccessLevel, at: usize) -> bool {
+        self.hidden(decl, level, at).is_none()
+    }
+
+    /// Where something with this level that is declared at `decl` can be
+    /// used.
+    fn scope(&self, mut decl: usize, mut level: AccessLevel) -> Scope {
+        let mut scope = Scope::Public;
+        loop {
+            let owner = self.owner(decl);
+            let own = match (level, owner) {
+                (AccessLevel::Private, Some(o)) => Scope::Type(o.to_string()),
+                (AccessLevel::Private | AccessLevel::FilePrivate, _) => Scope::File,
+                (AccessLevel::Internal, _) => Scope::Module,
+                (AccessLevel::Package, _) => Scope::Package,
+                (AccessLevel::Public | AccessLevel::Open, _) => Scope::Public,
+            };
+            if own.within(&scope) {
+                scope = own;
+            }
+            let Some(at) = owner.and_then(|o| self.types.get(o)) else { return scope };
+            decl = at.start;
+            level = self.mark(decl).level;
+        }
+    }
+
+    /// Where the type or protocol called `name` can be used, and its level.
+    fn type_scope(&self, name: &str) -> (Scope, AccessLevel) {
+        match self.types.get(name) {
+            Some(s) => {
+                let level = self.mark(s.start).level;
+                (self.scope(s.start, level), level)
+            }
+            None => (Scope::Public, AccessLevel::Open),
+        }
+    }
+
+    /// What is wrong with the level of what is declared at `at` and names
+    /// something of this scope: "must be declared private".
+    fn must(&self, at: Span, scope: &Scope) -> String {
+        let mark = self.mark(at.start);
+        match mark.explicit {
+            true if mark.level == AccessLevel::Private => "cannot be declared in this context".to_string(),
+            true => format!("cannot be declared {}", mark.level.word()),
+            false if scope.rank() <= 1 && self.owner(at.start).is_none() => {
+                "must be declared private or fileprivate".to_string()
+            }
+            false => format!("must be declared {}", scope.word()),
+        }
     }
 
     /// Records the level of an initializer the compiler writes for the
@@ -112,6 +264,18 @@ impl Access {
             return self.mark(f.start).level;
         }
         self.implicit_inits.get(&(f.start, labels.to_vec())).copied().unwrap_or(AccessLevel::Internal)
+    }
+
+    /// The least visible stored property that this memberwise initializer
+    /// call of a struct sets (or has to), below `internal`.
+    fn memberwise(&self, info: &StructInfo, given: &[Option<usize>]) -> Option<(&str, AccessLevel)> {
+        let name = info.type_args.as_ref().map_or(&info.name, |(n, _)| n);
+        let set = info.fields.iter().zip(given).filter(|(f, given)| given.is_some() || !f.has_default);
+        let levels = set.filter_map(|(f, _)| {
+            let (key, at) = self.fields.get_key_value(&(name.clone(), f.name.clone()))?;
+            Some((key.1.as_str(), self.mark(*at).level))
+        });
+        levels.filter(|(_, l)| *l < AccessLevel::Internal).min_by_key(|(_, l)| *l)
     }
 
     /// The superclass's initializers that class `s` can call and inherit,
@@ -135,10 +299,7 @@ impl Access {
     /// Checks that class `s` may inherit from `parent`.
     pub(super) fn check_superclass(&self, s: &StructDecl, parent: &str, span: Span) -> Result<()> {
         let Some(at) = self.types.get(parent) else { return Ok(()) };
-        if self.mark(at.start).level < AccessLevel::Open
-            && !self.modules.is_empty()
-            && self.module(at.start) != self.module(s.name_span.start)
-        {
+        if self.mark(at.start).level < AccessLevel::Open && self.module(at.start) != self.module(s.name_span.start) {
             return Err(Diagnostic::error(
                 span,
                 format!("cannot inherit from non-open class '{parent}' outside of its defining module"),
@@ -152,9 +313,29 @@ impl Access {
     /// `None` if it cannot see it, and otherwise whether it is open to it.
     pub(super) fn can_override(&self, parent: Span, at: Span) -> Option<bool> {
         let level = self.mark(parent.start).level;
-        let same = self.modules.is_empty() || self.module(parent.start) == self.module(at.start);
+        let same = self.module(parent.start) == self.module(at.start);
         self.allows(parent.start, level, at.start).then_some(same || level == AccessLevel::Open)
     }
+
+    /// Checks that `what`, declared at `at`, which overrides the member at
+    /// `parent`, is visible wherever that and its class are.
+    pub(super) fn check_override(&self, what: &str, parent: Span, at: Span) -> Result<()> {
+        let level = |s: Span| self.mark(s.start).level;
+        let overridden = self.scope(parent.start, level(parent));
+        let Some(owner) = self.owner(at.start) else { return Ok(()) };
+        let (class, _) = self.type_scope(owner);
+        let needed = if overridden.within(&class) { &overridden } else { &class };
+        if needed.within(&self.scope(at.start, level(at))) {
+            return Ok(());
+        }
+        let than = if *needed == overridden { "the declaration it overrides" } else { "its enclosing type" };
+        Err(Diagnostic::error(at, format!("overriding {what} must be as accessible as {than}")))
+    }
+}
+
+/// The narrowest of the scopes of types that one declaration names.
+fn narrowest(all: impl Iterator<Item = (Scope, AccessLevel)>) -> Option<(Scope, AccessLevel)> {
+    all.reduce(|a, b| if a.0.within(&b.0) { a } else { b })
 }
 
 /// `an internal`, `a private`.
@@ -163,11 +344,12 @@ fn article(level: AccessLevel) -> String {
     format!("{} {word}", if word.starts_with(['i', 'o']) { "an" } else { "a" })
 }
 
-/// Checks what public declarations name, after extensions were merged into
-/// their types.
+/// Checks what declarations name, after extensions were merged into their
+/// types.
 pub(super) fn declarations(program: &Program, cx: &Checker) -> Result<()> {
     let a = &cx.access;
-    if a.marks.values().all(|m| m.level < AccessLevel::Public) {
+    // Everything is internal.
+    if a.marks.values().all(|m| m.level == AccessLevel::Internal && m.set == m.level) {
         return Ok(());
     }
     let mut d = Declarations { cx, owner: String::new(), generics: Vec::new() };
@@ -178,22 +360,8 @@ pub(super) fn declarations(program: &Program, cx: &Checker) -> Result<()> {
         match item {
             Item::Struct(s) => {
                 let at = s.name_span;
-                let level = a.mark(at.start).level;
-                if let Some((p, span)) = &s.superclass {
-                    let parent = a.type_level(p);
-                    if parent < AccessLevel::Public && level >= AccessLevel::Public {
-                        return Err(Diagnostic::error(
-                            at,
-                            format!(
-                                "class cannot be declared {} because its superclass is {}",
-                                level.word(),
-                                parent.word()
-                            ),
-                        ));
-                    }
-                    if level == AccessLevel::Open && parent < AccessLevel::Open {
-                        return Err(Diagnostic::error(*span, format!("superclass '{p}' of open class must be open")));
-                    }
+                if a.module(at.start).is_none() {
+                    continue;
                 }
                 let what = if s.is_actor {
                     "actor"
@@ -202,27 +370,43 @@ pub(super) fn declarations(program: &Program, cx: &Checker) -> Result<()> {
                 } else {
                     "struct"
                 };
+                if let Some((p, span)) = &s.superclass {
+                    let (scope, parent) = a.type_scope(p);
+                    if !d.can_name(at, &scope) {
+                        let must = d.must(at, &scope);
+                        return Err(Diagnostic::error(
+                            at,
+                            format!("class {must} because its superclass is {}", parent.word()),
+                        ));
+                    }
+                    if a.mark(at.start).level == AccessLevel::Open && parent < AccessLevel::Open {
+                        return Err(Diagnostic::error(*span, format!("superclass '{p}' of open class must be open")));
+                    }
+                }
                 d.type_generics(what, &s.generics, at)?;
                 d.members(&s.name, at, &s.methods, &s.statics, &extended)?;
                 for f in &s.fields {
                     if let Some(t) = &f.ty {
-                        d.names(a.mark(f.span.start), "property", "type", t, f.span)?;
+                        d.names("property", "type", t, f.span)?;
                     }
                 }
                 d.witnesses(at, &s.name, &s.conforms, &s.methods, &s.fields, &s.statics)?;
             }
             Item::Enum(e) => {
-                let mark = a.mark(e.name_span.start);
+                if a.module(e.name_span.start).is_none() {
+                    continue;
+                }
                 d.type_generics("enum", &e.generics, e.name_span)?;
                 d.members(&e.name, e.name_span, &e.methods, &e.statics, &extended)?;
+                let level = a.mark(e.name_span.start).level.clamp(AccessLevel::Internal, AccessLevel::Public);
                 for c in &e.cases {
                     for (_, t) in &c.payload {
-                        if mark.level >= AccessLevel::Public
-                            && let Some(inner) = d.least(t)
+                        if let Some((scope, inner)) = d.least(t)
+                            && !d.can_name(e.name_span, &scope)
                         {
                             return Err(Diagnostic::error(
                                 c.span,
-                                format!("enum case in a public enum uses {} type", article(inner)),
+                                format!("enum case in {} enum uses {} type", article(level), article(inner)),
                             ));
                         }
                     }
@@ -231,12 +415,11 @@ pub(super) fn declarations(program: &Program, cx: &Checker) -> Result<()> {
             }
             Item::TypeAlias { name, name_span, ty, .. } => {
                 d.owner = name.rsplit_once('.').map_or(String::new(), |(o, _)| o.to_string());
-                d.names(a.mark(name_span.start), "type alias", "underlying type", ty, *name_span)?;
+                d.names("type alias", "underlying type", ty, *name_span)?;
             }
             Item::Func(f) => d.signature("function", f)?,
             Item::Stmt(Stmt { kind: StmtKind::VarDecl { mutable, name_span, ty: Some(t), .. }, .. }) => {
-                let what = if *mutable { "variable" } else { "constant" };
-                d.names(a.mark(name_span.start), what, "type", t, *name_span)?;
+                d.names(if *mutable { "variable" } else { "constant" }, "type", t, *name_span)?;
             }
             Item::Stmt(_) | Item::Protocol(_) | Item::Extension(_) => {}
         }
@@ -244,24 +427,30 @@ pub(super) fn declarations(program: &Program, cx: &Checker) -> Result<()> {
     let mut protocols: Vec<&ProtocolDecl> = cx.protocols.values().collect();
     protocols.sort_by_key(|p| p.name_span.start);
     for p in protocols {
+        if a.module(p.name_span.start).is_none() {
+            continue;
+        }
         d.owner.clone_from(&p.name);
         d.generics = p.assoc.iter().map(|x| x.name.clone()).collect();
-        if a.mark(p.name_span.start).level >= AccessLevel::Public {
-            for (n, span) in &p.parents {
-                let parent = a.type_level(n);
-                if parent < AccessLevel::Public {
-                    return Err(Diagnostic::error(
-                        *span,
-                        format!("public protocol cannot refine {} protocol", article(parent)),
-                    ));
-                }
+        for (n, span) in &p.parents {
+            let (scope, parent) = a.type_scope(n);
+            if !d.can_name(p.name_span, &scope) {
+                let mark = a.mark(p.name_span.start);
+                let msg = match mark.explicit {
+                    true => format!("{} protocol cannot refine {} protocol", mark.level.word(), article(parent)),
+                    false => {
+                        let must = d.must(p.name_span, &scope);
+                        format!("protocol {must} because it refines {} protocol", article(parent))
+                    }
+                };
+                return Err(Diagnostic::error(*span, msg));
             }
         }
         for f in p.funcs.iter().chain(cx.proto_ext_members.get(&p.name).into_iter().flatten()) {
             d.signature("method", f)?;
         }
         for x in &p.props {
-            d.names(a.mark(x.name_span.start), "property", "type", &x.ty, x.name_span)?;
+            d.names("property", "type", &x.ty, x.name_span)?;
         }
     }
     Ok(())
@@ -275,8 +464,9 @@ struct Declarations<'a> {
 }
 
 impl Declarations<'_> {
-    /// The level of a type's name, if it is below `public`.
-    fn name(&self, name: &str) -> Option<AccessLevel> {
+    /// Where the type called `name` can be used, and its level, if not
+    /// everywhere.
+    fn name(&self, name: &str) -> Option<(Scope, AccessLevel)> {
         let a = &self.cx.access;
         let first = name.split('.').next().unwrap_or(name);
         if first == "Self" || self.generics.iter().any(|g| g == first) {
@@ -284,68 +474,72 @@ impl Declarations<'_> {
         }
         // Nested types are found from the inside out.
         let mut scope = self.owner.as_str();
-        let level = loop {
+        let found = loop {
             let full = if scope.is_empty() { name.to_string() } else { format!("{scope}.{name}") };
-            if let Some(s) = a.types.get(&full) {
-                break a.mark(s.start).level;
+            if a.types.contains_key(&full) {
+                break a.type_scope(&full);
             }
             if scope.is_empty() {
                 return None;
             }
             scope = scope.rsplit_once('.').map_or("", |(o, _)| o);
         };
-        (level < AccessLevel::Public).then_some(level)
+        (found.0 != Scope::Public).then_some(found)
     }
 
-    /// The lowest level of the types `t` names, if it is below `public`.
-    fn least(&self, t: &TypeRef) -> Option<AccessLevel> {
-        let all = |ts: &mut dyn Iterator<Item = &TypeRef>| ts.filter_map(|t| self.least(t)).min();
+    /// The narrowest scope of the types `t` names, and that type's level,
+    /// if they cannot be used everywhere.
+    fn least(&self, t: &TypeRef) -> Option<(Scope, AccessLevel)> {
+        let all = |ts: &mut dyn Iterator<Item = &TypeRef>| narrowest(ts.filter_map(|t| self.least(t)));
         match &t.kind {
             TypeRefKind::Name(n) => self.name(n),
             TypeRefKind::Optional(t) | TypeRefKind::Array(t) => self.least(t),
             TypeRefKind::Tuple(ts) => all(&mut ts.iter().map(|(_, t)| t)),
             TypeRefKind::Dict(k, v) => all(&mut [&**k, &**v].into_iter()),
             TypeRefKind::Func(ps, r, ..) => all(&mut ps.iter().chain([&**r])),
-            TypeRefKind::Generic(n, args) => self.name(n).into_iter().chain(all(&mut args.iter())).min(),
-            TypeRefKind::Opaque(ps) | TypeRefKind::Existential(ps) => ps.iter().filter_map(|(p, _)| self.name(p)).min(),
+            TypeRefKind::Generic(n, args) => narrowest(self.name(n).into_iter().chain(all(&mut args.iter()))),
+            TypeRefKind::Opaque(ps) | TypeRefKind::Existential(ps) => {
+                narrowest(ps.iter().filter_map(|(p, _)| self.name(p)))
+            }
         }
     }
 
-    /// Checks that the declaration `what`, if public, can name `t` as its
-    /// `part`.
-    fn names(&self, mark: AccessMark, what: &str, part: &str, t: &TypeRef, span: Span) -> Result<()> {
+    /// Whether what is declared at `at` can name a type of this scope.
+    fn can_name(&self, at: Span, scope: &Scope) -> bool {
+        let a = &self.cx.access;
+        a.module(at.start).is_none() || a.scope(at.start, a.mark(at.start).level).within(scope)
+    }
+
+    /// What is wrong with the level of what is declared at `at` and names a
+    /// type of this scope.
+    fn must(&self, at: Span, scope: &Scope) -> String {
+        self.cx.access.must(at, scope)
+    }
+
+    /// Checks that the declaration `what` can name `t` as its `part`.
+    fn names(&self, what: &str, part: &str, t: &TypeRef, span: Span) -> Result<()> {
         match self.least(t) {
-            Some(inner) if self.exposed(mark) => Err(self.exposes(mark, what, part, inner, span)),
+            Some((scope, inner)) if !self.can_name(span, &scope) => Err(self.exposes(what, part, &scope, inner, span)),
             _ => Ok(()),
         }
     }
 
-    /// Whether other modules see a member with this mark (its type may have
-    /// been declared elsewhere than the extension it is in).
-    fn exposed(&self, mark: AccessMark) -> bool {
-        mark.level >= AccessLevel::Public
-            && (self.owner.is_empty() || self.cx.access.type_level(&self.owner) >= AccessLevel::Public)
-    }
-
-    fn exposes(&self, mark: AccessMark, what: &str, part: &str, inner: AccessLevel, span: Span) -> Diagnostic {
-        let must = match mark.explicit {
-            true => format!("cannot be declared {}", mark.level.word()),
-            false => format!("must be declared {}", inner.word()),
-        };
+    fn exposes(&self, what: &str, part: &str, scope: &Scope, inner: AccessLevel, span: Span) -> Diagnostic {
+        let must = self.must(span, scope);
         Diagnostic::error(span, format!("{what} {must} because its {part} uses {} type", article(inner)))
     }
 
     /// Checks the constraints of a generic type.
     fn type_generics(&mut self, what: &str, generics: &[GenericParam], span: Span) -> Result<()> {
         self.generics = generics.iter().map(|g| g.name.clone()).collect();
-        self.constraints(self.cx.access.mark(span.start), what, generics, span)
+        self.constraints(what, generics, span)
     }
 
-    fn constraints(&self, mark: AccessMark, what: &str, generics: &[GenericParam], span: Span) -> Result<()> {
-        let inner = generics.iter().flat_map(|g| &g.constraints).filter_map(|(p, _)| self.name(p)).min();
+    fn constraints(&self, what: &str, generics: &[GenericParam], span: Span) -> Result<()> {
+        let inner = narrowest(generics.iter().flat_map(|g| &g.constraints).filter_map(|(p, _)| self.name(p)));
         match inner {
-            Some(inner) if self.exposed(mark) => {
-                Err(self.exposes(mark, &format!("generic {what}"), "generic parameter", inner, span))
+            Some((scope, inner)) if !self.can_name(span, &scope) => {
+                Err(self.exposes(&format!("generic {what}"), "generic parameter", &scope, inner, span))
             }
             _ => Ok(()),
         }
@@ -369,14 +563,13 @@ impl Declarations<'_> {
         }
         for s in statics {
             if let Some(t) = &s.ty {
-                self.names(self.cx.access.mark(s.name_span.start), "property", "type", t, s.name_span)?;
+                self.names("property", "type", t, s.name_span)?;
             }
         }
         Ok(())
     }
 
     fn signature(&mut self, what: &str, f: &FuncDecl) -> Result<()> {
-        let mark = self.cx.access.mark(f.name_span.start);
         let property = matches!(f.kind, FuncKind::Getter | FuncKind::StaticGetter | FuncKind::Setter);
         let what = match f.kind {
             FuncKind::Init => "initializer",
@@ -387,16 +580,17 @@ impl Declarations<'_> {
         let outer = self.generics.len();
         self.generics.extend(f.generics.iter().map(|g| g.name.clone()));
         let r = (|| {
-            self.constraints(mark, what, &f.generics, f.name_span)?;
+            self.constraints(what, &f.generics, f.name_span)?;
             let generic = !f.generics.is_empty();
             let what = if generic { format!("generic {what}") } else { what.to_string() };
-            for p in &f.params {
-                self.names(mark, &what, "parameter", &p.ty, f.name_span)?;
+            let part = if what.ends_with("subscript") { "index" } else { "parameter" };
+            for p in f.params.iter().filter(|_| what != "property") {
+                self.names(&what, part, &p.ty, f.name_span)?;
             }
             match &f.ret {
-                Some(t) if what == "property" => self.names(mark, &what, "type", t, f.name_span),
-                Some(t) if what == "subscript" => self.names(mark, &what, "element type", t, f.name_span),
-                Some(t) => self.names(mark, &what, "result", t, f.name_span),
+                Some(t) if what == "property" => self.names(&what, "type", t, f.name_span),
+                Some(t) if what.ends_with("subscript") => self.names(&what, "element type", t, f.name_span),
+                Some(t) => self.names(&what, "result", t, f.name_span),
                 None => Ok(()),
             }
         })();
@@ -404,8 +598,8 @@ impl Declarations<'_> {
         r
     }
 
-    /// Checks that what a public type implements of public protocols is
-    /// public.
+    /// Checks that what a type implements of protocols can be used wherever
+    /// the type and the protocol can.
     fn witnesses(
         &self,
         at: Span,
@@ -416,42 +610,62 @@ impl Declarations<'_> {
         statics: &[StaticDecl],
     ) -> Result<()> {
         let a = &self.cx.access;
-        if a.type_level(name) < AccessLevel::Public || a.module(at.start).is_none() {
-            return Ok(());
-        }
+        let (own, _) = a.type_scope(name);
         let stored = fields.iter().map(|f| (&f.name, f.span, false));
         let stored: Vec<_> = stored.chain(statics.iter().map(|s| (&s.name, s.name_span, true))).collect();
         for p in self.cx.protocol_closure(conforms.iter().map(|(p, _)| p.clone())) {
-            if a.type_level(&p) < AccessLevel::Public {
-                continue;
-            }
-            let fail = |what: &str, name: &str, span: Span| {
-                Diagnostic::error(
-                    span,
-                    format!(
-                        "{what} '{name}' must be declared public because it matches a requirement in public protocol '{p}'"
+            let (scope, level) = a.type_scope(&p);
+            let needed = if scope.within(&own) { &scope } else { &own };
+            let fail = |what: &str, span: Span| {
+                let why = match *needed == scope {
+                    true => format!(
+                        "declared {} because it matches a requirement in {} protocol '{p}'",
+                        needed.word(),
+                        level.min(AccessLevel::Public).word()
                     ),
-                )
+                    false => format!(
+                        "as accessible as its enclosing type because it matches a requirement in protocol '{p}'"
+                    ),
+                };
+                Diagnostic::error(span, format!("{what} must be {why}"))
             };
-            let hidden = |at: Span| a.mark(at.start).level < AccessLevel::Public;
+            let hidden = |at: Span| !needed.within(&a.scope(at.start, a.mark(at.start).level));
+            let hidden_set = |at: Span| !needed.within(&a.scope(at.start, a.mark(at.start).set));
+            let settable = |name: &str| {
+                let p = self.cx.protocols.get(&p);
+                p.is_some_and(|p| p.props.iter().any(|x| x.name == name && x.settable))
+            };
             for m in methods {
                 if m.name_span == at || !hidden(m.name_span) || !self.cx.requires(&p, m.kind, &m.name, &param_labels(m))
                 {
                     continue;
                 }
                 let labels = labels_str(&param_labels(m));
-                return Err(match m.kind {
-                    FuncKind::Getter | FuncKind::StaticGetter => fail("property", &m.name, m.name_span),
-                    FuncKind::Init => fail("initializer", &format!("init({labels})"), m.name_span),
-                    _ => fail("method", &m.name, m.name_span),
-                });
+                let what = match m.kind {
+                    _ if m.name == "subscript" => "subscript".to_string(),
+                    FuncKind::Getter | FuncKind::StaticGetter => format!("property '{}'", m.name),
+                    FuncKind::Init => format!("initializer 'init({labels})'"),
+                    _ => format!("method '{}'", m.name),
+                };
+                return Err(fail(&what, m.name_span));
+            }
+            for m in methods.iter().filter(|m| m.kind == FuncKind::Setter && m.name != "subscript") {
+                if settable(&m.name) && hidden_set(m.name_span) {
+                    return Err(fail(&format!("setter for property '{}'", m.name), m.name_span));
+                }
             }
             for (f, span, is_static) in &stored {
                 let kind = if *is_static { FuncKind::StaticGetter } else { FuncKind::Getter };
                 // The compiler's `allCases` is where the protocol is named.
                 let synthesized = conforms.iter().any(|(_, s)| s == span);
-                if hidden(*span) && !synthesized && self.cx.requires(&p, kind, f, &[]) {
-                    return Err(fail("property", f, *span));
+                if synthesized || !self.cx.requires(&p, kind, f, &[]) {
+                    continue;
+                }
+                if hidden(*span) {
+                    return Err(fail(&format!("property '{f}'"), *span));
+                }
+                if settable(f) && hidden_set(*span) {
+                    return Err(fail(&format!("setter for property '{f}'"), *span));
                 }
             }
         }
@@ -504,8 +718,8 @@ impl Checker {
 
     /// Why the member `sig` cannot be used at `at`, if it cannot: its level.
     pub(super) fn hidden_member(&self, sig: &FuncSig, at: usize) -> Option<AccessLevel> {
-        // Most programs are one module.
-        if self.access.modules.is_empty() || sig.decl == Span::default() {
+        // Most programs are one module, and use no levels.
+        if !self.access.checks || sig.decl == Span::default() {
             return None;
         }
         let (id, _) = sig.owner?;
@@ -515,8 +729,8 @@ impl Checker {
             let mark = self.access.mark(sig.decl.start);
             if sig.kind == FuncKind::Setter { mark.set } else { mark.level }
         };
-        let ok = self.access.allows(sig.decl.start, level, at)
-            || sig.kind != FuncKind::Setter && self.required(id, sig.kind, &sig.name, &sig.labels, at);
+        let level = self.access.hidden(sig.decl.start, level, at)?;
+        let ok = sig.kind != FuncKind::Setter && self.required(id, sig.kind, &sig.name, &sig.labels, at);
         (!ok).then_some(level)
     }
 
@@ -537,7 +751,7 @@ impl Checker {
     /// The error for changing (`verb`, see `check_assignable`) the stored
     /// property `field` of `id` where only its value can be read.
     pub(super) fn check_setter(&self, id: StructId, field: &str, span: Span, verb: &str) -> Result<()> {
-        if self.access.modules.is_empty() {
+        if !self.access.checks {
             return Ok(());
         }
         let Some(decl) = self.field_decl(id, field) else { return Ok(()) };
@@ -551,7 +765,7 @@ impl Checker {
 
     /// The same for a static property or a global, by its unique name.
     pub(super) fn check_static_setter(&self, unique: &str, span: Span, verb: &str) -> Result<()> {
-        if self.access.modules.is_empty() {
+        if !self.access.checks {
             return Ok(());
         }
         let Some(((id, name), _)) = self.statics.iter().find(|(_, v)| v.unique == unique) else { return Ok(()) };
@@ -570,7 +784,7 @@ pub(super) fn setter_error(name: &str, span: Span, verb: &str) -> Diagnostic {
         "pass immutable" => "cannot pass immutable value as inout argument",
         _ => "cannot use mutating member on immutable value",
     };
-    Diagnostic::error(span, format!("{what}: '{}' setter is inaccessible", crate::modules::plain(name)))
+    Diagnostic::error(span, format!("{what}: '{}' setter is inaccessible", plain(name)))
 }
 
 /// Checks every use of a member in the checked `program`, and the types of
@@ -578,7 +792,7 @@ pub(super) fn setter_error(name: &str, span: Span, verb: &str) -> Diagnostic {
 pub(super) fn check(program: &Program, cx: &Checker) -> Result<()> {
     let mut found: Vec<Diagnostic> = Vec::new();
     inferred_types(program, cx, &mut found);
-    if !cx.access.modules.is_empty() {
+    if cx.access.checks {
         let mut statics = HashMap::new();
         for item in &program.items {
             let (name, all) = match item {
@@ -624,18 +838,14 @@ fn inferred_types(program: &Program, cx: &Checker, found: &mut Vec<Diagnostic>) 
         return;
     }
     let mut look = |what: &str, at: usize, span: Span, t: Type| {
-        let mark = a.mark(at);
-        if mark.level >= AccessLevel::Public
-            && a.module(at).is_some()
-            && let Some((name, inner)) = cx.hidden_type(t)
+        if a.module(at).is_some()
+            && let Some((name, scope, inner)) = cx.hidden_type(t)
+            && !a.scope(at, a.mark(at).level).within(&scope)
         {
+            let must = a.must(span, &scope);
             found.push(Diagnostic::error(
                 span,
-                format!(
-                    "{what} cannot be declared {} because its type '{name}' uses {} type",
-                    mark.level.word(),
-                    article(inner)
-                ),
+                format!("{what} {must} because its type '{name}' uses {} type", article(inner)),
             ));
         }
     };
@@ -670,9 +880,10 @@ fn inferred_types(program: &Program, cx: &Checker, found: &mut Vec<Diagnostic>) 
 }
 
 impl Checker {
-    /// A type in `t` that is not public, its lowest level first.
-    fn hidden_type(&self, t: Type) -> Option<(String, AccessLevel)> {
-        let mut out: Vec<(String, AccessLevel)> = Vec::new();
+    /// `t`'s name, the narrowest scope of the types in it, and that type's
+    /// level, if they cannot be used everywhere.
+    fn hidden_type(&self, t: Type) -> Option<(String, Scope, AccessLevel)> {
+        let mut out: Vec<(Scope, AccessLevel)> = Vec::new();
         let mut left = vec![t];
         while let Some(t) = left.pop() {
             if let Type::Struct(id) | Type::Class(id) | Type::Enum(id) = t {
@@ -681,7 +892,7 @@ impl Checker {
                     Some((n, args)) => (n, args.clone()),
                     None => (&info.name, Vec::new()),
                 };
-                out.push((t.to_string(), self.access.type_level(name)));
+                out.push(self.access.type_scope(name));
                 left.extend(args);
             }
             left.extend(t.optional_inner().or(t.array_elem()));
@@ -692,11 +903,11 @@ impl Checker {
                 ps
             }));
             for p in t.existential_protos().into_iter().flatten() {
-                out.push((t.to_string(), self.access.type_level(&p)));
+                out.push(self.access.type_scope(&p));
             }
         }
-        let lowest = out.into_iter().filter(|(_, l)| *l < AccessLevel::Public).min_by_key(|(_, l)| *l);
-        lowest.map(|(_, l)| (t.to_string(), l))
+        let (scope, level) = narrowest(out.into_iter()).filter(|(s, _)| *s != Scope::Public)?;
+        Some((t.to_string(), scope, level))
     }
 }
 
@@ -709,15 +920,19 @@ struct Uses<'a> {
 
 impl Uses<'_> {
     fn report(&mut self, name: &str, decl: usize, level: AccessLevel, span: Span) {
-        let module = self.cx.access.module(decl).unwrap_or_default().to_string();
-        self.found.push(inaccessible(name, &module, level, span));
+        // Where it is declared, or, for `private` at the top level, not.
+        let a = &self.cx.access;
+        let module = if level == AccessLevel::Private && a.owner(decl).is_none() { None } else { a.module(decl) };
+        self.found.push(inaccessible(name, level, module, span));
     }
 
     /// Reports the member declared at `decl` of type `id` if it is not
     /// accessible at `span`.
     fn stored(&mut self, id: StructId, kind: FuncKind, name: &str, decl: usize, span: Span) {
         let level = self.cx.access.mark(decl).level;
-        if !self.cx.access.allows(decl, level, span.start) && !self.cx.required(id, kind, name, &[], span.start) {
+        if let Some(level) = self.cx.access.hidden(decl, level, span.start)
+            && !self.cx.required(id, kind, name, &[], span.start)
+        {
             self.report(name, decl, level, span);
         }
     }
@@ -726,28 +941,31 @@ impl Uses<'_> {
         let Some(sig) = self.cx.all_sigs.get(symbol) else { return };
         let Some(level) = self.cx.hidden_member(sig, span.start) else { return };
         match sig.kind {
-            FuncKind::Init => self.initializer(sig.owner.unwrap().0, sig.decl.start, level, span),
+            FuncKind::Init => self.initializer(sig.owner.unwrap().0, sig.decl.start, level, None, span),
             FuncKind::Setter => self.found.push(setter_error(&sig.name, span, "assign to")),
             _ => self.report(&sig.name, sig.decl.start, level, span),
         }
     }
 
-    fn initializer(&mut self, id: StructId, decl: usize, level: AccessLevel, span: Span) {
+    /// Reports the initializer declared at `decl` (at the struct itself for
+    /// the memberwise one, which this property makes private).
+    fn initializer(&mut self, id: StructId, decl: usize, level: AccessLevel, private: Option<&str>, span: Span) {
         let name = &self.cx.struct_info(id).name;
         let name = name.split('<').next().unwrap_or(name);
         let short = name.rsplit('.').next().unwrap_or(name);
         let module = self.cx.access.module(decl).unwrap_or_default();
-        let mut d = Diagnostic::error(
-            span,
-            format!("'{short}' initializer is inaccessible due to '{}' protection level", level.word()),
-        );
-        d = d.with_note(match self.cx.struct_spans[id.0 as usize].start == decl {
-            true => format!(
+        let word = level.word();
+        let written = self.cx.struct_spans[id.0 as usize].start != decl;
+        let note = match private {
+            Some(f) => format!("the initializer the compiler writes for '{short}' is {word} because '{f}' is"),
+            None if level < AccessLevel::Internal => format!("it is declared '{word}'"),
+            None if written => format!("it is declared in module '{module}' without 'public'"),
+            None => format!(
                 "module '{module}' declares no 'public init' for '{short}': the initializer the compiler writes is internal"
             ),
-            false => format!("it is declared in module '{module}' without 'public'"),
-        });
-        self.found.push(d);
+        };
+        let what = format!("'{short}' initializer is inaccessible due to '{word}' protection level");
+        self.found.push(Diagnostic::error(span, what).with_note(note));
     }
 
     fn block(&mut self, b: &Block) {
@@ -861,16 +1079,24 @@ impl Uses<'_> {
                         CallTarget::Func(s) | CallTarget::Super(s) | CallTarget::Method { symbol: s, .. } => {
                             self.function(s, span);
                         }
-                        CallTarget::Init(id, _) => {
+                        CallTarget::Init(id, given) => {
                             let decl = cx.struct_spans[id.0 as usize].start;
                             let labels: Vec<Option<String>> = match &e.kind {
                                 ExprKind::Call { args, .. } => args.iter().map(|a| a.label.clone()).collect(),
                                 _ => Vec::new(),
                             };
-                            if !cx.access.allows(decl, AccessLevel::Internal, span.start)
+                            if let Some(level) = cx.access.hidden(decl, AccessLevel::Internal, span.start)
                                 && !cx.required(*id, FuncKind::Init, "init", &labels, span.start)
                             {
-                                self.initializer(*id, decl, AccessLevel::Internal, span);
+                                self.initializer(*id, decl, level, None, span);
+                            }
+                            // Private properties are declared in the
+                            // struct's own body.
+                            if let Some((field, level)) = cx.access.memberwise(cx.struct_info(*id), given)
+                                && let Some(at) = cx.field_decl(*id, field)
+                                && cx.access.hides(at, level, span.start)
+                            {
+                                self.initializer(*id, decl, level, Some(field), span);
                             }
                         }
                         _ => {}
@@ -885,4 +1111,23 @@ impl Uses<'_> {
         }
         definite::children(e).into_iter().for_each(|c| self.expr(c));
     }
+}
+
+/// Reports a function that is private to a file and declared once more, with
+/// the same types, where the file sees it.
+pub(super) fn redeclared(cx: &Checker) -> Result<()> {
+    let private = |s: &FuncSig| s.name.split_once(MARK).is_some_and(|(_, m)| m.starts_with(PRIVATE));
+    for f in cx.funcs.values().filter(|s| private(s)) {
+        let twice = cx.funcs.values().find(|s| {
+            !private(s)
+                && plain(&s.name) == plain(&f.name)
+                && (&s.labels, &s.params) == (&f.labels, &f.params)
+                && cx.access.module(s.decl.start) == cx.access.module(f.decl.start)
+        });
+        if let Some(s) = twice {
+            let last = if s.decl.start > f.decl.start { s } else { f };
+            return Err(Diagnostic::error(last.decl, format!("invalid redeclaration of '{}'", f.display())));
+        }
+    }
+    Ok(())
 }

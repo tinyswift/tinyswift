@@ -915,6 +915,8 @@ fn check_program(mut program: Program, intrinsics: bool) -> Result<Checked> {
         }
     }
 
+    access::redeclared(&cx)?;
+
     // Pass 1c'': inheritance. Each subclass checks its overrides against
     // its superclass, then inherits the members it does not override.
     for &id in &class_order {
@@ -964,6 +966,10 @@ fn check_program(mut program: Program, intrinsics: bool) -> Result<Checked> {
                                 .with_note(format!("the superclass declares '{}' with different types", psig.display()))
                         };
                         return Err(d);
+                    }
+                    if *kind != FuncKind::Init {
+                        let what = if what == "method" { "instance method" } else { what };
+                        cx.access.check_override(what, psig.decl, *span)?;
                     }
                 }
                 None if *is_override => {
