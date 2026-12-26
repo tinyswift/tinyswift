@@ -11,6 +11,7 @@
 //! first construct outside it. Backends that consume tinyIR (WebAssembly
 //! first) grow together with that subset.
 
+pub mod cache;
 pub mod interp;
 pub mod lower;
 pub mod opt;
@@ -687,71 +688,69 @@ pub fn verify(m: &Module) -> Result<(), String> {
     for f in &m.funcs {
         funcs.entry(&f.name).or_insert(f);
     }
-    for f in &m.funcs {
-        let mut defined = vec![false; f.next_value as usize];
-        let mut def = |v: Value, what: &str| -> Result<(), String> {
-            let slot = defined.get_mut(v.0 as usize).ok_or_else(|| format!("@{}: {v} out of range", f.name))?;
-            if *slot {
-                return Err(format!("@{}: {v} defined twice ({what})", f.name));
-            }
-            *slot = true;
-            Ok(())
-        };
-        for b in &f.blocks {
-            for (v, _) in &b.params {
-                def(*v, "block parameter")?;
-            }
-            for inst in &b.insts {
-                for (r, _) in &inst.results {
-                    def(*r, "instruction")?;
-                }
+    opt::map_parallel(&m.funcs, |f| verify_function(f, &funcs)).into_iter().collect()
+}
+
+fn verify_function(f: &Function, funcs: &FastMap<&str, &Function>) -> Result<(), String> {
+    let mut defined = vec![false; f.next_value as usize];
+    let mut def = |v: Value, what: &str| -> Result<(), String> {
+        let slot = defined.get_mut(v.0 as usize).ok_or_else(|| format!("@{}: {v} out of range", f.name))?;
+        if *slot {
+            return Err(format!("@{}: {v} defined twice ({what})", f.name));
+        }
+        *slot = true;
+        Ok(())
+    };
+    for b in &f.blocks {
+        for (v, _) in &b.params {
+            def(*v, "block parameter")?;
+        }
+        for inst in &b.insts {
+            for (r, _) in &inst.results {
+                def(*r, "instruction")?;
             }
         }
-        if f.blocks.first().map(|b| b.params.len()) != Some(f.params.len()) {
-            return Err(format!("@{}: entry block parameters do not match the signature", f.name));
-        }
-        for (i, b) in f.blocks.iter().enumerate() {
-            for inst in &b.insts {
-                for v in inst.op.operands() {
-                    if !defined.get(v.0 as usize).copied().unwrap_or(false) {
-                        return Err(format!("@{}: b{i} uses undefined {v}", f.name));
-                    }
-                }
-                if let Op::FuncAddr(name) = &inst.op
-                    && !funcs.contains_key(name.as_str())
-                {
-                    return Err(format!("@{}: address of unknown function @{name}", f.name));
-                }
-                if let Op::Call(name, args) = &inst.op {
-                    match funcs.get(name.as_str()) {
-                        Some(callee) if callee.params.len() == args.len() && callee.ret.len() == inst.results.len() => {
-                        }
-                        Some(_) => return Err(format!("@{}: call @{name} does not match its signature", f.name)),
-                        // The runtime library's functions are linked in later.
-                        None if name.starts_with("rt:") || name.starts_with("c:") => {}
-                        None => return Err(format!("@{}: call of unknown function @{name}", f.name)),
-                    }
-                }
-            }
-            for t in b.term.targets() {
-                let target = f
-                    .blocks
-                    .get(t.block.0 as usize)
-                    .ok_or_else(|| format!("@{}: jump to missing {}", f.name, t.block))?;
-                if target.params.len() != t.args.len() {
-                    return Err(format!(
-                        "@{}: b{i} jumps to {} with {} arguments, expected {}",
-                        f.name,
-                        t.block,
-                        t.args.len(),
-                        target.params.len()
-                    ));
-                }
-            }
-        }
-        dominance(f)?;
     }
-    Ok(())
+    if f.blocks.first().map(|b| b.params.len()) != Some(f.params.len()) {
+        return Err(format!("@{}: entry block parameters do not match the signature", f.name));
+    }
+    for (i, b) in f.blocks.iter().enumerate() {
+        for inst in &b.insts {
+            for v in inst.op.operands() {
+                if !defined.get(v.0 as usize).copied().unwrap_or(false) {
+                    return Err(format!("@{}: b{i} uses undefined {v}", f.name));
+                }
+            }
+            if let Op::FuncAddr(name) = &inst.op
+                && !funcs.contains_key(name.as_str())
+            {
+                return Err(format!("@{}: address of unknown function @{name}", f.name));
+            }
+            if let Op::Call(name, args) = &inst.op {
+                match funcs.get(name.as_str()) {
+                    Some(callee) if callee.params.len() == args.len() && callee.ret.len() == inst.results.len() => {}
+                    Some(_) => return Err(format!("@{}: call @{name} does not match its signature", f.name)),
+                    // The runtime library's functions are linked in later.
+                    None if name.starts_with("rt:") || name.starts_with("c:") => {}
+                    None => return Err(format!("@{}: call of unknown function @{name}", f.name)),
+                }
+            }
+        }
+        for t in b.term.targets() {
+            let target =
+                f.blocks.get(t.block.0 as usize).ok_or_else(|| format!("@{}: jump to missing {}", f.name, t.block))?;
+            if target.params.len() != t.args.len() {
+                return Err(format!(
+                    "@{}: b{i} jumps to {} with {} arguments, expected {}",
+                    f.name,
+                    t.block,
+                    t.args.len(),
+                    target.params.len()
+                ));
+            }
+        }
+    }
+    dominance(f)
 }
 
 /// Checks that every use of a value in a reachable block is dominated by
