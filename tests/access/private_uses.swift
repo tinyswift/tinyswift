@@ -102,3 +102,29 @@ class Dog: Animal {
         return fed == 0
     }
 }
+// ---
+// error: 'Box' initializer is inaccessible due to 'private' protection level
+print(Box(1).label)
+// ---
+// error: 'subscript' is inaccessible due to 'private' protection level
+extension Token {
+    func third() -> String {
+        return self[3]
+    }
+}
+// ---
+// error: 'subscript' is inaccessible due to 'private' protection level
+class Crate: Box {
+    subscript(i: Int) -> String {
+        return "crate"
+    }
+}
+print(Box()[1])
+// ---
+// error: 'Box' initializer is inaccessible due to 'private' protection level
+// swift: argument passed to call that takes no arguments
+class Crate: Box {
+    init(_ n: Int) {
+        super.init(n)
+    }
+}

@@ -98,3 +98,46 @@ let cache = BigCache()
 print(cache.use())
 print(cache.useSmall(), cache.steps(), cache.step())
 print(cache.useBig())
+
+extension Token {
+    private init(_ n: Int) {
+        self.init(name: "main", id: n * 2)
+    }
+    private subscript(i: Int) -> Int {
+        return i + 100
+    }
+    static func fromMain(_ n: Int) -> String {
+        return Token(n).shown() + " \(Token(n)[n])"
+    }
+}
+
+class Crate: Box {
+    private var extra = [0, 0]
+    let size: Int
+    init(_ n: Int) {
+        size = n
+        super.init()
+    }
+    subscript(i: Int) -> String {
+        get { return "crate \(extra[i])" }
+        set { extra[i] = newValue.count }
+    }
+}
+
+extension Pair {
+    private init(both: T) {
+        self.init(both, both)
+        print("main pair")
+    }
+    static func mainPair(_ x: T) -> Pair<T> {
+        return Pair(both: x)
+    }
+}
+
+print(Token.fromStore(3), Token.fromMain(3))
+print(Box.numbered(7).shown())
+let crate = Crate(9)
+crate[1] = "four"
+print(crate[1], crate[0], crate.size, crate.shown())
+print(Pair<Int>.storePair(1).b)
+print(Pair<Int>.mainPair(2).b)
