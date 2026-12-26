@@ -521,7 +521,7 @@ fn main() -> ExitCode {
         checked.parallel = true;
     }
     if matches!(opts.cmd.as_str(), "run-ir" | "emit-wasm") {
-        checked.parallel = false; // one thread
+        checked = checked.one_thread();
     }
     if let Err(d) = tinyswift::wasm::check_imports(&checked, opts.cmd == "emit-wasm", opts.component) {
         report(&opts, &file, &d);

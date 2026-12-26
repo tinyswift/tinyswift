@@ -212,11 +212,11 @@ pub fn compile_to_c(src: &str, module: &str) -> Result<String, Diagnostic> {
 /// Lowers Swift source to optimized tinyIR (the subset it covers so far).
 /// `module` is the Swift module name, as for `compile_to_c`.
 pub fn compile_to_ir(src: &str, module: &str) -> Result<ir::Module, Diagnostic> {
-    checked_to_ir(&check(src)?, module)
+    checked_to_ir(check(src)?, module)
 }
 
-fn checked_to_ir(checked: &sema::Checked, module: &str) -> Result<ir::Module, Diagnostic> {
-    let mut m = ir::lower::lower(checked, module)?;
+fn checked_to_ir(checked: sema::Checked, module: &str) -> Result<ir::Module, Diagnostic> {
+    let mut m = ir::lower::lower(&checked.one_thread(), module)?;
     if let Err(e) = ir::verify(&m) {
         panic!("tinyIR verification failed after lowering: {e}\n{m}");
     }
@@ -235,7 +235,7 @@ pub fn compile_to_wasm(src: &str, file: &str) -> Result<Vec<u8>, String> {
     let module = module_name(std::path::Path::new(file));
     let mut source = diag::SourceFile::new(file, src);
     source.conditions = conditional::Conditions::wasi();
-    let mut m = check_module(&source).and_then(|c| checked_to_ir(&c, &module)).map_err(|d| source.render(&d))?;
+    let mut m = check_module(&source).and_then(|c| checked_to_ir(c, &module)).map_err(|d| source.render(&d))?;
     ir::rt::link(&mut m);
     wasm::compile(&m).map_err(|what| format!("{file}: error: the WebAssembly backend does not support {what} yet"))
 }

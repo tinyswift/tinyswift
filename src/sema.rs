@@ -223,6 +223,15 @@ pub struct Checked {
     pub parallel: bool,
 }
 
+impl Checked {
+    /// The program with all tasks on one thread, for the interpreter and
+    /// Wasm.
+    pub fn one_thread(mut self) -> Checked {
+        self.parallel = false;
+        self
+    }
+}
+
 thread_local! {
     static RECORD_TYPES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
