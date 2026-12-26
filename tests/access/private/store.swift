@@ -242,3 +242,59 @@ class SmallCache: Cache {
         return hits + super.steps()
     }
 }
+
+// Initializers and subscripts, too.
+
+extension Token {
+    private init(_ n: Int) {
+        self.init(name: "store", id: n)
+    }
+    private subscript(i: Int) -> String {
+        return "store \(name) \(i)"
+    }
+    static func fromStore(_ n: Int) -> String {
+        return Token(n).shown() + " " + Token(n)[n]
+    }
+}
+
+class Box {
+    private var kept: [Int] = [1, 2, 3]
+    let label: String
+    init() {
+        label = "box"
+    }
+    private init(_ n: Int) {
+        label = "box of \(n)"
+    }
+    private subscript(i: Int) -> Int {
+        get { return kept[i] }
+        set { kept[i] = newValue }
+    }
+    static func numbered(_ n: Int) -> Box {
+        let b = Box(n)
+        b[0] = n
+        b[1] += n
+        return b
+    }
+    func shown() -> String {
+        return "\(label) \(self[0]) \(self[1])"
+    }
+}
+
+struct Pair<T> {
+    let a: T
+    let b: T
+    init(_ a: T, _ b: T) {
+        self.a = a
+        self.b = b
+    }
+}
+
+extension Pair {
+    private init(both: T) {
+        self.init(both, both)
+    }
+    static func storePair(_ x: T) -> Pair<T> {
+        return Pair(both: x)
+    }
+}

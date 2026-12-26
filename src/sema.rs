@@ -991,7 +991,7 @@ fn check_program(mut program: Program, intrinsics: bool) -> Result<Checked> {
             let inherited: Vec<(MethodKey, FuncSig)> = cx
                 .methods
                 .iter()
-                .filter(|((sid, k, _), _)| *sid == pid && k != "init" && k != "~deinit")
+                .filter(|((sid, k, _), _)| *sid == pid && !is_named(k, "init") && k != "~deinit")
                 .map(|((_, k, l), sig)| ((id, k.clone(), l.clone()), sig.clone()))
                 .collect();
             for (key, sig) in inherited {
@@ -1492,7 +1492,7 @@ fn synthesize_class_inits(s: &mut StructDecl, parent_inits: Option<Vec<FuncDecl>
             .with_note(format!("stored property '{}' has no default value; add one or write an 'init'", f.name)));
     }
     let span = s.name_span;
-    let synthesized = |params: Vec<Param>, body: Block, is_override: bool| FuncDecl {
+    let synthesized = |name: &str, params: Vec<Param>, body: Block, is_override: bool| FuncDecl {
         is_override,
         consuming: false,
         throws: None,
@@ -1501,7 +1501,7 @@ fn synthesize_class_inits(s: &mut StructDecl, parent_inits: Option<Vec<FuncDecl>
         mutating: false,
         kind: FuncKind::Init,
         symbol: String::new(),
-        name: "init".into(),
+        name: name.into(),
         name_span: span,
         generics: Vec::new(),
         params,
@@ -1510,7 +1510,7 @@ fn synthesize_class_inits(s: &mut StructDecl, parent_inits: Option<Vec<FuncDecl>
         span,
     };
     let Some(parent_inits) = parent_inits else {
-        s.methods.push(synthesized(Vec::new(), Block::default(), false));
+        s.methods.push(synthesized("init", Vec::new(), Block::default(), false));
         return Ok(());
     };
     for p in parent_inits {
@@ -1526,9 +1526,15 @@ fn synthesize_class_inits(s: &mut StructDecl, parent_inits: Option<Vec<FuncDecl>
             target: CallTarget::Unresolved,
         };
         let body = Block { stmts: vec![Stmt { kind: StmtKind::Expr(Expr::new(call, span)), span }] };
-        s.methods.push(synthesized(p.params.clone(), body, true));
+        s.methods.push(synthesized(&p.name, p.params.clone(), body, true));
     }
     Ok(())
+}
+
+/// Whether the member called `name` is `plain` in the source: initializers
+/// and subscripts too may have names of their own (see `members`).
+fn is_named(name: &str, plain: &str) -> bool {
+    name.strip_prefix(plain).is_some_and(|rest| rest.is_empty() || rest.starts_with(crate::modules::MARK))
 }
 
 /// Key under which a type member is stored in the method table.
@@ -1536,7 +1542,7 @@ fn member_key(kind: FuncKind, name: &str) -> String {
     match kind {
         FuncKind::Normal => name.to_string(),
         FuncKind::Static => format!("static {name}"),
-        FuncKind::Init => "init".to_string(),
+        FuncKind::Init => name.to_string(),
         FuncKind::Getter => format!("get {name}"),
         FuncKind::StaticGetter => format!("sget {name}"),
         FuncKind::Setter => format!("set {name}"),
@@ -2167,7 +2173,7 @@ impl Checker {
                 // by parameter type, except in classes, where overriding
                 // would have to tell the overloads apart.
                 let all = self.method_overloads.get(&key).cloned().unwrap_or_else(|| vec![first.clone()]);
-                let subscript = m.name == "subscript" && matches!(m.kind, FuncKind::Getter | FuncKind::Setter);
+                let subscript = is_named(&m.name, "subscript") && matches!(m.kind, FuncKind::Getter | FuncKind::Setter);
                 if !(matches!(m.kind, FuncKind::Normal | FuncKind::Static) || subscript)
                     || all.iter().any(|s| s.params == sig.params)
                 {
@@ -3328,7 +3334,8 @@ impl Checker {
         };
         let names: Vec<String> = s.generics.iter().map(|g| g.name.clone()).collect();
         // The parameter types of the matching initializer.
-        let inits: Vec<&FuncDecl> = s.methods.iter().filter(|m| m.kind == FuncKind::Init).collect();
+        let mut inits: Vec<&FuncDecl> = s.methods.iter().filter(|m| m.kind == FuncKind::Init).collect();
+        inits.sort_by_key(|f| !self.access.allows_member(f.name_span.start, span.start));
         let mut filled = args.to_vec();
         let init = inits.iter().find(|f| {
             filled = args.to_vec();
@@ -3395,8 +3402,12 @@ impl Checker {
         if exact.is_some_and(|s| !hidden(s)) {
             return;
         }
-        let mut cands: Vec<&FuncSig> =
-            self.methods.iter().filter(|((s, k, _), _)| *s == id && k == key).map(|(_, s)| s).collect();
+        let mut cands: Vec<&FuncSig> = self
+            .methods
+            .iter()
+            .filter(|((s, k, _), _)| *s == id && (k == key || is_named(k, "init") && is_named(key, "init")))
+            .map(|(_, s)| s)
+            .collect();
         if exact.is_some() {
             cands.retain(|s| !hidden(s));
         }
@@ -3570,7 +3581,7 @@ impl Checker {
             && let Some(pid) = owner.and_then(|o| self.struct_info(o.0).superclass)
             && !calls_super_init(&f.body)
         {
-            if !self.methods.contains_key(&(pid, "init".into(), vec![])) {
+            if !self.methods.keys().any(|(id, k, labels)| *id == pid && is_named(k, "init") && labels.is_empty()) {
                 return Err(Diagnostic::error(
                     f.name_span,
                     "'super.init' isn't called on all paths before returning from initializer",
@@ -4409,7 +4420,7 @@ impl Checker {
         let mut labels: Vec<Option<String>> = index.iter().map(|a| a.label.clone()).collect();
         labels.push(None);
         let Some(setter) = self.methods.get(&(id, member_key(FuncKind::Setter, name), labels)).cloned() else {
-            if name == "subscript" {
+            if is_named(name, "subscript") {
                 return Err(Diagnostic::error(getter.span, "cannot assign through subscript: subscript is get-only"));
             }
             return Err(Diagnostic::error(
@@ -4476,7 +4487,9 @@ impl Checker {
             _ => vec![Arg { label: None, value: *index }],
         };
         let labels: Vec<Option<String>> = args.iter().map(|a| a.label.clone()).collect();
-        let key = (id, "get subscript".to_string(), labels.clone());
+        let name = self.member_name(id, false, "subscript", Some(&labels), span.start);
+        let name = name.unwrap_or_else(|| "subscript".to_string());
+        let key = (id, member_key(FuncKind::Getter, &name), labels.clone());
         let Some(sig) = self.methods.get(&key).cloned() else {
             let shown: Vec<String> = labels.iter().map(|l| format!("{}:", l.as_deref().unwrap_or("_"))).collect();
             return Err(Diagnostic::error(
@@ -4491,7 +4504,7 @@ impl Checker {
         let sig = self.overload(&key, sig, &args, span)?;
         self.check_args(&mut args, &sig)?;
         e.kind = ExprKind::Call {
-            callee: Callee::Method(base, "subscript".into(), span),
+            callee: Callee::Method(base, name, span),
             args,
             target: CallTarget::Method { symbol: sig.symbol.clone(), mutating: false },
         };
@@ -4596,7 +4609,7 @@ impl Checker {
                     (Err(d), _) => Err(d),
                 }
             }
-            ExprKind::Call { callee: Callee::Method(_, m, _), .. } if m == "subscript" => {
+            ExprKind::Call { callee: Callee::Method(_, m, _), .. } if is_named(m, "subscript") => {
                 Err(Diagnostic::error(e.span, "changing part of a subscript's value is not supported yet")
                     .with_note("read it into a variable, change that, and assign it back"))
             }
@@ -5985,7 +5998,7 @@ impl Checker {
                     return Ok(e.ty);
                 }
                 if let Type::Struct(id) | Type::Enum(id) | Type::Class(id) = bt
-                    && self.methods.keys().any(|(sid, n, _)| *sid == id && n == "get subscript")
+                    && self.methods.keys().any(|(sid, n, _)| *sid == id && is_named(n, "get subscript"))
                 {
                     return self.user_subscript(e, id);
                 }
@@ -6373,13 +6386,17 @@ impl Checker {
                 if matches!(&recv.kind, ExprKind::Name(n) if n == "super") && self.lookup("super").is_none() {
                     let (name, nspan) = (name.clone(), *name_span);
                     let (id, pid) = self.super_ctx(recv.span)?;
-                    if name == "init" && !self.in_init {
+                    let is_init = name == "init";
+                    if is_init && !self.in_init {
                         return Err(Diagnostic::error(
                             nspan,
                             "'super.init' cannot be called outside of an initializer",
                         ));
                     }
-                    let name = self.member_name(pid, false, &name, Some(&labels), nspan.start).unwrap_or(name);
+                    let name = match is_init {
+                        true => self.init_name(pid, &labels, nspan.start),
+                        false => self.member_name(pid, false, &name, Some(&labels), nspan.start).unwrap_or(name),
+                    };
                     self.fill_member_defaults(pid, &name, args, &mut labels);
                     let Some(sig) = self.methods.get(&(pid, name.clone(), labels.clone())).cloned() else {
                         return Err(self.no_method(pid, &name, &labels, nspan, span));
@@ -6389,7 +6406,7 @@ impl Checker {
                     r.ty = Type::Class(id);
                     **recv = r;
                     *target = CallTarget::Super(sig.symbol.clone());
-                    e.ty = if name == "init" { Type::Void } else { sig.ret };
+                    e.ty = if is_init { Type::Void } else { sig.ret };
                     return Ok(e.ty);
                 }
                 if let Some(id) = self.type_name_expr(recv) {
@@ -7252,16 +7269,17 @@ impl Checker {
             let inits: Vec<FuncSig> = self
                 .methods
                 .iter()
-                .filter(|((sid, k, _), _)| *sid == id && k == "init")
+                .filter(|((sid, k, _), _)| *sid == id && is_named(k, "init"))
                 .map(|(_, s)| s.clone())
                 .collect();
             let base = info.type_args.as_ref().map_or(&info.name, |a| &a.0);
             let keeps_memberwise = !info.is_class && !self.own_init.contains(base);
+            let real = self.init_name(id, &labels, name_span.start);
             if !inits.is_empty() {
-                self.fill_member_defaults(id, "init", args, &mut labels);
+                self.fill_member_defaults(id, &real, args, &mut labels);
             }
             if !inits.is_empty() && !(keeps_memberwise && !inits.iter().any(|s| s.labels == labels)) {
-                let Some(sig) = inits.iter().find(|s| s.labels == labels) else {
+                let Some(sig) = inits.iter().filter(|s| s.labels == labels).min_by_key(|s| s.name != real) else {
                     let mut d = Diagnostic::error(
                         span,
                         format!("no '{name}' initializer accepts the argument labels '({})'", labels_str(&labels)),
@@ -7269,6 +7287,7 @@ impl Checker {
                     let mut cands: Vec<String> =
                         inits.iter().map(|s| format!("{name}({})", labels_str(&s.labels))).collect();
                     cands.sort();
+                    cands.dedup();
                     for c in cands {
                         d = d.with_note(format!("found candidate '{c}'"));
                     }

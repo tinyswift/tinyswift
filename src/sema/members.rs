@@ -5,8 +5,7 @@
 //! these are different members, so before extensions are merged into their
 //! types this gives all but one of them names of their own (`separate`);
 //! uses are then given the name of the one they mean (`member_name`).
-//!
-//! Initializers and subscripts, which have no names to change, stay errors.
+//! Initializers and subscripts are members called `init` and `subscript`.
 
 use super::access::Access;
 use super::*;
@@ -41,17 +40,36 @@ struct Member {
     group: usize,
 }
 
+/// The kind of member that a use of `name` is (a call, if `called`).
+fn member_kind(name: &str, is_static: bool, called: bool) -> FuncKind {
+    match (is_static, called && name != "subscript") {
+        (false, true) if name == "init" => FuncKind::Init,
+        (false, true) => FuncKind::Normal,
+        (true, true) => FuncKind::Static,
+        (false, false) => FuncKind::Getter,
+        (true, false) => FuncKind::StaticGetter,
+    }
+}
+
 fn is_static(kind: FuncKind) -> bool {
     matches!(kind, FuncKind::Static | FuncKind::StaticGetter)
 }
 
 /// The key of a method or accessor that can have another name.
 fn key(f: &FuncDecl) -> Option<Key> {
-    if f.name == "subscript" || !f.name.starts_with(|c: char| c.is_alphabetic() || c == '_' || c == '$') {
+    if !f.name.starts_with(|c: char| c.is_alphabetic() || c == '_' || c == '$') {
         return None;
     }
     let labels = match f.kind {
-        FuncKind::Normal | FuncKind::Static => Some(param_labels(f)),
+        FuncKind::Normal | FuncKind::Static | FuncKind::Init => Some(param_labels(f)),
+        FuncKind::Getter | FuncKind::StaticGetter | FuncKind::Setter if f.name == "subscript" => {
+            let mut labels = param_labels(f);
+            if f.kind == FuncKind::Setter {
+                // Not the new value's.
+                labels.pop();
+            }
+            Some(labels)
+        }
         FuncKind::Getter | FuncKind::StaticGetter | FuncKind::Setter => None,
         _ => return None,
     };
@@ -122,15 +140,10 @@ impl Checker {
                 return;
             }
             let labels = key.2.as_deref().unwrap_or_default();
-            let kind = match (key.1, key.2.is_some()) {
-                (false, true) => FuncKind::Normal,
-                (true, true) => FuncKind::Static,
-                (false, false) => FuncKind::Getter,
-                (true, false) => FuncKind::StaticGetter,
-            };
+            let kind = member_kind(&key.0, key.1, key.2.is_some());
             let fixed = fixed || line.iter().any(|p| self.requires(p, kind, &key.0, labels));
             let params = f.map(|f| f.params.iter().map(|p| (p.label.clone(), p.default.is_some() || p.variadic)));
-            let params = params.filter(|_| key.2.is_some()).map(Iterator::collect);
+            let params = params.filter(|_| key.2.is_some()).map(|all| all.take(labels.len()).collect());
             all.push(Member { ty: ty.to_string(), at, is_override, fixed, params, group: all.len() });
         };
         let mut look = |(ty, methods, fields, statics): Parts| {
@@ -246,6 +259,30 @@ impl Checker {
         if self.names.is_empty() || !self.access.is_user(at) {
             return None;
         }
+        self.seen_name(id, is_static, name, labels, at).or_else(|| {
+            // None that it can use, nor another of that name: the nearest,
+            // which `access::check` reports.
+            let key = member_key(member_kind(name, is_static, labels.is_some()), name);
+            if self.methods.contains_key(&(id, key, labels.unwrap_or_default().to_vec()))
+                || self.struct_info(id).field(name).is_some()
+                || self.statics.contains_key(&(id, name.to_string()))
+            {
+                return None;
+            }
+            let line = self.inherits_from(id, name);
+            let all = line.into_iter().find_map(|t| self.names.get(&(t.clone(), is_static, name.to_string())))?;
+            let same = |n: &&Named| match (&n.params, labels) {
+                (Some(p), Some(labels)) => p.iter().map(|(l, _)| l).eq(labels),
+                (params, _) => params.is_none(),
+            };
+            let hidden = all.iter().all(|n| n.real != name);
+            all.iter().filter(|_| hidden).find(same).map(|n| n.real.clone())
+        })
+    }
+
+    /// The types and protocols whose members named `name` type `id` has,
+    /// nearest first.
+    fn inherits_from(&self, id: StructId, name: &str) -> Vec<&String> {
         let mut line = Vec::new();
         let mut protocols = Vec::new();
         let mut next = Some(id);
@@ -253,10 +290,28 @@ impl Checker {
             let info = self.struct_info(id);
             line.push(info.type_args.as_ref().map_or(&info.name, |(n, _)| n));
             protocols.extend(self.conformances.get(&id).into_iter().flatten());
-            next = info.superclass;
+            // A subclass has initializers of its own (`init_name`).
+            next = info.superclass.filter(|_| name != "init");
         }
         line.extend(protocols);
-        let seen: Vec<&Named> = line
+        line
+    }
+
+    /// `member_name`, if code at `at` can use one of the members in
+    /// question.
+    fn seen_name(
+        &self,
+        id: StructId,
+        is_static: bool,
+        name: &str,
+        labels: Option<&[Option<String>]>,
+        at: usize,
+    ) -> Option<String> {
+        if self.names.is_empty() || !self.access.is_user(at) {
+            return None;
+        }
+        let seen: Vec<&Named> = self
+            .inherits_from(id, name)
             .into_iter()
             .filter_map(|t| Some((t, self.names.get(&(t.clone(), is_static, name.to_string()))?)))
             .flat_map(|(t, all)| all.iter().filter(move |n| self.access.sees(at, n.at, t)))
@@ -266,7 +321,7 @@ impl Checker {
             None => property().or(seen.first()),
             Some(labels) => {
                 let exact = |n: &&&Named| n.params.as_ref().is_some_and(|p| p.iter().map(|(l, _)| l).eq(labels.iter()));
-                let kind = if is_static { FuncKind::Static } else { FuncKind::Normal };
+                let kind = member_kind(name, is_static, true);
                 let plain = || self.methods.contains_key(&(id, member_key(kind, name), labels.to_vec()));
                 match seen.iter().find(exact) {
                     Some(n) => Some(n),
@@ -276,6 +331,18 @@ impl Checker {
             }
         }?;
         (found.real != name).then(|| found.real.clone())
+    }
+
+    /// What the initializer of `id` with these argument labels that code at
+    /// `at` means is called.
+    pub(super) fn init_name(&self, id: StructId, labels: &[Option<String>], at: usize) -> String {
+        let seen = self.seen_name(id, false, "init", Some(labels), at);
+        seen.or_else(|| {
+            let of = |(t, k, l): &&MethodKey| *t == id && l == labels && is_named(k, "init");
+            // Without a mark first.
+            self.methods.keys().filter(of).map(|(_, k, _)| k).min().cloned()
+        })
+        .unwrap_or_else(|| "init".to_string())
     }
 
     /// The same for a name used by itself, for a member of the type around
@@ -292,8 +359,8 @@ impl Checker {
         {
             return None;
         }
-        let instance = self.self_ctx.and_then(|(id, _)| self.member_name(id, false, name, labels, at));
-        instance.or_else(|| self.member_name(self.static_ctx?, true, name, labels, at))
+        let instance = self.self_ctx.and_then(|(id, _)| self.seen_name(id, false, name, labels, at));
+        instance.or_else(|| self.seen_name(self.static_ctx?, true, name, labels, at))
     }
 }
 

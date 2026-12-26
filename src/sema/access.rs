@@ -204,6 +204,11 @@ impl Access {
         self.hidden(decl, level, at).is_none()
     }
 
+    /// The same, for a declaration's own level.
+    pub(super) fn allows_member(&self, decl: usize, at: usize) -> bool {
+        self.allows(decl, self.level(decl), at)
+    }
+
     pub(super) fn checks(&self) -> bool {
         self.checks
     }
@@ -604,7 +609,7 @@ impl Declarations<'_> {
         let property = matches!(f.kind, FuncKind::Getter | FuncKind::StaticGetter | FuncKind::Setter);
         let what = match f.kind {
             FuncKind::Init => "initializer",
-            _ if f.name == "subscript" => "subscript",
+            _ if is_named(&f.name, "subscript") => "subscript",
             _ if property => "property",
             _ => what,
         };
@@ -673,14 +678,14 @@ impl Declarations<'_> {
                 }
                 let labels = labels_str(&param_labels(m));
                 let what = match m.kind {
-                    _ if m.name == "subscript" => "subscript".to_string(),
+                    _ if is_named(&m.name, "subscript") => "subscript".to_string(),
                     FuncKind::Getter | FuncKind::StaticGetter => format!("property '{}'", m.name),
                     FuncKind::Init => format!("initializer 'init({labels})'"),
                     _ => format!("method '{}'", m.name),
                 };
                 return Err(fail(&what, m.name_span));
             }
-            for m in methods.iter().filter(|m| m.kind == FuncKind::Setter && m.name != "subscript") {
+            for m in methods.iter().filter(|m| m.kind == FuncKind::Setter && !is_named(&m.name, "subscript")) {
                 if settable(&m.name) && hidden_set(m.name_span) {
                     return Err(fail(&format!("setter for property '{}'", m.name), m.name_span));
                 }

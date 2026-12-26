@@ -854,8 +854,8 @@ Status: ✅ done · 🚧 in progress · ⏳ planned
 * ✅ Members that cannot see each other may share a name
   (`src/sema/members.rs`): private helpers in two files' extensions, a
   subclass's `private var` like its superclass's, or a program's method
-  called like an internal one of a dependency. Not done for initializers
-  and subscripts.
+  called like an internal one of a dependency, and also initializers and
+  subscripts with the same argument labels.
 * Package manager, next: SBOM output,
   publishing to a registry over the network, signed packages, and a public
   registry.
