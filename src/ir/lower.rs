@@ -1619,6 +1619,11 @@ impl<'a> FnBuilder<'a> {
     }
 
     fn constant(&mut self, t: Type, c: Const) -> Value {
+        // A `Float` literal is the nearest `Float`.
+        let c = match c {
+            Const::Float(x) if t == Type::Float => Const::Float(x as f32 as f64),
+            c => c,
+        };
         self.emit(t, Op::Const(c))
     }
 

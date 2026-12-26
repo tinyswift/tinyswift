@@ -2844,7 +2844,10 @@ impl Checker {
                     _ => a.value.clone(),
                 };
                 let saved_boxed = self.boxed.clone();
+                self.nonescaping_arg =
+                    self.is_closure(&probe) && matches!(p.ty.kind, TypeRefKind::Func(..)) && !p.escaping;
                 let t = self.expr(&mut probe, hint);
+                self.nonescaping_arg = false;
                 self.boxed = saved_boxed;
                 unify(&p.ty, t?, &names, &mut bound, a.value.span, &self.instance_args)?;
             }

@@ -90,6 +90,7 @@ fn corpus() -> Vec<PathBuf> {
         "selfhost/lexdump",
         "selfhost/parsedump",
         "selfhost/checkdump",
+        "selfhost/irdump",
     ] {
         swift_files(&root.join(d), &mut files);
     }
@@ -885,6 +886,141 @@ fn self_check(exe: &Path, library: &Path, dir: &Path) {
         let got = String::from_utf8_lossy(&out.stdout).trim().to_string();
         assert_eq!(got, want, "the ported checker's verdict on its own sources (mutation {from:?} -> {to:?})");
     }
+}
+
+/// The ported front end with the lowering to tinyIR.
+const COMPILER: [&str; 10] = [
+    "lexer.swift",
+    "parser.swift",
+    "checker.swift",
+    "library.swift",
+    "lower.swift",
+    "lowerexpr.swift",
+    "lowercall.swift",
+    "lowerstmt.swift",
+    "lowertypes.swift",
+    "irdump/main.swift",
+];
+
+/// What the ported compiler does not lower yet, by test program. Those of
+/// the second list run, but without a check that traps.
+const NOT_LOWERED: [&str; 8] = [
+    "async_actors",
+    "conditional_compilation",
+    "json",
+    "mutable_spans",
+    "pointer_fields",
+    "pointer_structs",
+    "pointers",
+    "strict_memory_safety",
+];
+const NOT_CHECKED: [&str; 5] = [
+    "trap_exclusive_closure",
+    "trap_exclusive_global",
+    "trap_exclusive_property",
+    "trap_exclusive_sort",
+    "trap_exclusive_two",
+];
+
+/// The tinyIR that the compiler `exe` makes of `files`.
+fn lower(exe: &Path, library: &Path, files: &[PathBuf]) -> String {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("selfhost");
+    let out = Command::new(exe).arg(library).arg(root).args(files).output().unwrap();
+    assert!(out.status.success(), "{files:?}: {}", String::from_utf8_lossy(&out.stderr));
+    String::from_utf8(out.stdout).unwrap()
+}
+
+/// Compiles the run tests to tinyIR with the ported compiler, and runs that.
+fn runs_programs(exe: &Path, library: &Path, dir: &Path) {
+    let mut files = Vec::new();
+    swift_files(&Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/run"), &mut files);
+    files.sort();
+    let check = |file: &PathBuf| {
+        let name = file.file_stem().unwrap().to_str().unwrap();
+        if NOT_CHECKED.contains(&name) {
+            return;
+        }
+        let ir = lower(exe, library, std::slice::from_ref(file));
+        let lowered = !ir.starts_with("skip:") && !ir.starts_with("error:");
+        assert_eq!(lowered, !NOT_LOWERED.contains(&name), "{name}: {}", ir.lines().next().unwrap_or_default());
+        if !lowered {
+            return;
+        }
+        // The programs may write files.
+        let work = dir.join(name);
+        std::fs::create_dir_all(&work).unwrap();
+        let program = work.join("program.tir");
+        std::fs::write(&program, ir).unwrap();
+        let src = std::fs::read_to_string(file).unwrap();
+        let directive = |key: &str| src.lines().find_map(|l| l.trim().strip_prefix(key)).map(str::trim);
+        let mut run = Command::new(env!("CARGO_BIN_EXE_tinyswift"));
+        run.arg("run-ir").arg(&program).arg("--").current_dir(&work);
+        run.args(directive("// args:").unwrap_or_default().split_whitespace());
+        run.stdin(match std::fs::File::open(file.with_extension("in")) {
+            Ok(f) => f.into(),
+            Err(_) => std::process::Stdio::null(),
+        });
+        let out = run.output().unwrap();
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        let want = std::fs::read_to_string(file.with_extension("out")).unwrap();
+        assert_eq!(String::from_utf8_lossy(&out.stdout), want, "{name}, lowered by the port: {stderr}");
+        match directive("// expect-trap:") {
+            Some(message) => assert!(!out.status.success() && stderr.contains(message), "{name}: {stderr}"),
+            None => assert!(out.status.success(), "{name}: {stderr}"),
+        }
+    };
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    std::thread::scope(|scope| {
+        for _ in 0..std::thread::available_parallelism().map_or(2, |n| n.get()) {
+            scope.spawn(|| {
+                while let Some(file) = files.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed)) {
+                    check(file);
+                }
+            });
+        }
+    });
+}
+
+/// The front end written in tinyswift compiles the run tests, and itself:
+/// built from the tinyIR it makes of its own sources, it makes the same
+/// tinyIR of them again.
+#[test]
+fn ported_compiler_compiles_itself() {
+    let dir = work_dir("compiler");
+    let library = dir.join("library.txt");
+    std::fs::write(&library, tinyswift::sema::library_source()).unwrap();
+    let first = build_with(&dir, "first", &COMPILER, "cranelift");
+    runs_programs(&first, &library, &dir);
+
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let leaks = lower(&first, &library, &[root.join("tests/selfhost_leaks.swift")]);
+    std::fs::write(dir.join("leaks.tir"), leaks).unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_tinyswift"))
+        .arg("run-ir")
+        .arg(dir.join("leaks.tir"))
+        .env("TINYSWIFT_DEBUG_ARC", "1")
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success() && stderr.contains(" 0 live objects"), "{stderr}");
+
+    let sources: Vec<PathBuf> = COMPILER.iter().map(|f| root.join("selfhost").join(f)).collect();
+    let ir = lower(&first, &library, &sources);
+    assert!(ir.starts_with("global "), "{}", ir.lines().next().unwrap_or_default());
+    let path = dir.join("second.tir");
+    std::fs::write(&path, &ir).unwrap();
+    let second = dir.join("second");
+    let out = Command::new(env!("CARGO_BIN_EXE_tinyswift"))
+        .args(["build", "--backend=cranelift"])
+        .arg(&path)
+        .arg("-o")
+        .arg(&second)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    // Not `assert_eq`, which would print 240,000 lines.
+    assert!(lower(&second, &library, &sources) == ir, "the port, built by itself, compiles itself differently");
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
