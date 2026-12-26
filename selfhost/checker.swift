@@ -20,7 +20,10 @@ indirect enum Ty {
     case null
     case optional(Ty)
     case array(Ty)
-    case function([Ty], Ty)
+    // Parameters, result and effects ("", "async", "throws" or both).
+    case function([Ty], Ty, String)
+    // A type still to be inferred.
+    case unknown
     // A struct, by name.
     case named(String)
     // `any P & Q`.
@@ -61,12 +64,14 @@ func display(_ t: Ty) -> String {
         }
     case .array(let elem):
         return "[\(display(elem))]"
-    case .function(let params, let ret):
+    case .function(let params, let ret, let effects):
         var ps: [String] = []
         for p in params {
             ps.append(display(p))
         }
-        return "(\(ps.joined(separator: ", "))) -> \(display(ret))"
+        return "(\(ps.joined(separator: ", "))) \(effects.isEmpty ? "" : effects + " ")-> \(same(ret, .void) ? "()" : display(ret))"
+    case .unknown:
+        return "<unknown>"
     case .named(let n):
         return n
     case .existential(let ps):
@@ -101,7 +106,7 @@ func mentionsSelf(_ t: TypeRef) -> Bool {
             return true
         }
         return false
-    case .function(let ps, let r), .throwingFunction(let ps, let r):
+    case .function(let ps, let r, _):
         for x in ps where mentionsSelf(x) {
             return true
         }
@@ -125,7 +130,7 @@ func mentionsName(_ t: TypeRef, _ n: String) -> Bool {
             return true
         }
         return false
-    case .function(let ps, let r), .throwingFunction(let ps, let r):
+    case .function(let ps, let r, _):
         for x in ps where mentionsName(x, n) {
             return true
         }
@@ -163,8 +168,8 @@ func matchRefs(_ req: TypeRef, _ have: TypeRef, _ member: String) -> TypeRef? {
                 }
             }
         }
-    case .function(let p1, let r1):
-        if case .function(let p2, let r2) = have, p1.count == p2.count {
+    case .function(let p1, let r1, _):
+        if case .function(let p2, let r2, _) = have, p1.count == p2.count {
             for k in 0..<p1.count {
                 if let t = matchRefs(p1[k], p2[k], member) {
                     return t
@@ -352,6 +357,10 @@ struct Sig {
     var escaping: [Bool] = []
     // The error type of a throwing function (`any Error` for `throws`).
     var throwsType: Ty? = nil
+    // `rethrows`: a call throws only when a function argument throws.
+    var isRethrows = false
+    // Which parameters are `T...` (empty when none are).
+    var variadic: [Bool] = []
     // Default argument values, by parameter (empty when none have one).
     var defaults: [Expr?] = []
     // An `@_extern(c)` function.
@@ -534,11 +543,208 @@ func paramDefaults(_ f: FuncDecl) -> [Expr?] {
     return out
 }
 
+// Which parameters of `f` are variadic (empty when none are).
+func paramVariadic(_ f: FuncDecl) -> [Bool] {
+    var out: [Bool] = []
+    var any = false
+    for p in f.params {
+        out.append(p.variadic)
+        any = any || p.variadic
+    }
+    return any ? out : []
+}
+
+// Whether a parameter of `f` has a throwing function type.
+func takesThrowingFunction(_ f: FuncDecl) -> Bool {
+    for p in f.params {
+        var t = p.type
+        if case .optional(let inner) = t {
+            t = inner
+        }
+        if case .function(_, _, let effects) = t, effects.hasSuffix("throws") {
+            return true
+        }
+    }
+    return false
+}
+
+// Whether a part of `t` is still to be inferred.
+func hasUnknown(_ t: Ty) -> Bool {
+    switch t {
+    case .unknown:
+        return true
+    case .optional(let i), .array(let i), .pointer(let i, _):
+        return hasUnknown(i)
+    case .dict(let k, let v):
+        return hasUnknown(k) || hasUnknown(v)
+    case .tuple(_, let ts):
+        for x in ts where hasUnknown(x) {
+            return true
+        }
+        return false
+    case .function(let ps, let r, _):
+        for p in ps where hasUnknown(p) {
+            return true
+        }
+        return hasUnknown(r)
+    default:
+        return false
+    }
+}
+
+// Whether evaluating `e` runs a `try` (closure bodies aside).
+func exprThrows(_ e: Expr) -> Bool {
+    if case .tryExpr("plain", _) = e {
+        return true
+    }
+    for x in children(e) where exprThrows(x) {
+        return true
+    }
+    return false
+}
+
+func exprAwaits(_ e: Expr) -> Bool {
+    if case .awaitExpr = e {
+        return true
+    }
+    for x in children(e) where exprAwaits(x) {
+        return true
+    }
+    return false
+}
+
+// The expressions a statement evaluates itself, and its blocks.
+func stmtParts(_ s: Stmt) -> ([Expr], [[Stmt]]) {
+    var es: [Expr] = []
+    var bs: [[Stmt]] = []
+    switch s {
+    case .varDecl(_, _, _, let initial):
+        if let e = initial {
+            es = [e]
+        }
+    case .tupleDecl(_, _, let e), .expr(let e), .throwStmt(let e):
+        es = [e]
+    case .assign(let t, _, let v):
+        es = [t, v]
+    case .returnStmt(let value):
+        if let e = value {
+            es = [e]
+        }
+    case .ifStmt(let cs, let then, let els):
+        es = condValues(cs)
+        bs = [then, els ?? []]
+    case .guardStmt(let cs, let els):
+        es = condValues(cs)
+        bs = [els]
+    case .whileStmt(let cs, let body):
+        es = condValues(cs)
+        bs = [body]
+    case .switchStmt(let subject, let cases):
+        es = [subject]
+        for c in cases {
+            if let g = c.guardExpr {
+                es.append(g)
+            }
+            bs.append(c.body)
+        }
+    case .repeatWhile(let body, let c):
+        es = [c]
+        bs = [body]
+    case .forRange(_, let lo, let hi, _, let body):
+        es = [lo, hi]
+        bs = [body]
+    case .forEach(_, _, let seq, let body):
+        es = [seq]
+        bs = [body]
+    case .block(let b), .deferStmt(let b):
+        bs = [b]
+    case .doCatch(let body, let catches):
+        bs = [body]
+        for c in catches {
+            bs.append(c.body)
+        }
+    case .labeled(_, let inner):
+        return stmtParts(inner)
+    default:
+        break
+    }
+    return (es, bs)
+}
+
+func condValues(_ cs: [Cond]) -> [Expr] {
+    var out: [Expr] = []
+    for c in cs {
+        switch c {
+        case .expr(let x), .bind(_, _, let x), .match(_, let x):
+            out.append(x)
+        }
+    }
+    return out
+}
+
+// Whether a closure body throws: it has a `try` or `throw` that no
+// exhaustive `do`/`catch` handles (nested closures aside).
+func blockThrows(_ b: [Stmt]) -> Bool {
+    for s in b {
+        if case .throwStmt = s {
+            return true
+        }
+        if case .labeled(_, let inner) = s {
+            if blockThrows([inner]) {
+                return true
+            }
+            continue
+        }
+        let (es, bs) = stmtParts(s)
+        for e in es where exprThrows(e) {
+            return true
+        }
+        var skip = -1
+        if case .doCatch(_, let catches) = s, catchesAll(catches) {
+            skip = 0
+        }
+        for k in 0..<bs.count where k != skip && blockThrows(bs[k]) {
+            return true
+        }
+    }
+    return false
+}
+
+// Whether a closure body has an `await` outside nested closures.
+func blockAwaits(_ b: [Stmt]) -> Bool {
+    for s in b {
+        let (es, bs) = stmtParts(s)
+        for e in es where exprAwaits(e) {
+            return true
+        }
+        for x in bs where blockAwaits(x) {
+            return true
+        }
+    }
+    return false
+}
+
+// Whether the last `catch` clause takes every error.
+func catchesAll(_ catches: [CatchClause]) -> Bool {
+    if let last = catches.last, last.type == nil, last.guardExpr == nil {
+        guard let p = last.pattern else {
+            return true
+        }
+        switch p {
+        case .bind, .wildcard:
+            return true
+        default:
+            return false
+        }
+    }
+    return false
+}
+
 // The arguments of a call with the default values it leaves out filled
 // in, and their labels, from the first candidate the call then matches
 // (unchanged if one matches already).
 func withDefaults(_ cands: [Sig], _ args: [Arg], _ labels: [String]) -> ([Arg], [String]) {
-    for c in cands where c.labels == labels {
+    for c in cands where c.labels == labels && c.variadic.isEmpty {
         return (args, labels)
     }
     for c in cands {
@@ -546,7 +752,20 @@ func withDefaults(_ cands: [Sig], _ args: [Arg], _ labels: [String]) -> ([Arg], 
         var next = 0
         var ok = true
         for i in 0..<c.labels.count where ok {
-            if next < args.count && args[next].label == c.labels[i] {
+            if !c.variadic.isEmpty && c.variadic[i] {
+                // The argument with its label and the unlabeled ones after
+                // it (none: an empty array).
+                var taken: [Expr] = []
+                if next < args.count && args[next].label == c.labels[i] {
+                    taken.append(args[next].value)
+                    next += 1
+                    while next < args.count && args[next].label.isEmpty && !isTrailingClosure(args[next]) {
+                        taken.append(args[next].value)
+                        next += 1
+                    }
+                }
+                out.append(Arg(label: c.labels[i], value: .array(taken)))
+            } else if next < args.count && args[next].label == c.labels[i] {
                 out.append(args[next])
                 next += 1
             } else if next + 1 == args.count && isTrailingClosure(args[next]) && restDefaulted(c, i + 1) {
@@ -850,23 +1069,8 @@ func breaksOut(_ b: [Stmt], _ label: String, _ unlabeled: Bool) -> Bool {
 // before any type checking.
 func isSuperInit(_ s: Stmt) -> Bool {
     switch s {
-    case .expr(let e):
-        switch e {
-        case .call(let callee, _):
-            switch callee {
-            case .method(let recv, let m):
-                switch recv {
-                case .name(let n):
-                    return n == "super" && m == "init"
-                default:
-                    return false
-                }
-            default:
-                return false
-            }
-        default:
-            return false
-        }
+    case .expr(.call(.method(.name(let n), let m), _)), .expr(.tryExpr(_, .call(.method(.name(let n), let m), _))):
+        return n == "super" && m == "init"
     default:
         return false
     }
@@ -1297,7 +1501,7 @@ struct Checker {
     // A C function pointer's type: C scalars and raw pointers, optional or
     // not.
     func isCCallback(_ t: Ty) -> Bool {
-        guard case .function(let ps, let r) = t else {
+        guard case .function(let ps, let r, "") = t else {
             return false
         }
         for p in ps where !isCallbackValue(p) {
@@ -1571,6 +1775,7 @@ struct Checker {
                     "OpaquePointer", "Duration", "ContinuousClock", "ContinuousClock.Instant", "Date", "Data",
                     "FileManager", "JSONEncoder", "JSONDecoder", "VolatileMappedRegister", "CommandLine", "Never",
                     "Task", "Unicode", "Range", "ClosedRange", "StrideTo", "Set", "Result", "Span",
+                    "TaskGroup", "ThrowingTaskGroup",
                 ]
                 if library.contains(n) || n.hasPrefix("Unsafe") || n.hasPrefix("C") && n.count <= 7 {
                     throw Unsupported(what: "type \(n)")
@@ -1609,14 +1814,12 @@ struct Checker {
                 return try genericType("Task", [types[0]])
             }
             return try genericType(n, types)
-        case .function(let ps, let r):
+        case .function(let ps, let r, let effects):
             var pts: [Ty] = []
             for p in ps {
                 pts.append(try resolveValue(p))
             }
-            return .function(pts, try resolve(r))
-        case .throwingFunction:
-            throw Unsupported(what: "throwing closures")
+            return .function(pts, try resolve(r), effects)
         case .opaque:
             throw CheckError(message: "'some' types are only supported for function parameters and results")
         }
@@ -1831,6 +2034,24 @@ struct Checker {
         if convertible(have, want) {
             return
         }
+        // A function that does not throw can be used where one may.
+        if case .function(let hp, let hr, let he) = have, case .function(let wp, let wr, let we) = want,
+            sameTypes(hp, wp), same(hr, wr)
+        {
+            if he.hasSuffix("throws") && !we.hasSuffix("throws") {
+                throw CheckError(
+                    message:
+                    "invalid conversion from throwing function of type '\(display(have))' to non-throwing function type '\(display(want))'"
+                )
+            }
+            if he.hasPrefix("async") && !we.hasPrefix("async") {
+                throw CheckError(
+                    message:
+                    "invalid conversion from 'async' function of type '\(display(have))' to synchronous function type '\(display(want))'"
+                )
+            }
+            return
+        }
         switch have {
         case .null:
             throw CheckError(
@@ -1939,8 +2160,8 @@ struct Checker {
         if ["Encodable", "Decodable", "Codable"].contains(n) {
             throw Unsupported(what: "Codable")
         }
-        if n == "CaseIterable" {
-            throw Unsupported(what: "CaseIterable")
+        if ["CaseIterable", "AsyncSequence", "AsyncIteratorProtocol"].contains(n) {
+            throw Unsupported(what: n)
         }
         if isProtocolName(n) {
             return
@@ -2647,11 +2868,12 @@ struct Checker {
         var throwsType: Ty? = nil
         if f.throwing {
             throwsType = anyError
-            if let tr = f.throwsType, case .name("rethrows") = tr {
-                throw Unsupported(what: "rethrows")
-            }
             if let tr = f.throwsType {
-                if case .name("Never") = tr {
+                if case .name("rethrows") = tr {
+                    if !takesThrowingFunction(f) {
+                        throw CheckError(message: "'rethrows' function must take a throwing function argument")
+                    }
+                } else if case .name("Never") = tr {
                     throwsType = nil
                 } else {
                     let et = try resolve(tr)
@@ -2663,9 +2885,6 @@ struct Checker {
             }
         }
         if throwsType != nil {
-            if f.kind == "init", let o = owner, structs[o]!.isClass {
-                throw Unsupported(what: "throwing class initializers")
-            }
             if f.kind != "normal" && f.kind != "static" && f.kind != "init" {
                 throw CheckError(message: "only functions, methods and initializers can throw yet")
             }
@@ -2695,6 +2914,12 @@ struct Checker {
         sig.isAsync = f.isAsync
         sig.externC = f.externC != nil
         sig.throwsType = throwsType
+        if throwsType != nil, let tr = f.throwsType, case .name("rethrows") = tr {
+            sig.isRethrows = true
+        }
+        for p in f.params where p.variadic {
+            sig.variadic = paramVariadic(f)
+        }
         if inouts.contains(true) {
             sig.inouts = inouts
         }
@@ -2712,14 +2937,8 @@ struct Checker {
         if !source.exposes.isEmpty {
             throw Unsupported(what: "Wasm exports")
         }
-        if source.asyncCode {
-            throw Unsupported(what: "async closures")
-        }
         if source.sendable {
             throw Unsupported(what: "Sendable")
-        }
-        if source.variadic {
-            throw Unsupported(what: "variadic parameters")
         }
         if source.isolation {
             throw Unsupported(what: "actor isolation")
@@ -4201,6 +4420,30 @@ struct Checker {
             }
             structs[name] = info
         }
+        // A failing class initializer frees its object without running
+        // `deinit`, which Swift runs once all stored properties are set.
+        var deinits: [String] = []
+        var failing: [String] = []
+        for item in file.items {
+            if case .typeDecl(let d) = item {
+                for m in d.body.methods {
+                    if m.kind == "deinit" {
+                        deinits.append(d.name)
+                    } else if m.kind == "init" && m.throwing {
+                        failing.append(d.name)
+                    }
+                }
+            }
+        }
+        for name in classOrder where deinits.contains(name) {
+            var c: String? = name
+            while let n = c {
+                if failing.contains(n) {
+                    throw CheckError(message: "initializers of classes with a 'deinit' cannot throw yet")
+                }
+                c = structs[n]!.superclass
+            }
+        }
     }
 
     func visit(_ s: String, _ state: inout [String: Int]) throws {
@@ -5655,7 +5898,7 @@ struct Checker {
             var pick: Sig? = nil
             if cands.count == 1 {
                 pick = cands[0]
-            } else if let t = plain, case .function(let ps, let r) = t {
+            } else if let t = plain, case .function(let ps, let r, _) = t {
                 for c in cands where pick == nil && sameTypes(c.params, ps) && same(c.ret, r) {
                     pick = c
                 }
@@ -5664,13 +5907,7 @@ struct Checker {
                 if !sig.inouts.isEmpty {
                     throw CheckError(message: "functions with 'inout' parameters cannot be used as values yet ('\(n)')")
                 }
-                if sig.throwsType != nil {
-                    throw CheckError(message: "throwing functions cannot be used as values yet")
-                }
-                return .function(sig.params, sig.ret)
-            }
-            for g in genericFuncs where g.name == n {
-                throw Unsupported(what: "functions as values")
+                return .function(sig.params, sig.ret, sig.throwsType == nil ? "" : "throws")
             }
             for h in hidden {
                 for sc in h where sc[n] != nil {
@@ -5735,6 +5972,7 @@ struct Checker {
             throw CheckError(
                 message: "result values in '? :' expression have mismatching types '\(display(at))' and '\(display(bt))'")
         case .coalesce(let l, let r):
+            try operatorTry(r)
             let lt = try expr(l, nil)
             guard let inner = optionalInner(lt) else {
                 throw CheckError(
@@ -6243,6 +6481,9 @@ struct Checker {
         {
             throw Unsupported(what: "operator \(op)")
         }
+        if op == "&&" || op == "||" {
+            try operatorTry(r)
+        }
         let comparison = ["==", "!=", "<", "<=", ">", ">=", "===", "!=="].contains(op)
         var hint: Ty? = nil
         if op == "&&" || op == "||" {
@@ -6362,19 +6603,41 @@ struct Checker {
     }
 
     mutating func checkArgs(_ args: [Arg], _ sig: Sig) throws {
-        try checkArgsOnly(args, sig)
+        let throwingArg = try checkArgsOnly(args, sig)
         if sig.isAsync {
             try asyncOp("call")
+        }
+        try callThrows(sig, throwingArg)
+    }
+
+    // The errors of a call: a `rethrows` function throws only if a
+    // function argument does.
+    func callThrows(_ sig: Sig, _ throwingArg: Bool) throws {
+        if let tt = sig.throwsType, !sig.isRethrows || throwingArg {
+            try tryMarked(tt)
+        }
+    }
+
+    // A call that throws `t`: it must be marked with `try`, and its errors
+    // handled.
+    func tryMarked(_ t: Ty) throws {
+        if tryDepth == 0 {
+            throw CheckError(message: "call can throw but is not marked with 'try'")
+        }
+        try thrownOK(t, true)
+    }
+
+    // `a && (try f())`: the right side of `&&`, `||` and `??` is evaluated
+    // only sometimes, so Swift wants `try` before the whole expression.
+    func operatorTry(_ r: Expr) throws {
+        if tryDepth == 0 && exprThrows(r) {
+            throw CheckError(message: "operator can throw but expression is not marked with 'try'")
         }
     }
 
     // Something that must be awaited (an async call, an actor-isolated
     // access, a task's value).
     func asyncOp(_ what: String) throws {
-        if !(asyncCtx.last ?? true) && !closureBases.isEmpty {
-            // A closure that awaits is an async closure.
-            throw Unsupported(what: "async closures")
-        }
         if !(asyncCtx.last ?? true) {
             throw CheckError(message: "'async' \(what) in a function that does not support concurrency")
         }
@@ -6391,7 +6654,10 @@ struct Checker {
         return false
     }
 
-    mutating func checkArgsOnly(_ args: [Arg], _ sig: Sig) throws {
+    // Checks the arguments of a call; the result is whether one of them is
+    // a throwing function.
+    mutating func checkArgsOnly(_ args: [Arg], _ sig: Sig) throws -> Bool {
+        var throwingArg = false
         // Two `inout` arguments may not overlap (Swift's exclusivity rule):
         // distinct stored properties are fine, array elements are not.
         var paths: [[String]] = []
@@ -6436,6 +6702,9 @@ struct Checker {
                 throw error
             }
             try convert(t, want)
+            if case .function(_, _, let effects) = optionalInner(t) ?? t, effects.hasSuffix("throws") {
+                throwingArg = true
+            }
             if sig.externC, case .function = want, case .closure = args[k].value {
                 if lastClosureCaptured {
                     throw CheckError(message: "a C function pointer cannot be formed from a closure that captures context")
@@ -6452,14 +6721,7 @@ struct Checker {
                 }
             }
         }
-        // A call of a throwing function must be marked with `try` and its
-        // errors handled.
-        if let tt = sig.throwsType {
-            if tryDepth == 0 {
-                throw CheckError(message: "call can throw but is not marked with 'try'")
-            }
-            try thrownOK(tt, true)
-        }
+        return throwingArg
     }
 
     // Whether values of `t` can be thrown.
@@ -6490,8 +6752,6 @@ struct Checker {
                 // The catch clauses rethrow what they do not handle.
                 t = anyError
                 viaCatch = true
-            case "closure":
-                throw Unsupported(what: "throwing closures")
             default:
                 guard let ft = c.ty else {
                     if viaCatch {
@@ -6514,18 +6774,7 @@ struct Checker {
 
     // `do { ... } catch ... { ... }`.
     mutating func doCatch(_ body: [Stmt], _ catches: [CatchClause]) throws {
-        var exhaustive = false
-        if let last = catches.last, last.type == nil, last.guardExpr == nil {
-            exhaustive = true
-            if let p = last.pattern {
-                switch p {
-                case .bind, .wildcard:
-                    break
-                default:
-                    exhaustive = false
-                }
-            }
-        }
+        let exhaustive = catchesAll(catches)
         throwCtx.append(ThrowCtx(kind: exhaustive ? "doAll" : "do"))
         do {
             try block(body)
@@ -6684,7 +6933,7 @@ struct Checker {
     mutating func arrayClosureMethod(
         _ recv: Expr, _ name: String, _ args: [Arg], _ labels: [String], _ at: Ty, _ elem: Ty
     ) throws -> Ty? {
-        let pred = Ty.function([elem], .bool)
+        let pred = Ty.function([elem], .bool, "")
         var isClosure = false
         if let last = args.last, case .closure = last.value {
             isClosure = true
@@ -6694,13 +6943,13 @@ struct Checker {
         switch (name, labels.joined(separator: ",")) {
         case ("map", ""), ("compactMap", ""):
             op = name
-            // `.null` stands for a result type the closure decides.
-            want = .function([elem], .null)
+            // The closure decides the result type.
+            want = .function([elem], .unknown, "")
         case ("filter", ""), ("allSatisfy", ""):
             op = name
         case ("forEach", ""):
             op = name
-            want = .function([elem], .void)
+            want = .function([elem], .void, "")
         case ("contains", "where"):
             op = "containsWhere"
         case ("contains", ""):
@@ -6716,10 +6965,10 @@ struct Checker {
             op = "removeAllWhere"
         case ("sorted", "by"), ("sorted", ""):
             op = "sortedBy"
-            want = .function([elem, elem], .bool)
+            want = .function([elem, elem], .bool, "")
         case ("sort", "by"), ("sort", ""):
             op = "sortBy"
-            want = .function([elem, elem], .bool)
+            want = .function([elem, elem], .bool, "")
         case ("reduce", ","):
             // `[1.5, 2].reduce(0, +)`: an integer literal takes a
             // floating-point element type.
@@ -6749,7 +6998,7 @@ struct Checker {
                 break
             }
             op = "reduce"
-            want = .function([rt, elem], rt)
+            want = .function([rt, elem], rt, "")
         default:
             return nil
         }
@@ -6768,6 +7017,11 @@ struct Checker {
         if case .closure = f {
             nonescapingArg = true
         }
+        if case .closure(let c) = f, c.throws || blockThrows(c.body) {
+            optionalResult = false
+            nonescapingArg = false
+            throw Unsupported(what: "throwing closures of array methods")
+        }
         let ft: Ty
         do {
             ft = try expr(f, want)
@@ -6778,15 +7032,12 @@ struct Checker {
             nonescapingArg = false
             throw error
         }
-        guard case .function(_, let fr) = ft else {
+        guard case .function(_, let fr, _) = ft else {
             throw CheckError(
                 message: "cannot convert value of type '\(display(ft))' to expected argument type '\(display(want))'")
         }
-        if case .function(_, let wr) = want {
-            if case .null = wr {
-            } else {
-                try convert(ft, want)
-            }
+        if case .function(_, let wr, _) = want, !hasUnknown(wr) {
+            try convert(ft, want)
         }
         switch op {
         case "map":
@@ -6925,12 +7176,11 @@ struct Checker {
         if let t = expected, let inner = optionalInner(t) {
             plainWant = inner
         }
-        if let w = plainWant, case .function(let ps, let r) = w {
+        var wantAsync = false
+        if let w = plainWant, case .function(let ps, let r, let effects) = w {
             wantParams = ps
             wantRet = r
-            if case .null = r {
-                wantRet = nil
-            }
+            wantAsync = effects.hasPrefix("async")
         }
         var count = c.params.count
         if c.implicitParams {
@@ -6939,16 +7189,8 @@ struct Checker {
         if let wp = wantParams, wp.count != count {
             let s = wp.count == 1 ? "" : "s"
             let verb = count == 1 ? "was" : "were"
-            var shown = display(expected!)
-            if wantRet == nil {
-                var ps: [String] = []
-                for t in wp {
-                    ps.append(display(t))
-                }
-                shown = "(\(ps.joined(separator: ", "))) -> <unknown>"
-            }
             throw CheckError(
-                message: "contextual closure type '\(shown)' expects \(wp.count) argument\(s), but \(count) \(verb) used in closure body"
+                message: "contextual closure type '\(display(expected!))' expects \(wp.count) argument\(s), but \(count) \(verb) used in closure body"
             )
         }
         var ptys: [Ty] = []
@@ -6962,24 +7204,40 @@ struct Checker {
                 throw CheckError(message: "unable to infer type of a closure parameter '\(n)' in the current context")
             }
         }
+        // `T?` while inferring `T` (`compactMapValues`): an optional of what
+        // the body gives. `[U]` while inferring `U` (`flatMap`): the body's
+        // type.
         var retTy: Ty? = wantRet
+        var inferOptional = false
+        if let t = wantRet, hasUnknown(t) {
+            retTy = nil
+            if let inner = optionalInner(t), case .unknown = inner {
+                inferOptional = true
+            }
+        }
         if let tr = c.ret {
             retTy = try resolve(tr)
+            inferOptional = false
         }
         closureBases.append(scopes.count)
         closureNonescaping.append(takenNonescaping)
         closureCaptures.append(false)
         scopes.append([:])
-        // A task's body supports concurrency; other closures do not.
+        // A closure is async if it says so, its contextual type is, or its
+        // body awaits (outside nested closures). A task's body is an async
+        // context, though the closure is a plain one.
+        let isAsync = !c.isTask && (c.isAsync || wantAsync || blockAwaits(c.body))
         let savedAsync = (asyncCtx, awaitDepth)
-        asyncCtx.append(c.isTask)
+        asyncCtx.append(c.isTask || isAsync)
         awaitDepth = 0
         defer { (asyncCtx, awaitDepth) = savedAsync }
         let saved = (ret, inInit, throwCtx, tryDepth, optDepth)
         let savedNil = nilReturns
         nilReturns = false
-        // A closure body that throws is not ported yet.
-        throwCtx = [ThrowCtx(kind: "closure")]
+        // A closure throws if it says so or its body has a `try` or `throw`
+        // that no `do`/`catch` handles.
+        let throwing = c.throws || blockThrows(c.body)
+        throwCtx = [ThrowCtx(kind: "func", ty: throwing ? anyError : nil)]
         tryDepth = 0
         optDepth = 0
         inInit = false
@@ -7002,11 +7260,11 @@ struct Checker {
                     if case .null = t {
                         throw CheckError(message: "'nil' requires a contextual type")
                     }
-                    retTy = t
+                    retTy = inferOptional && optionalInner(t) == nil ? .optional(t) : t
                 } else if hasValueReturn(body) {
                     retTy = closureInferred
                     // In `compactMap`, the first return's type made optional.
-                    nilReturns = takenOptional
+                    nilReturns = takenOptional || inferOptional
                 }
             }
             var rt = retTy!
@@ -7046,12 +7304,16 @@ struct Checker {
         closureBases.removeLast()
         closureNonescaping.removeLast()
         lastClosureCaptured = closureCaptures.removeLast()
-        return .function(ptys, retTy!)
+        var effects = isAsync ? "async" : ""
+        if throwing {
+            effects += isAsync ? " throws" : "throws"
+        }
+        return .function(ptys, retTy!, effects)
     }
 
     // The arguments of a call to a closure of type `ft`.
     mutating func closureArgs(_ args: [Arg], _ ft: Ty) throws -> Ty {
-        guard case .function(let ps, let r) = ft else {
+        guard case .function(let ps, let r, let effects) = ft else {
             throw Unsupported(what: "this call")
         }
         for a in args where !a.label.isEmpty {
@@ -7065,6 +7327,12 @@ struct Checker {
         }
         for k in 0..<args.count {
             try convert(try expr(args[k].value, ps[k]), ps[k])
+        }
+        if effects.hasPrefix("async") {
+            try asyncOp("call")
+        }
+        if effects.hasSuffix("throws") {
+            try tryMarked(anyError)
         }
         return r
     }
@@ -7119,6 +7387,9 @@ struct Checker {
                     kept[0].label.isEmpty || kept[0].label == "operation"
                 {
                     var task = c
+                    if c.throws || blockThrows(c.body) {
+                        throw Unsupported(what: "throwing tasks")
+                    }
                     task.isTask = true
                     return try call(.name("__tsTask"), [Arg(label: "", value: .closure(task))], expected)
                 }
@@ -7519,6 +7790,7 @@ struct Checker {
         for g in genericFuncs where g.name == name {
             var sig = Sig(name: name, labels: paramLabels(g), params: [], ret: .void)
             sig.defaults = paramDefaults(g)
+            sig.variadic = paramVariadic(g)
             cands.append(sig)
         }
         (args, labels) = withDefaults(cands, args, labels)
@@ -7598,17 +7870,12 @@ struct Checker {
     // its parameter types must be known; an unknown result (`.null`) is
     // inferred from the closure's body.
     func closureHint(_ t: TypeRef, _ bound: [String: Ty], _ names: [String]) -> Ty? {
-        guard case .function(let ps, let r) = t else {
-            return partialType(t, bound, names)
+        var c = self
+        c.typeParams = bound
+        for n in names where bound[n] == nil {
+            c.typeParams[n] = .unknown
         }
-        var pts: [Ty] = []
-        for p in ps {
-            guard let pt = partialType(p, bound, names) else {
-                return nil
-            }
-            pts.append(pt)
-        }
-        return .function(pts, partialType(r, bound, names) ?? .null)
+        return try? c.resolve(t)
     }
 
     // Moves the generic methods of type `name` out of `methods` into
@@ -7765,7 +8032,9 @@ struct Checker {
             case .null, .void:
                 return
             default:
-                break
+                if hasUnknown(t) {
+                    return
+                }
             }
             if let old = bound[n] {
                 if !same(old, t) {
@@ -7793,10 +8062,17 @@ struct Checker {
                     try unify(es[k], ts[k], names, &bound)
                 }
             }
-        case .function(let ps, let r):
-            if case .function(let tps, let tr2) = t, tps.count == ps.count {
+        case .function(let ps, let r, _):
+            if case .function(let tps, let tr2, _) = t, tps.count == ps.count {
                 for k in 0..<ps.count {
                     try unify(ps[k], tps[k], names, &bound)
+                }
+                // A closure that returns nothing: `R` is `Void`.
+                if case .name(let n) = r, names.contains(n), case .void = tr2 {
+                    if bound[n] == nil {
+                        bound[n] = .void
+                    }
+                    return
                 }
                 try unify(r, tr2, names, &bound)
             }
@@ -8217,8 +8493,9 @@ func overlaps(_ p: [String], _ q: [String]) -> Bool {
 }
 
 // `src/sema/throwing.rs` moves throwing calls to the root of statements
-// and rejects a `try` it cannot move. The port only accepts a `try` at the
-// root of a statement's value, and skips files with any other.
+// and rejects a `try` it cannot move: in the rest of an optional chain, an
+// `inout` argument, the target of an assignment, a loop's condition or the
+// guard of a case.
 func containsTry(_ e: Expr) -> Bool {
     switch e {
     case .tryExpr:
@@ -8271,9 +8548,7 @@ func containsTry(_ e: Expr) -> Bool {
     }
 }
 
-// A statement's value: a `try` may appear where the value is always
-// evaluated, but not in a branch that runs only sometimes (`&&`, `??`, a
-// ternary branch), an optional chain or an `inout` argument.
+// Whether every `try` in a statement's value can be moved out of it.
 func rootValueOK(_ e: Expr) -> Bool {
     switch e {
     case .closure(let c):
@@ -8281,18 +8556,17 @@ func rootValueOK(_ e: Expr) -> Bool {
     case .tryExpr(_, let x), .paren(let x), .member(let x, _), .field(let x, _), .unary(_, let x),
             .awaitExpr(let x), .force(let x), .bind(let x), .cast(let x, _, _), .consume(let x):
         return rootValueOK(x)
-    case .inOut(let x), .optional(let x):
+    case .inOut(let x):
         return !containsTry(x)
-    case .binary(let op, let a, let b):
-        return rootValueOK(a) && (op == "&&" || op == "||" ? !containsTry(b) : rootValueOK(b))
-    case .coalesce(let a, let b):
-        return rootValueOK(a) && !containsTry(b)
-    case .ternary(let c, let a, let b):
-        return rootValueOK(c) && !containsTry(a) && !containsTry(b)
-    case .subscriptExpr(let a, let b):
+    case .optional(let x):
+        // The value the chain starts from is always evaluated.
+        return chainTryOK(x)
+    case .binary(_, let a, let b), .coalesce(let a, let b), .subscriptExpr(let a, let b):
         return rootValueOK(a) && rootValueOK(b)
+    case .ternary(let c, let a, let b):
+        return rootValueOK(c) && rootValueOK(a) && rootValueOK(b)
     case .subscriptDefault(let a, let b, let c):
-        return rootValueOK(a) && rootValueOK(b) && rootValueOK(c)
+        return rootValueOK(a) && rootValueOK(b) && !containsTry(c)
     case .str(let pieces):
         for p in pieces {
             if case .interp(let x) = p, !rootValueOK(x) {
@@ -8329,6 +8603,35 @@ func rootValueOK(_ e: Expr) -> Bool {
         return true
     default:
         return true
+    }
+}
+
+// An optional chain: only its innermost `x?` may contain a `try`.
+func chainTryOK(_ e: Expr) -> Bool {
+    let parts = children(e)
+    guard let first = parts.first else {
+        return true
+    }
+    for k in 1..<parts.count where containsTry(parts[k]) {
+        return false
+    }
+    if case .bind(let x) = e, !hasBind(x) {
+        return rootValueOK(x)
+    }
+    return chainTryOK(first)
+}
+
+func hasBind(_ e: Expr) -> Bool {
+    switch e {
+    case .bind:
+        return true
+    case .optional, .closure:
+        return false
+    default:
+        guard let first = children(e).first else {
+            return false
+        }
+        return hasBind(first)
     }
 }
 
@@ -8401,7 +8704,7 @@ func tryPositionOK(_ s: Stmt) -> Bool {
     case .repeatWhile(let body, let c):
         return !containsTry(c) && tryPositionsOK(body)
     case .forRange(_, let lo, let hi, _, let body):
-        return rootValueOK(lo) && !containsTry(hi) && tryPositionsOK(body)
+        return rootValueOK(lo) && rootValueOK(hi) && tryPositionsOK(body)
     case .forEach(_, _, let seq, let body):
         return rootValueOK(seq) && tryPositionsOK(body)
     case .block(let b), .deferStmt(let b):
@@ -8448,7 +8751,7 @@ func checkTryPositions(_ items: [Item]) throws {
             break
         }
         for b in bodies where !tryPositionsOK(b) {
-            throw Unsupported(what: "'try' in this position")
+            throw CheckError(message: "'try' is not supported in this position yet")
         }
     }
 }
@@ -9107,7 +9410,7 @@ struct Mover {
             parts = [k, v]
         case .tuple(_, let ts):
             parts = ts
-        case .function(let ps, let r):
+        case .function(let ps, let r, _):
             parts = ps + [r]
         default:
             break
@@ -9754,7 +10057,7 @@ struct Mover {
             var found: Ty? = nil
             var count = 0
             for sig in c.funcs where sig.name == n {
-                found = .function(sig.params, sig.ret)
+                found = .function(sig.params, sig.ret, "")
                 count += 1
             }
             return count == 1 ? found : nil
@@ -9786,7 +10089,7 @@ struct Mover {
             switch callee {
             case .name(let n):
                 if let v = lookupVar(n) {
-                    if let ft = v.ty, case .function(_, let r) = ft {
+                    if let ft = v.ty, case .function(_, let r, _) = ft {
                         return r
                     }
                     return nil

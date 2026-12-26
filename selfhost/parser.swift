@@ -50,6 +50,8 @@ struct Closure {
     var isTask = false
     // Written `throws`.
     var throws = false
+    // Written `async`.
+    var isAsync = false
     // Written after the call's parentheses: `f(x) { ... }`.
     var trailing = false
     // `[x, y = e]`: values copied when the closure is made.
@@ -127,6 +129,8 @@ struct FuncParam {
     let convention: String
     // `@escaping`: a closure argument may outlive the call.
     var escaping = false
+    // `xs: T...`, of type `[T]`.
+    var variadic = false
 }
 
 // A top-level declaration or statement.
@@ -225,12 +229,8 @@ struct File {
     let tests: [TestDecl]
     // The export names of `@_expose(wasm)` functions.
     var exposes: [String] = []
-    // Whether it has async function types, closures or loops.
-    var asyncCode = false
     // Whether it names `Sendable`.
     var sendable = false
-    // Whether it has variadic parameters.
-    var variadic = false
     // Whether it uses global actors, `nonisolated`, `sending` or `async let`.
     var isolation = false
 }
@@ -435,9 +435,9 @@ indirect enum TypeRef {
     case tuple([String], [TypeRef])
     case array(TypeRef)
     case dict(TypeRef, TypeRef)
-    case function([TypeRef], TypeRef)
+    // Parameters, result and effects ("", "async", "throws" or both).
+    case function([TypeRef], TypeRef, String)
     // `(A) throws -> R`.
-    case throwingFunction([TypeRef], TypeRef)
     case generic(String, [TypeRef])
     case opaque([String])
     case existential([String])
@@ -582,6 +582,7 @@ struct Parser {
     var noTrailing = false
     // Whether the last closure header said `throws`.
     var closureThrows = false
+    var closureAsync = false
     var pendingExtern = false
     var sawDiscard = false
     // The type whose body is being parsed, and whether it is generic.
@@ -593,9 +594,7 @@ struct Parser {
     var imports: [String] = []
     var tests: [TestDecl] = []
     var exposes: [String] = []
-    var asyncCode = false
     var sendable = false
-    var variadic = false
 
     func peek(_ n: Int) -> Tok {
         let i = pos + n
@@ -1280,18 +1279,17 @@ struct Parser {
                 }
             }
             try expect(")")
-            // `async` is not part of the port's types.
+            var effects = ""
             if isIdent("async") && (isPunctAt(1, "->") || identAt(1) == "throws") {
                 _ = bump()
-                asyncCode = true
+                effects = "async"
             }
             if isIdent("throws") && isPunctAt(1, "->") {
                 _ = bump()
-                _ = bump()
-                return .throwingFunction(elems, try typeRef())
+                effects += effects.isEmpty ? "throws" : " throws"
             }
             if eat("->") {
-                return .function(elems, try typeRef())
+                return .function(elems, try typeRef(), effects)
             }
             if elems.isEmpty {
                 t = .name("Void")
@@ -1569,7 +1567,7 @@ struct Parser {
         }
         out += nested
         nested = []
-        return File(items: out, imports: imports, tests: tests, exposes: exposes, asyncCode: asyncCode, sendable: sendable, variadic: variadic)
+        return File(items: out, imports: imports, tests: tests, exposes: exposes, sendable: sendable)
     }
 
     // `import M`; only the modules tinyswift provides parse.
@@ -2381,9 +2379,9 @@ struct Parser {
             let escaping = identAt(0) == "@escaping"
             var ty = try typeRef()
             // `xs: Int...`: an array of the arguments.
-            if eat("...") {
+            let variadic = eat("...")
+            if variadic {
                 ty = .array(ty)
-                variadic = true
             }
             var value: Expr? = nil
             if eat("=") {
@@ -2392,7 +2390,7 @@ struct Parser {
             params.append(
                 FuncParam(
                     label: label, name: name, type: ty, defaultValue: value, isInout: isInout,
-                    convention: convention, escaping: escaping))
+                    convention: convention, escaping: escaping, variadic: variadic))
             if !eat(",") {
                 break
             }
@@ -2457,11 +2455,13 @@ struct Parser {
         var ret: TypeRef? = nil
         var implicitParams = false
         var throwing = false
+        var isAsync = false
         if listed && eat("in") {
         } else if let header = closureHeader() {
             params = header.0
             ret = header.1
             throwing = closureThrows
+            isAsync = closureAsync
         } else {
             pos = save
             implicitParams = true
@@ -2472,6 +2472,7 @@ struct Parser {
         let body = try blockRest()
         var c = Closure(params: params, implicitParams: implicitParams, ret: ret, body: body)
         c.throws = throwing
+        c.isAsync = isAsync
         c.captureNames = names
         c.captureValues = values
         return .closure(c)
@@ -2551,9 +2552,9 @@ struct Parser {
                 }
             }
         }
-        if isIdent("async") && (isPunctAt(1, "->") || isPunctAt(1, "in") || identAt(1) == "throws") {
+        closureAsync = isIdent("async") && (isPunctAt(1, "->") || isPunctAt(1, "in") || identAt(1) == "throws")
+        if closureAsync {
             _ = bump()
-            asyncCode = true
         }
         closureThrows = isIdent("throws") && (isPunctAt(1, "->") || isPunctAt(1, "in"))
         if closureThrows {
@@ -2875,7 +2876,6 @@ struct Parser {
         let awaited = isIdent("await") && (!identAt(1).isEmpty || isPunctAt(1, "_") || isPunctAt(1, "("))
         if awaited {
             _ = bump()
-            asyncCode = true
         }
         // `for unsafe x in seq`.
         if isIdent("unsafe") && (!identAt(1).isEmpty || isPunctAt(1, "_") || isPunctAt(1, "(")) {
@@ -3601,14 +3601,8 @@ func typeSexpr(_ t: TypeRef) -> String {
         return "(array \(typeSexpr(x)))"
     case .dict(let k, let v):
         return "(dict \(typeSexpr(k)) \(typeSexpr(v)))"
-    case .function(let params, let ret):
-        var out = "(func"
-        for p in params {
-            out += " " + typeSexpr(p)
-        }
-        return out + " -> \(typeSexpr(ret)))"
-    case .throwingFunction(let params, let ret):
-        var out = "(func throws"
+    case .function(let params, let ret, let effects):
+        var out = "(func" + (effects.isEmpty ? "" : " " + effects)
         for p in params {
             out += " " + typeSexpr(p)
         }
