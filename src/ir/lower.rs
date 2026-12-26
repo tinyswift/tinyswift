@@ -4158,6 +4158,13 @@ impl<'a> FnBuilder<'a> {
                 self.release(&[p]);
                 return Ok(Some(s));
             }
+            "__tsSetShared" => {
+                let p = self.one(&args[0].value)?;
+                let i = self.one(&args[1].value)?;
+                let v = self.expr(&args[2].value)?;
+                self.set_shared(p, i, args[0].value.ty.array_elem().unwrap(), &v);
+                return Ok(None);
+            }
             "__tsVolatileLoad" | "__tsVolatileStore" => {
                 return Err(unsupported(e.span, "memory-mapped registers (they need the C backend)"));
             }

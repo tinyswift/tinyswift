@@ -74,10 +74,10 @@ impl Checker {
 
 /// A local variable and the stored properties that lead to what is used of
 /// it (nothing after a subscript: any two elements may overlap).
-type Path = Vec<String>;
+pub(super) type Path = Vec<String>;
 
 /// The path of `e`, if it is part of a local variable.
-fn path(cx: &Checker, e: &Expr) -> Option<(Path, bool)> {
+pub(super) fn path(cx: &Checker, e: &Expr) -> Option<(Path, bool)> {
     let end = |p: Option<(Path, bool)>| p.map(|(p, _)| (p, true));
     match &e.kind {
         ExprKind::Name(n) => Some((vec![n.clone()], false)),
@@ -104,16 +104,30 @@ fn step((mut p, ended): (Path, bool), name: String) -> Option<(Path, bool)> {
     Some((p, ended))
 }
 
-struct Scan<'a> {
-    cx: &'a Checker,
-    /// What local functions use of the functions around them.
-    functions: HashMap<String, Vec<(Path, bool)>>,
+/// A use of (a part of) a local variable.
+#[derive(Clone)]
+pub(super) struct Use {
+    pub path: Path,
+    /// Whether it changes the variable.
+    pub write: bool,
+    pub span: Span,
 }
 
-/// Adds the paths `e` uses to `out`, with whether it changes them.
-fn uses(scan: &Scan, e: &mut Expr, write: bool, out: &mut Vec<(Path, bool)>) {
+pub(super) fn overlap(p: &Path, q: &Path) -> bool {
+    let n = p.len().min(q.len());
+    p[..n] == q[..n]
+}
+
+pub(super) struct Scan<'a> {
+    pub cx: &'a Checker,
+    /// What local functions use of the functions around them.
+    functions: HashMap<String, Vec<Use>>,
+}
+
+/// Adds what `e` uses to `out`, in the order it runs.
+pub(super) fn uses(scan: &Scan, e: &mut Expr, write: bool, out: &mut Vec<Use>) {
     if let Some((p, _)) = path(scan.cx, e) {
-        out.push((p, write));
+        out.push(Use { path: p, write, span: e.span });
         return indexes(scan, e, out);
     }
     match &mut e.kind {
@@ -121,11 +135,12 @@ fn uses(scan: &Scan, e: &mut Expr, write: bool, out: &mut Vec<(Path, bool)>) {
         ExprKind::Closure(c) => return block_uses(scan, &mut c.body, out),
         ExprKind::Call { callee: Callee::Method(recv, ..), args, target } => {
             let write = receiver_use(scan.cx, recv, target) == Some(true);
-            uses(scan, recv, write, out);
-            return args.iter_mut().for_each(|a| uses(scan, &mut a.value, false, out));
+            args.iter_mut().for_each(|a| uses(scan, &mut a.value, false, out));
+            return uses(scan, recv, write, out);
         }
         ExprKind::Call { target: CallTarget::Func(f), .. } => {
-            out.extend(scan.functions.get(f).into_iter().flatten().cloned());
+            let span = e.span;
+            out.extend(scan.functions.get(f).into_iter().flatten().map(|u| Use { span, ..u.clone() }));
         }
         _ => {}
     }
@@ -133,7 +148,7 @@ fn uses(scan: &Scan, e: &mut Expr, write: bool, out: &mut Vec<(Path, bool)>) {
 }
 
 /// The uses in the subscripts of the path `e`.
-fn indexes(scan: &Scan, e: &mut Expr, out: &mut Vec<(Path, bool)>) {
+fn indexes(scan: &Scan, e: &mut Expr, out: &mut Vec<Use>) {
     match &mut e.kind {
         ExprKind::Subscript(b, i) => {
             indexes(scan, b, out);
@@ -148,7 +163,7 @@ fn indexes(scan: &Scan, e: &mut Expr, out: &mut Vec<(Path, bool)>) {
     }
 }
 
-fn block_uses(scan: &Scan, b: &mut Block, out: &mut Vec<(Path, bool)>) {
+fn block_uses(scan: &Scan, b: &mut Block, out: &mut Vec<Use>) {
     for s in &mut b.stmts {
         stmt_parts(s, &mut |part| match part {
             Part::Value(e) => uses(scan, e, false, out),
@@ -158,9 +173,15 @@ fn block_uses(scan: &Scan, b: &mut Block, out: &mut Vec<(Path, bool)>) {
     }
 }
 
+impl<'a> Scan<'a> {
+    pub(super) fn new(program: &mut Program, cx: &'a Checker) -> Self {
+        Scan { cx, functions: local_functions(program, cx) }
+    }
+}
+
 /// The variables that the local functions of `program` use of the functions
 /// around them, by symbol.
-fn local_functions(program: &mut Program, cx: &Checker) -> HashMap<String, Vec<(Path, bool)>> {
+fn local_functions(program: &mut Program, cx: &Checker) -> HashMap<String, Vec<Use>> {
     fn visit(b: &mut Block, f: &mut dyn FnMut(&mut FuncDecl)) {
         for s in &mut b.stmts {
             stmt_parts(s, &mut |part| {
@@ -184,7 +205,8 @@ fn local_functions(program: &mut Program, cx: &Checker) -> HashMap<String, Vec<(
             block_uses(&scan, &mut f.body, &mut used);
             let known = scan.functions.entry(f.symbol.clone()).or_default();
             for u in used {
-                if sig.captures.iter().any(|c| c.name == u.0[0]) && !known.contains(&u) {
+                let new = known.iter().all(|k| k.path != u.path || k.write != u.write);
+                if new && sig.captures.iter().any(|c| c.name == u.path[0]) {
                     known.push(u);
                     grew = true;
                 }
@@ -212,13 +234,13 @@ fn local_functions(program: &mut Program, cx: &Checker) -> HashMap<String, Vec<(
 
 /// Rejects calls that change a local variable while a closure passed along,
 /// or the local function called, uses it.
-pub(super) fn check_closures(program: &mut Program, cx: &Checker) -> Result<()> {
+pub(super) fn check_closures(program: &mut Program, scan: &Scan) -> Result<()> {
+    let cx = scan.cx;
     let globals: HashSet<String> = global_names(program, &cx.globals).into_iter().collect();
-    let scan = Scan { cx, functions: local_functions(program, cx) };
     let mut found = Ok(());
     for_each_part(program, &mut |part| {
         if let (Ok(()), Part::Value(e) | Part::Target(e)) = (&found, part) {
-            found = closure_overlaps(&scan, &globals, e);
+            found = closure_overlaps(scan, &globals, e);
         }
     });
     found
@@ -282,13 +304,9 @@ fn closure_overlaps(scan: &Scan, globals: &HashSet<String>, e: &mut Expr) -> Res
     if held.is_empty() {
         return Ok(());
     }
-    let check = |used: &[(Path, bool)], user: &str| {
+    let check = |used: &[Use], user: &str| {
         for (p, span, write) in &held {
-            let overlaps = |q: &Path| {
-                let n = p.len().min(q.len());
-                p[..n] == q[..n]
-            };
-            if used.iter().any(|(q, w)| (*write || *w) && overlaps(q)) {
+            if used.iter().any(|u| (*write || u.write) && overlap(p, &u.path)) {
                 let name = source_name(&p[0]);
                 return Err(Diagnostic::error(*span, format!("overlapping accesses to '{name}'"))
                     .with_note(format!("{user} uses '{name}'; let it use a copy in a local constant")));

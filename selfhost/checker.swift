@@ -1592,6 +1592,7 @@ struct Checker {
                     "OpaquePointer", "Duration", "ContinuousClock", "ContinuousClock.Instant", "Date", "Data",
                     "FileManager", "JSONEncoder", "JSONDecoder", "VolatileMappedRegister", "CommandLine", "Never",
                     "Task", "Unicode", "Range", "ClosedRange", "StrideTo", "Set", "Result", "Span",
+                    "MutableSpan",
                 ]
                 if library.contains(n) || n.hasPrefix("Unsafe") || n.hasPrefix("C") && n.count <= 7 {
                     throw Unsupported(what: "type \(n)")
@@ -5285,6 +5286,12 @@ struct Checker {
         case .subscriptExpr(let base, _), .subscriptDefault(let base, _, _):
             let bt = try expr(base, nil)
             if case .named(let s) = bt, hasSubscript(s) {
+                // An assignment to a part changes a copy of the element and
+                // assigns that.
+                if verb == "assign to" {
+                    _ = try setterTarget(e)
+                    return
+                }
                 throw CheckError(message: "changing part of a subscript's value is not supported yet")
             }
             if case .pointer(_, let m) = bt {
@@ -6030,6 +6037,8 @@ struct Checker {
                     return .bool
                 case "first", "last":
                     return .optional(elem)
+                case "span", "mutableSpan":
+                    throw Unsupported(what: "spans")
                 default:
                     throw CheckError(message: "value of type '\(display(bt))' has no member '\(field)'")
                 }

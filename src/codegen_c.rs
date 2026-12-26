@@ -4069,6 +4069,20 @@ impl<'a> Gen<'a> {
             }
             "__tsUTF8" => self.owned(e.ty, &format!("ts_str_utf8({}, &{})", vals[0], arr_desc(e.ty))),
             "__tsStringFromUTF8" => self.owned(Type::String, &format!("ts_str_from_utf8({})", vals[0])),
+            "__tsSetShared" => {
+                let t = args[2].value.ty;
+                let (at, old) = (self.fresh(), self.fresh());
+                let ct = c_type(t);
+                let v = self.retain_e(t, &vals[2]);
+                self.line(&format!("{ct} *{at} = ({ct} *)ts_arr_at({}, {});", vals[0], vals[1]));
+                self.line(&format!("{ct} {old} = *{at};"));
+                self.line(&format!("*{at} = {v};"));
+                match self.release_s(t, &old) {
+                    Some(r) => self.line(&r),
+                    None => self.line(&format!("(void){old};")),
+                }
+                "0".into()
+            }
             // Memory-mapped hardware registers (`import _Volatile`).
             "__tsVolatileLoad" => {
                 format!("(*(volatile {} *)(uintptr_t)({}))", c_type(e.ty), vals[0])

@@ -19,6 +19,7 @@ mod json;
 mod moves;
 mod parallel;
 mod protocols;
+mod spans;
 pub mod stdlib;
 mod throwing;
 pub use existentials::{Req, Witness};
@@ -639,7 +640,7 @@ fn check_program(mut program: Program, intrinsics: bool) -> Result<Checked> {
         _ => false,
     });
     if !cx.intrinsics && !stdlib::own_names(&program).contains("Span") {
-        check_spans(&program)?;
+        spans::check_types(&program)?;
     }
     if !cx.intrinsics {
         cx.foundation = program.imports.iter().any(|m| m == "Foundation");
@@ -1215,7 +1216,11 @@ fn check_program(mut program: Program, intrinsics: bool) -> Result<Checked> {
         cx.globals.extend(hidden);
     }
     let moved = moves::check(&mut program, &cx.structs, &cx.all_sigs)?;
-    exclusivity::check_closures(&mut program, &cx)?;
+    {
+        let scan = exclusivity::Scan::new(&mut program, &cx);
+        exclusivity::check_closures(&mut program, &scan)?;
+        spans::check(&mut program, &scan)?;
+    }
     for (t, span) in std::mem::take(&mut cx.pointer_structs) {
         if !cx.is_c_struct(t) {
             return Err(Diagnostic::error(
@@ -3268,6 +3273,67 @@ impl Checker {
         Vec::new()
     }
 
+    /// Whether `e` is `x[i]` with a subscript that one of the program's own
+    /// types declares, and an element that is a value.
+    fn is_user_subscript(&mut self, e: &Expr) -> bool {
+        let ExprKind::Subscript(base, index) = &e.kind else { return false };
+        let plain = match &index.kind {
+            ExprKind::Tuple(elems) => elems.iter().all(|(_, i)| plain_expr(i)),
+            _ => plain_expr(index),
+        };
+        // (The setter's receiver is evaluated again.)
+        if has_call(base) || !plain_expr(base) || !plain {
+            return false;
+        }
+        let user = matches!(self.expr(&mut (**base).clone(), None), Ok(Type::Struct(_) | Type::Class(_)));
+        user && self.expr(&mut e.clone(), None).is_ok_and(|t| !matches!(t, Type::Class(_)))
+    }
+
+    /// How far down the assignment target `e` the outermost such subscript
+    /// is that `e` is a part of.
+    fn subscript_depth(&mut self, e: &Expr) -> Option<usize> {
+        let base = path_base(e)?;
+        if self.is_user_subscript(base) { Some(1) } else { self.subscript_depth(base).map(|d| d + 1) }
+    }
+
+    /// Whether the assignment must go through a copy of an element: it
+    /// changes a part of it, or would evaluate its index twice.
+    fn changes_part_of_subscript(&mut self, target: &Expr, op: AssignOp, value: &Expr) -> bool {
+        let mut at = Some(target);
+        while at.is_some_and(|e| !matches!(e.kind, ExprKind::Subscript(..))) {
+            at = at.and_then(path_base);
+        }
+        if at.is_none() {
+            return false;
+        }
+        if let ExprKind::Subscript(_, index) = &target.kind
+            && matches!(op, AssignOp::Compound(_))
+            && has_call(index)
+            && self.is_user_subscript(target)
+        {
+            return true;
+        }
+        if self.subscript_depth(target).is_none() {
+            return false;
+        }
+        // The value is evaluated first, in a variable of its own type.
+        !has_call(value) || {
+            let want = self.expr(&mut target.clone(), None).ok();
+            plain_expr(value) && want.is_some() && self.expr(&mut value.clone(), None).ok() == want
+        }
+    }
+
+    /// Whether the checked place `e` is part of an object.
+    fn shared_storage(&self, e: &Expr) -> bool {
+        match &e.kind {
+            ExprKind::Member(b, ..) if matches!(b.ty, Type::Class(id) if !self.struct_info(id).noncopyable) => true,
+            ExprKind::Member(b, ..) | ExprKind::Paren(b) | ExprKind::Subscript(b, _) | ExprKind::TupleField(b, _) => {
+                self.shared_storage(b)
+            }
+            _ => false,
+        }
+    }
+
     /// `t` with the generic parameters bound so far substituted; unbound
     /// ones become `Unknown`.
     fn partial_type(&mut self, t: &TypeRef, names: &[String], bound: &HashMap<String, Type>) -> Option<Type> {
@@ -3662,6 +3728,50 @@ impl Checker {
                 s.kind = StmtKind::Block(Block { stmts });
                 return self.stmt(s);
             }
+            StmtKind::Assign { target, op, value } if self.changes_part_of_subscript(target, *op, value) => {
+                // `g[i].x = v` with a subscript of the program's own types
+                // changes a copy and writes it back, like the case above.
+                let span = s.span;
+                let mut stmts = Vec::new();
+                let mut hoist = |cx: &mut Self, e: &mut Expr, mutable: bool| {
+                    cx.counter += 1;
+                    let name = format!("element {}", cx.counter);
+                    let init = Some(std::mem::replace(e, Expr::new(ExprKind::Name(name.clone()), e.span)));
+                    let resolved = Type::Unknown;
+                    let kind = StmtKind::VarDecl { mutable, name, name_span: span, ty: None, init, resolved };
+                    stmts.push(Stmt { kind, span });
+                };
+                let mut target = std::mem::replace(target, Expr::new(ExprKind::Nil, span));
+                let mut value = std::mem::replace(value, Expr::new(ExprKind::Nil, span));
+                let depth = self.subscript_depth(&target);
+                let element = path_part(&mut target, depth.unwrap_or(0));
+                let ExprKind::Subscript(_, index) = &mut element.kind else { unreachable!("found above") };
+                let indexes = match &mut index.kind {
+                    ExprKind::Tuple(elems) => elems.iter_mut().map(|e| &mut e.1).collect(),
+                    _ => vec![&mut **index],
+                };
+                for i in indexes {
+                    if has_call(i) {
+                        hoist(self, i, false);
+                    }
+                }
+                let whole = element.clone();
+                let mut write_back = None;
+                if let Some(depth) = depth {
+                    if has_call(&value) {
+                        hoist(self, &mut value, false);
+                    }
+                    let element = path_part(&mut target, depth);
+                    hoist(self, element, true);
+                    let value = element.clone();
+                    write_back =
+                        Some(Stmt { kind: StmtKind::Assign { target: whole, op: AssignOp::Assign, value }, span });
+                }
+                stmts.push(Stmt { kind: StmtKind::Assign { target, op: *op, value }, span });
+                stmts.extend(write_back);
+                s.kind = StmtKind::Block(Block { stmts });
+                return self.stmt(s);
+            }
             StmtKind::Assign { target, op, value } => {
                 if matches!(op, AssignOp::Assign)
                     && let (ExprKind::Name(a), ExprKind::Name(b)) = (&target.kind, &value.kind)
@@ -3992,7 +4102,7 @@ impl Checker {
         // `Span` have, are sequences.)
         if let ExprKind::Member(base, field, fspan) = &mut seq.kind
             && field == "indices"
-            && !matches!(self.expr(&mut base.clone(), None), Ok(Type::Struct(_)))
+            && !matches!(self.expr(&mut base.clone(), None), Ok(Type::Struct(_) | Type::Class(_)))
         {
             let bt = self.expr(base, None)?;
             if bt.array_elem().is_none() {
@@ -4100,7 +4210,14 @@ impl Checker {
             ));
         };
         let in_place = setter.owner.unwrap().1;
-        match (if in_place { self.check_assignable(recv, "assign to") } else { Ok(()) }, &recv.kind) {
+        match (
+            if in_place || self.nc_mutating.contains(&setter.symbol) {
+                self.check_assignable(recv, "assign to")
+            } else {
+                Ok(())
+            },
+            &recv.kind,
+        ) {
             (Ok(()), _) => {}
             (Err(_), ExprKind::SelfRef) => {
                 return Err(Diagnostic::error(getter.span, "cannot assign to property: 'self' is immutable")
@@ -4756,7 +4873,7 @@ impl Checker {
                 // from the unchecked base.
                 let unchecked = matches!(
                     field.as_str(),
-                    "utf8" | "unicodeScalars" | "span" | "startIndex" | "endIndex" | "capitalized"
+                    "utf8" | "unicodeScalars" | "span" | "mutableSpan" | "startIndex" | "endIndex" | "capitalized"
                 )
                 .then(|| (**base).clone());
                 let bt = self.expr(base, None)?;
@@ -4794,6 +4911,29 @@ impl Checker {
                     e.kind = ExprKind::Call {
                         callee: Callee::Name("__tsSpan".into(), span),
                         args: vec![Arg { label: None, value: base }],
+                        target: CallTarget::Unresolved,
+                    };
+                    return self.expr(e, expected);
+                }
+                let inline = matches!(bt, Type::Struct(id) if self.struct_info(id).name.starts_with("InlineArray<"));
+                if field == "mutableSpan" && (bt.array_elem().is_some() || inline) {
+                    if self.shared_storage(base) {
+                        return Err(Diagnostic::error(
+                            *fspan,
+                            "a 'MutableSpan' of an object's property is not supported yet",
+                        )
+                        .with_note("move the array to a local variable first"));
+                    }
+                    let span = e.span;
+                    let Some(mut place) = unchecked.clone() else {
+                        return Err(Diagnostic::error(*fspan, "cannot use mutating getter on immutable value"));
+                    };
+                    if inline {
+                        place = Expr::new(ExprKind::Member(Box::new(place), "__items".into(), span), span);
+                    }
+                    e.kind = ExprKind::Call {
+                        callee: Callee::Name(spans::MUTABLE_SPAN.into(), span),
+                        args: vec![Arg { label: None, value: Expr::new(ExprKind::InOut(Box::new(place)), span) }],
                         target: CallTarget::Unresolved,
                     };
                     return self.expr(e, expected);
@@ -7968,6 +8108,13 @@ impl Checker {
         self.scopes.pop();
         let ctx = self.closures.pop().unwrap();
         r?;
+        if !nonescaping && let Some(cap) = ctx.captures.iter().find(|cap| self.span_type(cap.ty).is_some()) {
+            return Err(Diagnostic::error(
+                span,
+                format!("an escaping closure cannot capture the span '{}'", source_name(&cap.name)),
+            )
+            .with_note("a span may not outlive the value it views"));
+        }
         c.captures = ctx.captures;
         c.param_types = ptys.clone();
         c.ret_type = ret.unwrap();
@@ -8500,6 +8647,17 @@ impl Checker {
                 self.convert(&mut a[0].value, Type::Int)?;
                 self.expr(&mut b[0].value, Some(vt))?;
                 self.convert(&mut b[0].value, vt)?;
+                Type::Void
+            }
+            // Changes an element of an array that is shared (`MutableSpan`).
+            "__tsSetShared" => {
+                expect_args(name, args, &[None, None, None], span)?;
+                let t = self.expr(&mut args[0].value, None)?;
+                let elem = t.array_elem().expect("array");
+                self.expr(&mut args[1].value, Some(Type::Int))?;
+                self.convert(&mut args[1].value, Type::Int)?;
+                self.expr(&mut args[2].value, Some(elem))?;
+                self.convert(&mut args[2].value, elem)?;
                 Type::Void
             }
             // Memory-mapped registers (`VOLATILE`): a fixed-width integer
@@ -9092,6 +9250,37 @@ fn bound_types(p: &Pattern, out: &mut Vec<(String, Type)>) {
     }
 }
 
+/// What the assignment target `e` is a part of.
+fn path_base(e: &Expr) -> Option<&Expr> {
+    match &e.kind {
+        ExprKind::Member(b, ..) | ExprKind::TupleField(b, _) | ExprKind::Paren(b) | ExprKind::Subscript(b, _) => {
+            Some(b)
+        }
+        _ => None,
+    }
+}
+
+/// `path_base`, `depth` times.
+fn path_part(e: &mut Expr, depth: usize) -> &mut Expr {
+    if depth == 0 {
+        return e;
+    }
+    match &mut e.kind {
+        ExprKind::Member(b, ..) | ExprKind::TupleField(b, _) | ExprKind::Paren(b) | ExprKind::Subscript(b, _) => {
+            path_part(b, depth - 1)
+        }
+        _ => unreachable!("the path is at least this long"),
+    }
+}
+
+/// Whether evaluating the unchecked `e` may call a function.
+fn has_call(e: &Expr) -> bool {
+    match &e.kind {
+        ExprKind::Call { .. } | ExprKind::Closure(_) => true,
+        _ => definite::children(e).into_iter().any(has_call),
+    }
+}
+
 /// The operand of a force unwrap on the path of an assignment target
 /// (`d[k]` in `d[k]!.x`), not looking into subscript indices.
 fn forced_in_place(e: &Expr) -> Option<&Expr> {
@@ -9341,59 +9530,4 @@ fn allow_slice(e: &mut Expr) {
 /// `N`, for the library's `__InlineArrayN` (`InlineArray<N, Element>`).
 fn inline_array_count(name: &str) -> Option<u64> {
     name.strip_prefix("__InlineArray")?.parse().ok()
-}
-
-/// Spans are not `Escapable`: they may not outlive the value they view, so
-/// functions do not return them and types do not store them.
-fn check_spans(program: &Program) -> Result<()> {
-    let is_span =
-        |t: &Option<TypeRef>| matches!(t, Some(TypeRef { kind: TypeRefKind::Generic(n, _), .. }) if n == "Span");
-    let func = |f: &FuncDecl| -> Result<()> {
-        if is_span(&f.ret) && !stdlib::is_library(f.name_span) {
-            return Err(Diagnostic::error(
-                f.ret.as_ref().unwrap().span,
-                "a function cannot return a 'Span': a span may not outlive the value it views",
-            ));
-        }
-        Ok(())
-    };
-    for item in &program.items {
-        match item {
-            Item::Func(f) => func(f)?,
-            Item::Struct(d) if !stdlib::is_library(d.name_span) => {
-                for f in &d.fields {
-                    if is_span(&f.ty) {
-                        let kind = if d.is_class { "class" } else { "struct" };
-                        return Err(Diagnostic::error(
-                            f.ty.as_ref().unwrap().span,
-                            format!(
-                                "stored property '{}' of 'Escapable'-conforming {kind} '{}' has non-Escapable type '{}'",
-                                f.name,
-                                d.name,
-                                type_ref_text(f.ty.as_ref().unwrap())
-                            ),
-                        ));
-                    }
-                }
-                for m in &d.methods {
-                    func(m)?;
-                }
-            }
-            _ => {}
-        }
-    }
-    Ok(())
-}
-
-/// How `t` is written: `Span<Int>`.
-fn type_ref_text(t: &TypeRef) -> String {
-    match &t.kind {
-        TypeRefKind::Name(n) => n.clone(),
-        TypeRefKind::Generic(n, args) => {
-            format!("{n}<{}>", args.iter().map(type_ref_text).collect::<Vec<_>>().join(", "))
-        }
-        TypeRefKind::Array(e) => format!("[{}]", type_ref_text(e)),
-        TypeRefKind::Optional(e) => format!("{}?", type_ref_text(e)),
-        _ => "Span".into(),
-    }
 }

@@ -710,6 +710,51 @@ struct Span<Element> {
     }
 }
 
+// The same for changing the elements in place (`xs.mutableSpan`): the array
+// and the span share the elements, which `sema/spans.rs` makes sure only
+// one of them uses at a time.
+struct MutableSpan<Element>: ~Copyable {
+    let __items: [Element]
+    var count: Int {
+        return __items.count
+    }
+    var isEmpty: Bool {
+        return __items.isEmpty
+    }
+    var indices: Range {
+        return 0..<__items.count
+    }
+    subscript(position: Int) -> Element {
+        get {
+            return __items[position]
+        }
+        set {
+            __tsSetShared(__items, position, newValue)
+        }
+    }
+    var span: Span<Element> {
+        return Span<Element>(__items: __items)
+    }
+    mutating func swapAt(_ i: Int, _ j: Int) {
+        let x = __items[i]
+        __tsSetShared(__items, i, __items[j])
+        __tsSetShared(__items, j, x)
+    }
+    mutating func update(repeating repeatedValue: Element) {
+        for i in 0..<__items.count {
+            __tsSetShared(__items, i, repeatedValue)
+        }
+    }
+}
+
+func __tsMutableSpan<Element>(_ items: inout [Element]) -> MutableSpan<Element> {
+    // Gives the array elements of its own.
+    if !items.isEmpty {
+        items[0] = items[0]
+    }
+    return MutableSpan<Element>(__items: items)
+}
+
 // A dictionary's elements, for its `Sequence` methods (`d.sorted(by:)`).
 func __tsDictPairs<Key, Value>(_ d: [Key: Value]) -> [(key: Key, value: Value)] {
     var out: [(key: Key, value: Value)] = []
