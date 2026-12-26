@@ -731,6 +731,7 @@ pub(super) fn lock_actors(program: &mut Program, cx: &mut Checker) {
                 consuming_self: false,
                 throws: None,
                 extern_c: None,
+                delegates: false,
                 is_async: false,
             },
         );

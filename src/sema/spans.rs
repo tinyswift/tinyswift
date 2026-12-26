@@ -94,6 +94,9 @@ type Ended = HashMap<String, Span>;
 struct Walk<'a> {
     scan: &'a Scan<'a>,
     views: HashMap<String, View>,
+    /// Spans a closure captures. As in Swift, they then last until the end of
+    /// their scope.
+    held: HashSet<String>,
 }
 
 /// Rejects the use of a span after its array was changed (or, for a
@@ -103,7 +106,7 @@ pub(super) fn check(program: &mut Program, scan: &Scan) -> Result<()> {
     if !ids.into_iter().any(|i| scan.cx.span_type(scan.cx.nominal_type(StructId(i as u32))).is_some()) {
         return Ok(());
     }
-    let mut walk = Walk { scan, views: HashMap::new() };
+    let mut walk = Walk { scan, views: HashMap::new(), held: HashSet::new() };
     let mut top = Some(Ended::new());
     for item in &mut program.items {
         if let Item::Stmt(s) = item {
@@ -145,6 +148,11 @@ impl Walk<'_> {
         }
         for s in deferred.into_iter().rev() {
             self.stmt(s, st)?;
+        }
+        for s in &b.stmts {
+            if let StmtKind::VarDecl { name, .. } = &s.kind {
+                self.held.remove(name);
+            }
         }
         Ok(())
     }
@@ -261,6 +269,7 @@ impl Walk<'_> {
     /// The variable `name` now holds the value of `e`.
     fn bind(&mut self, name: &str, e: &Expr, st: &mut Option<Ended>) {
         self.views.remove(name);
+        self.held.remove(name);
         if let Some(st) = st {
             st.remove(name);
         }
@@ -311,6 +320,12 @@ impl Walk<'_> {
             }
             for (name, v) in &self.views {
                 if (v.mutable || write) && overlap(&v.of, &path) {
+                    if self.held.contains(name) {
+                        let (array, view) = (source_name(&v.of[0]), source_name(name));
+                        return Err(Diagnostic::error(span, format!("overlapping accesses to '{array}'")).with_note(
+                            format!("'{view}' is a span of '{array}' that a closure captures, so it lasts until the end of its scope"),
+                        ));
+                    }
                     ended.entry(name.clone()).or_insert(span);
                 }
             }
@@ -321,6 +336,9 @@ impl Walk<'_> {
     /// The bodies of the closures in `e`.
     fn closures(&mut self, e: &mut Expr) -> Result<()> {
         if let ExprKind::Closure(c) = &mut e.kind {
+            for cap in c.captures.iter().filter(|cap| self.views.contains_key(&cap.name)) {
+                self.held.insert(cap.name.clone());
+            }
             return self.body(&mut c.body);
         }
         let mut res = Ok(());

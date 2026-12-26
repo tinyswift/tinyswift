@@ -16,11 +16,13 @@ walk 1
 caught [1, 5]
 2 50
 3 50
-4 50
-close 4
-deinit 4
+close 3
+deinit 3
 close 50
 deinit 50
+3
+3
+deinit 3
 ["z", "z", "z"]
 8
 1

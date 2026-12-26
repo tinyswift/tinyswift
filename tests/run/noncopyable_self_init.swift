@@ -9,7 +9,7 @@ struct File: ~Copyable {
         self.name = name
     }
     init(copyOf other: borrowing File) {
-        self = File(id: other.id + 100, name: other.name + " copy")
+        self.init(id: other.id + 100, name: other.name + " copy")
     }
     init(writing id: Int) {
         self.init(id: id, name: "file \(id)")
@@ -26,6 +26,26 @@ struct File: ~Copyable {
         self = File(id: id + 1, name: name)
     }
     deinit { print("close", id, name, mode) }
+}
+struct Temp: ~Copyable {
+    var degrees: Int
+    var unit: String
+    init(degrees: Int, unit: String) {
+        self.degrees = degrees
+        self.unit = unit
+    }
+    init(warmerThan t: borrowing Temp) {
+        self = Temp(degrees: t.degrees + 1, unit: t.unit)
+    }
+    init(_ hot: Bool) {
+        if hot {
+            self = Temp(degrees: 40, unit: "C")
+        } else {
+            self = Temp(degrees: 0, unit: "F")
+        }
+        degrees += 2
+    }
+    deinit { print("end", degrees, unit) }
 }
 struct Pair: ~Copyable {
     var a: File
@@ -73,6 +93,34 @@ func many() {
         print(f.id, f.name)
     }
 }
+func temps() {
+    let a = Temp(true)
+    let b = Temp(warmerThan: a)
+    print(a.degrees, b.degrees)
+    let c = Temp(false)
+    print(c.degrees)
+}
+func next(_ s: String) -> Int {
+    print("next", s)
+    return 5
+}
+struct Copied {
+    var x = next("copied")
+    var y: Int
+    init(y: Int) { self.y = y }
+    init() { self.init(y: 1) }
+}
+struct Moved: ~Copyable {
+    var x = next("moved")
+    var y: Int
+    init(y: Int) { self.y = y }
+    init() { self.init(y: 2) }
+}
+func defaults() {
+    let a = Copied()
+    let b = Moved()
+    print(a.x + a.y, b.x + b.y)
+}
 func pair() {
     let p = Pair(20)
     print(p.a.id + p.b.id)
@@ -84,6 +132,8 @@ func slot(_ n: Int) {
 files()
 writing()
 many()
+temps()
+defaults()
 pair()
 slot(3)
 slot(0)
