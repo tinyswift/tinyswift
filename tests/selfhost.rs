@@ -56,12 +56,18 @@ fn swift_files(dir: &Path, out: &mut Vec<PathBuf>) {
     }
 }
 
-/// Builds a selfhost tool from `selfhost/<files>` into `dir/<name>`.
+/// Builds a selfhost tool from `selfhost/<files>` into `dir/<name>`, with
+/// the C backend.
 fn build(dir: &Path, name: &str, files: &[&str]) -> PathBuf {
+    build_with(dir, name, files, "c")
+}
+
+fn build_with(dir: &Path, name: &str, files: &[&str], backend: &str) -> PathBuf {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
     let exe = dir.join(name);
     let out = Command::new(env!("CARGO_BIN_EXE_tinyswift"))
         .arg("build")
+        .arg(format!("--backend={backend}"))
         .args(files.iter().map(|f| root.join("selfhost").join(f)))
         .arg("-o")
         .arg(&exe)
@@ -815,7 +821,8 @@ fn ported_checker_agrees() {
         want.push(verdict);
     }
     let dir = work_dir("checker");
-    let exe = build(&dir, "checker", &CHECKER);
+    // Cranelift builds this big program 8 times faster than C compilers.
+    let exe = build_with(&dir, "checker", &CHECKER, "cranelift");
     let library = dir.join("library.txt");
     std::fs::write(&library, tinyswift::sema::library_source()).unwrap();
     let input = dir.join("files.txt");

@@ -263,6 +263,51 @@ fn ir_tests() {
     assert!(failures.is_empty(), "\n{}", failures.join("\n\n"));
 }
 
+/// The text form of tinyIR says what a program does: every run test reads
+/// back as it was written, and runs from there.
+#[test]
+fn tinyir_text() {
+    let dir = work_dir("tir");
+    let mut failures = Vec::new();
+    for file in swift_files("tests/run") {
+        let src = std::fs::read_to_string(&file).unwrap();
+        if !flags(&src).is_empty() {
+            continue;
+        }
+        let name = file.file_name().unwrap().to_string_lossy().to_string();
+        let emit = |input: &Path| {
+            let out = Command::new(bin()).args(["emit-ir", "-O0"]).arg(input).output().unwrap();
+            assert!(out.status.success(), "{name}: {}", String::from_utf8_lossy(&out.stderr));
+            String::from_utf8(out.stdout).unwrap()
+        };
+        let text = emit(&file);
+        let tir = dir.join(&name).with_extension("tir");
+        std::fs::write(&tir, &text).unwrap();
+        if emit(&tir) != text {
+            failures.push(format!("{name}: its tinyIR changed when read back"));
+            continue;
+        }
+        // The interpreter has one thread, and `run-ir` lowers programs for it.
+        if directive(&src, "// expect-trap:").is_some() || text.contains(" atomic.") {
+            continue;
+        }
+        let expected = std::fs::read_to_string(file.with_extension("out")).unwrap_or_default();
+        let out = Command::new(bin())
+            .arg("run-ir")
+            .arg(&tir)
+            .arg("--")
+            .args(program_args(&src))
+            .stdin(program_stdin(&file))
+            .current_dir(&dir)
+            .output()
+            .unwrap();
+        if String::from_utf8_lossy(&out.stdout) != expected {
+            failures.push(format!("{name}: its tinyIR ran differently:\n{}", String::from_utf8_lossy(&out.stderr)));
+        }
+    }
+    assert!(failures.is_empty(), "\n{}", failures.join("\n"));
+}
+
 /// The count in a "tinyswift: N live objects at exit" report.
 fn live_objects(stderr: &str) -> Option<u64> {
     stderr.lines().find_map(|l| l.strip_prefix("tinyswift: ")?.strip_suffix(" live objects at exit")?.parse().ok())

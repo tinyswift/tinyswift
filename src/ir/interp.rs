@@ -60,6 +60,7 @@ pub fn run_with<'a>(m: &'a Module, out: &'a mut String, steps: u64, process: Pro
     let (segments, pages) = data.segments();
     let mut it = Interp {
         m,
+        funcs: m.funcs.iter().rev().map(|f| (f.name.as_str(), f)).collect(),
         out,
         process,
         files: Vec::new(),
@@ -122,6 +123,8 @@ fn zero(t: Type) -> Val {
 
 struct Interp<'a> {
     m: &'a Module,
+    /// The module's functions by name.
+    funcs: FastMap<&'a str, &'a Function>,
     out: &'a mut String,
     process: Process<'a>,
     /// Open files: handle `i` is `files[i]`.
@@ -409,7 +412,7 @@ impl Interp<'_> {
                 .map(|v| vec![v])
                 .ok_or_else(|| Trap(format!("Fatal error: the tinyIR interpreter cannot call the C function '{c}'")));
         }
-        let f = self.m.func(name).unwrap_or_else(|| panic!("unknown function @{name}"));
+        let f = *self.funcs.get(name).unwrap_or_else(|| panic!("unknown function @{name}"));
         self.depth += 1;
         if self.depth > 100_000 {
             return Err(Trap("Fatal error: stack overflow".into()));
