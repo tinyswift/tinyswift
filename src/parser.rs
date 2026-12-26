@@ -19,7 +19,7 @@ pub fn parse_source(tokens: Vec<Token>, source: Option<std::rc::Rc<crate::diag::
         Some(f) => crate::modules::qualify(tokens, f),
         None => tokens,
     };
-    let access = access_marks(&tokens);
+    let (access, bodies) = access_marks(&tokens);
     let (main_actor, main_actor_elsewhere) = main_actor_marks(&tokens);
     let tokens = drop_access_modifiers(tokens);
     let (tokens, unsafe_decls) = take_safety_attributes(tokens);
@@ -50,6 +50,7 @@ pub fn parse_source(tokens: Vec<Token>, source: Option<std::rc::Rc<crate::diag::
     };
     let mut program = p.program()?;
     program.access = access;
+    program.bodies = bodies;
     program.unsafe_decls = unsafe_decls;
     program.main_actor = main_actor;
     program.main_actor_elsewhere = main_actor_elsewhere;
@@ -155,17 +156,22 @@ fn access_modifier(tokens: &[Token], i: usize) -> Option<(AccessLevel, bool, usi
     (!tokens[i + 1..next].iter().any(|t| t.newline_before)).then_some((level, set, next))
 }
 
-/// The access levels of the declarations in types and at the top level.
-fn access_marks(tokens: &[Token]) -> HashMap<usize, AccessMark> {
-    use AccessLevel::{Internal, Open};
+/// The access levels of the declarations in types and at the top level
+/// (`Program::access`), and `Program::bodies`.
+fn access_marks(tokens: &[Token]) -> (HashMap<usize, AccessMark>, Vec<(usize, Span)>) {
+    use AccessLevel::{FilePrivate, Internal, Open};
     let mut out = HashMap::new();
+    let mut bodies = Vec::new();
     if !tokens.iter().any(|t| access_word(t).is_some()) {
-        return out;
+        return (out, bodies);
     }
     // For each open brace that holds declarations: the level of those
     // without a modifier, and the highest one they can have.
     let mut around: Vec<Option<(AccessLevel, AccessLevel)>> = vec![Some((Internal, Open))];
     let mut next_body = None;
+    // For each open brace: the entry of `bodies` it starts, if any.
+    let mut open: Vec<Option<usize>> = Vec::new();
+    let mut next_name = 0;
     let (mut level, mut set) = (None, None);
     let mut i = 0;
     while i < tokens.len() {
@@ -173,12 +179,19 @@ fn access_marks(tokens: &[Token]) -> HashMap<usize, AccessMark> {
         let next = tokens.get(i + 1);
         match &t.tok {
             Tok::LBrace => {
+                open.push(next_body.is_some().then_some(bodies.len()));
+                if next_body.is_some() {
+                    bodies.push((next_name, Span::new(t.span.start, usize::MAX)));
+                }
                 around.push(next_body.take());
                 (level, set) = (None, None);
             }
             Tok::RBrace => {
                 if around.len() > 1 {
                     around.pop();
+                }
+                if let Some(Some(b)) = open.pop() {
+                    bodies[b].1.end = t.span.start;
                 }
                 (level, set) = (None, None);
             }
@@ -223,14 +236,16 @@ fn access_marks(tokens: &[Token]) -> HashMap<usize, AccessMark> {
             }
             next_body = is_type.then_some(match word {
                 // An extension's modifier is the default for its members.
-                "extension" => (if explicit { own } else { Internal }, Open),
-                "protocol" => (own, own),
-                _ => (Internal, own),
+                // What is in a `private` type is visible wherever the type is.
+                "extension" => (if explicit { own.max(FilePrivate) } else { Internal }, Open),
+                "protocol" => (own.max(FilePrivate), own.max(FilePrivate)),
+                _ => (Internal, own.max(FilePrivate)),
             });
+            next_name = next.map_or(0, |n| n.span.start);
         }
         i += 1;
     }
-    out
+    (out, bodies)
 }
 
 /// Drops the access modifiers, once `access_marks` has read them: a
@@ -677,6 +692,7 @@ impl Parser {
             imports,
             module_imports: std::mem::take(&mut self.module_imports),
             access: Default::default(),
+            bodies: Vec::new(),
             file_modules: Default::default(),
             overloads: Default::default(),
             decl_modules: Default::default(),

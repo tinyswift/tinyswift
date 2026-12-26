@@ -1736,8 +1736,9 @@ t2 3 100 q2 3
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// Member access between packages: what tests/access/Lib.swift lets others
-/// use works, and each program in uses.swift and declarations.swift is an
+/// Member access between packages (tests/access/Lib.swift and its users) and
+/// inside a module (tests/access/private): what is allowed works, and each
+/// program in uses.swift, private_uses.swift and declarations.swift is an
 /// error. scripts/swift-access.sh checks that Swift agrees.
 #[test]
 fn member_access() {
@@ -1762,17 +1763,30 @@ fn member_access() {
         assert_eq!(String::from_utf8_lossy(&out.stdout), read("main.out"), "{args:?}: {err}");
     }
     let mut count = 0;
-    for (file, package) in [("uses.swift", true), ("declarations.swift", false)] {
+    // The files of one module, and what they keep to themselves.
+    let files = [source.join("private/store.swift"), source.join("private/main.swift")];
+    for args in [&["run"][..], &["run-ir"], &["run", "--backend=cranelift"]] {
+        if cfg!(not(feature = "cranelift")) && args.len() > 1 {
+            continue;
+        }
+        let out = Command::new(bin()).args(args).args(&files).output().unwrap();
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(String::from_utf8_lossy(&out.stdout), read("private/main.out"), "{args:?}: {err}");
+    }
+    for file in ["uses.swift", "private_uses.swift", "declarations.swift"] {
         for program in read(file).split("// ---\n").skip(1) {
             let want = program.lines().next().unwrap().strip_prefix("// error: ").unwrap();
             let mut check = Command::new(bin());
             check.arg("check");
-            if package {
+            if file == "uses.swift" {
                 write("App/Sources/main.swift", &format!("import Lib\n{program}"));
                 check.current_dir(dir.join("App"));
             } else {
-                write("declarations.swift", program);
-                check.arg(dir.join("declarations.swift"));
+                write("one/main.swift", program);
+                if file == "private_uses.swift" {
+                    check.arg(&files[0]);
+                }
+                check.arg(dir.join("one/main.swift"));
             }
             let out = check.output().unwrap();
             let err = String::from_utf8_lossy(&out.stderr);
@@ -1780,7 +1794,7 @@ fn member_access() {
             count += 1;
         }
     }
-    assert!(count > 50, "{count}");
+    assert!(count > 110, "{count}");
     let _ = std::fs::remove_dir_all(&dir);
 }
 

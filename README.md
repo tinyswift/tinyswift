@@ -107,6 +107,12 @@ another package, `public private(set) var` can only be read there, and only
 memberwise initializer is internal, so a library writes a `public init`
 for the types its users create.
 
+Inside a package, `fileprivate` declarations are for one file and `private`
+members for their type and its extensions in the same file. Several files
+can have private functions, types and variables of the same name, and a
+member can share its name with one it cannot see, in another file or in a
+dependency.
+
 ### Package registries
 
 A registry holds published packages by name and version. It is a directory

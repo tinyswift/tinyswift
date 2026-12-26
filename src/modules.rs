@@ -29,6 +29,10 @@ use crate::sema;
 /// hold such names, but no Swift identifier may contain it.
 pub const MARK: char = '\u{E000}';
 
+/// What follows the mark, before the file's number, in the name of a
+/// declaration private to a file. (No module's name starts with a digit.)
+pub const PRIVATE: &str = "0f";
+
 /// The modules a program is made of.
 #[derive(Clone, Debug, Default, Hash)]
 pub struct Modules {
@@ -226,14 +230,19 @@ enum Use {
 
 struct Resolver<'a> {
     file: &'a SourceFile,
-    /// Top-level declarations by module and name.
+    /// Top-level declarations by module and name, but for those private to
+    /// a file.
     decls: HashMap<String, HashMap<String, Decl>>,
+    /// The latter, by file.
+    private: Vec<HashMap<String, Decl>>,
+    /// Where they are named.
+    private_at: HashSet<usize>,
     /// The dependencies each file imports.
     imports: Vec<HashSet<String>>,
     /// Types by their real names.
     types: HashMap<String, TypeInfo>,
-    /// The modules and access levels of nested types, by their real names.
-    nested: HashMap<String, (String, AccessLevel)>,
+    /// The files and access levels of nested types, by their real names.
+    nested: HashMap<String, (usize, AccessLevel)>,
     /// The names in `Program::overloads`, by what they stand for.
     sets: HashMap<Vec<(String, u8)>, String>,
     // Where the walk is.
@@ -246,18 +255,24 @@ struct Resolver<'a> {
 }
 
 /// Resolves the names in `program`, parsed from `file`. Without
-/// dependencies there is one namespace, and nothing to do.
+/// dependencies and private declarations there is one namespace, and
+/// nothing to do.
 pub fn resolve(program: &mut Program, file: &SourceFile) -> Result<()> {
-    if !file.has_dependencies() {
+    program.file_modules =
+        (0..file.file_count()).map(|i| file.file_start(i)).map(|s| (s, file.module_at(s).to_string())).collect();
+    if !file.has_dependencies() && !program.access.values().any(AccessMark::restricted) {
         return Ok(());
     }
     let mut imports = vec![HashSet::new(); file.file_count()];
     for (m, span) in &program.module_imports {
         imports[file.file_of(span.start)].insert(m.clone());
     }
+    let (decls, private, private_at) = collect(program, file);
     let mut r = Resolver {
         file,
-        decls: collect(program, file),
+        decls,
+        private,
+        private_at,
         imports,
         types: HashMap::new(),
         nested: HashMap::new(),
@@ -267,8 +282,6 @@ pub fn resolve(program: &mut Program, file: &SourceFile) -> Result<()> {
         owners: Vec::new(),
         scopes: vec![HashSet::new()],
     };
-    program.file_modules =
-        (0..file.file_count()).map(|i| file.file_start(i)).map(|s| (s, file.module_at(s).to_string())).collect();
     let mut items = std::mem::take(&mut program.items);
     // Headers first: declarations get their real names, and what types
     // inherit is known before any body is looked at.
@@ -281,7 +294,7 @@ pub fn resolve(program: &mut Program, file: &SourceFile) -> Result<()> {
             && name.contains('.')
         {
             let level = program.access.get(&name_span.start).copied().unwrap_or_default().level;
-            r.nested.insert(name.clone(), (r.module.clone(), level));
+            r.nested.insert(name.clone(), (r.at_file, level));
         }
     }
     for item in &mut items {
@@ -297,8 +310,11 @@ pub fn resolve(program: &mut Program, file: &SourceFile) -> Result<()> {
         r.enter(e.span);
         e.func = r.item_name(&e.func, e.span)?;
     }
-    for (module, decls) in &r.decls {
-        program.decl_modules.extend(decls.values().map(|d| (d.real.clone(), module.clone())));
+    if file.has_dependencies() {
+        let private = r.private.iter().enumerate().map(|(i, decls)| (file.module_at(file.file_start(i)), decls));
+        for (module, decls) in r.decls.iter().map(|(m, d)| (m.as_str(), d)).chain(private) {
+            program.decl_modules.extend(decls.values().map(|d| (d.real.clone(), module.to_string())));
+        }
     }
     program.overloads = r.sets.into_iter().map(|(names, set)| (set, names)).collect();
     Ok(())
@@ -316,9 +332,14 @@ fn item_span(item: &Item) -> Span {
     }
 }
 
-/// The top-level declarations of each module, with their real names.
-fn collect(program: &Program, file: &SourceFile) -> HashMap<String, HashMap<String, Decl>> {
+type Decls = HashMap<String, Decl>;
+
+/// The top-level declarations of each module, with their real names, those
+/// private to each file, and where the latter are named.
+fn collect(program: &Program, file: &SourceFile) -> (HashMap<String, Decls>, Vec<Decls>, HashSet<usize>) {
     let mut found: Vec<(String, String, bool, AccessLevel)> = Vec::new();
+    let mut private: Vec<(usize, String, bool, AccessLevel)> = Vec::new();
+    let mut private_at = HashSet::new();
     for item in &program.items {
         let span = item_span(item);
         let module = file.module_at(span.start);
@@ -328,7 +349,12 @@ fn collect(program: &Program, file: &SourceFile) -> HashMap<String, HashMap<Stri
             // Operators belong to all modules, as in Swift, and a nested
             // type to the type around it.
             if name.starts_with(|c: char| c.is_alphabetic() || c == '_') && !name.contains('.') {
-                found.push((module.to_string(), name.to_string(), func, level));
+                if level < AccessLevel::Internal {
+                    private.push((file.file_of(at.start), name.to_string(), func, level));
+                    private_at.insert(at.start);
+                } else {
+                    found.push((module.to_string(), name.to_string(), func, level));
+                }
             }
         };
         match item {
@@ -349,16 +375,34 @@ fn collect(program: &Program, file: &SourceFile) -> HashMap<String, HashMap<Stri
         modules_of.entry(name).or_default().insert(module);
     }
     let root = file.root_module();
+    // Without dependencies, the type checker tells the program's names from
+    // the library's.
+    let in_library = |name: &str| file.has_dependencies() && sema::library_names().contains_key(name);
     let mut out: HashMap<String, HashMap<String, Decl>> = HashMap::new();
     for (module, name, func, level) in &found {
-        let clash = module != root && modules_of[name.as_str()].len() > 1 || sema::library_names().contains_key(name);
+        let clash = module != root && modules_of[name.as_str()].len() > 1 || in_library(name);
         let real = if clash { format!("{name}{MARK}{module}") } else { name.clone() };
         let decls = out.entry(module.clone()).or_default();
         let d = decls.entry(name.clone()).or_insert(Decl { func: *func, level: *level, real });
         // Overloads: visible if one is.
         d.level = d.level.max(*level);
     }
-    out
+    // A file's private names are renamed if any other file, or the rest of
+    // the module, declares them too.
+    let mut hidden: Vec<Decls> = (0..file.file_count()).map(|_| HashMap::new()).collect();
+    for (at, name, func, level) in &private {
+        let own = out.get(file.module_at(file.file_start(*at))).and_then(|d| d.get(name));
+        let elsewhere = modules_of.contains_key(name.as_str()) || private.iter().any(|(f, n, ..)| f != at && n == name);
+        let real = match own {
+            // Not overloads: the type checker reports them.
+            Some(d) if !(d.func && *func) => d.real.clone(),
+            _ if elsewhere || in_library(name) => format!("{name}{MARK}{PRIVATE}{at}"),
+            _ => name.clone(),
+        };
+        let d = hidden[*at].entry(name.clone()).or_insert(Decl { func: *func, level: *level, real });
+        d.level = d.level.max(*level);
+    }
+    (out, hidden, private_at)
 }
 
 impl Resolver<'_> {
@@ -372,8 +416,13 @@ impl Resolver<'_> {
     /// `Inner` into another module's type.
     fn item_name(&mut self, name: &str, span: Span) -> Result<String> {
         let (first, rest) = name.split_once('.').map_or((name, None), |(f, r)| (f, Some(r)));
-        let own = self.decls.get(&self.module).and_then(|d| d.get(first)).map(|d| d.real.clone());
-        let real = match own {
+        let own = self.decls.get(&self.module).and_then(|d| d.get(first));
+        let private = self.private[self.at_file].get(first);
+        let own = match self.private_at.contains(&span.start) {
+            true => private.or(own),
+            false => own.or(private),
+        };
+        let real = match own.map(|d| d.real.clone()) {
             Some(r) => r,
             None => self.find(first, span, Use::Type)?.unwrap_or_else(|| first.to_string()),
         };
@@ -534,17 +583,25 @@ impl Resolver<'_> {
     fn find(&mut self, name: &str, span: Span, used: Use) -> Result<Option<String>> {
         // `Module.name`
         if let Some((n, m)) = name.split_once(MARK) {
-            let Some(d) = self.decls.get(m).and_then(|d| d.get(n)) else { return Ok(None) };
-            if m != self.module && !d.public() {
-                return Err(inaccessible(n, m, d.level, span));
+            let private = self.private[self.at_file].get(n).filter(|_| m == self.module);
+            if let Some(d) = private.or(self.decls.get(m).and_then(|d| d.get(n))) {
+                if m != self.module && !d.public() {
+                    return Err(inaccessible(n, d.level, Some(m), span));
+                }
+                return Ok(Some(d.real.clone()));
             }
-            return Ok(Some(d.real.clone()));
+            return match self.private_in(m, n) {
+                Some(level) => Err(inaccessible(n, level, None, span)),
+                None => Ok(None),
+            };
         }
         if name.starts_with('$') || self.is_local(name) {
             return Ok(None);
         }
-        let own = self.decls.get(&self.module).and_then(|d| d.get(name));
-        if let Some(d) = own.filter(|d| !d.func) {
+        let private = self.private[self.at_file].get(name);
+        let own: Vec<&Decl> =
+            private.into_iter().chain(self.decls.get(&self.module).and_then(|d| d.get(name))).collect();
+        if let Some(d) = own.iter().find(|d| !d.func) {
             return Ok(Some(d.real.clone()));
         }
         let mut seen: Vec<(&str, &Decl)> = self.imports[self.at_file]
@@ -554,13 +611,13 @@ impl Resolver<'_> {
             .collect();
         seen.sort_by_key(|(m, _)| *m);
         let library = sema::library_names().get(name).copied();
-        if own.is_none() && seen.is_empty() {
+        if own.is_empty() && seen.is_empty() {
             return match library.is_some() || sema::is_known_name(name) || self.in_library_type() {
                 true => Ok(None),
                 false => self.missing(name, span).map(|_| None),
             };
         }
-        if own.is_some() {
+        if !own.is_empty() {
             // Its functions are overloads of other modules' functions, but
             // hide anything else.
             seen.retain(|(_, d)| d.func);
@@ -575,12 +632,12 @@ impl Resolver<'_> {
             }
             return Err(d);
         }
-        let func = own.is_some() || seen[0].1.func;
+        let func = !own.is_empty() || seen[0].1.func;
         // The module's own functions are the nearest, the library's the
         // farthest.
         let mut names: Vec<(String, u8)> = own.iter().map(|d| (d.real.clone(), 0)).collect();
         names.extend(seen.iter().map(|(_, d)| (d.real.clone(), 1)));
-        if func && library == Some(true) {
+        if func && library == Some(true) && self.file.has_dependencies() {
             names.push((name.to_string(), 2));
         }
         if names.len() == 1 {
@@ -598,6 +655,13 @@ impl Resolver<'_> {
         let mut others: Vec<(&String, &Decl)> =
             self.decls.iter().filter_map(|(m, d)| Some((m, d.get(name)?))).collect();
         others.sort_by_key(|(m, d)| (!self.imports[self.at_file].contains(*m), !d.public(), *m));
+        // One of another file of this module, or, if no other module has
+        // any, of theirs.
+        let mut modules = std::iter::once(self.module.as_str())
+            .chain(self.imports[self.at_file].iter().filter(|_| others.is_empty()).map(String::as_str));
+        if let Some(level) = modules.find_map(|m| self.private_in(m, name)) {
+            return Err(inaccessible(name, level, None, span));
+        }
         let Some((module, d)) = others.first() else { return Ok(()) };
         // A dependency knows nothing of the package that uses it.
         if *module == self.file.root_module() {
@@ -607,7 +671,15 @@ impl Resolver<'_> {
             return Err(Diagnostic::error(span, format!("cannot find '{name}' in scope"))
                 .with_note(format!("'{name}' is declared in module '{module}': add 'import {module}' to this file")));
         }
-        Err(inaccessible(name, module, d.level, span))
+        Err(inaccessible(name, d.level, Some(module), span))
+    }
+
+    /// The level of the `name` that some file of `module` keeps to itself.
+    fn private_in(&self, module: &str, name: &str) -> Option<AccessLevel> {
+        let files = self.private.iter().enumerate();
+        files
+            .filter(|(i, _)| self.file.module_at(self.file.file_start(*i)) == module)
+            .find_map(|(_, d)| Some(d.get(name)?.level))
     }
 
     /// Resolves a type's name, perhaps with nested types: `Outer.Inner`.
@@ -628,15 +700,19 @@ impl Resolver<'_> {
         self.nested_type(full, span)
     }
 
-    /// Reports the nested type `name` (a real name) if it cannot be used in
-    /// this module.
+    /// Reports the nested type `name` (a real name) if it cannot be used
+    /// here.
     fn nested_type(&self, name: &str, span: Span) -> Result<()> {
-        match self.nested.get(name) {
-            Some((module, level)) if *module != self.module && *level < AccessLevel::Public => {
-                Err(inaccessible(name.rsplit('.').next().unwrap_or(name), module, *level, span))
-            }
-            _ => Ok(()),
-        }
+        let Some(&(file, level)) = self.nested.get(name) else { return Ok(()) };
+        let (outer, short) = name.rsplit_once('.').unwrap_or(("", name));
+        let module = self.file.module_at(self.file.file_start(file));
+        let visible = match level {
+            AccessLevel::Public | AccessLevel::Open => true,
+            AccessLevel::Internal | AccessLevel::Package => module == self.module,
+            AccessLevel::FilePrivate => file == self.at_file,
+            AccessLevel::Private => file == self.at_file && self.owners.iter().any(|o| is_inside(o, outer)),
+        };
+        if visible { Ok(()) } else { Err(inaccessible(short, level, Some(module), span)) }
     }
 
     /// The same for `base.member`, whose `base` has been resolved.
@@ -1070,7 +1146,24 @@ impl Resolver<'_> {
     }
 }
 
-pub(crate) fn inaccessible(name: &str, module: &str, level: AccessLevel, span: Span) -> Diagnostic {
-    Diagnostic::error(span, format!("'{name}' is inaccessible due to '{}' protection level", level.word()))
-        .with_note(format!("'{name}' is declared in module '{module}' without 'public'"))
+/// Whether the type `ty` is `outer` or nested in it.
+pub(crate) fn is_inside(ty: &str, outer: &str) -> bool {
+    ty.strip_prefix(outer).is_some_and(|rest| rest.is_empty() || rest.starts_with('.'))
+}
+
+/// The error for using `name`, which has this level, at `span`; `module` is
+/// the one that declares it.
+pub(crate) fn inaccessible(name: &str, level: AccessLevel, module: Option<&str>, span: Span) -> Diagnostic {
+    let d = Diagnostic::error(span, format!("'{name}' is inaccessible due to '{}' protection level", level.word()));
+    match (level, module) {
+        (AccessLevel::Private, Some(_)) => d.with_note(format!(
+            "'{name}' can only be used in the type it is declared in and that type's extensions in the same file"
+        )),
+        (AccessLevel::Private | AccessLevel::FilePrivate, _) => {
+            d.with_note(format!("'{name}' can only be used in the file it is declared in"))
+        }
+        (_, module) => {
+            d.with_note(format!("'{name}' is declared in module '{}' without 'public'", module.unwrap_or_default()))
+        }
+    }
 }

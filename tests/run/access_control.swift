@@ -1,4 +1,4 @@
-// Access control modifiers are accepted; in one module they change nothing.
+// Access control modifiers that let everything here be used.
 public struct Counter {
     public private(set) var count = 0
     public init() {}

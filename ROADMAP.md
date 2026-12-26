@@ -843,11 +843,20 @@ Status: ✅ done · 🚧 in progress · ⏳ planned
   are used; subclassing and overriding across packages need `open`; and in
   every program a public declaration can only name public types, and what
   implements a public protocol's requirement must be public.
-  `scripts/swift-access.sh` compares the errors with Swift's in CI. Not
-  done: inside a module `private` and `fileprivate` are accepted but not
-  checked, and a member may not have the name and labels of one of a
-  dependency's that it cannot see.
-* Package manager, next: `private` within a module, SBOM output,
+  `scripts/swift-access.sh` compares the errors with Swift's in CI.
+* ✅ `private` and `fileprivate` inside a module: a file's private
+  declarations are its own (two files can each have a `private func
+  helper()`), a type's private members are for its body, the types nested in
+  it and its extensions in the same file, and a memberwise initializer is
+  as private as the properties it sets (one that has a value and is left
+  out does not count, as from Swift 6.4 on). A declaration cannot show a
+  type that is less visible than itself.
+* ✅ Members that cannot see each other may share a name
+  (`src/sema/members.rs`): private helpers in two files' extensions, a
+  subclass's `private var` like its superclass's, or a program's method
+  called like an internal one of a dependency. Not done for initializers
+  and subscripts.
+* Package manager, next: SBOM output,
   publishing to a registry over the network, signed packages, and a public
   registry.
 * ✅ Language server, step 1 (`tinyswift lsp`): diagnostics for the whole

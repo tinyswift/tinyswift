@@ -58,3 +58,37 @@ print(makePlain().n)
 addToTotal(3)
 print(total)
 print(Money(cents: 5) == Money(cents: 5), Money(cents: 7))
+
+// Members called like ones of the library that this module cannot see.
+extension Counter {
+    mutating func reset() {
+        add(1000)
+    }
+    var half: String {
+        return "half of \(count)"
+    }
+    static let internalZero = "mine"
+}
+var again = Counter(label: "again")
+again.reset()
+print(again.count, again.half, again.clear(), again.half, Counter.internalZero)
+
+class Room: Shape {
+    var area = "large"
+    func internalOnly() -> String {
+        return "room"
+    }
+}
+let room = Room(sides: 4)
+print(room.internalOnly(), room.area, room.both())
+
+struct Spy: Named {
+    let name = "spy"
+    func greet(_ who: String) -> String {
+        return "hush, " + who
+    }
+    func secret() -> String {
+        return "my secret"
+    }
+}
+print(Spy().secret(), introduce(Spy()))
