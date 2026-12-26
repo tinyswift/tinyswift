@@ -994,6 +994,8 @@ fn children(e: &mut Expr) -> Vec<(&mut Expr, Eval)> {
             };
             let mut v = Vec::new();
             match callee {
+                // A static method's receiver is a type, not a value.
+                Callee::Method(r, _, _) if r.ty == Type::Unknown && matches!(target, CallTarget::Func(_)) => {}
                 Callee::Method(r, _, _) => v.push((&mut **r, if recv_place { Place } else { Always })),
                 Callee::Value(f) => v.push((&mut **f, Always)),
                 _ => {}
