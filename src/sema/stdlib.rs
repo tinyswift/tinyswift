@@ -134,6 +134,37 @@ func __tsFilter<T>(_ xs: [T], _ f: (T) throws -> Bool) rethrows -> [T] {
     }
     return out
 }
+func __tsRemoveAllWhere<T>(_ xs: inout [T], _ f: (T) throws -> Bool) rethrows {
+    var kept: [T] = []
+    for x in xs { if !(try f(x)) { kept.append(x) } }
+    xs = kept
+}
+func __tsSortBy<T>(_ xs: inout [T], _ less: (T, T) throws -> Bool) rethrows {
+    xs = try __tsSortedBy(xs, less)
+}
+func __tsSortedBy<T>(_ xs: [T], _ less: (T, T) throws -> Bool) rethrows -> [T] {
+    var from = xs
+    var width = 1
+    while width < xs.count {
+        var to: [T] = []
+        var start = 0
+        while start < xs.count {
+            let middle = min(start + width, xs.count)
+            let end = min(start + 2 * width, xs.count)
+            var i = start
+            var j = middle
+            while i < middle || j < end {
+                var second = i == middle
+                if i < middle && j < end { second = try less(from[j], from[i]) }
+                if second { to.append(from[j]); j += 1 } else { to.append(from[i]); i += 1 }
+            }
+            start = end
+        }
+        from = to
+        width *= 2
+    }
+    return from
+}
 func __tsForEach<T>(_ xs: [T], _ f: (T) throws -> Void) rethrows {
     for x in xs { try f(x) }
 }
@@ -677,6 +708,51 @@ struct Span<Element> {
     subscript(position: Int) -> Element {
         return __items[position]
     }
+}
+
+// The same for changing the elements in place (`xs.mutableSpan`): the array
+// and the span share the elements, which `sema/spans.rs` makes sure only
+// one of them uses at a time.
+struct MutableSpan<Element>: ~Copyable {
+    let __items: [Element]
+    var count: Int {
+        return __items.count
+    }
+    var isEmpty: Bool {
+        return __items.isEmpty
+    }
+    var indices: Range {
+        return 0..<__items.count
+    }
+    subscript(position: Int) -> Element {
+        get {
+            return __items[position]
+        }
+        set {
+            __tsSetShared(__items, position, newValue)
+        }
+    }
+    var span: Span<Element> {
+        return Span<Element>(__items: __items)
+    }
+    mutating func swapAt(_ i: Int, _ j: Int) {
+        let x = __items[i]
+        __tsSetShared(__items, i, __items[j])
+        __tsSetShared(__items, j, x)
+    }
+    mutating func update(repeating repeatedValue: Element) {
+        for i in 0..<__items.count {
+            __tsSetShared(__items, i, repeatedValue)
+        }
+    }
+}
+
+func __tsMutableSpan<Element>(_ items: inout [Element]) -> MutableSpan<Element> {
+    // Gives the array elements of its own.
+    if !items.isEmpty {
+        items[0] = items[0]
+    }
+    return MutableSpan<Element>(__items: items)
 }
 
 // A dictionary's elements, for its `Sequence` methods (`d.sorted(by:)`).

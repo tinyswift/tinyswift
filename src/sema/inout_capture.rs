@@ -1,69 +1,78 @@
 //! Closures that capture `inout` parameters, or `self` in a mutating
 //! method. A closure passed directly as a non-escaping argument may use
-//! them; the function then works on a local copy, written back when it
+//! them, and so may a local function; the function then works on a local copy, written back when it
 //! returns (Swift's copy-in, copy-out model of `inout`), so backends see
 //! an ordinary captured variable.
 
 use super::*;
 
-/// Whether a closure in `b` refers to a variable called `name`.
+/// Whether a closure or local function in `b` refers to a variable called
+/// `name`.
 pub(super) fn captured_in_closure(b: &Block, name: &str) -> bool {
-    block_any(b, &mut |e| mentions(e, &|x| matches!(&x.kind, ExprKind::Name(n) if n == name), false))
+    in_block(b, &|x| matches!(&x.kind, ExprKind::Name(n) if n == name), false)
 }
 
-/// Whether a closure in `b` uses `self`, explicitly or through one of
-/// `members` (the names of its properties and methods).
+/// Whether a closure or local function in `b` uses `self`, explicitly or
+/// through one of `members` (the names of its properties and methods).
 pub(super) fn self_in_closure(b: &Block, members: &HashSet<String>) -> bool {
     let uses = |x: &Expr| match &x.kind {
         ExprKind::SelfRef => true,
         ExprKind::Name(n) | ExprKind::Call { callee: Callee::Name(n, _), .. } => members.contains(n),
         _ => false,
     };
-    block_any(b, &mut |e| mentions(e, &uses, false))
+    in_block(b, &uses, false)
 }
 
-fn mentions(e: &Expr, pred: &dyn Fn(&Expr) -> bool, inside: bool) -> bool {
+/// Whether local function `f` refers to itself.
+pub(super) fn is_recursive(f: &FuncDecl) -> bool {
+    let uses = |x: &Expr| matches!(&x.kind, ExprKind::Name(n) | ExprKind::Call { callee: Callee::Name(n, _), .. } if *n == f.name);
+    in_block(&f.body, &uses, true)
+}
+
+/// Whether `pred` holds for an expression of `e`, in a closure or local
+/// function unless `inside` already.
+fn in_expr(e: &Expr, pred: &dyn Fn(&Expr) -> bool, inside: bool) -> bool {
     match &e.kind {
-        ExprKind::Closure(c) => block_any(&c.body, &mut |x| mentions(x, pred, true)),
+        ExprKind::Closure(c) => in_block(&c.body, pred, true),
         _ if inside && pred(e) => true,
-        _ => definite::children(e).into_iter().any(|c| mentions(c, pred, inside)),
+        _ => definite::children(e).into_iter().any(|c| in_expr(c, pred, inside)),
     }
 }
 
-fn block_any(b: &Block, f: &mut dyn FnMut(&Expr) -> bool) -> bool {
-    b.stmts.iter().any(|s| stmt_any(s, f))
+fn in_block(b: &Block, pred: &dyn Fn(&Expr) -> bool, inside: bool) -> bool {
+    b.stmts.iter().any(|s| in_stmt(s, pred, inside))
 }
 
-fn conds_any(conds: &[Cond], f: &mut dyn FnMut(&Expr) -> bool) -> bool {
-    conds.iter().any(|c| match c {
-        Cond::Expr(e) | Cond::Let { value: e, .. } | Cond::Case { value: e, .. } => f(e),
-    })
-}
-
-fn stmt_any(s: &Stmt, f: &mut dyn FnMut(&Expr) -> bool) -> bool {
+fn in_stmt(s: &Stmt, pred: &dyn Fn(&Expr) -> bool, inside: bool) -> bool {
+    let expr = |e: &Expr| in_expr(e, pred, inside);
+    let block = |b: &Block| in_block(b, pred, inside);
+    let conds_any = |conds: &[Cond]| {
+        conds.iter().any(|c| match c {
+            Cond::Expr(e) | Cond::Let { value: e, .. } | Cond::Case { value: e, .. } => expr(e),
+        })
+    };
     match &s.kind {
-        StmtKind::VarDecl { init, .. } => init.as_ref().is_some_and(&mut *f),
-        StmtKind::Assign { target, value, .. } => f(target) || f(value),
+        StmtKind::VarDecl { init, .. } => init.as_ref().is_some_and(expr),
+        StmtKind::Assign { target, value, .. } => expr(target) || expr(value),
         StmtKind::Expr(e) | StmtKind::Throw(e) | StmtKind::Return(Some(e)) | StmtKind::TupleDecl { init: e, .. } => {
-            f(e)
+            expr(e)
         }
-        StmtKind::If { conds, then, els } => {
-            conds_any(conds, f) || block_any(then, f) || els.as_ref().is_some_and(|b| block_any(b, f))
-        }
-        StmtKind::Guard { conds, els } => conds_any(conds, f) || block_any(els, f),
-        StmtKind::While { conds, body } => conds_any(conds, f) || block_any(body, f),
+        StmtKind::If { conds, then, els } => conds_any(conds) || block(then) || els.as_ref().is_some_and(block),
+        StmtKind::Guard { conds, els } => conds_any(conds) || block(els),
+        StmtKind::While { conds, body } => conds_any(conds) || block(body),
         StmtKind::Switch { subject, cases } => {
-            f(subject) || cases.iter().any(|c| c.guard.as_ref().is_some_and(&mut *f) || block_any(&c.body, f))
+            expr(subject) || cases.iter().any(|c| c.guard.as_ref().is_some_and(expr) || block(&c.body))
         }
-        StmtKind::RepeatWhile { body, cond } => block_any(body, f) || f(cond),
-        StmtKind::ForRange { lo, hi, body, .. } => f(lo) || f(hi) || block_any(body, f),
-        StmtKind::ForEach { seq, body, .. } => f(seq) || block_any(body, f),
-        StmtKind::Block(b) | StmtKind::Defer(b) => block_any(b, f),
+        StmtKind::RepeatWhile { body, cond } => block(body) || expr(cond),
+        StmtKind::ForRange { lo, hi, body, .. } => expr(lo) || expr(hi) || block(body),
+        StmtKind::ForEach { seq, body, .. } => expr(seq) || block(body),
+        StmtKind::Block(b) | StmtKind::Defer(b) => block(b),
         StmtKind::DoCatch { body, catches, .. } => {
-            block_any(body, f) || catches.iter().any(|c| c.guard.as_ref().is_some_and(&mut *f) || block_any(&c.body, f))
+            block(body) || catches.iter().any(|c| c.guard.as_ref().is_some_and(expr) || block(&c.body))
         }
-        StmtKind::Labeled { body, .. } => stmt_any(body, f),
-        _ => false,
+        StmtKind::Labeled { body, .. } => in_stmt(body, pred, inside),
+        StmtKind::LocalFunc(f) => in_block(&f.body, pred, true),
+        StmtKind::Return(None) | StmtKind::Break(_) | StmtKind::Continue(_) => false,
     }
 }
 

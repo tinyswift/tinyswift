@@ -372,6 +372,19 @@ struct Sig {
     var externC = false
     // `nonisolated`.
     var nonisolated = false
+    // A local function's key in `localSigs`.
+    var unique = ""
+    // The variables of enclosing functions that a local function uses, and
+    // the places it uses of them.
+    var captures: [Captured] = []
+    var uses: [Expr] = []
+}
+
+// A variable captured by a local function: its name and the scope that
+// declares it (0 for `self` itself).
+struct Captured {
+    let name: String
+    let scope: Int
 }
 
 // Where an error thrown at some point goes: "top" (top-level code stops),
@@ -1448,8 +1461,9 @@ struct Checker {
     // Local function signatures, by unique name, and the scopes a local
     // function's body cannot see.
     var localSigs: [String: Sig] = [:]
-    var hidden: [[[String: VarInfo]]] = []
-    var keepScopes = false
+    // Set just before checking the body of a local function, which sees the
+    // scopes and the `self` around it.
+    var localFunction = false
     // Set just before checking an operand where an array slice may stand
     // for a copy (`Array(xs[1...])`, `xs[..<n].count`).
     var sliceOK = false
@@ -1483,6 +1497,13 @@ struct Checker {
     var closureBases: [Int] = []
     // For each closure in `closureBases`: whether it captures anything.
     var closureCaptures: [Bool] = []
+    // What the local functions being checked capture, outermost first, with
+    // how many closures and local functions enclose each.
+    var localCaptures: [[Captured]] = []
+    var localDepths: [Int] = []
+    // The local functions being checked that were called from their bodies.
+    var recursiveLocals: [String] = []
+    var checkedLocals: [String] = []
     // Whether the closure checked last captures anything.
     var lastClosureCaptured = false
     // For each closure in `closureBases`: whether it is a non-escaping
@@ -3484,11 +3505,10 @@ struct Checker {
                 if !isNoncopyable(t) {
                     continue
                 }
-                if !info.noncopyable {
-                    let what = info.isClass ? "class" : "struct"
+                if !info.noncopyable && !info.isClass {
                     throw CheckError(
                         message:
-                        "stored property '\(fi.name)' of 'Copyable'-conforming \(what) '\(d.name)' has non-Copyable type '\(display(t))'"
+                        "stored property '\(fi.name)' of 'Copyable'-conforming struct '\(d.name)' has non-Copyable type '\(display(t))'"
                     )
                 }
                 for f in d.body.fields where f.name == fi.name && !f.ownership.isEmpty {
@@ -3542,7 +3562,6 @@ struct Checker {
             opaquePending = []
             for w in work {
                 let savedScopes = scopes
-                let savedHidden = hidden
                 let savedCtx = (throwCtx, tryDepth, asyncCtx, awaitDepth)
                 let saved = (selfType, staticCtx, inInit, ret, optDepth)
                 let savedMutating = selfMutating
@@ -3559,7 +3578,6 @@ struct Checker {
                 inferring = false
                 let found = inferred
                 scopes = savedScopes
-                hidden = savedHidden
                 (throwCtx, tryDepth, asyncCtx, awaitDepth) = savedCtx
                 (selfType, staticCtx, inInit, ret, optDepth) = saved
                 selfMutating = savedMutating
@@ -4534,8 +4552,9 @@ struct Checker {
             }
         }
         let saved = scopes
-        if keepScopes {
-            keepScopes = false
+        let isLocal = localFunction
+        localFunction = false
+        if isLocal {
             scopes.append([:])
         } else {
             scopes = [scopes[0], [:]]
@@ -4571,10 +4590,12 @@ struct Checker {
             }
         }
         let isStatic = f.kind == "static" || f.kind == "staticGetter"
-        selfType = isStatic ? nil : owner
-        staticCtx = isStatic ? owner : nil
-        // A consuming method owns `self`.
-        selfMutating = sig.isMutating || (f.consuming && owner != nil && structs[owner!]!.noncopyable)
+        if !isLocal {
+            selfType = isStatic ? nil : owner
+            staticCtx = isStatic ? owner : nil
+            // A consuming method owns `self`.
+            selfMutating = sig.isMutating || (f.consuming && owner != nil && structs[owner!]!.noncopyable)
+        }
         inInit = isInit
         assigned = []
         assignedSelf = false
@@ -4965,8 +4986,8 @@ struct Checker {
         }
     }
 
-    // A nested function: it sees globals and other local functions, but
-    // not the enclosing function's variables.
+    // A nested function: its body can use the enclosing function's
+    // variables, which its callers pass along.
     mutating func localFunc(_ f: FuncDecl) throws {
         if !f.generics.isEmpty {
             throw CheckError(message: "generic local functions are not supported yet")
@@ -4974,45 +4995,118 @@ struct Checker {
         if let r = f.ret, case .opaque = r {
             throw CheckError(message: "opaque result types on local functions are not supported yet")
         }
-        let sig = try signature(f, nil)
+        var sig = try signature(f, nil)
         let key = "func \(sig.name)(\(labelsText(sig.labels)))"
         if scopes[scopes.count - 1][key] != nil {
             throw CheckError(message: "invalid redeclaration of '\(sig.name)(\(labelsText(sig.labels)))'")
         }
         counter += 1
         let unique = "\(sig.name)_\(counter)"
+        sig.unique = unique
         localSigs[unique] = sig
         scopes[scopes.count - 1][key] = VarInfo(ty: .void, mutable: false, label: unique)
-        var visible: [String: VarInfo] = [:]
-        for k in 1..<scopes.count {
-            for (n, v) in scopes[k] where n.hasPrefix("func ") {
-                visible[n] = v
-            }
-        }
-        let outer = Array(scopes[1...])
         let saved = (selfType, staticCtx, inInit, ret, selfMutating)
         let savedInit = (assigned, assignedSelf, optDepth)
-        optDepth = 0
-        let savedBases = (closureBases, closureNonescaping, closureCaptures)
-        scopes = [scopes[0], visible]
-        hidden.append(outer)
-        closureBases = []
-        closureNonescaping = []
-        closureCaptures = []
-        keepScopes = true
-        var failure: Error? = nil
-        do {
-            try funcBody(f, sig, nil)
-        } catch {
-            failure = error
+        let savedScopes = scopes
+        // A recursive function passes what it captures on to itself: check
+        // it again until all of that is known.
+        while true {
+            optDepth = 0
+            closureBases.append(scopes.count)
+            closureNonescaping.append(true)
+            closureCaptures.append(false)
+            localCaptures.append([])
+            localDepths.append(closureBases.count - 1)
+            localFunction = true
+            checkedLocals.append(unique)
+            var failure: Error? = nil
+            do {
+                try funcBody(f, sig, nil)
+            } catch {
+                failure = error
+            }
+            localFunction = false
+            closureBases.removeLast()
+            closureNonescaping.removeLast()
+            closureCaptures.removeLast()
+            localDepths.removeLast()
+            checkedLocals.removeLast()
+            let found = localCaptures.removeLast()
+            (selfType, staticCtx, inInit, ret, selfMutating) = saved
+            (assigned, assignedSelf, optDepth) = savedInit
+            scopes = savedScopes
+            if let e = failure {
+                throw e
+            }
+            let known = localSigs[unique]!.captures.count
+            localSigs[unique]!.captures = found
+            if found.count == known || !recursiveLocals.contains(unique) {
+                break
+            }
         }
-        keepScopes = false
-        (closureBases, closureNonescaping, closureCaptures) = savedBases
-        (selfType, staticCtx, inInit, ret, selfMutating) = saved
-        (assigned, assignedSelf, optDepth) = savedInit
-        scopes = [scopes[0]] + hidden.removeLast()
-        if let e = failure {
-            throw e
+        var bound: [String] = []
+        for p in f.params {
+            bound.append(p.name)
+        }
+        var places: [Expr] = []
+        collectPlaces(f.body, bound, &places)
+        var uses: [Expr] = []
+        for e in withLocalUses(places) {
+            if let root = placeRoot(e), root == "self" || isLocalVariable(root) {
+                uses.append(e)
+            }
+        }
+        localSigs[unique]!.uses = uses
+    }
+
+    func isLocalVariable(_ n: String) -> Bool {
+        for k in 1..<scopes.count where scopes[k][n] != nil {
+            return true
+        }
+        return false
+    }
+
+    // `places`, and those that the local functions among them use.
+    func withLocalUses(_ places: [Expr]) -> [Expr] {
+        var out = places
+        for e in places {
+            if case .name(let n) = e, !isLocalVariable(n) {
+                for sig in localFuncs(n) {
+                    out += sig.uses
+                }
+            }
+        }
+        return out
+    }
+
+    // The local functions called `name` in the innermost scope that has any.
+    func localFuncs(_ name: String) -> [Sig] {
+        let prefix = "func \(name)("
+        var i = scopes.count - 1
+        while i >= 1 {
+            var out: [Sig] = []
+            for (k, v) in scopes[i] where k.hasPrefix(prefix) {
+                if let u = v.label, let sig = localSigs[u] {
+                    out.append(sig)
+                }
+            }
+            if !out.isEmpty {
+                return out
+            }
+            i -= 1
+        }
+        return []
+    }
+
+    // The variables that a call of the local function `sig` passes along are
+    // captured by the closures and local functions around the call.
+    mutating func captureForCall(_ sig: Sig) throws {
+        for c in sig.captures {
+            if c.scope == 0 {
+                try selfCapture()
+            } else if let v = scopes[c.scope][c.name] {
+                try capture(c.name, v, c.scope)
+            }
         }
     }
 
@@ -5500,6 +5594,12 @@ struct Checker {
         case .subscriptExpr(let base, _), .subscriptDefault(let base, _, _):
             let bt = try expr(base, nil)
             if case .named(let s) = bt, hasSubscript(s) {
+                // An assignment to a part changes a copy of the element and
+                // assigns that.
+                if verb == "assign to" {
+                    _ = try setterTarget(e)
+                    return
+                }
                 throw CheckError(message: "changing part of a subscript's value is not supported yet")
             }
             if case .pointer(_, let m) = bt {
@@ -5666,8 +5766,7 @@ struct Checker {
             try checkAssignable(target, "assign to")
             if case .selfRef = target, isNoncopyable(tt) {
                 if inInit {
-                    throw CheckError(
-                        message: "assigning to 'self' in an initializer of a noncopyable type is not supported yet")
+                    throw Unsupported(what: "assigning to 'self' in an initializer of a noncopyable type")
                 }
                 throw Unsupported(what: "assigning to noncopyable 'self'")
             }
@@ -5965,6 +6064,11 @@ struct Checker {
             case .none:
                 break
             }
+            // A local function used as a value: a closure that calls it.
+            let locals = localFuncs(n)
+            if !locals.isEmpty {
+                return try localFuncValue(n, locals, plain)
+            }
             // `rawValue` inside an enum with raw values means `self.rawValue`.
             if n == "rawValue", let st = selfType, let rt = structs[st]!.rawType {
                 return rt
@@ -5988,11 +6092,6 @@ struct Checker {
                     throw CheckError(message: "functions with 'inout' parameters cannot be used as values yet ('\(n)')")
                 }
                 return .function(sig.params, sig.ret, sig.throwsType == nil ? "" : "throws")
-            }
-            for h in hidden {
-                for sc in h where sc[n] != nil {
-                    throw CheckError(message: "nested functions cannot capture local variable '\(n)' yet")
-                }
             }
             throw CheckError(message: "cannot find '\(n)' in scope")
         case .paren(let inner):
@@ -6260,6 +6359,8 @@ struct Checker {
                     return .bool
                 case "first", "last":
                     return .optional(elem)
+                case "span", "mutableSpan":
+                    throw Unsupported(what: "spans")
                 default:
                     throw CheckError(message: "value of type '\(display(bt))' has no member '\(field)'")
                 }
@@ -6787,7 +6888,7 @@ struct Checker {
             if inout {
                 throw CheckError(message: "passing value of type '\(display(want))' to an inout parameter requires explicit '&'")
             }
-            if case .closure = args[k].value, case .function = want, k < sig.escaping.count, !sig.escaping[k] {
+            if isClosureArg(args[k].value), case .function = want, k < sig.escaping.count, !sig.escaping[k] {
                 nonescapingArg = true
             }
             let t: Ty
@@ -7105,9 +7206,7 @@ struct Checker {
         if op == "compactMap", case .closure = f {
             optionalResult = true
         }
-        if case .closure = f {
-            nonescapingArg = true
-        }
+        nonescapingArg = isClosureArg(f)
         let ft: Ty
         do {
             ft = try expr(f, want)
@@ -7154,10 +7253,57 @@ struct Checker {
         }
     }
 
+    mutating func localFuncValue(_ n: String, _ cands: [Sig], _ want: Ty?) throws -> Ty {
+        let nonescaping = nonescapingArg
+        nonescapingArg = false
+        var pick: Sig? = nil
+        if cands.count == 1 {
+            pick = cands[0]
+        } else if let t = want, case .function(let ps, let r, _) = t {
+            for c in cands where pick == nil && sameTypes(c.params, ps) && same(c.ret, r) {
+                pick = c
+            }
+        }
+        guard let sig = pick else {
+            throw CheckError(message: "ambiguous use of '\(n)'")
+        }
+        if sig.inouts.contains(true) {
+            throw CheckError(message: "functions with 'inout' parameters cannot be used as values yet ('\(n)')")
+        }
+        if sig.throwsType != nil || sig.isAsync {
+            throw Unsupported(what: "throwing local functions as values")
+        }
+        closureBases.append(scopes.count)
+        closureNonescaping.append(nonescaping)
+        closureCaptures.append(false)
+        defer {
+            closureBases.removeLast()
+            closureNonescaping.removeLast()
+            lastClosureCaptured = closureCaptures.removeLast()
+        }
+        try captureForCall(sig)
+        return .function(sig.params, sig.ret, (sig.isAsync ? "async " : "") + (sig.throwsType == nil ? "" : "throws"))
+    }
+
+    // Whether `e` is a closure, or a local function used as one.
+    func isClosureArg(_ e: Expr) -> Bool {
+        switch e {
+        case .closure:
+            return true
+        case .name(let n):
+            return !isLocalVariable(n) && !localFuncs(n).isEmpty
+        default:
+            return false
+        }
+    }
+
     // `self` used inside a closure.
     mutating func selfCapture() throws {
         for k in 0..<closureCaptures.count {
             closureCaptures[k] = true
+        }
+        for k in 0..<localCaptures.count {
+            addCapture(k, Captured(name: "self", scope: 0))
         }
         if !closureBases.isEmpty && selfMutating {
             // A mutating method works on a copy of `self` that non-escaping
@@ -7186,8 +7332,25 @@ struct Checker {
             i -= 1
         }
         // Globals (scope 0) are not captured.
-        for k in 0..<closureBases.count where closureBases[k] > i && i > 0 {
+        if i > 0 {
+            try capture(n, v, i)
+        }
+    }
+
+    mutating func addCapture(_ k: Int, _ c: Captured) {
+        for old in localCaptures[k] where old.name == c.name && old.scope == c.scope {
+            return
+        }
+        localCaptures[k].append(c)
+    }
+
+    // The variable `n` of scope `i` is used in the closures being checked.
+    mutating func capture(_ n: String, _ v: VarInfo, _ i: Int) throws {
+        for k in 0..<closureBases.count where closureBases[k] > i {
             closureCaptures[k] = true
+        }
+        for k in 0..<localCaptures.count where closureBases[localDepths[k]] > i {
+            addCapture(k, Captured(name: n, scope: i))
         }
         if !v.isInout {
             return
@@ -7482,28 +7645,40 @@ struct Checker {
 
     // While a call changes a local variable in place, a closure passed
     // along may not use it. `changed` are the places it changes.
+    // So may a local function that is called.
     mutating func closureOverlaps(_ changed: [Expr], _ args: [Arg], _ sig: Sig?) throws {
+        if let s = sig {
+            try usesOverlap(changed, s.uses)
+        }
         for k in 0..<args.count {
-            guard case .closure(let cl) = args[k].value else {
+            var used: [Expr] = []
+            switch args[k].value {
+            case .closure(let cl):
+                var bound: [String] = []
+                for p in cl.params {
+                    bound.append(p.name)
+                }
+                collectPlaces(cl.body, bound, &used)
+            case .name where isClosureArg(args[k].value):
+                used.append(args[k].value)
+            default:
                 continue
             }
             if let s = sig, k >= s.escaping.count || s.escaping[k] {
                 continue
             }
-            var bound: [String] = []
-            for p in cl.params {
-                bound.append(p.name)
-            }
-            var used: [Expr] = []
-            collectPlaces(cl.body, bound, &used)
-            for e in changed {
-                let p = accessPath(e)
-                for u in used where overlaps(p, accessPath(u)) {
-                    if try isLocalPlace(e) {
-                        throw CheckError(message: "overlapping accesses to '\(p[0])'")
-                    }
-                    break
+            try usesOverlap(changed, withLocalUses(used))
+        }
+    }
+
+    mutating func usesOverlap(_ changed: [Expr], _ used: [Expr]) throws {
+        for e in changed {
+            let p = accessPath(e)
+            for u in used where overlaps(p, accessPath(u)) {
+                if try isLocalPlace(e) {
+                    throw CheckError(message: "overlapping accesses to '\(p[0])'")
                 }
+                break
             }
         }
     }
@@ -7635,11 +7810,16 @@ struct Checker {
             break
         }
         // A local function shadows everything else.
+        var args = args
+        (args, labels) = withDefaults(localFuncs(name), args, labels)
         if let sig = localFuncSig(name, labels) {
             try checkArgs(args, sig)
+            if checkedLocals.contains(sig.unique) {
+                recursiveLocals.append(sig.unique)
+            }
+            try captureForCall(sig)
             return sig.ret
         }
-        var args = args
         if let s = staticCtx {
             var cands: [Sig] = []
             for sig in structs[s]!.staticMethods where sig.name == name {
@@ -8981,6 +9161,8 @@ struct Definite {
     var scopes: [[String: Int]] = [[:]]
     // Variables of enclosing functions (ids below `base`) are captured.
     var base = 0
+    // By local function, the variables it captures.
+    var localUses: [String: [Int]] = [:]
     var targets: [DITarget] = []
     // For each enclosing `do` with `catch` clauses: the states where an
     // error can be thrown.
@@ -9017,6 +9199,8 @@ struct Definite {
     // A whole function body (or the top-level code).
     mutating func body(_ b: [Stmt]) throws {
         let saved = (scopes, base, targets, throwing)
+        let savedUses = localUses
+        localUses = [:]
         scopes = [[:]]
         base = names.count
         targets = []
@@ -9024,6 +9208,55 @@ struct Definite {
         var st = Flow()
         try block(b, &st)
         (scopes, base, targets, throwing) = saved
+        localUses = savedUses
+    }
+
+    // A local function: what it captures must be initialized where it is
+    // called, so its body takes that for granted.
+    mutating func localFunc(_ f: FuncDecl) throws {
+        bind(f.name)
+        var bound: [String] = []
+        for p in f.params {
+            bound.append(p.name)
+        }
+        var used: [String] = []
+        collectNames(f.body, bound, &used)
+        var ids: [Int] = []
+        for n in used {
+            if lookup(n) >= 0 {
+                ids.append(lookup(n))
+            } else if n != f.name {
+                ids += localUses[n] ?? []
+            }
+        }
+        let saved = (base, targets, throwing)
+        base = names.count
+        targets = []
+        throwing = []
+        var st = Flow()
+        for id in 0..<names.count {
+            st.def.append(id)
+        }
+        scopes.append([:])
+        for p in f.params {
+            bind(p.name)
+        }
+        localUses[f.name] = ids
+        try block(f.body, &st)
+        scopes.removeLast()
+        (base, targets, throwing) = saved
+        localUses[f.name] = ids
+    }
+
+    // A use of the local function `n`.
+    func localCall(_ n: String, _ st: Flow, _ user: String) throws {
+        guard let ids = localUses[n], lookup(n) < 0, st.live else {
+            return
+        }
+        for id in ids where !st.def.contains(id) {
+            let by = id < base ? "closure" : user
+            throw CheckError(message: "\(what(id)) '\(names[id])' captured by a \(by) before being initialized")
+        }
     }
 
     mutating func block(_ b: [Stmt], _ st: inout Flow) throws {
@@ -9280,8 +9513,7 @@ struct Definite {
             }
             st = joinFlows(end, targets.removeLast().breaks)
         case .localFunc(let f):
-            bind(f.name)
-            try body(f.body)
+            try localFunc(f)
         case .labeled(let l, let inner):
             try stmt(inner, &st, l)
         }
@@ -9359,6 +9591,7 @@ struct Definite {
         switch e {
         case .name(let n):
             try uninit(n, st, "used")
+            try localCall(n, st, "closure")
         case .inOut(let x):
             if case .name(let n) = x {
                 try uninit(n, st, "passed by reference")
@@ -9406,6 +9639,9 @@ struct Definite {
             }
             for a in args {
                 try expr(a.value, &st)
+            }
+            if case .name(let n) = callee {
+                try localCall(n, st, "local function")
             }
         case .member(let x, _), .field(let x, _), .unary(_, let x), .awaitExpr(let x), .asyncLet(let x), .force(let x), .bind(let x),
                 .optional(let x), .paren(let x), .cast(let x, _, _):
@@ -9934,6 +10170,17 @@ struct Mover {
                 throw CheckError(message: "'\(sourceName(k))' cannot be consumed in a 'defer'")
             }
         case .localFunc(let f):
+            var bound: [String] = []
+            for p in f.params {
+                bound.append(p.name)
+            }
+            var used: [String] = []
+            collectNames(f.body, bound, &used)
+            for n in used {
+                if let v = lookupVar(n), v.nc {
+                    throw Unsupported(what: "noncopyable captures")
+                }
+            }
             try function(f, nil)
         case .labeled(let label, let body):
             pendingLabel = label
@@ -10385,6 +10632,12 @@ func collectPlaces(_ stmts: [Stmt], _ outer: [String], _ out: inout [Expr]) {
             }
         case .labeled(_, let body):
             blocks.append([body])
+        case .localFunc(let f):
+            var inner = bound + [f.name]
+            for p in f.params {
+                inner.append(p.name)
+            }
+            collectPlaces(f.body, inner, &out)
         default:
             break
         }
@@ -10396,6 +10649,8 @@ func collectPlaces(_ stmts: [Stmt], _ outer: [String], _ out: inout [Expr]) {
             bound.append(n)
         case .tupleDecl(_, let ns, _):
             bound += ns
+        case .localFunc(let f):
+            bound.append(f.name)
         default:
             break
         }

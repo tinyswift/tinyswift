@@ -123,12 +123,11 @@ pub(super) fn check(
             let span = fd.map_or(sd.name_span, |d| d.span);
             check_type(structs, fi.ty, Some(span))?;
             if is_nc(fi.ty) {
-                if !info.noncopyable {
-                    let what = if info.is_class { "class" } else { "struct" };
+                if !info.noncopyable && !info.is_class {
                     return Err(Diagnostic::error(
                         span,
                         format!(
-                            "stored property '{}' of 'Copyable'-conforming {what} '{}' has non-Copyable type '{}'",
+                            "stored property '{}' of 'Copyable'-conforming struct '{}' has non-Copyable type '{}'",
                             fi.name, info.name, fi.ty
                         ),
                     ));
@@ -220,6 +219,12 @@ fn function(
     let mut m = Mover::new(structs, sigs, moved, false);
     for (name, v) in outer {
         m.vars.insert(name.clone(), VarState { storage: Storage::Captured, ..*v });
+    }
+    // Its callers lend it the variables it uses.
+    for cap in &sig.captures {
+        let noncopyable = m.is_nc(cap.ty);
+        let storage = if noncopyable { Storage::Borrowed } else { Storage::Captured };
+        m.vars.insert(cap.name.clone(), VarState { storage, noncopyable, loop_depth: 0 });
     }
     for (p, (&t, &owned)) in f.params.iter().zip(sig.params.iter().zip(&sig.owned)) {
         check_type(structs, t, Some(p.span))?;
@@ -868,6 +873,10 @@ impl Mover<'_> {
                         }
                         self.arg_escaping = self.sigs.get(sym.as_str()).map(|s| s.escaping.clone());
                         self.args(args, Some(owned.as_deref().unwrap_or(&[])))?;
+                        let captures = self.sigs.get(sym.as_str()).map(|s| s.captures.clone()).unwrap_or_default();
+                        for cap in captures {
+                            self.use_var(&cap.name, Ctx::Borrow, e.span, false)?;
+                        }
                     }
                     CallTarget::Method { symbol, .. } | CallTarget::Super(symbol) => {
                         let sig = self.sigs.get(symbol.as_str()).cloned();

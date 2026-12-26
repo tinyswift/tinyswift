@@ -19,6 +19,7 @@ mod json;
 mod moves;
 mod parallel;
 mod protocols;
+mod spans;
 pub mod stdlib;
 mod throwing;
 pub use existentials::{Req, Witness};
@@ -45,6 +46,9 @@ pub struct FuncSig {
     pub inouts: Vec<bool>,
     /// Which parameters are `@escaping` closures.
     pub escaping: Vec<bool>,
+    /// The variables of enclosing functions that a local function uses. Its
+    /// callers pass them along, in front of the arguments.
+    pub captures: Vec<Capture>,
     /// Which parameters are variadic (`Int...`, of type `[Int]`).
     pub variadic: Vec<bool>,
     /// `rethrows`: a call throws only when a function argument throws.
@@ -568,7 +572,7 @@ fn check_program(mut program: Program, intrinsics: bool) -> Result<Checked> {
         self_ctx: None,
         static_ctx: None,
         in_init: false,
-        hidden: Vec::new(),
+        enclosing: None,
         closures: Vec::new(),
         boxed: HashSet::new(),
         statics: HashMap::new(),
@@ -645,7 +649,7 @@ fn check_program(mut program: Program, intrinsics: bool) -> Result<Checked> {
         _ => false,
     });
     if !cx.intrinsics && !stdlib::own_names(&program).contains("Span") {
-        check_spans(&program)?;
+        spans::check_types(&program)?;
     }
     if !cx.intrinsics {
         cx.foundation = program.imports.iter().any(|m| m == "Foundation");
@@ -1222,12 +1226,16 @@ fn check_program(mut program: Program, intrinsics: bool) -> Result<Checked> {
     // Also keeps Swift's evaluation order of assignments.
     {
         let any = cx.error_type(Span::default())?;
-        definite::check(&program)?;
+        definite::check(&program, &cx.all_sigs)?;
         let hidden = throwing::normalize(&mut program, &cx.all_sigs, &cx.existentials, any)?;
         cx.globals.extend(hidden);
     }
     let moved = moves::check(&mut program, &cx.structs, &cx.all_sigs)?;
-    exclusivity::check_closures(&mut program, &cx)?;
+    {
+        let scan = exclusivity::Scan::new(&mut program, &cx);
+        exclusivity::check_closures(&mut program, &scan)?;
+        spans::check(&mut program, &scan)?;
+    }
     for (t, span) in std::mem::take(&mut cx.pointer_structs) {
         if !cx.is_c_struct(t) {
             return Err(Diagnostic::error(
@@ -1497,7 +1505,64 @@ fn calls_super_init(b: &Block) -> bool {
 }
 
 fn assigns_self(b: &Block) -> bool {
-    walk_stmts(b, &mut |s| matches!(&s.kind, StmtKind::Assign { target: Expr { kind: ExprKind::SelfRef, .. }, .. }))
+    walk_stmts(b, &mut |s| match &s.kind {
+        StmtKind::Assign { target: Expr { kind: ExprKind::SelfRef, .. }, .. } => true,
+        StmtKind::Expr(Expr { kind: ExprKind::Call { callee: Callee::Name(n, _), .. }, .. }) => n == SWAP_CONTENTS,
+        _ => false,
+    })
+}
+
+/// In the unchecked initializer body `b`: where `self` is assigned (or
+/// another initializer called) after a value was already given to `self` or
+/// one of its stored properties `fields`. `set` is whether one was.
+fn replaces_self(b: &Block, fields: &[FieldInfo], set: &mut bool) -> Option<Span> {
+    let is_field = |e: &Expr| match &e.kind {
+        ExprKind::Name(n) => fields.iter().any(|f| f.name == *n),
+        ExprKind::Member(b, ..) => matches!(b.kind, ExprKind::SelfRef),
+        _ => false,
+    };
+    let branches = |blocks: Vec<&Block>, set: &mut bool| {
+        let before = *set;
+        blocks.into_iter().find_map(|b| {
+            let mut inner = before;
+            let found = replaces_self(b, fields, &mut inner);
+            *set |= inner;
+            found
+        })
+    };
+    b.stmts.iter().find_map(|s| {
+        let whole = match &s.kind {
+            StmtKind::Assign { target, .. } => matches!(target.kind, ExprKind::SelfRef),
+            StmtKind::Expr(Expr { kind: ExprKind::Call { callee: Callee::Method(r, n, _), .. }, .. }) => {
+                n == "init" && matches!(r.kind, ExprKind::SelfRef)
+            }
+            _ => false,
+        };
+        if whole {
+            return std::mem::replace(set, true).then_some(s.span);
+        }
+        match &s.kind {
+            StmtKind::Assign { target, .. } => {
+                *set |= is_field(target);
+                None
+            }
+            StmtKind::If { then, els, .. } => branches(std::iter::once(then).chain(els).collect(), set),
+            StmtKind::Switch { cases, .. } => branches(cases.iter().map(|c| &c.body).collect(), set),
+            StmtKind::DoCatch { body, catches, .. } => {
+                replaces_self(body, fields, set).or_else(|| branches(catches.iter().map(|c| &c.body).collect(), set))
+            }
+            StmtKind::Guard { els: b, .. } => branches(vec![b], set),
+            StmtKind::Block(b) | StmtKind::Defer(b) => replaces_self(b, fields, set),
+            StmtKind::While { body, .. }
+            | StmtKind::RepeatWhile { body, .. }
+            | StmtKind::ForRange { body, .. }
+            | StmtKind::ForEach { body, .. } => {
+                // The body may run again.
+                replaces_self(body, fields, set).or_else(|| replaces_self(body, fields, set))
+            }
+            _ => None,
+        }
+    })
 }
 
 fn assigns_field(b: &Block, field: &str) -> bool {
@@ -1634,9 +1699,9 @@ struct Checker {
     static_ctx: Option<StructId>,
     /// Inside an `init`.
     in_init: bool,
-    /// Local scopes hidden while checking a nested function's body, which
-    /// cannot capture them yet.
-    hidden: Vec<Vec<HashMap<String, VarInfo>>>,
+    /// `self_ctx`, `static_ctx` and `nonisolated_ctx` where the local
+    /// function to check next is declared.
+    enclosing: Option<Enclosing>,
     /// `static let/var` members, by type and name.
     statics: HashMap<(StructId, String), VarInfo>,
     aliases: HashMap<String, Type>,
@@ -1763,6 +1828,8 @@ struct InstanceItem {
     finished: bool,
 }
 
+type Enclosing = (Option<(StructId, bool)>, Option<StructId>, bool);
+
 struct ClosureCtx {
     /// Variables in scopes below this index are outside the closure.
     base: usize,
@@ -1770,6 +1837,8 @@ struct ClosureCtx {
     /// Passed directly as an argument for a parameter that is not
     /// `@escaping`: the closure ends with the call.
     nonescaping: bool,
+    /// A local function, which only its callers pass the variables to.
+    function: bool,
 }
 
 impl Checker {
@@ -2374,6 +2443,7 @@ impl Checker {
             defaults,
             inouts,
             escaping: f.params.iter().map(|p| p.escaping).collect(),
+            captures: Vec::new(),
             variadic: f.params.iter().map(|p| p.variadic).collect(),
             rethrows,
             owned,
@@ -2504,25 +2574,87 @@ impl Checker {
         let info = VarInfo { ty: Type::Void, mutable: false, unique: sig.symbol.clone() };
         self.scopes.last_mut().unwrap().insert(key, info);
 
-        // Check the body with only globals and local functions in scope.
-        let visible: HashMap<String, VarInfo> = self.scopes[1..]
+        // The body can use the variables of the enclosing functions. A
+        // recursive function passes them on to itself, so its body is
+        // checked again until all of them are known.
+        let saved = (self.self_ctx, self.static_ctx, self.in_init, self.ret_ty, self.opt_depth, self.nonisolated_ctx);
+        let original = inout_capture::is_recursive(f).then(|| f.clone());
+        let hoisted = self.hoisted.len();
+        loop {
+            (self.in_init, self.opt_depth) = (false, 0);
+            self.enclosing = Some((self.self_ctx, self.static_ctx, self.nonisolated_ctx));
+            let ctx = ClosureCtx { base: self.scopes.len(), captures: Vec::new(), nonescaping: true, function: true };
+            self.closures.push(ctx);
+            let scopes = self.scopes.len();
+            let r = self.func_body(f, None);
+            self.scopes.truncate(scopes);
+            let captures = self.closures.pop().unwrap().captures;
+            (self.self_ctx, self.static_ctx, self.in_init, self.ret_ty, self.opt_depth, self.nonisolated_ctx) = saved;
+            r?;
+            let sig = self.all_sigs.get_mut(&f.symbol).expect("declared above");
+            let known = std::mem::replace(&mut sig.captures, captures).len();
+            match &original {
+                Some(o) if known < sig.captures.len() => {
+                    *f = o.clone();
+                    self.hoisted.truncate(hoisted);
+                }
+                _ => return Ok(()),
+            }
+        }
+    }
+
+    /// A local function used as a value: a closure that calls it, and its
+    /// type.
+    fn local_func_value(&self, name: &str, span: Span, expected: Option<Type>) -> Option<Result<(Expr, Type)>> {
+        let cands = self.local_funcs(name);
+        if cands.is_empty() {
+            return None;
+        }
+        let want = expected.map(|t| t.optional_inner().unwrap_or(t)).and_then(Type::func_parts);
+        let sig = match (cands.as_slice(), want) {
+            ([one], _) => *one,
+            (_, Some((ps, r))) => *cands.iter().find(|s| s.params == ps && s.ret == r)?,
+            _ => return Some(Err(Diagnostic::error(span, format!("ambiguous use of '{name}'")))),
+        };
+        if sig.inouts.contains(&true) {
+            return Some(Err(Diagnostic::error(
+                span,
+                format!("functions with 'inout' parameters cannot be used as values yet ('{name}')"),
+            )));
+        }
+        let new = |kind| Expr::new(kind, span);
+        let params: Vec<String> = (0..sig.params.len()).map(|i| format!("$arg{i}")).collect();
+        let args = params
             .iter()
-            .flat_map(|s| s.iter().filter(|(k, _)| k.starts_with("func ")))
-            .map(|(k, v)| (k.clone(), v.clone()))
-            .collect();
-        let outer = self.scopes.split_off(1);
-        self.scopes.push(visible);
-        self.hidden.push(outer);
-        let saved = (self.self_ctx, self.static_ctx, self.in_init, self.ret_ty, self.opt_depth);
-        (self.self_ctx, self.static_ctx, self.in_init, self.opt_depth) = (None, None, false, 0);
-        let closures = std::mem::take(&mut self.closures);
-        let r = self.func_body(f, None);
-        self.closures = closures;
-        (self.self_ctx, self.static_ctx, self.in_init, self.ret_ty, self.opt_depth) = saved;
-        self.scopes.truncate(1);
-        let outer = self.hidden.pop().unwrap();
-        self.scopes.extend(outer);
-        r
+            .zip(&sig.labels)
+            .map(|(p, label)| Arg { label: label.clone(), value: new(ExprKind::Name(p.clone())) });
+        let mut call = new(ExprKind::Call {
+            callee: Callee::Name(name.to_string(), span),
+            args: args.collect(),
+            target: CallTarget::Unresolved,
+        });
+        if sig.is_async {
+            call = new(ExprKind::Await(Box::new(call)));
+        }
+        if sig.throws.is_some() {
+            call = new(ExprKind::Try(TryKind::Plain, Box::new(call)));
+        }
+        let closure = Closure {
+            params: params.into_iter().map(|p| (p, None, span)).collect(),
+            implicit_params: false,
+            ret: None,
+            throws: sig.throws.is_some(),
+            is_async: sig.is_async,
+            trailing: false,
+            body: Block { stmts: vec![Stmt { kind: StmtKind::Expr(call), span }] },
+            symbol: String::new(),
+            capture_list: Vec::new(),
+            captures: Vec::new(),
+            param_types: sig.params.clone(),
+            ret_type: sig.ret,
+        };
+        let t = Type::func_effects(sig.params.clone(), sig.ret, sig.throws.is_some(), sig.is_async);
+        Some(Ok((new(ExprKind::Closure(Box::new(closure))), t)))
     }
 
     /// Records a generic function template after checking what can be
@@ -2992,7 +3124,6 @@ impl Checker {
             for (f, owner) in std::mem::take(&mut self.opaque_pending) {
                 let mut body = f.clone();
                 let outer = self.scopes.split_off(1);
-                let hidden = self.hidden.len();
                 let saved = (self.self_ctx, self.static_ctx, self.in_init, self.ret_ty, self.opt_depth);
                 let closures = std::mem::take(&mut self.closures);
                 self.infer_ret = Some(None);
@@ -3000,7 +3131,6 @@ impl Checker {
                 let found = self.infer_ret.take().flatten();
                 self.scopes.truncate(1);
                 self.scopes.extend(outer);
-                self.hidden.truncate(hidden);
                 (self.self_ctx, self.static_ctx, self.in_init, self.ret_ty, self.opt_depth) = saved;
                 self.closures = closures;
                 let span = f.ret.as_ref().map(|r| r.span).unwrap_or(f.name_span);
@@ -3206,6 +3336,95 @@ impl Checker {
         }
     }
 
+    /// Like `fill_member_defaults`, for local functions.
+    fn fill_local_defaults(&self, name: &str, args: &mut Vec<Arg>, labels: &mut Vec<Option<String>>) {
+        let cands = self.local_funcs(name);
+        if cands.iter().any(|s| s.labels == *labels && !s.variadic.contains(&true)) {
+            return;
+        }
+        for s in cands {
+            if fill_defaults(&s.labels, &s.defaults, &s.variadic, args) {
+                labels.clone_from(&s.labels);
+                return;
+            }
+        }
+    }
+
+    /// The local functions called `name` in the innermost scope that has any.
+    fn local_funcs(&self, name: &str) -> Vec<&FuncSig> {
+        let prefix = format!("func {name}(");
+        for scope in self.scopes[1..].iter().rev() {
+            let mut found: Vec<&FuncSig> =
+                scope.iter().filter(|(k, _)| k.starts_with(&prefix)).map(|(_, v)| &self.all_sigs[&v.unique]).collect();
+            if !found.is_empty() {
+                found.sort_by(|a, b| a.symbol.cmp(&b.symbol));
+                return found;
+            }
+        }
+        Vec::new()
+    }
+
+    /// Whether `e` is `x[i]` with a subscript that one of the program's own
+    /// types declares, and an element that is a value.
+    fn is_user_subscript(&mut self, e: &Expr) -> bool {
+        let ExprKind::Subscript(base, index) = &e.kind else { return false };
+        let plain = match &index.kind {
+            ExprKind::Tuple(elems) => elems.iter().all(|(_, i)| plain_expr(i)),
+            _ => plain_expr(index),
+        };
+        // (The setter's receiver is evaluated again.)
+        if has_call(base) || !plain_expr(base) || !plain {
+            return false;
+        }
+        let user = matches!(self.expr(&mut (**base).clone(), None), Ok(Type::Struct(_) | Type::Class(_)));
+        user && self.expr(&mut e.clone(), None).is_ok_and(|t| !matches!(t, Type::Class(_)))
+    }
+
+    /// How far down the assignment target `e` the outermost such subscript
+    /// is that `e` is a part of.
+    fn subscript_depth(&mut self, e: &Expr) -> Option<usize> {
+        let base = path_base(e)?;
+        if self.is_user_subscript(base) { Some(1) } else { self.subscript_depth(base).map(|d| d + 1) }
+    }
+
+    /// Whether the assignment must go through a copy of an element: it
+    /// changes a part of it, or would evaluate its index twice.
+    fn changes_part_of_subscript(&mut self, target: &Expr, op: AssignOp, value: &Expr) -> bool {
+        let mut at = Some(target);
+        while at.is_some_and(|e| !matches!(e.kind, ExprKind::Subscript(..))) {
+            at = at.and_then(path_base);
+        }
+        if at.is_none() {
+            return false;
+        }
+        if let ExprKind::Subscript(_, index) = &target.kind
+            && matches!(op, AssignOp::Compound(_))
+            && has_call(index)
+            && self.is_user_subscript(target)
+        {
+            return true;
+        }
+        if self.subscript_depth(target).is_none() {
+            return false;
+        }
+        // The value is evaluated first, in a variable of its own type.
+        !has_call(value) || {
+            let want = self.expr(&mut target.clone(), None).ok();
+            plain_expr(value) && want.is_some() && self.expr(&mut value.clone(), None).ok() == want
+        }
+    }
+
+    /// Whether the checked place `e` is part of an object.
+    fn shared_storage(&self, e: &Expr) -> bool {
+        match &e.kind {
+            ExprKind::Member(b, ..) if matches!(b.ty, Type::Class(id) if !self.struct_info(id).noncopyable) => true,
+            ExprKind::Member(b, ..) | ExprKind::Paren(b) | ExprKind::Subscript(b, _) | ExprKind::TupleField(b, _) => {
+                self.shared_storage(b)
+            }
+            _ => false,
+        }
+    }
+
     /// `t` with the generic parameters bound so far substituted; unbound
     /// ones become `Unknown`.
     fn partial_type(&mut self, t: &TypeRef, names: &[String], bound: &HashMap<String, Type>) -> Option<Type> {
@@ -3217,6 +3436,15 @@ impl Checker {
         let r = self.resolve_type(t).ok();
         self.type_params = saved;
         r
+    }
+
+    /// Whether `e` is a closure, or a local function (which becomes one).
+    fn is_closure(&self, e: &Expr) -> bool {
+        match &e.kind {
+            ExprKind::Closure(_) => true,
+            ExprKind::Name(n) => self.lookup(n).is_none() && !self.local_funcs(n).is_empty(),
+            _ => false,
+        }
     }
 
     /// The symbol of a local function `name(labels)` in scope, if any.
@@ -3261,6 +3489,17 @@ impl Checker {
                 target: CallTarget::Unresolved,
             };
             f.body.stmts.push(Stmt { kind: StmtKind::Expr(Expr::new(call, span)), span });
+        }
+        if f.kind == FuncKind::Init
+            && let Some((id, _)) = owner
+            && self.struct_info(id).noncopyable
+            && !self.struct_info(id).is_enum
+            && let Some(span) = replaces_self(&f.body, &self.struct_info(id).fields, &mut false)
+        {
+            return Err(Diagnostic::error(
+                span,
+                "replacing a 'self' that already has values is not supported yet in an initializer of a noncopyable type",
+            ));
         }
         self.scopes.push(HashMap::new());
         // Default values are checked here once; each call that uses one
@@ -3322,7 +3561,9 @@ impl Checker {
             let stmts = inout_capture::copy_stmts(&name, span);
             f.body.stmts.splice(0..0, stmts);
         }
+        let enclosing = self.enclosing.take();
         match f.kind {
+            _ if enclosing.is_some() => {}
             FuncKind::Static | FuncKind::StaticGetter => self.static_ctx = owner.map(|o| o.0),
             _ => {
                 self.self_ctx = sig.owner.map(|(id, m)| {
@@ -3333,6 +3574,9 @@ impl Checker {
         }
         self.in_init = f.kind == FuncKind::Init;
         self.nonisolated_ctx = self.nonisolated.contains(&sig.symbol);
+        if let Some(outer) = enclosing {
+            (self.self_ctx, self.static_ctx, self.nonisolated_ctx) = outer;
+        }
         // Parameters live in their own scope, so the body may shadow them
         // (`guard let x = x`).
         let r = self.block(&mut f.body);
@@ -3593,6 +3837,50 @@ impl Checker {
                 s.kind = StmtKind::Block(Block { stmts });
                 return self.stmt(s);
             }
+            StmtKind::Assign { target, op, value } if self.changes_part_of_subscript(target, *op, value) => {
+                // `g[i].x = v` with a subscript of the program's own types
+                // changes a copy and writes it back, like the case above.
+                let span = s.span;
+                let mut stmts = Vec::new();
+                let mut hoist = |cx: &mut Self, e: &mut Expr, mutable: bool| {
+                    cx.counter += 1;
+                    let name = format!("element {}", cx.counter);
+                    let init = Some(std::mem::replace(e, Expr::new(ExprKind::Name(name.clone()), e.span)));
+                    let resolved = Type::Unknown;
+                    let kind = StmtKind::VarDecl { mutable, name, name_span: span, ty: None, init, resolved };
+                    stmts.push(Stmt { kind, span });
+                };
+                let mut target = std::mem::replace(target, Expr::new(ExprKind::Nil, span));
+                let mut value = std::mem::replace(value, Expr::new(ExprKind::Nil, span));
+                let depth = self.subscript_depth(&target);
+                let element = path_part(&mut target, depth.unwrap_or(0));
+                let ExprKind::Subscript(_, index) = &mut element.kind else { unreachable!("found above") };
+                let indexes = match &mut index.kind {
+                    ExprKind::Tuple(elems) => elems.iter_mut().map(|e| &mut e.1).collect(),
+                    _ => vec![&mut **index],
+                };
+                for i in indexes {
+                    if has_call(i) {
+                        hoist(self, i, false);
+                    }
+                }
+                let whole = element.clone();
+                let mut write_back = None;
+                if let Some(depth) = depth {
+                    if has_call(&value) {
+                        hoist(self, &mut value, false);
+                    }
+                    let element = path_part(&mut target, depth);
+                    hoist(self, element, true);
+                    let value = element.clone();
+                    write_back =
+                        Some(Stmt { kind: StmtKind::Assign { target: whole, op: AssignOp::Assign, value }, span });
+                }
+                stmts.push(Stmt { kind: StmtKind::Assign { target, op: *op, value }, span });
+                stmts.extend(write_back);
+                s.kind = StmtKind::Block(Block { stmts });
+                return self.stmt(s);
+            }
             StmtKind::Assign { target, op, value } => {
                 if matches!(op, AssignOp::Assign)
                     && let (ExprKind::Name(a), ExprKind::Name(b)) = (&target.kind, &value.kind)
@@ -3624,12 +3912,6 @@ impl Checker {
                 // `self = value` in a noncopyable type: the new value's
                 // contents are swapped into `self`'s object, and the old
                 // ones are destroyed with the new value's object.
-                if matches!(target.kind, ExprKind::SelfRef) && self.is_noncopyable(tt) && self.in_init {
-                    return Err(Diagnostic::error(
-                        target.span,
-                        "assigning to 'self' in an initializer of a noncopyable type is not supported yet",
-                    ));
-                }
                 if matches!(target.kind, ExprKind::SelfRef) && self.is_noncopyable(tt) && matches!(tt, Type::Class(_)) {
                     self.expr(value, Some(tt))?;
                     self.convert(value, tt)?;
@@ -3639,10 +3921,16 @@ impl Checker {
                         v = Expr { kind: ExprKind::Consume(Box::new(v)), span, ty: tt };
                     }
                     let span = s.span;
+                    let mut args = vec![Arg { label: None, value: target.clone() }, Arg { label: None, value: v }];
+                    if self.in_init {
+                        // Nothing was there yet that a `deinit` could end
+                        // (see `replaces_self`).
+                        args.push(Arg { label: None, value: Expr::new(ExprKind::Bool(true), span) });
+                    }
                     let call = Expr {
                         kind: ExprKind::Call {
                             callee: Callee::Name(SWAP_CONTENTS.into(), span),
-                            args: vec![Arg { label: None, value: target.clone() }, Arg { label: None, value: v }],
+                            args,
                             target: CallTarget::Builtin(SWAP_CONTENTS.into()),
                         },
                         span,
@@ -3897,7 +4185,7 @@ impl Checker {
                 self.local_func(f)?;
                 // The backends find local functions in function bodies, not
                 // in closures: one declared in a closure becomes a global.
-                if !self.closures.is_empty() {
+                if self.closures.last().is_some_and(|c| !c.function) {
                     self.hoisted.push((**f).clone());
                 }
             }
@@ -3923,7 +4211,7 @@ impl Checker {
         // `Span` have, are sequences.)
         if let ExprKind::Member(base, field, fspan) = &mut seq.kind
             && field == "indices"
-            && !matches!(self.expr(&mut base.clone(), None), Ok(Type::Struct(_)))
+            && !matches!(self.expr(&mut base.clone(), None), Ok(Type::Struct(_) | Type::Class(_)))
         {
             let bt = self.expr(base, None)?;
             if bt.array_elem().is_none() {
@@ -4031,7 +4319,14 @@ impl Checker {
             ));
         };
         let in_place = setter.owner.unwrap().1;
-        match (if in_place { self.check_assignable(recv, "assign to") } else { Ok(()) }, &recv.kind) {
+        match (
+            if in_place || self.nc_mutating.contains(&setter.symbol) {
+                self.check_assignable(recv, "assign to")
+            } else {
+                Ok(())
+            },
+            &recv.kind,
+        ) {
             (Ok(()), _) => {}
             (Err(_), ExprKind::SelfRef) => {
                 return Err(Diagnostic::error(getter.span, "cannot assign to property: 'self' is immutable")
@@ -4571,12 +4866,12 @@ impl Checker {
                     return Ok(self.static_getter_call(e, id, &name));
                 }
                 None => {
-                    if self.hidden.iter().flatten().any(|s| s.contains_key(n.as_str())) {
-                        return Err(Diagnostic::error(
-                            e.span,
-                            format!("nested functions cannot capture local variable '{n}' yet"),
-                        )
-                        .with_note("pass it as a parameter instead"));
+                    if let Some(closure) = self.local_func_value(n, e.span, expected) {
+                        let nonescaping = self.nonescaping_arg;
+                        let t;
+                        (*e, t) = closure?;
+                        self.nonescaping_arg = nonescaping;
+                        return self.expr(e, Some(t));
                     }
                     // `rawValue` inside an enum with raw values means `self.rawValue`.
                     if n == "rawValue"
@@ -4634,20 +4929,7 @@ impl Checker {
             ExprKind::SelfRef => match self.self_ctx {
                 Some((id, mutating)) => {
                     let t = self.nominal_type(id);
-                    if !self.closures.is_empty() {
-                        if mutating {
-                            return Err(Diagnostic::error(
-                                e.span,
-                                "escaping closure captures mutating 'self' parameter",
-                            )
-                            .with_note("copy the values the closure needs into local constants first"));
-                        }
-                        for c in &mut self.closures {
-                            if !c.captures.iter().any(|x| x.name == "self") {
-                                c.captures.push(Capture { name: "self".into(), ty: t, boxed: false });
-                            }
-                        }
-                    }
+                    self.capture_self(t, mutating, e.span)?;
                     t
                 }
                 None => {
@@ -4729,7 +5011,7 @@ impl Checker {
                 // from the unchecked base.
                 let unchecked = matches!(
                     field.as_str(),
-                    "utf8" | "unicodeScalars" | "span" | "startIndex" | "endIndex" | "capitalized"
+                    "utf8" | "unicodeScalars" | "span" | "mutableSpan" | "startIndex" | "endIndex" | "capitalized"
                 )
                 .then(|| (**base).clone());
                 let bt = self.expr(base, None)?;
@@ -4767,6 +5049,29 @@ impl Checker {
                     e.kind = ExprKind::Call {
                         callee: Callee::Name("__tsSpan".into(), span),
                         args: vec![Arg { label: None, value: base }],
+                        target: CallTarget::Unresolved,
+                    };
+                    return self.expr(e, expected);
+                }
+                let inline = matches!(bt, Type::Struct(id) if self.struct_info(id).name.starts_with("InlineArray<"));
+                if field == "mutableSpan" && (bt.array_elem().is_some() || inline) {
+                    if self.shared_storage(base) {
+                        return Err(Diagnostic::error(
+                            *fspan,
+                            "a 'MutableSpan' of an object's property is not supported yet",
+                        )
+                        .with_note("move the array to a local variable first"));
+                    }
+                    let span = e.span;
+                    let Some(mut place) = unchecked.clone() else {
+                        return Err(Diagnostic::error(*fspan, "cannot use mutating getter on immutable value"));
+                    };
+                    if inline {
+                        place = Expr::new(ExprKind::Member(Box::new(place), "__items".into(), span), span);
+                    }
+                    e.kind = ExprKind::Call {
+                        callee: Callee::Name(spans::MUTABLE_SPAN.into(), span),
+                        args: vec![Arg { label: None, value: Expr::new(ExprKind::InOut(Box::new(place)), span) }],
                         target: CallTarget::Unresolved,
                     };
                     return self.expr(e, expected);
@@ -6054,7 +6359,11 @@ impl Checker {
                 }
                 if let Some(f) = self.throwing_array_method(recv, name, args) {
                     let span = e.span;
-                    let recv = std::mem::replace(&mut **recv, Expr::new(ExprKind::Nil, span));
+                    let mut recv = std::mem::replace(&mut **recv, Expr::new(ExprKind::Nil, span));
+                    if matches!(f, "__tsRemoveAllWhere" | "__tsSortBy") {
+                        let span = recv.span;
+                        recv = Expr::new(ExprKind::InOut(Box::new(recv)), span);
+                    }
                     let mut all = vec![Arg { label: None, value: recv }];
                     all.extend(std::mem::take(args).into_iter().map(|a| Arg { label: None, value: a.value }));
                     *e = Expr::new(
@@ -6114,6 +6423,7 @@ impl Checker {
                         defaults: vec![None; r.params.len()],
                         inouts: vec![false; r.params.len()],
                         escaping: vec![true; r.params.len()],
+                        captures: Vec::new(),
                         variadic: vec![false; r.params.len()],
                         rethrows: false,
                         owned: vec![false; r.params.len()],
@@ -6713,9 +7023,11 @@ impl Checker {
         }
 
         // A local function shadows everything else.
+        self.fill_local_defaults(&name, args, &mut labels);
         if let Some(symbol) = self.local_func_symbol(&name, &labels) {
             let sig = self.all_sigs[&symbol].clone();
             self.check_args(args, &sig)?;
+            self.capture_for_call(&symbol, name_span)?;
             *target = CallTarget::Func(symbol);
             e.ty = sig.ret;
             return Ok(sig.ret);
@@ -7145,7 +7457,7 @@ impl Checker {
         let f = &mut args.last_mut().unwrap().value;
         // A multi-statement closure's inferred result is optional here.
         self.optional_result = op == "Array.compactMap" && matches!(f.kind, ExprKind::Closure(_));
-        self.nonescaping_arg = matches!(f.kind, ExprKind::Closure(_));
+        self.nonescaping_arg = self.is_closure(f);
         let ft = self.expr(f, Some(want));
         (self.optional_result, self.nonescaping_arg) = (false, false);
         let ft = ft?;
@@ -7715,6 +8027,12 @@ impl Checker {
         else {
             return Ok(()); // a global
         };
+        self.capture(name, info, idx, span)
+    }
+
+    /// Records that the closures being checked use the variable `info`,
+    /// called `name` in scope `idx`.
+    fn capture(&mut self, name: &str, info: &VarInfo, idx: usize, span: Span) -> Result<()> {
         let inout = self.inout_vars.contains(&info.unique) || self.inout_copies.contains(&info.unique);
         if inout && self.closures.iter().any(|c| c.base > idx && !c.nonescaping) {
             if name == "self" {
@@ -7731,6 +8049,45 @@ impl Checker {
         }
         if info.mutable && self.closures.iter().any(|c| c.base > idx) {
             self.boxed.insert(info.unique.clone());
+        }
+        Ok(())
+    }
+
+    /// Records that the closures being checked use `self`, a `t`.
+    fn capture_self(&mut self, t: Type, mutating: bool, span: Span) -> Result<()> {
+        if self.closures.is_empty() {
+            return Ok(());
+        }
+        if mutating {
+            return Err(Diagnostic::error(span, "escaping closure captures mutating 'self' parameter")
+                .with_note("copy the values the closure needs into local constants first"));
+        }
+        for c in &mut self.closures {
+            if !c.captures.iter().any(|x| x.name == "self") {
+                c.captures.push(Capture { name: "self".into(), ty: t, boxed: false });
+            }
+        }
+        Ok(())
+    }
+
+    /// Records the captures of the closures being checked that a call of
+    /// the local function `symbol` needs.
+    fn capture_for_call(&mut self, symbol: &str, span: Span) -> Result<()> {
+        if self.closures.is_empty() {
+            return Ok(());
+        }
+        for cap in self.all_sigs[symbol].captures.clone() {
+            if cap.name == "self" {
+                self.capture_self(cap.ty, false, span)?;
+                continue;
+            }
+            let found = (1..self.scopes.len()).rev().find_map(|i| {
+                let (name, info) = self.scopes[i].iter().find(|(_, v)| v.unique == cap.name)?;
+                Some((i, name.clone(), info.clone()))
+            });
+            if let Some((idx, name, info)) = found {
+                self.capture(&name, &info, idx, span)?;
+            }
         }
         Ok(())
     }
@@ -7797,7 +8154,7 @@ impl Checker {
         // The body is checked like a function's, in a scope of its own.
         self.counter += 1;
         c.symbol = format!("closure_{}", self.counter);
-        self.closures.push(ClosureCtx { base: self.scopes.len(), captures: Vec::new(), nonescaping });
+        self.closures.push(ClosureCtx { base: self.scopes.len(), captures: Vec::new(), nonescaping, function: false });
         self.scopes.push(HashMap::new());
         let saved = (self.ret_ty, self.in_init, self.opt_depth);
         let saved_nil = self.nil_returns;
@@ -7896,6 +8253,13 @@ impl Checker {
         self.scopes.pop();
         let ctx = self.closures.pop().unwrap();
         r?;
+        if !nonescaping && let Some(cap) = ctx.captures.iter().find(|cap| self.span_type(cap.ty).is_some()) {
+            return Err(Diagnostic::error(
+                span,
+                format!("an escaping closure cannot capture the span '{}'", source_name(&cap.name)),
+            )
+            .with_note("a span may not outlive the value it views"));
+        }
         c.captures = ctx.captures;
         c.param_types = ptys.clone();
         c.ret_type = ret.unwrap();
@@ -8054,11 +8418,6 @@ impl Checker {
         d
     }
 
-    /// Whether `e` is a value of a user `Sequence` type (without a method
-    /// named `method`), found by checking a copy of it when that is harmless.
-    /// For an array method called with a closure that throws, such as
-    /// `try xs.map { try f($0) }`: the library function that does the same
-    /// and rethrows (see `stdlib.rs`).
     /// Whether `recv` is an array (checked on a copy, so it must be one
     /// that is harmless to check twice).
     fn array_receiver(&mut self, recv: &Expr) -> bool {
@@ -8114,6 +8473,9 @@ impl Checker {
         e.kind = new;
     }
 
+    /// For an array method called with a closure that throws, such as
+    /// `try xs.map { try f($0) }`: the library function that does the same
+    /// and rethrows (see `stdlib.rs`).
     fn throwing_array_method(&mut self, recv: &Expr, name: &str, args: &[Arg]) -> Option<&'static str> {
         let labels: Vec<Option<&str>> = args.iter().map(|a| a.label.as_deref()).collect();
         let f = match (name, labels.as_slice()) {
@@ -8142,10 +8504,17 @@ impl Checker {
             ("contains", [Some("where")] | [None]) => "__tsContainsWhere",
             ("first", [Some("where")] | [None]) => "__tsFirstWhere",
             ("reduce", [None, None]) => "__tsReduce",
+            ("removeAll", [Some("where")] | [None]) => "__tsRemoveAllWhere",
+            ("sort", [Some("by")] | [None]) => "__tsSortBy",
+            ("sorted", [Some("by")] | [None]) => "__tsSortedBy",
             _ => return None,
         };
-        let ExprKind::Closure(c) = &args.last()?.value.kind else { return None };
-        if !c.throws && !throwing::closure_throws(&c.body) {
+        let value = &args.last()?.value;
+        let throws = match &value.kind {
+            ExprKind::Closure(c) => c.throws || throwing::closure_throws(&c.body),
+            _ => plain_expr(value) && self.expr(&mut value.clone(), None).is_ok_and(Type::func_throws),
+        };
+        if !throws {
             return None;
         }
         // The receiver must be an array; one that cannot be checked twice
@@ -8156,6 +8525,8 @@ impl Checker {
         Some(f)
     }
 
+    /// Whether `e` is a value of a user `Sequence` type (without a method
+    /// named `method`), found by checking a copy of it when that is harmless.
     fn is_sequence(&mut self, e: &Expr, method: Option<&String>) -> bool {
         if !plain_expr(e) {
             return false;
@@ -8193,7 +8564,7 @@ impl Checker {
                 self.inout_arg(a, *want, inout)?;
                 continue;
             }
-            self.nonescaping_arg = matches!(a.value.kind, ExprKind::Closure(_))
+            self.nonescaping_arg = self.is_closure(&a.value)
                 && want.func_parts().is_some()
                 && !sig.escaping.get(i).copied().unwrap_or(true);
             let r = self.expr(&mut a.value, Some(*want));
@@ -8421,6 +8792,17 @@ impl Checker {
                 self.convert(&mut a[0].value, Type::Int)?;
                 self.expr(&mut b[0].value, Some(vt))?;
                 self.convert(&mut b[0].value, vt)?;
+                Type::Void
+            }
+            // Changes an element of an array that is shared (`MutableSpan`).
+            "__tsSetShared" => {
+                expect_args(name, args, &[None, None, None], span)?;
+                let t = self.expr(&mut args[0].value, None)?;
+                let elem = t.array_elem().expect("array");
+                self.expr(&mut args[1].value, Some(Type::Int))?;
+                self.convert(&mut args[1].value, Type::Int)?;
+                self.expr(&mut args[2].value, Some(elem))?;
+                self.convert(&mut args[2].value, elem)?;
                 Type::Void
             }
             // Memory-mapped registers (`VOLATILE`): a fixed-width integer
@@ -9022,6 +9404,37 @@ fn bound_types(p: &Pattern, out: &mut Vec<(String, Type)>) {
     }
 }
 
+/// What the assignment target `e` is a part of.
+fn path_base(e: &Expr) -> Option<&Expr> {
+    match &e.kind {
+        ExprKind::Member(b, ..) | ExprKind::TupleField(b, _) | ExprKind::Paren(b) | ExprKind::Subscript(b, _) => {
+            Some(b)
+        }
+        _ => None,
+    }
+}
+
+/// `path_base`, `depth` times.
+fn path_part(e: &mut Expr, depth: usize) -> &mut Expr {
+    if depth == 0 {
+        return e;
+    }
+    match &mut e.kind {
+        ExprKind::Member(b, ..) | ExprKind::TupleField(b, _) | ExprKind::Paren(b) | ExprKind::Subscript(b, _) => {
+            path_part(b, depth - 1)
+        }
+        _ => unreachable!("the path is at least this long"),
+    }
+}
+
+/// Whether evaluating the unchecked `e` may call a function.
+fn has_call(e: &Expr) -> bool {
+    match &e.kind {
+        ExprKind::Call { .. } | ExprKind::Closure(_) => true,
+        _ => definite::children(e).into_iter().any(has_call),
+    }
+}
+
 /// The operand of a force unwrap on the path of an assignment target
 /// (`d[k]` in `d[k]!.x`), not looking into subscript indices.
 fn forced_in_place(e: &Expr) -> Option<&Expr> {
@@ -9271,59 +9684,4 @@ fn allow_slice(e: &mut Expr) {
 /// `N`, for the library's `__InlineArrayN` (`InlineArray<N, Element>`).
 fn inline_array_count(name: &str) -> Option<u64> {
     name.strip_prefix("__InlineArray")?.parse().ok()
-}
-
-/// Spans are not `Escapable`: they may not outlive the value they view, so
-/// functions do not return them and types do not store them.
-fn check_spans(program: &Program) -> Result<()> {
-    let is_span =
-        |t: &Option<TypeRef>| matches!(t, Some(TypeRef { kind: TypeRefKind::Generic(n, _), .. }) if n == "Span");
-    let func = |f: &FuncDecl| -> Result<()> {
-        if is_span(&f.ret) && !stdlib::is_library(f.name_span) {
-            return Err(Diagnostic::error(
-                f.ret.as_ref().unwrap().span,
-                "a function cannot return a 'Span': a span may not outlive the value it views",
-            ));
-        }
-        Ok(())
-    };
-    for item in &program.items {
-        match item {
-            Item::Func(f) => func(f)?,
-            Item::Struct(d) if !stdlib::is_library(d.name_span) => {
-                for f in &d.fields {
-                    if is_span(&f.ty) {
-                        let kind = if d.is_class { "class" } else { "struct" };
-                        return Err(Diagnostic::error(
-                            f.ty.as_ref().unwrap().span,
-                            format!(
-                                "stored property '{}' of 'Escapable'-conforming {kind} '{}' has non-Escapable type '{}'",
-                                f.name,
-                                d.name,
-                                type_ref_text(f.ty.as_ref().unwrap())
-                            ),
-                        ));
-                    }
-                }
-                for m in &d.methods {
-                    func(m)?;
-                }
-            }
-            _ => {}
-        }
-    }
-    Ok(())
-}
-
-/// How `t` is written: `Span<Int>`.
-fn type_ref_text(t: &TypeRef) -> String {
-    match &t.kind {
-        TypeRefKind::Name(n) => n.clone(),
-        TypeRefKind::Generic(n, args) => {
-            format!("{n}<{}>", args.iter().map(type_ref_text).collect::<Vec<_>>().join(", "))
-        }
-        TypeRefKind::Array(e) => format!("[{}]", type_ref_text(e)),
-        TypeRefKind::Optional(e) => format!("{}?", type_ref_text(e)),
-        _ => "Span".into(),
-    }
 }

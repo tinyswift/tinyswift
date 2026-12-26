@@ -724,6 +724,7 @@ pub(super) fn lock_actors(program: &mut Program, cx: &mut Checker) {
                 defaults: Vec::new(),
                 inouts: Vec::new(),
                 escaping: Vec::new(),
+                captures: Vec::new(),
                 variadic: Vec::new(),
                 rethrows: false,
                 owned: Vec::new(),
