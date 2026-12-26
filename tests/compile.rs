@@ -652,6 +652,7 @@ fn examples_compile() {
 fn tasks_suspend() {
     let clang = Command::new("clang").arg("--version").output().is_ok();
     for name in [
+        "accesses",
         "actors",
         "async_let",
         "detached",

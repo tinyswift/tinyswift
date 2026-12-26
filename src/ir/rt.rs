@@ -99,6 +99,9 @@ pub const PROPS_TABLE: u32 = HEAP_START;
 /// when no error is in flight), then its type id.
 pub const ERROR_SLOT: u32 = 5120;
 
+/// Where the list of the accesses in progress starts (`_accesses()`).
+pub const ACCESSES: u32 = 5136;
+
 /// Where the allocator keeps the top of the heap (`_heapTop()`).
 pub const HEAP_TOP: u32 = 12288;
 

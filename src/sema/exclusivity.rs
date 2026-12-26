@@ -1,0 +1,755 @@
+//! Exclusive access to variables (Swift's law of exclusivity): while a call
+//! changes a variable in place (as an `inout` argument, or the receiver of
+//! a `mutating` method), nothing else may use that variable, and while one
+//! borrows a noncopyable variable, nothing else may change it.
+//!
+//! Overlaps in one argument list are compile errors (`Checker::check_args`),
+//! and so is a closure passed to the call that uses the variable
+//! (`check_closures`). What the callee does with properties of objects, with
+//! global variables and with variables that escaping closures captured only
+//! shows when the program runs. As in Swift, the program then keeps a list
+//! of the accesses in progress, and stops at one that overlaps another.
+//!
+//! The compiler sees the whole program, so it checks only where an overlap
+//! could happen (`track`). An access to some storage is noted only if the
+//! function called may get to code that uses the same storage, and only
+//! what those functions can reach looks for noted accesses. Most programs
+//! need no checks at all.
+
+use super::moves::for_each_child;
+use super::parallel::{Part, functions, stmt_parts};
+use super::*;
+
+/// The variables with a storage of their own: globals and static
+/// properties.
+fn global_names(program: &Program, globals: &[(String, Type)]) -> Vec<String> {
+    let mut names: Vec<String> = globals.iter().map(|g| g.0.clone()).collect();
+    for item in &program.items {
+        if let Item::Struct(StructDecl { statics, .. }) | Item::Enum(EnumDecl { statics, .. }) = item {
+            names.extend(statics.iter().map(|s| s.unique.clone()));
+        }
+    }
+    names
+}
+
+/// Whether the built-in method `name` changes its receiver.
+fn builtin_mutates(name: &str) -> bool {
+    is_mutating_array_op(name)
+        || name == "String.append"
+        || name.starts_with("Dict.remove")
+        || name.starts_with("Dict.update")
+}
+
+/// How a call uses its receiver, for as long as it runs.
+fn receiver_use(cx: &Checker, recv: &Expr, target: &CallTarget) -> Option<bool> {
+    match target {
+        CallTarget::Method { symbol, mutating } => {
+            if *mutating || cx.nc_mutating.contains(symbol) {
+                return Some(true);
+            }
+            let consumes = cx.all_sigs.get(symbol).is_some_and(|s| s.consuming_self);
+            (cx.noncopyable(recv.ty) && !consumes).then_some(false)
+        }
+        CallTarget::Builtin(b) if builtin_mutates(b) => Some(true),
+        _ => None,
+    }
+}
+
+impl Checker {
+    fn noncopyable(&self, t: Type) -> bool {
+        match t {
+            Type::Class(id) | Type::Enum(id) => self.struct_info(id).noncopyable,
+            _ => t.optional_inner().is_some_and(|i| self.noncopyable(i)),
+        }
+    }
+
+    /// Whether `t` is a class whose instances are shared (a noncopyable
+    /// struct is an object only in the back ends).
+    fn shared_object(&self, t: Type) -> bool {
+        matches!(t, Type::Class(id) if !self.struct_info(id).noncopyable)
+    }
+}
+
+// ---- closures passed along with a variable ---------------------------------
+
+/// A local variable and the stored properties that lead to what is used of
+/// it (nothing after a subscript: any two elements may overlap).
+type Path = Vec<String>;
+
+/// The path of `e`, if it is part of a local variable.
+fn path(cx: &Checker, e: &Expr) -> Option<(Path, bool)> {
+    let end = |p: Option<(Path, bool)>| p.map(|(p, _)| (p, true));
+    match &e.kind {
+        ExprKind::Name(n) => Some((vec![n.clone()], false)),
+        ExprKind::SelfRef => Some((vec!["self".into()], false)),
+        ExprKind::Paren(x) => path(cx, x),
+        ExprKind::Member(b, ..) | ExprKind::Subscript(b, _) if b.ty.pointer_info().is_some() => None,
+        ExprKind::Member(b, _, _) if cx.shared_object(b.ty) => None,
+        ExprKind::Member(b, f, _) if matches!(b.ty, Type::Struct(_) | Type::Class(_)) => step(path(cx, b)?, f.clone()),
+        ExprKind::TupleField(b, i) => step(path(cx, b)?, i.to_string()),
+        ExprKind::Member(b, ..)
+        | ExprKind::Subscript(b, _)
+        | ExprKind::DictDefault(b, ..)
+        | ExprKind::ForceUnwrap(b)
+        | ExprKind::BindOptional(b)
+        | ExprKind::OptionalEval(b) => end(path(cx, b)),
+        _ => None,
+    }
+}
+
+fn step((mut p, ended): (Path, bool), name: String) -> Option<(Path, bool)> {
+    if !ended {
+        p.push(name);
+    }
+    Some((p, ended))
+}
+
+/// Adds the paths `e` uses to `out`, with whether it changes them.
+fn uses(cx: &Checker, e: &mut Expr, write: bool, out: &mut Vec<(Path, bool)>) {
+    if let Some((p, _)) = path(cx, e) {
+        out.push((p, write));
+        return indexes(cx, e, out);
+    }
+    match &mut e.kind {
+        ExprKind::InOut(x) => return uses(cx, x, true, out),
+        ExprKind::Closure(c) => return block_uses(cx, &mut c.body, out),
+        ExprKind::Call { callee: Callee::Method(recv, ..), args, target } => {
+            let write = receiver_use(cx, recv, target) == Some(true);
+            uses(cx, recv, write, out);
+            return args.iter_mut().for_each(|a| uses(cx, &mut a.value, false, out));
+        }
+        _ => {}
+    }
+    for_each_child(e, &mut |c| uses(cx, c, false, out));
+}
+
+/// The uses in the subscripts of the path `e`.
+fn indexes(cx: &Checker, e: &mut Expr, out: &mut Vec<(Path, bool)>) {
+    match &mut e.kind {
+        ExprKind::Subscript(b, i) => {
+            indexes(cx, b, out);
+            uses(cx, i, false, out);
+        }
+        ExprKind::DictDefault(b, i, d) => {
+            indexes(cx, b, out);
+            uses(cx, i, false, out);
+            uses(cx, d, false, out);
+        }
+        _ => for_each_child(e, &mut |c| indexes(cx, c, out)),
+    }
+}
+
+fn block_uses(cx: &Checker, b: &mut Block, out: &mut Vec<(Path, bool)>) {
+    for s in &mut b.stmts {
+        stmt_parts(s, &mut |part| match part {
+            Part::Value(e) => uses(cx, e, false, out),
+            Part::Target(e) => uses(cx, e, true, out),
+            Part::Func(_) => {}
+        });
+    }
+}
+
+/// Rejects calls that change a local variable while a closure passed along
+/// uses it.
+pub(super) fn check_closures(program: &mut Program, cx: &Checker) -> Result<()> {
+    let globals: HashSet<String> = global_names(program, &cx.globals).into_iter().collect();
+    let mut found = Ok(());
+    for_each_part(program, &mut |part| {
+        if let (Ok(()), Part::Value(e) | Part::Target(e)) = (&found, part) {
+            found = closure_overlaps(cx, &globals, e);
+        }
+    });
+    found
+}
+
+fn closure_overlaps(cx: &Checker, globals: &HashSet<String>, e: &mut Expr) -> Result<()> {
+    let mut res = Ok(());
+    if let ExprKind::Closure(c) = &mut e.kind {
+        for s in &mut c.body.stmts {
+            stmt_parts(s, &mut |part| {
+                if let (Ok(()), Part::Value(x) | Part::Target(x)) = (&res, part) {
+                    res = closure_overlaps(cx, globals, x);
+                }
+            });
+        }
+    }
+    for_each_child(e, &mut |c| {
+        if res.is_ok() {
+            res = closure_overlaps(cx, globals, c);
+        }
+    });
+    res?;
+    let ExprKind::Call { callee, args, target } = &mut e.kind else { return Ok(()) };
+    if !args.iter().any(|a| matches!(a.value.kind, ExprKind::Closure(_))) {
+        return Ok(());
+    }
+    let escaping = match target {
+        CallTarget::Func(s) | CallTarget::Super(s) | CallTarget::Method { symbol: s, .. } => {
+            cx.all_sigs.get(&**s).map(|s| s.escaping.clone()).unwrap_or_default()
+        }
+        _ => Vec::new(),
+    };
+    let owned = callee_owned(cx, target);
+    let mut held: Vec<(Path, Span, bool)> = Vec::new();
+    let mut hold = |x: &Expr, span: Span, write: bool| {
+        if let Some((p, _)) = path(cx, x)
+            && !globals.contains(&p[0])
+        {
+            held.push((p, span, write));
+        }
+    };
+    if let Callee::Method(recv, ..) = callee
+        && let Some(write) = receiver_use(cx, recv, target)
+    {
+        hold(recv, recv.span, write);
+    }
+    for (i, a) in args.iter().enumerate() {
+        match &a.value.kind {
+            ExprKind::InOut(x) => hold(x, a.value.span, true),
+            _ if cx.noncopyable(a.value.ty) && !owned.get(i).copied().unwrap_or(false) => {
+                hold(&a.value, a.value.span, false);
+            }
+            _ => {}
+        }
+    }
+    for (i, a) in args.iter_mut().enumerate() {
+        let ExprKind::Closure(c) = &mut a.value.kind else { continue };
+        if held.is_empty() || escaping.get(i).copied().unwrap_or(false) {
+            continue;
+        }
+        let mut used = Vec::new();
+        block_uses(cx, &mut c.body, &mut used);
+        for (p, span, write) in &held {
+            let overlaps = |q: &Path| {
+                let n = p.len().min(q.len());
+                p[..n] == q[..n]
+            };
+            if used.iter().any(|(q, w)| (*write || *w) && overlaps(q)) {
+                let name = source_name(&p[0]);
+                return Err(Diagnostic::error(*span, format!("overlapping accesses to '{name}'")).with_note(format!(
+                    "a closure passed to the same call uses '{name}'; let it use a copy in a local constant"
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Which parameters the function called takes ownership of.
+fn callee_owned(cx: &Checker, target: &CallTarget) -> Vec<bool> {
+    match target {
+        CallTarget::Func(s) | CallTarget::Super(s) | CallTarget::Method { symbol: s, .. } => {
+            cx.all_sigs.get(s).map(|s| s.owned.clone()).unwrap_or_default()
+        }
+        CallTarget::Init(_, m) => vec![true; m.len()],
+        CallTarget::EnumCase(..) => vec![true; usize::from(u8::MAX)],
+        _ => Vec::new(),
+    }
+}
+
+// ---- checks in the running program -----------------------------------------
+
+/// Storage that different parts of the program can get at.
+#[derive(Clone, PartialEq, Eq, Hash)]
+enum Key {
+    /// A stored property, of the class that declares it.
+    Property(StructId, String),
+    Variable(String),
+}
+
+/// Code that can run: a function or a closure, by symbol, ...
+#[derive(Clone, PartialEq, Eq, Hash)]
+enum Node {
+    Code(String),
+    /// ... the initial value of a static property, ...
+    Initializer(String),
+    /// ... any function value with these parameters, ...
+    Value(Vec<Type>),
+    /// ... what runs without a call in sight: `deinit`s, default values,
+    /// and the functions that compare, print and hash values, ...
+    Implicit,
+    /// ... and top-level code.
+    Top,
+}
+
+/// What a node does itself.
+#[derive(Default)]
+struct Facts {
+    calls: HashSet<Node>,
+    reads: HashSet<Key>,
+    writes: HashSet<Key>,
+}
+
+/// A call that uses some storage while it runs.
+struct Site {
+    node: Node,
+    keys: Vec<(Key, bool)>,
+    calls: HashSet<Node>,
+}
+
+#[derive(Default)]
+struct Plan {
+    /// For each site, in the order they are found, whether to note its
+    /// accesses.
+    noted: Vec<Vec<bool>>,
+    /// The code that looks for noted accesses of each storage.
+    checked: HashMap<Key, HashSet<Node>>,
+}
+
+struct Tracker<'a> {
+    cx: &'a Checker,
+    overrides: &'a HashMap<String, Vec<(StructId, String)>>,
+    globals: HashMap<String, usize>,
+    lazy: HashSet<String>,
+    /// Variables that closures captured to keep.
+    escaped: HashSet<String>,
+    facts: HashMap<Node, Facts>,
+    sites: Vec<Site>,
+    /// Set when the checks are put in, after the facts are known.
+    plan: Option<Plan>,
+    next_site: usize,
+}
+
+impl Tracker<'_> {
+    fn facts(&mut self, node: &Node) -> &mut Facts {
+        if !self.facts.contains_key(node) {
+            self.facts.insert(node.clone(), Facts::default());
+        }
+        self.facts.get_mut(node).unwrap()
+    }
+
+    /// The class that declares property `name` of `id`, if it can change.
+    fn property(&self, id: StructId, name: &str) -> Option<Key> {
+        let (i, f) = self.cx.struct_info(id).field(name)?;
+        let mut owner = id;
+        while i < self.cx.struct_info(owner).own_start {
+            owner = self.cx.struct_info(owner).superclass?;
+        }
+        f.mutable.then(|| Key::Property(owner, name.to_string()))
+    }
+
+    /// The storage that place `e` is in or part of, with the expression to
+    /// mark for a check of it: the variable, or the object.
+    fn storage<'e>(&self, e: &'e mut Expr) -> Option<(Key, &'e mut Expr, Access)> {
+        let access = |name: String, field, number| Access { name, field, number, write: false, long: false };
+        if matches!(&e.kind, ExprKind::Member(b, ..) if b.ty.pointer_info().is_none() && self.cx.shared_object(b.ty)) {
+            let ExprKind::Member(b, f, _) = &mut e.kind else { unreachable!() };
+            let Type::Class(id) = b.ty else { unreachable!() };
+            let key = self.property(id, f)?;
+            let info = self.cx.struct_info(id);
+            let access = access(format!("{}.{f}", info.name), Some(info.field(f)?.0), 0);
+            return Some((key, b, access));
+        }
+        if let ExprKind::Name(n) = &e.kind {
+            let global = self.globals.get(n).copied();
+            if global.is_none() && !self.escaped.contains(n) {
+                return None;
+            }
+            let access = access(source_name(n).to_string(), None, global.unwrap_or(0));
+            return Some((Key::Variable(n.clone()), e, access));
+        }
+        match &mut e.kind {
+            ExprKind::Member(b, ..) | ExprKind::Subscript(b, _) if b.ty.pointer_info().is_some() => None,
+            ExprKind::Paren(b)
+            | ExprKind::Member(b, ..)
+            | ExprKind::TupleField(b, _)
+            | ExprKind::Subscript(b, _)
+            | ExprKind::DictDefault(b, ..)
+            | ExprKind::ForceUnwrap(b)
+            | ExprKind::BindOptional(b)
+            | ExprKind::OptionalEval(b) => self.storage(b),
+            _ => None,
+        }
+    }
+
+    /// A use of the place `e` that is over at once.
+    fn brief(&mut self, node: &Node, e: &mut Expr, write: bool) {
+        self.inner(node, e);
+        let Some((key, at, access)) = self.storage(e) else { return };
+        if let Some(plan) = &self.plan {
+            if plan.checked.get(&key).is_some_and(|c| c.contains(node)) {
+                mark(at, Access { write, ..access });
+            }
+            return;
+        }
+        if let ExprKind::Name(n) = &at.kind
+            && self.lazy.contains(n)
+        {
+            let init = Node::Initializer(n.clone());
+            self.facts(node).calls.insert(init);
+        }
+        let facts = self.facts(node);
+        if write { &mut facts.writes } else { &mut facts.reads }.insert(key);
+    }
+
+    /// What is evaluated on the way to the place `e`: objects and indexes.
+    fn inner(&mut self, node: &Node, e: &mut Expr) {
+        match &mut e.kind {
+            ExprKind::Name(_) | ExprKind::SelfRef => {}
+            ExprKind::Member(b, ..) if b.ty.pointer_info().is_some() || self.cx.shared_object(b.ty) => {
+                self.expr(node, b);
+            }
+            ExprKind::Subscript(b, i) if b.ty.pointer_info().is_some() => {
+                self.expr(node, b);
+                self.expr(node, i);
+            }
+            ExprKind::Paren(b)
+            | ExprKind::Member(b, ..)
+            | ExprKind::TupleField(b, _)
+            | ExprKind::ForceUnwrap(b)
+            | ExprKind::BindOptional(b)
+            | ExprKind::OptionalEval(b) => self.inner(node, b),
+            ExprKind::Subscript(b, i) => {
+                self.inner(node, b);
+                self.expr(node, i);
+            }
+            ExprKind::DictDefault(b, i, d) => {
+                self.inner(node, b);
+                self.expr(node, i);
+                self.expr(node, d);
+            }
+            _ => self.expr(node, e),
+        }
+    }
+
+    fn expr(&mut self, node: &Node, e: &mut Expr) {
+        match &mut e.kind {
+            ExprKind::Name(_)
+            | ExprKind::Paren(_)
+            | ExprKind::Member(..)
+            | ExprKind::TupleField(..)
+            | ExprKind::Subscript(..)
+            | ExprKind::DictDefault(..)
+            | ExprKind::ForceUnwrap(_)
+            | ExprKind::BindOptional(_)
+            | ExprKind::OptionalEval(_) => self.brief(node, e, false),
+            // Moves out of a variable that this code owns.
+            ExprKind::Consume(_) => {}
+            ExprKind::Closure(c) => {
+                let code = Node::Code(c.symbol.clone());
+                if self.plan.is_none() {
+                    let value = Node::Value(c.param_types.clone());
+                    self.facts(&value).calls.insert(code.clone());
+                }
+                self.block(&code, &mut c.body);
+            }
+            ExprKind::FuncRef(s) => {
+                if self.plan.is_none() {
+                    let params = e.ty.func_parts().map(|p| p.0).unwrap_or_default();
+                    let code = Node::Code(s.clone());
+                    self.facts(&Node::Value(params)).calls.insert(code);
+                }
+            }
+            ExprKind::Call { .. } => self.call(node, e),
+            _ => for_each_child(e, &mut |c| self.expr(node, c)),
+        }
+    }
+
+    /// What a call may run.
+    fn callees(&self, e: &Expr) -> HashSet<Node> {
+        let ExprKind::Call { callee, args, target } = &e.kind else { unreachable!() };
+        let value = |t: Type| t.optional_inner().unwrap_or(t).func_parts().map(|p| Node::Value(p.0));
+        let mut out: HashSet<Node> = HashSet::new();
+        match target {
+            CallTarget::Func(s) | CallTarget::Super(s) => {
+                out.insert(Node::Code(s.clone()));
+            }
+            CallTarget::Method { symbol, .. } => {
+                out.insert(Node::Code(symbol.clone()));
+                out.extend(self.overrides.get(symbol).into_iter().flatten().map(|o| Node::Code(o.1.clone())));
+            }
+            CallTarget::Witness(slot) => {
+                if let Callee::Method(r, ..) = callee
+                    && let Type::Existential(p) = r.ty
+                {
+                    for (_, w) in self.cx.witnesses.iter().filter(|(k, _)| k.1 == p) {
+                        if let Some(existentials::Witness::Method(s)) = w.get(*slot) {
+                            out.insert(Node::Code(s.clone()));
+                            let overriding = self.overrides.get(s).into_iter().flatten();
+                            out.extend(overriding.map(|o| Node::Code(o.1.clone())));
+                        }
+                    }
+                }
+            }
+            CallTarget::Closure => {
+                if let Callee::Value(f) = callee {
+                    out.extend(value(f.ty));
+                }
+            }
+            CallTarget::Builtin(_) => out.extend(args.iter().filter_map(|a| value(a.value.ty))),
+            CallTarget::Unresolved | CallTarget::Init(..) | CallTarget::EnumCase(..) | CallTarget::RawInit(_) => {}
+        }
+        out
+    }
+
+    fn call(&mut self, node: &Node, e: &mut Expr) {
+        let calls = self.callees(e);
+        let ExprKind::Call { callee, args, target } = &mut e.kind else { unreachable!() };
+        let owned = callee_owned(self.cx, target);
+        // A built-in method without a closure runs no code of the program.
+        let quick = matches!(target, CallTarget::Builtin(_)) && calls.is_empty();
+        let mut places: Vec<(&mut Expr, bool)> = Vec::new();
+        match callee {
+            Callee::Method(recv, ..) => match receiver_use(self.cx, recv, target) {
+                Some(write) if quick => self.brief(node, recv, write),
+                Some(write) => {
+                    self.inner(node, recv);
+                    places.push((recv, write));
+                }
+                None => self.expr(node, recv),
+            },
+            Callee::Value(f) => self.expr(node, f),
+            _ => {}
+        }
+        for (i, a) in args.iter_mut().enumerate() {
+            let borrowed = self.cx.noncopyable(a.value.ty) && !owned.get(i).copied().unwrap_or(false);
+            if matches!(a.value.kind, ExprKind::InOut(_)) {
+                let ExprKind::InOut(x) = &mut a.value.kind else { unreachable!() };
+                self.inner(node, x);
+                places.push((x, true));
+            } else if borrowed {
+                self.inner(node, &mut a.value);
+                places.push((&mut a.value, false));
+            } else {
+                self.expr(node, &mut a.value);
+            }
+        }
+        let mut keys = Vec::new();
+        for (place, write) in places {
+            let Some((key, at, access)) = self.storage(place) else { continue };
+            if let Some(plan) = &self.plan
+                && plan.noted[self.next_site][keys.len()]
+            {
+                mark(at, Access { write, long: true, ..access });
+            }
+            keys.push((key, write));
+        }
+        let site = !keys.is_empty();
+        self.next_site += usize::from(site);
+        if self.plan.is_some() {
+            return;
+        }
+        let facts = self.facts(node);
+        for (key, write) in &keys {
+            if *write { &mut facts.writes } else { &mut facts.reads }.insert(key.clone());
+        }
+        facts.calls.extend(calls.iter().cloned());
+        if site {
+            self.sites.push(Site { node: node.clone(), keys, calls });
+        }
+    }
+
+    fn block(&mut self, node: &Node, b: &mut Block) {
+        for s in &mut b.stmts {
+            self.stmt(node, s);
+        }
+    }
+
+    fn stmt(&mut self, node: &Node, s: &mut Stmt) {
+        stmt_parts(s, &mut |part| match part {
+            Part::Value(e) => self.expr(node, e),
+            Part::Target(e) => self.brief(node, e, true),
+            Part::Func(f) => self.block(&Node::Code(f.symbol.clone()), &mut f.body),
+        });
+    }
+
+    fn program(&mut self, program: &mut Program) {
+        for item in &mut program.items {
+            match item {
+                Item::Stmt(s) => self.stmt(&Node::Top, s),
+                Item::Struct(StructDecl { statics, .. }) | Item::Enum(EnumDecl { statics, .. }) => {
+                    for s in statics {
+                        self.expr(&Node::Initializer(s.unique.clone()), &mut s.init);
+                    }
+                }
+                _ => {}
+            }
+            if let Item::Struct(s) = item {
+                for d in s.fields.iter_mut().filter_map(|f| f.default.as_mut()) {
+                    self.expr(&Node::Implicit, d);
+                }
+            }
+            for f in functions(item) {
+                let code = Node::Code(f.symbol.clone());
+                if f.kind == FuncKind::Deinit && self.plan.is_none() {
+                    self.facts(&Node::Implicit).calls.insert(code.clone());
+                }
+                self.block(&code, &mut f.body);
+            }
+        }
+    }
+
+    /// Decides which accesses the program notes and where it looks for them.
+    fn plan(&self) -> Plan {
+        let mut callers: HashMap<&Node, Vec<&Node>> = HashMap::new();
+        for (n, f) in &self.facts {
+            for c in &f.calls {
+                callers.entry(c).or_default().push(n);
+            }
+        }
+        // The code that may come to use each storage, or to change it.
+        let keys: HashSet<&Key> = self.sites.iter().flat_map(|s| &s.keys).map(|k| &k.0).collect();
+        let reaching = |key: &Key, writes_only: bool| -> HashSet<&Node> {
+            let uses = |f: &Facts| f.writes.contains(key) || (!writes_only && f.reads.contains(key));
+            let mut work: Vec<&Node> = self.facts.iter().filter(|(_, f)| uses(f)).map(|(n, _)| n).collect();
+            let mut seen = HashSet::new();
+            while let Some(n) = work.pop() {
+                if seen.insert(n) {
+                    work.extend(callers.get(n).into_iter().flatten());
+                }
+            }
+            seen
+        };
+        let users: HashMap<&Key, [HashSet<&Node>; 2]> =
+            keys.into_iter().map(|k| (k, [reaching(k, true), reaching(k, false)])).collect();
+        let mut plan = Plan::default();
+        for s in &self.sites {
+            let noted = s.keys.iter().enumerate().map(|(i, (key, write))| {
+                let users = &users[key][usize::from(*write)];
+                let twice = s.keys.iter().enumerate().any(|(j, (k, w))| i != j && k == key && (*write || *w));
+                twice || users.contains(&Node::Implicit) || s.calls.iter().any(|c| users.contains(c))
+            });
+            plan.noted.push(noted.collect());
+        }
+        for (s, noted) in self.sites.iter().zip(&plan.noted) {
+            for ((key, _), _) in s.keys.iter().zip(noted).filter(|(_, n)| **n) {
+                let seen = plan.checked.entry(key.clone()).or_default();
+                let mut work: Vec<&Node> = s.calls.iter().chain([&Node::Implicit]).collect();
+                while let Some(n) = work.pop() {
+                    if seen.insert(n.clone())
+                        && let Some(f) = self.facts.get(n)
+                    {
+                        work.extend(&f.calls);
+                    }
+                }
+            }
+        }
+        // Accesses that last look for noted ones too.
+        for (s, noted) in self.sites.iter().zip(&mut plan.noted) {
+            for ((key, _), n) in s.keys.iter().zip(noted) {
+                *n |= plan.checked.get(key).is_some_and(|c| c.contains(&s.node));
+            }
+        }
+        plan
+    }
+}
+
+fn mark(e: &mut Expr, access: Access) {
+    let inner = std::mem::replace(e, Expr::new(ExprKind::Nil, e.span));
+    let (span, ty) = (inner.span, inner.ty);
+    *e = Expr { kind: ExprKind::Access(Box::new(inner), access), span, ty };
+}
+
+/// Calls `f` on the parts of every statement and on the initial values of
+/// the properties.
+fn for_each_part(program: &mut Program, f: &mut dyn FnMut(Part)) {
+    fn block(b: &mut Block, f: &mut dyn FnMut(Part)) {
+        for s in &mut b.stmts {
+            stmt(s, f);
+        }
+    }
+    fn stmt(s: &mut Stmt, f: &mut dyn FnMut(Part)) {
+        stmt_parts(s, &mut |part| match part {
+            Part::Func(d) => block(&mut d.body, f),
+            _ => f(part),
+        });
+    }
+    for item in &mut program.items {
+        if let Item::Stmt(s) = item {
+            stmt(s, f);
+        }
+        if let Item::Struct(StructDecl { statics, .. }) | Item::Enum(EnumDecl { statics, .. }) = item {
+            statics.iter_mut().for_each(|s| f(Part::Value(&mut s.init)));
+        }
+        for d in functions(item) {
+            block(&mut d.body, f);
+        }
+    }
+}
+
+/// The variables that closures capture by reference and may keep: all but
+/// those that are only passed to non-escaping parameters.
+fn escaped(program: &mut Program, cx: &Checker) -> HashSet<String> {
+    fn expr(cx: &Checker, e: &mut Expr, keeps: bool, out: &mut HashSet<String>) {
+        if let ExprKind::Closure(c) = &mut e.kind {
+            if keeps {
+                out.extend(c.captures.iter().filter(|v| v.boxed).map(|v| v.name.clone()));
+            }
+            for s in &mut c.body.stmts {
+                stmt_parts(s, &mut |part| match part {
+                    Part::Value(x) | Part::Target(x) => expr(cx, x, true, out),
+                    Part::Func(_) => {}
+                });
+            }
+            return;
+        }
+        if let ExprKind::Call { callee, args, target } = &mut e.kind {
+            let escaping = match target {
+                CallTarget::Func(s) | CallTarget::Super(s) | CallTarget::Method { symbol: s, .. } => {
+                    cx.all_sigs.get(&**s).map(|s| s.escaping.clone())
+                }
+                CallTarget::Builtin(_) => Some(Vec::new()),
+                _ => None,
+            };
+            match callee {
+                Callee::Method(r, ..) => expr(cx, r, true, out),
+                // A closure called on the spot.
+                Callee::Value(f) => expr(cx, f, false, out),
+                _ => {}
+            }
+            for (i, a) in args.iter_mut().enumerate() {
+                let keeps = escaping.as_ref().is_none_or(|e| e.get(i).copied().unwrap_or(false));
+                expr(cx, &mut a.value, keeps, out);
+            }
+            return;
+        }
+        for_each_child(e, &mut |c| expr(cx, c, true, out));
+    }
+    let mut out = HashSet::new();
+    for_each_part(program, &mut |part| {
+        if let Part::Value(e) | Part::Target(e) = part {
+            expr(cx, e, true, &mut out);
+        }
+    });
+    out
+}
+
+/// Marks the accesses that the running program checks. `implicit` are the
+/// functions that run without being called by name. Returns whether there
+/// are any such accesses.
+pub(super) fn track(
+    program: &mut Program,
+    cx: &Checker,
+    overrides: &HashMap<String, Vec<(StructId, String)>>,
+    implicit: &[String],
+) -> bool {
+    let globals = global_names(program, &cx.globals).into_iter().enumerate().map(|(i, n)| (n, i + 1)).collect();
+    let mut lazy = HashSet::new();
+    for item in &program.items {
+        if let Item::Struct(StructDecl { statics, .. }) | Item::Enum(EnumDecl { statics, .. }) = item {
+            lazy.extend(statics.iter().map(|s| s.unique.clone()));
+        }
+    }
+    let escaped = escaped(program, cx);
+    let mut t = Tracker {
+        cx,
+        overrides,
+        globals,
+        lazy,
+        escaped,
+        facts: HashMap::new(),
+        sites: Vec::new(),
+        plan: None,
+        next_site: 0,
+    };
+    t.facts(&Node::Implicit).calls.extend(implicit.iter().map(|s| Node::Code(s.clone())));
+    t.program(program);
+    let plan = t.plan();
+    if plan.checked.is_empty() {
+        return false;
+    }
+    t.plan = Some(plan);
+    t.next_site = 0;
+    t.program(program);
+    true
+}

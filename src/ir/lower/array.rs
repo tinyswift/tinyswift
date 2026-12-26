@@ -572,9 +572,11 @@ impl<'a> FnBuilder<'a> {
             };
             let out = if name == "Array.sortBy" {
                 let pl = self.place(recv)?;
+                let noted = self.begin_accesses();
                 let p = self.read_place(&pl)[0];
                 let p = sort(self, p);
                 self.write_place(&pl, vec![p]);
+                self.end_accesses(noted);
                 self.end_place(&pl);
                 vec![]
             } else {
@@ -587,9 +589,11 @@ impl<'a> FnBuilder<'a> {
         if name == "Array.removeAllWhere" {
             let f = self.expr(fe)?;
             let pl = self.place(recv)?;
+            let noted = self.begin_accesses();
             let p = self.read_place(&pl)[0];
             let keep = self.filter_into(at, p, &f, true);
             self.assign(&pl, vec![keep]);
+            self.end_accesses(noted);
             self.end_place(&pl);
             self.release(&f);
             return Ok(vec![]);

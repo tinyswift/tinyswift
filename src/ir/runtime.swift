@@ -523,6 +523,43 @@ func _tsFree(_ p: Int, _ size: Int) {
 }
 
 /// The number of blocks allocated and not yet freed.
+// ---- exclusive access -------------------------------------------------------
+// The accesses to variables in progress (`sema/exclusivity.rs`), innermost
+// first, as blocks of three words: the next one, what identifies the
+// variable, and whether the access changes it.
+
+func _accesses() -> Int { _tsThread() + 5136 }
+
+/// Whether no access in progress rules out this one.
+func _tsAccessOK(_ id: Int, _ write: Bool) -> Bool {
+    var a = Int(_tsLoad64(_accesses()))
+    while a != 0 {
+        if Int(truncatingIfNeeded: _tsLoad64(a + 8)) == id && (write || _tsLoad64(a + 16) != 0) {
+            return false
+        }
+        a = Int(_tsLoad64(a))
+    }
+    return true
+}
+
+func _tsAccessBegin(_ id: Int, _ write: Bool) -> Bool {
+    if !_tsAccessOK(id, write) {
+        return false
+    }
+    let a = _tsAlloc(24)
+    _tsStore64(a, _tsLoad64(_accesses()))
+    _tsStore64(a + 8, UInt64(truncatingIfNeeded: id))
+    _tsStore64(a + 16, write ? 1 : 0)
+    _tsStore64(_accesses(), UInt64(a))
+    return true
+}
+
+func _tsAccessEnd() {
+    let a = Int(_tsLoad64(_accesses()))
+    _tsStore64(_accesses(), _tsLoad64(a))
+    _tsFree(a, 24)
+}
+
 func _tsLiveBlocks() -> Int { Int(_tsLoad64(_heapLive())) }
 
 // ---- strings ----------------------------------------------------------------

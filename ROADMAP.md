@@ -586,7 +586,19 @@ Status: ✅ done · 🚧 in progress · ⏳ planned
 * ✅ Static exclusivity enforcement: overlapping `inout` arguments, and an
   `inout` argument overlapping a `mutating` method's receiver, are compile
   errors (distinct stored properties may be accessed at once; array
-  elements may not). Dynamic checks for class properties are still to come.
+  elements may not), and so is a closure passed to a call that changes a
+  local variable the closure uses.
+* ✅ Exclusivity checks at run time, as in Swift, for what only shows when
+  the program runs: properties of objects, global and static variables and
+  variables that escaping closures captured. An overlap stops the program
+  (`Fatal error: overlapping accesses to 'Counter.hits', but modification
+  requires exclusive access`). The compiler sees the whole program
+  (`src/sema/exclusivity.rs`), so it notes an access only if the function
+  called may get to code that uses the same storage, and looks for noted
+  accesses only in that code: the examples and benchmarks have no checks
+  at all. Each task has its own list of accesses in progress. The other
+  arguments of a call are now evaluated before the access starts, so
+  `add(&c.x, c.bump())` gives the same result in every back end.
 * 🚧 `Span`/`InlineArray`-style safe views over contiguous memory:
   `InlineArray<N, Element>` (an integer generic parameter: literals are
   checked against the count; `init(repeating:)`, `init(_:)` from a closure,
@@ -911,7 +923,7 @@ Status: ✅ done · 🚧 in progress · ⏳ planned
   type checker, ported for the scalar core (scalars, optionals, arrays,
   functions and control flow), structs, enums with `switch`, and classes
   with single inheritance, agrees with `src/sema.rs` on every file it
-  covers (348 of them), now including protocols (requirements,
+  covers (471 of 497), now including protocols (requirements,
   refinement, protocol extensions), extensions, `Equatable`
   conformances, computed properties, raw-value enums, static
   members, `any P` existentials, generic functions, labeled
@@ -942,8 +954,14 @@ Status: ✅ done · 🚧 in progress · ⏳ planned
   `for`-`in`, `a.indices`, `s.utf8`, `s.unicodeScalars` and
   `String(decoding:as:)`, nested types, members of generic type
   instances (`Box<Int>.make()`), `consume`, integer literals above
-  `Int.max`, `@_extern(c)` functions and unsafe pointers. What is left
-  is the library written in Swift (JSON, clocks, dates, files). The port has
+  `Int.max`, `@_extern(c)` functions and unsafe pointers. The
+  library the compiler writes in Swift is read from the compiler itself
+  (`tinyswift library-source`), so clocks, dates, files, JSON coding,
+  `Set`, string and number methods, tasks, streams and `Mutex` are checked
+  too, and so are throwing and async function types, `rethrows`,
+  variadics, `Sendable`, `nonisolated`, `async let`, `lazy` properties and
+  `@_expose(wasm)`. What is left is noncopyable enums, optionals, generics
+  and captures, and partial consumption. The port has
   found ten language gaps so far, and all are closed: declaring
   `let x: T` or `var x: T` without a value and assigning it later
   (checked by a definite-initialization pass, `src/sema/definite.rs`;

@@ -611,9 +611,28 @@ pub enum ExprKind {
     Closure(Box<Closure>),
     /// A named function used as a value (set by the type checker).
     FuncRef(String),
+    /// Storage whose accesses the running program checks for overlaps (set
+    /// by `sema::exclusivity`): a variable's name, or the object whose
+    /// stored property is accessed.
+    Access(Box<Expr>, Access),
     /// A specialized generic type used as a value, as in
     /// `Either<Int, String>.left(1)`; the type checker turns it into a name.
     TypeExpr(TypeRef),
+}
+
+/// What `ExprKind::Access` accesses, and how.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Access {
+    /// What to call the storage in messages.
+    pub name: String,
+    /// The index of the stored property accessed, for an object.
+    pub field: Option<usize>,
+    /// A number for a global variable, different from all others'.
+    pub number: usize,
+    pub write: bool,
+    /// The access lasts for the call that this is an argument (or the
+    /// receiver) of. Otherwise it is over at once.
+    pub long: bool,
 }
 
 /// A variable a closure captures.
