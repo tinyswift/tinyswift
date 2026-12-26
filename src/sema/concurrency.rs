@@ -5,7 +5,7 @@
 //! task's value, a continuation, a group's next result, a stream element,
 //! a socket, `Task.yield`) and then lets the other tasks run. A waiting task
 //! is parked on the object that will change (`__tsWaitUntil`), and whoever
-//! changes it, with the object locked, wakes it. A group's child task may
+//! changes it, with the object locked, wakes it. A child task (of a group or `async let`) may
 //! run on any thread if it shares nothing with others (`super::parallel`);
 //! all other tasks run on the thread that started them. An `async`
 //! call runs before the caller continues. The interpreter and Wasm have
@@ -20,6 +20,9 @@
 //! task bodies and top-level code), and an actor's mutable state is only
 //! changed by its own methods.
 //!
+//! `async let x = f()` starts a task too; `x` is an object that holds its
+//! result, and each use of `x` waits for it (`async_let`).
+//!
 //! Task groups are library classes: `addTask` starts the child task and
 //! keeps its result, and `next()` hands the results out in the order the
 //! tasks finish.
@@ -27,6 +30,9 @@
 //! library function whose closure parameter has type `TaskGroup<T>`.
 
 use super::*;
+
+/// Before the name of an `async let` constant: its task, not its value.
+pub(super) const TASK_OF: &str = "$task of ";
 
 /// `Task` as a generic struct, the function `Task { ... }` becomes,
 /// `Never` (for `Task<T, Never>`), task groups and the async sequence
@@ -492,6 +498,122 @@ enum __TaskOutcome<T> {
     case value(T)
     case failure(any Error)
 }
+// `async let x = f()`: `x` holds the task that works out the value. Uses
+// of `x` wait for it, and so does the end of its scope.
+final class __AsyncLet<T> {
+    var __result: T? = nil
+    init() {}
+    func __set(_ value: T) {
+        __tsCoLock(self)
+        __result = value
+        __tsCoWake(self)
+        __tsCoUnlock(self)
+    }
+    func __wait() {
+        let t = self
+        __tsWaitUntil(t, { t.__result != nil })
+    }
+    func __value() async -> T {
+        __wait()
+        return __result!
+    }
+}
+func __tsAsyncLet<T>(__parallel: Bool = false, operation: @escaping () async -> T) -> __AsyncLet<T> {
+    let t = __AsyncLet<T>()
+    __tsStartTask({ t.__set(operation()) }, parallel: __parallel)
+    return t
+}
+final class __VoidAsyncLet {
+    var __done = false
+    init() {}
+    func __set() {
+        __tsCoLock(self)
+        __done = true
+        __tsCoWake(self)
+        __tsCoUnlock(self)
+    }
+    func __wait() {
+        let t = self
+        __tsWaitUntil(t, { t.__done })
+    }
+    func __value() async {
+        __wait()
+    }
+}
+func __tsVoidAsyncLet(__parallel: Bool = false, operation: @escaping () async -> Void) -> __VoidAsyncLet {
+    let t = __VoidAsyncLet()
+    __tsStartTask({
+        operation()
+        t.__set()
+    }, parallel: __parallel)
+    return t
+}
+final class __ThrowingAsyncLet<T> {
+    var __outcome: __TaskOutcome<T>? = nil
+    init() {}
+    func __set(_ outcome: __TaskOutcome<T>) {
+        __tsCoLock(self)
+        __outcome = outcome
+        __tsCoWake(self)
+        __tsCoUnlock(self)
+    }
+    func __wait() {
+        let t = self
+        __tsWaitUntil(t, { t.__outcome != nil })
+    }
+    func __value() async throws -> T {
+        __wait()
+        switch __outcome! {
+        case .value(let v):
+            return v
+        case .failure(let e):
+            throw e
+        }
+    }
+}
+func __tsThrowingAsyncLet<T>(__parallel: Bool = false, operation: @escaping () async throws -> T) -> __ThrowingAsyncLet<T> {
+    let t = __ThrowingAsyncLet<T>()
+    __tsStartTask({
+        do {
+            t.__set(.value(try operation()))
+        } catch {
+            t.__set(.failure(error))
+        }
+    }, parallel: __parallel)
+    return t
+}
+final class __ThrowingVoidAsyncLet {
+    var __outcome: __TaskOutcome<Bool>? = nil
+    init() {}
+    func __set(_ outcome: __TaskOutcome<Bool>) {
+        __tsCoLock(self)
+        __outcome = outcome
+        __tsCoWake(self)
+        __tsCoUnlock(self)
+    }
+    func __wait() {
+        let t = self
+        __tsWaitUntil(t, { t.__outcome != nil })
+    }
+    func __value() async throws {
+        __wait()
+        if case .failure(let e) = __outcome! {
+            throw e
+        }
+    }
+}
+func __tsThrowingVoidAsyncLet(__parallel: Bool = false, operation: @escaping () async throws -> Void) -> __ThrowingVoidAsyncLet {
+    let t = __ThrowingVoidAsyncLet()
+    __tsStartTask({
+        do {
+            try operation()
+            t.__set(.value(true))
+        } catch {
+            t.__set(.failure(error))
+        }
+    }, parallel: __parallel)
+    return t
+}
 final class ThrowingTaskGroup<ChildTaskResult: Sendable> {
     var __results: [__TaskOutcome<ChildTaskResult>] = []
     var __taken = 0
@@ -913,6 +1035,86 @@ impl Checker {
         e.kind =
             ExprKind::Call { callee: Callee::Name(f.into(), nspan), args: new_args, target: CallTarget::Unresolved };
         Ok(())
+    }
+
+    /// Turns `async let x = f()` into
+    /// `let x = __tsAsyncLet(operation: { await f() })`, whose uses become
+    /// calls that wait for the value. Returns a statement for the end of
+    /// the scope, which waits for the task.
+    pub(super) fn async_let(&mut self, s: &mut Stmt) -> Result<Option<Stmt>> {
+        let StmtKind::VarDecl { name, name_span, ty, init: Some(init), .. } = &mut s.kind else { return Ok(None) };
+        if !self.async_let_spans.contains(&name_span.start) || self.user_task {
+            return Ok(None);
+        }
+        if !self.async_ctx.last().copied().unwrap_or(true) {
+            return Err(Diagnostic::error(*name_span, "'async let' in a function that does not support concurrency")
+                .with_note("mark the enclosing function 'async'"));
+        }
+        let span = init.span;
+        let mut throws = throwing::expr_throws(init);
+        let value = std::mem::replace(init, Expr::new(ExprKind::Nil, span));
+        // A closure whose result is `Void` doesn't say so.
+        let ret = ty.take().filter(|t| match &t.kind {
+            TypeRefKind::Name(n) => n != "Void",
+            TypeRefKind::Tuple(es) => !es.is_empty(),
+            _ => true,
+        });
+        let closure = Closure {
+            params: Vec::new(),
+            implicit_params: false,
+            ret,
+            throws,
+            is_async: true,
+            trailing: false,
+            body: Block { stmts: vec![Stmt { kind: StmtKind::Expr(value), span }] },
+            symbol: String::new(),
+            capture_list: Vec::new(),
+            captures: Vec::new(),
+            param_types: Vec::new(),
+            ret_type: Type::Void,
+        };
+        let mut operation = Expr::new(ExprKind::Closure(Box::new(closure)), span);
+        let mut checked = self.expr(&mut operation.clone(), None);
+        // `try` may be left out here: it is where the value is used that an
+        // error is thrown.
+        if checked.is_err() && !throws {
+            let mut tried = operation.clone();
+            let ExprKind::Closure(c) = &mut tried.kind else { unreachable!() };
+            c.throws = true;
+            let StmtKind::Expr(value) = &mut c.body.stmts[0].kind else { unreachable!() };
+            let inner = std::mem::replace(value, Expr::new(ExprKind::Nil, span));
+            *value = Expr::new(ExprKind::Try(TryKind::Plain, Box::new(inner)), span);
+            if let Ok(t) = self.expr(&mut tried.clone(), None) {
+                (checked, throws, operation) = (Ok(t), true, tried);
+            }
+        }
+        let void = checked?.func_parts().is_some_and(|(_, r)| r == Type::Void);
+        let start = match (throws, void) {
+            (true, true) => "__tsThrowingVoidAsyncLet",
+            (true, false) => "__tsThrowingAsyncLet",
+            (false, true) => "__tsVoidAsyncLet",
+            (false, false) => "__tsAsyncLet",
+        };
+        init.kind = ExprKind::Call {
+            callee: Callee::Name(start.into(), span),
+            args: vec![Arg { label: Some("operation".into()), value: operation }],
+            target: CallTarget::Unresolved,
+        };
+        let task = Expr::new(ExprKind::Name(format!("{TASK_OF}{name}")), *name_span);
+        let wait = ExprKind::Call {
+            callee: Callee::Method(Box::new(task), "__wait".into(), *name_span),
+            args: Vec::new(),
+            target: CallTarget::Unresolved,
+        };
+        Ok(Some(Stmt { kind: StmtKind::Expr(Expr::new(wait, *name_span)), span: s.span }))
+    }
+
+    /// Whether `t` is the type of an `async let`'s task.
+    pub(super) fn is_async_let(&self, t: Type) -> bool {
+        let Type::Class(id) = t else { return false };
+        let info = self.struct_info(id);
+        matches!(info.name.as_str(), "__VoidAsyncLet" | "__ThrowingVoidAsyncLet")
+            || info.type_args.as_ref().is_some_and(|(n, _)| n == "__AsyncLet" || n == "__ThrowingAsyncLet")
     }
 
     pub(super) fn rewrite_task(&mut self, e: &mut Expr) -> Result<()> {

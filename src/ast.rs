@@ -1131,6 +1131,8 @@ pub struct Program {
     pub final_classes: Vec<String>,
     /// Where the names of the methods declared `nonisolated` start.
     pub nonisolated: Vec<usize>,
+    /// Where the names of the constants declared `async let` start.
+    pub async_lets: Vec<usize>,
     /// Whether anything is marked `@MainActor`.
     pub main_actor: bool,
 }

@@ -113,7 +113,9 @@ impl Finder<'_> {
             // A closure kept in an object may come from anywhere.
             ExprKind::Member(base, ..) => {
                 let f = ty.optional_inner().unwrap_or(ty);
-                facts.needs_main |= matches!(f, Type::Func(_)) && matches!(base.ty, Type::Class(_));
+                // (A task's own is judged where the task starts.)
+                facts.needs_main |= matches!(f, Type::Func(_))
+                    && matches!(base.ty, Type::Class(id) if self.cx.struct_info(id).name != "__Coroutine");
                 if let Some(id) = actor(self.cx, base)
                     && !self.sendable(ty)
                 {
@@ -674,6 +676,11 @@ mod tests {
                    func reset() -> Int { set(C()); return c.n } }";
         assert!(moves(own, "let a = A()", "await a.reset()"));
         assert!(moves("", "let t = Task { 1 }", "await t.value"));
+        // Tasks that start tasks.
+        let group = "await withTaskGroup(of: Int.self) { g in\ng.addTask { 1 }\nreturn await g.next()! }";
+        assert!(moves("", "", group));
+        let split = "func f(_ n: Int) async -> Int {\nif n < 2 { return n }\nasync let a = f(n - 1)\nreturn await a }";
+        assert!(moves(split, "", "await f(3)"));
     }
 
     #[test]

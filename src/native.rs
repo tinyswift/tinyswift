@@ -1549,7 +1549,7 @@ impl FnGen<'_, '_, '_> {
             });
         }
         let rs = self.h.call(id, &vals);
-        if !pure {
+        if !pure && !crate::coro::is_runtime(name) {
             let null = self.h.fb.ins().iconst(types::I64, 0);
             self.h.call(self.h.funcs.fflush, &[null]);
         }
