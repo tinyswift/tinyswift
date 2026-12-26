@@ -57,6 +57,7 @@ OPTIONS:
                           aarch64 macOS. The linker gets `-target <triple>`,
                           so set CC to a cross linker such as `zig cc` or
                           clang
+    -D <NAME>             Make NAME true in `#if` conditions
     --static              Link a static executable
     --emit-library        With build: a static C library (lib<name>.a) of the
                           functions marked @_cdecl(\"c_name\"), and a header
@@ -99,6 +100,8 @@ struct Opts {
     component: bool,
     backend: String,
     target: Option<String>,
+    /// `-D NAME`: names that are true in `#if` conditions.
+    defines: Vec<String>,
     static_link: bool,
     /// `build --emit-library`: a static C library and header.
     library: bool,
@@ -143,6 +146,7 @@ fn parse_args() -> Result<Opts, String> {
     let mut component = false;
     let mut backend = "c".to_string();
     let mut target = None;
+    let mut defines = Vec::new();
     let mut static_link = false;
     let mut library = false;
     let mut run_args = Vec::new();
@@ -152,6 +156,8 @@ fn parse_args() -> Result<Opts, String> {
             s if (s.starts_with("-l") || s.starts_with("-L")) && s.len() > 2 => link.push(a),
             s if [".c", ".o", ".a", ".so", ".dylib"].iter().any(|e| s.ends_with(e)) => link.push(a),
             "-o" => output = Some(PathBuf::from(args.next().ok_or("error: '-o' needs a path")?)),
+            "-D" => defines.push(args.next().ok_or("error: '-D' needs a name")?),
+            s if s.starts_with("-D") => defines.push(s[2..].to_string()),
             "--diagnostics=json" => json = true,
             "--diagnostics=text" => json = false,
             "-O0" | "-O1" | "-O2" | "-O3" | "-Os" => opt = a,
@@ -206,6 +212,7 @@ fn parse_args() -> Result<Opts, String> {
         component,
         backend,
         target,
+        defines,
         static_link,
         library,
         link,
@@ -400,6 +407,18 @@ fn import_c(args: &[String]) -> ExitCode {
     ExitCode::SUCCESS
 }
 
+/// What the program's `#if` conditions see.
+fn conditions(opts: &Opts) -> tinyswift::conditional::Conditions {
+    use tinyswift::conditional::Conditions;
+    let mut c = match &opts.target {
+        _ if opts.cmd == "emit-wasm" => Conditions::wasi(),
+        Some(t) => Conditions::for_target(t),
+        None => Conditions::default(),
+    };
+    c.defines = opts.defines.clone();
+    c
+}
+
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.first().is_some_and(|a| a == "fmt") {
@@ -462,7 +481,7 @@ fn main() -> ExitCode {
         let _ = CACHE_ENTRY.set(entry);
     }
     let file = if opts.test {
-        match tinyswift::test_module(files, &opts.modules) {
+        match tinyswift::test_module(files, &opts.modules, &conditions(&opts)) {
             Ok((f, _)) => f,
             Err(msg) => {
                 eprintln!("{msg}");
@@ -472,6 +491,7 @@ fn main() -> ExitCode {
     } else {
         let mut file = SourceFile::concat(files);
         file.modules = opts.modules.clone();
+        file.conditions = conditions(&opts);
         file
     };
 
@@ -652,7 +672,7 @@ fn cache_entry(opts: &Opts, files: &[(String, String)]) -> Option<PathBuf> {
         meta.modified().ok().hash(h);
         files.hash(h);
         (opts.test, &opts.modules, &opts.module, &opts.opt, opts.no_alloc, opts.strict_memory_safety).hash(h);
-        (&opts.backend, &opts.target, opts.static_link, &opts.link).hash(h);
+        (&opts.backend, &opts.target, opts.static_link, &opts.link, &opts.defines).hash(h);
         std::env::var("CC").ok().hash(h);
         for l in &opts.link {
             // The contents of C sources, objects and libraries.

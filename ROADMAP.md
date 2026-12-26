@@ -773,6 +773,10 @@ Status: ✅ done · 🚧 in progress · ⏳ planned
     checks; handshakes and I/O wait without blocking other tasks. A
     package manifest's `link = [...]` names the C libraries to link.
     Next: WASI sockets.
+  * ✅ Conditional compilation (`src/conditional.rs`): `#if` with `os()`,
+    `arch()`, `canImport()`, `swift()`/`compiler()` versions and `-D` names,
+    decided before parsing, so libraries can have a version for each
+    platform. `emit-wasm` compiles for `os(WASI)`.
   * ✅ Standard input and arguments: `readLine()`, `CommandLine.arguments`
     on every backend (tinyIR intrinsics `read`, `args.sizes`, `args.get`;
     WASI `fd_read`/`args_get`, adapted to `wasi:cli/stdin` and

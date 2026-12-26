@@ -88,7 +88,11 @@ pub fn check(file: &SourceFile, dep_files: &[(String, String)]) -> Result<(), Di
     for i in 0..file.file_count() {
         let start = file.file_start(i);
         let end = if i + 1 < file.file_count() { file.file_start(i + 1) } else { file.text.len() };
-        let Ok(toks) = lexer::lex(&file.text[start..end]) else { return Ok(()) };
+        let Ok(toks) = lexer::lex(&file.text[start..end])
+            .and_then(|t| crate::conditional::resolve(t, &file.conditions, &file.modules))
+        else {
+            return Ok(());
+        };
         let module = module_of.get(file.file_name(i)).map_or(String::new(), |m| m.to_string());
         parts.push(Part { module, start, toks });
     }
