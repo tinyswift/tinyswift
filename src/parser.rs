@@ -10,6 +10,10 @@ pub fn parse(tokens: Vec<Token>) -> Result<Program> {
 
 /// Parses with the source at hand, which `#expect` quotes in its messages.
 pub fn parse_source(tokens: Vec<Token>, source: Option<std::rc::Rc<crate::diag::SourceFile>>) -> Result<Program> {
+    let tokens = match &source {
+        Some(f) => crate::conditional::resolve(tokens, &f.conditions, &f.modules)?,
+        None => crate::conditional::resolve(tokens, &Default::default(), &[])?,
+    };
     let tokens = drop_access_modifiers(tokens);
     let (tokens, unsafe_decls) = take_safety_attributes(tokens);
     let mut p = Parser {
@@ -163,6 +167,10 @@ fn drop_access_modifiers(tokens: Vec<Token>) -> Vec<Token> {
     }
     out
 }
+
+/// The parts of Foundation tinyswift provides, and Swift's memory-mapped
+/// registers (see sema/stdlib.rs).
+pub const LIBRARY_MODULES: [&str; 2] = ["Foundation", "_Volatile"];
 
 /// Attributes the parser drops.
 const NO_OP_ATTRIBUTES: [&str; 8] = [
@@ -582,9 +590,7 @@ impl Parser {
         self.bump();
         let (name, span) = self.ident("module name")?;
         let dependency = self.source.as_ref().is_some_and(|f| f.modules.contains(&name));
-        if name == "Foundation" || name == "_Volatile" {
-            // The part of Foundation tinyswift provides, and Swift's
-            // memory-mapped registers (see sema/stdlib.rs).
+        if LIBRARY_MODULES.contains(&name.as_str()) {
             self.imports.push(name.clone());
         } else if !testable && name != "Testing" && !dependency {
             return Err(Diagnostic::error(span, format!("no such module '{name}'")));

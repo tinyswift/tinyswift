@@ -4,6 +4,7 @@ pub mod access;
 pub mod ast;
 pub mod cheader;
 pub mod codegen_c;
+pub mod conditional;
 pub mod coro;
 pub mod diag;
 pub mod fmt;
@@ -117,10 +118,15 @@ pub fn check_module(file: &diag::SourceFile) -> Result<sema::Checked, Diagnostic
 /// plus a generated `main.swift` that runs every `@Test` function and
 /// reports, as Swift Testing does. Returns the module and its test count,
 /// or the rendered parse error.
-pub fn test_module(mut files: Vec<(String, String)>, modules: &[String]) -> Result<(diag::SourceFile, usize), String> {
+pub fn test_module(
+    mut files: Vec<(String, String)>,
+    modules: &[String],
+    conditions: &conditional::Conditions,
+) -> Result<(diag::SourceFile, usize), String> {
     files.retain(|(n, _)| std::path::Path::new(n).file_name().is_none_or(|f| f != "main.swift"));
     let mut file = diag::SourceFile::concat(files.clone());
     file.modules = modules.to_vec();
+    file.conditions = conditions.clone();
     let tests = lexer::lex(&file.text)
         .and_then(|t| parser::parse_source(t, Some(std::rc::Rc::new(file.clone()))))
         .map_err(|d| file.render(&d))?
@@ -128,6 +134,7 @@ pub fn test_module(mut files: Vec<(String, String)>, modules: &[String]) -> Resu
     files.push(("<test runner>/main.swift".into(), test_runner(&tests)));
     let mut file = diag::SourceFile::concat(files);
     file.modules = modules.to_vec();
+    file.conditions = conditions.clone();
     Ok((file, tests.len()))
 }
 
@@ -204,7 +211,11 @@ pub fn compile_to_c(src: &str, module: &str) -> Result<String, Diagnostic> {
 /// Lowers Swift source to optimized tinyIR (the subset it covers so far).
 /// `module` is the Swift module name, as for `compile_to_c`.
 pub fn compile_to_ir(src: &str, module: &str) -> Result<ir::Module, Diagnostic> {
-    let mut m = ir::lower::lower(&check(src)?, module)?;
+    checked_to_ir(&check(src)?, module)
+}
+
+fn checked_to_ir(checked: &sema::Checked, module: &str) -> Result<ir::Module, Diagnostic> {
+    let mut m = ir::lower::lower(checked, module)?;
     if let Err(e) = ir::verify(&m) {
         panic!("tinyIR verification failed after lowering: {e}\n{m}");
     }
@@ -221,8 +232,9 @@ pub fn compile_to_ir(src: &str, module: &str) -> Result<ir::Module, Diagnostic> 
 /// as the command line shows them, with `file` as the file name.
 pub fn compile_to_wasm(src: &str, file: &str) -> Result<Vec<u8>, String> {
     let module = module_name(std::path::Path::new(file));
-    let source = diag::SourceFile::new(file, src);
-    let mut m = compile_to_ir(src, &module).map_err(|d| source.render(&d))?;
+    let mut source = diag::SourceFile::new(file, src);
+    source.conditions = conditional::Conditions::wasi();
+    let mut m = check_module(&source).and_then(|c| checked_to_ir(&c, &module)).map_err(|d| source.render(&d))?;
     ir::rt::link(&mut m);
     wasm::compile(&m).map_err(|what| format!("{file}: error: the WebAssembly backend does not support {what} yet"))
 }

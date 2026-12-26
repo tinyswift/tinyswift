@@ -70,6 +70,8 @@ pub struct SourceFile {
     /// The modules (package dependencies) whose sources are part of this
     /// one, which `import` may name.
     pub modules: Vec<String>,
+    /// What `#if` conditions see: the target and `-D` flags.
+    pub conditions: crate::conditional::Conditions,
 }
 
 #[derive(Clone)]
@@ -106,7 +108,7 @@ impl SourceFile {
             p.first_line = line_starts.binary_search(&p.start).unwrap_or_else(|l| l - 1);
         }
         let name = parts.first().map(|p| p.name.clone()).unwrap_or_default();
-        SourceFile { name, text, line_starts, parts, modules: Vec::new() }
+        SourceFile { name, text, line_starts, parts, modules: Vec::new(), conditions: Default::default() }
     }
 
     /// The number of files.

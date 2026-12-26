@@ -409,7 +409,7 @@ impl Server {
         let (files, modules) = self.module_files(uri);
         let is_test = uri_to_path(uri).components().any(|c| c.as_os_str() == "Tests");
         let mut file = if is_test {
-            crate::test_module(files.clone(), &modules)
+            crate::test_module(files.clone(), &modules, &Default::default())
                 .map(|(f, _)| f)
                 .unwrap_or_else(|_| SourceFile::concat(files.clone()))
         } else {

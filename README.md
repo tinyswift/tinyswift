@@ -137,6 +137,11 @@ for firmware and other heapless targets. Add `--strict-memory-safety` (Swift
 that uses pointers, as in `let x = unsafe p.pointee`, so that the code where
 memory safety rests on the programmer is easy to find. Set `CC` to use a different C compiler, such as a cross compiler.
 
+`#if` compiles code for some targets only: `os(Linux)`, `os(macOS)`,
+`os(WASI)`, `arch(arm64)`, `canImport(Foundation)`, `swift(>=6.0)`, and names
+set with `-D NAME`, combined with `!`, `&&` and `||`. `emit-wasm` compiles for
+`os(WASI)` and `arch(wasm32)`.
+
 ### Editors
 
 `tinyswift lsp` is a language server (LSP over stdin/stdout) with no setup:
