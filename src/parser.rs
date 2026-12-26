@@ -3,6 +3,7 @@
 use crate::ast::*;
 use crate::diag::{Diagnostic, Result, Span};
 use crate::lexer::{StrPart, Tok, Token};
+use std::collections::HashMap;
 
 pub fn parse(tokens: Vec<Token>) -> Result<Program> {
     parse_source(tokens, None)
@@ -18,10 +19,7 @@ pub fn parse_source(tokens: Vec<Token>, source: Option<std::rc::Rc<crate::diag::
         Some(f) => crate::modules::qualify(tokens, f),
         None => tokens,
     };
-    let public = match &source {
-        Some(f) if f.has_dependencies() => crate::modules::public_marks(&tokens),
-        _ => Default::default(),
-    };
+    let access = access_marks(&tokens);
     let (main_actor, main_actor_elsewhere) = main_actor_marks(&tokens);
     let tokens = drop_access_modifiers(tokens);
     let (tokens, unsafe_decls) = take_safety_attributes(tokens);
@@ -51,7 +49,7 @@ pub fn parse_source(tokens: Vec<Token>, source: Option<std::rc::Rc<crate::diag::
         module_imports: Vec::new(),
     };
     let mut program = p.program()?;
-    program.public = public;
+    program.access = access;
     program.unsafe_decls = unsafe_decls;
     program.main_actor = main_actor;
     program.main_actor_elsewhere = main_actor_elsewhere;
@@ -102,40 +100,143 @@ fn take_safety_attributes(tokens: Vec<Token>) -> (Vec<Token>, Vec<Span>) {
     (out, decls)
 }
 
-/// Access control (`public`, `private(set)`, ...) changes nothing in a
-/// program built as one module, so the modifiers are dropped: a modifier
-/// is a name followed on the same line by a declaration keyword (or
-/// another modifier, or `(set)`).
-fn drop_access_modifiers(tokens: Vec<Token>) -> Vec<Token> {
-    const MODIFIERS: [&str; 6] = ["public", "private", "fileprivate", "internal", "open", "package"];
-    let is_modifier = |t: &Token| matches!(&t.tok, Tok::Ident(n) if MODIFIERS.contains(&n.as_str()));
-    let starts_decl = |t: &Token| {
-        !t.newline_before
-            && match &t.tok {
-                Tok::Func | Tok::Var | Tok::Let | Tok::Struct | Tok::Enum | Tok::Init | Tok::Mutating => true,
-                Tok::Ident(n) => {
-                    matches!(
-                        n.as_str(),
-                        "class"
-                            | "protocol"
-                            | "extension"
-                            | "typealias"
-                            | "static"
-                            | "final"
-                            | "override"
-                            | "subscript"
-                            | "convenience"
-                            | "required"
-                            | "deinit"
-                            | "weak"
-                            | "unowned"
-                            | "nonmutating"
-                            | "indirect"
-                    ) || MODIFIERS.contains(&n.as_str())
-                }
-                _ => false,
+/// The access level a token stands for if it is a modifier.
+fn access_word(t: &Token) -> Option<AccessLevel> {
+    match &t.tok {
+        Tok::Ident(n) => AccessLevel::by_word(n),
+        _ => None,
+    }
+}
+
+/// Whether a declaration (or another modifier of it) starts at `t`, after a
+/// modifier on the same line.
+fn continues_decl(t: &Token) -> bool {
+    !t.newline_before
+        && match &t.tok {
+            Tok::Func | Tok::Var | Tok::Let | Tok::Struct | Tok::Enum | Tok::Init | Tok::Mutating => true,
+            Tok::Ident(n) => {
+                matches!(
+                    n.as_str(),
+                    "class"
+                        | "actor"
+                        | "protocol"
+                        | "extension"
+                        | "typealias"
+                        | "static"
+                        | "final"
+                        | "override"
+                        | "subscript"
+                        | "convenience"
+                        | "required"
+                        | "deinit"
+                        | "weak"
+                        | "unowned"
+                        | "lazy"
+                        | "nonisolated"
+                        | "consuming"
+                        | "borrowing"
+                        | "nonmutating"
+                        | "indirect"
+                ) || access_word(t).is_some()
             }
-    };
+            _ => false,
+        }
+}
+
+/// If a modifier starts at `i`: its level, whether it is for the setter
+/// (`private(set)`), and where the next token is.
+fn access_modifier(tokens: &[Token], i: usize) -> Option<(AccessLevel, bool, usize)> {
+    let level = access_word(tokens.get(i)?)?;
+    let tok = |j: usize| tokens.get(j).map(|t| &t.tok);
+    let set = tok(i + 1) == Some(&Tok::LParen)
+        && matches!(tok(i + 2), Some(Tok::Ident(n)) if n == "set")
+        && tok(i + 3) == Some(&Tok::RParen);
+    let next = if set { i + 4 } else { i + 1 };
+    (!tokens[i + 1..next].iter().any(|t| t.newline_before)).then_some((level, set, next))
+}
+
+/// The access levels of the declarations in types and at the top level.
+fn access_marks(tokens: &[Token]) -> HashMap<usize, AccessMark> {
+    use AccessLevel::{Internal, Open};
+    let mut out = HashMap::new();
+    if !tokens.iter().any(|t| access_word(t).is_some()) {
+        return out;
+    }
+    // For each open brace that holds declarations: the level of those
+    // without a modifier, and the highest one they can have.
+    let mut around: Vec<Option<(AccessLevel, AccessLevel)>> = vec![Some((Internal, Open))];
+    let mut next_body = None;
+    let (mut level, mut set) = (None, None);
+    let mut i = 0;
+    while i < tokens.len() {
+        let t = &tokens[i];
+        let next = tokens.get(i + 1);
+        match &t.tok {
+            Tok::LBrace => {
+                around.push(next_body.take());
+                (level, set) = (None, None);
+            }
+            Tok::RBrace => {
+                if around.len() > 1 {
+                    around.pop();
+                }
+                (level, set) = (None, None);
+            }
+            _ => {}
+        }
+        let Some(&Some((default, most))) = around.last() else {
+            i += 1;
+            continue;
+        };
+        if let Some((l, for_set, after)) = access_modifier(tokens, i)
+            && tokens
+                .get(after)
+                .is_some_and(|t| continues_decl(t) || matches!(&t.tok, Tok::Ident(a) if a.starts_with('@')))
+        {
+            *(if for_set { &mut set } else { &mut level }) = Some(l);
+            i = after;
+            continue;
+        }
+        let named = matches!(next, Some(n) if matches!(n.tok, Tok::Ident(_)));
+        let word = match &t.tok {
+            Tok::Ident(n) => n.as_str(),
+            _ => "",
+        };
+        let is_type = matches!(t.tok, Tok::Struct | Tok::Enum)
+            || named && matches!(word, "class" | "actor" | "protocol" | "extension");
+        let declares = is_type
+            || matches!(t.tok, Tok::Func | Tok::Let | Tok::Var | Tok::Init)
+            || word == "typealias" && named
+            || word == "subscript" && matches!(next, Some(n) if n.tok == Tok::LParen);
+        if declares {
+            let explicit = level.is_some();
+            let own = level.take().unwrap_or(default).min(most);
+            let mark = AccessMark { level: own, set: set.take().unwrap_or(own).min(own), explicit };
+            out.insert(t.span.start, mark);
+            if t.tok != Tok::Init && word != "subscript" {
+                out.extend(next.map(|n| (n.span.start, mark)));
+            }
+            // `let (a, b) = ...`
+            if matches!(t.tok, Tok::Let | Tok::Var) && matches!(next, Some(n) if n.tok == Tok::LParen) {
+                let names = tokens[i + 1..].iter().take_while(|t| t.tok != Tok::RParen);
+                out.extend(names.map(|n| (n.span.start, mark)));
+            }
+            next_body = is_type.then_some(match word {
+                // An extension's modifier is the default for its members.
+                "extension" => (if explicit { own } else { Internal }, Open),
+                "protocol" => (own, own),
+                _ => (Internal, own),
+            });
+        }
+        i += 1;
+    }
+    out
+}
+
+/// Drops the access modifiers, once `access_marks` has read them: a
+/// modifier is a name followed on the same line by a declaration keyword
+/// (or another modifier, or `(set)`).
+fn drop_access_modifiers(tokens: Vec<Token>) -> Vec<Token> {
     let mut out: Vec<Token> = Vec::with_capacity(tokens.len());
     // A dropped modifier's line break moves to the token after it.
     let mut newline = false;
@@ -161,17 +262,12 @@ fn drop_access_modifiers(tokens: Vec<Token>) -> Vec<Token> {
             i = next;
             continue;
         }
-        if is_modifier(t) {
-            // `private(set)`
-            let set = matches!(tokens.get(i + 1).map(|t| &t.tok), Some(Tok::LParen))
-                && matches!(tokens.get(i + 2).map(|t| &t.tok), Some(Tok::Ident(n)) if n == "set")
-                && matches!(tokens.get(i + 3).map(|t| &t.tok), Some(Tok::RParen));
-            let next = if set { i + 4 } else { i + 1 };
-            if !tokens[i + 1..next].iter().any(|t| t.newline_before) && tokens.get(next).is_some_and(starts_decl) {
-                newline |= t.newline_before;
-                i = next;
-                continue;
-            }
+        if let Some((_, _, next)) = access_modifier(&tokens, i)
+            && tokens.get(next).is_some_and(continues_decl)
+        {
+            newline |= t.newline_before;
+            i = next;
+            continue;
         }
         let mut t = t.clone();
         t.newline_before |= newline;
@@ -580,7 +676,8 @@ impl Parser {
             tests,
             imports,
             module_imports: std::mem::take(&mut self.module_imports),
-            public: Default::default(),
+            access: Default::default(),
+            file_modules: Default::default(),
             overloads: Default::default(),
             decl_modules: Default::default(),
             exposes,

@@ -9,6 +9,7 @@ use crate::ast::*;
 use crate::diag::{Diagnostic, Result, Span};
 use std::collections::{HashMap, HashSet};
 
+mod access;
 mod assoc;
 mod concurrency;
 pub(crate) mod definite;
@@ -38,6 +39,8 @@ pub struct FuncSig {
     /// For members of a type: the type and whether `self` is mutable.
     pub owner: Option<(StructId, bool)>,
     pub kind: FuncKind,
+    /// Where its declaration names it (nowhere for a requirement).
+    pub decl: Span,
     /// Unique symbol name used by backends.
     pub symbol: String,
     /// Default argument values, one entry per parameter.
@@ -552,7 +555,9 @@ pub fn library_source() -> String {
 
 fn check_program(mut program: Program, intrinsics: bool) -> Result<Checked> {
     parallel::add_actor_locks(&mut program);
+    let access = access::Access::new(&mut program);
     let mut cx = Checker {
+        access,
         intrinsics,
         foundation: false,
         funcs: HashMap::new(),
@@ -685,6 +690,7 @@ fn check_program(mut program: Program, intrinsics: bool) -> Result<Checked> {
         }
     }
     cx.resolve_extensions(&mut program)?;
+    access::declarations(&program, &cx)?;
 
     // Generic types are templates, instantiated per list of type arguments.
     let mut kept = Vec::new();
@@ -778,6 +784,7 @@ fn check_program(mut program: Program, intrinsics: bool) -> Result<Checked> {
                 }
                 None => return Err(Diagnostic::error(*sspan, format!("cannot find type '{sup}' in scope"))),
             };
+            cx.access.check_superclass(s, sup, *sspan)?;
             cx.structs[id.0 as usize].superclass = Some(pid);
         }
     }
@@ -813,13 +820,16 @@ fn check_program(mut program: Program, intrinsics: bool) -> Result<Checked> {
     // stored property has a default value; a subclass instead inherits its
     // superclass's initializers.
     for &id in &class_order {
-        let parent_inits: Vec<FuncDecl> = match cx.struct_info(id).superclass {
-            Some(pid) => {
-                let Item::Struct(p) = &program.items[item_of[&pid]] else { unreachable!() };
-                p.methods.iter().filter(|m| m.kind == FuncKind::Init).cloned().collect()
-            }
-            None => Vec::new(),
-        };
+        let Item::Struct(s) = &program.items[item_of[&id]] else { unreachable!() };
+        let parent_inits = cx.struct_info(id).superclass.map(|pid| {
+            let Item::Struct(p) = &program.items[item_of[&pid]] else { unreachable!() };
+            let inits = p.methods.iter().filter(|m| m.kind == FuncKind::Init).cloned().collect();
+            cx.access.usable_inits(s, p, inits)
+        });
+        for (f, level) in parent_inits.iter().flatten() {
+            cx.access.add_implicit_init(s, param_labels(f), *level);
+        }
+        let parent_inits = parent_inits.map(|all| all.into_iter().map(|(f, _)| f).collect());
         let Item::Struct(s) = &mut program.items[item_of[&id]] else { unreachable!() };
         synthesize_class_inits(s, parent_inits)?;
     }
@@ -919,7 +929,19 @@ fn check_program(mut program: Program, intrinsics: bool) -> Result<Checked> {
                 FuncKind::Getter | FuncKind::Setter => "property",
                 _ => "method",
             };
+            // A member of another module's class that this one cannot see is
+            // not there to override.
+            let open = parent.map(|p| cx.access.can_override(p.decl, *span));
+            let parent = parent.filter(|_| !*is_override || open != Some(None) || *kind == FuncKind::Init);
             match parent {
+                Some(_) if *is_override && *kind != FuncKind::Init && open == Some(Some(false)) => {
+                    let what = if what == "method" { "instance method" } else { what };
+                    return Err(Diagnostic::error(
+                        *span,
+                        format!("overriding non-open {what} outside of its defining module"),
+                    )
+                    .with_note(format!("declare '{name}' as 'open' in the superclass to allow it")));
+                }
                 Some(_) if matches!(kind, FuncKind::Static | FuncKind::StaticGetter) => {
                     return Err(Diagnostic::error(*span, format!("cannot override static {what} '{name}'")));
                 }
@@ -1247,6 +1269,7 @@ fn check_program(mut program: Program, intrinsics: bool) -> Result<Checked> {
     // Also keeps Swift's evaluation order of assignments.
     {
         let any = cx.error_type(Span::default())?;
+        access::check(&program, &cx)?;
         definite::check(&program, &cx.all_sigs)?;
         let hidden = throwing::normalize(&mut program, &cx.all_sigs, &cx.existentials, any)?;
         cx.globals.extend(hidden);
@@ -1451,8 +1474,8 @@ fn wasm_exports(
 
 /// A class without an initializer gets `init()` if every stored property
 /// has a default value; a subclass instead inherits its superclass's
-/// initializers (`parent_inits`).
-fn synthesize_class_inits(s: &mut StructDecl, parent_inits: Vec<FuncDecl>) -> Result<()> {
+/// initializers (`parent_inits`: those it can call, which may be none).
+fn synthesize_class_inits(s: &mut StructDecl, parent_inits: Option<Vec<FuncDecl>>) -> Result<()> {
     if s.methods.iter().any(|m| m.kind == FuncKind::Init) {
         return Ok(());
     }
@@ -1478,9 +1501,10 @@ fn synthesize_class_inits(s: &mut StructDecl, parent_inits: Vec<FuncDecl>) -> Re
         body,
         span,
     };
-    if parent_inits.is_empty() {
+    let Some(parent_inits) = parent_inits else {
         s.methods.push(synthesized(Vec::new(), Block::default(), false));
-    }
+        return Ok(());
+    };
     for p in parent_inits {
         // `init(a: A, b: B) { super.init(a: a, b: b) }`
         let args = p
@@ -1680,6 +1704,7 @@ enum Resolved {
 }
 
 struct Checker {
+    access: access::Access,
     funcs: HashMap<FuncKey, FuncSig>,
     methods: HashMap<MethodKey, FuncSig>,
     all_sigs: HashMap<String, FuncSig>,
@@ -2478,6 +2503,7 @@ impl Checker {
             ret,
             owner,
             kind: f.kind,
+            decl: f.name_span,
             symbol,
             defaults,
             inouts,
@@ -3116,7 +3142,7 @@ impl Checker {
                 self.type_decls.insert(id, decls);
                 self.struct_fields(id, &mut s)?;
                 if s.is_class {
-                    synthesize_class_inits(&mut s, Vec::new())?;
+                    synthesize_class_inits(&mut s, None)?;
                 }
                 let params = self.type_params.clone();
                 self.take_generic_methods(id, &mut s.methods, s.is_class, &params)?;
@@ -3353,12 +3379,18 @@ impl Checker {
     /// If no member `key` of type `id` takes exactly these argument labels
     /// but one does once its default arguments are filled in, fills them in.
     fn fill_member_defaults(&self, id: StructId, key: &str, args: &mut Vec<Arg>, labels: &mut Vec<Option<String>>) {
-        if self.methods.get(&(id, key.to_string(), labels.clone())).is_some_and(|s| !s.variadic.contains(&true)) {
+        // One that this module cannot use counts only if no other does.
+        let hidden = |s: &FuncSig| self.hidden_member(s, self.user_span.start).is_some();
+        let exact = self.methods.get(&(id, key.to_string(), labels.clone())).filter(|s| !s.variadic.contains(&true));
+        if exact.is_some_and(|s| !hidden(s)) {
             return;
         }
         let mut cands: Vec<&FuncSig> =
             self.methods.iter().filter(|((s, k, _), _)| *s == id && k == key).map(|(_, s)| s).collect();
-        cands.sort_by(|a, b| a.symbol.cmp(&b.symbol));
+        if exact.is_some() {
+            cands.retain(|s| !hidden(s));
+        }
+        cands.sort_by(|a, b| (hidden(a), &a.symbol).cmp(&(hidden(b), &b.symbol)));
         for c in cands {
             if fill_defaults(&c.labels, &c.defaults, &c.variadic, args) {
                 *labels = c.labels.clone();
@@ -4373,6 +4405,9 @@ impl Checker {
                 format!("cannot assign to property: '{name}' is a get-only property"),
             ));
         };
+        if self.hidden_member(&setter, nspan.start).is_some() && self.hidden_member(sig, nspan.start).is_none() {
+            return Err(access::setter_error(name, *nspan, "assign to"));
+        }
         let in_place = setter.owner.unwrap().1;
         match (
             if in_place || self.nc_mutating.contains(&setter.symbol) {
@@ -4472,7 +4507,7 @@ impl Checker {
                     )
                     .let_to_var(self.let_keywords.get(unique.as_str())));
                 }
-                Ok(())
+                self.check_static_setter(unique, e.span, verb)
             }
             ExprKind::SelfRef => match self.self_ctx {
                 Some((_, true)) => Ok(()),
@@ -4506,7 +4541,7 @@ impl Checker {
                         format!("cannot {verb} property: '{field}' is a 'let' constant"),
                     ));
                 }
-                Ok(())
+                self.check_setter(id, field, *fspan, verb)
             }
             ExprKind::Member(base, field, fspan) => {
                 let (Type::Struct(id) | Type::Class(id)) = base.ty else {
@@ -4522,6 +4557,7 @@ impl Checker {
                         format!("cannot {verb} property: '{field}' is a 'let' constant"),
                     ));
                 }
+                self.check_setter(id, field, *fspan, verb)?;
                 match (self.check_assignable(base, verb), &base.kind) {
                     (Ok(()), _) => Ok(()),
                     (Err(_), ExprKind::SelfRef) => {
@@ -6474,6 +6510,7 @@ impl Checker {
                         ret: r.ret,
                         owner: None,
                         kind: FuncKind::Normal,
+                        decl: Span::default(),
                         symbol: String::new(),
                         defaults: vec![None; r.params.len()],
                         inouts: vec![false; r.params.len()],
@@ -7208,6 +7245,13 @@ impl Checker {
                 e.ty = sig.ret;
                 return Ok(e.ty);
             }
+            if info.is_class {
+                return Err(Diagnostic::error(
+                    name_span,
+                    format!("'{name}' cannot be constructed because it has no accessible initializers"),
+                )
+                .with_note("its superclass has none that are public; declare them 'public'"));
+            }
             if info.is_enum {
                 return Err(Diagnostic::error(
                     name_span,
@@ -7339,6 +7383,10 @@ impl Checker {
     }
 
     fn pick_overload(&mut self, name: &str, args: &[Arg], mut cands: Vec<FuncSig>, span: Span) -> Result<FuncSig> {
+        let hidden = |s: &FuncSig| self.hidden_member(s, span.start).is_some();
+        if !cands.iter().all(hidden) {
+            cands.retain(|s| !hidden(s));
+        }
         cands.sort_by(|a, b| a.symbol.cmp(&b.symbol));
         let natural: Vec<Option<Type>> = args
             .iter()

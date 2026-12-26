@@ -720,6 +720,7 @@ pub(super) fn lock_actors(program: &mut Program, cx: &mut Checker) {
                 ret: ty,
                 owner: Some((id, false)),
                 kind: FuncKind::Getter,
+                decl: Span::default(),
                 symbol,
                 defaults: Vec::new(),
                 inouts: Vec::new(),
