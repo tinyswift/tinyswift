@@ -4,4 +4,4 @@ version = "0.1.0"
 link = ["ssl", "crypto"]
 
 [dependencies]
-Net = { path = "../Net" }
+Net = { path = "../Net", version = "0.1" }

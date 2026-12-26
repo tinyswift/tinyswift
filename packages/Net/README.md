@@ -9,6 +9,9 @@ POSIX socket API (`@_extern(c)`), for Linux and macOS, and on WASI sockets
 Net = { path = "../packages/Net" }
 ```
 
+(or `Net = "0.1"` from a [registry](../../README.md#package-registries)
+that it was published to).
+
 ```swift
 import Net
 
