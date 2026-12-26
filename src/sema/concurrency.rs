@@ -11,10 +11,10 @@
 //! call runs before the caller continues. The interpreter and Wasm have
 //! no coroutines and run each task to completion when it starts.
 //!
-//! Global actors (`@MainActor`) change nothing, since every task of a
-//! program that uses one stays on the main thread; `nonisolated` actor members are used without `await` and
-//! may not touch the actor's mutable state; `sending` is accepted without
-//! region checks. What the type checker enforces is Swift's: async calls
+//! `@MainActor` needs no `await`; a task that uses code marked with it
+//! stays on the main thread. `nonisolated` actor members are used without
+//! `await` and may not touch the actor's mutable state; `sending` is
+//! accepted without region checks. What the type checker enforces is Swift's: async calls
 //! and actor-isolated accesses from outside the actor are marked with
 //! `await` and only made where concurrency is supported (async functions,
 //! task bodies and top-level code), and an actor's mutable state is only

@@ -264,7 +264,7 @@ Status: ✅ done · 🚧 in progress · ⏳ planned
   Swift would call the extension's).
 * ✅ `Task.sleep(for:)`/`(nanoseconds:)` (waits on the clock, since tasks run
   one after another), `Task.isCancelled`, `Task { }` with no result,
-  `@MainActor` (no-op: one thread), `nonisolated` actor members,
+  `@MainActor`, `nonisolated` actor members,
   `sending` parameters (no region checks yet), `try? f()` statements on
   calls with no result.
 * ✅ `lazy var` in classes; `String` `dropFirst`/`dropLast`/`prefix`/`suffix`
@@ -666,9 +666,13 @@ Status: ✅ done · 🚧 in progress · ⏳ planned
   of its scope wait for it. A recursive `fib(38)` that splits with
   `async let` is 3 times faster on 4 cores than on one.
 * ✅ `Task.detached`, which may run on another core like a child task.
+* ✅ `@MainActor` in programs whose tasks run in parallel: only the tasks
+  that use code marked with it stay on the main thread. (Marks on
+  initializers, computed properties, protocols and function types still
+  keep all tasks there.) Random numbers come from one sequence that the
+  threads share.
 * 🚧 Tasks on several CPU cores, for the rest of what may run in
-  parallel: programs with `@MainActor` code (they stay on one thread for
-  now), `Int.random` and locks. The design:
+  parallel: locks (`Mutex`). The design:
   * **What runs in parallel** is what Swift runs off the main actor: task
     group children and `async let`, then `Task.detached` and tasks started
     outside any actor. Tasks started by top-level code stay on the main

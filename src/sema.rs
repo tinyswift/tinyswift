@@ -8435,6 +8435,10 @@ impl Checker {
                 }
                 if name == "__tsCoPark" { Type::Int } else { Type::Void }
             }
+            "__tsRandomShared" => {
+                expect_args(name, args, &[], span)?;
+                Type::UInt64
+            }
             "__tsArgCount" | "__tsWallNanos" | "__tsMonotonicNanos" => {
                 expect_args(name, args, &[], span)?;
                 Type::Int

@@ -3983,6 +3983,10 @@ impl<'a> FnBuilder<'a> {
                 return Ok(results.first().copied());
             }
             "__tsArgCount" => return Ok(Some(self.emit_call("rt:_tsArgCount", vec![], &[Type::Int])[0])),
+            "__tsRandomShared" if self.cx.checked.parallel => {
+                return Ok(Some(self.emit_call("c:ts_par_random", vec![], &[Type::UInt64])[0]));
+            }
+            "__tsRandomShared" => return Ok(Some(self.constant(Type::UInt64, Const::Int(0)))),
             "__tsWallNanos" => return Ok(Some(self.emit(Type::Int, Op::Now(crate::ir::CLOCK_WALL)))),
             "__tsMonotonicNanos" => return Ok(Some(self.emit(Type::Int, Op::Now(crate::ir::CLOCK_MONOTONIC)))),
             "__tsWriteFile" | "__tsFileExists" | "__tsRemoveFile" => {

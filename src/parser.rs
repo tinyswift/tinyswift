@@ -14,7 +14,7 @@ pub fn parse_source(tokens: Vec<Token>, source: Option<std::rc::Rc<crate::diag::
         Some(f) => crate::conditional::resolve(tokens, &f.conditions, &f.modules)?,
         None => crate::conditional::resolve(tokens, &Default::default(), &[])?,
     };
-    let main_actor = tokens.iter().any(|t| matches!(&t.tok, Tok::Ident(a) if a == "@MainActor"));
+    let (main_actor, main_actor_elsewhere) = main_actor_marks(&tokens);
     let tokens = drop_access_modifiers(tokens);
     let (tokens, unsafe_decls) = take_safety_attributes(tokens);
     let mut p = Parser {
@@ -43,6 +43,7 @@ pub fn parse_source(tokens: Vec<Token>, source: Option<std::rc::Rc<crate::diag::
     let mut program = p.program()?;
     program.unsafe_decls = unsafe_decls;
     program.main_actor = main_actor;
+    program.main_actor_elsewhere = main_actor_elsewhere;
     Ok(program)
 }
 
@@ -131,8 +132,7 @@ fn drop_access_modifiers(tokens: Vec<Token>) -> Vec<Token> {
     while i < tokens.len() {
         let t = &tokens[i];
         // Attributes that change nothing here: global-actor isolation
-        // (tasks of programs with `@MainActor` stay on the main thread), `@Sendable` (checked through
-        // the types), and optimization or warning hints. A closure's
+        // (see `main_actor_marks`), `@Sendable` (checked through the types), and optimization or warning hints. A closure's
         // `{ @MainActor in` loses its `in` too.
         if let Tok::Ident(a) = &t.tok
             && NO_OP_ATTRIBUTES.contains(&a.as_str())
@@ -169,6 +169,62 @@ fn drop_access_modifiers(tokens: Vec<Token>) -> Vec<Token> {
         i += 1;
     }
     out
+}
+
+/// Finds what is marked `@MainActor`: the functions and types (where their
+/// names start) and closures (where they start), and whether anything else
+/// is.
+fn main_actor_marks(tokens: &[Token]) -> (Vec<usize>, bool) {
+    let word = |i: usize| match tokens.get(i).map(|t| &t.tok) {
+        Some(Tok::Ident(n)) => n.as_str(),
+        _ => "",
+    };
+    let mut marks = Vec::new();
+    let mut elsewhere = false;
+    for i in 0..tokens.len() {
+        if word(i) != "@MainActor" {
+            continue;
+        }
+        // Other attributes and modifiers may come before the declaration.
+        let mut next = i + 1;
+        while word(next).starts_with('@')
+            || matches!(tokens.get(next).map(|t| &t.tok), Some(Tok::Mutating))
+            || matches!(
+                word(next),
+                "final"
+                    | "static"
+                    | "override"
+                    | "public"
+                    | "private"
+                    | "fileprivate"
+                    | "internal"
+                    | "open"
+                    | "package"
+            )
+        {
+            next += 1;
+        }
+        // Tasks that use a stored variable are found by that.
+        let stored = matches!(tokens.get(next).map(|t| &t.tok), Some(Tok::Var | Tok::Let))
+            && tokens[next + 1..]
+                .iter()
+                .take_while(|t| !t.newline_before)
+                .find(|t| matches!(t.tok, Tok::Assign | Tok::LBrace))
+                .is_none_or(|t| t.tok == Tok::Assign);
+        let declares = matches!(tokens.get(next).map(|t| &t.tok), Some(Tok::Func | Tok::Struct | Tok::Enum))
+            || word(next) == "class";
+        if declares && !word(next + 1).is_empty() {
+            marks.push(tokens[next + 1].span.start);
+        } else if i > 0
+            && tokens[i - 1].tok == Tok::LBrace
+            && matches!(tokens.get(i + 1).map(|t| &t.tok), Some(Tok::In | Tok::LParen | Tok::LBracket))
+        {
+            marks.push(tokens[i - 1].span.start);
+        } else if !stored {
+            elsewhere = true;
+        }
+    }
+    (marks, elsewhere)
 }
 
 /// The parts of Foundation tinyswift provides, and Swift's memory-mapped
@@ -516,7 +572,8 @@ impl Parser {
             final_classes: std::mem::take(&mut self.final_classes),
             nonisolated: std::mem::take(&mut self.nonisolated),
             async_lets: std::mem::take(&mut self.async_lets),
-            main_actor: false,
+            main_actor: Vec::new(),
+            main_actor_elsewhere: false,
         })
     }
 

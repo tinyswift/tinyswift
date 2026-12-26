@@ -874,6 +874,11 @@ enum __Random {
     static var state: UInt64 = 0
 }
 func __tsRandomNext() -> UInt64 {
+    // With several threads: the next number, in a sequence they share.
+    let shared = __tsRandomShared()
+    if shared != 0 {
+        return shared
+    }
     if __Random.state == 0 {
         __Random.state = UInt64(truncatingIfNeeded: ContinuousClock().now._nanoseconds) | 1
     }

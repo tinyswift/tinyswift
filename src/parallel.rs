@@ -47,6 +47,27 @@ void ts_par_once_done(int64_t i) {
     __atomic_store_n(&ts_par_set[i], 2, __ATOMIC_RELEASE);
     pthread_mutex_unlock(&ts_par_once_lock);
 }
+
+/* The next random number, for all threads: splitmix64, whose state only
+   ever has a constant added to it. Never 0. */
+#include <time.h>
+static uint64_t ts_par_random_state;
+static pthread_once_t ts_par_random_ready = PTHREAD_ONCE_INIT;
+static void ts_par_random_init(void) {
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    ts_par_random_state = (uint64_t)t.tv_sec * 1000000000u + (uint64_t)t.tv_nsec;
+}
+uint64_t ts_par_random(void) {
+    pthread_once(&ts_par_random_ready, ts_par_random_init);
+    for (;;) {
+        uint64_t z = __atomic_add_fetch(&ts_par_random_state, 0x9E3779B97F4A7C15u, __ATOMIC_RELAXED);
+        z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9u;
+        z = (z ^ (z >> 27)) * 0x94D049BB133111EBu;
+        z ^= z >> 31;
+        if (z) return z;
+    }
+}
 "#;
 /// The most static properties a multi-threaded program can have.
 pub const MAX_STATICS: usize = 65536;
