@@ -297,32 +297,31 @@ fn wasm_tests() {
     });
 }
 
-/// Calls in tail position are Wasm tail calls: deep tail recursion runs
-/// in constant stack space (it overflows the stack without them).
+/// Programs that need what only the Wasm backend has to get right: calls
+/// in tail position are tail calls (deep tail recursion overflows the
+/// stack without them), and freed large blocks are reused (a program that
+/// allocates 6 GB in all runs out of memory otherwise).
 #[test]
-fn wasm_tail_calls() {
+fn wasm_limits() {
     if !node_available() {
         return;
     }
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let dir = temp_dir("tail-calls");
+    let dir = temp_dir("wasm-limits");
     std::fs::create_dir_all(&dir).unwrap();
-    let wasm = dir.join("tail_calls.wasm");
-    let out = Command::new(bin())
-        .arg("emit-wasm")
-        .arg(root.join("tests/wasm/tail_calls.swift"))
-        .arg("-o")
-        .arg(&wasm)
-        .output()
-        .unwrap();
-    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
-    let out = Command::new("node")
-        .arg("--no-warnings")
-        .arg(root.join("tests/support/wasi_run.mjs"))
-        .arg(&wasm)
-        .output()
-        .unwrap();
-    assert_eq!(String::from_utf8_lossy(&out.stdout), "8999997\n", "{}", String::from_utf8_lossy(&out.stderr));
+    for (name, expected) in [("tail_calls", "8999997\n"), ("large_blocks", "359400\n")] {
+        let wasm = dir.join(name).with_extension("wasm");
+        let src = root.join("tests/wasm").join(name).with_extension("swift");
+        let out = Command::new(bin()).arg("emit-wasm").arg(&src).arg("-o").arg(&wasm).output().unwrap();
+        assert!(out.status.success(), "{name}: {}", String::from_utf8_lossy(&out.stderr));
+        let out = Command::new("node")
+            .arg("--no-warnings")
+            .arg(root.join("tests/support/wasi_run.mjs"))
+            .arg(&wasm)
+            .output()
+            .unwrap();
+        assert_eq!(String::from_utf8_lossy(&out.stdout), expected, "{name}: {}", String::from_utf8_lossy(&out.stderr));
+    }
     let _ = std::fs::remove_dir_all(&dir);
 }
 
