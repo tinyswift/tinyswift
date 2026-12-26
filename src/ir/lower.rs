@@ -453,7 +453,7 @@ pub fn lower(checked: &Checked, module: &str) -> Result<Module> {
         witness_calls: Default::default(),
         c_callbacks: Default::default(),
     };
-    let mut m = Module { exports: checked.wasm_exports.clone(), ..Module::default() };
+    let mut m = Module { exports: checked.wasm_exports.clone(), parallel: checked.parallel, ..Module::default() };
     for (g, t) in &checked.globals {
         let leaves =
             cx.leaves(*t).ok_or_else(|| unsupported(Span::default(), &format!("global variables of type '{t}'")))?;
@@ -1048,22 +1048,44 @@ fn arc_functions<'a>(cx: &'a Ctx<'a>) -> Vec<Function> {
     b.if_nonnull(p);
     let rc = b.emit(Type::Int, Op::Load(p, 0));
     let one = b.int(1);
-    let n = b.emit(Type::Int, Op::Binary(BinOp::WAdd, rc, one));
-    b.emit_void(Op::Store(p, n, 0));
+    if cx.checked.parallel {
+        b.return_if_uncounted(rc);
+        b.emit(Type::Int, Op::AtomicAdd(p, one));
+    } else {
+        let n = b.emit(Type::Int, Op::Binary(BinOp::WAdd, rc, one));
+        b.emit_void(Op::Store(p, n, 0));
+    }
     b.terminate(Terminator::Return(vec![]));
     out.push(b.finish());
 
     let mut b = FnBuilder::new(cx, RELEASE.into(), vec![Type::Int], vec![]);
     let p = b.f.blocks[0].params[0].0;
     b.if_nonnull(p);
-    let rc = b.emit(Type::Int, Op::Load(p, 0));
+    let rc = b.load_count(p);
     let one = b.int(1);
-    let last = b.emit(Type::Bool, Op::Binary(BinOp::Eq, rc, one));
     let (dec, destroy) = (b.new_block(), b.new_block());
-    b.branch(last, destroy, dec);
+    if cx.checked.parallel && cx.uses_weak() {
+        // A weak reference may be turned into a strong one at any time, so
+        // even the last reference is given up atomically (`weak_read`).
+        b.jump(dec);
+    } else {
+        // The last reference: no other thread has the object.
+        let last = b.emit(Type::Bool, Op::Binary(BinOp::Eq, rc, one));
+        b.branch(last, destroy, dec);
+    }
     b.enter(dec);
-    let n = b.emit(Type::Int, Op::Binary(BinOp::WSub, rc, one));
-    b.emit_void(Op::Store(p, n, 0));
+    if cx.checked.parallel {
+        b.return_if_uncounted(rc);
+        let minus = b.int(-1);
+        let before = b.emit(Type::Int, Op::AtomicAdd(p, minus));
+        let last = b.emit(Type::Bool, Op::Binary(BinOp::Eq, before, one));
+        let keep = b.new_block();
+        b.branch(last, destroy, keep);
+        b.enter(keep);
+    } else {
+        let n = b.emit(Type::Int, Op::Binary(BinOp::WSub, rc, one));
+        b.emit_void(Op::Store(p, n, 0));
+    }
     b.terminate(Terminator::Return(vec![]));
     b.enter(destroy);
     let dying = b.int(DYING);
@@ -1746,6 +1768,11 @@ impl<'a> FnBuilder<'a> {
 
     // ---- reference counting ---------------------------------------------
 
+    /// The reference count of `p`, to find out whether it is unique.
+    fn load_count(&mut self, p: Value) -> Value {
+        self.emit(Type::Int, if self.cx.checked.parallel { Op::AtomicLoad(p) } else { Op::Load(p, 0) })
+    }
+
     /// Retains the class references among `vals`.
     fn retain(&mut self, vals: &[Value]) {
         for v in vals {
@@ -1762,6 +1789,19 @@ impl<'a> FnBuilder<'a> {
                 self.emit_call(RELEASE, vec![*v], &[]);
             }
         }
+    }
+
+    /// Returns from the function when `rc` is the count of an object that
+    /// is not counted: a string literal, which all threads share, or one
+    /// whose `deinit` runs.
+    fn return_if_uncounted(&mut self, rc: Value) {
+        let limit = self.int(DYING / 2);
+        let skip = self.emit(Type::Bool, Op::Binary(BinOp::Ge, rc, limit));
+        let (ret, go) = (self.new_block(), self.new_block());
+        self.branch(skip, ret, go);
+        self.enter(ret);
+        self.terminate(Terminator::Return(vec![]));
+        self.enter(go);
     }
 
     /// Returns from the function when the reference `p` is null.
@@ -2012,10 +2052,20 @@ impl<'a> FnBuilder<'a> {
 
     // ---- errors ---------------------------------------------------------
 
+    /// The address of the (running thread's) error slot.
+    fn error_slot(&mut self) -> Value {
+        let slot = self.int(super::rt::ERROR_SLOT as i128);
+        if !self.cx.checked.parallel {
+            return slot;
+        }
+        let base = self.emit(Type::Int, Op::ThreadBase);
+        self.emit(Type::Int, Op::Binary(BinOp::WAdd, base, slot))
+    }
+
     /// After a call of a throwing function: leaves for the handler if an
     /// error is in flight.
     pub(super) fn check_error(&mut self) -> Result<()> {
-        let slot = self.int(super::rt::ERROR_SLOT as i128);
+        let slot = self.error_slot();
         let bx = self.emit(Type::Int, Op::Load(slot, 0));
         let zero = self.int(0);
         let failed = self.emit(Type::Bool, Op::Binary(BinOp::Ne, bx, zero));
@@ -2061,7 +2111,7 @@ impl<'a> FnBuilder<'a> {
         self.enter(handler);
         // The scope owns the error, taken out of the slot.
         self.push_scope();
-        let slot = self.int(super::rt::ERROR_SLOT as i128);
+        let slot = self.error_slot();
         let bx = self.emit(Type::Object, Op::Load(slot, 0));
         let id = self.emit(Type::Int, Op::Load(slot, 8));
         let zero = self.int(0);
@@ -2359,7 +2409,7 @@ impl<'a> FnBuilder<'a> {
             StmtKind::Block(b) => self.block(b)?,
             StmtKind::Throw(e) => {
                 let v = self.expr(e)?;
-                let slot = self.int(super::rt::ERROR_SLOT as i128);
+                let slot = self.error_slot();
                 self.emit_void(Op::Store(slot, v[0], 0));
                 self.emit_void(Op::Store(slot, v[1], 8));
                 self.raise()?;
@@ -4016,6 +4066,14 @@ impl<'a> FnBuilder<'a> {
             "_tsFileRemove" => Some(self.emit(Type::Int, Op::FileRemove(vals[0], vals[1]))),
             "_tsArgsGet" => {
                 self.emit_void(Op::ArgsGet(vals[0]));
+                None
+            }
+            "_tsParallel" => Some(self.boolean(self.cx.checked.parallel)),
+            "_tsThread" if self.cx.checked.parallel => Some(self.emit(Type::Int, Op::ThreadBase)),
+            "_tsThread" => Some(self.int(0)),
+            "_tsHeapRefill" => Some(self.emit_call("c:ts_par_refill#p..", vec![vals[0], vals[1]], &[Type::Int])[0]),
+            "_tsHeapSpill" => {
+                self.emit_call("c:ts_par_spill#p..", vec![vals[0], vals[1]], &[]);
                 None
             }
             "_tsMemoryGrow" => Some(self.emit(Type::Int, Op::MemoryGrow(vals[0]))),

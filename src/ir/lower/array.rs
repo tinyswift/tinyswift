@@ -115,7 +115,7 @@ pub(super) fn functions<'a>(cx: &'a Ctx<'a>) -> Vec<Function> {
         let (check, grow) = (b.new_block(), b.new_block());
         b.branch(null, grow, check);
         b.enter(check);
-        let rc = b.emit(Type::Int, Op::Load(p, 0));
+        let rc = b.load_count(p);
         let cap = b.emit(Type::Int, Op::Load(p, CAP));
         let one = b.int(1);
         let unique = b.emit(Type::Bool, Op::Binary(BinOp::Eq, rc, one));

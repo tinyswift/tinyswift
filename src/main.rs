@@ -475,7 +475,7 @@ fn main() -> ExitCode {
         file
     };
 
-    let checked = match timed("front end", || tinyswift::check_module(&file))
+    let mut checked = match timed("front end", || tinyswift::check_module(&file))
         .and_then(|c| tinyswift::access::check(&file, &opts.dep_files).map(|_| c))
         .and_then(|c| if opts.no_alloc { tinyswift::noalloc::check(&c).map(|_| c) } else { Ok(c) })
         .and_then(|c| if opts.strict_memory_safety { tinyswift::unsafety::check(&c).map(|_| c) } else { Ok(c) })
@@ -492,6 +492,12 @@ fn main() -> ExitCode {
     };
     if opts.cmd == "check" {
         return ExitCode::SUCCESS;
+    }
+    if std::env::var_os("TINYSWIFT_PARALLEL").is_some() {
+        checked.parallel = true;
+    }
+    if matches!(opts.cmd.as_str(), "run-ir" | "emit-wasm") {
+        checked.parallel = false; // one thread
     }
     if matches!(opts.cmd.as_str(), "emit-ir" | "run-ir" | "emit-wasm" | "emit-obj" | "emit-llvm")
         || (opts.backend != "c" && matches!(opts.cmd.as_str(), "build" | "run"))
@@ -654,6 +660,7 @@ fn cache_entry(opts: &Opts, files: &[(String, String)]) -> Option<PathBuf> {
         (opts.test, &opts.modules, &opts.module, &opts.opt, opts.no_alloc, opts.strict_memory_safety).hash(h);
         (&opts.backend, &opts.target, opts.static_link, &opts.link).hash(h);
         std::env::var("CC").ok().hash(h);
+        std::env::var_os("TINYSWIFT_PARALLEL").hash(h);
         for l in &opts.link {
             // The contents of C sources, objects and libraries.
             std::fs::read(l).ok().hash(h);
@@ -844,8 +851,9 @@ fn llvm(opts: &Opts, file: &SourceFile, m: &tinyswift::ir::Module) -> ExitCode {
     let (exe, _tmp) = exe_path(opts);
     let ll_path = exe.with_extension("ll");
     let rt_path = exe.with_extension("rt.c");
+    let parallel = if m.parallel { "#define TS_PARALLEL 1\n" } else { "" };
     let written = std::fs::write(&ll_path, ll)
-        .and_then(|_| std::fs::write(&rt_path, format!("{}\n{}", tinyswift::llvm::RUNTIME_C, m.c_source)));
+        .and_then(|_| std::fs::write(&rt_path, format!("{parallel}{}\n{}", tinyswift::llvm::RUNTIME_C, m.c_source)));
     if let Err(e) = written {
         eprintln!("error: cannot write '{}': {e}", ll_path.display());
         return ExitCode::FAILURE;
@@ -862,6 +870,7 @@ fn llvm(opts: &Opts, file: &SourceFile, m: &tinyswift::ir::Module) -> ExitCode {
         cmd.arg("-static");
     }
     let out = cmd
+        .args(m.parallel.then_some("-pthread"))
         .args([opts.opt.as_str(), "-w", "-o"])
         .arg(&exe)
         .arg(&ll_path)
@@ -922,7 +931,7 @@ fn native(opts: &Opts, file: &SourceFile, m: &tinyswift::ir::Module) -> ExitCode
         return ExitCode::SUCCESS;
     }
     let (exe, _tmp) = exe_path(opts);
-    if let Err(e) = timed("linking", || link(&obj, &m.c_source, &exe, opts)) {
+    if let Err(e) = timed("linking", || link(&obj, &m.c_source, m.parallel, &exe, opts)) {
         eprintln!("{e}");
         return ExitCode::FAILURE;
     }
@@ -937,7 +946,7 @@ fn native(_: &Opts, _: &SourceFile, _: &tinyswift::ir::Module) -> ExitCode {
 
 /// Links an object file into an executable with the C compiler driver.
 #[cfg(feature = "cranelift")]
-fn link(obj: &[u8], c_source: &str, exe: &Path, opts: &Opts) -> Result<(), String> {
+fn link(obj: &[u8], c_source: &str, parallel: bool, exe: &Path, opts: &Opts) -> Result<(), String> {
     let o_path = exe.with_extension("o");
     std::fs::write(&o_path, obj).map_err(|e| format!("error: cannot write '{}': {e}", o_path.display()))?;
     let (compiler, mut cmd) = c_compiler(opts);
@@ -949,6 +958,7 @@ fn link(obj: &[u8], c_source: &str, exe: &Path, opts: &Opts) -> Result<(), Strin
         cmd.args([opts.opt.as_str(), "-w"]).arg(&shim_path);
     }
     let out = cmd
+        .args(parallel.then_some("-pthread"))
         .arg("-o")
         .arg(exe)
         .arg(&o_path)
@@ -996,6 +1006,7 @@ fn cc(c_src: &str, exe: &Path, opts: &Opts) -> Result<(), String> {
     std::fs::write(&c_path, c_src).map_err(|e| format!("error: cannot write '{}': {e}", c_path.display()))?;
     let (compiler, mut cmd) = c_compiler(opts);
     let out = cmd
+        .args(c_src.starts_with("#define TS_PARALLEL 1").then_some("-pthread"))
         .args([opts.opt.as_str(), "-std=c11", "-w", "-o"])
         .arg(exe)
         .arg(&c_path)

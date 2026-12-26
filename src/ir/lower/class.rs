@@ -293,6 +293,14 @@ pub(super) fn weak_box_destructor<'a>(cx: &'a Ctx<'a>) -> Vec<Function> {
 }
 
 impl<'a> FnBuilder<'a> {
+    /// Takes or gives up the lock on every weak reference box, in programs
+    /// with several threads.
+    fn weak_lock(&mut self, on: bool) {
+        if self.cx.checked.parallel {
+            self.emit_call(if on { "c:ts_par_weak_lock" } else { "c:ts_par_weak_unlock" }, vec![], &[]);
+        }
+    }
+
     /// Clears the weak references to object `p`, which is being destroyed.
     pub(super) fn clear_weak(&mut self, p: Value) {
         let bx = self.emit(Type::Object, Op::Load(p, WBOX_SLOT));
@@ -301,7 +309,9 @@ impl<'a> FnBuilder<'a> {
         let (yes, join) = (self.new_block(), self.new_block());
         self.branch(has, yes, join);
         self.enter(yes);
+        self.weak_lock(true);
         self.emit_void(Op::Store(bx, zero, OBJ_HEADER));
+        self.weak_lock(false);
         self.release(&[bx]);
         self.jump(join);
         self.enter(join);
@@ -323,11 +333,36 @@ impl<'a> FnBuilder<'a> {
         let has_box = self.emit(Type::Bool, Op::Binary(BinOp::Ne, bx, zero));
         self.branch(has_box, some, none);
         self.enter(some);
+        self.weak_lock(true);
         let target = self.emit(inner, Op::Load(bx, OBJ_HEADER));
         let alive = self.emit(Type::Bool, Op::Binary(BinOp::Ne, target, zero));
-        self.branch(alive, live, none);
-        self.enter(live);
-        self.retain(&[target]);
+        if self.cx.checked.parallel {
+            // The target may be giving up its last reference right now: it
+            // is alive only if it still had one when this one was added.
+            let (try_it, gone, dead) = (self.new_block(), self.new_block(), self.new_block());
+            self.branch(alive, try_it, gone);
+            self.enter(try_it);
+            let one = self.int(1);
+            let before = self.emit(Type::Int, Op::AtomicAdd(target, one));
+            let limit = self.int(super::DYING / 2);
+            let low = self.emit(Type::Bool, Op::Binary(BinOp::Gt, before, zero));
+            let high = self.emit(Type::Bool, Op::Binary(BinOp::Lt, before, limit));
+            let ok = self.emit(Type::Bool, Op::Binary(BinOp::And, low, high));
+            self.branch(ok, live, dead);
+            self.enter(dead);
+            let minus = self.int(-1);
+            self.emit(Type::Int, Op::AtomicAdd(target, minus));
+            self.jump(gone);
+            self.enter(gone);
+            self.weak_lock(false);
+            self.jump(none);
+            self.enter(live);
+            self.weak_lock(false);
+        } else {
+            self.branch(alive, live, none);
+            self.enter(live);
+            self.retain(&[target]);
+        }
         self.jump_with(join, vec![target]);
         self.enter(none);
         let null = self.constant(inner, Const::Int(0));
@@ -348,6 +383,7 @@ impl<'a> FnBuilder<'a> {
         self.branch(has, some, none);
         self.enter(some);
         // The object's box, made on first use.
+        self.weak_lock(true);
         let bx = self.emit(Type::Object, Op::Load(obj, WBOX_SLOT));
         let missing = self.emit(Type::Bool, Op::Binary(BinOp::Eq, bx, zero));
         let (make, have) = (self.new_block(), self.new_block());
@@ -366,6 +402,7 @@ impl<'a> FnBuilder<'a> {
         self.enter(have);
         self.jump_with(got, vec![bx]);
         self.enter(got);
+        self.weak_lock(false);
         self.retain(&[gps[0]]);
         self.jump_with(join, vec![gps[0]]);
         self.enter(none);

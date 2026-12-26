@@ -1118,6 +1118,7 @@ impl<'a> FnGen<'a> {
                 self.code.i32(0).i32(IOVEC).i32(1).i32(NWRITTEN).call(FD_READ).op(op::DROP);
                 self.code.i32(NWRITTEN).mem(op::I32_LOAD, 2, 0).op(op::I64_EXTEND_I32_U);
             }
+            Op::AtomicLoad(_) | Op::AtomicAdd(..) | Op::ThreadBase => return Err("threads".into()),
             Op::Now(clock) => {
                 self.code.i32(*clock as i32).i64(1).i32(IOVEC).call(CLOCK_TIME_GET).op(op::DROP);
                 self.code.i32(IOVEC).mem(op::I64_LOAD, 3, 0);

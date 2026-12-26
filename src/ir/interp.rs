@@ -538,6 +538,10 @@ impl Interp<'_> {
                         };
                         Val::Int(got as i128)
                     }
+                    // One thread: `Checked::parallel` is for native code.
+                    Op::AtomicLoad(_) | Op::AtomicAdd(..) | Op::ThreadBase => {
+                        panic!("multi-threaded code in the interpreter")
+                    }
                     Op::Now(clock) => Val::Int(now(*clock)),
                     Op::ArgsSizes => {
                         let args = &self.process.args;

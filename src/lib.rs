@@ -17,6 +17,7 @@ pub mod mcp;
 pub mod native;
 pub mod noalloc;
 pub mod package;
+pub mod parallel;
 pub mod parser;
 pub mod sema;
 pub mod unicode;

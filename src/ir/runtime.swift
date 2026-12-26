@@ -6,7 +6,9 @@
 // `_tsWrite(address, count)`, `_tsDoubleBits`/`_tsFloatBits`/`_tsDoubleFromBits` and
 // `_tsMemorySize()`/`_tsMemoryGrow(pages)`, `_tsRead(address, count)`,
 // `_tsArgsSizes()`/`_tsArgsGet(address)`, `_tsFileOpen/Read/Write/Close/Remove`,
-// but no global variables.
+// but no global variables. `_tsThread()` is the address of the running
+// thread's state (0 in programs with one thread), to which the addresses of
+// scratch space and allocator state below are relative.
 // Memory from 8192 to 32768 is its scratch space; the heap starts at 65536.
 //
 // Floating-point printing: Swift prints the shortest decimal digits that
@@ -19,13 +21,13 @@
 // Layout: the limb count at `b`, then 32-bit limbs (one per 64-bit word,
 // least significant first) from `b + 8`. Each number has room for 63 limbs.
 
-func _bnR() -> Int { 8192 }
-func _bnS() -> Int { 8704 }
-func _bnMPlus() -> Int { 9216 }
-func _bnMMinus() -> Int { 9728 }
-func _bnT() -> Int { 10240 }
-func _digits() -> Int { 11264 }
-func _outText() -> Int { 11520 }
+func _bnR() -> Int { _tsThread() + 8192 }
+func _bnS() -> Int { _tsThread() + 8704 }
+func _bnMPlus() -> Int { _tsThread() + 9216 }
+func _bnMMinus() -> Int { _tsThread() + 9728 }
+func _bnT() -> Int { _tsThread() + 10240 }
+func _digits() -> Int { _tsThread() + 11264 }
+func _outText() -> Int { _tsThread() + 11520 }
 
 func _bnLen(_ b: Int) -> Int { Int(_tsLoad64(b)) }
 func _bnSetLen(_ b: Int, _ n: Int) { _tsStore64(b, UInt64(n)) }
@@ -389,11 +391,59 @@ func _tsPrintFloat(_ v: Float) {
 // at 12296, the free list heads from 12304.
 
 func _heapTop() -> Int { 12288 }
-func _heapLive() -> Int { 12296 }
-func _freeList(_ size: Int) -> Int { 12296 + size }
+func _heapLive() -> Int { _tsThread() + 12296 }
+func _freeList(_ size: Int) -> Int { _tsThread() + 12296 + size }
+
+// In programs with several threads each thread has free lists of its own,
+// and a chunk of fresh memory to carve blocks from: the next free address
+// at 13368 and its end at 13376. A free list also has a count, at 14336 plus
+// the block size: a list that grows long (blocks freed by a thread that
+// doesn't allocate as many) gives half of its blocks to a pool all threads
+// share, and an empty one is refilled from there (`crate::parallel`).
+// Blocks move between threads freely: whoever frees one keeps it.
+
+func _chunk() -> Int { _tsThread() + 13368 }
+func _freeCount(_ size: Int) -> Int { _tsThread() + 14336 + size }
+
+func _allocParallel(_ n: Int) -> Int {
+    if n <= 1024 {
+        let list = _freeList(n)
+        let head = Int(_tsLoad64(list))
+        if head != 0 {
+            _tsStore64(list, _tsLoad64(head))
+            _tsStore64(_freeCount(n), _tsLoad64(_freeCount(n)) &- 1)
+            var i = 0
+            while i < n {
+                _tsStore64(head + i, 0)
+                i += 8
+            }
+            return head
+        }
+        let p = Int(_tsLoad64(_chunk()))
+        if p + n <= Int(_tsLoad64(_chunk() + 8)) {
+            _tsStore64(_chunk(), UInt64(p + n))
+            return p
+        }
+    }
+    return _tsHeapRefill(_chunk(), n)
+}
+
+func _freeParallel(_ p: Int, _ n: Int) {
+    let list = _freeList(n)
+    let count = Int(_tsLoad64(_freeCount(n))) + 1
+    _tsStore64(p, _tsLoad64(list))
+    _tsStore64(list, UInt64(p))
+    _tsStore64(_freeCount(n), UInt64(count))
+    if count >= 256 {
+        _tsHeapSpill(_chunk(), n)
+    }
+}
 
 func _tsAlloc(_ size: Int) -> Int {
     let n = (size + 7) / 8 * 8
+    if _tsParallel() {
+        return _allocParallel(n)
+    }
     _tsStore64(_heapLive(), _tsLoad64(_heapLive()) &+ 1)
     if n <= 1024 {
         let head = Int(_tsLoad64(_freeList(n)))
@@ -424,6 +474,12 @@ func _tsAlloc(_ size: Int) -> Int {
 
 func _tsFree(_ p: Int, _ size: Int) {
     let n = (size + 7) / 8 * 8
+    if _tsParallel() {
+        if n <= 1024 {
+            _freeParallel(p, n)
+        }
+        return
+    }
     _tsStore64(_heapLive(), _tsLoad64(_heapLive()) &- 1)
     if n <= 1024 {
         _tsStore64(p, _tsLoad64(_freeList(n)))
@@ -442,7 +498,7 @@ func _tsLiveBlocks() -> Int { Int(_tsLoad64(_heapLive())) }
 
 /// The kind of string objects (`lower::STRING_KIND`).
 func _strKind() -> UInt64 { 0x7FFF_FFFF }
-func _intText() -> Int { 11776 }
+func _intText() -> Int { _tsThread() + 11776 }
 
 func _tsStrCount(_ s: Int) -> Int { s == 0 ? 0 : Int(_tsLoad64(s + 16)) }
 

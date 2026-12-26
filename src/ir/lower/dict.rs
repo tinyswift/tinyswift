@@ -221,7 +221,7 @@ pub(super) fn functions<'a>(cx: &'a Ctx<'a>) -> Vec<Function> {
         let (shared, check) = (b.new_block(), b.new_block());
         b.branch(null, shared, check);
         b.enter(check);
-        let rc = b.emit(Type::Int, Op::Load(d, 0));
+        let rc = b.load_count(d);
         let one = b.int(1);
         let unique = b.emit(Type::Bool, Op::Binary(BinOp::Eq, rc, one));
         let mine = b.new_block();

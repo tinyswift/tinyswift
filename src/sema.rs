@@ -216,6 +216,10 @@ pub struct Checked {
     /// The symbol of the library's `__tsCoEntry`, which a task's coroutine
     /// runs, when the program starts tasks on their own stacks.
     pub co_entry: Option<String>,
+    /// Whether the program may run tasks on several threads, so that native
+    /// code counts references atomically and keeps the runtime's state per
+    /// thread. The interpreter and Wasm have one thread and clear it.
+    pub parallel: bool,
 }
 
 thread_local! {
@@ -1225,6 +1229,7 @@ fn check_program(mut program: Program, intrinsics: bool) -> Result<Checked> {
         inout_vars: cx.inout_vars,
         types: cx.types,
         co_entry: cx.co_entry,
+        parallel: false,
     })
 }
 
@@ -8401,6 +8406,18 @@ impl Checker {
                 self.expr(&mut args[0].value, Some(Type::Int))?;
                 self.convert(&mut args[0].value, Type::Int)?;
                 Type::Void
+            }
+            "_tsThread" | "_tsParallel" if self.intrinsics => {
+                expect_args(name, args, &[], span)?;
+                if name == "_tsThread" { Type::Int } else { Type::Bool }
+            }
+            // The address of the thread's chunk and a block size.
+            "_tsHeapRefill" | "_tsHeapSpill" if self.intrinsics => {
+                expect_args(name, args, &[None, None], span)?;
+                for a in args.iter_mut() {
+                    self.expr(&mut a.value, Some(Type::Int))?;
+                }
+                if name == "_tsHeapRefill" { Type::Int } else { Type::Void }
             }
             "_tsMemorySize" if self.intrinsics => {
                 expect_args(name, args, &[], span)?;

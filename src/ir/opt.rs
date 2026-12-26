@@ -292,7 +292,7 @@ fn forward_values(f: &mut Function) -> bool {
                     k.unique.clear();
                 }
                 Op::Call(name, _) if name.starts_with("c:") && crate::ir::is_c_math(&name[2..]) => {}
-                Op::FuncAddr(_) | Op::StrConst(_) | Op::MemorySize => {}
+                Op::FuncAddr(_) | Op::StrConst(_) | Op::MemorySize | Op::ThreadBase => {}
                 _ => {
                     k = Known {
                         pure: std::mem::take(&mut k.pure),

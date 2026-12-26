@@ -18,11 +18,12 @@ pub const LIVE_BLOCKS: u32 = 12296;
 
 /// The runtime's functions. Its `_ts...` entry points are named
 /// `rt:_tsName`; the other functions `rt:<symbol>`, so that none can clash
-/// with a program's.
-fn functions() -> &'static [Function] {
-    static FUNCS: OnceLock<Vec<Function>> = OnceLock::new();
-    FUNCS.get_or_init(|| {
-        let checked = crate::check_runtime(SOURCE).unwrap_or_else(|d| panic!("runtime: {}", d.message));
+/// with a program's. `parallel` as in `Checked::parallel`.
+fn functions(parallel: bool) -> &'static [Function] {
+    static FUNCS: [OnceLock<Vec<Function>>; 2] = [OnceLock::new(), OnceLock::new()];
+    FUNCS[parallel as usize].get_or_init(|| {
+        let mut checked = crate::check_runtime(SOURCE).unwrap_or_else(|d| panic!("runtime: {}", d.message));
+        checked.parallel = parallel;
         let mut m = lower::lower(&checked, "tinyswift").unwrap_or_else(|d| panic!("runtime: {}", d.message));
         opt::optimize(&mut m);
         assert!(m.globals.is_empty(), "the Swift runtime cannot have global variables");
@@ -43,7 +44,9 @@ fn functions() -> &'static [Function] {
             f.name = names[f.name.as_str()].clone();
             for b in &mut f.blocks {
                 for i in &mut b.insts {
-                    if let Op::Call(callee, _) = &mut i.op {
+                    if let Op::Call(callee, _) = &mut i.op
+                        && !callee.starts_with("c:")
+                    {
                         *callee = names[callee.as_str()].clone();
                     }
                 }
@@ -148,7 +151,10 @@ pub fn string_objects(m: &Module) -> (Vec<u8>, std::collections::HashMap<String,
 
 /// Adds the runtime library's functions to `m`.
 pub fn link(m: &mut Module) {
-    m.funcs.extend(functions().iter().cloned());
+    m.funcs.extend(functions(m.parallel).iter().cloned());
+    if m.parallel {
+        m.c_source = format!("#define TS_PARALLEL 1\n{}{}", m.c_source, crate::parallel::PARALLEL_C);
+    }
     // Only what the program uses.
     opt::remove_unused_functions(m);
 }
