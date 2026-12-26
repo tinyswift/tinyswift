@@ -183,24 +183,23 @@ has no ends, notes or fixes.
 walks the checked syntax tree, asks the checker again for the types and
 what each call resolved to, and prints tinyIR as text. The Rust compiler
 optimizes that and generates code from it (`tinyswift build
---backend=cranelift program.tir`). [`irdump/main.swift`](irdump/main.swift)
-is the program: `irdump library.txt selfhost/ file.swift ...`.
+--backend=cranelift program.tir`).
 
-**It compiles itself.** `irdump`, built by the Rust compiler, compiles its
-own sources (this directory and the parts of the library it uses) to
-5.7 MB of tinyIR. Built from that, it compiles the same sources to the
-same bytes. `ported_compiler_compiles_itself` in `tests/selfhost.rs`
-checks this, and that the port's code for every run test prints what it
-should and stops where it should.
+**It compiles itself.** The compiler (this directory and the parts of the
+library it uses), built by the Rust compiler, compiles its own sources to
+tinyIR. Built from that, it compiles the same sources to the same bytes.
+`ported_compiler_builds_itself` in `tests/selfhost.rs` checks this, and
+that the port's code for every run test prints what it should and stops
+where it should.
 
 How the code differs from what `src/ir/lower.rs` makes:
 
 * The Rust compiler passes a struct as its fields. The port keeps structs,
   tuples, enums with payloads and optional numbers in counted objects,
   copied on write. It is simpler, and for this program, whose structs are
-  large, faster: `irdump` compiles itself in 0.7 s when built by itself,
-  against 7 s or more when built by the Rust compiler, with a 2.2 MB binary
-  instead of 36 MB. Small structs in tight loops will be slower.
+  large, faster: the front end compiles itself about ten times as fast when
+  built by itself as when built by the Rust compiler, and the binary is much
+  smaller. Small structs in tight loops will be slower.
 * Every object starts with its count and the address of the function that
   destroys it, which also tells its type (`is`, `as?`, protocol calls).
 * Retains, strings, arrays and dictionaries are in
@@ -220,10 +219,37 @@ start, as in the interpreter.
 Not lowered: C functions that take or return structs or function pointers,
 `@_expose(wasm)`, volatile registers, and tasks that wait for each other.
 
+## Step 5: the command line tool (done)
+
+[`driver/`](driver) is the `tinyswift` command in tinyswift. It reads the
+options, the manifest and the files, runs the ported front end, reports
+errors with their source lines, and hands the finished tinyIR to the Rust
+compiler, which optimizes it, generates code and links. `build`, `run`,
+`check`, `test`, `run-ir`, `emit-ir` and `new` work this way.
+`scripts/bootstrap.sh` builds it with itself:
+
+```sh
+scripts/bootstrap.sh
+target/selfhost/bin/tinyswift run examples/fib.swift
+```
+
+The Rust compiler is called `tinyswift-backend` there, and
+`$TINYSWIFT_BACKEND` names another one. What the port cannot do yet is given
+to the Rust compiler with the same arguments, so every command and program
+still works: the C back end, packages with dependencies, tasks, JSON
+diagnostics, libraries, the language and tool servers. With
+`TINYSWIFT_ONLY_PORTED=1` that is an error instead, which is how the tests
+make sure that the port did the work.
+
+[`driver/system.swift`](driver/system.swift) calls the C library for
+processes and directories. The driver found these gaps in tinyswift:
+multi-line strings (`"""`), `Array.dropFirst()`, `try?` on calls without a
+result, and pointers to optional pointers.
+
 ## Next steps
 
-1. The driver: files, packages and options in tinyswift, so that the Rust
-   side is only the optimizer and the back ends.
+1. Dependencies: namespaces and access levels in the checker, then path and
+   git dependencies and the lock file in the driver.
 2. Real tasks, on the runtime the Rust compiler uses.
 
 A self-hosted front end was the goal. The back ends can stay in Rust behind

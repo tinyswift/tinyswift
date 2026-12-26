@@ -105,10 +105,12 @@ extension Lower {
     func libraryRaw(_ name: String, _ types: [Ty], _ args: [Int]) throws -> [Int] {
         let sig = try libraryFunc(name, types)
         var finals: [Ty] = []
+        var ids = args
         for k in 0..<sig.inouts.count where sig.inouts[k] {
             finals.append(sig.params[k])
+            ids[k] = handOver(ids[k], sig.params[k])
         }
-        return callRaw(need(sig.symbol), args, resultTypes(sig.ret, finals))
+        return callRaw(need(sig.symbol), ids, resultTypes(sig.ret, finals))
     }
 
     func lower(_ e0: Expr, _ expected: Ty?) throws -> Val {
@@ -376,9 +378,9 @@ extension Lower {
         case .dict(let k, let x):
             return try libraryRaw("__dictShow", [k, x], [buffer, v.id])[0]
         case .bool:
-            return callRaw(helper("show", v.ty), [buffer, v.id], ["Int"])[0]
+            return callRaw(helper("show", v.ty), [handOver(buffer, .string), v.id], ["Int"])[0]
         default:
-            return callRaw(helper(nested ? "showNested" : "show", v.ty), [buffer, v.id], ["Int"])[0]
+            return callRaw(helper(nested ? "showNested" : "show", v.ty), [handOver(buffer, .string), v.id], ["Int"])[0]
         }
     }
 
@@ -1327,7 +1329,7 @@ extension Lower {
         var finals: [Ty] = []
         for k in 0..<params.count {
             let isInout = k < inouts.count && inouts[k]
-            let v = Val(id: values[k], ty: params[k], owned: isInout)
+            let v = Val(id: isInout ? handOver(values[k], params[k]) : values[k], ty: params[k], owned: isInout)
             if isInout {
                 c.scopes[c.scopes.count - 1][names[k]] = VarInfo(ty: v.ty, mutable: true)
                 let uid = local(names[k], v, true)

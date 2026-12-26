@@ -525,6 +525,7 @@ impl Interp<'_> {
                             Val::Int(old as i128)
                         }
                     }
+                    Op::Take(v) => get(v),
                     Op::Bitcast(v) => match types[v.0 as usize] {
                         _ if inst.results[0].1 == Type::Double => Val::Float(f64::from_bits(int(get(v)) as u64)),
                         _ if inst.results[0].1 == Type::Float => Val::Float(f32::from_bits(int(get(v)) as u32) as f64),

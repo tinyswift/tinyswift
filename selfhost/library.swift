@@ -10,6 +10,10 @@ struct Library {
     // where `$N` stands for the count.
     var parts: [String: [Item]] = [:]
     var inlineArray = ""
+    // The part of the runtime that is written in tinyIR.
+    var runtime = ""
+    // The first part of the main file of a test run.
+    var testRunner = ""
 }
 
 func parseItems(_ text: String) throws -> [Item] {
@@ -33,6 +37,10 @@ func parseLibrary(_ text: String) throws -> Library {
         let source = lines.joined(separator: "\n")
         if name == "inlineArray" {
             library.inlineArray = source
+        } else if name == "runtime" {
+            library.runtime = source
+        } else if name == "testRunner" {
+            library.testRunner = source + "\n"
         } else if !name.isEmpty {
             library.parts[name] = try parseItems(source)
         }

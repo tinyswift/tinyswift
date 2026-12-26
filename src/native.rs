@@ -1729,6 +1729,7 @@ impl FnGen<'_, '_, '_> {
                 let minus = self.h.fb.ins().iconst(I64, -1);
                 Some(self.h.fb.ins().select(bad, minus, old))
             }
+            Op::Take(_) => unreachable!("removed when the runtime library is linked"),
             Op::Bitcast(v) => {
                 let x = self.v(*v);
                 let fl = MemFlagsData::new();

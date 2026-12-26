@@ -105,6 +105,12 @@ pub enum Op {
     /// The address of a string literal's object (`String`): a static
     /// object whose reference count never reaches zero.
     StrConst(String),
+    /// The value itself, whose reference is handed over: to a function that
+    /// returns the variable's new value (an `inout` argument) or releases it
+    /// (`consuming`), and by its caller to that function. The passes that
+    /// remove reference counting must not count on that reference any more;
+    /// once they are done (`opt::finish`), these are gone.
+    Take(Value),
     /// Writes a value (in Swift's `print` format) or text to stdout.
     Print(Value),
     PrintStr(String),
@@ -177,6 +183,7 @@ impl Op {
             | Op::Truncate(_)
             | Op::Load(..)
             | Op::Bitcast(_)
+            | Op::Take(_)
             | Op::MemorySize
             | Op::ThreadBase
             | Op::FuncAddr(_)
@@ -208,6 +215,7 @@ impl Op {
             Op::StoreGlobal(_, a)
             | Op::Load(a, _)
             | Op::Bitcast(a)
+            | Op::Take(a)
             | Op::MemoryGrow(a)
             | Op::ArgsGet(a)
             | Op::AtomicLoad(a)
@@ -253,6 +261,7 @@ impl Op {
             Op::StoreGlobal(_, a)
             | Op::Load(a, _)
             | Op::Bitcast(a)
+            | Op::Take(a)
             | Op::MemoryGrow(a)
             | Op::ArgsGet(a)
             | Op::AtomicLoad(a)
@@ -295,6 +304,7 @@ impl Op {
             Op::StoreGlobal(_, a)
             | Op::Load(a, _)
             | Op::Bitcast(a)
+            | Op::Take(a)
             | Op::MemoryGrow(a)
             | Op::ArgsGet(a)
             | Op::AtomicLoad(a)
@@ -325,6 +335,7 @@ impl Op {
             Op::StoreGlobal(_, a)
             | Op::Load(a, _)
             | Op::Bitcast(a)
+            | Op::Take(a)
             | Op::MemoryGrow(a)
             | Op::ArgsGet(a)
             | Op::AtomicLoad(a)
@@ -592,6 +603,7 @@ impl fmt::Display for Op {
             Op::StrConst(t) => write!(f, "string {t:?}"),
             Op::MemoryGrow(n) => write!(f, "memory.grow {n}"),
             Op::Bitcast(v) => write!(f, "bitcast {v}"),
+            Op::Take(v) => write!(f, "take {v}"),
             Op::WriteMem(a, n) => write!(f, "write [{a}], {n}"),
             Op::ReadMem(a, n) => write!(f, "read [{a}], {n}"),
             Op::ArgsSizes => write!(f, "args.sizes"),

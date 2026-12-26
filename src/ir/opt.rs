@@ -28,6 +28,34 @@ pub fn optimize(m: &mut Module) {
             simplify(f);
         });
     }
+    for_each_parallel(&mut m.funcs, finish);
+}
+
+/// Replaces each `take` by the value it takes, when no more reference
+/// counting will be removed, and simplifies what that allows.
+pub(super) fn finish(f: &mut Function) {
+    let mut map: HashMap<Value, Value> = HashMap::default();
+    for b in &mut f.blocks {
+        b.insts.retain(|i| match (&i.op, i.result()) {
+            (Op::Take(v), Some(r)) => {
+                map.insert(r, *v);
+                false
+            }
+            _ => true,
+        });
+    }
+    if map.is_empty() {
+        return;
+    }
+    for k in Vec::from_iter(map.keys().copied()) {
+        let mut v = map[&k];
+        while let Some(&n) = map.get(&v) {
+            v = n;
+        }
+        map.insert(k, v);
+    }
+    replace_uses(f, &map);
+    simplify_with(f, false);
 }
 
 /// [`optimize`] for a program: only what `main` reaches, which most of the
@@ -139,15 +167,22 @@ pub fn remove_unused_functions(m: &mut Module) {
 }
 
 pub(super) fn simplify(f: &mut Function) {
+    simplify_with(f, true);
+}
+
+/// `counts`: whether to remove reference counting.
+fn simplify_with(f: &mut Function, counts: bool) {
     {
         for _ in 0..16 {
             let mut changed = fold(f);
             changed |= remove_unreachable(f);
             changed |= remove_trivial_params(f);
             changed |= remove_dead(f);
-            changed |= arc_pairs(f);
-            changed |= arc_pairs_across(f);
-            changed |= borrow_frozen(f);
+            if counts {
+                changed |= arc_pairs(f);
+                changed |= arc_pairs_across(f);
+                changed |= borrow_frozen(f);
+            }
             changed |= dead_stores(f);
             changed |= merge_blocks(f);
             changed |= forward_values(f);
@@ -333,6 +368,12 @@ fn forward_values(f: &mut Function) -> bool {
                         if let Some((r, _)) = result {
                             k.unique.insert(r);
                         }
+                    }
+                }
+                Op::Take(v) => {
+                    // Nil isn't counted.
+                    if zero.contains(v) {
+                        redundant = Some(*v);
                     }
                 }
                 // Counting nil does nothing.
@@ -685,13 +726,13 @@ fn may_release(inst: &Inst) -> bool {
 }
 
 /// Whether `inst` may take over (consume) the reference `v`: storing it,
-/// or passing it to a runtime or collection helper, which may keep or free
+/// handing it over (`take`), or passing it to a runtime or collection helper, which may keep or free
 /// it. User functions, dispatchers and thunks borrow their arguments; the
 /// runtime library's string functions may take over only their first one
 /// (the buffer they append to).
 fn consumes(inst: &Inst, v: Value) -> bool {
     match &inst.op {
-        Op::Store(_, x, _) => *x == v,
+        Op::Store(_, x, _) | Op::Take(x) => *x == v,
         Op::Call(_, args) if !args.contains(&v) => false,
         Op::Call(name, args) if name.starts_with("rt:") => args.first() == Some(&v),
         Op::Call(name, _) => {

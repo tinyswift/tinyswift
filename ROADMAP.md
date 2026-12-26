@@ -1034,12 +1034,17 @@ Status: ✅ done · 🚧 in progress · ⏳ planned
 * ✅ **The front end compiles itself.** Step 4 of `selfhost/` lowers the
   checked program to tinyIR text, which the Rust side optimizes and turns
   into code. Built by the Rust compiler, it compiles its own sources; built
-  from that, it compiles them to the same bytes again, in 0.7 s
-  (`ported_compiler_compiles_itself` in `tests/selfhost.rs`). Every test
+  from that, it compiles them to the same bytes again
+  (`ported_compiler_builds_itself` in `tests/selfhost.rs`). Every test
   program it compiles prints what it should, including those with C
   pointers, JSON coding, `#if` and checks for overlapping accesses. Left:
   C functions with structs or callbacks, volatile registers, Wasm exports,
-  tasks that wait for each other, and the driver.
+  and tasks that wait for each other.
+* ✅ **The command line tool in tinyswift** (`selfhost/driver`): options,
+  packages, tests and error reports. The Rust compiler only optimizes,
+  generates code and links, and does what is not ported yet (packages with
+  dependencies, tasks, the C back end, the language server).
+  `scripts/bootstrap.sh` builds the tool with itself.
 
 ## How we keep it honest
 

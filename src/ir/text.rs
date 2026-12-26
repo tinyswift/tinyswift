@@ -351,6 +351,7 @@ impl<'a> Cursor<'a> {
             "convert" => Op::Convert(self.value()?),
             "truncate" => Op::Truncate(self.value()?),
             "bitcast" => Op::Bitcast(self.value()?),
+            "take" => Op::Take(self.value()?),
             "call" => Op::Call(self.name()?, self.args()?),
             "addr" => Op::FuncAddr(self.name()?),
             "call_indirect" => Op::CallIndirect(self.value()?, self.args()?),
