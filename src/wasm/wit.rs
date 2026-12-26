@@ -58,6 +58,13 @@ pub struct Signature {
     pub results: Vec<ValType>,
 }
 
+impl std::fmt::Display for Signature {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        let list = |ts: &[ValType]| ts.iter().map(|t| t.name()).collect::<Vec<_>>().join(", ");
+        write!(f, "({}) -> ({})", list(&self.params), list(&self.results))
+    }
+}
+
 /// A function to import: the interface's name and the function's.
 #[derive(Clone, Debug)]
 pub struct Request {

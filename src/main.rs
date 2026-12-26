@@ -407,6 +407,14 @@ fn import_c(args: &[String]) -> ExitCode {
     ExitCode::SUCCESS
 }
 
+fn report(opts: &Opts, file: &SourceFile, d: &tinyswift::diag::Diagnostic) {
+    if opts.json {
+        println!("{}", file.render_json(d));
+    } else {
+        eprintln!("{}", file.render(d));
+    }
+}
+
 /// What the program's `#if` conditions see.
 fn conditions(opts: &Opts) -> tinyswift::conditional::Conditions {
     use tinyswift::conditional::Conditions;
@@ -502,16 +510,16 @@ fn main() -> ExitCode {
     {
         Ok(c) => c,
         Err(d) => {
-            if opts.json {
-                println!("{}", file.render_json(&d));
-            } else {
-                eprintln!("{}", file.render(&d));
-            }
+            report(&opts, &file, &d);
             return ExitCode::FAILURE;
         }
     };
     if opts.cmd == "check" {
         return ExitCode::SUCCESS;
+    }
+    if let Err(d) = tinyswift::wasm::check_imports(&checked, opts.cmd == "emit-wasm", opts.component) {
+        report(&opts, &file, &d);
+        return ExitCode::FAILURE;
     }
     if matches!(opts.cmd.as_str(), "emit-ir" | "run-ir" | "emit-wasm" | "emit-obj" | "emit-llvm")
         || (opts.backend != "c" && matches!(opts.cmd.as_str(), "build" | "run"))
