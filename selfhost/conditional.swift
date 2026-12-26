@@ -10,6 +10,8 @@ struct Conditions {
     var os = hostOS()
     var arch = hostArch()
     var defines: [String] = []
+    // The modules `import` may name besides the library's.
+    var modules: [String] = []
 }
 
 func hostOS() -> String {
@@ -218,6 +220,7 @@ struct Condition {
                 v = arg == conditions.arch
             case "canImport":
                 v = arg == "Foundation" || arg == "_Volatile" || arg == "Synchronization"
+                    || conditions.modules.contains(arg)
             default:
                 break
             }

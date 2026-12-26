@@ -1019,7 +1019,9 @@ Status: ✅ done · 🚧 in progress · ⏳ planned
   `Set`, string and number methods, tasks, streams and `Mutex` are checked
   too, and so are throwing and async function types, `rethrows`,
   variadics, `Sendable`, `nonisolated`, `async let`, `lazy` properties and
-  `@_expose(wasm)`. Its errors have the compiler's line and column too. The port has
+  `@_expose(wasm)`. Its errors have the compiler's line and column too. It
+  keeps modules apart and enforces access levels as the compiler does
+  (`selfhost/modules.swift`, `accesslevels.swift`, `members.swift`). The port has
   found ten language gaps so far, and all are closed: declaring
   `let x: T` or `var x: T` without a value and assigning it later
   (checked by a definite-initialization pass, `src/sema/definite.rs`,

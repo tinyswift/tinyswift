@@ -1,5 +1,7 @@
 // Files of one module can each have private declarations of one name.
 
+import Foundation
+
 private let limit = 10
 private struct Entry {
     let value: Double
@@ -141,3 +143,26 @@ crate[1] = "four"
 print(crate[1], crate[0], crate.size, crate.shown())
 print(Pair<Int>.storePair(1).b)
 print(Pair<Int>.mainPair(2).b)
+
+// What the compiler writes for a type uses its private members, and the
+// library's initializers are everyone's.
+struct Amount: Hashable {
+    private let cents: Int
+    init(_ n: Int) {
+        cents = n
+    }
+}
+
+print(Amount(3) == Amount(3), Amount(3) == Amount(4), Set([Amount(1), Amount(1)]).count)
+print(Data("ab".utf8) == Data("ab".utf8))
+
+// The functions that a name means as a value.
+private func shownNumber(_ x: String) -> String {
+    return "text " + x
+}
+func shownNumber(_ x: Int) -> String {
+    return "number \(x)"
+}
+let showsText: (String) -> String = shownNumber
+let showsNumber: (Int) -> String = shownNumber
+print(showsText("a"), showsNumber(1))

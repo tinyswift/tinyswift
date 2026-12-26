@@ -217,7 +217,7 @@ struct Closure {
     var params: [Param]
     var implicitParams: Bool
     var ret: TypeRef?
-    let body: [Stmt]
+    var body: [Stmt]
     // The body of `Task { ... }` (set by the type checker).
     var isTask = false
     // Written `throws`.
@@ -371,15 +371,15 @@ struct FuncDecl {
     var nonisolated = false
     // The C symbol of an `@_extern(c)` function.
     var externC: String? = nil
-    let name: String
-    let generics: [GenericParam]
-    let params: [FuncParam]
+    var name: String
+    var generics: [GenericParam]
+    var params: [FuncParam]
     let isAsync: Bool
     let throwing: Bool
     // The error type of `throws(E)`.
-    let throwsType: TypeRef?
-    let ret: TypeRef?
-    let body: [Stmt]
+    var throwsType: TypeRef?
+    var ret: TypeRef?
+    var body: [Stmt]
     // Where it starts, where its name does, and its last character.
     var at = noPlace
     var nameAt = noPlace
@@ -404,9 +404,9 @@ enum AssocReq {
 
 struct FuncParam {
     let label: String?
-    let name: String
+    var name: String
     var type: TypeRef
-    let defaultValue: Expr?
+    var defaultValue: Expr?
     let isInout: Bool
     let convention: String
     // `@escaping`: a closure argument may outlive the call.
@@ -432,8 +432,8 @@ enum Item {
 struct TypeDecl {
     // "struct", "class", "actor" or "extension".
     let kind: String
-    let name: String
-    let generics: [GenericParam]
+    var name: String
+    var generics: [GenericParam]
     var superclass: String?
     var conforms: [String]
     let noncopyable: Bool
@@ -456,22 +456,22 @@ struct TypeBody {
 struct Field {
     let mutable: Bool
     let ownership: String
-    let name: String
+    var name: String
     let type: TypeRef?
-    let defaultValue: Expr?
+    var defaultValue: Expr?
     var at = noPlace
 }
 
 struct StaticDecl {
     let mutable: Bool
-    let name: String
+    var name: String
     let type: TypeRef?
     let value: Expr
     var nameAt = noPlace
 }
 
 struct EnumCase {
-    let name: String
+    var name: String
     let labels: [String]
     let payload: [TypeRef]
     let raw: Expr?
@@ -480,8 +480,8 @@ struct EnumCase {
 }
 
 struct EnumDecl {
-    let name: String
-    let generics: [GenericParam]
+    var name: String
+    var generics: [GenericParam]
     var rawType: TypeRef?
     var conforms: [String]
     var body: TypeBody
@@ -492,7 +492,7 @@ struct EnumDecl {
 }
 
 struct PropReq {
-    let name: String
+    var name: String
     let type: TypeRef
     let settable: Bool
     let isStatic: Bool
@@ -500,14 +500,14 @@ struct PropReq {
 }
 
 struct AssocType {
-    let name: String
+    var name: String
     let constraints: [String]
     var at = noPlace
     var constraintsAt: [Int] = []
 }
 
 struct ProtocolDecl {
-    let name: String
+    var name: String
     let parents: [String]
     let funcs: [FuncDecl]
     let props: [PropReq]
@@ -517,14 +517,14 @@ struct ProtocolDecl {
 }
 
 struct TestDecl {
-    let name: String
+    var name: String
     let display: String?
     let throwing: Bool
 }
 
 // A whole file.
 struct File {
-    let items: [Item]
+    var items: [Item]
     let imports: [String]
     var tests: [TestDecl]
     // The export names of `@_expose(wasm)` functions.
@@ -534,40 +534,356 @@ struct File {
     var exposedAt: [Int] = []
     // The types declared `@unchecked Sendable`, and the `final` classes.
     var uncheckedSendable: [String] = []
+    var uncheckedAt: [Int] = []
     var finalClasses: [String] = []
+    var finalAt: [Int] = []
     // The counts of the `InlineArray` types it names.
     var inlineArrays: [Int] = []
+    // The dependencies it imports.
+    var moduleImports: [String] = []
+    var moduleImportsAt: [Int] = []
+    // The access levels of declarations, by where their keywords and their
+    // names are, and where the bodies of types and extensions are (without
+    // access modifiers, none).
+    var access: [Int: AccessMark] = [:]
+    var bodies: [BodyMark] = []
+    // For the files of a program together: where they start and their
+    // modules, and what the names made up for functions of one name in
+    // several modules stand for (see modules.swift).
+    var sources: SourceFiles? = nil
+    var overloads: [String: [Overload]] = [:]
 }
 
-// Access control (`public`, `private(set)`, ...) changes nothing in one
-// module, so the modifiers are dropped before parsing, as in the Rust
-// parser: a modifier followed on its line by a declaration keyword (or
-// another modifier, or `(set)`).
+// A function that a name made up for several stands for, and how far away
+// it is: 0 for the module's own, 1 for an imported one, 2 for the library's.
+struct Overload {
+    let name: String
+    let distance: Int
+}
+
+// The files of a program, in order: where the text of each starts, and the
+// module it belongs to.
+final class SourceFiles {
+    let starts: [Int]
+    let modules: [String]
+    // The module being built, and the modules of its dependencies.
+    let root: String
+    let dependencies: [String]
+
+    init(starts: [Int], modules: [String], root: String, dependencies: [String]) {
+        self.starts = starts
+        self.modules = modules
+        self.root = root
+        self.dependencies = dependencies
+    }
+
+    // Files of one module without dependencies.
+    init(starts: [Int]) {
+        self.starts = starts
+        modules = starts.map { _ in "" }
+        root = ""
+        dependencies = []
+    }
+
+    // The index of the file that holds position `at`.
+    func fileOf(_ at: Int) -> Int {
+        var low = 0
+        var high = starts.count
+        while high - low > 1 {
+            let middle = (low + high) / 2
+            if starts[middle] <= at {
+                low = middle
+            } else {
+                high = middle
+            }
+        }
+        return low
+    }
+
+    func moduleAt(_ at: Int) -> String {
+        return modules[fileOf(at)]
+    }
+
+    var hasDependencies: Bool {
+        return !dependencies.isEmpty
+    }
+}
+
+// How far a declaration can be seen, from `private` to `open`.
+enum AccessLevel: Int {
+    case ownType
+    case ownFile
+    case ownModule
+    case ownPackage
+    case everywhere
+    case overridable
+
+    var word: String {
+        switch self {
+        case .ownType:
+            return "private"
+        case .ownFile:
+            return "fileprivate"
+        case .ownModule:
+            return "internal"
+        case .ownPackage:
+            return "package"
+        case .everywhere:
+            return "public"
+        case .overridable:
+            return "open"
+        }
+    }
+
+    // Whether this one is seen by less than `other` is.
+    func isBelow(_ other: AccessLevel) -> Bool {
+        return rawValue < other.rawValue
+    }
+}
+
+func lower(_ a: AccessLevel, _ b: AccessLevel) -> AccessLevel {
+    return a.isBelow(b) ? a : b
+}
+
+func higher(_ a: AccessLevel, _ b: AccessLevel) -> AccessLevel {
+    return a.isBelow(b) ? b : a
+}
+
+// A declaration's access level, no higher than that of the type it is in.
+struct AccessMark {
+    var level = AccessLevel.ownModule
+    // The level for changing it (`private(set)`).
+    var set = AccessLevel.ownModule
+    // Whether it is written.
+    var explicit = false
+
+    // Whether part of its own module cannot use it.
+    var isRestricted: Bool {
+        return lower(level, set).isBelow(.ownModule)
+    }
+}
+
+// The body of a type, protocol or extension, from brace to brace, and where
+// the type's name starts.
+struct BodyMark {
+    let name: Int
+    let start: Int
+    var end: Int
+}
+
+func accessLevel(_ word: String) -> AccessLevel? {
+    switch word {
+    case "private":
+        return .ownType
+    case "fileprivate":
+        return .ownFile
+    case "internal":
+        return .ownModule
+    case "package":
+        return .ownPackage
+    case "public":
+        return .everywhere
+    case "open":
+        return .overridable
+    default:
+        return nil
+    }
+}
+
+func identText(_ t: Token) -> String {
+    if case .ident(let n) = t.tok {
+        return n
+    }
+    return ""
+}
+
+let declarationWords = [
+    "class", "actor", "protocol", "extension", "typealias", "static", "final", "override", "subscript", "convenience",
+    "required", "deinit", "weak", "unowned", "lazy", "nonisolated", "consuming", "borrowing", "nonmutating", "indirect",
+]
+
+// Whether a declaration (or another modifier of it) starts at `t`, after a
+// modifier on the same line.
+func continuesDecl(_ t: Token) -> Bool {
+    if t.newlineBefore {
+        return false
+    }
+    switch t.tok {
+    case .punct(let p):
+        return ["func", "var", "let", "struct", "enum", "init", "mutating"].contains(p)
+    case .ident(let n):
+        return declarationWords.contains(n) || accessLevel(n) != nil
+    default:
+        return false
+    }
+}
+
+struct AccessModifier {
+    let level: AccessLevel
+    // `private(set)`
+    let forSetter: Bool
+    // Where the next token is.
+    let next: Int
+}
+
+// The modifier that starts at `i`, if one does.
+func accessModifier(_ tokens: [Token], _ i: Int) -> AccessModifier? {
+    guard let level = accessLevel(identText(tokens[i])) else {
+        return nil
+    }
+    let forSetter = i + 3 < tokens.count && isPunctToken(tokens[i + 1], "(") && isIdentToken(tokens[i + 2], "set")
+        && isPunctToken(tokens[i + 3], ")")
+    let next = forSetter ? i + 4 : i + 1
+    for k in i + 1..<next where tokens[k].newlineBefore {
+        return nil
+    }
+    return AccessModifier(level: level, forSetter: forSetter, next: next)
+}
+
+// The braces around a token: what declarations directly inside get.
+struct AccessContext {
+    // Whether it holds declarations.
+    var declares = false
+    // The level of those without a modifier, and the highest one possible.
+    var level = AccessLevel.ownModule
+    var most = AccessLevel.overridable
+    // The entry of `bodies` it is.
+    var body = -1
+}
+
+// The access levels of the declarations in types and at the top level
+// (`File.access`), and `File.bodies`.
+func accessMarks(_ tokens: [Token]) -> ([Int: AccessMark], [BodyMark]) {
+    var marks: [Int: AccessMark] = [:]
+    var bodies: [BodyMark] = []
+    var any = false
+    for t in tokens where accessLevel(identText(t)) != nil {
+        any = true
+    }
+    if !any {
+        return (marks, bodies)
+    }
+    var around = [AccessContext(declares: true)]
+    var nextBody = AccessContext()
+    var nextName = 0
+    var level: AccessLevel? = nil
+    var set: AccessLevel? = nil
+    var i = 0
+    while i < tokens.count {
+        let t = tokens[i]
+        if isPunctToken(t, "{") {
+            if nextBody.declares {
+                nextBody.body = bodies.count
+                bodies.append(BodyMark(name: nextName, start: t.at, end: Int.max))
+            }
+            around.append(nextBody)
+            nextBody = AccessContext()
+            level = nil
+            set = nil
+        } else if isPunctToken(t, "}") {
+            if around.count > 1, let closed = around.popLast(), closed.body >= 0 {
+                bodies[closed.body].end = t.at
+            }
+            level = nil
+            set = nil
+        }
+        let context = around[around.count - 1]
+        if !context.declares {
+            i += 1
+            continue
+        }
+        if let m = accessModifier(tokens, i), m.next < tokens.count,
+            continuesDecl(tokens[m.next]) || identText(tokens[m.next]).hasPrefix("@")
+        {
+            if m.forSetter {
+                set = m.level
+            } else {
+                level = m.level
+            }
+            i = m.next
+            continue
+        }
+        let word = identText(t)
+        var keyword = ""
+        if case .punct(let p) = t.tok {
+            keyword = p
+        }
+        let named = i + 1 < tokens.count && !identText(tokens[i + 1]).isEmpty
+        let isType = keyword == "struct" || keyword == "enum"
+            || (named && ["class", "actor", "protocol", "extension"].contains(word))
+        let tuple = i + 1 < tokens.count && isPunctToken(tokens[i + 1], "(")
+        if isType || ["func", "let", "var", "init"].contains(keyword) || (word == "typealias" && named)
+            || (word == "subscript" && tuple)
+        {
+            let own = lower(level ?? context.level, context.most)
+            let mark = AccessMark(level: own, set: lower(set ?? own, own), explicit: level != nil)
+            level = nil
+            set = nil
+            marks[t.at] = mark
+            if keyword != "init" && word != "subscript" && i + 1 < tokens.count {
+                marks[tokens[i + 1].at] = mark
+            }
+            // `let (a, b) = ...`
+            if tuple && (keyword == "let" || keyword == "var") {
+                var k = i + 1
+                while k < tokens.count && !isPunctToken(tokens[k], ")") {
+                    marks[tokens[k].at] = mark
+                    k += 1
+                }
+            }
+            if isType {
+                // What is in a `private` type is visible wherever the type is.
+                let outer = higher(own, .ownFile)
+                if word == "extension" {
+                    // Its modifier is the default for its members.
+                    nextBody = AccessContext(declares: true, level: mark.explicit ? outer : .ownModule)
+                } else if word == "protocol" {
+                    nextBody = AccessContext(declares: true, level: outer, most: outer)
+                } else {
+                    nextBody = AccessContext(declares: true, most: outer)
+                }
+            } else {
+                nextBody = AccessContext()
+            }
+            nextName = i + 1 < tokens.count ? tokens[i + 1].at : 0
+        }
+        i += 1
+    }
+    return (marks, bodies)
+}
+
+// Parses a file, whose access modifiers are read before they are dropped.
+// `modules` are the dependencies that it can import.
+func parseTokens(_ tokens: [Token], _ modules: [String] = [], _ source: SourceText? = nil) throws -> File {
+    let (access, bodies) = accessMarks(tokens)
+    var parser = Parser(toks: dropAccessModifiers(tokens), pos: 0)
+    parser.modules = modules
+    parser.source = source
+    do {
+        var file = try parser.file()
+        file.access = access
+        file.bodies = bodies
+        return file
+    } catch let e as ParseError {
+        throw ParseError(message: e.message, at: e.at == noPlace ? parser.here() : e.at)
+    }
+}
+
 // Attributes the parser drops, as in the Rust parser.
 let noOpAttributes = [
     "@MainActor", "@Sendable", "@preconcurrency", "@discardableResult", "@inlinable", "@usableFromInline", "@frozen",
     "@inline", "@safe", "@unsafe",
 ]
 
+// Drops the access modifiers, once `accessMarks` has read them: a modifier
+// is followed on its line by a declaration keyword (or another modifier).
 func dropAccessModifiers(_ tokens: [Token]) -> [Token] {
-    let modifiers = ["public", "private", "fileprivate", "internal", "open", "package"]
-    let declWords = [
-        "class", "actor", "protocol", "extension", "typealias", "static", "final", "override", "subscript",
-        "convenience", "required", "deinit", "weak", "unowned", "lazy", "nonisolated", "consuming", "borrowing",
-        "nonmutating", "indirect",
-    ]
     var out: [Token] = []
     var newline = false
     var i = 0
     while i < tokens.count {
         let t = tokens[i]
-        var modifier = ""
-        switch t.tok {
-        case .ident(let n):
-            modifier = n
-        default:
-            break
-        }
+        let modifier = identText(t)
         // Attributes that change nothing here (`{ @MainActor in` loses
         // its `in` too).
         if noOpAttributes.contains(modifier) {
@@ -582,34 +898,10 @@ func dropAccessModifiers(_ tokens: [Token]) -> [Token] {
             i = next
             continue
         }
-        if modifiers.contains(modifier) {
-            // `private(set)`
-            var next = i + 1
-            if i + 3 < tokens.count && isPunctToken(tokens[i + 1], "(") && isIdentToken(tokens[i + 2], "set")
-                && isPunctToken(tokens[i + 3], ")")
-            {
-                next = i + 4
-            }
-            var broken = false
-            for k in i + 1..<next where tokens[k].newlineBefore {
-                broken = true
-            }
-            if !broken && next < tokens.count && !tokens[next].newlineBefore {
-                var starts = false
-                switch tokens[next].tok {
-                case .punct(let p):
-                    starts = ["func", "var", "let", "struct", "enum", "init", "mutating"].contains(p)
-                case .ident(let n):
-                    starts = declWords.contains(n) || modifiers.contains(n)
-                default:
-                    break
-                }
-                if starts {
-                    newline = newline || t.newlineBefore
-                    i = next
-                    continue
-                }
-            }
+        if let m = accessModifier(tokens, i), m.next < tokens.count, continuesDecl(tokens[m.next]) {
+            newline = newline || t.newlineBefore
+            i = m.next
+            continue
         }
         out.append(Token(tok: t.tok, newlineBefore: t.newlineBefore || newline, spaceBefore: t.spaceBefore,
             at: t.at))
@@ -973,6 +1265,10 @@ struct Parser {
     var closureThrows = false
     var closureAsync = false
     var pendingExtern = false
+    // The dependencies `import` may name, and those it does.
+    var modules: [String] = []
+    var moduleImports: [String] = []
+    var moduleImportsAt: [Int] = []
     var jumps = JumpContext()
     var sawDiscard = false
     var sawReplacedSelf = false
@@ -990,7 +1286,9 @@ struct Parser {
     // Whether the conformance list just read said `@unchecked Sendable`.
     var unchecked = false
     var uncheckedSendable: [String] = []
+    var uncheckedAt: [Int] = []
     var finalClasses: [String] = []
+    var finalAt: [Int] = []
     // The counts of the `InlineArray` types read.
     var inlineArrays: [Int] = []
 
@@ -1703,10 +2001,11 @@ struct Parser {
 
     // Records that type `name` was declared `@unchecked Sendable`, if its
     // conformance list said so.
-    mutating func noteUnchecked(_ name: String) {
+    mutating func noteUnchecked(_ name: String, _ place: Int) {
         if unchecked {
             unchecked = false
             uncheckedSendable.append(name)
+            uncheckedAt.append(place)
         }
     }
 
@@ -2114,7 +2413,9 @@ struct Parser {
         nested = []
         return File(
             items: out, imports: imports, tests: tests, exposes: exposes, exposed: exposed, exposedAt: exposedAt,
-            uncheckedSendable: uncheckedSendable, finalClasses: finalClasses, inlineArrays: inlineArrays)
+            uncheckedSendable: uncheckedSendable, uncheckedAt: uncheckedAt, finalClasses: finalClasses,
+            finalAt: finalAt, inlineArrays: inlineArrays, moduleImports: moduleImports,
+            moduleImportsAt: moduleImportsAt)
     }
 
     // `import M`; only the modules tinyswift provides parse.
@@ -2130,6 +2431,9 @@ struct Parser {
         let name = try identName("module name")
         if name == "Foundation" || name == "_Volatile" || name == "Synchronization" {
             imports.append(name)
+        } else if modules.contains(name) {
+            moduleImports.append(name)
+            moduleImportsAt.append(nameAt)
         } else if !testable && name != "Testing" {
             throw ParseError(message: "no such module '\(name)'", at: nameAt)
         }
@@ -2185,7 +2489,7 @@ struct Parser {
                 }
             }
         }
-        noteUnchecked(name)
+        noteUnchecked(name, start)
         aliasOwner = name
         aliasOwnerGeneric = !generics.isEmpty
         var body = try typeBody("enum")
@@ -2235,7 +2539,7 @@ struct Parser {
                 }
             }
         }
-        noteUnchecked(name)
+        noteUnchecked(name, start)
         aliasOwner = name
         aliasOwnerGeneric = !generics.isEmpty
         sawDiscard = false
@@ -2303,6 +2607,7 @@ struct Parser {
         var conformsAt: [Int] = []
         if isFinal {
             finalClasses.append(name)
+            finalAt.append(start)
         }
         let generics = try genericParams()
         var conforms: [String] = []
@@ -2315,7 +2620,7 @@ struct Parser {
             conformsAt = namesAt
             superclassAt = conformsAt.removeFirst()
         }
-        noteUnchecked(name)
+        noteUnchecked(name, start)
         aliasOwner = name
         aliasOwnerGeneric = !generics.isEmpty
         let body = try typeBody("class")
@@ -2341,7 +2646,7 @@ struct Parser {
             conforms = try nameList()
             conformsAt = namesAt
         }
-        noteUnchecked(target)
+        noteUnchecked(target, start)
         if isPunct("where") {
             if conforms != ["Copyable"] {
                 throw ParseError(message: "constrained extensions are not supported yet")

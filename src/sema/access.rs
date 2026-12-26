@@ -173,8 +173,9 @@ impl Access {
     /// Whether something with this level that is declared at `decl` cannot
     /// be used at `at`, leaving aside what is around it.
     fn hides(&self, decl: usize, level: AccessLevel, at: usize) -> bool {
-        // Library code, and code the compiler writes, sees everything.
-        if !self.checks || at == 0 || self.module(at).is_none() {
+        // Library code, and code the compiler writes, sees everything, and
+        // everything sees the library.
+        if !self.checks || at == 0 || self.module(at).is_none() || self.module(decl).is_none() {
             return false;
         }
         match level {
@@ -845,14 +846,14 @@ pub(super) fn check(program: &Program, cx: &Checker) -> Result<()> {
         for item in &program.items {
             match item {
                 Item::Func(f) => w.block(&f.body),
-                Item::Struct(StructDecl { fields, methods, statics, .. }) => {
+                Item::Struct(StructDecl { name_span, fields, methods, statics, .. }) => {
                     fields.iter().filter_map(|f| f.default.as_ref()).for_each(|e| w.expr(e));
                     statics.iter().for_each(|s| w.expr(&s.init));
-                    methods.iter().for_each(|m| w.block(&m.body));
+                    w.methods(methods, *name_span);
                 }
-                Item::Enum(EnumDecl { methods, statics, .. }) => {
+                Item::Enum(EnumDecl { name_span, methods, statics, .. }) => {
                     statics.iter().for_each(|s| w.expr(&s.init));
-                    methods.iter().for_each(|m| w.block(&m.body));
+                    w.methods(methods, *name_span);
                 }
                 Item::Stmt(s) => w.stmt(s),
                 Item::TypeAlias { .. } | Item::Protocol(_) | Item::Extension(_) => {}
@@ -1002,6 +1003,12 @@ impl Uses<'_> {
         };
         let what = format!("'{short}' initializer is inaccessible due to '{word}' protection level");
         self.found.push(Diagnostic::error(span, what).with_note(note));
+    }
+
+    /// The methods of the type named at `owner`. Those the compiler writes
+    /// (`==`), which are where the type is named, may use all of it.
+    fn methods(&mut self, methods: &[FuncDecl], owner: Span) {
+        methods.iter().filter(|m| m.name_span != owner).for_each(|m| self.block(&m.body));
     }
 
     fn block(&mut self, b: &Block) {
