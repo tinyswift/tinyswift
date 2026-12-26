@@ -355,18 +355,85 @@ fn wasm_tail_calls() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Whether wasmtime is installed; in CI it has to be.
+fn wasmtime_available() -> bool {
+    let ok = Command::new("wasmtime").arg("--version").output().is_ok_and(|o| o.status.success());
+    if !ok {
+        assert!(std::env::var_os("TINYSWIFT_REQUIRE_WASMTIME").is_none(), "wasmtime is required for this test");
+        eprintln!("skipped: wasmtime not found");
+    }
+    ok
+}
+
+/// `@_extern(wasm)`: functions a host provides to a core module, and WASI
+/// 0.2 functions in components.
+#[test]
+fn wasm_imports() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let dir = temp_dir("wasm-imports");
+    std::fs::create_dir_all(&dir).unwrap();
+    let emit = |src: &Path, flags: &[&str]| {
+        let wasm = dir.join("out.wasm");
+        let out = Command::new(bin()).arg("emit-wasm").args(flags).arg(src).arg("-o").arg(&wasm).output().unwrap();
+        (wasm, out.status.success(), String::from_utf8_lossy(&out.stderr).into_owned())
+    };
+    if node_available() {
+        for opt in ["-O0", "-O2"] {
+            let (wasm, ok, err) = emit(&root.join("tests/wasm/host_imports.swift"), &[opt]);
+            assert!(ok, "{err}");
+            let runner = root.join("tests/support/wasm_imports.mjs");
+            let out = Command::new("node").arg("--no-warnings").arg(runner).arg(&wasm).output().unwrap();
+            assert_eq!(
+                String::from_utf8_lossy(&out.stdout),
+                "42 -3 4.5\n255 -1 false true\nfrom Swift 🌍\n",
+                "{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+    }
+    if wasmtime_available() {
+        for opt in ["-O0", "-O2"] {
+            let (wasm, ok, err) = emit(&root.join("tests/wasm/wasi_imports.swift"), &["--component", opt]);
+            assert!(ok, "{err}");
+            let out = Command::new("wasmtime").arg("run").arg(&wasm).args(["héllo", "two"]).output().unwrap();
+            assert_eq!(
+                String::from_utf8_lossy(&out.stdout),
+                "false\ntrue true\n10000000\nready: 1 1\nhéllo\ntwo\n3 true\n",
+                "{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+    }
+    // Components only import what WASI has, with its types; other targets
+    // have no Wasm imports.
+    let src = dir.join("bad.swift");
+    for (import, ty, flags, want) in [
+        ("env\", name: \"now", "()", &["--component"][..], "components cannot import 'now' from 'env'"),
+        (
+            "wasi:clocks/monotonic-clock@0.2.0\", name: \"now",
+            "() -> Int32",
+            &["--component"],
+            "has the Wasm type () -> (i64), but is declared as () -> (i32)",
+        ),
+        ("wasi:clocks/monotonic-clock@0.2.0\", name: \"now", "() -> Int32", &[], ""),
+    ] {
+        std::fs::write(&src, format!("@_extern(wasm, module: \"{import}\")\nfunc f{ty}\n_ = f()\n")).unwrap();
+        let (_, ok, err) = emit(&src, flags);
+        assert_eq!(ok, want.is_empty(), "{err}");
+        assert!(err.contains(want), "{err}");
+    }
+    let out = Command::new(bin()).arg("run").arg(&src).output().unwrap();
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("'f' is a WebAssembly import"), "{err}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// WASI 0.2 components (`emit-wasm --component`), run with wasmtime
 /// (skipped when it is missing, unless `TINYSWIFT_REQUIRE_WASMTIME` is set,
 /// as in CI). `wasi:cli/exit` only reports failure, so a trap exits with 1.
 #[test]
 fn component_tests() {
-    let ok = Command::new("wasmtime").arg("--version").output().is_ok_and(|o| o.status.success());
-    if !ok {
-        assert!(
-            std::env::var_os("TINYSWIFT_REQUIRE_WASMTIME").is_none(),
-            "wasmtime is required for the component tests"
-        );
-        eprintln!("skipping component tests: wasmtime not found");
+    if !wasmtime_available() {
         return;
     }
     wasm_suite("component", &["--component"], Some(1), |wasm, args, stdin| {
@@ -395,9 +462,7 @@ fn wasm_exports() {
                Hello, Node 🌍! Hello, Node 🌍! \nHello, ! \n5n\n100n 0n\n0 1 4 9 0\n0 1 1\nNode|is|🌍 0\na, , é\n1 2 25\n3 3 1\n1 0 0\n100 0 21.5 2\n";
         assert_eq!(String::from_utf8_lossy(&out.stdout), expected);
     }
-    let wasmtime = Command::new("wasmtime").arg("--version").output().is_ok_and(|o| o.status.success());
-    if !wasmtime {
-        assert!(std::env::var_os("TINYSWIFT_REQUIRE_WASMTIME").is_none(), "wasmtime is required");
+    if !wasmtime_available() {
         return;
     }
     let wasm = dir.join("exports.component.wasm");

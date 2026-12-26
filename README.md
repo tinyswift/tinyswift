@@ -137,6 +137,11 @@ for firmware and other heapless targets. Add `--strict-memory-safety` (Swift
 that uses pointers, as in `let x = unsafe p.pointee`, so that the code where
 memory safety rests on the programmer is easy to find. Set `CC` to use a different C compiler, such as a cross compiler.
 
+`#if` compiles code for some targets only: `os(Linux)`, `os(macOS)`,
+`os(WASI)`, `arch(arm64)`, `canImport(Foundation)`, `swift(>=6.0)`, and names
+set with `-D NAME`, combined with `!`, `&&` and `||`. `emit-wasm` compiles for
+`os(WASI)` and `arch(wasm32)`.
+
 ### Editors
 
 `tinyswift lsp` is a language server (LSP over stdin/stdout) with no setup:
@@ -288,6 +293,23 @@ wasmtime run --invoke 'add(2, 40)' lib.wasm    # 42
 A function taking and returning `String` becomes `greet: func(name:
 string) -> string` in the component's WIT world, and one taking `[Int32]`
 and returning `[Double]` becomes `func(xs: list<s32>) -> list<f64>`.
+
+`@_extern(wasm)` imports a function from the host, as in Swift with the
+`Extern` feature. In a core module it can be any function the host
+provides, in a component a function of WASI 0.2 (clocks, polling, streams,
+random numbers and so on, see [wasi.wit](src/wasm/wasi.wit)), declared with
+the types the canonical ABI gives it, which the compiler checks:
+
+```swift
+#if arch(wasm32)
+@_extern(wasm, module: "wasi:random/random@0.2.0", name: "get-random-u64")
+func randomNumber() -> UInt64
+#endif
+```
+
+Integers of up to 32 bits, `Bool` and pointers are `i32`; `Int` is `i64`, as
+tinyswift's `Int` has 64 bits on every target. Lists a function returns are
+in memory that `deallocate()` frees.
 
 ## Browser playground
 

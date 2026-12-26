@@ -18,8 +18,12 @@
 //! 3. the adapter, importing the memory and the lowered functions;
 //! 4. the program, importing the memory and the adapter;
 //! 5. its `_start`, lifted as `wasi:cli/run#run`.
+//!
+//! WASI functions the program imports itself (`@_extern(wasm)`) are
+//! lowered in step 2 too, and passed to it in step 4.
 
 use super::encode::{self, Code, Func, Import, ValType, op, uleb};
+use super::wit;
 
 const VERSION: &str = "@0.2.0";
 /// Where the adapter has `blocking-write-and-flush` store its
@@ -37,10 +41,6 @@ const LIMIT: i32 = 13380;
 const ARGS: i32 = 13392;
 const ARGS_END: i32 = 16384;
 
-/// Builds the component around `core`, a module from
-/// `core_module(_, true)` that imports its memory of `pages` pages; `io`
-/// when it reads standard input or its arguments, `clocks` when it reads
-/// the time (which implies `io`).
 /// A function the component exports: the core function `core`, lifted
 /// with the given parameter names and primitive value types.
 pub struct Export {
@@ -111,166 +111,75 @@ pub fn kebab(name: &str) -> Result<String, String> {
     Ok(out)
 }
 
-pub fn wrap(core: &[u8], pages: u32, io: bool, clocks: bool, exports: &[Export]) -> Vec<u8> {
+/// The WASI functions the adapter calls: the name it imports each by, the
+/// interface (without its version) and the function.
+const WRITE_IMPORTS: [(&str, &str, &str); 4] = [
+    ("write", "wasi:io/streams", "[method]output-stream.blocking-write-and-flush"),
+    ("get-stdout", "wasi:cli/stdout", "get-stdout"),
+    ("get-stderr", "wasi:cli/stderr", "get-stderr"),
+    ("exit", "wasi:cli/exit", "exit"),
+];
+const READ_IMPORTS: [(&str, &str, &str); 3] = [
+    ("read", "wasi:io/streams", "[method]input-stream.blocking-read"),
+    ("get-stdin", "wasi:cli/stdin", "get-stdin"),
+    ("get-arguments", "wasi:cli/environment", "get-arguments"),
+];
+const CLOCK_IMPORTS: [(&str, &str, &str); 2] =
+    [("monotonic-now", "wasi:clocks/monotonic-clock", "now"), ("wall-now", "wasi:clocks/wall-clock", "now")];
+
+/// Builds the component around `core`, a module from
+/// `core_module(_, true)` that imports its memory of `pages` pages; `io`
+/// when it reads standard input or its arguments, `clocks` when it reads
+/// the time (which implies `io`).
+pub fn wrap(
+    core: &[u8],
+    program_imports: &[(&str, &str)],
+    pages: u32,
+    io: bool,
+    clocks: bool,
+    exports: &[Export],
+) -> Vec<u8> {
     let io = io || clocks;
     let mut c = Component::default();
     c.out.extend_from_slice(b"\0asm\x0d\x00\x01\x00");
 
-    // ---- imports: wasi:io/error, wasi:io/streams, wasi:cli/{stdout,stderr,exit}
-    // type 0: (instance (export "error" (type (sub resource))))
-    let mut t = Vec::new();
-    instance_type(&mut t, 1);
-    export_decl(&mut t, "error", &[0x03, 0x01]);
-    c.types(1, t);
-    c.import(&format!("wasi:io/error{VERSION}"), 0); // instance 0
-    c.alias_export(0x03, 0, "error"); // type 1 = error
-
-    // type 2: the slice of wasi:io/streams we use.
-    let mut t = Vec::new();
-    instance_type(&mut t, if io { 16 } else { 11 });
-    t.extend([0x02, 0x03, 0x02, 0x01, 0x01]); // 0: alias outer 1 type 1 (error)
-    export_decl(&mut t, "error", &[0x03, 0x00, 0x00]); // 1: eq 0
-    export_decl(&mut t, "output-stream", &[0x03, 0x01]); // 2: sub resource
-    t.extend([0x01, 0x69, 0x01]); // 3: own<error>
-    t.extend([0x01, 0x71, 0x02]); // 4: variant stream-error
-    name(&mut t, "last-operation-failed");
-    t.extend([0x01, 0x03, 0x00]);
-    name(&mut t, "closed");
-    t.extend([0x00, 0x00]);
-    export_decl(&mut t, "stream-error", &[0x03, 0x00, 0x04]); // 5: eq 4
-    t.extend([0x01, 0x68, 0x02]); // 6: borrow<output-stream>
-    t.extend([0x01, 0x70, 0x7d]); // 7: list<u8>
-    t.extend([0x01, 0x6a, 0x00, 0x01, 0x05]); // 8: result<_, stream-error>
-    t.extend([0x01, 0x40, 0x02]); // 9: func(self, contents) -> 8
-    name(&mut t, "self");
-    t.push(0x06);
-    name(&mut t, "contents");
-    t.extend([0x07, 0x00, 0x08]);
-    export_decl(&mut t, "[method]output-stream.blocking-write-and-flush", &[0x01, 0x09]);
+    // ---- the WASI imports.
+    let mut wasi = WRITE_IMPORTS.to_vec();
     if io {
-        export_decl(&mut t, "input-stream", &[0x03, 0x01]); // 10: sub resource
-        t.extend([0x01, 0x68, 0x0a]); // 11: borrow<input-stream>
-        t.extend([0x01, 0x6a, 0x01, 0x07, 0x01, 0x05]); // 12: result<list<u8>, stream-error>
-        t.extend([0x01, 0x40, 0x02]); // 13: func(self, len: u64) -> 12
-        name(&mut t, "self");
-        t.push(0x0b);
-        name(&mut t, "len");
-        t.extend([0x77, 0x00, 0x0c]);
-        export_decl(&mut t, "[method]input-stream.blocking-read", &[0x01, 0x0d]);
-    }
-    c.types(1, t);
-    c.import(&format!("wasi:io/streams{VERSION}"), 2); // instance 1
-    c.alias_export(0x03, 1, "output-stream"); // type 3
-
-    // types 4 and 5: wasi:cli/stdout and wasi:cli/stderr.
-    for (i, which) in ["stdout", "stderr"].into_iter().enumerate() {
-        let mut t = Vec::new();
-        instance_type(&mut t, 5);
-        t.extend([0x02, 0x03, 0x02, 0x01, 0x03]); // 0: alias outer 1 type 3
-        export_decl(&mut t, "output-stream", &[0x03, 0x00, 0x00]); // 1: eq 0
-        t.extend([0x01, 0x69, 0x01]); // 2: own<output-stream>
-        t.extend([0x01, 0x40, 0x00, 0x00, 0x02]); // 3: func() -> 2
-        export_decl(&mut t, &format!("get-{which}"), &[0x01, 0x03]);
-        c.types(1, t);
-        c.import(&format!("wasi:cli/{which}{VERSION}"), 4 + i as u32); // instances 2, 3
-    }
-
-    // type 6: wasi:cli/exit.
-    let mut t = Vec::new();
-    instance_type(&mut t, 3);
-    t.extend([0x01, 0x6a, 0x00, 0x00]); // 0: result
-    t.extend([0x01, 0x40, 0x01]); // 1: func(status: result)
-    name(&mut t, "status");
-    t.extend([0x00, 0x01, 0x00]);
-    export_decl(&mut t, "exit", &[0x01, 0x01]);
-    c.types(1, t);
-    c.import(&format!("wasi:cli/exit{VERSION}"), 6); // instance 4
-
-    let mut types = 7;
-    if io {
-        c.alias_export(0x03, 1, "input-stream"); // type 7
-        // type 8: wasi:cli/stdin.
-        let mut t = Vec::new();
-        instance_type(&mut t, 5);
-        t.extend([0x02, 0x03, 0x02, 0x01, 0x07]); // 0: alias outer 1 type 7
-        export_decl(&mut t, "input-stream", &[0x03, 0x00, 0x00]); // 1: eq 0
-        t.extend([0x01, 0x69, 0x01]); // 2: own<input-stream>
-        t.extend([0x01, 0x40, 0x00, 0x00, 0x02]); // 3: func() -> 2
-        export_decl(&mut t, "get-stdin", &[0x01, 0x03]);
-        c.types(1, t);
-        c.import(&format!("wasi:cli/stdin{VERSION}"), 8); // instance 5
-        // type 9: wasi:cli/environment's get-arguments.
-        let mut t = Vec::new();
-        instance_type(&mut t, 3);
-        t.extend([0x01, 0x70, 0x73]); // 0: list<string>
-        t.extend([0x01, 0x40, 0x00, 0x00, 0x00]); // 1: func() -> 0
-        export_decl(&mut t, "get-arguments", &[0x01, 0x01]);
-        c.types(1, t);
-        c.import(&format!("wasi:cli/environment{VERSION}"), 9); // instance 6
-        types = 10;
+        wasi.extend(READ_IMPORTS);
     }
     if clocks {
-        // type 10: wasi:clocks/monotonic-clock's now (an `instant` is a u64).
-        let mut t = Vec::new();
-        instance_type(&mut t, 2);
-        t.extend([0x01, 0x40, 0x00, 0x00, 0x77]); // 0: func() -> u64
-        export_decl(&mut t, "now", &[0x01, 0x00]);
-        c.types(1, t);
-        c.import(&format!("wasi:clocks/monotonic-clock{VERSION}"), 10); // instance 7
-        // type 11: wasi:clocks/wall-clock's now.
-        let mut t = Vec::new();
-        instance_type(&mut t, 4);
-        t.extend([0x01, 0x72, 0x02]); // 0: record datetime
-        name(&mut t, "seconds");
-        t.push(0x77);
-        name(&mut t, "nanoseconds");
-        t.push(0x79);
-        export_decl(&mut t, "datetime", &[0x03, 0x00, 0x00]); // 1: eq 0
-        t.extend([0x01, 0x40, 0x00, 0x00, 0x01]); // 2: func() -> 1
-        export_decl(&mut t, "now", &[0x01, 0x02]);
-        c.types(1, t);
-        c.import(&format!("wasi:clocks/wall-clock{VERSION}"), 11); // instance 8
-        types = 12;
+        wasi.extend(CLOCK_IMPORTS);
     }
+    // The memory module's `realloc` functions are the first core functions
+    // (see below): the adapter's, if any, then the program's.
+    let mut requests: Vec<wit::Request> = wasi
+        .iter()
+        .map(|(_, i, f)| wit::Request { interface: format!("{i}{VERSION}"), func: f.to_string(), realloc: 0 })
+        .collect();
+    requests.extend(program_imports.iter().map(|(i, f)| wit::Request {
+        interface: i.to_string(),
+        func: f.to_string(),
+        realloc: io as u32,
+    }));
+    // The host writes lists it returns to the program to memory from the
+    // program's own `cabi_realloc`.
+    let allocates = program_imports.iter().any(|(i, f)| wit::allocates(i, f));
+    let imports = wit::Imports::new(&mut c, &requests);
 
     // ---- core module 0 and instance 0: the memory (and realloc).
-    c.core_module(&memory_module(pages, io));
+    c.core_module(&memory_module(pages, io, allocates));
     c.section(0x02, 1, vec![0x00, 0x00, 0x00]);
-    c.alias_core_export(0x02, 0, "memory"); // core memory 0
+    c.alias_core_memory(0, "memory"); // core memory 0
     if io {
-        c.alias_core_export(0x00, 0, "realloc"); // core func 0
+        c.alias_core_func(0, "realloc"); // core func 0
     }
-    let first = io as u8; // the first lowered core func
+    if allocates {
+        c.alias_core_func(0, "program_realloc");
+    }
 
     // ---- lowered WASI functions.
-    c.alias_export(0x01, 1, "[method]output-stream.blocking-write-and-flush"); // func 0
-    c.alias_export(0x01, 2, "get-stdout"); // func 1
-    c.alias_export(0x01, 3, "get-stderr"); // func 2
-    c.alias_export(0x01, 4, "exit"); // func 3
-    let mut s = Vec::new();
-    s.extend([0x01, 0x00, 0x00, 0x01, 0x03, 0x00]); // lower func 0 (memory 0)
-    for f in 1..4 {
-        s.extend([0x01, 0x00, f, 0x00]);
-    }
-    let mut lowered = vec!["write", "get-stdout", "get-stderr", "exit"];
-    if io {
-        c.alias_export(0x01, 1, "[method]input-stream.blocking-read"); // func 4
-        c.alias_export(0x01, 5, "get-stdin"); // func 5
-        c.alias_export(0x01, 6, "get-arguments"); // func 6
-        // memory 0 and realloc (core func 0)
-        s.extend([0x01, 0x00, 0x04, 0x02, 0x03, 0x00, 0x04, 0x00]);
-        s.extend([0x01, 0x00, 0x05, 0x00]);
-        s.extend([0x01, 0x00, 0x06, 0x02, 0x03, 0x00, 0x04, 0x00]);
-        lowered.extend(["read", "get-stdin", "get-arguments"]);
-    }
-    if clocks {
-        c.alias_export(0x01, 7, "now"); // func 7
-        c.alias_export(0x01, 8, "now"); // func 8
-        s.extend([0x01, 0x00, 0x07, 0x00]);
-        s.extend([0x01, 0x00, 0x08, 0x01, 0x03, 0x00]); // memory 0 for the record
-        lowered.extend(["monotonic-now", "wall-now"]);
-    }
-    c.section(0x08, lowered.len() as u32, s);
+    let lowered = imports.lower(&mut c, &requests);
 
     // ---- core module 1: the adapter; core instances 1 (env), 2 (wasi), 3 (adapter).
     c.core_module(&adapter(io, clocks));
@@ -281,55 +190,85 @@ pub fn wrap(core: &[u8], pages: u32, io: bool, clocks: bool, exports: &[Export])
     uleb(&mut s, 1);
     name(&mut s, "memory");
     s.extend([0x02, 0x00]);
-    s.push(0x01); // 2: the lowered functions
-    uleb(&mut s, lowered.len() as u64);
-    for (i, n) in lowered.iter().enumerate() {
+    s.push(0x01); // 2: the adapter's lowered functions
+    uleb(&mut s, wasi.len() as u64);
+    for ((n, _, _), f) in wasi.iter().zip(&lowered) {
         name(&mut s, n);
-        s.extend([0x00, first + i as u8]);
+        s.push(0x00);
+        uleb(&mut s, *f as u64);
     }
     instantiate(&mut s, 1, &[("env", 1), ("wasi", 2)]); // 3: adapter
-    instantiate(&mut s, 2, &[("env", 1), ("wasi_snapshot_preview1", 3)]); // 4: program
-    c.section(0x02, 4, s);
+    // One instance per module the program imports from: 4, 5, ...
+    let mut args = vec![("env", 1), ("wasi_snapshot_preview1", 3)];
+    let own = &lowered[wasi.len()..];
+    for (module, _) in program_imports {
+        if args.iter().any(|(m, _)| m == module) {
+            continue;
+        }
+        let funcs: Vec<(&str, u32)> =
+            program_imports.iter().zip(own).filter(|((m, _), _)| m == module).map(|((_, f), i)| (*f, *i)).collect();
+        s.push(0x01);
+        uleb(&mut s, funcs.len() as u64);
+        for (n, f) in funcs {
+            name(&mut s, n);
+            s.push(0x00);
+            uleb(&mut s, f as u64);
+        }
+        args.push((module, args.len() as u32 + 2));
+    }
+    let program = args.len() as u32 + 2;
+    instantiate(&mut s, 2, &args);
+    c.section(0x02, program, s);
+    if allocates {
+        // Core module 3 puts `cabi_realloc` in the memory module's table.
+        let table = c.alias_core_table(0, "table");
+        let realloc = c.alias_core_func(program, "cabi_realloc");
+        c.core_module(&FILL_TABLE);
+        let mut s = vec![0x01, 0x02];
+        name(&mut s, "table");
+        s.push(0x01);
+        uleb(&mut s, table as u64);
+        name(&mut s, "realloc");
+        s.push(0x00);
+        uleb(&mut s, realloc as u64);
+        instantiate(&mut s, 3, &[("", program + 1)]);
+        c.section(0x02, 2, s);
+    }
 
     // ---- export wasi:cli/run.
-    let start = first + lowered.len() as u8;
-    c.alias_core_export(0x00, 4, "_start"); // core func `start`
+    let start = c.alias_core_func(program, "_start");
     // types: result, and func() -> result
-    c.types(2, vec![0x6a, 0x00, 0x00, 0x40, 0x00, 0x00, types]);
-    let run = lowered.len() as u8; // component func: lift core func `start`
-    c.section(0x08, 1, vec![0x00, 0x00, start, 0x00, types + 1]);
-    let instance = if clocks {
-        9
-    } else if io {
-        7
-    } else {
-        5
-    };
+    let result = c.types(1, vec![0x6a, 0x00, 0x00]);
+    let mut t = vec![0x40, 0x00, 0x00];
+    uleb(&mut t, result as u64);
+    let run_type = c.types(1, t);
+    let mut s = vec![0x00, 0x00]; // lift core func `start`
+    uleb(&mut s, start as u64);
+    s.push(0x00);
+    uleb(&mut s, run_type as u64);
+    let run = c.canon_lift(1, s);
     let mut s = vec![0x01, 0x01, 0x00]; // (instance (export "run" (func run)))
     name(&mut s, "run");
-    s.extend([0x01, run]);
-    c.section(0x05, 1, s);
+    s.push(0x01);
+    uleb(&mut s, run as u64);
+    let instance = c.instance(s);
     let mut s = vec![0x00];
     name(&mut s, &format!("wasi:cli/run{VERSION}"));
-    s.extend([0x05, instance, 0x00]);
+    s.push(0x05);
+    uleb(&mut s, instance as u64);
+    s.push(0x00);
     c.section(0x0b, 1, s);
 
     // ---- the `@_expose(wasm)` functions, lifted and exported.
     if !exports.is_empty() {
         let mut ts = Vec::new();
         let mut lifts = Vec::new();
-        for e in exports {
-            c.alias_core_export(0x00, 4, &e.core); // core func start + 1 + k
-        }
-        // core func start + 1 + exports.len()
-        let realloc = start as u64 + 1 + exports.len() as u64;
-        if exports.iter().any(|e| e.strings) {
-            c.alias_core_export(0x00, 4, "cabi_realloc");
-        }
+        let cores: Vec<u32> = exports.iter().map(|e| c.alias_core_func(program, &e.core)).collect();
+        let realloc = if exports.iter().any(|e| e.strings) { c.alias_core_func(program, "cabi_realloc") } else { 0 };
         // Records and enums are nominal: each is defined, then exported
         // under its name, and functions refer to the exported type. Then come the
         // list types and a function type per export.
-        let base = types as u64 + 2;
+        let base = c.next_type as u64;
         let mut records: Vec<&CompType> = Vec::new();
         let mut lists: Vec<&CompType> = Vec::new();
         for t in exports.iter().flat_map(|e| e.params.iter().map(|p| &p.1).chain(&e.result)) {
@@ -386,6 +325,7 @@ pub fn wrap(core: &[u8], pages: u32, io: bool, clocks: bool, exports: &[Export])
                 s.push(0x00);
             }
             c.section(0x0b, records.len() as u32, s);
+            c.next_type += records.len() as u32; // exporting a type defines another
         }
         let exported = base + records.len() as u64;
         let first_list = exported + records.len() as u64;
@@ -416,24 +356,24 @@ pub fn wrap(core: &[u8], pages: u32, io: bool, clocks: bool, exports: &[Export])
                 None => ts.extend([0x01, 0x00]),
             }
             lifts.extend([0x00, 0x00]);
-            uleb(&mut lifts, start as u64 + 1 + k as u64);
+            uleb(&mut lifts, cores[k] as u64);
             if e.strings {
                 // (memory 0) (realloc cabi_realloc)
                 lifts.extend([0x02, 0x03, 0x00, 0x04]);
-                uleb(&mut lifts, realloc);
+                uleb(&mut lifts, realloc as u64);
             } else {
                 lifts.push(0x00);
             }
             uleb(&mut lifts, funcs + k as u64);
         }
         c.types((lists.len() + exports.len()) as u32, ts);
-        c.section(0x08, exports.len() as u32, lifts);
+        let first = c.canon_lift(exports.len() as u32, lifts);
         let mut s = Vec::new();
         for (k, e) in exports.iter().enumerate() {
             s.push(0x00);
             name(&mut s, &e.name);
             s.push(0x01);
-            uleb(&mut s, run as u64 + 1 + k as u64);
+            uleb(&mut s, first as u64 + k as u64);
             s.push(0x00);
         }
         c.section(0x0b, exports.len() as u32, s);
@@ -441,9 +381,14 @@ pub fn wrap(core: &[u8], pages: u32, io: bool, clocks: bool, exports: &[Export])
     c.out
 }
 
+/// A component being encoded, with the next index of each kind of item.
 #[derive(Default)]
-struct Component {
+pub struct Component {
     out: Vec<u8>,
+    next_type: u32,
+    next_func: u32,
+    next_instance: u32,
+    next_core_func: u32,
 }
 
 impl Component {
@@ -457,17 +402,44 @@ impl Component {
         self.out.extend(b);
     }
 
-    fn types(&mut self, count: u32, body: Vec<u8>) {
+    /// Adds `count` types; returns the first one's index.
+    pub fn types(&mut self, count: u32, body: Vec<u8>) -> u32 {
         self.section(0x07, count, body);
+        self.next_type += count;
+        self.next_type - count
     }
 
-    /// Imports an instance of type `ty`.
-    fn import(&mut self, n: &str, ty: u32) {
+    /// Imports an instance of type `ty`; returns the instance's index.
+    pub fn import(&mut self, n: &str, ty: u32) -> u32 {
         let mut s = vec![0x00];
         name(&mut s, n);
         s.push(0x05);
         uleb(&mut s, ty as u64);
         self.section(0x0a, 1, s);
+        self.next_instance += 1;
+        self.next_instance - 1
+    }
+
+    /// Defines an instance; returns its index.
+    fn instance(&mut self, body: Vec<u8>) -> u32 {
+        self.section(0x05, 1, body);
+        self.next_instance += 1;
+        self.next_instance - 1
+    }
+
+    /// `count` canonical definitions that make core functions (`canon
+    /// lower`, `resource.drop`); returns the first one's index.
+    pub fn canon_core(&mut self, count: u32, body: Vec<u8>) -> u32 {
+        self.section(0x08, count, body);
+        self.next_core_func += count;
+        self.next_core_func - count
+    }
+
+    /// `count` lifted core functions; returns the first one's index.
+    fn canon_lift(&mut self, count: u32, body: Vec<u8>) -> u32 {
+        self.section(0x08, count, body);
+        self.next_func += count;
+        self.next_func - count
     }
 
     /// Aliases export `n` of component instance `inst` (sort 0x01 func,
@@ -479,13 +451,43 @@ impl Component {
         self.section(0x06, 1, s);
     }
 
+    /// The type that instance `inst` exports as `n`.
+    pub fn alias_type(&mut self, inst: u32, n: &str) -> u32 {
+        self.alias_export(0x03, inst, n);
+        self.next_type += 1;
+        self.next_type - 1
+    }
+
+    /// The function that instance `inst` exports as `n`.
+    pub fn alias_func(&mut self, inst: u32, n: &str) -> u32 {
+        self.alias_export(0x01, inst, n);
+        self.next_func += 1;
+        self.next_func - 1
+    }
+
     /// Aliases export `n` of core instance `inst` (core sort 0x00 func,
-    /// 0x02 memory).
+    /// 0x01 table, 0x02 memory).
     fn alias_core_export(&mut self, sort: u8, inst: u32, n: &str) {
         let mut s = vec![0x00, sort, 0x01];
         uleb(&mut s, inst as u64);
         name(&mut s, n);
         self.section(0x06, 1, s);
+    }
+
+    fn alias_core_memory(&mut self, inst: u32, n: &str) {
+        self.alias_core_export(0x02, inst, n);
+    }
+
+    /// The only core table there is.
+    fn alias_core_table(&mut self, inst: u32, n: &str) -> u32 {
+        self.alias_core_export(0x01, inst, n);
+        0
+    }
+
+    fn alias_core_func(&mut self, inst: u32, n: &str) -> u32 {
+        self.alias_core_export(0x00, inst, n);
+        self.next_core_func += 1;
+        self.next_core_func - 1
     }
 
     fn core_module(&mut self, m: &[u8]) {
@@ -495,20 +497,9 @@ impl Component {
     }
 }
 
-fn name(out: &mut Vec<u8>, s: &str) {
+pub fn name(out: &mut Vec<u8>, s: &str) {
     uleb(out, s.len() as u64);
     out.extend_from_slice(s.as_bytes());
-}
-
-fn instance_type(out: &mut Vec<u8>, decls: u32) {
-    out.push(0x42);
-    uleb(out, decls as u64);
-}
-
-fn export_decl(out: &mut Vec<u8>, n: &str, desc: &[u8]) {
-    out.extend([0x04, 0x00]);
-    name(out, n);
-    out.extend_from_slice(desc);
 }
 
 /// A core instance that instantiates `module` with instance arguments.
@@ -523,8 +514,24 @@ fn instantiate(out: &mut Vec<u8>, module: u32, args: &[(&str, u32)]) {
     }
 }
 
+/// Puts the program's `cabi_realloc` where `program_realloc` finds it:
+///
+/// ```wat
+/// (module
+///   (import "" "table" (table 1 funcref))
+///   (import "" "realloc" (func (param i32 i32 i32 i32) (result i32)))
+///   (elem (i32.const 0) func 0))
+/// ```
+const FILL_TABLE: [u8; 53] = *b"\0asm\x01\0\0\0\
+    \x01\x09\x01\x60\x04\x7f\x7f\x7f\x7f\x01\x7f\
+    \x02\x17\x02\x00\x05table\x01\x70\x00\x01\x00\x07realloc\x00\x00\
+    \x09\x07\x01\x00\x41\x00\x0b\x01\x00";
+
 /// `(module (memory (export "memory") pages))`, with `realloc` when `io`.
-fn memory_module(pages: u32, io: bool) -> Vec<u8> {
+/// With `program`, also `program_realloc`, for the memory of results the
+/// program gets: it calls the program's `cabi_realloc`, which is only
+/// instantiated later, through a table.
+fn memory_module(pages: u32, io: bool, program: bool) -> Vec<u8> {
     use ValType::*;
     let mut m = encode::Module { pages, ..Default::default() };
     if io {
@@ -540,6 +547,14 @@ fn memory_module(pages: u32, io: bool) -> Vec<u8> {
         c.get(p);
         m.funcs.push(Func { params: vec![I32; 4], results: vec![I32], locals: vec![I32], code: c });
         m.exports.push(("realloc".into(), 0));
+    }
+    if program {
+        let mut c = Code::default();
+        c.get(0).get(1).get(2).get(3).i32(0).call_indirect(0);
+        m.exports.push(("program_realloc".into(), m.funcs.len() as u32));
+        m.funcs.push(Func { params: vec![I32; 4], results: vec![I32], locals: vec![], code: c });
+        m.types.push((vec![I32; 4], vec![I32]));
+        m.export_table = true;
     }
     m.encode()
 }

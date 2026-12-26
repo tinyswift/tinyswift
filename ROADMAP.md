@@ -463,6 +463,11 @@ Status: ✅ done · 🚧 in progress · ⏳ planned
   case's index) or, when cases carry a number or `Bool`, variants
   (`variant reading { celsius(f64), missing }`). Cases with several
   payloads (tuples) and payloads of strings, arrays or structs are next.
+* ✅ Importing host functions: `@_extern(wasm, module:name:)`. In a
+  component they are WASI 0.2 functions: `src/wasm/wasi.wit` holds the
+  interfaces, from which the component's imports (the adapter's too) are
+  generated and the declarations checked. Lists the host returns are
+  allocated with the program's `cabi_realloc`.
 * ✅ Wasm 3.0 tail calls: a call whose results the function returns as
   they are becomes `return_call` (or `return_call_indirect`), reusing the
   frame, so tail recursion runs in constant stack space (3,000,000 calls
@@ -810,6 +815,10 @@ Status: ✅ done · 🚧 in progress · ⏳ planned
     checks; handshakes and I/O wait without blocking other tasks. A
     package manifest's `link = [...]` names the C libraries to link.
     Next: WASI sockets.
+  * ✅ Conditional compilation (`src/conditional.rs`): `#if` with `os()`,
+    `arch()`, `canImport()`, `swift()`/`compiler()` versions and `-D` names,
+    decided before parsing, so libraries can have a version for each
+    platform. `emit-wasm` compiles for `os(WASI)`.
   * ✅ Standard input and arguments: `readLine()`, `CommandLine.arguments`
     on every backend (tinyIR intrinsics `read`, `args.sizes`, `args.get`;
     WASI `fd_read`/`args_get`, adapted to `wasi:cli/stdin` and

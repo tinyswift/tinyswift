@@ -927,7 +927,7 @@ pub struct FuncDecl {
     pub consuming: bool,
     /// `throws` (`Some(None)`) or `throws(E)` (`Some(Some(E))`).
     /// `@_extern(c, "name")`: a C function, declared without a body;
-    /// the C symbol name.
+    /// the C symbol name. For `@_extern(wasm, ...)`, see `wasm_import`.
     pub extern_c: Option<String>,
     /// `async`: callers must `await` it.
     pub is_async: bool,
@@ -1152,4 +1152,15 @@ pub struct TestDecl {
     pub display: Option<String>,
     pub throws: bool,
     pub span: Span,
+}
+
+/// What a WebAssembly import's `extern_c` starts with.
+pub const WASM_IMPORT: &str = "wasm:";
+
+/// The module and name of the WebAssembly import that `symbol`, an
+/// `extern_c` name, stands for: `wasm:module#name` (which no C symbol
+/// looks like), perhaps followed by a `#mask` of its pointers.
+pub fn wasm_import(symbol: &str) -> Option<(&str, &str)> {
+    let (module, name) = symbol.strip_prefix(WASM_IMPORT)?.split_once('#')?;
+    Some((module, name.split('#').next().unwrap_or(name)))
 }

@@ -1,0 +1,100 @@
+// The WASI 0.2 interfaces components can import, in WIT, trimmed to what
+// tinyswift programs can call. An interface comes after those it uses.
+// From https://github.com/WebAssembly/WASI (Apache 2.0 with LLVM exception).
+
+package wasi:io@0.2.0 {
+  interface error {
+    resource error;
+  }
+
+  interface poll {
+    resource pollable {
+      ready: func() -> bool;
+      block: func();
+    }
+    poll: func(in: list<borrow<pollable>>) -> list<u32>;
+  }
+
+  interface streams {
+    use error.{error};
+    use poll.{pollable};
+
+    variant stream-error {
+      last-operation-failed(error),
+      closed,
+    }
+
+    resource input-stream {
+      read: func(len: u64) -> result<list<u8>, stream-error>;
+      blocking-read: func(len: u64) -> result<list<u8>, stream-error>;
+      subscribe: func() -> pollable;
+    }
+
+    resource output-stream {
+      check-write: func() -> result<u64, stream-error>;
+      write: func(contents: list<u8>) -> result<_, stream-error>;
+      blocking-write-and-flush: func(contents: list<u8>) -> result<_, stream-error>;
+      flush: func() -> result<_, stream-error>;
+      blocking-flush: func() -> result<_, stream-error>;
+      subscribe: func() -> pollable;
+    }
+  }
+}
+
+package wasi:clocks@0.2.0 {
+  interface monotonic-clock {
+    use wasi:io/poll@0.2.0.{pollable};
+
+    type instant = u64;
+    type duration = u64;
+
+    now: func() -> instant;
+    resolution: func() -> duration;
+    subscribe-instant: func(when: instant) -> pollable;
+    subscribe-duration: func(when: duration) -> pollable;
+  }
+
+  interface wall-clock {
+    record datetime {
+      seconds: u64,
+      nanoseconds: u32,
+    }
+
+    now: func() -> datetime;
+    resolution: func() -> datetime;
+  }
+}
+
+package wasi:random@0.2.0 {
+  interface random {
+    get-random-bytes: func(len: u64) -> list<u8>;
+    get-random-u64: func() -> u64;
+  }
+}
+
+package wasi:cli@0.2.0 {
+  interface environment {
+    get-environment: func() -> list<tuple<string, string>>;
+    get-arguments: func() -> list<string>;
+    initial-cwd: func() -> option<string>;
+  }
+
+  interface exit {
+    exit: func(status: result);
+  }
+
+  interface stdin {
+    use wasi:io/streams@0.2.0.{input-stream};
+    get-stdin: func() -> input-stream;
+  }
+
+  interface stdout {
+    use wasi:io/streams@0.2.0.{output-stream};
+    get-stdout: func() -> output-stream;
+  }
+
+  interface stderr {
+    use wasi:io/streams@0.2.0.{output-stream};
+    get-stderr: func() -> output-stream;
+  }
+}

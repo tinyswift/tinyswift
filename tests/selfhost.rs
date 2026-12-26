@@ -85,6 +85,11 @@ fn corpus() -> Vec<PathBuf> {
     ] {
         swift_files(&root.join(d), &mut files);
     }
+    // Conditional compilation and Wasm imports are not ported.
+    files.retain(|f| {
+        let src = std::fs::read_to_string(f).unwrap();
+        !src.contains("\n#if ") && !src.contains("@_extern(wasm")
+    });
     files.sort();
     files
 }

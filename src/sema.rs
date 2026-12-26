@@ -2258,7 +2258,31 @@ impl Checker {
         if throws.is_some() && !matches!(f.kind, FuncKind::Normal | FuncKind::Static | FuncKind::Init) {
             return Err(Diagnostic::error(f.name_span, "only functions, methods and initializers can throw yet"));
         }
-        if f.extern_c.is_some() {
+        if f.extern_c.as_deref().and_then(wasm_import).is_some() {
+            if !f.generics.is_empty() || throws.is_some() || f.is_async {
+                return Err(Diagnostic::error(
+                    f.name_span,
+                    "an '@_extern(wasm)' function cannot be generic, throw or be async",
+                ));
+            }
+            let ok = |t: Type| is_c_scalar(t) || t.pointer_info().is_some();
+            for (i, p) in f.params.iter().enumerate() {
+                if inouts[i] || !ok(params[i]) {
+                    return Err(Diagnostic::error(
+                        p.ty.span,
+                        format!("'@_extern(wasm)' function parameter of type '{}' cannot be a Wasm value", params[i]),
+                    )
+                    .with_note("Wasm functions take integers, floating-point numbers, Bool and pointers"));
+                }
+            }
+            if !ok(ret) && ret != Type::Void {
+                let span = f.ret.as_ref().map_or(f.name_span, |r| r.span);
+                return Err(Diagnostic::error(
+                    span,
+                    format!("'@_extern(wasm)' function result of type '{ret}' cannot be a Wasm value"),
+                ));
+            }
+        } else if f.extern_c.is_some() {
             if !f.generics.is_empty() || throws.is_some() {
                 return Err(Diagnostic::error(f.name_span, "an '@_extern(c)' function cannot be generic or throw"));
             }

@@ -70,7 +70,12 @@ pub fn remove_unused_functions(m: &mut Module) {
         let tys = types(f);
         for inst in f.blocks.iter().flat_map(|b| &b.insts) {
             match &inst.op {
-                Op::Call(c, _) | Op::FuncAddr(c) => work.push(c.clone()),
+                Op::Call(c, _) | Op::FuncAddr(c) => {
+                    work.push(c.clone());
+                    if crate::wasm::import_allocates(c) {
+                        work.push("$cabi_realloc".into());
+                    }
+                }
                 // The Wasm backend prints floating-point values with these.
                 Op::Print(v) if tys[v.0 as usize] == Type::Double => work.push("rt:_tsPrintDouble".into()),
                 Op::Print(v) if tys[v.0 as usize] == Type::Float => work.push("rt:_tsPrintFloat".into()),

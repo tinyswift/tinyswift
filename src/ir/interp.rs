@@ -395,6 +395,11 @@ impl Interp<'_> {
 
     fn call(&mut self, name: &str, args: Vec<Val>) -> Result<Vec<Val>, Trap> {
         if let Some(c) = name.strip_prefix("c:") {
+            if let Some((module, f)) = crate::ast::wasm_import(c) {
+                return Err(Trap(format!(
+                    "Fatal error: the tinyIR interpreter cannot call '{f}' of Wasm module '{module}'"
+                )));
+            }
             let c = c.split('#').next().unwrap_or(c);
             // No coroutines here: a task runs to completion when it starts.
             if let ("ts_co_spawn", [Val::Int(f), co, _]) = (c, args.as_slice()) {

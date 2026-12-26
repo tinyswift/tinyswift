@@ -10,6 +10,10 @@ pub fn parse(tokens: Vec<Token>) -> Result<Program> {
 
 /// Parses with the source at hand, which `#expect` quotes in its messages.
 pub fn parse_source(tokens: Vec<Token>, source: Option<std::rc::Rc<crate::diag::SourceFile>>) -> Result<Program> {
+    let tokens = match &source {
+        Some(f) => crate::conditional::resolve(tokens, &f.conditions, &f.modules)?,
+        None => crate::conditional::resolve(tokens, &Default::default(), &[])?,
+    };
     let main_actor = tokens.iter().any(|t| matches!(&t.tok, Tok::Ident(a) if a == "@MainActor"));
     let tokens = drop_access_modifiers(tokens);
     let (tokens, unsafe_decls) = take_safety_attributes(tokens);
@@ -166,6 +170,10 @@ fn drop_access_modifiers(tokens: Vec<Token>) -> Vec<Token> {
     out
 }
 
+/// The parts of Foundation tinyswift provides, and Swift's memory-mapped
+/// registers (see sema/stdlib.rs).
+pub const LIBRARY_MODULES: [&str; 2] = ["Foundation", "_Volatile"];
+
 /// Attributes the parser drops.
 const NO_OP_ATTRIBUTES: [&str; 8] = [
     "@MainActor",
@@ -182,7 +190,7 @@ const NO_OP_ATTRIBUTES: [&str; 8] = [
 pub const DISCARDED: &str = "$discarded";
 
 struct Parser {
-    /// Set by `@_extern(c)` for the `func` that follows.
+    /// Set to its convention by `@_extern` for the `func` that follows.
     pending_extern: Option<String>,
     source: Option<std::rc::Rc<crate::diag::SourceFile>>,
     toks: Vec<Token>,
@@ -385,15 +393,19 @@ impl Parser {
             if matches!(self.peek(), Tok::Ident(n) if n == "@_extern") {
                 let start = self.bump().span;
                 self.expect(&Tok::LParen, "after '@_extern'")?;
-                let (conv, cspan) = self.ident("'c'")?;
-                if conv != "c" {
+                let (conv, cspan) = self.ident("'c' or 'wasm'")?;
+                if conv != "c" && conv != "wasm" {
                     return Err(Diagnostic::error(
                         cspan,
-                        format!("unsupported '@_extern' convention '{conv}' (expected 'c')"),
+                        format!("unsupported '@_extern' convention '{conv}' (expected 'c' or 'wasm')"),
                     ));
                 }
                 let mut cname = None;
-                if self.eat(&Tok::Comma) {
+                if conv == "wasm" {
+                    let module = self.extern_argument("module")?;
+                    let name = self.extern_argument("name")?;
+                    cname = Some(format!("{WASM_IMPORT}{module}#{name}"));
+                } else if self.eat(&Tok::Comma) {
                     match self.peek().clone() {
                         Tok::Str(parts)
                             if parts.len() == 1 && matches!(&parts[0], StrPart::Lit(n) if !n.is_empty()) =>
@@ -412,9 +424,12 @@ impl Parser {
                 }
                 self.expect(&Tok::RParen, "to end '@_extern'")?;
                 if *self.peek() != Tok::Func {
-                    return Err(Diagnostic::error(start, "'@_extern(c)' must be followed by a top-level 'func'"));
+                    return Err(Diagnostic::error(
+                        start,
+                        format!("'@_extern({conv})' must be followed by a top-level 'func'"),
+                    ));
                 }
-                self.pending_extern = Some(String::new());
+                self.pending_extern = Some(conv);
                 let mut f = self.func(false)?;
                 f.extern_c = Some(cname.unwrap_or_else(|| f.name.clone()));
                 items.push(Item::Func(f));
@@ -585,15 +600,35 @@ impl Parser {
         self.bump();
         let (name, span) = self.ident("module name")?;
         let dependency = self.source.as_ref().is_some_and(|f| f.modules.contains(&name));
-        if name == "Foundation" || name == "_Volatile" {
-            // The part of Foundation tinyswift provides, and Swift's
-            // memory-mapped registers (see sema/stdlib.rs).
+        if LIBRARY_MODULES.contains(&name.as_str()) {
             self.imports.push(name.clone());
         } else if !testable && name != "Testing" && !dependency {
             return Err(Diagnostic::error(span, format!("no such module '{name}'")));
         }
         self.end_of_stmt()?;
         Ok(true)
+    }
+
+    /// `, label: "text"` in `@_extern(wasm, module: "...", name: "...")`.
+    fn extern_argument(&mut self, label: &str) -> Result<String> {
+        self.expect(&Tok::Comma, &format!("before '{label}:' in '@_extern(wasm)'"))?;
+        let (l, span) = self.ident(&format!("'{label}:'"))?;
+        if l != label {
+            return Err(Diagnostic::error(span, format!("expected '{label}:' in '@_extern(wasm)'")));
+        }
+        self.expect(&Tok::Colon, &format!("after '{label}'"))?;
+        let text = match self.peek() {
+            Tok::Str(parts) => match parts.as_slice() {
+                [StrPart::Lit(n)] if !n.is_empty() => Some(n.clone()),
+                _ => None,
+            },
+            _ => None,
+        };
+        let Some(text) = text else {
+            return Err(Diagnostic::error(self.span(), format!("expected a string literal for '{label}'")));
+        };
+        self.bump();
+        Ok(text)
     }
 
     /// `nonisolated` or `nonisolated(unsafe)` before a declaration;
@@ -2228,9 +2263,12 @@ impl Parser {
         let ret = if self.eat(&Tok::Arrow) { Some(self.type_ref()?) } else { None };
         self.where_clause(&mut generics)?;
         let extern_c = self.pending_extern.take();
-        let body = if extern_c.is_some() {
+        let body = if let Some(conv) = &extern_c {
             if *self.peek() == Tok::LBrace {
-                return Err(Diagnostic::error(self.span(), "an '@_extern(c)' function cannot have a body"));
+                return Err(Diagnostic::error(
+                    self.span(),
+                    format!("an '@_extern({conv})' function cannot have a body"),
+                ));
             }
             Block { stmts: Vec::new() }
         } else {

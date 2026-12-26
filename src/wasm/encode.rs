@@ -10,6 +10,16 @@ pub enum ValType {
 }
 
 impl ValType {
+    /// The name in Wasm's text format.
+    pub fn name(self) -> &'static str {
+        match self {
+            ValType::I32 => "i32",
+            ValType::I64 => "i64",
+            ValType::F32 => "f32",
+            ValType::F64 => "f64",
+        }
+    }
+
     fn byte(self) -> u8 {
         match self {
             ValType::I32 => 0x7f,
@@ -346,7 +356,11 @@ pub struct Func {
     pub code: Code,
 }
 
+/// Call sites refer to the module's `more_imports` by position from here.
+pub const MORE_IMPORTS: u32 = 1 << 31;
+
 /// An import; one that no code calls is left out of the module.
+#[derive(Clone, PartialEq, Eq)]
 pub struct Import {
     pub module: String,
     pub name: String,
@@ -357,6 +371,8 @@ pub struct Import {
 #[derive(Default)]
 pub struct Module {
     pub imports: Vec<Import>,
+    /// Imports found while generating code, called as `MORE_IMPORTS + i`.
+    pub more_imports: Vec<Import>,
     pub funcs: Vec<Func>,
     /// Mutable globals, zero-initialized.
     pub globals: Vec<ValType>,
@@ -374,6 +390,8 @@ pub struct Module {
     /// The function table's entries (function indices); no table when
     /// empty.
     pub table: Vec<u32>,
+    /// Define a table with one empty entry and export it as `table`.
+    pub export_table: bool,
 }
 
 impl Module {
@@ -394,8 +412,14 @@ impl Module {
             new_index.push(kept);
             kept += *c as u32;
         }
-        let remap = |f: u32| if f < n { new_index[f as usize] } else { f - (n - kept) };
-        let imports: Vec<&Import> = self.imports.iter().zip(&called).filter(|(_, c)| **c).map(|(i, _)| i).collect();
+        let more = self.more_imports.len() as u32;
+        let remap = |f: u32| match f {
+            _ if f >= MORE_IMPORTS => kept + (f - MORE_IMPORTS),
+            _ if f < n => new_index[f as usize],
+            _ => f - (n - kept) + more,
+        };
+        let imports: Vec<&Import> =
+            self.imports.iter().zip(&called).filter(|(_, c)| **c).map(|(i, _)| i).chain(&self.more_imports).collect();
         let mut out = b"\0asm\x01\0\0\0".to_vec();
         let mut types = self.types.clone();
         let mut type_of = |p: &[ValType], r: &[ValType]| -> u32 {
@@ -453,12 +477,12 @@ impl Module {
         }
         section(&mut out, 3, s);
 
-        if !self.table.is_empty() {
+        if !self.table.is_empty() || self.export_table {
             let mut s = Vec::new();
             vec_of(1, &mut s);
             s.push(0x70); // funcref
             s.push(0x00);
-            uleb(&mut s, self.table.len() as u64);
+            uleb(&mut s, self.table.len().max(1) as u64);
             section(&mut out, 4, s);
         }
 
@@ -488,10 +512,15 @@ impl Module {
         section(&mut out, 6, s);
 
         let mut s = Vec::new();
-        vec_of(self.exports.len() + 1, &mut s);
+        vec_of(self.exports.len() + 1 + self.export_table as usize, &mut s);
         name(&mut s, "memory");
         s.push(0x02);
         uleb(&mut s, 0);
+        if self.export_table {
+            name(&mut s, "table");
+            s.push(0x01);
+            uleb(&mut s, 0);
+        }
         for (n, f) in &self.exports {
             name(&mut s, n);
             s.push(0x00);

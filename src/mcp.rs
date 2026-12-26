@@ -241,7 +241,8 @@ fn load(source: Option<&str>, path: &Path, test: bool) -> Result<(SourceFile, St
         files.push((p.display().to_string(), text));
     }
     let modules: Vec<String> = deps.iter().map(|d| d.module()).collect();
-    let mut file = if test { crate::test_module(files, &modules)?.0 } else { SourceFile::concat(files) };
+    let mut file =
+        if test { crate::test_module(files, &modules, &Default::default())?.0 } else { SourceFile::concat(files) };
     file.modules = modules;
     Ok((file, pkg.module()))
 }
