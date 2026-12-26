@@ -354,6 +354,47 @@ fn wasm_limits() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A program with more constant text than fits below the heap (32 KB)
+/// keeps it, the character property table and its heap apart.
+#[test]
+fn large_constant_data() {
+    let dir = temp_dir("large-constants");
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut src = String::from("var all: [String] = []\n");
+    let mut letters = 0;
+    for i in 0..400 {
+        let text = format!("{i} {}", "abcdefghij ".repeat(i % 30));
+        letters += text.chars().filter(|c| c.is_alphabetic()).count();
+        src += &format!("all.append(\"{text}\")\n");
+    }
+    src += "var letters = 0\nfor s in all {\n    for c in s where c.isLetter {\n        letters += 1\n    }\n}\n";
+    src += "print(letters, all[399].count, all[0] + all[1] + \"end\")\n";
+    let expected = format!("{letters} {} 0 1 abcdefghij end\n", 4 + 11 * 9);
+    let file = dir.join("large.swift");
+    std::fs::write(&file, src).unwrap();
+    let check = |what: &str, cmd: &mut Command| {
+        let out = cmd.output().unwrap();
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(String::from_utf8_lossy(&out.stdout), expected, "{what}: {err}");
+    };
+    check("C", Command::new(bin()).arg("run").arg(&file));
+    check("interpreter", Command::new(bin()).arg("run-ir").arg(&file));
+    if cfg!(feature = "cranelift") {
+        check("Cranelift", Command::new(bin()).args(["run", "--backend=cranelift"]).arg(&file));
+    }
+    if Command::new("clang").arg("--version").output().is_ok() {
+        check("LLVM", Command::new(bin()).args(["run", "--backend=llvm"]).arg(&file));
+    }
+    if node_available() {
+        let wasm = dir.join("large.wasm");
+        let out = Command::new(bin()).arg("emit-wasm").arg(&file).arg("-o").arg(&wasm).output().unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        let runner = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/support/wasi_run.mjs");
+        check("WebAssembly", Command::new("node").arg("--no-warnings").arg(runner).arg(&wasm));
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// Whether wasmtime is installed; in CI it has to be.
 fn wasmtime_available() -> bool {
     let ok = Command::new("wasmtime").arg("--version").output().is_ok_and(|o| o.status.success());

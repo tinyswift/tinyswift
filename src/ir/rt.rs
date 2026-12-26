@@ -111,18 +111,14 @@ pub fn props_table() -> Vec<u8> {
     range_table(crate::unicode_tables::CHAR_PROPS)
 }
 
-/// The data that `m` needs besides its string literals: (address, bytes)
-/// pairs for the Unicode tables it reads and the initial heap top.
-pub fn tables(m: &Module) -> Vec<(u32, Vec<u8>)> {
+/// The Unicode tables that `m` reads: (address, bytes) pairs.
+fn tables(m: &Module) -> Vec<(u32, Vec<u8>)> {
     let mut out = Vec::new();
     if uses(m, &["rt:_tsGraphemeEnd", "rt:_tsCharCount", "rt:_tsLastGrapheme", "rt:_tsNextPiece"]) {
         out.push((GRAPHEME_TABLE, grapheme_table()));
     }
     if uses(m, &["rt:_tsCharProps"]) {
-        let t = props_table();
-        let top = (PROPS_TABLE as u64 + t.len() as u64).next_multiple_of(16);
-        out.push((PROPS_TABLE, t));
-        out.push((HEAP_TOP, top.to_le_bytes().to_vec()));
+        out.push((PROPS_TABLE, props_table()));
     }
     out
 }
@@ -134,31 +130,72 @@ fn uses(m: &Module, names: &[&str]) -> bool {
     })
 }
 
-/// Lays out an object for every string literal in `m` from `STATIC_BASE`:
-/// the bytes, and each literal's address.
-pub fn string_objects(m: &Module) -> (Vec<u8>, std::collections::HashMap<String, u32>) {
-    let mut bytes = Vec::new();
-    let mut at = std::collections::HashMap::new();
-    for f in &m.funcs {
-        for b in &f.blocks {
-            for i in &b.insts {
-                if let Op::StrConst(s) = &i.op
-                    && !at.contains_key(s)
-                {
-                    at.insert(s.clone(), STATIC_BASE + bytes.len() as u32);
-                    let n = s.len() as u64;
-                    for word in [1u64 << 40, STRING_KIND as u64, n, n] {
-                        bytes.extend_from_slice(&word.to_le_bytes());
-                    }
-                    bytes.extend_from_slice(s.as_bytes());
-                    while bytes.len() % 8 != 0 {
-                        bytes.push(0);
-                    }
+/// The constant data of a program: the Unicode tables it reads and its
+/// strings. Strings go between `STATIC_BASE` and the heap; those that don't
+/// fit there go after the tables, and the heap starts after them.
+pub struct StaticData {
+    tables: Vec<(u32, Vec<u8>)>,
+    low: Vec<u8>,
+    high: Vec<u8>,
+    /// Where `high` goes: after the character property table, if any.
+    high_base: u32,
+}
+
+impl StaticData {
+    /// The data of `m`, with an object for every string literal: a
+    /// reference count that never reaches zero, the kind, the byte count
+    /// and capacity, then the bytes. Also the objects' addresses.
+    pub fn new(m: &Module) -> (StaticData, std::collections::HashMap<String, u32>) {
+        let tables = tables(m);
+        let end = tables.iter().map(|(at, bytes)| at + bytes.len() as u32).max().unwrap_or(0);
+        let high_base = end.max(HEAP_START).next_multiple_of(16);
+        let mut data = StaticData { tables, low: Vec::new(), high: Vec::new(), high_base };
+        let mut at = std::collections::HashMap::new();
+        for i in m.funcs.iter().flat_map(|f| &f.blocks).flat_map(|b| &b.insts) {
+            if let Op::StrConst(s) = &i.op
+                && !at.contains_key(s)
+            {
+                let n = s.len() as u64;
+                let mut object = Vec::with_capacity(s.len() + 40);
+                for word in [1u64 << 40, STRING_KIND as u64, n, n] {
+                    object.extend_from_slice(&word.to_le_bytes());
                 }
+                object.extend_from_slice(s.as_bytes());
+                object.resize(object.len().next_multiple_of(8), 0);
+                at.insert(s.clone(), data.add(&object));
             }
         }
+        (data, at)
     }
-    (bytes, at)
+
+    /// Adds `bytes` and returns their address, a multiple of 8 as long as
+    /// the length of everything added before is one.
+    pub fn add(&mut self, bytes: &[u8]) -> u32 {
+        let (part, base) = if STATIC_BASE as usize + self.low.len() + bytes.len() <= HEAP_START as usize {
+            (&mut self.low, STATIC_BASE)
+        } else {
+            (&mut self.high, self.high_base)
+        };
+        let at = base + part.len() as u32;
+        part.extend_from_slice(bytes);
+        at
+    }
+
+    /// The (address, bytes) pairs that memory starts with, and its initial
+    /// size in pages. They include the heap's first address when that isn't
+    /// `HEAP_START`.
+    pub fn segments(self) -> (Vec<(u32, Vec<u8>)>, usize) {
+        let top = (self.high_base as usize + self.high.len()).next_multiple_of(16);
+        let mut out = vec![(STATIC_BASE, self.low)];
+        out.extend(self.tables);
+        if !self.high.is_empty() {
+            out.push((self.high_base, self.high));
+        }
+        if top > HEAP_START as usize {
+            out.push((HEAP_TOP, (top as u64).to_le_bytes().to_vec()));
+        }
+        (out, top.div_ceil(interp::PAGE).max(interp::INITIAL_PAGES))
+    }
 }
 
 /// Adds the runtime library's functions to `m`.
