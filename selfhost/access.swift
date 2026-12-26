@@ -109,7 +109,7 @@ extension Lower {
         if name.hasPrefix(globalsEnum + ".") {
             shown = String(name.dropFirst(globalsEnum.count + 1))
         }
-        return Storage(key: name, name: shown, object: -1, offset: -1 - k)
+        return Storage(key: name, name: plain(shown), object: -1, offset: -1 - k)
     }
 
     // The variable, if closures share it.

@@ -182,7 +182,7 @@ func irName(_ n: String) -> String {
     for ch in n where ch == " " || ch == "(" || ch == ")" || ch == "," {
         return "@\"\(n)\""
     }
-    return "@" + n
+    return isMarked(n) ? "@\"\(n)\"" : "@" + n
 }
 
 // A string literal in tinyIR text.
@@ -282,6 +282,8 @@ final class Lower {
     init(_ checker: Checker, _ module: String) {
         c = checker
         self.module = module
+        // The checker has seen to who uses what.
+        c.access.recording = false
     }
 
     // ---- types -----------------------------------------------------------

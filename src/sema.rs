@@ -1130,7 +1130,8 @@ fn check_program(mut program: Program, intrinsics: bool) -> Result<Checked> {
         let inherited = cx.struct_info(pid).fields.clone();
         let Item::Struct(s) = &program.items[item_of[&id]] else { unreachable!() };
         for f in &s.fields {
-            if inherited.iter().any(|p| p.name == f.name) {
+            let getter = (pid, member_key(FuncKind::Getter, &f.name), Vec::new());
+            if inherited.iter().any(|p| p.name == f.name) || cx.methods.contains_key(&getter) {
                 return Err(Diagnostic::error(f.span, format!("cannot override with a stored property '{}'", f.name)));
             }
         }
@@ -3385,6 +3386,13 @@ impl Checker {
         })
     }
 
+    /// How far from the use of `name` the function `s`, which it may stand
+    /// for, is declared.
+    fn distance(&self, name: &str, s: &FuncSig) -> u8 {
+        let set = self.module_overloads.get(name).into_iter().flatten();
+        set.filter(|(n, _)| *n == s.name).map(|(_, d)| *d).next().unwrap_or(0)
+    }
+
     /// The generic functions that `name` stands for.
     fn generics_named<'a>(&'a self, name: &'a str) -> impl Iterator<Item = &'a FuncDecl> {
         let set = self.module_overloads.get(name);
@@ -5009,7 +5017,11 @@ impl Checker {
                     let cands: Vec<&FuncSig> = self.funcs_named(n).collect();
                     let pick = match (cands.as_slice(), want) {
                         ([one], _) => Some(*one),
-                        (_, Some((ps, r))) => cands.iter().copied().find(|s| s.params == ps && s.ret == r),
+                        // A module's own functions hide others.
+                        (_, Some((ps, r))) => {
+                            let same = cands.iter().copied().filter(|s| s.params == ps && s.ret == r);
+                            same.min_by_key(|s| self.distance(n, s))
+                        }
                         _ => None,
                     };
                     if let Some(sig) = pick {
@@ -7461,12 +7473,9 @@ impl Checker {
             }
         }
         // A module's own functions hide others with the same types.
-        if best.len() > 1
-            && let Some(names) = self.module_overloads.get(name)
-        {
-            let distance = |s: &FuncSig| names.iter().find(|(n, _)| *n == s.name).map(|(_, d)| *d);
-            let nearest = best.iter().map(|(_, s)| distance(s)).min().unwrap();
-            best.retain(|(_, s)| distance(s) == nearest);
+        if best.len() > 1 && self.module_overloads.contains_key(name) {
+            let nearest = best.iter().map(|(_, s)| self.distance(name, s)).min().unwrap();
+            best.retain(|(_, s)| self.distance(name, s) == nearest);
         }
         match best.len() {
             1 => Ok(best.pop().unwrap().1),
