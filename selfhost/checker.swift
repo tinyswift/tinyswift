@@ -11897,9 +11897,6 @@ func checkModule(_ names: [String], _ files: [File], _ library: Library) -> Stri
                 items.append(item)
                 continue
             }
-            if main < 0 {
-                return "error: top-level code in a module of several files must be in 'main.swift'"
-            }
             switch st {
             case .varDecl(let mutable, let n, let ty, let value):
                 guard let v = value else {
@@ -11916,6 +11913,9 @@ func checkModule(_ names: [String], _ files: [File], _ library: Library) -> Stri
             case .tupleDecl:
                 return "error: tuple destructuring of global variables outside 'main.swift' is not supported yet"
             default:
+                if main < 0 {
+                    return "error: top-level code in a module of several files must be in 'main.swift'"
+                }
                 return "error: expressions are not allowed at the top level"
             }
         }

@@ -1,10 +1,14 @@
 //! Packages: a directory with a `tinyswift.toml` manifest and its sources
 //! under `Sources/`, built as one module, and its dependencies: library
-//! packages (no `main.swift`) from a path or a git repository, pinned in
-//! `tinyswift.lock`. A dependency's sources are compiled together with the
+//! packages (no `main.swift`) from a path, a git repository or a registry
+//! (see `registry`), pinned in `tinyswift.lock`. A dependency's sources are compiled together with the
 //! package that uses it, and `import Name` names it.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+
+use crate::registry::{self, Entry, Registry, Solver, Want};
+use crate::semver::{Version, VersionReq};
 
 pub const MANIFEST: &str = "tinyswift.toml";
 pub const LOCKFILE: &str = "tinyswift.lock";
@@ -17,6 +21,9 @@ pub struct Manifest {
     pub dependencies: Vec<Dependency>,
     /// `link = ["ssl", "crypto"]`: C libraries to link with (`-l`).
     pub link: Vec<String>,
+    /// `[registries]`: names and locations. `default` is for dependencies
+    /// that name none.
+    pub registries: Vec<(String, String)>,
 }
 
 /// An entry of `[dependencies]`.
@@ -24,6 +31,9 @@ pub struct Manifest {
 pub struct Dependency {
     pub name: String,
     pub source: Source,
+    /// The versions it may have: always there for a registry, and for a
+    /// path what `publish` records (and the package there must meet).
+    pub version: Option<VersionReq>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -32,6 +42,9 @@ pub enum Source {
     Path(String),
     /// `{ git = "url" }` with an optional `rev`, `tag` or `branch`.
     Git { url: String, rev: GitRev },
+    /// `"1.2"`, or `{ version = "1.2", registry = "name" }` with one of
+    /// `[registries]`.
+    Registry(Option<String>),
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -83,13 +96,14 @@ fn valid_name(name: &str) -> bool {
 impl Manifest {
     /// Parses the manifest. It is a small subset of TOML: `[package]` with
     /// string values `name` (required) and `version` and an array of
-    /// strings `link` (C libraries), and
-    /// `[dependencies]` with an inline table per dependency.
+    /// strings `link` (C libraries), `[dependencies]` with a version or an
+    /// inline table per dependency, and `[registries]`.
     pub fn parse(text: &str) -> Result<Manifest, String> {
         let mut section = String::new();
         let (mut name, mut version) = (None, None);
         let mut dependencies: Vec<Dependency> = Vec::new();
         let mut link = Vec::new();
+        let mut registries: Vec<(String, String)> = Vec::new();
         for (i, raw) in text.lines().enumerate() {
             let line = strip_comment(raw).trim();
             let at = |msg: &str| format!("{MANIFEST}:{}: {msg}", i + 1);
@@ -98,7 +112,7 @@ impl Manifest {
             }
             if let Some(s) = line.strip_prefix('[') {
                 section = s.strip_suffix(']').ok_or_else(|| at("expected ']'"))?.trim().to_string();
-                if section != "package" && section != "dependencies" {
+                if !matches!(section.as_str(), "package" | "dependencies" | "registries") {
                     return Err(at(&format!("unknown section '[{section}]'")));
                 }
                 continue;
@@ -134,37 +148,16 @@ impl Manifest {
                     if dependencies.iter().any(|d| d.name == key) {
                         return Err(at(&format!("duplicate dependency '{key}'")));
                     }
-                    let needs = || {
-                        at(&format!("dependency '{key}' needs a source: {{ path = \"...\" }} or {{ git = \"...\" }}"))
-                    };
-                    let table = inline_table(value).ok_or_else(needs)?;
-                    let get = |k: &str| table.iter().find(|(n, _)| n == k).map(|(_, v)| v.clone());
-                    if let Some((k, _)) =
-                        table.iter().find(|(k, _)| !matches!(k.as_str(), "path" | "git" | "rev" | "tag" | "branch"))
-                    {
-                        return Err(at(&format!("unknown key '{k}' in dependency '{key}'")));
+                    dependencies.push(dependency(key, value).map_err(|e| at(&e))?);
+                }
+                "registries" => {
+                    let location = string_value(value)
+                        .filter(|v| !v.is_empty())
+                        .ok_or_else(|| at(&format!("the registry '{key}' must be a string: a URL or a directory")))?;
+                    if !valid_name(key) || registries.iter().any(|(n, _)| n == key) {
+                        return Err(at(&format!("invalid or duplicate registry name '{key}'")));
                     }
-                    let revs = ["rev", "tag", "branch"].iter().filter(|k| get(k).is_some()).count();
-                    let source = match (get("path"), get("git")) {
-                        (Some(p), None) if revs == 0 => Source::Path(p),
-                        (None, Some(url)) if revs <= 1 => {
-                            let rev = if let Some(r) = get("rev") {
-                                GitRev::Rev(r)
-                            } else if let Some(t) = get("tag") {
-                                GitRev::Tag(t)
-                            } else if let Some(b) = get("branch") {
-                                GitRev::Branch(b)
-                            } else {
-                                GitRev::Default
-                            };
-                            Source::Git { url, rev }
-                        }
-                        (None, Some(_)) => {
-                            return Err(at(&format!("dependency '{key}' may have only one of rev, tag and branch")));
-                        }
-                        _ => return Err(needs()),
-                    };
-                    dependencies.push(Dependency { name: key.to_string(), source });
+                    registries.push((key.to_string(), location));
                 }
                 _ => return Err(at(&format!("'{key}' must be in the [package] section"))),
             }
@@ -173,8 +166,62 @@ impl Manifest {
         if !valid_name(&name) {
             return Err(format!("{MANIFEST}: invalid package name '{name}' (use letters, digits, '_' and '-')"));
         }
-        Ok(Manifest { name, version: version.unwrap_or_else(|| "0.1.0".into()), dependencies, link })
+        Ok(Manifest { name, version: version.unwrap_or_else(|| "0.1.0".into()), dependencies, link, registries })
     }
+}
+
+/// An entry of `[dependencies]`: a version, or a table that says where the
+/// package comes from.
+fn dependency(key: &str, value: &str) -> Result<Dependency, String> {
+    let needs = || format!("dependency '{key}' needs a source: a version, {{ path = \"...\" }} or {{ git = \"...\" }}");
+    let table = match string_value(value) {
+        Some(version) => vec![("version".to_string(), version)],
+        None => inline_table(value).ok_or_else(needs)?,
+    };
+    let get = |k: &str| table.iter().find(|(n, _)| n == k).map(|(_, v)| v.clone());
+    if let Some((k, _)) = table
+        .iter()
+        .find(|(k, _)| !matches!(k.as_str(), "path" | "git" | "rev" | "tag" | "branch" | "version" | "registry"))
+    {
+        return Err(format!("unknown key '{k}' in dependency '{key}'"));
+    }
+    let version =
+        match get("version") {
+            Some(v) => Some(VersionReq::parse(&v).ok_or_else(|| {
+                format!("invalid version '{v}' in dependency '{key}' (use \"1.2\" or \">=1.2, <1.5\")")
+            })?),
+            None => None,
+        };
+    let revs = ["rev", "tag", "branch"].iter().filter(|k| get(k).is_some()).count();
+    let source = match (get("path"), get("git"), get("registry")) {
+        (Some(p), None, None) if revs == 0 => Source::Path(p),
+        (None, Some(_), None) if version.is_some() => {
+            return Err(format!("dependency '{key}' is from git: use rev, tag or branch, not version"));
+        }
+        (None, Some(url), None) if revs <= 1 => {
+            let rev = if let Some(r) = get("rev") {
+                GitRev::Rev(r)
+            } else if let Some(t) = get("tag") {
+                GitRev::Tag(t)
+            } else if let Some(b) = get("branch") {
+                GitRev::Branch(b)
+            } else {
+                GitRev::Default
+            };
+            Source::Git { url, rev }
+        }
+        (None, Some(_), None) => {
+            return Err(format!("dependency '{key}' may have only one of rev, tag and branch"));
+        }
+        (None, None, registry) if version.is_some() && revs == 0 => {
+            if !registry::is_package_name(key) {
+                return Err(format!("'{key}' cannot be the name of a package in a registry"));
+            }
+            Source::Registry(registry)
+        }
+        _ => return Err(needs()),
+    };
+    Ok(Dependency { name: key.to_string(), source, version })
 }
 
 /// Drops a `#` comment, unless the `#` is inside a string.
@@ -228,9 +275,37 @@ impl Package {
         self.manifest.name.replace('-', "_")
     }
 
+    /// The registry `name` of the manifest's `[registries]`, or without a
+    /// name the default one: the manifest's, else `root`'s (the package
+    /// being built), else `TINYSWIFT_REGISTRY`.
+    pub fn registry(&self, name: Option<&str>, root: Option<&Package>) -> Result<Registry, String> {
+        let find = |p: &Package, n: &str| {
+            let (_, location) = p.manifest.registries.iter().find(|(r, _)| r == n)?;
+            Some(Registry::parse(location, &p.root))
+        };
+        match name {
+            Some(n) => find(self, n).unwrap_or_else(|| Err(format!("there is no registry '{n}' under [registries]"))),
+            None => {
+                find(self, "default").or_else(|| root.and_then(|r| find(r, "default"))).unwrap_or_else(default_registry)
+            }
+        }
+    }
+
     /// Where build products go.
     pub fn build_dir(&self) -> PathBuf {
         self.root.join(".build")
+    }
+}
+
+/// The registry in `TINYSWIFT_REGISTRY`.
+pub fn default_registry() -> Result<Registry, String> {
+    match std::env::var(registry::REGISTRY_ENV) {
+        Ok(r) if !r.is_empty() => Registry::parse(&r, Path::new(".")),
+        _ => Err(format!(
+            "no package registry is set: add 'default = \"<URL or directory>\"' under [registries] in {MANIFEST}, or \
+             set {}",
+            registry::REGISTRY_ENV
+        )),
     }
 }
 
@@ -238,11 +313,13 @@ impl Package {
 #[derive(Debug)]
 pub struct Resolved {
     pub name: String,
-    /// Where it comes from, as recorded in the lock file: `path+<dir>` or
-    /// `git+<url>`.
+    /// Where it comes from, as recorded in the lock file: `path+<dir>`,
+    /// `git+<url>` or `registry+<URL or dir>`.
     pub source: String,
     /// For a git dependency: the commit.
     pub rev: Option<String>,
+    /// For a dependency from a registry: its version there.
+    pub entry: Option<Entry>,
     pub package: Package,
 }
 
@@ -258,6 +335,22 @@ struct Locked {
     name: String,
     source: String,
     rev: Option<String>,
+    version: Option<Version>,
+    checksum: Option<String>,
+    /// `None` if there is a requirement this compiler cannot read.
+    dependencies: Option<Vec<(String, VersionReq)>>,
+}
+
+impl Locked {
+    /// The version of a registry's package, if the entry is complete.
+    fn entry(&self) -> Option<Entry> {
+        Some(Entry {
+            version: self.version.clone()?,
+            checksum: self.checksum.clone()?,
+            dependencies: self.dependencies.clone()?,
+            yanked: false,
+        })
+    }
 }
 
 fn read_lock(path: &Path) -> Vec<Locked> {
@@ -265,12 +358,34 @@ fn read_lock(path: &Path) -> Vec<Locked> {
     let mut out: Vec<Locked> = Vec::new();
     for line in text.lines().map(|l| strip_comment(l).trim()) {
         if line == "[[package]]" {
-            out.push(Locked { name: String::new(), source: String::new(), rev: None });
+            out.push(Locked {
+                name: String::new(),
+                source: String::new(),
+                rev: None,
+                version: None,
+                checksum: None,
+                dependencies: Some(Vec::new()),
+            });
             continue;
         }
         let (Some(last), Some((k, v))) = (out.last_mut(), line.split_once('=')) else { continue };
+        if k.trim() == "dependencies" {
+            // `["Net >=1.0, <3"]`: a requirement may have commas itself, so
+            // the items are what is between quotes.
+            let items = v.split('"').skip(1).step_by(2);
+            last.dependencies = items
+                .map(|i| {
+                    let (name, req) = i.split_once(' ')?;
+                    registry::is_package_name(name).then_some(())?;
+                    Some((name.to_string(), VersionReq::parse(req)?))
+                })
+                .collect();
+            continue;
+        }
         let Some(v) = string_value(v.trim()) else { continue };
         match k.trim() {
+            "version" => last.version = Version::parse(&v),
+            "checksum" => last.checksum = Some(v).filter(|c| registry::is_checksum(c)),
             "name" => last.name = v,
             "source" => last.source = v,
             "rev" => last.rev = Some(v),
@@ -289,6 +404,13 @@ fn write_lock(path: &Path, deps: &[Resolved]) -> Result<(), String> {
         text.push_str(&format!("\n[[package]]\nname = \"{}\"\nsource = \"{}\"\n", d.name, d.source));
         if let Some(rev) = &d.rev {
             text.push_str(&format!("rev = \"{rev}\"\n"));
+        }
+        if let Some(e) = &d.entry {
+            text.push_str(&format!("version = \"{}\"\nchecksum = \"{}\"\n", e.version, e.checksum));
+            if !e.dependencies.is_empty() {
+                let deps: Vec<String> = e.dependencies.iter().map(|(n, r)| format!("\"{n} {r}\"")).collect();
+                text.push_str(&format!("dependencies = [{}]\n", deps.join(", ")));
+            }
         }
     }
     if std::fs::read_to_string(path).is_ok_and(|old| old == text) {
@@ -351,17 +473,33 @@ struct Resolver<'a> {
     done: Vec<Resolved>,
     /// The chain of dependencies being resolved, for cycles.
     stack: Vec<String>,
+    /// What packages from paths and git require from registries.
+    wants: Vec<Want>,
 }
 
 impl Resolver<'_> {
-    fn deps_of(&mut self, pkg_root: &Path, deps: &[Dependency]) -> Result<(), String> {
-        for dep in deps {
+    /// Finds the dependencies of `pkg` that come from paths and git, and
+    /// theirs, and collects what they want from registries.
+    fn deps_of(&mut self, pkg: &Package) -> Result<(), String> {
+        let pkg_root = &pkg.root;
+        for dep in &pkg.manifest.dependencies {
             if let Some(i) = self.stack.iter().position(|n| *n == dep.name) {
                 let mut cycle = self.stack[i..].to_vec();
                 cycle.push(dep.name.clone());
                 return Err(format!("dependency cycle: {}", cycle.join(" -> ")));
             }
             let (dir, source) = match &dep.source {
+                Source::Registry(name) => {
+                    self.wants.push(Want {
+                        name: dep.name.clone(),
+                        registry: pkg
+                            .registry(name.as_deref(), Some(self.root))
+                            .map_err(|e| format!("dependency '{}': {e}", dep.name))?,
+                        req: dep.version.clone().expect("a registry dependency has a version"),
+                        by: pkg.manifest.name.clone(),
+                    });
+                    continue;
+                }
                 Source::Path(p) => {
                     let dir = pkg_root.join(p);
                     let dir = dir
@@ -382,6 +520,7 @@ impl Resolver<'_> {
                         dep.name, d.source, source
                     ));
                 }
+                check_version(dep, &d.package)?;
                 continue;
             }
             let rev = match &dep.source {
@@ -396,44 +535,208 @@ impl Resolver<'_> {
                             .map_err(|e| format!("dependency '{}': {e}", dep.name))?,
                     )
                 }
-                Source::Path(_) => None,
+                Source::Path(_) | Source::Registry(_) => None,
             };
-            let package = Package::load(&dir).map_err(|e| format!("dependency '{}': {e}", dep.name))?;
-            if package.manifest.name != dep.name {
-                return Err(format!(
-                    "dependency '{}' is the package '{}' (in {})",
-                    dep.name,
-                    package.manifest.name,
-                    dir.display()
-                ));
-            }
-            if let Some(main) = package.sources.iter().find(|p| p.file_name().is_some_and(|n| n == "main.swift")) {
-                return Err(format!("dependency '{}' is not a library: it has {}", dep.name, main.display()));
-            }
+            let package = load_dependency(&dep.name, &dir)?;
+            check_version(dep, &package)?;
             self.stack.push(dep.name.clone());
-            let inner = package.manifest.dependencies.clone();
-            self.deps_of(&dir, &inner)?;
+            self.deps_of(&package)?;
             self.stack.pop();
-            self.done.push(Resolved { name: dep.name.clone(), source, rev, package });
+            self.done.push(Resolved { name: dep.name.clone(), source, rev, entry: None, package });
         }
         Ok(())
     }
 }
 
+/// Loads the package `name` from `dir`, and checks that it is a library
+/// of that name.
+fn load_dependency(name: &str, dir: &Path) -> Result<Package, String> {
+    let package = Package::load(dir).map_err(|e| format!("dependency '{name}': {e}"))?;
+    if package.manifest.name != name {
+        return Err(format!("dependency '{name}' is the package '{}' (in {})", package.manifest.name, dir.display()));
+    }
+    if let Some(main) = package.sources.iter().find(|p| p.file_name().is_some_and(|n| n == "main.swift")) {
+        return Err(format!("dependency '{name}' is not a library: it has {}", main.display()));
+    }
+    Ok(package)
+}
+
+/// Checks the `version` of a path dependency.
+fn check_version(dep: &Dependency, package: &Package) -> Result<(), String> {
+    let actual = &package.manifest.version;
+    match &dep.version {
+        Some(req) if !Version::parse(actual).is_some_and(|v| req.matches(&v)) => Err(format!(
+            "dependency '{}' must have version {req}, but '{}' has {actual}",
+            dep.name,
+            package.root.display()
+        )),
+        _ => Ok(()),
+    }
+}
+
+impl Resolver<'_> {
+    /// Chooses, downloads and loads the packages from registries.
+    fn add_registry_packages(&mut self) -> Result<(), String> {
+        let base = self.root.root.canonicalize().unwrap_or_else(|_| self.root.root.clone());
+        let source = |r: &Registry| match r {
+            Registry::Dir(d) => format!("registry+{}", relative(&base, d)),
+            Registry::Url(u) => format!("registry+{u}"),
+        };
+        let mut local: HashMap<String, Option<Version>> =
+            self.done.iter().map(|d| (d.name.clone(), Version::parse(&d.package.manifest.version))).collect();
+        local.insert(self.root.manifest.name.clone(), Version::parse(&self.root.manifest.version));
+        let lock = if self.update { &[][..] } else { &self.lock[..] };
+        let locked = |name: &str, r: &Registry| {
+            lock.iter().find(|l| l.name == name && l.source == source(r)).and_then(Locked::entry)
+        };
+        let locked_version = |name: &str, r: &Registry| locked(name, r).map(|e| e.version);
+        // The lock file has everything unless a requirement changed, and
+        // then nothing needs the registry's index.
+        let from_lock = |name: &str, r: &Registry| Ok(locked(name, r).into_iter().collect());
+        let from_index = |name: &str, r: &Registry| r.versions(name);
+        let picks = match Solver::new(&from_lock, &locked_version, &local).solve(self.wants.clone()) {
+            Ok(picks) => picks,
+            Err(_) => Solver::new(&from_index, &locked_version, &local).solve(self.wants.clone())?,
+        };
+        let parent = self.root.build_dir().join("registry");
+        for p in picks {
+            let (name, entry) = (p.name, p.entry);
+            if let Some(l) = locked(&name, &p.registry).filter(|l| l.version == entry.version)
+                && l.checksum != entry.checksum
+            {
+                return Err(format!(
+                    "'{name}' {} in {} is not the one in {LOCKFILE}: its checksum changed from {} to {}",
+                    entry.version, p.registry, l.checksum, entry.checksum
+                ));
+            }
+            let dir = p.registry.fetch(&name, &entry.version, &entry.checksum, &parent)?;
+            let package = load_dependency(&name, &dir)?;
+            // Versions were chosen by what the index says of the package.
+            let m = &package.manifest;
+            let same = m.version == entry.version.to_string()
+                && m.dependencies.len() == entry.dependencies.len()
+                && m.dependencies.iter().zip(&entry.dependencies).all(|(d, (n, r))| {
+                    d.name == *n && d.source == Source::Registry(None) && d.version.as_ref() == Some(r)
+                });
+            if !same {
+                return Err(format!(
+                    "'{name}' {} from {} has a manifest that differs from the registry's index",
+                    entry.version, p.registry
+                ));
+            }
+            self.done.push(Resolved { name, source: source(&p.registry), rev: None, entry: Some(entry), package });
+        }
+        Ok(())
+    }
+}
+
+/// Orders the packages so that each comes after its dependencies.
+fn in_order(root: &Package, mut left: Vec<Resolved>) -> Result<Vec<Resolved>, String> {
+    fn visit(
+        pkg: &Package,
+        stack: &mut Vec<String>,
+        left: &mut Vec<Resolved>,
+        out: &mut Vec<Resolved>,
+    ) -> Result<(), String> {
+        for dep in &pkg.manifest.dependencies {
+            if let Some(i) = stack.iter().position(|n| *n == dep.name) {
+                let cycle = [&stack[i..], std::slice::from_ref(&dep.name)].concat();
+                return Err(format!("dependency cycle: {}", cycle.join(" -> ")));
+            }
+            let Some(i) = left.iter().position(|d| d.name == dep.name) else { continue };
+            let d = left.remove(i);
+            stack.push(dep.name.clone());
+            visit(&d.package, stack, left, out)?;
+            stack.pop();
+            out.push(d);
+        }
+        Ok(())
+    }
+    let mut out = Vec::new();
+    visit(root, &mut vec![root.manifest.name.clone()], &mut left, &mut out)?;
+    Ok(out)
+}
+
 impl Package {
     /// Finds and checks out the dependencies, every dependency before the
-    /// ones that use it, and writes the lock file. Git dependencies use the
-    /// commits in the lock file unless `update` is set.
+    /// ones that use it, and writes the lock file. Dependencies from git and
+    /// registries use the commits and versions in the lock file unless
+    /// `update` is set.
     pub fn resolve(&self, update: bool) -> Result<Vec<Resolved>, String> {
         let lock_path = self.root.join(LOCKFILE);
-        let mut r = Resolver { root: self, lock: read_lock(&lock_path), update, done: Vec::new(), stack: Vec::new() };
+        let mut r = Resolver {
+            root: self,
+            lock: read_lock(&lock_path),
+            update,
+            done: Vec::new(),
+            stack: Vec::new(),
+            wants: Vec::new(),
+        };
         r.stack.push(self.manifest.name.clone());
-        r.deps_of(&self.root, &self.manifest.dependencies)?;
-        if !r.done.is_empty() || lock_path.exists() {
-            write_lock(&lock_path, &r.done)?;
+        r.deps_of(self)?;
+        if !r.wants.is_empty() {
+            r.add_registry_packages()?;
         }
-        Ok(r.done)
+        let done = in_order(self, r.done)?;
+        if !done.is_empty() || lock_path.exists() {
+            write_lock(&lock_path, &done)?;
+        }
+        Ok(done)
     }
+
+    /// Adds a dependency from a registry to the manifest: the newest
+    /// version, or what `req` says. Returns the line it adds.
+    pub fn add(&self, name: &str, req: Option<&str>, registry: Option<&str>) -> Result<String, String> {
+        if !registry::is_package_name(name) {
+            return Err(format!("invalid package name '{name}'"));
+        }
+        if self.manifest.dependencies.iter().any(|d| d.name == name) {
+            return Err(format!("'{name}' is already a dependency; edit its line in {MANIFEST}"));
+        }
+        let req = match req {
+            Some(r) => VersionReq::parse(r).ok_or_else(|| format!("invalid version '{r}'"))?.to_string(),
+            None => {
+                let from = self.registry(registry, None)?;
+                let versions = from.versions(name)?;
+                let usable = || versions.iter().rev().filter(|e| !e.yanked);
+                let newest = usable().find(|e| !e.version.is_prerelease()).or_else(|| usable().next());
+                let newest = newest.ok_or_else(|| format!("there is no package '{name}' in the registry {from}"))?;
+                newest.version.to_string()
+            }
+        };
+        let line = match registry {
+            Some(r) => format!("{name} = {{ version = \"{req}\", registry = \"{r}\" }}"),
+            None => format!("{name} = \"{req}\""),
+        };
+        let path = self.root.join(MANIFEST);
+        let old = std::fs::read_to_string(&path).map_err(|e| format!("cannot read '{}': {e}", path.display()))?;
+        let write =
+            |text: &str| std::fs::write(&path, text).map_err(|e| format!("cannot write '{}': {e}", path.display()));
+        write(&with_dependency(&old, &line))?;
+        // The manifest stays as it was if the new dependency does not work.
+        if let Err(e) = Package::load(&self.root).and_then(|p| p.resolve(false)) {
+            write(&old)?;
+            return Err(e);
+        }
+        Ok(line)
+    }
+}
+
+/// The manifest `text` with `line` at the end of `[dependencies]`.
+fn with_dependency(text: &str, line: &str) -> String {
+    let mut lines: Vec<&str> = text.lines().collect();
+    let header =
+        |l: &str| strip_comment(l).trim().strip_prefix('[').map(|s| s.trim_end_matches(']').trim().to_string());
+    match lines.iter().position(|l| header(l).as_deref() == Some("dependencies")) {
+        Some(start) => {
+            let end =
+                lines[start + 1..].iter().position(|l| header(l).is_some()).map_or(lines.len(), |n| start + 1 + n);
+            let last = (start..end).rev().find(|i| !lines[*i].trim().is_empty()).unwrap_or(start);
+            lines.insert(last + 1, line);
+        }
+        None => lines.extend(["", "[dependencies]", line]),
+    }
+    lines.join("\n") + "\n"
 }
 
 /// Appends the `.swift` files under `dir` (skipping hidden directories
@@ -490,7 +793,16 @@ mod tests {
     #[test]
     fn parses_manifest() {
         let m = Manifest::parse("# app\n[package]\nname = \"my-app\" # the name\nversion = \"1.2.0\"\n").unwrap();
-        assert_eq!(m, Manifest { name: "my-app".into(), version: "1.2.0".into(), dependencies: vec![], link: vec![] });
+        assert_eq!(
+            m,
+            Manifest {
+                name: "my-app".into(),
+                version: "1.2.0".into(),
+                dependencies: vec![],
+                link: vec![],
+                registries: vec![]
+            }
+        );
         let m = Manifest::parse("[package]\nname = \"tls\"\nlink = [\"ssl\", \"crypto\"]\n").unwrap();
         assert_eq!(m.link, ["ssl", "crypto"]);
         assert!(Manifest::parse("[package]\nname = \"a\"\nlink = \"ssl\"\n").unwrap_err().contains("array of strings"));
@@ -520,23 +832,63 @@ mod tests {
         assert_eq!(
             m.dependencies,
             vec![
-                Dependency { name: "Geometry".into(), source: Source::Path("../Geometry".into()) },
+                Dependency { name: "Geometry".into(), source: Source::Path("../Geometry".into()), version: None },
                 Dependency {
                     name: "Json".into(),
-                    source: Source::Git { url: "https://example.com/json.git".into(), rev: GitRev::Tag("v1.0".into()) }
+                    source: Source::Git { url: "https://example.com/json.git".into(), rev: GitRev::Tag("v1.0".into()) },
+                    version: None
                 },
                 Dependency {
                     name: "Text".into(),
-                    source: Source::Git { url: "/srv/text".into(), rev: GitRev::Default }
+                    source: Source::Git { url: "/srv/text".into(), rev: GitRev::Default },
+                    version: None
                 },
             ]
         );
         let err =
             |deps: &str| Manifest::parse(&format!("[package]\nname = \"a\"\n[dependencies]\n{deps}")).unwrap_err();
-        assert!(err("X = \"1.0\"\n").contains("needs a source"));
+        assert!(err("X = { tag = \"1.0\" }\n").contains("needs a source"));
+        assert!(err("X = { version = \"1.0\", tag = \"1.0\" }\n").contains("needs a source"));
+        assert!(err("X = { path = \"a\", registry = \"b\" }\n").contains("needs a source"));
+        assert!(err("X = { git = \"a\", version = \"1\" }\n").contains("use rev, tag or branch"));
+        assert!(err("X = \"1.x\"\n").contains("invalid version '1.x'"));
         assert!(err("X = { path = \"a\", git = \"b\" }\n").contains("needs a source"));
         assert!(err("X = { git = \"b\", tag = \"t\", rev = \"r\" }\n").contains("only one of"));
-        assert!(err("X = { path = \"a\", version = \"1\" }\n").contains("unknown key 'version'"));
+        assert!(err("X = { path = \"a\", checksum = \"1\" }\n").contains("unknown key 'checksum'"));
         assert!(err("X = { path = \"a\" }\nX = { path = \"b\" }\n").contains("duplicate dependency"));
+    }
+
+    #[test]
+    fn parses_registry_dependencies() {
+        let m = Manifest::parse(
+            "[package]\nname = \"app\"\n[registries]\ndefault = \"https://a.example\"\nwork = \"../r\"\n\
+             [dependencies]\nJson = \"1.2\"\nText = { version = \">=1, <3\", registry = \"work\" }\n\
+             Net = { path = \"../Net\", version = \"0.1\" }\n",
+        )
+        .unwrap();
+        assert_eq!(m.registries[1], ("work".into(), "../r".into()));
+        let dep = |name: &str, source: Source, req: &str| Dependency {
+            name: name.into(),
+            source,
+            version: VersionReq::parse(req),
+        };
+        assert_eq!(
+            m.dependencies,
+            [
+                dep("Json", Source::Registry(None), "1.2"),
+                dep("Text", Source::Registry(Some("work".into())), ">=1, <3"),
+                dep("Net", Source::Path("../Net".into()), "0.1"),
+            ]
+        );
+    }
+
+    #[test]
+    fn adds_a_dependency_line() {
+        let add = |text: &str| with_dependency(text, "X = \"1\"");
+        assert_eq!(add("[package]\nname = \"a\"\n"), "[package]\nname = \"a\"\n\n[dependencies]\nX = \"1\"\n");
+        assert_eq!(
+            add("[dependencies] # d\nA = \"1\"\n\n[package]\nname = \"a\"\n"),
+            "[dependencies] # d\nA = \"1\"\nX = \"1\"\n\n[package]\nname = \"a\"\n"
+        );
     }
 }
