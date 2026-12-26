@@ -150,7 +150,7 @@ checked directly.
 `tests/selfhost.rs` (`ported_checker_agrees`) requires the compiler's
 verdict on every corpus file the port covers, and on the small programs
 of `tests/selfhost_probes.txt`. That is all but 26 files today: 471 of
-497, 290 of them with errors. The 26 use noncopyable enums, optionals,
+497, 279 of them with errors. The 26 use noncopyable enums, optionals,
 generics and closure captures, partial consumption and assignment to a
 noncopyable `self`, which the port skips for now.
 
