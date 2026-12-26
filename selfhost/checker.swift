@@ -4920,6 +4920,9 @@ struct Checker {
                 throw CheckError(
                     message: "only integer ranges can be iterated for now; this bound has type '\(display(t))'")
             }
+            if !same(lt, ht) {
+                throw CheckError(message: "range bounds have different types '\(display(lt))' and '\(display(ht))'")
+            }
             scopes.append([:])
             if v != "_" {
                 try declare(v, lt, false)
@@ -6365,7 +6368,7 @@ struct Checker {
             }
             guard let elem = arrayElem(bt) else {
                 if same(bt, .string) {
-                    if case .named("__StringIndex") = try expr(index, nil) {
+                    if let t = try? expr(index, nil), case .named("__StringIndex") = t {
                         return .character
                     }
                     throw CheckError(message: "'subscript(_:)' is unavailable: cannot subscript String with an Int")

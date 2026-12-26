@@ -2471,11 +2471,6 @@ impl Parser {
                 Tok::Semi => {
                     self.bump();
                 }
-                Tok::Func => {
-                    let start = self.span();
-                    let f = self.func(false)?;
-                    stmts.push(Stmt { kind: StmtKind::LocalFunc(Box::new(f)), span: start.to(self.prev_span()) });
-                }
                 _ => stmts.push(self.stmt()?),
             }
         }
@@ -2517,6 +2512,10 @@ impl Parser {
 
     fn stmt(&mut self) -> Result<Stmt> {
         let start = self.span();
+        if *self.peek() == Tok::Func {
+            let f = self.func(false)?;
+            return Ok(Stmt { kind: StmtKind::LocalFunc(Box::new(f)), span: start.to(self.prev_span()) });
+        }
         // `async let x = f()`: a `let` whose value a task works out
         // (`sema::concurrency::async_let`).
         if matches!(self.peek(), Tok::Ident(n) if n == "async") && *self.peek_at(1) == Tok::Let {
