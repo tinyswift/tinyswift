@@ -819,10 +819,20 @@ Status: ✅ done · 🚧 in progress · ⏳ planned
   without `public` (or `open`) can't be used from the modules that import
   it ("'x' is inaccessible due to 'internal' protection level", naming the
   module).
+* ✅ Package registry (`src/registry.rs`): `Json = "1.2"` depends on a
+  published package by name and version. A registry is a directory of
+  static files (an index with a line of JSON per version, and a tar file
+  of each version), used from disk or from any https server. Version
+  requirements as in Cargo (`1.2`, `~1.2`, `=1.2.3`, `>=1, <3`), one
+  version per package, chosen by a backtracking search that explains
+  conflicts; `tinyswift.lock` pins versions and SHA-256 checksums, and
+  builds that have their packages need no network. `tinyswift add`,
+  `publish` (which compiles the package from exactly the files its users
+  get) and `yank`.
 * Package manager, next: a namespace per dependency (dependencies still
   share one namespace with the root module, so two top-level declarations
-  of one name clash), member-level access control, version requirements,
-  a registry and SBOM output.
+  of one name clash), member-level access control, SBOM output, publishing
+  to a registry over the network, signed packages, and a public registry.
 * ✅ Language server, step 1 (`tinyswift lsp`): diagnostics for the whole
   package as you type, formatting, document symbols, go-to-definition and
   hover by name.

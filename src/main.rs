@@ -2,6 +2,8 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 
 use tinyswift::diag::SourceFile;
+use tinyswift::package::Package;
+use tinyswift::registry::{Registry, Release};
 
 const USAGE: &str = "\
 tinyswift — a small, fast compiler for a subset of Swift
@@ -18,6 +20,14 @@ USAGE:
     tinyswift check <file.swift>               Type-check only
     tinyswift update                           Update the package's dependencies
                                                (and tinyswift.lock)
+    tinyswift add <name>[@<version>] [--registry <name>]
+                                               Depend on a package from a registry
+    tinyswift publish [--registry <registry>] [--dry-run]
+                                               Add this version of the package to
+                                               a registry in a directory
+    tinyswift yank [--undo] <name> <version> [--registry <registry>]
+                                               Withdraw a published version from
+                                               new uses
     tinyswift lsp                              Run the language server (LSP over
                                                stdin/stdout) for editors
     tinyswift mcp                              Run the MCP server: check, run, test
@@ -76,6 +86,8 @@ ENVIRONMENT:
                          (default: $XDG_CACHE_HOME/tinyswift or
                          ~/.cache/tinyswift); TINYSWIFT_NO_CACHE turns the
                          cache off
+    TINYSWIFT_REGISTRY   The package registry (an https URL or a directory)
+                         for packages without one under [registries]
 ";
 
 struct Opts {
@@ -270,7 +282,11 @@ fn update() -> ExitCode {
     match pkg.resolve(true) {
         Ok(deps) => {
             for d in deps {
-                let rev = d.rev.as_deref().map(|r| format!(" @ {}", &r[..r.len().min(12)])).unwrap_or_default();
+                let rev = match (&d.rev, &d.entry) {
+                    (Some(r), _) => format!(" @ {}", &r[..r.len().min(12)]),
+                    (_, Some(e)) => format!(" @ {}", e.version),
+                    _ => String::new(),
+                };
                 println!("{} {}{rev}", d.name, d.source);
             }
             ExitCode::SUCCESS
@@ -280,6 +296,116 @@ fn update() -> ExitCode {
             ExitCode::FAILURE
         }
     }
+}
+
+/// `tinyswift add`, `publish` and `yank`.
+fn registry_command(cmd: &str, args: &[String]) -> ExitCode {
+    let result = registry_args(cmd, args).and_then(|a| match cmd {
+        "add" => add(&a),
+        "publish" => publish(&a),
+        _ => yank(&a),
+    });
+    match result {
+        Ok(msg) => {
+            println!("{msg}");
+            ExitCode::SUCCESS
+        }
+        Err(e) => {
+            eprintln!("error: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+#[derive(Default)]
+struct RegistryArgs {
+    registry: Option<String>,
+    /// `publish --dry-run` or `yank --undo`.
+    flag: bool,
+    names: Vec<String>,
+}
+
+fn registry_args(cmd: &str, args: &[String]) -> Result<RegistryArgs, String> {
+    let (flag, names, usage) = match cmd {
+        "add" => ("", 1, "add <name>[@<version>] [--registry <name>]"),
+        "publish" => ("--dry-run", 0, "publish [--registry <registry>] [--dry-run]"),
+        _ => ("--undo", 2, "yank [--undo] <name> <version> [--registry <registry>]"),
+    };
+    let usage = || format!("usage: tinyswift {usage}");
+    let mut out = RegistryArgs::default();
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        match a.as_str() {
+            "--registry" => out.registry = Some(it.next().ok_or_else(usage)?.clone()),
+            f if f == flag => out.flag = true,
+            f if f.starts_with('-') => return Err(usage()),
+            _ => out.names.push(a.clone()),
+        }
+    }
+    if out.names.len() == names { Ok(out) } else { Err(usage()) }
+}
+
+/// The registry `--registry` names: one of the package's `[registries]`, a
+/// directory or a URL; without it, the default one.
+fn chosen_registry(pkg: Option<&Package>, name: Option<&str>) -> Result<Registry, String> {
+    match (pkg, name) {
+        (Some(p), Some(n)) if p.manifest.registries.iter().any(|(r, _)| r == n) => p.registry(name, None),
+        (_, Some(n)) => Registry::parse(n, Path::new(".")),
+        (Some(p), None) => p.registry(None, None),
+        (None, None) => tinyswift::package::default_registry(),
+    }
+}
+
+fn add(args: &RegistryArgs) -> Result<String, String> {
+    let (name, req) = match args.names[0].split_once('@') {
+        Some((n, r)) => (n, Some(r)),
+        None => (args.names[0].as_str(), None),
+    };
+    let line = Package::load(Path::new("."))?.add(name, req, args.registry.as_deref())?;
+    Ok(format!("Added {line}"))
+}
+
+/// Checks the package as its users will get it, from the archive and with
+/// its dependencies from the registry, and adds it to the registry.
+fn publish(args: &RegistryArgs) -> Result<String, String> {
+    let pkg = Package::load(Path::new("."))?;
+    let registry = chosen_registry(Some(&pkg), args.registry.as_deref())?;
+    let release = Release::new(&pkg, &registry)?;
+    release.check_new(&registry)?;
+    let dir = std::env::temp_dir().join(format!("tinyswift-publish-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let _guard = TempDir(dir.clone());
+    tinyswift::tar::write(&release.files, &dir)?;
+    let exe = std::env::current_exe().map_err(|e| format!("cannot find this compiler: {e}"))?;
+    let checked = Command::new(exe)
+        .arg("check")
+        .arg(&dir)
+        .env(tinyswift::registry::REGISTRY_ENV, registry.to_string())
+        .status()
+        .map_err(|e| format!("cannot check the package: {e}"))?;
+    if !checked.success() {
+        return Err("the package was not published, because it does not compile from its published files".into());
+    }
+    let what = format!("{} {}", release.name, release.version());
+    if args.flag {
+        let files: Vec<String> =
+            release.files.iter().map(|(f, data)| format!("    {f} ({} bytes)", data.len())).collect();
+        return Ok(format!("{what} can be published to {registry}, with the files\n{}", files.join("\n")));
+    }
+    release.publish(&registry)?;
+    Ok(format!("Published {what} to {registry}\nsha256 {}", release.checksum()))
+}
+
+fn yank(args: &RegistryArgs) -> Result<String, String> {
+    let pkg = Package::load(Path::new(".")).ok();
+    let registry = chosen_registry(pkg.as_ref(), args.registry.as_deref())?;
+    let (name, version) = (&args.names[0], &args.names[1]);
+    if !tinyswift::registry::is_package_name(name) {
+        return Err(format!("invalid package name '{name}'"));
+    }
+    let v = tinyswift::semver::Version::parse(version).ok_or_else(|| format!("invalid version '{version}'"))?;
+    tinyswift::registry::yank(&registry, name, &v, !args.flag)?;
+    Ok(format!("{} {name} {v} in {registry}", if args.flag { "Restored" } else { "Yanked" }))
 }
 
 /// `tinyswift fmt [--check] [paths...]`.
@@ -434,6 +560,9 @@ fn main() -> ExitCode {
     }
     if args.len() == 1 && args[0] == "update" {
         return update();
+    }
+    if let Some(cmd) = args.first().filter(|a| matches!(a.as_str(), "add" | "publish" | "yank")) {
+        return registry_command(cmd, &args[1..]);
     }
     if args.first().is_some_and(|a| a == "import-c") {
         return import_c(&args[1..]);

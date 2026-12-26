@@ -20,7 +20,11 @@ pub mod noalloc;
 pub mod package;
 pub mod parallel;
 pub mod parser;
+pub mod registry;
 pub mod sema;
+pub mod semver;
+pub mod sha256;
+pub mod tar;
 pub mod unicode;
 pub mod unsafety;
 pub mod wasm;
@@ -70,9 +74,9 @@ pub fn check_module(file: &diag::SourceFile) -> Result<sema::Checked, Diagnostic
             }
             let ast::Item::Stmt(s) = item else { unreachable!() };
             let msg = match (s.kind, main) {
-                (_, None) => "top-level code in a module of several files must be in 'main.swift'",
                 // A global outside `main.swift` is initialized lazily, on
-                // first use, like a static stored property.
+                // first use, like a static stored property (also in a
+                // library, which has no `main.swift`).
                 (ast::StmtKind::VarDecl { mutable, name, name_span, ty, init: Some(init), .. }, _) => {
                     if main_globals.contains(&name) || statics.iter().any(|st| st.name == name) {
                         return Err(Diagnostic::error(name_span, format!("invalid redeclaration of '{name}'")));
@@ -92,6 +96,7 @@ pub fn check_module(file: &diag::SourceFile) -> Result<sema::Checked, Diagnostic
                 (ast::StmtKind::TupleDecl { .. }, _) => {
                     "tuple destructuring of global variables outside 'main.swift' is not supported yet"
                 }
+                (_, None) => "top-level code in a module of several files must be in 'main.swift'",
                 _ => "expressions are not allowed at the top level",
             };
             return Err(Diagnostic::error(s.span, msg));

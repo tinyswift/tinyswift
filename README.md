@@ -75,16 +75,55 @@ version = "0.1.0"
 [dependencies]
 Geometry = { path = "../Geometry" }
 Json = { git = "https://github.com/someone/Json.git", tag = "v1.2.0" }
+Text = "1.4"                         # from a registry, see below
 ```
 
-Dependencies are library packages (no `main.swift`) from a directory or a
-git repository (at a `rev`, `tag` or `branch`, or the default branch), and
-their own dependencies come along. `link = ["ssl", "crypto"]` under
+Dependencies are library packages (no `main.swift`) from a directory, a
+git repository (at a `rev`, `tag` or `branch`, or the default branch) or a
+registry, and their own dependencies come along. `link = ["ssl", "crypto"]` under
 `[package]` links C libraries, for the package and everything that uses it. `import Geometry` makes one available;
 access control (`public`, `private(set)`, ...) is accepted. The exact
-versions go into `tinyswift.lock`, so every build uses the same commits
+versions go into `tinyswift.lock`, so every build uses the same code
 until `tinyswift update`. For now a dependency is compiled into the same
 module as the code that uses it, so their names must not clash.
+
+### Package registries
+
+A registry holds published packages by name and version. It is a directory
+of plain files, used from disk or served by any web server (over https);
+there is no public one yet. A package names the registries it uses, or
+`TINYSWIFT_REGISTRY` gives the default one:
+
+```toml
+[registries]
+default = "https://packages.example.com"
+work = "../registry"                 # a directory
+
+[dependencies]
+Text = "1.4"
+Tables = { version = ">=2.0, <2.5", registry = "work" }
+```
+
+```sh
+tinyswift add Text                   # the newest version, or Text@1.4
+tinyswift publish --registry ../registry
+tinyswift yank Text 1.4.1            # no new uses; --undo takes it back
+```
+
+`"1.4"` takes any compatible version: `1.4.0` or later, below `2.0.0` (for
+`"0.4"`, below `0.5.0`). `"~1.4.2"` takes patches only and `"=1.4.2"` just
+that version. Each package is in the program once, in a version that fits
+everything that requires it. `tinyswift.lock` keeps the versions and the
+SHA-256 checksums of their archives: a build uses exactly those, and fails
+if an archive changed.
+
+`tinyswift publish` adds the package's current version to a registry in a
+directory (when the registry is a git repository or a website, commit or
+upload that directory). It publishes the manifest, `Sources/`, the README
+and the license, after compiling the package from just those files. A
+published version never changes. Dependencies must be in the same registry;
+`{ path = "../Net", version = "0.1" }` uses the directory here and the
+version `0.1` in the published package.
 
 ### Tests
 
