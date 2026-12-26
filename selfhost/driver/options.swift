@@ -13,6 +13,9 @@ struct NotPorted: Error {
 struct Options {
     var command = ""
     var inputs: [String] = []
+    // The dependencies' modules, and which of them has each of their files.
+    var dependencies: [String] = []
+    var fileModules: [String: String] = [:]
     // The Swift module name, and the default output path.
     var module = "main"
     var stem = "main"
@@ -92,7 +95,8 @@ func parseOptions(_ args: [String]) throws -> Options {
     if o.inputs.isEmpty {
         try usePackage(".", &o)
     } else if o.inputs.count == 1 && isDirectory(o.inputs[0]) {
-        try usePackage(o.inputs[0], &o)
+        let dir = o.inputs.removeLast()
+        try usePackage(dir, &o)
     } else if o.inputs.count == 1 {
         o.module = moduleName(o.inputs[0])
         o.stem = withoutExtension(o.inputs[0])

@@ -1,15 +1,39 @@
 // Packages: a directory with a `tinyswift.toml` manifest and its sources
-// under `Sources/`, built as one module. Ported from src/package.rs, but
-// for dependencies.
+// under `Sources/`, built as one module, and the packages it needs (see
+// dependencies.swift). Ported from src/package.rs.
 import Foundation
 
 let manifestName = "tinyswift.toml"
 
 struct Manifest {
     var name = ""
+    var version = "0.1.0"
     // C libraries to link with.
     var link: [String] = []
-    var hasDependencies = false
+    var dependencies: [Dependency] = []
+}
+
+// An entry of `[dependencies]`.
+struct Dependency {
+    let name: String
+    let source: DependencySource
+    // The versions it may have, if the manifest says so.
+    let version: VersionRequirement?
+}
+
+enum DependencySource {
+    // Relative to the package that declares it.
+    case path(String)
+    case git(String, GitRevision)
+    case registry
+}
+
+enum GitRevision {
+    // The repository's default branch.
+    case latest
+    case commit(String)
+    case tag(String)
+    case branch(String)
 }
 
 // A string value, `"..."` without quotes or backslashes inside, or nil.
@@ -40,6 +64,44 @@ func stringArray(_ text: String) -> [String]? {
     return out
 }
 
+// `key = value`, without the spaces around them, or nil.
+func keyValue(_ line: String) -> (key: String, value: String)? {
+    guard let equals = line.firstIndex(of: "=") else {
+        return nil
+    }
+    let key = String(line[line.startIndex..<equals]).trimmingCharacters(in: .whitespaces)
+    let value = String(line[line.index(after: equals)...]).trimmingCharacters(in: .whitespaces)
+    return (key: key, value: value)
+}
+
+// An inline table of strings, `{ key = "value", ... }`, or nil.
+func inlineTable(_ text: String) -> [(String, String)]? {
+    if text.count < 2 || !text.hasPrefix("{") || !text.hasSuffix("}") {
+        return nil
+    }
+    var rest = String(text.dropFirst().dropLast()).trimmingCharacters(in: .whitespaces)
+    var out: [(String, String)] = []
+    while !rest.isEmpty {
+        guard let field = keyValue(rest), field.value.hasPrefix("\"") else {
+            return nil
+        }
+        let chars = Array(field.value)
+        var end = 1
+        while end < chars.count && chars[end] != "\"" {
+            end += 1
+        }
+        if end == chars.count {
+            return nil
+        }
+        out.append((field.key, String(chars[1..<end])))
+        rest = String(chars[(end + 1)...]).trimmingCharacters(in: .whitespaces)
+        if rest.hasPrefix(",") {
+            rest = String(rest.dropFirst()).trimmingCharacters(in: .whitespaces)
+        }
+    }
+    return out
+}
+
 // Drops a `#` comment, unless the `#` is inside a string.
 func withoutComment(_ line: String) -> String {
     var inString = false
@@ -64,10 +126,82 @@ func isValidName(_ name: String) -> Bool {
     return !name.isEmpty && name.allSatisfy { isASCIIWord($0) }
 }
 
+// What can be the name of a package in a registry.
+func isPackageName(_ name: String) -> Bool {
+    guard let first = name.first else {
+        return false
+    }
+    return isASCIIWord(first) && first.isLetter && name.count <= 64 && isValidName(name)
+}
+
+// An entry of `[dependencies]`: a version, or a table that says where the
+// package comes from.
+func parseDependency(_ name: String, _ value: String) throws -> Dependency {
+    let needs = UsageError(
+        message: "dependency '\(name)' needs a source: a version, { path = \"...\" } or { git = \"...\" }")
+    var fields: [String: String] = [:]
+    if let v = stringValue(value) {
+        fields["version"] = v
+    } else {
+        guard let table = inlineTable(value) else {
+            throw needs
+        }
+        for (key, v) in table {
+            if !["path", "git", "rev", "tag", "branch", "version", "registry"].contains(key) {
+                throw UsageError(message: "unknown key '\(key)' in dependency '\(name)'")
+            }
+            if fields[key] == nil {
+                fields[key] = v
+            }
+        }
+    }
+    var version: VersionRequirement? = nil
+    if let v = fields["version"] {
+        version = parseRequirement(v)
+        if version == nil {
+            throw UsageError(
+                message: "invalid version '\(v)' in dependency '\(name)' (use \"1.2\" or \">=1.2, <1.5\")")
+        }
+    }
+    let revisions = ["rev", "tag", "branch"].filter { fields[$0] != nil }
+    let places = ["path", "git", "registry"].filter { fields[$0] != nil }
+    if places.count > 1 {
+        throw needs
+    }
+    if let p = fields["path"], revisions.isEmpty {
+        return Dependency(name: name, source: .path(p), version: version)
+    }
+    if let url = fields["git"] {
+        if version != nil {
+            throw UsageError(message: "dependency '\(name)' is from git: use rev, tag or branch, not version")
+        }
+        if revisions.count > 1 {
+            throw UsageError(message: "dependency '\(name)' may have only one of rev, tag and branch")
+        }
+        var revision = GitRevision.latest
+        if let r = fields["rev"] {
+            revision = .commit(r)
+        } else if let t = fields["tag"] {
+            revision = .tag(t)
+        } else if let b = fields["branch"] {
+            revision = .branch(b)
+        }
+        return Dependency(name: name, source: .git(url, revision), version: nil)
+    }
+    if fields["path"] != nil || version == nil || !revisions.isEmpty {
+        throw needs
+    }
+    if !isPackageName(name) {
+        throw UsageError(message: "'\(name)' cannot be the name of a package in a registry")
+    }
+    return Dependency(name: name, source: .registry, version: version)
+}
+
 func parseManifest(_ text: String) throws -> Manifest {
     var m = Manifest()
     var section = ""
     var number = 0
+    var registries: [String] = []
     func at(_ message: String) -> UsageError {
         return UsageError(message: "\(manifestName):\(number): \(message)")
     }
@@ -87,15 +221,30 @@ func parseManifest(_ text: String) throws -> Manifest {
             }
             continue
         }
-        guard let equals = line.firstIndex(of: "=") else {
+        guard let field = keyValue(line) else {
             throw at("expected 'key = \"value\"'")
         }
-        let key = String(line[line.startIndex..<equals]).trimmingCharacters(in: .whitespaces)
-        let value = String(line[line.index(after: equals)...]).trimmingCharacters(in: .whitespaces)
+        let (key, value) = (field.key, field.value)
         if section == "dependencies" {
-            m.hasDependencies = true
+            if !isValidName(key) {
+                throw at("invalid dependency name '\(key)'")
+            }
+            if m.dependencies.contains(where: { $0.name == key }) {
+                throw at("duplicate dependency '\(key)'")
+            }
+            do {
+                m.dependencies.append(try parseDependency(key, value))
+            } catch let e as UsageError {
+                throw at(e.message)
+            }
         } else if section == "registries" {
-            continue
+            guard let location = stringValue(value), !location.isEmpty else {
+                throw at("the registry '\(key)' must be a string: a URL or a directory")
+            }
+            if !isValidName(key) || registries.contains(key) {
+                throw at("invalid or duplicate registry name '\(key)'")
+            }
+            registries.append(key)
         } else if section.isEmpty {
             throw at("'\(key)' must be in the [package] section")
         } else if key == "link" {
@@ -115,7 +264,9 @@ func parseManifest(_ text: String) throws -> Manifest {
             }
             if key == "name" {
                 m.name = v
-            } else if key != "version" {
+            } else if key == "version" {
+                m.version = v
+            } else {
                 throw at("unknown key '\(key)'")
             }
         }
@@ -128,6 +279,43 @@ func parseManifest(_ text: String) throws -> Manifest {
             message: "\(manifestName): invalid package name '\(m.name)' (use letters, digits, '_' and '-')")
     }
     return m
+}
+
+// A package found on disk.
+struct Package {
+    let root: String
+    let manifest: Manifest
+    // `main.swift` first, then the rest in path order.
+    let sources: [String]
+    let tests: [String]
+
+    // The Swift module name.
+    var module: String {
+        return manifest.name.replacing("-", with: "_")
+    }
+
+    // Where build products go.
+    var buildDirectory: String {
+        return joinPath(root, ".build")
+    }
+}
+
+// The package whose manifest is in `dir`.
+func loadPackage(_ dir: String) throws -> Package {
+    let path = joinPath(dir, manifestName)
+    guard let text = try? String(contentsOfFile: path, encoding: .utf8) else {
+        throw UsageError(message: "cannot read '\(path)'")
+    }
+    let manifest = try parseManifest(text)
+    let sources = try swiftFiles(joinPath(dir, "Sources"))
+    if sources.isEmpty {
+        throw UsageError(message: "no Swift files in '\(joinPath(dir, "Sources"))'")
+    }
+    let tests = joinPath(dir, "Tests")
+    return Package(
+        root: dir, manifest: manifest,
+        sources: sources.filter { fileName($0) == "main.swift" } + sources.filter { fileName($0) != "main.swift" },
+        tests: isDirectory(tests) ? try swiftFiles(tests) : [])
 }
 
 // The `.swift` files under `dir`, in order, without hidden directories.
@@ -146,7 +334,8 @@ func swiftFiles(_ dir: String) throws -> [String] {
             out.append(path)
         }
     }
-    return out.sorted()
+    // Directory by directory, as Rust orders paths.
+    return out.sorted { $0.replacing("/", with: "\u{1}") < $1.replacing("/", with: "\u{1}") }
 }
 
 // Makes the package in `dir` what `o` compiles.
@@ -156,30 +345,30 @@ func usePackage(_ dir: String, _ o: inout Options) throws {
         // The message comes with the usage text.
         throw NotPorted(what: "no input files")
     }
-    guard let text = try? String(contentsOfFile: path, encoding: .utf8) else {
-        throw UsageError(message: "cannot read '\(path)'")
-    }
-    let m = try parseManifest(text)
-    if m.hasDependencies {
-        throw NotPorted(what: "dependencies")
-    }
-    let sources = try swiftFiles(joinPath(dir, "Sources"))
-    if sources.isEmpty {
-        throw UsageError(message: "no Swift files in '\(joinPath(dir, "Sources"))'")
-    }
-    o.inputs = sources.filter { fileName($0) == "main.swift" } + sources.filter { fileName($0) != "main.swift" }
-    let tests = joinPath(dir, "Tests")
-    if o.command == "test" && isDirectory(tests) {
-        o.inputs += try swiftFiles(tests)
-    }
-    let build = joinPath(dir, ".build")
+    let package = try loadPackage(dir)
+    let build = package.buildDirectory
     if !makeDirectory(build) {
         throw UsageError(message: "cannot create '\(build)'")
     }
-    o.module = m.name.replacing("-", with: "_")
-    o.stem = joinPath(build, m.name)
-    for l in m.link where !o.link.contains("-l" + l) {
-        o.link.append("-l" + l)
+    o.module = package.module
+    o.stem = joinPath(build, package.manifest.name)
+    var packages: [Package] = []
+    for d in try resolveDependencies(package, update: false) {
+        packages.append(d.package)
+        o.dependencies.append(d.package.module)
+        for f in d.package.sources {
+            o.fileModules[f] = d.package.module
+        }
+    }
+    packages.append(package)
+    for p in packages {
+        o.inputs += p.sources
+        for l in p.manifest.link where !o.link.contains("-l" + l) {
+            o.link.append("-l" + l)
+        }
+    }
+    if o.command == "test" {
+        o.inputs += package.tests
     }
 }
 

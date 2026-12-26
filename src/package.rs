@@ -461,7 +461,7 @@ fn checkout(url: &str, dir: &Path, rev: &GitRev, locked: Option<&str>) -> Result
     if !dir.join(".git").exists() {
         std::fs::create_dir_all(dir.parent().unwrap())
             .map_err(|e| format!("cannot create '{}': {e}", dir.display()))?;
-        git(None, &["clone", "--quiet", url, &dir.to_string_lossy()])?;
+        git(None, &["clone", "--quiet", "--", url, &dir.to_string_lossy()])?;
     } else if locked.is_none_or(|c| git(Some(dir), &["cat-file", "-e", &format!("{c}^{{commit}}")]).is_err()) {
         git(Some(dir), &["fetch", "--quiet", "--tags", "--force", "origin", "+refs/heads/*:refs/remotes/origin/*"])?;
     }

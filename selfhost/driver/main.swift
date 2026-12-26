@@ -80,6 +80,9 @@ func drive(_ args: [String], _ backend: String) -> Int32 {
             printError(try createPackage(args[1]))
             return 0
         }
+        if args == ["update"] {
+            return try updateDependencies()
+        }
         guard let command = args.first, compileCommands.contains(command) else {
             throw NotPorted(what: args.first.map { "'\($0)'" } ?? "the usage text")
         }
