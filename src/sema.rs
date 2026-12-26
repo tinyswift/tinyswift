@@ -45,6 +45,9 @@ pub struct FuncSig {
     pub inouts: Vec<bool>,
     /// Which parameters are `@escaping` closures.
     pub escaping: Vec<bool>,
+    /// The variables of enclosing functions that a local function uses. Its
+    /// callers pass them along, in front of the arguments.
+    pub captures: Vec<Capture>,
     /// Which parameters are variadic (`Int...`, of type `[Int]`).
     pub variadic: Vec<bool>,
     /// `rethrows`: a call throws only when a function argument throws.
@@ -563,7 +566,7 @@ fn check_program(mut program: Program, intrinsics: bool) -> Result<Checked> {
         self_ctx: None,
         static_ctx: None,
         in_init: false,
-        hidden: Vec::new(),
+        enclosing: None,
         closures: Vec::new(),
         boxed: HashSet::new(),
         statics: HashMap::new(),
@@ -1207,7 +1210,7 @@ fn check_program(mut program: Program, intrinsics: bool) -> Result<Checked> {
     // Also keeps Swift's evaluation order of assignments.
     {
         let any = cx.error_type(Span::default())?;
-        definite::check(&program)?;
+        definite::check(&program, &cx.all_sigs)?;
         let hidden = throwing::normalize(&mut program, &cx.all_sigs, &cx.existentials, any)?;
         cx.globals.extend(hidden);
     }
@@ -1619,9 +1622,9 @@ struct Checker {
     static_ctx: Option<StructId>,
     /// Inside an `init`.
     in_init: bool,
-    /// Local scopes hidden while checking a nested function's body, which
-    /// cannot capture them yet.
-    hidden: Vec<Vec<HashMap<String, VarInfo>>>,
+    /// `self_ctx`, `static_ctx` and `nonisolated_ctx` where the local
+    /// function to check next is declared.
+    enclosing: Option<Enclosing>,
     /// `static let/var` members, by type and name.
     statics: HashMap<(StructId, String), VarInfo>,
     aliases: HashMap<String, Type>,
@@ -1740,6 +1743,8 @@ struct InstanceItem {
     finished: bool,
 }
 
+type Enclosing = (Option<(StructId, bool)>, Option<StructId>, bool);
+
 struct ClosureCtx {
     /// Variables in scopes below this index are outside the closure.
     base: usize,
@@ -1747,6 +1752,8 @@ struct ClosureCtx {
     /// Passed directly as an argument for a parameter that is not
     /// `@escaping`: the closure ends with the call.
     nonescaping: bool,
+    /// A local function, which only its callers pass the variables to.
+    function: bool,
 }
 
 impl Checker {
@@ -2351,6 +2358,7 @@ impl Checker {
             defaults,
             inouts,
             escaping: f.params.iter().map(|p| p.escaping).collect(),
+            captures: Vec::new(),
             variadic: f.params.iter().map(|p| p.variadic).collect(),
             rethrows,
             owned,
@@ -2470,25 +2478,85 @@ impl Checker {
         let info = VarInfo { ty: Type::Void, mutable: false, unique: sig.symbol.clone() };
         self.scopes.last_mut().unwrap().insert(key, info);
 
-        // Check the body with only globals and local functions in scope.
-        let visible: HashMap<String, VarInfo> = self.scopes[1..]
+        // The body can use the variables of the enclosing functions. A
+        // recursive function passes them on to itself, so its body is
+        // checked again until all of them are known.
+        let saved = (self.self_ctx, self.static_ctx, self.in_init, self.ret_ty, self.opt_depth, self.nonisolated_ctx);
+        let original = inout_capture::is_recursive(f).then(|| f.clone());
+        let hoisted = self.hoisted.len();
+        loop {
+            (self.in_init, self.opt_depth) = (false, 0);
+            self.enclosing = Some((self.self_ctx, self.static_ctx, self.nonisolated_ctx));
+            let ctx = ClosureCtx { base: self.scopes.len(), captures: Vec::new(), nonescaping: true, function: true };
+            self.closures.push(ctx);
+            let scopes = self.scopes.len();
+            let r = self.func_body(f, None);
+            self.scopes.truncate(scopes);
+            let captures = self.closures.pop().unwrap().captures;
+            (self.self_ctx, self.static_ctx, self.in_init, self.ret_ty, self.opt_depth, self.nonisolated_ctx) = saved;
+            r?;
+            let sig = self.all_sigs.get_mut(&f.symbol).expect("declared above");
+            let known = std::mem::replace(&mut sig.captures, captures).len();
+            match &original {
+                Some(o) if known < sig.captures.len() => {
+                    *f = o.clone();
+                    self.hoisted.truncate(hoisted);
+                }
+                _ => return Ok(()),
+            }
+        }
+    }
+
+    /// A local function used as a value: a closure that calls it.
+    fn local_func_value(&self, name: &str, span: Span, expected: Option<Type>) -> Option<Result<Expr>> {
+        let cands = self.local_funcs(name);
+        if cands.is_empty() {
+            return None;
+        }
+        let want = expected.map(|t| t.optional_inner().unwrap_or(t)).and_then(Type::func_parts);
+        let sig = match (cands.as_slice(), want) {
+            ([one], _) => *one,
+            (_, Some((ps, r))) => *cands.iter().find(|s| s.params == ps && s.ret == r)?,
+            _ => return Some(Err(Diagnostic::error(span, format!("ambiguous use of '{name}'")))),
+        };
+        if sig.inouts.contains(&true) {
+            return Some(Err(Diagnostic::error(
+                span,
+                format!("functions with 'inout' parameters cannot be used as values yet ('{name}')"),
+            )));
+        }
+        let new = |kind| Expr::new(kind, span);
+        let params: Vec<String> = (0..sig.params.len()).map(|i| format!("$arg{i}")).collect();
+        let args = params
             .iter()
-            .flat_map(|s| s.iter().filter(|(k, _)| k.starts_with("func ")))
-            .map(|(k, v)| (k.clone(), v.clone()))
-            .collect();
-        let outer = self.scopes.split_off(1);
-        self.scopes.push(visible);
-        self.hidden.push(outer);
-        let saved = (self.self_ctx, self.static_ctx, self.in_init, self.ret_ty, self.opt_depth);
-        (self.self_ctx, self.static_ctx, self.in_init, self.opt_depth) = (None, None, false, 0);
-        let closures = std::mem::take(&mut self.closures);
-        let r = self.func_body(f, None);
-        self.closures = closures;
-        (self.self_ctx, self.static_ctx, self.in_init, self.ret_ty, self.opt_depth) = saved;
-        self.scopes.truncate(1);
-        let outer = self.hidden.pop().unwrap();
-        self.scopes.extend(outer);
-        r
+            .zip(&sig.labels)
+            .map(|(p, label)| Arg { label: label.clone(), value: new(ExprKind::Name(p.clone())) });
+        let mut call = new(ExprKind::Call {
+            callee: Callee::Name(name.to_string(), span),
+            args: args.collect(),
+            target: CallTarget::Unresolved,
+        });
+        if sig.is_async {
+            call = new(ExprKind::Await(Box::new(call)));
+        }
+        if sig.throws.is_some() {
+            call = new(ExprKind::Try(TryKind::Plain, Box::new(call)));
+        }
+        let closure = Closure {
+            params: params.into_iter().map(|p| (p, None, span)).collect(),
+            implicit_params: false,
+            ret: None,
+            throws: sig.throws.is_some(),
+            is_async: sig.is_async,
+            trailing: false,
+            body: Block { stmts: vec![Stmt { kind: StmtKind::Expr(call), span }] },
+            symbol: String::new(),
+            capture_list: Vec::new(),
+            captures: Vec::new(),
+            param_types: sig.params.clone(),
+            ret_type: sig.ret,
+        };
+        Some(Ok(new(ExprKind::Closure(Box::new(closure)))))
     }
 
     /// Records a generic function template after checking what can be
@@ -2958,7 +3026,6 @@ impl Checker {
             for (f, owner) in std::mem::take(&mut self.opaque_pending) {
                 let mut body = f.clone();
                 let outer = self.scopes.split_off(1);
-                let hidden = self.hidden.len();
                 let saved = (self.self_ctx, self.static_ctx, self.in_init, self.ret_ty, self.opt_depth);
                 let closures = std::mem::take(&mut self.closures);
                 self.infer_ret = Some(None);
@@ -2966,7 +3033,6 @@ impl Checker {
                 let found = self.infer_ret.take().flatten();
                 self.scopes.truncate(1);
                 self.scopes.extend(outer);
-                self.hidden.truncate(hidden);
                 (self.self_ctx, self.static_ctx, self.in_init, self.ret_ty, self.opt_depth) = saved;
                 self.closures = closures;
                 let span = f.ret.as_ref().map(|r| r.span).unwrap_or(f.name_span);
@@ -3172,6 +3238,34 @@ impl Checker {
         }
     }
 
+    /// Like `fill_member_defaults`, for local functions.
+    fn fill_local_defaults(&self, name: &str, args: &mut Vec<Arg>, labels: &mut Vec<Option<String>>) {
+        let cands = self.local_funcs(name);
+        if cands.iter().any(|s| s.labels == *labels && !s.variadic.contains(&true)) {
+            return;
+        }
+        for s in cands {
+            if fill_defaults(&s.labels, &s.defaults, &s.variadic, args) {
+                labels.clone_from(&s.labels);
+                return;
+            }
+        }
+    }
+
+    /// The local functions called `name` in the innermost scope that has any.
+    fn local_funcs(&self, name: &str) -> Vec<&FuncSig> {
+        let prefix = format!("func {name}(");
+        for scope in self.scopes[1..].iter().rev() {
+            let mut found: Vec<&FuncSig> =
+                scope.iter().filter(|(k, _)| k.starts_with(&prefix)).map(|(_, v)| &self.all_sigs[&v.unique]).collect();
+            if !found.is_empty() {
+                found.sort_by(|a, b| a.symbol.cmp(&b.symbol));
+                return found;
+            }
+        }
+        Vec::new()
+    }
+
     /// `t` with the generic parameters bound so far substituted; unbound
     /// ones become `Unknown`.
     fn partial_type(&mut self, t: &TypeRef, names: &[String], bound: &HashMap<String, Type>) -> Option<Type> {
@@ -3183,6 +3277,15 @@ impl Checker {
         let r = self.resolve_type(t).ok();
         self.type_params = saved;
         r
+    }
+
+    /// Whether `e` is a closure, or a local function (which becomes one).
+    fn is_closure(&self, e: &Expr) -> bool {
+        match &e.kind {
+            ExprKind::Closure(_) => true,
+            ExprKind::Name(n) => self.lookup(n).is_none() && !self.local_funcs(n).is_empty(),
+            _ => false,
+        }
     }
 
     /// The symbol of a local function `name(labels)` in scope, if any.
@@ -3288,7 +3391,9 @@ impl Checker {
             let stmts = inout_capture::copy_stmts(&name, span);
             f.body.stmts.splice(0..0, stmts);
         }
+        let enclosing = self.enclosing.take();
         match f.kind {
+            _ if enclosing.is_some() => {}
             FuncKind::Static | FuncKind::StaticGetter => self.static_ctx = owner.map(|o| o.0),
             _ => {
                 self.self_ctx = sig.owner.map(|(id, m)| {
@@ -3299,6 +3404,9 @@ impl Checker {
         }
         self.in_init = f.kind == FuncKind::Init;
         self.nonisolated_ctx = self.nonisolated.contains(&sig.symbol);
+        if let Some(outer) = enclosing {
+            (self.self_ctx, self.static_ctx, self.nonisolated_ctx) = outer;
+        }
         // Parameters live in their own scope, so the body may shadow them
         // (`guard let x = x`).
         let r = self.block(&mut f.body);
@@ -3856,7 +3964,7 @@ impl Checker {
                 self.local_func(f)?;
                 // The backends find local functions in function bodies, not
                 // in closures: one declared in a closure becomes a global.
-                if !self.closures.is_empty() {
+                if self.closures.last().is_some_and(|c| !c.function) {
                     self.hoisted.push((**f).clone());
                 }
             }
@@ -4501,12 +4609,11 @@ impl Checker {
                     return Ok(self.static_getter_call(e, id, &name));
                 }
                 None => {
-                    if self.hidden.iter().flatten().any(|s| s.contains_key(n.as_str())) {
-                        return Err(Diagnostic::error(
-                            e.span,
-                            format!("nested functions cannot capture local variable '{n}' yet"),
-                        )
-                        .with_note("pass it as a parameter instead"));
+                    if let Some(closure) = self.local_func_value(n, e.span, expected) {
+                        let nonescaping = self.nonescaping_arg;
+                        *e = closure?;
+                        self.nonescaping_arg = nonescaping;
+                        return self.expr(e, expected);
                     }
                     // `rawValue` inside an enum with raw values means `self.rawValue`.
                     if n == "rawValue"
@@ -4564,20 +4671,7 @@ impl Checker {
             ExprKind::SelfRef => match self.self_ctx {
                 Some((id, mutating)) => {
                     let t = self.nominal_type(id);
-                    if !self.closures.is_empty() {
-                        if mutating {
-                            return Err(Diagnostic::error(
-                                e.span,
-                                "escaping closure captures mutating 'self' parameter",
-                            )
-                            .with_note("copy the values the closure needs into local constants first"));
-                        }
-                        for c in &mut self.closures {
-                            if !c.captures.iter().any(|x| x.name == "self") {
-                                c.captures.push(Capture { name: "self".into(), ty: t, boxed: false });
-                            }
-                        }
-                    }
+                    self.capture_self(t, mutating, e.span)?;
                     t
                 }
                 None => {
@@ -6037,6 +6131,7 @@ impl Checker {
                         defaults: vec![None; r.params.len()],
                         inouts: vec![false; r.params.len()],
                         escaping: vec![true; r.params.len()],
+                        captures: Vec::new(),
                         variadic: vec![false; r.params.len()],
                         rethrows: false,
                         owned: vec![false; r.params.len()],
@@ -6636,9 +6731,11 @@ impl Checker {
         }
 
         // A local function shadows everything else.
+        self.fill_local_defaults(&name, args, &mut labels);
         if let Some(symbol) = self.local_func_symbol(&name, &labels) {
             let sig = self.all_sigs[&symbol].clone();
             self.check_args(args, &sig)?;
+            self.capture_for_call(&symbol, name_span)?;
             *target = CallTarget::Func(symbol);
             e.ty = sig.ret;
             return Ok(sig.ret);
@@ -7068,7 +7165,7 @@ impl Checker {
         let f = &mut args.last_mut().unwrap().value;
         // A multi-statement closure's inferred result is optional here.
         self.optional_result = op == "Array.compactMap" && matches!(f.kind, ExprKind::Closure(_));
-        self.nonescaping_arg = matches!(f.kind, ExprKind::Closure(_));
+        self.nonescaping_arg = self.is_closure(f);
         let ft = self.expr(f, Some(want));
         (self.optional_result, self.nonescaping_arg) = (false, false);
         let ft = ft?;
@@ -7638,6 +7735,12 @@ impl Checker {
         else {
             return Ok(()); // a global
         };
+        self.capture(name, info, idx, span)
+    }
+
+    /// Records that the closures being checked use the variable `info`,
+    /// called `name` in scope `idx`.
+    fn capture(&mut self, name: &str, info: &VarInfo, idx: usize, span: Span) -> Result<()> {
         let inout = self.inout_vars.contains(&info.unique) || self.inout_copies.contains(&info.unique);
         if inout && self.closures.iter().any(|c| c.base > idx && !c.nonescaping) {
             if name == "self" {
@@ -7654,6 +7757,45 @@ impl Checker {
         }
         if info.mutable && self.closures.iter().any(|c| c.base > idx) {
             self.boxed.insert(info.unique.clone());
+        }
+        Ok(())
+    }
+
+    /// Records that the closures being checked use `self`, a `t`.
+    fn capture_self(&mut self, t: Type, mutating: bool, span: Span) -> Result<()> {
+        if self.closures.is_empty() {
+            return Ok(());
+        }
+        if mutating {
+            return Err(Diagnostic::error(span, "escaping closure captures mutating 'self' parameter")
+                .with_note("copy the values the closure needs into local constants first"));
+        }
+        for c in &mut self.closures {
+            if !c.captures.iter().any(|x| x.name == "self") {
+                c.captures.push(Capture { name: "self".into(), ty: t, boxed: false });
+            }
+        }
+        Ok(())
+    }
+
+    /// Records the captures of the closures being checked that a call of
+    /// the local function `symbol` needs.
+    fn capture_for_call(&mut self, symbol: &str, span: Span) -> Result<()> {
+        if self.closures.is_empty() {
+            return Ok(());
+        }
+        for cap in self.all_sigs[symbol].captures.clone() {
+            if cap.name == "self" {
+                self.capture_self(cap.ty, false, span)?;
+                continue;
+            }
+            let found = (1..self.scopes.len()).rev().find_map(|i| {
+                let (name, info) = self.scopes[i].iter().find(|(_, v)| v.unique == cap.name)?;
+                Some((i, name.clone(), info.clone()))
+            });
+            if let Some((idx, name, info)) = found {
+                self.capture(&name, &info, idx, span)?;
+            }
         }
         Ok(())
     }
@@ -7720,7 +7862,7 @@ impl Checker {
         // The body is checked like a function's, in a scope of its own.
         self.counter += 1;
         c.symbol = format!("closure_{}", self.counter);
-        self.closures.push(ClosureCtx { base: self.scopes.len(), captures: Vec::new(), nonescaping });
+        self.closures.push(ClosureCtx { base: self.scopes.len(), captures: Vec::new(), nonescaping, function: false });
         self.scopes.push(HashMap::new());
         let saved = (self.ret_ty, self.in_init, self.opt_depth);
         let saved_nil = self.nil_returns;
@@ -8116,7 +8258,7 @@ impl Checker {
                 self.inout_arg(a, *want, inout)?;
                 continue;
             }
-            self.nonescaping_arg = matches!(a.value.kind, ExprKind::Closure(_))
+            self.nonescaping_arg = self.is_closure(&a.value)
                 && want.func_parts().is_some()
                 && !sig.escaping.get(i).copied().unwrap_or(true);
             let r = self.expr(&mut a.value, Some(*want));

@@ -104,83 +104,150 @@ fn step((mut p, ended): (Path, bool), name: String) -> Option<(Path, bool)> {
     Some((p, ended))
 }
 
+struct Scan<'a> {
+    cx: &'a Checker,
+    /// What local functions use of the functions around them.
+    functions: HashMap<String, Vec<(Path, bool)>>,
+}
+
 /// Adds the paths `e` uses to `out`, with whether it changes them.
-fn uses(cx: &Checker, e: &mut Expr, write: bool, out: &mut Vec<(Path, bool)>) {
-    if let Some((p, _)) = path(cx, e) {
+fn uses(scan: &Scan, e: &mut Expr, write: bool, out: &mut Vec<(Path, bool)>) {
+    if let Some((p, _)) = path(scan.cx, e) {
         out.push((p, write));
-        return indexes(cx, e, out);
+        return indexes(scan, e, out);
     }
     match &mut e.kind {
-        ExprKind::InOut(x) => return uses(cx, x, true, out),
-        ExprKind::Closure(c) => return block_uses(cx, &mut c.body, out),
+        ExprKind::InOut(x) => return uses(scan, x, true, out),
+        ExprKind::Closure(c) => return block_uses(scan, &mut c.body, out),
         ExprKind::Call { callee: Callee::Method(recv, ..), args, target } => {
-            let write = receiver_use(cx, recv, target) == Some(true);
-            uses(cx, recv, write, out);
-            return args.iter_mut().for_each(|a| uses(cx, &mut a.value, false, out));
+            let write = receiver_use(scan.cx, recv, target) == Some(true);
+            uses(scan, recv, write, out);
+            return args.iter_mut().for_each(|a| uses(scan, &mut a.value, false, out));
+        }
+        ExprKind::Call { target: CallTarget::Func(f), .. } => {
+            out.extend(scan.functions.get(f).into_iter().flatten().cloned());
         }
         _ => {}
     }
-    for_each_child(e, &mut |c| uses(cx, c, false, out));
+    for_each_child(e, &mut |c| uses(scan, c, false, out));
 }
 
 /// The uses in the subscripts of the path `e`.
-fn indexes(cx: &Checker, e: &mut Expr, out: &mut Vec<(Path, bool)>) {
+fn indexes(scan: &Scan, e: &mut Expr, out: &mut Vec<(Path, bool)>) {
     match &mut e.kind {
         ExprKind::Subscript(b, i) => {
-            indexes(cx, b, out);
-            uses(cx, i, false, out);
+            indexes(scan, b, out);
+            uses(scan, i, false, out);
         }
         ExprKind::DictDefault(b, i, d) => {
-            indexes(cx, b, out);
-            uses(cx, i, false, out);
-            uses(cx, d, false, out);
+            indexes(scan, b, out);
+            uses(scan, i, false, out);
+            uses(scan, d, false, out);
         }
-        _ => for_each_child(e, &mut |c| indexes(cx, c, out)),
+        _ => for_each_child(e, &mut |c| indexes(scan, c, out)),
     }
 }
 
-fn block_uses(cx: &Checker, b: &mut Block, out: &mut Vec<(Path, bool)>) {
+fn block_uses(scan: &Scan, b: &mut Block, out: &mut Vec<(Path, bool)>) {
     for s in &mut b.stmts {
         stmt_parts(s, &mut |part| match part {
-            Part::Value(e) => uses(cx, e, false, out),
-            Part::Target(e) => uses(cx, e, true, out),
+            Part::Value(e) => uses(scan, e, false, out),
+            Part::Target(e) => uses(scan, e, true, out),
             Part::Func(_) => {}
         });
     }
 }
 
-/// Rejects calls that change a local variable while a closure passed along
-/// uses it.
+/// The variables that the local functions of `program` use of the functions
+/// around them, by symbol.
+fn local_functions(program: &mut Program, cx: &Checker) -> HashMap<String, Vec<(Path, bool)>> {
+    fn visit(b: &mut Block, f: &mut dyn FnMut(&mut FuncDecl)) {
+        for s in &mut b.stmts {
+            stmt_parts(s, &mut |part| {
+                if let Part::Func(d) = part {
+                    f(d);
+                    visit(&mut d.body, f);
+                }
+            });
+        }
+    }
+    let mut scan = Scan { cx, functions: HashMap::new() };
+    if cx.all_sigs.values().all(|s| s.captures.is_empty()) {
+        return scan.functions;
+    }
+    // They call each other: repeat until nothing is added.
+    loop {
+        let mut grew = false;
+        let mut add = |f: &mut FuncDecl| {
+            let Some(sig) = cx.all_sigs.get(&f.symbol).filter(|s| !s.captures.is_empty()) else { return };
+            let mut used = Vec::new();
+            block_uses(&scan, &mut f.body, &mut used);
+            let known = scan.functions.entry(f.symbol.clone()).or_default();
+            for u in used {
+                if sig.captures.iter().any(|c| c.name == u.0[0]) && !known.contains(&u) {
+                    known.push(u);
+                    grew = true;
+                }
+            }
+        };
+        for item in &mut program.items {
+            if let Item::Stmt(s) = item {
+                stmt_parts(s, &mut |part| {
+                    if let Part::Func(d) = part {
+                        add(d);
+                        visit(&mut d.body, &mut add);
+                    }
+                });
+            }
+            for d in functions(item) {
+                add(d);
+                visit(&mut d.body, &mut add);
+            }
+        }
+        if !grew {
+            return scan.functions;
+        }
+    }
+}
+
+/// Rejects calls that change a local variable while a closure passed along,
+/// or the local function called, uses it.
 pub(super) fn check_closures(program: &mut Program, cx: &Checker) -> Result<()> {
     let globals: HashSet<String> = global_names(program, &cx.globals).into_iter().collect();
+    let scan = Scan { cx, functions: local_functions(program, cx) };
     let mut found = Ok(());
     for_each_part(program, &mut |part| {
         if let (Ok(()), Part::Value(e) | Part::Target(e)) = (&found, part) {
-            found = closure_overlaps(cx, &globals, e);
+            found = closure_overlaps(&scan, &globals, e);
         }
     });
     found
 }
 
-fn closure_overlaps(cx: &Checker, globals: &HashSet<String>, e: &mut Expr) -> Result<()> {
+fn closure_overlaps(scan: &Scan, globals: &HashSet<String>, e: &mut Expr) -> Result<()> {
+    let cx = scan.cx;
     let mut res = Ok(());
     if let ExprKind::Closure(c) = &mut e.kind {
         for s in &mut c.body.stmts {
             stmt_parts(s, &mut |part| {
                 if let (Ok(()), Part::Value(x) | Part::Target(x)) = (&res, part) {
-                    res = closure_overlaps(cx, globals, x);
+                    res = closure_overlaps(scan, globals, x);
                 }
             });
         }
     }
     for_each_child(e, &mut |c| {
         if res.is_ok() {
-            res = closure_overlaps(cx, globals, c);
+            res = closure_overlaps(scan, globals, c);
         }
     });
     res?;
     let ExprKind::Call { callee, args, target } = &mut e.kind else { return Ok(()) };
-    if !args.iter().any(|a| matches!(a.value.kind, ExprKind::Closure(_))) {
+    let function = match target {
+        CallTarget::Func(f) => scan.functions.get(f),
+        _ => None,
+    };
+    if function.is_none() && !args.iter().any(|a| matches!(a.value.kind, ExprKind::Closure(_))) {
         return Ok(());
     }
     let escaping = match target {
@@ -212,13 +279,10 @@ fn closure_overlaps(cx: &Checker, globals: &HashSet<String>, e: &mut Expr) -> Re
             _ => {}
         }
     }
-    for (i, a) in args.iter_mut().enumerate() {
-        let ExprKind::Closure(c) = &mut a.value.kind else { continue };
-        if held.is_empty() || escaping.get(i).copied().unwrap_or(false) {
-            continue;
-        }
-        let mut used = Vec::new();
-        block_uses(cx, &mut c.body, &mut used);
+    if held.is_empty() {
+        return Ok(());
+    }
+    let check = |used: &[(Path, bool)], user: &str| {
         for (p, span, write) in &held {
             let overlaps = |q: &Path| {
                 let n = p.len().min(q.len());
@@ -226,11 +290,23 @@ fn closure_overlaps(cx: &Checker, globals: &HashSet<String>, e: &mut Expr) -> Re
             };
             if used.iter().any(|(q, w)| (*write || *w) && overlaps(q)) {
                 let name = source_name(&p[0]);
-                return Err(Diagnostic::error(*span, format!("overlapping accesses to '{name}'")).with_note(format!(
-                    "a closure passed to the same call uses '{name}'; let it use a copy in a local constant"
-                )));
+                return Err(Diagnostic::error(*span, format!("overlapping accesses to '{name}'"))
+                    .with_note(format!("{user} uses '{name}'; let it use a copy in a local constant")));
             }
         }
+        Ok(())
+    };
+    if let Some(used) = function {
+        check(used, "the local function called")?;
+    }
+    for (i, a) in args.iter_mut().enumerate() {
+        let ExprKind::Closure(c) = &mut a.value.kind else { continue };
+        if escaping.get(i).copied().unwrap_or(false) {
+            continue;
+        }
+        let mut used = Vec::new();
+        block_uses(scan, &mut c.body, &mut used);
+        check(&used, "a closure passed to the same call")?;
     }
     Ok(())
 }

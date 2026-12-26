@@ -144,8 +144,7 @@ Status: ✅ done · 🚧 in progress · ⏳ planned
   operators; `& | ^ ~` and Swift's smart shifts `<< >>` plus masking shifts
   `&<< &>>`; compound forms; `.min`, `.max`, `.bitWidth`, `.pi`,
   `.infinity`; Swift-exact `Float` printing.
-* ✅ Nested (local) functions, including recursion and overloads; capturing
-  outer locals is rejected with a clear error until closures land in M2.
+* ✅ Nested (local) functions, including recursion and overloads.
 
 ### M2 — Collections, strings and memory ✅
 
@@ -175,8 +174,13 @@ Status: ✅ done · 🚧 in progress · ⏳ planned
   environments are reference counted. Arrays gained `map`, `compactMap`,
   `filter`, `reduce`, `forEach`, `sorted(by:)`, `sort(by:)`,
   `contains(where:)`, `first(where:)`, `firstIndex(where:)`, `allSatisfy`
-  and `removeAll(where:)`. (Capture lists and local functions that capture
-  come later.)
+  and `removeAll(where:)`.
+* ✅ Local functions use the variables of the functions around them
+  (including `self`, `inout` parameters and noncopyable values) and can be
+  passed as values. Callers pass the variables along as hidden parameters,
+  so a call allocates no closure; a captured `var` lives in the same box as
+  one that a closure captures. A variable must be initialized where the
+  function is called.
 * ✅ Reference-counting runtime: retain on store, release at scope exit
   (including `break`/`continue`/`return`/labeled jumps), +0 arguments and
   +1 returns like Swift, and a per-statement autorelease pool for
@@ -580,9 +584,10 @@ Status: ✅ done · 🚧 in progress · ⏳ planned
   Closures passed to non-escaping parameters borrow the noncopyable
   variables they use (and may mutate a captured `var` in place); escaping
   closures cannot capture them.
-  Still to come: capturing noncopyable values in local functions and
-  escaping closures, assigning to `self` in initializers of noncopyable
-  types.
+  Local functions borrow them in the same way.
+  Classes and actors own noncopyable stored properties, which can be
+  borrowed, changed in place and replaced but not moved out.
+  Still to come: assigning to `self` in initializers of noncopyable types.
 * ✅ Static exclusivity enforcement: overlapping `inout` arguments, and an
   `inout` argument overlapping a `mutating` method's receiver, are compile
   errors (distinct stored properties may be accessed at once; array

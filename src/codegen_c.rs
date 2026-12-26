@@ -437,6 +437,9 @@ pub fn generate(checked: &Checked, module: &str) -> String {
         g.in_init = f.kind == FuncKind::Init;
         g.throws_ret = sig.throws.map(|_| sig.ret);
         g.push_scope(ScopeKind::Function);
+        for cap in sig.captures.iter().filter(|c| c.boxed) {
+            g.open_box(cap);
+        }
         // Parameters the callee owns are released when it returns.
         for ((p, &o), &t) in f.params.iter().zip(&sig.owned).zip(&sig.params) {
             if o {
@@ -978,6 +981,13 @@ impl<'a> Gen<'a> {
             let star = if mutating { " *" } else { " " };
             ps.push(format!("{}{star}v_self", struct_c_name(id)));
         }
+        for cap in &sig.captures {
+            ps.push(match cap {
+                Capture { name, .. } if name == "self" => format!("{} v_self", c_type(cap.ty)),
+                Capture { name, boxed: true, .. } => format!("ts_obj *{}", mangle("bx_", name)),
+                Capture { name, .. } => format!("const {} {}", c_type(cap.ty), var(name)),
+            });
+        }
         for (p, t) in f.params.iter().zip(&sig.params) {
             let star = if p.inout { " *" } else { " " };
             // A C function's function pointer parameter.
@@ -1169,10 +1179,8 @@ impl<'a> Gen<'a> {
             if cap.name == "self" {
                 self.line(&format!("{} v_self = env->c{i};", c_type(cap.ty)));
             } else if cap.boxed {
-                let tb = self.box_type(cap.ty);
-                let (bx, p) = (mangle("bx_", &cap.name), mangle("p_", &cap.name));
-                self.line(&format!("ts_obj *{bx} = env->c{i};"));
-                self.line(&format!("{} *{p} = &(({tb} *){bx})->v;", c_type(cap.ty)));
+                self.line(&format!("ts_obj *{} = env->c{i};", mangle("bx_", &cap.name)));
+                self.open_box(cap);
             } else {
                 self.line(&format!("const {} {} = env->c{i};", c_type(cap.ty), var(&cap.name)));
             }
@@ -1219,6 +1227,13 @@ impl<'a> Gen<'a> {
             self.line(&format!("{e}->c{i} = {v};"));
         }
         self.owned(Type::func(c.param_types.clone(), c.ret_type), &format!("((ts_fn){{ (void *){name}, {e} }})"))
+    }
+
+    /// Declares the pointer to the variable in the box of `cap`.
+    fn open_box(&mut self, cap: &Capture) {
+        let tb = self.box_type(cap.ty);
+        let (bx, p) = (mangle("bx_", &cap.name), mangle("p_", &cap.name));
+        self.line(&format!("{} *{p} = &(({tb} *){bx})->v;", c_type(cap.ty)));
     }
 
     /// For a class initializer: the prototype of its body, which takes the
@@ -2564,11 +2579,17 @@ impl<'a> Gen<'a> {
             return Some(t);
         }
         let c = match &x.kind {
-            ExprKind::Name(n) if !self.checked.boxed.contains(n) && !self.checked.inout_vars.contains(n) => var(n),
+            ExprKind::Name(n) if self.checked.boxed.contains(n) => format!("(*{})", mangle("p_", n)),
+            ExprKind::Name(n) if !self.checked.inout_vars.contains(n) => var(n),
             ExprKind::SelfRef if !self.in_mutating => "v_self".to_string(),
             _ => return None,
         };
-        if !self.managed(x.ty) || !self.scopes.iter().any(|s| s.locals.iter().any(|(l, _)| *l == c)) {
+        // The local that owns it: the box of a captured variable.
+        let owner = match &x.kind {
+            ExprKind::Name(n) if self.checked.boxed.contains(n) => mangle("bx_", n),
+            _ => c.clone(),
+        };
+        if !self.managed(x.ty) || !self.scopes.iter().any(|s| s.locals.iter().any(|(l, _)| *l == owner)) {
             return None;
         }
         let t = self.fresh();
@@ -2865,6 +2886,14 @@ impl<'a> Gen<'a> {
                         }
                     }
                 }
+                let captures = &self.checked.funcs[symbol].captures;
+                let passed = captures.iter().map(|cap| match cap {
+                    Capture { name, .. } if name == "self" && self.in_mutating => "(*v_self)".to_string(),
+                    Capture { name, .. } if name == "self" => "v_self".to_string(),
+                    Capture { name, boxed: true, .. } => mangle("bx_", name),
+                    Capture { name, .. } => var(name),
+                });
+                let vals: Vec<String> = passed.chain(vals).collect();
                 format!("{}({})", func(symbol), vals.join(", "))
             }
             CallTarget::Init(id, mapping) => {

@@ -357,7 +357,9 @@ error: 'h' used after consume
 ```
 
 A move costs nothing at run time: backends hand the reference over instead
-of retaining it. See `tests/run/noncopyable.swift`.
+of retaining it. Classes can own noncopyable values, and closures passed
+along and local functions can borrow them. See `tests/run/noncopyable.swift`
+and `tests/run/noncopyable_in_class.swift`.
 
 Swift 6.2's fixed-size and view types are there too: `InlineArray<3, Int>`
 holds exactly three elements (an array literal must have three, and copies

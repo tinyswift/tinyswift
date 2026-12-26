@@ -468,7 +468,7 @@ impl<'a> Ctx<'a> {
     /// parameters; the result, then `self` again for a `mutating` member,
     /// then each `inout` parameter's final value.
     fn shape(&self, sig: &FuncSig, span: Span) -> Result<(Vec<Type>, Vec<Type>)> {
-        let mut params = Vec::new();
+        let mut params = self.capture_slots(&sig.captures);
         let mut rets = self.leaves_at(sig.ret, span)?;
         if Self::takes_self(sig) {
             let (id, mutating) = sig.owner.unwrap();
@@ -1304,6 +1304,15 @@ fn lower_func<'a>(cx: &'a Ctx<'a>, f: &'a FuncDecl, body_only: bool) -> Result<F
         b.declare_ty(name, t);
         b.write_var(name, vals);
     };
+    // The variables of enclosing functions, or their boxes.
+    for cap in &sig.captures {
+        if cap.boxed {
+            take(&mut b, &closure::box_var(&cap.name), Type::Object);
+            b.declare_ty(&cap.name, cap.ty);
+        } else {
+            take(&mut b, &cap.name, cap.ty);
+        }
+    }
     if body_only {
         take(&mut b, "self", sig.ret);
     } else if Ctx::takes_self(sig) {
@@ -1947,7 +1956,9 @@ impl<'a> FnBuilder<'a> {
         for (i, fi) in info.fields.iter().enumerate() {
             let tys = self.cx.leaves(fi.ty).unwrap_or_default();
             let size = tys.len();
-            if i >= start && let Some(d) = defaults.get(i).copied().flatten() {
+            if i >= start
+                && let Some(d) = defaults.get(i).copied().flatten()
+            {
                 let v = self.expr(d)?;
                 self.write_place(&Place { root: Root::obj(obj), offset, tys }, v);
             }
@@ -3367,7 +3378,8 @@ impl<'a> FnBuilder<'a> {
                     ExprKind::Name(n) => n.as_str(),
                     _ => "self",
                 };
-                if self.var_types.contains_key(name) && self.owned.iter().any(|s| s.iter().any(|v| v == name)) {
+                let owner = if self.is_boxed(name) { closure::box_var(name) } else { name.to_string() };
+                if self.var_types.contains_key(name) && self.owned.iter().flatten().any(|v| *v == owner) {
                     let v = self.read_var(name);
                     let tys: Vec<Type> = v.iter().map(|x| self.types[x.0 as usize]).collect();
                     let z = self.zeros(&tys);
@@ -3909,6 +3921,15 @@ impl<'a> FnBuilder<'a> {
             return Ok(res);
         }
         let (_, rets) = self.cx.shape(sig, span)?;
+        if !sig.captures.is_empty() {
+            let mut vals = Vec::new();
+            for cap in &sig.captures {
+                let var = if cap.boxed { closure::box_var(&cap.name) } else { cap.name.clone() };
+                vals.extend(self.read_var(&var));
+            }
+            vals.append(&mut call.vals);
+            call.vals = vals;
+        }
         let noted = self.begin_accesses();
         let res = if name.starts_with("c:ts_co_") {
             self.switch_call(name, call.vals, &rets)
