@@ -20,7 +20,10 @@ indirect enum Ty {
     case null
     case optional(Ty)
     case array(Ty)
-    case function([Ty], Ty)
+    // Parameters, result and effects ("", "async", "throws" or both).
+    case function([Ty], Ty, String)
+    // A type still to be inferred.
+    case unknown
     // A struct, by name.
     case named(String)
     // `any P & Q`.
@@ -56,21 +59,25 @@ func display(_ t: Ty) -> String {
         switch inner {
         case .function:
             return "(\(display(inner)))?"
+        case .optional:
+            return "Optional<\(display(inner))>"
         default:
             return display(inner) + "?"
         }
     case .array(let elem):
         return "[\(display(elem))]"
-    case .function(let params, let ret):
+    case .function(let params, let ret, let effects):
         var ps: [String] = []
         for p in params {
             ps.append(display(p))
         }
-        return "(\(ps.joined(separator: ", "))) -> \(display(ret))"
+        return "(\(ps.joined(separator: ", "))) \(effects.isEmpty ? "" : effects + " ")-> \(same(ret, .void) ? "()" : display(ret))"
+    case .unknown:
+        return "<unknown>"
     case .named(let n):
         return n
     case .existential(let ps):
-        return "any " + ps.joined(separator: " & ")
+        return ps == ["$opaque"] ? "<unknown>" : "any " + ps.joined(separator: " & ")
     case .dict(let k, let v):
         return "[\(display(k)): \(display(v))]"
     case .tuple(let labels, let ts):
@@ -79,6 +86,8 @@ func display(_ t: Ty) -> String {
             parts.append((labels[k].isEmpty ? "" : labels[k] + ": ") + display(ts[k]))
         }
         return "(" + parts.joined(separator: ", ") + ")"
+    case .pointer(.void, let m):
+        return "Unsafe\(m ? "Mutable" : "")RawPointer"
     case .pointer(let p, let m):
         return "Unsafe\(m ? "Mutable" : "")Pointer<\(display(p))>"
     }
@@ -101,7 +110,7 @@ func mentionsSelf(_ t: TypeRef) -> Bool {
             return true
         }
         return false
-    case .function(let ps, let r), .throwingFunction(let ps, let r):
+    case .function(let ps, let r, _):
         for x in ps where mentionsSelf(x) {
             return true
         }
@@ -125,7 +134,7 @@ func mentionsName(_ t: TypeRef, _ n: String) -> Bool {
             return true
         }
         return false
-    case .function(let ps, let r), .throwingFunction(let ps, let r):
+    case .function(let ps, let r, _):
         for x in ps where mentionsName(x, n) {
             return true
         }
@@ -163,8 +172,8 @@ func matchRefs(_ req: TypeRef, _ have: TypeRef, _ member: String) -> TypeRef? {
                 }
             }
         }
-    case .function(let p1, let r1):
-        if case .function(let p2, let r2) = have, p1.count == p2.count {
+    case .function(let p1, let r1, _):
+        if case .function(let p2, let r2, _) = have, p1.count == p2.count {
             for k in 0..<p1.count {
                 if let t = matchRefs(p1[k], p2[k], member) {
                     return t
@@ -333,6 +342,9 @@ struct VarInfo {
     var deferred = false
     // An `inout` parameter (closures may not capture it).
     var isInout = false
+    // An `async let`: reading it waits for its value ("async", or
+    // "async throws" when working it out may fail).
+    var asyncLet = ""
 }
 
 struct Sig {
@@ -352,16 +364,26 @@ struct Sig {
     var escaping: [Bool] = []
     // The error type of a throwing function (`any Error` for `throws`).
     var throwsType: Ty? = nil
+    // `rethrows`: a call throws only when a function argument throws.
+    var isRethrows = false
+    // Which parameters are `T...` (empty when none are).
+    var variadic: [Bool] = []
     // Default argument values, by parameter (empty when none have one).
     var defaults: [Expr?] = []
     // An `@_extern(c)` function.
     var externC = false
+    // `nonisolated`.
+    var nonisolated = false
     // A local function's key in `localSigs`.
     var unique = ""
     // The variables of enclosing functions that a local function uses, and
     // the places it uses of them.
     var captures: [Captured] = []
     var uses: [Expr] = []
+    // Which parameters the function owns (noncopyable ones only), and
+    // whether it ends the life of `self`.
+    var owned: [Bool] = []
+    var consumingSelf = false
 }
 
 // A variable captured by a local function: its name and the scope that
@@ -547,11 +569,215 @@ func paramDefaults(_ f: FuncDecl) -> [Expr?] {
     return out
 }
 
+// Which parameters of `f` are variadic (empty when none are).
+func paramVariadic(_ f: FuncDecl) -> [Bool] {
+    var out: [Bool] = []
+    var any = false
+    for p in f.params {
+        out.append(p.variadic)
+        any = any || p.variadic
+    }
+    return any ? out : []
+}
+
+// Whether a parameter of `f` has a throwing function type.
+func takesThrowingFunction(_ f: FuncDecl) -> Bool {
+    for p in f.params {
+        var t = p.type
+        if case .optional(let inner) = t {
+            t = inner
+        }
+        if case .function(_, _, let effects) = t, effects.hasSuffix("throws") {
+            return true
+        }
+    }
+    return false
+}
+
+// Whether a part of `t` is still to be inferred.
+func hasUnknown(_ t: Ty) -> Bool {
+    switch t {
+    case .unknown:
+        return true
+    case .optional(let i), .array(let i), .pointer(let i, _):
+        return hasUnknown(i)
+    case .dict(let k, let v):
+        return hasUnknown(k) || hasUnknown(v)
+    case .tuple(_, let ts):
+        for x in ts where hasUnknown(x) {
+            return true
+        }
+        return false
+    case .function(let ps, let r, _):
+        for p in ps where hasUnknown(p) {
+            return true
+        }
+        return hasUnknown(r)
+    default:
+        return false
+    }
+}
+
+// Whether evaluating `e` runs a `try` (closure bodies aside).
+func exprThrows(_ e: Expr) -> Bool {
+    if case .tryExpr("plain", _) = e {
+        return true
+    }
+    // An `async let` throws where its value is used.
+    if case .asyncLet = e {
+        return false
+    }
+    for x in children(e) where exprThrows(x) {
+        return true
+    }
+    return false
+}
+
+func exprAwaits(_ e: Expr) -> Bool {
+    if case .awaitExpr = e {
+        return true
+    }
+    if case .asyncLet = e {
+        return true
+    }
+    for x in children(e) where exprAwaits(x) {
+        return true
+    }
+    return false
+}
+
+// The expressions a statement evaluates itself, and its blocks.
+func stmtParts(_ s: Stmt) -> ([Expr], [[Stmt]]) {
+    var es: [Expr] = []
+    var bs: [[Stmt]] = []
+    switch s {
+    case .varDecl(_, _, _, let initial):
+        if let e = initial {
+            es = [e]
+        }
+    case .tupleDecl(_, _, let e), .expr(let e), .throwStmt(let e):
+        es = [e]
+    case .assign(let t, _, let v):
+        es = [t, v]
+    case .returnStmt(let value):
+        if let e = value {
+            es = [e]
+        }
+    case .ifStmt(let cs, let then, let els):
+        es = condValues(cs)
+        bs = [then, els ?? []]
+    case .guardStmt(let cs, let els):
+        es = condValues(cs)
+        bs = [els]
+    case .whileStmt(let cs, let body):
+        es = condValues(cs)
+        bs = [body]
+    case .switchStmt(let subject, let cases):
+        es = [subject]
+        for c in cases {
+            if let g = c.guardExpr {
+                es.append(g)
+            }
+            bs.append(c.body)
+        }
+    case .repeatWhile(let body, let c):
+        es = [c]
+        bs = [body]
+    case .forRange(_, let lo, let hi, _, let body):
+        es = [lo, hi]
+        bs = [body]
+    case .forEach(_, _, let seq, let body):
+        es = [seq]
+        bs = [body]
+    case .block(let b), .deferStmt(let b):
+        bs = [b]
+    case .doCatch(let body, let catches):
+        bs = [body]
+        for c in catches {
+            bs.append(c.body)
+        }
+    case .labeled(_, let inner):
+        return stmtParts(inner)
+    default:
+        break
+    }
+    return (es, bs)
+}
+
+func condValues(_ cs: [Cond]) -> [Expr] {
+    var out: [Expr] = []
+    for c in cs {
+        switch c {
+        case .expr(let x), .bind(_, _, let x), .match(_, let x):
+            out.append(x)
+        }
+    }
+    return out
+}
+
+// Whether a closure body throws: it has a `try` or `throw` that no
+// exhaustive `do`/`catch` handles (nested closures aside).
+func blockThrows(_ b: [Stmt]) -> Bool {
+    for s in b {
+        if case .throwStmt = s {
+            return true
+        }
+        if case .labeled(_, let inner) = s {
+            if blockThrows([inner]) {
+                return true
+            }
+            continue
+        }
+        let (es, bs) = stmtParts(s)
+        for e in es where exprThrows(e) {
+            return true
+        }
+        var skip = -1
+        if case .doCatch(_, let catches) = s, catchesAll(catches) {
+            skip = 0
+        }
+        for k in 0..<bs.count where k != skip && blockThrows(bs[k]) {
+            return true
+        }
+    }
+    return false
+}
+
+// Whether a closure body has an `await` outside nested closures.
+func blockAwaits(_ b: [Stmt]) -> Bool {
+    for s in b {
+        let (es, bs) = stmtParts(s)
+        for e in es where exprAwaits(e) {
+            return true
+        }
+        for x in bs where blockAwaits(x) {
+            return true
+        }
+    }
+    return false
+}
+
+// Whether the last `catch` clause takes every error.
+func catchesAll(_ catches: [CatchClause]) -> Bool {
+    if let last = catches.last, last.type == nil, last.guardExpr == nil {
+        guard let p = last.pattern else {
+            return true
+        }
+        switch p {
+        case .bind, .wildcard:
+            return true
+        default:
+            return false
+        }
+    }
+    return false
+}
+
 // The arguments of a call with the default values it leaves out filled
 // in, and their labels, from the first candidate the call then matches
 // (unchanged if one matches already).
 func withDefaults(_ cands: [Sig], _ args: [Arg], _ labels: [String]) -> ([Arg], [String]) {
-    for c in cands where c.labels == labels {
+    for c in cands where c.labels == labels && c.variadic.isEmpty {
         return (args, labels)
     }
     for c in cands {
@@ -559,7 +785,20 @@ func withDefaults(_ cands: [Sig], _ args: [Arg], _ labels: [String]) -> ([Arg], 
         var next = 0
         var ok = true
         for i in 0..<c.labels.count where ok {
-            if next < args.count && args[next].label == c.labels[i] {
+            if !c.variadic.isEmpty && c.variadic[i] {
+                // The argument with its label and the unlabeled ones after
+                // it (none: an empty array).
+                var taken: [Expr] = []
+                if next < args.count && args[next].label == c.labels[i] {
+                    taken.append(args[next].value)
+                    next += 1
+                    while next < args.count && args[next].label.isEmpty && !isTrailingClosure(args[next]) {
+                        taken.append(args[next].value)
+                        next += 1
+                    }
+                }
+                out.append(Arg(label: c.labels[i], value: .array(taken)))
+            } else if next < args.count && args[next].label == c.labels[i] {
                 out.append(args[next])
                 next += 1
             } else if next + 1 == args.count && isTrailingClosure(args[next]) && restDefaulted(c, i + 1) {
@@ -577,14 +816,6 @@ func withDefaults(_ cands: [Sig], _ args: [Arg], _ labels: [String]) -> ([Arg], 
         }
     }
     return (args, labels)
-}
-
-// Whether a generic parameter is declared `~Copyable`.
-func hasNoncopyableGenerics(_ gs: [GenericParam]) -> Bool {
-    for g in gs where g.noncopyable {
-        return true
-    }
-    return false
 }
 
 // An unlabeled closure written after the call's parentheses.
@@ -863,69 +1094,54 @@ func breaksOut(_ b: [Stmt], _ label: String, _ unlabeled: Bool) -> Bool {
 // before any type checking.
 func isSuperInit(_ s: Stmt) -> Bool {
     switch s {
-    case .expr(let e):
-        switch e {
-        case .call(let callee, _):
-            switch callee {
-            case .method(let recv, let m):
-                switch recv {
-                case .name(let n):
-                    return n == "super" && m == "init"
-                default:
-                    return false
-                }
-            default:
-                return false
-            }
-        default:
-            return false
-        }
+    case .expr(.call(.method(.name(let n), let m), _)), .expr(.tryExpr(_, .call(.method(.name(let n), let m), _))):
+        return n == "super" && m == "init"
     default:
         return false
     }
 }
 
 // Whether a statement anywhere in `b` calls `super.init(...)`.
-func callsSuperInit(_ b: [Stmt]) -> Bool {
+func hasStmt(_ b: [Stmt], _ pred: (Stmt) -> Bool) -> Bool {
     for s in b {
-        if isSuperInit(s) {
+        if pred(s) {
             return true
         }
         switch s {
         case .ifStmt(_, let then, let els):
-            if callsSuperInit(then) || callsSuperInit(els ?? []) {
+            if hasStmt(then, pred) || hasStmt(els ?? [], pred) {
                 return true
             }
         case .guardStmt(_, let els):
-            if callsSuperInit(els) {
+            if hasStmt(els, pred) {
                 return true
             }
         case .whileStmt(_, let body):
-            if callsSuperInit(body) {
+            if hasStmt(body, pred) {
                 return true
             }
         case .repeatWhile(let body, _):
-            if callsSuperInit(body) {
+            if hasStmt(body, pred) {
                 return true
             }
         case .forRange(_, _, _, _, let body):
-            if callsSuperInit(body) {
+            if hasStmt(body, pred) {
                 return true
             }
         case .forEach(_, _, _, let body):
-            if callsSuperInit(body) {
+            if hasStmt(body, pred) {
                 return true
             }
         case .block(let body):
-            if callsSuperInit(body) {
+            if hasStmt(body, pred) {
                 return true
             }
         case .deferStmt(let body):
-            if callsSuperInit(body) {
+            if hasStmt(body, pred) {
                 return true
             }
         case .switchStmt(_, let cases):
-            for c in cases where callsSuperInit(c.body) {
+            for c in cases where hasStmt(c.body, pred) {
                 return true
             }
         default:
@@ -935,8 +1151,21 @@ func callsSuperInit(_ b: [Stmt]) -> Bool {
     return false
 }
 
+func callsSuperInit(_ b: [Stmt]) -> Bool {
+    return hasStmt(b) { isSuperInit($0) }
+}
+
+// `self.init(...)`, before it is checked.
+func isSelfInit(_ s: Stmt) -> Bool {
+    if case .expr(.call(.method(.selfRef, "init"), _)) = s {
+        return true
+    }
+    return false
+}
+
 let builtinProtocols = [
     "Equatable", "Hashable", "Comparable", "CustomStringConvertible", "Sequence", "IteratorProtocol", "Sendable",
+    "CaseIterable",
 ]
 
 // Rust's `is_builtin_type`.
@@ -944,7 +1173,7 @@ func isBuiltinTypeName(_ n: String) -> Bool {
     return [
         "Bool", "String", "Character", "Void", "Array", "Optional", "Dictionary", "UnsafeMutablePointer",
         "UnsafePointer", "Int", "Int8", "Int16", "Int32", "Int64", "UInt", "UInt8", "UInt16", "UInt32", "UInt64",
-        "Float", "Double",
+        "Float", "Double", "UnsafeMutableRawPointer", "UnsafeRawPointer", "OpaquePointer",
     ].contains(n)
 }
 
@@ -964,117 +1193,6 @@ func methodLabels(_ f: FuncDecl) -> [String] {
         out.append(p.label ?? "")
     }
     return out
-}
-
-// Where a `break`, `continue` or `return` is: the enclosing statement
-// labels (and whether each labels a loop), and whether it is in a loop, a
-// `switch` or a `defer` body.
-struct JumpCtx {
-    var inLoop = false
-    var inSwitch = false
-    var labels: [String] = []
-    var loopLabels: [String] = []
-    var inDefer = false
-}
-
-func checkJumps(_ b: [Stmt], _ inLoop: Bool, _ inSwitch: Bool) throws {
-    var ctx = JumpCtx()
-    ctx.inLoop = inLoop
-    ctx.inSwitch = inSwitch
-    try checkJumpsIn(b, ctx)
-}
-
-func checkJumpsIn(_ b: [Stmt], _ ctx: JumpCtx) throws {
-    for s in b {
-        try checkJump(s, ctx)
-    }
-}
-
-func checkJump(_ s: Stmt, _ ctx: JumpCtx) throws {
-    var loop = ctx
-    loop.inLoop = true
-    loop.inSwitch = false
-    switch s {
-    case .returnStmt:
-        if ctx.inDefer {
-            throw CheckError(message: "'return' cannot transfer control out of a defer statement")
-        }
-    case .breakStmt(let label), .continueStmt(let label):
-        var isBreak = false
-        if case .breakStmt = s {
-            isBreak = true
-        }
-        let word = isBreak ? "break" : "continue"
-        let out = label.isEmpty ? ctx.inDefer && !ctx.inLoop && (!isBreak || !ctx.inSwitch) : ctx.inDefer && !ctx.labels.contains(label)
-        if out {
-            throw CheckError(message: "'\(word)' cannot transfer control out of a defer statement")
-        }
-        if !label.isEmpty {
-            if !ctx.labels.contains(label) {
-                throw CheckError(message: "cannot find label '\(label)' in scope")
-            }
-            if !isBreak && !ctx.loopLabels.contains(label) {
-                throw CheckError(message: "'continue' label '\(label)' does not refer to a loop")
-            }
-        } else if !ctx.inLoop && (!isBreak || !ctx.inSwitch) {
-            throw CheckError(message: "'\(word)' is only allowed inside a loop")
-        }
-    case .ifStmt(_, let then, let els):
-        try checkJumpsIn(then, ctx)
-        if let e = els {
-            try checkJumpsIn(e, ctx)
-        }
-    case .guardStmt(_, let els):
-        try checkJumpsIn(els, ctx)
-    case .block(let inner):
-        try checkJumpsIn(inner, ctx)
-    case .whileStmt(_, let body), .repeatWhile(let body, _), .forRange(_, _, _, _, let body),
-            .forEach(_, _, _, let body):
-        try checkJumpsIn(body, loop)
-    case .switchStmt(_, let cases):
-        var sw = ctx
-        sw.inSwitch = true
-        for c in cases {
-            try checkJumpsIn(c.body, sw)
-        }
-    case .labeled(let label, let body):
-        var isLoop = false
-        var ok = false
-        switch body {
-        case .whileStmt, .repeatWhile, .forRange, .forEach:
-            isLoop = true
-            ok = true
-        case .ifStmt, .switchStmt, .block, .doCatch:
-            ok = true
-        default:
-            break
-        }
-        if !ok {
-            throw CheckError(message: "labels are only valid on loops, 'if', 'switch' and 'do' statements")
-        }
-        if ctx.labels.contains(label) {
-            throw CheckError(message: "label '\(label)' cannot be reused on an inner statement")
-        }
-        var inner = ctx
-        inner.labels.append(label)
-        if isLoop {
-            inner.loopLabels.append(label)
-        }
-        try checkJump(body, inner)
-    case .deferStmt(let body):
-        var d = JumpCtx()
-        d.inDefer = true
-        try checkJumpsIn(body, d)
-    case .doCatch(let body, let catches):
-        try checkJumpsIn(body, ctx)
-        for c in catches {
-            try checkJumpsIn(c.body, ctx)
-        }
-    case .localFunc(let f):
-        try checkJumpsIn(f.body, JumpCtx())
-    default:
-        break
-    }
 }
 
 // What a bare name refers to.
@@ -1180,6 +1298,78 @@ func opaqueKey(_ f: FuncDecl, _ owner: String?) -> String {
     return (owner ?? "") + "." + f.kind + "." + f.name + "(" + paramLabels(f).joined(separator: ":") + ")"
 }
 
+// Whether the initializer body `b` assigns `self` (or calls another
+// initializer) after a value was already given to `self` or one of its
+// stored properties `fields`. `set` is whether one was.
+func replacesSelf(_ b: [Stmt], _ fields: [FieldInfo], _ set: inout Bool) -> Bool {
+    for s in b {
+        var whole = false
+        switch s {
+        case .assign(.selfRef, _, _), .expr(.call(.method(.selfRef, "init"), _)):
+            whole = true
+        case .assign(let target, _, _):
+            switch target {
+            case .name(let n):
+                for f in fields where f.name == n {
+                    set = true
+                }
+            case .member(.selfRef, _):
+                set = true
+            default:
+                break
+            }
+        case .ifStmt(_, let then, let els):
+            if replacesSelfIn([then, els ?? []], fields, &set) {
+                return true
+            }
+        case .switchStmt(_, let cases):
+            if replacesSelfIn(cases.map { $0.body }, fields, &set) {
+                return true
+            }
+        case .doCatch(let body, let catches):
+            if replacesSelf(body, fields, &set) || replacesSelfIn(catches.map { $0.body }, fields, &set) {
+                return true
+            }
+        case .guardStmt(_, let els):
+            if replacesSelfIn([els], fields, &set) {
+                return true
+            }
+        case .block(let inner), .deferStmt(let inner):
+            if replacesSelf(inner, fields, &set) {
+                return true
+            }
+        case .whileStmt(_, let body), .repeatWhile(let body, _), .forRange(_, _, _, _, let body),
+                .forEach(_, _, _, let body):
+            // The body may run again.
+            if replacesSelf(body, fields, &set) || replacesSelf(body, fields, &set) {
+                return true
+            }
+        default:
+            break
+        }
+        if whole {
+            if set {
+                return true
+            }
+            set = true
+        }
+    }
+    return false
+}
+
+func replacesSelfIn(_ branches: [[Stmt]], _ fields: [FieldInfo], _ set: inout Bool) -> Bool {
+    let before = set
+    for b in branches {
+        var inner = before
+        let found = replacesSelf(b, fields, &inner)
+        set = set || inner
+        if found {
+            return true
+        }
+    }
+    return false
+}
+
 struct InstanceWork {
     let name: String
     let fields: [Field]
@@ -1198,12 +1388,17 @@ struct Checker {
     // to check.
     var instances: [String] = []
     var pending: [PendingBody] = []
+    // The bodies and types of the user's generics that were checked.
+    var checkedBodies: [PendingBody] = []
+    var typeInstances: [String] = []
     // Generic struct and enum declarations, by name, and the instances
     // still to finish.
     var genericStructs: [String: TypeDecl] = [:]
     var genericEnums: [String: EnumDecl] = [:]
     var instanceWork: [InstanceWork] = []
     var genericsOK = false
+    // Conditionally `Copyable` types, with the parameters that decide.
+    var copyableWhen: [String: [String]] = [:]
     // Type aliases by full name ("Owner.Name" when nested), member
     // declarations for associated type inference, the bindings inferred so
     // far ("Type.Member"), the ones being inferred, and the protocols of
@@ -1222,7 +1417,18 @@ struct Checker {
     var asyncCtx: [Bool] = [true]
     var awaitDepth = 0
     var assignTarget = false
+    var forcedTarget: Expr? = nil
     var userTask = false
+    // The library (see library.swift): its sources, its types' names, its
+    // functions not used yet, and the names of the generic ones in use.
+    let library: Library
+    var libraryTypes: [String: Bool] = [:]
+    var libraryFuncs: [String: [FuncDecl]] = [:]
+    var libraryGenerics: [String: Bool] = [:]
+    // The types of the values in `Expr.checked`.
+    var checkedTypes: [Ty] = []
+    // The next closure is `withLock`'s: its parameter is the mutex's value.
+    var lockClosure = false
     // Inferred opaque result types by `opaqueKey`, the functions still to
     // infer, and while inferring one: the first return's type.
     var opaque: [String: Ty] = [:]
@@ -1241,11 +1447,20 @@ struct Checker {
     // Whether the program imports Foundation.
     var foundation = false
     // Whether a protocol has an extension (whose members `any P` values have).
-    var usesProtocolExtensions = false
+    // The members protocol extensions add, by protocol.
+    var protoMembers: [String: [FuncDecl]] = [:]
+    // Checking a `nonisolated` method: its actor's state is outside.
+    var nonisolatedCtx = false
+    var uncheckedSendable: [String] = []
+    var finalClasses: [String] = []
     // How many optional chains (`a?.b`) enclose the expression.
     var optDepth = 0
     // Numbers hidden temporaries.
     var counter = 0
+    // How the call checked last was resolved, for the ownership checker,
+    // and how many calls enclose the expression.
+    var lastCall: CallRecord? = nil
+    var callDepth = 0
     var structs: [String: StructInfo] = [:]
     // The result type of the function being checked; nil at the top level.
     var ret: Ty? = nil
@@ -1318,7 +1533,7 @@ struct Checker {
     // A C function pointer's type: C scalars and raw pointers, optional or
     // not.
     func isCCallback(_ t: Ty) -> Bool {
-        guard case .function(let ps, let r) = t else {
+        guard case .function(let ps, let r, "") = t else {
             return false
         }
         for p in ps where !isCallbackValue(p) {
@@ -1406,6 +1621,9 @@ struct Checker {
             pt = t
             name = m
         case .name(let n):
+            if ["UnsafeMutableRawPointer", "UnsafeRawPointer", "OpaquePointer"].contains(n) && !isVariable(n) {
+                return try rawPointer(n, args, labels)
+            }
             if n != "UnsafeMutablePointer" && n != "UnsafePointer" {
                 return nil
             }
@@ -1538,6 +1756,10 @@ struct Checker {
                 return .sized(n)
             case "Void":
                 return .void
+            case "UnsafeMutableRawPointer", "OpaquePointer":
+                return .pointer(.void, true)
+            case "UnsafeRawPointer":
+                return .pointer(.void, false)
             default:
                 if structs[n] != nil {
                     return .named(n)
@@ -1587,22 +1809,12 @@ struct Checker {
                         return t
                     }
                 }
-                let library = [
-                    "UnsafeMutablePointer", "UnsafePointer", "UnsafeMutableRawPointer", "UnsafeRawPointer",
-                    "OpaquePointer", "Duration", "ContinuousClock", "ContinuousClock.Instant", "Date", "Data",
-                    "FileManager", "JSONEncoder", "JSONDecoder", "VolatileMappedRegister", "CommandLine", "Never",
-                    "Task", "Unicode", "Range", "ClosedRange", "StrideTo", "Set", "Result", "Span",
-                    "MutableSpan",
-                ]
-                if library.contains(n) || n.hasPrefix("Unsafe") || n.hasPrefix("C") && n.count <= 7 {
-                    throw Unsupported(what: "type \(n)")
-                }
                 throw CheckError(message: "cannot find type '\(n)' in scope")
             }
         case .optional(let inner):
-            return .optional(try resolve(inner))
+            return .optional(try resolveValue(inner))
         case .array(let elem):
-            return .array(try resolve(elem))
+            return .array(try resolveValue(elem))
         case .existential(let ps):
             return try existentialType(ps)
         case .dict(let k, let v):
@@ -1623,22 +1835,18 @@ struct Checker {
             return .tuple(labels, ts)
         case .generic(let n, let args):
             var types: [Ty] = []
+            // (`Task<Void, Never>` has a library type of its own.)
+            let voidOK = ["Task", "CheckedContinuation", "UnsafeContinuation"].contains(n)
             for a in args {
-                types.append(try resolveValue(a))
-            }
-            if n == "Task" && types.count == 2 && !userTask {
-                // `Task<Success, Failure>`: tasks cannot throw yet.
-                return try genericType("Task", [types[0]])
+                types.append(voidOK ? try resolve(a) : try resolveValue(a))
             }
             return try genericType(n, types)
-        case .function(let ps, let r):
+        case .function(let ps, let r, let effects):
             var pts: [Ty] = []
             for p in ps {
                 pts.append(try resolveValue(p))
             }
-            return .function(pts, try resolve(r))
-        case .throwingFunction:
-            throw Unsupported(what: "throwing closures")
+            return .function(pts, try resolve(r), effects)
         case .opaque:
             throw CheckError(message: "'some' types are only supported for function parameters and results")
         }
@@ -1681,7 +1889,11 @@ struct Checker {
                 throw CheckError(message: "'any \(p)' is not supported yet")
             }
         }
-        return .existential(ps)
+        var once: [String] = []
+        for p in ps where !once.contains(p) {
+            once.append(p)
+        }
+        return .existential(once.sorted())
     }
 
     // The requirements callable on an `any P` value, as signatures (a
@@ -1709,6 +1921,23 @@ struct Checker {
                 out.append(sig)
             }
         }
+        // Members a protocol extension adds are called the same way.
+        for p in protocolClosure(ps) {
+            for f in protoMembers[p] ?? [] where f.kind == "normal" || f.kind == "getter" {
+                var usable = f.generics.isEmpty && !f.isMutating && !f.isAsync
+                for x in f.params where mentionsSelf(x.type) || x.isInout || x.variadic {
+                    usable = false
+                }
+                if let r = f.ret, mentionsSelf(r) {
+                    usable = false
+                }
+                if usable {
+                    var sig = try signature(f, nil)
+                    sig.kind = f.kind
+                    out.append(sig)
+                }
+            }
+        }
         var seen: [Sig] = []
         for r in out {
             var dup = false
@@ -1729,9 +1958,6 @@ struct Checker {
                 throw CheckError(message: "cannot use mutating member '\(name)' on an 'any' value yet")
             }
             return r
-        }
-        if usesProtocolExtensions {
-            throw Unsupported(what: "protocol extension members on 'any' values")
         }
         throw CheckError(message: "value of type '\(display(.existential(ps)))' has no member '\(name)'")
     }
@@ -1853,6 +2079,24 @@ struct Checker {
         if convertible(have, want) {
             return
         }
+        // A function that does not throw can be used where one may.
+        if case .function(let hp, let hr, let he) = have, case .function(let wp, let wr, let we) = want,
+            sameTypes(hp, wp), same(hr, wr)
+        {
+            if he.hasSuffix("throws") && !we.hasSuffix("throws") {
+                throw CheckError(
+                    message:
+                    "invalid conversion from throwing function of type '\(display(have))' to non-throwing function type '\(display(want))'"
+                )
+            }
+            if he.hasPrefix("async") && !we.hasPrefix("async") {
+                throw CheckError(
+                    message:
+                    "invalid conversion from 'async' function of type '\(display(have))' to synchronous function type '\(display(want))'"
+                )
+            }
+            return
+        }
         switch have {
         case .null:
             throw CheckError(
@@ -1958,12 +2202,6 @@ struct Checker {
     }
 
     func checkProtocolName(_ n: String, _ userTypes: [String]) throws {
-        if ["Encodable", "Decodable", "Codable"].contains(n) {
-            throw Unsupported(what: "Codable")
-        }
-        if n == "CaseIterable" {
-            throw Unsupported(what: "CaseIterable")
-        }
         if isProtocolName(n) {
             return
         }
@@ -1998,6 +2236,7 @@ struct Checker {
     mutating func resolveExtensions(_ items: [Item]) throws -> [Item] {
         var kept: [Item] = []
         var extensions: [TypeDecl] = []
+        var conditional: [TypeDecl] = []
         var declaresError = false
         for item in items {
             switch item {
@@ -2024,33 +2263,24 @@ struct Checker {
                 protocols[p.name] = p
                 protocolOrder.append(p.name)
             case .extensionDecl(let e):
-                if e.conforms.contains("Copyable") {
-                    throw Unsupported(what: "conditional Copyable")
+                if e.copyableWhere != nil {
+                    conditional.append(e)
+                } else {
+                    extensions.append(e)
                 }
-                extensions.append(e)
             default:
                 kept.append(item)
             }
         }
+        for e in conditional {
+            try conditionalCopyable(e, kept)
+        }
         var userTypes: [String] = []
         for item in kept {
             switch item {
-            case .function(let f):
-                if hasNoncopyableGenerics(f.generics) {
-                    throw Unsupported(what: "noncopyable generics")
-                }
             case .typeDecl(let d):
-                if hasNoncopyableGenerics(d.generics) {
-                    throw Unsupported(what: "noncopyable generics")
-                }
-                for m in d.body.methods where hasNoncopyableGenerics(m.generics) {
-                    throw Unsupported(what: "noncopyable generics")
-                }
                 userTypes.append(d.name)
             case .enumDecl(let d):
-                if d.noncopyable {
-                    throw Unsupported(what: "noncopyable enums")
-                }
                 userTypes.append(d.name)
             default:
                 break
@@ -2084,7 +2314,7 @@ struct Checker {
         var conforms: [String: [String]] = [:]
         for item in kept {
             switch item {
-            case .typeDecl(let d):
+            case .typeDecl(let d) where conforms[d.name] == nil:
                 var cs = d.conforms
                 if let sup = d.superclass, isProtocolName(sup) {
                     cs.insert(sup, at: 0)
@@ -2092,7 +2322,7 @@ struct Checker {
                 methods[d.name] = d.body.methods
                 statics[d.name] = d.body.statics
                 conforms[d.name] = cs
-            case .enumDecl(let d):
+            case .enumDecl(let d) where conforms[d.name] == nil:
                 var cs = d.conforms
                 if let r = d.rawType, case .name(let n) = r, isProtocolName(n) {
                     cs.insert(n, at: 0)
@@ -2113,7 +2343,6 @@ struct Checker {
                 }
             }
         }
-        var protoMembers: [String: [FuncDecl]] = [:]
         for ext in extensions {
             if !ext.body.fields.isEmpty {
                 throw CheckError(message: "extensions must not contain stored properties")
@@ -2126,15 +2355,11 @@ struct Checker {
                     throw CheckError(message: "static stored properties not supported in protocol extensions")
                 }
                 protoMembers[ext.name] = (protoMembers[ext.name] ?? []) + ext.body.methods
-                usesProtocolExtensions = true
                 continue
             }
             guard methods[ext.name] != nil else {
                 if isBuiltinTypeName(ext.name) || builtinProtocols.contains(ext.name) {
                     throw CheckError(message: "extensions of built-in type '\(ext.name)' are not supported yet")
-                }
-                if ext.name.contains(".") {
-                    throw Unsupported(what: "nested types")
                 }
                 throw CheckError(message: "cannot find type '\(ext.name)' in scope")
             }
@@ -2180,6 +2405,9 @@ struct Checker {
                     }
                 }
             }
+            if !isLibraryType(name) {
+                try checkCodable(item, closure.contains("Encodable"), closure.contains("Decodable"), methods[name]!)
+            }
             var seen: [String] = []
             for p in cs {
                 try checkProtocolName(p, userTypes)
@@ -2224,12 +2452,86 @@ struct Checker {
                     raw = nil
                 }
                 out.append(
-                        .enumDecl(EnumDecl(name: d.name, generics: d.generics, rawType: raw, conforms: cs, body: body)))
+                        .enumDecl(
+                        EnumDecl(
+                            name: d.name, generics: d.generics, rawType: raw, conforms: cs, body: body,
+                            noncopyable: d.noncopyable)))
             default:
                 break
             }
         }
+        // `CaseIterable`: a synthesized `static let allCases`.
+        for i in 0..<out.count {
+            guard case .enumDecl(let d) = out[i], d.conforms.contains("CaseIterable"),
+                !d.body.statics.contains(where: { $0.name == "allCases" })
+            else {
+                continue
+            }
+            var values: [Expr] = []
+            for cs in d.body.cases {
+                if !cs.payload.isEmpty || !d.generics.isEmpty {
+                    throw CheckError(message: "type '\(d.name)' does not conform to protocol 'CaseIterable'")
+                }
+                values.append(.implicitMember(cs.name))
+            }
+            var body = d.body
+            body.statics.append(
+                StaticDecl(mutable: false, name: "allCases", type: .array(.name(d.name)), value: .array(values)))
+            out[i] = .enumDecl(
+                EnumDecl(
+                    name: d.name, generics: d.generics, rawType: d.rawType, conforms: d.conforms, body: body,
+                    noncopyable: d.noncopyable))
+        }
         return out
+    }
+
+    // `extension T: Copyable where P: Copyable {}`: `T`'s instances are
+    // copyable when the parameters it names are.
+    mutating func conditionalCopyable(_ e: TypeDecl, _ items: [Item]) throws {
+        var found = false
+        var noncopyable = false
+        var generics: [GenericParam] = []
+        var hasDeinit = false
+        for item in items where !found {
+            switch item {
+            case .typeDecl(let d) where d.name == e.name && d.kind == "struct":
+                found = true
+                noncopyable = d.noncopyable
+                generics = d.generics
+                hasDeinit = d.body.methods.contains(where: { $0.kind == "deinit" })
+            case .enumDecl(let d) where d.name == e.name:
+                found = true
+                noncopyable = d.noncopyable
+                generics = d.generics
+            default:
+                break
+            }
+        }
+        if !found {
+            throw CheckError(
+                message: "conditional 'Copyable' conformance requires a generic struct or enum, not '\(e.name)'")
+        }
+        let redundant = CheckError(message: "redundant conformance of '\(e.name)' to 'Copyable'")
+        if !noncopyable {
+            throw redundant
+        }
+        if hasDeinit {
+            throw CheckError(
+                message: "deinitializer cannot be declared in generic struct '\(e.name)' that conforms to 'Copyable'")
+        }
+        let params = e.copyableWhere ?? []
+        for p in params {
+            guard let g = generics.first(where: { $0.name == p }) else {
+                throw CheckError(message: "cannot find type '\(p)' in scope")
+            }
+            if !g.noncopyable {
+                throw CheckError(message: "generic parameter '\(p)' is already 'Copyable'")
+            }
+        }
+        if copyableWhen[e.name] != nil {
+            throw redundant
+        }
+        copyableWhen[e.name] = params
     }
 
     // The operator function `name` taking operands of types `a` and `b`: a
@@ -2369,16 +2671,36 @@ struct Checker {
                 if sequenceIterator(name) == nil {
                     throw failP
                 }
+            case "Sendable":
+                try checkSendable(name, info)
+            case "CaseIterable":
+                break
+            case "Encodable", "Decodable":
+                try checkCoded(name, p)
             default:
                 try checkRequirements(name, p, failP)
             }
         }
     }
 
-    // Whether `t` is a noncopyable struct.
+    // Whether values of `t` are noncopyable: a `~Copyable` struct or enum,
+    // or an optional of one.
     func isNoncopyable(_ t: Ty) -> Bool {
+        switch t {
+        case .named(let n):
+            return structs[n]?.noncopyable == true
+        case .optional(let inner):
+            return isNoncopyable(inner)
+        default:
+            return false
+        }
+    }
+
+    // Whether `t` is a noncopyable struct, which the Rust checker
+    // represents as a class.
+    func isNoncopyableStruct(_ t: Ty) -> Bool {
         if case .named(let n) = t, let info = structs[n] {
-            return info.noncopyable
+            return info.noncopyable && !info.isEnum
         }
         return false
     }
@@ -2394,6 +2716,9 @@ struct Checker {
         if case .named(let n) = base {
             let bound = try assocBinding(n, member)
             if let t = bound {
+                return t
+            }
+            if member == "Element", let it = sequenceIterator(n), case .named(let i) = it, let t = iteratorElement(i) {
                 return t
             }
         }
@@ -2564,18 +2889,13 @@ struct Checker {
             typeParams[a.name] = at
         }
         for f in decl.funcs {
-            if f.kind != "normal" && f.kind != "init" {
-                throw Unsupported(what: "this requirement")
-            }
             var want = try signature(f, nil)
-            if !want.inouts.isEmpty {
-                throw Unsupported(what: "inout requirements")
-            }
+            let wantInouts = want.inouts
             if f.kind == "init" {
                 want = Sig(name: want.name, labels: want.labels, params: want.params, ret: .named(name))
             }
             var have: Sig? = nil
-            let candidates = f.kind == "init" ? info.inits : info.methods
+            let candidates = f.kind == "init" ? info.inits : f.kind == "static" ? info.staticMethods : info.methods
             for s in candidates where s.name == want.name && s.labels == want.labels {
                 if have == nil || sameTypes(s.params, want.params) {
                     have = s
@@ -2590,15 +2910,26 @@ struct Checker {
             }
             // A requirement that throws may be met by a method that doesn't,
             // but not the other way around.
-            if h.throwsType != nil && !f.throwing {
+            if h.throwsType != nil && !f.throwing || h.isAsync && !f.isAsync || h.inouts != wantInouts {
                 throw fail
             }
         }
         for p in decl.props {
+            let want = try resolveValue(p.type)
             if p.isStatic {
-                throw Unsupported(what: "static requirements")
+                if let v = info.statics[p.name] {
+                    if !same(v.ty, want) || (p.settable && !v.mutable) {
+                        throw fail
+                    }
+                } else if let v = staticMember(name, p.name), !p.settable {
+                    if !same(v.ty, want) {
+                        throw fail
+                    }
+                } else {
+                    throw fail
+                }
+                continue
             }
-            let want = try resolve(p.type)
             if let f = fieldNamed(info, p.name), let t = f.ty {
                 if !same(t, want) || (p.settable && !f.mutable) {
                     throw fail
@@ -2628,9 +2959,14 @@ struct Checker {
         var params: [Ty] = []
         var inouts: [Bool] = []
         var escaping: [Bool] = []
+        var names: [String] = []
         for p in f.params {
+            if names.contains(p.name) {
+                throw CheckError(message: "invalid redeclaration of '\(p.name)'")
+            }
+            names.append(p.name)
             labels.append(p.label ?? "")
-            params.append(try resolve(p.type))
+            params.append(try resolveValue(p.type))
             inouts.append(p.isInout)
             escaping.append(p.escaping)
         }
@@ -2669,15 +3005,16 @@ struct Checker {
         var throwsType: Ty? = nil
         if f.throwing {
             throwsType = anyError
-            if let tr = f.throwsType, case .name("rethrows") = tr {
-                throw Unsupported(what: "rethrows")
-            }
             if let tr = f.throwsType {
-                if case .name("Never") = tr {
+                if case .name("rethrows") = tr {
+                    if !takesThrowingFunction(f) {
+                        throw CheckError(message: "'rethrows' function must take a throwing function argument")
+                    }
+                } else if case .name("Never") = tr {
                     throwsType = nil
                 } else {
-                    let et = try resolve(tr)
-                    if !isErrorType(et) {
+                    let et = try resolveValue(tr)
+                    if !isErrorType(et) && placeholders.isEmpty {
                         throw CheckError(message: "thrown type '\(display(et))' does not conform to the 'Error' protocol")
                     }
                     throwsType = et
@@ -2685,9 +3022,6 @@ struct Checker {
             }
         }
         if throwsType != nil {
-            if f.kind == "init", let o = owner, structs[o]!.isClass {
-                throw Unsupported(what: "throwing class initializers")
-            }
             if f.kind != "normal" && f.kind != "static" && f.kind != "init" {
                 throw CheckError(message: "only functions, methods and initializers can throw yet")
             }
@@ -2704,85 +3038,56 @@ struct Checker {
                 throw CheckError(message: "C function pointer type '\(display(params[k]))' cannot be represented in C")
             }
             for k in 0..<params.count
-            where inouts[k] || !(isCType(params[k]) || isCStruct(params[k]) || isFunction(params[k])) {
+            where inouts[k]
+                || !(isCType(params[k]) || isCStruct(params[k]) || isFunction(params[k]) || isOptionalPointer(params[k]))
+            {
                 throw CheckError(
                     message: "'@_extern(c)' function parameter of type '\(display(params[k]))' cannot be represented in C")
             }
-            if !isCType(ret) && !isCStruct(ret) && !same(ret, .void) {
+            if !isCType(ret) && !isCStruct(ret) && !same(ret, .void) && !isOptionalPointer(ret) {
                 throw CheckError(
                     message: "'@_extern(c)' function result of type '\(display(ret))' cannot be represented in C")
             }
         }
         sig.isMutating = f.isMutating
         sig.isAsync = f.isAsync
+        sig.nonisolated = f.nonisolated
         sig.externC = f.externC != nil
         sig.throwsType = throwsType
+        if throwsType != nil, let tr = f.throwsType, case .name("rethrows") = tr {
+            sig.isRethrows = true
+        }
+        for p in f.params where p.variadic {
+            sig.variadic = paramVariadic(f)
+        }
         if inouts.contains(true) {
             sig.inouts = inouts
         }
         sig.escaping = escaping
+        for k in 0..<f.params.count {
+            let p = f.params[k]
+            let owns = p.convention == "consuming" || (p.convention.isEmpty && f.kind == "init")
+            sig.owned.append(owns && !p.isInout && isNoncopyable(params[k]))
+        }
+        if let o = owner, f.consuming {
+            sig.consumingSelf = structs[o]!.noncopyable
+        }
         return sig
     }
 
     mutating func checkFile(_ source: File) throws {
-        for m in source.imports where m != "Foundation" {
-            throw Unsupported(what: "imports")
-        }
         if !source.tests.isEmpty {
             throw Unsupported(what: "tests")
         }
-        if !source.exposes.isEmpty {
-            throw Unsupported(what: "Wasm exports")
-        }
-        if source.asyncCode {
-            throw Unsupported(what: "async closures")
-        }
-        if source.sendable {
-            throw Unsupported(what: "Sendable")
-        }
-        if source.variadic {
-            throw Unsupported(what: "variadic parameters")
-        }
-        if source.isolation {
-            throw Unsupported(what: "actor isolation")
-        }
+        uncheckedSendable = source.uncheckedSendable
+        finalClasses = source.finalClasses
         foundation = source.imports.contains("Foundation")
-        // The library's `CommandLine.arguments`.
-        var commandLine = StructInfo()
-        commandLine.isEnum = true
-        commandLine.staticGetters = [Sig(name: "arguments", labels: [], params: [], ret: .array(.string))]
-        structs["CommandLine"] = commandLine
-        // The library's `Unicode.Scalar`.
-        var scalar = StructInfo()
-        scalar.fields = [FieldInfo(name: "value", ty: .sized("UInt32"), mutable: false, hasDefault: false)]
-        scalar.inits = [Sig(name: "init", labels: ["_value"], params: [.sized("UInt32")], ret: .named("Unicode.Scalar"))]
-        scalar.getters = [
-            Sig(name: "description", labels: [], params: [], ret: .string),
-            Sig(name: "isASCII", labels: [], params: [], ret: .bool),
-        ]
-        structs["Unicode.Scalar"] = scalar
-        conformances["Unicode.Scalar"] = ["Hashable", "Comparable", "CustomStringConvertible", "Equatable"]
-        for item in source.items {
-            switch item {
-            case .function(let f):
-                try checkJumps(f.body, false, false)
-            case .statement(let s):
-                try checkJumps([s], false, false)
-            case .typeDecl(let d):
-                for m in d.body.methods {
-                    try checkJumps(m.body, false, false)
-                }
-            case .enumDecl(let d):
-                for m in d.body.methods {
-                    try checkJumps(m.body, false, false)
-                }
-            case .extensionDecl(let d):
-                for m in d.body.methods {
-                    try checkJumps(m.body, false, false)
-                }
-            case .protocolDecl, .typeAlias:
-                break
-            }
+        var ownSpan = false
+        for item in source.items where itemName(item) == "Span" {
+            ownSpan = true
+        }
+        if !ownSpan {
+            try checkSpans(source.items)
         }
         var kept: [Item] = []
         var items = source.items
@@ -2796,15 +3101,16 @@ struct Checker {
                 break
             }
         }
-        if !userTask {
-            items += try taskPrelude()
-        }
+        let libraryDecls = try libraryItems(source)
+        items += libraryDecls
         for item in try resolveExtensions(items) {
             switch item {
             case .typeDecl(let d) where !d.generics.isEmpty:
-                if (d.kind != "struct" && d.kind != "class") || d.noncopyable || !d.body.cases.isEmpty
-                    || d.name.contains(".")
-                {
+                if isBuiltinTypeName(d.name) || isBuiltinFuncName(d.name) {
+                    throw CheckError(message: "invalid redeclaration of '\(d.name)'")
+                }
+                hasNested = hasNested || d.name.contains(".")
+                if (d.kind != "struct" && d.kind != "class") || !d.body.cases.isEmpty {
                     throw Unsupported(what: "this type")
                 }
                 if genericStructs[d.name] != nil {
@@ -2812,7 +3118,11 @@ struct Checker {
                 }
                 genericStructs[d.name] = d
             case .enumDecl(let d) where !d.generics.isEmpty:
-                if !d.body.fields.isEmpty || d.name.contains(".") || d.rawType != nil {
+                if isBuiltinTypeName(d.name) || isBuiltinFuncName(d.name) {
+                    throw CheckError(message: "invalid redeclaration of '\(d.name)'")
+                }
+                hasNested = hasNested || d.name.contains(".")
+                if !d.body.fields.isEmpty || d.rawType != nil {
                     throw Unsupported(what: "this type")
                 }
                 if genericEnums[d.name] != nil || genericStructs[d.name] != nil {
@@ -2835,8 +3145,7 @@ struct Checker {
         }
         var file = File(items: kept, imports: [], tests: [])
         let reserved = [
-            "Int", "Double", "Bool", "String", "Character", "Void", "Array", "Optional", "Dictionary",
-            "Duration", "ContinuousClock", "Unicode", "Date", "Error",
+            "Int", "Double", "Bool", "String", "Character", "Void", "Array", "Optional", "Dictionary", "Error",
         ]
         for item in file.items {
             switch item {
@@ -2853,11 +3162,13 @@ struct Checker {
             switch item {
             case .typeDecl(let d):
                 if (d.kind != "struct" && d.kind != "class" && d.kind != "actor") || !d.generics.isEmpty
-                    || !d.body.cases.isEmpty || reserved.contains(d.name)
+                    || !d.body.cases.isEmpty
                 {
                     throw Unsupported(what: "this type")
                 }
-                if structs[d.name] != nil || genericStructs[d.name] != nil || genericEnums[d.name] != nil {
+                if structs[d.name] != nil || genericStructs[d.name] != nil || genericEnums[d.name] != nil
+                    || isBuiltinTypeName(d.name) || isBuiltinFuncName(d.name)
+                {
                     throw CheckError(message: "invalid redeclaration of '\(d.name)'")
                 }
                 var info = StructInfo()
@@ -2869,15 +3180,18 @@ struct Checker {
                 typeMembers[d.name] = TypeMembers(methods: d.body.methods, fields: d.body.fields, params: [:])
             case .enumDecl(let d):
                 if !d.generics.isEmpty
-                    || !d.body.fields.isEmpty || reserved.contains(d.name)
+                    || !d.body.fields.isEmpty
                 {
                     throw Unsupported(what: "this type")
                 }
-                if structs[d.name] != nil {
+                if structs[d.name] != nil || genericStructs[d.name] != nil || genericEnums[d.name] != nil
+                    || isBuiltinTypeName(d.name) || isBuiltinFuncName(d.name)
+                {
                     throw CheckError(message: "invalid redeclaration of '\(d.name)'")
                 }
                 var info = StructInfo()
                 info.isEnum = true
+                info.noncopyable = d.noncopyable
                 structs[d.name] = info
                 structOrder.append(d.name)
                 typeMembers[d.name] = TypeMembers(methods: d.body.methods, fields: [], params: [:])
@@ -2996,7 +3310,8 @@ struct Checker {
                 stripped.append(
                         .enumDecl(
                         EnumDecl(
-                            name: d.name, generics: d.generics, rawType: d.rawType, conforms: d.conforms, body: body)))
+                            name: d.name, generics: d.generics, rawType: d.rawType, conforms: d.conforms, body: body,
+                            noncopyable: d.noncopyable)))
             default:
                 stripped.append(item)
             }
@@ -3009,10 +3324,6 @@ struct Checker {
                 if f.kind != "normal" {
                     throw Unsupported(what: "this function")
                 }
-                if ["print", "min", "max", "abs", "fatalError", "precondition", "assert", "readLine"].contains(f.name)
-                {
-                    throw Unsupported(what: "a function named like a builtin")
-                }
                 if !f.generics.isEmpty {
                     try declareGeneric(f)
                     continue
@@ -3021,9 +3332,7 @@ struct Checker {
                 for s in funcs where s.name == f.name && s.labels == sig.labels && sameTypes(s.params, sig.params) {
                     throw CheckError(message: "invalid redeclaration of '\(sig.name)(\(labelsText(sig.labels)))'")
                 }
-                for g in genericFuncs where g.name == f.name {
-                    throw Unsupported(what: "overloads")
-                }
+                try checkFuncName(f.name)
                 funcs.append(sig)
             case .typeDecl(let d):
                 try registerMethods(d.name, d.body.methods)
@@ -3166,9 +3475,9 @@ struct Checker {
             case .function(let f) where f.generics.isEmpty:
                 try funcBody(f, funcs[i], nil)
                 i += 1
-            case .typeDecl(let d):
+            case .typeDecl(let d) where !isLibraryType(d.name):
                 try methodBodies(d.name, d.body.methods)
-            case .enumDecl(let d):
+            case .enumDecl(let d) where !isLibraryType(d.name):
                 try methodBodies(d.name, d.body.methods)
             default:
                 break
@@ -3179,23 +3488,30 @@ struct Checker {
         while let p = pending.popLast() {
             typeParams = p.types
             try funcBody(p.decl, p.sig, p.owner)
+            checkedBodies.append(p)
             typeParams = [:]
             try finishInstances()
         }
         // A struct may not contain itself, except through an array.
         var state: [String: Int] = [:]
-        for s in structOrder where !structs[s]!.isClass && !structs[s]!.noncopyable {
+        for s in structOrder where !structs[s]!.isClass && !isNoncopyableStruct(.named(s)) {
             try visit(s, &state)
         }
-        try checkDefinite(file.items)
-        try checkTryPositions(file.items)
+        var own: [Item] = []
+        for item in file.items where !isLibraryType(itemName(item)) {
+            own.append(item)
+        }
+        try checkDefinite(own, checkedBodies)
+        try checkTryPositions(own)
         var anyNoncopyable = false
-        for (_, info) in structs where info.noncopyable {
+        for (n, info) in structs where info.noncopyable && (!isLibraryType(n) || n.contains("<")) {
             anyNoncopyable = true
         }
         if anyNoncopyable || sawConsume {
-            try checkMoves(file.items)
+            try checkMoves(own)
         }
+        try checkSpanUses(own)
+        try checkExports(source)
         for t in pointerStructs where !isCStruct(t) {
             throw CheckError(
                 message:
@@ -3208,26 +3524,23 @@ struct Checker {
     // after the whole program type-checks, structural rules first, then
     // every function body.
     func checkMoves(_ items: [Item]) throws {
-        var m = Mover(c: self)
-        for name in structOrder {
+        var m = Mover(self)
+        for name in structOrder + typeInstances {
             let info = structs[name]!
-            if !info.isEnum {
-                continue
-            }
             for cs in info.cases {
                 for t in cs.payload {
                     try m.checkCopyable(t)
-                    if isNoncopyable(t) {
+                    if isNoncopyable(t) && !info.noncopyable {
                         throw CheckError(
-                            message: "associated value '\(cs.name)' of 'Copyable'-conforming enum '\(name)' has non-Copyable type '\(display(t))'")
+                            message:
+                            "associated value '\(cs.name)' of 'Copyable'-conforming enum '\(name)' has non-Copyable type '\(display(t))'"
+                        )
                     }
                 }
             }
         }
-        for item in items {
-            guard case .typeDecl(let d) = item, d.generics.isEmpty, let info = structs[d.name] else {
-                continue
-            }
+        for name in structOrder + typeInstances where !isLibraryType(name) {
+            let info = structs[name]!
             for fi in info.fields {
                 guard let t = fi.ty else {
                     continue
@@ -3239,66 +3552,94 @@ struct Checker {
                 if !info.noncopyable && !info.isClass {
                     throw CheckError(
                         message:
-                        "stored property '\(fi.name)' of 'Copyable'-conforming struct '\(d.name)' has non-Copyable type '\(display(t))'"
+                        "stored property '\(fi.name)' of 'Copyable'-conforming struct '\(name)' has non-Copyable type '\(display(t))'"
                     )
                 }
-                for f in d.body.fields where f.name == fi.name && !f.ownership.isEmpty {
+                for f in typeMembers[name]!.fields where f.name == fi.name && !f.ownership.isEmpty {
                     throw CheckError(
                         message: "'weak' and 'unowned' cannot be applied to noncopyable type '\(display(t))'")
                 }
             }
         }
-        for item in items {
-            if case .function(let f) = item, f.generics.isEmpty {
-                m.funcDecls.append(f)
-            }
-        }
         // Top-level code, in order: its variables are globals.
-        m.topLevel = true
         for item in items {
             if case .statement(let st) = item {
                 _ = try m.stmt(st)
             }
         }
+        var i = 0
         for item in items {
             switch item {
             case .function(let f) where f.generics.isEmpty:
-                var fm = Mover(c: self, funcDecls: m.funcDecls)
-                try fm.function(f, nil)
+                var fm = Mover(self)
+                try fm.function(f, funcs[i], nil)
+                i += 1
             case .typeDecl(let d) where d.generics.isEmpty:
-                for f in d.body.methods {
-                    var fm = Mover(c: self, funcDecls: m.funcDecls)
-                    try fm.function(f, d.name)
-                }
+                try memberMoves(d.name, d.body.methods)
             case .enumDecl(let d) where d.generics.isEmpty:
-                for f in d.body.methods {
-                    var fm = Mover(c: self, funcDecls: m.funcDecls)
-                    try fm.function(f, d.name)
-                }
+                try memberMoves(d.name, d.body.methods)
             default:
                 break
             }
         }
+        for p in checkedBodies {
+            var fm = Mover(self)
+            fm.c.typeParams = p.types
+            try fm.function(p.decl, p.sig, p.owner)
+        }
     }
 
-    // `Task` as a generic struct, the function `Task { ... }` becomes, and
-    // `Never` (for `Task<T, Never>`), as the compiler's prelude declares
-    // them.
-    func taskPrelude() throws -> [Item] {
-        let text = [
-            "enum Never {}",
-            "struct Task<Success: Sendable> {",
-            "    let value: Success",
-            "    func cancel() {}",
-            "}",
-            "func __tsTask<Success>(_ operation: () -> Success) -> Task<Success> {",
-            "    return Task<Success>(value: operation())",
-            "}",
-        ].joined(separator: "\n")
-        let chars = Array(text)
-        var lexer = Lexer(src: chars, end: chars.count, pos: 0, inner: false)
-        var parser = Parser(toks: try lexer.run(), pos: 0)
-        return try parser.file().items
+    // The uses of spans, in the user's functions and top-level code.
+    func checkSpanUses(_ items: [Item]) throws {
+        if !structs.keys.contains(where: { spanType(.named($0)) != nil }) {
+            return
+        }
+        var top = SpanWalk(Mover(self))
+        for item in items {
+            if case .statement(let st) = item {
+                try top.stmt(st)
+            }
+        }
+        var i = 0
+        for item in items {
+            switch item {
+            case .function(let f) where f.generics.isEmpty:
+                try spanUses(f, funcs[i], nil, [:])
+                i += 1
+            case .typeDecl(let d) where d.generics.isEmpty:
+                try memberSpanUses(d.name, d.body.methods)
+            case .enumDecl(let d) where d.generics.isEmpty:
+                try memberSpanUses(d.name, d.body.methods)
+            default:
+                break
+            }
+        }
+        for p in checkedBodies {
+            try spanUses(p.decl, p.sig, p.owner, p.types)
+        }
+    }
+
+    func spanUses(_ f: FuncDecl, _ sig: Sig, _ owner: String?, _ types: [String: Ty]) throws {
+        var m = Mover(self)
+        m.c.typeParams = types
+        try m.enter(f, sig, owner)
+        var walk = SpanWalk(m)
+        try walk.block(f.body)
+    }
+
+    func memberSpanUses(_ name: String, _ methods: [FuncDecl]) throws {
+        let sigs = methodSigs(name, methods)
+        for k in 0..<methods.count {
+            try spanUses(methods[k], sigs[k], name, [:])
+        }
+    }
+
+    func memberMoves(_ name: String, _ methods: [FuncDecl]) throws {
+        let sigs = methodSigs(name, methods)
+        for k in 0..<methods.count {
+            var m = Mover(self)
+            try m.function(methods[k], sigs[k], name)
+        }
     }
 
     // Infers the underlying types of pending `some P` results by checking
@@ -3411,12 +3752,12 @@ struct Checker {
             if fieldNamed(info, f.name) != nil {
                 throw CheckError(message: "invalid redeclaration of '\(f.name)'")
             }
-            if f.name.hasPrefix("$") && f.name != "$discarded" {
+            if f.name.hasPrefix("$") && f.name != "$discarded" && !f.name.hasPrefix("$lazy_") {
                 throw Unsupported(what: "this field")
             }
             var ty: Ty? = nil
             if let r = f.type {
-                ty = try resolve(r)
+                ty = try resolveValue(r)
             }
             if !f.ownership.isEmpty {
                 guard let t = ty else {
@@ -3460,7 +3801,7 @@ struct Checker {
             }
             var payload: [Ty] = []
             for p in c.payload {
-                payload.append(try resolve(p))
+                payload.append(try resolveValue(p))
             }
             if info.rawType != nil && !payload.isEmpty {
                 throw CheckError(message: "enum with raw type cannot have cases with arguments")
@@ -3509,7 +3850,7 @@ struct Checker {
         staticCtx = name
         var annotated: Ty? = nil
         if let r = st.type {
-            annotated = try resolve(r)
+            annotated = try resolveValue(r)
         }
         var t = try expr(st.value, annotated)
         staticCtx = nil
@@ -3638,20 +3979,6 @@ struct Checker {
 
     // `Unicode.Scalar(v)`: failable except from a `UInt8` (the library's
     // overloads of `__tsScalar`).
-    mutating func scalarInit(_ args: [Arg], _ labels: [String]) throws -> Ty {
-        if labels != [""] {
-            throw Unsupported(what: "this initializer")
-        }
-        let t = try expr(args[0].value, nil)
-        switch display(t) {
-        case "UInt8":
-            return .named("Unicode.Scalar")
-        case "UInt32", "UInt16", "Int":
-            return .optional(.named("Unicode.Scalar"))
-        default:
-            throw Unsupported(what: "this initializer")
-        }
-    }
 
     // The instance of generic type `name` for `types`, created on first use.
     mutating func genericType(_ name: String, _ types: [Ty]) throws -> Ty {
@@ -3674,10 +4001,17 @@ struct Checker {
                 )
             }
             return .pointer(t, name == "UnsafeMutablePointer")
-        case ("UnsafeMutablePointer", _), ("UnsafePointer", _), ("VolatileMappedRegister", _):
-            throw Unsupported(what: "type \(name)")
+        case ("VolatileMappedRegister", 1) where isLibraryType(name) && !isInteger(types[0]) && !hasUnknown(types[0]):
+            throw CheckError(message: "volatile registers hold fixed-width integers, not '\(display(types[0]))'")
         default:
             break
+        }
+        if let t = try failureType(name, types) {
+            return t
+        }
+        // While inferring, a type argument may still be unknown.
+        for t in types where hasUnknown(t) && (genericStructs[name] != nil || genericEnums[name] != nil) {
+            return .unknown
         }
         var generics: [GenericParam] = []
         if let d = genericStructs[name] {
@@ -3688,7 +4022,7 @@ struct Checker {
             if structs[name] != nil || isBuiltinTypeName(name) {
                 throw CheckError(message: "cannot specialize non-generic type '\(name)'")
             }
-            throw Unsupported(what: "type \(name)")
+            throw CheckError(message: "cannot find type '\(name)' in scope")
         }
         if generics.count != types.count {
             let how = types.count > generics.count ? "many" : "few"
@@ -3697,6 +4031,12 @@ struct Checker {
             )
         }
         for k in 0..<generics.count {
+            if !generics[k].noncopyable && isNoncopyable(types[k]) {
+                throw CheckError(
+                    message:
+                    "noncopyable type '\(display(types[k]))' cannot be substituted for copyable generic parameter '\(generics[k].name)' in '\(name)'"
+                )
+            }
             for c in generics[k].constraints where !conforms(types[k], c) {
                 throw CheckError(message: "type '\(display(types[k]))' does not conform to protocol '\(c)'")
             }
@@ -3705,7 +4045,11 @@ struct Checker {
         for t in types {
             shown.append(swiftTypeName(t))
         }
-        let inst = "\(name)<\(shown.joined(separator: ", "))>"
+        var inst = "\(name)<\(shown.joined(separator: ", "))>"
+        if name.hasPrefix("__InlineArray") {
+            // The library's `InlineArray<N, Element>`.
+            inst = "InlineArray<\(String(name.dropFirst(13))), \(shown[0])>"
+        }
         if structs[inst] != nil {
             return .named(inst)
         }
@@ -3725,7 +4069,18 @@ struct Checker {
         var info = StructInfo()
         info.isEnum = genericEnums[name] != nil
         info.isClass = genericStructs[name]?.kind == "class"
+        info.noncopyable = genericStructs[name]?.noncopyable ?? genericEnums[name]!.noncopyable
+        if info.noncopyable, let when = copyableWhen[name] {
+            // Copyable when the parameters it names are.
+            info.noncopyable = false
+            for k in 0..<generics.count where when.contains(generics[k].name) && isNoncopyable(types[k]) {
+                info.noncopyable = true
+            }
+        }
         structs[inst] = info
+        if !isLibraryType(name) {
+            typeInstances.append(inst)
+        }
         conformances[inst] = conformances[name]
         if let d = genericStructs[name] {
             typeMembers[inst] = TypeMembers(methods: d.body.methods, fields: d.body.fields, params: params)
@@ -3800,6 +4155,9 @@ struct Checker {
             }
             (typeParams, selfType, staticCtx, ret) = saved
             scopes = savedScopes
+            if isLibraryType(w.name) {
+                continue
+            }
             let sigs = methodSigs(w.name, w.methods)
             for k in 0..<w.methods.count {
                 pending.append(PendingBody(decl: w.methods[k], sig: sigs[k], types: w.types, owner: w.name))
@@ -3812,7 +4170,9 @@ struct Checker {
     mutating func inferGenericInit(_ name: String, _ args: [Arg], _ labels: [String], _ expected: Ty?) throws -> String {
         if let e = expected {
             let t = optionalInner(e) ?? e
-            if case .named(let n) = t, n.hasPrefix(name + "<") {
+            if case .named(let n) = t,
+                n.hasPrefix(name.hasPrefix("__InlineArray") ? "InlineArray<\(String(name.dropFirst(13)))," : name + "<")
+            {
                 return n
             }
         }
@@ -3907,8 +4267,13 @@ struct Checker {
 
     mutating func registerMethods(_ name: String, _ methods: [FuncDecl]) throws {
         var info = structs[name]!
+        var hasDeinit = false
         for m in methods {
             if m.kind == "deinit" && (info.isClass || info.noncopyable) {
+                if hasDeinit {
+                    throw CheckError(message: "invalid redeclaration of 'deinit()'")
+                }
+                hasDeinit = true
                 continue
             }
             if !["normal", "init", "getter", "setter", "static", "staticGetter"].contains(m.kind) {
@@ -4023,6 +4388,9 @@ struct Checker {
 
     // A computed property of type `s` (its getter), if any.
     func getterNamed(_ s: String, _ name: String) -> Sig? {
+        if name == "subscript" {
+            return nil
+        }
         for g in structs[s]!.getters where g.name == name {
             return g
         }
@@ -4059,6 +4427,8 @@ struct Checker {
         for first in getters where first.name == "subscript" && first.labels == labels {
             let sig = try overload(getters, first, args)
             try checkArgs(args, sig)
+            // Not a call that is written as one.
+            lastCall = nil
             return sig
         }
         var shown = ""
@@ -4079,13 +4449,13 @@ struct Checker {
     func ownership(_ word: String, _ ty: Ty) throws {
         // Noncopyable structs count as classes here, as they do in the
         // Rust checker (which reports them later).
-        if word == "weak", let inner = optionalInner(ty), isClass(inner) || isNoncopyable(inner) {
+        if word == "weak", let inner = optionalInner(ty), isClass(inner) || isNoncopyableStruct(inner) {
             return
         }
-        if word == "unowned" && (isClass(ty) || isNoncopyable(ty)) {
+        if word == "unowned" && (isClass(ty) || isNoncopyableStruct(ty)) {
             return
         }
-        if word == "weak" && (isClass(ty) || isNoncopyable(ty)) {
+        if word == "weak" && (isClass(ty) || isNoncopyableStruct(ty)) {
             throw CheckError(message: "'weak' variable should have optional type '\(display(ty))?'")
         }
         throw CheckError(message: "'\(word)' may only be applied to class types, not '\(display(ty))'")
@@ -4094,7 +4464,7 @@ struct Checker {
     func isClass(_ t: Ty) -> Bool {
         switch t {
         case .named(let n):
-            return structs[n]!.isClass
+            return structs[n]?.isClass ?? false
         default:
             return false
         }
@@ -4117,7 +4487,7 @@ struct Checker {
         switch have {
         case .named(let a):
             if case .named(let b) = want {
-                return a != b && structs[a]!.isClass && structs[b]!.isClass && isSubclass(a, b)
+                return a != b && (structs[a]?.isClass ?? false) && (structs[b]?.isClass ?? false) && isSubclass(a, b)
             }
             return false
         case .optional(let h):
@@ -4220,6 +4590,30 @@ struct Checker {
             }
             structs[name] = info
         }
+        // A failing class initializer frees its object without running
+        // `deinit`, which Swift runs once all stored properties are set.
+        var deinits: [String] = []
+        var failing: [String] = []
+        for item in file.items {
+            if case .typeDecl(let d) = item {
+                for m in d.body.methods {
+                    if m.kind == "deinit" {
+                        deinits.append(d.name)
+                    } else if m.kind == "init" && m.throwing {
+                        failing.append(d.name)
+                    }
+                }
+            }
+        }
+        for name in classOrder where deinits.contains(name) {
+            var c: String? = name
+            while let n = c {
+                if failing.contains(n) {
+                    throw CheckError(message: "initializers of classes with a 'deinit' cannot throw yet")
+                }
+                c = structs[n]!.superclass
+            }
+        }
     }
 
     func visit(_ s: String, _ state: inout [String: Int]) throws {
@@ -4249,7 +4643,7 @@ struct Checker {
             switch t {
             case .named(let inner):
                 // A class property holds a reference.
-                if !structs[inner]!.isClass {
+                if !structs[inner]!.isClass && !isNoncopyableStruct(t) {
                     try visit(inner, &state)
                 }
             case .optional(let inner):
@@ -4274,6 +4668,17 @@ struct Checker {
             }
             if !implicit {
                 throw CheckError(message: "'super.init' isn't called on all paths before returning from initializer")
+            }
+        }
+        if f.kind == "init", let o = owner, isNoncopyableStruct(.named(o)) {
+            // Only an initializer without `self.init` sets the defaults.
+            var set = structs[o]!.fields.contains(where: { $0.hasDefault && $0.name != "$discarded" })
+                && !hasStmt(f.body) { isSelfInit($0) }
+            if replacesSelf(f.body, structs[o]!.fields, &set) {
+                throw CheckError(
+                    message:
+                    "replacing a 'self' that already has values is not supported yet in an initializer of a noncopyable type"
+                )
             }
         }
         let saved = scopes
@@ -4330,7 +4735,10 @@ struct Checker {
         let savedAwait = awaitDepth
         awaitDepth = 0
         asyncCtx.append(sig.isAsync)
+        nonisolatedCtx = sig.nonisolated
+        defer { nonisolatedCtx = false }
         try block(body)
+        nonisolatedCtx = false
         asyncCtx.removeLast()
         awaitDepth = savedAwait
         (throwCtx, tryDepth) = savedThrows
@@ -4379,12 +4787,23 @@ struct Checker {
 
     mutating func stmt(_ s: Stmt) throws {
         switch s {
+        case .varDecl(_, let name, let ty, .some(.asyncLet(let value))) where !userTask:
+            try asyncLet(name, ty, value)
         case .varDecl(let mutable, let name, let ty, let initial):
             var annotated: Ty? = nil
-            if let t = ty {
-                annotated = try resolve(t)
+            var value = initial
+            var ofSet = false
+            if let e = initial, let t = ty, case .array(let elems) = e, !elems.isEmpty, case .name("Set") = t,
+                isLibraryType("Set")
+            {
+                // `let s: Set = [1, 2]`: the element type comes from the literal.
+                value = .call(.name("Set"), [unlabeled(e)])
+                ofSet = true
             }
-            guard let e = initial else {
+            if let t = ty, !ofSet {
+                annotated = try resolveValue(t)
+            }
+            guard let e = value else {
                 guard let want = annotated else {
                     throw CheckError(message: "type annotation missing in pattern")
                 }
@@ -4464,6 +4883,13 @@ struct Checker {
                 try stmt(.assign(.selfRef, "=", .call(.name(s), args)))
                 return
             }
+            // `try? f()` ignores the result and any error, so `f` may return
+            // nothing: `do { try f() } catch {}`.
+            if case .tryExpr("optional", let call) = inner {
+                let all = CatchClause(type: nil, pattern: nil, guardExpr: nil, body: [])
+                try stmt(.doCatch([.expr(.tryExpr("plain", call))], [all]))
+                return
+            }
             switch try expr(inner, nil) {
             case .null:
                 throw CheckError(message: "'nil' requires a contextual type")
@@ -4518,6 +4944,9 @@ struct Checker {
                 throw CheckError(
                     message: "only integer ranges can be iterated for now; this bound has type '\(display(t))'")
             }
+            if !same(lt, ht) {
+                throw CheckError(message: "range bounds have different types '\(display(lt))' and '\(display(ht))'")
+            }
             scopes.append([:])
             if v != "_" {
                 try declare(v, lt, false)
@@ -4529,7 +4958,14 @@ struct Checker {
                 throw Unsupported(what: "tuple patterns")
             }
             // `for i in a.indices` iterates over `0..<a.count`.
-            if case .member(let base, let field) = seq, field == "indices" {
+            var ofArray = false
+            if case .member(let base, "indices") = seq {
+                ofArray = true
+                if case .named = try expr(base, nil) {
+                    ofArray = false
+                }
+            }
+            if ofArray, case .member(let base, _) = seq {
                 let bt = try expr(base, nil)
                 if arrayElem(bt) == nil {
                     throw CheckError(message: "value of type '\(display(bt))' has no member 'indices'")
@@ -4577,7 +5013,7 @@ struct Checker {
                 pairs = .character
             }
             guard let et = arrayElem(st) ?? pairs else {
-                throw Unsupported(what: "this sequence")
+                throw CheckError(message: "for-in loop requires '\(display(st))' to conform to 'Sequence'")
             }
             var types = [et]
             if tuple {
@@ -4664,7 +5100,12 @@ struct Checker {
         case .switchStmt(let subject, let cases):
             try switchStmt(subject, cases)
         case .throwStmt(let e):
-            let t = try expr(e, nil)
+            // `throw .case` names a case of the function's error type.
+            var want: Ty? = nil
+            if let ctx = throwCtx.last, let t = ctx.ty, case .named = t {
+                want = t
+            }
+            let t = try expr(e, want)
             if !isErrorType(t) {
                 throw CheckError(message: "thrown expression type '\(display(t))' does not conform to 'Error'")
             }
@@ -5189,8 +5630,6 @@ struct Checker {
     // ("assign to", "use mutating member on immutable").
     mutating func checkAssignable(_ e: Expr, _ verb: String) throws {
         switch e {
-        case .bind:
-            throw Unsupported(what: "mutation through an optional chain")
         case .name(let n):
             switch lookup(n) {
             case .variable(let v):
@@ -5200,7 +5639,7 @@ struct Checker {
             case .selfField:
                 try checkAssignable(.member(.selfRef, n), verb)
             case .none:
-                throw Unsupported(what: "assignment")
+                throw CheckError(message: "cannot \(verb) this expression: it is not a variable")
             }
         case .selfRef:
             if !selfMutating {
@@ -5215,11 +5654,11 @@ struct Checker {
             if verb != "assign to" || isClass(optionalInner(t) ?? .void) {
                 throw CheckError(message: "cannot \(verb) this expression: it is not a variable")
             }
-            try checkAssignable(inner, verb)
+            forcedTarget = inner
         case .member(let base, let field):
             if let t = typeNamed(base) {
                 guard let v = staticMember(t, field) else {
-                    throw Unsupported(what: "assignment")
+                    throw CheckError(message: "cannot \(verb) this expression: it is not a variable")
                 }
                 if structs[t]!.statics[field] == nil {
                     throw CheckError(message: "cannot \(verb) property: '\(field)' is a get-only property")
@@ -5320,7 +5759,7 @@ struct Checker {
                 }
             }
         default:
-            throw Unsupported(what: "this assignment target")
+            throw CheckError(message: "cannot \(verb) this expression: it is not a variable")
         }
     }
 
@@ -5440,6 +5879,7 @@ struct Checker {
                 break
             }
         }
+        forcedTarget = nil
         assignTarget = true
         let tt: Ty
         do {
@@ -5456,13 +5896,10 @@ struct Checker {
                 throw CheckError(message: "'discard self' can only appear in a consuming method")
             }
             try checkAssignable(target, "assign to")
-            if case .selfRef = target, isNoncopyable(tt) {
-                if inInit {
-                    throw Unsupported(what: "assigning to 'self' in an initializer of a noncopyable type")
-                }
-                throw Unsupported(what: "assigning to noncopyable 'self'")
-            }
         }
+        // The changed copy is written back last (see `checkAssignable`).
+        let forced = forcedTarget
+        forcedTarget = nil
         if op != "=" {
             let chars = Array(op)
             var bop = ""
@@ -5486,11 +5923,17 @@ struct Checker {
                 if !isInteger(vt) {
                     throw CheckError(message: "shift amount must be an integer, found '\(display(vt))'")
                 }
+                if let f = forced {
+                    try checkAssignable(f, "assign to")
+                }
                 return
             }
         }
         let vt = try expr(value, tt)
         try convert(vt, tt)
+        if let f = forced {
+            try checkAssignable(f, "assign to")
+        }
         if op == "=" && inInit, let f = selfFieldName(target) {
             assigned.append(f)
         }
@@ -5618,7 +6061,7 @@ struct Checker {
         switch e {
         case .member(let base, let m):
             if case .typeExpr(let t) = base {
-                let bt = try resolve(t)
+                let bt = try resolveValue(t)
                 if case .named(let n) = bt {
                     e = .member(.name(n), m)
                 }
@@ -5632,6 +6075,10 @@ struct Checker {
             }
         default:
             break
+        }
+        var expected = expected
+        if let t = expected, case .unknown = t {
+            expected = nil
         }
         let allowSlice = sliceOK
         sliceOK = false
@@ -5736,8 +6183,17 @@ struct Checker {
             switch lookup(n) {
             case .variable(let v):
                 try noteCapture(n, v)
+                if !v.asyncLet.isEmpty {
+                    try asyncOp("call")
+                    if v.asyncLet == "async throws" {
+                        try tryMarked(anyError)
+                    }
+                }
                 return v.ty
             case .selfField(let t):
+                if nonisolatedCtx {
+                    return try expr(.member(.selfRef, n), expected)
+                }
                 try selfCapture()
                 return t
             case .none:
@@ -5753,6 +6209,7 @@ struct Checker {
                 return rt
             }
             // A function used as a value.
+            try useLibrary(n)
             var cands: [Sig] = []
             for s in funcs where s.name == n {
                 cands.append(s)
@@ -5760,7 +6217,7 @@ struct Checker {
             var pick: Sig? = nil
             if cands.count == 1 {
                 pick = cands[0]
-            } else if let t = plain, case .function(let ps, let r) = t {
+            } else if let t = plain, case .function(let ps, let r, _) = t {
                 for c in cands where pick == nil && sameTypes(c.params, ps) && same(c.ret, r) {
                     pick = c
                 }
@@ -5769,17 +6226,7 @@ struct Checker {
                 if !sig.inouts.isEmpty {
                     throw CheckError(message: "functions with 'inout' parameters cannot be used as values yet ('\(n)')")
                 }
-                if sig.throwsType != nil {
-                    throw CheckError(message: "throwing functions cannot be used as values yet")
-                }
-                return .function(sig.params, sig.ret)
-            }
-            for g in genericFuncs where g.name == n {
-                throw Unsupported(what: "functions as values")
-            }
-            // Type names and the library's hidden helpers are not ported.
-            if n.first?.isUppercase == true || n.hasPrefix("__") {
-                throw Unsupported(what: "name \(n)")
+                return .function(sig.params, sig.ret, sig.throwsType == nil ? "" : "throws")
             }
             throw CheckError(message: "cannot find '\(n)' in scope")
         case .paren(let inner):
@@ -5835,6 +6282,7 @@ struct Checker {
             throw CheckError(
                 message: "result values in '? :' expression have mismatching types '\(display(at))' and '\(display(bt))'")
         case .coalesce(let l, let r):
+            try operatorTry(r)
             let lt = try expr(l, nil)
             guard let inner = optionalInner(lt) else {
                 throw CheckError(
@@ -5857,6 +6305,9 @@ struct Checker {
             }
             return i
         case .array(let elems):
+            if let t = plain, case .named(let n) = t, let r = try arrayLiteral(elems, n) {
+                return r
+            }
             let elem: Ty
             if let t = plain, let h = arrayElem(t) {
                 for x in elems {
@@ -5906,6 +6357,9 @@ struct Checker {
             return v
         case .subscriptExpr(let base, let index):
             if case .call(let c, let bounds) = index, case .name(let m) = c, m.hasPrefix("__tsSliceIndex") {
+                if plainExpr(base), let bt = try? expr(base, nil), case .string = bt {
+                    return try stringSlice(bounds)
+                }
                 if !allowSlice {
                     throw CheckError(message: "slices are only supported where a copy behaves the same")
                 }
@@ -5938,6 +6392,9 @@ struct Checker {
             }
             guard let elem = arrayElem(bt) else {
                 if same(bt, .string) {
+                    if let t = try? expr(index, nil), case .named("__StringIndex") = t {
+                        return .character
+                    }
                     throw CheckError(message: "'subscript(_:)' is unavailable: cannot subscript String with an Int")
                 }
                 throw CheckError(message: "value of type '\(display(bt))' has no subscripts")
@@ -5981,8 +6438,8 @@ struct Checker {
                     }
                     return try caseRef(t, structs[t]!, field)
                 }
-                if !isVariable(n) && n.first?.isUppercase == true {
-                    throw Unsupported(what: "static members")
+                if n == "Task" && field == "isCancelled" && !userTask && !isVariable(n) {
+                    return .bool
                 }
             default:
                 break
@@ -5996,8 +6453,18 @@ struct Checker {
             if field == "unicodeScalars" && (same(bt, .string) || same(bt, .character)) {
                 return .array(.named("Unicode.Scalar"))
             }
+            if field == "mutableSpan", let elem = arrayElem(bt) ?? inlineElem(bt) {
+                if try inObject(base) {
+                    throw CheckError(message: "a 'MutableSpan' of an object's property is not supported yet")
+                }
+                try checkAssignable(base, "pass immutable")
+                return try genericType("MutableSpan", [elem])
+            }
+            if let t = try libraryMember(bt, field) {
+                return t
+            }
             if case .pointer(let pt, _) = bt {
-                if field != "pointee" {
+                if field != "pointee" || same(pt, .void) {
                     throw CheckError(message: "value of type '\(display(bt))' has no member '\(field)'")
                 }
                 return pt
@@ -6023,8 +6490,6 @@ struct Checker {
                     return .bool
                 case "first", "last":
                     return .optional(.character)
-                case "startIndex", "endIndex", "capitalized":
-                    throw Unsupported(what: "string indices")
                 default:
                     throw CheckError(message: "value of type 'String' has no member '\(field)'")
                 }
@@ -6036,8 +6501,6 @@ struct Checker {
                     return .bool
                 case "first", "last":
                     return .optional(elem)
-                case "span", "mutableSpan":
-                    throw Unsupported(what: "spans")
                 default:
                     throw CheckError(message: "value of type '\(display(bt))' has no member '\(field)'")
                 }
@@ -6065,6 +6528,12 @@ struct Checker {
                 }
                 return ts[k]
             case .named(let s):
+                if instanceWork.contains(where: { $0.name == s }), structs[s]!.fields.contains(where: { $0.ty == nil })
+                    || fieldNamed(structs[s]!, field) == nil && getterNamed(s, field) == nil
+                {
+                    // Its fields without a type annotation are still to infer.
+                    try finishInstances()
+                }
                 if let g = getterNamed(s, field) {
                     return g.ret
                 }
@@ -6077,12 +6546,14 @@ struct Checker {
                             throw CheckError(
                                 message: "actor-isolated property '\(field)' can not be mutated from outside the actor")
                         }
+                        if f.mutable && nonisolatedCtx && selfType == s && !(asyncCtx.last ?? true) {
+                            throw CheckError(
+                                message:
+                                "actor-isolated property '\(field)' can not be referenced from a nonisolated context")
+                        }
                         if f.mutable {
                             try asyncOp("actor-isolated property access")
                         }
-                    }
-                    if field == "value" && s.hasPrefix("Task<") && !userTask {
-                        try asyncOp("a task's value")
                     }
                     return t
                 }
@@ -6090,7 +6561,7 @@ struct Checker {
             default:
                 break
             }
-            throw Unsupported(what: "member \(field)")
+            throw CheckError(message: "value of type '\(display(bt))' has no member '\(field)'")
         case .call(let callee, let args):
             if case .method(_, let m) = callee,
                 ["contains", "map", "reduce", "joined", "allSatisfy", "min", "max", "sorted", "forEach", "enumerated"]
@@ -6098,11 +6569,18 @@ struct Checker {
             {
                 sliceOK = true
             }
+            callDepth += 1
+            defer { callDepth -= 1 }
+            lastCall = nil
             let t = try call(callee, args, expected)
             sliceOK = false
+            if let r = lastCall, r.depth != callDepth {
+                // Only an argument's.
+                lastCall = nil
+            }
             return t
         case .cast(let value, let kind, let ty):
-            let t = try resolve(ty)
+            let t = try resolveValue(ty)
             if kind == "as" {
                 // `x as T` only converts: literals, upcasts, optional wrapping.
                 let vt = try expr(value, t)
@@ -6194,6 +6672,8 @@ struct Checker {
             throw CheckError(message: "'&' may only be used to pass an argument to inout parameter")
         case .closure(let c):
             return try closure(c, expected)
+        case .checked(let i):
+            return checkedTypes[i]
         case .tryExpr(let kind, let inner):
             tryDepth += 1
             if kind != "plain" {
@@ -6248,7 +6728,11 @@ struct Checker {
                 optDepth -= 1
                 throw error
             }
+            let changes = changesReceiver(inner)
             optDepth -= 1
+            if changes {
+                throw CheckError(message: "mutating through an optional chain is not supported yet")
+            }
             if case .void = t {
                 return t
             }
@@ -6256,7 +6740,7 @@ struct Checker {
                 return t
             }
             return .optional(t)
-        case .awaitExpr(let inner):
+        case .awaitExpr(let inner), .asyncLet(let inner):
             awaitDepth += 1
             defer { awaitDepth -= 1 }
             return try expr(inner, expected)
@@ -6282,6 +6766,51 @@ struct Checker {
             return t
         default:
             throw Unsupported(what: "this expression")
+        }
+    }
+
+    // Whether the call `e`, just checked, changes its receiver.
+    mutating func changesReceiver(_ e: Expr) -> Bool {
+        guard case .call(let callee, _) = e, case .method(let recv, let name) = callee else {
+            return false
+        }
+        if let r = lastCall, r.depth == callDepth + 1 {
+            return r.changesSelf
+        }
+        if mutatingMethods.contains(name), let t = try? expr(recv, nil) {
+            if case .dict = t {
+                return true
+            }
+            return arrayElem(t) != nil
+        }
+        return false
+    }
+
+    // The element type of `InlineArray` type `t`.
+    func inlineElem(_ t: Ty) -> Ty? {
+        if case .named(let n) = t, n.hasPrefix("InlineArray<"), let f = structs[n]!.fields.first, let ft = f.ty {
+            return arrayElem(ft)
+        }
+        return nil
+    }
+
+    // Whether the place `e` is part of an object.
+    mutating func inObject(_ e: Expr) throws -> Bool {
+        switch e {
+        case .name(let n):
+            if case .selfField = lookup(n) {
+                return try inObject(.member(.selfRef, n))
+            }
+            return false
+        case .member(let b, _):
+            if typeNamed(b) != nil {
+                return false
+            }
+            return isClass(try expr(b, nil)) ? true : try inObject(b)
+        case .paren(let b), .subscriptExpr(let b, _), .field(let b, _):
+            return try inObject(b)
+        default:
+            return false
         }
     }
 
@@ -6318,6 +6847,7 @@ struct Checker {
             let t = try expr(args[k].value, c.payload[k])
             try convert(t, c.payload[k])
         }
+        noteCall(args, c.payload, true)
         return .named(n)
     }
 
@@ -6344,6 +6874,9 @@ struct Checker {
             .contains(op)
         {
             throw Unsupported(what: "operator \(op)")
+        }
+        if op == "&&" || op == "||" {
+            try operatorTry(r)
         }
         let comparison = ["==", "!=", "<", "<=", ">", ">=", "===", "!=="].contains(op)
         var hint: Ty? = nil
@@ -6464,7 +6997,7 @@ struct Checker {
     }
 
     mutating func checkArgs(_ args: [Arg], _ sig: Sig) throws {
-        try checkArgsOnly(args, sig)
+        let throwingArg = try checkArgsOnly(args, sig)
         var changed: [Expr] = []
         for a in args {
             if case .inOut(let inner) = a.value {
@@ -6475,15 +7008,50 @@ struct Checker {
         if sig.isAsync {
             try asyncOp("call")
         }
+        try callThrows(sig, throwingArg)
+        lastCall = CallRecord(
+            depth: callDepth, name: sig.name, args: args, params: sig.params, owned: sig.owned, escaping: sig.escaping,
+            captures: sig.captures, consumingSelf: sig.consumingSelf, changesSelf: sig.isMutating, unique: sig.unique)
+    }
+
+    // Notes a call that takes ownership of its arguments (`owns`), or only
+    // borrows them.
+    mutating func noteCall(_ args: [Arg], _ params: [Ty], _ owns: Bool) {
+        var owned: [Bool] = []
+        for _ in args {
+            owned.append(owns)
+        }
+        lastCall = CallRecord(depth: callDepth, name: "", args: args, params: params, owned: owned, escaping: [])
+    }
+
+    // The errors of a call: a `rethrows` function throws only if a
+    // function argument does.
+    func callThrows(_ sig: Sig, _ throwingArg: Bool) throws {
+        if let tt = sig.throwsType, !sig.isRethrows || throwingArg {
+            try tryMarked(tt)
+        }
+    }
+
+    // A call that throws `t`: it must be marked with `try`, and its errors
+    // handled.
+    func tryMarked(_ t: Ty) throws {
+        if tryDepth == 0 {
+            throw CheckError(message: "call can throw but is not marked with 'try'")
+        }
+        try thrownOK(t, true)
+    }
+
+    // `a && (try f())`: the right side of `&&`, `||` and `??` is evaluated
+    // only sometimes, so Swift wants `try` before the whole expression.
+    func operatorTry(_ r: Expr) throws {
+        if tryDepth == 0 && exprThrows(r) {
+            throw CheckError(message: "operator can throw but expression is not marked with 'try'")
+        }
     }
 
     // Something that must be awaited (an async call, an actor-isolated
     // access, a task's value).
     func asyncOp(_ what: String) throws {
-        if !(asyncCtx.last ?? true) && !closureBases.isEmpty {
-            // A closure that awaits is an async closure.
-            throw Unsupported(what: "async closures")
-        }
         if !(asyncCtx.last ?? true) {
             throw CheckError(message: "'async' \(what) in a function that does not support concurrency")
         }
@@ -6495,12 +7063,15 @@ struct Checker {
     // Whether `t` is an actor we are outside of.
     func foreignActor(_ t: Ty) -> Bool {
         if case .named(let n) = t, let info = structs[n] {
-            return info.isActor && selfType != n
+            return info.isActor && (nonisolatedCtx || selfType != n)
         }
         return false
     }
 
-    mutating func checkArgsOnly(_ args: [Arg], _ sig: Sig) throws {
+    // Checks the arguments of a call; the result is whether one of them is
+    // a throwing function.
+    mutating func checkArgsOnly(_ args: [Arg], _ sig: Sig) throws -> Bool {
+        var throwingArg = false
         // Two `inout` arguments may not overlap (Swift's exclusivity rule):
         // distinct stored properties are fine, array elements are not.
         var paths: [[String]] = []
@@ -6545,6 +7116,9 @@ struct Checker {
                 throw error
             }
             try convert(t, want)
+            if case .function(_, _, let effects) = optionalInner(t) ?? t, effects.hasSuffix("throws") {
+                throwingArg = true
+            }
             if sig.externC, case .function = want, case .closure = args[k].value {
                 if lastClosureCaptured {
                     throw CheckError(message: "a C function pointer cannot be formed from a closure that captures context")
@@ -6561,14 +7135,7 @@ struct Checker {
                 }
             }
         }
-        // A call of a throwing function must be marked with `try` and its
-        // errors handled.
-        if let tt = sig.throwsType {
-            if tryDepth == 0 {
-                throw CheckError(message: "call can throw but is not marked with 'try'")
-            }
-            try thrownOK(tt, true)
-        }
+        return throwingArg
     }
 
     // Whether values of `t` can be thrown.
@@ -6599,8 +7166,6 @@ struct Checker {
                 // The catch clauses rethrow what they do not handle.
                 t = anyError
                 viaCatch = true
-            case "closure":
-                throw Unsupported(what: "throwing closures")
             default:
                 guard let ft = c.ty else {
                     if viaCatch {
@@ -6623,18 +7188,7 @@ struct Checker {
 
     // `do { ... } catch ... { ... }`.
     mutating func doCatch(_ body: [Stmt], _ catches: [CatchClause]) throws {
-        var exhaustive = false
-        if let last = catches.last, last.type == nil, last.guardExpr == nil {
-            exhaustive = true
-            if let p = last.pattern {
-                switch p {
-                case .bind, .wildcard:
-                    break
-                default:
-                    exhaustive = false
-                }
-            }
-        }
+        let exhaustive = catchesAll(catches)
         throwCtx.append(ThrowCtx(kind: exhaustive ? "doAll" : "do"))
         do {
             try block(body)
@@ -6647,7 +7201,7 @@ struct Checker {
             scopes.append([:])
             defer { scopes.removeLast() }
             if let tr = c.type {
-                let et = try resolve(tr)
+                let et = try resolveValue(tr)
                 if !isErrorType(et) {
                     throw CheckError(message: "type '\(display(et))' does not conform to the 'Error' protocol")
                 }
@@ -6761,12 +7315,6 @@ struct Checker {
                 "append", "insert", "remove", "removeFirst", "removeLast", "removeAll", "popLast", "swapAt",
                 "contains", "firstIndex", "reversed", "sorted", "sort", "min", "max", "joined", "enumerated",
             ]
-            if (name == "min" || name == "max") && args.count == 1 {
-                throw Unsupported(what: "min(by:) and max(by:)")
-            }
-            if ["randomElement", "shuffled", "shuffle"].contains(name) {
-                throw Unsupported(what: "random numbers")
-            }
             if known.contains(name) {
                 throw CheckError(message: "no '\(name)' accepts the argument labels '(\(labelsText(labels)))'")
             }
@@ -6793,7 +7341,7 @@ struct Checker {
     mutating func arrayClosureMethod(
         _ recv: Expr, _ name: String, _ args: [Arg], _ labels: [String], _ at: Ty, _ elem: Ty
     ) throws -> Ty? {
-        let pred = Ty.function([elem], .bool)
+        let pred = Ty.function([elem], .bool, "")
         var isClosure = false
         if let last = args.last, case .closure = last.value {
             isClosure = true
@@ -6803,13 +7351,13 @@ struct Checker {
         switch (name, labels.joined(separator: ",")) {
         case ("map", ""), ("compactMap", ""):
             op = name
-            // `.null` stands for a result type the closure decides.
-            want = .function([elem], .null)
+            // The closure decides the result type.
+            want = .function([elem], .unknown, "")
         case ("filter", ""), ("allSatisfy", ""):
             op = name
         case ("forEach", ""):
             op = name
-            want = .function([elem], .void)
+            want = .function([elem], .void, "")
         case ("contains", "where"):
             op = "containsWhere"
         case ("contains", ""):
@@ -6825,10 +7373,10 @@ struct Checker {
             op = "removeAllWhere"
         case ("sorted", "by"), ("sorted", ""):
             op = "sortedBy"
-            want = .function([elem, elem], .bool)
+            want = .function([elem, elem], .bool, "")
         case ("sort", "by"), ("sort", ""):
             op = "sortBy"
-            want = .function([elem, elem], .bool)
+            want = .function([elem, elem], .bool, "")
         case ("reduce", ","):
             // `[1.5, 2].reduce(0, +)`: an integer literal takes a
             // floating-point element type.
@@ -6858,7 +7406,7 @@ struct Checker {
                 break
             }
             op = "reduce"
-            want = .function([rt, elem], rt)
+            want = .function([rt, elem], rt, "")
         default:
             return nil
         }
@@ -6888,16 +7436,18 @@ struct Checker {
         if op == "removeAllWhere" || op == "sortBy" {
             try closureOverlaps([recv], args, nil)
         }
-        guard case .function(_, let fr) = ft else {
+        guard case .function(_, let fr, _) = ft else {
             throw CheckError(
                 message: "cannot convert value of type '\(display(ft))' to expected argument type '\(display(want))'")
         }
-        if case .function(_, let wr) = want {
-            if case .null = wr {
-            } else {
-                try convert(ft, want)
-            }
+        if case .function(_, let wr, _) = want, !hasUnknown(wr) {
+            try convert(ft, want)
         }
+        var params: [Ty] = []
+        for _ in 1..<args.count {
+            params.append(.unknown)
+        }
+        lastCall = CallRecord(depth: callDepth, name: "", args: args, params: params + [ft], owned: nil, escaping: [])
         switch op {
         case "map":
             if case .void = fr {
@@ -6930,7 +7480,7 @@ struct Checker {
         var pick: Sig? = nil
         if cands.count == 1 {
             pick = cands[0]
-        } else if let t = want, case .function(let ps, let r) = t {
+        } else if let t = want, case .function(let ps, let r, _) = t {
             for c in cands where pick == nil && sameTypes(c.params, ps) && same(c.ret, r) {
                 pick = c
             }
@@ -6941,9 +7491,6 @@ struct Checker {
         if sig.inouts.contains(true) {
             throw CheckError(message: "functions with 'inout' parameters cannot be used as values yet ('\(n)')")
         }
-        if sig.throwsType != nil || sig.isAsync {
-            throw Unsupported(what: "throwing local functions as values")
-        }
         closureBases.append(scopes.count)
         closureNonescaping.append(nonescaping)
         closureCaptures.append(false)
@@ -6953,7 +7500,11 @@ struct Checker {
             lastClosureCaptured = closureCaptures.removeLast()
         }
         try captureForCall(sig)
-        return .function(sig.params, sig.ret)
+        var effects = sig.isAsync ? ["async"] : []
+        if sig.throwsType != nil {
+            effects.append("throws")
+        }
+        return .function(sig.params, sig.ret, effects.joined(separator: " "))
     }
 
     // Whether `e` is a closure, or a local function used as one.
@@ -7037,6 +7588,8 @@ struct Checker {
         optionalResult = false
         let takenNonescaping = nonescapingArg
         nonescapingArg = false
+        let ofLock = lockClosure
+        lockClosure = false
         var c = c0
         if !c.captureNames.isEmpty {
             // As `{ x, y in { ... in body } }(x, e)`, the values are
@@ -7099,12 +7652,11 @@ struct Checker {
         if let t = expected, let inner = optionalInner(t) {
             plainWant = inner
         }
-        if let w = plainWant, case .function(let ps, let r) = w {
+        var wantAsync = false
+        if let w = plainWant, case .function(let ps, let r, let effects) = w {
             wantParams = ps
             wantRet = r
-            if case .null = r {
-                wantRet = nil
-            }
+            wantAsync = effects.hasPrefix("async")
         }
         var count = c.params.count
         if c.implicitParams {
@@ -7113,16 +7665,8 @@ struct Checker {
         if let wp = wantParams, wp.count != count {
             let s = wp.count == 1 ? "" : "s"
             let verb = count == 1 ? "was" : "were"
-            var shown = display(expected!)
-            if wantRet == nil {
-                var ps: [String] = []
-                for t in wp {
-                    ps.append(display(t))
-                }
-                shown = "(\(ps.joined(separator: ", "))) -> <unknown>"
-            }
             throw CheckError(
-                message: "contextual closure type '\(shown)' expects \(wp.count) argument\(s), but \(count) \(verb) used in closure body"
+                message: "contextual closure type '\(display(expected!))' expects \(wp.count) argument\(s), but \(count) \(verb) used in closure body"
             )
         }
         var ptys: [Ty] = []
@@ -7136,24 +7680,40 @@ struct Checker {
                 throw CheckError(message: "unable to infer type of a closure parameter '\(n)' in the current context")
             }
         }
+        // `T?` while inferring `T` (`compactMapValues`): an optional of what
+        // the body gives. `[U]` while inferring `U` (`flatMap`): the body's
+        // type.
         var retTy: Ty? = wantRet
+        var inferOptional = false
+        if let t = wantRet, hasUnknown(t) {
+            retTy = nil
+            if let inner = optionalInner(t), case .unknown = inner {
+                inferOptional = true
+            }
+        }
         if let tr = c.ret {
             retTy = try resolve(tr)
+            inferOptional = false
         }
         closureBases.append(scopes.count)
         closureNonescaping.append(takenNonescaping)
         closureCaptures.append(false)
         scopes.append([:])
-        // A task's body supports concurrency; other closures do not.
+        // A closure is async if it says so, its contextual type is, or its
+        // body awaits (outside nested closures). A task's body is an async
+        // context, though the closure is a plain one.
+        let isAsync = !c.isTask && (c.isAsync || wantAsync || blockAwaits(c.body))
         let savedAsync = (asyncCtx, awaitDepth)
-        asyncCtx.append(c.isTask)
+        asyncCtx.append(c.isTask || isAsync)
         awaitDepth = 0
         defer { (asyncCtx, awaitDepth) = savedAsync }
         let saved = (ret, inInit, throwCtx, tryDepth, optDepth)
         let savedNil = nilReturns
         nilReturns = false
-        // A closure body that throws is not ported yet.
-        throwCtx = [ThrowCtx(kind: "closure")]
+        // A closure throws if it says so or its body has a `try` or `throw`
+        // that no `do`/`catch` handles.
+        let throwing = c.throws || blockThrows(c.body)
+        throwCtx = [ThrowCtx(kind: "func", ty: throwing ? anyError : nil)]
         tryDepth = 0
         optDepth = 0
         inInit = false
@@ -7161,7 +7721,7 @@ struct Checker {
             for i in 0..<count {
                 let name = i < c.params.count ? c.params[i].name : "$\(i)"
                 if name != "_" {
-                    try declare(name, ptys[i], false)
+                    try declare(name, ptys[i], ofLock)
                 }
             }
             var body = c.body
@@ -7176,11 +7736,11 @@ struct Checker {
                     if case .null = t {
                         throw CheckError(message: "'nil' requires a contextual type")
                     }
-                    retTy = t
+                    retTy = inferOptional && optionalInner(t) == nil ? .optional(t) : t
                 } else if hasValueReturn(body) {
                     retTy = closureInferred
                     // In `compactMap`, the first return's type made optional.
-                    nilReturns = takenOptional
+                    nilReturns = takenOptional || inferOptional
                 }
             }
             var rt = retTy!
@@ -7220,12 +7780,36 @@ struct Checker {
         closureBases.removeLast()
         closureNonescaping.removeLast()
         lastClosureCaptured = closureCaptures.removeLast()
-        return .function(ptys, retTy!)
+        if !takenNonescaping {
+            try spanCapture(c)
+        }
+        var effects = isAsync ? "async" : ""
+        if throwing {
+            effects += isAsync ? " throws" : "throws"
+        }
+        return .function(ptys, retTy!, effects)
+    }
+
+    // An escaping closure may not use a span of the function around it.
+    func spanCapture(_ c: Closure) throws {
+        if structs.keys.contains(where: { spanType(.named($0)) != nil }) {
+            var bound: [String] = []
+            for p in c.params {
+                bound.append(p.name)
+            }
+            var used: [String] = []
+            collectNames(c.body, bound, &used)
+            for n in used {
+                if case .variable(let v) = lookup(n), spanType(v.ty) != nil, isLocalVariable(n) {
+                    throw CheckError(message: "an escaping closure cannot capture the span '\(n)'")
+                }
+            }
+        }
     }
 
     // The arguments of a call to a closure of type `ft`.
     mutating func closureArgs(_ args: [Arg], _ ft: Ty) throws -> Ty {
-        guard case .function(let ps, let r) = ft else {
+        guard case .function(let ps, let r, let effects) = ft else {
             throw Unsupported(what: "this call")
         }
         for a in args where !a.label.isEmpty {
@@ -7239,6 +7823,13 @@ struct Checker {
         }
         for k in 0..<args.count {
             try convert(try expr(args[k].value, ps[k]), ps[k])
+        }
+        noteCall(args, ps, false)
+        if effects.hasPrefix("async") {
+            try asyncOp("call")
+        }
+        if effects.hasSuffix("throws") {
+            try tryMarked(anyError)
         }
         return r
     }
@@ -7347,22 +7938,10 @@ struct Checker {
         switch callee {
         case .name(let n):
             name = n
-            if n == "__tsRange" || n == "__tsClosedRange" || n == "stride" && !isVariable(n) {
-                throw Unsupported(what: "ranges")
-            }
-            // `Task { ... }` (and `Task(priority: p) { ... }`) is a call of
-            // `__tsTask`, whose closure supports concurrency.
-            if n == "Task" && !userTask && !isVariable(n) {
-                var kept: [Arg] = []
-                for a in args where a.label != "priority" {
-                    kept.append(a)
-                }
-                if kept.count == 1, case .closure(let c) = kept[0].value,
-                    kept[0].label.isEmpty || kept[0].label == "operation"
-                {
-                    var task = c
-                    task.isTask = true
-                    return try call(.name("__tsTask"), [Arg(label: "", value: .closure(task))], expected)
+            if !isVariable(n) {
+                try useLibrary(n)
+                if let t = try libraryCall(n, args, labels, expected) {
+                    return t
                 }
             }
             if n == "Self" && !isVariable(n), let s = selfType ?? staticCtx {
@@ -7403,6 +7982,7 @@ struct Checker {
             {
                 let t = try expr(args[0].value, inner)
                 try convert(t, inner)
+                noteCall(args, [want], true)
                 return want
             }
             var plain = expected
@@ -7442,6 +8022,7 @@ struct Checker {
             throw Unsupported(what: "this call")
         }
         // A variable or property of function type.
+        var variable: Ty? = nil
         switch lookup(name) {
         case .variable(let v):
             if case .function = v.ty {
@@ -7464,7 +8045,7 @@ struct Checker {
                 }
             }
             if local || !method {
-                throw Unsupported(what: "calling a variable")
+                variable = v.ty
             }
         case .selfField(let t):
             if case .function = t {
@@ -7514,6 +8095,10 @@ struct Checker {
                     throw CheckError(message: "cannot use mutating member on immutable value: 'self' is immutable")
                 }
                 try checkArgs(args, sig)
+                lastCall?.onSelf = true
+                if !sig.isAsync && !sig.nonisolated && foreignActor(.named(s)) {
+                    try asyncOp("call to an actor-isolated method")
+                }
                 if sig.isMutating {
                     try receiverOverlap(["self"], args)
                 }
@@ -7534,6 +8119,7 @@ struct Checker {
                     throw CheckError(message: "cannot use mutating member on immutable value: 'self' is immutable")
                 }
                 try checkArgs(args, sig)
+                lastCall?.onSelf = true
                 return sig.ret
             }
         }
@@ -7575,26 +8161,13 @@ struct Checker {
                 return t
             }
             if case .named(let s) = t, sequenceIterator(s) != nil {
-                throw Unsupported(what: "sequence methods")
+                return try call(.name("__tsCollect"), [unlabeled(checked(t))], nil)
             }
             throw CheckError(message: "cannot make an array from '\(display(t))'")
         }
         if foundation && name == "String" && labels == ["contentsOfFile", "encoding"] {
-            var utf8 = false
-            switch args[1].value {
-            case .implicitMember(let m), .member(_, let m):
-                utf8 = m == "utf8"
-            default:
-                break
-            }
-            if !utf8 {
-                throw CheckError(message: "only the '.utf8' encoding is supported")
-            }
-            // The library's `__tsContentsOfFile(_:)`.
-            var sig = Sig(name: "__tsContentsOfFile", labels: [""], params: [.string], ret: .string)
-            sig.throwsType = anyError
-            try checkArgs([args[0]], sig)
-            return .string
+            try utf8Encoding(args[1].value)
+            return try call(.name("__tsContentsOfFile"), [unlabeled(args[0].value)], nil)
         }
         if name == "abs" {
             try expectArgs(name, labels, [""])
@@ -7656,12 +8229,6 @@ struct Checker {
             }
             return .void
         }
-        if name == "readLine" && (labels.isEmpty || labels == ["strippingNewline"]) {
-            for a in args {
-                try convert(try expr(a.value, .bool), .bool)
-            }
-            return .optional(.string)
-        }
         if name == "String" && labels == ["decoding", "as"] {
             var utf8 = false
             if case .member(let b, let m) = args[1].value, m == "self", case .name(let u) = b, u == "UTF8" {
@@ -7718,15 +8285,10 @@ struct Checker {
             } else if labels == ["repeating", "count"] {
                 try convert(try expr(args[0].value, .string), .string)
                 try convert(try expr(args[1].value, .int), .int)
-            } else if labels.first == "format" || (labels.count > 1 && labels[1] == "radix") {
-                throw Unsupported(what: "library string initializers")
             } else {
                 throw CheckError(message: "'String' initializers take one value, 'describing:', or 'repeating:count:'")
             }
             return .string
-        }
-        if name == "UnicodeScalar" && !isVariable(name) {
-            return try scalarInit(args, labels)
         }
         if name == "Character" {
             try expectArgs(name, labels, [""])
@@ -7766,6 +8328,7 @@ struct Checker {
         for g in genericFuncs where g.name == name {
             var sig = Sig(name: name, labels: paramLabels(g), params: [], ret: .void)
             sig.defaults = paramDefaults(g)
+            sig.variadic = paramVariadic(g)
             cands.append(sig)
         }
         (args, labels) = withDefaults(cands, args, labels)
@@ -7783,6 +8346,9 @@ struct Checker {
             try checkArgs(args, sig)
             return sig.ret
         }
+        if let t = variable {
+            throw CheckError(message: "cannot call value of non-function type '\(display(t))'")
+        }
         if !named {
             for g in genericFuncs where g.name == name {
                 throw CheckError(message: "cannot find '\(name)' in scope")
@@ -7791,15 +8357,19 @@ struct Checker {
         if named {
             throw CheckError(message: "no '\(name)' accepts the argument labels '(\(labelsText(labels)))'")
         }
-        throw Unsupported(what: "call of \(name)")
+        throw CheckError(message: "cannot find '\(name)' in scope")
     }
 
     // Records a generic function after checking its signature with
     // stand-in type arguments.
-    mutating func declareGeneric(_ f: FuncDecl) throws {
-        if structs[f.name] != nil || isBuiltinTypeName(f.name) {
-            throw CheckError(message: "'\(f.name)' is already declared and cannot be redeclared as a function")
+    func checkFuncName(_ n: String) throws {
+        if structs[n] != nil || isBuiltinTypeName(n) || isBuiltinFuncName(n) {
+            throw CheckError(message: "'\(n)' is already declared and cannot be redeclared as a function")
         }
+    }
+
+    mutating func declareGeneric(_ f: FuncDecl) throws {
+        try checkFuncName(f.name)
         var stand: [String: Ty] = [:]
         for g in f.generics {
             if stand[g.name] != nil {
@@ -7821,41 +8391,48 @@ struct Checker {
             placeholders = [:]
         }
         let sig = try signature(f, nil)
+        try noncopyableParams(f)
         for g in genericFuncs where g.name == f.name && paramLabels(g) == sig.labels {
-            throw Unsupported(what: "overloads")
-        }
-        for s in funcs where s.name == f.name {
-            throw Unsupported(what: "overloads")
+            throw CheckError(message: "invalid redeclaration of '\(sig.name)(\(labelsText(sig.labels)))'")
         }
         genericFuncs.append(f)
     }
 
     // The type `t` with the parameters bound so far, or nil if it mentions
     // one that is not bound yet.
-    func partialType(_ t: TypeRef, _ bound: [String: Ty], _ names: [String]) -> Ty? {
+    // A parameter whose type is a `~Copyable` generic parameter must say
+    // whether it borrows or consumes the value.
+    func noncopyableParams(_ f: FuncDecl) throws {
+        for p in f.params {
+            if case .name(let n) = p.type, !p.isInout, p.convention.isEmpty {
+                for g in f.generics where g.noncopyable && g.name == n {
+                    throw CheckError(message: "parameter of noncopyable type '\(n)' must specify ownership")
+                }
+            }
+        }
+    }
+
+    mutating func partialType(_ t: TypeRef, _ bound: [String: Ty], _ names: [String]) -> Ty? {
         for n in names where bound[n] == nil && mentionsName(t, n) {
             return nil
         }
-        var c = self
-        c.typeParams = bound
-        return try? c.resolve(t)
+        let saved = typeParams
+        typeParams = bound
+        defer { typeParams = saved }
+        return try? resolve(t)
     }
 
     // The contextual type of a closure argument for parameter type `t`:
     // its parameter types must be known; an unknown result (`.null`) is
     // inferred from the closure's body.
-    func closureHint(_ t: TypeRef, _ bound: [String: Ty], _ names: [String]) -> Ty? {
-        guard case .function(let ps, let r) = t else {
-            return partialType(t, bound, names)
+    mutating func closureHint(_ t: TypeRef, _ bound: [String: Ty], _ names: [String]) -> Ty? {
+        let saved = typeParams
+        typeParams = bound
+        for n in names where bound[n] == nil {
+            typeParams[n] = .unknown
         }
-        var pts: [Ty] = []
-        for p in ps {
-            guard let pt = partialType(p, bound, names) else {
-                return nil
-            }
-            pts.append(pt)
-        }
-        return .function(pts, partialType(r, bound, names) ?? .null)
+        defer { typeParams = saved }
+        return try? resolve(t)
     }
 
     // Moves the generic methods of type `name` out of `methods` into
@@ -7898,6 +8475,7 @@ struct Checker {
             genericsOK = true
             defer { (typeParams, placeholders, genericsOK) = saved }
             let sig = try signature(m, name)
+            try noncopyableParams(m)
             for other in genericMethods[name] ?? [] where other.decl.kind == m.kind && other.decl.name == m.name {
                 if paramLabels(other.decl) == sig.labels {
                     throw CheckError(message: "invalid redeclaration of '\(m.name)(\(labelsText(sig.labels)))'")
@@ -7953,7 +8531,9 @@ struct Checker {
                 let hint = closures ? closureHint(p, bound, names) : partialType(p, bound, names)
                 resolveSelf = savedSelf
                 let t = try expr(probe, hint)
-                try unify(p, t, names, &bound)
+                if !isOpaqueUnknown(t) {
+                    try unify(p, t, names, &bound)
+                }
             }
         }
         if let r = g.ret, let want = expected {
@@ -7998,7 +8578,9 @@ struct Checker {
                     message: "too many generic instantiations (is a generic function recursive on ever larger types?)")
             }
             instances.append(key)
-            pending.append(PendingBody(decl: g, sig: sig, types: bound, owner: owner))
+            if owner == nil ? libraryGenerics[g.name] == nil : !isLibraryType(owner!) {
+                pending.append(PendingBody(decl: g, sig: sig, types: bound, owner: owner))
+            }
         }
         return sig
     }
@@ -8012,7 +8594,9 @@ struct Checker {
             case .null, .void:
                 return
             default:
-                break
+                if hasUnknown(t) {
+                    return
+                }
             }
             if let old = bound[n] {
                 if !same(old, t) {
@@ -8040,10 +8624,17 @@ struct Checker {
                     try unify(es[k], ts[k], names, &bound)
                 }
             }
-        case .function(let ps, let r):
-            if case .function(let tps, let tr2) = t, tps.count == ps.count {
+        case .function(let ps, let r, _):
+            if case .function(let tps, let tr2, _) = t, tps.count == ps.count {
                 for k in 0..<ps.count {
                     try unify(ps[k], tps[k], names, &bound)
+                }
+                // A closure that returns nothing: `R` is `Void`.
+                if case .name(let n) = r, names.contains(n), case .void = tr2 {
+                    if bound[n] == nil {
+                        bound[n] = .void
+                    }
+                    return
                 }
                 try unify(r, tr2, names, &bound)
             }
@@ -8108,7 +8699,8 @@ struct Checker {
             }
             return true
         case .existential(let ps):
-            return ps.contains("Sendable") || ps.contains("Error")
+            let all = protocolClosure(ps)
+            return all.contains("Sendable") || all.contains("Error")
         case .function, .pointer:
             return false
         case .named(let n):
@@ -8116,6 +8708,13 @@ struct Checker {
                 return true
             }
             if info.isActor || seen.contains(n) || conformsTo(n, "Sendable") {
+                return true
+            }
+            // The library's handles for tasks and `Mutex` lock what they share.
+            if isLibraryType(n), sharedHandles.contains(genericBase(n)) {
+                for (_, a) in typeMembers[n]?.params ?? [:] where !isSendable(a, seen + [n]) {
+                    return false
+                }
                 return true
             }
             if info.isClass {
@@ -8201,6 +8800,11 @@ struct Checker {
         if next < args.count {
             throw CheckError(message: "extra argument in call")
         }
+        var params: [Ty] = []
+        for a in args {
+            params.append(fieldNamed(info, a.label)?.ty ?? .unknown)
+        }
+        noteCall(args, params, true)
         return .named(name)
     }
 
@@ -8265,21 +8869,13 @@ struct Checker {
     }
 
     mutating func methodCall(_ recv: Expr, _ name: String, _ args: [Arg], _ labels: [String], _ expected: Ty? = nil) throws -> Ty {
-        if case .name(let u) = recv, u == "Unicode", name == "Scalar", !isVariable(u) {
-            return try scalarInit(args, labels)
-        }
-        if case .name(let u) = recv, ["Int", "Double", "Bool"].contains(u), name == "random", !isVariable(u) {
-            throw Unsupported(what: "random numbers")
-        }
-        switch recv {
-        case .name(let n):
-            if !isVariable(n) && n.first?.isUppercase == true {
-                throw Unsupported(what: "static methods")
-            }
-        default:
-            break
+        if let t = try libraryMethod(recv, name, args, labels, expected) {
+            return t
         }
         let rt = try expr(recv, nil)
+        if let t = try libraryMethodOn(rt, recv, name, args, labels, expected) {
+            return t
+        }
         if case .dict(let k, let v) = rt {
             var params: [Ty] = []
             var r = Ty.void
@@ -8292,9 +8888,6 @@ struct Checker {
                 r = .optional(v)
             case ("removeAll", ""):
                 break
-            case ("sorted", _), ("map", _), ("compactMap", _), ("flatMap", _), ("forEach", _), ("first", _),
-                    ("reduce", _), ("min", _), ("max", _), ("allSatisfy", _), ("contains", "where"):
-                throw Unsupported(what: "dictionary sequence methods")
             default:
                 throw CheckError(message: "value of type '\(display(rt))' has no member '\(name)'")
             }
@@ -8306,6 +8899,12 @@ struct Checker {
         }
         if case .array(let elem) = rt {
             return try arrayMethod(recv, name, args, labels, rt, elem)
+        }
+        if case .pointer(.void, let mutable) = rt, name == "assumingMemoryBound" || name == "bindMemory" {
+            return try bindMemory(name, mutable, args, labels)
+        }
+        if case .pointer(.void, _) = rt {
+            throw CheckError(message: "value of type '\(display(rt))' has no member '\(name)'")
         }
         if case .pointer(let pt, let mutable) = rt {
             var want: [String] = []
@@ -8350,7 +8949,7 @@ struct Checker {
                 }
             }
             if sequenceMethods.contains(name) && name != "reversed" && name != "joined" && !substringTest {
-                let t = try methodCall(.call(.name("Array"), [Arg(label: "", value: recv)]), name, args, labels, expected)
+                let t = try methodCall(checked(.array(.character)), name, args, labels, expected)
                 return name == "filter" ? .string : t
             }
             var want: [String] = []
@@ -8367,15 +8966,10 @@ struct Checker {
                 r = .void
             case "reversed":
                 r = .array(.character)
-            case "split" where labels != ["separator"]:
-                throw Unsupported(what: "library string methods")
             case "split":
                 want = ["separator"]
                 r = .array(.string)
                 arg = .character
-            case "dropFirst", "dropLast", "prefix", "suffix", "starts", "replacing", "trimmingCharacters",
-                    "replacingOccurrences", "components", "index", "distance", "firstIndex", "lastIndex":
-                throw Unsupported(what: "library string methods")
             default:
                 throw CheckError(message: "value of type 'String' has no member '\(name)'")
             }
@@ -8398,7 +8992,11 @@ struct Checker {
             return sig.ret
         }
         guard case .named(let s) = rt else {
-            throw Unsupported(what: "methods of \(display(rt))")
+            if case .optional = rt {
+                throw CheckError(
+                    message: "value of optional type '\(display(rt))' must be unwrapped to refer to member '\(name)'")
+            }
+            throw CheckError(message: "value of type '\(display(rt))' has no member '\(name)'")
         }
         let info = structs[s]!
         var cands: [Sig] = []
@@ -8423,7 +9021,7 @@ struct Checker {
                     try checkAssignable(recv, "use mutating member on immutable")
                 }
                 try checkArgs(args, sig)
-                if !sig.isAsync && foreignActor(rt) {
+                if !sig.isAsync && !sig.nonisolated && foreignActor(rt) {
                     try asyncOp("call to an actor-isolated method")
                 }
                 if sig.isMutating {
@@ -8446,9 +9044,6 @@ struct Checker {
         }
         if named {
             throw CheckError(message: "no '\(name)' accepts the argument labels '(\(labelsText(labels)))'")
-        }
-        if sequenceMethods.contains(name) && sequenceIterator(s) != nil {
-            throw Unsupported(what: "sequence methods")
         }
         throw CheckError(message: "value of type '\(s)' has no member '\(name)'")
     }
@@ -8478,8 +9073,9 @@ func overlaps(_ p: [String], _ q: [String]) -> Bool {
 }
 
 // `src/sema/throwing.rs` moves throwing calls to the root of statements
-// and rejects a `try` it cannot move. The port only accepts a `try` at the
-// root of a statement's value, and skips files with any other.
+// and rejects a `try` it cannot move: in the rest of an optional chain, an
+// `inout` argument, the target of an assignment, a loop's condition or the
+// guard of a case.
 func containsTry(_ e: Expr) -> Bool {
     switch e {
     case .tryExpr:
@@ -8510,7 +9106,7 @@ func containsTry(_ e: Expr) -> Bool {
             return true
         }
         return false
-    case .member(let x, _), .field(let x, _), .unary(_, let x), .awaitExpr(let x), .force(let x), .bind(let x),
+    case .member(let x, _), .field(let x, _), .unary(_, let x), .awaitExpr(let x), .asyncLet(let x), .force(let x), .bind(let x),
             .optional(let x), .paren(let x), .cast(let x, _, _), .inOut(let x):
         return containsTry(x)
     case .binary(_, let a, let b), .coalesce(let a, let b), .subscriptExpr(let a, let b):
@@ -8532,28 +9128,25 @@ func containsTry(_ e: Expr) -> Bool {
     }
 }
 
-// A statement's value: a `try` may appear where the value is always
-// evaluated, but not in a branch that runs only sometimes (`&&`, `??`, a
-// ternary branch), an optional chain or an `inout` argument.
+// Whether every `try` in a statement's value can be moved out of it.
 func rootValueOK(_ e: Expr) -> Bool {
     switch e {
     case .closure(let c):
         return tryPositionsOK(c.body)
     case .tryExpr(_, let x), .paren(let x), .member(let x, _), .field(let x, _), .unary(_, let x),
-            .awaitExpr(let x), .force(let x), .bind(let x), .cast(let x, _, _), .consume(let x):
+            .awaitExpr(let x), .asyncLet(let x), .force(let x), .bind(let x), .cast(let x, _, _), .consume(let x):
         return rootValueOK(x)
-    case .inOut(let x), .optional(let x):
+    case .inOut(let x):
         return !containsTry(x)
-    case .binary(let op, let a, let b):
-        return rootValueOK(a) && (op == "&&" || op == "||" ? !containsTry(b) : rootValueOK(b))
-    case .coalesce(let a, let b):
-        return rootValueOK(a) && !containsTry(b)
-    case .ternary(let c, let a, let b):
-        return rootValueOK(c) && !containsTry(a) && !containsTry(b)
-    case .subscriptExpr(let a, let b):
+    case .optional(let x):
+        // The value the chain starts from is always evaluated.
+        return chainTryOK(x)
+    case .binary(_, let a, let b), .coalesce(let a, let b), .subscriptExpr(let a, let b):
         return rootValueOK(a) && rootValueOK(b)
+    case .ternary(let c, let a, let b):
+        return rootValueOK(c) && rootValueOK(a) && rootValueOK(b)
     case .subscriptDefault(let a, let b, let c):
-        return rootValueOK(a) && rootValueOK(b) && rootValueOK(c)
+        return rootValueOK(a) && rootValueOK(b) && !containsTry(c)
     case .str(let pieces):
         for p in pieces {
             if case .interp(let x) = p, !rootValueOK(x) {
@@ -8590,6 +9183,35 @@ func rootValueOK(_ e: Expr) -> Bool {
         return true
     default:
         return true
+    }
+}
+
+// An optional chain: only its innermost `x?` may contain a `try`.
+func chainTryOK(_ e: Expr) -> Bool {
+    let parts = children(e)
+    guard let first = parts.first else {
+        return true
+    }
+    for k in 1..<parts.count where containsTry(parts[k]) {
+        return false
+    }
+    if case .bind(let x) = e, !hasBind(x) {
+        return rootValueOK(x)
+    }
+    return chainTryOK(first)
+}
+
+func hasBind(_ e: Expr) -> Bool {
+    switch e {
+    case .bind:
+        return true
+    case .optional, .closure:
+        return false
+    default:
+        guard let first = children(e).first else {
+            return false
+        }
+        return hasBind(first)
     }
 }
 
@@ -8662,7 +9284,7 @@ func tryPositionOK(_ s: Stmt) -> Bool {
     case .repeatWhile(let body, let c):
         return !containsTry(c) && tryPositionsOK(body)
     case .forRange(_, let lo, let hi, _, let body):
-        return rootValueOK(lo) && !containsTry(hi) && tryPositionsOK(body)
+        return rootValueOK(lo) && rootValueOK(hi) && tryPositionsOK(body)
     case .forEach(_, _, let seq, let body):
         return rootValueOK(seq) && tryPositionsOK(body)
     case .block(let b), .deferStmt(let b):
@@ -8709,7 +9331,7 @@ func checkTryPositions(_ items: [Item]) throws {
             break
         }
         for b in bodies where !tryPositionsOK(b) {
-            throw Unsupported(what: "'try' in this position")
+            throw CheckError(message: "'try' is not supported in this position yet")
         }
     }
 }
@@ -9293,7 +9915,7 @@ struct Definite {
             if case .name(let n) = callee {
                 try localCall(n, st, "local function")
             }
-        case .member(let x, _), .field(let x, _), .unary(_, let x), .awaitExpr(let x), .force(let x), .bind(let x),
+        case .member(let x, _), .field(let x, _), .unary(_, let x), .awaitExpr(let x), .asyncLet(let x), .force(let x), .bind(let x),
                 .optional(let x), .paren(let x), .cast(let x, _, _):
             try expr(x, &st)
         case .binary(_, let a, let b), .coalesce(let a, let b), .subscriptExpr(let a, let b):
@@ -9318,26 +9940,30 @@ struct Definite {
     }
 }
 
-func checkDefinite(_ items: [Item]) throws {
+// Generic code is checked for the instances the program uses, `instances`.
+func checkDefinite(_ items: [Item], _ instances: [PendingBody]) throws {
     var di = Definite()
     var top: [Stmt] = []
     for item in items {
         switch item {
         case .statement(let s):
             top.append(s)
-        case .function(let f):
+        case .function(let f) where f.generics.isEmpty:
             try di.body(f.body)
-        case .typeDecl(let d), .extensionDecl(let d):
-            for m in d.body.methods {
+        case .typeDecl(let d) where d.generics.isEmpty:
+            for m in d.body.methods where m.generics.isEmpty {
                 try di.body(m.body)
             }
-        case .enumDecl(let d):
-            for m in d.body.methods {
+        case .enumDecl(let d) where d.generics.isEmpty:
+            for m in d.body.methods where m.generics.isEmpty {
                 try di.body(m.body)
             }
         default:
             break
         }
+    }
+    for p in instances {
+        try di.body(p.decl.body)
     }
     try di.body(top)
 }
@@ -9349,7 +9975,6 @@ struct MoveVar {
     let storage: String
     let nc: Bool
     let loopDepth: Int
-    let ty: Ty?
 }
 
 struct MoveLoop {
@@ -9357,6 +9982,29 @@ struct MoveLoop {
     // A labeled `if`: only `break label` leaves it.
     let labeledOnly: Bool
     var breaks: [[String]]
+}
+
+// How the checker resolved the call it checked last: the arguments (with
+// default values filled in), and what the callee does with them.
+struct CallRecord {
+    // The call's nesting depth (`Checker.callDepth`).
+    let depth: Int
+    let name: String
+    let args: [Arg]
+    let params: [Ty]
+    // Which arguments the callee owns (it borrows the others); nil for what
+    // the compiler provides, which copies its arguments.
+    let owned: [Bool]?
+    let escaping: [Bool]
+    var captures: [Captured] = []
+    // A method that ends the life of `self`.
+    var consumingSelf = false
+    // `m()` for `self.m()`.
+    var onSelf = false
+    // A mutating method.
+    var changesSelf = false
+    // A local function's key (`Sig.unique`).
+    var unique = ""
 }
 
 // A variable's name in the source, without the key's suffix.
@@ -9386,46 +10034,64 @@ func joinConsumed(_ states: [[String]]) -> [String] {
 
 // The ownership checker (src/sema/moves.rs). Every use of a noncopyable
 // value is a borrow, a consume or (anywhere else) a copy, which is an
-// error. The port's AST carries no types, so the checker works out the
-// types it needs from declarations and signatures.
+// error. The port's AST carries no types, so the checker `c` works them
+// out again: it follows along, with the same variables in scope.
 struct Mover {
     var c: Checker
-    var funcDecls: [FuncDecl] = []
     // Variables by unique key, and the keys of the names in scope (a
-    // shadowing declaration gets a new key).
+    // shadowing declaration gets a new key), one table for each of the
+    // checker's scopes. A name with an empty key is not tracked.
     var vars: [String: MoveVar] = [:]
     var names: [[String: String]] = [[:]]
     var uniq = 0
+    // The consumed variables, by key, and stored properties ("key.name").
     var consumed: [String] = []
+    // Noncopyable variables captured by a local function that was used. As
+    // in Swift, it counts as an escaping closure, so they may not be
+    // consumed afterwards.
+    var escaped: [String] = []
     var loops: [MoveLoop] = []
     var loopDepth = 0
     var pendingLabel = ""
-    var topLevel = false
-    // Block nesting (top-level code in a block declares locals).
-    var depth = 0
     // Inside a `consuming` method (where `discard self` is allowed).
     var consumingMethod = false
-    // The type whose method is being checked.
-    var owner: String? = nil
+    // The variable being used is the base of a stored property access,
+    // which may be partially consumed.
+    var memberBase = false
+    // The closure being checked is an argument for a non-escaping
+    // parameter, so it may borrow noncopyable variables.
+    var nonescapingClosure = false
+    // The function's result type.
+    var ret: Ty? = nil
 
-    // Rejects noncopyable types inside optionals, collections, tuples and
-    // function types.
+    init(_ checker: Checker) {
+        c = checker
+        // Everything was checked before: no expression is out of place now.
+        c.tryDepth = 1
+        c.awaitDepth = 1
+        c.optDepth = 1
+        c.asyncCtx = [true]
+        c.throwCtx = [ThrowCtx(kind: "doAll")]
+    }
+
+    // Rejects noncopyable types inside collections, tuples and function
+    // types (optionals may hold them, and a closure borrows its arguments).
     func checkCopyable(_ t: Ty) throws {
         var parts: [Ty] = []
         switch t {
         case .optional(let inner):
-            if c.isNoncopyable(inner) {
-                throw Unsupported(what: "noncopyable optionals")
-            }
-            parts = [inner]
+            try checkCopyable(inner)
         case .array(let inner):
             parts = [inner]
         case .dict(let k, let v):
             parts = [k, v]
         case .tuple(_, let ts):
             parts = ts
-        case .function(let ps, let r):
-            parts = ps + [r]
+        case .function(let ps, let r, _):
+            for p in ps {
+                try checkCopyable(p)
+            }
+            parts = [r]
         default:
             break
         }
@@ -9437,28 +10103,44 @@ struct Mover {
         }
     }
 
-    // Whether parameter `k` of `f` is owned by the callee.
-    func owned(_ f: FuncDecl, _ k: Int, _ owner: String?) -> Bool {
-        let p = f.params[k]
-        if p.isInout {
-            return false
+    // The type of `e`, nil when it needs a context that is not known here.
+    mutating func typeOf(_ e: Expr, _ want: Ty? = nil) -> Ty? {
+        switch e {
+        case .int, .bigInt, .float, .bool, .null:
+            return nil
+        case .closure:
+            // What an escaping closure may not use was checked before.
+            c.nonescapingArg = true
+        default:
+            break
         }
-        var t: Ty? = nil
-        var cc = c
-        cc.resolveSelf = owner
-        t = try? cc.resolve(p.type)
-        guard let pt = t, c.isNoncopyable(pt) else {
-            return false
+        let saved = c
+        do {
+            return try c.expr(e, want)
+        } catch {
+            c = saved
+            c.nonescapingArg = false
+            c.lastCall = nil
+            return nil
         }
-        return p.convention == "consuming" || (p.convention.isEmpty && f.kind == "init")
     }
 
-    func ownedFlags(_ f: FuncDecl, _ owner: String?) -> [Bool] {
-        var out: [Bool] = []
-        for k in 0..<f.params.count {
-            out.append(owned(f, k, owner))
-        }
-        return out
+    // ---- scopes and variables ----
+
+    mutating func pushScope() {
+        names.append([:])
+        c.scopes.append([:])
+    }
+
+    mutating func popScope() {
+        names.removeLast()
+        c.scopes.removeLast()
+    }
+
+    // Whether top-level code outside any block is being checked: the
+    // checker knows its variables already.
+    func atTop() -> Bool {
+        return c.scopes.count == 1
     }
 
     // The key of variable `n` in scope.
@@ -9466,22 +10148,15 @@ struct Mover {
         var i = names.count - 1
         while i >= 0 {
             if let k = names[i][n] {
-                return k
+                return k.isEmpty ? nil : k
             }
             i -= 1
         }
         return nil
     }
 
-    func lookupVar(_ n: String) -> MoveVar? {
-        if let k = key(n) {
-            return vars[k]
-        }
-        return nil
-    }
-
     // Declares `name` in the innermost scope.
-    mutating func bindVar(_ name: String, _ v: MoveVar) -> String {
+    mutating func bindVar(_ name: String, _ v: MoveVar) {
         var k = name
         if vars[k] != nil {
             uniq += 1
@@ -9489,75 +10164,123 @@ struct Mover {
         }
         names[names.count - 1][name] = k
         vars[k] = v
-        return k
+    }
+
+    // Starts tracking the variable `name` that the checker just declared.
+    mutating func declare(_ name: String, _ storage: String = "owned") throws {
+        guard let t = c.scopes[c.scopes.count - 1][name]?.ty else {
+            return
+        }
+        try checkCopyable(t)
+        let nc = c.isNoncopyable(t)
+        let how = atTop() ? "global" : nc ? storage : "owned"
+        bindVar(name, MoveVar(storage: how, nc: nc, loopDepth: loopDepth))
     }
 
     // The same checker for a closure or local function body, which sees
-    // these variables as captured.
-    func nested(_ owner: String?) -> Mover {
-        var m = Mover(c: c)
-        m.funcDecls = funcDecls
-        m.owner = owner
-        m.uniq = uniq
+    // these variables as captured (or borrowed, with `lent`).
+    func nested(_ lent: Bool) -> Mover {
+        var m = self
         for (k, v) in vars {
-            m.vars[k] = MoveVar(storage: "captured", nc: v.nc, loopDepth: v.loopDepth, ty: v.ty)
+            m.vars[k] = MoveVar(storage: v.nc && lent ? "borrowed" : "captured", nc: v.nc, loopDepth: 0)
         }
-        m.names = names
-        m.names.append([:])
+        m.consumed = []
+        m.escaped = []
+        m.loops = []
+        m.loopDepth = 0
+        m.pendingLabel = ""
+        m.consumingMethod = false
+        m.memberBase = false
+        m.nonescapingClosure = false
+        m.pushScope()
         return m
     }
 
-    mutating func function(_ f: FuncDecl, _ owner: String?) throws {
-        var m = nested(owner)
-        m.c.resolveSelf = owner
-        for k in 0..<f.params.count {
-            let p = f.params[k]
-            let t = try m.c.resolve(p.type)
-            try checkCopyable(t)
-            var storage = "borrowed"
-            if p.isInout {
-                storage = "inout"
-            } else if owned(f, k, owner) {
-                storage = "owned"
-            }
-            _ = m.bindVar(p.name, MoveVar(storage: storage, nc: c.isNoncopyable(t), loopDepth: 0, ty: t))
+    // ---- functions ----
+
+    // The body of `f`, a global function or a member of type `owner`.
+    mutating func function(_ f: FuncDecl, _ sig: Sig, _ owner: String?) throws {
+        if f.externC != nil {
+            return
         }
-        if let r = f.ret, f.kind != "init" {
-            try checkCopyable(try m.c.resolve(r))
-        }
-        var ownerNC = false
-        if let o = owner {
-            ownerNC = c.structs[o]?.noncopyable == true
-        }
-        if let o = owner, f.kind != "static" {
-            let storage = f.consuming && ownerNC ? "owned" : "borrowed"
-            _ = m.bindVar("self", MoveVar(storage: storage, nc: ownerNC, loopDepth: 0, ty: .named(o)))
-        }
-        m.consumingMethod = f.consuming && ownerNC
-        _ = try m.block(f.body)
+        try enter(f, sig, owner)
+        try body(f)
     }
 
-    mutating func declare(_ name: String, _ t: Ty?) throws {
-        if let ty = t {
-            try checkCopyable(ty)
+    // Declares the parameters of `f`, and `self`.
+    mutating func enter(_ f: FuncDecl, _ sig: Sig, _ owner: String?) throws {
+        c.scopes = [c.scopes[0], [:]]
+        names = [[:], [:]]
+        let isStatic = f.kind == "static" || f.kind == "staticGetter"
+        c.selfType = isStatic ? nil : owner
+        c.staticCtx = isStatic ? owner : nil
+        c.inInit = f.kind == "init"
+        try parameters(f, sig)
+        if let o = owner, !isStatic {
+            let nc = c.structs[o]!.noncopyable
+            consumingMethod = f.consuming && nc
+            c.selfMutating = sig.isMutating || consumingMethod
+            bindVar("self", MoveVar(storage: consumingMethod ? "owned" : "borrowed", nc: nc, loopDepth: 0))
         }
-        var nc = false
-        if let ty = t {
-            nc = c.isNoncopyable(ty)
-        }
-        let storage = topLevel && loopDepth == 0 && depth == 0 ? "global" : "owned"
-        let k = bindVar(name, MoveVar(storage: storage, nc: nc, loopDepth: loopDepth, ty: t))
-        consumed.removeAll(where: { $0 == k })
     }
+
+    mutating func parameters(_ f: FuncDecl, _ sig: Sig) throws {
+        for k in 0..<f.params.count {
+            let p = f.params[k]
+            let t = sig.params[k]
+            try checkCopyable(t)
+            let owned = k < sig.owned.count && sig.owned[k]
+            let storage = p.isInout ? "inout" : owned ? "owned" : "borrowed"
+            c.scopes[c.scopes.count - 1][p.name] = VarInfo(ty: t, mutable: p.isInout || p.convention == "consuming")
+            bindVar(p.name, MoveVar(storage: storage, nc: c.isNoncopyable(t), loopDepth: 0))
+        }
+        if f.kind != "init" {
+            try checkCopyable(sig.ret)
+        }
+        ret = f.kind == "init" ? .void : sig.ret
+        c.ret = ret
+    }
+
+    mutating func body(_ f: FuncDecl) throws {
+        var stmts = f.body
+        // A single expression is the result.
+        if stmts.count == 1, !same(ret!, .void), case .expr(let e) = stmts[0] {
+            stmts = [.returnStmt(e)]
+        }
+        if try block(stmts) {
+            try checkInouts()
+        }
+    }
+
+    // The checker for the local function `f`: its callers lend it the
+    // variables it uses.
+    func localFunction(_ f: FuncDecl, _ sig: Sig) throws -> Mover {
+        var m = nested(false)
+        for cap in sig.captures {
+            if let k = key(cap.name), let v = vars[k] {
+                m.vars[k] = MoveVar(storage: v.nc ? "borrowed" : "captured", nc: v.nc, loopDepth: 0)
+            }
+        }
+        try m.parameters(f, sig)
+        return m
+    }
+
+    // At a function's exit, every consumed `inout` parameter must have a
+    // value again.
+    func checkInouts() throws {
+        for k in consumed {
+            if let v = vars[k], v.storage == "inout" {
+                throw CheckError(message: "missing reinitialization of inout parameter '\(sourceName(k))' after consume")
+            }
+        }
+    }
+
+    // ---- statements ----
 
     // Walks a block; returns whether control can reach its end.
     mutating func block(_ b: [Stmt]) throws -> Bool {
-        depth += 1
-        names.append([:])
-        defer {
-            depth -= 1
-            names.removeLast()
-        }
+        pushScope()
+        defer { popScope() }
         for st in b {
             if try !stmt(st) {
                 return false
@@ -9575,25 +10298,128 @@ struct Mover {
         return true
     }
 
+    // Declares what `s` declares in the checker.
+    mutating func follow(_ s: Stmt) throws {
+        if !atTop() {
+            try c.stmt(s)
+        }
+    }
+
+    // Declares what the condition `cd` binds.
+    mutating func follow(_ cd: Cond) throws {
+        if !atTop() {
+            try c.conds([cd])
+        }
+        switch cd {
+        case .expr:
+            break
+        case .bind(_, let name, _):
+            try declare(name)
+        case .match(let p, _):
+            try pattern(p, "owned")
+        }
+    }
+
+    mutating func declareAll(_ vs: [String], _ types: [Ty]) throws {
+        for k in 0..<vs.count where vs[k] != "_" {
+            c.scopes[c.scopes.count - 1][vs[k]] = VarInfo(ty: k < types.count ? types[k] : .int, mutable: false)
+            try declare(vs[k])
+        }
+    }
+
+    // The patterns of a `switch` case on a value of type `t`.
+    mutating func casePatterns(_ ps: [Pattern], _ t: Ty?) throws {
+        for p in ps {
+            if let st = t {
+                // Every pattern of a case binds the same names.
+                c.scopes[c.scopes.count - 1] = [:]
+                try c.pattern(p, st)
+            }
+            try pattern(p, "borrowed")
+        }
+    }
+
+    mutating func catchPattern(_ cl: CatchClause) throws {
+        if let p = cl.pattern {
+            var t = anyError
+            if let tr = cl.type {
+                t = try c.resolve(tr)
+            }
+            try c.pattern(p, t)
+            try pattern(p, "borrowed")
+        } else {
+            c.scopes[c.scopes.count - 1]["error"] = VarInfo(ty: anyError, mutable: false)
+            names[names.count - 1]["error"] = ""
+        }
+    }
+
+    mutating func rangeType(_ lo: Expr, _ hi: Expr) -> Ty {
+        return (isLiteral(lo) ? typeOf(hi) : typeOf(lo)) ?? .int
+    }
+
+    // The type of the sequence `seq` in a `for` loop.
+    mutating func sequenceType(_ seq: Expr) -> Ty {
+        c.sliceOK = true
+        let t = typeOf(seq) ?? .void
+        c.sliceOK = false
+        return t
+    }
+
+    // `for x in seq` over a user type is `var it = seq.makeIterator();
+    // while let x = it.next() { ... }`.
+    mutating func customSequence(_ vs: [String], _ seq: Expr, _ body: [Stmt]) -> Stmt? {
+        let st = sequenceType(seq)
+        guard case .named(let n) = st, let itTy = c.sequenceIterator(n) else {
+            return nil
+        }
+        let initial = same(itTy, st) ? seq : .call(.method(seq, "makeIterator"), [])
+        let name = vs[0] == "_" ? "_unused" : vs[0]
+        let next = Expr.call(.method(.name("iterator"), "next"), [])
+        return .block([.varDecl(true, "iterator", nil, initial), .whileStmt([.bind(false, name, next)], body)])
+    }
+
+    // The types of the variables `vs` of a `for` loop over `seq`.
+    mutating func elementTypes(_ vs: [String], _ tuple: Bool, _ seq: Expr) -> [Ty] {
+        if case .member(_, "indices") = seq {
+            return [.int]
+        }
+        let st = sequenceType(seq)
+        var elem = arrayElem(st) ?? .character
+        if case .dict(let k, let v) = st {
+            elem = .tuple(["key", "value"], [k, v])
+        }
+        if tuple, case .tuple(_, let ts) = elem {
+            return ts
+        }
+        return [elem]
+    }
+
     mutating func conds(_ cs: [Cond]) throws {
         for cd in cs {
             switch cd {
             case .expr(let e):
-                try expr(e, "copy")
-            case .bind(_, let name, let value):
-                try expr(value, "copy")
-                try declare(name, nil)
-            case .match(let p, let value):
-                try expr(value, "copy")
-                try pattern(p)
+                try expr(e, "copy", .bool)
+            case .bind(_, _, let value):
+                // Binding a noncopyable optional consumes it.
+                var nc = false
+                if let t = typeOf(value) {
+                    nc = c.isNoncopyable(t)
+                }
+                try expr(value, nc ? "consume" : "copy")
+            case .match(_, let value):
+                // Unlike `switch`, `if case` consumes a noncopyable value,
+                // and its bindings own the parts.
+                try expr(value, "consume")
             }
+            try follow(cd)
         }
     }
 
-    mutating func pattern(_ p: Pattern) throws {
+    // The variables of `p`, which the checker has declared.
+    mutating func pattern(_ p: Pattern, _ storage: String) throws {
         switch p {
         case .bind(_, let name):
-            try declare(name, nil)
+            try declare(name, storage)
         case .expr(let e):
             try expr(e, "copy")
         case .range(let lo, let hi, _):
@@ -9601,13 +10427,13 @@ struct Mover {
             try expr(hi, "copy")
         case .enumCase(_, _, _, let subs):
             for x in subs {
-                try pattern(x)
+                try pattern(x, storage)
             }
         case .optionalSome(let sub):
-            try pattern(sub)
+            try pattern(sub, storage)
         case .tuple(let ps):
             for x in ps {
-                try pattern(x)
+                try pattern(x, storage)
             }
         case .wildcard:
             break
@@ -9637,44 +10463,45 @@ struct Mover {
         return merge(states)
     }
 
+    // A loop body whose variables `vs` have the types `types`.
+    mutating func loopBody(_ vs: [String], _ types: [Ty], _ body: [Stmt]) throws -> Bool {
+        let before = startLoop()
+        pushScope()
+        try declareAll(vs, types)
+        let falls = try block(body)
+        popScope()
+        return endLoop(falls, before, false)
+    }
+
     mutating func stmt(_ s: Stmt) throws -> Bool {
         switch s {
         case .varDecl(_, let name, let ty, let initial):
-            var t: Ty? = nil
             if let e = initial {
-                try expr(e, "consume")
-                t = moveType(e)
+                var want: Ty? = nil
+                if let r = ty {
+                    want = try? c.resolve(r)
+                }
+                try expr(e, "consume", want)
             }
-            if let r = ty {
-                c.resolveSelf = owner
-                t = try c.resolve(r)
-            }
-            try declare(name, t)
-        case .tupleDecl(_, let names, let e):
+            try follow(s)
+            try declare(name)
+        case .tupleDecl(_, let ns, let e):
             try expr(e, "copy")
-            for n in names where n != "_" {
-                try declare(n, nil)
+            try follow(s)
+            for n in ns where n != "_" {
+                try declare(n)
             }
         case .assign(let target, let op, let value):
-            try expr(value, "consume")
-            if case .name(let n) = target, op == "=", let k = key(n) {
-                // Reinitializes a consumed variable.
-                consumed.removeAll(where: { $0 == k })
-            } else if case .member(let base, let f) = target, f == "$discarded", case .selfRef = base {
-                if !consumingMethod {
-                    throw CheckError(message: "'discard self' can only appear in a consuming method")
-                }
-                _ = try useVar("self", "borrow", false)
-                consumed.append("self")
-            } else {
-                try expr(target, "borrow")
-            }
+            try assign(target, op, value)
+        case .expr(.call(.method(.selfRef, "init"), let args)) where c.selfType != nil:
+            // `self.init(...)` is `self = T(...)`.
+            try assign(.selfRef, "=", .call(.name(c.selfType!), args))
         case .expr(let e):
             try expr(e, "borrow")
         case .ifStmt(let cs, let then, let els):
             let label = pendingLabel
             pendingLabel = ""
-            names.append([:])
+            pushScope()
             try conds(cs)
             loops.append(MoveLoop(label: label, labeledOnly: true, breaks: []))
             let saved = consumed
@@ -9682,7 +10509,7 @@ struct Mover {
             if try block(then) {
                 states.append(consumed)
             }
-            names.removeLast()
+            popScope()
             consumed = saved
             if let e = els {
                 if try block(e) {
@@ -9702,7 +10529,9 @@ struct Mover {
             _ = try block(els)
             consumed = after
         case .switchStmt(let subject, let cases):
-            try expr(subject, "copy")
+            // `switch` borrows its subject, and bindings borrow parts of it.
+            try expr(subject, "borrow")
+            let st = typeOf(subject)
             let label = pendingLabel
             pendingLabel = ""
             loops.append(MoveLoop(label: label, labeledOnly: false, breaks: []))
@@ -9710,17 +10539,15 @@ struct Mover {
             var states: [[String]] = []
             for cs in cases {
                 consumed = saved
-                names.append([:])
-                for p in cs.patterns {
-                    try pattern(p)
-                }
+                pushScope()
+                try casePatterns(cs.patterns, st)
                 if let g = cs.guardExpr {
-                    try expr(g, "copy")
+                    try expr(g, "copy", .bool)
                 }
                 if try block(cs.body) {
                     states.append(consumed)
                 }
-                names.removeLast()
+                popScope()
             }
             consumed = saved
             let lp = loops.removeLast()
@@ -9731,44 +10558,33 @@ struct Mover {
             return merge(states)
         case .whileStmt(let cs, let body):
             let before = startLoop()
-            names.append([:])
+            pushScope()
             try conds(cs)
             let falls = try block(body)
-            names.removeLast()
+            popScope()
             return endLoop(falls, before, false)
         case .repeatWhile(let body, let cond):
             let before = startLoop()
-            var falls = try block(body)
+            let falls = try block(body)
             if falls {
-                try expr(cond, "copy")
-                falls = true
+                try expr(cond, "copy", .bool)
             }
             return endLoop(falls, before, true)
         case .forRange(let v, let lo, let hi, _, let body):
             try expr(lo, "copy")
             try expr(hi, "copy")
-            let before = startLoop()
-            names.append([:])
-            if v != "_" {
-                try declare(v, nil)
+            return try loopBody([v], [rangeType(lo, hi)], body)
+        case .forEach(let vs, let tuple, let seq, let body):
+            if let rewritten = customSequence(vs, seq, body) {
+                return try stmt(rewritten)
             }
-            let falls = try block(body)
-            names.removeLast()
-            return endLoop(falls, before, false)
-        case .forEach(let vs, _, let seq, let body):
             try expr(seq, "copy")
-            let before = startLoop()
-            names.append([:])
-            for v in vs where v != "_" {
-                try declare(v, nil)
-            }
-            let falls = try block(body)
-            names.removeLast()
-            return endLoop(falls, before, false)
+            return try loopBody(vs, elementTypes(vs, tuple, seq), body)
         case .returnStmt(let e):
             if let x = e {
-                try expr(x, "consume")
+                try expr(x, "consume", ret)
             }
+            try checkInouts()
             return false
         case .breakStmt(let label):
             var i = loops.count - 1
@@ -9785,6 +10601,7 @@ struct Mover {
             return false
         case .throwStmt(let e):
             try expr(e, "copy")
+            try checkInouts()
             return false
         case .doCatch(let body, let catches):
             let before = consumed
@@ -9798,17 +10615,15 @@ struct Mover {
             let start = joinConsumed([before, end])
             for cl in catches {
                 consumed = start
-                names.append([:])
-                if let p = cl.pattern {
-                    try pattern(p)
-                }
+                pushScope()
+                try catchPattern(cl)
                 if let g = cl.guardExpr {
-                    try expr(g, "copy")
+                    try expr(g, "copy", .bool)
                 }
                 if try block(cl.body) {
                     states.append(consumed)
                 }
-                names.removeLast()
+                popScope()
             }
             return merge(states)
         case .block(let b):
@@ -9820,18 +10635,11 @@ struct Mover {
                 throw CheckError(message: "'\(sourceName(k))' cannot be consumed in a 'defer'")
             }
         case .localFunc(let f):
-            var bound: [String] = []
-            for p in f.params {
-                bound.append(p.name)
+            try follow(s)
+            if let sig = c.localFuncSig(f.name, paramLabels(f)) {
+                var inner = try localFunction(f, sig)
+                try inner.body(f)
             }
-            var used: [String] = []
-            collectNames(f.body, bound, &used)
-            for n in used {
-                if let v = lookupVar(n), v.nc {
-                    throw Unsupported(what: "noncopyable captures")
-                }
-            }
-            try function(f, nil)
         case .labeled(let label, let body):
             pendingLabel = label
             let r = try stmt(body)
@@ -9841,26 +10649,119 @@ struct Mover {
         return true
     }
 
-    // A use of the variable `name` (`self` for `self`); true when it moves
-    // out of local storage.
-    mutating func useVar(_ name: String, _ ctx: String, _ explicit: Bool) throws -> Bool {
+    mutating func assign(_ target: Expr, _ op: String, _ value: Expr) throws {
+        if case .tuple(_, let targets) = target {
+            // `(a, b) = (b, a)`
+            try expr(value, "copy")
+            for t in targets {
+                if case .name(let n) = t, let k = key(n) {
+                    reinitialize(k)
+                } else {
+                    try expr(t, "borrow")
+                }
+            }
+            return
+        }
+        c.assignTarget = true
+        let want = typeOf(target)
+        c.assignTarget = false
+        let saved = c
+        if let setter = try? c.setterTarget(target), setter {
+            // A setter borrows the new value.
+            switch target {
+            case .member(let b, _):
+                try expr(b, "borrow")
+            case .subscriptExpr(let b, let i):
+                try expr(b, "borrow")
+                for a in c.subscriptArgs(i) {
+                    try expr(a.value, "borrow")
+                }
+            default:
+                try expr(.selfRef, "borrow")
+            }
+            try expr(value, "borrow", want)
+            return
+        }
+        c = saved
+        if case .selfRef = target, let t = want, c.isNoncopyableStruct(t) {
+            // The new value's contents are swapped into `self`'s object.
+            try expr(target, "borrow")
+            try expr(value, "consume", want)
+            return
+        }
+        try expr(value, "consume", want)
+        switch target {
+        case .name(let n):
+            if op == "=", let k = key(n) {
+                reinitialize(k)
+                return
+            }
+        case .member(.selfRef, "$discarded"):
+            if !consumingMethod {
+                throw CheckError(message: "'discard self' can only appear in a consuming method")
+            }
+            try useVar("self", "borrow", false)
+            consumed.append("self")
+            return
+        case .member(let base, let f):
+            // Like Swift, a partially consumed value may only be
+            // reinitialized as a whole.
+            if let root = variable(base), consumed.contains("\(key(root)!).\(f)") {
+                throw CheckError(
+                    message:
+                    "cannot partially reinitialize '\(root)' after it has been consumed; only full reinitialization is allowed"
+                )
+            }
+        default:
+            break
+        }
+        try expr(target, "borrow")
+    }
+
+    // The variable `k` has a new value.
+    mutating func reinitialize(_ k: String) {
+        let prefix = k + "."
+        consumed.removeAll(where: { $0 == k || $0.hasPrefix(prefix) })
+    }
+
+    // The tracked variable that `e` is, if any (`self` for `self`).
+    func variable(_ e: Expr) -> String? {
+        switch e {
+        case .name(let n):
+            return key(n) != nil ? n : nil
+        case .selfRef:
+            return key("self") != nil ? "self" : nil
+        default:
+            return nil
+        }
+    }
+
+    // ---- expressions ----
+
+    // A use of the variable `name` (`self` for `self`).
+    mutating func useVar(_ name: String, _ ctx: String, _ explicit: Bool) throws {
         guard let k = key(name), let v = vars[k] else {
-            return false
+            return
         }
         if v.storage == "captured" {
             if v.nc {
                 throw CheckError(message: "noncopyable '\(name)' cannot be captured by a closure or local function yet")
             }
-            return false
+            return
         }
         if consumed.contains(k) {
             throw CheckError(message: "'\(name)' used after consume")
+        }
+        if !memberBase {
+            for part in consumed where part.hasPrefix(k + ".") {
+                throw CheckError(message: "'\(name)' used after partial consume")
+            }
         }
         if ctx == "copy" && v.nc {
             throw CheckError(message: "noncopyable '\(name)' cannot be copied here")
         }
         if ctx != "consume" || !(v.nc || explicit) {
-            return false
+            return
         }
         if v.storage == "global" && v.nc {
             throw CheckError(message: "global variable '\(name)' of noncopyable type cannot be consumed")
@@ -9868,312 +10769,871 @@ struct Mover {
         if v.storage == "borrowed" && v.nc {
             throw CheckError(message: "'\(name)' is borrowed and cannot be consumed")
         }
-        if v.storage == "inout" {
-            throw Unsupported(what: "consuming inout parameters")
+        if escaped.contains(k) {
+            throw CheckError(
+                message:
+                "noncopyable '\(name)' cannot be consumed when captured by an escaping closure or borrowed by a non-Escapable type"
+            )
         }
         if v.loopDepth < loopDepth {
             throw CheckError(message: "'\(name)' consumed in a loop")
         }
         consumed.append(k)
-        return v.storage == "owned"
     }
 
-    // Arguments: consumed where the callee owns the parameter, borrowed
-    // otherwise, and copied when the callee is not a declared function.
-    mutating func args(_ args: [Arg], _ owned: [Bool]?) throws {
-        for k in 0..<args.count {
-            var ctx = "copy"
-            if case .inOut = args[k].value {
-                ctx = "borrow"
-            } else if let o = owned {
-                ctx = k < o.count && o[k] ? "consume" : "borrow"
-            }
-            try expr(args[k].value, ctx)
-        }
-    }
-
-    func argLabels(_ args: [Arg]) -> [String] {
-        var out: [String] = []
-        for a in args {
-            out.append(a.label)
-        }
-        return out
-    }
-
-    // The declaration of method `name` of type `t` (of kind `kind`) taking
-    // these labels.
-    func methodDecl(_ t: String, _ name: String, _ kind: String, _ labels: [String]) -> FuncDecl? {
-        guard let tm = c.typeMembers[t] else {
-            return nil
-        }
-        for f in tm.methods where f.kind == kind && (kind == "init" || f.name == name) && paramLabels(f) == labels {
-            return f
-        }
-        return nil
-    }
-
-    // Whether `n` names a stored property of the type whose method this is
-    // (an implicit `self.n`).
-    func isSelfField(_ n: String) -> Bool {
-        if key(n) != nil || key("self") == nil {
+    // Whether a stored property of the variable `name` (of type `t`) may be
+    // consumed on its own (SE-0429): `name` must be owned storage of a
+    // noncopyable struct without a `deinit`.
+    func partiallyConsumable(_ name: String, _ t: Ty?) throws -> Bool {
+        guard let bt = t, case .named(let n) = bt, c.isNoncopyableStruct(bt), let v = vars[key(name)!],
+            v.storage == "owned"
+        else {
             return false
         }
-        guard let o = owner, let info = c.structs[o] else {
-            return false
+        if let tm = c.typeMembers[n], tm.methods.contains(where: { $0.kind == "deinit" }) {
+            throw CheckError(message: "cannot partially consume '\(name)' when it has a deinitializer")
         }
-        return fieldNamed(info, n) != nil
+        if v.loopDepth < loopDepth {
+            throw CheckError(message: "'\(name)' consumed in a loop")
+        }
+        return true
     }
 
-    mutating func expr(_ e: Expr, _ ctx: String) throws {
-        let t = moveType(e)
-        if let ty = t {
-            try checkCopyable(ty)
-        }
-        var nc = false
-        var shown = ""
-        if let ty = t {
-            nc = c.isNoncopyable(ty)
-            shown = display(ty)
-        }
-        let cannot = CheckError(message: "noncopyable type '\(shown)' cannot be used here")
-        switch e {
-        case .name(let n):
-            if isSelfField(n) {
-                try expr(.member(.selfRef, n), ctx)
-                return
-            }
-            _ = try useVar(n, nc ? ctx : "borrow", false)
-            return
-        case .selfRef:
-            _ = try useVar("self", nc ? ctx : "borrow", false)
-            return
-        case .member(let base, let field):
-            if nc && ctx == "consume" {
-                switch base {
-                case .name, .selfRef:
-                    throw Unsupported(what: "partial consumption")
-                default:
-                    break
-                }
-                throw CheckError(message: "cannot consume noncopyable stored property '\(field)'")
-            }
-            if nc && ctx == "copy" {
+    // `base.field`, whose value is noncopyable if `nc`.
+    mutating func member(_ base: Expr, _ field: String, _ ctx: String, _ nc: Bool, _ cannot: CheckError) throws {
+        if let n = c.typeNamed(base) {
+            // A static property, or an enum case.
+            if nc && ctx == "copy" && caseNamed(c.structs[n]!, field) != nil {
                 throw cannot
             }
+            return
+        }
+        if field == "mutableSpan" && nc {
+            // It changes the array in place.
             try expr(base, "borrow")
             return
-        case .call(let callee, let as_):
-            let labels = argLabels(as_)
-            switch callee {
-            case .name(let n):
-                if key(n) != nil {
-                    try expr(.name(n), "borrow")
-                    try args(as_, nil)
-                } else if c.structs[n] != nil {
-                    if let d = methodDecl(n, "init", "init", labels) {
-                        try args(as_, ownedFlags(d, n))
-                    } else {
-                        try args(as_, [])
-                    }
-                } else if isBuiltinFuncName(n) || isBuiltinTypeName(n) || n == "readLine" {
-                    try args(as_, nil)
-                } else {
-                    var flags: [Bool] = []
-                    for f in funcDecls where f.name == n && paramLabels(f) == labels {
-                        flags = ownedFlags(f, nil)
-                    }
-                    try args(as_, flags)
-                }
-            case .method(let recv, let name):
-                var decl: FuncDecl? = nil
-                var declOwner = ""
-                var isType = false
-                if case .name(let tn) = recv, key(tn) == nil, !isSelfField(tn), c.structs[tn] != nil {
-                    isType = true
-                    declOwner = tn
-                    decl = methodDecl(tn, name, name == "init" ? "init" : "static", labels)
-                } else if let rt = moveType(recv), case .named(let tn) = rt {
-                    declOwner = tn
-                    decl = methodDecl(tn, name, "normal", labels)
-                }
-                if let d = decl {
-                    let consumingSelf = !isType && d.consuming && c.structs[declOwner]?.noncopyable == true
-                    try expr(recv, consumingSelf ? "consume" : "borrow")
-                    try args(as_, ownedFlags(d, declOwner))
-                } else {
-                    try expr(recv, "borrow")
-                    try args(as_, nil)
-                }
-            case .value(let f):
-                try expr(f, "borrow")
-                try args(as_, nil)
-            case .type(let tr):
-                if case .name(let n) = tr, c.structs[n] != nil {
-                    if let d = methodDecl(n, "init", "init", labels) {
-                        try args(as_, ownedFlags(d, n))
-                    } else {
-                        try args(as_, [])
-                    }
-                } else {
-                    try args(as_, nil)
-                }
-            case .implicit:
-                try args(as_, nil)
-            }
+        }
+        let bt = typeOf(base)
+        if let t = bt, case .named(let n) = t, c.getterNamed(n, field) != nil {
+            // A computed property is a call.
+            try expr(base, "borrow")
             if nc && ctx == "copy" {
                 throw cannot
             }
             return
-        case .closure(let cl):
-            var names: [String] = []
-            for p in cl.params {
-                names.append(p.name)
+        }
+        let root = variable(base)
+        if let r = root {
+            let path = "\(key(r)!).\(field)"
+            if consumed.contains(path) {
+                throw CheckError(message: "'\(r).\(field)' used after consume")
             }
-            var used: [String] = []
-            collectNames(cl.body, names, &used)
-            for n in used where key(n) != nil {
-                _ = try useVar(n, "borrow", false)
-                if lookupVar(n)!.nc {
-                    throw Unsupported(what: "noncopyable captures")
+            if nc && ctx == "consume" {
+                if try partiallyConsumable(r, bt) {
+                    memberBase = true
+                    defer { memberBase = false }
+                    try expr(base, "borrow")
+                    consumed.append(path)
+                    return
                 }
             }
-            var inner = nested(owner)
-            _ = try inner.block(cl.body)
-            return
-        case .paren(let x), .tryExpr(_, let x), .awaitExpr(let x):
-            try expr(x, ctx)
-            return
-        case .inOut(let x):
-            try expr(x, "borrow")
-            return
-        case .consume(let x):
-            var name = "self"
-            if case .name(let n) = x {
-                name = n
-            }
-            if ctx == "copy" && nc {
-                throw cannot
-            }
-            _ = try useVar(name, "consume", true)
-            return
-        default:
-            break
+        }
+        if nc && ctx == "consume" {
+            throw CheckError(message: "cannot consume noncopyable stored property '\(field)'")
         }
         if nc && ctx == "copy" {
             throw cannot
         }
-        for x in children(e) {
-            try expr(x, "copy")
+        memberBase = root != nil
+        defer { memberBase = false }
+        try expr(base, "borrow")
+    }
+
+    // Where the arguments written in the call `args` start among those of
+    // `r`: `x.m(a)` may be a call of the library's `__tsM(x, a)`.
+    func firstArgument(_ args: [Arg], _ r: CallRecord) -> Int {
+        return r.name.hasPrefix("__ts") && r.args.count > args.count ? r.args.count - args.count : 0
+    }
+
+    // The arguments of a call, with the types of their parameters.
+    func arguments(_ args: [Arg], _ record: CallRecord?) -> [(Expr, Ty?)] {
+        var out: [(Expr, Ty?)] = []
+        guard let r = record else {
+            for a in args {
+                out.append((a.value, nil))
+            }
+            return out
+        }
+        for k in firstArgument(args, r)..<r.args.count {
+            out.append((r.args[k].value, k < r.params.count ? r.params[k] : nil))
+        }
+        return out
+    }
+
+    // `callee(args)`; `record` is how the checker resolved it (nil for what
+    // the compiler provides, which copies its arguments).
+    mutating func call(_ callee: Callee, _ args: [Arg], _ record: CallRecord?) throws {
+        switch callee {
+        case .name(let n):
+            if c.isVariable(n) && record?.onSelf != true {
+                try expr(.name(n), "borrow")
+            }
+            if record?.onSelf == true {
+                try useVar("self", record!.consumingSelf ? "consume" : "borrow", false)
+            }
+        case .method(let recv, _):
+            var isValue = c.typeNamed(recv) == nil
+            switch recv {
+            case .typeExpr, .name("super"):
+                isValue = false
+            default:
+                break
+            }
+            if isValue {
+                try expr(recv, record?.consumingSelf == true ? "consume" : "borrow")
+            }
+        case .value(let f):
+            try expr(f, "borrow")
+        case .type, .implicit:
+            break
+        }
+        guard let r = record else {
+            for a in args {
+                if case .inOut = a.value {
+                    try expr(a.value, "borrow")
+                } else {
+                    try expr(a.value, "copy")
+                }
+            }
+            return
+        }
+        // Consumed where the callee owns the parameter, borrowed otherwise.
+        for k in firstArgument(args, r)..<r.args.count {
+            let value = r.args[k].value
+            var ctx = "copy"
+            if let owned = r.owned {
+                ctx = k < owned.count && owned[k] ? "consume" : "borrow"
+            }
+            switch value {
+            case .inOut:
+                ctx = "borrow"
+            case .closure, .name:
+                nonescapingClosure = k < r.escaping.count && !r.escaping[k]
+            default:
+                break
+            }
+            try expr(value, ctx, k < r.params.count ? r.params[k] : nil)
+            nonescapingClosure = false
+        }
+        try capture(r.captures, true)
+    }
+
+    // A local function that captures `captured` is called, or used as a
+    // value (`lent` to a non-escaping parameter, or not).
+    mutating func capture(_ captured: [Captured], _ lent: Bool) throws {
+        for cap in captured {
+            try useVar(cap.name, "borrow", false)
+            if let k = key(cap.name), let v = vars[k], v.nc {
+                if !lent {
+                    throw CheckError(message: "noncopyable '\(cap.name)' cannot be captured by an escaping closure")
+                }
+                escaped.append(k)
+            }
         }
     }
 
-    // The type of `e` where the checker can tell from declarations and
-    // signatures (enough to find noncopyable values); nil otherwise.
-    func moveType(_ e: Expr) -> Ty? {
+    mutating func closure(_ cl: Closure, _ t: Ty?) throws {
+        // A closure passed for a non-escaping parameter borrows the
+        // noncopyable variables it uses for the duration of the call.
+        let nonescaping = nonescapingClosure
+        nonescapingClosure = false
+        var bound = cl.captureNames
+        for v in cl.captureValues {
+            if case .call(.name(let marker), let margs) = v,
+                marker == "__tsWeakCapture" || marker == "__tsUnownedCapture"
+            {
+                try expr(margs[0].value, "borrow")
+            } else {
+                try expr(v, "borrow")
+            }
+        }
+        for p in cl.params {
+            bound.append(p.name)
+        }
+        for n in captures(cl.body, bound) {
+            guard let k = key(n), let v = vars[k], v.storage != "global" else {
+                continue
+            }
+            try useVar(n, "borrow", false)
+            if !nonescaping && v.nc {
+                throw CheckError(message: "noncopyable '\(n)' cannot be captured by an escaping closure")
+            }
+        }
+        guard var inner = enter(cl, t, nonescaping) else {
+            throw Unsupported(what: "the ownership of this closure's captures")
+        }
+        var body = cl.body
+        if body.count == 1, !same(inner.ret!, .void), case .expr(let e) = body[0] {
+            body = [.returnStmt(e)]
+        }
+        _ = try inner.block(body)
+    }
+
+    // The checker for the body of the closure `cl` of type `t`.
+    mutating func enter(_ cl: Closure, _ t: Ty?, _ lent: Bool) -> Mover? {
+        guard let ft = t, case .function(let ps, let r, _) = optionalInner(ft) ?? ft else {
+            return nil
+        }
+        var inner = nested(lent)
+        let scope = inner.c.scopes.count - 1
+        for k in 0..<cl.captureNames.count {
+            let vt = typeOf(cl.captureValues[k]) ?? .int
+            inner.c.scopes[scope][cl.captureNames[k]] = VarInfo(ty: vt, mutable: false)
+            inner.names[scope][cl.captureNames[k]] = ""
+        }
+        for k in 0..<ps.count {
+            let name = k < cl.params.count ? cl.params[k].name : "$\(k)"
+            inner.c.scopes[scope][name] = VarInfo(ty: ps[k], mutable: true)
+            inner.names[scope][name] = ""
+        }
+        inner.ret = r
+        inner.c.ret = r
+        return inner
+    }
+
+    // The variables of the enclosing function that a closure's body uses,
+    // `self` and what local functions it calls capture included.
+    func captures(_ body: [Stmt], _ bound: [String]) -> [String] {
+        var used: [String] = []
+        collectNames(body, bound, &used)
+        var out: [String] = []
+        for n in used {
+            var found = [n]
+            if key(n) == nil {
+                switch c.lookup(n) {
+                case .selfField:
+                    found = ["self"]
+                case .variable:
+                    break
+                case .none:
+                    if let s = c.selfType, c.structs[s]!.methods.contains(where: { $0.name == n }) {
+                        found = ["self"]
+                    }
+                    for sig in c.localFuncs(n) {
+                        for cap in sig.captures {
+                            found.append(cap.name)
+                        }
+                    }
+                }
+            }
+            for x in found where !out.contains(x) {
+                out.append(x)
+            }
+        }
+        return out
+    }
+
+    // `e` used as `ctx` ("consume", "borrow" or "copy") where `want` is
+    // expected.
+    mutating func expr(_ e: Expr, _ ctx: String, _ want: Ty? = nil) throws {
+        let t = typeOf(e, want)
+        var nc = false
+        var shown = ""
+        if let ty = t {
+            try checkCopyable(ty)
+            nc = c.isNoncopyable(ty)
+            shown = display(ty)
+        }
+        let cannot = CheckError(message: "noncopyable type '\(shown)' cannot be used here")
+        // Like Swift, wrapping a noncopyable variable in an optional must be
+        // marked with `consume`.
+        if nc, let w = want, optionalInner(w) != nil, optionalInner(t!) == nil, variable(e) != nil {
+            throw CheckError(message: "implicit conversion to '\(display(w))' is consuming")
+        }
         switch e {
         case .name(let n):
-            if let v = lookupVar(n) {
-                return v.ty
+            let lent = nonescapingClosure
+            nonescapingClosure = false
+            if key(n) == nil, case .none = c.lookup(n), let sig = c.localFuncs(n).first {
+                try capture(sig.captures, lent)
+                return
             }
-            if isSelfField(n) {
-                return moveType(.member(.selfRef, n))
+            if key(n) == nil, case .selfField = c.lookup(n) {
+                try member(.selfRef, n, ctx, nc, cannot)
+                return
             }
-            // A global function used as a value.
-            var found: Ty? = nil
-            var count = 0
-            for sig in c.funcs where sig.name == n {
-                found = .function(sig.params, sig.ret)
-                count += 1
-            }
-            return count == 1 ? found : nil
+            try useVar(n, nc ? ctx : "borrow", false)
         case .selfRef:
-            if let o = owner, key("self") != nil {
-                return .named(o)
+            try useVar("self", nc ? ctx : "borrow", false)
+        case .consume(let x):
+            if ctx == "copy" && nc {
+                throw cannot
+            }
+            try useVar(variable(x) ?? "self", "consume", true)
+        case .member(let base, let field):
+            try member(base, field, ctx, nc, cannot)
+        case .call(let callee, let args):
+            try call(callee, args, c.lastCall)
+            if nc && ctx == "copy" {
+                throw cannot
+            }
+        case .closure(let cl):
+            try closure(cl, t)
+        case .paren(let x), .tryExpr(_, let x), .awaitExpr(let x), .asyncLet(let x):
+            try expr(x, ctx, variable(x) == nil ? want : nil)
+        case .force(let x), .bind(let x), .optional(let x):
+            try expr(x, ctx)
+        case .inOut(let x):
+            try expr(x, "borrow")
+        case .checked, .typeExpr:
+            break
+        case .coalesce(let a, let b) where nc:
+            // `a ?? b` consumes both sides.
+            try expr(a, "consume")
+            try expr(b, "consume", t)
+        case .subscriptExpr(let b, let i) where userSubscript(b):
+            try expr(b, "borrow")
+            for a in c.subscriptArgs(i) {
+                try expr(a.value, "borrow")
+            }
+            if nc && ctx == "copy" {
+                throw cannot
+            }
+        case .binary(let op, let a, let b):
+            if (op == "==" || op == "!=") && (isNilLiteral(a) || isNilLiteral(b)) {
+                // Comparing with `nil` borrows.
+                try expr(a, "borrow")
+                try expr(b, "borrow")
+                return
+            }
+            var how = "copy"
+            if let x = typeOf(a), let y = typeOf(b), c.operatorFunc(op == "!=" ? "==" : op, x, y) != nil {
+                how = "borrow"
+            }
+            try expr(a, how)
+            try expr(b, how)
+        default:
+            if nc && ctx == "copy" {
+                throw cannot
+            }
+            var hint: Ty? = nil
+            if case .array = e, let ty = t {
+                hint = arrayElem(ty)
+            } else if case .ternary = e {
+                hint = t
+            }
+            for x in children(e) {
+                try expr(x, "copy", hint)
+            }
+        }
+    }
+
+    mutating func userSubscript(_ b: Expr) -> Bool {
+        if let t = typeOf(b), case .named(let n) = t {
+            return c.hasSubscript(n)
+        }
+        return false
+    }
+}
+
+// What a variable that holds a span views: a variable and the stored
+// properties that lead to the array.
+struct SpanView {
+    let of: [String]
+    // A `MutableSpan`.
+    let mutable: Bool
+}
+
+struct SpanUse {
+    let path: [String]
+    let write: Bool
+}
+
+// The array methods the compiler provides that change their receiver.
+let mutatingMethods = [
+    "append", "insert", "remove", "removeFirst", "removeLast", "removeAll", "popLast", "sort", "swapAt", "removeValue",
+    "updateValue",
+]
+
+// Whether `t` is a span (nil if not), and one that changes the elements.
+func spanType(_ t: Ty?) -> Bool? {
+    guard let ty = t, case .named(let n) = ty else {
+        return nil
+    }
+    if n.hasPrefix("Span<") {
+        return false
+    }
+    return n.hasPrefix("MutableSpan<") ? true : nil
+}
+
+// Rejects the use of a span after its array was changed, or, for a
+// `MutableSpan`, used (src/sema/spans.rs).
+struct SpanWalk {
+    // Follows along for the types and the variables in scope.
+    var m: Mover
+    // By the variables' keys.
+    var views: [String: SpanView] = [:]
+    // Spans a closure captures. As in Swift, they then last until the end
+    // of their scope.
+    var held: [String] = []
+    // The spans whose array was used since; nil where the code does not run.
+    var ended: [String]? = []
+    // What the local functions use of the functions around them.
+    var lent: [String: [SpanUse]] = [:]
+    // Only collects the uses.
+    var collecting = false
+    var collected: [SpanUse] = []
+
+    init(_ mover: Mover) {
+        m = mover
+    }
+
+    func joined(_ a: [String]?, _ b: [String]?) -> [String]? {
+        guard let x = a else {
+            return b
+        }
+        guard let y = b else {
+            return a
+        }
+        return joinConsumed([x, y])
+    }
+
+    // The unique name of variable `n`.
+    func unique(_ n: String) -> String {
+        return m.key(n) ?? n
+    }
+
+    // ---- statements ----
+
+    mutating func block(_ b: [Stmt]) throws {
+        m.pushScope()
+        defer { m.popScope() }
+        var deferred: [Stmt] = []
+        for s in b {
+            if case .deferStmt = s {
+                deferred.insert(s, at: 0)
+            } else {
+                try stmt(s)
+            }
+        }
+        for s in deferred {
+            try stmt(s)
+        }
+        for s in b {
+            if case .varDecl(_, let name, _, _) = s {
+                release(unique(name))
+            }
+        }
+    }
+
+    mutating func release(_ name: String) {
+        held.removeAll(where: { $0 == name })
+    }
+
+    // The state after `b`, which runs from the state `start`.
+    mutating func branch(_ b: [Stmt], _ start: [String]?) throws -> [String]? {
+        let saved = ended
+        ended = start
+        try block(b)
+        let end = ended
+        ended = saved
+        return end
+    }
+
+    // A loop body, which may run again after itself.
+    mutating func repeated(_ b: [Stmt]) throws {
+        for _ in 0..<2 {
+            ended = joined(ended, try branch(b, ended))
+        }
+    }
+
+    mutating func conds(_ cs: [Cond], _ declares: Bool) throws {
+        for cd in cs {
+            switch cd {
+            case .expr(let e), .bind(_, _, let e), .match(_, let e):
+                try expr(e, false)
+            }
+            if declares {
+                try m.follow(cd)
+            }
+        }
+    }
+
+    mutating func loop(_ vs: [String], _ types: [Ty], _ body: [Stmt]) throws {
+        m.pushScope()
+        try m.declareAll(vs, types)
+        try repeated(body)
+        m.popScope()
+    }
+
+    mutating func stmt(_ s: Stmt) throws {
+        switch s {
+        case .varDecl(_, let name, _, let initial):
+            var view: SpanView? = nil
+            if let e = initial {
+                try expr(e, false)
+                view = spanView(e)
+            }
+            try m.follow(s)
+            try m.declare(name)
+            bind(unique(name), view)
+        case .tupleDecl(_, let ns, let e):
+            try expr(e, false)
+            try m.follow(s)
+            for n in ns where n != "_" {
+                try m.declare(n)
+            }
+        case .assign(let target, _, let value):
+            try expr(value, false)
+            if case .name(let n) = target, spanType(m.typeOf(target)) != nil {
+                bind(unique(n), spanView(value))
+            } else {
+                try expr(target, true)
+            }
+        case .ifStmt(let cs, let then, let els):
+            m.pushScope()
+            try conds(cs, true)
+            let a = try branch(then, ended)
+            m.popScope()
+            let b = els == nil ? ended : try branch(els!, ended)
+            ended = joined(a, b)
+        case .guardStmt(let cs, let els):
+            try conds(cs, true)
+            _ = try branch(els, ended)
+        case .whileStmt(let cs, let body):
+            m.pushScope()
+            try conds(cs, true)
+            try repeated(body)
+            try conds(cs, false)
+            m.popScope()
+        case .repeatWhile(let body, let cond):
+            try repeated(body)
+            try expr(cond, false)
+        case .forRange(let v, let lo, let hi, _, let body):
+            try expr(lo, false)
+            try expr(hi, false)
+            try loop([v], [m.rangeType(lo, hi)], body)
+        case .forEach(let vs, let tuple, let seq, let body):
+            if let rewritten = m.customSequence(vs, seq, body) {
+                try stmt(rewritten)
+                return
+            }
+            try expr(seq, false)
+            try loop(vs, m.elementTypes(vs, tuple, seq), body)
+        case .switchStmt(let subject, let cases):
+            try expr(subject, false)
+            let st = m.typeOf(subject)
+            let start = ended
+            var end: [String]? = nil
+            for cs in cases {
+                m.pushScope()
+                try m.casePatterns(cs.patterns, st)
+                ended = start
+                if let g = cs.guardExpr {
+                    try expr(g, false)
+                }
+                end = joined(end, try branch(cs.body, ended))
+                m.popScope()
+            }
+            ended = end
+        case .doCatch(let body, let catches):
+            let start = ended
+            try block(body)
+            let thrown = joined(start, ended)
+            for cl in catches {
+                m.pushScope()
+                try m.catchPattern(cl)
+                ended = joined(ended, try branch(cl.body, thrown))
+                m.popScope()
+            }
+        case .block(let b), .deferStmt(let b):
+            try block(b)
+        case .labeled(_, let body):
+            try stmt(body)
+        case .localFunc(let f):
+            try m.follow(s)
+            guard let sig = m.c.localFuncSig(f.name, paramLabels(f)) else {
+                return
+            }
+            var inner = self
+            inner.m = try m.localFunction(f, sig)
+            inner.collecting = true
+            inner.collected = []
+            try inner.block(f.body)
+            lent[sig.unique] = inner.collected
+            if collecting {
+                return
+            }
+            inner.collecting = false
+            inner.ended = []
+            try inner.block(f.body)
+        case .breakStmt, .continueStmt:
+            ended = nil
+        case .returnStmt(let e):
+            if let x = e {
+                try expr(x, false, m.ret)
+            }
+            ended = nil
+        case .throwStmt(let e):
+            try expr(e, false)
+            ended = nil
+        case .expr(let e):
+            try expr(e, false)
+            if stmtReturns(s) {
+                ended = nil
+            }
+        }
+    }
+
+    // The variable `name` holds a new value.
+    mutating func bind(_ name: String, _ view: SpanView?) {
+        views[name] = view
+        release(name)
+        ended = ended?.filter { $0 != name }
+    }
+
+    // What the span `e` views, if that is (part of) a variable.
+    mutating func spanView(_ e: Expr) -> SpanView? {
+        guard let mutable = spanType(m.typeOf(e)) else {
+            return nil
+        }
+        switch e {
+        case .name(let n):
+            return views[unique(n)]
+        case .paren(let x), .consume(let x):
+            return spanView(x)
+        case .member(let b, _):
+            if let p = path(b) {
+                return SpanView(of: p.0, mutable: mutable)
             }
             return nil
-        case .paren(let x), .tryExpr(_, let x), .awaitExpr(let x), .consume(let x):
-            return moveType(x)
-        case .force(let x):
-            if let t = moveType(x), case .optional(let inner) = t {
-                return inner
-            }
-            return nil
-        case .member(let base, let f):
-            if case .name(let tn) = base, key(tn) == nil, !isSelfField(tn), let info = c.structs[tn] {
-                return info.statics[f]?.ty
-            }
-            guard let bt = moveType(base), case .named(let tn) = bt, let info = c.structs[tn] else {
-                return nil
-            }
-            if let fi = fieldNamed(info, f) {
-                return fi.ty
-            }
-            return c.getterNamed(tn, f)?.ret
-        case .call(let callee, let as_):
-            let labels = argLabels(as_)
-            switch callee {
-            case .name(let n):
-                if let v = lookupVar(n) {
-                    if let ft = v.ty, case .function(_, let r) = ft {
-                        return r
-                    }
-                    return nil
-                }
-                if c.structs[n] != nil {
-                    return .named(n)
-                }
-                for sig in c.funcs where sig.name == n && sig.labels == labels {
-                    return sig.ret
-                }
-                return nil
-            case .type(let tr):
-                if case .name(let n) = tr, c.structs[n] != nil {
-                    return .named(n)
-                }
-                return nil
-            case .method(let recv, let name):
-                if case .name(let tn) = recv, key(tn) == nil, !isSelfField(tn), let info = c.structs[tn] {
-                    if name == "init" {
-                        return .named(tn)
-                    }
-                    for sig in info.staticMethods where sig.name == name && sig.labels == labels {
-                        return sig.ret
-                    }
-                    return nil
-                }
-                guard let rt = moveType(recv), case .named(let tn) = rt, let info = c.structs[tn] else {
-                    return nil
-                }
-                for sig in info.methods where sig.name == name && sig.labels == labels {
-                    return sig.ret
-                }
-                return nil
-            default:
-                return nil
-            }
-        case .array(let es):
-            for x in es {
-                if let t = moveType(x) {
-                    return .array(t)
-                }
-            }
-            return nil
-        case .tuple(let labels, let es):
-            var ts: [Ty] = []
-            var known = false
-            for x in es {
-                if let t = moveType(x) {
-                    ts.append(t)
-                    known = true
-                } else {
-                    ts.append(.int)
-                }
-            }
-            return known ? .tuple(labels, ts) : nil
-        case .ternary(_, let a, let b):
-            return moveType(a) ?? moveType(b)
         default:
             return nil
+        }
+    }
+
+    // ---- expressions ----
+
+    mutating func expr(_ e: Expr, _ write: Bool, _ want: Ty? = nil) throws {
+        if !collecting {
+            try closures(e, want)
+        }
+        if ended == nil && !collecting || views.isEmpty {
+            return
+        }
+        var used: [SpanUse] = []
+        try uses(e, write, want, &used)
+        if collecting {
+            collected += used
+            return
+        }
+        var now = ended ?? []
+        for u in used {
+            var name = u.path[0]
+            while let v = views[name] {
+                if now.contains(name) {
+                    throw CheckError(message: "overlapping accesses to '\(sourceName(v.of[0]))'")
+                }
+                name = v.of[0]
+            }
+            for (n, v) in views where (v.mutable || u.write) && overlaps(v.of, u.path) {
+                if held.contains(n) {
+                    throw CheckError(message: "overlapping accesses to '\(sourceName(v.of[0]))'")
+                }
+                if !now.contains(n) {
+                    now.append(n)
+                }
+            }
+        }
+        ended = now
+    }
+
+    // A closure captures these variables.
+    mutating func hold(_ names: [String]) {
+        for n in names where views[unique(n)] != nil {
+            held.append(unique(n))
+        }
+    }
+
+    // The bodies of the closures in `e`, which run apart from it.
+    mutating func closures(_ e: Expr, _ want: Ty?) throws {
+        switch e {
+        case .name(let n):
+            if m.key(n) == nil, let sig = m.c.localFuncs(n).first {
+                hold(sig.captures.map { $0.name })
+            }
+        case .closure(let cl):
+            hold(m.captures(cl.body, cl.captureNames + cl.params.map { $0.name }))
+            guard let inner = m.enter(cl, m.typeOf(e, want), false) else {
+                return
+            }
+            var walk = self
+            walk.m = inner
+            walk.ended = []
+            try walk.block(cl.body)
+        case .call(let callee, let args):
+            _ = m.typeOf(e, want)
+            let record = m.c.lastCall
+            switch callee {
+            case .method(let r, _), .value(let r):
+                try closures(r, nil)
+            default:
+                break
+            }
+            for (a, t) in m.arguments(args, record) {
+                try closures(a, t)
+            }
+        default:
+            for x in children(e) {
+                try closures(x, nil)
+            }
+        }
+    }
+
+    // The variable and stored properties that `e` is, and whether that is
+    // the way to only a part of them.
+    mutating func path(_ e: Expr) -> ([String], Bool)? {
+        switch e {
+        case .name(let n):
+            if m.key(n) == nil, case .selfField = m.c.lookup(n) {
+                return path(.member(.selfRef, n))
+            }
+            return ([unique(n)], false)
+        case .selfRef:
+            return (["self"], false)
+        case .paren(let x):
+            return path(x)
+        case .member(let b, let f):
+            if m.c.typeNamed(b) != nil {
+                return nil
+            }
+            guard let bt = m.typeOf(b) else {
+                return nil
+            }
+            switch bt {
+            case .pointer:
+                return nil
+            case .named(let n):
+                if m.c.structs[n]!.isClass || m.c.getterNamed(n, f) != nil {
+                    return nil
+                }
+                return step(b, f)
+            default:
+                return step(b, "")
+            }
+        case .field(let b, let i):
+            return step(b, String(i))
+        case .subscriptExpr(let b, _):
+            guard let bt = m.typeOf(b) else {
+                return nil
+            }
+            switch bt {
+            case .pointer, .named:
+                return nil
+            default:
+                return step(b, "")
+            }
+        case .subscriptDefault(let b, _, _), .force(let b), .bind(let b), .optional(let b):
+            return step(b, "")
+        default:
+            return nil
+        }
+    }
+
+    // The path of `b`, then `name` (some part of it when empty).
+    mutating func step(_ b: Expr, _ name: String) -> ([String], Bool)? {
+        guard let found = path(b) else {
+            return nil
+        }
+        let (p, end) = found
+        return end || name.isEmpty ? (p, true) : (p + [name], false)
+    }
+
+    // What `e` uses, in the order it runs.
+    mutating func uses(_ e: Expr, _ write: Bool, _ want: Ty?, _ out: inout [SpanUse]) throws {
+        if case .member(let b, "mutableSpan") = e, spanType(m.typeOf(e)) == true {
+            try uses(b, true, nil, &out)
+            return
+        }
+        if let p = path(e) {
+            out.append(SpanUse(path: p.0, write: write))
+            var inner: [Expr] = []
+            collectIndexes(e, &inner)
+            for x in inner {
+                try uses(x, false, nil, &out)
+            }
+            return
+        }
+        switch e {
+        case .inOut(let x):
+            try uses(x, true, nil, &out)
+        case .closure(let cl):
+            guard let inner = m.enter(cl, m.typeOf(e, want), true) else {
+                return
+            }
+            var walk = self
+            walk.m = inner
+            walk.collecting = true
+            walk.collected = []
+            try walk.block(cl.body)
+            out += walk.collected
+        case .call(let callee, let args):
+            _ = m.typeOf(e, want)
+            let record = m.c.lastCall
+            if let r = record {
+                out += lent[r.unique] ?? []
+                if r.onSelf {
+                    out.append(SpanUse(path: ["self"], write: r.changesSelf))
+                }
+            }
+            for (a, t) in m.arguments(args, record) {
+                try uses(a, false, t, &out)
+            }
+            switch callee {
+            case .method(let r, let name):
+                if m.c.typeNamed(r) == nil {
+                    var changes = record?.changesSelf == true
+                    if let t = m.typeOf(r), arrayElem(t) != nil || same(t, .string) {
+                        changes = mutatingMethods.contains(name)
+                    } else if let t = m.typeOf(r), case .dict = t {
+                        changes = mutatingMethods.contains(name)
+                    }
+                    try uses(r, changes, nil, &out)
+                }
+            case .value(let f):
+                try uses(f, false, nil, &out)
+            case .name(let n):
+                if m.c.isVariable(n) && record?.onSelf != true {
+                    try uses(.name(n), false, nil, &out)
+                }
+            case .type, .implicit:
+                break
+            }
+        case .member(let b, _) where m.c.typeNamed(b) != nil:
+            break
+        case .subscriptExpr(let b, let i):
+            try uses(i, false, nil, &out)
+            try uses(b, write, nil, &out)
+        default:
+            for x in children(e) {
+                try uses(x, false, nil, &out)
+            }
+        }
+    }
+}
+
+// The subscripts on the way to the place `e`.
+func collectIndexes(_ e: Expr, _ out: inout [Expr]) {
+    switch e {
+    case .subscriptExpr(let b, let i):
+        collectIndexes(b, &out)
+        out.append(i)
+    case .subscriptDefault(let b, let i, let d):
+        collectIndexes(b, &out)
+        out += [i, d]
+    default:
+        for x in children(e) {
+            collectIndexes(x, &out)
         }
     }
 }
@@ -10190,7 +11650,7 @@ func children(_ e: Expr) -> [Expr] {
             }
         }
         return out
-    case .unary(_, let a), .member(let a, _), .field(let a, _), .tryExpr(_, let a), .awaitExpr(let a), .force(let a),
+    case .unary(_, let a), .member(let a, _), .field(let a, _), .tryExpr(_, let a), .awaitExpr(let a), .asyncLet(let a), .force(let a),
             .bind(let a), .optional(let a), .paren(let a), .inOut(let a), .cast(let a, _, _), .consume(let a):
         return [a]
     case .binary(_, let a, let b), .coalesce(let a, let b), .subscriptExpr(let a, let b):
@@ -10394,9 +11854,9 @@ func collectNames(_ stmts: [Stmt], _ bound: [String], _ out: inout [String]) {
 // named `main.swift` may hold top-level code; a global elsewhere is
 // initialized lazily, like a static stored property (of the hidden enum
 // `__tsGlobals`).
-func checkModule(_ names: [String], _ files: [File]) -> String {
+func checkModule(_ names: [String], _ files: [File], _ library: Library) -> String {
     if files.count == 1 {
-        return checkSource(files[0])
+        return checkSource(files[0], library)
     }
     var main = -1
     for k in 0..<names.count where main < 0 {
@@ -10417,10 +11877,20 @@ func checkModule(_ names: [String], _ files: [File]) -> String {
     var imports: [String] = []
     var tests: [TestDecl] = []
     var exposes: [String] = []
+    var exposed: [String] = []
+    var unchecked: [String] = []
+    var finals: [String] = []
+    var inlineArrays: [Int] = []
     var statics: [StaticDecl] = []
     for k in 0..<files.count {
+        for n in files[k].inlineArrays where !inlineArrays.contains(n) {
+            inlineArrays.append(n)
+        }
         imports += files[k].imports
         exposes += files[k].exposes
+        exposed += files[k].exposed
+        unchecked += files[k].uncheckedSendable
+        finals += files[k].finalClasses
         tests += files[k].tests
         for item in files[k].items {
             guard case .statement(let st) = item, k != main else {
@@ -10455,13 +11925,16 @@ func checkModule(_ names: [String], _ files: [File]) -> String {
         body.statics = statics
         items.append(.enumDecl(EnumDecl(name: globalsEnum, generics: [], rawType: nil, conforms: [], body: body)))
     }
-    return checkSource(File(items: items, imports: imports, tests: tests, exposes: exposes))
+    return checkSource(
+        File(
+            items: items, imports: imports, tests: tests, exposes: exposes, exposed: exposed,
+            uncheckedSendable: unchecked, finalClasses: finals, inlineArrays: inlineArrays), library)
 }
 
 let globalsEnum = "__tsGlobals"
 
-func checkSource(_ file: File) -> String {
-    var c = Checker()
+func checkSource(_ file: File, _ library: Library) -> String {
+    var c = Checker(library: library)
     do {
         try c.checkFile(file)
         return "ok"

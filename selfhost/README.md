@@ -136,14 +136,32 @@ On anything else it gives up and reports what it lacks ("skip: ..."), and
 [`checkdump/main.swift`](checkdump/main.swift) prints the verdict for each
 file.
 
-`tests/selfhost.rs` (`ported_checker_agrees`) requires the compiler's
-verdict on every corpus file the port covers. That is 348 files today,
-225 of them error tests. The rest use JSON, clocks, dates, files or
-`_Volatile`, the parts of the library the compiler writes in Swift, or
-throwing closures and `rethrows`, which the port skips for now.
+Much of the library is written in Swift inside the compiler
+(`src/sema/stdlib.rs`): clocks, dates, files, JSON, `Set`, `String` and
+number methods, tasks, streams, `Mutex`. The port reads the same sources:
+`tinyswift library-source` prints them, `checkdump` takes that file as its
+first argument, and [`library.swift`](library.swift) declares what a
+program uses and turns `s.split(separator: ",")` and the like into the
+library calls the compiler makes of them. Only the library's signatures
+are checked, not its function bodies. Rules the compiler checks on
+generated code (JSON coding, `CaseIterable`, `lazy`, `async let`) are
+checked directly.
 
-**Bootstrap.** `checkdump --module lexer.swift parser.swift checker.swift
-checkdump/main.swift` checks the port's own sources as one module, as
+`tests/selfhost.rs` (`ported_checker_agrees`) requires the compiler's
+verdict on every corpus file the port covers, and on the small programs
+of `tests/selfhost_probes.txt`. That is every file today: 527, 316 of them
+with errors. The port still skips a few things that no file there uses.
+`scripts/selfhost-fuzz.py` compares the two on programs of the corpus with
+one token, name or line changed; about one in 1,000 gets a different message.
+
+The ownership checker (`struct Mover`) and the span checker (`struct
+SpanWalk`) run after everything else, as in the compiler. The port's AST
+carries no types, so both keep a `Checker` that follows along with the same
+variables in scope and works out the types again; `CallRecord` is how it
+tells them what a call resolved to.
+
+**Bootstrap.** `checkdump library.txt --module lexer.swift parser.swift
+checker.swift library.swift checkdump/main.swift` checks the port's own sources as one module, as
 the compiler builds them (only `main.swift` holds top-level code;
 globals elsewhere are lazy, like static properties), and prints "ok".
 The same test checks mutated copies and requires the compiler's error
@@ -152,10 +170,8 @@ does not record source spans.
 
 ## Next steps
 
-1. Grow the checker port to the rest of the corpus: noncopyable types
-   (the move checker), operator functions, opaque types, actors and the
-   remaining library members. Record source spans in the ported parser
-   so that diagnostics can be compared with their positions.
+1. Record source spans in the ported parser so that diagnostics can be
+   compared with their positions.
 2. Bootstrap, done for checking: the tinyswift-in-tinyswift front end,
    built by the Rust compiler, checks its own sources. Next, have the
    self-hosted front end feed tinyIR so it can build itself.

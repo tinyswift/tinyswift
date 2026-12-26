@@ -538,6 +538,11 @@ pub fn check_with(program: Program, intrinsics: bool) -> Result<Checked> {
     check_program(program, intrinsics).map_err(json::explain)
 }
 
+/// The Swift source of the library that every program is checked with.
+pub fn library_source() -> String {
+    stdlib::sources()
+}
+
 fn check_program(mut program: Program, intrinsics: bool) -> Result<Checked> {
     parallel::add_actor_locks(&mut program);
     let mut cx = Checker {

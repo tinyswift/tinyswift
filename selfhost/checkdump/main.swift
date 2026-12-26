@@ -20,12 +20,10 @@ func parseOne(_ text: String) -> (File?, String) {
     }
     var parser = Parser(toks: dropAccessModifiers(tokens), pos: 0)
     do {
-        var file = try parser.file()
-        file.isolation = usesIsolation(tokens)
-        return (file, "")
+        return (try parser.file(), "")
     } catch let e as ParseError {
         // "unsupported: ..." marks what the ported parser lacks.
-        return (nil, e.message.hasPrefix("unsupported") ? "skip: syntax" : "error: \(e.message)")
+        return (nil, e.message.hasPrefix("unsupported:") ? "skip: syntax" : "error: \(e.message)")
     } catch {
         return (nil, "skip: syntax")
     }
@@ -36,7 +34,7 @@ func checkOne(_ text: String) -> String {
     guard let file = parsed else {
         return verdict
     }
-    return checkSource(file)
+    return checkSource(file, library)
 }
 
 // `--module a.swift b.swift ...`: one verdict for the files as a module.
@@ -52,19 +50,22 @@ func checkFiles(_ paths: [String]) -> String {
         }
         files.append(file)
     }
-    return checkModule(paths, files)
+    return checkModule(paths, files, library)
 }
 
 let args = CommandLine.arguments
-if args.count > 2 && args[1] == "--module" {
+var library = Library()
+if args.count < 3 {
+    print("usage: checkdump <library> <file> | checkdump <library> --module <files>")
+} else if args[2] == "--module" {
+    library = try parseLibrary(String(contentsOfFile: args[1], encoding: .utf8))
     var paths: [String] = []
-    for k in 2..<args.count {
+    for k in 3..<args.count {
         paths.append(args[k])
     }
     print(checkFiles(paths))
-} else if args.count != 2 {
-    print("usage: checkdump <file> | checkdump --module <files>")
-} else if let source = try? String(contentsOfFile: args[1], encoding: .utf8) {
+} else if let source = try? String(contentsOfFile: args[2], encoding: .utf8) {
+    library = try parseLibrary(String(contentsOfFile: args[1], encoding: .utf8))
     var current = ""
     var first = true
     for line in source.split(separator: "\n") {
@@ -78,5 +79,5 @@ if args.count > 2 && args[1] == "--module" {
         }
     }
 } else {
-    print("cannot read \(args[1])")
+    print("cannot read \(args[2])")
 }

@@ -77,6 +77,7 @@ fn corpus() -> Vec<PathBuf> {
     for d in [
         "tests/run",
         "tests/errors",
+        "tests/tasks",
         "examples",
         "selfhost",
         "selfhost/lexdump",
@@ -255,8 +256,9 @@ fn type_sexpr(t: &TypeRef) -> String {
         }
         TypeRefKind::Array(x) => format!("(array {})", type_sexpr(x)),
         TypeRefKind::Dict(k, v) => format!("(dict {} {})", type_sexpr(k), type_sexpr(v)),
-        TypeRefKind::Func(ps, r, throws, _) => {
-            format!("(func{}{} -> {})", if *throws { " throws" } else { "" }, list(ps), type_sexpr(r))
+        TypeRefKind::Func(ps, r, throws, is_async) => {
+            let is_async = if *is_async { " async" } else { "" };
+            format!("(func{is_async}{}{} -> {})", if *throws { " throws" } else { "" }, list(ps), type_sexpr(r))
         }
         TypeRefKind::Generic(n, args) => format!("(generic {n}{})", list(args)),
         TypeRefKind::Opaque(ps) => format!("(some {})", names(ps)),
@@ -746,11 +748,6 @@ fn item_sexpr(item: &Item) -> Option<String> {
 
 /// The ported parser's `--items` output for a whole file.
 fn file_sexpr(p: &tinyswift::ast::Program) -> Option<String> {
-    // The port leaves out `lazy` properties.
-    let lazy = |i: &Item| matches!(i, Item::Struct(d) if d.fields.iter().any(|f| f.name.starts_with("$lazy_")));
-    if p.items.iter().any(lazy) {
-        return None;
-    }
     let mut s = String::from("(file (imports");
     for i in &p.imports {
         write!(s, " {i}").unwrap();
@@ -786,30 +783,41 @@ fn ported_parser_agrees_on_files() {
     assert!(compared > 250, "only {compared} files compared");
 }
 
+/// The ported checker's sources.
+const CHECKER: [&str; 5] = ["lexer.swift", "parser.swift", "checker.swift", "library.swift", "checkdump/main.swift"];
+
 /// The ported checker's verdict ("ok" or the first error's message) is
-/// the compiler's on every file of the corpus it covers.
+/// the compiler's on every file of the corpus it covers, and on the small
+/// programs of `tests/selfhost_probes.txt` (separated by `@@@@` lines).
 #[test]
 fn ported_checker_agrees() {
     let mut texts = Vec::new();
     let mut want = Vec::new();
-    for f in corpus() {
-        let src = std::fs::read_to_string(&f).unwrap();
-        if src.lines().any(|l| l == "@@@@") {
-            continue;
-        }
-        let verdict = match tinyswift::check(&src) {
-            Ok(_) => "ok".to_string(),
-            Err(d) => format!("error: {}", d.message),
-        };
+    let mut sources: Vec<String> = corpus().iter().map(|f| std::fs::read_to_string(f).unwrap()).collect();
+    sources.retain(|src| !src.lines().any(|l| l == "@@@@"));
+    sources.extend(include_str!("selfhost_probes.txt").split("\n@@@@\n").map(String::from));
+    let verdict = |src: &str| match tinyswift::check(src) {
+        Ok(_) => "ok".to_string(),
+        Err(d) => format!("error: {}", d.message),
+    };
+    // Test threads have 2 MB of stack, which nested closures use up in a
+    // debug build; the compiler runs on the main thread, with 8 MB.
+    let verdicts: Vec<String> = std::thread::scope(|scope| {
+        let check = || sources.iter().map(|src| verdict(src)).collect();
+        std::thread::Builder::new().stack_size(8 << 20).spawn_scoped(scope, check).unwrap().join().unwrap()
+    });
+    for (src, verdict) in sources.into_iter().zip(verdicts) {
         texts.push(src);
         want.push(verdict);
     }
     let dir = work_dir("checker");
-    let exe = build(&dir, "checker", &["lexer.swift", "parser.swift", "checker.swift", "checkdump/main.swift"]);
+    let exe = build(&dir, "checker", &CHECKER);
+    let library = dir.join("library.txt");
+    std::fs::write(&library, tinyswift::sema::library_source()).unwrap();
     let input = dir.join("files.txt");
     std::fs::write(&input, texts.iter().map(|t| format!("{t}\n@@@@\n")).collect::<String>()).unwrap();
-    let out = Command::new(&exe).arg(&input).output().unwrap();
-    self_check(&exe, &dir);
+    let out = Command::new(&exe).arg(&library).arg(&input).output().unwrap();
+    self_check(&exe, &library, &dir);
     let _ = std::fs::remove_dir_all(&dir);
     let got: Vec<String> = String::from_utf8_lossy(&out.stdout).lines().map(String::from).collect();
     assert_eq!(got.len(), want.len(), "the ported checker printed {} verdicts for {} files", got.len(), want.len());
@@ -822,16 +830,15 @@ fn ported_checker_agrees() {
         compared += 1;
         errors += usize::from(want != "ok");
     }
-    assert!(compared >= 348 && errors >= 228, "only {compared} files compared ({errors} with errors)");
+    assert!(compared >= 497 && errors >= 299, "only {compared} files compared ({errors} with errors)");
 }
 
 /// Bootstrap: the ported front end checks its own sources (as one module,
 /// like the compiler builds them) and finds them correct. Mutated copies
 /// get the compiler's verdict.
-fn self_check(exe: &Path, dir: &Path) {
+fn self_check(exe: &Path, library: &Path, dir: &Path) {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("selfhost");
-    let names = ["lexer.swift", "parser.swift", "checker.swift", "checkdump/main.swift"];
-    let sources: Vec<String> = names.iter().map(|n| std::fs::read_to_string(root.join(n)).unwrap()).collect();
+    let sources: Vec<String> = CHECKER.iter().map(|n| std::fs::read_to_string(root.join(n)).unwrap()).collect();
     let mutations = [
         ("", ""),
         ("return display(a) == display(b)", "return display(a) == 3"),
@@ -842,7 +849,7 @@ fn self_check(exe: &Path, dir: &Path) {
     for (from, to) in mutations {
         let mut files = Vec::new();
         let mut paths = Vec::new();
-        for (n, src) in names.iter().zip(&sources) {
+        for (n, src) in CHECKER.iter().zip(&sources) {
             let text = if from.is_empty() { src.clone() } else { src.replacen(from, to, 1) };
             let path = dir.join(n.replace('/', "_"));
             let name = if n.ends_with("main.swift") { dir.join("main.swift") } else { path };
@@ -860,7 +867,7 @@ fn self_check(exe: &Path, dir: &Path) {
         } else {
             assert_ne!(want, "ok", "mutation {from:?} -> {to:?} is still a correct program");
         }
-        let out = Command::new(exe).arg("--module").args(&paths).output().unwrap();
+        let out = Command::new(exe).arg(library).arg("--module").args(&paths).output().unwrap();
         let got = String::from_utf8_lossy(&out.stdout).trim().to_string();
         assert_eq!(got, want, "the ported checker's verdict on its own sources (mutation {from:?} -> {to:?})");
     }

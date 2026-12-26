@@ -63,6 +63,44 @@ func isHexDigit(_ c: Character) -> Bool {
     return isDigit(c) || (c >= "a" && c <= "f") || (c >= "A" && c <= "F")
 }
 
+// The value of the integer literal `text`, which may have a prefix (`0x`,
+// `0o`, `0b`) and underscores; nil if it is malformed or too large.
+func integerLiteral(_ text: String) -> UInt64? {
+    let chars = Array(text)
+    var radix: UInt64 = 10
+    var i = 0
+    if chars.count > 1 && chars[0] == "0" {
+        switch chars[1] {
+        case "x":
+            radix = 16
+        case "o":
+            radix = 8
+        case "b":
+            radix = 2
+        default:
+            break
+        }
+        i = radix == 10 ? 0 : 2
+    }
+    var value: UInt64 = 0
+    var digits = 0
+    while i < chars.count {
+        if chars[i] != "_" {
+            guard let d = Int(String(chars[i]), radix: Int(radix)) else {
+                return nil
+            }
+            let digit = UInt64(d)
+            if value > (UInt64.max - digit) / radix {
+                return nil
+            }
+            value = value * radix + digit
+            digits += 1
+        }
+        i += 1
+    }
+    return digits == 0 ? nil : value
+}
+
 struct Lexer {
     let src: [Character]
     // Where the text ends (an interpolation's lexer stops at its ')').
@@ -250,6 +288,9 @@ struct Lexer {
             while isAlpha(peek(0)) || isDigit(peek(0)) || peek(0) == "_" {
                 pos += 1
             }
+            if integerLiteral(text(start, pos)) == nil {
+                throw LexError(message: "invalid integer literal", at: start)
+            }
             return .int(text(start, pos))
         }
         while isDigit(peek(0)) || peek(0) == "_" {
@@ -285,7 +326,13 @@ struct Lexer {
             }
             throw LexError(message: "invalid character in numeric literal", at: start)
         }
-        return isFloat ? .float(text(start, pos)) : .int(text(start, pos))
+        if isFloat {
+            return .float(text(start, pos))
+        }
+        if integerLiteral(text(start, pos)) == nil {
+            throw LexError(message: "integer literal is too large", at: start)
+        }
+        return .int(text(start, pos))
     }
 
     // Where a hexadecimal float (`0x1.8p3`, which needs the exponent)

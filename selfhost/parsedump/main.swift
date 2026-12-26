@@ -31,7 +31,7 @@ func parseOne(_ text: String, _ mode: String) -> String {
         }
         return "error: extra tokens after the expression"
     } catch let e as ParseError {
-        return e.message.hasPrefix("unsupported") ? "skip" : "error: \(e.message)"
+        return e.message.hasPrefix("unsupported:") ? "skip" : "error: \(e.message)"
     } catch {
         return "error"
     }
