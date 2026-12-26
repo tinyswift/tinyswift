@@ -1736,6 +1736,54 @@ t2 3 100 q2 3
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Member access between packages: what tests/access/Lib.swift lets others
+/// use works, and each program in uses.swift and declarations.swift is an
+/// error. scripts/swift-access.sh checks that Swift agrees.
+#[test]
+fn member_access() {
+    let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/access");
+    let read = |name: &str| std::fs::read_to_string(source.join(name)).unwrap();
+    let dir = temp_dir("access");
+    let write = |rel: &str, text: &str| {
+        let p = dir.join(rel);
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(p, text).unwrap();
+    };
+    write("Lib/tinyswift.toml", "[package]\nname = \"Lib\"\n");
+    write("Lib/Sources/lib.swift", &read("Lib.swift"));
+    write("App/tinyswift.toml", "[package]\nname = \"App\"\n\n[dependencies]\nLib = { path = \"../Lib\" }\n");
+    write("App/Sources/main.swift", &read("main.swift"));
+    for args in [&["run"][..], &["run-ir"], &["run", "--backend=cranelift"]] {
+        if cfg!(not(feature = "cranelift")) && args.len() > 1 {
+            continue;
+        }
+        let out = Command::new(bin()).args(args).current_dir(dir.join("App")).output().unwrap();
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(String::from_utf8_lossy(&out.stdout), read("main.out"), "{args:?}: {err}");
+    }
+    let mut count = 0;
+    for (file, package) in [("uses.swift", true), ("declarations.swift", false)] {
+        for program in read(file).split("// ---\n").skip(1) {
+            let want = program.lines().next().unwrap().strip_prefix("// error: ").unwrap();
+            let mut check = Command::new(bin());
+            check.arg("check");
+            if package {
+                write("App/Sources/main.swift", &format!("import Lib\n{program}"));
+                check.current_dir(dir.join("App"));
+            } else {
+                write("declarations.swift", program);
+                check.arg(dir.join("declarations.swift"));
+            }
+            let out = check.output().unwrap();
+            let err = String::from_utf8_lossy(&out.stderr);
+            assert!(err.contains(&format!("error: {want}")), "{program}\n{err}");
+            count += 1;
+        }
+    }
+    assert!(count > 50, "{count}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// Serves the files under `dir` over HTTP on this machine; returns the URL
 /// and the paths asked for.
 fn serve_files(dir: PathBuf) -> (String, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {

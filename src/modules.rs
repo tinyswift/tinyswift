@@ -89,35 +89,6 @@ pub fn plain_message(text: &str) -> Cow<'_, str> {
     Cow::Owned(out)
 }
 
-/// Where the declarations marked `public` or `open` start: the positions
-/// of their keywords and of their names.
-pub fn public_marks(tokens: &[Token]) -> HashSet<usize> {
-    let mut out = HashSet::new();
-    let mut marked = false;
-    for (i, t) in tokens.iter().enumerate() {
-        let keyword = match &t.tok {
-            Tok::Ident(m) if m == "public" || m == "open" => {
-                // Not `public(set)`, nor a variable of that name.
-                marked = matches!(tokens.get(i + 1), Some(n) if n.tok != Tok::LParen && !n.newline_before);
-                false
-            }
-            Tok::Func | Tok::Struct | Tok::Enum | Tok::Let | Tok::Var => true,
-            Tok::Ident(k) => matches!(k.as_str(), "class" | "protocol" | "typealias" | "actor" | "extension"),
-            Tok::LBrace | Tok::RBrace => {
-                marked = false;
-                false
-            }
-            _ => false,
-        };
-        if keyword && marked {
-            out.insert(t.span.start);
-            out.extend(tokens.get(i + 1).map(|n| n.span.start));
-            marked = false;
-        }
-    }
-    out
-}
-
 /// The names declared at the top level, by module.
 fn top_level(tokens: &[Token], file: &SourceFile) -> HashMap<String, HashSet<String>> {
     let mut out: HashMap<String, HashSet<String>> = HashMap::new();
@@ -226,9 +197,15 @@ fn join(
 /// A top-level declaration.
 struct Decl {
     func: bool,
-    public: bool,
+    level: AccessLevel,
     /// What the type checker knows it by.
     real: String,
+}
+
+impl Decl {
+    fn public(&self) -> bool {
+        self.level >= AccessLevel::Public
+    }
 }
 
 /// What the pass knows about a type (or protocol).
@@ -255,6 +232,8 @@ struct Resolver<'a> {
     imports: Vec<HashSet<String>>,
     /// Types by their real names.
     types: HashMap<String, TypeInfo>,
+    /// The modules and access levels of nested types, by their real names.
+    nested: HashMap<String, (String, AccessLevel)>,
     /// The names in `Program::overloads`, by what they stand for.
     sets: HashMap<Vec<(String, u8)>, String>,
     // Where the walk is.
@@ -281,18 +260,29 @@ pub fn resolve(program: &mut Program, file: &SourceFile) -> Result<()> {
         decls: collect(program, file),
         imports,
         types: HashMap::new(),
+        nested: HashMap::new(),
         sets: HashMap::new(),
         module: String::new(),
         at_file: 0,
         owners: Vec::new(),
         scopes: vec![HashSet::new()],
     };
+    program.file_modules =
+        (0..file.file_count()).map(|i| file.file_start(i)).map(|s| (s, file.module_at(s).to_string())).collect();
     let mut items = std::mem::take(&mut program.items);
     // Headers first: declarations get their real names, and what types
     // inherit is known before any body is looked at.
     for item in &mut items {
         r.enter(item_span(item));
         r.header(item)?;
+        if let Item::Struct(StructDecl { name, name_span, .. })
+        | Item::Enum(EnumDecl { name, name_span, .. })
+        | Item::TypeAlias { name, name_span, .. } = item
+            && name.contains('.')
+        {
+            let level = program.access.get(&name_span.start).copied().unwrap_or_default().level;
+            r.nested.insert(name.clone(), (r.module.clone(), level));
+        }
     }
     for item in &mut items {
         r.enter(item_span(item));
@@ -328,16 +318,17 @@ fn item_span(item: &Item) -> Span {
 
 /// The top-level declarations of each module, with their real names.
 fn collect(program: &Program, file: &SourceFile) -> HashMap<String, HashMap<String, Decl>> {
-    let mut found: Vec<(String, String, bool, bool)> = Vec::new();
+    let mut found: Vec<(String, String, bool, AccessLevel)> = Vec::new();
     for item in &program.items {
         let span = item_span(item);
         let module = file.module_at(span.start);
         let mut add = |name: &str, func: bool, at: Span| {
-            let is_public = program.public.contains(&at.start) || program.public.contains(&span.start);
+            let mark = program.access.get(&at.start).or(program.access.get(&span.start));
+            let level = mark.copied().unwrap_or_default().level;
             // Operators belong to all modules, as in Swift, and a nested
             // type to the type around it.
             if name.starts_with(|c: char| c.is_alphabetic() || c == '_') && !name.contains('.') {
-                found.push((module.to_string(), name.to_string(), func, is_public));
+                found.push((module.to_string(), name.to_string(), func, level));
             }
         };
         match item {
@@ -359,13 +350,13 @@ fn collect(program: &Program, file: &SourceFile) -> HashMap<String, HashMap<Stri
     }
     let root = file.root_module();
     let mut out: HashMap<String, HashMap<String, Decl>> = HashMap::new();
-    for (module, name, func, public) in &found {
+    for (module, name, func, level) in &found {
         let clash = module != root && modules_of[name.as_str()].len() > 1 || sema::library_names().contains_key(name);
         let real = if clash { format!("{name}{MARK}{module}") } else { name.clone() };
         let decls = out.entry(module.clone()).or_default();
-        let d = decls.entry(name.clone()).or_insert(Decl { func: *func, public: false, real });
+        let d = decls.entry(name.clone()).or_insert(Decl { func: *func, level: *level, real });
         // Overloads: visible if one is.
-        d.public |= public;
+        d.level = d.level.max(*level);
     }
     out
 }
@@ -544,8 +535,8 @@ impl Resolver<'_> {
         // `Module.name`
         if let Some((n, m)) = name.split_once(MARK) {
             let Some(d) = self.decls.get(m).and_then(|d| d.get(n)) else { return Ok(None) };
-            if m != self.module && !d.public {
-                return Err(inaccessible(n, m, span));
+            if m != self.module && !d.public() {
+                return Err(inaccessible(n, m, d.level, span));
             }
             return Ok(Some(d.real.clone()));
         }
@@ -559,7 +550,7 @@ impl Resolver<'_> {
         let mut seen: Vec<(&str, &Decl)> = self.imports[self.at_file]
             .iter()
             .filter_map(|m| Some((m.as_str(), self.decls.get(m)?.get(name)?)))
-            .filter(|(_, d)| d.public)
+            .filter(|(_, d)| d.public())
             .collect();
         seen.sort_by_key(|(m, _)| *m);
         let library = sema::library_names().get(name).copied();
@@ -606,17 +597,17 @@ impl Resolver<'_> {
         }
         let mut others: Vec<(&String, &Decl)> =
             self.decls.iter().filter_map(|(m, d)| Some((m, d.get(name)?))).collect();
-        others.sort_by_key(|(m, d)| (!self.imports[self.at_file].contains(*m), !d.public, *m));
+        others.sort_by_key(|(m, d)| (!self.imports[self.at_file].contains(*m), !d.public(), *m));
         let Some((module, d)) = others.first() else { return Ok(()) };
         // A dependency knows nothing of the package that uses it.
         if *module == self.file.root_module() {
             return Err(Diagnostic::error(span, format!("cannot find '{name}' in scope")));
         }
-        if d.public {
+        if d.public() {
             return Err(Diagnostic::error(span, format!("cannot find '{name}' in scope"))
                 .with_note(format!("'{name}' is declared in module '{module}': add 'import {module}' to this file")));
         }
-        Err(inaccessible(name, module, span))
+        Err(inaccessible(name, module, d.level, span))
     }
 
     /// Resolves a type's name, perhaps with nested types: `Outer.Inner`.
@@ -628,7 +619,41 @@ impl Resolver<'_> {
         if let Some(real) = self.find(first, span, Use::Type)? {
             *name = format!("{real}{rest}");
         }
-        Ok(())
+        // A nested type named inside the type around it.
+        let around = self.owners.iter().rev().map(|o| format!("{o}.{name}")).find(|n| self.nested.contains_key(n));
+        let full = around.as_ref().unwrap_or(name);
+        for (dot, _) in full.match_indices('.').skip(1) {
+            self.nested_type(&full[..dot], span)?;
+        }
+        self.nested_type(full, span)
+    }
+
+    /// Reports the nested type `name` (a real name) if it cannot be used in
+    /// this module.
+    fn nested_type(&self, name: &str, span: Span) -> Result<()> {
+        match self.nested.get(name) {
+            Some((module, level)) if *module != self.module && *level < AccessLevel::Public => {
+                Err(inaccessible(name.rsplit('.').next().unwrap_or(name), module, *level, span))
+            }
+            _ => Ok(()),
+        }
+    }
+
+    /// The same for `base.member`, whose `base` has been resolved.
+    fn nested_member(&self, base: &Expr, member: &str, span: Span) -> Result<()> {
+        fn path(e: &Expr) -> Option<String> {
+            match &e.kind {
+                ExprKind::Name(n) => Some(n.clone()),
+                ExprKind::Member(b, m, _) => Some(format!("{}.{m}", path(b)?)),
+                _ => None,
+            }
+        }
+        match path(base) {
+            Some(p) if !self.scopes.iter().any(|s| s.contains(p.split('.').next().unwrap_or(&p))) => {
+                self.nested_type(&format!("{p}.{member}"), span)
+            }
+            _ => Ok(()),
+        }
     }
 
     /// `module.member`, which `qualify` left alone, is an error if `module`
@@ -766,7 +791,7 @@ impl Resolver<'_> {
                     let bound = std::mem::take(&mut self.scopes[0]);
                     let own = self.decls.entry(self.module.clone()).or_default();
                     for n in bound {
-                        own.entry(n.clone()).or_insert(Decl { func: false, public: false, real: n });
+                        own.entry(n.clone()).or_insert(Decl { func: false, level: AccessLevel::Internal, real: n });
                     }
                     r
                 }
@@ -981,6 +1006,7 @@ impl Resolver<'_> {
                             self.module_member(n, recv.span, m, *span)?;
                         }
                         self.expr(recv)?;
+                        self.nested_member(recv, m, *span)?;
                     }
                     Callee::Type(t) => self.type_ref(t)?,
                     Callee::Value(v) => self.expr(v)?,
@@ -991,7 +1017,8 @@ impl Resolver<'_> {
                 if let ExprKind::Name(n) = &x.kind {
                     self.module_member(n, x.span, m, *span)?;
                 }
-                self.expr(x)
+                self.expr(x)?;
+                self.nested_member(x, m, *span)
             }
             ExprKind::Unary(_, x)
             | ExprKind::Consume(x)
@@ -1043,7 +1070,7 @@ impl Resolver<'_> {
     }
 }
 
-fn inaccessible(name: &str, module: &str, span: Span) -> Diagnostic {
-    Diagnostic::error(span, format!("'{name}' is inaccessible due to 'internal' protection level"))
+pub(crate) fn inaccessible(name: &str, module: &str, level: AccessLevel, span: Span) -> Diagnostic {
+    Diagnostic::error(span, format!("'{name}' is inaccessible due to '{}' protection level", level.word()))
         .with_note(format!("'{name}' is declared in module '{module}' without 'public'"))
 }

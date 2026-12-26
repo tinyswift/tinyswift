@@ -2,7 +2,7 @@
 
 use crate::diag::Span;
 use std::cell::RefCell;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::fmt;
 
 thread_local! {
@@ -1127,6 +1127,51 @@ pub enum Item {
     Stmt(Stmt),
 }
 
+/// Who may use a declaration, from the fewest to the most.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum AccessLevel {
+    Private,
+    FilePrivate,
+    Internal,
+    Package,
+    Public,
+    Open,
+}
+
+impl AccessLevel {
+    pub fn word(self) -> &'static str {
+        match self {
+            AccessLevel::Private => "private",
+            AccessLevel::FilePrivate => "fileprivate",
+            AccessLevel::Internal => "internal",
+            AccessLevel::Package => "package",
+            AccessLevel::Public => "public",
+            AccessLevel::Open => "open",
+        }
+    }
+
+    pub fn by_word(word: &str) -> Option<AccessLevel> {
+        use AccessLevel::*;
+        [Private, FilePrivate, Internal, Package, Public, Open].into_iter().find(|l| l.word() == word)
+    }
+}
+
+/// A declaration's access level, no higher than that of the type it is in.
+#[derive(Clone, Copy, Debug)]
+pub struct AccessMark {
+    pub level: AccessLevel,
+    /// The level of a variable's setter (`public private(set) var`).
+    pub set: AccessLevel,
+    /// Whether the declaration itself has a modifier.
+    pub explicit: bool,
+}
+
+impl Default for AccessMark {
+    fn default() -> AccessMark {
+        AccessMark { level: AccessLevel::Internal, set: AccessLevel::Internal, explicit: false }
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct Program {
     pub items: Vec<Item>,
@@ -1136,9 +1181,12 @@ pub struct Program {
     pub imports: Vec<String>,
     /// The package's dependencies imported, and where.
     pub module_imports: Vec<(String, Span)>,
-    /// Where declarations marked `public` or `open` start (their keywords
-    /// and their names).
-    pub public: HashSet<usize>,
+    /// The access levels of declarations, by where their keywords and their
+    /// names start; what is not here is `internal`.
+    pub access: HashMap<usize, AccessMark>,
+    /// Where the files of a program with dependencies start, and their
+    /// modules.
+    pub file_modules: Vec<(usize, String)>,
     /// Names that stand for functions of several modules (or of a module
     /// and the library), which are overloads of each other: the functions'
     /// names, and how near they are (of two that fit a call equally well,

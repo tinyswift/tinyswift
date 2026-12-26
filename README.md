@@ -99,8 +99,13 @@ let b = Xml.parse("<a/>")            // an Xml.Value
 ```
 
 Functions of one name in several modules are overloads of each other.
-Extensions and operators are not in a namespace: their members can be used
-wherever the type can.
+
+Members follow Swift's rules too: properties, methods, initializers,
+subscripts and nested types need `public` of their own to be used from
+another package, `public private(set) var` can only be read there, and only
+`open` classes and methods can be subclassed and overridden. A struct's
+memberwise initializer is internal, so a library writes a `public init`
+for the types its users create.
 
 ### Package registries
 
