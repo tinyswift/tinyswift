@@ -735,9 +735,9 @@ fn print_call(t: Type, nested: bool, v: &str) -> String {
 /// `main.Pair<Swift.Int, Swift.String>`.
 /// A type's name without the types it is nested in, as Swift prints
 /// values: `Inner` for `Outer.Inner`.
-pub(crate) fn unqualified(name: &str) -> &str {
+pub(crate) fn unqualified(name: &str) -> std::borrow::Cow<'_, str> {
     let end = name.find('<').unwrap_or(name.len());
-    name[..end].rfind('.').map_or(name, |i| &name[i + 1..])
+    crate::modules::plain(name[..end].rfind('.').map_or(name, |i| &name[i + 1..]))
 }
 
 pub(crate) fn qualified_name(checked: &Checked, module: &str, t: Type) -> String {
@@ -745,12 +745,13 @@ pub(crate) fn qualified_name(checked: &Checked, module: &str, t: Type) -> String
     match t {
         Type::Struct(id) | Type::Enum(id) | Type::Class(id) => {
             let info = &checked.structs[id.0 as usize];
+            let module = checked.module_of(&info.name).unwrap_or(module);
             match &info.type_args {
                 Some((base, args)) => {
                     let args: Vec<String> = args.iter().map(|a| q(*a)).collect();
-                    format!("{module}.{base}<{}>", args.join(", "))
+                    format!("{module}.{}<{}>", crate::modules::plain(base), args.join(", "))
                 }
-                None => format!("{module}.{}", info.name),
+                None => format!("{module}.{}", crate::modules::plain(&info.name)),
             }
         }
         Type::Array(_) => format!("Swift.Array<{}>", q(t.array_elem().unwrap())),
@@ -5665,7 +5666,7 @@ static bool ts_dict_eq(const ts_dict *a, const ts_dict *b, ts_eq_fn veq) {
 pub fn c_header(checked: &Checked, name: &str) -> String {
     fn type_name(checked: &Checked, t: Type) -> String {
         match t {
-            Type::Struct(id) => checked.structs[id.0 as usize].name.replace('.', "_"),
+            Type::Struct(id) => crate::modules::plain(&checked.structs[id.0 as usize].name).replace('.', "_"),
             _ => match t.pointer_info() {
                 Some((p, mutable)) => format!("{}{} *", if mutable { "" } else { "const " }, type_name(checked, p)),
                 None => c_type(t),

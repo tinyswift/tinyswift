@@ -2,6 +2,7 @@
 
 use crate::diag::Span;
 use std::cell::RefCell;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 
 thread_local! {
@@ -1133,6 +1134,19 @@ pub struct Program {
     pub tests: Vec<TestDecl>,
     /// The library modules imported (`Foundation`).
     pub imports: Vec<String>,
+    /// The package's dependencies imported, and where.
+    pub module_imports: Vec<(String, Span)>,
+    /// Where declarations marked `public` or `open` start (their keywords
+    /// and their names).
+    pub public: HashSet<usize>,
+    /// Names that stand for functions of several modules (or of a module
+    /// and the library), which are overloads of each other: the functions'
+    /// names, and how near they are (of two that fit a call equally well,
+    /// the nearer one hides the other). Set by `modules::resolve`.
+    pub overloads: HashMap<String, Vec<(String, u8)>>,
+    /// The modules of the top-level declarations of a program with
+    /// dependencies.
+    pub decl_modules: HashMap<String, String>,
     /// `@_expose(wasm, "name") func f(...)`: functions the Wasm module
     /// (and component) exports.
     pub exposes: Vec<Expose>,
@@ -1145,9 +1159,9 @@ pub struct Program {
     /// The counts of the `InlineArray<N, T>` types written, sorted.
     pub inline_arrays: Vec<u64>,
     /// The types declared (or extended) `@unchecked Sendable`.
-    pub unchecked_sendable: Vec<String>,
+    pub unchecked_sendable: Vec<(String, Span)>,
     /// The classes declared `final`.
-    pub final_classes: Vec<String>,
+    pub final_classes: Vec<(String, Span)>,
     /// Where the names of the methods declared `nonisolated` start.
     pub nonisolated: Vec<usize>,
     /// Where the names of the constants declared `async let` start.

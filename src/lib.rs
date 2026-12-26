@@ -1,6 +1,5 @@
 //! tinyswift: a small, fast compiler for a subset of Swift.
 
-pub mod access;
 pub mod ast;
 pub mod cheader;
 pub mod codegen_c;
@@ -14,6 +13,7 @@ pub mod lexer;
 pub mod llvm;
 pub mod lsp;
 pub mod mcp;
+pub mod modules;
 #[cfg(feature = "cranelift")]
 pub mod native;
 pub mod noalloc;
@@ -46,6 +46,7 @@ pub fn check(src: &str) -> Result<sema::Checked, Diagnostic> {
 pub fn check_module(file: &diag::SourceFile) -> Result<sema::Checked, Diagnostic> {
     let tokens = lexer::lex(&file.text)?;
     let mut program = parser::parse_source(tokens, Some(std::rc::Rc::new(file.clone())))?;
+    modules::resolve(&mut program, file)?;
     if file.file_count() > 1 {
         let is_main = |i: usize| std::path::Path::new(file.file_name(i)).file_name().is_some_and(|n| n == "main.swift");
         let main = (0..file.file_count()).find(|&i| is_main(i));
@@ -126,12 +127,12 @@ pub fn check_module(file: &diag::SourceFile) -> Result<sema::Checked, Diagnostic
 /// or the rendered parse error.
 pub fn test_module(
     mut files: Vec<(String, String)>,
-    modules: &[String],
+    modules: &modules::Modules,
     conditions: &conditional::Conditions,
 ) -> Result<(diag::SourceFile, usize), String> {
     files.retain(|(n, _)| std::path::Path::new(n).file_name().is_none_or(|f| f != "main.swift"));
     let mut file = diag::SourceFile::concat(files.clone());
-    file.modules = modules.to_vec();
+    file.set_modules(modules);
     file.conditions = conditions.clone();
     let tests = lexer::lex(&file.text)
         .and_then(|t| parser::parse_source(t, Some(std::rc::Rc::new(file.clone()))))
@@ -139,7 +140,7 @@ pub fn test_module(
         .tests;
     files.push(("<test runner>/main.swift".into(), test_runner(&tests)));
     let mut file = diag::SourceFile::concat(files);
-    file.modules = modules.to_vec();
+    file.set_modules(modules);
     file.conditions = conditions.clone();
     Ok((file, tests.len()))
 }

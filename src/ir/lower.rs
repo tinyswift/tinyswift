@@ -2689,7 +2689,9 @@ impl<'a> FnBuilder<'a> {
                     for var in &case_names {
                         let x = self.load_var(var);
                         self.write_var(var, x);
-                        self.own(var);
+                        if !self.cx.globals.contains_key(var) {
+                            self.own(var);
+                        }
                     }
                     self.release(&v);
                     self.jump(next);
@@ -2716,6 +2718,11 @@ impl<'a> FnBuilder<'a> {
                 }
             }
             if let (Cond::Let { name, name_span, ty, .. }, Some(v)) = (c, payload) {
+                // `guard let` at the top level declares a global.
+                if self.cx.globals.contains_key(name) {
+                    self.write_var(name, v);
+                    continue;
+                }
                 self.declare(name, *ty, *name_span)?;
                 self.write_var(name, v);
                 self.own(name);
@@ -2927,7 +2934,9 @@ impl<'a> FnBuilder<'a> {
     fn bind_pattern(&mut self, p: &'a Pattern, vals: &[Value], t: Type, bound: &mut Vec<String>) -> Result<()> {
         match &p.kind {
             PatternKind::Bind { name, ty, .. } => {
-                self.declare(name, *ty, p.span)?;
+                if !self.cx.globals.contains_key(name) {
+                    self.declare(name, *ty, p.span)?;
+                }
                 self.write_var(name, vals.to_vec());
                 bound.push(name.clone());
             }

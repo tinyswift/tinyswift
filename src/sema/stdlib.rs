@@ -2550,6 +2550,43 @@ pub(super) fn sources() -> String {
     sections.iter().map(|(name, text)| format!("// === {name} ===\n{}\n", text.trim_end())).collect()
 }
 
+/// The library's top-level declarations, whichever modules a program
+/// imports: whether each is a function.
+pub(super) fn library_names() -> &'static std::collections::HashMap<String, bool> {
+    static NAMES: std::sync::OnceLock<std::collections::HashMap<String, bool>> = std::sync::OnceLock::new();
+    NAMES.get_or_init(|| {
+        let sources = [
+            PRELUDE,
+            FOUNDATION,
+            FORMAT,
+            JSON,
+            FOUNDATION_JSON,
+            VOLATILE,
+            SYNCHRONIZATION,
+            super::concurrency::PRELUDE,
+        ];
+        let mut out = std::collections::HashMap::new();
+        for src in sources {
+            let tokens = crate::lexer::lex(src).expect("the standard library lexes");
+            for item in crate::parser::parse(tokens).expect("the standard library parses").items {
+                let name = match &item {
+                    Item::Protocol(p) => &p.name,
+                    Item::TypeAlias { name, .. } => name,
+                    other => match item_name(other) {
+                        Some(n) => n,
+                        None => continue,
+                    },
+                };
+                out.insert(name.to_string(), matches!(item, Item::Func(_)));
+            }
+        }
+        for p in super::protocols::BUILTIN_PROTOCOLS.iter().chain(&["Error", "InlineArray"]) {
+            out.insert(p.to_string(), false);
+        }
+        out
+    })
+}
+
 /// The names the program's items declare.
 pub(super) fn own_names(program: &Program) -> std::collections::HashSet<String> {
     program.items.iter().filter_map(item_name).map(str::to_string).collect()

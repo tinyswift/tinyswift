@@ -829,10 +829,16 @@ Status: ✅ done · 🚧 in progress · ⏳ planned
   builds that have their packages need no network. `tinyswift add`,
   `publish` (which compiles the package from exactly the files its users
   get) and `yank`.
-* Package manager, next: a namespace per dependency (dependencies still
-  share one namespace with the root module, so two top-level declarations
-  of one name clash), member-level access control, SBOM output, publishing
-  to a registry over the network, signed packages, and a public registry.
+* ✅ A namespace per dependency (`src/modules.rs`): a pass before type
+  checking resolves every name by module, file imports and scope, and
+  gives declarations that clash (with another module's or the library's)
+  names of their own. `Module.name` works everywhere a name does, files
+  see only the modules they import, and a dependency no longer sees the
+  names of the package that uses it. Next: two versions of one package in
+  a program.
+* Package manager, next: member-level access control, SBOM output,
+  publishing to a registry over the network, signed packages, and a public
+  registry.
 * ✅ Language server, step 1 (`tinyswift lsp`): diagnostics for the whole
   package as you type, formatting, document symbols, go-to-definition and
   hover by name.

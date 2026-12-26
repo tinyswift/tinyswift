@@ -1,0 +1,5 @@
+[package]
+name = "App"
+[dependencies]
+Json = { path = "../Json" }
+Xml = { path = "../Xml" }
