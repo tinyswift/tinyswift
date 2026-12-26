@@ -210,7 +210,9 @@ impl<'a> FnBuilder<'a> {
         call.temps.extend(v);
         self.user_args(sym, args, &mut call)?;
         if sig.kind == FuncKind::Init {
+            let noted = self.begin_accesses();
             self.emit_call(&init_body_name(sym), call.vals, &[]);
+            self.end_accesses(noted);
             for p in &call.places {
                 self.end_place(p);
             }

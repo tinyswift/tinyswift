@@ -281,7 +281,9 @@ impl<'a> FnBuilder<'a> {
             return Err(unsupported(e.span, "'inout' parameters of function values"));
         }
         let rets = self.cx.leaves_at(e.ty, e.span)?;
+        let noted = self.begin_accesses();
         let out = self.call_fn(&fv, call.vals, &rets);
+        self.end_accesses(noted);
         self.release(&call.temps);
         self.release(&fv);
         if f.ty.func_throws() {

@@ -451,6 +451,7 @@ pub(crate) fn children(e: &Expr) -> Vec<&Expr> {
         | ExprKind::InjectOptional(a)
         | ExprKind::Paren(a)
         | ExprKind::Upcast(a)
+        | ExprKind::Access(a, _)
         | ExprKind::Erase(a)
         | ExprKind::InOut(a) => vec![a],
         ExprKind::Cast { value, .. } => vec![value],

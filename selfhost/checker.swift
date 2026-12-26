@@ -6363,6 +6363,13 @@ struct Checker {
 
     mutating func checkArgs(_ args: [Arg], _ sig: Sig) throws {
         try checkArgsOnly(args, sig)
+        var changed: [Expr] = []
+        for a in args {
+            if case .inOut(let inner) = a.value {
+                changed.append(inner)
+            }
+        }
+        try closureOverlaps(changed, args, sig)
         if sig.isAsync {
             try asyncOp("call")
         }
@@ -6778,6 +6785,9 @@ struct Checker {
             nonescapingArg = false
             throw error
         }
+        if op == "removeAllWhere" || op == "sortBy" {
+            try closureOverlaps([recv], args, nil)
+        }
         guard case .function(_, let fr) = ft else {
             throw CheckError(
                 message: "cannot convert value of type '\(display(ft))' to expected argument type '\(display(want))'")
@@ -7084,12 +7094,68 @@ struct Checker {
             return accessPath(inner)
         case .member(let b, let f):
             var p = accessPath(b)
-            p.append(f)
+            if !withinElement(b) {
+                p.append(f)
+            }
             return p
         case .subscriptExpr(let b, _), .subscriptDefault(let b, _, _):
             return accessPath(b)
         default:
             return []
+        }
+    }
+
+    // Whether the place `e` is part of a local variable (and not of an
+    // object).
+    mutating func isLocalPlace(_ e: Expr) throws -> Bool {
+        switch e {
+        case .name(let n):
+            for i in 1..<scopes.count where scopes[i][n] != nil {
+                return true
+            }
+            if case .selfField(_) = lookup(n), let s = selfType {
+                return !structs[s]!.isClass
+            }
+            return false
+        case .selfRef:
+            return true
+        case .paren(let b), .subscriptDefault(let b, _, _), .subscriptExpr(let b, _):
+            return try isLocalPlace(b)
+        case .member(let b, _):
+            if case .named(let n) = try expr(b, nil), let info = structs[n], info.isClass {
+                return false
+            }
+            return try isLocalPlace(b)
+        default:
+            return false
+        }
+    }
+
+    // While a call changes a local variable in place, a closure passed
+    // along may not use it. `changed` are the places it changes.
+    mutating func closureOverlaps(_ changed: [Expr], _ args: [Arg], _ sig: Sig?) throws {
+        for k in 0..<args.count {
+            guard case .closure(let cl) = args[k].value else {
+                continue
+            }
+            if let s = sig, k >= s.escaping.count || s.escaping[k] {
+                continue
+            }
+            var bound: [String] = []
+            for p in cl.params {
+                bound.append(p.name)
+            }
+            var used: [Expr] = []
+            collectPlaces(cl.body, bound, &used)
+            for e in changed {
+                let p = accessPath(e)
+                for u in used where overlaps(p, accessPath(u)) {
+                    if try isLocalPlace(e) {
+                        throw CheckError(message: "overlapping accesses to '\(p[0])'")
+                    }
+                    break
+                }
+            }
         }
     }
 
@@ -8181,6 +8247,7 @@ struct Checker {
                 }
                 if sig.isMutating {
                     try receiverOverlap(accessPath(recv), args)
+                    try closureOverlaps([recv], args, sig)
                 }
                 return sig.ret
             }
@@ -8192,6 +8259,7 @@ struct Checker {
             try checkArgs(args, sig)
             if sig.isMutating {
                 try receiverOverlap(accessPath(recv), args)
+                try closureOverlaps([recv], args, sig)
             }
             return sig.ret
         }
@@ -8202,6 +8270,18 @@ struct Checker {
             throw Unsupported(what: "sequence methods")
         }
         throw CheckError(message: "value of type '\(s)' has no member '\(name)'")
+    }
+}
+
+// Whether the place `e` is an element of a collection or part of one.
+func withinElement(_ e: Expr) -> Bool {
+    switch e {
+    case .subscriptExpr, .subscriptDefault:
+        return true
+    case .paren(let b), .member(let b, _):
+        return withinElement(b)
+    default:
+        return false
     }
 }
 
@@ -9892,8 +9972,10 @@ func children(_ e: Expr) -> [Expr] {
     }
 }
 
-// The variable names `stmts` refer to, in order, skipping `bound` ones.
-func collectNames(_ stmts: [Stmt], _ bound: [String], _ out: inout [String]) {
+// The variables `stmts` refer to, in order, skipping `outer` ones and
+// those declared on the way, each with the properties and elements used.
+func collectPlaces(_ stmts: [Stmt], _ outer: [String], _ out: inout [Expr]) {
+    var bound = outer
     for st in stmts {
         var exprs: [Expr] = []
         var blocks: [[Stmt]] = []
@@ -9956,38 +10038,98 @@ func collectNames(_ stmts: [Stmt], _ bound: [String], _ out: inout [String]) {
             break
         }
         for x in exprs {
-            collectExprNames(x, bound, &out)
+            collectExprPlaces(x, bound, &out)
+        }
+        switch st {
+        case .varDecl(_, let n, _, _):
+            bound.append(n)
+        case .tupleDecl(_, let ns, _):
+            bound += ns
+        default:
+            break
         }
         for b in blocks {
-            collectNames(b, bound, &out)
+            collectPlaces(b, bound, &out)
         }
     }
 }
 
-func collectExprNames(_ e: Expr, _ bound: [String], _ out: inout [String]) {
+func collectExprPlaces(_ e: Expr, _ bound: [String], _ out: inout [Expr]) {
     switch e {
     case .name(let n):
-        if !bound.contains(n) && !out.contains(n) {
-            out.append(n)
+        if !bound.contains(n) {
+            out.append(e)
         }
     case .selfRef:
-        if !out.contains("self") {
-            out.append("self")
+        out.append(e)
+    case .member, .subscriptExpr, .subscriptDefault:
+        if let root = placeRoot(e) {
+            if !bound.contains(root) {
+                out.append(e)
+            }
+            collectIndexPlaces(e, bound, &out)
+        } else {
+            for x in children(e) {
+                collectExprPlaces(x, bound, &out)
+            }
         }
     case .call(.name(let n), let args):
-        collectExprNames(.name(n), bound, &out)
+        collectExprPlaces(.name(n), bound, &out)
         for a in args {
-            collectExprNames(a.value, bound, &out)
+            collectExprPlaces(a.value, bound, &out)
         }
     case .closure(let cl):
         var inner = bound
         for p in cl.params {
             inner.append(p.name)
         }
-        collectNames(cl.body, inner, &out)
+        collectPlaces(cl.body, inner, &out)
     default:
         for x in children(e) {
-            collectExprNames(x, bound, &out)
+            collectExprPlaces(x, bound, &out)
+        }
+    }
+}
+
+// The variable that the place `e` is part of.
+func placeRoot(_ e: Expr) -> String? {
+    switch e {
+    case .name(let n):
+        return n
+    case .selfRef:
+        return "self"
+    case .paren(let b), .member(let b, _), .subscriptExpr(let b, _), .subscriptDefault(let b, _, _):
+        return placeRoot(b)
+    default:
+        return nil
+    }
+}
+
+// The variables that the subscripts of the place `e` refer to.
+func collectIndexPlaces(_ e: Expr, _ bound: [String], _ out: inout [Expr]) {
+    switch e {
+    case .paren(let b), .member(let b, _):
+        collectIndexPlaces(b, bound, &out)
+    case .subscriptExpr(let b, let i):
+        collectIndexPlaces(b, bound, &out)
+        collectExprPlaces(i, bound, &out)
+    case .subscriptDefault(let b, let i, let d):
+        collectIndexPlaces(b, bound, &out)
+        collectExprPlaces(i, bound, &out)
+        collectExprPlaces(d, bound, &out)
+    default:
+        break
+    }
+}
+
+// The names of the variables `stmts` refer to, in order, skipping `bound`
+// ones.
+func collectNames(_ stmts: [Stmt], _ bound: [String], _ out: inout [String]) {
+    var places: [Expr] = []
+    collectPlaces(stmts, bound, &places)
+    for e in places {
+        if let n = placeRoot(e), !out.contains(n) {
+            out.append(n)
         }
     }
 }

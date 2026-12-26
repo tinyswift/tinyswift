@@ -1501,6 +1501,9 @@ struct FnBuilder<'a> {
     /// The `catch` dispatch blocks of the enclosing `do` statements, with
     /// the scope depth each one continues at.
     handlers: Vec<(BlockId, usize)>,
+    /// The accesses that start with the call being lowered: what identifies
+    /// the storage, whether they change it, and its name.
+    accesses: Vec<(Value, bool, String)>,
 }
 
 impl<'a> FnBuilder<'a> {
@@ -1549,6 +1552,7 @@ impl<'a> FnBuilder<'a> {
             sink: None,
             throws: None,
             handlers: Vec::new(),
+            accesses: Vec::new(),
         }
     }
 
@@ -1961,7 +1965,9 @@ impl<'a> FnBuilder<'a> {
         match &e.kind {
             ExprKind::Name(n) => self.var_type(n).is_some(),
             ExprKind::SelfRef => true,
-            ExprKind::Paren(x) | ExprKind::InOut(x) | ExprKind::TupleField(x, _) => self.is_place(x),
+            ExprKind::Paren(x) | ExprKind::InOut(x) | ExprKind::TupleField(x, _) | ExprKind::Access(x, _) => {
+                self.is_place(x)
+            }
             ExprKind::Member(base, _, _) | ExprKind::Subscript(base, _) if base.ty.pointer_info().is_some() => true,
             ExprKind::Member(base, _, _) => match base.ty {
                 Type::Class(_) => true,
@@ -1980,6 +1986,10 @@ impl<'a> FnBuilder<'a> {
             ExprKind::Name(n) if self.var_type(n).is_some() => Ok(Place { root: Root::Var(n.clone()), offset: 0, tys }),
             ExprKind::SelfRef => Ok(Place { root: Root::Var("self".into()), offset: 0, tys }),
             ExprKind::Paren(x) | ExprKind::InOut(x) => self.place(x),
+            ExprKind::Access(x, a) => {
+                self.access(x, a, None);
+                self.place(x)
+            }
             ExprKind::Member(base, _, _) if base.ty.pointer_info().is_some() => {
                 let addr = self.one(base)?;
                 Ok(self.pointee_place(base.ty, addr, tys))
@@ -2017,6 +2027,72 @@ impl<'a> FnBuilder<'a> {
             ExprKind::DictDefault(base, key, dflt) => self.dict_default_place(base, key, dflt, tys),
             _ => Err(unsupported(e.span, "assignment to this kind of target")),
         }
+    }
+
+    /// An access that the program checks for overlaps with others: at once,
+    /// or, for one that lasts for a call, when `begin_accesses` starts it.
+    /// `x` is a variable, or `obj` the object whose property it is.
+    fn access(&mut self, x: &Expr, a: &crate::ast::Access, obj: Option<Value>) {
+        // Properties take at least 8 bytes each, so an object's address
+        // plus a property's number is in no other object.
+        let id = match (obj, &x.kind) {
+            (Some(obj), _) => {
+                let n = self.int(a.field.unwrap_or(0) as i128);
+                self.emit(Type::Int, Op::Binary(BinOp::WAdd, obj, n))
+            }
+            (None, ExprKind::Name(n)) if self.is_boxed(n) => {
+                let bx = self.read_var(&closure::box_var(n))[0];
+                let zero = self.int(0);
+                self.emit(Type::Int, Op::Binary(BinOp::WAdd, bx, zero))
+            }
+            _ => self.int(-(a.number as i128)),
+        };
+        if a.long {
+            self.accesses.push((id, a.write, a.name.clone()));
+        } else {
+            self.check_access("rt:_tsAccessOK", id, a.write, &a.name);
+        }
+    }
+
+    fn check_access(&mut self, f: &str, id: Value, write: bool, name: &str) {
+        let write = self.boolean(write);
+        let ok = self.emit_call(f, vec![id, write], &[Type::Bool])[0];
+        self.emit_void(Op::Check(ok, format!("Fatal error: {}", crate::codegen_c::overlap_message(name))));
+    }
+
+    /// Notes the accesses that last for the call about to be made. Returns
+    /// how many `end_accesses` must end after it.
+    fn begin_accesses(&mut self) -> usize {
+        let all = std::mem::take(&mut self.accesses);
+        for (id, write, name) in &all {
+            self.check_access("rt:_tsAccessBegin", *id, *write, name);
+        }
+        all.len()
+    }
+
+    fn end_accesses(&mut self, n: usize) {
+        for _ in 0..n {
+            self.emit_call("rt:_tsAccessEnd", vec![], &[]);
+        }
+    }
+
+    /// Calls a function of the task runtime that may run other tasks: the
+    /// accesses in progress are this task's own.
+    fn switch_call(&mut self, name: &str, args: Vec<Value>, rets: &[Type]) -> Vec<Value> {
+        if !self.cx.checked.tracks_access {
+            return self.emit_call(name, args, rets);
+        }
+        let mut slot = self.int(super::rt::ACCESSES as i128);
+        if self.cx.checked.parallel {
+            let base = self.emit(Type::Int, Op::ThreadBase);
+            slot = self.emit(Type::Int, Op::Binary(BinOp::WAdd, base, slot));
+        }
+        let mine = self.emit(Type::Int, Op::Load(slot, 0));
+        let zero = self.int(0);
+        self.emit_void(Op::Store(slot, zero, 0));
+        let r = self.emit_call(name, args, rets);
+        self.emit_void(Op::Store(slot, mine, 0));
+        r
     }
 
     /// The leaf types of pointer type `pt`'s pointee.
@@ -3281,6 +3357,15 @@ impl<'a> FnBuilder<'a> {
             ExprKind::Paren(inner) | ExprKind::Checked(inner) | ExprKind::Try(_, inner) | ExprKind::Await(inner) => {
                 self.expr(inner)?
             }
+            ExprKind::Access(x, a) if a.field.is_some() => {
+                let obj = self.one(x)?;
+                self.access(x, a, Some(obj));
+                vec![obj]
+            }
+            ExprKind::Access(x, a) => {
+                self.access(x, a, None);
+                self.expr(x)?
+            }
             ExprKind::Unary(op, x) => {
                 let v = self.one(x)?;
                 let op = match op {
@@ -3709,6 +3794,8 @@ impl<'a> FnBuilder<'a> {
     fn user_args(&mut self, sym: &str, args: &'a [Arg], call: &mut CallArgs) -> Result<()> {
         let owned = self.cx.checked.funcs.get(sym).map(|s| s.owned.clone()).unwrap_or_default();
         let extern_c = self.cx.checked.funcs.get(sym).is_some_and(|s| s.extern_c.is_some());
+        // Where the values of `inout` arguments go.
+        let mut inouts = Vec::new();
         for (i, a) in args.iter().enumerate() {
             if extern_c && let ExprKind::FuncRef(f) = &strip(&a.value).kind {
                 // A C function pointer: the function's own code, which
@@ -3731,10 +3818,14 @@ impl<'a> FnBuilder<'a> {
                 continue;
             }
             if let ExprKind::InOut(x) = &a.value.kind {
-                // Moved out of its storage, and back in after the call.
-                let p = self.place(x)?;
-                call.vals.extend(self.read_place(&p));
-                call.places.push(p);
+                // Moved out of its storage, and back in after the call. The
+                // access starts after the other arguments are evaluated:
+                // they could still change what the storage is in.
+                let last = !args[i + 1..]
+                    .iter()
+                    .any(|b| !crate::codegen_c::is_inout(b) && crate::codegen_c::contains_call(&b.value));
+                let p = if last { Some(self.place(x)?) } else { None };
+                inouts.push((call.vals.len(), x, p));
             } else {
                 let v = self.expr(&a.value)?;
                 call.vals.extend(&v);
@@ -3743,6 +3834,22 @@ impl<'a> FnBuilder<'a> {
                     call.temps.extend(v);
                 }
             }
+        }
+        let mut places = Vec::new();
+        for (at, x, p) in inouts {
+            let p = match p {
+                Some(p) => p,
+                None => self.place(x)?,
+            };
+            places.push((at, p));
+        }
+        let mut added = 0;
+        for (at, p) in places {
+            let v = self.read_place(&p);
+            let at = at + added;
+            added += v.len();
+            call.vals.splice(at..at, v);
+            call.places.push(p);
         }
         Ok(())
     }
@@ -3777,7 +3884,12 @@ impl<'a> FnBuilder<'a> {
             return Ok(res);
         }
         let (_, rets) = self.cx.shape(sig, span)?;
-        let res = self.emit_call(name, call.vals, &rets);
+        let noted = self.begin_accesses();
+        let res = if name.starts_with("c:ts_co_") {
+            self.switch_call(name, call.vals, &rets)
+        } else {
+            self.emit_call(name, call.vals, &rets)
+        };
         let n = self.cx.count(sig.ret);
         let mut at = n;
         for p in call.recv.iter().chain(&call.places) {
@@ -3785,6 +3897,7 @@ impl<'a> FnBuilder<'a> {
             at += p.len();
             self.end_place(p);
         }
+        self.end_accesses(noted);
         self.release(&call.temps);
         if sig.throws.is_some() {
             self.check_error()?;
@@ -3793,6 +3906,13 @@ impl<'a> FnBuilder<'a> {
     }
 
     fn call(&mut self, e: &'a Expr) -> Result<Vec<Value>> {
+        let outer = std::mem::take(&mut self.accesses);
+        let r = self.call_inner(e);
+        self.accesses = outer;
+        r
+    }
+
+    fn call_inner(&mut self, e: &'a Expr) -> Result<Vec<Value>> {
         let ExprKind::Call { target, args, callee } = &e.kind else { unreachable!() };
         match target {
             CallTarget::Func(sym) => {
@@ -3994,25 +4114,29 @@ impl<'a> FnBuilder<'a> {
                 self.cx.c_shims.borrow_mut().entry(" coro".into()).or_insert_with(|| crate::coro::CORO_C.into());
                 let f = self.emit(Type::Int, Op::FuncAddr(entry));
                 let parallel = self.one(&args[1].value)?;
-                self.emit_call("c:ts_co_spawn", vec![f, co, parallel], &[]);
+                self.switch_call("c:ts_co_spawn", vec![f, co, parallel], &[]);
                 self.release(&[co]);
                 return Ok(None);
             }
             "__tsCoYield" => {
                 self.cx.c_shims.borrow_mut().entry(" coro".into()).or_insert_with(|| crate::coro::CORO_C.into());
-                return Ok(Some(self.emit_call("c:ts_co_yield", vec![], &[Type::Int])[0]));
+                return Ok(Some(self.switch_call("c:ts_co_yield", vec![], &[Type::Int])[0]));
             }
             "__tsCoSleep" => {
                 let ns = self.one(&args[0].value)?;
                 self.cx.c_shims.borrow_mut().entry(" coro".into()).or_insert_with(|| crate::coro::CORO_C.into());
-                return Ok(Some(self.emit_call("c:ts_co_sleep", vec![ns], &[Type::Int])[0]));
+                return Ok(Some(self.switch_call("c:ts_co_sleep", vec![ns], &[Type::Int])[0]));
             }
             "__tsCoLock" | "__tsCoUnlock" | "__tsCoPark" | "__tsCoWake" => {
                 let obj = self.one(&args[0].value)?;
                 self.cx.c_shims.borrow_mut().entry(" coro".into()).or_insert_with(|| crate::coro::CORO_C.into());
                 let f = crate::coro::KEYED.iter().find(|k| k.0 == name).expect("listed").1;
                 let results: &[Type] = if name == "__tsCoPark" { &[Type::Int] } else { &[] };
-                let r = self.emit_call(&format!("c:{f}"), vec![obj], results);
+                let r = if name == "__tsCoPark" {
+                    self.switch_call(&format!("c:{f}"), vec![obj], results)
+                } else {
+                    self.emit_call(&format!("c:{f}"), vec![obj], results)
+                };
                 self.release(&[obj]);
                 return Ok(r.first().copied());
             }
@@ -4027,7 +4151,7 @@ impl<'a> FnBuilder<'a> {
                 let lock = self.emit(Type::Int, Op::Binary(BinOp::WAdd, obj, offset));
                 let mut results = vec![];
                 if name == crate::coro::ACTOR_ENTER {
-                    results = self.emit_call("c:ts_co_actor_enter#p.", vec![lock], &[Type::Int]);
+                    results = self.switch_call("c:ts_co_actor_enter#p.", vec![lock], &[Type::Int]);
                 } else {
                     let before = self.one(&args[1].value)?;
                     self.emit_call("c:ts_co_actor_leave#p..", vec![lock, before], &[]);

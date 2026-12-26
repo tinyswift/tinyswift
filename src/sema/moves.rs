@@ -1019,6 +1019,7 @@ pub(crate) fn for_each_child(e: &mut Expr, f: &mut impl FnMut(&mut Expr)) {
         | ExprKind::InjectOptional(a)
         | ExprKind::Paren(a)
         | ExprKind::Upcast(a)
+        | ExprKind::Access(a, _)
         | ExprKind::Erase(a)
         | ExprKind::InOut(a) => f(a),
         ExprKind::Cast { value, .. } => f(value),
