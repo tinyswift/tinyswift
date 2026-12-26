@@ -3859,6 +3859,20 @@ impl<'a> FnBuilder<'a> {
                 self.cx.c_shims.borrow_mut().entry(" coro".into()).or_insert_with(|| crate::coro::CORO_C.into());
                 return Ok(Some(self.emit_call("c:ts_co_yield", vec![], &[Type::Int])[0]));
             }
+            "__tsCoSleep" => {
+                let ns = self.one(&args[0].value)?;
+                self.cx.c_shims.borrow_mut().entry(" coro".into()).or_insert_with(|| crate::coro::CORO_C.into());
+                return Ok(Some(self.emit_call("c:ts_co_sleep", vec![ns], &[Type::Int])[0]));
+            }
+            "__tsCoLock" | "__tsCoUnlock" | "__tsCoPark" | "__tsCoWake" => {
+                let obj = self.one(&args[0].value)?;
+                self.cx.c_shims.borrow_mut().entry(" coro".into()).or_insert_with(|| crate::coro::CORO_C.into());
+                let f = crate::coro::KEYED.iter().find(|k| k.0 == name).expect("listed").1;
+                let results: &[Type] = if name == "__tsCoPark" { &[Type::Int] } else { &[] };
+                let r = self.emit_call(&format!("c:{f}"), vec![obj], results);
+                self.release(&[obj]);
+                return Ok(r.first().copied());
+            }
             "__tsArgCount" => return Ok(Some(self.emit_call("rt:_tsArgCount", vec![], &[Type::Int])[0])),
             "__tsWallNanos" => return Ok(Some(self.emit(Type::Int, Op::Now(crate::ir::CLOCK_WALL)))),
             "__tsMonotonicNanos" => return Ok(Some(self.emit(Type::Int, Op::Now(crate::ir::CLOCK_MONOTONIC)))),

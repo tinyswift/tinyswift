@@ -517,7 +517,7 @@ fn examples_compile() {
 #[test]
 fn tasks_suspend() {
     let clang = Command::new("clang").arg("--version").output().is_ok();
-    for name in ["groups", "streams", "suspend"] {
+    for name in ["groups", "sleeping", "streams", "suspend"] {
         let src = Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("tests/tasks/{name}.swift"));
         let want = std::fs::read_to_string(src.with_extension("out")).unwrap();
         for backend in ["c", "cranelift", "llvm"] {

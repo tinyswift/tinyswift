@@ -900,7 +900,7 @@ impl<'g, 'm> FnGen<'g, 'm> {
             };
             let _ = writeln!(self.g.c_decls, "declare {rd} @{name}({})", ps.join(", "));
         }
-        let pure = ir::is_c_math(name);
+        let pure = ir::is_c_math(name) || crate::coro::is_quiet(name);
         if !pure {
             self.emit("call void @ts_rt_flush()");
         }

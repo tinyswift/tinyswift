@@ -937,7 +937,10 @@ impl<'a> FnGen<'a> {
                 let c = name[2..].split('#').next().unwrap_or_default();
                 // No coroutines in Wasm: a task runs to completion when it
                 // starts, and there is never another task to yield to.
-                if c == "ts_co_yield" {
+                if crate::coro::is_quiet(c) {
+                    return Ok(());
+                }
+                if matches!(c, "ts_co_yield" | "ts_co_run" | "ts_co_park" | "ts_co_sleep") {
                     self.code.i64(0);
                     self.code.set(self.local[inst.results[0].0.0 as usize]);
                     return Ok(());

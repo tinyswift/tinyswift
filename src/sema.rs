@@ -8318,6 +8318,21 @@ impl Checker {
                 expect_args(name, args, &[], span)?;
                 Type::Int
             }
+            "__tsCoSleep" => {
+                expect_args(name, args, &[None], span)?;
+                self.expr(&mut args[0].value, Some(Type::Int))?;
+                self.convert(&mut args[0].value, Type::Int)?;
+                Type::Int
+            }
+            // Waiting for a change to an object, and announcing one.
+            "__tsCoLock" | "__tsCoUnlock" | "__tsCoPark" | "__tsCoWake" => {
+                expect_args(name, args, &[None], span)?;
+                let t = self.expr(&mut args[0].value, None)?;
+                if !matches!(t, Type::Class(_)) {
+                    return Err(Diagnostic::error(span, format!("'{name}' takes an object, not '{t}'")));
+                }
+                if name == "__tsCoPark" { Type::Int } else { Type::Void }
+            }
             "__tsArgCount" | "__tsWallNanos" | "__tsMonotonicNanos" => {
                 expect_args(name, args, &[], span)?;
                 Type::Int

@@ -3920,6 +3920,15 @@ impl<'a> Gen<'a> {
                 self.need_coro = true;
                 "ts_co_yield()".into()
             }
+            "__tsCoSleep" => {
+                self.need_coro = true;
+                format!("ts_co_sleep({})", vals[0])
+            }
+            "__tsCoLock" | "__tsCoUnlock" | "__tsCoPark" | "__tsCoWake" => {
+                self.need_coro = true;
+                let f = crate::coro::KEYED.iter().find(|k| k.0 == name).expect("listed").1;
+                format!("{f}((int64_t)(intptr_t){})", vals[0])
+            }
             "__tsUTF8" => self.owned(e.ty, &format!("ts_str_utf8({}, &{})", vals[0], arr_desc(e.ty))),
             "__tsStringFromUTF8" => self.owned(Type::String, &format!("ts_str_from_utf8({})", vals[0])),
             // Memory-mapped hardware registers (`import _Volatile`).

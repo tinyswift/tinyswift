@@ -1482,7 +1482,7 @@ impl FnGen<'_, '_, '_> {
         sig.params.extend(args.iter().map(|a| ctype(self.ty(*a))));
         sig.returns.extend(results.iter().map(|r| ctype(r.1)));
         let id = self.h.module.declare_function(name, Linkage::Import, &sig).map_err(err)?;
-        let pure = crate::ir::is_c_math(name);
+        let pure = crate::ir::is_c_math(name) || crate::coro::is_quiet(name);
         if !pure {
             self.h.call(self.h.funcs.flush, &[]);
         }

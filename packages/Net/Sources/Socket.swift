@@ -12,8 +12,8 @@
 // tinyswift's task runtime: waits until `fd` is ready (1: to read, 4: to
 // write) while other tasks run.
 @_extern(c) func ts_co_wait_fd(_ fd: Int, _ events: Int)
-// Lets the other tasks run; 0 if there are none.
-@_extern(c) func ts_co_yield() -> Int
+// Runs another task, waiting for one to be ready; 0 if there are none.
+@_extern(c) func ts_co_run() -> Int
 @_extern(c, "getaddrinfo") func c_getaddrinfo(
     _ node: UnsafePointer<Int8>,
     _ service: UnsafeRawPointer?,

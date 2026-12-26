@@ -3,7 +3,9 @@
 //! Each task (`Task { ... }`, a group's child task) is a coroutine on one
 //! thread (see `crate::coro`): it runs until it waits for something (a
 //! task's value, a continuation, a group's next result, a stream element,
-//! a socket, `Task.yield`) and then lets the other tasks run. An `async`
+//! a socket, `Task.yield`) and then lets the other tasks run. A waiting task
+//! is parked on the object that will change (`__tsWaitUntil`), and whoever
+//! changes it, with the object locked, wakes it. An `async`
 //! call runs before the caller continues. The interpreter and Wasm have
 //! no coroutines and run each task to completion when it starts.
 //!
@@ -42,7 +44,10 @@ final class __Coroutine {
 }
 func __tsCoEntry(_ co: __Coroutine) {
     co.__body()
+    __tsCoLock(co)
     co.__done = true
+    __tsCoWake(co)
+    __tsCoUnlock(co)
     co.__self = nil
 }
 func __tsStartTask(_ body: @escaping () -> Void) -> __Coroutine {
@@ -51,31 +56,43 @@ func __tsStartTask(_ body: @escaping () -> Void) -> __Coroutine {
     __tsCoSpawn(co)
     return co
 }
-// Lets the other tasks run until `ready()`. Outside any task, with no
-// task left to run, nothing can make it ready.
-func __tsWaitUntil(_ ready: () -> Bool) {
+// Waits, letting the other tasks run, until `ready()`, which another task
+// makes true by changing `object`. Returns with `object` locked. Outside
+// any task, with no task left to run, nothing can make it ready.
+func __tsLockWhen<O>(_ object: O, _ ready: () -> Bool) {
+    __tsCoLock(object)
     while !ready() {
-        if __tsCoYield() == 0 && !ready() {
+        if __tsCoPark(object) == 0 {
             fatalError(\"all tasks are waiting (deadlock): nothing can resume the awaited continuation or task\")
         }
     }
 }
+func __tsWaitUntil<O>(_ object: O, _ ready: () -> Bool) {
+    __tsLockWhen(object, ready)
+    __tsCoUnlock(object)
+}
 final class __TaskBox<T> {
     var __result: T? = nil
     init() {}
+    func __set(_ value: T) {
+        __tsCoLock(self)
+        __result = value
+        __tsCoWake(self)
+        __tsCoUnlock(self)
+    }
 }
 struct Task<Success: Sendable> {
     let __box: __TaskBox<Success>
     func cancel() {}
     func __value() async -> Success {
         let box = __box
-        __tsWaitUntil({ box.__result != nil })
+        __tsWaitUntil(box, { box.__result != nil })
         return box.__result!
     }
 }
 func __tsTask<Success>(_ operation: @escaping () -> Success) -> Task<Success> {
     let box = __TaskBox<Success>()
-    __tsStartTask({ box.__result = operation() })
+    __tsStartTask({ box.__set(operation()) })
     return Task<Success>(__box: box)
 }
 struct __VoidTask {
@@ -83,7 +100,7 @@ struct __VoidTask {
     func cancel() {}
     func __value() async {
         let co = __co
-        __tsWaitUntil({ co.__done })
+        __tsWaitUntil(co, { co.__done })
     }
 }
 func __tsVoidTask(_ operation: @escaping () -> Void) -> __VoidTask {
@@ -104,22 +121,29 @@ func __tsTaskSleepFor(_ duration: Duration) async throws {
     __tsSpin(duration._nanoseconds)
 }
 func __tsSpin(_ nanoseconds: Int) {
+    if __tsCoSleep(nanoseconds) != 0 {
+        return
+    }
     let clock = ContinuousClock()
     let end = clock.now.advanced(by: .nanoseconds(nanoseconds))
-    while clock.now < end {
-        __tsCoYield()
-    }
+    while clock.now < end {}
 }
 final class __OutcomeBox<T> {
     var __outcome: __TaskOutcome<T>? = nil
     init() {}
+    func __set(_ outcome: __TaskOutcome<T>) {
+        __tsCoLock(self)
+        __outcome = outcome
+        __tsCoWake(self)
+        __tsCoUnlock(self)
+    }
 }
 struct __ThrowingTask<Success: Sendable> {
     let __box: __OutcomeBox<Success>
     func cancel() {}
     func __value() async throws -> Success {
         let box = __box
-        __tsWaitUntil({ box.__outcome != nil })
+        __tsWaitUntil(box, { box.__outcome != nil })
         switch box.__outcome! {
         case .value(let v):
             return v
@@ -138,7 +162,7 @@ struct __ThrowingVoidTask {
     func cancel() {}
     func __value() async throws {
         let co = __co
-        __tsWaitUntil({ co.__done })
+        __tsWaitUntil(co, { co.__done })
         if !__box.__errors.isEmpty {
             throw __box.__errors[0]
         }
@@ -159,9 +183,9 @@ func __tsThrowingTask<Success>(_ operation: @escaping () throws -> Success) -> _
     let box = __OutcomeBox<Success>()
     __tsStartTask({
         do {
-            box.__outcome = .value(try operation())
+            box.__set(.value(try operation()))
         } catch {
-            box.__outcome = .failure(error)
+            box.__set(.failure(error))
         }
     })
     return __ThrowingTask<Success>(__box: box)
@@ -171,20 +195,26 @@ final class __Continuation<T> {
     var __value: T?
     init() {}
     func resume(returning value: T) {
+        __tsCoLock(self)
         if __value != nil {
             fatalError(\"SWIFT TASK CONTINUATION MISUSE: tried to resume its continuation more than once\")
         }
         __value = value
+        __tsCoWake(self)
+        __tsCoUnlock(self)
     }
 }
 final class __VoidContinuation {
     var __resumed = false
     init() {}
     func resume() {
+        __tsCoLock(self)
         if __resumed {
             fatalError(\"SWIFT TASK CONTINUATION MISUSE: tried to resume its continuation more than once\")
         }
         __resumed = true
+        __tsCoWake(self)
+        __tsCoUnlock(self)
     }
 }
 final class __ThrowingContinuation<T> {
@@ -197,12 +227,18 @@ final class __ThrowingContinuation<T> {
         }
     }
     func resume(returning value: T) {
+        __tsCoLock(self)
         __check()
         __value = value
+        __tsCoWake(self)
+        __tsCoUnlock(self)
     }
     func resume(throwing error: any Error) {
+        __tsCoLock(self)
         __check()
         __error = error
+        __tsCoWake(self)
+        __tsCoUnlock(self)
     }
 }
 final class __VoidThrowingContinuation {
@@ -216,28 +252,34 @@ final class __VoidThrowingContinuation {
         __resumed = true
     }
     func resume() {
+        __tsCoLock(self)
         __check()
+        __tsCoWake(self)
+        __tsCoUnlock(self)
     }
     func resume(throwing error: any Error) {
+        __tsCoLock(self)
         __check()
         __error = error
+        __tsCoWake(self)
+        __tsCoUnlock(self)
     }
 }
 func __tsWithContinuation<T>(_ seed: T?, _ body: (__Continuation<T>) -> Void) async -> T {
     let c = __Continuation<T>()
     body(c)
-    __tsWaitUntil({ c.__value != nil })
+    __tsWaitUntil(c, { c.__value != nil })
     return c.__value!
 }
 func __tsWithVoidContinuation(_ body: (__VoidContinuation) -> Void) async {
     let c = __VoidContinuation()
     body(c)
-    __tsWaitUntil({ c.__resumed })
+    __tsWaitUntil(c, { c.__resumed })
 }
 func __tsWithThrowingContinuation<T>(_ seed: T?, _ body: (__ThrowingContinuation<T>) -> Void) async throws -> T {
     let c = __ThrowingContinuation<T>()
     body(c)
-    __tsWaitUntil({ c.__value != nil || c.__error != nil })
+    __tsWaitUntil(c, { c.__value != nil || c.__error != nil })
     if let error = c.__error {
         throw error
     }
@@ -246,7 +288,7 @@ func __tsWithThrowingContinuation<T>(_ seed: T?, _ body: (__ThrowingContinuation
 func __tsWithVoidThrowingContinuation(_ body: (__VoidThrowingContinuation) -> Void) async throws {
     let c = __VoidThrowingContinuation()
     body(c)
-    __tsWaitUntil({ c.__resumed })
+    __tsWaitUntil(c, { c.__resumed })
     if let error = c.__error {
         throw error
     }
@@ -270,17 +312,22 @@ final class __AsyncStreamContinuation<Element> {
     var onTermination: ((__AsyncStreamTermination) -> Void)? = nil
     init() {}
     func yield(_ value: Element) {
+        __tsCoLock(self)
         if !__finished {
             __items.append(value)
+            __tsCoWake(self)
         }
+        __tsCoUnlock(self)
     }
     func finish() {
-        if !__finished {
-            __finished = true
-            if let f = onTermination {
-                onTermination = nil
-                f(.finished)
-            }
+        __tsCoLock(self)
+        let first = !__finished
+        __finished = true
+        __tsCoWake(self)
+        __tsCoUnlock(self)
+        if first, let f = onTermination {
+            onTermination = nil
+            f(.finished)
         }
     }
 }
@@ -296,12 +343,15 @@ final class AsyncStream<Element> {
     func next() async -> Element? {
         let c = __continuation
         let s = self
-        __tsWaitUntil({ s.__taken < c.__items.count || c.__finished })
-        if __taken == __continuation.__items.count {
+        __tsLockWhen(c, { s.__taken < c.__items.count || c.__finished })
+        defer {
+            __tsCoUnlock(c)
+        }
+        if __taken == c.__items.count {
             return nil
         }
         __taken += 1
-        return __continuation.__items[__taken - 1]
+        return c.__items[__taken - 1]
     }
     func makeAsyncIterator() -> AsyncStream<Element> {
         return self
@@ -316,18 +366,27 @@ final class __AsyncThrowingStreamContinuation<Element> {
     var __error: (any Error)? = nil
     init() {}
     func yield(_ value: Element) {
+        __tsCoLock(self)
         if !__finished {
             __items.append(value)
+            __tsCoWake(self)
         }
+        __tsCoUnlock(self)
     }
     func finish() {
+        __tsCoLock(self)
         __finished = true
+        __tsCoWake(self)
+        __tsCoUnlock(self)
     }
     func finish(throwing error: any Error) {
+        __tsCoLock(self)
         if !__finished {
             __error = error
         }
         __finished = true
+        __tsCoWake(self)
+        __tsCoUnlock(self)
     }
 }
 final class AsyncThrowingStream<Element, Failure> {
@@ -339,16 +398,19 @@ final class AsyncThrowingStream<Element, Failure> {
     func next() async throws -> Element? {
         let c = __continuation
         let s = self
-        __tsWaitUntil({ s.__taken < c.__items.count || c.__finished })
-        if __taken == __continuation.__items.count {
-            if let e = __continuation.__error {
-                __continuation.__error = nil
+        __tsLockWhen(c, { s.__taken < c.__items.count || c.__finished })
+        defer {
+            __tsCoUnlock(c)
+        }
+        if __taken == c.__items.count {
+            if let e = c.__error {
+                c.__error = nil
                 throw e
             }
             return nil
         }
         __taken += 1
-        return __continuation.__items[__taken - 1]
+        return c.__items[__taken - 1]
     }
     func makeAsyncIterator() -> AsyncThrowingStream<Element, Failure> {
         return self
@@ -361,22 +423,37 @@ final class TaskGroup<ChildTaskResult: Sendable> {
     var __taken = 0
     var __running = 0
     init() {}
+    func __starting() {
+        __tsCoLock(self)
+        __running += 1
+        __tsCoUnlock(self)
+    }
+    func __finished(_ result: ChildTaskResult) {
+        __tsCoLock(self)
+        __results.append(result)
+        __running -= 1
+        __tsCoWake(self)
+        __tsCoUnlock(self)
+    }
     func __drain() {
         let g = self
-        __tsWaitUntil({ g.__running == 0 })
+        __tsWaitUntil(g, { g.__running == 0 })
     }
     var isEmpty: Bool {
+        __tsCoLock(self)
+        defer {
+            __tsCoUnlock(self)
+        }
         return __taken == __results.count && __running == 0
     }
     var isCancelled: Bool {
         return false
     }
     func addTask(operation: @escaping () async -> ChildTaskResult) {
-        __running += 1
+        __starting()
         let g = self
         __tsStartTask({
-            g.__results.append(operation())
-            g.__running -= 1
+            g.__finished(operation())
         })
     }
     func addTaskUnlessCancelled(operation: @escaping () async -> ChildTaskResult) -> Bool {
@@ -385,7 +462,10 @@ final class TaskGroup<ChildTaskResult: Sendable> {
     }
     func next() async -> ChildTaskResult? {
         let g = self
-        __tsWaitUntil({ g.__taken < g.__results.count || g.__running == 0 })
+        __tsLockWhen(g, { g.__taken < g.__results.count || g.__running == 0 })
+        defer {
+            __tsCoUnlock(g)
+        }
         if __taken == __results.count {
             return nil
         }
@@ -410,26 +490,41 @@ final class ThrowingTaskGroup<ChildTaskResult: Sendable> {
     var __taken = 0
     var __running = 0
     init() {}
+    func __starting() {
+        __tsCoLock(self)
+        __running += 1
+        __tsCoUnlock(self)
+    }
+    func __finished(_ result: __TaskOutcome<ChildTaskResult>) {
+        __tsCoLock(self)
+        __results.append(result)
+        __running -= 1
+        __tsCoWake(self)
+        __tsCoUnlock(self)
+    }
     func __drain() {
         let g = self
-        __tsWaitUntil({ g.__running == 0 })
+        __tsWaitUntil(g, { g.__running == 0 })
     }
     var isEmpty: Bool {
+        __tsCoLock(self)
+        defer {
+            __tsCoUnlock(self)
+        }
         return __taken == __results.count && __running == 0
     }
     var isCancelled: Bool {
         return false
     }
     func addTask(operation: @escaping () async throws -> ChildTaskResult) {
-        __running += 1
+        __starting()
         let g = self
         __tsStartTask({
             do {
-                g.__results.append(.value(try operation()))
+                g.__finished(.value(try operation()))
             } catch {
-                g.__results.append(.failure(error))
+                g.__finished(.failure(error))
             }
-            g.__running -= 1
         })
     }
     func addTaskUnlessCancelled(operation: @escaping () async throws -> ChildTaskResult) -> Bool {
@@ -438,7 +533,10 @@ final class ThrowingTaskGroup<ChildTaskResult: Sendable> {
     }
     func next() async throws -> ChildTaskResult? {
         let g = self
-        __tsWaitUntil({ g.__taken < g.__results.count || g.__running == 0 })
+        __tsLockWhen(g, { g.__taken < g.__results.count || g.__running == 0 })
+        defer {
+            __tsCoUnlock(g)
+        }
         if __taken == __results.count {
             return nil
         }
@@ -466,23 +564,38 @@ final class __VoidTaskGroup {
     var __taken = 0
     var __running = 0
     init() {}
+    func __starting() {
+        __tsCoLock(self)
+        __running += 1
+        __tsCoUnlock(self)
+    }
+    func __finished() {
+        __tsCoLock(self)
+        __count += 1
+        __running -= 1
+        __tsCoWake(self)
+        __tsCoUnlock(self)
+    }
     func __drain() {
         let g = self
-        __tsWaitUntil({ g.__running == 0 })
+        __tsWaitUntil(g, { g.__running == 0 })
     }
     var isEmpty: Bool {
+        __tsCoLock(self)
+        defer {
+            __tsCoUnlock(self)
+        }
         return __taken == __count && __running == 0
     }
     var isCancelled: Bool {
         return false
     }
     func addTask(operation: @escaping () async -> Void) {
-        __running += 1
+        __starting()
         let g = self
         __tsStartTask({
             operation()
-            g.__count += 1
-            g.__running -= 1
+            g.__finished()
         })
     }
     func addTaskUnlessCancelled(operation: @escaping () async -> Void) -> Bool {
@@ -500,27 +613,42 @@ final class __VoidThrowingTaskGroup {
     var __taken = 0
     var __running = 0
     init() {}
+    func __starting() {
+        __tsCoLock(self)
+        __running += 1
+        __tsCoUnlock(self)
+    }
+    func __finished(_ result: __TaskOutcome<Bool>) {
+        __tsCoLock(self)
+        __results.append(result)
+        __running -= 1
+        __tsCoWake(self)
+        __tsCoUnlock(self)
+    }
     func __drain() {
         let g = self
-        __tsWaitUntil({ g.__running == 0 })
+        __tsWaitUntil(g, { g.__running == 0 })
     }
     var isEmpty: Bool {
+        __tsCoLock(self)
+        defer {
+            __tsCoUnlock(self)
+        }
         return __taken == __results.count && __running == 0
     }
     var isCancelled: Bool {
         return false
     }
     func addTask(operation: @escaping () async throws -> Void) {
-        __running += 1
+        __starting()
         let g = self
         __tsStartTask({
             do {
                 try operation()
-                g.__results.append(.value(true))
+                g.__finished(.value(true))
             } catch {
-                g.__results.append(.failure(error))
+                g.__finished(.failure(error))
             }
-            g.__running -= 1
         })
     }
     func addTaskUnlessCancelled(operation: @escaping () async throws -> Void) -> Bool {
