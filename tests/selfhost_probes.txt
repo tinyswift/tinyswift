@@ -1493,3 +1493,82 @@ print(area(w: 1))
 @@@@
 struct S { func area(_ h: Int, _ h: Int) -> Int { return 1 } }
 print(area(w: 1))
+@@@@
+let main = Task { print(1) }
+let t = Task { return main }
+await main.value
+@@@@
+func f() async {
+let main = Task { print(1) }
+let t = Task { return main }
+await t.value.value
+}
+await f()
+@@@@
+let main = Task { return 1 }
+let t = Task { return main }
+print(await t.value.value)
+@@@@
+func f() async -> Int {
+    var parts: [Task<Int, Never>] = []
+    parts.append(
+        Task.detached {
+            var best = 0
+            best = 1
+            return main
+    })
+    return parts.count
+}
+let main = Task { print(1) }
+print(await f())
+@@@@
+let main = Task { print(1) }
+var parts: [Task<Int, Never>] = []
+parts.append(Task { return main })
+@@@@
+let main = "a"
+var parts: [Task<Int, Never>] = []
+parts.append(Task { return main })
+@@@@
+struct Box<T> {
+    var value: T
+    func read(_ f: (T) -> Int) -> Int {
+        var value: T
+        return f(value)
+    }
+}
+print(Box(value: 1).read { $0 })
+@@@@
+struct Box<T> {
+    var value: T
+    func read() -> T {
+        let v: T
+        return v
+    }
+}
+func g<T>(_ x: T) -> T {
+    let v: T
+    return v
+}
+print(1)
+@@@@
+func g<T>(_ x: T) -> T {
+    let v: T
+    return v
+}
+print(g(1))
+@@@@
+let main = Task { print(1) }
+let t = Task.detached { return main }
+await main.value
+@@@@
+struct K: ~Copyable {
+    let n: Int
+    deinit { print("a") }
+    deinit { print("b") }
+}
+@@@@
+class K {
+    deinit { print("a") }
+    deinit { print("b") }
+}

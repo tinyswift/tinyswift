@@ -77,7 +77,7 @@ func display(_ t: Ty) -> String {
     case .named(let n):
         return n
     case .existential(let ps):
-        return "any " + ps.joined(separator: " & ")
+        return ps == ["$opaque"] ? "<unknown>" : "any " + ps.joined(separator: " & ")
     case .dict(let k, let v):
         return "[\(display(k)): \(display(v))]"
     case .tuple(let labels, let ts):
@@ -1102,51 +1102,63 @@ func isSuperInit(_ s: Stmt) -> Bool {
 }
 
 // Whether a statement anywhere in `b` calls `super.init(...)`.
-func callsSuperInit(_ b: [Stmt]) -> Bool {
+func hasStmt(_ b: [Stmt], _ pred: (Stmt) -> Bool) -> Bool {
     for s in b {
-        if isSuperInit(s) {
+        if pred(s) {
             return true
         }
         switch s {
         case .ifStmt(_, let then, let els):
-            if callsSuperInit(then) || callsSuperInit(els ?? []) {
+            if hasStmt(then, pred) || hasStmt(els ?? [], pred) {
                 return true
             }
         case .guardStmt(_, let els):
-            if callsSuperInit(els) {
+            if hasStmt(els, pred) {
                 return true
             }
         case .whileStmt(_, let body):
-            if callsSuperInit(body) {
+            if hasStmt(body, pred) {
                 return true
             }
         case .repeatWhile(let body, _):
-            if callsSuperInit(body) {
+            if hasStmt(body, pred) {
                 return true
             }
         case .forRange(_, _, _, _, let body):
-            if callsSuperInit(body) {
+            if hasStmt(body, pred) {
                 return true
             }
         case .forEach(_, _, _, let body):
-            if callsSuperInit(body) {
+            if hasStmt(body, pred) {
                 return true
             }
         case .block(let body):
-            if callsSuperInit(body) {
+            if hasStmt(body, pred) {
                 return true
             }
         case .deferStmt(let body):
-            if callsSuperInit(body) {
+            if hasStmt(body, pred) {
                 return true
             }
         case .switchStmt(_, let cases):
-            for c in cases where callsSuperInit(c.body) {
+            for c in cases where hasStmt(c.body, pred) {
                 return true
             }
         default:
             break
         }
+    }
+    return false
+}
+
+func callsSuperInit(_ b: [Stmt]) -> Bool {
+    return hasStmt(b) { isSuperInit($0) }
+}
+
+// `self.init(...)`, before it is checked.
+func isSelfInit(_ s: Stmt) -> Bool {
+    if case .expr(.call(.method(.selfRef, "init"), _)) = s {
+        return true
     }
     return false
 }
@@ -3489,7 +3501,7 @@ struct Checker {
         for item in file.items where !isLibraryType(itemName(item)) {
             own.append(item)
         }
-        try checkDefinite(own)
+        try checkDefinite(own, checkedBodies)
         try checkTryPositions(own)
         var anyNoncopyable = false
         for (n, info) in structs where info.noncopyable && (!isLibraryType(n) || n.contains("<")) {
@@ -4255,8 +4267,13 @@ struct Checker {
 
     mutating func registerMethods(_ name: String, _ methods: [FuncDecl]) throws {
         var info = structs[name]!
+        var hasDeinit = false
         for m in methods {
             if m.kind == "deinit" && (info.isClass || info.noncopyable) {
+                if hasDeinit {
+                    throw CheckError(message: "invalid redeclaration of 'deinit()'")
+                }
+                hasDeinit = true
                 continue
             }
             if !["normal", "init", "getter", "setter", "static", "staticGetter"].contains(m.kind) {
@@ -4447,7 +4464,7 @@ struct Checker {
     func isClass(_ t: Ty) -> Bool {
         switch t {
         case .named(let n):
-            return structs[n]!.isClass
+            return structs[n]?.isClass ?? false
         default:
             return false
         }
@@ -4470,7 +4487,7 @@ struct Checker {
         switch have {
         case .named(let a):
             if case .named(let b) = want {
-                return a != b && structs[a]!.isClass && structs[b]!.isClass && isSubclass(a, b)
+                return a != b && (structs[a]?.isClass ?? false) && (structs[b]?.isClass ?? false) && isSubclass(a, b)
             }
             return false
         case .optional(let h):
@@ -4654,7 +4671,9 @@ struct Checker {
             }
         }
         if f.kind == "init", let o = owner, isNoncopyableStruct(.named(o)) {
-            var set = false
+            // Only an initializer without `self.init` sets the defaults.
+            var set = structs[o]!.fields.contains(where: { $0.hasDefault && $0.name != "$discarded" })
+                && !hasStmt(f.body) { isSelfInit($0) }
             if replacesSelf(f.body, structs[o]!.fields, &set) {
                 throw CheckError(
                     message:
@@ -9921,26 +9940,30 @@ struct Definite {
     }
 }
 
-func checkDefinite(_ items: [Item]) throws {
+// Generic code is checked for the instances the program uses, `instances`.
+func checkDefinite(_ items: [Item], _ instances: [PendingBody]) throws {
     var di = Definite()
     var top: [Stmt] = []
     for item in items {
         switch item {
         case .statement(let s):
             top.append(s)
-        case .function(let f):
+        case .function(let f) where f.generics.isEmpty:
             try di.body(f.body)
-        case .typeDecl(let d), .extensionDecl(let d):
-            for m in d.body.methods {
+        case .typeDecl(let d) where d.generics.isEmpty:
+            for m in d.body.methods where m.generics.isEmpty {
                 try di.body(m.body)
             }
-        case .enumDecl(let d):
-            for m in d.body.methods {
+        case .enumDecl(let d) where d.generics.isEmpty:
+            for m in d.body.methods where m.generics.isEmpty {
                 try di.body(m.body)
             }
         default:
             break
         }
+    }
+    for p in instances {
+        try di.body(p.decl.body)
     }
     try di.body(top)
 }
@@ -10023,6 +10046,10 @@ struct Mover {
     var uniq = 0
     // The consumed variables, by key, and stored properties ("key.name").
     var consumed: [String] = []
+    // Noncopyable variables captured by a local function that was used. As
+    // in Swift, it counts as an escaping closure, so they may not be
+    // consumed afterwards.
+    var escaped: [String] = []
     var loops: [MoveLoop] = []
     var loopDepth = 0
     var pendingLabel = ""
@@ -10158,6 +10185,7 @@ struct Mover {
             m.vars[k] = MoveVar(storage: v.nc && lent ? "borrowed" : "captured", nc: v.nc, loopDepth: 0)
         }
         m.consumed = []
+        m.escaped = []
         m.loops = []
         m.loopDepth = 0
         m.pendingLabel = ""
@@ -10741,6 +10769,12 @@ struct Mover {
         if v.storage == "borrowed" && v.nc {
             throw CheckError(message: "'\(name)' is borrowed and cannot be consumed")
         }
+        if escaped.contains(k) {
+            throw CheckError(
+                message:
+                "noncopyable '\(name)' cannot be consumed when captured by an escaping closure or borrowed by a non-Escapable type"
+            )
+        }
         if v.loopDepth < loopDepth {
             throw CheckError(message: "'\(name)' consumed in a loop")
         }
@@ -10883,7 +10917,7 @@ struct Mover {
             switch value {
             case .inOut:
                 ctx = "borrow"
-            case .closure:
+            case .closure, .name:
                 nonescapingClosure = k < r.escaping.count && !r.escaping[k]
             default:
                 break
@@ -10891,8 +10925,20 @@ struct Mover {
             try expr(value, ctx, k < r.params.count ? r.params[k] : nil)
             nonescapingClosure = false
         }
-        for cap in r.captures {
+        try capture(r.captures, true)
+    }
+
+    // A local function that captures `captured` is called, or used as a
+    // value (`lent` to a non-escaping parameter, or not).
+    mutating func capture(_ captured: [Captured], _ lent: Bool) throws {
+        for cap in captured {
             try useVar(cap.name, "borrow", false)
+            if let k = key(cap.name), let v = vars[k], v.nc {
+                if !lent {
+                    throw CheckError(message: "noncopyable '\(cap.name)' cannot be captured by an escaping closure")
+                }
+                escaped.append(k)
+            }
         }
     }
 
@@ -11006,6 +11052,12 @@ struct Mover {
         }
         switch e {
         case .name(let n):
+            let lent = nonescapingClosure
+            nonescapingClosure = false
+            if key(n) == nil, case .none = c.lookup(n), let sig = c.localFuncs(n).first {
+                try capture(sig.captures, lent)
+                return
+            }
             if key(n) == nil, case .selfField = c.lookup(n) {
                 try member(.selfRef, n, ctx, nc, cannot)
                 return
@@ -11121,6 +11173,9 @@ struct SpanWalk {
     var m: Mover
     // By the variables' keys.
     var views: [String: SpanView] = [:]
+    // Spans a closure captures. As in Swift, they then last until the end
+    // of their scope.
+    var held: [String] = []
     // The spans whose array was used since; nil where the code does not run.
     var ended: [String]? = []
     // What the local functions use of the functions around them.
@@ -11164,6 +11219,15 @@ struct SpanWalk {
         for s in deferred {
             try stmt(s)
         }
+        for s in b {
+            if case .varDecl(_, let name, _, _) = s {
+                release(unique(name))
+            }
+        }
+    }
+
+    mutating func release(_ name: String) {
+        held.removeAll(where: { $0 == name })
     }
 
     // The state after `b`, which runs from the state `start`.
@@ -11324,6 +11388,7 @@ struct SpanWalk {
     // The variable `name` holds a new value.
     mutating func bind(_ name: String, _ view: SpanView?) {
         views[name] = view
+        release(name)
         ended = ended?.filter { $0 != name }
     }
 
@@ -11372,6 +11437,9 @@ struct SpanWalk {
                 name = v.of[0]
             }
             for (n, v) in views where (v.mutable || u.write) && overlaps(v.of, u.path) {
+                if held.contains(n) {
+                    throw CheckError(message: "overlapping accesses to '\(sourceName(v.of[0]))'")
+                }
                 if !now.contains(n) {
                     now.append(n)
                 }
@@ -11380,10 +11448,22 @@ struct SpanWalk {
         ended = now
     }
 
+    // A closure captures these variables.
+    mutating func hold(_ names: [String]) {
+        for n in names where views[unique(n)] != nil {
+            held.append(unique(n))
+        }
+    }
+
     // The bodies of the closures in `e`, which run apart from it.
     mutating func closures(_ e: Expr, _ want: Ty?) throws {
         switch e {
+        case .name(let n):
+            if m.key(n) == nil, let sig = m.c.localFuncs(n).first {
+                hold(sig.captures.map { $0.name })
+            }
         case .closure(let cl):
+            hold(m.captures(cl.body, cl.captureNames + cl.params.map { $0.name }))
             guard let inner = m.enter(cl, m.typeOf(e, want), false) else {
                 return
             }

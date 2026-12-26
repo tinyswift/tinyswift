@@ -1739,7 +1739,7 @@ struct Parser {
         if sawDiscard || replaced {
             sawDiscard = false
             if deinitIndex < 0 {
-                throw ParseError(message: "'discard' requires a deinitializer")
+                throw ParseError(message: "'discard' requires a deinitializer in '\(name)'")
             }
             // `discard self` sets a hidden flag that the deinitializer checks first.
             body.fields.append(
