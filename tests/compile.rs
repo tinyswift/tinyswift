@@ -748,7 +748,7 @@ fn net_package() {
     let out = Command::new(bin()).arg("test").current_dir(dir.join("packages/Net")).output().unwrap();
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(out.status.success(), "{stdout}{}", String::from_utf8_lossy(&out.stderr));
-    assert!(stdout.contains("Test run with 7 tests passed"), "{stdout}");
+    assert!(stdout.contains("Test run with 8 tests passed"), "{stdout}");
     let web = dir.join("examples/web");
     let backends: &[&str] = if cfg!(feature = "cranelift") { &["c", "cranelift"] } else { &["c"] };
     for backend in backends {
@@ -776,6 +776,76 @@ fn net_package() {
         let out = server.wait_with_output().unwrap();
         assert_eq!(String::from_utf8_lossy(&out.stdout), format!("serving on port {port}\n"), "{backend}");
     }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The Net package in WebAssembly components, on WASI sockets.
+#[test]
+fn net_package_wasm() {
+    use std::io::{Read, Write};
+    if !wasmtime_available() {
+        return;
+    }
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let dir = temp_dir("net-wasm");
+    for p in ["packages/Net", "examples/web", "tests/wasm/net"] {
+        copy_tree(&root.join(p), &dir.join(p));
+    }
+    let build = |package: &str| {
+        let wasm = dir.join(package).join("out.wasm");
+        let out = Command::new(bin())
+            .args(["emit-wasm", "--component", "-o"])
+            .arg(&wasm)
+            .current_dir(dir.join(package))
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{package}: {}", String::from_utf8_lossy(&out.stderr));
+        wasm
+    };
+    let run = |wasm: &Path, args: &[&str]| {
+        let mut c = Command::new("wasmtime");
+        c.args(["run", "-S", "inherit-network,allow-ip-name-lookup"]).arg(wasm).args(args);
+        c
+    };
+
+    // A client and a server in one program.
+    let out = run(&build("tests/wasm/net"), &[]).output().unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let ipv6 = "IPv6: [\"hello\", \"world\"] bye true\n";
+    assert_eq!(
+        stdout.replace(ipv6, ""),
+        "IPv4: [\"hello\", \"world\"] bye true\nname: [\"hello\", \"world\"] bye true\n[127, 0, 0, 1] true\n200\n\
+         nobody there: true\nbad port: true\n",
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    // The web service, with its own client and with one that sends more
+    // than any buffer on the way holds.
+    let web = build("examples/web");
+    let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port().to_string();
+    let mut server = run(&web, &["serve", &port, "3"]).stdout(std::process::Stdio::piped()).spawn().unwrap();
+    // What it prints before waiting for connections shows right away.
+    let mut line = String::new();
+    let mut stdout = std::io::BufReader::new(server.stdout.take().unwrap());
+    std::io::BufRead::read_line(&mut stdout, &mut line).unwrap();
+    assert_eq!(line, format!("serving on port {port}\n"));
+    let mut big = (0..100)
+        .find_map(|_| {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            std::net::TcpStream::connect(format!("127.0.0.1:{port}")).ok()
+        })
+        .expect("the server did not start");
+    let body = "0123456789".repeat(30_000);
+    write!(big, "POST /reverse HTTP/1.1\r\nContent-Length: {}\r\n\r\n{body}", body.len()).unwrap();
+    let mut response = String::new();
+    big.read_to_string(&mut response).unwrap();
+    assert!(response.starts_with("HTTP/1.1 200 OK\r\n"), "{}", &response[..response.len().min(200)]);
+    assert!(response.ends_with(&format!("\r\n\r\n{}", "9876543210".repeat(30_000))), "{} bytes", response.len());
+    let client = |args: &[&str]| String::from_utf8(run(&web, args).output().unwrap().stdout).unwrap();
+    assert_eq!(client(&["get", &port, "/hello"]), "200 Hello, tinyswift!\n");
+    assert_eq!(client(&["post", &port, "/nope", "x"]), "404 no route for POST /nope\n");
+    assert!(server.wait().unwrap().success());
     let _ = std::fs::remove_dir_all(&dir);
 }
 
