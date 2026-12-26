@@ -66,9 +66,9 @@ struct Mover<'a> {
     /// Block nesting (top-level code in a block declares locals).
     depth: usize,
     moved: &'a mut HashSet<String>,
-    /// Noncopyable variables a local function used as a value captures.
-    /// Like Swift's, such a function counts as an escaping closure, so they
-    /// may not be consumed afterwards.
+    /// Noncopyable variables captured by a local function that was used. As
+    /// in Swift, it counts as an escaping closure, so they may not be
+    /// consumed afterwards.
     escaped: HashSet<String>,
     /// Inside a `consuming` method (where `discard self` is allowed).
     consuming_method: bool,
@@ -767,7 +767,7 @@ impl Mover<'_> {
                      non-Escapable type"
                 ),
             )
-            .with_note("a local function used as a value captures it"));
+            .with_note("a local function captures it"));
         }
         if v.loop_depth < self.loop_depth {
             return Err(Diagnostic::error(span, format!("'{shown}' consumed in a loop"))
@@ -891,6 +891,9 @@ impl Mover<'_> {
                         let captures = self.sigs.get(sym.as_str()).map(|s| s.captures.clone()).unwrap_or_default();
                         for cap in captures {
                             self.use_var(&cap.name, Ctx::Borrow, e.span, false)?;
+                            if self.vars.get(&cap.name).is_some_and(|v| v.noncopyable) {
+                                self.escaped.insert(cap.name);
+                            }
                         }
                     }
                     CallTarget::Method { symbol, .. } | CallTarget::Super(symbol) => {

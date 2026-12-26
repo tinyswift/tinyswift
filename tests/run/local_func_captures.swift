@@ -63,8 +63,6 @@ func tokens() {
     let u = Token(n: 50)
     func use() { t.bump(); print(t.n, u.n) }
     use(); use()
-    t.close()
-    u.close()
     var v = Token(n: 2)
     func value() { v.bump(); print(v.n) }
     apply(value)

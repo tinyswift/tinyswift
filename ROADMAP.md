@@ -584,7 +584,8 @@ Status: ✅ done · 🚧 in progress · ⏳ planned
   Closures passed to non-escaping parameters borrow the noncopyable
   variables they use (and may mutate a captured `var` in place); escaping
   closures cannot capture them.
-  Local functions borrow them in the same way.
+  Local functions borrow them in the same way, and as in Swift a variable
+  one captured cannot be consumed afterwards.
   Classes and actors own noncopyable stored properties, which can be
   borrowed, changed in place and replaced but not moved out.
   Initializers can assign `self` or call another initializer; the object
