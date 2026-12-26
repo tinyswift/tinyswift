@@ -506,6 +506,13 @@ let task = Task { await fetch(4) }
 print(await counter.increment(), await task.value)
 ```
 
+Child tasks (of a task group or `async let`) and `Task.detached` run on all
+CPU cores in native programs, if they share nothing with the rest of the
+program but `Sendable` values and actors; a task that uses a global variable,
+for example, takes turns with the others on one thread. So do all tasks of a
+program that uses `@MainActor`, for now. `TINYSWIFT_THREADS` sets the number of
+threads. In WebAssembly, tasks run one after the other.
+
 Task groups (`withTaskGroup`, `withThrowingTaskGroup`), `for await` and
 `for try await` loops over task groups and your own `AsyncSequence`s, and
 async function types (`(Int) async throws -> Int`, with closures that
@@ -529,16 +536,14 @@ let total = await withTaskGroup(of: Int.self) { group in
 print(total)
 ```
 
-Each task runs on its own stack, one at a time. `Task { ... }` starts its
+Each task runs on its own stack. `Task { ... }` starts its
 body at once and runs it until it finishes or waits. Waiting lets the
 other tasks run: for a continuation, for another task's `value`, in
 `Task.sleep` or in `Task.yield()`. A task whose body throws keeps its error
-for `try await task.value`. A group's `addTask` still runs its child to
-completion. Stacks switch with a few instructions on x86-64, AArch64 and
+for `try await task.value`. Stacks switch with a few instructions on x86-64, AArch64 and
 RISC-V 64 (C, Cranelift and LLVM backends). Elsewhere (Wasm, the
 interpreter, bare metal) a task runs to completion when it starts, and a
-wait that nothing can end is reported as a deadlock. Parallel executors
-come next.
+wait that nothing can end is reported as a deadlock.
 
 Continuations wrap callback APIs (`withCheckedContinuation`,
 `withCheckedThrowingContinuation` and the unsafe forms). The callback may

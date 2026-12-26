@@ -164,6 +164,7 @@ typedef struct ts_worker {
     ts_co *inbox;             /* tasks other threads woke, last first (atomic) */
     pthread_mutex_t lock;     /* of the jobs */
     ts_job *newest, *oldest;  /* tasks started here that nobody runs yet */
+    int njobs;                /* how many (changed under `lock`) */
     pthread_cond_t wake;
     int yielded;              /* a task here gave way: look for a job first */
     int idle;                 /* 1 waiting on `wake`, 2 in `poll` (under ts_par_sched) */
@@ -198,7 +199,7 @@ static ts_worker ts_main_worker = { .current = &ts_main_worker.top };
 #define TS_CO_BUCKETS 256
 static struct ts_bucket {
 #ifdef TS_PARALLEL
-    pthread_mutex_t lock;
+    _Alignas(64) pthread_mutex_t lock;
 #endif
     ts_co *head, *tail;
 } ts_co_parked[TS_CO_BUCKETS]
@@ -422,7 +423,9 @@ static int ts_co_ms(int64_t left) {
    Tasks that may run anywhere are jobs until a worker thread starts them.
    A worker takes the newest job it made itself, else the oldest one of the
    shared queue, else steals another worker's oldest. The main thread runs
-   only tasks started on it. */
+   only tasks started on it. A worker with as many jobs in its queue
+   as there are workers starts the next tasks it makes itself, at once. */
+
 
 static pthread_mutex_t ts_par_sched = PTHREAD_MUTEX_INITIALIZER;
 static ts_worker **ts_par_workers; /* the worker threads */
@@ -432,6 +435,7 @@ static ts_worker *ts_par_idle;     /* idle worker threads */
 static int ts_par_nidle;           /* how many (atomic) */
 static ts_worker ts_par_shared = { .lock = PTHREAD_MUTEX_INITIALIZER }; /* its jobs only */
 static int64_t ts_par_njobs;       /* in all queues (atomic) */
+static int ts_par_spinning;        /* threads about to go idle that still look for jobs (atomic) */
 static int ts_par_external;        /* idle threads that a time or a descriptor will wake */
 static int ts_par_dead;            /* nothing is left that could wake the main thread */
 
@@ -497,6 +501,7 @@ static ts_job *ts_par_take(ts_worker *w, int newest) {
     if (j) {
         ts_job *newer = j->newer, *older = j->older;
         if (older) older->newer = newer; else w->oldest = newer;
+        __atomic_store_n(&w->njobs, w->njobs - 1, __ATOMIC_RELAXED);
         if (newer) newer->older = older; else __atomic_store_n(&w->newest, older, __ATOMIC_RELAXED);
     }
     pthread_mutex_unlock(&w->lock);
@@ -514,6 +519,37 @@ static ts_job *ts_par_find(ts_worker *w) {
         ts_worker *v = ts_par_workers[(w->turn + (unsigned)i) % (unsigned)ts_par_nworkers];
         if (v != w) j = ts_par_take(v, 0);
     }
+    return j;
+}
+
+/* Wakes an idle worker for a job that has been queued, unless one that is
+   still awake will see it. */
+static void ts_par_call(void) {
+    if (!__atomic_load_n(&ts_par_nidle, __ATOMIC_SEQ_CST) || __atomic_load_n(&ts_par_spinning, __ATOMIC_SEQ_CST)) return;
+    pthread_mutex_lock(&ts_par_sched);
+    if (ts_par_idle) ts_par_nudge(ts_par_idle);
+    pthread_mutex_unlock(&ts_par_sched);
+}
+
+/* Looks for work for a few microseconds more, since going idle and being
+   woken takes longer than many tasks do. Only half of the threads do so at
+   a time. Whoever finds a job calls the next worker if there are more. */
+static ts_job *ts_par_spin(ts_worker *w) {
+    if (w->ntimers || w->nwaiting) return 0;
+    ts_job *j = 0;
+    if (__atomic_add_fetch(&ts_par_spinning, 1, __ATOMIC_SEQ_CST) * 2 <= ts_par_nworkers + 1) {
+        for (int i = 0; i < 2000 && !j; i++) {
+            if (__atomic_load_n(&w->inbox, __ATOMIC_RELAXED)) break;
+            if (__atomic_load_n(&ts_par_njobs, __ATOMIC_RELAXED)) j = ts_par_find(w);
+#if defined(__x86_64__)
+            __builtin_ia32_pause();
+#elif defined(__aarch64__)
+            __asm__ volatile("yield");
+#endif
+        }
+    }
+    __atomic_sub_fetch(&ts_par_spinning, 1, __ATOMIC_SEQ_CST);
+    if (j && __atomic_load_n(&ts_par_njobs, __ATOMIC_SEQ_CST)) ts_par_call();
     return j;
 }
 
@@ -589,6 +625,7 @@ static void *ts_par_thread(void *arg) {
         ts_co *co = w->head;
         ts_job *j = !co || w->yielded ? ts_par_find(w) : 0;
         w->yielded = 0;
+        if (!j && !co) j = ts_par_spin(w);
         if (j) {
             ts_job job = *j;
             free(j);
@@ -597,7 +634,7 @@ static void *ts_par_thread(void *arg) {
             w->head = co->next;
             if (!w->head) w->tail = 0;
             ts_co_enter(co);
-        } else {
+        } else if (!__atomic_load_n(&w->inbox, __ATOMIC_RELAXED)) {
             ts_par_wait(w);
         }
     }
@@ -661,6 +698,12 @@ void ts_co_spawn(int64_t fn, int64_t arg, int64_t parallel) {
     static pthread_once_t once = PTHREAD_ONCE_INIT;
     pthread_once(&once, ts_par_init);
     ts_worker *me = ts_worker_get(), *w = me == &ts_main_worker ? &ts_par_shared : me;
+    /* With plenty for the others to steal, starting it here and now saves
+       the queueing. */
+    if (w == me && __atomic_load_n(&w->njobs, __ATOMIC_RELAXED) >= ts_par_nworkers) {
+        ts_co_begin((ts_co_fn)(intptr_t)fn, arg);
+        return;
+    }
     ts_job *j = malloc(sizeof *j);
     if (!j) abort();
     j->fn = (ts_co_fn)(intptr_t)fn;
@@ -670,13 +713,10 @@ void ts_co_spawn(int64_t fn, int64_t arg, int64_t parallel) {
     pthread_mutex_lock(&w->lock);
     j->older = w->newest;
     if (w->newest) w->newest->newer = j; else w->oldest = j;
+    __atomic_store_n(&w->njobs, w->njobs + 1, __ATOMIC_RELAXED);
     __atomic_store_n(&w->newest, j, __ATOMIC_RELAXED);
     pthread_mutex_unlock(&w->lock);
-    if (__atomic_load_n(&ts_par_nidle, __ATOMIC_SEQ_CST)) {
-        pthread_mutex_lock(&ts_par_sched);
-        if (ts_par_idle) ts_par_nudge(ts_par_idle);
-        pthread_mutex_unlock(&ts_par_sched);
-    }
+    ts_par_call();
 }
 #else
 #define ts_co_ready(co) ts_co_push(&ts_main_worker, co)
@@ -934,8 +974,13 @@ pub const ACTOR_LEAVE: &str = "__tsActorLeave";
 /// The hidden stored property of an actor that is its lock.
 pub const ACTOR_LOCK: &str = "$lock";
 
-/// Whether C function `name` belongs to this runtime and never waits, so
+/// Whether C function `name` belongs to the runtime, which prints nothing.
+pub fn is_runtime(name: &str) -> bool {
+    name.starts_with("ts_co_") || name.starts_with("ts_par_")
+}
+
+/// Whether C function `name` belongs to the runtime and never waits, so
 /// that native code need not write out its buffered output before calling it.
 pub fn is_quiet(name: &str) -> bool {
-    matches!(name, "ts_co_lock" | "ts_co_unlock" | "ts_co_wake" | "ts_par_once" | "ts_par_once_done")
+    is_runtime(name) && !matches!(name, "ts_co_park" | "ts_co_yield" | "ts_co_run" | "ts_co_sleep" | "ts_co_wait_fd")
 }

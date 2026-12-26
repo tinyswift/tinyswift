@@ -300,7 +300,7 @@ fn stmt_throws(s: &Stmt) -> bool {
     }
 }
 
-fn expr_throws(e: &Expr) -> bool {
+pub(super) fn expr_throws(e: &Expr) -> bool {
     match &e.kind {
         ExprKind::Try(TryKind::Plain, _) => true,
         ExprKind::Closure(_) => false,

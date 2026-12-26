@@ -683,17 +683,22 @@ Status: ✅ done · 🚧 in progress · ⏳ planned
 * ✅ Task groups on several CPU cores: child tasks that share nothing with
   the rest of the program run on worker threads, one per core
   (`TINYSWIFT_THREADS` sets another number); the others take turns on the
-  thread that started them. On 4 cores, 250,000 tiny tasks take 0.06 s
-  (goroutines: 0.17 s).
+  thread that started them. On 4 cores, 250,000 tiny tasks that
+  start each other take 0.05 s (goroutines: 0.17 s).
 * ✅ Actors on several cores: in programs whose tasks run in parallel, an
   actor's methods, the tasks they start and reads of its variables from
   outside hold the actor's lock, and give it up while they wait. An actor
   that exchanges values with others that aren't `Sendable` stays, with the
   tasks that use it, on one thread. `static let`s are set once, by
   whichever thread needs them first.
+* ✅ `async let` as tasks: each value is worked out by a child task, on
+  another core under the same rules as a group's, and its uses and the end
+  of its scope wait for it. A recursive `fib(38)` that splits with
+  `async let` is 3 times faster on 4 cores than on one.
+* ✅ `Task.detached`, which may run on another core like a child task.
 * 🚧 Tasks on several CPU cores, for the rest of what may run in
   parallel: programs with `@MainActor` code (they stay on one thread for
-  now), `async let`, `Task.detached` and locks. The design:
+  now), `Int.random` and locks. The design:
   * **What runs in parallel** is what Swift runs off the main actor: task
     group children and `async let`, then `Task.detached` and tasks started
     outside any actor. Tasks started by top-level code stay on the main
