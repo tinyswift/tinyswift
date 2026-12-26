@@ -81,11 +81,26 @@ Text = "1.4"                         # from a registry, see below
 Dependencies are library packages (no `main.swift`) from a directory, a
 git repository (at a `rev`, `tag` or `branch`, or the default branch) or a
 registry, and their own dependencies come along. `link = ["ssl", "crypto"]` under
-`[package]` links C libraries, for the package and everything that uses it. `import Geometry` makes one available;
-access control (`public`, `private(set)`, ...) is accepted. The exact
-versions go into `tinyswift.lock`, so every build uses the same code
-until `tinyswift update`. For now a dependency is compiled into the same
-module as the code that uses it, so their names must not clash.
+`[package]` links C libraries, for the package and everything that uses it.
+The exact versions go into `tinyswift.lock`, so every build uses the same
+code until `tinyswift update`.
+
+`import Geometry` makes a dependency's `public` declarations available in
+that file. Every package has a namespace of its own, so two of them may
+declare the same names. A package's own declarations hide imported ones,
+and `Module.name` picks one explicitly:
+
+```swift
+import Json
+import Xml
+
+let a: Json.Value = Json.parse("12")
+let b = Xml.parse("<a/>")            // an Xml.Value
+```
+
+Functions of one name in several modules are overloads of each other.
+Extensions and operators are not in a namespace: their members can be used
+wherever the type can.
 
 ### Package registries
 

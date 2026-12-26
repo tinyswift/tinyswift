@@ -235,6 +235,13 @@ pub struct Checked {
 }
 
 impl Checked {
+    /// The module that declares the type `name`, in a program with
+    /// dependencies.
+    pub(crate) fn module_of(&self, name: &str) -> Option<&str> {
+        let end = name.find(['.', '<']).unwrap_or(name.len());
+        self.program.decl_modules.get(&name[..end]).map(String::as_str)
+    }
+
     /// The program with all tasks on one thread, for the interpreter and
     /// Wasm.
     pub fn one_thread(mut self) -> Checked {
@@ -596,6 +603,8 @@ fn check_program(mut program: Program, intrinsics: bool) -> Result<Checked> {
         inout_copies: HashSet::new(),
         real_self: false,
         method_overloads: HashMap::new(),
+        module_overloads: std::mem::take(&mut program.overloads),
+        decl_modules: program.decl_modules.clone(),
         type_params: HashMap::new(),
         instances: HashMap::new(),
         pending: Vec::new(),
@@ -622,8 +631,8 @@ fn check_program(mut program: Program, intrinsics: bool) -> Result<Checked> {
         user_task: false,
         proto_ext_members: HashMap::new(),
         user_span: Span::default(),
-        unchecked_sendable: program.unchecked_sendable.iter().cloned().collect(),
-        final_classes: program.final_classes.iter().cloned().collect(),
+        unchecked_sendable: program.unchecked_sendable.iter().map(|(n, _)| n.clone()).collect(),
+        final_classes: program.final_classes.iter().map(|(n, _)| n.clone()).collect(),
         nonisolated_spans: program.nonisolated.iter().copied().collect(),
         nonisolated: HashSet::new(),
         async_let_spans: program.async_lets.iter().copied().collect(),
@@ -843,6 +852,12 @@ fn check_program(mut program: Program, intrinsics: bool) -> Result<Checked> {
         }
     }
     program.items = kept;
+    item_of.clear();
+    for (i, item) in program.items.iter().enumerate() {
+        if let Item::Struct(StructDecl { name, .. }) | Item::Enum(EnumDecl { name, .. }) = item {
+            item_of.insert(cx.struct_ids[name.as_str()], i);
+        }
+    }
 
     for item in &program.items {
         let (name, methods, fields) = match item {
@@ -1286,7 +1301,7 @@ fn check_program(mut program: Program, intrinsics: bool) -> Result<Checked> {
         existentials: cx.existentials,
         witnesses: cx.witnesses,
         inout_vars: cx.inout_vars,
-        types: cx.types,
+        types: cx.types.into_iter().map(|(span, t)| (span, crate::modules::plain(&t).into_owned())).collect(),
         co_entry: cx.co_entry,
         parallel,
         tracks_access,
@@ -1608,6 +1623,16 @@ fn is_builtin(name: &str) -> bool {
     matches!(name, "print" | "abs" | "min" | "max" | "precondition" | "fatalError" | "Character")
 }
 
+/// Whether the checker itself knows `name`.
+pub(crate) fn is_known_name(name: &str) -> bool {
+    is_builtin(name) || is_builtin_type(name)
+}
+
+/// The library's top-level declarations: whether each is a function.
+pub(crate) fn library_names() -> &'static HashMap<String, bool> {
+    stdlib::library_names()
+}
+
 fn is_builtin_type(name: &str) -> bool {
     matches!(
         name,
@@ -1749,6 +1774,10 @@ struct Checker {
     /// Methods overloaded by parameter type: every signature under the key
     /// (`methods` holds the first).
     method_overloads: HashMap<MethodKey, Vec<FuncSig>>,
+    /// `Program::overloads`.
+    module_overloads: HashMap<String, Vec<(String, u8)>>,
+    /// `Program::decl_modules`.
+    decl_modules: HashMap<String, String>,
     /// While resolving types of a generic instance: its type arguments.
     type_params: HashMap<String, Type>,
     /// Instances made so far: (name, labels, type arguments) to symbol.
@@ -3301,6 +3330,23 @@ impl Checker {
         self.generic_type(name, types, span)
     }
 
+    /// The global functions that `name` stands for.
+    fn funcs_named<'a>(&'a self, name: &'a str) -> impl Iterator<Item = &'a FuncSig> {
+        let set = self.module_overloads.get(name);
+        self.funcs.values().filter(move |s| match set {
+            Some(names) => names.iter().any(|(n, _)| *n == s.name),
+            None => s.name == name,
+        })
+    }
+
+    /// The generic functions that `name` stands for.
+    fn generics_named<'a>(&'a self, name: &'a str) -> impl Iterator<Item = &'a FuncDecl> {
+        let set = self.module_overloads.get(name);
+        let one = if set.is_none() { Some(name) } else { None };
+        let names = set.into_iter().flatten().map(|(n, _)| n.as_str()).chain(one);
+        names.filter_map(|n| self.generic_funcs.get(n)).flatten()
+    }
+
     /// If no member `key` of type `id` takes exactly these argument labels
     /// but one does once its default arguments are filled in, fills them in.
     fn fill_member_defaults(&self, id: StructId, key: &str, args: &mut Vec<Arg>, labels: &mut Vec<Option<String>>) {
@@ -3320,22 +3366,15 @@ impl Checker {
 
     /// Like `fill_member_defaults`, for global (and generic) functions.
     fn fill_func_defaults(&self, name: &str, args: &mut Vec<Arg>, labels: &mut Vec<Option<String>>) {
-        if self.funcs.iter().any(|(k, s)| k.0 == name && k.1 == *labels && !s.variadic.contains(&true))
-            || self
-                .generic_funcs
-                .get(name)
-                .is_some_and(|v| v.iter().any(|f| param_labels(f) == *labels && !f.params.iter().any(|p| p.variadic)))
+        if self.funcs_named(name).any(|s| s.labels == *labels && !s.variadic.contains(&true))
+            || self.generics_named(name).any(|f| param_labels(f) == *labels && !f.params.iter().any(|p| p.variadic))
         {
             return;
         }
-        let mut cands: Vec<Overload> = self
-            .funcs
-            .values()
-            .filter(|s| s.name == name)
-            .map(|s| (s.labels.clone(), s.defaults.clone(), s.variadic.clone()))
-            .collect();
+        let mut cands: Vec<Overload> =
+            self.funcs_named(name).map(|s| (s.labels.clone(), s.defaults.clone(), s.variadic.clone())).collect();
         cands.sort_by(|a, b| a.0.cmp(&b.0));
-        for f in self.generic_funcs.get(name).into_iter().flatten() {
+        for f in self.generics_named(name) {
             cands.push((param_labels(f), f.params.iter().map(|p| p.default.clone()).collect(), param_variadic(f)));
         }
         for (l, d, v) in cands {
@@ -4898,7 +4937,7 @@ impl Checker {
                     }
                     // A function used as a value.
                     let want = expected.map(|t| t.optional_inner().unwrap_or(t)).and_then(Type::func_parts);
-                    let cands: Vec<&FuncSig> = self.funcs.values().filter(|s| s.name == *n).collect();
+                    let cands: Vec<&FuncSig> = self.funcs_named(n).collect();
                     let pick = match (cands.as_slice(), want) {
                         ([one], _) => Some(*one),
                         (_, Some((ps, r))) => cands.iter().copied().find(|s| s.params == ps && s.ret == r),
@@ -4917,7 +4956,7 @@ impl Checker {
                         return Ok(t);
                     }
                     let mut d = Diagnostic::error(e.span, format!("cannot find '{n}' in scope"));
-                    if self.funcs.keys().any(|(f, _, _)| f == n) {
+                    if self.funcs_named(n).next().is_some() {
                         d = d.with_note(format!("'{n}' is a function; call it with '{n}(...)'"));
                     } else if self.struct_ids.contains_key(n.as_str()) {
                         d = d.with_note(format!("'{n}' is a type; create a value with '{n}(...)'"));
@@ -7227,12 +7266,12 @@ impl Checker {
         }
 
         self.fill_func_defaults(&name, args, &mut labels);
-        let mut cands: Vec<FuncSig> =
-            self.funcs.values().filter(|s| s.name == name && s.labels == labels).cloned().collect();
-        if cands.is_empty()
-            && let Some(decl) =
-                self.generic_funcs.get(&name).and_then(|v| v.iter().find(|f| param_labels(f) == labels)).cloned()
-        {
+        let mut cands: Vec<FuncSig> = self.funcs_named(&name).filter(|s| s.labels == labels).cloned().collect();
+        let generic = match cands.is_empty() {
+            true => self.generics_named(&name).find(|f| param_labels(f) == labels).cloned(),
+            false => None,
+        };
+        if let Some(decl) = generic {
             let symbol = self.instantiate(&decl, args, expected, name_span)?;
             let sig = self.all_sigs[&symbol].clone();
             self.check_args(args, &sig)?;
@@ -7249,7 +7288,7 @@ impl Checker {
             if let Some(Resolved::Var(v)) = self.lookup(&name) {
                 return Err(Diagnostic::error(name_span, format!("cannot call value of non-function type '{}'", v.ty)));
             }
-            let candidates: Vec<String> = self.funcs.values().filter(|s| s.name == name).map(|s| s.display()).collect();
+            let candidates: Vec<String> = self.funcs_named(&name).map(|s| s.display()).collect();
             if candidates.is_empty() {
                 let d = Diagnostic::error(name_span, format!("cannot find '{name}' in scope"));
                 return Err(match self.similar_name(&name) {
@@ -7317,6 +7356,14 @@ impl Checker {
                 _ => best = vec![(score, c.clone())],
             }
         }
+        // A module's own functions hide others with the same types.
+        if best.len() > 1
+            && let Some(names) = self.module_overloads.get(name)
+        {
+            let distance = |s: &FuncSig| names.iter().find(|(n, _)| *n == s.name).map(|(_, d)| *d);
+            let nearest = best.iter().map(|(_, s)| distance(s)).min().unwrap();
+            best.retain(|(_, s)| distance(s) == nearest);
+        }
         match best.len() {
             1 => Ok(best.pop().unwrap().1),
             n => {
@@ -7328,7 +7375,12 @@ impl Checker {
                 let mut d = Diagnostic::error(span, msg);
                 let shown = if n == 0 { cands } else { best.into_iter().map(|b| b.1).collect() };
                 for c in shown {
-                    d = d.with_note(format!("found candidate '{}'", c.display_typed()));
+                    d = d.with_note(match self.decl_modules.get(&c.name) {
+                        Some(m) if self.module_overloads.contains_key(name) => {
+                            format!("found candidate '{}' in module '{m}'", c.display_typed())
+                        }
+                        _ => format!("found candidate '{}'", c.display_typed()),
+                    });
                 }
                 Err(d)
             }

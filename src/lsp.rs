@@ -14,6 +14,7 @@ use crate::ast::{FuncDecl, Item, StmtKind};
 use crate::diag::{SourceFile, Span};
 use crate::json::Json;
 use crate::lexer::{self, Tok};
+use crate::modules::Modules;
 use crate::package::{MANIFEST, Package};
 
 /// Serves one client until it sends `exit` or closes the input.
@@ -202,7 +203,7 @@ impl Server {
             }
             "textDocument/documentSymbol" => {
                 let text = self.text(&uri)?;
-                let modules = self.module_files(&uri).1;
+                let modules = self.module_files(&uri).1.names;
                 let syms = symbols(&text, &modules);
                 Some(Json::Arr(syms.iter().map(|s| symbol_json(&text, s)).collect()))
             }
@@ -344,14 +345,14 @@ impl Server {
     /// The files of the module `uri` belongs to, as (URI, text), with the
     /// open documents' text, and the modules it may import. Test files are
     /// checked with the package's sources and the other tests.
-    fn module_files(&self, uri: &str) -> (Vec<(String, String)>, Vec<String>) {
+    fn module_files(&self, uri: &str) -> (Vec<(String, String)>, Modules) {
         let path = uri_to_path(uri);
         let root = path.ancestors().skip(1).find(|d| d.join(MANIFEST).exists()).map(Path::to_path_buf);
         let Some(root) = root else {
-            return (vec![(uri.to_string(), self.text(uri).unwrap_or_default())], Vec::new());
+            return (vec![(uri.to_string(), self.text(uri).unwrap_or_default())], Modules::default());
         };
         let Ok(pkg) = Package::load(&root) else {
-            return (vec![(uri.to_string(), self.text(uri).unwrap_or_default())], Vec::new());
+            return (vec![(uri.to_string(), self.text(uri).unwrap_or_default())], Modules::default());
         };
         let deps = pkg.resolve(false).unwrap_or_default();
         let is_test = path.starts_with(root.join("Tests"));
@@ -371,7 +372,7 @@ impl Server {
         if !files.iter().any(|(u, _)| u == uri) {
             files.push((uri.to_string(), self.text(uri).unwrap_or_default()));
         }
-        (files, deps.iter().map(|d| d.module()).collect())
+        (files, pkg.modules(&deps, path_to_uri))
     }
 
     /// The type of `name` at byte `at` of `text`, from the last successful
@@ -415,7 +416,7 @@ impl Server {
         } else {
             SourceFile::concat(files.clone())
         };
-        file.modules = modules;
+        file.set_modules(&modules);
         let mut fresh: Option<(String, Json)> = None;
         self.actions.clear();
         crate::sema::record_types(true);
@@ -524,7 +525,7 @@ impl Server {
                     walk(&s.children, name, out);
                 }
             }
-            walk(&symbols(&text, &modules), name, &mut found);
+            walk(&symbols(&text, &modules.names), name, &mut found);
             out.extend(found.into_iter().map(|s| (furi.clone(), text.clone(), s)));
         }
         out
@@ -716,7 +717,7 @@ impl Server {
         let edited = format!("{}{}", &text[..line_start], &text[line_end..]);
         let mut syms = Vec::new();
         for (furi, ftext) in &files {
-            syms.extend(symbols(if furi == uri { &edited } else { ftext }, &modules));
+            syms.extend(symbols(if furi == uri { &edited } else { ftext }, &modules.names));
         }
         let mut out: Vec<(String, u32)> = Vec::new();
         let mut add = |name: &str, kind: u32| {

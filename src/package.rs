@@ -7,6 +7,7 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
+use crate::modules::Modules;
 use crate::registry::{self, Entry, Registry, Solver, Want};
 use crate::semver::{Version, VersionReq};
 
@@ -273,6 +274,17 @@ impl Package {
     /// The Swift module name: the package name with `-` as `_`.
     pub fn module(&self) -> String {
         self.manifest.name.replace('-', "_")
+    }
+
+    /// The modules a build of the package is made of, with its
+    /// dependencies `deps`; `name` gives the names of source files.
+    pub fn modules(&self, deps: &[Resolved], name: impl Fn(&Path) -> String) -> Modules {
+        let files = |d: &Resolved| d.package.sources.iter().map(|s| (name(s), d.module())).collect::<Vec<_>>();
+        Modules {
+            root: self.module(),
+            names: deps.iter().map(Resolved::module).collect(),
+            files: deps.iter().flat_map(files).collect(),
+        }
     }
 
     /// The registry `name` of the manifest's `[registries]`, or without a
@@ -678,6 +690,13 @@ impl Package {
             r.add_registry_packages()?;
         }
         let done = in_order(self, r.done)?;
+        // `my-lib` and `my_lib` are both the module `my_lib`.
+        for (i, d) in done.iter().enumerate() {
+            let others = done[..i].iter().map(|o| (&o.name, o.module())).chain([(&self.manifest.name, self.module())]);
+            if let Some((other, _)) = others.into_iter().find(|(_, m)| *m == d.module()) {
+                return Err(format!("the packages '{other}' and '{}' are both the module '{}'", d.name, d.module()));
+            }
+        }
         if !done.is_empty() || lock_path.exists() {
             write_lock(&lock_path, &done)?;
         }

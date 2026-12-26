@@ -531,12 +531,9 @@ pub fn generate(checked: &Checked, module: &str) -> String {
             }
         }
     }
-    // Top-level `defer`s run when the script's code finishes.
-    for b in std::mem::take(&mut g.scopes[0].defers).iter().rev() {
-        g.line("{");
-        g.block(b);
-        g.line("}");
-    }
+    // Top-level `defer`s run when the script's code finishes, and what
+    // `guard` declared goes away.
+    g.pop_scope(true);
     g.line("return 0;");
     g.out.push_str("}\n#endif\n");
     let existentials = g.existential_tables();
@@ -735,9 +732,9 @@ fn print_call(t: Type, nested: bool, v: &str) -> String {
 /// `main.Pair<Swift.Int, Swift.String>`.
 /// A type's name without the types it is nested in, as Swift prints
 /// values: `Inner` for `Outer.Inner`.
-pub(crate) fn unqualified(name: &str) -> &str {
+pub(crate) fn unqualified(name: &str) -> std::borrow::Cow<'_, str> {
     let end = name.find('<').unwrap_or(name.len());
-    name[..end].rfind('.').map_or(name, |i| &name[i + 1..])
+    crate::modules::plain(name[..end].rfind('.').map_or(name, |i| &name[i + 1..]))
 }
 
 pub(crate) fn qualified_name(checked: &Checked, module: &str, t: Type) -> String {
@@ -745,12 +742,13 @@ pub(crate) fn qualified_name(checked: &Checked, module: &str, t: Type) -> String
     match t {
         Type::Struct(id) | Type::Enum(id) | Type::Class(id) => {
             let info = &checked.structs[id.0 as usize];
+            let module = checked.module_of(&info.name).unwrap_or(module);
             match &info.type_args {
                 Some((base, args)) => {
                     let args: Vec<String> = args.iter().map(|a| q(*a)).collect();
-                    format!("{module}.{base}<{}>", args.join(", "))
+                    format!("{module}.{}<{}>", crate::modules::plain(base), args.join(", "))
                 }
-                None => format!("{module}.{}", info.name),
+                None => format!("{module}.{}", crate::modules::plain(&info.name)),
             }
         }
         Type::Array(_) => format!("Swift.Array<{}>", q(t.array_elem().unwrap())),
@@ -1487,7 +1485,11 @@ impl<'a> Gen<'a> {
                     let t = self.hoist(value.ty, v);
                     self.line(&format!("if (!{}) {{ {undo}{fail} }}", opt_has(value.ty, &t)));
                     self.bind(*ty, name, *mutable, &format!("{t}.val"));
-                    if !self.top_level && self.managed(*ty) {
+                    if self.top_level {
+                        // A global that `guard` declares lives until the top-level code
+                        // ends (other globals are never destroyed), as in Swift.
+                        self.register_local(var(name), *ty);
+                    } else if self.managed(*ty) {
                         bound.push((var(name), *ty));
                     }
                 }
@@ -1500,7 +1502,9 @@ impl<'a> Gen<'a> {
                     pattern_binds(pattern, &t, self.checked, &mut binds);
                     for (name, ty, mutable, access) in binds {
                         self.bind(ty, &name, mutable, &access);
-                        if !self.top_level && self.managed(ty) {
+                        if self.top_level {
+                            self.register_local(var(&name), ty);
+                        } else if self.managed(ty) {
                             bound.push((var(&name), ty));
                         }
                     }
@@ -5665,7 +5669,7 @@ static bool ts_dict_eq(const ts_dict *a, const ts_dict *b, ts_eq_fn veq) {
 pub fn c_header(checked: &Checked, name: &str) -> String {
     fn type_name(checked: &Checked, t: Type) -> String {
         match t {
-            Type::Struct(id) => checked.structs[id.0 as usize].name.replace('.', "_"),
+            Type::Struct(id) => crate::modules::plain(&checked.structs[id.0 as usize].name).replace('.', "_"),
             _ => match t.pointer_info() {
                 Some((p, mutable)) => format!("{}{} *", if mutable { "" } else { "const " }, type_name(checked, p)),
                 None => c_type(t),

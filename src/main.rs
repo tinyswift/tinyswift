@@ -97,9 +97,7 @@ struct Opts {
     inputs: Vec<PathBuf>,
     /// The package's dependencies, which `import` may name (their sources
     /// come first in `inputs`).
-    modules: Vec<String>,
-    /// The dependencies' source files and their modules.
-    dep_files: Vec<(String, String)>,
+    modules: tinyswift::modules::Modules,
     /// The Swift module name.
     module: String,
     /// The default output path, before any extension.
@@ -192,14 +190,14 @@ fn parse_args() -> Result<Opts, String> {
             _ => inputs.push(PathBuf::from(a)),
         }
     }
-    let (inputs, module, out_stem, modules, dep_files, libs) = match inputs.as_slice() {
+    let (inputs, module, out_stem, modules, libs) = match inputs.as_slice() {
         [] => package_inputs(Path::new("."), test)?,
         [d] if d.is_dir() => package_inputs(d, test)?,
         // `emit-wasm` and `emit-obj` write next to the file; `build` writes
         // the executable to the current directory.
-        [f] => (inputs.clone(), tinyswift::module_name(f), f.with_extension(""), Vec::new(), Vec::new(), Vec::new()),
+        [f] => (inputs.clone(), tinyswift::module_name(f), f.with_extension(""), Default::default(), Vec::new()),
         // Like swiftc, a module of several files is named `main`.
-        _ => (inputs.clone(), "main".to_string(), PathBuf::from("main"), Vec::new(), Vec::new(), Vec::new()),
+        _ => (inputs.clone(), "main".to_string(), PathBuf::from("main"), Default::default(), Vec::new()),
     };
     link.extend(libs);
     if library && (cmd != "build" || backend != "c") {
@@ -213,7 +211,6 @@ fn parse_args() -> Result<Opts, String> {
         test,
         inputs,
         modules,
-        dep_files,
         module,
         out_stem,
         output,
@@ -235,7 +232,7 @@ fn parse_args() -> Result<Opts, String> {
 /// The sources (the dependencies' first), module name, output path and
 /// dependency modules of the package in `dir`.
 /// The last part is the `-l` options for the C libraries they link with.
-type PackageInputs = (Vec<PathBuf>, String, PathBuf, Vec<String>, Vec<(String, String)>, Vec<String>);
+type PackageInputs = (Vec<PathBuf>, String, PathBuf, tinyswift::modules::Modules, Vec<String>);
 
 fn package_inputs(dir: &Path, with_tests: bool) -> Result<PackageInputs, String> {
     if !dir.join(tinyswift::package::MANIFEST).exists() {
@@ -254,11 +251,7 @@ fn package_inputs(dir: &Path, with_tests: bool) -> Result<PackageInputs, String>
     let tidy = |p: &PathBuf| p.strip_prefix("./").unwrap_or(p).to_path_buf();
     let sources =
         deps.iter().flat_map(|d| d.package.sources.iter()).chain(&pkg.sources).chain(tests).map(tidy).collect();
-    let modules = deps.iter().map(|d| d.module()).collect();
-    let dep_files = deps
-        .iter()
-        .flat_map(|d| d.package.sources.iter().map(move |s| (tidy(s).display().to_string(), d.module())))
-        .collect();
+    let modules = pkg.modules(&deps, |p| tidy(&p.to_path_buf()).display().to_string());
     let mut libs: Vec<String> = Vec::new();
     for l in deps.iter().flat_map(|d| &d.package.manifest.link).chain(&pkg.manifest.link) {
         let flag = format!("-l{l}");
@@ -266,7 +259,7 @@ fn package_inputs(dir: &Path, with_tests: bool) -> Result<PackageInputs, String>
             libs.push(flag);
         }
     }
-    Ok((sources, module, build.join(&pkg.manifest.name), modules, dep_files, libs))
+    Ok((sources, module, build.join(&pkg.manifest.name), modules, libs))
 }
 
 /// `tinyswift update`: resolves the dependencies again, ignoring the lock
@@ -632,7 +625,7 @@ fn main() -> ExitCode {
         }
     } else {
         let mut file = SourceFile::concat(files);
-        file.modules = opts.modules.clone();
+        file.set_modules(&opts.modules);
         file.conditions = conditions(&opts);
         file
     };
@@ -643,7 +636,6 @@ fn main() -> ExitCode {
         tinyswift::ir::rt::prepare();
     }
     let mut checked = match timed("front end", || tinyswift::check_module(&file))
-        .and_then(|c| tinyswift::access::check(&file, &opts.dep_files).map(|_| c))
         .and_then(|c| if opts.no_alloc { tinyswift::noalloc::check(&c).map(|_| c) } else { Ok(c) })
         .and_then(|c| if opts.strict_memory_safety { tinyswift::unsafety::check(&c).map(|_| c) } else { Ok(c) })
     {

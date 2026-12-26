@@ -14,6 +14,14 @@ pub fn parse_source(tokens: Vec<Token>, source: Option<std::rc::Rc<crate::diag::
         Some(f) => crate::conditional::resolve(tokens, &f.conditions, &f.modules)?,
         None => crate::conditional::resolve(tokens, &Default::default(), &[])?,
     };
+    let tokens = match &source {
+        Some(f) => crate::modules::qualify(tokens, f),
+        None => tokens,
+    };
+    let public = match &source {
+        Some(f) if f.has_dependencies() => crate::modules::public_marks(&tokens),
+        _ => Default::default(),
+    };
     let (main_actor, main_actor_elsewhere) = main_actor_marks(&tokens);
     let tokens = drop_access_modifiers(tokens);
     let (tokens, unsafe_decls) = take_safety_attributes(tokens);
@@ -40,8 +48,10 @@ pub fn parse_source(tokens: Vec<Token>, source: Option<std::rc::Rc<crate::diag::
         async_lets: Vec::new(),
         nest_prefix: String::new(),
         imports: Vec::new(),
+        module_imports: Vec::new(),
     };
     let mut program = p.program()?;
+    program.public = public;
     program.unsafe_decls = unsafe_decls;
     program.main_actor = main_actor;
     program.main_actor_elsewhere = main_actor_elsewhere;
@@ -274,9 +284,9 @@ struct Parser {
     /// Set by `@unchecked Sendable` in a conformance list.
     unchecked: bool,
     /// The types declared (or extended) `@unchecked Sendable`.
-    unchecked_sendable: Vec<String>,
+    unchecked_sendable: Vec<(String, Span)>,
     /// The classes declared `final`.
-    final_classes: Vec<String>,
+    final_classes: Vec<(String, Span)>,
     /// Where the names of the methods declared `nonisolated` start.
     nonisolated: Vec<usize>,
     /// Where the names of the constants declared `async let` start.
@@ -285,6 +295,8 @@ struct Parser {
     nest_prefix: String,
     /// Library modules imported so far.
     imports: Vec<String>,
+    /// Dependencies imported so far.
+    module_imports: Vec<(String, Span)>,
     /// Whether `discard self` appeared in the type being parsed.
     saw_discard: bool,
     /// Whether the type being parsed has a statement `self = ...` or
@@ -567,6 +579,10 @@ impl Parser {
             items,
             tests,
             imports,
+            module_imports: std::mem::take(&mut self.module_imports),
+            public: Default::default(),
+            overloads: Default::default(),
+            decl_modules: Default::default(),
             exposes,
             cdecls,
             unsafe_spans: std::mem::take(&mut self.unsafe_spans),
@@ -669,6 +685,8 @@ impl Parser {
             self.imports.push(name.clone());
         } else if !testable && name != "Testing" && !dependency {
             return Err(Diagnostic::error(span, format!("no such module '{name}'")));
+        } else if dependency {
+            self.module_imports.push((name, span));
         }
         self.end_of_stmt()?;
         Ok(true)
@@ -1934,7 +1952,8 @@ impl Parser {
     /// its conformance list said so.
     fn note_unchecked(&mut self, name: &str) {
         if std::mem::take(&mut self.unchecked) {
-            self.unchecked_sendable.push(name.to_string());
+            let span = self.prev_span();
+            self.unchecked_sendable.push((name.to_string(), span));
         }
     }
 
@@ -2153,7 +2172,7 @@ impl Parser {
         let superclass = if conforms.is_empty() { None } else { Some(conforms.remove(0)) };
         self.note_unchecked(&name);
         if is_final {
-            self.final_classes.push(name.clone());
+            self.final_classes.push((name.clone(), name_span));
         }
         self.alias_owner = Some((name.clone(), !generics.is_empty()));
         let body = self.type_body(Kind::Class)?;
@@ -3651,6 +3670,7 @@ impl Parser {
                                 nonisolated: Vec::new(),
                                 nest_prefix: String::new(),
                                 imports: Vec::new(),
+                                module_imports: Vec::new(),
                             };
                             if *sub.peek() == Tok::Eof {
                                 return Err(Diagnostic::error(sub.span(), "expected expression in interpolation"));

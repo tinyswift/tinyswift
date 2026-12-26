@@ -1982,6 +1982,14 @@ impl<'a> FnBuilder<'a> {
         }
     }
 
+    /// A global that `guard` declares lives until the top-level code ends
+    /// (other globals are never destroyed), as in Swift.
+    fn own_global(&mut self, var: &str, t: Type) {
+        if self.has_refs(t) {
+            self.owned.last_mut().expect("open scope").push(var.to_string());
+        }
+    }
+
     /// Releases the variables the scope at `depth` owns.
     fn release_owned(&mut self, depth: usize) {
         for var in self.owned[depth].clone().iter().rev() {
@@ -2689,7 +2697,10 @@ impl<'a> FnBuilder<'a> {
                     for var in &case_names {
                         let x = self.load_var(var);
                         self.write_var(var, x);
-                        self.own(var);
+                        match self.cx.globals.get(var).copied() {
+                            Some(t) => self.own_global(var, t),
+                            None => self.own(var),
+                        }
                     }
                     self.release(&v);
                     self.jump(next);
@@ -2716,6 +2727,12 @@ impl<'a> FnBuilder<'a> {
                 }
             }
             if let (Cond::Let { name, name_span, ty, .. }, Some(v)) = (c, payload) {
+                // `guard let` at the top level declares a global.
+                if self.cx.globals.contains_key(name) {
+                    self.write_var(name, v);
+                    self.own_global(name, *ty);
+                    continue;
+                }
                 self.declare(name, *ty, *name_span)?;
                 self.write_var(name, v);
                 self.own(name);
@@ -2927,7 +2944,9 @@ impl<'a> FnBuilder<'a> {
     fn bind_pattern(&mut self, p: &'a Pattern, vals: &[Value], t: Type, bound: &mut Vec<String>) -> Result<()> {
         match &p.kind {
             PatternKind::Bind { name, ty, .. } => {
-                self.declare(name, *ty, p.span)?;
+                if !self.cx.globals.contains_key(name) {
+                    self.declare(name, *ty, p.span)?;
+                }
                 self.write_var(name, vals.to_vec());
                 bound.push(name.clone());
             }

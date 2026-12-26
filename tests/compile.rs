@@ -1596,6 +1596,101 @@ fn package_dependencies() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Two dependencies and the package itself declare the same names (types,
+/// functions, globals, C functions), and some of the library's: each
+/// module has a namespace of its own, on every backend.
+#[test]
+fn package_namespaces() {
+    let dir = temp_dir("namespaces");
+    copy_tree(&Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/packages/namespaces"), &dir);
+    let app = dir.join("App");
+    let want = r#"12 <a/> 8 100
+Entry(json: Json.Value.number(12), xml: Xml.Value(tag: "a"))
+3 5
+json 12 xml <a/>
+in text: "x""x"
+2 2 Stack<Value>(items: [Json.Value.number(1), Json.Value.text("t")])
+mine
+3
+"a.b" Path(parts: ["a", "b"])
+1 7
+3.0 2.0 [3]
+Duration(ticks: 3)
+Value(tag: "fn")
+cast number(3)
+2.0 seconds
+json generic 1 xml generic x 2 own same json same
+1 a
+2 b
+4 k
+t2 3 100 q2 3
+"#;
+    for args in [&["run"][..], &["run-ir"], &["run", "--backend=cranelift"]] {
+        if cfg!(not(feature = "cranelift")) && args.len() > 1 {
+            continue;
+        }
+        let out = Command::new(bin()).args(args).current_dir(&app).output().unwrap();
+        assert_eq!(String::from_utf8_lossy(&out.stdout), want, "{args:?}: {}", String::from_utf8_lossy(&out.stderr));
+    }
+    // The MCP server builds packages on its own.
+    let call = format!(
+        r#"{{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{{"name":"run","arguments":{{"path":{}}}}}}}"#,
+        tinyswift::json::Json::str(app.display().to_string())
+    );
+    let mut child = Command::new(bin())
+        .arg("mcp")
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    std::io::Write::write_all(&mut child.stdin.take().unwrap(), (call + "\n").as_bytes()).unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert!(String::from_utf8_lossy(&out.stdout).contains("t2 3 100 q2 3"), "{}", String::from_utf8_lossy(&out.stdout));
+
+    // What is wrong, and what the error must say.
+    let both = "import Json\nimport Xml\n";
+    for (src, wants) in [
+        (
+            format!("{both}let v: Value = Json.parse(\"x\")\n"),
+            &[
+                "main.swift:3:8: error: 'Value' is ambiguous for type lookup in this context",
+                "found in module 'Json': write 'Json.Value' to use this one",
+                "found in module 'Xml': write 'Xml.Value' to use this one",
+            ][..],
+        ),
+        (
+            format!("{both}print(parse(\"x\"))\n"),
+            &["error: ambiguous use of 'parse'", "found candidate 'parse(_: String)' in module 'Xml'"],
+        ),
+        (
+            format!("{both}let v: Json.Value = Xml.parse(\"x\")\n"),
+            &["cannot convert value of type 'Xml.Value' to specified type 'Json.Value'"],
+        ),
+        (
+            "import Json\nprint(Json.helper(\"x\"))\n".to_string(),
+            &["main.swift:2:7: error: 'helper' is inaccessible", "declared in module 'Json' without 'public'"],
+        ),
+        ("import Json\nprint(Json.nope)\n".to_string(), &["module 'Json' has no member named 'nope'"]),
+        ("import Json\nlet x: Json.Nope = 1\n".to_string(), &["module 'Json' has no member named 'Nope'"]),
+        ("print(wrap(1))\n".to_string(), &["cannot find 'wrap' in scope", "add 'import Json' to this file"]),
+        ("import Json\nprint(Xml.maxDepth())\n".to_string(), &["cannot find 'Xml' in scope", "add 'import Xml'"]),
+    ] {
+        std::fs::write(app.join("Sources/main.swift"), &src).unwrap();
+        let out = Command::new(bin()).arg("check").current_dir(&app).output().unwrap();
+        let err = String::from_utf8_lossy(&out.stderr);
+        for w in wants {
+            assert!(err.contains(w), "{src}: {err}");
+        }
+    }
+    // A dependency does not see the names of the package that uses it.
+    std::fs::write(app.join("Sources/main.swift"), "import Json\n\nfunc own() -> Int {\n    return 1\n}\n").unwrap();
+    std::fs::write(dir.join("Json/Sources/more.swift"), "public func leak() -> Int {\n    return own()\n}\n").unwrap();
+    let out = Command::new(bin()).arg("check").current_dir(&app).output().unwrap();
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("more.swift:2:12: error: cannot find 'own' in scope"), "{err}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// Serves the files under `dir` over HTTP on this machine; returns the URL
 /// and the paths asked for.
 fn serve_files(dir: PathBuf) -> (String, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {

@@ -240,10 +240,10 @@ fn load(source: Option<&str>, path: &Path, test: bool) -> Result<(SourceFile, St
         let text = std::fs::read_to_string(&p).map_err(|e| format!("cannot read '{}': {e}", p.display()))?;
         files.push((p.display().to_string(), text));
     }
-    let modules: Vec<String> = deps.iter().map(|d| d.module()).collect();
+    let modules = pkg.modules(&deps, |p| p.display().to_string());
     let mut file =
         if test { crate::test_module(files, &modules, &Default::default())?.0 } else { SourceFile::concat(files) };
-    file.modules = modules;
+    file.set_modules(&modules);
     Ok((file, pkg.module()))
 }
 

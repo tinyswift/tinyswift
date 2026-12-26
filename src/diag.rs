@@ -40,17 +40,19 @@ pub struct Fix {
 
 impl Diagnostic {
     pub fn error(span: Span, message: impl Into<String>) -> Self {
-        Diagnostic { message: message.into(), span, notes: Vec::new(), fixes: Vec::new() }
+        let message = crate::modules::plain_message(&message.into()).into_owned();
+        Diagnostic { message, span, notes: Vec::new(), fixes: Vec::new() }
     }
 
     pub fn with_note(mut self, note: impl Into<String>) -> Self {
-        self.notes.push(note.into());
+        self.notes.push(crate::modules::plain_message(&note.into()).into_owned());
         self
     }
 
     /// A fix that replaces `span`, which must hold `old`, with `text`.
     pub fn with_fix(mut self, title: impl Into<String>, span: Span, old: &str, text: impl Into<String>) -> Self {
-        self.fixes.push(Fix { title: title.into(), span, text: text.into(), old: old.into() });
+        let plain = |s: &str| crate::modules::plain(s).into_owned();
+        self.fixes.push(Fix { title: plain(&title.into()), span, text: plain(&text.into()), old: plain(old) });
         self
     }
 }
@@ -67,6 +69,8 @@ pub struct SourceFile {
     pub text: String,
     line_starts: Vec<usize>,
     parts: Vec<Part>,
+    /// The module being built (empty if it has no dependencies).
+    root: String,
     /// The modules (package dependencies) whose sources are part of this
     /// one, which `import` may name.
     pub modules: Vec<String>,
@@ -77,6 +81,8 @@ pub struct SourceFile {
 #[derive(Clone)]
 struct Part {
     name: String,
+    /// The dependency it belongs to, or the module being built.
+    module: String,
     start: usize,
     /// Index into `line_starts` of the file's first line.
     first_line: usize,
@@ -95,7 +101,7 @@ impl SourceFile {
             if !text.is_empty() && !text.ends_with('\n') {
                 text.push('\n');
             }
-            parts.push(Part { name, start: text.len(), first_line: 0 });
+            parts.push(Part { name, module: String::new(), start: text.len(), first_line: 0 });
             text.push_str(&t);
         }
         let mut line_starts = vec![0];
@@ -108,7 +114,41 @@ impl SourceFile {
             p.first_line = line_starts.binary_search(&p.start).unwrap_or_else(|l| l - 1);
         }
         let name = parts.first().map(|p| p.name.clone()).unwrap_or_default();
-        SourceFile { name, text, line_starts, parts, modules: Vec::new(), conditions: Default::default() }
+        SourceFile {
+            name,
+            text,
+            line_starts,
+            parts,
+            root: String::new(),
+            modules: Vec::new(),
+            conditions: Default::default(),
+        }
+    }
+
+    /// Says which modules the files belong to.
+    pub fn set_modules(&mut self, modules: &crate::modules::Modules) {
+        self.modules = modules.names.clone();
+        self.root = modules.root.clone();
+        let of: std::collections::HashMap<&str, &str> =
+            modules.files.iter().map(|(f, m)| (f.as_str(), m.as_str())).collect();
+        for p in &mut self.parts {
+            p.module = of.get(p.name.as_str()).map_or(&*self.root, |m| *m).to_string();
+        }
+    }
+
+    /// Whether some files are a dependency's.
+    pub fn has_dependencies(&self) -> bool {
+        !self.modules.is_empty()
+    }
+
+    /// The module being built.
+    pub fn root_module(&self) -> &str {
+        &self.root
+    }
+
+    /// The module of the file containing byte `offset`.
+    pub fn module_at(&self, offset: usize) -> &str {
+        &self.parts[self.file_of(offset)].module
     }
 
     /// The number of files.
