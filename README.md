@@ -79,7 +79,8 @@ Json = { git = "https://github.com/someone/Json.git", tag = "v1.2.0" }
 
 Dependencies are library packages (no `main.swift`) from a directory or a
 git repository (at a `rev`, `tag` or `branch`, or the default branch), and
-their own dependencies come along. `import Geometry` makes one available;
+their own dependencies come along. `link = ["ssl", "crypto"]` under
+`[package]` links C libraries, for the package and everything that uses it. `import Geometry` makes one available;
 access control (`public`, `private(set)`, ...) is accepted. The exact
 versions go into `tinyswift.lock`, so every build uses the same commits
 until `tinyswift update`. For now a dependency is compiled into the same

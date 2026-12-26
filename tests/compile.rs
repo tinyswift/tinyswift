@@ -571,6 +571,49 @@ fn http_server_example() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// `packages/TLS`: TLS over OpenSSL, with a self-signed certificate made
+/// by `openssl req`. Skipped where OpenSSL's library or tool is missing.
+#[test]
+fn tls_package() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let dir = temp_dir("tls");
+    copy_tree(&root.join("packages/Net"), &dir.join("packages/Net"));
+    copy_tree(&root.join("packages/TLS"), &dir.join("packages/TLS"));
+    let pkg = dir.join("packages/TLS");
+    let made = Command::new("openssl")
+        .args(["req", "-x509", "-newkey", "rsa:2048", "-nodes", "-keyout", "key.pem", "-out", "cert.pem"])
+        .args(["-days", "2", "-subj", "/CN=localhost", "-addext", "subjectAltName=DNS:localhost"])
+        .current_dir(&pkg)
+        .output();
+    if !made.is_ok_and(|o| o.status.success()) {
+        eprintln!("skipping tls_package: no openssl tool");
+        return;
+    }
+    // Homebrew's OpenSSL on macOS is not on the linker's default path.
+    let extra: Vec<String> = ["/opt/homebrew/opt/openssl@3/lib", "/usr/local/opt/openssl@3/lib"]
+        .iter()
+        .filter(|d| Path::new(d).is_dir())
+        .map(|d| format!("-L{d}"))
+        .collect();
+    let backends: &[&str] = if cfg!(feature = "cranelift") { &["c", "cranelift"] } else { &["c"] };
+    for backend in backends {
+        let out = Command::new(bin())
+            .args(["test", &format!("--backend={backend}")])
+            .args(&extra)
+            .current_dir(&pkg)
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        if stderr.contains("-lssl") || stderr.contains("library 'ssl' not found") {
+            eprintln!("skipping tls_package: no libssl to link with");
+            return;
+        }
+        assert!(out.status.success(), "{backend}: {stdout}{stderr}");
+        assert!(stdout.contains("Test run with 2 tests passed"), "{backend}: {stdout}");
+    }
+}
+
 /// The Net package (`packages/Net`): its own tests, and the `examples/web`
 /// service built on it, driven by its own HTTP client.
 #[test]

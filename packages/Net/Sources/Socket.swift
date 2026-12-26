@@ -22,6 +22,12 @@
 ) -> Int32
 @_extern(c, "freeaddrinfo") func c_freeaddrinfo(_ ai: UnsafeMutableRawPointer)
 
+/// Waits until `fd` is readable (or else writable); other tasks run in
+/// the meantime. For libraries that drive a socket themselves, like TLS.
+public func waitForIO(_ fd: Int32, readable: Bool) {
+    ts_co_wait_fd(Int(fd), readable ? 1 : 4)
+}
+
 /// An IPv4 address and port, as `struct sockaddr_in` bytes. Linux starts
 /// it with a 16-bit family; BSD and macOS with a length and a family byte.
 func socketAddress(_ ip: [UInt8], _ port: Int, bsd: Bool) -> UnsafeMutablePointer<UInt8> {

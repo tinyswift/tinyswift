@@ -15,6 +15,8 @@ pub struct Manifest {
     pub name: String,
     pub version: String,
     pub dependencies: Vec<Dependency>,
+    /// `link = ["ssl", "crypto"]`: C libraries to link with (`-l`).
+    pub link: Vec<String>,
 }
 
 /// An entry of `[dependencies]`.
@@ -50,6 +52,15 @@ fn string_value(value: &str) -> Option<String> {
         .map(String::from)
 }
 
+/// An array of strings: `["a", "b"]`.
+fn string_array(value: &str) -> Option<Vec<String>> {
+    let inner = value.strip_prefix('[')?.strip_suffix(']')?.trim();
+    if inner.is_empty() {
+        return Some(Vec::new());
+    }
+    inner.split(',').map(|s| s.trim()).filter(|s| !s.is_empty()).map(string_value).collect()
+}
+
 /// An inline table of strings: `{ key = "value", ... }`.
 fn inline_table(value: &str) -> Option<Vec<(String, String)>> {
     let mut rest = value.strip_prefix('{')?.strip_suffix('}')?.trim();
@@ -71,12 +82,14 @@ fn valid_name(name: &str) -> bool {
 
 impl Manifest {
     /// Parses the manifest. It is a small subset of TOML: `[package]` with
-    /// string values `name` (required) and `version`, and
+    /// string values `name` (required) and `version` and an array of
+    /// strings `link` (C libraries), and
     /// `[dependencies]` with an inline table per dependency.
     pub fn parse(text: &str) -> Result<Manifest, String> {
         let mut section = String::new();
         let (mut name, mut version) = (None, None);
         let mut dependencies: Vec<Dependency> = Vec::new();
+        let mut link = Vec::new();
         for (i, raw) in text.lines().enumerate() {
             let line = strip_comment(raw).trim();
             let at = |msg: &str| format!("{MANIFEST}:{}: {msg}", i + 1);
@@ -93,6 +106,18 @@ impl Manifest {
             let (key, value) = line.split_once('=').ok_or_else(|| at("expected 'key = \"value\"'"))?;
             let (key, value) = (key.trim(), value.trim());
             match section.as_str() {
+                "package" if key == "link" => {
+                    let libs = string_array(value)
+                        .ok_or_else(|| at("the value of 'link' must be an array of strings, like [\"ssl\"]"))?;
+                    if let Some(bad) = libs.iter().find(|l| {
+                        l.is_empty()
+                            || l.starts_with('-')
+                            || !l.chars().all(|c| c.is_alphanumeric() || "_-.+".contains(c))
+                    }) {
+                        return Err(at(&format!("invalid library name '{bad}'")));
+                    }
+                    link = libs;
+                }
                 "package" => {
                     let value =
                         string_value(value).ok_or_else(|| at(&format!("the value of '{key}' must be a string")))?;
@@ -148,7 +173,7 @@ impl Manifest {
         if !valid_name(&name) {
             return Err(format!("{MANIFEST}: invalid package name '{name}' (use letters, digits, '_' and '-')"));
         }
-        Ok(Manifest { name, version: version.unwrap_or_else(|| "0.1.0".into()), dependencies })
+        Ok(Manifest { name, version: version.unwrap_or_else(|| "0.1.0".into()), dependencies, link })
     }
 }
 
@@ -465,7 +490,13 @@ mod tests {
     #[test]
     fn parses_manifest() {
         let m = Manifest::parse("# app\n[package]\nname = \"my-app\" # the name\nversion = \"1.2.0\"\n").unwrap();
-        assert_eq!(m, Manifest { name: "my-app".into(), version: "1.2.0".into(), dependencies: vec![] });
+        assert_eq!(m, Manifest { name: "my-app".into(), version: "1.2.0".into(), dependencies: vec![], link: vec![] });
+        let m = Manifest::parse("[package]\nname = \"tls\"\nlink = [\"ssl\", \"crypto\"]\n").unwrap();
+        assert_eq!(m.link, ["ssl", "crypto"]);
+        assert!(Manifest::parse("[package]\nname = \"a\"\nlink = \"ssl\"\n").unwrap_err().contains("array of strings"));
+        assert!(
+            Manifest::parse("[package]\nname = \"a\"\nlink = [\"-lssl\"]\n").unwrap_err().contains("invalid library")
+        );
         assert!(Manifest::parse("[package]\n").unwrap_err().contains("missing 'name'"));
         assert!(Manifest::parse("[deps]\n").unwrap_err().contains("unknown section"));
         assert!(Manifest::parse("[package]\nname = 3\n").unwrap_err().contains("must be a string"));

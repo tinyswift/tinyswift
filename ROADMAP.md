@@ -757,8 +757,11 @@ Status: ✅ done · 🚧 in progress · ⏳ planned
     and drives the service with its own client on the C and Cranelift
     backends. Host names resolve through `getaddrinfo`, to IPv4 or IPv6
     addresses; clients connect and servers listen over either.
-    Connections are served concurrently, a task each. Next: TLS through a
-    C library, WASI sockets.
+    Connections are served concurrently, a task each. `packages/TLS` adds
+    TLS clients and servers over OpenSSL, with certificate and host name
+    checks; handshakes and I/O wait without blocking other tasks. A
+    package manifest's `link = [...]` names the C libraries to link.
+    Next: WASI sockets.
   * ✅ Standard input and arguments: `readLine()`, `CommandLine.arguments`
     on every backend (tinyIR intrinsics `read`, `args.sizes`, `args.get`;
     WASI `fd_read`/`args_get`, adapted to `wasi:cli/stdin` and
