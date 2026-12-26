@@ -25,7 +25,9 @@ else
     status=1
 fi
 check() { # file, number, swiftc options
-    local want=$(sed -n 's|^// error: ||p' "$work/main.swift")
+    # A `// swift:` line has Swift's error where it is a different one.
+    local want=$(sed -n 's|^// swift: ||p' "$work/main.swift")
+    want=${want:-$(sed -n 's|^// error: ||p' "$work/main.swift")}
     local err
     if err=$(swiftc -typecheck "${@:3}" "$work/main.swift" 2>&1); then
         echo "FAIL (Swift accepts it): $1 $2: $want"

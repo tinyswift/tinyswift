@@ -122,6 +122,7 @@ class Crate: Box {
 print(Box()[1])
 // ---
 // error: 'Box' initializer is inaccessible due to 'private' protection level
+// swift: argument passed to call that takes no arguments
 class Crate: Box {
     init(_ n: Int) {
         super.init(n)
