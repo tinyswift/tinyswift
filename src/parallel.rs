@@ -47,6 +47,66 @@ void ts_par_once_done(int64_t i) {
     __atomic_store_n(&ts_par_set[i], 2, __ATOMIC_RELEASE);
     pthread_mutex_unlock(&ts_par_once_lock);
 }
+
+/* The lock of a `Mutex`: 0 free, 1 held, 2 held with threads waiting. The
+   thread waits, not just the task: the function that waits isn't `async`, so
+   no other task may run here meanwhile. Whoever holds the lock isn't
+   suspended while it does. */
+static struct { _Alignas(64) pthread_mutex_t lock; pthread_cond_t freed; } ts_par_mutexes[64] =
+    { [0 ... 63] = { PTHREAD_MUTEX_INITIALIZER, PTHREAD_COND_INITIALIZER } };
+#define TS_PAR_MUTEX(p) (&ts_par_mutexes[((uint64_t)(uintptr_t)(p) * 0x9E3779B97F4A7C15u) >> 58])
+/* How many the thread holds; tasks it starts meanwhile wait (coro.rs). */
+__thread int ts_par_held;
+void ts_par_mutex_lock(int64_t *lock) {
+    ts_par_held++;
+    /* Look at it less and less often, for a few microseconds in all. */
+    for (int pause = 1; pause <= 1024; pause *= 2) {
+        int64_t unlocked = 0;
+        if (__atomic_load_n(lock, __ATOMIC_RELAXED) == 0
+            && __atomic_compare_exchange_n(lock, &unlocked, 1, 0, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) return;
+        for (int i = 0; i < pause; i++) {
+#if defined(__x86_64__)
+            __builtin_ia32_pause();
+#elif defined(__aarch64__)
+            __asm__ volatile("yield");
+#else
+            __asm__ volatile("");
+#endif
+        }
+    }
+    pthread_mutex_lock(&TS_PAR_MUTEX(lock)->lock);
+    while (__atomic_exchange_n(lock, 2, __ATOMIC_ACQUIRE) != 0)
+        pthread_cond_wait(&TS_PAR_MUTEX(lock)->freed, &TS_PAR_MUTEX(lock)->lock);
+    pthread_mutex_unlock(&TS_PAR_MUTEX(lock)->lock);
+}
+void ts_par_mutex_unlock(int64_t *lock) {
+    ts_par_held--;
+    if (__atomic_exchange_n(lock, 0, __ATOMIC_RELEASE) != 2) return;
+    pthread_mutex_lock(&TS_PAR_MUTEX(lock)->lock);
+    pthread_cond_broadcast(&TS_PAR_MUTEX(lock)->freed);
+    pthread_mutex_unlock(&TS_PAR_MUTEX(lock)->lock);
+}
+
+/* The next random number, for all threads: splitmix64, whose state only
+   ever has a constant added to it. Never 0. */
+#include <time.h>
+static uint64_t ts_par_random_state;
+static pthread_once_t ts_par_random_ready = PTHREAD_ONCE_INIT;
+static void ts_par_random_init(void) {
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    ts_par_random_state = (uint64_t)t.tv_sec * 1000000000u + (uint64_t)t.tv_nsec;
+}
+uint64_t ts_par_random(void) {
+    pthread_once(&ts_par_random_ready, ts_par_random_init);
+    for (;;) {
+        uint64_t z = __atomic_add_fetch(&ts_par_random_state, 0x9E3779B97F4A7C15u, __ATOMIC_RELAXED);
+        z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9u;
+        z = (z ^ (z >> 27)) * 0x94D049BB133111EBu;
+        z ^= z >> 31;
+        if (z) return z;
+    }
+}
 "#;
 /// The most static properties a multi-threaded program can have.
 pub const MAX_STATICS: usize = 65536;
