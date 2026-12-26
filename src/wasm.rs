@@ -15,6 +15,7 @@
 
 mod component;
 mod encode;
+mod wit;
 
 use crate::ast::{BinOp, Type};
 use crate::ir::{self, Const, Op, Terminator, UnaryOp, Value};
