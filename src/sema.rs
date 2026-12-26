@@ -16,6 +16,7 @@ mod existentials;
 mod inout_capture;
 mod json;
 mod moves;
+mod parallel;
 mod protocols;
 pub mod stdlib;
 mod throwing;
@@ -216,6 +217,19 @@ pub struct Checked {
     /// The symbol of the library's `__tsCoEntry`, which a task's coroutine
     /// runs, when the program starts tasks on their own stacks.
     pub co_entry: Option<String>,
+    /// Whether the program may run tasks on several threads, so that native
+    /// code counts references atomically and keeps the runtime's state per
+    /// thread. The interpreter and Wasm have one thread and clear it.
+    pub parallel: bool,
+}
+
+impl Checked {
+    /// The program with all tasks on one thread, for the interpreter and
+    /// Wasm.
+    pub fn one_thread(mut self) -> Checked {
+        self.parallel = false;
+        self
+    }
 }
 
 thread_local! {
@@ -514,6 +528,7 @@ pub fn check_with(program: Program, intrinsics: bool) -> Result<Checked> {
 }
 
 fn check_program(mut program: Program, intrinsics: bool) -> Result<Checked> {
+    parallel::add_actor_locks(&mut program);
     let mut cx = Checker {
         intrinsics,
         foundation: false,
@@ -1204,6 +1219,19 @@ fn check_program(mut program: Program, intrinsics: bool) -> Result<Checked> {
             ));
         }
     }
+    let implicit: Vec<String> = operators
+        .values()
+        .flat_map(|(eq, lt)| eq.iter().chain(lt))
+        .chain(descriptions.values().filter_map(|d| match d {
+            Description::Getter(s) => Some(s),
+            Description::Field => None,
+        }))
+        .cloned()
+        .collect();
+    let parallel = parallel::mark_tasks(&mut program, &cx, &overrides, &implicit);
+    if parallel {
+        parallel::lock_actors(&mut program, &mut cx);
+    }
     let wasm_exports = wasm_exports(&program, &cx.all_sigs, &cx.structs)?;
     let c_exports = cx.c_exports(&program)?;
     Ok(Checked {
@@ -1225,6 +1253,7 @@ fn check_program(mut program: Program, intrinsics: bool) -> Result<Checked> {
         inout_vars: cx.inout_vars,
         types: cx.types,
         co_entry: cx.co_entry,
+        parallel,
     })
 }
 
@@ -8330,8 +8359,10 @@ impl Checker {
             // Tasks on their own stacks (see `crate::coro`): start one, and
             // let the others run.
             "__tsCoSpawn" => {
-                expect_args(name, args, &[None], span)?;
+                expect_args(name, args, &[None, None], span)?;
                 let t = self.expr(&mut args[0].value, None)?;
+                self.expr(&mut args[1].value, Some(Type::Bool))?;
+                self.convert(&mut args[1].value, Type::Bool)?;
                 let Some(entry) = self.funcs.get(&("__tsCoEntry".to_string(), vec![None], vec![t])) else {
                     return Err(Diagnostic::error(span, "'__tsCoSpawn' takes a '__Coroutine'"));
                 };
@@ -8341,6 +8372,21 @@ impl Checker {
             "__tsCoYield" => {
                 expect_args(name, args, &[], span)?;
                 Type::Int
+            }
+            "__tsCoSleep" => {
+                expect_args(name, args, &[None], span)?;
+                self.expr(&mut args[0].value, Some(Type::Int))?;
+                self.convert(&mut args[0].value, Type::Int)?;
+                Type::Int
+            }
+            // Waiting for a change to an object, and announcing one.
+            "__tsCoLock" | "__tsCoUnlock" | "__tsCoPark" | "__tsCoWake" => {
+                expect_args(name, args, &[None], span)?;
+                let t = self.expr(&mut args[0].value, None)?;
+                if !matches!(t, Type::Class(_)) {
+                    return Err(Diagnostic::error(span, format!("'{name}' takes an object, not '{t}'")));
+                }
+                if name == "__tsCoPark" { Type::Int } else { Type::Void }
             }
             "__tsArgCount" | "__tsWallNanos" | "__tsMonotonicNanos" => {
                 expect_args(name, args, &[], span)?;
@@ -8409,6 +8455,26 @@ impl Checker {
                 expect_args(name, args, &[None], span)?;
                 self.expr(&mut args[0].value, Some(Type::Int))?;
                 self.convert(&mut args[0].value, Type::Int)?;
+                Type::Void
+            }
+            "_tsThread" | "_tsParallel" if self.intrinsics => {
+                expect_args(name, args, &[], span)?;
+                if name == "_tsThread" { Type::Int } else { Type::Bool }
+            }
+            // The address of the thread's chunk and a block size.
+            "_tsHeapRefill" | "_tsHeapSpill" if self.intrinsics => {
+                expect_args(name, args, &[None, None], span)?;
+                for a in args.iter_mut() {
+                    self.expr(&mut a.value, Some(Type::Int))?;
+                }
+                if name == "_tsHeapRefill" { Type::Int } else { Type::Void }
+            }
+            // The address of the thread's chunk, the block and its size.
+            "_tsHeapFree" if self.intrinsics => {
+                expect_args(name, args, &[None, None, None], span)?;
+                for a in args.iter_mut() {
+                    self.expr(&mut a.value, Some(Type::Int))?;
+                }
                 Type::Void
             }
             "_tsMemorySize" if self.intrinsics => {

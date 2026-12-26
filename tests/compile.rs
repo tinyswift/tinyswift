@@ -92,6 +92,27 @@ fn llvm_tests() {
     run_suite(&["--backend=llvm"], true);
 }
 
+/// The run tests again with the runtime of programs that run tasks on
+/// several threads (atomic reference counts, state per thread), which must
+/// behave the same.
+#[test]
+#[cfg(feature = "cranelift")]
+fn parallel_native_tests() {
+    run_suite_with(&["--backend=cranelift"], true, true);
+}
+
+#[test]
+fn parallel_c_tests() {
+    run_suite_with(&[], false, true);
+}
+
+#[test]
+fn parallel_llvm_tests() {
+    if Command::new("clang").arg("--version").output().is_ok() {
+        run_suite_with(&["--backend=llvm"], true, true);
+    }
+}
+
 /// `emit-obj --target` produces an object file for each supported target
 /// (`scripts/cross.sh` links and runs them under qemu).
 #[test]
@@ -138,8 +159,15 @@ fn cross_objects() {
 /// `// flags:` are skipped when `ir_only` (their flags only apply to the C
 /// backend).
 fn run_suite(extra: &[&str], ir_only: bool) {
+    run_suite_with(extra, ir_only, false);
+}
+
+/// Compiles and runs every run test; with `parallel`, as if each program
+/// ran tasks on several threads.
+fn run_suite_with(extra: &[&str], ir_only: bool, parallel: bool) {
     let mut failures = Vec::new();
-    let cwd = work_dir(extra.first().map_or("c", |b| b.trim_start_matches("--backend=")));
+    let backend = extra.first().map_or("c", |b| b.trim_start_matches("--backend="));
+    let cwd = work_dir(&format!("{backend}{}", if parallel { "-parallel" } else { "" }));
     for file in swift_files("tests/run") {
         let src = std::fs::read_to_string(&file).unwrap();
         if ir_only && !flags(&src).is_empty() {
@@ -155,6 +183,7 @@ fn run_suite(extra: &[&str], ir_only: bool) {
             .args(program_args(&src))
             .stdin(program_stdin(&file))
             .current_dir(&cwd)
+            .envs(parallel.then_some(("TINYSWIFT_PARALLEL", "1")))
             .output()
             .unwrap();
         let stdout = String::from_utf8_lossy(&out.stdout);
@@ -581,7 +610,7 @@ fn examples_compile() {
 #[test]
 fn tasks_suspend() {
     let clang = Command::new("clang").arg("--version").output().is_ok();
-    for name in ["groups", "streams", "suspend"] {
+    for name in ["actors", "groups", "large_blocks", "parallel", "sleeping", "streams", "suspend"] {
         let src = Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("tests/tasks/{name}.swift"));
         let want = std::fs::read_to_string(src.with_extension("out")).unwrap();
         for backend in ["c", "cranelift", "llvm"] {
@@ -1816,6 +1845,11 @@ fn mcp_server() {
         r#"{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"run","arguments":{"source":"while true {}","max_steps":1000}}}"#.to_string(),
         r#"{"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"format","arguments":{"source":"let x=1+2"}}}"#.to_string(),
         r#"{"jsonrpc":"2.0","id":9,"method":"nope"}"#.to_string(),
+        // Tasks that native code would run on several threads.
+        format!(
+            r#"{{"jsonrpc":"2.0","id":10,"method":"tools/call","params":{{"name":"run","arguments":{{"path":{}}}}}}}"#,
+            Json::str(format!("{}/tests/run/task_groups.swift", env!("CARGO_MANIFEST_DIR")))
+        ),
     ];
     let mut child = Command::new(bin())
         .arg("mcp")
@@ -1826,7 +1860,7 @@ fn mcp_server() {
     child.stdin.take().unwrap().write_all((calls.join("\n") + "\n").as_bytes()).unwrap();
     let out = child.wait_with_output().unwrap();
     let replies: Vec<Json> = String::from_utf8_lossy(&out.stdout).lines().map(|l| Json::parse(l).unwrap()).collect();
-    assert_eq!(replies.len(), 9, "the notification gets no reply");
+    assert_eq!(replies.len(), 10, "the notification gets no reply");
     assert_eq!(replies[0].at(&["result", "protocolVersion"]).and_then(Json::as_str), Some("2025-06-18"));
     let tools: Vec<&str> = replies[1]
         .at(&["result", "tools"])
@@ -1852,6 +1886,8 @@ fn mcp_server() {
     );
     assert_eq!(text(7), ("let x = 1 + 2\n".to_string(), false));
     assert_eq!(replies[8].at(&["error", "code"]).and_then(Json::as_i64), Some(-32601));
+    let groups = include_str!("run/task_groups.out");
+    assert_eq!(text(9), (format!("{groups}[exit status 0]"), false));
     let _ = std::fs::remove_dir_all(&dir);
 }
 

@@ -647,9 +647,46 @@ Status: ✅ done · 🚧 in progress · ⏳ planned
   task, `next()` hands back results in the order they finish, a group's
   scope ends once its children have, and a stream's consumer waits for
   each element.
-* Concurrency, next: a work-stealing executor (or a
-  single-threaded one on MCUs), Wasm stack switching, and region-based
-  checks of values sent into tasks and actors.
+* ✅ Waiting without polling: a waiting task is parked on the object that
+  will change, and whoever changes it wakes it. Sleepers sit in a timer
+  heap, and a program whose tasks all wait uses no CPU.
+* ✅ Task groups on several CPU cores: child tasks that share nothing with
+  the rest of the program run on worker threads, one per core
+  (`TINYSWIFT_THREADS` sets another number); the others take turns on the
+  thread that started them. On 4 cores, 250,000 tiny tasks take 0.06 s
+  (goroutines: 0.17 s).
+* ✅ Actors on several cores: in programs whose tasks run in parallel, an
+  actor's methods, the tasks they start and reads of its variables from
+  outside hold the actor's lock, and give it up while they wait. An actor
+  that exchanges values with others that aren't `Sendable` stays, with the
+  tasks that use it, on one thread. `static let`s are set once, by
+  whichever thread needs them first.
+* 🚧 Tasks on several CPU cores, for the rest of what may run in
+  parallel: programs with `@MainActor` code (they stay on one thread for
+  now), `async let`, `Task.detached` and locks. The design:
+  * **What runs in parallel** is what Swift runs off the main actor: task
+    group children and `async let`, then `Task.detached` and tasks started
+    outside any actor. Tasks started by top-level code stay on the main
+    thread, as Swift's `@MainActor` top level has it.
+  * **Only when it is safe.** A task goes to another thread if everything
+    it captures is `Sendable` and nothing it can reach uses mutable global
+    state. Otherwise it runs as a task on the thread that started it, so
+    code Swift 5 mode accepts never becomes a data race.
+  * **Reference counting** is atomic only in programs that start parallel
+    tasks, decided at compile time, so other programs pay nothing. The last
+    release of an object (count 1) needs no atomic write, and string
+    literals are never counted.
+  * **Tasks stay on their thread once started.** Idle threads take tasks
+    that have not started. Compiled code may then keep addresses of
+    thread-local state across a wait, and a wake cannot race with the
+    switch away from the task's stack.
+  * **Per thread:** the allocator's free lists (with a shared pool to
+    rebalance them), the runtime's scratch memory, the error slot, the
+    ready queue, the sleepers and the descriptors waited for.
+  * **Actors** hold a lock while one of their methods runs, and give it up
+    while the method waits, as Swift's reentrant actors do.
+* Concurrency, later: Wasm stack switching, and region-based checks of
+  values sent into tasks and actors.
 * ✅ C interop, step 1: `@_extern(c)` functions with scalar types, called
   with the C ABI by the C and Cranelift backends, and C sources, objects
   and libraries on the command line. The interpreter and Wasm provide the

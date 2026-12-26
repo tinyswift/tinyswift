@@ -296,11 +296,11 @@ pub fn generate(checked: &Checked, module: &str) -> String {
             }
         }
     }
-    g.out.push_str("/*TS_CLOSURES*/\n");
     for st in &statics {
         g.statics.insert(st.unique.clone());
         writeln!(g.out, "static {} *{}(void);", c_type(st.resolved), static_accessor(&st.unique)).unwrap();
     }
+    g.out.push_str("/*TS_CLOSURES*/\n");
     g.out.push('\n');
 
     // Destroying a class instance runs its `deinit`, then releases its properties.
@@ -309,7 +309,7 @@ pub fn generate(checked: &Checked, module: &str) -> String {
         writeln!(g.out, "static void ts_destroy_{n}(ts_obj *o) {{").unwrap();
         writeln!(g.out, "    {n} v_self = ({n})o;").unwrap();
         g.out.push_str(
-            "    o->rc = -1; /* retains and releases inside deinit do nothing */
+            "    o->rc = INT64_MIN / 2; /* retains and releases inside deinit do nothing */
 ",
         );
         g.out.push_str(
@@ -346,20 +346,28 @@ pub fn generate(checked: &Checked, module: &str) -> String {
     }
 
     // Static stored properties are initialized lazily, on first use, like Swift's.
-    for st in &statics {
+    for (i, st) in statics.iter().enumerate() {
         let t = c_type(st.resolved);
         writeln!(g.out, "static {t} *{}(void) {{", static_accessor(&st.unique)).unwrap();
         g.indent = 1;
-        g.line("static bool done = false;");
-        g.line("if (!done) {");
-        g.indent = 2;
-        g.line("done = true;");
+        if checked.parallel {
+            g.line(&format!("if (ts_par_once({i})) {{"));
+            g.indent = 2;
+        } else {
+            g.line("static bool done = false;");
+            g.line("if (!done) {");
+            g.indent = 2;
+            g.line("done = true;");
+        }
         g.push_scope(ScopeKind::Function);
         let v = g.expr(&st.init);
         let v = g.retain_e(st.resolved, &v);
         g.line(&format!("{} = {v};", var(&st.unique)));
         g.cleanup_from(0);
         g.scopes.clear();
+        if checked.parallel {
+            g.line(&format!("ts_par_once_done({i});"));
+        }
         g.indent = 1;
         g.line("}");
         g.line(&format!("return &{};", var(&st.unique)));
@@ -538,6 +546,14 @@ pub fn generate(checked: &Checked, module: &str) -> String {
     if g.need_coro {
         unicode.push_str("#define TS_CO_ARP 1\n");
         unicode.push_str(crate::coro::CORO_C);
+    }
+    if checked.parallel && !statics.is_empty() {
+        unicode.push_str(crate::parallel::ONCE_C);
+    }
+    if checked.parallel {
+        let weak = checked.structs.iter().any(|s| s.fields.iter().any(|f| f.ownership == Ownership::Weak));
+        let defines = format!("#define TS_PARALLEL 1\n{}", if weak { "#define TS_WEAK 1\n" } else { "" });
+        g.out.insert_str(0, &defines);
     }
     g.out = g.out.replacen("/*TS_UNICODE*/\n", &unicode, 1);
     g.out.replace("/*TS_LITERALS*/\n", &g.lit_defs).replacen("/*TS_CLOSURES*/\n", &closures, 1)
@@ -1850,7 +1866,11 @@ impl<'a> Gen<'a> {
             flatten_print(v, &mut parts);
         }
         // A call (which may print) is evaluated before anything prints.
-        let hoist = parts.len() > 1 && parts.iter().any(|p| matches!(p, PrintPart::Value(e) if contains_call(e)));
+        // With several threads, nothing else may run between taking stdout
+        // and giving it back.
+        let parallel = self.checked.parallel;
+        let hoist =
+            (parts.len() > 1 || parallel) && parts.iter().any(|p| matches!(p, PrintPart::Value(e) if contains_call(e)));
         let mut lines = Vec::new();
         for p in parts {
             match p {
@@ -1865,16 +1885,22 @@ impl<'a> Gen<'a> {
                     lines.push(format!("{};", print_call(e.ty, false, &v)));
                 }
             }
-            if !hoist {
+            if !hoist && !parallel {
                 for l in lines.drain(..) {
                     self.line(&l);
                 }
             }
         }
+        if parallel {
+            self.line("TS_PRINT_LOCK();");
+        }
         for l in lines {
             self.line(&l);
         }
         self.line(&format!("{term};"));
+        if parallel {
+            self.line("TS_PRINT_UNLOCK();");
+        }
     }
 
     /// Returns a C expression. Calls are hoisted into temporaries where
@@ -2157,7 +2183,8 @@ impl<'a> Gen<'a> {
                 if f.ownership == Ownership::Weak {
                     let inner = f.ty.optional_inner().unwrap();
                     let t = self.fresh();
-                    self.line(&format!("{} {t} = ts_weak_get({b}->{});", c_type(inner), field(name)));
+                    let read = if self.checked.parallel { "ts_autorelease(ts_weak_load" } else { "(ts_weak_get" };
+                    self.line(&format!("{} {t} = {read}({b}->{}));", c_type(inner), field(name)));
                     return opt_make(e.ty, &format!("{t} != NULL"), &t);
                 }
                 format!("{b}->{}", field(name))
@@ -3914,11 +3941,27 @@ impl<'a> Gen<'a> {
             "__tsCoSpawn" => {
                 self.need_coro = true;
                 let entry = func(self.checked.co_entry.as_deref().expect("checked spawn"));
-                format!("ts_co_spawn((int64_t)(intptr_t){entry}, (int64_t)(intptr_t){})", vals[0])
+                format!("ts_co_spawn((int64_t)(intptr_t){entry}, (int64_t)(intptr_t){}, {})", vals[0], vals[1])
             }
             "__tsCoYield" => {
                 self.need_coro = true;
                 "ts_co_yield()".into()
+            }
+            "__tsCoSleep" => {
+                self.need_coro = true;
+                format!("ts_co_sleep({})", vals[0])
+            }
+            "__tsCoLock" | "__tsCoUnlock" | "__tsCoPark" | "__tsCoWake" => {
+                self.need_coro = true;
+                let f = crate::coro::KEYED.iter().find(|k| k.0 == name).expect("listed").1;
+                format!("{f}((int64_t)(intptr_t){})", vals[0])
+            }
+            crate::coro::ACTOR_ENTER => {
+                self.need_coro = true;
+                format!("ts_co_actor_enter(&{}->{})", vals[0], field(crate::coro::ACTOR_LOCK))
+            }
+            crate::coro::ACTOR_LEAVE => {
+                format!("ts_co_actor_leave(&{}->{}, {})", vals[0], field(crate::coro::ACTOR_LOCK), vals[1])
             }
             "__tsUTF8" => self.owned(e.ty, &format!("ts_str_utf8({}, &{})", vals[0], arr_desc(e.ty))),
             "__tsStringFromUTF8" => self.owned(Type::String, &format!("ts_str_from_utf8({})", vals[0])),
@@ -4362,9 +4405,31 @@ typedef struct ts_obj {
     void (*destroy)(struct ts_obj *);
 } ts_obj;
 
+/* With tasks on several threads (`Checked::parallel`), objects are counted
+   atomically, and what belongs to the running code is kept per thread. */
+#ifdef TS_PARALLEL
+#include <pthread.h>
+#define TS_THREAD _Thread_local
+#define TS_RC_LOAD(o) __atomic_load_n(&(o)->rc, __ATOMIC_ACQUIRE)
+#define TS_RC_ADD(o, n) __atomic_add_fetch(&(o)->rc, (n), __ATOMIC_ACQ_REL)
+/* One lock for every weak reference box. */
+static pthread_mutex_t ts_weak_mutex = PTHREAD_MUTEX_INITIALIZER;
+#define TS_WEAK_LOCK() pthread_mutex_lock(&ts_weak_mutex)
+#define TS_WEAK_UNLOCK() pthread_mutex_unlock(&ts_weak_mutex)
+/* A `print` holds stdout, so that lines from different threads don't mix. */
+#define TS_PRINT_LOCK() flockfile(stdout)
+#define TS_PRINT_UNLOCK() funlockfile(stdout)
+#else
+#define TS_THREAD
+#define TS_RC_LOAD(o) ((o)->rc)
+#define TS_RC_ADD(o, n) ((o)->rc += (n))
+#define TS_WEAK_LOCK() ((void)0)
+#define TS_WEAK_UNLOCK() ((void)0)
+#endif
+
 static inline void *ts_retain(void *p) {
     ts_obj *o = p;
-    if (o && o->rc >= 0) o->rc++;
+    if (o && TS_RC_LOAD(o) >= 0) TS_RC_ADD(o, 1);
     return p;
 }
 
@@ -4372,14 +4437,25 @@ static inline void *ts_retain(void *p) {
 #ifdef TS_DEBUG_ARC
 static int64_t ts_live;
 static void ts_report_live(void) { fprintf(stderr, "tinyswift: %lld live objects at exit\n", (long long)ts_live); }
+#ifdef TS_PARALLEL
+#define TS_LIVE(d) __atomic_add_fetch(&ts_live, (d), __ATOMIC_RELAXED)
+#else
 #define TS_LIVE(d) (ts_live += (d))
+#endif
 #else
 #define TS_LIVE(d) ((void)0)
 #endif
 
 static inline void ts_release(void *p) {
     ts_obj *o = p;
-    if (o && o->rc > 0 && --o->rc == 0) {
+#if defined(TS_PARALLEL) && !defined(TS_WEAK)
+    /* The last reference: no other thread has the object. (A weak one may
+       be turned into a strong one at any time.) */
+    int64_t rc = o ? TS_RC_LOAD(o) : 0;
+    if (rc == 1 || (rc > 1 && TS_RC_ADD(o, -1) == 0)) {
+#else
+    if (o && TS_RC_LOAD(o) > 0 && TS_RC_ADD(o, -1) == 0) {
+#endif
         if (o->destroy) o->destroy(o);
         TS_LIVE(-1);
         free(o);
@@ -4388,7 +4464,7 @@ static inline void ts_release(void *p) {
 
 static void *ts_alloc(size_t size, void (*destroy)(ts_obj *)) {
 #ifdef TS_DEBUG_ARC
-    static bool registered;
+    static bool registered; /* set by the main thread's first object */
     if (!registered) { registered = true; atexit(ts_report_live); }
 #endif
 #ifdef TS_NO_ALLOC
@@ -4404,8 +4480,8 @@ static void *ts_alloc(size_t size, void (*destroy)(ts_obj *)) {
 
 /* Temporaries are owned by an autorelease pool that the generated code
    drains after every statement. */
-static void **ts_arp;
-static size_t ts_arp_len, ts_arp_cap;
+static TS_THREAD void **ts_arp;
+static TS_THREAD size_t ts_arp_len, ts_arp_cap;
 
 /* A closure: code plus a counted environment (NULL when it captures nothing). */
 typedef struct ts_fn {
@@ -4427,7 +4503,7 @@ typedef struct ts_any {
     ts_obj *box;
     const void *wt;
 } ts_any;
-static ts_any ts_error;
+static TS_THREAD ts_any ts_error;
 static void *ts_ptr_alloc(int64_t n, size_t size) {
     if (n < 0) ts_fatal("UnsafeMutablePointer.allocate with negative capacity");
     void *p = malloc(n ? (size_t)n * size : 1);
@@ -4446,7 +4522,7 @@ static inline ts_any ts_autorelease_ts_any(ts_any a) { ts_autorelease(a.box); re
 static void ts_any_print(ts_any a, bool nested) { ((const ts_wt_head *)a.wt)->print(a.box, nested); }
 
 static void *ts_autorelease(void *p) {
-    if (!p || ((ts_obj *)p)->rc < 0) return p;
+    if (!p || TS_RC_LOAD((ts_obj *)p) < 0) return p;
     if (ts_arp_len == ts_arp_cap) {
         ts_arp_cap = ts_arp_cap ? ts_arp_cap * 2 : 64;
         ts_arp = realloc(ts_arp, ts_arp_cap * sizeof *ts_arp);
@@ -4497,16 +4573,36 @@ typedef struct ts_cls {
     int64_t cid; /* the object's dynamic class */
 } ts_cls;
 
+#ifdef TS_PARALLEL
+/* The object, retained. It is alive only if it still had a reference when
+   this one was added. */
+static void *ts_weak_load(const ts_wbox *b) {
+    if (!b) return NULL;
+    TS_WEAK_LOCK();
+    ts_obj *o = b->target;
+    if (o && TS_RC_LOAD(o) < 0) {
+        o = NULL;
+    } else if (o && TS_RC_ADD(o, 1) <= 1) {
+        TS_RC_ADD(o, -1);
+        o = NULL;
+    }
+    TS_WEAK_UNLOCK();
+    return o;
+}
+#else
 static inline void *ts_weak_get(const ts_wbox *b) { return b ? b->target : NULL; }
+#endif
 
 static void ts_weak_assign(ts_wbox **slot, void *obj) {
     ts_wbox *nb = NULL;
     if (obj) {
         ts_cls *c = obj;
+        TS_WEAK_LOCK();
         if (!c->wbox) {
             c->wbox = ts_alloc(sizeof(ts_wbox), NULL);
             c->wbox->target = obj;
         }
+        TS_WEAK_UNLOCK();
         nb = ts_retain(c->wbox);
     }
     ts_release(*slot);
@@ -4515,7 +4611,9 @@ static void ts_weak_assign(ts_wbox **slot, void *obj) {
 
 static void ts_weak_clear(ts_cls *c) {
     if (c->wbox) {
+        TS_WEAK_LOCK();
         c->wbox->target = NULL;
+        TS_WEAK_UNLOCK();
         ts_release(c->wbox);
         c->wbox = NULL;
     }
@@ -4754,7 +4852,7 @@ static bool ts_file_exists(ts_str path) {
 
 /* While non-NULL, print routines append here instead of writing to stdout;
    string interpolation reuses them this way. */
-static ts_sb *ts_capture;
+static TS_THREAD ts_sb *ts_capture;
 
 static inline void ts_write(const char *p, size_t n) {
     if (ts_capture) ts_sb_put(ts_capture, p, n);
@@ -4952,7 +5050,7 @@ static ts_str ts_str_from_utf8(const ts_arr *a) {
 /* Makes `*p` uniquely referenced, with room for `need` elements. */
 static void ts_arr_reserve(ts_arr **p, const ts_arr_type *t, int64_t need) {
     ts_arr *a = *p;
-    if (a && a->h.rc == 1) {
+    if (a && TS_RC_LOAD(&a->h) == 1) {
         if (a->cap < need) {
             int64_t cap = a->cap ? a->cap * 2 : 4;
             while (cap < need) cap *= 2;
@@ -5273,7 +5371,7 @@ static int64_t ts_dict_find(const ts_dict *d, const void *key, uint64_t h) {
 /* Makes `*p` uniquely referenced with room to add one entry. */
 static void ts_dict_unique(ts_dict **p, const ts_dict_type *t, bool adding) {
     ts_dict *d = *p;
-    if (d && d->h.rc == 1) {
+    if (d && TS_RC_LOAD(&d->h) == 1) {
         if (!adding || d->used < d->cap) return;
         /* Full: rebuild without tombstones, growing if mostly live. */
         ts_dict *n = ts_dict_build(t, d->count * 2 > d->cap ? d->cap * 2 : d->cap, d, false);

@@ -45,3 +45,10 @@ do {
 } catch {
     print("error:", error)
 }
+
+// Statements around `print`, which is not async and returns nothing.
+await print("a")
+try await print("b")
+await (print("c"))
+a > 1 ? print("d") : print("e")
+a > 100 ? print("f") : await print("g")

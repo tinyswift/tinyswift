@@ -1,8 +1,9 @@
 // TCP connections and listeners, on the sockets of the platform: POSIX.swift
 // or, in WebAssembly, WASI.swift.
 
-// tinyswift's task runtime: lets the other tasks run; 0 if there are none.
-@_extern(c) func ts_co_yield() -> Int
+// tinyswift's task runtime: runs another task, waiting for one to be ready;
+// 0 if there are none.
+@_extern(c) func ts_co_run() -> Int
 
 /// A connected TCP socket.
 public final class TCPConnection {

@@ -21,6 +21,22 @@ pub(super) const BUILTIN_PROTOCOLS: [&str; 8] = [
     "CaseIterable",
 ];
 
+/// Library types that tasks may share.
+const SHARED_HANDLES: [&str; 12] = [
+    "Task",
+    "__VoidTask",
+    "__ThrowingTask",
+    "__ThrowingVoidTask",
+    "__Continuation",
+    "__VoidContinuation",
+    "__ThrowingContinuation",
+    "__VoidThrowingContinuation",
+    "AsyncStream",
+    "__AsyncStreamContinuation",
+    "AsyncThrowingStream",
+    "__AsyncThrowingStreamContinuation",
+];
+
 impl Checker {
     /// Collects protocols, merges extensions into their types and copies
     /// protocol extension members into conforming types. Runs first, on the
@@ -612,6 +628,11 @@ impl Checker {
         let info = self.struct_info(id);
         if info.is_actor || seen.contains(&id) {
             return true;
+        }
+        // The library's handles for tasks, which lock what they share.
+        let (name, args) = info.type_args.as_ref().map_or((info.name.as_str(), &[][..]), |(n, a)| (n.as_str(), &a[..]));
+        if self.co_entry.is_some() && SHARED_HANDLES.contains(&name) {
+            return args.iter().all(|a| self.is_sendable(*a, seen));
         }
         let mut c = Some(id);
         while let Some(x) = c {
