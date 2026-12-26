@@ -10,6 +10,7 @@ pub fn parse(tokens: Vec<Token>) -> Result<Program> {
 
 /// Parses with the source at hand, which `#expect` quotes in its messages.
 pub fn parse_source(tokens: Vec<Token>, source: Option<std::rc::Rc<crate::diag::SourceFile>>) -> Result<Program> {
+    let main_actor = tokens.iter().any(|t| matches!(&t.tok, Tok::Ident(a) if a == "@MainActor"));
     let tokens = drop_access_modifiers(tokens);
     let (tokens, unsafe_decls) = take_safety_attributes(tokens);
     let mut p = Parser {
@@ -36,6 +37,7 @@ pub fn parse_source(tokens: Vec<Token>, source: Option<std::rc::Rc<crate::diag::
     };
     let mut program = p.program()?;
     program.unsafe_decls = unsafe_decls;
+    program.main_actor = main_actor;
     Ok(program)
 }
 
@@ -124,7 +126,7 @@ fn drop_access_modifiers(tokens: Vec<Token>) -> Vec<Token> {
     while i < tokens.len() {
         let t = &tokens[i];
         // Attributes that change nothing here: global-actor isolation
-        // (everything runs on one thread), `@Sendable` (checked through
+        // (tasks of programs with `@MainActor` stay on the main thread), `@Sendable` (checked through
         // the types), and optimization or warning hints. A closure's
         // `{ @MainActor in` loses its `in` too.
         if let Tok::Ident(a) = &t.tok
@@ -495,6 +497,7 @@ impl Parser {
             unchecked_sendable: std::mem::take(&mut self.unchecked_sendable),
             final_classes: std::mem::take(&mut self.final_classes),
             nonisolated: std::mem::take(&mut self.nonisolated),
+            main_actor: false,
         })
     }
 

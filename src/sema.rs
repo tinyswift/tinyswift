@@ -16,6 +16,7 @@ mod existentials;
 mod inout_capture;
 mod json;
 mod moves;
+mod parallel;
 mod protocols;
 pub mod stdlib;
 mod throwing;
@@ -1208,6 +1209,16 @@ fn check_program(mut program: Program, intrinsics: bool) -> Result<Checked> {
             ));
         }
     }
+    let implicit: Vec<String> = operators
+        .values()
+        .flat_map(|(eq, lt)| eq.iter().chain(lt))
+        .chain(descriptions.values().filter_map(|d| match d {
+            Description::Getter(s) => Some(s),
+            Description::Field => None,
+        }))
+        .cloned()
+        .collect();
+    let parallel = parallel::mark_tasks(&mut program, &cx, &overrides, &implicit);
     let wasm_exports = wasm_exports(&program, &cx.all_sigs, &cx.structs)?;
     let c_exports = cx.c_exports(&program)?;
     Ok(Checked {
@@ -1229,7 +1240,7 @@ fn check_program(mut program: Program, intrinsics: bool) -> Result<Checked> {
         inout_vars: cx.inout_vars,
         types: cx.types,
         co_entry: cx.co_entry,
-        parallel: false,
+        parallel,
     })
 }
 
@@ -8311,8 +8322,10 @@ impl Checker {
             // Tasks on their own stacks (see `crate::coro`): start one, and
             // let the others run.
             "__tsCoSpawn" => {
-                expect_args(name, args, &[None], span)?;
+                expect_args(name, args, &[None, None], span)?;
                 let t = self.expr(&mut args[0].value, None)?;
+                self.expr(&mut args[1].value, Some(Type::Bool))?;
+                self.convert(&mut args[1].value, Type::Bool)?;
                 let Some(entry) = self.funcs.get(&("__tsCoEntry".to_string(), vec![None], vec![t])) else {
                     return Err(Diagnostic::error(span, "'__tsCoSpawn' takes a '__Coroutine'"));
                 };

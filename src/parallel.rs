@@ -6,7 +6,8 @@
 //! - **Memory.** Each thread allocates from free lists and a chunk of its
 //!   own (`runtime.swift`). `ts_par_refill` serves a thread that has run
 //!   out: from the pool of blocks other threads gave up, or with a new
-//!   chunk. `ts_par_spill` gives half of a long free list to the pool.
+//!   chunk. `ts_par_spill` shortens a long free list; what a thread frees it
+//!   mostly uses again itself, and only megabytes of it go to the pool.
 //! - **Output.** Each thread collects what it prints and hands it over in
 //!   whole lines, so that lines from different threads don't mix.
 //! - **Weak references** are read, made and cleared under one lock.
@@ -35,6 +36,12 @@ static pthread_mutex_t ts_par_heap = PTHREAD_MUTEX_INITIALIZER;
 /* The pool: chains of TS_PAR_BATCH blocks, linked by their first words,
    and the chains by the second word of their first blocks. */
 static int64_t ts_par_pool[TS_PAR_CLASSES];
+/* The chains a thread keeps for itself, up to TS_PAR_KEEP bytes of each
+   size, so that it rarely needs the pool (and its lock). */
+#define TS_PAR_KEEP (8 * 1024 * 1024)
+static _Thread_local struct { int64_t first; int count; } ts_par_own[TS_PAR_CLASSES];
+
+static char *ts_par_base;    /* where linear memory starts */
 
 static int64_t *ts_par_at(char *base, int64_t p) { return (int64_t *)(base + p); }
 
@@ -55,18 +62,29 @@ static int64_t ts_par_fresh(char *base, int64_t n) {
    is where it keeps its chunk (`_chunk` in runtime.swift). */
 int64_t ts_par_refill(int64_t *chunk, int64_t n) {
     char *state = (char *)chunk - 13368, *base = state - ts_thread_base;
-    pthread_mutex_lock(&ts_par_heap);
-    int64_t p;
-    if (n > 1024) {
-        p = ts_par_fresh(base, n);
-    } else if (n >= 16 && ts_par_pool[n / 8]) {
-        p = ts_par_pool[n / 8];
-        ts_par_pool[n / 8] = ts_par_at(base, p)[1];
+    int64_t p = 0;
+    if (n >= 16 && n <= 1024) {
+        p = ts_par_own[n / 8].first;
+        if (p) {
+            ts_par_own[n / 8].first = ts_par_at(base, p)[1];
+            ts_par_own[n / 8].count--;
+        } else if (__atomic_load_n(&ts_par_pool[n / 8], __ATOMIC_RELAXED)) {
+            pthread_mutex_lock(&ts_par_heap);
+            p = ts_par_pool[n / 8];
+            if (p) __atomic_store_n(&ts_par_pool[n / 8], ts_par_at(base, p)[1], __ATOMIC_RELAXED);
+            pthread_mutex_unlock(&ts_par_heap);
+        }
+    }
+    if (p) {
         *(int64_t *)(state + 12296 + n) = ts_par_at(base, p)[0];
         *(int64_t *)(state + 14336 + n) = TS_PAR_BATCH - 1;
-        pthread_mutex_unlock(&ts_par_heap);
         memset(base + p, 0, (size_t)n);
         return p;
+    }
+    pthread_mutex_lock(&ts_par_heap);
+    ts_par_base = base;
+    if (n > 1024) {
+        p = ts_par_fresh(base, n);
     } else {
         /* What is left of the old chunk (under 1 KiB) is lost. */
         p = ts_par_fresh(base, TS_PAR_CHUNK);
@@ -77,7 +95,8 @@ int64_t ts_par_refill(int64_t *chunk, int64_t n) {
     return p;
 }
 
-/* Moves half of the thread's free list of `n`-byte blocks to the pool. */
+/* Takes half of the thread's free list of `n`-byte blocks off it, as a
+   chain for later or, with enough of those, for the pool. */
 void ts_par_spill(int64_t *chunk, int64_t n) {
     if (n < 16) return; /* no room for the second link; never happens */
     char *state = (char *)chunk - 13368, *base = state - ts_thread_base;
@@ -87,17 +106,26 @@ void ts_par_spill(int64_t *chunk, int64_t n) {
     *list = *ts_par_at(base, last);
     *ts_par_at(base, last) = 0;
     *(int64_t *)(state + 14336 + n) -= TS_PAR_BATCH;
+    ts_par_at(base, first)[1] = ts_par_own[n / 8].first;
+    ts_par_own[n / 8].first = first;
+    if (++ts_par_own[n / 8].count < TS_PAR_KEEP / (TS_PAR_BATCH * n)) return;
+    /* The newer half goes, all at once. */
+    int half = (ts_par_own[n / 8].count + 1) / 2;
+    int64_t end = first;
+    for (int i = 1; i < half; i++) end = ts_par_at(base, end)[1];
+    ts_par_own[n / 8].first = ts_par_at(base, end)[1];
+    ts_par_own[n / 8].count -= half;
     pthread_mutex_lock(&ts_par_heap);
-    ts_par_at(base, first)[1] = ts_par_pool[n / 8];
-    ts_par_pool[n / 8] = first;
+    ts_par_at(base, end)[1] = ts_par_pool[n / 8];
+    __atomic_store_n(&ts_par_pool[n / 8], first, __ATOMIC_RELAXED);
     pthread_mutex_unlock(&ts_par_heap);
 }
 
-/* Gives the calling thread runtime state of its own. `base` is where
-   linear memory starts. */
-void ts_par_attach(char *base) {
+/* Gives the calling thread runtime state of its own. The main thread has
+   allocated memory before. */
+void ts_par_attach(void) {
     pthread_mutex_lock(&ts_par_heap);
-    ts_thread_base = ts_par_fresh(base, TS_PAR_STATE);
+    ts_thread_base = ts_par_fresh(ts_par_base, TS_PAR_STATE);
     pthread_mutex_unlock(&ts_par_heap);
 }
 
@@ -129,14 +157,14 @@ static void ts_par_write(const char *p, int64_t n) {
 static void ts_par_commit(const char *p, int64_t n) {
     if (ts_par_len + n > (int64_t)sizeof ts_par_buf) {
         ts_par_write(ts_par_buf, ts_par_len);
-        ts_par_len = 0;
+        __atomic_store_n(&ts_par_len, 0, __ATOMIC_RELAXED);
         if (n >= (int64_t)sizeof ts_par_buf) {
             ts_par_write(p, n);
             return;
         }
     }
     memcpy(ts_par_buf + ts_par_len, p, (size_t)n);
-    ts_par_len += n;
+    __atomic_store_n(&ts_par_len, ts_par_len + n, __ATOMIC_RELAXED);
 }
 
 void ts_par_out(const char *p, int64_t n) {
@@ -162,11 +190,12 @@ void ts_par_out(const char *p, int64_t n) {
 
 /* Writes out everything printed so far, this thread's last line too. */
 void ts_par_flush(void) {
+    if (!ts_par_line_len && !__atomic_load_n(&ts_par_len, __ATOMIC_RELAXED)) return;
     pthread_mutex_lock(&ts_par_out_lock);
     if (ts_par_line_len) ts_par_commit(ts_par_line, ts_par_line_len);
     ts_par_line_len = 0;
     ts_par_write(ts_par_buf, ts_par_len);
-    ts_par_len = 0;
+    __atomic_store_n(&ts_par_len, 0, __ATOMIC_RELAXED);
     pthread_mutex_unlock(&ts_par_out_lock);
 }
 "#;

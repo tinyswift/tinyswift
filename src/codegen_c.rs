@@ -3930,7 +3930,7 @@ impl<'a> Gen<'a> {
             "__tsCoSpawn" => {
                 self.need_coro = true;
                 let entry = func(self.checked.co_entry.as_deref().expect("checked spawn"));
-                format!("ts_co_spawn((int64_t)(intptr_t){entry}, (int64_t)(intptr_t){})", vals[0])
+                format!("ts_co_spawn((int64_t)(intptr_t){entry}, (int64_t)(intptr_t){}, {})", vals[0], vals[1])
             }
             "__tsCoYield" => {
                 self.need_coro = true;

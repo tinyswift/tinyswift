@@ -1,16 +1,18 @@
 //! `async`/`await`, `Task` and actors.
 //!
-//! Each task (`Task { ... }`, a group's child task) is a coroutine on one
-//! thread (see `crate::coro`): it runs until it waits for something (a
+//! Each task (`Task { ... }`, a group's child task) is a coroutine that
+//! stays on one thread (see `crate::coro`): it runs until it waits for something (a
 //! task's value, a continuation, a group's next result, a stream element,
 //! a socket, `Task.yield`) and then lets the other tasks run. A waiting task
 //! is parked on the object that will change (`__tsWaitUntil`), and whoever
-//! changes it, with the object locked, wakes it. An `async`
+//! changes it, with the object locked, wakes it. A group's child task may
+//! run on any thread if it shares nothing with others (`super::parallel`);
+//! all other tasks run on the thread that started them. An `async`
 //! call runs before the caller continues. The interpreter and Wasm have
 //! no coroutines and run each task to completion when it starts.
 //!
-//! Global actors (`@MainActor`) change nothing, since everything runs on
-//! one thread; `nonisolated` actor members are used without `await` and
+//! Global actors (`@MainActor`) change nothing, since every task of a
+//! program that uses one stays on the main thread; `nonisolated` actor members are used without `await` and
 //! may not touch the actor's mutable state; `sending` is accepted without
 //! region checks. What the type checker enforces is Swift's: async calls
 //! and actor-isolated accesses from outside the actor are marked with
@@ -18,9 +20,9 @@
 //! task bodies and top-level code), and an actor's mutable state is only
 //! changed by its own methods.
 //!
-//! Task groups are library classes: `addTask` runs the child task right
-//! away and keeps its result, and `next()` hands the results out in the
-//! order the tasks were added (one of the orders Swift allows).
+//! Task groups are library classes: `addTask` starts the child task and
+//! keeps its result, and `next()` hands the results out in the order the
+//! tasks finish.
 //! `withTaskGroup(of: T.self) { group in ... }` becomes a call of a generic
 //! library function whose closure parameter has type `TaskGroup<T>`.
 
@@ -48,12 +50,17 @@ func __tsCoEntry(_ co: __Coroutine) {
     co.__done = true
     __tsCoWake(co)
     __tsCoUnlock(co)
+    // Perhaps the last reference, so it goes after `co.__self` is cleared.
+    let last = co.__self
     co.__self = nil
+    __tsCoEnd(last)
 }
-func __tsStartTask(_ body: @escaping () -> Void) -> __Coroutine {
+func __tsCoEnd(_ co: __Coroutine?) {}
+// With `parallel`, any thread may run the task (see `parallel.rs`).
+func __tsStartTask(_ body: @escaping () -> Void, parallel: Bool = false) -> __Coroutine {
     let co = __Coroutine(body)
     co.__self = co
-    __tsCoSpawn(co)
+    __tsCoSpawn(co, parallel)
     return co
 }
 // Waits, letting the other tasks run, until `ready()`, which another task
@@ -449,15 +456,15 @@ final class TaskGroup<ChildTaskResult: Sendable> {
     var isCancelled: Bool {
         return false
     }
-    func addTask(operation: @escaping () async -> ChildTaskResult) {
+    func addTask(__parallel: Bool = false, operation: @escaping () async -> ChildTaskResult) {
         __starting()
         let g = self
         __tsStartTask({
             g.__finished(operation())
-        })
+        }, parallel: __parallel)
     }
-    func addTaskUnlessCancelled(operation: @escaping () async -> ChildTaskResult) -> Bool {
-        addTask(operation: operation)
+    func addTaskUnlessCancelled(__parallel: Bool = false, operation: @escaping () async -> ChildTaskResult) -> Bool {
+        addTask(__parallel: __parallel, operation: operation)
         return true
     }
     func next() async -> ChildTaskResult? {
@@ -516,7 +523,7 @@ final class ThrowingTaskGroup<ChildTaskResult: Sendable> {
     var isCancelled: Bool {
         return false
     }
-    func addTask(operation: @escaping () async throws -> ChildTaskResult) {
+    func addTask(__parallel: Bool = false, operation: @escaping () async throws -> ChildTaskResult) {
         __starting()
         let g = self
         __tsStartTask({
@@ -525,10 +532,10 @@ final class ThrowingTaskGroup<ChildTaskResult: Sendable> {
             } catch {
                 g.__finished(.failure(error))
             }
-        })
+        }, parallel: __parallel)
     }
-    func addTaskUnlessCancelled(operation: @escaping () async throws -> ChildTaskResult) -> Bool {
-        addTask(operation: operation)
+    func addTaskUnlessCancelled(__parallel: Bool = false, operation: @escaping () async throws -> ChildTaskResult) -> Bool {
+        addTask(__parallel: __parallel, operation: operation)
         return true
     }
     func next() async throws -> ChildTaskResult? {
@@ -590,16 +597,16 @@ final class __VoidTaskGroup {
     var isCancelled: Bool {
         return false
     }
-    func addTask(operation: @escaping () async -> Void) {
+    func addTask(__parallel: Bool = false, operation: @escaping () async -> Void) {
         __starting()
         let g = self
         __tsStartTask({
             operation()
             g.__finished()
-        })
+        }, parallel: __parallel)
     }
-    func addTaskUnlessCancelled(operation: @escaping () async -> Void) -> Bool {
-        addTask(operation: operation)
+    func addTaskUnlessCancelled(__parallel: Bool = false, operation: @escaping () async -> Void) -> Bool {
+        addTask(__parallel: __parallel, operation: operation)
         return true
     }
     func waitForAll() async {
@@ -639,7 +646,7 @@ final class __VoidThrowingTaskGroup {
     var isCancelled: Bool {
         return false
     }
-    func addTask(operation: @escaping () async throws -> Void) {
+    func addTask(__parallel: Bool = false, operation: @escaping () async throws -> Void) {
         __starting()
         let g = self
         __tsStartTask({
@@ -649,10 +656,10 @@ final class __VoidThrowingTaskGroup {
             } catch {
                 g.__finished(.failure(error))
             }
-        })
+        }, parallel: __parallel)
     }
-    func addTaskUnlessCancelled(operation: @escaping () async throws -> Void) -> Bool {
-        addTask(operation: operation)
+    func addTaskUnlessCancelled(__parallel: Bool = false, operation: @escaping () async throws -> Void) -> Bool {
+        addTask(__parallel: __parallel, operation: operation)
         return true
     }
     func waitForAll() async throws {

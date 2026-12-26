@@ -945,7 +945,7 @@ impl<'a> FnGen<'a> {
                     self.code.set(self.local[inst.results[0].0.0 as usize]);
                     return Ok(());
                 }
-                if let ("ts_co_spawn", [f, co]) = (c, args.as_slice()) {
+                if let ("ts_co_spawn", [f, co, _]) = (c, args.as_slice()) {
                     self.get(*co);
                     self.get(*f).op(op::I32_WRAP_I64);
                     let key = (vec![valtype(self.ty(*co))], vec![]);

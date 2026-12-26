@@ -3,7 +3,7 @@
 //! time to pass) and let the others run. The C backend includes it in the
 //! program; the native backends compile it with the program's C shims.
 //!
-//! `ts_co_spawn(fn, arg)` starts `fn(arg)` on a new stack and returns when
+//! `ts_co_spawn(fn, arg, 0)` starts `fn(arg)` on a new stack and returns when
 //! it finishes or first suspends. A suspended task is either ready (in the
 //! ready queue), or parked: waiting for an object to be woken, for a file
 //! descriptor or for a time. Whoever is outside any task (the program's top
@@ -22,6 +22,13 @@
 //! - `ts_co_run()` runs one ready task, waiting for one if need be; 0 when
 //!   no task is left that could run.
 //!
+//! With `TS_PARALLEL` (`Checked::parallel`), `ts_co_spawn(fn, arg, 1)` leaves
+//! `fn(arg)` to whichever worker thread takes it first; there is one per
+//! core (or `TINYSWIFT_THREADS`). A task stays on the thread that started
+//! it, and so does everything about it: other threads only put it in that
+//! thread's inbox to wake it. The locks of `ts_co_lock` are real then, and
+//! `ts_co_actor_enter`/`ts_co_actor_leave` bracket the methods of actors.
+//!
 //! The context switch is a few lines of assembly per architecture
 //! (x86-64, AArch64, RISC-V 64). Elsewhere (bare metal, 32-bit targets)
 //! a task runs to completion when it is started, as before.
@@ -38,6 +45,16 @@ pub const CORO_C: &str = r#"
 #include <poll.h>
 #include <time.h>
 #include <unistd.h>
+#ifdef TS_PARALLEL
+#include <pthread.h>
+#endif
+#if defined(__SANITIZE_THREAD__) /* TSan must know of the stack switches */
+#define TS_CO_TSAN 1
+void *__tsan_get_current_fiber(void);
+void *__tsan_create_fiber(unsigned flags);
+void __tsan_destroy_fiber(void *fiber);
+void __tsan_switch_to_fiber(void *fiber, unsigned flags);
+#endif
 #if !defined(MAP_ANON)
 #if defined(MAP_ANONYMOUS)
 #define MAP_ANON MAP_ANONYMOUS
@@ -53,8 +70,10 @@ typedef void (*ts_co_fn)(int64_t);
 typedef struct ts_co {
     void *sp;
     struct ts_co *resumer;
-    struct ts_co *next; /* in the ready queue or a list of parked tasks */
-    int64_t key;        /* the object it is parked on */
+    struct ts_co *next;      /* in the ready queue or a list of parked tasks */
+    struct ts_worker *owner; /* the thread it runs on */
+    int64_t *actor;          /* the lock of the actor it is on, if any */
+    int64_t key;             /* the object it is parked on */
     int parked;
     char *stack;
     size_t size;
@@ -65,26 +84,22 @@ typedef struct ts_co {
     void **arp; /* the C backend's autorelease pool, one per task */
     size_t arp_len, arp_cap;
 #endif
+#ifdef TS_CO_TSAN
+    void *fiber;
+#endif
 } ts_co;
 
-static ts_co ts_co_main;
-static ts_co *ts_co_current = &ts_co_main;
-static ts_co *ts_co_head, *ts_co_tail;
-/* Tasks parked on objects, by a hash of the object's address, each list in
-   the order they were parked. */
-#define TS_CO_BUCKETS 256
-static struct { ts_co *head, *tail; } ts_co_parked[TS_CO_BUCKETS];
-/* Tasks waiting for file descriptors. */
-static ts_co **ts_co_waiting;
-static struct pollfd *ts_co_fds;
-static int64_t ts_co_nwaiting, ts_co_capwaiting;
-/* Sleeping tasks: a binary heap, the first to wake at the top. */
+/* A task that no thread has started yet. */
+typedef struct ts_job {
+    ts_co_fn fn;
+    int64_t arg;
+    struct ts_job *newer, *older;
+} ts_job;
+
 typedef struct {
     int64_t at, seq;
     ts_co *co;
 } ts_co_timer;
-static ts_co_timer *ts_co_timers;
-static int64_t ts_co_ntimers, ts_co_captimers, ts_co_seq;
 
 void ts_co_switch(void **save, void *to);
 
@@ -128,6 +143,79 @@ __asm__(".text\n.globl " TS_CO_SYM "\n.p2align 2\n" TS_CO_SYM ":\n"
 #define TS_CO_FRAME 208
 #endif
 
+/* What a thread that runs tasks keeps. A task stays on the thread that
+   started it, so only `inbox` is touched by other threads. */
+typedef struct ts_worker {
+    ts_co top;                /* the thread's own stack, outside any task */
+    ts_co *current;
+    ts_co *head, *tail;       /* the ready queue */
+    ts_co *spare;             /* finished tasks, whose stacks are used again */
+    int nspare;
+    ts_co **waiting;          /* tasks waiting for file descriptors ... */
+    struct pollfd *fds;       /* ... (first, with threads: the wake pipe) */
+    int64_t nwaiting, capwaiting;
+    ts_co_timer *timers;      /* sleeping tasks: a binary heap, the first to wake on top */
+    int64_t ntimers, captimers, seq;
+    unsigned turn;
+#ifdef TS_PARALLEL
+    ts_co *inbox;             /* tasks other threads woke, last first (atomic) */
+    pthread_mutex_t lock;     /* of the jobs */
+    ts_job *newest, *oldest;  /* tasks started here that nobody runs yet */
+    pthread_cond_t wake;
+    int yielded;              /* a task here gave way: look for a job first */
+    int idle;                 /* 1 waiting on `wake`, 2 in `poll` (under ts_par_sched) */
+    int nudged;
+    int external;             /* idle, but a time or a descriptor will wake it */
+    int pipe[2];
+    struct ts_worker *next_idle;
+#endif
+} ts_worker;
+
+#ifdef TS_PARALLEL
+/* The main thread's; the others allocate theirs. */
+static ts_worker ts_main_worker = { .lock = PTHREAD_MUTEX_INITIALIZER, .wake = PTHREAD_COND_INITIALIZER, .pipe = { -1, -1 } };
+static _Thread_local ts_worker *ts_this_worker;
+static ts_worker *ts_worker_get(void) {
+    ts_worker *w = ts_this_worker;
+    if (!w) { /* the main thread, the first time */
+        w = ts_this_worker = &ts_main_worker;
+        w->current = &w->top;
+        w->top.owner = w;
+    }
+    return w;
+}
+#else
+static ts_worker ts_main_worker = { .current = &ts_main_worker.top };
+#define ts_worker_get() (&ts_main_worker)
+#endif
+
+/* Tasks parked on objects, by a hash of the object's address, each list in
+   the order they were parked. With threads, the bucket's mutex is the
+   object's lock. */
+#define TS_CO_BUCKETS 256
+static struct ts_bucket {
+#ifdef TS_PARALLEL
+    pthread_mutex_t lock;
+#endif
+    ts_co *head, *tail;
+} ts_co_parked[TS_CO_BUCKETS]
+#ifdef TS_PARALLEL
+    = { [0 ... TS_CO_BUCKETS - 1] = { PTHREAD_MUTEX_INITIALIZER, 0, 0 } }
+#endif
+;
+
+static struct ts_bucket *ts_co_bucket(int64_t key) {
+    return &ts_co_parked[((uint64_t)key * 0x9E3779B97F4A7C15u) >> 56];
+}
+
+#ifdef TS_PARALLEL
+void ts_co_lock(int64_t key) { pthread_mutex_lock(&ts_co_bucket(key)->lock); }
+void ts_co_unlock(int64_t key) { pthread_mutex_unlock(&ts_co_bucket(key)->lock); }
+#else
+void ts_co_lock(int64_t key) { (void)key; }
+void ts_co_unlock(int64_t key) { (void)key; }
+#endif
+
 /* Switches stacks (and per-task state) from `from` to `to`. */
 static void ts_co_jump(ts_co *from, ts_co *to) {
 #ifdef TS_CO_ARP
@@ -138,47 +226,75 @@ static void ts_co_jump(ts_co *from, ts_co *to) {
     ts_arp_len = to->arp_len;
     ts_arp_cap = to->arp_cap;
 #endif
+#ifdef TS_CO_TSAN
+    if (!from->fiber) from->fiber = __tsan_get_current_fiber();
+    __tsan_switch_to_fiber(to->fiber, 0);
+#endif
     ts_co_switch(&from->sp, to->sp);
 }
 
 /* Switches from the running coroutine to `to`, which will return here. */
 static void ts_co_enter(ts_co *to) {
-    ts_co *from = ts_co_current;
+    ts_worker *w = ts_worker_get();
+    ts_co *from = w->current;
     to->resumer = from;
-    ts_co_current = to;
+    w->current = to;
     ts_co_jump(from, to);
-    ts_co_current = from;
+    w->current = from;
     if (to->done) {
 #ifdef TS_CO_ARP
         free(to->arp);
+        to->arp = 0;
+        to->arp_len = to->arp_cap = 0;
 #endif
-        munmap(to->stack, to->size);
-        free(to);
+#ifdef TS_CO_TSAN
+        __tsan_destroy_fiber(to->fiber);
+#endif
+        if (w->nspare < 64) {
+            to->next = w->spare;
+            w->spare = to;
+            w->nspare++;
+        } else {
+            munmap(to->stack, to->size);
+            free(to);
+        }
     }
 }
 
 static void ts_co_start(void) {
-    ts_co *co = ts_co_current;
+    ts_co *co = ts_worker_get()->current;
     co->fn(co->arg);
     co->done = 1;
     ts_co_jump(co, co->resumer);
 }
 
-void ts_co_spawn(int64_t fn, int64_t arg) {
-    size_t page = (size_t)sysconf(_SC_PAGESIZE);
-    size_t size = 256 * 1024 + page;
-    char *stack = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
-    if (stack == MAP_FAILED) {
-        ((ts_co_fn)(intptr_t)fn)(arg);
-        return;
+/* Starts `fn(arg)` as a task on this thread; returns when it finishes or
+   first suspends. */
+static void ts_co_begin(ts_co_fn fn, int64_t arg) {
+    ts_worker *w = ts_worker_get();
+    ts_co *co = w->spare;
+    if (co) {
+        w->spare = co->next;
+        w->nspare--;
+        co->next = 0;
+        co->done = 0;
+    } else {
+        size_t page = (size_t)sysconf(_SC_PAGESIZE);
+        size_t size = 256 * 1024 + page;
+        char *stack = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+        if (stack == MAP_FAILED) {
+            fn(arg);
+            return;
+        }
+        mprotect(stack, page, PROT_NONE); /* a guard page below the stack */
+        co = calloc(1, sizeof(ts_co));
+        co->stack = stack;
+        co->size = size;
+        co->owner = w;
     }
-    mprotect(stack, page, PROT_NONE); /* a guard page below the stack */
-    ts_co *co = calloc(1, sizeof(ts_co));
-    co->stack = stack;
-    co->size = size;
-    co->fn = (ts_co_fn)(intptr_t)fn;
+    co->fn = fn;
     co->arg = arg;
-    uintptr_t top = ((uintptr_t)stack + size) & ~(uintptr_t)15;
+    uintptr_t top = ((uintptr_t)co->stack + co->size) & ~(uintptr_t)15;
     void **sp;
 #if defined(__x86_64__)
     sp = (void **)top;
@@ -195,6 +311,9 @@ void ts_co_spawn(int64_t fn, int64_t arg) {
 #endif
 #endif
     co->sp = sp;
+#ifdef TS_CO_TSAN
+    co->fiber = __tsan_create_fiber(0);
+#endif
     ts_co_enter(co);
 }
 
@@ -206,30 +325,14 @@ static void *ts_co_grow(void *p, int64_t n, int64_t *cap, size_t size) {
     return p;
 }
 
-/* Makes `co` ready to run. The top level is not queued: it runs the
-   scheduler and looks at its flag. */
-static void ts_co_push(ts_co *co) {
+/* Makes `co`, one of this thread's, ready to run. The thread's own stack is
+   not queued: it runs the scheduler and looks at its flag. */
+static void ts_co_push(ts_worker *w, ts_co *co) {
     co->parked = 0;
-    if (co == &ts_co_main) return;
+    if (co == &w->top) return;
     co->next = 0;
-    if (ts_co_tail) ts_co_tail->next = co; else ts_co_head = co;
-    ts_co_tail = co;
-}
-
-/* Makes the tasks whose descriptors are ready ready to run, waiting up to
-   `timeout` milliseconds for one (forever if negative). */
-static void ts_co_poll(int timeout) {
-    if (poll(ts_co_fds, (nfds_t)ts_co_nwaiting, timeout) <= 0) return;
-    int64_t k = 0;
-    for (int64_t i = 0; i < ts_co_nwaiting; i++) {
-        if (ts_co_fds[i].revents) {
-            ts_co_push(ts_co_waiting[i]);
-        } else {
-            ts_co_waiting[k] = ts_co_waiting[i];
-            ts_co_fds[k++] = ts_co_fds[i];
-        }
-    }
-    ts_co_nwaiting = k;
+    if (w->tail) w->tail->next = co; else w->head = co;
+    w->tail = co;
 }
 
 static int64_t ts_co_now(void) {
@@ -242,123 +345,509 @@ static int ts_co_before(ts_co_timer a, ts_co_timer b) {
     return a.at != b.at ? a.at < b.at : a.seq < b.seq;
 }
 
-static void ts_co_add_timer(int64_t at, ts_co *co) {
-    ts_co_timers = ts_co_grow(ts_co_timers, ts_co_ntimers, &ts_co_captimers, sizeof *ts_co_timers);
-    ts_co_timer t = { at, ts_co_seq++, co };
-    int64_t i = ts_co_ntimers++;
-    while (i > 0 && ts_co_before(t, ts_co_timers[(i - 1) / 2])) {
-        ts_co_timers[i] = ts_co_timers[(i - 1) / 2];
+static void ts_co_add_timer(ts_worker *w, int64_t at, ts_co *co) {
+    w->timers = ts_co_grow(w->timers, w->ntimers, &w->captimers, sizeof *w->timers);
+    ts_co_timer t = { at, w->seq++, co };
+    int64_t i = w->ntimers++;
+    while (i > 0 && ts_co_before(t, w->timers[(i - 1) / 2])) {
+        w->timers[i] = w->timers[(i - 1) / 2];
         i = (i - 1) / 2;
     }
-    ts_co_timers[i] = t;
+    w->timers[i] = t;
 }
 
 /* Wakes the sleepers whose time has come; how long until the next one, in
    nanoseconds (-1 without any). */
-static int64_t ts_co_fire_timers(void) {
-    if (ts_co_ntimers == 0) return -1;
+static int64_t ts_co_fire_timers(ts_worker *w) {
+    if (w->ntimers == 0) return -1;
     int64_t now = ts_co_now();
-    while (ts_co_ntimers > 0 && ts_co_timers[0].at <= now) {
-        ts_co_push(ts_co_timers[0].co);
-        ts_co_timer t = ts_co_timers[--ts_co_ntimers];
+    while (w->ntimers > 0 && w->timers[0].at <= now) {
+        ts_co_push(w, w->timers[0].co);
+        ts_co_timer t = w->timers[--w->ntimers];
         int64_t i = 0, k;
-        while ((k = 2 * i + 1) < ts_co_ntimers) {
-            if (k + 1 < ts_co_ntimers && ts_co_before(ts_co_timers[k + 1], ts_co_timers[k])) k++;
-            if (!ts_co_before(ts_co_timers[k], t)) break;
-            ts_co_timers[i] = ts_co_timers[k];
+        while ((k = 2 * i + 1) < w->ntimers) {
+            if (k + 1 < w->ntimers && ts_co_before(w->timers[k + 1], w->timers[k])) k++;
+            if (!ts_co_before(w->timers[k], t)) break;
+            w->timers[i] = w->timers[k];
             i = k;
         }
-        ts_co_timers[i] = t;
+        w->timers[i] = t;
     }
-    return ts_co_ntimers ? ts_co_timers[0].at - now : -1;
+    return w->ntimers ? w->timers[0].at - now : -1;
 }
 
+/* Makes the tasks whose descriptors are ready ready to run, waiting up to
+   `timeout` milliseconds for one (forever if negative). `fds` has one more
+   entry than `waiting`: the wake pipe (or -1, which `poll` skips). */
+static void ts_co_poll(ts_worker *w, int timeout) {
+#ifdef TS_PARALLEL
+    w->fds[0] = (struct pollfd){ w->pipe[0], POLLIN, 0 };
+#else
+    w->fds[0] = (struct pollfd){ -1, 0, 0 };
+#endif
+    if (poll(w->fds, (nfds_t)(w->nwaiting + 1), timeout) <= 0) return;
+#ifdef TS_PARALLEL
+    if (w->fds[0].revents) {
+        char b[64];
+        (void)!read(w->pipe[0], b, sizeof b);
+    }
+#endif
+    int64_t k = 0;
+    for (int64_t i = 0; i < w->nwaiting; i++) {
+        if (w->fds[i + 1].revents) {
+            ts_co_push(w, w->waiting[i]);
+        } else {
+            w->waiting[k] = w->waiting[i];
+            w->fds[1 + k++] = w->fds[i + 1];
+        }
+    }
+    w->nwaiting = k;
+}
+
+static int ts_co_ms(int64_t left) {
+    int64_t ms = left < 0 ? -1 : left / 1000000 + 1;
+    return ms > 1000000 ? 1000000 : (int)ms;
+}
+
+#ifdef TS_PARALLEL
+/* ---- threads ----
+
+   Tasks that may run anywhere are jobs until a worker thread starts them.
+   A worker takes the newest job it made itself, else the oldest one of the
+   shared queue, else steals another worker's oldest. The main thread runs
+   only tasks started on it. */
+
+static pthread_mutex_t ts_par_sched = PTHREAD_MUTEX_INITIALIZER;
+static ts_worker **ts_par_workers; /* the worker threads */
+static int ts_par_nworkers;
+static int ts_par_running;         /* threads that are not idle, with the main one */
+static ts_worker *ts_par_idle;     /* idle worker threads */
+static int ts_par_nidle;           /* how many (atomic) */
+static ts_worker ts_par_shared = { .lock = PTHREAD_MUTEX_INITIALIZER }; /* its jobs only */
+static int64_t ts_par_njobs;       /* in all queues (atomic) */
+static int ts_par_external;        /* idle threads that a time or a descriptor will wake */
+static int ts_par_dead;            /* nothing is left that could wake the main thread */
+
+#ifndef TS_CO_ARP
+void ts_par_attach(void); /* `crate::parallel` */
+#endif
+
+/* Ends the wait of idle thread `w`; ts_par_sched is held. */
+static void ts_par_nudge(ts_worker *w) {
+    if (w->nudged) return;
+    w->nudged = 1;
+    ts_par_running++;
+    if (w->external) ts_par_external--;
+    w->external = 0;
+    if (w->idle == 2) (void)!write(w->pipe[1], "", 1);
+    else pthread_cond_signal(&w->wake);
+    if (w != &ts_main_worker) {
+        ts_worker **p = &ts_par_idle;
+        while (*p != w) p = &(*p)->next_idle;
+        *p = w->next_idle;
+        __atomic_sub_fetch(&ts_par_nidle, 1, __ATOMIC_SEQ_CST);
+    }
+}
+
+/* Makes `co`, which may be another thread's, ready to run. */
+static void ts_co_ready(ts_co *co) {
+    ts_worker *me = ts_worker_get(), *w = co->owner;
+    if (w == me) {
+        ts_co_push(w, co);
+        return;
+    }
+    ts_co *head = __atomic_load_n(&w->inbox, __ATOMIC_RELAXED);
+    do co->next = head;
+    while (!__atomic_compare_exchange_n(&w->inbox, &head, co, 0, __ATOMIC_SEQ_CST, __ATOMIC_RELAXED));
+    if (__atomic_load_n(&w->idle, __ATOMIC_SEQ_CST)) {
+        pthread_mutex_lock(&ts_par_sched);
+        if (w->idle) ts_par_nudge(w);
+        pthread_mutex_unlock(&ts_par_sched);
+    }
+}
+
+static void ts_par_read_inbox(ts_worker *w) {
+    if (!__atomic_load_n(&w->inbox, __ATOMIC_RELAXED)) return;
+    ts_co *co = __atomic_exchange_n(&w->inbox, 0, __ATOMIC_ACQUIRE), *order = 0;
+    while (co) { /* oldest first */
+        ts_co *next = co->next;
+        co->next = order;
+        order = co;
+        co = next;
+    }
+    while (order) {
+        ts_co *next = order->next;
+        ts_co_push(w, order);
+        order = next;
+    }
+}
+
+/* Takes a job from the queue of `w`: its newest, or its oldest. */
+static ts_job *ts_par_take(ts_worker *w, int newest) {
+    if (!__atomic_load_n(&w->newest, __ATOMIC_RELAXED)) return 0;
+    pthread_mutex_lock(&w->lock);
+    ts_job *j = newest ? w->newest : w->oldest;
+    if (j) {
+        ts_job *newer = j->newer, *older = j->older;
+        if (older) older->newer = newer; else w->oldest = newer;
+        if (newer) newer->older = older; else __atomic_store_n(&w->newest, older, __ATOMIC_RELAXED);
+    }
+    pthread_mutex_unlock(&w->lock);
+    if (j) __atomic_sub_fetch(&ts_par_njobs, 1, __ATOMIC_SEQ_CST);
+    return j;
+}
+
+static ts_job *ts_par_find(ts_worker *w) {
+    if (__atomic_load_n(&ts_par_njobs, __ATOMIC_SEQ_CST) == 0) return 0;
+    /* Now and then the shared queue goes first, so that it isn't starved. */
+    ts_job *j = ++w->turn % 64 == 0 ? ts_par_take(&ts_par_shared, 0) : 0;
+    if (!j) j = ts_par_take(w, 1);
+    if (!j) j = ts_par_take(&ts_par_shared, 0);
+    for (int i = 0; !j && i < ts_par_nworkers; i++) {
+        ts_worker *v = ts_par_workers[(w->turn + (unsigned)i) % (unsigned)ts_par_nworkers];
+        if (v != w) j = ts_par_take(v, 0);
+    }
+    return j;
+}
+
+/* Waits until there may be something to do: a task woken by another
+   thread, one of this thread's sleepers or descriptors, or a job. Returns 0
+   if nothing can come (only to the main thread). */
+static int ts_par_wait(ts_worker *w) {
+    int worker = w != &ts_main_worker;
+    int64_t left = ts_co_fire_timers(w);
+    if (w->head || (!worker && !w->top.parked)) return 1;
+    if (w->nwaiting && w->pipe[0] < 0 && pipe(w->pipe) != 0) abort();
+    pthread_mutex_lock(&ts_par_sched);
+    w->nudged = 0;
+    __atomic_store_n(&w->idle, w->nwaiting ? 2 : 1, __ATOMIC_SEQ_CST);
+    if (worker) {
+        w->next_idle = ts_par_idle;
+        ts_par_idle = w;
+        __atomic_add_fetch(&ts_par_nidle, 1, __ATOMIC_SEQ_CST);
+    }
+    ts_par_running--;
+    w->external = w->ntimers || w->nwaiting;
+    ts_par_external += w->external;
+    /* Whoever adds work after this sees that this thread is idle. */
+    if (__atomic_load_n(&w->inbox, __ATOMIC_SEQ_CST) ||
+        (worker && __atomic_load_n(&ts_par_njobs, __ATOMIC_SEQ_CST))) {
+        ts_par_nudge(w);
+    } else if (ts_par_running == 0 && ts_par_external == 0 &&
+               __atomic_load_n(&ts_par_njobs, __ATOMIC_SEQ_CST) == 0 &&
+               !__atomic_load_n(&ts_main_worker.inbox, __ATOMIC_SEQ_CST) && ts_main_worker.idle) {
+        /* Every thread waits for another one. */
+        int inboxes = 0;
+        for (int i = 0; i < ts_par_nworkers; i++)
+            inboxes |= __atomic_load_n(&ts_par_workers[i]->inbox, __ATOMIC_SEQ_CST) != 0;
+        if (!inboxes) {
+            ts_par_dead = 1;
+            ts_par_nudge(&ts_main_worker);
+        }
+    }
+    if (w->idle == 2) {
+        int ms = w->nudged ? 0 : ts_co_ms(left);
+        pthread_mutex_unlock(&ts_par_sched);
+        ts_co_poll(w, ms);
+        pthread_mutex_lock(&ts_par_sched);
+    } else if (left >= 0) {
+        struct timespec t;
+        clock_gettime(CLOCK_REALTIME, &t);
+        if (left > (int64_t)1000000000 * 3600) left = (int64_t)1000000000 * 3600;
+        t.tv_sec += (time_t)(left / 1000000000);
+        t.tv_nsec += (long)(left % 1000000000);
+        if (t.tv_nsec >= 1000000000) t.tv_nsec -= 1000000000, t.tv_sec++;
+        while (!w->nudged && pthread_cond_timedwait(&w->wake, &ts_par_sched, &t) == 0) {}
+    } else {
+        while (!w->nudged) pthread_cond_wait(&w->wake, &ts_par_sched);
+    }
+    if (!w->nudged) ts_par_nudge(w); /* its own time or descriptor */
+    __atomic_store_n(&w->idle, 0, __ATOMIC_SEQ_CST);
+    int dead = !worker && ts_par_dead;
+    ts_par_dead = worker ? ts_par_dead : 0;
+    pthread_mutex_unlock(&ts_par_sched);
+    return !dead;
+}
+
+static void *ts_par_thread(void *arg) {
+    ts_worker *w = arg;
+    ts_this_worker = w;
+#ifndef TS_CO_ARP
+    ts_par_attach();
+#endif
+    for (;;) {
+        ts_par_read_inbox(w);
+        if (w->ntimers) ts_co_fire_timers(w);
+        if (w->nwaiting && ++w->turn % 32 == 0) ts_co_poll(w, 0);
+        ts_co *co = w->head;
+        ts_job *j = !co || w->yielded ? ts_par_find(w) : 0;
+        w->yielded = 0;
+        if (j) {
+            ts_job job = *j;
+            free(j);
+            ts_co_begin(job.fn, job.arg);
+        } else if (co) {
+            w->head = co->next;
+            if (!w->head) w->tail = 0;
+            ts_co_enter(co);
+        } else {
+            ts_par_wait(w);
+        }
+    }
+    return 0;
+}
+
+/* One worker thread per core (or $TINYSWIFT_THREADS). */
+static void ts_par_init(void) {
+    long n = sysconf(_SC_NPROCESSORS_ONLN);
+    const char *env = getenv("TINYSWIFT_THREADS");
+    if (env && atoi(env) > 0) n = atoi(env);
+    if (n < 1) n = 1;
+    if (n > 256) n = 256;
+    ts_par_workers = calloc((size_t)n, sizeof *ts_par_workers);
+    for (int i = 0; i < n; i++) {
+        ts_worker *w = calloc(1, sizeof *w);
+        pthread_mutex_init(&w->lock, 0);
+        pthread_cond_init(&w->wake, 0);
+        w->pipe[0] = w->pipe[1] = -1;
+        w->current = &w->top;
+        w->top.owner = w;
+        w->turn = (unsigned)i;
+        ts_par_workers[i] = w;
+    }
+    ts_par_nworkers = (int)n;
+    ts_par_running = (int)n + 1;
+    for (int i = 0; i < n; i++) {
+        pthread_t t;
+        if (pthread_create(&t, 0, ts_par_thread, ts_par_workers[i]) != 0) {
+            static const char msg[] = "Fatal error: cannot start a thread\n";
+            (void)!write(2, msg, sizeof msg - 1);
+            abort();
+        }
+        pthread_detach(t);
+    }
+}
+
+void ts_co_spawn(int64_t fn, int64_t arg, int64_t parallel) {
+    if (!parallel) {
+        ts_co_begin((ts_co_fn)(intptr_t)fn, arg);
+        return;
+    }
+    static pthread_once_t once = PTHREAD_ONCE_INIT;
+    pthread_once(&once, ts_par_init);
+    ts_worker *me = ts_worker_get(), *w = me == &ts_main_worker ? &ts_par_shared : me;
+    ts_job *j = malloc(sizeof *j);
+    if (!j) abort();
+    j->fn = (ts_co_fn)(intptr_t)fn;
+    j->arg = arg;
+    j->newer = 0;
+    __atomic_add_fetch(&ts_par_njobs, 1, __ATOMIC_SEQ_CST);
+    pthread_mutex_lock(&w->lock);
+    j->older = w->newest;
+    if (w->newest) w->newest->newer = j; else w->oldest = j;
+    __atomic_store_n(&w->newest, j, __ATOMIC_RELAXED);
+    pthread_mutex_unlock(&w->lock);
+    if (__atomic_load_n(&ts_par_nidle, __ATOMIC_SEQ_CST)) {
+        pthread_mutex_lock(&ts_par_sched);
+        if (ts_par_idle) ts_par_nudge(ts_par_idle);
+        pthread_mutex_unlock(&ts_par_sched);
+    }
+}
+#else
+#define ts_co_ready(co) ts_co_push(&ts_main_worker, co)
+void ts_co_spawn(int64_t fn, int64_t arg, int64_t parallel) {
+    (void)parallel;
+    ts_co_begin((ts_co_fn)(intptr_t)fn, arg);
+}
+#endif
+
 /* Outside any task: runs the next ready task. Without one, and if `block`,
-   waits for a descriptor or a sleeper. Returns 0 when there is nothing to
-   run or wait for. */
-static int ts_co_run_next(int block) {
-    static unsigned turn;
-    int64_t left = ts_co_fire_timers();
+   waits for a descriptor, a sleeper or another thread. Returns 0 when there
+   is nothing to run or wait for. */
+static int ts_co_run_next(ts_worker *w, int block) {
+#ifdef TS_PARALLEL
+    ts_par_read_inbox(w);
+#endif
+    int64_t left = ts_co_fire_timers(w);
     /* With tasks ready, look at the descriptors only now and then. */
-    if (ts_co_nwaiting && (!ts_co_head || ++turn % 32 == 0)) ts_co_poll(0);
-    if (!ts_co_main.parked && block) return 1; /* woken just now */
-    if (!ts_co_head) {
-        if (!ts_co_nwaiting && !ts_co_ntimers) return 0;
+    if (w->nwaiting && (!w->head || ++w->turn % 32 == 0)) ts_co_poll(w, 0);
+    if (!w->top.parked && block) return 1; /* woken just now */
+    if (!w->head) {
+#ifdef TS_PARALLEL
+        if (block && ts_par_nworkers) return ts_par_wait(w);
+#endif
+        if (!w->nwaiting && !w->ntimers) return 0;
         if (!block) return 1;
-        if (ts_co_nwaiting) {
-            int64_t ms = left < 0 ? -1 : left / 1000000 + 1;
-            ts_co_poll(ms > 1000000 ? 1000000 : (int)ms);
+        if (w->nwaiting) {
+            ts_co_poll(w, ts_co_ms(left));
         } else if (left > 0) {
             struct timespec t = { (time_t)(left / 1000000000), (long)(left % 1000000000) };
             nanosleep(&t, 0);
         }
         return 1;
     }
-    ts_co *co = ts_co_head;
-    ts_co_head = co->next;
-    if (!ts_co_head) ts_co_tail = 0;
+    ts_co *co = w->head;
+    w->head = co->next;
+    if (!w->head) w->tail = 0;
     ts_co_enter(co);
     return 1;
 }
 
+/* ---- actors ----
+
+   With threads, an actor has a lock word: 0 free, 1 held, 2 held with tasks
+   parked on it. A task holds the lock of the actor whose method it runs,
+   one at a time, and not while it is suspended. */
+#ifdef TS_PARALLEL
+static int64_t ts_co_block(int64_t key);
+
+static void ts_actor_acquire(int64_t *lock) {
+    int64_t unlocked = 0;
+    if (__atomic_compare_exchange_n(lock, &unlocked, 1, 0, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) return;
+    int64_t key = (int64_t)(intptr_t)lock;
+    ts_co_lock(key);
+    while (__atomic_exchange_n(lock, 2, __ATOMIC_ACQUIRE) != 0) {
+        if (!ts_co_block(key)) abort();
+    }
+    ts_co_unlock(key);
+}
+
+static void ts_actor_release(int64_t *lock) {
+    if (__atomic_exchange_n(lock, 0, __ATOMIC_RELEASE) != 2) return;
+    /* Wakes the first task that waits for it. */
+    int64_t key = (int64_t)(intptr_t)lock;
+    struct ts_bucket *b = ts_co_bucket(key);
+    pthread_mutex_lock(&b->lock);
+    ts_co *prev = 0, *co = b->head;
+    while (co && co->key != key) prev = co, co = co->next;
+    if (co) {
+        if (prev) prev->next = co->next; else b->head = co->next;
+        if (b->tail == co) b->tail = prev;
+        ts_co_ready(co);
+    }
+    pthread_mutex_unlock(&b->lock);
+}
+
+/* Moves the running task to the actor with `lock`; returns the lock of the
+   actor it was on (0 if none), for `ts_co_actor_leave`. */
+int64_t ts_co_actor_enter(int64_t *lock) {
+    ts_co *co = ts_worker_get()->current;
+    int64_t *old = co->actor;
+    if (old == lock) return (int64_t)(intptr_t)old;
+    if (old) ts_actor_release(old);
+    co->actor = 0;
+    ts_actor_acquire(lock);
+    co->actor = lock;
+    return (int64_t)(intptr_t)old;
+}
+
+void ts_co_actor_leave(int64_t *lock, int64_t before) {
+    int64_t *old = (int64_t *)(intptr_t)before;
+    if (old == lock) return;
+    ts_co *co = ts_worker_get()->current;
+    ts_actor_release(lock);
+    co->actor = 0;
+    if (old) {
+        ts_actor_acquire(old);
+        co->actor = old;
+    }
+}
+#endif
+
 /* Leaves the running task, which has been parked or made ready. Outside
    any task, runs the others until it is woken; 0 if nothing can. */
-static int ts_co_leave(void) {
-    ts_co *co = ts_co_current;
-    if (co != &ts_co_main) {
+static int ts_co_leave(ts_worker *w) {
+    ts_co *co = w->current;
+    if (co != &w->top) {
         ts_co_jump(co, co->resumer);
         return 1;
     }
     while (co->parked) {
-        if (!ts_co_run_next(1)) return 0;
+        if (!ts_co_run_next(w, 1)) return 0;
     }
     return 1;
 }
 
+/* `ts_co_leave`, off the actor the task is on. */
+static int ts_co_suspend(ts_worker *w) {
+#ifdef TS_PARALLEL
+    ts_co *co = w->current;
+    int64_t *actor = co->actor;
+    if (actor) {
+        co->actor = 0;
+        ts_actor_release(actor);
+        int r = ts_co_leave(w);
+        ts_actor_acquire(actor);
+        co->actor = actor;
+        return r;
+    }
+#endif
+    return ts_co_leave(w);
+}
+
 int64_t ts_co_yield(void) {
-    if (ts_co_current == &ts_co_main) return ts_co_run_next(0);
-    ts_co_push(ts_co_current);
-    return ts_co_leave();
+    ts_worker *w = ts_worker_get();
+    if (w->current == &w->top) return ts_co_run_next(w, 0);
+    ts_co_push(w, w->current);
+#ifdef TS_PARALLEL
+    w->yielded = 1;
+#endif
+    return ts_co_suspend(w);
 }
 
 int64_t ts_co_run(void) {
-    if (ts_co_current != &ts_co_main) return ts_co_yield();
-    ts_co_main.parked = 1; /* so that it blocks */
-    int r = ts_co_run_next(1);
-    ts_co_main.parked = 0;
+    ts_worker *w = ts_worker_get();
+    if (w->current != &w->top) return ts_co_yield();
+    w->top.parked = 1; /* so that it blocks */
+    int r = ts_co_run_next(w, 1);
+    w->top.parked = 0;
     return r;
 }
 
-static unsigned ts_co_bucket(int64_t key) {
-    return (unsigned)(((uint64_t)key * 0x9E3779B97F4A7C15u) >> 56) % TS_CO_BUCKETS;
-}
-
-void ts_co_lock(int64_t key) { (void)key; }
-void ts_co_unlock(int64_t key) { (void)key; }
-
-int64_t ts_co_park(int64_t key) {
-    ts_co *co = ts_co_current;
-    unsigned b = ts_co_bucket(key);
+/* Adds the running task to those parked on `key`, whose lock is held. */
+static void ts_co_enqueue(ts_worker *w, int64_t key) {
+    ts_co *co = w->current;
+    struct ts_bucket *b = ts_co_bucket(key);
     co->key = key;
     co->parked = 1;
     co->next = 0;
-    if (ts_co_parked[b].tail) ts_co_parked[b].tail->next = co; else ts_co_parked[b].head = co;
-    ts_co_parked[b].tail = co;
-    return ts_co_leave();
+    if (b->tail) b->tail->next = co; else b->head = co;
+    b->tail = co;
+}
+
+#ifdef TS_PARALLEL
+/* Parks the running task on `key`, for the lock of an actor. */
+static int64_t ts_co_block(int64_t key) {
+    ts_worker *w = ts_worker_get();
+    ts_co_enqueue(w, key);
+    ts_co_unlock(key);
+    int r = ts_co_leave(w);
+    ts_co_lock(key);
+    return r;
+}
+#endif
+
+int64_t ts_co_park(int64_t key) {
+    ts_worker *w = ts_worker_get();
+    ts_co_enqueue(w, key);
+    ts_co_unlock(key);
+    int r = ts_co_suspend(w);
+    ts_co_lock(key);
+    return r;
 }
 
 void ts_co_wake(int64_t key) {
-    unsigned b = ts_co_bucket(key);
-    ts_co *co = ts_co_parked[b].head;
-    ts_co_parked[b].head = ts_co_parked[b].tail = 0;
+    struct ts_bucket *b = ts_co_bucket(key);
+    ts_co *co = b->head;
+    b->head = b->tail = 0;
     while (co) {
         ts_co *next = co->next;
         if (co->key == key) {
-            ts_co_push(co);
+            ts_co_ready(co);
         } else {
             co->next = 0;
-            if (ts_co_parked[b].tail) ts_co_parked[b].tail->next = co; else ts_co_parked[b].head = co;
-            ts_co_parked[b].tail = co;
+            if (b->tail) b->tail->next = co; else b->head = co;
+            b->tail = co;
         }
         co = next;
     }
@@ -369,27 +858,29 @@ int64_t ts_co_sleep(int64_t ns) {
         ts_co_yield();
         return 1;
     }
+    ts_worker *w = ts_worker_get();
     int64_t now = ts_co_now();
-    ts_co_current->parked = 1;
-    ts_co_add_timer(ns > INT64_MAX - now ? INT64_MAX : now + ns, ts_co_current);
-    ts_co_leave();
+    w->current->parked = 1;
+    ts_co_add_timer(w, ns > INT64_MAX - now ? INT64_MAX : now + ns, w->current);
+    ts_co_suspend(w);
     return 1;
 }
 
 void ts_co_wait_fd(int64_t fd, int64_t events) {
     struct pollfd p = { (int)fd, (short)events, 0 };
     if (poll(&p, 1, 0) > 0) return;
-    int64_t cap = ts_co_capwaiting;
-    ts_co_waiting = ts_co_grow(ts_co_waiting, ts_co_nwaiting, &cap, sizeof *ts_co_waiting);
-    ts_co_fds = ts_co_grow(ts_co_fds, ts_co_nwaiting, &ts_co_capwaiting, sizeof *ts_co_fds);
-    ts_co_current->parked = 1;
-    ts_co_waiting[ts_co_nwaiting] = ts_co_current;
-    ts_co_fds[ts_co_nwaiting++] = p;
-    ts_co_leave();
+    ts_worker *w = ts_worker_get();
+    int64_t cap = w->capwaiting;
+    w->waiting = ts_co_grow(w->waiting, w->nwaiting + 1, &cap, sizeof *w->waiting);
+    w->fds = ts_co_grow(w->fds, w->nwaiting + 1, &w->capwaiting, sizeof *w->fds);
+    w->current->parked = 1;
+    w->waiting[w->nwaiting] = w->current;
+    w->fds[++w->nwaiting] = p;
+    ts_co_suspend(w);
 }
 #else
 /* No stack switching here: a task runs to completion when it starts. */
-void ts_co_spawn(int64_t fn, int64_t arg) { ((ts_co_fn)(intptr_t)fn)(arg); }
+void ts_co_spawn(int64_t fn, int64_t arg, int64_t parallel) { (void)parallel; ((ts_co_fn)(intptr_t)fn)(arg); }
 int64_t ts_co_yield(void) { return 0; }
 int64_t ts_co_run(void) { return 0; }
 void ts_co_lock(int64_t key) { (void)key; }

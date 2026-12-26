@@ -3901,7 +3901,8 @@ impl<'a> FnBuilder<'a> {
                 let entry = self.cx.checked.co_entry.clone().expect("checked spawn");
                 self.cx.c_shims.borrow_mut().entry(" coro".into()).or_insert_with(|| crate::coro::CORO_C.into());
                 let f = self.emit(Type::Int, Op::FuncAddr(entry));
-                self.emit_call("c:ts_co_spawn", vec![f, co], &[]);
+                let parallel = self.one(&args[1].value)?;
+                self.emit_call("c:ts_co_spawn", vec![f, co, parallel], &[]);
                 self.release(&[co]);
                 return Ok(None);
             }
