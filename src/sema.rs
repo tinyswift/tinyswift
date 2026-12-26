@@ -64,6 +64,9 @@ pub struct FuncSig {
     /// `@_extern(c)`: the C function's symbol name.
     pub extern_c: Option<String>,
     pub is_async: bool,
+    /// An initializer that starts with `self.init(...)`, which leaves the
+    /// stored properties' defaults to that other initializer.
+    pub delegates: bool,
 }
 
 impl FuncSig {
@@ -1515,6 +1518,12 @@ fn assigns_self(b: &Block) -> bool {
     })
 }
 
+/// `self.init(...)`, before it is checked.
+fn is_self_init(s: &Stmt) -> bool {
+    matches!(&s.kind, StmtKind::Expr(Expr { kind: ExprKind::Call { callee: Callee::Method(r, n, _), .. }, .. })
+        if n == "init" && matches!(r.kind, ExprKind::SelfRef))
+}
+
 /// In the unchecked initializer body `b`: where `self` is assigned (or
 /// another initializer called) after a value was already given to `self` or
 /// one of its stored properties `fields`. `set` is whether one was.
@@ -1536,10 +1545,7 @@ fn replaces_self(b: &Block, fields: &[FieldInfo], set: &mut bool) -> Option<Span
     b.stmts.iter().find_map(|s| {
         let whole = match &s.kind {
             StmtKind::Assign { target, .. } => matches!(target.kind, ExprKind::SelfRef),
-            StmtKind::Expr(Expr { kind: ExprKind::Call { callee: Callee::Method(r, n, _), .. }, .. }) => {
-                n == "init" && matches!(r.kind, ExprKind::SelfRef)
-            }
-            _ => false,
+            _ => is_self_init(s),
         };
         if whole {
             return std::mem::replace(set, true).then_some(s.span);
@@ -2434,6 +2440,7 @@ impl Checker {
         }
         Ok(FuncSig {
             extern_c: f.extern_c.clone(),
+            delegates: f.kind == FuncKind::Init && f.body.stmts.first().is_some_and(is_self_init),
             is_async: f.is_async,
             throws,
             name: f.name.clone(),
@@ -3497,7 +3504,10 @@ impl Checker {
             && let Some((id, _)) = owner
             && self.struct_info(id).noncopyable
             && !self.struct_info(id).is_enum
-            && let Some(span) = replaces_self(&f.body, &self.struct_info(id).fields, &mut false)
+            // Only an initializer without `self.init` sets the defaults.
+            && let mut set = self.struct_info(id).fields.iter().any(|f| f.has_default && f.name != crate::parser::DISCARDED)
+                && !walk_stmts(&f.body, &mut is_self_init)
+            && let Some(span) = replaces_self(&f.body, &self.struct_info(id).fields, &mut set)
         {
             return Err(Diagnostic::error(
                 span,
@@ -6433,6 +6443,7 @@ impl Checker {
                         consuming_self: false,
                         throws: r.throws,
                         extern_c: None,
+                        delegates: false,
                         is_async: false,
                     };
                     self.check_args(args, &sig)?;

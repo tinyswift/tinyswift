@@ -1340,7 +1340,10 @@ fn lower_func<'a>(cx: &'a Ctx<'a>, f: &'a FuncDecl, body_only: bool) -> Result<F
         let mut vals = Vec::new();
         if let Type::Struct(_) | Type::Class(_) = st {
             let fields = &cx.info(id).fields;
-            let defaults = cx.defaults.get(&id).cloned().unwrap_or_default();
+            let mut defaults = cx.defaults.get(&id).cloned().unwrap_or_default();
+            if sig.delegates {
+                defaults.clear();
+            }
             // `super.init` sets the inherited ones.
             let inherited = if cx.info(id).superclass.is_some() { cx.info(id).own_start } else { 0 };
             for (i, fi) in fields.iter().enumerate() {

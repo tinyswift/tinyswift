@@ -66,6 +66,10 @@ struct Mover<'a> {
     /// Block nesting (top-level code in a block declares locals).
     depth: usize,
     moved: &'a mut HashSet<String>,
+    /// Noncopyable variables captured by a local function that was used. As
+    /// in Swift, it counts as an escaping closure, so they may not be
+    /// consumed afterwards.
+    escaped: HashSet<String>,
     /// Inside a `consuming` method (where `discard self` is allowed).
     consuming_method: bool,
     /// The variable being used is the base of a stored property access,
@@ -272,6 +276,7 @@ impl<'a> Mover<'a> {
             top_level,
             depth: 0,
             moved,
+            escaped: HashSet::new(),
             consuming_method: false,
             member_base: false,
             arg_escaping: None,
@@ -754,6 +759,16 @@ impl Mover<'_> {
             }
             _ => {}
         }
+        if self.escaped.contains(name) {
+            return Err(Diagnostic::error(
+                span,
+                format!(
+                    "noncopyable '{shown}' cannot be consumed when captured by an escaping closure or borrowed by a \
+                     non-Escapable type"
+                ),
+            )
+            .with_note("a local function captures it"));
+        }
         if v.loop_depth < self.loop_depth {
             return Err(Diagnostic::error(span, format!("'{shown}' consumed in a loop"))
                 .with_note("it would be used again on the next iteration"));
@@ -876,6 +891,9 @@ impl Mover<'_> {
                         let captures = self.sigs.get(sym.as_str()).map(|s| s.captures.clone()).unwrap_or_default();
                         for cap in captures {
                             self.use_var(&cap.name, Ctx::Borrow, e.span, false)?;
+                            if self.vars.get(&cap.name).is_some_and(|v| v.noncopyable) {
+                                self.escaped.insert(cap.name);
+                            }
                         }
                     }
                     CallTarget::Method { symbol, .. } | CallTarget::Super(symbol) => {
@@ -919,6 +937,8 @@ impl Mover<'_> {
                 // A closure passed for a non-escaping parameter borrows the
                 // noncopyable variables it uses for the duration of the call.
                 let nonescaping = std::mem::take(&mut self.nonescaping_closure);
+                // See `Checker::local_func_value`.
+                let local_func = c.body.stmts.iter().any(|s| s.span == e.span);
                 for cap in &c.captures {
                     let n = cap.name.clone();
                     self.use_var(&n, Ctx::Borrow, e.span, false)?;
@@ -928,6 +948,9 @@ impl Mover<'_> {
                             format!("noncopyable '{}' cannot be captured by an escaping closure", source_name(&n)),
                         )
                         .with_note("pass the closure directly to a non-escaping parameter to borrow it"));
+                    }
+                    if local_func && self.vars.get(&n).is_some_and(|v| v.noncopyable) {
+                        self.escaped.insert(n);
                     }
                 }
                 let outer = self.vars.clone();

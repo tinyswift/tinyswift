@@ -457,7 +457,7 @@ pub fn generate(checked: &Checked, module: &str) -> String {
         {
             // The class's own stored property defaults; the superclass
             // initializer sets the inherited ones.
-            let defaults = g.struct_defaults(id);
+            let defaults = if sig.delegates { Vec::new() } else { g.struct_defaults(id) };
             let info = &checked.structs[id.0 as usize];
             let fields = info.fields[info.own_start..].to_vec();
             for (fi, d) in fields.iter().zip(defaults) {
@@ -474,7 +474,7 @@ pub fn generate(checked: &Checked, module: &str) -> String {
             let t = sig.ret;
             let init = match t {
                 Type::Struct(id) => {
-                    let defaults = g.struct_defaults(id);
+                    let defaults = if sig.delegates { Vec::new() } else { g.struct_defaults(id) };
                     let fields = checked.structs[id.0 as usize].fields.clone();
                     let mut parts = Vec::new();
                     for (fi, d) in fields.iter().zip(defaults) {
@@ -2895,7 +2895,7 @@ impl<'a> Gen<'a> {
                 let passed = captures.iter().map(|cap| match cap {
                     Capture { name, .. } if name == "self" && self.in_mutating => "(*v_self)".to_string(),
                     Capture { name, .. } if name == "self" => "v_self".to_string(),
-                    Capture { name, boxed: true, .. } => mangle("bx_", name),
+                    Capture { name, boxed: true, .. } => format!("(ts_obj *){}", mangle("bx_", name)),
                     Capture { name, .. } => var(name),
                 });
                 let vals: Vec<String> = passed.chain(vals).collect();

@@ -72,8 +72,10 @@ func demo() {
     grid.clearEdges()
     print(grid.cells)
 
-    let s = xs.span
-    apply { print(s[0], s.count) }
+    do {
+        let s = xs.span
+        apply { print(s[0], s.count) }
+    }
     for round in 0..<3 {
         var again = xs.mutableSpan
         again[round] = -round

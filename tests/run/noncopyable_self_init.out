@@ -11,6 +11,14 @@ close 0 none r
 close 7 one r
 3 many
 close 3 many r
+42 43
+2
+end 2 F
+end 43 C
+end 42 C
+next copied
+next moved
+6 7
 41
 close 20 a r
 close 21 b r
