@@ -729,6 +729,8 @@ mod tests {
         assert!(moves("@MainActor func f() -> Int { return 1 }", "", "2"));
         assert!(moves("@MainActor var n = 1", "", "2"));
         assert!(moves("", "", "Int.random(in: 1...6)"));
+        let mutex = "import Synchronization\nlet m = Mutex([1])";
+        assert!(moves(mutex, "", "m.withLock { $0.append(2)\nreturn $0.count }"));
         // Tasks that start tasks.
         let group = "await withTaskGroup(of: Int.self) { g in\ng.addTask { 1 }\nreturn await g.next()! }";
         assert!(moves("", "", group));
@@ -799,5 +801,8 @@ mod tests {
         assert!(!moves(main, "", "await Task { @MainActor in 1 }.value"));
         assert!(!moves("struct S { @MainActor var n: Int { return 1 } }", "", "1"));
         assert!(!moves("", "", "readLine()?.count ?? 0"));
+        // A mutex shares only values that are Sendable.
+        let mutex = "import Synchronization\nfinal class C { var n = 1 }";
+        assert!(!moves(&format!("{mutex}\nlet m = Mutex(C())"), "", "m.withLock { $0.n += 1\nreturn $0.n }"));
     }
 }

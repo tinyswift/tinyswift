@@ -617,6 +617,7 @@ fn tasks_suspend() {
         "groups",
         "large_blocks",
         "main_actor",
+        "mutex",
         "parallel",
         "sleeping",
         "streams",

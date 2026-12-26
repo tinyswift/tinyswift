@@ -48,6 +48,45 @@ void ts_par_once_done(int64_t i) {
     pthread_mutex_unlock(&ts_par_once_lock);
 }
 
+/* The lock of a `Mutex`: 0 free, 1 held, 2 held with threads waiting. The
+   thread waits, not just the task: the function that waits isn't `async`, so
+   no other task may run here meanwhile. Whoever holds the lock isn't
+   suspended while it does. */
+static struct { _Alignas(64) pthread_mutex_t lock; pthread_cond_t freed; } ts_par_mutexes[64] =
+    { [0 ... 63] = { PTHREAD_MUTEX_INITIALIZER, PTHREAD_COND_INITIALIZER } };
+#define TS_PAR_MUTEX(p) (&ts_par_mutexes[((uint64_t)(uintptr_t)(p) * 0x9E3779B97F4A7C15u) >> 58])
+/* How many the thread holds; tasks it starts meanwhile wait (coro.rs). */
+__thread int ts_par_held;
+void ts_par_mutex_lock(int64_t *lock) {
+    ts_par_held++;
+    /* Look at it less and less often, for a few microseconds in all. */
+    for (int pause = 1; pause <= 1024; pause *= 2) {
+        int64_t unlocked = 0;
+        if (__atomic_load_n(lock, __ATOMIC_RELAXED) == 0
+            && __atomic_compare_exchange_n(lock, &unlocked, 1, 0, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) return;
+        for (int i = 0; i < pause; i++) {
+#if defined(__x86_64__)
+            __builtin_ia32_pause();
+#elif defined(__aarch64__)
+            __asm__ volatile("yield");
+#else
+            __asm__ volatile("");
+#endif
+        }
+    }
+    pthread_mutex_lock(&TS_PAR_MUTEX(lock)->lock);
+    while (__atomic_exchange_n(lock, 2, __ATOMIC_ACQUIRE) != 0)
+        pthread_cond_wait(&TS_PAR_MUTEX(lock)->freed, &TS_PAR_MUTEX(lock)->lock);
+    pthread_mutex_unlock(&TS_PAR_MUTEX(lock)->lock);
+}
+void ts_par_mutex_unlock(int64_t *lock) {
+    ts_par_held--;
+    if (__atomic_exchange_n(lock, 0, __ATOMIC_RELEASE) != 2) return;
+    pthread_mutex_lock(&TS_PAR_MUTEX(lock)->lock);
+    pthread_cond_broadcast(&TS_PAR_MUTEX(lock)->freed);
+    pthread_mutex_unlock(&TS_PAR_MUTEX(lock)->lock);
+}
+
 /* The next random number, for all threads: splitmix64, whose state only
    ever has a constant added to it. Never 0. */
 #include <time.h>

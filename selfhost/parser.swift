@@ -1583,7 +1583,7 @@ struct Parser {
         }
         _ = bump()
         let name = try identName()
-        if name == "Foundation" || name == "_Volatile" {
+        if name == "Foundation" || name == "_Volatile" || name == "Synchronization" {
             imports.append(name)
         } else if !testable && name != "Testing" {
             throw ParseError(message: "no such module '\(name)'")

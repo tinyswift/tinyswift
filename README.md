@@ -486,6 +486,8 @@ Child tasks (of a task group or `async let`) and `Task.detached` run on all
 CPU cores in native programs, if they share nothing with the rest of the
 program but `Sendable` values and actors; a task that uses a global variable,
 or code marked `@MainActor`, takes turns with the others on one thread.
+`Mutex` (`import Synchronization`) holds a value that such tasks change in
+turns: `hits.withLock { $0 += 1 }`.
 `TINYSWIFT_THREADS` sets the number of threads. In WebAssembly, tasks run one
 after the other.
 

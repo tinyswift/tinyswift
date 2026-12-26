@@ -638,6 +638,9 @@ impl Checker {
         if self.co_entry.is_some() && SHARED_HANDLES.contains(&name) {
             return args.iter().all(|a| self.is_sendable(*a, seen));
         }
+        if self.is_mutex(t) {
+            return args.iter().all(|a| self.is_sendable(*a, seen));
+        }
         let mut c = Some(id);
         while let Some(x) = c {
             if self.conformances.get(&x).is_some_and(|ps| ps.iter().any(|q| q == "Sendable")) {

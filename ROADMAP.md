@@ -671,8 +671,11 @@ Status: ✅ done · 🚧 in progress · ⏳ planned
   initializers, computed properties, protocols and function types still
   keep all tasks there.) Random numbers come from one sequence that the
   threads share.
-* 🚧 Tasks on several CPU cores, for the rest of what may run in
-  parallel: locks (`Mutex`). The design:
+* ✅ `Mutex` (`import Synchronization`): `withLock` gives its closure the
+  value in the mutex, one thread at a time. Tasks started inside it begin
+  once the lock is free again. (`withLockIfAvailable` and `Atomic` are
+  not there yet.)
+* ✅ The design of tasks on several CPU cores:
   * **What runs in parallel** is what Swift runs off the main actor: task
     group children and `async let`, then `Task.detached` and tasks started
     outside any actor. Tasks started by top-level code stay on the main

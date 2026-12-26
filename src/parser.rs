@@ -227,9 +227,9 @@ fn main_actor_marks(tokens: &[Token]) -> (Vec<usize>, bool) {
     (marks, elsewhere)
 }
 
-/// The parts of Foundation tinyswift provides, and Swift's memory-mapped
-/// registers (see sema/stdlib.rs).
-pub const LIBRARY_MODULES: [&str; 2] = ["Foundation", "_Volatile"];
+/// The parts of Foundation tinyswift provides, Swift's memory-mapped
+/// registers and `Mutex` (see sema/stdlib.rs).
+pub const LIBRARY_MODULES: [&str; 3] = ["Foundation", "_Volatile", "Synchronization"];
 
 /// Attributes the parser drops.
 const NO_OP_ATTRIBUTES: [&str; 8] = [
