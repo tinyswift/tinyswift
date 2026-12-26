@@ -1,0 +1,12 @@
+get 0 1
+set 0 1
+get 1 0
+set 1 0
+get 1 1
+set 1 1
+get 1 1
+set 1 1
+get 0 0
+set 0 0
+7 20 8 ["x"] 1
+[10, 4, 0] 4

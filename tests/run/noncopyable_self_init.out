@@ -1,0 +1,27 @@
+1 101 log copy
+close 1 log r
+reopened 2
+close 101 log copy r
+close 2 log r
+open 5 w
+close 5 file 5 w
+0 none
+close 0 none r
+7 one
+close 7 one r
+3 many
+close 3 many r
+42 43
+2
+end 2 F
+end 43 C
+end 42 C
+next copied
+next moved
+6 7
+41
+close 20 a r
+close 21 b r
+held 3
+close 3 slot r
+empty

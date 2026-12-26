@@ -45,7 +45,8 @@ struct Target {
     continues: Flow,
 }
 
-struct Di {
+struct Di<'a> {
+    sigs: &'a HashMap<String, FuncSig>,
     /// Variables declared without a value, by unique name: mutable?
     tracked: HashMap<String, bool>,
     /// `let` constants of enclosing functions declared without a value: a
@@ -57,28 +58,28 @@ struct Di {
     throws: Vec<Flow>,
 }
 
-pub(super) fn check(program: &Program) -> Result<()> {
+pub(super) fn check(program: &Program, sigs: &HashMap<String, FuncSig>) -> Result<()> {
     let none = HashSet::new();
     let mut top = Vec::new();
     for item in &program.items {
         match item {
             Item::Stmt(s) => top.push(s.clone()),
-            Item::Func(f) => body(&f.body, &none)?,
+            Item::Func(f) => body(&f.body, &none, sigs)?,
             Item::Struct(StructDecl { methods, .. })
             | Item::Enum(EnumDecl { methods, .. })
             | Item::Extension(ExtensionDecl { methods, .. }) => {
                 for f in methods {
-                    body(&f.body, &none)?;
+                    body(&f.body, &none, sigs)?;
                 }
             }
             _ => {}
         }
     }
-    body(&Block { stmts: top }, &none)
+    body(&Block { stmts: top }, &none, sigs)
 }
 
-fn body(b: &Block, frozen: &HashSet<String>) -> Result<()> {
-    let mut di = Di { tracked: HashMap::new(), frozen: frozen.clone(), targets: Vec::new(), throws: Vec::new() };
+fn body(b: &Block, frozen: &HashSet<String>, sigs: &HashMap<String, FuncSig>) -> Result<()> {
+    let mut di = Di { sigs, tracked: HashMap::new(), frozen: frozen.clone(), targets: Vec::new(), throws: Vec::new() };
     di.block(b, &mut Some(St::default()))
 }
 
@@ -90,7 +91,7 @@ fn is_true(conds: &[Cond]) -> bool {
     matches!(conds, [Cond::Expr(Expr { kind: ExprKind::Bool(true), .. })])
 }
 
-impl Di {
+impl Di<'_> {
     fn block(&mut self, b: &Block, st: &mut Flow) -> Result<()> {
         for s in &b.stmts {
             self.stmt(s, st, None)?;
@@ -336,10 +337,22 @@ impl Di {
                 })?;
                 *st = join(end, breaks);
             }
-            StmtKind::LocalFunc(f) => body(&f.body, &self.frozen)?,
+            StmtKind::LocalFunc(f) => body(&f.body, &self.outer_constants(), self.sigs)?,
             StmtKind::Labeled { label, body } => self.stmt(body, st, Some(label))?,
         }
         Ok(())
+    }
+
+    /// Whether `symbol` is a local function that uses variables around it.
+    fn captures(&self, symbol: &str) -> bool {
+        self.sigs.get(symbol).is_some_and(|s| !s.captures.is_empty())
+    }
+
+    /// The constants that closures and local functions here may not assign.
+    fn outer_constants(&self) -> HashSet<String> {
+        let mut frozen = self.frozen.clone();
+        frozen.extend(self.tracked.iter().filter(|(_, m)| !**m).map(|(n, _)| n.clone()));
+        frozen
     }
 
     /// An error may be thrown in state `st`.
@@ -407,9 +420,14 @@ impl Di {
                 for cap in &c.captures {
                     self.uninit(&cap.name, e.span, st, "captured by a closure")?;
                 }
-                let mut frozen = self.frozen.clone();
-                frozen.extend(self.tracked.iter().filter(|(_, m)| !**m).map(|(n, _)| n.clone()));
-                body(&c.body, &frozen)
+                body(&c.body, &self.outer_constants(), self.sigs)
+            }
+            ExprKind::Call { target: CallTarget::Func(f), .. } if self.captures(f) => {
+                children(e).into_iter().try_for_each(|c| self.expr(c, st))?;
+                for cap in &self.sigs[f].captures {
+                    self.uninit(&cap.name, e.span, st, "captured by a local function")?;
+                }
+                Ok(())
             }
             _ => children(e).into_iter().try_for_each(|c| self.expr(c, st)),
         }

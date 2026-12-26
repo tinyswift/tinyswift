@@ -468,7 +468,7 @@ impl<'a> Ctx<'a> {
     /// parameters; the result, then `self` again for a `mutating` member,
     /// then each `inout` parameter's final value.
     fn shape(&self, sig: &FuncSig, span: Span) -> Result<(Vec<Type>, Vec<Type>)> {
-        let mut params = Vec::new();
+        let mut params = self.capture_slots(&sig.captures);
         let mut rets = self.leaves_at(sig.ret, span)?;
         if Self::takes_self(sig) {
             let (id, mutating) = sig.owner.unwrap();
@@ -1304,6 +1304,15 @@ fn lower_func<'a>(cx: &'a Ctx<'a>, f: &'a FuncDecl, body_only: bool) -> Result<F
         b.declare_ty(name, t);
         b.write_var(name, vals);
     };
+    // The variables of enclosing functions, or their boxes.
+    for cap in &sig.captures {
+        if cap.boxed {
+            take(&mut b, &closure::box_var(&cap.name), Type::Object);
+            b.declare_ty(&cap.name, cap.ty);
+        } else {
+            take(&mut b, &cap.name, cap.ty);
+        }
+    }
     if body_only {
         take(&mut b, "self", sig.ret);
     } else if Ctx::takes_self(sig) {
@@ -1331,9 +1340,14 @@ fn lower_func<'a>(cx: &'a Ctx<'a>, f: &'a FuncDecl, body_only: bool) -> Result<F
         let mut vals = Vec::new();
         if let Type::Struct(_) | Type::Class(_) = st {
             let fields = &cx.info(id).fields;
-            let defaults = cx.defaults.get(&id).cloned().unwrap_or_default();
+            let mut defaults = cx.defaults.get(&id).cloned().unwrap_or_default();
+            if sig.delegates {
+                defaults.clear();
+            }
+            // `super.init` sets the inherited ones.
+            let inherited = if cx.info(id).superclass.is_some() { cx.info(id).own_start } else { 0 };
             for (i, fi) in fields.iter().enumerate() {
-                match defaults.get(i).copied().flatten() {
+                match defaults.get(i).copied().flatten().filter(|_| i >= inherited) {
                     Some(d) => vals.extend(b.expr(d)?),
                     None => {
                         let l = cx.leaves_at(fi.ty, f.name_span)?;
@@ -1351,6 +1365,9 @@ fn lower_func<'a>(cx: &'a Ctx<'a>, f: &'a FuncDecl, body_only: bool) -> Result<F
         }
         b.write_var("self", vals);
         b.is_init = true;
+    }
+    if body_only && let Type::Class(id) = sig.ret {
+        b.own_defaults(id)?;
     }
     b.push_scope();
     // Parameters the callee owns are released when it returns.
@@ -1929,6 +1946,28 @@ impl<'a> FnBuilder<'a> {
         let tys = self.cx.leaves(Type::Struct(id)).unwrap_or_default();
         self.write_place(&Place { root: Root::obj(obj), offset: 0, tys }, fields);
         obj
+    }
+
+    /// Sets the stored properties that class `id` itself declares, in the
+    /// object `self`, to their defaults.
+    fn own_defaults(&mut self, id: StructId) -> Result<()> {
+        let info = self.cx.info(id);
+        let defaults = self.cx.defaults.get(&id).cloned().unwrap_or_default();
+        let start = if info.superclass.is_some() { info.own_start } else { 0 };
+        let obj = self.read_var("self")[0];
+        let mut offset = 0;
+        for (i, fi) in info.fields.iter().enumerate() {
+            let tys = self.cx.leaves(fi.ty).unwrap_or_default();
+            let size = tys.len();
+            if i >= start
+                && let Some(d) = defaults.get(i).copied().flatten()
+            {
+                let v = self.expr(d)?;
+                self.write_place(&Place { root: Root::obj(obj), offset, tys }, v);
+            }
+            offset += size;
+        }
+        Ok(())
     }
 
     /// Makes the innermost scope own the references `var` holds.
@@ -3342,7 +3381,8 @@ impl<'a> FnBuilder<'a> {
                     ExprKind::Name(n) => n.as_str(),
                     _ => "self",
                 };
-                if self.var_types.contains_key(name) && self.owned.iter().any(|s| s.iter().any(|v| v == name)) {
+                let owner = if self.is_boxed(name) { closure::box_var(name) } else { name.to_string() };
+                if self.var_types.contains_key(name) && self.owned.iter().flatten().any(|v| *v == owner) {
                     let v = self.read_var(name);
                     let tys: Vec<Type> = v.iter().map(|x| self.types[x.0 as usize]).collect();
                     let z = self.zeros(&tys);
@@ -3884,6 +3924,15 @@ impl<'a> FnBuilder<'a> {
             return Ok(res);
         }
         let (_, rets) = self.cx.shape(sig, span)?;
+        if !sig.captures.is_empty() {
+            let mut vals = Vec::new();
+            for cap in &sig.captures {
+                let var = if cap.boxed { closure::box_var(&cap.name) } else { cap.name.clone() };
+                vals.extend(self.read_var(&var));
+            }
+            vals.append(&mut call.vals);
+            call.vals = vals;
+        }
         let noted = self.begin_accesses();
         let res = if name.starts_with("c:ts_co_") {
             self.switch_call(name, call.vals, &rets)
@@ -3950,16 +3999,25 @@ impl<'a> FnBuilder<'a> {
                     vals.push(self.expr(&a.value)?);
                 }
                 let defaults = self.cx.defaults.get(id).cloned().unwrap_or_default();
-                let mut out = Vec::new();
-                for (i, m) in mapping.iter().enumerate() {
-                    match m {
-                        Some(a) => out.extend(vals[*a].clone()),
-                        None => {
-                            let d = defaults[i].expect("field default");
-                            out.extend(self.expr(d)?);
-                        }
-                    }
+                // A class's own defaults run before those it inherits.
+                let mut order = Vec::new();
+                let mut end = mapping.len();
+                let mut class = Some(*id);
+                while let Some(c) = class {
+                    let info = self.cx.info(c);
+                    let start = if info.superclass.is_some() { info.own_start } else { 0 };
+                    order.extend(start..end);
+                    end = start;
+                    class = info.superclass;
                 }
+                let mut parts = vec![Vec::new(); mapping.len()];
+                for i in order {
+                    parts[i] = match mapping[i] {
+                        Some(a) => vals[a].clone(),
+                        None => self.expr(defaults[i].expect("field default"))?,
+                    };
+                }
+                let out = parts.concat();
                 if self.cx.info(*id).is_class {
                     return Ok(vec![self.new_object(*id, out)]);
                 }
@@ -4073,6 +4131,16 @@ impl<'a> FnBuilder<'a> {
                 let (x, y) = (self.read_place(&a), self.read_place(&b));
                 self.write_place(&a, y);
                 self.write_place(&b, x);
+                let mut offset = 0;
+                for f in &self.cx.info(id).fields {
+                    if args.len() > 2 && f.name == crate::parser::DISCARDED {
+                        // An initializer: the old contents are no value yet.
+                        let yes = self.constant(Type::Bool, Const::Bool(true));
+                        let flag = Place { offset, tys: vec![Type::Bool], ..at(v) };
+                        self.write_place(&flag, vec![yes]);
+                    }
+                    offset += self.cx.count(f.ty);
+                }
                 self.release(&[obj, v]);
                 return Ok(None);
             }
@@ -4102,6 +4170,13 @@ impl<'a> FnBuilder<'a> {
                 let s = self.emit_call("rt:_tsStrRepairUTF8", vec![s], &[Type::String])[0];
                 self.release(&[p]);
                 return Ok(Some(s));
+            }
+            "__tsSetShared" => {
+                let p = self.one(&args[0].value)?;
+                let i = self.one(&args[1].value)?;
+                let v = self.expr(&args[2].value)?;
+                self.set_shared(p, i, args[0].value.ty.array_elem().unwrap(), &v);
+                return Ok(None);
             }
             "__tsVolatileLoad" | "__tsVolatileStore" => {
                 return Err(unsupported(e.span, "memory-mapped registers (they need the C backend)"));

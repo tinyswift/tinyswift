@@ -65,7 +65,7 @@ func checkSpans(_ items: [Item]) throws {
             try checkSpanResult(f)
         case .typeDecl(let d):
             for f in d.body.fields {
-                if let t = f.type, case .generic("Span", _) = t {
+                if let t = f.type, case .generic(let n, _) = t, n == "Span" || n == "MutableSpan" {
                     let kind = d.kind == "struct" ? "struct" : "class"
                     throw CheckError(
                         message:
@@ -83,8 +83,8 @@ func checkSpans(_ items: [Item]) throws {
 }
 
 func checkSpanResult(_ f: FuncDecl) throws {
-    if let t = f.ret, case .generic("Span", _) = t {
-        throw CheckError(message: "a function cannot return a 'Span': a span may not outlive the value it views")
+    if let t = f.ret, case .generic(let n, _) = t, n == "Span" || n == "MutableSpan" {
+        throw CheckError(message: "a function cannot return a '\(n)': a span may not outlive the value it views")
     }
 }
 
@@ -257,6 +257,12 @@ func rethrowingArrayMethod(_ name: String, _ labels: String) -> String? {
         return "__tsFirstWhere"
     case ("reduce", ","):
         return "__tsReduce"
+    case ("removeAll", "where"), ("removeAll", ""):
+        return "__tsRemoveAllWhere"
+    case ("sort", "by"), ("sort", ""):
+        return "__tsSortBy"
+    case ("sorted", "by"), ("sorted", ""):
+        return "__tsSortedBy"
     default:
         return nil
     }
@@ -553,15 +559,22 @@ extension Checker {
 
     // `a..<b`: the library's ranges hold integers or `Double`s.
     mutating func rangeCall(_ name: String, _ args: [Arg]) throws -> Ty {
-        var types: [Ty] = []
         for a in args {
-            let t = try expr(a.value, .int)
-            if same(t, .double) {
+            var double = false
+            if case .float = a.value {
+                double = true
+            } else if plainExpr(a.value), let t = try? expr(a.value, .int) {
+                double = same(t, .double)
+            }
+            if double {
                 return try call(.name(name + "Double"), args, nil)
             }
-            types.append(t)
         }
-        for t in types where !same(t, .int) {
+        for a in args {
+            let t = try expr(a.value, .int)
+            if same(t, .int) {
+                continue
+            }
             throw CheckError(message: "ranges of '\(display(t))' are not supported yet; only ranges of 'Int' are")
         }
         return .named(name == "__tsRange" ? "Range" : "ClosedRange")
@@ -735,10 +748,10 @@ extension Checker {
             if let f = arrayLibraryMethod(name, key, args.count) {
                 return try call(.name(f), [unlabeled(checked(rt))] + withoutLabels(args), expected)
             }
-            if let last = args.last, case .closure(let c) = last.value, c.throws || blockThrows(c.body),
-                let f = rethrowingArrayMethod(name, key)
-            {
-                return try call(.name(f), [unlabeled(checked(rt))] + withoutLabels(args), expected)
+            if let f = rethrowingArrayMethod(name, key), let last = args.last, throwsErrors(last.value) {
+                let changes = f == "__tsRemoveAllWhere" || f == "__tsSortBy"
+                let first = changes ? Expr.inOut(recv) : checked(rt)
+                return try call(.name(f), [unlabeled(first)] + withoutLabels(args), expected)
             }
         case .string:
             var all = args
@@ -854,6 +867,17 @@ extension Checker {
             try tryMarked(anyError)
         }
         return r
+    }
+
+    // Whether `f` is a function that throws.
+    mutating func throwsErrors(_ f: Expr) -> Bool {
+        if case .closure(let c) = f {
+            return c.throws || blockThrows(c.body)
+        }
+        if plainExpr(f), let t = try? expr(f, nil), case .function(_, _, let effects) = t {
+            return effects.hasSuffix("throws")
+        }
+        return false
     }
 
     // Members of a value of type `bt` that stand for library calls, or nil.
@@ -1007,13 +1031,17 @@ extension Checker {
 
     // `s[i..<j]`, `s[i...]`, ... with `String.Index` bounds: a string (a
     // copy). Nil for integer bounds.
-    mutating func stringSlice(_ bounds: [Arg]) throws -> Ty? {
-        for b in bounds {
-            let t = try expr(b.value, nil)
-            if isInteger(t) {
-                return nil
+    mutating func stringSlice(_ bounds: [Arg]) throws -> Ty {
+        for b in bounds where plainExpr(b.value) {
+            if let t = try? expr(b.value, nil), isInteger(t) {
+                throw CheckError(
+                    message:
+                    "'subscript(_:)' is unavailable: cannot subscript String with an integer range, use a String.Index range instead"
+                )
             }
-            try convert(t, .named("__StringIndex"))
+        }
+        for b in bounds {
+            try convert(try expr(b.value, .named("__StringIndex")), .named("__StringIndex"))
         }
         return .string
     }

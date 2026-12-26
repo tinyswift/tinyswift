@@ -1,0 +1,6 @@
+close 2
+deinit 2
+after
+eat 6
+deinit 6
+end

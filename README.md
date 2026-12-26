@@ -357,13 +357,19 @@ error: 'h' used after consume
 ```
 
 A move costs nothing at run time: backends hand the reference over instead
-of retaining it. See `tests/run/noncopyable.swift`.
+of retaining it. Classes can own noncopyable values, and closures passed
+along and local functions can borrow them. See `tests/run/noncopyable.swift`
+and `tests/run/noncopyable_in_class.swift`.
 
 Swift 6.2's fixed-size and view types are there too: `InlineArray<3, Int>`
 holds exactly three elements (an array literal must have three, and copies
 are independent values), and `xs.span` (of an array or an inline array) is a
 read-only `Span` that may not outlive what it views: functions do not return
-spans and types do not store them. See `tests/run/inline_arrays.swift`.
+spans, types do not store them and escaping closures do not capture them.
+`xs.mutableSpan` is a `MutableSpan`, which changes the elements in place. The
+compiler rejects changing an array (or, with a `MutableSpan`, using it at all)
+while a span of it is still going to be used. See
+`tests/run/inline_arrays.swift` and `tests/run/mutable_spans.swift`.
 
 ## Exclusive access
 

@@ -437,6 +437,9 @@ pub fn generate(checked: &Checked, module: &str) -> String {
         g.in_init = f.kind == FuncKind::Init;
         g.throws_ret = sig.throws.map(|_| sig.ret);
         g.push_scope(ScopeKind::Function);
+        for cap in sig.captures.iter().filter(|c| c.boxed) {
+            g.open_box(cap);
+        }
         // Parameters the callee owns are released when it returns.
         for ((p, &o), &t) in f.params.iter().zip(&sig.owned).zip(&sig.params) {
             if o {
@@ -454,7 +457,7 @@ pub fn generate(checked: &Checked, module: &str) -> String {
         {
             // The class's own stored property defaults; the superclass
             // initializer sets the inherited ones.
-            let defaults = g.struct_defaults(id);
+            let defaults = if sig.delegates { Vec::new() } else { g.struct_defaults(id) };
             let info = &checked.structs[id.0 as usize];
             let fields = info.fields[info.own_start..].to_vec();
             for (fi, d) in fields.iter().zip(defaults) {
@@ -471,7 +474,7 @@ pub fn generate(checked: &Checked, module: &str) -> String {
             let t = sig.ret;
             let init = match t {
                 Type::Struct(id) => {
-                    let defaults = g.struct_defaults(id);
+                    let defaults = if sig.delegates { Vec::new() } else { g.struct_defaults(id) };
                     let fields = checked.structs[id.0 as usize].fields.clone();
                     let mut parts = Vec::new();
                     for (fi, d) in fields.iter().zip(defaults) {
@@ -978,6 +981,13 @@ impl<'a> Gen<'a> {
             let star = if mutating { " *" } else { " " };
             ps.push(format!("{}{star}v_self", struct_c_name(id)));
         }
+        for cap in &sig.captures {
+            ps.push(match cap {
+                Capture { name, .. } if name == "self" => format!("{} v_self", c_type(cap.ty)),
+                Capture { name, boxed: true, .. } => format!("ts_obj *{}", mangle("bx_", name)),
+                Capture { name, .. } => format!("const {} {}", c_type(cap.ty), var(name)),
+            });
+        }
         for (p, t) in f.params.iter().zip(&sig.params) {
             let star = if p.inout { " *" } else { " " };
             // A C function's function pointer parameter.
@@ -1169,10 +1179,8 @@ impl<'a> Gen<'a> {
             if cap.name == "self" {
                 self.line(&format!("{} v_self = env->c{i};", c_type(cap.ty)));
             } else if cap.boxed {
-                let tb = self.box_type(cap.ty);
-                let (bx, p) = (mangle("bx_", &cap.name), mangle("p_", &cap.name));
-                self.line(&format!("ts_obj *{bx} = env->c{i};"));
-                self.line(&format!("{} *{p} = &(({tb} *){bx})->v;", c_type(cap.ty)));
+                self.line(&format!("ts_obj *{} = env->c{i};", mangle("bx_", &cap.name)));
+                self.open_box(cap);
             } else {
                 self.line(&format!("const {} {} = env->c{i};", c_type(cap.ty), var(&cap.name)));
             }
@@ -1219,6 +1227,13 @@ impl<'a> Gen<'a> {
             self.line(&format!("{e}->c{i} = {v};"));
         }
         self.owned(Type::func(c.param_types.clone(), c.ret_type), &format!("((ts_fn){{ (void *){name}, {e} }})"))
+    }
+
+    /// Declares the pointer to the variable in the box of `cap`.
+    fn open_box(&mut self, cap: &Capture) {
+        let tb = self.box_type(cap.ty);
+        let (bx, p) = (mangle("bx_", &cap.name), mangle("p_", &cap.name));
+        self.line(&format!("{} *{p} = &(({tb} *){bx})->v;", c_type(cap.ty)));
     }
 
     /// For a class initializer: the prototype of its body, which takes the
@@ -2564,11 +2579,17 @@ impl<'a> Gen<'a> {
             return Some(t);
         }
         let c = match &x.kind {
-            ExprKind::Name(n) if !self.checked.boxed.contains(n) && !self.checked.inout_vars.contains(n) => var(n),
+            ExprKind::Name(n) if self.checked.boxed.contains(n) => format!("(*{})", mangle("p_", n)),
+            ExprKind::Name(n) if !self.checked.inout_vars.contains(n) => var(n),
             ExprKind::SelfRef if !self.in_mutating => "v_self".to_string(),
             _ => return None,
         };
-        if !self.managed(x.ty) || !self.scopes.iter().any(|s| s.locals.iter().any(|(l, _)| *l == c)) {
+        // The local that owns it: the box of a captured variable.
+        let owner = match &x.kind {
+            ExprKind::Name(n) if self.checked.boxed.contains(n) => mangle("bx_", n),
+            _ => c.clone(),
+        };
+        if !self.managed(x.ty) || !self.scopes.iter().any(|s| s.locals.iter().any(|(l, _)| *l == owner)) {
             return None;
         }
         let t = self.fresh();
@@ -2589,6 +2610,11 @@ impl<'a> Gen<'a> {
         for f in &checked.structs[id.0 as usize].fields {
             let (n, t) = (field(&f.name), self.fresh());
             self.line(&format!("{{ {} {t} = {obj}->{n}; {obj}->{n} = {v}->{n}; {v}->{n} = {t}; }}", c_type(f.ty)));
+        }
+        let discarded = self.checked.structs[id.0 as usize].field(crate::parser::DISCARDED).is_some();
+        if args.len() > 2 && discarded {
+            // An initializer: the old contents are no value yet.
+            self.line(&format!("{v}->{} = true;", field(crate::parser::DISCARDED)));
         }
         self.line(&format!("ts_release({v});"));
         "0".into()
@@ -2865,6 +2891,14 @@ impl<'a> Gen<'a> {
                         }
                     }
                 }
+                let captures = &self.checked.funcs[symbol].captures;
+                let passed = captures.iter().map(|cap| match cap {
+                    Capture { name, .. } if name == "self" && self.in_mutating => "(*v_self)".to_string(),
+                    Capture { name, .. } if name == "self" => "v_self".to_string(),
+                    Capture { name, boxed: true, .. } => format!("(ts_obj *){}", mangle("bx_", name)),
+                    Capture { name, .. } => var(name),
+                });
+                let vals: Vec<String> = passed.chain(vals).collect();
                 format!("{}({})", func(symbol), vals.join(", "))
             }
             CallTarget::Init(id, mapping) => {
@@ -4040,6 +4074,20 @@ impl<'a> Gen<'a> {
             }
             "__tsUTF8" => self.owned(e.ty, &format!("ts_str_utf8({}, &{})", vals[0], arr_desc(e.ty))),
             "__tsStringFromUTF8" => self.owned(Type::String, &format!("ts_str_from_utf8({})", vals[0])),
+            "__tsSetShared" => {
+                let t = args[2].value.ty;
+                let (at, old) = (self.fresh(), self.fresh());
+                let ct = c_type(t);
+                let v = self.retain_e(t, &vals[2]);
+                self.line(&format!("{ct} *{at} = ({ct} *)ts_arr_at({}, {});", vals[0], vals[1]));
+                self.line(&format!("{ct} {old} = *{at};"));
+                self.line(&format!("*{at} = {v};"));
+                match self.release_s(t, &old) {
+                    Some(r) => self.line(&r),
+                    None => self.line(&format!("(void){old};")),
+                }
+                "0".into()
+            }
             // Memory-mapped hardware registers (`import _Volatile`).
             "__tsVolatileLoad" => {
                 format!("(*(volatile {} *)(uintptr_t)({}))", c_type(e.ty), vals[0])

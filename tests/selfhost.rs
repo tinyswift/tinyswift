@@ -796,11 +796,17 @@ fn ported_checker_agrees() {
     let mut sources: Vec<String> = corpus().iter().map(|f| std::fs::read_to_string(f).unwrap()).collect();
     sources.retain(|src| !src.lines().any(|l| l == "@@@@"));
     sources.extend(include_str!("selfhost_probes.txt").split("\n@@@@\n").map(String::from));
-    for src in sources {
-        let verdict = match tinyswift::check(&src) {
-            Ok(_) => "ok".to_string(),
-            Err(d) => format!("error: {}", d.message),
-        };
+    let verdict = |src: &str| match tinyswift::check(src) {
+        Ok(_) => "ok".to_string(),
+        Err(d) => format!("error: {}", d.message),
+    };
+    // Test threads have 2 MB of stack, which nested closures use up in a
+    // debug build; the compiler runs on the main thread, with 8 MB.
+    let verdicts: Vec<String> = std::thread::scope(|scope| {
+        let check = || sources.iter().map(|src| verdict(src)).collect();
+        std::thread::Builder::new().stack_size(8 << 20).spawn_scoped(scope, check).unwrap().join().unwrap()
+    });
+    for (src, verdict) in sources.into_iter().zip(verdicts) {
         texts.push(src);
         want.push(verdict);
     }

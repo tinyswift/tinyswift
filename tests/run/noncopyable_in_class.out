@@ -1,0 +1,33 @@
+open 1
+open 7
+token 2
+4 4
+open 3
+deinit 4
+token 3
+open 9
+deinit 20
+token 9
+open 5
+close 5
+true
+token 7
+end
+deinit 9
+deinit 7
+open 3
+idle
+3
+close 3
+close -1
+close 4
+caught
+close 50
+x 51
+close 50
+52
+close 50
+close 52
+close 51
+close 60
+61

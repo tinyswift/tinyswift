@@ -847,6 +847,16 @@ impl<'a> FnBuilder<'a> {
         Ok(v)
     }
 
+    /// Replaces element `i` of the array `p`, even if others share it.
+    pub(super) fn set_shared(&mut self, p: Value, i: Value, elem: Type, v: &[Value]) {
+        let n = self.array_count(p);
+        self.check_index(i, n);
+        let old = self.load_element(p, i, elem);
+        self.store_element(p, i, elem, v);
+        self.release(&old);
+        self.release(&[p]);
+    }
+
     /// `a[i]` as storage: the array is made unique first.
     pub(super) fn element_place(&mut self, base: &'a Expr, index: &'a Expr, tys: Vec<Type>) -> Result<Place> {
         let elem = base.ty.array_elem().unwrap();

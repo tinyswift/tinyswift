@@ -1,5 +1,6 @@
 struct Point {
     var x = 0
+    mutating func move() { x += 1 }
 }
 struct Path {
     var points = [Point()]
@@ -9,5 +10,5 @@ struct Path {
     }
 }
 var p = Path()
-// expect-error: 13:1: changing part of a subscript's value is not supported yet
-p[0].x = 3
+// expect-error: 14:1: changing part of a subscript's value is not supported yet
+p[0].move()

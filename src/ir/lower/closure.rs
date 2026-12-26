@@ -47,10 +47,10 @@ impl<'a> Ctx<'a> {
         self.numbers.get(ENV_KINDS, i as u32, || c.symbol.clone())
     }
 
-    /// The leaf types of closure `c`'s environment slots.
-    fn env_slots(&self, c: &Closure) -> Vec<Type> {
+    /// The leaf types that hold `captures`.
+    pub(super) fn capture_slots(&self, captures: &[Capture]) -> Vec<Type> {
         let mut out = Vec::new();
-        for cap in &c.captures {
+        for cap in captures {
             if cap.boxed {
                 out.push(Type::Object);
             } else {
@@ -117,7 +117,7 @@ pub(super) fn destructors<'a>(cx: &'a Ctx<'a>) -> Vec<Function> {
         boxes.iter().map(|t| (cx.box_kind(*t), cx.leaves(*t).unwrap_or_default())).collect();
     let closures = cx.closures.borrow().clone();
     for c in closures {
-        kinds.push((cx.env_kind(c), cx.env_slots(c)));
+        kinds.push((cx.env_kind(c), cx.capture_slots(&c.captures)));
     }
     for (kind, slots) in kinds {
         let mut b = FnBuilder::new(cx, destroy_name(kind), vec![Type::Object], vec![]);
@@ -224,7 +224,7 @@ impl<'a> FnBuilder<'a> {
             let null = self.constant(Type::Object, Const::Int(0));
             return Ok(vec![code, null]);
         }
-        let slots = self.cx.env_slots(c);
+        let slots = self.cx.capture_slots(&c.captures);
         let size = self.int(OBJ_HEADER as i128 + 8 * slots.len() as i128);
         let env = self.emit_call(ALLOC, vec![size], &[Type::Object])[0];
         let one = self.int(1);

@@ -1,0 +1,27 @@
+> name 15
+* name 15
+120 20
+> name 50
+[1, 2]
+21 113
+25 115
+5 ["b2", "b3", "b4", "b5"]
+walk 3
+walk 2
+walk 1
+3
+4 8
+27 5
+1
+caught [1, 5]
+2 50
+3 50
+3
+3
+deinit 3
+deinit 50
+deinit 3
+["z", "z", "z"]
+8
+1
+2
