@@ -503,6 +503,11 @@ fn main() -> ExitCode {
         file
     };
 
+    let uses_ir = matches!(opts.cmd.as_str(), "emit-ir" | "run-ir" | "emit-wasm" | "emit-obj" | "emit-llvm")
+        || (opts.backend != "c" && matches!(opts.cmd.as_str(), "build" | "run"));
+    if uses_ir && opts.cmd != "emit-ir" {
+        tinyswift::ir::rt::prepare();
+    }
     let mut checked = match timed("front end", || tinyswift::check_module(&file))
         .and_then(|c| tinyswift::access::check(&file, &opts.dep_files).map(|_| c))
         .and_then(|c| if opts.no_alloc { tinyswift::noalloc::check(&c).map(|_| c) } else { Ok(c) })
@@ -527,9 +532,7 @@ fn main() -> ExitCode {
         report(&opts, &file, &d);
         return ExitCode::FAILURE;
     }
-    if matches!(opts.cmd.as_str(), "emit-ir" | "run-ir" | "emit-wasm" | "emit-obj" | "emit-llvm")
-        || (opts.backend != "c" && matches!(opts.cmd.as_str(), "build" | "run"))
-    {
+    if uses_ir {
         return ir_command(&opts, &file, &checked);
     }
     let mut c_src = tinyswift::codegen_c::generate(&checked, &opts.module);
@@ -780,7 +783,10 @@ fn finish_tests(opts: &Opts, exe: &Path) -> ExitCode {
 /// far fail with exit code 3 (so tools can tell that from a compile error).
 fn ir_command(opts: &Opts, file: &SourceFile, checked: &tinyswift::sema::Checked) -> ExitCode {
     use tinyswift::ir;
-    let mut m = match timed("lowering", || ir::lower::lower(checked, &opts.module)) {
+    // Debug builds favor reusing code over small dispatch code.
+    let stable =
+        opts.cmd == "emit-obj" || (opts.backend == "cranelift" && matches!(opts.cmd.as_str(), "build" | "run"));
+    let mut m = match timed("lowering", || ir::lower::lower_with(checked, &opts.module, stable)) {
         Ok(m) => m,
         Err(d) => {
             eprintln!("{}", file.render(&d));

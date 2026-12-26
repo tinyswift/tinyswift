@@ -31,7 +31,7 @@ fn add_name(kind: u32) -> String {
     format!("$dict_add{kind}")
 }
 
-/// Object kinds of dictionaries: this plus the index of the type.
+/// Object kinds of dictionaries start here.
 pub(super) const DICT_KINDS: u32 = 0x6000_0000;
 
 impl Ctx<'_> {
@@ -41,7 +41,7 @@ impl Ctx<'_> {
             all.push(t);
             all.len() - 1
         });
-        DICT_KINDS + i as u32
+        self.numbers.get(DICT_KINDS, i as u32, || t.to_string())
     }
 
     /// Leaf counts of the key and the value, and the entry size in bytes.
@@ -53,7 +53,8 @@ impl Ctx<'_> {
 }
 
 pub(super) fn kinds(cx: &Ctx) -> Vec<u32> {
-    (0..cx.dicts.borrow().len() as u32).map(|i| DICT_KINDS + i).collect()
+    let all = cx.dicts.borrow().clone();
+    all.into_iter().map(|t| cx.dict_kind(t)).collect()
 }
 
 /// The helpers of every dictionary type the program uses.

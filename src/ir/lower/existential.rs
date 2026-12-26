@@ -10,7 +10,7 @@ use super::*;
 pub(super) const EBOX_KINDS: u32 = 0x3000_0000;
 
 fn witness_name(tid: TyId, slot: usize) -> String {
-    format!("$witness:{}:{slot}", tid.0)
+    format!("$witness:{}:{slot}", Type::Existential(tid))
 }
 
 impl<'a> Ctx<'a> {
@@ -23,7 +23,7 @@ impl<'a> Ctx<'a> {
 
     /// The kinds of the value boxes in use.
     pub(super) fn ebox_kinds(&self) -> Vec<u32> {
-        let mut v: Vec<u32> = self.eboxes.borrow().iter().map(|s| EBOX_KINDS + s.0).collect();
+        let mut v: Vec<u32> = self.eboxes.borrow().iter().map(|s| EBOX_KINDS + self.type_number(*s)).collect();
         v.sort();
         v
     }
@@ -45,7 +45,7 @@ pub(super) fn functions<'a>(cx: &'a Ctx<'a>) -> Result<Vec<Function>> {
         let args: Vec<Value> = b.f.blocks[0].params.iter().map(|p| p.0).collect();
         let (bx, id) = (args[0], args[1]);
         for c in cx.conformers(tid) {
-            let k = b.int(c.0 as i128);
+            let k = b.int(cx.type_number(c) as i128);
             let is = b.emit(Type::Bool, Op::Binary(BinOp::Eq, id, k));
             let (yes, no) = (b.new_block(), b.new_block());
             b.branch(is, yes, no);
@@ -84,7 +84,7 @@ pub(super) fn functions<'a>(cx: &'a Ctx<'a>) -> Result<Vec<Function>> {
     for id in boxes {
         let t = cx.self_type(id);
         let tys = cx.leaves_at(t, Span::default())?;
-        let mut b = FnBuilder::new(cx, destroy_name(EBOX_KINDS + id.0), vec![Type::Object], vec![]);
+        let mut b = FnBuilder::new(cx, destroy_name(EBOX_KINDS + cx.type_number(id)), vec![Type::Object], vec![]);
         let p = b.f.blocks[0].params[0].0;
         let vals: Vec<Value> =
             tys.iter().enumerate().map(|(i, t)| b.emit(*t, Op::Load(p, OBJ_HEADER + 8 * i as u32))).collect();
@@ -114,7 +114,7 @@ impl<'a> FnBuilder<'a> {
             return Err(unsupported(e.span, &format!("'{}' as an existential", inner.ty)));
         };
         let v = self.expr(inner)?;
-        let k = self.int(id.0 as i128);
+        let k = self.int(self.cx.type_number(id) as i128);
         if self.cx.info(id).is_class {
             return Ok(vec![v[0], k]);
         }
@@ -123,7 +123,7 @@ impl<'a> FnBuilder<'a> {
         let bx = self.emit_call(ALLOC, vec![size], &[Type::Object])[0];
         let one = self.int(1);
         self.emit_void(Op::Store(bx, one, 0));
-        let kind = self.int((EBOX_KINDS + id.0) as i128);
+        let kind = self.int((EBOX_KINDS + self.cx.type_number(id)) as i128);
         self.emit_void(Op::Store(bx, kind, 8));
         for (i, x) in v.iter().enumerate() {
             self.emit_void(Op::Store(bx, *x, OBJ_HEADER + 8 * i as u32));
@@ -183,7 +183,7 @@ impl<'a> FnBuilder<'a> {
             let t = self.boolean(true);
             self.is_instance(t, bx, to)
         } else {
-            let k = self.int(to.0 as i128);
+            let k = self.int(self.cx.type_number(to) as i128);
             self.emit(Type::Bool, Op::Binary(BinOp::Eq, id, k))
         };
         if kind == CastKind::Is {
@@ -215,7 +215,7 @@ impl<'a> FnBuilder<'a> {
         let to_name = crate::codegen_c::qualified_name(self.cx.checked, &self.cx.module, target);
         let Type::Existential(tid) = value.ty else { unreachable!() };
         for c in self.cx.conformers(tid) {
-            let k = self.int(c.0 as i128);
+            let k = self.int(self.cx.type_number(c) as i128);
             let is = self.emit(Type::Bool, Op::Binary(BinOp::Eq, id, k));
             let (y, n) = (self.new_block(), self.new_block());
             self.branch(is, y, n);
@@ -238,7 +238,7 @@ impl<'a> FnBuilder<'a> {
         let (bx, id) = (v[0], v[1]);
         let join = self.new_block();
         for c in self.cx.conformers(tid) {
-            let k = self.int(c.0 as i128);
+            let k = self.int(self.cx.type_number(c) as i128);
             let is = self.emit(Type::Bool, Op::Binary(BinOp::Eq, id, k));
             let (y, n) = (self.new_block(), self.new_block());
             self.branch(is, y, n);

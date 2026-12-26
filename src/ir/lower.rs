@@ -83,6 +83,42 @@ const NIL_MSG: &str = "Fatal error: Unexpectedly found nil while unwrapping an O
 /// The scalar leaves of a type.
 type Leaves = std::rc::Rc<[Type]>;
 
+/// Numbers for the program's nominal types and the kinds of its objects
+/// (the word at offset 8). A kind belongs to a family, whose numbers start
+/// at a multiple of 2^28.
+struct Numbers {
+    /// Whether a number comes from the name of what it stands for, so that
+    /// it stays the same when other declarations are added, and the code
+    /// that contains it can be reused. Otherwise they count from 0, which
+    /// makes for smaller and faster dispatch code.
+    stable: bool,
+    /// The number of each (family, index) in use, ...
+    given: std::cell::RefCell<FastMap<(u32, u32), u32>>,
+    /// ... and those numbers.
+    used: std::cell::RefCell<FastSet<u32>>,
+}
+
+impl Numbers {
+    /// The number of the `index`th member of the family that starts at
+    /// `family`, called `name`.
+    fn get(&self, family: u32, index: u32, name: impl FnOnce() -> String) -> u32 {
+        if !self.stable {
+            return family + index;
+        }
+        let mut used = self.used.borrow_mut();
+        *self.given.borrow_mut().entry((family, index)).or_insert_with(|| {
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            std::hash::Hash::hash(&name(), &mut h);
+            let mut n = std::hash::Hasher::finish(&h) as u32;
+            // The next free one, should two names (or their hashes) agree.
+            while !used.insert(family | n & 0x0FFF_FFFF) {
+                n = n.wrapping_add(1);
+            }
+            family | n & 0x0FFF_FFFF
+        })
+    }
+}
+
 /// Program-wide facts the lowering of every function needs.
 struct Ctx<'a> {
     checked: &'a Checked,
@@ -90,8 +126,9 @@ struct Ctx<'a> {
     globals: HashMap<String, Type>,
     /// Default values of each struct's stored properties.
     defaults: HashMap<StructId, Vec<Option<&'a Expr>>>,
-    /// The element types of the arrays the program creates; `[T]` objects
-    /// have the kind `structs.len()` plus `T`'s index here.
+    /// The numbers of nominal types and object kinds.
+    numbers: Numbers,
+    /// The element types of the arrays the program creates.
     arrays: std::cell::RefCell<Vec<Type>>,
     /// Closures to lower (their index gives their environments' kind).
     closures: std::cell::RefCell<Vec<&'a crate::ast::Closure>>,
@@ -250,6 +287,12 @@ impl<'a> Ctx<'a> {
             shims.insert(name.clone(), src);
         }
         format!("c:{name}#{mask}")
+    }
+
+    /// The number of nominal type `id`: the kind of its instances if it is
+    /// a class, and what tells the type of an `any P` value.
+    fn type_number(&self, id: StructId) -> u32 {
+        self.numbers.get(0, id.0, || self.info(id).name.clone())
     }
 
     fn info(&self, id: StructId) -> &'a crate::sema::StructInfo {
@@ -450,11 +493,18 @@ impl<'a> Ctx<'a> {
 /// subset tinyIR covers so far. `module` is the Swift module name, which
 /// appears when nested values are printed.
 pub fn lower(checked: &Checked, module: &str) -> Result<Module> {
+    lower_with(checked, module, false)
+}
+
+/// `lower`, for builds that reuse code from earlier ones if `stable`: types
+/// and object kinds then get numbers that other declarations do not change.
+pub fn lower_with(checked: &Checked, module: &str, stable: bool) -> Result<Module> {
     let mut cx = Ctx {
         checked,
         module: module.to_string(),
         globals: HashMap::new(),
         defaults: HashMap::new(),
+        numbers: Numbers { stable, given: Default::default(), used: Default::default() },
         arrays: Default::default(),
         statics: HashSet::new(),
         uses_strings: Default::default(),
@@ -1074,7 +1124,7 @@ fn static_init<'a>(cx: &'a Ctx<'a>, st: &'a crate::ast::StaticDecl, index: usize
 fn arc_functions<'a>(cx: &'a Ctx<'a>) -> Vec<Function> {
     let classes: Vec<StructId> =
         (0..cx.checked.structs.len() as u32).map(StructId).filter(|id| cx.info(*id).is_class).collect();
-    let arrays = cx.arrays.borrow().len() as u32;
+    let arrays = array::kinds(cx);
     let strings = cx.uses_strings.get();
     let mut closure_kinds = closure::kinds(cx);
     closure_kinds.extend(dict::kinds(cx));
@@ -1084,8 +1134,7 @@ fn arc_functions<'a>(cx: &'a Ctx<'a>) -> Vec<Function> {
     closure_kinds.extend(cx.ebox_kinds());
     // Even a program without objects may release a function value's empty
     // context, so these always exist; unused ones are removed later.
-    let first_array = cx.checked.structs.len() as u32;
-    let mut kinds: Vec<u32> = classes.iter().map(|c| c.0).chain(first_array..first_array + arrays).collect();
+    let mut kinds: Vec<u32> = classes.iter().map(|c| cx.type_number(*c)).chain(arrays).collect();
     if strings {
         kinds.push(super::rt::STRING_KIND);
     }
@@ -1155,7 +1204,7 @@ fn arc_functions<'a>(cx: &'a Ctx<'a>) -> Vec<Function> {
 
     for id in classes {
         let t = Type::Class(id);
-        let mut b = FnBuilder::new(cx, destroy_name(id.0), vec![t], vec![]);
+        let mut b = FnBuilder::new(cx, destroy_name(cx.type_number(id)), vec![t], vec![]);
         let p = b.f.blocks[0].params[0].0;
         if cx.uses_weak() {
             b.clear_weak(p);
@@ -1790,14 +1839,18 @@ impl<'a> FnBuilder<'a> {
 
     /// Passes the value of `var` along every edge into `b`.
     fn add_param_operands(&mut self, var: u32, b: BlockId, _param: Value) {
-        let preds = self.preds[b.0 as usize].clone();
-        let mut seen = FastSet::default();
-        for p in preds {
-            if !seen.insert(p) {
+        for i in 0..self.preds[b.0 as usize].len() {
+            let p = self.preds[b.0 as usize][i];
+            if i > 0 && self.preds[b.0 as usize][i - 1] == p {
                 continue; // a branch with both edges into `b`
             }
             let v = self.read_leaf(var, p);
-            for t in self.f.blocks[p.0 as usize].term.targets_mut() {
+            let (t1, t2) = match &mut self.f.blocks[p.0 as usize].term {
+                Terminator::Jump(t) => (Some(t), None),
+                Terminator::Branch(_, t1, t2) => (Some(t1), Some(t2)),
+                _ => (None, None),
+            };
+            for t in t1.into_iter().chain(t2) {
                 if t.block == b {
                     t.args.push(v);
                 }
@@ -1865,7 +1918,7 @@ impl<'a> FnBuilder<'a> {
         let obj = self.emit_call(ALLOC, vec![size], &[Type::Class(id)])[0];
         let one = self.int(1);
         self.emit_void(Op::Store(obj, one, 0));
-        let class = self.int(id.0 as i128);
+        let class = self.int(self.cx.type_number(id) as i128);
         self.emit_void(Op::Store(obj, class, 8));
         let zero = self.int(0);
         self.emit_void(Op::Store(obj, zero, class::WBOX_SLOT));

@@ -536,10 +536,13 @@ Status: ✅ done · 🚧 in progress · ⏳ planned
   between builds. The checker's optimization phase after an edit:
   0.49 s → 0.09 s, the whole rebuild 0.9 s. Objects built from a warm
   cache are byte-identical to clean ones.
-* Next: lowering (0.28 s of those 0.9 s, on one core). The front end takes
-  0.09 s for 14,000 lines, so making it query-based would gain little yet.
-  Declarations added in front of others still renumber object kinds, which
-  recompiles about half of the functions.
+* ✅ Stable numbers: in Cranelift builds the numbers of types and object
+  kinds come from their names, so a new type no longer renumbers those
+  after it. Adding a class in front of the checker's sources recompiles 5
+  functions instead of 209.
+* Next: lowering (0.23 s of the 0.85 s a rebuild of the checker takes, on
+  one core). The front end takes 0.09 s for 14,000 lines, so making it
+  query-based would gain little yet.
 
 ### M6 — Ownership and safety 🚧
 
