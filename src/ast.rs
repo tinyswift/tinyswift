@@ -336,10 +336,10 @@ impl fmt::Display for Type {
             }
             Type::Optional(_) => {
                 let inner = self.optional_inner().unwrap();
-                return if matches!(inner, Type::Optional(_)) {
-                    write!(f, "Optional<{inner}>")
-                } else {
-                    write!(f, "{inner}?")
+                return match inner {
+                    Type::Optional(_) => write!(f, "Optional<{inner}>"),
+                    Type::Func(_) => write!(f, "({inner})?"),
+                    _ => write!(f, "{inner}?"),
                 };
             }
             Type::Array(_) => return write!(f, "[{}]", self.array_elem().unwrap()),

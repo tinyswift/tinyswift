@@ -2947,7 +2947,12 @@ struct Checker {
         var params: [Ty] = []
         var inouts: [Bool] = []
         var escaping: [Bool] = []
+        var names: [String] = []
         for p in f.params {
+            if names.contains(p.name) {
+                throw CheckError(message: "invalid redeclaration of '\(p.name)'")
+            }
+            names.append(p.name)
             labels.append(p.label ?? "")
             params.append(try resolveValue(p.type))
             inouts.append(p.isInout)

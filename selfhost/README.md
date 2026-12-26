@@ -149,8 +149,10 @@ checked directly.
 
 `tests/selfhost.rs` (`ported_checker_agrees`) requires the compiler's
 verdict on every corpus file the port covers, and on the small programs
-of `tests/selfhost_probes.txt`. That is every file today: 518, 310 of them
+of `tests/selfhost_probes.txt`. That is every file today: 522, 312 of them
 with errors. The port still skips a few things that no file there uses.
+`scripts/selfhost-fuzz.py` compares the two on programs of the corpus with
+one token, name or line changed; of 5,000, two get different messages.
 
 The ownership checker (`struct Mover`) and the span checker (`struct
 SpanWalk`) run after everything else, as in the compiler. The port's AST
