@@ -995,6 +995,9 @@ impl<'a> FnGen<'a> {
             }
             Op::Call(name, args) if name.starts_with("c:") => {
                 if let Some((module, f)) = wasm_import(&name[2..]) {
+                    // Printed output comes before what the host function
+                    // does, which may be to wait for a long time.
+                    self.code.call(RT_FLUSH);
                     let mut import =
                         Import { module: module.into(), name: f.into(), params: Vec::new(), results: Vec::new() };
                     let mask = name.splitn(3, '#').nth(2).unwrap_or_default().as_bytes();
