@@ -18,6 +18,9 @@
 //! 3. the adapter, importing the memory and the lowered functions;
 //! 4. the program, importing the memory and the adapter;
 //! 5. its `_start`, lifted as `wasi:cli/run#run`.
+//!
+//! WASI functions the program imports itself (`@_extern(wasm)`) are
+//! lowered in step 2 too, and passed to it in step 4.
 
 use super::encode::{self, Code, Func, Import, ValType, op, uleb};
 use super::wit;
@@ -128,7 +131,14 @@ const CLOCK_IMPORTS: [(&str, &str, &str); 2] =
 /// `core_module(_, true)` that imports its memory of `pages` pages; `io`
 /// when it reads standard input or its arguments, `clocks` when it reads
 /// the time (which implies `io`).
-pub fn wrap(core: &[u8], pages: u32, io: bool, clocks: bool, exports: &[Export]) -> Vec<u8> {
+pub fn wrap(
+    core: &[u8],
+    program_imports: &[(&str, &str)],
+    pages: u32,
+    io: bool,
+    clocks: bool,
+    exports: &[Export],
+) -> Vec<u8> {
     let io = io || clocks;
     let mut c = Component::default();
     c.out.extend_from_slice(b"\0asm\x0d\x00\x01\x00");
@@ -141,19 +151,31 @@ pub fn wrap(core: &[u8], pages: u32, io: bool, clocks: bool, exports: &[Export])
     if clocks {
         wasi.extend(CLOCK_IMPORTS);
     }
-    // `realloc` is the first core function (see below).
-    let requests: Vec<wit::Request> = wasi
+    // The memory module's `realloc` functions are the first core functions
+    // (see below): the adapter's, if any, then the program's.
+    let mut requests: Vec<wit::Request> = wasi
         .iter()
         .map(|(_, i, f)| wit::Request { interface: format!("{i}{VERSION}"), func: f.to_string(), realloc: 0 })
         .collect();
+    requests.extend(program_imports.iter().map(|(i, f)| wit::Request {
+        interface: i.to_string(),
+        func: f.to_string(),
+        realloc: io as u32,
+    }));
+    // The host writes lists it returns to the program to memory from the
+    // program's own `cabi_realloc`.
+    let allocates = program_imports.iter().any(|(i, f)| wit::allocates(i, f));
     let imports = wit::Imports::new(&mut c, &requests);
 
     // ---- core module 0 and instance 0: the memory (and realloc).
-    c.core_module(&memory_module(pages, io));
+    c.core_module(&memory_module(pages, io, allocates));
     c.section(0x02, 1, vec![0x00, 0x00, 0x00]);
     c.alias_core_memory(0, "memory"); // core memory 0
     if io {
         c.alias_core_func(0, "realloc"); // core func 0
+    }
+    if allocates {
+        c.alias_core_func(0, "program_realloc");
     }
 
     // ---- lowered WASI functions.
@@ -168,19 +190,53 @@ pub fn wrap(core: &[u8], pages: u32, io: bool, clocks: bool, exports: &[Export])
     uleb(&mut s, 1);
     name(&mut s, "memory");
     s.extend([0x02, 0x00]);
-    s.push(0x01); // 2: the lowered functions
-    uleb(&mut s, lowered.len() as u64);
+    s.push(0x01); // 2: the adapter's lowered functions
+    uleb(&mut s, wasi.len() as u64);
     for ((n, _, _), f) in wasi.iter().zip(&lowered) {
         name(&mut s, n);
         s.push(0x00);
         uleb(&mut s, *f as u64);
     }
     instantiate(&mut s, 1, &[("env", 1), ("wasi", 2)]); // 3: adapter
-    instantiate(&mut s, 2, &[("env", 1), ("wasi_snapshot_preview1", 3)]); // 4: program
-    c.section(0x02, 4, s);
+    // One instance per module the program imports from: 4, 5, ...
+    let mut args = vec![("env", 1), ("wasi_snapshot_preview1", 3)];
+    let own = &lowered[wasi.len()..];
+    for (module, _) in program_imports {
+        if args.iter().any(|(m, _)| m == module) {
+            continue;
+        }
+        let funcs: Vec<(&str, u32)> =
+            program_imports.iter().zip(own).filter(|((m, _), _)| m == module).map(|((_, f), i)| (*f, *i)).collect();
+        s.push(0x01);
+        uleb(&mut s, funcs.len() as u64);
+        for (n, f) in funcs {
+            name(&mut s, n);
+            s.push(0x00);
+            uleb(&mut s, f as u64);
+        }
+        args.push((module, args.len() as u32 + 2));
+    }
+    let program = args.len() as u32 + 2;
+    instantiate(&mut s, 2, &args);
+    c.section(0x02, program, s);
+    if allocates {
+        // Core module 3 puts `cabi_realloc` in the memory module's table.
+        let table = c.alias_core_table(0, "table");
+        let realloc = c.alias_core_func(program, "cabi_realloc");
+        c.core_module(&FILL_TABLE);
+        let mut s = vec![0x01, 0x02];
+        name(&mut s, "table");
+        s.push(0x01);
+        uleb(&mut s, table as u64);
+        name(&mut s, "realloc");
+        s.push(0x00);
+        uleb(&mut s, realloc as u64);
+        instantiate(&mut s, 3, &[("", program + 1)]);
+        c.section(0x02, 2, s);
+    }
 
     // ---- export wasi:cli/run.
-    let start = c.alias_core_func(4, "_start");
+    let start = c.alias_core_func(program, "_start");
     // types: result, and func() -> result
     let result = c.types(1, vec![0x6a, 0x00, 0x00]);
     let mut t = vec![0x40, 0x00, 0x00];
@@ -207,8 +263,8 @@ pub fn wrap(core: &[u8], pages: u32, io: bool, clocks: bool, exports: &[Export])
     if !exports.is_empty() {
         let mut ts = Vec::new();
         let mut lifts = Vec::new();
-        let cores: Vec<u32> = exports.iter().map(|e| c.alias_core_func(4, &e.core)).collect();
-        let realloc = if exports.iter().any(|e| e.strings) { c.alias_core_func(4, "cabi_realloc") } else { 0 };
+        let cores: Vec<u32> = exports.iter().map(|e| c.alias_core_func(program, &e.core)).collect();
+        let realloc = if exports.iter().any(|e| e.strings) { c.alias_core_func(program, "cabi_realloc") } else { 0 };
         // Records and enums are nominal: each is defined, then exported
         // under its name, and functions refer to the exported type. Then come the
         // list types and a function type per export.
@@ -410,7 +466,7 @@ impl Component {
     }
 
     /// Aliases export `n` of core instance `inst` (core sort 0x00 func,
-    /// 0x02 memory).
+    /// 0x01 table, 0x02 memory).
     fn alias_core_export(&mut self, sort: u8, inst: u32, n: &str) {
         let mut s = vec![0x00, sort, 0x01];
         uleb(&mut s, inst as u64);
@@ -420,6 +476,12 @@ impl Component {
 
     fn alias_core_memory(&mut self, inst: u32, n: &str) {
         self.alias_core_export(0x02, inst, n);
+    }
+
+    /// The only core table there is.
+    fn alias_core_table(&mut self, inst: u32, n: &str) -> u32 {
+        self.alias_core_export(0x01, inst, n);
+        0
     }
 
     fn alias_core_func(&mut self, inst: u32, n: &str) -> u32 {
@@ -452,8 +514,24 @@ fn instantiate(out: &mut Vec<u8>, module: u32, args: &[(&str, u32)]) {
     }
 }
 
+/// Puts the program's `cabi_realloc` where `program_realloc` finds it:
+///
+/// ```wat
+/// (module
+///   (import "" "table" (table 1 funcref))
+///   (import "" "realloc" (func (param i32 i32 i32 i32) (result i32)))
+///   (elem (i32.const 0) func 0))
+/// ```
+const FILL_TABLE: [u8; 53] = *b"\0asm\x01\0\0\0\
+    \x01\x09\x01\x60\x04\x7f\x7f\x7f\x7f\x01\x7f\
+    \x02\x17\x02\x00\x05table\x01\x70\x00\x01\x00\x07realloc\x00\x00\
+    \x09\x07\x01\x00\x41\x00\x0b\x01\x00";
+
 /// `(module (memory (export "memory") pages))`, with `realloc` when `io`.
-fn memory_module(pages: u32, io: bool) -> Vec<u8> {
+/// With `program`, also `program_realloc`, for the memory of results the
+/// program gets: it calls the program's `cabi_realloc`, which is only
+/// instantiated later, through a table.
+fn memory_module(pages: u32, io: bool, program: bool) -> Vec<u8> {
     use ValType::*;
     let mut m = encode::Module { pages, ..Default::default() };
     if io {
@@ -469,6 +547,14 @@ fn memory_module(pages: u32, io: bool) -> Vec<u8> {
         c.get(p);
         m.funcs.push(Func { params: vec![I32; 4], results: vec![I32], locals: vec![I32], code: c });
         m.exports.push(("realloc".into(), 0));
+    }
+    if program {
+        let mut c = Code::default();
+        c.get(0).get(1).get(2).get(3).i32(0).call_indirect(0);
+        m.exports.push(("program_realloc".into(), m.funcs.len() as u32));
+        m.funcs.push(Func { params: vec![I32; 4], results: vec![I32], locals: vec![], code: c });
+        m.types.push((vec![I32; 4], vec![I32]));
+        m.export_table = true;
     }
     m.encode()
 }

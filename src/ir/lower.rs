@@ -134,9 +134,11 @@ impl<'a> Ctx<'a> {
             return self.c_shim(c, &sig.params, sig.ret);
         }
         // `c:name#mask` marks pointer parameters and results ('p'), which
-        // native code translates to and from real addresses. Raw pointers
+        // native code translates to and from real addresses, and which are
+        // `i32` in a Wasm import. Raw pointers
         // are C's own addresses, passed through as they are.
-        let ptr = |t: &Type| if t.pointer_info().is_some_and(|(p, _)| p != Type::Void) { 'p' } else { '.' };
+        let wasm = crate::ast::wasm_import(c).is_some();
+        let ptr = |t: &Type| if t.pointer_info().is_some_and(|(p, _)| wasm || p != Type::Void) { 'p' } else { '.' };
         let mask: String = sig.params.iter().chain(std::iter::once(&sig.ret)).map(ptr).collect();
         if mask.contains('p') { format!("c:{c}#{mask}") } else { format!("c:{c}") }
     }
@@ -546,8 +548,12 @@ pub fn lower(checked: &Checked, module: &str) -> Result<Module> {
         }
         m.exports.push(e);
     }
-    if m.exports.iter().any(|e| e.strings) {
+    let strings = m.exports.iter().any(|e| e.strings);
+    let imports = checked.funcs.values().filter_map(|s| s.extern_c.as_deref());
+    if strings || imports.into_iter().any(|c| crate::wasm::import_allocates(&format!("c:{c}"))) {
         m.funcs.push(cabi_realloc(&cx));
+    }
+    if strings {
         m.globals.push((EXPORT_STRING.into(), Type::String));
         m.globals.push((EXPORT_AREA.into(), Type::Int));
     }
@@ -721,7 +727,7 @@ fn export_wrapper<'a>(cx: &'a Ctx<'a>, e: Export) -> Result<(Function, Export)> 
             let (free, done) = (b.new_block(), b.new_block());
             b.branch(has, free, done);
             b.enter(free);
-            b.emit_call("rt:_tsFree", vec![ptr, len], &[]);
+            free_host(&mut b, ptr);
             b.jump_with(done, vec![]);
             b.enter(done);
             args.push(s);
@@ -749,7 +755,7 @@ fn export_wrapper<'a>(cx: &'a Ctx<'a>, e: Export) -> Result<(Function, Export)> 
                     let (free, done) = (b.new_block(), b.new_block());
                     b.branch(has, free, done);
                     b.enter(free);
-                    b.emit_call("rt:_tsFree", vec![sp, sn], &[]);
+                    free_host(b, sp);
                     b.jump_with(done, vec![]);
                     b.enter(done);
                     s
@@ -765,8 +771,7 @@ fn export_wrapper<'a>(cx: &'a Ctx<'a>, e: Export) -> Result<(Function, Export)> 
             let (free, done) = (b.new_block(), b.new_block());
             b.branch(has, free, done);
             b.enter(free);
-            let bytes = b.emit(Type::Int, Op::Binary(BinOp::WMul, len, size));
-            b.emit_call("rt:_tsFree", vec![ptr, bytes], &[]);
+            free_host(&mut b, ptr);
             b.jump_with(done, vec![]);
             b.enter(done);
             args.push(arr);
@@ -926,7 +931,9 @@ fn string_list(b: &mut FnBuilder<'_>, export: &str, r: Value, n: Value) -> Value
 }
 
 /// `cabi_realloc(old, old_size, align, size)`: memory for the host to write
-/// an exported function's string arguments to.
+/// an exported function's string arguments to, or an imported function's
+/// result. It is laid out like `UnsafeMutablePointer.allocate`'s (after
+/// its size), so Swift code can `deallocate()` it.
 fn cabi_realloc<'a>(cx: &'a Ctx<'a>) -> Function {
     let mut b = FnBuilder::new(cx, "$cabi_realloc".into(), vec![Type::Int; 4], vec![Type::Int]);
     let align = b.f.blocks[0].params[2].0;
@@ -939,9 +946,21 @@ fn cabi_realloc<'a>(cx: &'a Ctx<'a>) -> Function {
     b.enter(none);
     b.terminate(Terminator::Return(vec![align]));
     b.enter(some);
-    let p = b.emit_call("rt:_tsAlloc", vec![size], &[Type::Int])[0];
+    let eight = b.int(8);
+    let total = b.emit(Type::Int, Op::Binary(BinOp::Add, size, eight));
+    let base = b.emit_call(ALLOC, vec![total], &[Type::Int])[0];
+    b.emit_void(Op::Store(base, total, 0));
+    let p = b.emit(Type::Int, Op::Binary(BinOp::WAdd, base, eight));
     b.terminate(Terminator::Return(vec![p]));
     b.finish()
+}
+
+/// Frees memory from `cabi_realloc`.
+fn free_host(b: &mut FnBuilder, p: Value) {
+    let eight = b.int(8);
+    let base = b.emit(Type::Int, Op::Binary(BinOp::WSub, p, eight));
+    let total = b.emit(Type::Int, Op::Load(base, 0));
+    b.emit_call(FREE, vec![base, total], &[]);
 }
 
 /// Collects the functions declared in `stmts`, including nested ones.

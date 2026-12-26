@@ -17,7 +17,8 @@ mod component;
 mod encode;
 mod wit;
 
-use crate::ast::{BinOp, Type};
+use crate::ast::{BinOp, Item, Type, wasm_import};
+use crate::diag::Diagnostic;
 use crate::ir::{self, Const, Op, Terminator, UnaryOp, Value};
 use encode::{Code, Func, Import, ValType, op};
 use std::collections::HashMap;
@@ -105,6 +106,58 @@ fn export_valtype(t: Type) -> (ValType, Option<u8>) {
         }
         _ => (valtype(t), None),
     }
+}
+
+/// Like `export_valtype`, for an imported function's parameter or result:
+/// pointers too are `i32`.
+fn import_valtype(t: Type, pointer: bool) -> (ValType, Option<u8>) {
+    if pointer { (ValType::I32, Some(op::I64_EXTEND_I32_U)) } else { export_valtype(t) }
+}
+
+/// Whether the function called `name` in tinyIR is a WASI import whose
+/// result the host allocates memory for, with `cabi_realloc`.
+pub fn import_allocates(name: &str) -> bool {
+    name.strip_prefix("c:").and_then(wasm_import).is_some_and(|(module, f)| wit::allocates(module, f))
+}
+
+/// Checks the program's `@_extern(wasm)` functions: only WebAssembly has
+/// them, and a component's must be functions of the WASI 0.2 interfaces
+/// in `wasi.wit`, declared with their canonical ABI types.
+pub fn check_imports(checked: &crate::sema::Checked, wasm: bool, component: bool) -> Result<(), Diagnostic> {
+    for item in &checked.program.items {
+        let Item::Func(f) = item else { continue };
+        let Some((module, name)) = f.extern_c.as_deref().and_then(wasm_import) else { continue };
+        if !wasm {
+            return Err(Diagnostic::error(
+                f.name_span,
+                format!("'{}' is a WebAssembly import, which only programs compiled with 'emit-wasm' have", f.name),
+            )
+            .with_note("put WebAssembly code in '#if arch(wasm32)' to compile the rest for other targets"));
+        }
+        if !component {
+            continue;
+        }
+        let Some(want) = wit::signature(module, name) else {
+            return Err(Diagnostic::error(f.name_span, format!("components cannot import '{name}' from '{module}'"))
+                .with_note(
+                    "they can import WASI 0.2 functions, such as 'now' from 'wasi:clocks/monotonic-clock@0.2.0'",
+                ));
+        };
+        let sig = &checked.funcs[&f.symbol];
+        let valtype = |t: &Type| import_valtype(*t, t.pointer_info().is_some()).0;
+        let got = wit::Signature {
+            params: sig.params.iter().map(valtype).collect(),
+            results: Some(sig.ret).iter().filter(|t| **t != Type::Void).map(valtype).collect(),
+        };
+        if got != want {
+            return Err(Diagnostic::error(
+                f.name_span,
+                format!("'{name}' from '{module}' has the Wasm type {want}, but is declared as {got}"),
+            )
+            .with_note("Int32, UInt32, smaller integers, Bool and pointers are i32; Int, Int64 and UInt64 are i64"));
+        }
+    }
+    Ok(())
 }
 
 /// Traps with `msg` (a line of text for stderr).
@@ -343,7 +396,9 @@ pub fn compile_component(m: &ir::Module) -> Result<Vec<u8>, String> {
             }
         }
     }
-    Ok(component::wrap(&core_module(m, true)?.encode(), ir::interp::INITIAL_PAGES as u32, io, clocks, &exports))
+    let core = core_module(m, true)?;
+    let imports: Vec<(&str, &str)> = core.more_imports.iter().map(|i| (i.module.as_str(), i.name.as_str())).collect();
+    Ok(component::wrap(&core.encode(), &imports, ir::interp::INITIAL_PAGES as u32, io, clocks, &exports))
 }
 
 /// The component model's value type for `t`: a primitive, a list of one
@@ -479,10 +534,8 @@ fn core_module(m: &ir::Module, component: bool) -> Result<encode::Module, String
         globals: std::iter::once(ValType::I32).chain(m.globals.iter().map(|g| valtype(g.1))).collect(),
         pages: 1,
         import_memory: component,
-        data: Vec::new(),
         exports: vec![("_start".into(), RT_START)],
-        types: Vec::new(),
-        table: Vec::new(),
+        ..Default::default()
     };
     // Function addresses are table indices: every module function, in
     // order, when any address is taken.
@@ -492,10 +545,12 @@ fn core_module(m: &ir::Module, component: bool) -> Result<encode::Module, String
         module.table = (0..m.funcs.len() as u32).map(|i| FIRST_USER + i).collect();
     }
     let mut sigs = Vec::new();
+    let mut imports = Vec::new();
     for f in &all {
-        let g = FnGen::new(f, &index, &globals, &hooks, &strings, &mut data, &mut sigs);
+        let g = FnGen::new(f, &index, &globals, &hooks, &strings, &mut data, &mut sigs, &mut imports);
         module.funcs.push(g.run()?);
     }
+    module.more_imports = imports;
     let end = DATA_START as usize + data.bytes.len();
     if end > ir::rt::HEAP_START as usize {
         return Err("this much constant data".into());
@@ -576,6 +631,8 @@ struct FnGen<'a> {
     data: &'a mut Data,
     /// Function types for `call_indirect`.
     sigs: &'a mut Vec<(Vec<ValType>, Vec<ValType>)>,
+    /// The `@_extern(wasm)` functions called so far.
+    imports: &'a mut Vec<Import>,
     code: Code,
     types: Vec<Type>,
     local: Vec<u32>,
@@ -591,6 +648,7 @@ struct FnGen<'a> {
 }
 
 impl<'a> FnGen<'a> {
+    #[allow(clippy::too_many_arguments)]
     fn new(
         f: &'a ir::Function,
         index: &'a HashMap<&'a str, u32>,
@@ -599,6 +657,7 @@ impl<'a> FnGen<'a> {
         strings: &'a HashMap<String, u32>,
         data: &'a mut Data,
         sigs: &'a mut Vec<(Vec<ValType>, Vec<ValType>)>,
+        imports: &'a mut Vec<Import>,
     ) -> Self {
         let n = f.next_value as usize;
         let mut types = vec![Type::Void; n];
@@ -639,6 +698,7 @@ impl<'a> FnGen<'a> {
             strings,
             data,
             sigs,
+            imports,
             code: Code::default(),
             types,
             local,
@@ -934,6 +994,42 @@ impl<'a> FnGen<'a> {
                 wrap(&mut self.code, bits, signed);
             }
             Op::Call(name, args) if name.starts_with("c:") => {
+                if let Some((module, f)) = wasm_import(&name[2..]) {
+                    let mut import =
+                        Import { module: module.into(), name: f.into(), params: Vec::new(), results: Vec::new() };
+                    let mask = name.splitn(3, '#').nth(2).unwrap_or_default().as_bytes();
+                    let pointer = |i: usize| mask.get(i) == Some(&b'p');
+                    for (i, a) in args.iter().enumerate() {
+                        let (vt, widen) = import_valtype(self.ty(*a), pointer(i));
+                        self.get(*a);
+                        if widen.is_some() {
+                            self.code.op(op::I32_WRAP_I64);
+                        }
+                        import.params.push(vt);
+                    }
+                    let widen = inst.results.first().and_then(|(_, t)| {
+                        let (vt, widen) = import_valtype(*t, pointer(args.len()));
+                        import.results.push(vt);
+                        widen
+                    });
+                    let i = self.imports.iter().position(|x| *x == import).unwrap_or_else(|| {
+                        self.imports.push(import);
+                        self.imports.len() - 1
+                    });
+                    self.code.call(encode::MORE_IMPORTS + i as u32);
+                    if let Some((r, t)) = inst.results.first() {
+                        if let Some(o) = widen {
+                            self.code.op(o);
+                        }
+                        // Hosts may leave the upper bits of a narrow
+                        // integer set.
+                        if let Some((bits, signed)) = t.int_info().filter(|(bits, _)| *bits < 32) {
+                            wrap(&mut self.code, bits, signed);
+                        }
+                        self.code.set(self.local[r.0 as usize]);
+                    }
+                    return Ok(());
+                }
                 // The C math functions Wasm has instructions for.
                 let c = name[2..].split('#').next().unwrap_or_default();
                 // No coroutines in Wasm: a task runs to completion when it

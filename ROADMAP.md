@@ -463,6 +463,11 @@ Status: ✅ done · 🚧 in progress · ⏳ planned
   case's index) or, when cases carry a number or `Bool`, variants
   (`variant reading { celsius(f64), missing }`). Cases with several
   payloads (tuples) and payloads of strings, arrays or structs are next.
+* ✅ Importing host functions: `@_extern(wasm, module:name:)`. In a
+  component they are WASI 0.2 functions: `src/wasm/wasi.wit` holds the
+  interfaces, from which the component's imports (the adapter's too) are
+  generated and the declarations checked. Lists the host returns are
+  allocated with the program's `cabi_realloc`.
 * ✅ Wasm 3.0 tail calls: a call whose results the function returns as
   they are becomes `return_call` (or `return_call_indirect`), reusing the
   frame, so tail recursion runs in constant stack space (3,000,000 calls
