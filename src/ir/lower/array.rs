@@ -27,6 +27,15 @@ fn packed_width(elem: Type) -> Option<u32> {
     }
 }
 
+/// The object kinds of arrays start here if numbers are stable.
+const ARRAY_KINDS: u32 = 0x1000_0000;
+
+/// The kinds of the arrays the program creates.
+pub(super) fn kinds(cx: &Ctx) -> Vec<u32> {
+    let all = cx.arrays.borrow().clone();
+    all.into_iter().map(|t| cx.array_kind(t)).collect()
+}
+
 impl Ctx<'_> {
     /// The object kind of `[elem]` arrays (registering it).
     fn array_kind(&self, elem: Type) -> u32 {
@@ -38,7 +47,9 @@ impl Ctx<'_> {
                 all.len() - 1
             }
         };
-        self.checked.structs.len() as u32 + i as u32
+        // Counted, they go on from the classes' numbers.
+        let family = if self.numbers.stable { ARRAY_KINDS } else { self.checked.structs.len() as u32 };
+        self.numbers.get(family, i as u32, || elem.to_string())
     }
 
     /// The size of one element in bytes. Elements that are a single

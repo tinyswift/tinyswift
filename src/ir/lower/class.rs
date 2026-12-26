@@ -92,7 +92,7 @@ pub(super) fn dispatchers<'a>(cx: &'a Ctx<'a>) -> Result<Vec<Function>> {
         let args: Vec<Value> = b.f.blocks[0].params.iter().map(|p| p.0).collect();
         let kind = b.emit(Type::Int, Op::Load(args[0], 8));
         for (cid, imp) in &cx.checked.overrides[sym] {
-            let k = b.int(cid.0 as i128);
+            let k = b.int(cx.type_number(*cid) as i128);
             let is = b.emit(Type::Bool, Op::Binary(BinOp::Eq, kind, k));
             let (yes, no) = (b.new_block(), b.new_block());
             b.branch(is, yes, no);
@@ -115,7 +115,7 @@ impl<'a> FnBuilder<'a> {
         let kind = self.emit(Type::Int, Op::Load(p, 8));
         let mut ok = self.boolean(false);
         for c in self.cx.class_family(to) {
-            let k = self.int(c.0 as i128);
+            let k = self.int(self.cx.type_number(c) as i128);
             let is = self.emit(Type::Bool, Op::Binary(BinOp::Eq, kind, k));
             ok = self.emit(Type::Bool, Op::Binary(BinOp::Or, ok, is));
         }
@@ -175,7 +175,7 @@ impl<'a> FnBuilder<'a> {
                 let kind = self.emit(Type::Int, Op::Load(p, 8));
                 let to_name = crate::codegen_c::qualified_name(self.cx.checked, &self.cx.module, target);
                 for c in self.cx.class_family(from) {
-                    let k = self.int(c.0 as i128);
+                    let k = self.int(self.cx.type_number(c) as i128);
                     let is = self.emit(Type::Bool, Op::Binary(BinOp::Eq, kind, k));
                     let (yes, no) = (self.new_block(), self.new_block());
                     self.branch(is, yes, no);
@@ -234,7 +234,7 @@ impl<'a> FnBuilder<'a> {
         let kind = self.emit(Type::Int, Op::Load(p, 8));
         let join = self.new_block();
         for c in family {
-            let k = self.int(c.0 as i128);
+            let k = self.int(self.cx.type_number(c) as i128);
             let is = self.emit(Type::Bool, Op::Binary(BinOp::Eq, kind, k));
             let (yes, no) = (self.new_block(), self.new_block());
             self.branch(is, yes, no);

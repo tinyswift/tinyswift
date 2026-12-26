@@ -57,6 +57,15 @@ fn functions(parallel: bool) -> &'static [Function] {
     })
 }
 
+/// Starts compiling the runtime library on another thread, so that it is
+/// ready (or on its way) when `link` needs it. (Programs that run tasks on
+/// several threads need another version, compiled then.)
+pub fn prepare() {
+    if !cfg!(target_family = "wasm") {
+        std::thread::spawn(|| functions(false));
+    }
+}
+
 /// Where static data starts: string literals' objects first.
 pub const STATIC_BASE: u32 = 32768;
 
