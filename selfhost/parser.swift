@@ -584,6 +584,7 @@ struct Parser {
     var closureThrows = false
     var pendingExtern = false
     var sawDiscard = false
+    var sawReplacedSelf = false
     // The type whose body is being parsed, and whether it is generic.
     var aliasOwner = ""
     var aliasOwnerGeneric = false
@@ -1675,6 +1676,7 @@ struct Parser {
         aliasOwner = name
         aliasOwnerGeneric = !generics.isEmpty
         sawDiscard = false
+        sawReplacedSelf = false
         var body = try typeBody("struct")
         var deinitIndex = -1
         for i in 0..<body.methods.count where body.methods[i].kind == "deinit" {
@@ -1686,7 +1688,9 @@ struct Parser {
         for m in body.methods where m.consuming && !noncopyable {
             throw ParseError(message: "'consuming' methods are only supported in noncopyable structs and enums")
         }
-        if sawDiscard {
+        let replaced = sawReplacedSelf && noncopyable && deinitIndex >= 0
+        sawReplacedSelf = false
+        if sawDiscard || replaced {
             sawDiscard = false
             if deinitIndex < 0 {
                 throw ParseError(message: "'discard' requires a deinitializer")
@@ -1935,6 +1939,7 @@ struct Parser {
                 let prefix = nestPrefix
                 nestPrefix = owner + "."
                 let discard = sawDiscard
+                let replacedSelf = sawReplacedSelf
                 var item = Item.statement(.expr(.null))
                 if isPunct("struct") {
                     item = .typeDecl(try structDecl())
@@ -1947,6 +1952,7 @@ struct Parser {
                 aliasOwner = owner
                 aliasOwnerGeneric = false
                 sawDiscard = discard
+                sawReplacedSelf = replacedSelf
                 nested.append(item)
                 try endOfStmt()
                 continue
@@ -2710,6 +2716,9 @@ struct Parser {
             _ = bump()
             sawDiscard = true
             return .assign(.member(.selfRef, "$discarded"), "=", .bool(true))
+        }
+        if isPunct("self") && (isPunctAt(1, "=") || (isPunctAt(1, ".") && isPunctAt(2, "init"))) {
+            sawReplacedSelf = true
         }
         let label = identAt(0)
         if !label.isEmpty && isPunctAt(1, ":") {

@@ -2611,6 +2611,11 @@ impl<'a> Gen<'a> {
             let (n, t) = (field(&f.name), self.fresh());
             self.line(&format!("{{ {} {t} = {obj}->{n}; {obj}->{n} = {v}->{n}; {v}->{n} = {t}; }}", c_type(f.ty)));
         }
+        let discarded = self.checked.structs[id.0 as usize].field(crate::parser::DISCARDED).is_some();
+        if args.len() > 2 && discarded {
+            // An initializer: the old contents are no value yet.
+            self.line(&format!("{v}->{} = true;", field(crate::parser::DISCARDED)));
+        }
         self.line(&format!("ts_release({v});"));
         "0".into()
     }

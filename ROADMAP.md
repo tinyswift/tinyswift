@@ -587,7 +587,9 @@ Status: ✅ done · 🚧 in progress · ⏳ planned
   Local functions borrow them in the same way.
   Classes and actors own noncopyable stored properties, which can be
   borrowed, changed in place and replaced but not moved out.
-  Still to come: assigning to `self` in initializers of noncopyable types.
+  Initializers can assign `self` or call another initializer; the object
+  they started with is freed without running `deinit`. Doing so after
+  `self` already has values is rejected for now.
 * ✅ Static exclusivity enforcement: overlapping `inout` arguments, and an
   `inout` argument overlapping a `mutating` method's receiver, are compile
   errors (distinct stored properties may be accessed at once; array

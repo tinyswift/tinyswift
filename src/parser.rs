@@ -28,6 +28,7 @@ pub fn parse_source(tokens: Vec<Token>, source: Option<std::rc::Rc<crate::diag::
         no_trailing: false,
         in_defer: false,
         saw_discard: false,
+        saw_replaced_self: false,
         alias_owner: None,
         nested_aliases: Vec::new(),
         unsafe_spans: Vec::new(),
@@ -230,6 +231,9 @@ struct Parser {
     imports: Vec<String>,
     /// Whether `discard self` appeared in the type being parsed.
     saw_discard: bool,
+    /// Whether the type being parsed has a statement `self = ...` or
+    /// `self.init(...)`.
+    saw_replaced_self: bool,
 }
 
 impl Parser {
@@ -1085,7 +1089,7 @@ impl Parser {
                     return Err(Diagnostic::error(start, "types nested in generic types are not supported yet"));
                 };
                 let prefix = std::mem::replace(&mut self.nest_prefix, format!("{outer}."));
-                let discard = self.saw_discard;
+                let discard = (self.saw_discard, self.saw_replaced_self);
                 let item = match self.peek() {
                     Tok::Struct => self.struct_decl().map(Item::Struct),
                     _ if self.at_enum() => self.enum_decl().map(Item::Enum),
@@ -1093,7 +1097,7 @@ impl Parser {
                 };
                 self.nest_prefix = prefix;
                 self.alias_owner = owner;
-                self.saw_discard = discard;
+                (self.saw_discard, self.saw_replaced_self) = discard;
                 self.nested_aliases.push(item?);
                 self.end_of_stmt()?;
                 continue;
@@ -1776,6 +1780,7 @@ impl Parser {
         self.note_unchecked(&name);
         self.alias_owner = Some((name.clone(), !generics.is_empty()));
         self.saw_discard = false;
+        self.saw_replaced_self = false;
         let mut body = self.type_body(Kind::Struct)?;
         let deinit = body.methods.iter().position(|m| m.kind == FuncKind::Deinit);
         if let Some(i) = deinit
@@ -1794,7 +1799,10 @@ impl Parser {
                 "'consuming' methods are only supported in noncopyable structs and enums",
             ));
         }
-        if std::mem::take(&mut self.saw_discard) {
+        // An initializer that replaces `self` does the same for the object
+        // it started with.
+        let replaced = std::mem::take(&mut self.saw_replaced_self) && noncopyable && deinit.is_some();
+        if std::mem::take(&mut self.saw_discard) || replaced {
             // `discard self` sets a hidden flag that the deinitializer
             // checks first.
             let Some(i) = deinit else {
@@ -2475,6 +2483,12 @@ impl Parser {
                 Expr::new(ExprKind::Member(Box::new(Expr::new(ExprKind::SelfRef, span)), DISCARDED.into(), span), span);
             let value = Expr::new(ExprKind::Bool(true), span);
             return Ok(Stmt { kind: StmtKind::Assign { target: flag, op: AssignOp::Assign, value }, span });
+        }
+        if *self.peek() == Tok::SelfKw
+            && (*self.peek_at(1) == Tok::Assign
+                || (*self.peek_at(1) == Tok::Dot && matches!(self.peek_at(2), Tok::Init)))
+        {
+            self.saw_replaced_self = true;
         }
         if let Tok::Ident(label) = self.peek().clone()
             && *self.peek_at(1) == Tok::Colon
@@ -3569,6 +3583,7 @@ impl Parser {
                                 no_trailing: false,
                                 in_defer: false,
                                 saw_discard: false,
+                                saw_replaced_self: false,
                                 alias_owner: None,
                                 nested_aliases: Vec::new(),
                                 unsafe_spans: Vec::new(),

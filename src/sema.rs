@@ -1499,7 +1499,64 @@ fn calls_super_init(b: &Block) -> bool {
 }
 
 fn assigns_self(b: &Block) -> bool {
-    walk_stmts(b, &mut |s| matches!(&s.kind, StmtKind::Assign { target: Expr { kind: ExprKind::SelfRef, .. }, .. }))
+    walk_stmts(b, &mut |s| match &s.kind {
+        StmtKind::Assign { target: Expr { kind: ExprKind::SelfRef, .. }, .. } => true,
+        StmtKind::Expr(Expr { kind: ExprKind::Call { callee: Callee::Name(n, _), .. }, .. }) => n == SWAP_CONTENTS,
+        _ => false,
+    })
+}
+
+/// In the unchecked initializer body `b`: where `self` is assigned (or
+/// another initializer called) after a value was already given to `self` or
+/// one of its stored properties `fields`. `set` is whether one was.
+fn replaces_self(b: &Block, fields: &[FieldInfo], set: &mut bool) -> Option<Span> {
+    let is_field = |e: &Expr| match &e.kind {
+        ExprKind::Name(n) => fields.iter().any(|f| f.name == *n),
+        ExprKind::Member(b, ..) => matches!(b.kind, ExprKind::SelfRef),
+        _ => false,
+    };
+    let branches = |blocks: Vec<&Block>, set: &mut bool| {
+        let before = *set;
+        blocks.into_iter().find_map(|b| {
+            let mut inner = before;
+            let found = replaces_self(b, fields, &mut inner);
+            *set |= inner;
+            found
+        })
+    };
+    b.stmts.iter().find_map(|s| {
+        let whole = match &s.kind {
+            StmtKind::Assign { target, .. } => matches!(target.kind, ExprKind::SelfRef),
+            StmtKind::Expr(Expr { kind: ExprKind::Call { callee: Callee::Method(r, n, _), .. }, .. }) => {
+                n == "init" && matches!(r.kind, ExprKind::SelfRef)
+            }
+            _ => false,
+        };
+        if whole {
+            return std::mem::replace(set, true).then_some(s.span);
+        }
+        match &s.kind {
+            StmtKind::Assign { target, .. } => {
+                *set |= is_field(target);
+                None
+            }
+            StmtKind::If { then, els, .. } => branches(std::iter::once(then).chain(els).collect(), set),
+            StmtKind::Switch { cases, .. } => branches(cases.iter().map(|c| &c.body).collect(), set),
+            StmtKind::DoCatch { body, catches, .. } => {
+                replaces_self(body, fields, set).or_else(|| branches(catches.iter().map(|c| &c.body).collect(), set))
+            }
+            StmtKind::Guard { els: b, .. } => branches(vec![b], set),
+            StmtKind::Block(b) | StmtKind::Defer(b) => replaces_self(b, fields, set),
+            StmtKind::While { body, .. }
+            | StmtKind::RepeatWhile { body, .. }
+            | StmtKind::ForRange { body, .. }
+            | StmtKind::ForEach { body, .. } => {
+                // The body may run again.
+                replaces_self(body, fields, set).or_else(|| replaces_self(body, fields, set))
+            }
+            _ => None,
+        }
+    })
 }
 
 fn assigns_field(b: &Block, field: &str) -> bool {
@@ -3419,6 +3476,17 @@ impl Checker {
             };
             f.body.stmts.push(Stmt { kind: StmtKind::Expr(Expr::new(call, span)), span });
         }
+        if f.kind == FuncKind::Init
+            && let Some((id, _)) = owner
+            && self.struct_info(id).noncopyable
+            && !self.struct_info(id).is_enum
+            && let Some(span) = replaces_self(&f.body, &self.struct_info(id).fields, &mut false)
+        {
+            return Err(Diagnostic::error(
+                span,
+                "replacing a 'self' that already has values is not supported yet in an initializer of a noncopyable type",
+            ));
+        }
         self.scopes.push(HashMap::new());
         // Default values are checked here once; each call that uses one
         // gets its own copy.
@@ -3830,12 +3898,6 @@ impl Checker {
                 // `self = value` in a noncopyable type: the new value's
                 // contents are swapped into `self`'s object, and the old
                 // ones are destroyed with the new value's object.
-                if matches!(target.kind, ExprKind::SelfRef) && self.is_noncopyable(tt) && self.in_init {
-                    return Err(Diagnostic::error(
-                        target.span,
-                        "assigning to 'self' in an initializer of a noncopyable type is not supported yet",
-                    ));
-                }
                 if matches!(target.kind, ExprKind::SelfRef) && self.is_noncopyable(tt) && matches!(tt, Type::Class(_)) {
                     self.expr(value, Some(tt))?;
                     self.convert(value, tt)?;
@@ -3845,10 +3907,16 @@ impl Checker {
                         v = Expr { kind: ExprKind::Consume(Box::new(v)), span, ty: tt };
                     }
                     let span = s.span;
+                    let mut args = vec![Arg { label: None, value: target.clone() }, Arg { label: None, value: v }];
+                    if self.in_init {
+                        // Nothing was there yet that a `deinit` could end
+                        // (see `replaces_self`).
+                        args.push(Arg { label: None, value: Expr::new(ExprKind::Bool(true), span) });
+                    }
                     let call = Expr {
                         kind: ExprKind::Call {
                             callee: Callee::Name(SWAP_CONTENTS.into(), span),
-                            args: vec![Arg { label: None, value: target.clone() }, Arg { label: None, value: v }],
+                            args,
                             target: CallTarget::Builtin(SWAP_CONTENTS.into()),
                         },
                         span,

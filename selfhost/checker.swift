@@ -5458,8 +5458,7 @@ struct Checker {
             try checkAssignable(target, "assign to")
             if case .selfRef = target, isNoncopyable(tt) {
                 if inInit {
-                    throw CheckError(
-                        message: "assigning to 'self' in an initializer of a noncopyable type is not supported yet")
+                    throw Unsupported(what: "assigning to 'self' in an initializer of a noncopyable type")
                 }
                 throw Unsupported(what: "assigning to noncopyable 'self'")
             }

@@ -4128,6 +4128,16 @@ impl<'a> FnBuilder<'a> {
                 let (x, y) = (self.read_place(&a), self.read_place(&b));
                 self.write_place(&a, y);
                 self.write_place(&b, x);
+                let mut offset = 0;
+                for f in &self.cx.info(id).fields {
+                    if args.len() > 2 && f.name == crate::parser::DISCARDED {
+                        // An initializer: the old contents are no value yet.
+                        let yes = self.constant(Type::Bool, Const::Bool(true));
+                        let flag = Place { offset, tys: vec![Type::Bool], ..at(v) };
+                        self.write_place(&flag, vec![yes]);
+                    }
+                    offset += self.cx.count(f.ty);
+                }
                 self.release(&[obj, v]);
                 return Ok(None);
             }
