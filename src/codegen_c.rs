@@ -556,7 +556,7 @@ pub fn generate(checked: &Checked, module: &str) -> String {
         unicode.push_str("#define TS_CO_ARP 1\n");
         unicode.push_str(crate::coro::CORO_C);
     }
-    if checked.parallel && !statics.is_empty() {
+    if checked.parallel {
         unicode.push_str(crate::parallel::ONCE_C);
     }
     if checked.parallel {
@@ -4097,6 +4097,16 @@ impl<'a> Gen<'a> {
                 self.line(&format!("*(volatile {t} *)(uintptr_t)({}) = {};", vals[0], vals[1]));
                 "0".into()
             }
+            "__tsMutexLock" | "__tsMutexUnlock" => {
+                let c = crate::coro::MUTEX.iter().find(|m| m.0 == name).unwrap().1;
+                if self.checked.co_entry.is_some() {
+                    self.need_coro = true;
+                    format!("{c}(&{}->{})", vals[0], field(crate::coro::MUTEX_LOCK))
+                } else {
+                    "0".into()
+                }
+            }
+            "__tsRandomShared" => if self.checked.parallel { "ts_par_random()" } else { "0" }.into(),
             "__tsWallNanos" => "ts_now(CLOCK_REALTIME)".into(),
             "__tsMonotonicNanos" => "ts_now(CLOCK_MONOTONIC)".into(),
             "__tsArg" => {

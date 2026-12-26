@@ -5,7 +5,8 @@
 //!
 //! - it captures only `Sendable` values, none of them by reference;
 //! - nothing it can call belongs to the main thread: global and static
-//!   variables, the program's input and arguments, and actors that are
+//!   variables, the program's input and arguments, code marked
+//!   `@MainActor`, and actors that are
 //!   handed (or hand out) values that aren't `Sendable`.
 //!
 //! Any other child task runs on the thread that started it, taking turns
@@ -47,6 +48,10 @@ struct Finder<'a> {
     /// Actors that share values with others that aren't `Sendable`, or
     /// whose variables are changed from outside.
     leaky: RefCell<HashSet<StructId>>,
+    /// What is marked `@MainActor` (see `Program::main_actor`), and which
+    /// of that has been found.
+    marks: HashSet<usize>,
+    found: RefCell<HashSet<usize>>,
 }
 
 /// The name under which `Facts` has the initializer of a `static let`.
@@ -123,7 +128,10 @@ impl Finder<'_> {
                 }
             }
             ExprKind::InOut(place) => self.changed(place),
-            ExprKind::Closure(c) => self.block(&mut c.body, facts),
+            ExprKind::Closure(c) => {
+                facts.needs_main |= self.marked(e.span);
+                self.block(&mut c.body, facts);
+            }
             ExprKind::Call { callee, target, .. } => match target {
                 CallTarget::Func(s) | CallTarget::Super(s) => {
                     self.outside_call(s);
@@ -171,6 +179,22 @@ impl Finder<'_> {
     fn block(&self, b: &mut Block, facts: &mut Facts) {
         for_each_change(b, &mut |place| self.changed(place));
         for_each_expr(b, &mut |e| self.expr(e, facts));
+    }
+
+    /// Whether what starts at `at` is marked `@MainActor`.
+    fn marked(&self, at: Span) -> bool {
+        let marked = self.marks.contains(&at.start);
+        if marked {
+            self.found.borrow_mut().insert(at.start);
+        }
+        marked
+    }
+
+    /// Whether type `id` or a class it inherits from is.
+    fn marked_type(&self, names: &HashMap<String, Span>, id: StructId) -> bool {
+        let info = self.cx.struct_info(id);
+        names.get(&info.name).is_some_and(|at| self.marked(*at))
+            || info.superclass.is_some_and(|s| self.marked_type(names, s))
     }
 
     /// Whether closure `c` may be handed to another thread.
@@ -400,8 +424,7 @@ pub(super) fn mark_tasks(
     overrides: &HashMap<String, Vec<(StructId, String)>>,
     implicit: &[String],
 ) -> bool {
-    // Code for the main actor isn't told apart yet.
-    if cx.co_entry.is_none() || program.main_actor {
+    if cx.co_entry.is_none() || program.main_actor_elsewhere {
         return false;
     }
     let mut constants = HashSet::new();
@@ -423,11 +446,30 @@ pub(super) fn mark_tasks(
             _ => {}
         }
     }
-    variables.retain(|v| !constants.contains(v) && !lazy.contains(v));
+    // (With several threads, random numbers don't come from this one.)
+    variables.retain(|v| !constants.contains(v) && !lazy.contains(v) && !v.starts_with("__Random."));
     if lazy.len() + variables.len() > crate::parallel::MAX_STATICS {
         return false;
     }
-    let finder = Finder { cx, overrides, constants, variables, lazy, leaky: RefCell::default() };
+    let finder = Finder {
+        cx,
+        overrides,
+        constants,
+        variables,
+        lazy,
+        leaky: RefCell::default(),
+        marks: program.main_actor.iter().copied().collect(),
+        found: RefCell::default(),
+    };
+    let types: HashMap<String, Span> = program
+        .items
+        .iter()
+        .filter_map(|i| match i {
+            Item::Struct(s) => Some((s.name.clone(), s.name_span)),
+            Item::Enum(e) => Some((e.name.clone(), e.name_span)),
+            _ => None,
+        })
+        .collect();
 
     let mut all: HashMap<String, Facts> = HashMap::new();
     let mut unseen = Facts::default();
@@ -448,6 +490,10 @@ pub(super) fn mark_tasks(
         for f in functions(item) {
             let mut facts = Facts::default();
             finder.block(&mut f.body, &mut facts);
+            // Code for the main actor. An object may be destroyed anywhere.
+            let owner = cx.all_sigs.get(&f.symbol).and_then(|s| s.owner);
+            facts.needs_main |= finder.marked(f.name_span)
+                || owner.is_some_and(|(id, _)| f.kind != FuncKind::Deinit && finder.marked_type(&types, id));
             if f.kind == FuncKind::Deinit {
                 unseen.calls.insert(f.symbol.clone());
             }
@@ -458,6 +504,10 @@ pub(super) fn mark_tasks(
             let mut block = Block { stmts: vec![s.clone()] };
             finder.block(&mut block, &mut Facts::default());
         }
+    }
+    // A mark on something this pass doesn't see, such as a local function.
+    if finder.found.borrow().len() < finder.marks.len() {
+        return false;
     }
     let leaky = finder.leaky.borrow().clone();
     for (symbol, facts) in &mut all {
@@ -718,6 +768,11 @@ mod tests {
                    func reset() -> Int { set(C()); return c.n } }";
         assert!(moves(own, "let a = A()", "await a.reset()"));
         assert!(moves("", "let t = Task { 1 }", "await t.value"));
+        assert!(moves("@MainActor func f() -> Int { return 1 }", "", "2"));
+        assert!(moves("@MainActor var n = 1", "", "2"));
+        assert!(moves("", "", "Int.random(in: 1...6)"));
+        let mutex = "import Synchronization\nlet m = Mutex([1])";
+        assert!(moves(mutex, "", "m.withLock { $0.append(2)\nreturn $0.count }"));
         // Tasks that start tasks.
         let group = "await withTaskGroup(of: Int.self) { g in\ng.addTask { 1 }\nreturn await g.next()! }";
         assert!(moves("", "", group));
@@ -816,8 +871,16 @@ mod tests {
             "await a.f()"
         ));
         // The main actor, input.
-        assert!(!moves("@MainActor func f() -> Int { return 1 }", "", "1"));
+        // The main actor's code, and marks this pass doesn't follow.
+        let main = "@MainActor func f() -> Int { return 1 }\n@MainActor final class M { func g() -> Int { return 1 } }\n\
+                    class N: M {}";
+        assert!(!moves(main, "", "await f()"));
+        assert!(!moves(main, "", "await M().g()"));
+        assert!(!moves(main, "", "await Task { @MainActor in 1 }.value"));
+        assert!(!moves("struct S { @MainActor var n: Int { return 1 } }", "", "1"));
         assert!(!moves("", "", "readLine()?.count ?? 0"));
-        assert!(!moves("", "", "Int.random(in: 0..<3)"));
+        // A mutex shares only values that are Sendable.
+        let mutex = "import Synchronization\nfinal class C { var n = 1 }";
+        assert!(!moves(&format!("{mutex}\nlet m = Mutex(C())"), "", "m.withLock { $0.n += 1\nreturn $0.n }"));
     }
 }

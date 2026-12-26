@@ -1152,8 +1152,11 @@ pub struct Program {
     pub nonisolated: Vec<usize>,
     /// Where the names of the constants declared `async let` start.
     pub async_lets: Vec<usize>,
-    /// Whether anything is marked `@MainActor`.
-    pub main_actor: bool,
+    /// What is marked `@MainActor`: where the names of functions and types,
+    /// and closures, start.
+    pub main_actor: Vec<usize>,
+    /// Whether anything else is marked `@MainActor`.
+    pub main_actor_elsewhere: bool,
 }
 
 /// A top-level function exported from Wasm under `name`.

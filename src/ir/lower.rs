@@ -4231,7 +4231,27 @@ impl<'a> FnBuilder<'a> {
                 self.release(&[obj]);
                 return Ok(results.first().copied());
             }
+            "__tsMutexLock" | "__tsMutexUnlock" => {
+                // Without other threads, it only holds back tasks started meanwhile.
+                if self.cx.checked.co_entry.is_none() {
+                    return Ok(None);
+                }
+                self.cx.c_shims.borrow_mut().entry(" coro".into()).or_insert_with(|| crate::coro::CORO_C.into());
+                let Type::Class(id) = args[0].value.ty else { unreachable!("a mutex") };
+                let (field, _) = self.cx.info(id).field(crate::coro::MUTEX_LOCK).expect("a mutex's lock");
+                let obj = self.one(&args[0].value)?;
+                let offset = self.int(CLASS_HEADER as i128 + 8 * self.cx.field_offset(id, field) as i128);
+                let lock = self.emit(Type::Int, Op::Binary(BinOp::WAdd, obj, offset));
+                let c = crate::coro::MUTEX.iter().find(|m| m.0 == name).unwrap().1;
+                self.emit_call(&format!("c:{c}#p."), vec![lock], &[]);
+                self.release(&[obj]);
+                return Ok(None);
+            }
             "__tsArgCount" => return Ok(Some(self.emit_call("rt:_tsArgCount", vec![], &[Type::Int])[0])),
+            "__tsRandomShared" if self.cx.checked.parallel => {
+                return Ok(Some(self.emit_call("c:ts_par_random", vec![], &[Type::UInt64])[0]));
+            }
+            "__tsRandomShared" => return Ok(Some(self.constant(Type::UInt64, Const::Int(0)))),
             "__tsWallNanos" => return Ok(Some(self.emit(Type::Int, Op::Now(crate::ir::CLOCK_WALL)))),
             "__tsMonotonicNanos" => return Ok(Some(self.emit(Type::Int, Op::Now(crate::ir::CLOCK_MONOTONIC)))),
             "__tsWriteFile" | "__tsFileExists" | "__tsRemoveFile" => {

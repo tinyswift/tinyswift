@@ -620,6 +620,8 @@ fn check_program(mut program: Program, intrinsics: bool) -> Result<Checked> {
         nonisolated: HashSet::new(),
         async_let_spans: program.async_lets.iter().copied().collect(),
         global_async_lets: Vec::new(),
+        lock_params: HashSet::new(),
+        locked_values: HashSet::new(),
         nonisolated_ctx: false,
     };
     if !program.items.iter().any(|i| matches!(i, Item::Protocol(p) if p.name == "Error")) {
@@ -646,8 +648,7 @@ fn check_program(mut program: Program, intrinsics: bool) -> Result<Checked> {
     }
     if !cx.intrinsics {
         cx.foundation = program.imports.iter().any(|m| m == "Foundation");
-        let volatile = program.imports.iter().any(|m| m == "_Volatile");
-        stdlib::add_prelude(&mut program, cx.foundation, volatile);
+        stdlib::add_prelude(&mut program, cx.foundation);
     }
     if !cx.user_task && !cx.intrinsics {
         let own = stdlib::own_names(&program);
@@ -1802,6 +1803,10 @@ struct Checker {
     nonisolated_spans: HashSet<usize>,
     /// Where the names of `async let` constants start.
     async_let_spans: HashSet<usize>,
+    /// Where the parameters of closures passed to `Mutex.withLock` start,
+    /// and their unique names: they stand for the value in the mutex.
+    lock_params: HashSet<usize>,
+    locked_values: HashSet<String>,
     /// Statements that wait for the tasks of top-level `async let`s.
     global_async_lets: Vec<Stmt>,
     /// The symbols of `nonisolated` methods.
@@ -2495,12 +2500,16 @@ impl Checker {
             };
             self.types.push((span, format!("{shown}")));
         }
+        let locked = self.lock_params.contains(&span.start) && self.is_mutex(ty);
         let scope = self.scopes.last_mut().unwrap();
         if scope.contains_key(name) {
             return Err(Diagnostic::error(span, format!("invalid redeclaration of '{name}'")));
         }
         self.counter += 1;
         let unique = format!("{name}_{}", self.counter);
+        if locked {
+            self.locked_values.insert(unique.clone());
+        }
         scope.insert(name.to_string(), VarInfo { ty, mutable, unique: unique.clone() });
         if self.scopes.len() == 1 && self.ret_ty.is_none() {
             self.globals.push((unique.clone(), ty));
@@ -4817,6 +4826,15 @@ impl Checker {
                     };
                     return self.expr(e, expected);
                 }
+                Some(Resolved::Var(info)) if self.locked_values.contains(&info.unique) => {
+                    // What `withLock` gives its closure: the value in the mutex.
+                    self.note_capture(n, &info, e.span)?;
+                    let span = e.span;
+                    let mutex = Expr { kind: ExprKind::Name(info.unique), span, ty: info.ty };
+                    let mutex = Expr::new(ExprKind::Checked(Box::new(mutex)), span);
+                    e.kind = ExprKind::Member(Box::new(mutex), "__value".into(), span);
+                    return self.expr(e, expected);
+                }
                 Some(Resolved::Var(info)) if info.unique.starts_with("$alias:") => {
                     // A weak or unowned capture: the value in its box.
                     let bx = info.unique["$alias:".len()..].to_string();
@@ -6359,6 +6377,13 @@ impl Checker {
                     || plain_expr(recv))
                 .then(|| (**recv).clone());
                 let rt = self.expr(recv, None)?;
+                if name == "withLock"
+                    && self.is_mutex(rt)
+                    && let Some(call) = self.with_lock(recv, args, *name_span)
+                {
+                    e.kind = call;
+                    return self.call(e, expected);
+                }
                 // `opt.map { .. }`, `opt.flatMap { .. }`: library functions.
                 if rt.optional_inner().is_some()
                     && matches!(name.as_str(), "map" | "flatMap")
@@ -8824,6 +8849,15 @@ impl Checker {
                     return Err(Diagnostic::error(span, format!("'{name}' takes an object, not '{t}'")));
                 }
                 if name == "__tsCoPark" { Type::Int } else { Type::Void }
+            }
+            "__tsMutexLock" | "__tsMutexUnlock" => {
+                expect_args(name, args, &[None], span)?;
+                self.expr(&mut args[0].value, None)?;
+                Type::Void
+            }
+            "__tsRandomShared" => {
+                expect_args(name, args, &[], span)?;
+                Type::UInt64
             }
             "__tsArgCount" | "__tsWallNanos" | "__tsMonotonicNanos" => {
                 expect_args(name, args, &[], span)?;

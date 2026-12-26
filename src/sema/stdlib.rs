@@ -950,6 +950,11 @@ enum __Random {
     static var state: UInt64 = 0
 }
 func __tsRandomNext() -> UInt64 {
+    // With several threads: the next number, in a sequence they share.
+    let shared = __tsRandomShared()
+    if shared != 0 {
+        return shared
+    }
     if __Random.state == 0 {
         __Random.state = UInt64(truncatingIfNeeded: ContinuousClock().now._nanoseconds) | 1
     }
@@ -2407,6 +2412,26 @@ const VOLATILE: &str = r#"struct VolatileMappedRegister<Pointee> {
 }
 "#;
 
+/// `import Synchronization`: a value only one thread uses at a time.
+/// `m.withLock { v in ... }` becomes `__tsWithLock(m) { v in ... }`, in whose
+/// closure `v` stands for the value in the mutex (`Checker::with_lock`).
+const SYNCHRONIZATION: &str = r#"
+final class Mutex<Value> {
+    var __lock = 0
+    var __value: Value
+    init(_ initialValue: Value) {
+        __value = initialValue
+    }
+}
+func __tsWithLock<Value, R>(_ mutex: Mutex<Value>, _ body: (Mutex<Value>) throws -> R) rethrows -> R {
+    __tsMutexLock(mutex)
+    defer {
+        __tsMutexUnlock(mutex)
+    }
+    return try body(mutex)
+}
+"#;
+
 /// Whether a declaration at `span` is part of the library.
 pub fn is_library(span: crate::diag::Span) -> bool {
     span.start >= LIBRARY_BASE
@@ -2414,7 +2439,9 @@ pub fn is_library(span: crate::diag::Span) -> bool {
 
 /// Appends the standard library's declarations the program does not
 /// declare itself (and Foundation's, when it imports Foundation).
-pub(super) fn add_prelude(program: &mut Program, foundation: bool, volatile: bool) {
+pub(super) fn add_prelude(program: &mut Program, foundation: bool) {
+    let imports = |m: &str| program.imports.iter().any(|i| i == m);
+    let (volatile, synchronization) = (imports("_Volatile"), imports("Synchronization"));
     let own: std::collections::HashSet<String> =
         program.items.iter().filter_map(item_name).map(str::to_string).collect();
     let mut sources = vec![PRELUDE];
@@ -2425,6 +2452,9 @@ pub(super) fn add_prelude(program: &mut Program, foundation: bool, volatile: boo
     }
     if volatile {
         sources.push(VOLATILE);
+    }
+    if synchronization {
+        sources.push(SYNCHRONIZATION);
     }
     for src in sources {
         add_library(program, &own, src);
