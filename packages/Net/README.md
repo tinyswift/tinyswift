@@ -1,7 +1,8 @@
 # Net
 
 TCP sockets and HTTP/1.1 for tinyswift, written in Swift on top of the
-POSIX socket API (`@_extern(c)`), for Linux and macOS.
+POSIX socket API (`@_extern(c)`), for Linux and macOS, and on WASI sockets
+(`@_extern(wasm)`) for WebAssembly components.
 
 ```toml
 [dependencies]
@@ -34,3 +35,19 @@ which prefers IPv4), or IPv4 or IPv6 addresses (`parseIPv6` reads `::1`,
 listens on IPv4 by default; `address: "::"` listens on IPv6. The socket
 layouts of Linux, macOS and FreeBSD are all handled.
 [examples/web](../../examples/web) is a small service built on it.
+
+## WebAssembly
+
+The same programs run as WASI 0.2 components. The host decides whether a
+component gets the network and a name resolver:
+
+```sh
+cd examples/web
+tinyswift emit-wasm --component -o web.wasm
+wasmtime run -S inherit-network,allow-ip-name-lookup web.wasm serve 8080
+```
+
+WebAssembly tasks run straight through, so `serveHTTP` serves one connection
+at a time there, and a client that stays silent does hold up the rest.
+`TCPConnection.fd` and `waitForIO` (and so the `TLS` package) are for native
+programs only.

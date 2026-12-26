@@ -97,6 +97,29 @@ func fail(_ what: String) {
     listener.close()
 }
 
+/// A line that arrives in parts, the first with the end of another line.
+@Test func readsLinesInParts() {
+    guard let listener = freePort(23600),
+        let client = TCPConnection.connect(host: "127.0.0.1", port: listener.port)
+    else {
+        fail("setup")
+        return
+    }
+    client.write("one\ntw")
+    guard let server = listener.accept() else {
+        fail("setup")
+        return
+    }
+    #expect(server.readLine() == "one")
+    client.write("o\r\nthree")
+    #expect(server.readLine() == "two")
+    client.close()
+    #expect(server.readLine() == "three")
+    #expect(server.readLine() == nil)
+    server.close()
+    listener.close()
+}
+
 @Test func servesConnectionsConcurrently() {
     guard let listener = freePort(23400) else {
         fail("setup")

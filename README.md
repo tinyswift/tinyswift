@@ -435,7 +435,8 @@ buf.deallocate()
 C's network API works the same way: [examples/http_server.swift](examples/http_server.swift)
 is a small HTTP server on POSIX sockets, and the [Net package](packages/Net)
 wraps it in TCP and HTTP types for any package to depend on
-([examples/web](examples/web) uses it).
+([examples/web](examples/web) uses it). The package also runs in
+WebAssembly components, on WASI sockets.
 
 `tinyswift import-c` writes these declarations for you from a C header:
 its functions, structs, enums and integer `#define`s, with C types mapped
