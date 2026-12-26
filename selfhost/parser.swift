@@ -545,6 +545,17 @@ func intValue(_ text: String) throws -> Int {
     return v
 }
 
+// Where a `break`, `continue` or `return` is: the enclosing statement
+// labels (and which of them label loops), and whether it is in a loop, a
+// `switch` or a `defer` body.
+struct JumpContext {
+    var inLoop = false
+    var inSwitch = false
+    var labels: [String] = []
+    var loopLabels: [String] = []
+    var inDefer = false
+}
+
 struct Parser {
     var toks: [Token]
     var pos: Int
@@ -555,6 +566,7 @@ struct Parser {
     var closureThrows = false
     var closureAsync = false
     var pendingExtern = false
+    var jumps = JumpContext()
     var sawDiscard = false
     var sawReplacedSelf = false
     // The type whose body is being parsed, and whether it is generic.
@@ -652,7 +664,7 @@ struct Parser {
         case .ident(let n):
             return "identifier '\(n)'"
         case .int(let v):
-            return "integer literal '\(v)'"
+            return "integer literal '\(integerLiteral(v) ?? 0)'"
         case .float(let v):
             return "floating-point literal '\(v)'"
         case .str:
@@ -785,7 +797,7 @@ struct Parser {
             _ = bump()
             let rhs = try binary(prec + 1)
             if prec == Prec.cmp, let next = binaryOperator(), binaryPrecedence(next) == Prec.cmp {
-                throw ParseError(message: "adjacent comparison operators")
+                throw ParseError(message: "adjacent operators are in non-associative precedence group 'ComparisonPrecedence'")
             }
             lhs = .binary(op, lhs, rhs)
         }
@@ -964,6 +976,7 @@ struct Parser {
             }
             _ = bump()
             var name = ""
+            let next = found()
             switch bump() {
             case .int(let text):
                 e = .field(e, try intValue(text))
@@ -973,7 +986,7 @@ struct Parser {
             case .punct(let p) where p == "init" || p == "default" || p == "self":
                 name = p
             default:
-                throw ParseError(message: "expected member name following '.', found \(found())")
+                throw ParseError(message: "expected member name following '.', found \(next)")
             }
             if isPunct("(") && !token().newlineBefore {
                 _ = bump()
@@ -1467,11 +1480,13 @@ struct Parser {
             if try importDecl() {
                 continue
             }
+            _ = nonisolatedModifier()
             if isIdent("@_expose") {
                 _ = bump()
                 try expect("(", "after '@_expose'")
-                if try identName("'wasm'") != "wasm" {
-                    throw ParseError(message: "unsupported '@_expose' target")
+                let target = try identName("'wasm'")
+                if target != "wasm" {
+                    throw ParseError(message: "unsupported '@_expose' target '\(target)' (expected 'wasm')")
                 }
                 var ename = ""
                 if eat(",") {
@@ -1504,8 +1519,9 @@ struct Parser {
             if isIdent("@_extern") {
                 _ = bump()
                 try expect("(", "after '@_extern'")
-                if try identName("'c' or 'wasm'") != "c" {
-                    throw ParseError(message: "unsupported '@_extern' convention")
+                let convention = try identName("'c' or 'wasm'")
+                if convention != "c" {
+                    throw ParseError(message: "unsupported '@_extern' convention '\(convention)' (expected 'c' or 'wasm')")
                 }
                 var cname = ""
                 if eat(",") {
@@ -1645,8 +1661,9 @@ struct Parser {
         if eat(":") {
             while true {
                 if eat("~") {
-                    if try identName("protocol name") != "Copyable" {
-                        throw ParseError(message: "only '~Copyable' is supported")
+                    let p = try identName("protocol name")
+                    if p != "Copyable" {
+                        throw ParseError(message: "'~\(p)' is not supported; only '~Copyable' is")
                     }
                     noncopyable = true
                 } else if rawType == nil && conforms.isEmpty {
@@ -1688,8 +1705,9 @@ struct Parser {
         if eat(":") {
             while true {
                 if eat("~") {
-                    if try identName("protocol name") != "Copyable" {
-                        throw ParseError(message: "only '~Copyable' is supported")
+                    let p = try identName("protocol name")
+                    if p != "Copyable" {
+                        throw ParseError(message: "'~\(p)' is not supported; only '~Copyable' is")
                     }
                     noncopyable = true
                 } else {
@@ -1934,6 +1952,11 @@ struct Parser {
                 }
                 try expect("}", "to end property requirement")
                 props.append(PropReq(name: pname, type: ty, settable: settable, isStatic: isStatic))
+            } else if isPunct("let") {
+                throw ParseError(
+                    message:
+                    "protocols cannot require properties to be immutable; declare read-only properties by using 'var' with a '{ get }' specifier"
+                )
             } else {
                 throw ParseError(message: "expected a requirement in protocol body, found \(found())")
             }
@@ -2078,7 +2101,7 @@ struct Parser {
                 }
                 var f = FuncDecl(
                     name: "deinit", generics: [], params: [], isAsync: false, throwing: false, throwsType: nil,
-                    ret: nil, body: try block())
+                    ret: nil, body: try functionBody())
                 f.kind = "deinit"
                 body.methods.append(f)
                 try endOfStmt()
@@ -2244,7 +2267,7 @@ struct Parser {
                 }
                 var f = FuncDecl(
                     name: "init", generics: [], params: params, isAsync: false, throwing: throwing,
-                    throwsType: throwsType, ret: nil, body: try block())
+                    throwsType: throwsType, ret: nil, body: try functionBody())
                 f.kind = "init"
                 f.isMutating = kind != "class"
                 body.methods.append(f)
@@ -2270,13 +2293,13 @@ struct Parser {
             while !isPunct("}") {
                 let acc = try identName("'get' or 'set'")
                 if acc == "get" {
-                    getter = try block()
+                    getter = try functionBody()
                 } else if acc == "set" {
                     if eat("(") {
                         setterName = try identName("setter parameter name")
                         try expect(")", "after setter parameter")
                     }
-                    setter = try block()
+                    setter = try functionBody()
                 } else {
                     throw ParseError(message: "expected 'get' or 'set' accessor")
                 }
@@ -2298,7 +2321,7 @@ struct Parser {
                 body.methods.append(f)
             }
         } else {
-            body.methods.append(accessorDecl(name, ty, index, try block(), isStatic ? "staticGetter" : "getter"))
+            body.methods.append(accessorDecl(name, ty, index, try functionBody(), isStatic ? "staticGetter" : "getter"))
         }
     }
 
@@ -2356,7 +2379,7 @@ struct Parser {
                 throw ParseError(message: "an '@_extern(c)' function cannot have a body")
             }
         } else {
-            body = try block()
+            body = try functionBody()
         }
         return FuncDecl(
             name: name, generics: generics, params: params, isAsync: isAsync, throwing: throwing,
@@ -2376,8 +2399,9 @@ struct Parser {
             if eat(":") {
                 while true {
                     if eat("~") {
-                        if try identName("protocol name") != "Copyable" {
-                            throw ParseError(message: "only '~Copyable' is supported")
+                        let p = try identName("protocol name")
+                        if p != "Copyable" {
+                            throw ParseError(message: "'~\(p)' is not supported; only '~Copyable' is")
                         }
                         noncopyable = true
                     } else {
@@ -2572,7 +2596,12 @@ struct Parser {
         }
         let saved = noTrailing
         noTrailing = false
-        defer { noTrailing = saved }
+        let savedJumps = jumps
+        jumps = JumpContext()
+        defer {
+            noTrailing = saved
+            jumps = savedJumps
+        }
         let body = try blockRest()
         var c = Closure(params: params, implicitParams: implicitParams, ret: ret, body: body)
         c.throws = throwing
@@ -2672,6 +2701,44 @@ struct Parser {
             ret = t
         }
         return eat("in") ? (params, ret) : nil
+    }
+
+    // A function's body, where the jumps around it mean nothing.
+    mutating func functionBody() throws -> [Stmt] {
+        return try blockIn(JumpContext())
+    }
+
+    mutating func loopBody() throws -> [Stmt] {
+        var inner = jumps
+        inner.inLoop = true
+        return try blockIn(inner)
+    }
+
+    mutating func blockIn(_ context: JumpContext) throws -> [Stmt] {
+        let saved = jumps
+        jumps = context
+        defer { jumps = saved }
+        return try block()
+    }
+
+    // `break` or `continue` (to `label`, unless that is empty) must have
+    // a place to go.
+    func checkJump(_ isBreak: Bool, _ label: String) throws {
+        let word = isBreak ? "break" : "continue"
+        let known = label.isEmpty ? jumps.inLoop || (isBreak && jumps.inSwitch) : jumps.labels.contains(label)
+        if known {
+            if !isBreak && !label.isEmpty && !jumps.loopLabels.contains(label) {
+                throw ParseError(message: "'continue' label '\(label)' does not refer to a loop")
+            }
+            return
+        }
+        if jumps.inDefer {
+            throw ParseError(message: "'\(word)' cannot transfer control out of a defer statement")
+        }
+        if label.isEmpty {
+            throw ParseError(message: "'\(word)' is only allowed inside a loop")
+        }
+        throw ParseError(message: "cannot find label '\(label)' in scope")
     }
 
     mutating func block() throws -> [Stmt] {
@@ -2821,8 +2888,21 @@ struct Parser {
         }
         let label = identAt(0)
         if !label.isEmpty && isPunctAt(1, ":") {
+            let isLoop = isPunctAt(2, "while") || isPunctAt(2, "for") || isPunctAt(2, "repeat")
+            if !isLoop && !isPunctAt(2, "switch") && !isPunctAt(2, "if") && identAt(2) != "do" {
+                throw ParseError(message: "labels are only valid on loops, 'if', 'switch' and 'do' statements")
+            }
+            if jumps.labels.contains(label) {
+                throw ParseError(message: "label '\(label)' cannot be reused on an inner statement")
+            }
             _ = bump()
             _ = bump()
+            let saved = jumps
+            defer { jumps = saved }
+            jumps.labels.append(label)
+            if isLoop {
+                jumps.loopLabels.append(label)
+            }
             let body = try stmt()
             // A `for await` loop is a block around a `while`: the label goes on the loop.
             switch body {
@@ -2895,15 +2975,18 @@ struct Parser {
             try expect("else", "after 'guard' condition")
             s = .guardStmt(cs, try block())
         } else if eat("repeat") {
-            let body = try block()
+            let body = try loopBody()
             try expect("while", "after 'repeat' body")
             s = .repeatWhile(body, try expr())
         } else if eat("while") {
             let cs = try conds()
-            return .whileStmt(cs, try block())
+            return .whileStmt(cs, try loopBody())
         } else if eat("for") {
             return try forStmt()
         } else if eat("return") {
+            if jumps.inDefer {
+                throw ParseError(message: "'return' cannot transfer control out of a defer statement")
+            }
             if token().newlineBefore || isPunct("}") || isPunct(";") || atEnd() {
                 s = .returnStmt(nil)
             } else {
@@ -2917,6 +3000,7 @@ struct Parser {
                 target = identAt(0)
                 _ = bump()
             }
+            try checkJump(isBreak, target)
             s = isBreak ? .breakStmt(target) : .continueStmt(target)
         } else if isPunct("{") {
             // A closure; the checker rejects it unless it is a
@@ -2926,7 +3010,9 @@ struct Parser {
             return .localFunc(try funcDecl())
         } else if isIdent("defer") && isPunctAt(1, "{") {
             _ = bump()
-            return .deferStmt(try block())
+            var inner = JumpContext()
+            inner.inDefer = true
+            return .deferStmt(try blockIn(inner))
         } else if isIdent("do") && isPunctAt(1, "{") {
             _ = bump()
             let body = try block()
@@ -3031,7 +3117,7 @@ struct Parser {
         if eat("where") {
             filter = try exprNoTrailing()
         }
-        var body = try block()
+        var body = try loopBody()
         // `for x in r where c { ... }` runs the body only when `c` holds.
         if let c = filter {
             body.insert(.ifStmt([.expr(.unary("!", .paren(c)))], [.continueStmt("")], nil), at: 0)
@@ -3073,6 +3159,10 @@ struct Parser {
         if eat("_") {
             return "_"
         }
+        if isIdent("try") {
+            _ = bump()
+            return "try"
+        }
         return try identName("loop variable")
     }
 
@@ -3080,6 +3170,9 @@ struct Parser {
         try expect("switch")
         let subject = try exprNoTrailing()
         try expect("{", "after 'switch' subject")
+        let saved = jumps
+        jumps.inSwitch = true
+        defer { jumps = saved }
         var cases: [SwitchCase] = []
         while !isPunct("}") {
             var patterns: [Pattern] = []
@@ -3096,6 +3189,9 @@ struct Parser {
                     guardExpr = try expr()
                 }
             } else {
+                if atEnd() {
+                    throw ParseError(message: "expected '}' at end of 'switch'")
+                }
                 throw ParseError(message: "all statements inside a switch must be covered by a 'case' or 'default', found \(found())")
             }
             try expect(":", "after case pattern")

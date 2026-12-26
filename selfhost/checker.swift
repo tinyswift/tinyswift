@@ -59,6 +59,8 @@ func display(_ t: Ty) -> String {
         switch inner {
         case .function:
             return "(\(display(inner)))?"
+        case .optional:
+            return "Optional<\(display(inner))>"
         default:
             return display(inner) + "?"
         }
@@ -1181,117 +1183,6 @@ func methodLabels(_ f: FuncDecl) -> [String] {
     return out
 }
 
-// Where a `break`, `continue` or `return` is: the enclosing statement
-// labels (and whether each labels a loop), and whether it is in a loop, a
-// `switch` or a `defer` body.
-struct JumpCtx {
-    var inLoop = false
-    var inSwitch = false
-    var labels: [String] = []
-    var loopLabels: [String] = []
-    var inDefer = false
-}
-
-func checkJumps(_ b: [Stmt], _ inLoop: Bool, _ inSwitch: Bool) throws {
-    var ctx = JumpCtx()
-    ctx.inLoop = inLoop
-    ctx.inSwitch = inSwitch
-    try checkJumpsIn(b, ctx)
-}
-
-func checkJumpsIn(_ b: [Stmt], _ ctx: JumpCtx) throws {
-    for s in b {
-        try checkJump(s, ctx)
-    }
-}
-
-func checkJump(_ s: Stmt, _ ctx: JumpCtx) throws {
-    var loop = ctx
-    loop.inLoop = true
-    loop.inSwitch = false
-    switch s {
-    case .returnStmt:
-        if ctx.inDefer {
-            throw CheckError(message: "'return' cannot transfer control out of a defer statement")
-        }
-    case .breakStmt(let label), .continueStmt(let label):
-        var isBreak = false
-        if case .breakStmt = s {
-            isBreak = true
-        }
-        let word = isBreak ? "break" : "continue"
-        let out = label.isEmpty ? ctx.inDefer && !ctx.inLoop && (!isBreak || !ctx.inSwitch) : ctx.inDefer && !ctx.labels.contains(label)
-        if out {
-            throw CheckError(message: "'\(word)' cannot transfer control out of a defer statement")
-        }
-        if !label.isEmpty {
-            if !ctx.labels.contains(label) {
-                throw CheckError(message: "cannot find label '\(label)' in scope")
-            }
-            if !isBreak && !ctx.loopLabels.contains(label) {
-                throw CheckError(message: "'continue' label '\(label)' does not refer to a loop")
-            }
-        } else if !ctx.inLoop && (!isBreak || !ctx.inSwitch) {
-            throw CheckError(message: "'\(word)' is only allowed inside a loop")
-        }
-    case .ifStmt(_, let then, let els):
-        try checkJumpsIn(then, ctx)
-        if let e = els {
-            try checkJumpsIn(e, ctx)
-        }
-    case .guardStmt(_, let els):
-        try checkJumpsIn(els, ctx)
-    case .block(let inner):
-        try checkJumpsIn(inner, ctx)
-    case .whileStmt(_, let body), .repeatWhile(let body, _), .forRange(_, _, _, _, let body),
-            .forEach(_, _, _, let body):
-        try checkJumpsIn(body, loop)
-    case .switchStmt(_, let cases):
-        var sw = ctx
-        sw.inSwitch = true
-        for c in cases {
-            try checkJumpsIn(c.body, sw)
-        }
-    case .labeled(let label, let body):
-        var isLoop = false
-        var ok = false
-        switch body {
-        case .whileStmt, .repeatWhile, .forRange, .forEach:
-            isLoop = true
-            ok = true
-        case .ifStmt, .switchStmt, .block, .doCatch:
-            ok = true
-        default:
-            break
-        }
-        if !ok {
-            throw CheckError(message: "labels are only valid on loops, 'if', 'switch' and 'do' statements")
-        }
-        if ctx.labels.contains(label) {
-            throw CheckError(message: "label '\(label)' cannot be reused on an inner statement")
-        }
-        var inner = ctx
-        inner.labels.append(label)
-        if isLoop {
-            inner.loopLabels.append(label)
-        }
-        try checkJump(body, inner)
-    case .deferStmt(let body):
-        var d = JumpCtx()
-        d.inDefer = true
-        try checkJumpsIn(body, d)
-    case .doCatch(let body, let catches):
-        try checkJumpsIn(body, ctx)
-        for c in catches {
-            try checkJumpsIn(c.body, ctx)
-        }
-    case .localFunc(let f):
-        try checkJumpsIn(f.body, JumpCtx())
-    default:
-        break
-    }
-}
-
 // What a bare name refers to.
 enum Resolved {
     case variable(VarInfo)
@@ -1514,6 +1405,7 @@ struct Checker {
     var asyncCtx: [Bool] = [true]
     var awaitDepth = 0
     var assignTarget = false
+    var forcedTarget: Expr? = nil
     var userTask = false
     // The library (see library.swift): its sources, its types' names, its
     // functions not used yet, and the names of the generic ones in use.
@@ -1908,9 +1800,9 @@ struct Checker {
                 throw CheckError(message: "cannot find type '\(n)' in scope")
             }
         case .optional(let inner):
-            return .optional(try resolve(inner))
+            return .optional(try resolveValue(inner))
         case .array(let elem):
-            return .array(try resolve(elem))
+            return .array(try resolveValue(elem))
         case .existential(let ps):
             return try existentialType(ps)
         case .dict(let k, let v):
@@ -1985,7 +1877,11 @@ struct Checker {
                 throw CheckError(message: "'any \(p)' is not supported yet")
             }
         }
-        return .existential(ps)
+        var once: [String] = []
+        for p in ps where !once.contains(p) {
+            once.append(p)
+        }
+        return .existential(once.sorted())
     }
 
     // The requirements callable on an `any P` value, as signatures (a
@@ -2406,7 +2302,7 @@ struct Checker {
         var conforms: [String: [String]] = [:]
         for item in kept {
             switch item {
-            case .typeDecl(let d):
+            case .typeDecl(let d) where conforms[d.name] == nil:
                 var cs = d.conforms
                 if let sup = d.superclass, isProtocolName(sup) {
                     cs.insert(sup, at: 0)
@@ -2414,7 +2310,7 @@ struct Checker {
                 methods[d.name] = d.body.methods
                 statics[d.name] = d.body.statics
                 conforms[d.name] = cs
-            case .enumDecl(let d):
+            case .enumDecl(let d) where conforms[d.name] == nil:
                 var cs = d.conforms
                 if let r = d.rawType, case .name(let n) = r, isProtocolName(n) {
                     cs.insert(n, at: 0)
@@ -3007,7 +2903,7 @@ struct Checker {
             }
         }
         for p in decl.props {
-            let want = try resolve(p.type)
+            let want = try resolveValue(p.type)
             if p.isStatic {
                 if let v = info.statics[p.name] {
                     if !same(v.ty, want) || (p.settable && !v.mutable) {
@@ -3053,7 +2949,7 @@ struct Checker {
         var escaping: [Bool] = []
         for p in f.params {
             labels.append(p.label ?? "")
-            params.append(try resolve(p.type))
+            params.append(try resolveValue(p.type))
             inouts.append(p.isInout)
             escaping.append(p.escaping)
         }
@@ -3100,7 +2996,7 @@ struct Checker {
                 } else if case .name("Never") = tr {
                     throwsType = nil
                 } else {
-                    let et = try resolve(tr)
+                    let et = try resolveValue(tr)
                     if !isErrorType(et) && placeholders.isEmpty {
                         throw CheckError(message: "thrown type '\(display(et))' does not conform to the 'Error' protocol")
                     }
@@ -3175,28 +3071,6 @@ struct Checker {
         }
         if !ownSpan {
             try checkSpans(source.items)
-        }
-        for item in source.items {
-            switch item {
-            case .function(let f):
-                try checkJumps(f.body, false, false)
-            case .statement(let s):
-                try checkJumps([s], false, false)
-            case .typeDecl(let d):
-                for m in d.body.methods {
-                    try checkJumps(m.body, false, false)
-                }
-            case .enumDecl(let d):
-                for m in d.body.methods {
-                    try checkJumps(m.body, false, false)
-                }
-            case .extensionDecl(let d):
-                for m in d.body.methods {
-                    try checkJumps(m.body, false, false)
-                }
-            case .protocolDecl, .typeAlias:
-                break
-            }
         }
         var kept: [Item] = []
         var items = source.items
@@ -3866,7 +3740,7 @@ struct Checker {
             }
             var ty: Ty? = nil
             if let r = f.type {
-                ty = try resolve(r)
+                ty = try resolveValue(r)
             }
             if !f.ownership.isEmpty {
                 guard let t = ty else {
@@ -3910,7 +3784,7 @@ struct Checker {
             }
             var payload: [Ty] = []
             for p in c.payload {
-                payload.append(try resolve(p))
+                payload.append(try resolveValue(p))
             }
             if info.rawType != nil && !payload.isEmpty {
                 throw CheckError(message: "enum with raw type cannot have cases with arguments")
@@ -3959,7 +3833,7 @@ struct Checker {
         staticCtx = name
         var annotated: Ty? = nil
         if let r = st.type {
-            annotated = try resolve(r)
+            annotated = try resolveValue(r)
         }
         var t = try expr(st.value, annotated)
         staticCtx = nil
@@ -4492,6 +4366,9 @@ struct Checker {
 
     // A computed property of type `s` (its getter), if any.
     func getterNamed(_ s: String, _ name: String) -> Sig? {
+        if name == "subscript" {
+            return nil
+        }
         for g in structs[s]!.getters where g.name == name {
             return g
         }
@@ -4900,7 +4777,7 @@ struct Checker {
                 ofSet = true
             }
             if let t = ty, !ofSet {
-                annotated = try resolve(t)
+                annotated = try resolveValue(t)
             }
             guard let e = value else {
                 guard let want = annotated else {
@@ -5735,7 +5612,7 @@ struct Checker {
             case .selfField:
                 try checkAssignable(.member(.selfRef, n), verb)
             case .none:
-                throw Unsupported(what: "assignment")
+                throw CheckError(message: "cannot \(verb) this expression: it is not a variable")
             }
         case .selfRef:
             if !selfMutating {
@@ -5750,11 +5627,11 @@ struct Checker {
             if verb != "assign to" || isClass(optionalInner(t) ?? .void) {
                 throw CheckError(message: "cannot \(verb) this expression: it is not a variable")
             }
-            try checkAssignable(inner, verb)
+            forcedTarget = inner
         case .member(let base, let field):
             if let t = typeNamed(base) {
                 guard let v = staticMember(t, field) else {
-                    throw Unsupported(what: "assignment")
+                    throw CheckError(message: "cannot \(verb) this expression: it is not a variable")
                 }
                 if structs[t]!.statics[field] == nil {
                     throw CheckError(message: "cannot \(verb) property: '\(field)' is a get-only property")
@@ -5975,6 +5852,7 @@ struct Checker {
                 break
             }
         }
+        forcedTarget = nil
         assignTarget = true
         let tt: Ty
         do {
@@ -5992,6 +5870,9 @@ struct Checker {
             }
             try checkAssignable(target, "assign to")
         }
+        // The changed copy is written back last (see `checkAssignable`).
+        let forced = forcedTarget
+        forcedTarget = nil
         if op != "=" {
             let chars = Array(op)
             var bop = ""
@@ -6015,11 +5896,17 @@ struct Checker {
                 if !isInteger(vt) {
                     throw CheckError(message: "shift amount must be an integer, found '\(display(vt))'")
                 }
+                if let f = forced {
+                    try checkAssignable(f, "assign to")
+                }
                 return
             }
         }
         let vt = try expr(value, tt)
         try convert(vt, tt)
+        if let f = forced {
+            try checkAssignable(f, "assign to")
+        }
         if op == "=" && inInit, let f = selfFieldName(target) {
             assigned.append(f)
         }
@@ -6147,7 +6034,7 @@ struct Checker {
         switch e {
         case .member(let base, let m):
             if case .typeExpr(let t) = base {
-                let bt = try resolve(t)
+                let bt = try resolveValue(t)
                 if case .named(let n) = bt {
                     e = .member(.name(n), m)
                 }
@@ -6443,8 +6330,8 @@ struct Checker {
             return v
         case .subscriptExpr(let base, let index):
             if case .call(let c, let bounds) = index, case .name(let m) = c, m.hasPrefix("__tsSliceIndex") {
-                if plainExpr(base), case .string = try expr(base, nil), let t = try stringSlice(bounds) {
-                    return t
+                if plainExpr(base), let bt = try? expr(base, nil), case .string = bt {
+                    return try stringSlice(bounds)
                 }
                 if !allowSlice {
                     throw CheckError(message: "slices are only supported where a copy behaves the same")
@@ -6666,7 +6553,7 @@ struct Checker {
             }
             return t
         case .cast(let value, let kind, let ty):
-            let t = try resolve(ty)
+            let t = try resolveValue(ty)
             if kind == "as" {
                 // `x as T` only converts: literals, upcasts, optional wrapping.
                 let vt = try expr(value, t)
@@ -7287,7 +7174,7 @@ struct Checker {
             scopes.append([:])
             defer { scopes.removeLast() }
             if let tr = c.type {
-                let et = try resolve(tr)
+                let et = try resolveValue(tr)
                 if !isErrorType(et) {
                     throw CheckError(message: "type '\(display(et))' does not conform to the 'Error' protocol")
                 }
@@ -8617,7 +8504,9 @@ struct Checker {
                 let hint = closures ? closureHint(p, bound, names) : partialType(p, bound, names)
                 resolveSelf = savedSelf
                 let t = try expr(probe, hint)
-                try unify(p, t, names, &bound)
+                if !isOpaqueUnknown(t) {
+                    try unify(p, t, names, &bound)
+                }
             }
         }
         if let r = g.ret, let want = expected {

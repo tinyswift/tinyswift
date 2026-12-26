@@ -23,7 +23,7 @@ func parseOne(_ text: String) -> (File?, String) {
         return (try parser.file(), "")
     } catch let e as ParseError {
         // "unsupported: ..." marks what the ported parser lacks.
-        return (nil, e.message.hasPrefix("unsupported") ? "skip: syntax" : "error: \(e.message)")
+        return (nil, e.message.hasPrefix("unsupported:") ? "skip: syntax" : "error: \(e.message)")
     } catch {
         return (nil, "skip: syntax")
     }

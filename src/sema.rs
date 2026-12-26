@@ -992,6 +992,14 @@ fn check_program(mut program: Program, intrinsics: bool) -> Result<Checked> {
         }
     }
 
+    // Stored properties may hold `any P` values, so which types conform to
+    // which protocols is known before their values are checked.
+    for item in &program.items {
+        if let Item::Struct(StructDecl { name, .. }) | Item::Enum(EnumDecl { name, .. }) = item {
+            cx.register_conformances(cx.struct_ids[name], name);
+        }
+    }
+
     // Pass 1c': static stored properties (globals scoped to their type),
     // and 1d: field default values (and inferred field types). Each may
     // need the other's types (`static let a = F(live: true)` where
@@ -1091,11 +1099,6 @@ fn check_program(mut program: Program, intrinsics: bool) -> Result<Checked> {
         info.own_start = inherited.len();
         info.fields = inherited;
         info.fields.extend(own);
-    }
-    for item in &program.items {
-        if let Item::Struct(StructDecl { name, .. }) | Item::Enum(EnumDecl { name, .. }) = item {
-            cx.register_conformances(cx.struct_ids[name], name);
-        }
     }
     for item in &program.items {
         let (name, span) = match item {

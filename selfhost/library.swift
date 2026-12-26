@@ -559,15 +559,22 @@ extension Checker {
 
     // `a..<b`: the library's ranges hold integers or `Double`s.
     mutating func rangeCall(_ name: String, _ args: [Arg]) throws -> Ty {
-        var types: [Ty] = []
         for a in args {
-            let t = try expr(a.value, .int)
-            if same(t, .double) {
+            var double = false
+            if case .float = a.value {
+                double = true
+            } else if plainExpr(a.value), let t = try? expr(a.value, .int) {
+                double = same(t, .double)
+            }
+            if double {
                 return try call(.name(name + "Double"), args, nil)
             }
-            types.append(t)
         }
-        for t in types where !same(t, .int) {
+        for a in args {
+            let t = try expr(a.value, .int)
+            if same(t, .int) {
+                continue
+            }
             throw CheckError(message: "ranges of '\(display(t))' are not supported yet; only ranges of 'Int' are")
         }
         return .named(name == "__tsRange" ? "Range" : "ClosedRange")
@@ -1024,13 +1031,17 @@ extension Checker {
 
     // `s[i..<j]`, `s[i...]`, ... with `String.Index` bounds: a string (a
     // copy). Nil for integer bounds.
-    mutating func stringSlice(_ bounds: [Arg]) throws -> Ty? {
-        for b in bounds {
-            let t = try expr(b.value, nil)
-            if isInteger(t) {
-                return nil
+    mutating func stringSlice(_ bounds: [Arg]) throws -> Ty {
+        for b in bounds where plainExpr(b.value) {
+            if let t = try? expr(b.value, nil), isInteger(t) {
+                throw CheckError(
+                    message:
+                    "'subscript(_:)' is unavailable: cannot subscript String with an integer range, use a String.Index range instead"
+                )
             }
-            try convert(t, .named("__StringIndex"))
+        }
+        for b in bounds {
+            try convert(try expr(b.value, .named("__StringIndex")), .named("__StringIndex"))
         }
         return .string
     }
