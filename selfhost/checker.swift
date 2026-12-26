@@ -3214,11 +3214,10 @@ struct Checker {
                 if !isNoncopyable(t) {
                     continue
                 }
-                if !info.noncopyable {
-                    let what = info.isClass ? "class" : "struct"
+                if !info.noncopyable && !info.isClass {
                     throw CheckError(
                         message:
-                        "stored property '\(fi.name)' of 'Copyable'-conforming \(what) '\(d.name)' has non-Copyable type '\(display(t))'"
+                        "stored property '\(fi.name)' of 'Copyable'-conforming struct '\(d.name)' has non-Copyable type '\(display(t))'"
                     )
                 }
                 for f in d.body.fields where f.name == fi.name && !f.ownership.isEmpty {

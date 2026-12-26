@@ -123,12 +123,11 @@ pub(super) fn check(
             let span = fd.map_or(sd.name_span, |d| d.span);
             check_type(structs, fi.ty, Some(span))?;
             if is_nc(fi.ty) {
-                if !info.noncopyable {
-                    let what = if info.is_class { "class" } else { "struct" };
+                if !info.noncopyable && !info.is_class {
                     return Err(Diagnostic::error(
                         span,
                         format!(
-                            "stored property '{}' of 'Copyable'-conforming {what} '{}' has non-Copyable type '{}'",
+                            "stored property '{}' of 'Copyable'-conforming struct '{}' has non-Copyable type '{}'",
                             fi.name, info.name, fi.ty
                         ),
                     ));

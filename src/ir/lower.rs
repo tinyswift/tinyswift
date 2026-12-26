@@ -1332,8 +1332,10 @@ fn lower_func<'a>(cx: &'a Ctx<'a>, f: &'a FuncDecl, body_only: bool) -> Result<F
         if let Type::Struct(_) | Type::Class(_) = st {
             let fields = &cx.info(id).fields;
             let defaults = cx.defaults.get(&id).cloned().unwrap_or_default();
+            // `super.init` sets the inherited ones.
+            let inherited = if cx.info(id).superclass.is_some() { cx.info(id).own_start } else { 0 };
             for (i, fi) in fields.iter().enumerate() {
-                match defaults.get(i).copied().flatten() {
+                match defaults.get(i).copied().flatten().filter(|_| i >= inherited) {
                     Some(d) => vals.extend(b.expr(d)?),
                     None => {
                         let l = cx.leaves_at(fi.ty, f.name_span)?;
@@ -1351,6 +1353,9 @@ fn lower_func<'a>(cx: &'a Ctx<'a>, f: &'a FuncDecl, body_only: bool) -> Result<F
         }
         b.write_var("self", vals);
         b.is_init = true;
+    }
+    if body_only && let Type::Class(id) = sig.ret {
+        b.own_defaults(id)?;
     }
     b.push_scope();
     // Parameters the callee owns are released when it returns.
@@ -1929,6 +1934,26 @@ impl<'a> FnBuilder<'a> {
         let tys = self.cx.leaves(Type::Struct(id)).unwrap_or_default();
         self.write_place(&Place { root: Root::obj(obj), offset: 0, tys }, fields);
         obj
+    }
+
+    /// Sets the stored properties that class `id` itself declares, in the
+    /// object `self`, to their defaults.
+    fn own_defaults(&mut self, id: StructId) -> Result<()> {
+        let info = self.cx.info(id);
+        let defaults = self.cx.defaults.get(&id).cloned().unwrap_or_default();
+        let start = if info.superclass.is_some() { info.own_start } else { 0 };
+        let obj = self.read_var("self")[0];
+        let mut offset = 0;
+        for (i, fi) in info.fields.iter().enumerate() {
+            let tys = self.cx.leaves(fi.ty).unwrap_or_default();
+            let size = tys.len();
+            if i >= start && let Some(d) = defaults.get(i).copied().flatten() {
+                let v = self.expr(d)?;
+                self.write_place(&Place { root: Root::obj(obj), offset, tys }, v);
+            }
+            offset += size;
+        }
+        Ok(())
     }
 
     /// Makes the innermost scope own the references `var` holds.
@@ -3950,16 +3975,25 @@ impl<'a> FnBuilder<'a> {
                     vals.push(self.expr(&a.value)?);
                 }
                 let defaults = self.cx.defaults.get(id).cloned().unwrap_or_default();
-                let mut out = Vec::new();
-                for (i, m) in mapping.iter().enumerate() {
-                    match m {
-                        Some(a) => out.extend(vals[*a].clone()),
-                        None => {
-                            let d = defaults[i].expect("field default");
-                            out.extend(self.expr(d)?);
-                        }
-                    }
+                // A class's own defaults run before those it inherits.
+                let mut order = Vec::new();
+                let mut end = mapping.len();
+                let mut class = Some(*id);
+                while let Some(c) = class {
+                    let info = self.cx.info(c);
+                    let start = if info.superclass.is_some() { info.own_start } else { 0 };
+                    order.extend(start..end);
+                    end = start;
+                    class = info.superclass;
                 }
+                let mut parts = vec![Vec::new(); mapping.len()];
+                for i in order {
+                    parts[i] = match mapping[i] {
+                        Some(a) => vals[a].clone(),
+                        None => self.expr(defaults[i].expect("field default"))?,
+                    };
+                }
+                let out = parts.concat();
                 if self.cx.info(*id).is_class {
                     return Ok(vec![self.new_object(*id, out)]);
                 }
