@@ -220,8 +220,7 @@ fn checked_to_ir(checked: sema::Checked, module: &str) -> Result<ir::Module, Dia
     if let Err(e) = ir::verify(&m) {
         panic!("tinyIR verification failed after lowering: {e}\n{m}");
     }
-    ir::opt::optimize(&mut m);
-    ir::opt::remove_unused_functions(&mut m);
+    ir::opt::optimize_program(&mut m);
     if let Err(e) = ir::verify(&m) {
         panic!("tinyIR verification failed after optimization: {e}\n{m}");
     }

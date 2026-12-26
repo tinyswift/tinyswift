@@ -792,17 +792,14 @@ fn ir_command(opts: &Opts, file: &SourceFile, checked: &tinyswift::sema::Checked
         return ExitCode::FAILURE;
     }
     if opts.opt != "-O0" {
-        timed("optimization", || {
-            match function_cache(opts, "ir").zip(compiler_identity()) {
-                Some((path, compiler)) => {
-                    let r = ir::cache::optimize(&mut m, &path, &compiler);
-                    if std::env::var_os("TINYSWIFT_TIME_PASSES").is_some() {
-                        eprintln!("reused optimized IR of {} of {} functions", r.reused, r.total);
-                    }
+        timed("optimization", || match function_cache(opts, "ir").zip(compiler_identity()) {
+            Some((path, compiler)) => {
+                let r = ir::cache::optimize(&mut m, &path, &compiler);
+                if std::env::var_os("TINYSWIFT_TIME_PASSES").is_some() {
+                    eprintln!("reused optimized IR of {} of {} functions", r.reused, r.total);
                 }
-                None => ir::opt::optimize(&mut m),
             }
-            ir::opt::remove_unused_functions(&mut m);
+            None => ir::opt::optimize_program(&mut m),
         });
         if let Err(e) = ir::verify(&m) {
             eprintln!("internal error: invalid tinyIR after optimization: {e}\n{m}");

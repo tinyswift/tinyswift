@@ -1946,8 +1946,9 @@ fn optimized_ir_cache() {
         let checked = tinyswift::check_module(&tinyswift::diag::SourceFile::new("main.swift", src)).ok()?;
         ir::lower::lower(&checked, "main").ok()
     };
-    // The numbers of reused and of all functions once the program changed.
-    let check = |file: &Path| -> Option<(usize, usize)> {
+    // The numbers of reused and of all functions once a function changed, and
+    // once types were added as well.
+    let check = |file: &Path| -> Option<[(usize, usize); 2]> {
         let name = file.file_name().unwrap().to_string_lossy();
         let cache = dir.join(&*name);
         let build = |lowered: &ir::Module, fresh: &ir::Module| {
@@ -1962,11 +1963,12 @@ fn optimized_ir_cache() {
         };
         let optimized = |m: &ir::Module| {
             let mut m = m.clone();
-            ir::opt::optimize(&mut m);
+            ir::opt::optimize_program(&mut m);
             m
         };
         let src = std::fs::read_to_string(file).unwrap();
-        let changed = lower(&format!("{before}{}", src.replacen(" + ", " - ", 1)));
+        let edited = src.replacen(" + ", " - ", 1);
+        let changed = [lower(&edited), lower(&format!("{before}{edited}"))];
         let m = lower(&src)?;
         let fresh = optimized(&m);
         assert_eq!(build(&m, &fresh).reused, 0, "{name}");
@@ -1977,21 +1979,31 @@ fn optimized_ir_cache() {
         bytes[middle] ^= 0x55;
         std::fs::write(&cache, bytes).unwrap();
         build(&m, &fresh);
-        let changed = changed?;
-        let r = build(&changed, &optimized(&changed));
-        Some((r.reused, r.total))
+        let [edited, moved] = changed;
+        let (edited, moved) = (edited?, moved?);
+        let after = |m: &ir::Module| {
+            let r = build(m, &optimized(m));
+            (r.reused, r.total)
+        };
+        let first = after(&edited);
+        build(&m, &fresh);
+        Some([first, after(&moved)])
     };
     let files = std::sync::Mutex::new(swift_files("tests/run").into_iter());
     let next = || files.lock().unwrap().next();
-    let results: Vec<(usize, usize)> = std::thread::scope(|s| {
+    let results: Vec<[(usize, usize); 2]> = std::thread::scope(|s| {
         let work = || std::iter::from_fn(next).filter_map(|f| check(&f)).collect::<Vec<_>>();
         let threads: Vec<_> = (0..4).map(|_| s.spawn(work)).collect();
         threads.into_iter().flat_map(|t| t.join().unwrap()).collect()
     });
     assert!(results.len() > 100, "only {} programs", results.len());
-    // Type numbers moved, but most functions did not change.
-    let (reused, total) = results.iter().fold((0, 0), |(a, b), (r, t)| (a + r, b + t));
-    assert!(reused * 2 > total, "reused {reused} of {total}");
+    // Of the functions the programs use (the others are dropped first), an
+    // edit leaves nearly all as they were. Types added before the others
+    // change those that call helpers numbered by type.
+    for (i, percent) in [(0, 90), (1, 20)] {
+        let (reused, total) = results.iter().fold((0, 0), |(a, b), r| (a + r[i].0, b + r[i].1));
+        assert!(reused * 100 > total * percent, "edit {i}: reused {reused} of {total}");
+    }
     let _ = std::fs::remove_dir_all(&dir);
 }
 

@@ -254,8 +254,7 @@ fn run(file: &SourceFile, checked: &crate::sema::Checked, module: &str, steps: u
         Ok(m) => m,
         Err(d) => return (format!("{}\n(the interpreter cannot run this program yet)", file.render(&d)), true),
     };
-    ir::opt::optimize(&mut m);
-    ir::opt::remove_unused_functions(&mut m);
+    ir::opt::optimize_program(&mut m);
     ir::rt::link(&mut m);
     let (out, result) = std::thread::Builder::new()
         .stack_size(1 << 30)
