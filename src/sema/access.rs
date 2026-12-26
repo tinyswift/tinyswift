@@ -443,9 +443,6 @@ impl Declarations<'_> {
                 return Err(match m.kind {
                     FuncKind::Getter | FuncKind::StaticGetter => fail("property", &m.name, m.name_span),
                     FuncKind::Init => fail("initializer", &format!("init({labels})"), m.name_span),
-                    _ if m.name.starts_with(|c: char| c.is_alphabetic() || c == '_') => {
-                        fail("method", &format!("{}({labels})", m.name), m.name_span)
-                    }
                     _ => fail("method", &m.name, m.name_span),
                 });
             }

@@ -37,9 +37,7 @@ print(Counter.Empty().size)
 print(Plain().n)
 // ---
 // error: 'subscript' is inaccessible due to 'internal' protection level
-var c = Counter(label: "c")
-c.add()
-print(c[back: 0])
+print(Row.first[0])
 // ---
 // error: 'Trick' is inaccessible due to 'internal' protection level
 let t: Counter.Trick = .jump

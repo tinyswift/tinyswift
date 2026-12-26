@@ -56,9 +56,6 @@ public struct Counter {
     public subscript(i: Int) -> Int {
         return steps[i]
     }
-    subscript(back i: Int) -> Int {
-        return steps[steps.count - 1 - i]
-    }
     public internal(set) var double: Int {
         get { return count * 2 }
         set { count = newValue / 2 }
@@ -93,6 +90,14 @@ public extension Counter {
     }
     internal func notFromIt() -> Int {
         return count
+    }
+}
+
+public struct Row {
+    let cells = [1, 2]
+    public static let first = Row()
+    subscript(i: Int) -> Int {
+        return cells[i]
     }
 }
 

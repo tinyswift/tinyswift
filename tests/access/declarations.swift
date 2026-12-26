@@ -81,7 +81,7 @@ public struct S<T: Hidden> {
     let x: T
 }
 // ---
-// error: method 'f(_:)' must be declared public because it matches a requirement in public protocol 'P'
+// error: method 'f' must be declared public because it matches a requirement in public protocol 'P'
 public protocol P {
     func f(_ x: Int)
 }
