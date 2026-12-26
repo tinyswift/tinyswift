@@ -149,10 +149,11 @@ checked directly.
 
 `tests/selfhost.rs` (`ported_checker_agrees`) requires the compiler's
 verdict on every corpus file the port covers, and on the small programs
-of `tests/selfhost_probes.txt`. That is every file today: 527, 316 of them
+of `tests/selfhost_probes.txt`: "ok", or the first error with its line and
+column. That is every file today: 527, 316 of them
 with errors. The port still skips a few things that no file there uses.
 `scripts/selfhost-fuzz.py` compares the two on programs of the corpus with
-one token, name or line changed; about one in 1,000 gets a different message.
+one token, name or line changed; about one in 1,000 gets a different first error.
 
 The ownership checker (`struct Mover`) and the span checker (`struct
 SpanWalk`) run after everything else, as in the compiler. The port's AST
@@ -165,14 +166,19 @@ checker.swift library.swift checkdump/main.swift` checks the port's own sources 
 the compiler builds them (only `main.swift` holds top-level code;
 globals elsewhere are lazy, like static properties), and prints "ok".
 The same test checks mutated copies and requires the compiler's error
-for each. Diagnostics carry no positions yet, because the ported parser
-does not record source spans.
+for each, with its file, line and column.
+
+**Positions.** The ported parser records where each token, name,
+expression, statement, pattern and type starts, as an index into the
+source's characters (`at`, and `nameAt` for the name of a member). A
+`CheckError` thrown without a place of its own gets that of the innermost
+expression or statement around it (`CheckError.within`), and `namePlace`
+stands for that expression's `nameAt`. Only starts are recorded: the port
+has no ends, notes or fixes.
 
 ## Next steps
 
-1. Record source spans in the ported parser so that diagnostics can be
-   compared with their positions.
-2. Bootstrap, done for checking: the tinyswift-in-tinyswift front end,
+1. Bootstrap, done for checking: the tinyswift-in-tinyswift front end,
    built by the Rust compiler, checks its own sources. Next, have the
    self-hosted front end feed tinyIR so it can build itself.
 
