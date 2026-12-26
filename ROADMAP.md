@@ -665,9 +665,10 @@ Status: ✅ done · 🚧 in progress · ⏳ planned
   another core under the same rules as a group's, and its uses and the end
   of its scope wait for it. A recursive `fib(38)` that splits with
   `async let` is 3 times faster on 4 cores than on one.
+* ✅ `Task.detached`, which may run on another core like a child task.
 * 🚧 Tasks on several CPU cores, for the rest of what may run in
   parallel: programs with `@MainActor` code (they stay on one thread for
-  now), `Task.detached` and locks. The design:
+  now), `Int.random` and locks. The design:
   * **What runs in parallel** is what Swift runs off the main actor: task
     group children and `async let`, then `Task.detached` and tasks started
     outside any actor. Tasks started by top-level code stay on the main

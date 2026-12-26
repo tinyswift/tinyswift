@@ -103,9 +103,9 @@ struct Task<Success: Sendable> {
         return box.__result!
     }
 }
-func __tsTask<Success>(_ operation: @escaping () -> Success) -> Task<Success> {
+func __tsTask<Success>(_ operation: @escaping () -> Success, parallel: Bool = false) -> Task<Success> {
     let box = __TaskBox<Success>()
-    __tsStartTask({ box.__set(operation()) })
+    __tsStartTask({ box.__set(operation()) }, parallel: parallel)
     return Task<Success>(__box: box)
 }
 struct __VoidTask {
@@ -116,8 +116,8 @@ struct __VoidTask {
         __tsWaitUntil(co, { co.__done })
     }
 }
-func __tsVoidTask(_ operation: @escaping () -> Void) -> __VoidTask {
-    return __VoidTask(__co: __tsStartTask(operation))
+func __tsVoidTask(_ operation: @escaping () -> Void, parallel: Bool = false) -> __VoidTask {
+    return __VoidTask(__co: __tsStartTask(operation, parallel: parallel))
 }
 func __tsTaskIsCancelled() -> Bool {
     return false
@@ -181,7 +181,7 @@ struct __ThrowingVoidTask {
         }
     }
 }
-func __tsThrowingVoidTask(_ operation: @escaping () throws -> Void) -> __ThrowingVoidTask {
+func __tsThrowingVoidTask(_ operation: @escaping () throws -> Void, parallel: Bool = false) -> __ThrowingVoidTask {
     let box = __ErrorBox()
     let co = __tsStartTask({
         do {
@@ -189,10 +189,10 @@ func __tsThrowingVoidTask(_ operation: @escaping () throws -> Void) -> __Throwin
         } catch {
             box.__errors.append(error)
         }
-    })
+    }, parallel: parallel)
     return __ThrowingVoidTask(__co: co, __box: box)
 }
-func __tsThrowingTask<Success>(_ operation: @escaping () throws -> Success) -> __ThrowingTask<Success> {
+func __tsThrowingTask<Success>(_ operation: @escaping () throws -> Success, parallel: Bool = false) -> __ThrowingTask<Success> {
     let box = __OutcomeBox<Success>()
     __tsStartTask({
         do {
@@ -200,8 +200,21 @@ func __tsThrowingTask<Success>(_ operation: @escaping () throws -> Success) -> _
         } catch {
             box.__set(.failure(error))
         }
-    })
+    }, parallel: parallel)
     return __ThrowingTask<Success>(__box: box)
+}
+// `Task.detached { ... }`, which belongs to no actor.
+func __tsDetachedTask<Success>(__parallel: Bool = false, _ operation: @escaping () -> Success) -> Task<Success> {
+    return __tsTask(operation, parallel: __parallel)
+}
+func __tsDetachedVoidTask(__parallel: Bool = false, _ operation: @escaping () -> Void) -> __VoidTask {
+    return __tsVoidTask(operation, parallel: __parallel)
+}
+func __tsDetachedThrowingTask<Success>(__parallel: Bool = false, _ operation: @escaping () throws -> Success) -> __ThrowingTask<Success> {
+    return __tsThrowingTask(operation, parallel: __parallel)
+}
+func __tsDetachedThrowingVoidTask(__parallel: Bool = false, _ operation: @escaping () throws -> Void) -> __ThrowingVoidTask {
+    return __tsThrowingVoidTask(operation, parallel: __parallel)
 }
 // Continuations: waiting for one lets the other tasks run.
 final class __Continuation<T> {
@@ -1123,6 +1136,16 @@ impl Checker {
         }
         // `Task.sleep(for:)`, `Task.isCancelled`, ...: library functions.
         let task_static = |b: &Expr| matches!(&b.kind, ExprKind::Name(n) if n == "Task");
+        // `Task.detached { .. }` starts like `Task { .. }`.
+        let mut detached = false;
+        if let ExprKind::Call { callee, .. } = &mut e.kind
+            && let Callee::Method(b, name, span) = callee
+            && task_static(b)
+            && name == "detached"
+        {
+            detached = true;
+            *callee = Callee::Name("Task".into(), *span);
+        }
         match &mut e.kind {
             ExprKind::Member(b, name, span) if task_static(b) && name == "isCancelled" => {
                 let span = *span;
@@ -1181,12 +1204,13 @@ impl Checker {
             // payload): such tasks have a type of their own.
             let void = self.expr(&mut a.value.clone(), None)?.func_parts().is_some_and(|(_, r)| r == Type::Void);
             *name = match (throws, void) {
-                (true, true) => "__tsThrowingVoidTask",
-                (true, false) => "__tsThrowingTask",
-                (false, true) => "__tsVoidTask",
-                (false, false) => "__tsTask",
+                (true, true) => "ThrowingVoidTask",
+                (true, false) => "ThrowingTask",
+                (false, true) => "VoidTask",
+                (false, false) => "Task",
             }
             .into();
+            name.insert_str(0, if detached { "__tsDetached" } else { "__ts" });
         }
         Ok(())
     }
