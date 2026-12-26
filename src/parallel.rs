@@ -80,6 +80,23 @@ static char *ts_par_base;    /* where linear memory starts */
 
 static int64_t *ts_par_at(char *base, int64_t p) { return (int64_t *)(base + p); }
 
+/* Blocks of more than 1024 bytes: size classes as in runtime.swift, four to
+   each power of two. A thread keeps a few of each for itself, by bytes;
+   the others are in lists all threads share. */
+#define TS_PAR_LARGE 88
+static int64_t ts_par_large[TS_PAR_LARGE];
+static _Thread_local struct { int64_t first; int64_t bytes; } ts_par_own_large[TS_PAR_LARGE];
+
+/* The class of `*n` bytes, rounding `*n` up to its size. */
+static int ts_par_class(int64_t *n) {
+    int64_t step = 256;
+    int c = 0;
+    while (step * 8 < *n) { step *= 2; c += 4; }
+    int64_t k = (*n + step - 1) / step;
+    *n = k * step;
+    return c + (int)k - 5;
+}
+
 /* Fresh memory from the end of the heap, zeroed. The heap lock is held. */
 static int64_t ts_par_fresh(char *base, int64_t n) {
     int64_t *top = ts_par_at(base, 12288);
@@ -98,7 +115,25 @@ static int64_t ts_par_fresh(char *base, int64_t n) {
 int64_t ts_par_refill(int64_t *chunk, int64_t n) {
     char *state = (char *)chunk - 13368, *base = state - ts_thread_base;
     int64_t p = 0;
-    if (n >= 16 && n <= 1024) {
+    if (n > 1024) {
+        int c = ts_par_class(&n);
+        p = ts_par_own_large[c].first;
+        if (p) {
+            ts_par_own_large[c].first = *ts_par_at(base, p);
+            ts_par_own_large[c].bytes -= n;
+        } else {
+            pthread_mutex_lock(&ts_par_heap);
+            ts_par_base = base;
+            p = ts_par_large[c];
+            if (p) ts_par_large[c] = *ts_par_at(base, p);
+            int64_t fresh = p ? 0 : ts_par_fresh(base, n);
+            pthread_mutex_unlock(&ts_par_heap);
+            if (fresh) return fresh;
+        }
+        memset(base + p, 0, (size_t)n);
+        return p;
+    }
+    if (n >= 16) {
         p = ts_par_own[n / 8].first;
         if (p) {
             ts_par_own[n / 8].first = ts_par_at(base, p)[1];
@@ -118,14 +153,10 @@ int64_t ts_par_refill(int64_t *chunk, int64_t n) {
     }
     pthread_mutex_lock(&ts_par_heap);
     ts_par_base = base;
-    if (n > 1024) {
-        p = ts_par_fresh(base, n);
-    } else {
-        /* What is left of the old chunk (under 1 KiB) is lost. */
-        p = ts_par_fresh(base, TS_PAR_CHUNK);
-        chunk[0] = p + n;
-        chunk[1] = p + TS_PAR_CHUNK;
-    }
+    /* What is left of the old chunk (under 1 KiB) is lost. */
+    p = ts_par_fresh(base, TS_PAR_CHUNK);
+    chunk[0] = p + n;
+    chunk[1] = p + TS_PAR_CHUNK;
     pthread_mutex_unlock(&ts_par_heap);
     return p;
 }
@@ -153,6 +184,22 @@ void ts_par_spill(int64_t *chunk, int64_t n) {
     pthread_mutex_lock(&ts_par_heap);
     ts_par_at(base, end)[1] = ts_par_pool[n / 8];
     __atomic_store_n(&ts_par_pool[n / 8], first, __ATOMIC_RELAXED);
+    pthread_mutex_unlock(&ts_par_heap);
+}
+
+/* Frees the block of `n` bytes, more than 1024, at `p`. */
+void ts_par_free(int64_t *chunk, int64_t p, int64_t n) {
+    char *base = (char *)chunk - 13368 - ts_thread_base;
+    int c = ts_par_class(&n);
+    if (ts_par_own_large[c].bytes + n <= TS_PAR_KEEP) {
+        *ts_par_at(base, p) = ts_par_own_large[c].first;
+        ts_par_own_large[c].first = p;
+        ts_par_own_large[c].bytes += n;
+        return;
+    }
+    pthread_mutex_lock(&ts_par_heap);
+    *ts_par_at(base, p) = ts_par_large[c];
+    ts_par_large[c] = p;
     pthread_mutex_unlock(&ts_par_heap);
 }
 

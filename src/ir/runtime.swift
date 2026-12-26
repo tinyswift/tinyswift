@@ -384,11 +384,13 @@ func _tsPrintFloat(_ v: Float) {
 
 // ---- the heap ---------------------------------------------------------------
 // A size-class allocator: blocks of up to 1024 bytes are kept, once freed,
-// on one free list per multiple of 8 bytes and reused first; others come
-// from a bump pointer that grows memory as needed (large blocks are not
-// reused yet). Memory from the bump pointer is zero; reused blocks are
-// zeroed again. State: the bump pointer at 12288, the number of live blocks
-// at 12296, the free list heads from 12304.
+// on one free list per multiple of 8 bytes and reused first; larger ones
+// on one per size class, four to each power of two (so a block is at most
+// a quarter larger than asked for). Others come from a bump pointer that
+// grows memory as needed. Memory from the bump pointer is zero; reused
+// blocks are zeroed again. State: the bump pointer at 12288, the number of
+// live blocks at 12296, the free list heads from 12304, and those of the
+// large size classes from 5632.
 
 func _heapTop() -> Int { 12288 }
 func _heapLive() -> Int { _tsThread() + 12296 }
@@ -400,7 +402,8 @@ func _freeList(_ size: Int) -> Int { _tsThread() + 12296 + size }
 // the block size: a list that grows long (blocks freed by a thread that
 // doesn't allocate as many) gives half of its blocks to a pool all threads
 // share, and an empty one is refilled from there (`crate::parallel`).
-// Blocks move between threads freely: whoever frees one keeps it.
+// Blocks move between threads freely: whoever frees one keeps it. Blocks of
+// more than 1024 bytes are all the runtime's (`_tsHeapRefill`, `_tsHeapFree`).
 
 func _chunk() -> Int { _tsThread() + 13368 }
 func _freeCount(_ size: Int) -> Int { _tsThread() + 14336 + size }
@@ -429,6 +432,10 @@ func _allocParallel(_ n: Int) -> Int {
 }
 
 func _freeParallel(_ p: Int, _ n: Int) {
+    if n > 1024 {
+        _tsHeapFree(_chunk(), p, n)
+        return
+    }
     let list = _freeList(n)
     let count = Int(_tsLoad64(_freeCount(n))) + 1
     _tsStore64(p, _tsLoad64(list))
@@ -439,23 +446,50 @@ func _freeParallel(_ p: Int, _ n: Int) {
     }
 }
 
+/// For a block of `n` bytes, more than 1024: 2^e, a quarter of the largest
+/// power of two below `n`. Its class's size is the next multiple of that.
+func _largeStep(_ n: Int) -> Int {
+    var step = 256
+    while step * 8 < n {
+        step = step * 2
+    }
+    return step
+}
+
+/// The free list of the class of `size` bytes, 5 to 8 times `step`.
+func _largeList(_ size: Int, _ step: Int) -> Int {
+    var list = 5632
+    var s = step
+    while s > 256 {
+        s = s / 2
+        list += 32
+    }
+    return list + (size / step - 5) * 8
+}
+
 func _tsAlloc(_ size: Int) -> Int {
-    let n = (size + 7) / 8 * 8
+    var n = (size + 7) / 8 * 8
     if _tsParallel() {
         return _allocParallel(n)
     }
     _tsStore64(_heapLive(), _tsLoad64(_heapLive()) &+ 1)
+    var list = 0
     if n <= 1024 {
-        let head = Int(_tsLoad64(_freeList(n)))
-        if head != 0 {
-            _tsStore64(_freeList(n), _tsLoad64(head))
-            var i = 0
-            while i < n {
-                _tsStore64(head + i, 0)
-                i += 8
-            }
-            return head
+        list = _freeList(n)
+    } else {
+        let step = _largeStep(n)
+        n = (n + step - 1) / step * step
+        list = _largeList(n, step)
+    }
+    let head = Int(_tsLoad64(list))
+    if head != 0 {
+        _tsStore64(list, _tsLoad64(head))
+        var i = 0
+        while i < n {
+            _tsStore64(head + i, 0)
+            i += 8
         }
+        return head
     }
     var top = Int(_tsLoad64(_heapTop()))
     if top == 0 {
@@ -475,16 +509,17 @@ func _tsAlloc(_ size: Int) -> Int {
 func _tsFree(_ p: Int, _ size: Int) {
     let n = (size + 7) / 8 * 8
     if _tsParallel() {
-        if n <= 1024 {
-            _freeParallel(p, n)
-        }
+        _freeParallel(p, n)
         return
     }
     _tsStore64(_heapLive(), _tsLoad64(_heapLive()) &- 1)
-    if n <= 1024 {
-        _tsStore64(p, _tsLoad64(_freeList(n)))
-        _tsStore64(_freeList(n), UInt64(p))
+    var list = _freeList(n)
+    if n > 1024 {
+        let step = _largeStep(n)
+        list = _largeList((n + step - 1) / step * step, step)
     }
+    _tsStore64(p, _tsLoad64(list))
+    _tsStore64(list, UInt64(p))
 }
 
 /// The number of blocks allocated and not yet freed.

@@ -8469,6 +8469,14 @@ impl Checker {
                 }
                 if name == "_tsHeapRefill" { Type::Int } else { Type::Void }
             }
+            // The address of the thread's chunk, the block and its size.
+            "_tsHeapFree" if self.intrinsics => {
+                expect_args(name, args, &[None, None, None], span)?;
+                for a in args.iter_mut() {
+                    self.expr(&mut a.value, Some(Type::Int))?;
+                }
+                Type::Void
+            }
             "_tsMemorySize" if self.intrinsics => {
                 expect_args(name, args, &[], span)?;
                 Type::Int
