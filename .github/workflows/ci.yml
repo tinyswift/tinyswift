@@ -12,6 +12,9 @@ jobs:
   test:
     name: Test (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
+    env:
+      # The tests run the compiler on large programs; debug checks stay on.
+      CARGO_PROFILE_DEV_OPT_LEVEL: 1
     strategy:
       fail-fast: false
       matrix:
