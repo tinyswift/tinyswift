@@ -56,6 +56,8 @@ pub struct Process<'a> {
 
 /// Like `run_limited`, with arguments and standard input.
 pub fn run_with<'a>(m: &'a Module, out: &'a mut String, steps: u64, process: Process<'a>) -> Result<u64, Trap> {
+    let (data, strings) = super::rt::StaticData::new(m);
+    let (segments, pages) = data.segments();
     let mut it = Interp {
         m,
         out,
@@ -65,14 +67,10 @@ pub fn run_with<'a>(m: &'a Module, out: &'a mut String, steps: u64, process: Pro
         globals: HashMap::new(),
         types: HashMap::new(),
         depth: 0,
-        memory: vec![0; INITIAL_PAGES * PAGE],
-        strings: HashMap::new(),
+        memory: vec![0; pages * PAGE],
+        strings,
     };
-    let (blob, strings) = super::rt::string_objects(m);
-    let base = super::rt::STATIC_BASE as usize;
-    it.memory[base..base + blob.len()].copy_from_slice(&blob);
-    it.strings = strings;
-    for (at, bytes) in super::rt::tables(m) {
+    for (at, bytes) in segments {
         let at = at as usize;
         it.memory[at..at + bytes.len()].copy_from_slice(&bytes);
     }
@@ -95,7 +93,7 @@ fn address_as_int(t: Type) -> Type {
 }
 
 /// Linear memory grows in pages of 64 KiB, like WebAssembly's.
-const PAGE: usize = 1 << 16;
+pub const PAGE: usize = 1 << 16;
 /// The memory a program starts with: the runtime's data and scratch space
 /// in the first page, the heap from the second.
 pub const INITIAL_PAGES: usize = 2;

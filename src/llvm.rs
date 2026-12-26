@@ -293,7 +293,8 @@ impl Gen<'_> {
 
 /// Compiles `m` to an LLVM IR module that defines `main`.
 pub fn compile(m: &ir::Module) -> Result<String, String> {
-    let (blob, strings) = ir::rt::string_objects(m);
+    let (data, strings) = ir::rt::StaticData::new(m);
+    let (segments, pages) = data.segments();
     let mut g = Gen {
         m,
         index: m.funcs.iter().enumerate().map(|(i, f)| (f.name.as_str(), i)).collect(),
@@ -317,12 +318,10 @@ pub fn compile(m: &ir::Module) -> Result<String, String> {
     if m.parallel {
         out.push_str("@ts_thread_base = external thread_local(initialexec) global i64\n");
     }
-    let _ = writeln!(out, "@ts_pages = internal global i64 {}", ir::interp::INITIAL_PAGES);
+    let _ = writeln!(out, "@ts_pages = internal global i64 {pages}");
     for (i, (_, t)) in m.globals.iter().enumerate() {
         let _ = writeln!(out, "@ts_g{i} = internal global {} zeroinitializer", lt(*t));
     }
-    let mut segments = vec![(ir::rt::STATIC_BASE, blob)];
-    segments.extend(ir::rt::tables(m));
     for (i, (_, bytes)) in segments.iter().enumerate() {
         let _ = writeln!(out, "@ts_seg{i} = private constant [{} x i8] {}", bytes.len(), bytes_lit(bytes));
     }
