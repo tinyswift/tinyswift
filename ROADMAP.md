@@ -939,7 +939,7 @@ Status: ✅ done · 🚧 in progress · ⏳ planned
   type checker, ported for the scalar core (scalars, optionals, arrays,
   functions and control flow), structs, enums with `switch`, and classes
   with single inheritance, agrees with `src/sema.rs` on every file it
-  covers (471 of 497), now including protocols (requirements,
+  covers (all 518), now including protocols (requirements,
   refinement, protocol extensions), extensions, `Equatable`
   conformances, computed properties, raw-value enums, static
   members, `any P` existentials, generic functions, labeled
@@ -962,7 +962,8 @@ Status: ✅ done · 🚧 in progress · ⏳ planned
   members, with `where C.Item == T` and `where C.Item: P` clauses) and
   noncopyable types (the ownership checker of `src/sema/moves.rs`:
   borrows, consumes, use after consume, consumes in loops, `discard
-  self`), opaque result types (`-> some P`, inferred from the body),
+  self`, partial consumption, noncopyable enums, optionals and generics,
+  and spans), opaque result types (`-> some P`, inferred from the body),
   delegating `self.init`, extension initializers and `Self` in member
   signatures (which the compiler now accepts too), actors, `async`/`await`
   and `Task` (from the compiler's prelude), and closure arguments to

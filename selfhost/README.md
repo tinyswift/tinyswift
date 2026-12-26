@@ -149,10 +149,14 @@ checked directly.
 
 `tests/selfhost.rs` (`ported_checker_agrees`) requires the compiler's
 verdict on every corpus file the port covers, and on the small programs
-of `tests/selfhost_probes.txt`. That is all but 26 files today: 471 of
-497, 279 of them with errors. The 26 use noncopyable enums, optionals,
-generics and closure captures, partial consumption and assignment to a
-noncopyable `self`, which the port skips for now.
+of `tests/selfhost_probes.txt`. That is every file today: 518, 299 of them
+with errors. The port still skips a few things that no file there uses.
+
+The ownership checker (`struct Mover`) and the span checker (`struct
+SpanWalk`) run after everything else, as in the compiler. The port's AST
+carries no types, so both keep a `Checker` that follows along with the same
+variables in scope and works out the types again; `CallRecord` is how it
+tells them what a call resolved to.
 
 **Bootstrap.** `checkdump library.txt --module lexer.swift parser.swift
 checker.swift library.swift checkdump/main.swift` checks the port's own sources as one module, as
@@ -164,9 +168,8 @@ does not record source spans.
 
 ## Next steps
 
-1. Port the remaining ownership rules (noncopyable enums, optionals,
-   generics and captures, partial consumption). Record source spans in the
-   ported parser so that diagnostics can be compared with their positions.
+1. Record source spans in the ported parser so that diagnostics can be
+   compared with their positions.
 2. Bootstrap, done for checking: the tinyswift-in-tinyswift front end,
    built by the Rust compiler, checks its own sources. Next, have the
    self-hosted front end feed tinyIR so it can build itself.

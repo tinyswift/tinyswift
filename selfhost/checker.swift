@@ -7503,6 +7503,11 @@ struct Checker {
         if case .function(_, let wr, _) = want, !hasUnknown(wr) {
             try convert(ft, want)
         }
+        var params: [Ty] = []
+        for _ in 1..<args.count {
+            params.append(.unknown)
+        }
+        lastCall = CallRecord(depth: callDepth, name: "", args: args, params: params + [ft], owned: nil, escaping: [])
         switch op {
         case "map":
             if case .void = fr {
@@ -10036,8 +10041,9 @@ struct CallRecord {
     let name: String
     let args: [Arg]
     let params: [Ty]
-    // Which arguments the callee owns (it borrows the others).
-    let owned: [Bool]
+    // Which arguments the callee owns (it borrows the others); nil for what
+    // the compiler provides, which copies its arguments.
+    let owned: [Bool]?
     let escaping: [Bool]
     var captures: [Captured] = []
     // A method that ends the life of `self`.
@@ -10942,7 +10948,10 @@ struct Mover {
         // Consumed where the callee owns the parameter, borrowed otherwise.
         for k in firstArgument(args, r)..<r.args.count {
             let value = r.args[k].value
-            var ctx = k < r.owned.count && r.owned[k] ? "consume" : "borrow"
+            var ctx = "copy"
+            if let owned = r.owned {
+                ctx = k < owned.count && owned[k] ? "consume" : "borrow"
+            }
             switch value {
             case .inOut:
                 ctx = "borrow"
