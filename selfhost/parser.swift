@@ -640,9 +640,27 @@ struct Parser {
         return false
     }
 
-    mutating func expect(_ p: String) throws {
+    mutating func expect(_ p: String, _ what: String = "") throws {
         if !eat(p) {
-            throw ParseError(message: "expected '\(p)'")
+            throw ParseError(message: "expected '\(p)' \(what), found \(found())")
+        }
+    }
+
+    // The next token, as error messages name it.
+    func found() -> String {
+        switch peek(0) {
+        case .ident(let n):
+            return "identifier '\(n)'"
+        case .int(let v):
+            return "integer literal '\(v)'"
+        case .float(let v):
+            return "floating-point literal '\(v)'"
+        case .str:
+            return "string literal"
+        case .punct(let p):
+            return "'\(p)'"
+        case .eof:
+            return "end of file"
         }
     }
 
@@ -706,7 +724,7 @@ struct Parser {
         if isPunct("?") && token().spaceBefore {
             _ = bump()
             let a = try expr()
-            try expect(":")
+            try expect(":", "in ternary expression")
             let b = try expr()
             return .ternary(cond, a, b)
         }
@@ -882,16 +900,16 @@ struct Parser {
                 }
                 if eat(",") {
                     if !isPunct("default") {
-                        throw ParseError(message: "expected 'default:' in subscript")
+                        throw ParseError(message: "expected 'default:' in subscript, found \(found())")
                     }
                     _ = bump()
-                    try expect(":")
+                    try expect(":", "after 'default'")
                     let dflt = try expr()
-                    try expect("]")
+                    try expect("]", "to end subscript")
                     e = .subscriptDefault(e, index, dflt)
                     continue
                 }
-                try expect("]")
+                try expect("]", "to end subscript")
                 e = .subscriptExpr(e, index)
                 continue
             }
@@ -908,7 +926,7 @@ struct Parser {
                 }
                 _ = bump()
                 let args = try callArgs()
-                try expect(")")
+                try expect(")", "to end argument list")
                 e = .call(.value(e), args)
                 continue
             }
@@ -955,12 +973,12 @@ struct Parser {
             case .punct(let p) where p == "init" || p == "default" || p == "self":
                 name = p
             default:
-                throw ParseError(message: "expected member name following '.'")
+                throw ParseError(message: "expected member name following '.', found \(found())")
             }
             if isPunct("(") && !token().newlineBefore {
                 _ = bump()
                 let args = try callArgs()
-                try expect(")")
+                try expect(")", "to end argument list")
                 e = .call(.method(e, name), args)
             } else {
                 e = .member(e, name)
@@ -1036,7 +1054,7 @@ struct Parser {
                     }
                     let e = try sub.expr()
                     if !sub.atEnd() {
-                        throw ParseError(message: "expected ')' in interpolation")
+                        throw ParseError(message: "expected ')' in interpolation, found \(sub.found())")
                     }
                     pieces.append(.interp(e))
                 }
@@ -1058,7 +1076,7 @@ struct Parser {
                 if let ty = try? typeRef(), isPunct("("), !token().spaceBefore {
                     _ = bump()
                     let args = try callArgs()
-                    try expect(")")
+                    try expect(")", "to end argument list")
                     return .call(.type(ty), args)
                 }
                 pos = save - 1
@@ -1070,14 +1088,14 @@ struct Parser {
             if isPunct("(") && !token().newlineBefore {
                 _ = bump()
                 let args = try callArgs()
-                try expect(")")
+                try expect(")", "to end argument list")
                 return .call(.name(name), args)
             }
             return .name(name)
         case .punct(let p):
             return try primaryPunct(p)
         case .eof:
-            throw ParseError(message: "expected expression")
+            throw ParseError(message: "expected expression, found end of file")
         }
     }
 
@@ -1096,13 +1114,13 @@ struct Parser {
         case ".":
             let name = identAt(0)
             if name.isEmpty {
-                throw ParseError(message: "expected member name following '.'")
+                throw ParseError(message: "expected member name following '.', found \(found())")
             }
             _ = bump()
             if isPunct("(") && !token().newlineBefore {
                 _ = bump()
                 let args = try callArgs()
-                try expect(")")
+                try expect(")", "to end argument list")
                 return .call(.implicit(name), args)
             }
             return .implicitMember(name)
@@ -1124,7 +1142,7 @@ struct Parser {
                     break
                 }
             }
-            try expect(")")
+            try expect(")", "to match '('")
             if elems.count == 1 && labels[0].isEmpty {
                 return .paren(elems[0])
             }
@@ -1145,7 +1163,7 @@ struct Parser {
         if let ty = try? typeRef(), isPunct("("), !token().spaceBefore {
             _ = bump()
             let args = try callArgs()
-            try expect(")")
+            try expect(")", "to end argument list")
             return .call(.type(ty), args)
         }
         pos = save
@@ -1160,7 +1178,7 @@ struct Parser {
         while !isPunct("]") {
             let x = try expr()
             if (keys.isEmpty && elems.isEmpty && isPunct(":")) || !keys.isEmpty {
-                try expect(":")
+                try expect(":", "between dictionary key and value")
                 keys.append(x)
                 values.append(try expr())
             } else {
@@ -1170,14 +1188,14 @@ struct Parser {
                 break
             }
         }
-        try expect("]")
+        try expect("]", "to end collection literal")
         return keys.isEmpty ? .array(elems) : .dict(keys, values)
     }
 
-    mutating func identName() throws -> String {
+    mutating func identName(_ what: String) throws -> String {
         let n = identAt(0)
         if n.isEmpty {
-            throw ParseError(message: "expected a name")
+            throw ParseError(message: "expected \(what), found \(found())")
         }
         if n == "try" {
             throw ParseError(message: "keyword 'try' cannot be used as an identifier here")
@@ -1192,7 +1210,7 @@ struct Parser {
             _ = bump()
             unchecked = true
         }
-        return try identName()
+        return try identName("protocol name")
     }
 
     // Records that type `name` was declared `@unchecked Sendable`, if its
@@ -1225,9 +1243,9 @@ struct Parser {
     }
 
     mutating func protocolList() throws -> [String] {
-        var out = [try identName()]
+        var out = [try identName("protocol name")]
         while eat("&") {
-            out.append(try identName())
+            out.append(try identName("protocol name"))
         }
         return out
     }
@@ -1243,7 +1261,7 @@ struct Parser {
             pos += 1
             return
         }
-        try expect(">")
+        try expect(">", "to end generic argument list")
     }
 
     mutating func typeRef() throws -> TypeRef {
@@ -1283,7 +1301,7 @@ struct Parser {
                     break
                 }
             }
-            try expect(")")
+            try expect(")", "to end tuple type")
             var effects = ""
             if isIdent("async") && (isPunctAt(1, "->") || identAt(1) == "throws") {
                 _ = bump()
@@ -1309,10 +1327,10 @@ struct Parser {
             let elem = try typeRef()
             if eat(":") {
                 let value = try typeRef()
-                try expect("]")
+                try expect("]", "to end dictionary type")
                 t = .dict(elem, value)
             } else {
-                try expect("]")
+                try expect("]", "to end array type")
                 t = .array(elem)
             }
         } else if (isIdent("any") || isIdent("some")) && !identAt(1).isEmpty && !toks[pos + 1].newlineBefore {
@@ -1321,7 +1339,7 @@ struct Parser {
             let protocols = try protocolList()
             t = any ? .existential(protocols) : .opaque(protocols)
         } else {
-            let name = try identName()
+            let name = try identName("type name")
             let angle = isPunct("<") && !token().spaceBefore
             var count = ""
             if name == "InlineArray" && angle {
@@ -1337,7 +1355,7 @@ struct Parser {
                 guard let n = Int(count), n <= 1048576 else {
                     throw ParseError(message: "an 'InlineArray' holds at most 1048576 elements here")
                 }
-                try expect(",")
+                try expect(",", "between an inline array's count and element type")
                 let elem = try typeRef()
                 try closeAngle()
                 t = .generic("__InlineArray\(n)", [elem])
@@ -1347,7 +1365,7 @@ struct Parser {
             } else if name == "Dictionary" && angle {
                 _ = bump()
                 let k = try typeRef()
-                try expect(",")
+                try expect(",", "between dictionary key and value types")
                 let v = try typeRef()
                 try closeAngle()
                 t = .dict(k, v)
@@ -1380,7 +1398,7 @@ struct Parser {
                 var full = name
                 while isPunct(".") && !token().spaceBefore && identAt(1).first?.isUppercase == true {
                     _ = bump()
-                    full += "." + (try identName())
+                    full += "." + (try identName("member type name"))
                 }
                 // `String.Index` is the library's `__StringIndex`.
                 if full == "String.Index" || full == "Substring.Index" {
@@ -1451,8 +1469,8 @@ struct Parser {
             }
             if isIdent("@_expose") {
                 _ = bump()
-                try expect("(")
-                if try identName() != "wasm" {
+                try expect("(", "after '@_expose'")
+                if try identName("'wasm'") != "wasm" {
                     throw ParseError(message: "unsupported '@_expose' target")
                 }
                 var ename = ""
@@ -1469,7 +1487,7 @@ struct Parser {
                         throw ParseError(message: "expected a string literal naming the export")
                     }
                 }
-                try expect(")")
+                try expect(")", "to end '@_expose'")
                 if !isPunct("func") {
                     throw ParseError(message: "'@_expose(wasm)' must be followed by a top-level 'func'")
                 }
@@ -1485,8 +1503,8 @@ struct Parser {
             }
             if isIdent("@_extern") {
                 _ = bump()
-                try expect("(")
-                if try identName() != "c" {
+                try expect("(", "after '@_extern'")
+                if try identName("'c' or 'wasm'") != "c" {
                     throw ParseError(message: "unsupported '@_extern' convention")
                 }
                 var cname = ""
@@ -1503,7 +1521,7 @@ struct Parser {
                         throw ParseError(message: "expected a string literal naming the C symbol")
                     }
                 }
-                try expect(")")
+                try expect(")", "to end '@_extern'")
                 if !isPunct("func") {
                     throw ParseError(message: "'@_extern(c)' must be followed by a top-level 'func'")
                 }
@@ -1530,7 +1548,7 @@ struct Parser {
                     default:
                         throw ParseError(message: "expected a string literal naming the test")
                     }
-                    try expect(")")
+                    try expect(")", "to end '@Test' arguments")
                 }
                 if !isPunct("func") {
                     throw ParseError(message: "'@Test' must be followed by a top-level 'func'")
@@ -1549,8 +1567,8 @@ struct Parser {
                 throw ParseError(message: "'mutating' is only valid on methods")
             } else if isIdent("typealias") {
                 _ = bump()
-                let name = try identName()
-                try expect("=")
+                let name = try identName("type alias name")
+                try expect("=", "in type alias")
                 out.append(.typeAlias(name, try typeRef()))
                 try endOfStmt()
             } else if isIdent("protocol") {
@@ -1591,7 +1609,7 @@ struct Parser {
             _ = bump()
         }
         _ = bump()
-        let name = try identName()
+        let name = try identName("module name")
         if name == "Foundation" || name == "_Volatile" || name == "Synchronization" {
             imports.append(name)
         } else if !testable && name != "Testing" {
@@ -1619,7 +1637,7 @@ struct Parser {
             _ = bump()
         }
         try expect("enum")
-        let name = nestPrefix + (try identName())
+        let name = nestPrefix + (try identName("enum name"))
         let generics = try genericParams()
         var rawType: TypeRef? = nil
         var conforms: [String] = []
@@ -1627,7 +1645,7 @@ struct Parser {
         if eat(":") {
             while true {
                 if eat("~") {
-                    if try identName() != "Copyable" {
+                    if try identName("protocol name") != "Copyable" {
                         throw ParseError(message: "only '~Copyable' is supported")
                     }
                     noncopyable = true
@@ -1663,14 +1681,14 @@ struct Parser {
 
     mutating func structDecl() throws -> TypeDecl {
         try expect("struct")
-        let name = nestPrefix + (try identName())
+        let name = nestPrefix + (try identName("struct name"))
         let generics = try genericParams()
         var conforms: [String] = []
         var noncopyable = false
         if eat(":") {
             while true {
                 if eat("~") {
-                    if try identName() != "Copyable" {
+                    if try identName("protocol name") != "Copyable" {
                         throw ParseError(message: "only '~Copyable' is supported")
                     }
                     noncopyable = true
@@ -1736,7 +1754,7 @@ struct Parser {
         }
         let kind = identAt(0)
         _ = bump()
-        let name = nestPrefix + (try identName())
+        let name = nestPrefix + (try identName("class name"))
         if isFinal {
             finalClasses.append(name)
         }
@@ -1760,10 +1778,10 @@ struct Parser {
 
     mutating func extensionDecl() throws -> TypeDecl {
         _ = bump()
-        var target = try identName()
+        var target = try identName("type name")
         while isPunct(".") && !identAt(1).isEmpty {
             _ = bump()
-            target += "." + (try identName())
+            target += "." + (try identName("type name"))
         }
         if isPunct("<") {
             throw ParseError(message: "extensions of a specialized generic type are not supported yet")
@@ -1781,16 +1799,16 @@ struct Parser {
             _ = bump()
             var params: [String] = []
             while true {
-                params.append(try identName())
-                try expect(":")
-                if try identName() != "Copyable" {
+                params.append(try identName("generic parameter name"))
+                try expect(":", "after the generic parameter")
+                if try identName("protocol name") != "Copyable" {
                     throw ParseError(message: "a conditional 'Copyable' conformance may only require 'Copyable'")
                 }
                 if !eat(",") {
                     break
                 }
             }
-            try expect("{")
+            try expect("{", "to start the extension body")
             if !isPunct("}") {
                 throw ParseError(message: "members in a conditional 'Copyable' extension are not supported yet")
             }
@@ -1815,7 +1833,7 @@ struct Parser {
             if isPunct("(") && !token().spaceBefore {
                 _ = bump()
                 let t = try typeRef()
-                try expect(")")
+                try expect(")", "after thrown error type")
                 return (true, t)
             }
             return (true, nil)
@@ -1830,12 +1848,12 @@ struct Parser {
 
     mutating func protocolDecl() throws -> ProtocolDecl {
         _ = bump()
-        let name = try identName()
+        let name = try identName("protocol name")
         var parents: [String] = []
         if eat(":") {
             parents = try nameList()
         }
-        try expect("{")
+        try expect("{", "to start protocol body")
         var funcs: [FuncDecl] = []
         var props: [PropReq] = []
         var assoc: [AssocType] = []
@@ -1848,7 +1866,7 @@ struct Parser {
             }
             if isIdent("associatedtype") {
                 _ = bump()
-                let aname = try identName()
+                let aname = try identName("associated type name")
                 var constraints: [String] = []
                 if eat(":") {
                     constraints = try protocolList()
@@ -1865,7 +1883,7 @@ struct Parser {
             }
             let isMutating = eat("mutating")
             if eat("func") {
-                let fname = try identName()
+                let fname = try identName("function name")
                 if isPunct("<") {
                     throw ParseError(message: "generic protocol requirements are not supported yet")
                 }
@@ -1900,10 +1918,10 @@ struct Parser {
                 f.kind = "init"
                 funcs.append(f)
             } else if eat("var") {
-                let pname = try identName()
-                try expect(":")
+                let pname = try identName("property name")
+                try expect(":", "after property name")
                 let ty = try typeRef()
-                try expect("{")
+                try expect("{", "for property requirement ('{ get }' or '{ get set }')")
                 var settable = false
                 while !identAt(0).isEmpty {
                     let w = identAt(0)
@@ -1914,10 +1932,10 @@ struct Parser {
                     }
                     _ = bump()
                 }
-                try expect("}")
+                try expect("}", "to end property requirement")
                 props.append(PropReq(name: pname, type: ty, settable: settable, isStatic: isStatic))
             } else {
-                throw ParseError(message: "expected a requirement in protocol body")
+                throw ParseError(message: "expected a requirement in protocol body, found \(found())")
             }
             try endOfStmt()
         }
@@ -1929,7 +1947,7 @@ struct Parser {
     mutating func lazyProperty(_ inClass: Bool, _ body: inout TypeBody) throws {
         _ = bump()
         _ = bump()
-        let name = try identName()
+        let name = try identName("property name")
         if !inClass {
             throw ParseError(message: "'lazy' properties are only supported in classes for now")
         }
@@ -1938,7 +1956,7 @@ struct Parser {
         }
         _ = bump()
         let ty = try typeRef()
-        try expect("=")
+        try expect("=", "to give the 'lazy' property its value")
         let value = try expr()
         let slot = Expr.member(.selfRef, "$lazy_" + name)
         let made = Expr.name("$lazyValue")
@@ -1960,7 +1978,7 @@ struct Parser {
 
     // The `{ members }` of a struct, class, enum or extension.
     mutating func typeBody(_ kind: String) throws -> TypeBody {
-        try expect("{")
+        try expect("{", "to start \(kind) body")
         var body = TypeBody()
         var overriding = -1
         // Whether the previous member was `nonisolated`, and what it starts at.
@@ -1997,8 +2015,8 @@ struct Parser {
             firstField = body.fields.count
             if isIdent("typealias") {
                 _ = bump()
-                let name = try identName()
-                try expect("=")
+                let name = try identName("type alias name")
+                try expect("=", "in type alias")
                 let ty = try typeRef()
                 if aliasOwner.isEmpty || aliasOwnerGeneric {
                     throw ParseError(message: "type aliases inside generic types are not supported yet")
@@ -2078,7 +2096,7 @@ struct Parser {
                 let indirect = indirectCase
                 indirectCase = false
                 while true {
-                    let cname = try identName()
+                    let cname = try identName("enum case name")
                     var labels: [String] = []
                     var payload: [TypeRef] = []
                     if isPunct("(") && !token().newlineBefore {
@@ -2096,7 +2114,7 @@ struct Parser {
                                 break
                             }
                         }
-                        try expect(")")
+                        try expect(")", "to end associated values")
                     }
                     var raw: Expr? = nil
                     if eat("=") {
@@ -2112,7 +2130,7 @@ struct Parser {
             } else if isPunct("let") || isPunct("var") {
                 let mutable = isPunct("var")
                 _ = bump()
-                let fname = try identName()
+                let fname = try identName("property name")
                 var ty: TypeRef? = nil
                 if eat(":") {
                     ty = try typeRef()
@@ -2166,7 +2184,7 @@ struct Parser {
                             label: label, name: p.name, type: p.type, defaultValue: nil, isInout: false,
                             convention: p.convention))
                 }
-                try expect("->")
+                try expect("->", "after subscript parameters")
                 let ty = try typeRef()
                 if !isPunct("{") {
                     throw ParseError(message: "expected '{' to start subscript body")
@@ -2216,7 +2234,7 @@ struct Parser {
                     if isPunct("(") && !token().spaceBefore {
                         _ = bump()
                         throwsType = try typeRef()
-                        try expect(")")
+                        try expect(")", "to end tuple pattern")
                     }
                 } else if isIdent("rethrows") {
                     // Marked with the error type name `rethrows`, as the compiler does.
@@ -2234,7 +2252,7 @@ struct Parser {
             } else if atEnd() {
                 throw ParseError(message: "expected '}' at end of \(kind)")
             } else {
-                throw ParseError(message: "expected a declaration in \(kind)")
+                throw ParseError(message: "expected a declaration in \(kind), found \(found())")
             }
         }
     }
@@ -2250,13 +2268,13 @@ struct Parser {
             var setter: [Stmt]? = nil
             var setterName = "newValue"
             while !isPunct("}") {
-                let acc = try identName()
+                let acc = try identName("'get' or 'set'")
                 if acc == "get" {
                     getter = try block()
                 } else if acc == "set" {
                     if eat("(") {
-                        setterName = try identName()
-                        try expect(")")
+                        setterName = try identName("setter parameter name")
+                        try expect(")", "after setter parameter")
                     }
                     setter = try block()
                 } else {
@@ -2303,7 +2321,7 @@ struct Parser {
             _ = bump()
             name = op
         } else {
-            name = try identName()
+            name = try identName("function name")
         }
         var generics = try genericParams()
         var params = try funcParams()
@@ -2352,18 +2370,18 @@ struct Parser {
             return out
         }
         while true {
-            let name = try identName()
+            let name = try identName("generic parameter name")
             var constraints: [String] = []
             var noncopyable = false
             if eat(":") {
                 while true {
                     if eat("~") {
-                        if try identName() != "Copyable" {
+                        if try identName("protocol name") != "Copyable" {
                             throw ParseError(message: "only '~Copyable' is supported")
                         }
                         noncopyable = true
                     } else {
-                        constraints.append(try identName())
+                        constraints.append(try identName("protocol name"))
                     }
                     if !eat("&") {
                         break
@@ -2377,7 +2395,7 @@ struct Parser {
                 break
             }
         }
-        try expect(">")
+        try expect(">", "to end generic parameter list")
         return out
     }
 
@@ -2387,10 +2405,10 @@ struct Parser {
             return
         }
         while true {
-            let name = try identName()
+            let name = try identName("generic parameter name")
             var member = ""
             if eat(".") {
-                member = try identName()
+                member = try identName("associated type name")
             }
             var index = -1
             for i in 0..<generics.count where index < 0 && generics[i].name == name {
@@ -2400,12 +2418,12 @@ struct Parser {
                 throw ParseError(message: "cannot find type '\(name)' in scope")
             }
             if member.isEmpty {
-                try expect(":")
+                try expect(":", "in 'where' requirement")
                 generics[index].constraints += try protocolList()
             } else if eat("==") {
                 generics[index].assocReqs.append(.same(member, try typeRef()))
             } else {
-                try expect(":")
+                try expect(":", "in 'where' requirement")
                 generics[index].assocReqs.append(.conforms(member, try protocolList()))
             }
             if !eat(",") {
@@ -2427,7 +2445,7 @@ struct Parser {
     }
 
     mutating func funcParams() throws -> [FuncParam] {
-        try expect("(")
+        try expect("(", "to start parameter list")
         var params: [FuncParam] = []
         while !isPunct(")") {
             // `label name: T`, `_ name: T`, or `name: T`
@@ -2440,7 +2458,7 @@ struct Parser {
                 first = keywordLabel(0)
                 _ = bump()
             } else {
-                throw ParseError(message: "expected parameter name")
+                throw ParseError(message: "expected parameter name, found \(found())")
             }
             var label: String? = first
             var name = ""
@@ -2452,7 +2470,7 @@ struct Parser {
             } else {
                 throw ParseError(message: "expected parameter name after '_'")
             }
-            try expect(":")
+            try expect(":", "after parameter name")
             let isInout = isIdent("inout")
             if isInout {
                 _ = bump()
@@ -2481,7 +2499,7 @@ struct Parser {
                 break
             }
         }
-        try expect(")")
+        try expect(")", "to end parameter list")
         return params
     }
 
@@ -2504,7 +2522,7 @@ struct Parser {
                     var name = "self"
                     var value = Expr.selfRef
                     if !eat("self") {
-                        name = try identName()
+                        name = try identName("captured variable name")
                         value = .name(name)
                     }
                     if eat("=") {
@@ -2519,7 +2537,7 @@ struct Parser {
                     // `[self]` only allows implicit `self` in the body.
                     _ = bump()
                 } else {
-                    let name = try identName()
+                    let name = try identName("captured variable name")
                     var value = Expr.name(name)
                     if eat("=") {
                         value = try expr()
@@ -2534,7 +2552,7 @@ struct Parser {
                     break
                 }
             }
-            try expect("]")
+            try expect("]", "to end the capture list")
         }
         let save = pos
         var params: [Param] = []
@@ -2657,7 +2675,7 @@ struct Parser {
     }
 
     mutating func block() throws -> [Stmt] {
-        try expect("{")
+        try expect("{", "to start block")
         let saved = noTrailing
         noTrailing = false
         defer { noTrailing = saved }
@@ -2713,7 +2731,7 @@ struct Parser {
                 // weakly.
                 var name = "self"
                 if !eat("self") {
-                    name = try identName()
+                    name = try identName("variable name")
                 }
                 if isPunct(":") {
                     throw ParseError(message: "type annotations in conditions are not supported yet")
@@ -2728,7 +2746,7 @@ struct Parser {
                 out.append(.bind(mutable, name, value))
             } else if eat("case") {
                 let p = try pattern("")
-                try expect("=")
+                try expect("=", "after 'case' pattern")
                 out.append(.match(p, try expr()))
             } else {
                 out.append(.expr(try expr()))
@@ -2834,19 +2852,19 @@ struct Parser {
                 if eat("_") {
                     names.append("_")
                 } else {
-                    names.append(try identName())
+                    names.append(try identName("a name in tuple pattern"))
                 }
                 if !eat(",") {
                     break
                 }
             }
-            try expect(")")
+            try expect(")", "to end tuple pattern")
             // `let (a, b): (Int, String) = e` checks `e` against the type.
             var ty: TypeRef? = nil
             if eat(":") {
                 ty = try typeRef()
             }
-            try expect("=")
+            try expect("=", "after tuple pattern")
             var e = try expr()
             if let t = ty {
                 e = .cast(e, "as", t)
@@ -2855,7 +2873,7 @@ struct Parser {
         } else if isPunct("let") || isPunct("var") {
             let mutable = isPunct("var")
             _ = bump()
-            let name = try identName()
+            let name = try identName("variable name")
             var ty: TypeRef? = nil
             if eat(":") {
                 ty = try typeRef()
@@ -2874,11 +2892,11 @@ struct Parser {
             return try switchStmt()
         } else if eat("guard") {
             let cs = try conds()
-            try expect("else")
+            try expect("else", "after 'guard' condition")
             s = .guardStmt(cs, try block())
         } else if eat("repeat") {
             let body = try block()
-            try expect("while")
+            try expect("while", "after 'repeat' body")
             s = .repeatWhile(body, try expr())
         } else if eat("while") {
             let cs = try conds()
@@ -2978,11 +2996,11 @@ struct Parser {
             while eat(",") {
                 vars.append(try loopVar())
             }
-            try expect(")")
+            try expect(")", "to end tuple pattern")
         } else {
             vars.append(try loopVar())
         }
-        try expect("in")
+        try expect("in", "after for-in pattern")
         var lo = try prefixed()
         // The sequence was parsed tighter than `??`, comparisons and
         // ternaries, to find a range operator. Without one, the rest of the
@@ -2996,7 +3014,7 @@ struct Parser {
         if isPunct("?") && token().spaceBefore {
             _ = bump()
             let a = try exprNoTrailing()
-            try expect(":")
+            try expect(":", "in ternary expression")
             lo = .ternary(lo, a, try exprNoTrailing())
         }
         var hi: Expr? = nil
@@ -3055,13 +3073,13 @@ struct Parser {
         if eat("_") {
             return "_"
         }
-        return try identName()
+        return try identName("loop variable")
     }
 
     mutating func switchStmt() throws -> Stmt {
         try expect("switch")
         let subject = try exprNoTrailing()
-        try expect("{")
+        try expect("{", "after 'switch' subject")
         var cases: [SwitchCase] = []
         while !isPunct("}") {
             var patterns: [Pattern] = []
@@ -3078,9 +3096,9 @@ struct Parser {
                     guardExpr = try expr()
                 }
             } else {
-                throw ParseError(message: "all statements inside a switch must be covered by a 'case' or 'default'")
+                throw ParseError(message: "all statements inside a switch must be covered by a 'case' or 'default', found \(found())")
             }
-            try expect(":")
+            try expect(":", "after case pattern")
             var stmts: [Stmt] = []
             while !isPunct("case") && !isPunct("default") && !isPunct("}") && !atEnd() {
                 if !eat(";") {
@@ -3144,11 +3162,11 @@ struct Parser {
                     break
                 }
             }
-            try expect(")")
+            try expect(")", "to end tuple pattern")
             return elems.count == 1 ? elems[0] : .tuple(elems)
         }
         if eat(".") {
-            let c = try identName()
+            let c = try identName("enum case name")
             let subs = try subpatterns(bind)
             return .enumCase("", c, subs.0, subs.1)
         }
@@ -3156,7 +3174,7 @@ struct Parser {
         if !n.isEmpty && n.first! >= "A" && n.first! <= "Z" && isPunctAt(1, ".") && !identAt(2).isEmpty {
             _ = bump()
             _ = bump()
-            let c = try identName()
+            let c = try identName("enum case name")
             let subs = try subpatterns(bind)
             return .enumCase(n, c, subs.0, subs.1)
         }
@@ -3220,7 +3238,7 @@ struct Parser {
                 break
             }
         }
-        try expect(")")
+        try expect(")", "to end pattern")
         return (labels, subs)
     }
 
@@ -3245,7 +3263,7 @@ struct Parser {
                 case .enumCase(let typeName, _, _, _) where !typeName.isEmpty:
                     ty = .name(typeName)
                 default:
-                    throw ParseError(message: "this 'catch' pattern is not supported yet")
+                    throw ParseError(message: "this 'catch' pattern is not supported yet; use 'catch Type.case' or 'catch let e as Type'")
                 }
                 pat = p
             }

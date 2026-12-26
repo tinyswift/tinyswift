@@ -532,6 +532,12 @@ impl Checker {
                 if have.throws.is_some() && want.throws.is_none() {
                     return Err(fail(what).with_note("candidate throws, but protocol does not allow it"));
                 }
+                if have.is_async && !want.is_async {
+                    return Err(fail(what).with_note("candidate is 'async', but protocol requirement is not"));
+                }
+                if have.inouts != want.inouts {
+                    return Err(fail(what).with_note("candidate has different 'inout' parameters"));
+                }
             }
             for p in &decl.props {
                 let want = self.resolve_value_type(&p.ty)?;

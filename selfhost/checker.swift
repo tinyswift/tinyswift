@@ -1159,7 +1159,7 @@ func isBuiltinTypeName(_ n: String) -> Bool {
     return [
         "Bool", "String", "Character", "Void", "Array", "Optional", "Dictionary", "UnsafeMutablePointer",
         "UnsafePointer", "Int", "Int8", "Int16", "Int32", "Int64", "UInt", "UInt8", "UInt16", "UInt32", "UInt64",
-        "Float", "Double",
+        "Float", "Double", "UnsafeMutableRawPointer", "UnsafeRawPointer", "OpaquePointer",
     ].contains(n)
 }
 
@@ -2453,9 +2453,6 @@ struct Checker {
                 if isBuiltinTypeName(ext.name) || builtinProtocols.contains(ext.name) {
                     throw CheckError(message: "extensions of built-in type '\(ext.name)' are not supported yet")
                 }
-                if ext.name.contains(".") {
-                    throw Unsupported(what: "nested types")
-                }
                 throw CheckError(message: "cannot find type '\(ext.name)' in scope")
             }
             methods[ext.name]! += ext.body.methods
@@ -2984,18 +2981,13 @@ struct Checker {
             typeParams[a.name] = at
         }
         for f in decl.funcs {
-            if f.kind != "normal" && f.kind != "init" {
-                throw Unsupported(what: "this requirement")
-            }
             var want = try signature(f, nil)
-            if !want.inouts.isEmpty {
-                throw Unsupported(what: "inout requirements")
-            }
+            let wantInouts = want.inouts
             if f.kind == "init" {
                 want = Sig(name: want.name, labels: want.labels, params: want.params, ret: .named(name))
             }
             var have: Sig? = nil
-            let candidates = f.kind == "init" ? info.inits : info.methods
+            let candidates = f.kind == "init" ? info.inits : f.kind == "static" ? info.staticMethods : info.methods
             for s in candidates where s.name == want.name && s.labels == want.labels {
                 if have == nil || sameTypes(s.params, want.params) {
                     have = s
@@ -3010,15 +3002,26 @@ struct Checker {
             }
             // A requirement that throws may be met by a method that doesn't,
             // but not the other way around.
-            if h.throwsType != nil && !f.throwing {
+            if h.throwsType != nil && !f.throwing || h.isAsync && !f.isAsync || h.inouts != wantInouts {
                 throw fail
             }
         }
         for p in decl.props {
-            if p.isStatic {
-                throw Unsupported(what: "static requirements")
-            }
             let want = try resolve(p.type)
+            if p.isStatic {
+                if let v = info.statics[p.name] {
+                    if !same(v.ty, want) || (p.settable && !v.mutable) {
+                        throw fail
+                    }
+                } else if let v = staticMember(name, p.name), !p.settable {
+                    if !same(v.ty, want) {
+                        throw fail
+                    }
+                } else {
+                    throw fail
+                }
+                continue
+            }
             if let f = fieldNamed(info, p.name), let t = f.ty {
                 if !same(t, want) || (p.settable && !f.mutable) {
                     throw fail
@@ -3212,9 +3215,11 @@ struct Checker {
         for item in try resolveExtensions(items) {
             switch item {
             case .typeDecl(let d) where !d.generics.isEmpty:
-                if (d.kind != "struct" && d.kind != "class") || !d.body.cases.isEmpty
-                    || d.name.contains(".")
-                {
+                if isBuiltinTypeName(d.name) || isBuiltinFuncName(d.name) {
+                    throw CheckError(message: "invalid redeclaration of '\(d.name)'")
+                }
+                hasNested = hasNested || d.name.contains(".")
+                if (d.kind != "struct" && d.kind != "class") || !d.body.cases.isEmpty {
                     throw Unsupported(what: "this type")
                 }
                 if genericStructs[d.name] != nil {
@@ -3222,7 +3227,11 @@ struct Checker {
                 }
                 genericStructs[d.name] = d
             case .enumDecl(let d) where !d.generics.isEmpty:
-                if !d.body.fields.isEmpty || d.name.contains(".") || d.rawType != nil {
+                if isBuiltinTypeName(d.name) || isBuiltinFuncName(d.name) {
+                    throw CheckError(message: "invalid redeclaration of '\(d.name)'")
+                }
+                hasNested = hasNested || d.name.contains(".")
+                if !d.body.fields.isEmpty || d.rawType != nil {
                     throw Unsupported(what: "this type")
                 }
                 if genericEnums[d.name] != nil || genericStructs[d.name] != nil {
@@ -3262,11 +3271,13 @@ struct Checker {
             switch item {
             case .typeDecl(let d):
                 if (d.kind != "struct" && d.kind != "class" && d.kind != "actor") || !d.generics.isEmpty
-                    || !d.body.cases.isEmpty || reserved.contains(d.name)
+                    || !d.body.cases.isEmpty
                 {
                     throw Unsupported(what: "this type")
                 }
-                if structs[d.name] != nil || genericStructs[d.name] != nil || genericEnums[d.name] != nil {
+                if structs[d.name] != nil || genericStructs[d.name] != nil || genericEnums[d.name] != nil
+                    || isBuiltinTypeName(d.name) || isBuiltinFuncName(d.name)
+                {
                     throw CheckError(message: "invalid redeclaration of '\(d.name)'")
                 }
                 var info = StructInfo()
@@ -3278,11 +3289,13 @@ struct Checker {
                 typeMembers[d.name] = TypeMembers(methods: d.body.methods, fields: d.body.fields, params: [:])
             case .enumDecl(let d):
                 if !d.generics.isEmpty
-                    || !d.body.fields.isEmpty || reserved.contains(d.name)
+                    || !d.body.fields.isEmpty
                 {
                     throw Unsupported(what: "this type")
                 }
-                if structs[d.name] != nil {
+                if structs[d.name] != nil || genericStructs[d.name] != nil || genericEnums[d.name] != nil
+                    || isBuiltinTypeName(d.name) || isBuiltinFuncName(d.name)
+                {
                     throw CheckError(message: "invalid redeclaration of '\(d.name)'")
                 }
                 var info = StructInfo()
@@ -3420,10 +3433,6 @@ struct Checker {
                 if f.kind != "normal" {
                     throw Unsupported(what: "this function")
                 }
-                if ["print", "min", "max", "abs", "fatalError", "precondition", "assert", "readLine"].contains(f.name)
-                {
-                    throw Unsupported(what: "a function named like a builtin")
-                }
                 if !f.generics.isEmpty {
                     try declareGeneric(f)
                     continue
@@ -3432,9 +3441,7 @@ struct Checker {
                 for s in funcs where s.name == f.name && s.labels == sig.labels && sameTypes(s.params, sig.params) {
                     throw CheckError(message: "invalid redeclaration of '\(sig.name)(\(labelsText(sig.labels)))'")
                 }
-                for g in genericFuncs where g.name == f.name {
-                    throw Unsupported(what: "overloads")
-                }
+                try checkFuncName(f.name)
                 funcs.append(sig)
             case .typeDecl(let d):
                 try registerMethods(d.name, d.body.methods)
@@ -5719,8 +5726,6 @@ struct Checker {
     // ("assign to", "use mutating member on immutable").
     mutating func checkAssignable(_ e: Expr, _ verb: String) throws {
         switch e {
-        case .bind:
-            throw Unsupported(what: "mutation through an optional chain")
         case .name(let n):
             switch lookup(n) {
             case .variable(let v):
@@ -5850,7 +5855,7 @@ struct Checker {
                 }
             }
         default:
-            throw Unsupported(what: "this assignment target")
+            throw CheckError(message: "cannot \(verb) this expression: it is not a variable")
         }
     }
 
@@ -6809,7 +6814,11 @@ struct Checker {
                 optDepth -= 1
                 throw error
             }
+            let changes = changesReceiver(inner)
             optDepth -= 1
+            if changes {
+                throw CheckError(message: "mutating through an optional chain is not supported yet")
+            }
             if case .void = t {
                 return t
             }
@@ -6844,6 +6853,23 @@ struct Checker {
         default:
             throw Unsupported(what: "this expression")
         }
+    }
+
+    // Whether the call `e`, just checked, changes its receiver.
+    mutating func changesReceiver(_ e: Expr) -> Bool {
+        guard case .call(let callee, _) = e, case .method(let recv, let name) = callee else {
+            return false
+        }
+        if let r = lastCall, r.depth == callDepth + 1 {
+            return r.changesSelf
+        }
+        if mutatingMethods.contains(name), let t = try? expr(recv, nil) {
+            if case .dict = t {
+                return true
+            }
+            return arrayElem(t) != nil
+        }
+        return false
     }
 
     // The element type of `InlineArray` type `t`.
@@ -8082,6 +8108,7 @@ struct Checker {
             throw Unsupported(what: "this call")
         }
         // A variable or property of function type.
+        var variable: Ty? = nil
         switch lookup(name) {
         case .variable(let v):
             if case .function = v.ty {
@@ -8104,7 +8131,7 @@ struct Checker {
                 }
             }
             if local || !method {
-                throw Unsupported(what: "calling a variable")
+                variable = v.ty
             }
         case .selfField(let t):
             if case .function = t {
@@ -8405,6 +8432,9 @@ struct Checker {
             try checkArgs(args, sig)
             return sig.ret
         }
+        if let t = variable {
+            throw CheckError(message: "cannot call value of non-function type '\(display(t))'")
+        }
         if !named {
             for g in genericFuncs where g.name == name {
                 throw CheckError(message: "cannot find '\(name)' in scope")
@@ -8418,10 +8448,14 @@ struct Checker {
 
     // Records a generic function after checking its signature with
     // stand-in type arguments.
-    mutating func declareGeneric(_ f: FuncDecl) throws {
-        if structs[f.name] != nil || isBuiltinTypeName(f.name) {
-            throw CheckError(message: "'\(f.name)' is already declared and cannot be redeclared as a function")
+    func checkFuncName(_ n: String) throws {
+        if structs[n] != nil || isBuiltinTypeName(n) || isBuiltinFuncName(n) {
+            throw CheckError(message: "'\(n)' is already declared and cannot be redeclared as a function")
         }
+    }
+
+    mutating func declareGeneric(_ f: FuncDecl) throws {
+        try checkFuncName(f.name)
         var stand: [String: Ty] = [:]
         for g in f.generics {
             if stand[g.name] != nil {
@@ -8445,10 +8479,7 @@ struct Checker {
         let sig = try signature(f, nil)
         try noncopyableParams(f)
         for g in genericFuncs where g.name == f.name && paramLabels(g) == sig.labels {
-            throw Unsupported(what: "overloads")
-        }
-        for s in funcs where s.name == f.name {
-            throw Unsupported(what: "overloads")
+            throw CheckError(message: "invalid redeclaration of '\(sig.name)(\(labelsText(sig.labels)))'")
         }
         genericFuncs.append(f)
     }
