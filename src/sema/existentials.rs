@@ -185,7 +185,16 @@ impl Checker {
             let mut table = Vec::new();
             for r in self.existential_reqs(want, e.span)? {
                 let w = self.witness(id, &r).ok_or_else(|| {
-                    Diagnostic::error(e.span, format!("type '{}' has no witness for '{}'", e.ty, r.name))
+                    // `check_conformances`, which runs later, says so as well.
+                    let proto =
+                        self.protocol_closure(want.existential_protos().unwrap_or_default()).into_iter().find(|p| {
+                            self.protocols.get(p).is_some_and(|d| {
+                                d.funcs.iter().any(|f| f.name == r.name) || d.props.iter().any(|f| f.name == r.name)
+                            })
+                        });
+                    let proto = proto.unwrap_or_default();
+                    Diagnostic::error(e.span, format!("type '{}' does not conform to protocol '{proto}'", e.ty))
+                        .with_note(format!("missing '{}'", r.name))
                 })?;
                 table.push(w);
             }

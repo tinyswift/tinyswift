@@ -532,6 +532,12 @@ impl Checker {
                 if have.throws.is_some() && want.throws.is_none() {
                     return Err(fail(what).with_note("candidate throws, but protocol does not allow it"));
                 }
+                if have.is_async && !want.is_async {
+                    return Err(fail(what).with_note("candidate is 'async', but protocol requirement is not"));
+                }
+                if have.inouts != want.inouts {
+                    return Err(fail(what).with_note("candidate has different 'inout' parameters"));
+                }
             }
             for p in &decl.props {
                 let want = self.resolve_value_type(&p.ty)?;
@@ -635,7 +641,9 @@ impl Checker {
         }
         // The library's handles for tasks, which lock what they share.
         let (name, args) = info.type_args.as_ref().map_or((info.name.as_str(), &[][..]), |(n, a)| (n.as_str(), &a[..]));
-        if self.co_entry.is_some() && SHARED_HANDLES.contains(&name) {
+        let library = name.starts_with("__")
+            || matches!(self.generic_types.get(name), Some(Item::Struct(d)) if super::stdlib::is_library(d.name_span));
+        if library && SHARED_HANDLES.contains(&name) {
             return args.iter().all(|a| self.is_sendable(*a, seen));
         }
         if self.is_mutex(t) {

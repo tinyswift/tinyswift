@@ -132,3 +132,1443 @@ struct S: Codable { var a: Int
 @@@@
 struct S: CaseIterable, Sendable { var a: Int }
 print(S(a: 1).a)
+@@@@
+struct T: ~Copyable {
+    var n: Int
+    borrowing func show() -> Int { return n }
+    mutating func bump() { n += 1 }
+    consuming func done() -> Int { return n }
+}
+struct P: ~Copyable { var a: T; var b: T; var k: Int }
+enum E: ~Copyable { case one(T), two, num(Int) }
+func take(_ t: consuming T) {}
+func look(_ t: borrowing T) {}
+func edit(_ t: inout T) { t.bump() }
+func esc(_ f: @escaping () -> Int) -> Int { return f() }
+func non(_ f: () -> Int) -> Int { return f() }
+func mk() -> T { return T(n: 1) }
+enum Bad: Error { case x }
+func f() {
+    var t = mk(); for _ in 0..<2 { take(t); t = mk() }
+}
+f()
+@@@@
+struct T: ~Copyable {
+    var n: Int
+    borrowing func show() -> Int { return n }
+    mutating func bump() { n += 1 }
+    consuming func done() -> Int { return n }
+}
+struct P: ~Copyable { var a: T; var b: T; var k: Int }
+enum E: ~Copyable { case one(T), two, num(Int) }
+func take(_ t: consuming T) {}
+func look(_ t: borrowing T) {}
+func edit(_ t: inout T) { t.bump() }
+func esc(_ f: @escaping () -> Int) -> Int { return f() }
+func non(_ f: () -> Int) -> Int { return f() }
+func mk() -> T { return T(n: 1) }
+enum Bad: Error { case x }
+func f() {
+    let p = P(a: mk(), b: mk(), k: 1)
+    take(p.a)
+    take(p.a)
+}
+f()
+@@@@
+struct T: ~Copyable {
+    var n: Int
+    borrowing func show() -> Int { return n }
+    mutating func bump() { n += 1 }
+    consuming func done() -> Int { return n }
+}
+struct P: ~Copyable { var a: T; var b: T; var k: Int }
+enum E: ~Copyable { case one(T), two, num(Int) }
+func take(_ t: consuming T) {}
+func look(_ t: borrowing T) {}
+func edit(_ t: inout T) { t.bump() }
+func esc(_ f: @escaping () -> Int) -> Int { return f() }
+func non(_ f: () -> Int) -> Int { return f() }
+func mk() -> T { return T(n: 1) }
+enum Bad: Error { case x }
+func f() {
+    let p = P(a: mk(), b: mk(), k: 1)
+    take(p.a)
+    let q = p
+}
+f()
+@@@@
+struct T: ~Copyable {
+    var n: Int
+    borrowing func show() -> Int { return n }
+    mutating func bump() { n += 1 }
+    consuming func done() -> Int { return n }
+}
+struct P: ~Copyable { var a: T; var b: T; var k: Int }
+enum E: ~Copyable { case one(T), two, num(Int) }
+func take(_ t: consuming T) {}
+func look(_ t: borrowing T) {}
+func edit(_ t: inout T) { t.bump() }
+func esc(_ f: @escaping () -> Int) -> Int { return f() }
+func non(_ f: () -> Int) -> Int { return f() }
+func mk() -> T { return T(n: 1) }
+enum Bad: Error { case x }
+func f() {
+    var p = P(a: mk(), b: mk(), k: 1)
+    take(p.a)
+    p.a = mk()
+}
+f()
+@@@@
+struct T: ~Copyable {
+    var n: Int
+    borrowing func show() -> Int { return n }
+    mutating func bump() { n += 1 }
+    consuming func done() -> Int { return n }
+}
+struct P: ~Copyable { var a: T; var b: T; var k: Int }
+enum E: ~Copyable { case one(T), two, num(Int) }
+func take(_ t: consuming T) {}
+func look(_ t: borrowing T) {}
+func edit(_ t: inout T) { t.bump() }
+func esc(_ f: @escaping () -> Int) -> Int { return f() }
+func non(_ f: () -> Int) -> Int { return f() }
+func mk() -> T { return T(n: 1) }
+enum Bad: Error { case x }
+func f() {
+    var p = P(a: mk(), b: mk(), k: 1)
+    take(p.a)
+    p = P(a: mk(), b: mk(), k: 2)
+    print(p.a.n)
+}
+f()
+@@@@
+struct T: ~Copyable {
+    var n: Int
+    borrowing func show() -> Int { return n }
+    mutating func bump() { n += 1 }
+    consuming func done() -> Int { return n }
+}
+struct P: ~Copyable { var a: T; var b: T; var k: Int }
+enum E: ~Copyable { case one(T), two, num(Int) }
+func take(_ t: consuming T) {}
+func look(_ t: borrowing T) {}
+func edit(_ t: inout T) { t.bump() }
+func esc(_ f: @escaping () -> Int) -> Int { return f() }
+func non(_ f: () -> Int) -> Int { return f() }
+func mk() -> T { return T(n: 1) }
+enum Bad: Error { case x }
+func f() {
+    let t = mk(); print(esc { t.n })
+}
+f()
+@@@@
+struct T: ~Copyable {
+    var n: Int
+    borrowing func show() -> Int { return n }
+    mutating func bump() { n += 1 }
+    consuming func done() -> Int { return n }
+}
+struct P: ~Copyable { var a: T; var b: T; var k: Int }
+enum E: ~Copyable { case one(T), two, num(Int) }
+func take(_ t: consuming T) {}
+func look(_ t: borrowing T) {}
+func edit(_ t: inout T) { t.bump() }
+func esc(_ f: @escaping () -> Int) -> Int { return f() }
+func non(_ f: () -> Int) -> Int { return f() }
+func mk() -> T { return T(n: 1) }
+enum Bad: Error { case x }
+func f() {
+    let t = mk(); print(non { t.done() })
+}
+f()
+@@@@
+struct T: ~Copyable {
+    var n: Int
+    borrowing func show() -> Int { return n }
+    mutating func bump() { n += 1 }
+    consuming func done() -> Int { return n }
+}
+struct P: ~Copyable { var a: T; var b: T; var k: Int }
+enum E: ~Copyable { case one(T), two, num(Int) }
+func take(_ t: consuming T) {}
+func look(_ t: borrowing T) {}
+func edit(_ t: inout T) { t.bump() }
+func esc(_ f: @escaping () -> Int) -> Int { return f() }
+func non(_ f: () -> Int) -> Int { return f() }
+func mk() -> T { return T(n: 1) }
+enum Bad: Error { case x }
+func f() {
+    let e = E.one(mk()); switch e { case .one(let t): print(t.n); case .two: print(2); case .num(let k): print(k) }
+}
+f()
+@@@@
+struct T: ~Copyable {
+    var n: Int
+    borrowing func show() -> Int { return n }
+    mutating func bump() { n += 1 }
+    consuming func done() -> Int { return n }
+}
+struct P: ~Copyable { var a: T; var b: T; var k: Int }
+enum E: ~Copyable { case one(T), two, num(Int) }
+func take(_ t: consuming T) {}
+func look(_ t: borrowing T) {}
+func edit(_ t: inout T) { t.bump() }
+func esc(_ f: @escaping () -> Int) -> Int { return f() }
+func non(_ f: () -> Int) -> Int { return f() }
+func mk() -> T { return T(n: 1) }
+enum Bad: Error { case x }
+func f() {
+    let e = E.one(mk()); switch e { case .one(let t): take(t); case .two: print(2); case .num(let k): print(k) }
+}
+f()
+@@@@
+struct T: ~Copyable {
+    var n: Int
+    borrowing func show() -> Int { return n }
+    mutating func bump() { n += 1 }
+    consuming func done() -> Int { return n }
+}
+struct P: ~Copyable { var a: T; var b: T; var k: Int }
+enum E: ~Copyable { case one(T), two, num(Int) }
+func take(_ t: consuming T) {}
+func look(_ t: borrowing T) {}
+func edit(_ t: inout T) { t.bump() }
+func esc(_ f: @escaping () -> Int) -> Int { return f() }
+func non(_ f: () -> Int) -> Int { return f() }
+func mk() -> T { return T(n: 1) }
+enum Bad: Error { case x }
+func f() {
+    let e = E.one(mk()); if case .one(let t) = e { take(t) }; look(mk()); if case .two = e { print(1) }
+}
+f()
+@@@@
+struct T: ~Copyable {
+    var n: Int
+    borrowing func show() -> Int { return n }
+    mutating func bump() { n += 1 }
+    consuming func done() -> Int { return n }
+}
+struct P: ~Copyable { var a: T; var b: T; var k: Int }
+enum E: ~Copyable { case one(T), two, num(Int) }
+func take(_ t: consuming T) {}
+func look(_ t: borrowing T) {}
+func edit(_ t: inout T) { t.bump() }
+func esc(_ f: @escaping () -> Int) -> Int { return f() }
+func non(_ f: () -> Int) -> Int { return f() }
+func mk() -> T { return T(n: 1) }
+enum Bad: Error { case x }
+func f() {
+    let t = mk()
+    let e = E.one(t)
+    print(t.n)
+}
+f()
+@@@@
+struct T: ~Copyable {
+    var n: Int
+    borrowing func show() -> Int { return n }
+    mutating func bump() { n += 1 }
+    consuming func done() -> Int { return n }
+}
+struct P: ~Copyable { var a: T; var b: T; var k: Int }
+enum E: ~Copyable { case one(T), two, num(Int) }
+func take(_ t: consuming T) {}
+func look(_ t: borrowing T) {}
+func edit(_ t: inout T) { t.bump() }
+func esc(_ f: @escaping () -> Int) -> Int { return f() }
+func non(_ f: () -> Int) -> Int { return f() }
+func mk() -> T { return T(n: 1) }
+enum Bad: Error { case x }
+func f() {
+    let t = mk()
+    let o: T? = t
+}
+f()
+@@@@
+struct T: ~Copyable {
+    var n: Int
+    borrowing func show() -> Int { return n }
+    mutating func bump() { n += 1 }
+    consuming func done() -> Int { return n }
+}
+struct P: ~Copyable { var a: T; var b: T; var k: Int }
+enum E: ~Copyable { case one(T), two, num(Int) }
+func take(_ t: consuming T) {}
+func look(_ t: borrowing T) {}
+func edit(_ t: inout T) { t.bump() }
+func esc(_ f: @escaping () -> Int) -> Int { return f() }
+func non(_ f: () -> Int) -> Int { return f() }
+func mk() -> T { return T(n: 1) }
+enum Bad: Error { case x }
+func f() {
+    let t = mk()
+    let o: T? = consume t
+    print(o == nil)
+}
+f()
+@@@@
+struct T: ~Copyable {
+    var n: Int
+    borrowing func show() -> Int { return n }
+    mutating func bump() { n += 1 }
+    consuming func done() -> Int { return n }
+}
+struct P: ~Copyable { var a: T; var b: T; var k: Int }
+enum E: ~Copyable { case one(T), two, num(Int) }
+func take(_ t: consuming T) {}
+func look(_ t: borrowing T) {}
+func edit(_ t: inout T) { t.bump() }
+func esc(_ f: @escaping () -> Int) -> Int { return f() }
+func non(_ f: () -> Int) -> Int { return f() }
+func mk() -> T { return T(n: 1) }
+enum Bad: Error { case x }
+func f() {
+    let t = mk(); let o: T? = consume t; print(o == nil); if let x = o { take(x) }; print(o == nil)
+}
+f()
+@@@@
+struct T: ~Copyable {
+    var n: Int
+    borrowing func show() -> Int { return n }
+    mutating func bump() { n += 1 }
+    consuming func done() -> Int { return n }
+}
+struct P: ~Copyable { var a: T; var b: T; var k: Int }
+enum E: ~Copyable { case one(T), two, num(Int) }
+func take(_ t: consuming T) {}
+func look(_ t: borrowing T) {}
+func edit(_ t: inout T) { t.bump() }
+func esc(_ f: @escaping () -> Int) -> Int { return f() }
+func non(_ f: () -> Int) -> Int { return f() }
+func mk() -> T { return T(n: 1) }
+enum Bad: Error { case x }
+func f() {
+    let o: T? = mk()
+    let x = o ?? mk()
+    take(x)
+    print(o == nil)
+}
+f()
+@@@@
+struct T: ~Copyable {
+    var n: Int
+    borrowing func show() -> Int { return n }
+    mutating func bump() { n += 1 }
+    consuming func done() -> Int { return n }
+}
+struct P: ~Copyable { var a: T; var b: T; var k: Int }
+enum E: ~Copyable { case one(T), two, num(Int) }
+func take(_ t: consuming T) {}
+func look(_ t: borrowing T) {}
+func edit(_ t: inout T) { t.bump() }
+func esc(_ f: @escaping () -> Int) -> Int { return f() }
+func non(_ f: () -> Int) -> Int { return f() }
+func mk() -> T { return T(n: 1) }
+enum Bad: Error { case x }
+func f() {
+    let o: T? = mk()
+    print(o?.n ?? 0)
+}
+f()
+@@@@
+struct T: ~Copyable {
+    var n: Int
+    borrowing func show() -> Int { return n }
+    mutating func bump() { n += 1 }
+    consuming func done() -> Int { return n }
+}
+struct P: ~Copyable { var a: T; var b: T; var k: Int }
+enum E: ~Copyable { case one(T), two, num(Int) }
+func take(_ t: consuming T) {}
+func look(_ t: borrowing T) {}
+func edit(_ t: inout T) { t.bump() }
+func esc(_ f: @escaping () -> Int) -> Int { return f() }
+func non(_ f: () -> Int) -> Int { return f() }
+func mk() -> T { return T(n: 1) }
+enum Bad: Error { case x }
+func f() {
+    let t = (mk(), 1)
+}
+f()
+@@@@
+struct T: ~Copyable {
+    var n: Int
+    borrowing func show() -> Int { return n }
+    mutating func bump() { n += 1 }
+    consuming func done() -> Int { return n }
+}
+struct P: ~Copyable { var a: T; var b: T; var k: Int }
+enum E: ~Copyable { case one(T), two, num(Int) }
+func take(_ t: consuming T) {}
+func look(_ t: borrowing T) {}
+func edit(_ t: inout T) { t.bump() }
+func esc(_ f: @escaping () -> Int) -> Int { return f() }
+func non(_ f: () -> Int) -> Int { return f() }
+func mk() -> T { return T(n: 1) }
+enum Bad: Error { case x }
+func f() {
+    let t = mk(); defer { take(t) }; print(t.n)
+}
+f()
+@@@@
+struct T: ~Copyable {
+    var n: Int
+    borrowing func show() -> Int { return n }
+    mutating func bump() { n += 1 }
+    consuming func done() -> Int { return n }
+}
+struct P: ~Copyable { var a: T; var b: T; var k: Int }
+enum E: ~Copyable { case one(T), two, num(Int) }
+func take(_ t: consuming T) {}
+func look(_ t: borrowing T) {}
+func edit(_ t: inout T) { t.bump() }
+func esc(_ f: @escaping () -> Int) -> Int { return f() }
+func non(_ f: () -> Int) -> Int { return f() }
+func mk() -> T { return T(n: 1) }
+enum Bad: Error { case x }
+func f() {
+    let x = [1, 2]; let y = consume x; print(x.map { $0 })
+}
+f()
+@@@@
+struct T: ~Copyable {
+    var n: Int
+    borrowing func show() -> Int { return n }
+    mutating func bump() { n += 1 }
+    consuming func done() -> Int { return n }
+}
+struct P: ~Copyable { var a: T; var b: T; var k: Int }
+enum E: ~Copyable { case one(T), two, num(Int) }
+func take(_ t: consuming T) {}
+func look(_ t: borrowing T) {}
+func edit(_ t: inout T) { t.bump() }
+func esc(_ f: @escaping () -> Int) -> Int { return f() }
+func non(_ f: () -> Int) -> Int { return f() }
+func mk() -> T { return T(n: 1) }
+enum Bad: Error { case x }
+func f() {
+    var x = [1, 2]; let y = consume x; x = [3]; print(x.map { $0 }, y)
+}
+f()
+@@@@
+struct T: ~Copyable {
+    var n: Int
+    borrowing func show() -> Int { return n }
+    mutating func bump() { n += 1 }
+    consuming func done() -> Int { return n }
+}
+struct P: ~Copyable { var a: T; var b: T; var k: Int }
+enum E: ~Copyable { case one(T), two, num(Int) }
+func take(_ t: consuming T) {}
+func look(_ t: borrowing T) {}
+func edit(_ t: inout T) { t.bump() }
+func esc(_ f: @escaping () -> Int) -> Int { return f() }
+func non(_ f: () -> Int) -> Int { return f() }
+func mk() -> T { return T(n: 1) }
+enum Bad: Error { case x }
+func f() {
+    let t = mk(); func g() -> Int { return t.n }; print(g()); take(t); print(g())
+}
+f()
+@@@@
+struct T: ~Copyable {
+    var n: Int
+    borrowing func show() -> Int { return n }
+    mutating func bump() { n += 1 }
+    consuming func done() -> Int { return n }
+}
+struct P: ~Copyable { var a: T; var b: T; var k: Int }
+enum E: ~Copyable { case one(T), two, num(Int) }
+func take(_ t: consuming T) {}
+func look(_ t: borrowing T) {}
+func edit(_ t: inout T) { t.bump() }
+func esc(_ f: @escaping () -> Int) -> Int { return f() }
+func non(_ f: () -> Int) -> Int { return f() }
+func mk() -> T { return T(n: 1) }
+enum Bad: Error { case x }
+func f() {
+    let t = mk(); func g() { take(t) }; g()
+}
+f()
+@@@@
+struct T: ~Copyable {
+    var n: Int
+    borrowing func show() -> Int { return n }
+    mutating func bump() { n += 1 }
+    consuming func done() -> Int { return n }
+}
+struct P: ~Copyable { var a: T; var b: T; var k: Int }
+enum E: ~Copyable { case one(T), two, num(Int) }
+func take(_ t: consuming T) {}
+func look(_ t: borrowing T) {}
+func edit(_ t: inout T) { t.bump() }
+func esc(_ f: @escaping () -> Int) -> Int { return f() }
+func non(_ f: () -> Int) -> Int { return f() }
+func mk() -> T { return T(n: 1) }
+enum Bad: Error { case x }
+func f() {
+    let t = mk()
+    let u = t.n > 0 ? mk() : mk()
+    print(u.n)
+}
+f()
+@@@@
+struct T: ~Copyable {
+    var n: Int
+    borrowing func show() -> Int { return n }
+    mutating func bump() { n += 1 }
+    consuming func done() -> Int { return n }
+}
+struct P: ~Copyable { var a: T; var b: T; var k: Int }
+enum E: ~Copyable { case one(T), two, num(Int) }
+func take(_ t: consuming T) {}
+func look(_ t: borrowing T) {}
+func edit(_ t: inout T) { t.bump() }
+func esc(_ f: @escaping () -> Int) -> Int { return f() }
+func non(_ f: () -> Int) -> Int { return f() }
+func mk() -> T { return T(n: 1) }
+enum Bad: Error { case x }
+func f() {
+    var t = mk()
+    edit(&t)
+    take(t)
+    edit(&t)
+}
+f()
+@@@@
+struct T: ~Copyable {
+    var n: Int
+    borrowing func show() -> Int { return n }
+    mutating func bump() { n += 1 }
+    consuming func done() -> Int { return n }
+}
+struct P: ~Copyable { var a: T; var b: T; var k: Int }
+enum E: ~Copyable { case one(T), two, num(Int) }
+func take(_ t: consuming T) {}
+func look(_ t: borrowing T) {}
+func edit(_ t: inout T) { t.bump() }
+func esc(_ f: @escaping () -> Int) -> Int { return f() }
+func non(_ f: () -> Int) -> Int { return f() }
+func mk() -> T { return T(n: 1) }
+enum Bad: Error { case x }
+func f() {
+    let t = mk(); guard t.n > 0 else { take(t); return }; print(t.n)
+}
+f()
+@@@@
+struct T: ~Copyable {
+    var n: Int
+    borrowing func show() -> Int { return n }
+    mutating func bump() { n += 1 }
+    consuming func done() -> Int { return n }
+}
+struct P: ~Copyable { var a: T; var b: T; var k: Int }
+enum E: ~Copyable { case one(T), two, num(Int) }
+func take(_ t: consuming T) {}
+func look(_ t: borrowing T) {}
+func edit(_ t: inout T) { t.bump() }
+func esc(_ f: @escaping () -> Int) -> Int { return f() }
+func non(_ f: () -> Int) -> Int { return f() }
+func mk() -> T { return T(n: 1) }
+enum Bad: Error { case x }
+func f() {
+    let t = mk()
+    let q = P(a: t, b: t, k: 0)
+}
+f()
+@@@@
+struct T: ~Copyable {
+    var n: Int
+    borrowing func show() -> Int { return n }
+    mutating func bump() { n += 1 }
+    consuming func done() -> Int { return n }
+}
+struct P: ~Copyable { var a: T; var b: T; var k: Int }
+enum E: ~Copyable { case one(T), two, num(Int) }
+func take(_ t: consuming T) {}
+func look(_ t: borrowing T) {}
+func edit(_ t: inout T) { t.bump() }
+func esc(_ f: @escaping () -> Int) -> Int { return f() }
+func non(_ f: () -> Int) -> Int { return f() }
+func mk() -> T { return T(n: 1) }
+enum Bad: Error { case x }
+func f() {
+    let e: E = .one(mk()); let f: E = .two; let g = e; if case .num(let k) = f { print(k) }
+}
+f()
+@@@@
+struct T: ~Copyable {
+    var n: Int
+    borrowing func show() -> Int { return n }
+    mutating func bump() { n += 1 }
+    consuming func done() -> Int { return n }
+}
+struct P: ~Copyable { var a: T; var b: T; var k: Int }
+enum E: ~Copyable { case one(T), two, num(Int) }
+func take(_ t: consuming T) {}
+func look(_ t: borrowing T) {}
+func edit(_ t: inout T) { t.bump() }
+func esc(_ f: @escaping () -> Int) -> Int { return f() }
+func non(_ f: () -> Int) -> Int { return f() }
+func mk() -> T { return T(n: 1) }
+enum Bad: Error { case x }
+func f() {
+    var xs = [1]; let s = xs.span; for _ in 0..<2 { print(s[0]); xs.append(1) }
+}
+f()
+@@@@
+struct T: ~Copyable {
+    var n: Int
+    borrowing func show() -> Int { return n }
+    mutating func bump() { n += 1 }
+    consuming func done() -> Int { return n }
+}
+struct P: ~Copyable { var a: T; var b: T; var k: Int }
+enum E: ~Copyable { case one(T), two, num(Int) }
+func take(_ t: consuming T) {}
+func look(_ t: borrowing T) {}
+func edit(_ t: inout T) { t.bump() }
+func esc(_ f: @escaping () -> Int) -> Int { return f() }
+func non(_ f: () -> Int) -> Int { return f() }
+func mk() -> T { return T(n: 1) }
+enum Bad: Error { case x }
+func f() {
+    var xs = [1]
+    var s = xs.span
+    xs.append(2)
+    s = xs.span
+    print(s.count)
+}
+f()
+@@@@
+struct T: ~Copyable {
+    var n: Int
+    borrowing func show() -> Int { return n }
+    mutating func bump() { n += 1 }
+    consuming func done() -> Int { return n }
+}
+struct P: ~Copyable { var a: T; var b: T; var k: Int }
+enum E: ~Copyable { case one(T), two, num(Int) }
+func take(_ t: consuming T) {}
+func look(_ t: borrowing T) {}
+func edit(_ t: inout T) { t.bump() }
+func esc(_ f: @escaping () -> Int) -> Int { return f() }
+func non(_ f: () -> Int) -> Int { return f() }
+func mk() -> T { return T(n: 1) }
+enum Bad: Error { case x }
+func f() {
+    var xs = [1]
+    let s = xs.span
+    let u = s
+    xs[0] = 5
+    print(u.count)
+}
+f()
+@@@@
+struct T: ~Copyable {
+    var n: Int
+    borrowing func show() -> Int { return n }
+    mutating func bump() { n += 1 }
+    consuming func done() -> Int { return n }
+}
+struct P: ~Copyable { var a: T; var b: T; var k: Int }
+enum E: ~Copyable { case one(T), two, num(Int) }
+func take(_ t: consuming T) {}
+func look(_ t: borrowing T) {}
+func edit(_ t: inout T) { t.bump() }
+func esc(_ f: @escaping () -> Int) -> Int { return f() }
+func non(_ f: () -> Int) -> Int { return f() }
+func mk() -> T { return T(n: 1) }
+enum Bad: Error { case x }
+func f() {
+    var xs = [1]; let s = xs.span; print(non { xs.append(2); return 1 }); print(s.count)
+}
+f()
+@@@@
+struct T: ~Copyable {
+    var n: Int
+    borrowing func show() -> Int { return n }
+    mutating func bump() { n += 1 }
+    consuming func done() -> Int { return n }
+}
+struct P: ~Copyable { var a: T; var b: T; var k: Int }
+enum E: ~Copyable { case one(T), two, num(Int) }
+func take(_ t: consuming T) {}
+func look(_ t: borrowing T) {}
+func edit(_ t: inout T) { t.bump() }
+func esc(_ f: @escaping () -> Int) -> Int { return f() }
+func non(_ f: () -> Int) -> Int { return f() }
+func mk() -> T { return T(n: 1) }
+enum Bad: Error { case x }
+func f() {
+    let xs = [1]; let s = xs.span; print(s.count, xs.map { $0 })
+}
+f()
+@@@@
+struct T: ~Copyable {
+    var n: Int
+    borrowing func show() -> Int { return n }
+    mutating func bump() { n += 1 }
+    consuming func done() -> Int { return n }
+}
+struct P: ~Copyable { var a: T; var b: T; var k: Int }
+enum E: ~Copyable { case one(T), two, num(Int) }
+func take(_ t: consuming T) {}
+func look(_ t: borrowing T) {}
+func edit(_ t: inout T) { t.bump() }
+func esc(_ f: @escaping () -> Int) -> Int { return f() }
+func non(_ f: () -> Int) -> Int { return f() }
+func mk() -> T { return T(n: 1) }
+struct S: ~Copyable { var a: Int; init() { a = 1 }; mutating func r(_ o: consuming S) { self = o; print(o.a) } }
+@@@@
+struct T: ~Copyable {
+    var n: Int
+    borrowing func show() -> Int { return n }
+    mutating func bump() { n += 1 }
+    consuming func done() -> Int { return n }
+}
+struct P: ~Copyable { var a: T; var b: T; var k: Int }
+enum E: ~Copyable { case one(T), two, num(Int) }
+func take(_ t: consuming T) {}
+func look(_ t: borrowing T) {}
+func edit(_ t: inout T) { t.bump() }
+func esc(_ f: @escaping () -> Int) -> Int { return f() }
+func non(_ f: () -> Int) -> Int { return f() }
+func mk() -> T { return T(n: 1) }
+struct S: ~Copyable { var a: Int; init() { a = 1; self = S(2) }; init(_ k: Int) { a = k } }
+@@@@
+struct T: ~Copyable {
+    var n: Int
+    borrowing func show() -> Int { return n }
+    mutating func bump() { n += 1 }
+    consuming func done() -> Int { return n }
+}
+struct P: ~Copyable { var a: T; var b: T; var k: Int }
+enum E: ~Copyable { case one(T), two, num(Int) }
+func take(_ t: consuming T) {}
+func look(_ t: borrowing T) {}
+func edit(_ t: inout T) { t.bump() }
+func esc(_ f: @escaping () -> Int) -> Int { return f() }
+func non(_ f: () -> Int) -> Int { return f() }
+func mk() -> T { return T(n: 1) }
+struct S: ~Copyable { var a: Int; consuming func take() { let b = self; print(a) } }
+@@@@
+struct T: ~Copyable {
+    var n: Int
+    borrowing func show() -> Int { return n }
+    mutating func bump() { n += 1 }
+    consuming func done() -> Int { return n }
+}
+struct P: ~Copyable { var a: T; var b: T; var k: Int }
+enum E: ~Copyable { case one(T), two, num(Int) }
+func take(_ t: consuming T) {}
+func look(_ t: borrowing T) {}
+func edit(_ t: inout T) { t.bump() }
+func esc(_ f: @escaping () -> Int) -> Int { return f() }
+func non(_ f: () -> Int) -> Int { return f() }
+func mk() -> T { return T(n: 1) }
+struct S: ~Copyable { var a: T; consuming func take() -> T { return a }; deinit {} }
+@@@@
+struct T: ~Copyable {
+    var n: Int
+    borrowing func show() -> Int { return n }
+    mutating func bump() { n += 1 }
+    consuming func done() -> Int { return n }
+}
+struct P: ~Copyable { var a: T; var b: T; var k: Int }
+enum E: ~Copyable { case one(T), two, num(Int) }
+func take(_ t: consuming T) {}
+func look(_ t: borrowing T) {}
+func edit(_ t: inout T) { t.bump() }
+func esc(_ f: @escaping () -> Int) -> Int { return f() }
+func non(_ f: () -> Int) -> Int { return f() }
+func mk() -> T { return T(n: 1) }
+struct S: ~Copyable { var a: T; func take() -> T { return a } }
+@@@@
+struct T: ~Copyable {
+    var n: Int
+    borrowing func show() -> Int { return n }
+    mutating func bump() { n += 1 }
+    consuming func done() -> Int { return n }
+}
+struct P: ~Copyable { var a: T; var b: T; var k: Int }
+enum E: ~Copyable { case one(T), two, num(Int) }
+func take(_ t: consuming T) {}
+func look(_ t: borrowing T) {}
+func edit(_ t: inout T) { t.bump() }
+func esc(_ f: @escaping () -> Int) -> Int { return f() }
+func non(_ f: () -> Int) -> Int { return f() }
+func mk() -> T { return T(n: 1) }
+enum S { case a(T) }
+@@@@
+struct T: ~Copyable {
+    var n: Int
+    borrowing func show() -> Int { return n }
+    mutating func bump() { n += 1 }
+    consuming func done() -> Int { return n }
+}
+struct P: ~Copyable { var a: T; var b: T; var k: Int }
+enum E: ~Copyable { case one(T), two, num(Int) }
+func take(_ t: consuming T) {}
+func look(_ t: borrowing T) {}
+func edit(_ t: inout T) { t.bump() }
+func esc(_ f: @escaping () -> Int) -> Int { return f() }
+func non(_ f: () -> Int) -> Int { return f() }
+func mk() -> T { return T(n: 1) }
+class S { var a: T; init() { a = mk() }
+func g() -> Int { return a.done() } }
+@@@@
+struct T: ~Copyable {
+    var n: Int
+    borrowing func show() -> Int { return n }
+    mutating func bump() { n += 1 }
+    consuming func done() -> Int { return n }
+}
+struct P: ~Copyable { var a: T; var b: T; var k: Int }
+enum E: ~Copyable { case one(T), two, num(Int) }
+func take(_ t: consuming T) {}
+func look(_ t: borrowing T) {}
+func edit(_ t: inout T) { t.bump() }
+func esc(_ f: @escaping () -> Int) -> Int { return f() }
+func non(_ f: () -> Int) -> Int { return f() }
+func mk() -> T { return T(n: 1) }
+struct Box<V: ~Copyable>: ~Copyable { var v: V }
+extension Box: Copyable where V: Copyable {}
+func g() { let b = Box(v: 1); let c = b; print(b.v, c.v) }
+@@@@
+struct T: ~Copyable {
+    var n: Int
+    borrowing func show() -> Int { return n }
+    mutating func bump() { n += 1 }
+    consuming func done() -> Int { return n }
+}
+struct P: ~Copyable { var a: T; var b: T; var k: Int }
+enum E: ~Copyable { case one(T), two, num(Int) }
+func take(_ t: consuming T) {}
+func look(_ t: borrowing T) {}
+func edit(_ t: inout T) { t.bump() }
+func esc(_ f: @escaping () -> Int) -> Int { return f() }
+func non(_ f: () -> Int) -> Int { return f() }
+func mk() -> T { return T(n: 1) }
+struct Box<V: ~Copyable>: ~Copyable { var v: V }
+extension Box: Copyable where V: Copyable {}
+func g() { let b = Box(v: mk()); let c = b; print(b.v.n) }
+@@@@
+struct T: ~Copyable {
+    var n: Int
+    borrowing func show() -> Int { return n }
+    mutating func bump() { n += 1 }
+    consuming func done() -> Int { return n }
+}
+struct P: ~Copyable { var a: T; var b: T; var k: Int }
+enum E: ~Copyable { case one(T), two, num(Int) }
+func take(_ t: consuming T) {}
+func look(_ t: borrowing T) {}
+func edit(_ t: inout T) { t.bump() }
+func esc(_ f: @escaping () -> Int) -> Int { return f() }
+func non(_ f: () -> Int) -> Int { return f() }
+func mk() -> T { return T(n: 1) }
+struct Box<V>: ~Copyable { var v: V }
+extension Box: Copyable where V: Copyable {}
+@@@@
+struct T: ~Copyable {
+    var n: Int
+    borrowing func show() -> Int { return n }
+    mutating func bump() { n += 1 }
+    consuming func done() -> Int { return n }
+}
+struct P: ~Copyable { var a: T; var b: T; var k: Int }
+enum E: ~Copyable { case one(T), two, num(Int) }
+func take(_ t: consuming T) {}
+func look(_ t: borrowing T) {}
+func edit(_ t: inout T) { t.bump() }
+func esc(_ f: @escaping () -> Int) -> Int { return f() }
+func non(_ f: () -> Int) -> Int { return f() }
+func mk() -> T { return T(n: 1) }
+func id<V: ~Copyable>(_ v: V) -> V { return v }
+@@@@
+struct T: ~Copyable {
+    var n: Int
+    borrowing func show() -> Int { return n }
+    mutating func bump() { n += 1 }
+    consuming func done() -> Int { return n }
+}
+struct P: ~Copyable { var a: T; var b: T; var k: Int }
+enum E: ~Copyable { case one(T), two, num(Int) }
+func take(_ t: consuming T) {}
+func look(_ t: borrowing T) {}
+func edit(_ t: inout T) { t.bump() }
+func esc(_ f: @escaping () -> Int) -> Int { return f() }
+func non(_ f: () -> Int) -> Int { return f() }
+func mk() -> T { return T(n: 1) }
+func id<V: ~Copyable>(_ v: borrowing V) -> V { return v }
+func g() { let b = id(mk()) }
+@@@@
+struct T: ~Copyable {
+    var n: Int
+    borrowing func show() -> Int { return n }
+    mutating func bump() { n += 1 }
+    consuming func done() -> Int { return n }
+}
+struct P: ~Copyable { var a: T; var b: T; var k: Int }
+enum E: ~Copyable { case one(T), two, num(Int) }
+func take(_ t: consuming T) {}
+func look(_ t: borrowing T) {}
+func edit(_ t: inout T) { t.bump() }
+func esc(_ f: @escaping () -> Int) -> Int { return f() }
+func non(_ f: () -> Int) -> Int { return f() }
+func mk() -> T { return T(n: 1) }
+func use(_ t: inout T) { take(t) }
+@@@@
+struct T: ~Copyable {
+    var n: Int
+    borrowing func show() -> Int { return n }
+    mutating func bump() { n += 1 }
+    consuming func done() -> Int { return n }
+}
+struct P: ~Copyable { var a: T; var b: T; var k: Int }
+enum E: ~Copyable { case one(T), two, num(Int) }
+func take(_ t: consuming T) {}
+func look(_ t: borrowing T) {}
+func edit(_ t: inout T) { t.bump() }
+func esc(_ f: @escaping () -> Int) -> Int { return f() }
+func non(_ f: () -> Int) -> Int { return f() }
+func mk() -> T { return T(n: 1) }
+func use(_ t: inout T, _ k: Int) { if k > 0 { take(t); return }; print(t.n) }
+@@@@
+struct T: ~Copyable {
+    var n: Int
+    borrowing func show() -> Int { return n }
+    mutating func bump() { n += 1 }
+    consuming func done() -> Int { return n }
+}
+struct P: ~Copyable { var a: T; var b: T; var k: Int }
+enum E: ~Copyable { case one(T), two, num(Int) }
+func take(_ t: consuming T) {}
+func look(_ t: borrowing T) {}
+func edit(_ t: inout T) { t.bump() }
+func esc(_ f: @escaping () -> Int) -> Int { return f() }
+func non(_ f: () -> Int) -> Int { return f() }
+func mk() -> T { return T(n: 1) }
+let t = mk(); take(t)
+@@@@
+struct T: ~Copyable {
+    var n: Int
+    borrowing func show() -> Int { return n }
+    mutating func bump() { n += 1 }
+    consuming func done() -> Int { return n }
+}
+struct P: ~Copyable { var a: T; var b: T; var k: Int }
+enum E: ~Copyable { case one(T), two, num(Int) }
+func take(_ t: consuming T) {}
+func look(_ t: borrowing T) {}
+func edit(_ t: inout T) { t.bump() }
+func esc(_ f: @escaping () -> Int) -> Int { return f() }
+func non(_ f: () -> Int) -> Int { return f() }
+func mk() -> T { return T(n: 1) }
+let t = mk(); let f = { t.n }
+@@@@
+struct T: ~Copyable {
+    var n: Int
+    borrowing func show() -> Int { return n }
+    mutating func bump() { n += 1 }
+    consuming func done() -> Int { return n }
+}
+struct P: ~Copyable { var a: T; var b: T; var k: Int }
+enum E: ~Copyable { case one(T), two, num(Int) }
+func take(_ t: consuming T) {}
+func look(_ t: borrowing T) {}
+func edit(_ t: inout T) { t.bump() }
+func esc(_ f: @escaping () -> Int) -> Int { return f() }
+func non(_ f: () -> Int) -> Int { return f() }
+func mk() -> T { return T(n: 1) }
+class C { var xs = [1]; func g() { var s = xs.mutableSpan; s[0] = 1 } }
+@@@@
+struct T: ~Copyable {
+    var n: Int
+    borrowing func show() -> Int { return n }
+    mutating func bump() { n += 1 }
+    consuming func done() -> Int { return n }
+}
+struct P: ~Copyable { var a: T; var b: T; var k: Int }
+enum E: ~Copyable { case one(T), two, num(Int) }
+func take(_ t: consuming T) {}
+func look(_ t: borrowing T) {}
+func edit(_ t: inout T) { t.bump() }
+func esc(_ f: @escaping () -> Int) -> Int { return f() }
+func non(_ f: () -> Int) -> Int { return f() }
+func mk() -> T { return T(n: 1) }
+struct C { var xs = [1]; var ys = [1]; mutating func g() { let s = xs.span; ys.append(1); print(s.count) } }
+@@@@
+struct T: ~Copyable {
+    var n: Int
+    borrowing func show() -> Int { return n }
+    mutating func bump() { n += 1 }
+    consuming func done() -> Int { return n }
+}
+struct P: ~Copyable { var a: T; var b: T; var k: Int }
+enum E: ~Copyable { case one(T), two, num(Int) }
+func take(_ t: consuming T) {}
+func look(_ t: borrowing T) {}
+func edit(_ t: inout T) { t.bump() }
+func esc(_ f: @escaping () -> Int) -> Int { return f() }
+func non(_ f: () -> Int) -> Int { return f() }
+func mk() -> T { return T(n: 1) }
+struct C { var xs = [1]; mutating func h() {}; mutating func g() { let s = xs.span; h(); print(s.count) } }
+@@@@
+struct T: ~Copyable {
+    var n: Int
+    borrowing func show() -> Int { return n }
+    mutating func bump() { n += 1 }
+    consuming func done() -> Int { return n }
+}
+struct P: ~Copyable { var a: T; var b: T; var k: Int }
+enum E: ~Copyable { case one(T), two, num(Int) }
+func take(_ t: consuming T) {}
+func look(_ t: borrowing T) {}
+func edit(_ t: inout T) { t.bump() }
+func esc(_ f: @escaping () -> Int) -> Int { return f() }
+func non(_ f: () -> Int) -> Int { return f() }
+func mk() -> T { return T(n: 1) }
+struct W: ~Copyable { var t: T; var m: T { return mk() } }
+func g() { let w = W(t: mk()); take(w.m); print(w.t.n) }
+@@@@
+struct T: ~Copyable {
+    var n: Int
+    borrowing func show() -> Int { return n }
+    mutating func bump() { n += 1 }
+    consuming func done() -> Int { return n }
+}
+struct P: ~Copyable { var a: T; var b: T; var k: Int }
+enum E: ~Copyable { case one(T), two, num(Int) }
+func take(_ t: consuming T) {}
+func look(_ t: borrowing T) {}
+func edit(_ t: inout T) { t.bump() }
+func esc(_ f: @escaping () -> Int) -> Int { return f() }
+func non(_ f: () -> Int) -> Int { return f() }
+func mk() -> T { return T(n: 1) }
+struct W: ~Copyable { var t: T; var k: Int { get { return t.n } set { t.n = newValue } } }
+func g() { var w = W(t: mk()); w.k = 4; w.k += 1; take(w.t); print(w.k) }
+@@@@
+let f = 1
+f(2)
+@@@@
+func g() { let f = "a"; f(2) }
+@@@@
+protocol P { static func make() -> Self
+ static var zero: Int { get } }
+struct S: P { static func make() -> S { return S() }
+ static var zero: Int { return 0 } }
+print(S.zero)
+@@@@
+protocol P { static func make() -> Int }
+struct S: P { }
+@@@@
+protocol P { static var zero: Int { get } }
+struct S: P { static let zero = 1 }
+func f<T: P>(_ t: T) -> Int { return T.zero }
+print(f(S()))
+@@@@
+protocol P { mutating func f(_ x: inout Int) }
+struct S: P { func f(_ x: inout Int) { x += 1 } }
+var n = 1
+S().f(&n)
+@@@@
+protocol P { mutating func f(_ x: inout Int) }
+struct S: P { func f(_ x: Int) { } }
+@@@@
+func f<T>(_ x: T) -> Int { return 1 }
+func f(_ x: Int) -> Int { return 2 }
+print(f(1), f("a"))
+@@@@
+func f<T>(_ x: T) -> Int { return 1 }
+func f<T>(_ x: [T]) -> Int { return 2 }
+print(f(1), f([1]))
+@@@@
+func f<T: Hashable>(a x: T) -> Int { return 1 }
+func f<T>(b x: [T]) -> Int { return 2 }
+print(f(a: 1), f(b: [1]))
+@@@@
+struct Out { struct In<T> { var v: T } }
+let x = Out.In(v: 1)
+print(x.v)
+@@@@
+struct Out<T> { struct In { var v: T } }
+@@@@
+struct Out { enum In<T> { case a(T), b } }
+let x = Out.In.a(1)
+@@@@
+extension Out.In { func f() -> Int { return v } }
+struct Out { struct In { var v = 1 } }
+print(Out.In().f())
+@@@@
+protocol C { associatedtype Item
+ func get() -> Item }
+struct W<T: C> where T.Item == Int { var t: T
+ func g() -> Int { return t.get() + 1 } }
+struct I: C { func get() -> Int { return 1 } }
+print(W(t: I()).g())
+@@@@
+let xs = [(1, (2, 3))]
+for (a, (b, c)) in xs { print(a, b, c) }
+@@@@
+let xs = [(1, 2)]
+for (a, _) in xs { print(a) }
+for (i, x) in xs.enumerated() { print(i, x.0) }
+@@@@
+struct V { var x = 1
+ static prefix func - (v: V) -> V { return V(x: -v.x) } }
+print((-V()).x)
+@@@@
+struct V { var x = 1
+ static func += (a: inout V, b: V) { a.x += b.x } }
+var v = V()
+v += V(x: 3)
+print(v.x)
+@@@@
+struct V { var x = 1
+ static func += (a: V, b: V) { } }
+let v = V()
+v += V(x: 3)
+@@@@
+struct V { var x = 1
+ static func ~= (a: V, b: V) -> Bool { return a.x == b.x } }
+@@@@
+infix operator **
+func ** (a: Int, b: Int) -> Int { return a * b }
+print(2 ** 3)
+@@@@
+func min(_ a: Int) -> Int { return a }
+print(min(3))
+@@@@
+func print(_ a: Int) { }
+@@@@
+func readLine() -> Int { return 1 }
+@@@@
+class A { var b: B? }
+class B { var n = 1
+ var xs = [1] }
+let a = A()
+a.b = B()
+a.b?.n += 1
+a.b?.xs.append(2)
+print(a.b!.xs, a.b?.n ?? 0)
+@@@@
+struct A { var b: B? }
+struct B { var n = 1
+ var xs = [1]
+ mutating func inc() { n += 1 } }
+var a = A()
+a.b = B()
+a.b?.n += 1
+a.b?.xs.append(2)
+a.b?.inc()
+print(a.b!.xs, a.b?.n ?? 0)
+@@@@
+let a: [Int]? = [1]
+a?.append(2)
+@@@@
+var a: [Int]? = [1]
+a?.append(2)
+a?[0] = 5
+print(a!)
+@@@@
+var d = ["a": [1]]
+d["a"]?.append(2)
+d["b", default: []].append(3)
+d["a"]![0] = 7
+print(d)
+@@@@
+var x = 5
+(x) = 6
+print(x)
+@@@@
+5 = 6
+@@@@
+func f() -> Int { return 1 }
+f() = 2
+@@@@
+var a = 1
+var b = 2
+(a, b) = (b, a)
+swap(&a, &b)
+print(a, b)
+@@@@
+struct S { init() { self.init(1) }
+ init(_ x: Int) { print(x) } }
+_ = S()
+@@@@
+struct S { let x: Int
+ init() { if true { self.init(1) } else { self.init(2) } }
+ init(_ x: Int) { self.x = x } }
+print(S().x)
+@@@@
+class S { let x: Int
+ convenience init() { self.init(1) }
+ init(_ x: Int) { self.x = x } }
+print(S().x)
+@@@@
+enum E { case a, b
+ init?(_ n: Int) { if n == 0 { self = .a } else { return nil } } }
+print(E(0) != nil)
+@@@@
+struct S { init?(_ n: Int) { if n == 0 { return nil } } }
+if let s = S(1) { print(s) }
+@@@@
+print(#line)
+@@@@
+let s = #function
+@@@@
+func f(_ x: Int...) -> Int { return x.count }
+print(f(1, 2), f())
+@@@@
+let k = \String.count
+@@@@
+let x: Any = 1
+if let i = x as? Int { print(i) }
+@@@@
+let xs: [Any] = [1, "a"]
+print(xs.count)
+@@@@
+typealias F = (Int) -> Int
+let f: F = { $0 + 1 }
+print(f(1))
+@@@@
+let t = (a: 1, b: "x")
+let (p, q) = t
+print(t.a, p, q)
+@@@@
+switch (1, "a") { case (let n, "a") where n > 0: print(n)
+default: break }
+@@@@
+let c = "abc"
+switch c { case "a"..."b": print(1)
+case let x: print(x) }
+@@@@
+switch 5 { case ..<3: print(1)
+case 3...: print(2)
+default: print(3) }
+@@@@
+struct M { subscript(i: Int) -> Int { get { return i } set { print(newValue) } } }
+var m = M()
+m[1] = 2
+m[1] += 2
+@@@@
+struct M { static subscript(i: Int) -> Int { return i } }
+print(M[2])
+@@@@
+let r = 1...3
+print(r.contains(2), r.lowerBound)
+for i in r { print(i) }
+@@@@
+let r: Range<Int> = 1..<3
+print(r.count, r.map { $0 * 2 })
+@@@@
+for i in stride(from: 0, to: 10, by: 3) { print(i) }
+@@@@
+for i in (0..<3).reversed() { print(i) }
+@@@@
+let x = 3
+let s = if x > 2 { "a" } else { "b" }
+print(s)
+@@@@
+let x = 3
+let s = switch x { case 1: "a"
+default: "b" }
+print(s)
+@@@@
+var x = 3 { didSet { print(oldValue) } }
+x = 4
+@@@@
+struct S { var x = 3 { didSet { print(oldValue, x) } willSet { print(newValue) } } }
+var s = S()
+s.x = 4
+@@@@
+struct W { @available(*, deprecated) func f() {} }
+W().f()
+@@@@
+@propertyWrapper struct W { var wrappedValue: Int }
+struct S { @W var x = 1 }
+print(S().x)
+@@@@
+func f() throws(E) { throw .a }
+enum E: Error { case a }
+do { try f() } catch .a { print(1) }
+@@@@
+fileprivate let z = 1
+private(set) var y = 2
+print(z, y)
+@@@@
+let a = 0x1F, b = 0b11, c = 0o17, d = 1_000
+print(a, b, c, d)
+@@@@
+let s = """
+  hi \(1)
+  """
+print(s, #"a\n"#)
+@@@@
+let e = [1: "a", 2: "b"]
+for (k, v) in e.sorted(by: { $0.key < $1.key }) { print(k, v) }
+@@@@
+print([3, 1].sorted(by: >), [1, 2].reduce(0, +))
+@@@@
+let o: Int?? = 1
+print(o ?? 0)
+@@@@
+let v = Int("12").map { $0 + 1 } ?? 0
+print(v)
+@@@@
+guard let x = Int("1") else { fatalError() }
+print(x)
+@@@@
+func f(_ a: Int = 1, _ b: Int) {}
+f(2)
+@@@@
+class A { func f() {} }
+class B: A { override func f() { super.f() } 
+ func g() {} }
+let a: A = B()
+(a as! B).g()
+a.g()
+@@@@
+final class A { }
+class B: A { }
+@@@@
+class A { required init() {} }
+class B: A { }
+print(B() is A)
+@@@@
+assert(1 == 1, "x")
+assertionFailure("x")
+@@@@
+let xs = [1,2,3]
+print(xs[0...1], xs[1...], xs.prefix(2), xs.dropFirst(), xs.suffix(1))
+@@@@
+let xs = ["b", "a"]
+print(xs.joined(), xs.min()!, xs.sorted(), Set(xs).count)
+@@@@
+struct S: CustomStringConvertible { var description: String { return "s" } }
+print(S(), "\(S())")
+@@@@
+let x = 5
+print(x.description, x.isMultiple(of: 2), x.signum(), -x.magnitude)
+@@@@
+import Foundation
+print(sqrt(2.0), pow(2.0, 3.0), Date().timeIntervalSince1970 > 0)
+@@@@
+protocol P { func f() -> Int }
+struct S: P { func f() async -> Int { return 1 } }
+@@@@
+protocol P { func f() -> Int }
+struct A: P {
+    func f() -> Int { 1 }
+    let x: any P = A()
+}
+print(1)
+@@@@
+protocol P { func f() -> Int }
+struct A: P {
+    func f() -> Int { 1 }
+    let x: any P = B()
+}
+struct B: P { func f() -> Int { 2 } }
+print(A().x.f())
+@@@@
+func f(_ n: Int) -> Int {
+    switch n {
+    case 0:
+        func g() -> Int { 5 }
+        return g()
+    default:
+        return n
+    }
+}
+print(f(0), f(3))
+@@@@
+func area(_ h: Int) -> Int { return "a" }
+print(area(w: 1))
+@@@@
+func area(_ h: Int, _ h: Int) -> Int { return 1 }
+print(area(w: 1))
+@@@@
+struct S { func area(_ h: Int, _ h: Int) -> Int { return 1 } }
+print(area(w: 1))
+@@@@
+let main = Task { print(1) }
+let t = Task { return main }
+await main.value
+@@@@
+func f() async {
+let main = Task { print(1) }
+let t = Task { return main }
+await t.value.value
+}
+await f()
+@@@@
+let main = Task { return 1 }
+let t = Task { return main }
+print(await t.value.value)
+@@@@
+func f() async -> Int {
+    var parts: [Task<Int, Never>] = []
+    parts.append(
+        Task.detached {
+            var best = 0
+            best = 1
+            return main
+    })
+    return parts.count
+}
+let main = Task { print(1) }
+print(await f())
+@@@@
+let main = Task { print(1) }
+var parts: [Task<Int, Never>] = []
+parts.append(Task { return main })
+@@@@
+let main = "a"
+var parts: [Task<Int, Never>] = []
+parts.append(Task { return main })
+@@@@
+struct Box<T> {
+    var value: T
+    func read(_ f: (T) -> Int) -> Int {
+        var value: T
+        return f(value)
+    }
+}
+print(Box(value: 1).read { $0 })
+@@@@
+struct Box<T> {
+    var value: T
+    func read() -> T {
+        let v: T
+        return v
+    }
+}
+func g<T>(_ x: T) -> T {
+    let v: T
+    return v
+}
+print(1)
+@@@@
+func g<T>(_ x: T) -> T {
+    let v: T
+    return v
+}
+print(g(1))
+@@@@
+let main = Task { print(1) }
+let t = Task.detached { return main }
+await main.value
+@@@@
+struct K: ~Copyable {
+    let n: Int
+    deinit { print("a") }
+    deinit { print("b") }
+}
+@@@@
+class K {
+    deinit { print("a") }
+    deinit { print("b") }
+}
