@@ -977,12 +977,11 @@ Status: ✅ done · 🚧 in progress · ⏳ planned
   `Set`, string and number methods, tasks, streams and `Mutex` are checked
   too, and so are throwing and async function types, `rethrows`,
   variadics, `Sendable`, `nonisolated`, `async let`, `lazy` properties and
-  `@_expose(wasm)`. What is left is noncopyable enums, optionals, generics
-  and captures, and partial consumption. The port has
+  `@_expose(wasm)`. What is left is source positions. The port has
   found ten language gaps so far, and all are closed: declaring
   `let x: T` or `var x: T` without a value and assigning it later
-  (checked by a definite-initialization pass, `src/sema/definite.rs`;
-  the port skips such files for now), tuple patterns in `switch` and `if case` (`case ("a", let n):`), `a?[i]`
+  (checked by a definite-initialization pass, `src/sema/definite.rs`,
+  which the port has too), tuple patterns in `switch` and `if case` (`case ("a", let n):`), `a?[i]`
   (a subscript in an optional chain), `any A & B`
   with spaces around `&`, comparing a
   literal with an optional (`s.first == "a"`, `opt == 2`), `for x in c ? a : b` and `for x in a ?? b`, a multi-pattern

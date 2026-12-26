@@ -149,7 +149,7 @@ checked directly.
 
 `tests/selfhost.rs` (`ported_checker_agrees`) requires the compiler's
 verdict on every corpus file the port covers, and on the small programs
-of `tests/selfhost_probes.txt`. That is every file today: 518, 299 of them
+of `tests/selfhost_probes.txt`. That is every file today: 518, 310 of them
 with errors. The port still skips a few things that no file there uses.
 
 The ownership checker (`struct Mover`) and the span checker (`struct
