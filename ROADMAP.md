@@ -777,7 +777,13 @@ Status: ✅ done · 🚧 in progress · ⏳ planned
     TLS clients and servers over OpenSSL, with certificate and host name
     checks; handshakes and I/O wait without blocking other tasks. A
     package manifest's `link = [...]` names the C libraries to link.
-    Next: WASI sockets.
+  * ✅ Networking, step 3: WASI sockets. In a component the `Net` package
+    runs on `wasi:sockets` (`packages/Net/Sources/WASI.swift`, with
+    `@_extern(wasm)`): TCP clients and servers over IPv4 and IPv6, name
+    lookup and HTTP, with the same API. CI runs `examples/web` under
+    wasmtime. Tasks run straight through in WebAssembly, so a server takes
+    one connection at a time; suspending tasks there is next (WASI 0.3's
+    async, or stack switching).
   * ✅ Conditional compilation (`src/conditional.rs`): `#if` with `os()`,
     `arch()`, `canImport()`, `swift()`/`compiler()` versions and `-D` names,
     decided before parsing, so libraries can have a version for each
