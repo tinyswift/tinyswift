@@ -531,12 +531,9 @@ pub fn generate(checked: &Checked, module: &str) -> String {
             }
         }
     }
-    // Top-level `defer`s run when the script's code finishes.
-    for b in std::mem::take(&mut g.scopes[0].defers).iter().rev() {
-        g.line("{");
-        g.block(b);
-        g.line("}");
-    }
+    // Top-level `defer`s run when the script's code finishes, and what
+    // `guard` declared goes away.
+    g.pop_scope(true);
     g.line("return 0;");
     g.out.push_str("}\n#endif\n");
     let existentials = g.existential_tables();
@@ -1488,7 +1485,11 @@ impl<'a> Gen<'a> {
                     let t = self.hoist(value.ty, v);
                     self.line(&format!("if (!{}) {{ {undo}{fail} }}", opt_has(value.ty, &t)));
                     self.bind(*ty, name, *mutable, &format!("{t}.val"));
-                    if !self.top_level && self.managed(*ty) {
+                    if self.top_level {
+                        // A global that `guard` declares lives until the top-level code
+                        // ends (other globals are never destroyed), as in Swift.
+                        self.register_local(var(name), *ty);
+                    } else if self.managed(*ty) {
                         bound.push((var(name), *ty));
                     }
                 }
@@ -1501,7 +1502,9 @@ impl<'a> Gen<'a> {
                     pattern_binds(pattern, &t, self.checked, &mut binds);
                     for (name, ty, mutable, access) in binds {
                         self.bind(ty, &name, mutable, &access);
-                        if !self.top_level && self.managed(ty) {
+                        if self.top_level {
+                            self.register_local(var(&name), ty);
+                        } else if self.managed(ty) {
                             bound.push((var(&name), ty));
                         }
                     }

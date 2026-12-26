@@ -1982,6 +1982,14 @@ impl<'a> FnBuilder<'a> {
         }
     }
 
+    /// A global that `guard` declares lives until the top-level code ends
+    /// (other globals are never destroyed), as in Swift.
+    fn own_global(&mut self, var: &str, t: Type) {
+        if self.has_refs(t) {
+            self.owned.last_mut().expect("open scope").push(var.to_string());
+        }
+    }
+
     /// Releases the variables the scope at `depth` owns.
     fn release_owned(&mut self, depth: usize) {
         for var in self.owned[depth].clone().iter().rev() {
@@ -2689,8 +2697,9 @@ impl<'a> FnBuilder<'a> {
                     for var in &case_names {
                         let x = self.load_var(var);
                         self.write_var(var, x);
-                        if !self.cx.globals.contains_key(var) {
-                            self.own(var);
+                        match self.cx.globals.get(var).copied() {
+                            Some(t) => self.own_global(var, t),
+                            None => self.own(var),
                         }
                     }
                     self.release(&v);
@@ -2721,6 +2730,7 @@ impl<'a> FnBuilder<'a> {
                 // `guard let` at the top level declares a global.
                 if self.cx.globals.contains_key(name) {
                     self.write_var(name, v);
+                    self.own_global(name, *ty);
                     continue;
                 }
                 self.declare(name, *ty, *name_span)?;
