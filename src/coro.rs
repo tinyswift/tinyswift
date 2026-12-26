@@ -597,8 +597,26 @@ static void *ts_par_thread(void *arg) {
     return 0;
 }
 
+#ifdef TS_DEBUG_ARC
+/* Before live objects are counted at exit: a worker may still be letting go
+   of a task that has already given its result. */
+static void ts_par_settle(void) {
+    for (int i = 0; i < 5000; i++) {
+        pthread_mutex_lock(&ts_par_sched);
+        int busy = ts_par_running > 1;
+        pthread_mutex_unlock(&ts_par_sched);
+        if (!busy) return;
+        struct timespec t = { 0, 1000000 };
+        nanosleep(&t, 0);
+    }
+}
+#endif
+
 /* One worker thread per core (or $TINYSWIFT_THREADS). */
 static void ts_par_init(void) {
+#ifdef TS_DEBUG_ARC
+    atexit(ts_par_settle);
+#endif
     long n = sysconf(_SC_NPROCESSORS_ONLN);
     const char *env = getenv("TINYSWIFT_THREADS");
     if (env && atoi(env) > 0) n = atoi(env);
