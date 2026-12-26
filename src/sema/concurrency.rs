@@ -11,10 +11,10 @@
 //! call runs before the caller continues. The interpreter and Wasm have
 //! no coroutines and run each task to completion when it starts.
 //!
-//! Global actors (`@MainActor`) change nothing, since every task of a
-//! program that uses one stays on the main thread; `nonisolated` actor members are used without `await` and
-//! may not touch the actor's mutable state; `sending` is accepted without
-//! region checks. What the type checker enforces is Swift's: async calls
+//! `@MainActor` needs no `await`; a task that uses code marked with it
+//! stays on the main thread. `nonisolated` actor members are used without
+//! `await` and may not touch the actor's mutable state; `sending` is
+//! accepted without region checks. What the type checker enforces is Swift's: async calls
 //! and actor-isolated accesses from outside the actor are marked with
 //! `await` and only made where concurrency is supported (async functions,
 //! task bodies and top-level code), and an actor's mutable state is only
@@ -1277,6 +1277,32 @@ impl Checker {
             target: CallTarget::Unresolved,
         };
         Ok(Some(Stmt { kind: StmtKind::Expr(Expr::new(wait, *name_span)), span: s.span }))
+    }
+
+    /// Whether `t` is `Mutex<Value>` of `Synchronization`.
+    pub(super) fn is_mutex(&self, t: Type) -> bool {
+        let Type::Class(id) = t else { return false };
+        self.struct_info(id).type_args.as_ref().is_some_and(|(n, _)| n == "Mutex")
+            && matches!(self.generic_types.get("Mutex"), Some(Item::Struct(d)) if stdlib::is_library(d.name_span))
+    }
+
+    /// Turns `m.withLock { v in ... }`, whose receiver has been checked, into
+    /// `__tsWithLock(m) { v in ... }`, if `args` are a closure.
+    pub(super) fn with_lock(&mut self, recv: &mut Expr, args: &mut Vec<Arg>, at: Span) -> Option<ExprKind> {
+        let [Arg { label: None, value: body }] = args.as_mut_slice() else { return None };
+        let ExprKind::Closure(c) = &mut body.kind else { return None };
+        if c.implicit_params {
+            c.implicit_params = false;
+            c.params = vec![("$0".into(), None, body.span)];
+        }
+        let [(_, ty, param)] = c.params.as_mut_slice() else { return None };
+        *ty = None;
+        self.lock_params.insert(param.start);
+        let recv = std::mem::replace(recv, Expr::new(ExprKind::Nil, at));
+        let mutex = Expr::new(ExprKind::Checked(Box::new(recv)), at);
+        args.insert(0, Arg { label: None, value: mutex });
+        let args = std::mem::take(args);
+        Some(ExprKind::Call { callee: Callee::Name("__tsWithLock".into(), at), args, target: CallTarget::Unresolved })
     }
 
     /// Whether `t` is the type of an `async let`'s task.

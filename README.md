@@ -485,9 +485,11 @@ print(await counter.increment(), await task.value)
 Child tasks (of a task group or `async let`) and `Task.detached` run on all
 CPU cores in native programs, if they share nothing with the rest of the
 program but `Sendable` values and actors; a task that uses a global variable,
-for example, takes turns with the others on one thread. So do all tasks of a
-program that uses `@MainActor`, for now. `TINYSWIFT_THREADS` sets the number of
-threads. In WebAssembly, tasks run one after the other.
+or code marked `@MainActor`, takes turns with the others on one thread.
+`Mutex` (`import Synchronization`) holds a value that such tasks change in
+turns: `hits.withLock { $0 += 1 }`.
+`TINYSWIFT_THREADS` sets the number of threads. In WebAssembly, tasks run one
+after the other.
 
 Task groups (`withTaskGroup`, `withThrowingTaskGroup`), `for await` and
 `for try await` loops over task groups and your own `AsyncSequence`s, and

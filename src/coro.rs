@@ -269,8 +269,26 @@ static void ts_co_start(void) {
     ts_co_jump(co, co->resumer);
 }
 
+/* Makes `co`, one of this thread's, ready to run. The thread's own stack is
+   not queued: it runs the scheduler and looks at its flag. */
+static void ts_co_push(ts_worker *w, ts_co *co) {
+    co->parked = 0;
+    if (co == &w->top) return;
+    co->next = 0;
+    if (w->tail) w->tail->next = co; else w->head = co;
+    w->tail = co;
+}
+
+#ifdef TS_PARALLEL
+extern __thread int ts_par_held; /* `crate::parallel` */
+#else
+static int ts_par_held; /* mutexes held; nobody else wants them */
+void ts_par_mutex_lock(int64_t *lock) { (void)lock; ts_par_held++; }
+void ts_par_mutex_unlock(int64_t *lock) { (void)lock; ts_par_held--; }
+#endif
+
 /* Starts `fn(arg)` as a task on this thread; returns when it finishes or
-   first suspends. */
+   first suspends, or at once inside `Mutex.withLock`. */
 static void ts_co_begin(ts_co_fn fn, int64_t arg) {
     ts_worker *w = ts_worker_get();
     ts_co *co = w->spare;
@@ -315,6 +333,10 @@ static void ts_co_begin(ts_co_fn fn, int64_t arg) {
 #ifdef TS_CO_TSAN
     co->fiber = __tsan_create_fiber(0);
 #endif
+    if (ts_par_held) { /* the task may want the same lock */
+        ts_co_push(w, co);
+        return;
+    }
     ts_co_enter(co);
 }
 
@@ -324,16 +346,6 @@ static void *ts_co_grow(void *p, int64_t n, int64_t *cap, size_t size) {
     p = realloc(p, (size_t)*cap * size);
     if (!p) abort();
     return p;
-}
-
-/* Makes `co`, one of this thread's, ready to run. The thread's own stack is
-   not queued: it runs the scheduler and looks at its flag. */
-static void ts_co_push(ts_worker *w, ts_co *co) {
-    co->parked = 0;
-    if (co == &w->top) return;
-    co->next = 0;
-    if (w->tail) w->tail->next = co; else w->head = co;
-    w->tail = co;
 }
 
 static int64_t ts_co_now(void) {
@@ -942,6 +954,10 @@ void ts_co_spawn(int64_t fn, int64_t arg, int64_t parallel) { (void)parallel; ((
 int64_t ts_co_yield(void) { return 0; }
 int64_t ts_co_run(void) { return 0; }
 void ts_co_lock(int64_t key) { (void)key; }
+#ifndef TS_PARALLEL
+void ts_par_mutex_lock(int64_t *lock) { (void)lock; }
+void ts_par_mutex_unlock(int64_t *lock) { (void)lock; }
+#endif
 void ts_co_unlock(int64_t key) { (void)key; }
 int64_t ts_co_actor_enter(int64_t *lock) { (void)lock; return 0; }
 void ts_co_actor_leave(int64_t *lock, int64_t before) { (void)lock; (void)before; }
@@ -964,6 +980,11 @@ pub const KEYED: [(&str, &str); 4] = [
 /// holds, and back to where it was (see `sema::parallel`).
 pub const ACTOR_ENTER: &str = "__tsActorEnter";
 pub const ACTOR_LEAVE: &str = "__tsActorLeave";
+/// The builtins that take and release the lock of a `Mutex`, its stored
+/// property `MUTEX_LOCK`.
+pub const MUTEX: [(&str, &str); 2] =
+    [("__tsMutexLock", "ts_par_mutex_lock"), ("__tsMutexUnlock", "ts_par_mutex_unlock")];
+pub const MUTEX_LOCK: &str = "__lock";
 /// The hidden stored property of an actor that is its lock.
 pub const ACTOR_LOCK: &str = "$lock";
 
