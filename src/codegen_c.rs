@@ -68,6 +68,9 @@ pub fn generate(checked: &Checked, module: &str) -> String {
         done_helpers: HashSet::new(),
         need_unicode: false,
         need_coro: false,
+        need_access: checked.tracks_access,
+        accesses: Vec::new(),
+        accesses_begun: 0,
         need_props: false,
         handlers: Vec::new(),
         throws_ret: None,
@@ -543,6 +546,9 @@ pub fn generate(checked: &Checked, module: &str) -> String {
     if g.need_props {
         unicode.push_str(&crate::unicode::c_props_runtime());
     }
+    if g.need_access {
+        unicode.push_str(ACCESS_C);
+    }
     if g.need_coro {
         unicode.push_str("#define TS_CO_ARP 1\n");
         unicode.push_str(crate::coro::CORO_C);
@@ -925,6 +931,13 @@ struct Gen<'a> {
     need_unicode: bool,
     /// Whether the program starts tasks on their own stacks (`crate::coro`).
     need_coro: bool,
+    /// Whether the program checks accesses for overlaps while it runs.
+    need_access: bool,
+    /// The accesses that start with the call being generated: what
+    /// identifies the storage, whether they change it, and its name.
+    accesses: Vec<(String, bool, String)>,
+    /// How many it has started.
+    accesses_begun: usize,
     need_props: bool,
     /// Enclosing `do` handlers, innermost last: (C label, scope index).
     handlers: Vec<(String, usize)>,
@@ -2272,6 +2285,7 @@ impl<'a> Gen<'a> {
                 format!("(*({} *)ts_arr_at({b}, {i}))", c_type(e.ty))
             }
             ExprKind::Paren(i) => self.expr(i),
+            ExprKind::Access(x, a) => self.access(x, a),
             ExprKind::Unary(op, i) => {
                 let v = self.expr(i);
                 match op {
@@ -2499,6 +2513,12 @@ impl<'a> Gen<'a> {
         let mut vals = Vec::new();
         for (i, a) in args.iter().enumerate() {
             if let ExprKind::InOut(inner) = &a.value.kind {
+                // The access starts after the other arguments are evaluated:
+                // they could still change what the storage is in.
+                if args[i + 1..].iter().any(|b| !is_inout(b) && contains_call(&b.value)) {
+                    vals.push(String::new());
+                    continue;
+                }
                 let p = self.place(inner);
                 vals.push(format!("&{p}"));
                 continue;
@@ -2516,6 +2536,13 @@ impl<'a> Gen<'a> {
                 v = self.autorelease_e(t, &self.retain_e(t, &v));
             }
             vals.push(if args.len() > 1 && contains_call_any(args) { self.hoist(a.value.ty, v) } else { v });
+        }
+        for (v, a) in vals.iter_mut().zip(args) {
+            if let ExprKind::InOut(inner) = &a.value.kind
+                && v.is_empty()
+            {
+                *v = format!("&{}", self.place(inner));
+            }
         }
         vals
     }
@@ -2595,7 +2622,19 @@ impl<'a> Gen<'a> {
             CallTarget::Witness(_) => crate::sema::witness_throws(&self.checked.existentials, e).is_some(),
             _ => false,
         };
-        let s = self.call_inner(e, callee, args, target);
+        let outer = std::mem::take(&mut self.accesses);
+        let mut s = self.call_inner(e, callee, args, target);
+        self.accesses = outer;
+        let begun = std::mem::take(&mut self.accesses_begun);
+        if begun > 0 {
+            if e.ty == Type::Void {
+                self.line(&format!("{s};"));
+                s = "((void)0)".to_string();
+            }
+            for _ in 0..begun {
+                self.line("ts_access_end();");
+            }
+        }
         if !throws {
             return s;
         }
@@ -2611,6 +2650,37 @@ impl<'a> Gen<'a> {
         self.indent -= 1;
         self.line("}");
         s
+    }
+
+    /// An access that the program checks for overlaps with others: at once,
+    /// or, for one that lasts for a call, when `begin_accesses` starts it.
+    /// Returns the storage or the object.
+    fn access(&mut self, x: &Expr, a: &Access) -> String {
+        let v = self.expr(x);
+        let (v, id) = match a.field {
+            Some(i) => {
+                let v = if v.starts_with("v_") || v.starts_with("t_") { v } else { self.hoist(x.ty, v) };
+                (v.clone(), format!("(int64_t)(intptr_t){v} + {i}"))
+            }
+            None => (v.clone(), format!("(int64_t)(intptr_t)&{v}")),
+        };
+        if a.long {
+            self.accesses.push((id, a.write, a.name.clone()));
+        } else {
+            let msg = c_string(&overlap_message(&a.name));
+            self.line(&format!("if (!ts_access_ok({id}, {})) ts_fatal({msg});", a.write));
+        }
+        v
+    }
+
+    /// Notes the accesses that last for the call about to be made; `call`
+    /// ends them after it.
+    fn begin_accesses(&mut self) {
+        for (id, write, name) in std::mem::take(&mut self.accesses) {
+            let (r, msg) = (self.fresh(), c_string(&overlap_message(&name)));
+            self.line(&format!("ts_access {r}; if (!ts_access_begin(&{r}, {id}, {write})) ts_fatal({msg});"));
+            self.accesses_begun += 1;
+        }
     }
 
     /// Leaves for the innermost error handler: the enclosing `do`'s catch
@@ -2895,6 +2965,7 @@ impl<'a> Gen<'a> {
                     let mut all = vec![format!("{cast}&{r}")];
                     all.extend(vals);
                     let s = format!("{fname}({})", all.join(", "));
+                    self.begin_accesses();
                     return if e.ty == Type::Void {
                         s
                     } else {
@@ -2912,6 +2983,7 @@ impl<'a> Gen<'a> {
                 format!("{fname}({})", vals.join(", "))
             }
         };
+        self.begin_accesses();
         if e.ty == Type::Void {
             s
         } else if matches!(
@@ -2973,6 +3045,7 @@ impl<'a> Gen<'a> {
             }
             ExprKind::TupleField(base, i) => format!("{}.p{i}", self.place(base)),
             ExprKind::Paren(inner) => self.place(inner),
+            ExprKind::Access(x, a) => self.access(x, a),
             _ => self.expr(e),
         }
     }
@@ -3065,6 +3138,7 @@ impl<'a> Gen<'a> {
         if is_mutating_array_op(name) {
             let vals = self.args(args);
             let p = self.place(recv);
+            self.begin_accesses();
             let taken = |what: &str| format!("\"Can't remove {what} element from an empty collection\"");
             match name {
                 "Array.append" | "Array.insert" => {
@@ -3114,6 +3188,7 @@ impl<'a> Gen<'a> {
                         "for (int64_t {i} = 0; {i} < ts_arr_count({old}); {i}++) if (!{test}) ts_arr_append(&{keep}, &{td}, &{x});"
                     ));
                     let p = self.place(recv);
+                    self.accesses.clear(); // the same access as before
                     self.line(&format!("ts_release({p}); {p} = {keep}; ts_release({old});"));
                 }
                 other => unreachable!("unknown array method {other}"),
@@ -4085,6 +4160,40 @@ fn contains_call_any(args: &[Arg]) -> bool {
     args.iter().any(|a| contains_call(&a.value))
 }
 
+/// Exclusive access (`sema::exclusivity`): the accesses in progress, a list
+/// through the stack frames of the calls they last for.
+const ACCESS_C: &str = r#"
+#define TS_CO_ACCESS 1
+typedef struct ts_access {
+    struct ts_access *outer;
+    int64_t id;
+    bool write;
+} ts_access;
+static TS_THREAD ts_access *ts_accesses;
+/* Whether no access in progress rules out this one. */
+static inline bool ts_access_ok(int64_t id, bool write) {
+    for (ts_access *a = ts_accesses; a; a = a->outer)
+        if (a->id == id && (write || a->write)) return false;
+    return true;
+}
+static inline bool ts_access_begin(ts_access *a, int64_t id, bool write) {
+    if (!ts_access_ok(id, write)) return false;
+    *a = (ts_access){ ts_accesses, id, write };
+    ts_accesses = a;
+    return true;
+}
+static inline void ts_access_end(void) { ts_accesses = ts_accesses->outer; }
+"#;
+
+pub(crate) fn is_inout(a: &Arg) -> bool {
+    matches!(a.value.kind, ExprKind::InOut(_))
+}
+
+/// What a program says when it stops at overlapping accesses to `name`.
+pub(crate) fn overlap_message(name: &str) -> String {
+    format!("overlapping accesses to '{name}', but modification requires exclusive access")
+}
+
 pub(crate) fn contains_call(e: &Expr) -> bool {
     match &e.kind {
         // These lower to statements, so they count as calls for ordering.
@@ -4101,7 +4210,7 @@ pub(crate) fn contains_call(e: &Expr) -> bool {
         // Creating a capturing closure allocates its environment first.
         ExprKind::Closure(c) => !c.captures.is_empty(),
         ExprKind::Upcast(i) => e.ty.optional_inner().is_some() || contains_call(i),
-        ExprKind::Erase(_) | ExprKind::Consume(_) => true,
+        ExprKind::Erase(_) | ExprKind::Consume(_) | ExprKind::Access(..) => true,
         ExprKind::Paren(i) | ExprKind::Unary(_, i) | ExprKind::Member(i, _, _) => contains_call(i),
         ExprKind::Binary(op, l, r) => {
             (*op == BinOp::Add && (l.ty == Type::String || l.ty.array_elem().is_some()))

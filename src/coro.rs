@@ -84,6 +84,9 @@ typedef struct ts_co {
     void **arp; /* the C backend's autorelease pool, one per task */
     size_t arp_len, arp_cap;
 #endif
+#ifdef TS_CO_ACCESS
+    ts_access *accesses; /* the C backend's accesses in progress */
+#endif
 #ifdef TS_CO_TSAN
     void *fiber;
 #endif
@@ -225,6 +228,10 @@ static void ts_co_jump(ts_co *from, ts_co *to) {
     ts_arp = to->arp;
     ts_arp_len = to->arp_len;
     ts_arp_cap = to->arp_cap;
+#endif
+#ifdef TS_CO_ACCESS
+    from->accesses = ts_accesses;
+    ts_accesses = to->accesses;
 #endif
 #ifdef TS_CO_TSAN
     if (!from->fiber) from->fiber = __tsan_get_current_fiber();

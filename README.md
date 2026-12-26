@@ -365,6 +365,24 @@ are independent values), and `xs.span` (of an array or an inline array) is a
 read-only `Span` that may not outlive what it views: functions do not return
 spans and types do not store them. See `tests/run/inline_arrays.swift`.
 
+## Exclusive access
+
+As in Swift, nothing else may use a variable while a call changes it in
+place. Overlaps the compiler can see are errors:
+
+```
+error: overlapping accesses to 'x'
+  |
+9 |     change(&x) { x = 2 }
+  |            ^^
+  = note: a closure passed to the same call uses 'x'; let it use a copy in a local constant
+```
+
+Those through objects, global variables and closures that were kept stop the
+program when they happen. The compiler puts in checks only where the function
+called could get back to the same storage, so most programs have none. See
+`tests/run/exclusivity.swift`.
+
 ## Error handling
 
 Errors work as in Swift 6: functions are `throws` or use typed throws

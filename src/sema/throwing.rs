@@ -967,6 +967,7 @@ fn children(e: &mut Expr) -> Vec<(&mut Expr, Eval)> {
         | ExprKind::InjectOptional(a)
         | ExprKind::Paren(a)
         | ExprKind::Upcast(a)
+        | ExprKind::Access(a, _)
         | ExprKind::Erase(a)
         | ExprKind::Try(_, a)
         | ExprKind::Checked(a)

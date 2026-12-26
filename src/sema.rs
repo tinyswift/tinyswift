@@ -12,6 +12,7 @@ use std::collections::{HashMap, HashSet};
 mod assoc;
 mod concurrency;
 pub(crate) mod definite;
+mod exclusivity;
 mod existentials;
 mod inout_capture;
 mod json;
@@ -221,6 +222,9 @@ pub struct Checked {
     /// code counts references atomically and keeps the runtime's state per
     /// thread. The interpreter and Wasm have one thread and clear it.
     pub parallel: bool,
+    /// Whether the program checks some accesses to variables for overlaps
+    /// while it runs (`ExprKind::Access`).
+    pub tracks_access: bool,
 }
 
 impl Checked {
@@ -1208,6 +1212,7 @@ fn check_program(mut program: Program, intrinsics: bool) -> Result<Checked> {
         cx.globals.extend(hidden);
     }
     let moved = moves::check(&mut program, &cx.structs, &cx.all_sigs)?;
+    exclusivity::check_closures(&mut program, &cx)?;
     for (t, span) in std::mem::take(&mut cx.pointer_structs) {
         if !cx.is_c_struct(t) {
             return Err(Diagnostic::error(
@@ -1232,6 +1237,7 @@ fn check_program(mut program: Program, intrinsics: bool) -> Result<Checked> {
     if parallel {
         parallel::lock_actors(&mut program, &mut cx);
     }
+    let tracks_access = !cx.intrinsics && exclusivity::track(&mut program, &cx, &overrides, &implicit);
     let wasm_exports = wasm_exports(&program, &cx.all_sigs, &cx.structs)?;
     let c_exports = cx.c_exports(&program)?;
     Ok(Checked {
@@ -1254,6 +1260,7 @@ fn check_program(mut program: Program, intrinsics: bool) -> Result<Checked> {
         types: cx.types,
         co_entry: cx.co_entry,
         parallel,
+        tracks_access,
     })
 }
 
@@ -4961,6 +4968,7 @@ impl Checker {
             | ExprKind::Upcast(_)
             | ExprKind::Erase(_)
             | ExprKind::FuncRef(_) => e.ty,
+            ExprKind::Access(..) => unreachable!("set after type checking"),
             ExprKind::Checked(inner) => inner.ty,
             ExprKind::Closure(_) => return self.closure(e, expected),
             ExprKind::Cast { value, kind, ty, target } => {
@@ -9011,11 +9019,22 @@ fn access_path(e: &Expr) -> Vec<String> {
         ExprKind::Paren(i) => access_path(i),
         ExprKind::Member(b, f, _) => {
             let mut p = access_path(b);
-            p.push(f.clone());
+            if !within_element(b) {
+                p.push(f.clone());
+            }
             p
         }
         ExprKind::Subscript(b, _) | ExprKind::DictDefault(b, _, _) => access_path(b),
         _ => vec![],
+    }
+}
+
+/// Whether the place `e` is an element of a collection or part of one.
+fn within_element(e: &Expr) -> bool {
+    match &e.kind {
+        ExprKind::Subscript(..) | ExprKind::DictDefault(..) => true,
+        ExprKind::Paren(b) | ExprKind::Member(b, _, _) => within_element(b),
+        _ => false,
     }
 }
 

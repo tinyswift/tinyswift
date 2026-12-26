@@ -252,7 +252,7 @@ fn for_each_block(s: &mut Stmt, f: &mut dyn FnMut(&mut Block)) {
 }
 
 /// Calls `f` on every outermost expression in `b`.
-fn for_each_expr(b: &mut Block, f: &mut dyn FnMut(&mut Expr)) {
+pub(super) fn for_each_expr(b: &mut Block, f: &mut dyn FnMut(&mut Expr)) {
     b.stmts.iter_mut().for_each(|s| stmt_exprs(s, f));
 }
 
@@ -282,64 +282,85 @@ fn pattern_exprs(p: &mut Pattern, f: &mut dyn FnMut(&mut Expr)) {
     }
 }
 
-fn stmt_exprs(s: &mut Stmt, f: &mut dyn FnMut(&mut Expr)) {
+pub(super) fn stmt_exprs(s: &mut Stmt, f: &mut dyn FnMut(&mut Expr)) {
+    stmt_parts(s, &mut |part| match part {
+        Part::Value(e) | Part::Target(e) => f(e),
+        Part::Func(d) => for_each_expr(&mut d.body, f),
+    });
+}
+
+/// A part of a statement.
+pub(super) enum Part<'a> {
+    /// An outermost expression.
+    Value(&'a mut Expr),
+    /// The target of an assignment.
+    Target(&'a mut Expr),
+    Func(&'a mut FuncDecl),
+}
+
+/// Calls `f` on every part of `s` and of the statements in it.
+pub(super) fn stmt_parts(s: &mut Stmt, f: &mut dyn FnMut(Part)) {
+    if let StmtKind::Assign { target, value, .. } = &mut s.kind {
+        f(Part::Target(target));
+        return f(Part::Value(value));
+    }
+    let block = |b: &mut Block, f: &mut dyn FnMut(Part)| {
+        b.stmts.iter_mut().for_each(|s| stmt_parts(s, f));
+    };
     match &mut s.kind {
-        StmtKind::VarDecl { init, .. } => init.iter_mut().for_each(f),
-        StmtKind::Assign { target, value, .. } => {
-            f(target);
-            f(value);
-        }
+        StmtKind::VarDecl { init, .. } => init.iter_mut().for_each(|e| f(Part::Value(e))),
+        StmtKind::Assign { .. } => {}
         StmtKind::Expr(e) | StmtKind::Throw(e) | StmtKind::Return(Some(e)) | StmtKind::TupleDecl { init: e, .. } => {
-            f(e)
+            f(Part::Value(e))
         }
         StmtKind::Return(None) | StmtKind::Break(_) | StmtKind::Continue(_) => {}
         StmtKind::If { conds, then, els } => {
-            cond_exprs(conds, f);
-            for_each_expr(then, f);
+            cond_exprs(conds, &mut |e| f(Part::Value(e)));
+            block(then, f);
             if let Some(b) = els {
-                for_each_expr(b, f);
+                block(b, f);
             }
         }
         StmtKind::Guard { conds, els: body } | StmtKind::While { conds, body } => {
-            cond_exprs(conds, f);
-            for_each_expr(body, f);
+            cond_exprs(conds, &mut |e| f(Part::Value(e)));
+            block(body, f);
         }
         StmtKind::Switch { subject, cases } => {
-            f(subject);
+            f(Part::Value(subject));
             for c in cases {
-                c.patterns.iter_mut().for_each(|p| pattern_exprs(p, f));
-                c.guard.iter_mut().for_each(&mut *f);
-                for_each_expr(&mut c.body, f);
+                c.patterns.iter_mut().for_each(|p| pattern_exprs(p, &mut |e| f(Part::Value(e))));
+                c.guard.iter_mut().for_each(|e| f(Part::Value(e)));
+                block(&mut c.body, f);
             }
         }
         StmtKind::RepeatWhile { body, cond } => {
-            for_each_expr(body, f);
-            f(cond);
+            block(body, f);
+            f(Part::Value(cond));
         }
         StmtKind::ForRange { lo, hi, body, .. } => {
-            f(lo);
-            f(hi);
-            for_each_expr(body, f);
+            f(Part::Value(lo));
+            f(Part::Value(hi));
+            block(body, f);
         }
         StmtKind::ForEach { seq, body, .. } => {
-            f(seq);
-            for_each_expr(body, f);
+            f(Part::Value(seq));
+            block(body, f);
         }
-        StmtKind::Block(b) | StmtKind::Defer(b) => for_each_expr(b, f),
+        StmtKind::Block(b) | StmtKind::Defer(b) => block(b, f),
         StmtKind::DoCatch { body, catches, .. } => {
-            for_each_expr(body, f);
+            block(body, f);
             for c in catches {
-                c.pattern.iter_mut().for_each(|p| pattern_exprs(p, f));
-                c.guard.iter_mut().chain(&mut c.cast).for_each(&mut *f);
-                for_each_expr(&mut c.body, f);
+                c.pattern.iter_mut().for_each(|p| pattern_exprs(p, &mut |e| f(Part::Value(e))));
+                c.guard.iter_mut().chain(&mut c.cast).for_each(|e| f(Part::Value(e)));
+                block(&mut c.body, f);
             }
         }
-        StmtKind::LocalFunc(d) => for_each_expr(&mut d.body, f),
-        StmtKind::Labeled { body, .. } => stmt_exprs(body, f),
+        StmtKind::LocalFunc(d) => f(Part::Func(d)),
+        StmtKind::Labeled { body, .. } => stmt_parts(body, f),
     }
 }
 
-fn functions(item: &mut Item) -> &mut [FuncDecl] {
+pub(super) fn functions(item: &mut Item) -> &mut [FuncDecl] {
     match item {
         Item::Func(f) => std::slice::from_mut(f),
         Item::Struct(s) => &mut s.methods,

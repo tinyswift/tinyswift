@@ -222,6 +222,7 @@ impl Walker<'_> {
             | ExprKind::Try(_, a)
             | ExprKind::Await(a)
             | ExprKind::Checked(a)
+            | ExprKind::Access(a, _)
             | ExprKind::Upcast(a) => self.expr(a),
             ExprKind::Cast { value, .. } => self.expr(value),
             ExprKind::InOut(a) => self.expr(a),

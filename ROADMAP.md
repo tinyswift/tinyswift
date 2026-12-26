@@ -586,7 +586,19 @@ Status: ✅ done · 🚧 in progress · ⏳ planned
 * ✅ Static exclusivity enforcement: overlapping `inout` arguments, and an
   `inout` argument overlapping a `mutating` method's receiver, are compile
   errors (distinct stored properties may be accessed at once; array
-  elements may not). Dynamic checks for class properties are still to come.
+  elements may not), and so is a closure passed to a call that changes a
+  local variable the closure uses.
+* ✅ Exclusivity checks at run time, as in Swift, for what only shows when
+  the program runs: properties of objects, global and static variables and
+  variables that escaping closures captured. An overlap stops the program
+  (`Fatal error: overlapping accesses to 'Counter.hits', but modification
+  requires exclusive access`). The compiler sees the whole program
+  (`src/sema/exclusivity.rs`), so it notes an access only if the function
+  called may get to code that uses the same storage, and looks for noted
+  accesses only in that code: the examples and benchmarks have no checks
+  at all. Each task has its own list of accesses in progress. The other
+  arguments of a call are now evaluated before the access starts, so
+  `add(&c.x, c.bump())` gives the same result in every back end.
 * 🚧 `Span`/`InlineArray`-style safe views over contiguous memory:
   `InlineArray<N, Element>` (an integer generic parameter: literals are
   checked against the count; `init(repeating:)`, `init(_:)` from a closure,
