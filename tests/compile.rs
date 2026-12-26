@@ -1893,6 +1893,70 @@ fn function_cache() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Optimized functions kept from an earlier build are the ones the
+/// optimizer would make now: for every test program, built, then built
+/// again unchanged, with declarations in front (which renumber its types)
+/// and a changed function, and from a damaged cache.
+#[test]
+fn optimized_ir_cache() {
+    use tinyswift::ir;
+    let dir = temp_dir("ir_cache");
+    std::fs::create_dir_all(&dir).unwrap();
+    let before = "final class Shift0 { var x = 1 }\nenum Shift1 { case a(Shift0), b([Shift0?]) }\n\
+                  func shift2(_ a: Shift1?, _ b: (Int, Shift0)) -> [String: Shift1]? { return nil }\n";
+    let lower = |src: &str| {
+        let checked = tinyswift::check_module(&tinyswift::diag::SourceFile::new("main.swift", src)).ok()?;
+        ir::lower::lower(&checked, "main").ok()
+    };
+    // The numbers of reused and of all functions once the program changed.
+    let check = |file: &Path| -> Option<(usize, usize)> {
+        let name = file.file_name().unwrap().to_string_lossy();
+        let cache = dir.join(&*name);
+        let build = |lowered: &ir::Module, fresh: &ir::Module| {
+            let mut m = lowered.clone();
+            let r = ir::cache::optimize(&mut m, &cache, b"compiler");
+            assert_eq!(m.funcs.len(), fresh.funcs.len(), "{name}");
+            for (a, b) in m.funcs.iter().zip(&fresh.funcs) {
+                // (NaN constants are not equal.)
+                assert!(a == b || a.to_string() == b.to_string(), "{name}: cached\n{a}\nfresh\n{b}");
+            }
+            r
+        };
+        let optimized = |m: &ir::Module| {
+            let mut m = m.clone();
+            ir::opt::optimize(&mut m);
+            m
+        };
+        let src = std::fs::read_to_string(file).unwrap();
+        let changed = lower(&format!("{before}{}", src.replacen(" + ", " - ", 1)));
+        let m = lower(&src)?;
+        let fresh = optimized(&m);
+        assert_eq!(build(&m, &fresh).reused, 0, "{name}");
+        let again = build(&m, &fresh);
+        assert_eq!(again.reused, again.total, "{name}");
+        let mut bytes = std::fs::read(&cache).unwrap();
+        let middle = bytes.len() / 2;
+        bytes[middle] ^= 0x55;
+        std::fs::write(&cache, bytes).unwrap();
+        build(&m, &fresh);
+        let changed = changed?;
+        let r = build(&changed, &optimized(&changed));
+        Some((r.reused, r.total))
+    };
+    let files = std::sync::Mutex::new(swift_files("tests/run").into_iter());
+    let next = || files.lock().unwrap().next();
+    let results: Vec<(usize, usize)> = std::thread::scope(|s| {
+        let work = || std::iter::from_fn(next).filter_map(|f| check(&f)).collect::<Vec<_>>();
+        let threads: Vec<_> = (0..4).map(|_| s.spawn(work)).collect();
+        threads.into_iter().flat_map(|t| t.join().unwrap()).collect()
+    });
+    assert!(results.len() > 100, "only {} programs", results.len());
+    // Type numbers moved, but most functions did not change.
+    let (reused, total) = results.iter().fold((0, 0), |(a, b), (r, t)| (a + r, b + t));
+    assert!(reused * 2 > total, "reused {reused} of {total}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// Changing a string literal, or adding a global variable, moves the ones
 /// after it: the functions that use those must still come from the cache.
 #[cfg(feature = "cranelift")]

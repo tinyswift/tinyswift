@@ -528,8 +528,18 @@ Status: ✅ done · 🚧 in progress · ⏳ planned
   the optimizer, a linear verifier and leaf lookups remembered during
   lowering, rebuilding the checker after editing a message went from
   2.75 s to 1.4 s.
-* Incremental compilation driven by a query-based front end (multi-file
-  modules are in, see M7), and caching optimized tinyIR per function.
+* ✅ Incremental optimization, step 3: builds keep the optimized tinyIR of
+  each function (`src/ir/cache.rs`). A function's key covers its tinyIR as
+  lowered and, round by round, the small functions inlined into it, so
+  editing a function redoes only that one and those it is inlined into.
+  Keys name types by what they are, not by their numbers, which change
+  between builds. The checker's optimization phase after an edit:
+  0.49 s → 0.09 s, the whole rebuild 0.9 s. Objects built from a warm
+  cache are byte-identical to clean ones.
+* Next: lowering (0.28 s of those 0.9 s, on one core). The front end takes
+  0.09 s for 14,000 lines, so making it query-based would gain little yet.
+  Declarations added in front of others still renumber object kinds, which
+  recompiles about half of the functions.
 
 ### M6 — Ownership and safety 🚧
 
