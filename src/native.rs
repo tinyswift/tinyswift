@@ -116,7 +116,7 @@ pub fn compile_cached(
     for (i, f) in m.funcs.iter().enumerate() {
         g.function(i, f)?;
     }
-    g.entry(m)?;
+    g.entry()?;
     g.compile_all()?;
     g.module.finish().emit().map_err(|e| e.to_string())
 }
@@ -270,7 +270,7 @@ struct Gen<'m> {
     /// linear memory. Code loads it from there because the addresses move
     /// when any literal in the program changes (see `globals`).
     strings: HashMap<String, DataId>,
-    blob: Vec<u8>,
+    static_data: Option<ir::rt::StaticData>,
     /// Functions built but not yet compiled to machine code.
     pending: Vec<(FuncId, cl::Function, String)>,
     /// The machine code cache file and its entries (`compile_cached`).
@@ -382,7 +382,7 @@ impl<'m> Gen<'m> {
         } else {
             None
         };
-        let (blob, addresses) = ir::rt::string_objects(m);
+        let (static_data, addresses) = ir::rt::StaticData::new(m);
         let mut addresses: Vec<(String, u32)> = addresses.into_iter().collect();
         addresses.sort_by_key(|(_, at)| *at);
         let mut strings = HashMap::new();
@@ -409,7 +409,7 @@ impl<'m> Gen<'m> {
             globals,
             texts: HashMap::new(),
             strings,
-            blob,
+            static_data: Some(static_data),
             pending: Vec::new(),
             code_cache: None,
             os: Os::Linux,
@@ -769,13 +769,13 @@ impl<'m> Gen<'m> {
 
     /// `main`: reserve linear memory, copy the static data in, run the
     /// program, flush its output.
-    fn entry(&mut self, m: &ir::Module) -> Result<(), String> {
+    fn entry(&mut self) -> Result<(), String> {
         use types::{I32, I64};
         let cfg = self.module.isa().frontend_config();
-        let blob = std::mem::take(&mut self.blob);
-        let mut segments = vec![(ir::rt::STATIC_BASE, self.bytes("ts_static", &blob)?, blob.len())];
-        for (i, (addr, bytes)) in ir::rt::tables(m).into_iter().enumerate() {
-            segments.push((addr, self.bytes(&format!("ts_table{i}"), &bytes)?, bytes.len()));
+        let (data, pages) = self.static_data.take().ok_or("a second entry point")?.segments();
+        let mut segments = Vec::new();
+        for (i, (addr, bytes)) in data.into_iter().enumerate() {
+            segments.push((addr, self.bytes(&format!("ts_static{i}"), &bytes)?, bytes.len()));
         }
         let main = *self.user.get("main").ok_or("no main function")?;
         let id = self
@@ -803,7 +803,7 @@ impl<'m> Gen<'m> {
             h.fb.ins().store(MemFlagsData::trusted(), argc, at, 0);
             h.fb.ins().store(MemFlagsData::trusted(), params[1], at, 8);
             h.store_data(self.base, base);
-            let pages = h.fb.ins().iconst(I64, ir::interp::INITIAL_PAGES as i64);
+            let pages = h.fb.ins().iconst(I64, pages as i64);
             h.store_data(self.pages, pages);
             for (addr, data, len) in segments {
                 let dst = h.fb.ins().iadd_imm_s(base, addr as i64);

@@ -33,8 +33,7 @@ const SCRATCH_END: i32 = 64;
 const OUT_BUF: i32 = 1024;
 const OUT_BUF_SIZE: i32 = 4096;
 // 8192..32768 is scratch memory for the Swift part of the runtime
-// (`src/wasm/runtime.swift`).
-const DATA_START: u32 = 32768;
+// (`src/ir/runtime.swift`), and constant data follows (`ir::rt::StaticData`).
 
 // ---- function indices --------------------------------------------------------
 
@@ -70,19 +69,14 @@ const G_OUTPOS: u32 = 0;
 const OVERFLOW: &str = "Fatal error: Arithmetic overflow";
 
 /// String constants, laid out in one data segment.
-#[derive(Default)]
 struct Data {
-    bytes: Vec<u8>,
+    bytes: ir::rt::StaticData,
     offsets: HashMap<String, u32>,
 }
 
 impl Data {
     fn add(&mut self, s: &str) -> (i32, i32) {
-        let off = *self.offsets.entry(s.to_string()).or_insert_with(|| {
-            let o = DATA_START + self.bytes.len() as u32;
-            self.bytes.extend_from_slice(s.as_bytes());
-            o
-        });
+        let off = *self.offsets.entry(s.to_string()).or_insert_with(|| self.bytes.add(s.as_bytes()));
         (off as i32, s.len() as i32)
     }
 }
@@ -398,7 +392,7 @@ pub fn compile_component(m: &ir::Module) -> Result<Vec<u8>, String> {
     }
     let core = core_module(m, true)?;
     let imports: Vec<(&str, &str)> = core.more_imports.iter().map(|i| (i.module.as_str(), i.name.as_str())).collect();
-    Ok(component::wrap(&core.encode(), &imports, ir::interp::INITIAL_PAGES as u32, io, clocks, &exports))
+    Ok(component::wrap(&core.encode(), &imports, core.pages, io, clocks, &exports))
 }
 
 /// The component model's value type for `t`: a primitive, a list of one
@@ -459,9 +453,8 @@ fn component_valtype(t: Type) -> u8 {
 fn core_module(m: &ir::Module, component: bool) -> Result<encode::Module, String> {
     let all: Vec<&ir::Function> = m.funcs.iter().collect();
     // String literals' objects come first in the data segment.
-    let (blob, strings) = ir::rt::string_objects(m);
-    debug_assert_eq!(DATA_START, ir::rt::STATIC_BASE);
-    let mut data = Data { bytes: blob, offsets: HashMap::new() };
+    let (bytes, strings) = ir::rt::StaticData::new(m);
+    let mut data = Data { bytes, offsets: HashMap::new() };
     let index: HashMap<&str, u32> =
         all.iter().enumerate().map(|(i, f)| (f.name.as_str(), FIRST_USER + i as u32)).collect();
     // Absent when the program prints no such values.
@@ -551,10 +544,6 @@ fn core_module(m: &ir::Module, component: bool) -> Result<encode::Module, String
         module.funcs.push(g.run()?);
     }
     module.more_imports = imports;
-    let end = DATA_START as usize + data.bytes.len();
-    if end > ir::rt::HEAP_START as usize {
-        return Err("this much constant data".into());
-    }
     // `@_expose(wasm)` functions: a wrapper per export converts between
     // the exported ABI (32-bit integers and `Bool` as `i32`) and tinyIR's
     // (every integer as `i64`), and flushes printed output.
@@ -600,9 +589,9 @@ fn core_module(m: &ir::Module, component: bool) -> Result<encode::Module, String
         module.exports.push(("cabi_realloc".into(), FIRST_USER + all.len() as u32 + m.exports.len() as u32));
     }
     module.types = sigs;
-    module.pages = ir::interp::INITIAL_PAGES as u32;
-    module.data.push((DATA_START, data.bytes));
-    module.data.extend(ir::rt::tables(m));
+    let (segments, pages) = data.bytes.segments();
+    module.pages = pages as u32;
+    module.data = segments;
     Ok(module)
 }
 
