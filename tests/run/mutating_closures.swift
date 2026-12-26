@@ -45,3 +45,22 @@ print("\(t)")
 let nested = [[1, 2], [3]]
 let shapes: [Shape] = [.points([5, 6]), .empty]
 print("nested: \(nested), shapes: \(shapes)")
+
+// Generic functions' non-escaping closures too.
+func each<T>(_ xs: [T], _ body: (T) -> Void) {
+    for x in xs {
+        body(x)
+    }
+}
+
+struct Sum {
+    var total = 0
+
+    mutating func add(_ xs: [Int]) {
+        each(xs) { total += $0 }
+    }
+}
+
+var sum = Sum()
+sum.add([1, 2, 3])
+print(sum.total)

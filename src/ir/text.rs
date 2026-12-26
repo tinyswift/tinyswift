@@ -340,7 +340,9 @@ impl<'a> Cursor<'a> {
         Ok(match name {
             "const" => Op::Const(match ty {
                 Some(Type::Bool) => Const::Bool(self.number()?),
-                Some(t) if t.is_float() => Const::Float(self.number()?),
+                // A `Float` constant is the nearest one to the text.
+                Some(Type::Float) => Const::Float(self.number::<f32>()? as f64),
+                Some(Type::Double) => Const::Float(self.number()?),
                 _ => Const::Int(self.number()?),
             }),
             "neg" => Op::Unary(UnaryOp::Neg, self.value()?),

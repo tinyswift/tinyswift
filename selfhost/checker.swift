@@ -408,6 +408,8 @@ struct Sig {
     // whether it ends the life of `self`.
     var owned: [Bool] = []
     var consumingSelf = false
+    // The function's name for the lowering to tinyIR (see `Checker.keep`).
+    var symbol = ""
 }
 
 // A variable captured by a local function: its name and the scope that
@@ -1468,8 +1470,23 @@ struct Checker {
     var libraryTypes: [String: Bool] = [:]
     var libraryFuncs: [String: [FuncDecl]] = [:]
     var libraryGenerics: [String: Bool] = [:]
-    // The types of the values in `Expr.checked`.
+    // The types of the values in `Expr.checked`, and where they come from.
     var checkedTypes: [Ty] = []
+    var checkedSources: [Expr] = []
+    // For the lowering to tinyIR: whether to keep the functions' bodies, by
+    // symbol; what the expression checked last stands for; how many
+    // expressions enclose the one being checked; the types a binary
+    // operator's operands were given; and how a subscript was resolved.
+    var keepBodies = false
+    var bodies: [String: PendingBody] = [:]
+    // The static properties, by full name, and enums' raw values (as text:
+    // `i3` or `sname`).
+    var staticDecls: [String: StaticDecl] = [:]
+    var rawValues: [String: [String]] = [:]
+    var rewrite: Rewrite? = nil
+    var exprDepth = 0
+    var operands: (Ty, Ty) = (.void, .void)
+    var lastSubscript: CallRecord? = nil
     // The next closure is `withLock`'s: its parameter is the mutex's value.
     var lockClosure = false
     // Inferred opaque result types by `opaqueKey`, the functions still to
@@ -3437,7 +3454,7 @@ struct Checker {
                         message: "invalid redeclaration of '\(sig.name)(\(labelsText(sig.labels)))'", at: f.nameAt)
                 }
                 try checkFuncName(f)
-                funcs.append(sig)
+                funcs.append(keep(f, sig, nil))
             case .typeDecl(let d):
                 try registerMethods(d.name, d.body.methods)
             case .enumDecl(let d):
@@ -3955,6 +3972,7 @@ struct Checker {
             casePlaces["\(genericBase(name)).\(c.name)"] = c.at
             info.cases.append(CaseInfo(name: c.name, labels: c.labels, payload: payload, indirect: c.indirect))
         }
+        rawValues[name] = raws
         if info.cases.isEmpty && info.rawType != nil {
             throw CheckError(message: "an enum with no cases cannot declare a raw type", at: d.nameAt)
         }
@@ -3982,6 +4000,7 @@ struct Checker {
             break
         }
         var info = structs[name]!
+        staticDecls["\(name).\(st.name)"] = st
         info.statics[st.name] = VarInfo(ty: t, mutable: st.mutable, label: "\(name).\(st.name)")
         structs[name] = info
     }
@@ -4403,6 +4422,7 @@ struct Checker {
                     throw CheckError(message: "invalid redeclaration of 'deinit()'", at: m.nameAt)
                 }
                 hasDeinit = true
+                _ = keep(m, Sig(name: "deinit", labels: [], params: [], ret: .void), name)
                 continue
             }
             if !["normal", "init", "getter", "setter", "static", "staticGetter"].contains(m.kind) {
@@ -4411,7 +4431,7 @@ struct Checker {
             if m.name.hasPrefix("~") {
                 throw Unsupported(what: "operators")
             }
-            var sig = try signature(m, name)
+            var sig = keep(m, try signature(m, name), name)
             if m.kind == "static" || m.kind == "staticGetter" {
                 let existing = m.kind == "static" ? info.staticMethods : info.staticGetters
                 for s in existing where s.name == m.name && s.labels == sig.labels {
@@ -4481,6 +4501,30 @@ struct Checker {
             }
         }
         structs[name] = info
+    }
+
+    // Keeps the body of the function `f`, a member of type `owner` if it has
+    // one, under a symbol that no other function has: the result is `sig`
+    // with it.
+    mutating func keep(_ f: FuncDecl, _ sig: Sig, _ owner: String?) -> Sig {
+        if !keepBodies {
+            return sig
+        }
+        var symbol = f.kind == "normal" ? "" : f.kind + " "
+        if let o = owner {
+            symbol = o + "." + symbol
+        }
+        symbol += "\(f.name)(\(labelsText(sig.labels)))"
+        if !sig.params.isEmpty {
+            symbol += "(\(sig.params.map { display($0) }.joined(separator: ", ")))"
+        }
+        if !f.generics.isEmpty {
+            symbol += "<\(f.generics.map { display(typeParams[$0.name] ?? .unknown) }.joined(separator: ", "))>"
+        }
+        var kept = sig
+        kept.symbol = symbol
+        bodies[symbol] = PendingBody(decl: f, sig: kept, types: typeParams, owner: owner)
+        return kept
     }
 
     // Pass 3 for one type: the bodies of its members.
@@ -4560,6 +4604,7 @@ struct Checker {
             let sig = try overload(getters, first, args)
             try checkArgs(args, sig)
             // Not a call that is written as one.
+            lastSubscript = lastCall
             lastCall = nil
             return sig
         }
@@ -6248,6 +6293,8 @@ struct Checker {
     // ---- expressions -----------------------------------------------------
 
     mutating func expr(_ e0: Expr, _ expected: Ty?) throws -> Ty {
+        exprDepth += 1
+        defer { exprDepth -= 1 }
         do {
             return try exprType(e0, expected)
         } catch let error as CheckError {
@@ -6663,7 +6710,7 @@ struct Checker {
                 try checkAssignable(base, "pass immutable")
                 return try genericType("MutableSpan", [elem])
             }
-            if let t = try libraryMember(bt, field) {
+            if let t = try libraryMember(bt, base, field) {
                 return t
             }
             if case .pointer(let pt, _) = bt {
@@ -7165,6 +7212,7 @@ struct Checker {
                 "binary operator '\(op)' cannot be applied to operands of type '\(display(lt))' and '\(display(rt))'"
             )
         }
+        operands = (lt, rt)
         // An operator function on a user type: `a == b` calls `T.==(a, b)`.
         var simpleEq = false
         if case .named(let n) = lt, op == "==" || op == "!=" {
@@ -7217,7 +7265,8 @@ struct Checker {
         try callThrows(sig, throwingArg)
         lastCall = CallRecord(
             depth: callDepth, name: sig.name, args: args, params: sig.params, owned: sig.owned, escaping: sig.escaping,
-            captures: sig.captures, consumingSelf: sig.consumingSelf, changesSelf: sig.isMutating, unique: sig.unique)
+            captures: sig.captures, consumingSelf: sig.consumingSelf, changesSelf: sig.isMutating, unique: sig.unique,
+            sig: sig)
     }
 
     // Notes a call that takes ownership of its arguments (`owns`), or only
@@ -8385,13 +8434,13 @@ struct Checker {
                 return t
             }
             if case .named(let s) = t, sequenceIterator(s) != nil {
-                return try call(.name("__tsCollect"), [unlabeled(checked(t, args[0].value.at))], nil)
+                return try redirect(.name("__tsCollect"), [unlabeled(checked(t, args[0].value))], nil)
             }
             throw CheckError(message: "cannot make an array from '\(display(t))'", at: args[0].value.at)
         }
         if foundation && name == "String" && labels == ["contentsOfFile", "encoding"] {
             try utf8Encoding(args[1].value)
-            return try call(.name("__tsContentsOfFile"), [unlabeled(args[0].value)], nil)
+            return try redirect(.name("__tsContentsOfFile"), [unlabeled(args[0].value)], nil)
         }
         if name == "abs" {
             try expectArgs(name, labels, [""])
@@ -8766,6 +8815,10 @@ struct Checker {
                 resolveSelf = owner ?? resolveSelf
                 let hint = closures ? closureHint(p, bound, names) : partialType(p, bound, names)
                 resolveSelf = savedSelf
+                if isClosureArg(probe), case .function = p.kind, !g.params[k].escaping {
+                    nonescapingArg = true
+                }
+                defer { nonescapingArg = false }
                 let t = try expr(probe, hint)
                 if !isOpaqueUnknown(t) {
                     do {
@@ -8811,7 +8864,7 @@ struct Checker {
         typeParams = bound
         genericsOK = true
         defer { (typeParams, genericsOK) = saved }
-        let sig = try signature(g, owner)
+        let sig = keep(g, try signature(g, owner), owner)
         if !instances.contains(key) {
             if instances.count >= 10_000 {
                 throw CheckError(
@@ -9190,7 +9243,8 @@ struct Checker {
                 }
             }
             if sequenceMethods.contains(name) && name != "reversed" && name != "joined" && !substringTest {
-                let t = try methodCall(checked(.array(.character), recv.at), name, args, labels, expected)
+                let chars = Expr.call(.name("Array"), [unlabeled(recv)]).placed(recv.at)
+                let t = try redirectMethod(checked(.array(.character), chars), name, args, labels, expected)
                 return name == "filter" ? .string : t
             }
             var want: [String] = []
@@ -10225,6 +10279,14 @@ struct MoveLoop {
 
 // How the checker resolved the call it checked last: the arguments (with
 // default values filled in), and what the callee does with them.
+// The library call an expression stands for.
+struct Rewrite {
+    // Its nesting depth (`Checker.exprDepth`).
+    let depth: Int
+    let expr: Expr
+    let expected: Ty?
+}
+
 struct CallRecord {
     // The call's nesting depth (`Checker.callDepth`).
     let depth: Int
@@ -10244,6 +10306,8 @@ struct CallRecord {
     var changesSelf = false
     // A local function's key (`Sig.unique`).
     var unique = ""
+    // The function called, if it has a signature.
+    var sig: Sig? = nil
 }
 
 // A variable's name in the source, without the key's suffix.
@@ -12155,13 +12219,18 @@ func collectNames(_ stmts: [Stmt], _ bound: [String], _ out: inout [String]) {
     }
 }
 
-// Checks a module of several files. As in Swift, only the file
-// named `main.swift` may hold top-level code; a global elsewhere is
-// initialized lazily, like a static stored property (of the hidden enum
-// `__tsGlobals`).
+// Checks a module of several files.
 func checkModule(_ names: [String], _ files: [File], _ library: Library) throws {
+    var c = Checker(library: library)
+    try c.checkFile(moduleFile(names, files))
+}
+
+// The files of a module as one. As in Swift, only the file named
+// `main.swift` may hold top-level code; a global elsewhere is initialized
+// lazily, like a static stored property (of the hidden enum `__tsGlobals`).
+func moduleFile(_ names: [String], _ files: [File]) throws -> File {
     if files.count == 1 {
-        return try checkSource(files[0], library)
+        return files[0]
     }
     var main = -1
     for k in 0..<names.count where main < 0 {
@@ -12234,15 +12303,9 @@ func checkModule(_ names: [String], _ files: [File], _ library: Library) throws 
         body.statics = statics
         items.append(.enumDecl(EnumDecl(name: globalsEnum, generics: [], rawType: nil, conforms: [], body: body, nameAt: statics[0].nameAt)))
     }
-    try checkSource(
-        File(
-            items: items, imports: imports, tests: tests, exposes: exposes, exposed: exposed, exposedAt: exposedAt,
-            uncheckedSendable: unchecked, finalClasses: finals, inlineArrays: inlineArrays), library)
+    return File(
+        items: items, imports: imports, tests: tests, exposes: exposes, exposed: exposed, exposedAt: exposedAt,
+        uncheckedSendable: unchecked, finalClasses: finals, inlineArrays: inlineArrays)
 }
 
 let globalsEnum = "__tsGlobals"
-
-func checkSource(_ file: File, _ library: Library) throws {
-    var c = Checker(library: library)
-    try c.checkFile(file)
-}
