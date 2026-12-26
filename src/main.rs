@@ -36,7 +36,9 @@ USAGE:
                                                of the package without arguments;
                                                `-` formats stdin to stdout)
     tinyswift emit-c <file.swift> [-o <out>]   Print the generated C
-    tinyswift emit-ir <file.swift>             Print the program in tinyIR
+    tinyswift emit-ir <file.swift>             Print the program in tinyIR (which
+                                               run, build, run-ir and emit-*
+                                               also take, as <file.tir>)
     tinyswift run-ir <file.swift>              Run through the tinyIR interpreter
     tinyswift emit-obj <file.swift> [-o <out>]  Compile to an object file with Cranelift
     tinyswift emit-llvm <file.swift> [-o <out>] Print the program in LLVM IR
@@ -597,6 +599,11 @@ fn main() -> ExitCode {
             return if msg.starts_with("error") { ExitCode::from(2) } else { ExitCode::SUCCESS };
         }
     };
+    if let [input] = opts.inputs.as_slice()
+        && input.extension().is_some_and(|e| e == "tir")
+    {
+        return tinyir_file(&opts, input);
+    }
     let mut files = Vec::new();
     for input in &opts.inputs {
         match std::fs::read_to_string(input) {
@@ -946,6 +953,44 @@ fn ir_command(opts: &Opts, file: &SourceFile, checked: &tinyswift::sema::Checked
             return ExitCode::FAILURE;
         }
     }
+    run_backend(opts, file, m)
+}
+
+/// The commands that take tinyIR, on a file of it (`program.tir`, as
+/// `emit-ir` prints it) in place of a program.
+fn tinyir_file(opts: &Opts, input: &Path) -> ExitCode {
+    use tinyswift::ir;
+    if opts.backend == "c" && matches!(opts.cmd.as_str(), "build" | "run" | "check" | "emit-c") {
+        eprintln!("error: the C backend doesn't take tinyIR (use --backend=cranelift or --backend=llvm)");
+        return ExitCode::from(2);
+    }
+    let text = match std::fs::read_to_string(input) {
+        Ok(t) => t,
+        Err(e) => {
+            eprintln!("error: cannot read '{}': {e}", input.display());
+            return ExitCode::from(2);
+        }
+    };
+    let mut m = match timed("reading tinyIR", || ir::text::parse(&text).and_then(|m| ir::verify(&m).map(|_| m))) {
+        Ok(m) => m,
+        Err(e) => {
+            eprintln!("{}: error: {e}", input.display());
+            return ExitCode::FAILURE;
+        }
+    };
+    if opts.opt != "-O0" {
+        timed("optimization", || ir::opt::optimize_program(&mut m));
+        if let Err(e) = ir::verify(&m) {
+            eprintln!("internal error: invalid tinyIR after optimization: {e}\n{m}");
+            return ExitCode::FAILURE;
+        }
+    }
+    run_backend(opts, &SourceFile::concat(Vec::new()), m)
+}
+
+/// What the command asks for, from a program's (optimized) tinyIR.
+fn run_backend(opts: &Opts, file: &SourceFile, mut m: tinyswift::ir::Module) -> ExitCode {
+    use tinyswift::ir;
     if opts.cmd == "emit-ir" {
         print!("{m}");
         return ExitCode::SUCCESS;

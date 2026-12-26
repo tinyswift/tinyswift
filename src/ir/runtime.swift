@@ -599,9 +599,10 @@ func _tsStrAppendBytes(_ b: Int, _ src: Int, _ n: Int) -> Int {
         _tsStore64(b + 16, UInt64(need))
         return b
     }
-    var cap = b == 0 ? 0 : Int(_tsLoad64(b + 24)) * 2
+    // Only a full string grows (a shared one is copied as large as it is).
+    var cap = b == 0 ? 0 : Int(_tsLoad64(b + 24))
     if cap < need {
-        cap = need
+        cap = max(cap * 2, need)
     }
     if cap < 16 {
         cap = 16

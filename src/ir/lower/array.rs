@@ -139,10 +139,15 @@ pub(super) fn functions<'a>(cx: &'a Ctx<'a>) -> Vec<Function> {
         b.enter(grow);
         let n = b.array_count(p);
         let cap = b.load_or_zero(p, CAP);
+        // Only a full buffer grows. (A shared one with room is copied as
+        // large as it is: growing it too would double the capacity with
+        // every append to an array that is shared again each time.)
         let two = b.int(2);
         let doubled = b.emit(Type::Int, Op::Binary(BinOp::WMul, cap, two));
+        let room = b.emit(Type::Bool, Op::Binary(BinOp::Ge, cap, need));
+        let c = b.select(room, cap, doubled, Type::Int);
         let four = b.int(4);
-        let c = b.max_int(doubled, four);
+        let c = b.max_int(c, four);
         let c = b.max_int(c, need);
         let q = b.emit_call(&alloc_name(kind), vec![c], &[at])[0];
         b.for_index(n, |b, i| {

@@ -935,6 +935,11 @@ Status: ✅ done · 🚧 in progress · ⏳ planned
   program and example (deleting, duplicating, swapping tokens, cutting the
   program off) and requires the compiler never to panic; CI runs 500 mutants
   per file with a new seed each time.
+* ✅ tinyIR as text (`src/ir/text.rs`): what `emit-ir` prints can be read
+  back (`tinyswift build --backend=cranelift program.tir`, also `run`,
+  `run-ir`, `emit-wasm`, `emit-llvm`), so another front end can use the
+  optimizer and the back ends. The ported front end in `selfhost/` is the
+  one it is for.
 * 🚧 Self-hosting study (`selfhost/`): step 1 done. The lexer ported to
   tinyswift lexes every test program exactly like the Rust lexer
   (`tests/selfhost.rs`). The port found and fixed a bug with types that

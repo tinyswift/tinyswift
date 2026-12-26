@@ -16,6 +16,7 @@ pub mod interp;
 pub mod lower;
 pub mod opt;
 pub mod rt;
+pub mod text;
 
 use crate::ast::{BinOp, Type};
 use std::fmt::{self, Write};
@@ -538,6 +539,16 @@ impl fmt::Display for BlockId {
     }
 }
 
+/// A function's or global's name: quoted if it has characters that would
+/// end it (as in `Box<(Int, Int)>.empty`).
+struct Name<'a>(&'a str);
+
+impl fmt::Display for Name<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if self.0.contains([' ', '(', ')', ',', '"']) { write!(f, "@{:?}", self.0) } else { write!(f, "@{}", self.0) }
+    }
+}
+
 fn list(vs: &[Value]) -> String {
     vs.iter().map(|v| v.to_string()).collect::<Vec<_>>().join(", ")
 }
@@ -562,11 +573,11 @@ impl fmt::Display for Op {
             Op::Unary(op, a) => write!(f, "{} {a}", format!("{op:?}").to_lowercase()),
             Op::Convert(a) => write!(f, "convert {a}"),
             Op::Truncate(a) => write!(f, "truncate {a}"),
-            Op::Call(name, args) => write!(f, "call @{name}({})", list(args)),
-            Op::FuncAddr(name) => write!(f, "addr @{name}"),
+            Op::Call(name, args) => write!(f, "call {}({})", Name(name), list(args)),
+            Op::FuncAddr(name) => write!(f, "addr {}", Name(name)),
             Op::CallIndirect(callee, args) => write!(f, "call_indirect {callee}({})", list(args)),
-            Op::LoadGlobal(g) => write!(f, "load @{g}"),
-            Op::StoreGlobal(g, v) => write!(f, "store @{g}, {v}"),
+            Op::LoadGlobal(g) => write!(f, "load {}", Name(g)),
+            Op::StoreGlobal(g, v) => write!(f, "store {}, {v}", Name(g)),
             Op::Print(v) => write!(f, "print {v}"),
             Op::PrintStr(s) => write!(f, "print {s:?}"),
             Op::Check(v, msg) => write!(f, "check {v}, {msg:?}"),
@@ -629,7 +640,7 @@ impl fmt::Display for Function {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let ps: Vec<String> = self.params.iter().map(|t| t.to_string()).collect();
         let rs: Vec<String> = self.ret.iter().map(|t| t.to_string()).collect();
-        writeln!(f, "func @{}({}) -> ({}) {{", self.name, ps.join(", "), rs.join(", "))?;
+        writeln!(f, "func {}({}) -> ({}) {{", Name(&self.name), ps.join(", "), rs.join(", "))?;
         for (i, b) in self.blocks.iter().enumerate() {
             let params: Vec<String> = b.params.iter().map(|(v, t)| format!("{v}: {t}")).collect();
             if params.is_empty() {
@@ -663,7 +674,7 @@ impl fmt::Display for Function {
 impl fmt::Display for Module {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         for (g, t) in &self.globals {
-            writeln!(f, "global @{g}: {t}")?;
+            writeln!(f, "global {}: {t}", Name(g))?;
         }
         if !self.globals.is_empty() {
             writeln!(f)?;
