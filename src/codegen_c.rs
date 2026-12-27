@@ -171,14 +171,11 @@ pub fn generate(checked: &Checked, module: &str) -> String {
     // Type definitions, innermost first, each with a print function.
     for id in &checked.struct_order {
         let info = &checked.structs[id.0 as usize];
-        let t = if info.is_enum {
-            Type::Enum(*id)
-        } else if info.is_class {
-            Type::Class(*id)
-        } else {
-            Type::Struct(*id)
-        };
-        g.ensure_type(t);
+        if let Some(t) = info.builtin {
+            writeln!(g.out, "typedef {} {};", c_type(t), struct_c_name(*id)).unwrap();
+            continue;
+        }
+        g.ensure_type(info.self_type(*id));
     }
     for (id, c) in concrete_composites() {
         if let Composite::Pointer(..) = c {
@@ -1050,13 +1047,7 @@ impl<'a> Gen<'a> {
         tables.sort_by_key(|((id, tid), _)| (tid.0, id.0));
         for ((id, tid), witnesses) in tables {
             let info = &self.checked.structs[id.0 as usize];
-            let t = if info.is_enum {
-                Type::Enum(*id)
-            } else if info.is_class {
-                Type::Class(*id)
-            } else {
-                Type::Struct(*id)
-            };
+            let t = info.self_type(*id);
             let name = witness_table_name(*tid, t);
             // The concrete value inside the box.
             let val =
@@ -2408,7 +2399,7 @@ impl<'a> Gen<'a> {
             ExprKind::Cast { value, kind, target, .. } if matches!(value.ty, Type::Existential(_)) => {
                 let v = self.expr(value);
                 let v = self.hoist(value.ty, v);
-                let (Type::Struct(to) | Type::Enum(to) | Type::Class(to)) = *target else { unreachable!() };
+                let to = self.checked.member_owner(*target).expect("a type that can be wrapped");
                 let tc = c_type(*target);
                 // A class instance is its own box; values sit in a box type.
                 let (test, val) = if matches!(target, Type::Class(_)) {

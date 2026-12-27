@@ -9,10 +9,10 @@ Every tinyswift program is also a valid Swift program. See
 
 > **Status:** early. Milestones 0–3 are done: sized integers with Swift's
 > trapping arithmetic, structs, enums with payloads, optionals, tuples,
-> classes with inheritance and ARC (`weak`/`unowned`, `deinit`), `String`,
-> `Character`, `Array`, `Dictionary`, closures, generics, protocols with
-> extensions and associated types, `some P`/`any P`, `inout` and `defer`,
-> compiled to native code through C. Every test program is checked against
+> classes with inheritance and ARC (`weak`/`unowned`, `deinit`), `String`
+> (with `"""` literals and extensions), `Character`, `Array`, `Dictionary`,
+> closures, generics, protocols with extensions and associated types, `some
+> P`/`any P`, `inout` and `defer`, compiled to native code through C. Every test program is checked against
 > the official Swift toolchain in CI. M4 is under way: tinyswift's own SSA
 > IR (tinyIR) and a WebAssembly backend that needs no external tools.
 

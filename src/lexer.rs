@@ -612,15 +612,34 @@ impl<'a> Lexer<'a> {
     }
 
     fn string(&mut self, start: usize) -> Result<Tok> {
-        self.pos += 1; // opening quote
+        // Where a multi-line literal's text and the literal itself end, and
+        // its indentation.
+        let lines = if self.src[start..].starts_with(b"\"\"\"") { Some(self.multiline_text(start)?) } else { None };
+        match lines {
+            Some((_, _, indent)) => {
+                self.pos += 3;
+                self.line_break(indent);
+            }
+            None => self.pos += 1,
+        }
         let mut parts = Vec::new();
         let mut cur = String::new();
         loop {
-            if self.pos >= self.src.len() || self.peek() == b'\n' {
+            if let Some((text_end, end, indent)) = lines {
+                if self.pos >= text_end {
+                    self.pos = end;
+                    break;
+                }
+                if matches!(self.peek(), b'\n' | b'\r') {
+                    self.line_break(indent);
+                    cur.push('\n');
+                    continue;
+                }
+            } else if self.pos >= self.src.len() || self.peek() == b'\n' {
                 return Err(self.err(start, "unterminated string literal"));
             }
             match self.peek() {
-                b'"' => {
+                b'"' if lines.is_none() => {
                     self.pos += 1;
                     break;
                 }
@@ -642,7 +661,7 @@ impl<'a> Lexer<'a> {
                                 parts.push(StrPart::Lit(std::mem::take(&mut cur)));
                             }
                             let inner_start = self.pos;
-                            let inner_end = self.find_interp_end(esc_start)?;
+                            let inner_end = self.find_interp_end(esc_start, lines.is_some())?;
                             let mut sub = Lexer {
                                 src: &self.src[..inner_end],
                                 text: &self.text[..inner_end],
@@ -683,6 +702,13 @@ impl<'a> Lexer<'a> {
                             self.pos += 1;
                             cur.push(ch.unwrap());
                         }
+                        b' ' | b'\t' | b'\n' | b'\r'
+                            if let Some((.., indent)) = lines
+                                && let Some(end) = self.escaped_line_break(esc_start) =>
+                        {
+                            self.pos = end;
+                            self.line_break(indent);
+                        }
                         _ => {
                             // The whole character after the backslash.
                             self.pos = self.pos.min(self.src.len());
@@ -707,31 +733,162 @@ impl<'a> Lexer<'a> {
     }
 
     /// Finds the ')' that closes an interpolation, skipping nested parens and strings.
-    fn find_interp_end(&self, esc_start: usize) -> Result<usize> {
+    fn find_interp_end(&self, esc_start: usize, multiline: bool) -> Result<usize> {
+        self.interp_end(self.pos, multiline).ok_or_else(|| self.err(esc_start, "unterminated string interpolation"))
+    }
+
+    /// The ')' that closes the interpolation whose expression starts at
+    /// `i`, which can only be on another line in a multi-line literal.
+    fn interp_end(&self, mut i: usize, multiline: bool) -> Option<usize> {
         let mut depth = 1;
-        let mut i = self.pos;
-        let mut in_str = false;
-        while i < self.src.len() && self.src[i] != b'\n' {
-            let c = self.src[i];
-            if in_str {
-                if c == b'\\' {
-                    i += 1;
-                } else if c == b'"' {
-                    in_str = false;
+        while i < self.src.len() {
+            let rest = &self.src[i..];
+            match rest[0] {
+                b'\n' if !multiline => return None,
+                b'"' => {
+                    i = self.string_end(i)?;
+                    continue;
                 }
-            } else if c == b'"' {
-                in_str = true;
-            } else if c == b'(' {
-                depth += 1;
-            } else if c == b')' {
-                depth -= 1;
-                if depth == 0 {
-                    return Ok(i);
+                b'(' => depth += 1,
+                b')' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        return Some(i);
+                    }
                 }
+                b'/' if multiline && rest.starts_with(b"//") => {
+                    i += rest.iter().position(|&c| c == b'\n')?;
+                    continue;
+                }
+                b'/' if multiline && rest.starts_with(b"/*") => {
+                    let mut comment = Lexer { src: self.src, text: self.text, pos: i, base: self.base };
+                    comment.skip_trivia().ok()?;
+                    i = comment.pos;
+                    continue;
+                }
+                _ => {}
             }
             i += 1;
         }
-        Err(self.err(esc_start, "unterminated string interpolation"))
+        None
+    }
+
+    /// Where the string literal whose opening quote is at `i` ends.
+    fn string_end(&self, mut i: usize) -> Option<usize> {
+        let multiline = self.src[i..].starts_with(b"\"\"\"");
+        i += if multiline { 3 } else { 1 };
+        while i < self.src.len() {
+            let next = self.src.get(i + 1).copied().unwrap_or(0);
+            match self.src[i] {
+                b'\n' if !multiline => return None,
+                b'"' if !multiline => return Some(i + 1),
+                b'"' if self.src[i..].starts_with(b"\"\"\"") => return Some(i + 3),
+                b'\\' if next == b'(' => i = self.interp_end(i + 2, multiline)?,
+                b'\\' if next != b'\n' => i += 1,
+                _ => {}
+            }
+            i += 1;
+        }
+        None
+    }
+
+    /// Where the text of the multi-line string literal at `start` ends (at
+    /// the line break before the closing quotes), where the literal ends, and
+    /// how much indentation (that of the closing quotes) its lines have in
+    /// front of the text.
+    fn multiline_text(&self, start: usize) -> Result<(usize, usize, usize)> {
+        let error =
+            |at: usize, end: usize, msg: String| Diagnostic::error(Span::new(self.base + at, self.base + end), msg);
+        let after = |at: usize| at + self.text[at..].chars().next().map_or(1, char::len_utf8);
+        let blank = |c: u8| c == b' ' || c == b'\t';
+        let first = start + 3;
+        let Some(end) = self.string_end(start) else {
+            return Err(error(start, first, "unterminated string literal".into()));
+        };
+        let close = end - 3;
+        if !matches!(self.src[first], b'\n' | b'\r') {
+            return Err(error(
+                first,
+                after(first),
+                "multi-line string literal content must begin on a new line".into(),
+            ));
+        }
+        let mut line = close;
+        while blank(self.src[line - 1]) {
+            line -= 1;
+        }
+        if !matches!(self.src[line - 1], b'\n' | b'\r') {
+            return Err(error(
+                close,
+                end,
+                "multi-line string literal closing delimiter must begin on a new line".into(),
+            ));
+        }
+        let indent = &self.src[line..close];
+        let mut last = line - 1;
+        if self.src[last] == b'\n' && self.src[last - 1] == b'\r' {
+            last -= 1;
+        }
+        // A backslash at the end of the last line, unless it is escaped.
+        let mut slash = last;
+        while blank(self.src[slash - 1]) {
+            slash -= 1;
+        }
+        let slashes = self.src[first..slash.max(first)].iter().rev().take_while(|&&c| c == b'\\').count();
+        if slashes % 2 == 1 {
+            return Err(error(slash - 1, last, "escaped newline at the last line is not allowed".into()));
+        }
+        // The first lines in a row that differ from the closing quotes'
+        // indentation at the same place.
+        let mut wrong: Option<(usize, usize)> = None;
+        let mut count = 0;
+        for i in first..line - 1 {
+            if self.src[i] != b'\n' || matches!(self.src[i + 1], b'\n' | b'\r') {
+                continue;
+            }
+            let same = indent.iter().zip(&self.src[i + 1..]).take_while(|(a, b)| a == b).count();
+            match wrong {
+                Some((_, s)) if s == same => count += 1,
+                Some(_) => break,
+                None if same < indent.len() => {
+                    wrong = Some((i + 1 + same, same));
+                    count = 1;
+                }
+                None => {}
+            }
+        }
+        if let Some((at, _)) = wrong {
+            let what = match self.src[at] {
+                b' ' => "unexpected space in",
+                b'\t' => "unexpected tab in",
+                _ => "insufficient",
+            };
+            let (lines, these) = match count {
+                1 => ("line".to_string(), "this line"),
+                n => (format!("next {n} lines"), "these lines"),
+            };
+            let msg = format!("{what} indentation of {lines} in multi-line string literal");
+            return Err(error(at, after(at), msg)
+                .with_note(format!("change indentation of {these} to match closing delimiter")));
+        }
+        Ok((last, end, indent.len()))
+    }
+
+    /// Skips a line break in a multi-line literal and the indentation of
+    /// the line after it.
+    fn line_break(&mut self, indent: usize) {
+        self.pos += if self.src[self.pos..].starts_with(b"\r\n") { 2 } else { 1 };
+        if !matches!(self.peek(), b'\n' | b'\r') {
+            self.pos += indent;
+        }
+    }
+
+    /// The line break after the backslash at `at`, if only blanks are
+    /// between them.
+    fn escaped_line_break(&self, at: usize) -> Option<usize> {
+        let blanks = self.src[at + 1..].iter().take_while(|&&c| c == b' ' || c == b'\t').count();
+        let end = at + 1 + blanks;
+        matches!(self.src.get(end), Some(b'\n' | b'\r')).then_some(end)
     }
 }
 
@@ -757,6 +914,56 @@ mod tests {
         let e = lex("\"\\é\"").unwrap_err();
         assert_eq!((e.span.start, e.span.end), (1, 4));
         assert!(lex("\"\\").is_err());
+    }
+
+    /// The text of the literal `s`, with `|` for each interpolation.
+    fn text(s: &str) -> String {
+        let t = toks(s);
+        let [Tok::Str(parts), Tok::Eof] = &t[..] else { panic!("{t:?}") };
+        parts.iter().map(|p| if let StrPart::Lit(l) = p { l.as_str() } else { "|" }).collect()
+    }
+
+    #[test]
+    fn multiline_strings() {
+        for (src, want) in [
+            ("\"\"\"\n    One\n    \"\"Alpha\"\"\n    \"\"\"", "One\n\"\"Alpha\"\""),
+            ("\"\"\"\n    Two\n  Beta\n  \"\"\"", "  Two\nBeta"),
+            ("\"\"\"\r\n  a\r\n\r\n  b\\n\r\n  \"\"\"", "a\n\nb\n"),
+            ("\"\"\"\n    \"\"\"", ""),
+            ("\"\"\"\n\n    \"\"\"", ""),
+            ("\"\"\"\n\n\n    \"\"\"", "\n"),
+            ("\"\"\"\n  \\\"\"\"\n  \"\"\\\"\n  \"\"\"", "\"\"\"\n\"\"\""),
+            ("\"\"\"\n  a \\ \t\n    b\n  \"\"\"", "a   b"),
+            ("\"\"\"\n  foo\\ \n\n  bar\n  \"\"\"", "foo\nbar"),
+            ("\"\"\"\n  \\\\\n  \"\"\"", "\\"),
+            ("\"\"\"\n  a\\(\n    f(\")\") // )\n    /* \"\"\" */\n  )b\n  \"\"\"", "a|b"),
+            ("\"a\\(\"\"\"\n  \\(\"x\") )\n  \"\"\")b\"", "a|b"),
+        ] {
+            assert_eq!(text(src), want, "{src}");
+        }
+    }
+
+    #[test]
+    fn malformed_multiline_strings() {
+        for (src, at, want) in [
+            ("\"\"\"a\n\"\"\"", 3, "multi-line string literal content must begin on a new line"),
+            ("\"\"\"\"\"\"", 3, "multi-line string literal content must begin on a new line"),
+            ("\"\"\"\na\"\"\"", 5, "multi-line string literal closing delimiter must begin on a new line"),
+            ("\"\"\"\na\n", 0, "unterminated string literal"),
+            ("\"\"\"\n  a\\ \n  \"\"\"", 7, "escaped newline at the last line is not allowed"),
+            ("\"\"\"\n  a\n é\n  \"\"\"", 9, "insufficient indentation of line in multi-line string literal"),
+            (
+                "\"\"\"\n\ta\n\n\tb\n  \"\"\"",
+                4,
+                "unexpected tab in indentation of next 2 lines in multi-line string literal",
+            ),
+            ("\"\"\"\n  a\n\t\"\"\"", 4, "unexpected space in indentation of line in multi-line string literal"),
+            ("\"\"\"\n  \\q\n  \"\"\"", 6, "invalid escape sequence in literal"),
+            ("\"\\(1\n)\"", 1, "unterminated string interpolation"),
+        ] {
+            let e = lex(src).unwrap_err();
+            assert_eq!((e.span.start, e.message.as_str()), (at, want), "{src}");
+        }
     }
 
     #[test]

@@ -443,14 +443,7 @@ impl<'a> Ctx<'a> {
 
     /// The type of `self` in members of `id`.
     fn self_type(&self, id: StructId) -> Type {
-        let info = self.info(id);
-        if info.is_class {
-            Type::Class(id)
-        } else if info.is_enum {
-            Type::Enum(id)
-        } else {
-            Type::Struct(id)
-        }
+        self.info(id).self_type(id)
     }
 
     /// Whether a function with this signature takes `self` first.
@@ -1345,9 +1338,7 @@ fn lower_func<'a>(cx: &'a Ctx<'a>, f: &'a FuncDecl, body_only: bool) -> Result<F
     if f.kind == FuncKind::Init && !body_only {
         // `self` starts out with the stored property defaults (a new
         // object holding them, for a class).
-        let (Type::Struct(id) | Type::Enum(id) | Type::Class(id)) = sig.ret else {
-            return Err(unsupported(f.name_span, "failable initializers"));
-        };
+        let (id, _) = sig.owner.expect("an initializer is a member");
         let st = sig.ret;
         b.declare_ty("self", st);
         let mut vals = Vec::new();

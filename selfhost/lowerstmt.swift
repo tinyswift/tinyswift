@@ -191,6 +191,8 @@ extension Lower {
             return
         case .call(.method(let recv, "init"), let args):
             if case .selfRef = recv.kind, let s = c.selfType {
+                let around = c.enter(e)
+                defer { c.access.place = around }
                 if info(s).isClass {
                     // Another initializer sets this object up.
                     _ = try typeOf(.call(.name(s), args), nil)
@@ -757,9 +759,9 @@ extension Lower {
             var x = e
             if let r = k.type {
                 let t = try c.resolveValue(r)
-                if case .named(let n) = t {
+                if c.memberOwner(t) != nil {
                     no.append(branch(callRaw(typeTest(t), [e.id], ["Bool"])[0]))
-                    x = info(n).isEnum ? slot(e, 16, t, false) : Val(id: e.id, ty: t)
+                    x = isWrapped(t) ? slot(e, 16, t, false) : Val(id: e.id, ty: t)
                 }
             } else if k.pattern == nil {
                 try declare("error", e, false)

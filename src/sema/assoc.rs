@@ -44,19 +44,20 @@ impl Checker {
         {
             return Ok(e);
         }
-        if let Type::Struct(id) | Type::Enum(id) | Type::Class(id) = base {
+        let owner = self.member_owner(base);
+        if let Some(id) = owner {
             let full = format!("{}.{member}", self.struct_info(id).name);
             if let Some(nested) = self.struct_ids.get(&full) {
                 return Ok(self.nominal_type(*nested));
             }
         }
-        if let Type::Struct(id) | Type::Enum(id) | Type::Class(id) = base
+        if let Some(id) = owner
             && let Some(t) = self.assoc_binding(id, member)?
         {
             return Ok(t);
         }
         // A sequence's `Element` and `Iterator`, from its `makeIterator()`.
-        if let Type::Struct(id) | Type::Enum(id) | Type::Class(id) = base
+        if let Some(id) = owner
             && let Some(it) = self.sequence_iterator(id)
         {
             let (Type::Struct(i) | Type::Enum(i) | Type::Class(i)) = it else { unreachable!() };

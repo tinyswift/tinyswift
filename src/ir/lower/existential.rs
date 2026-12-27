@@ -110,7 +110,7 @@ impl<'a> FnBuilder<'a> {
 
     /// `any P` from a concrete value.
     pub(super) fn erase(&mut self, e: &'a Expr, inner: &'a Expr) -> Result<Vec<Value>> {
-        let (Type::Struct(id) | Type::Enum(id) | Type::Class(id)) = inner.ty else {
+        let Some(id) = self.cx.checked.member_owner(inner.ty) else {
             return Err(unsupported(e.span, &format!("'{}' as an existential", inner.ty)));
         };
         let v = self.expr(inner)?;
@@ -173,7 +173,7 @@ impl<'a> FnBuilder<'a> {
         kind: CastKind,
         target: Type,
     ) -> Result<Vec<Value>> {
-        let (Type::Struct(to) | Type::Enum(to) | Type::Class(to)) = target else {
+        let Some(to) = self.cx.checked.member_owner(target) else {
             return Err(unsupported(e.span, &format!("casts to '{target}'")));
         };
         let v = self.expr(value)?;
