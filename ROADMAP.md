@@ -1050,7 +1050,7 @@ Status: ✅ done · 🚧 in progress · ⏳ planned
   the Rust front end (`selfhost/parallel.swift`). `pfib(40)` with `async let`
   takes 0.44 s on one core and 0.13 s on four.
 * ✅ **The command line tool in tinyswift** (`selfhost/driver`): options,
-  packages, tests and error reports. The Rust compiler only optimizes,
+  packages, tests, error reports and `fmt`. The Rust compiler only optimizes,
   generates code and links, and does what is not ported yet (the C back end,
   the language server).
   `scripts/bootstrap.sh` builds the tool with itself.

@@ -253,7 +253,9 @@ errors with their source lines, and hands the finished tinyIR to the Rust
 compiler, which optimizes it, generates code and links. `build`, `run`,
 `check`, `test`, `run-ir` and `emit-ir` work this way. It finds the packages
 that a package needs, in directories, git repositories and registries, and has
-the commands `new`, `add`, `update`, `publish` and `yank`.
+the commands `new`, `add`, `update`, `publish` and `yank`. `fmt` is
+[`driver/formatter.swift`](driver/formatter.swift), which works on the ported
+lexer's tokens and gives the same result as `src/fmt.rs`.
 `scripts/bootstrap.sh` builds it with itself:
 
 ```sh
@@ -271,7 +273,8 @@ make sure that the port did the work.
 
 [`driver/system.swift`](driver/system.swift) calls the C library for
 processes and directories. The driver found these gaps in tinyswift:
-multi-line strings (`"""`), `Array.dropFirst()`, `try?` on calls without a
+multi-line strings (`"""`), `Array.dropFirst()`, a `case` with several
+patterns that each bind names in a tuple, `try?` on calls without a
 result, and pointers to optional pointers.
 
 ## Next steps

@@ -671,7 +671,14 @@ impl<'a> Lexer<'a> {
                             self.pos += 1;
                             cur.push(ch.unwrap());
                         }
-                        _ => return Err(self.err(esc_start, "invalid escape sequence in literal")),
+                        _ => {
+                            // The whole character after the backslash.
+                            self.pos = self.pos.min(self.src.len());
+                            while !self.text.is_char_boundary(self.pos) {
+                                self.pos += 1;
+                            }
+                            return Err(self.err(esc_start, "invalid escape sequence in literal"));
+                        }
                     }
                 }
                 _ => {
@@ -731,6 +738,13 @@ mod tests {
         assert_eq!(toks("0xff_ff"), vec![Tok::Int(0xffff), Tok::Eof]);
         assert_eq!(toks("0x1.8p3"), vec![Tok::Float(12.0), Tok::Eof]);
         assert_eq!(toks("0x1p-2"), vec![Tok::Float(0.25), Tok::Eof]);
+    }
+
+    #[test]
+    fn escaped_non_ascii() {
+        let e = lex("\"\\é\"").unwrap_err();
+        assert_eq!((e.span.start, e.span.end), (1, 4));
+        assert!(lex("\"\\").is_err());
     }
 
     #[test]

@@ -37,6 +37,14 @@ import Foundation
 @_extern(c, "flock") func c_flock(_ fd: Int32, _ operation: Int32) -> Int32
 @_extern(c, "closedir") func c_closedir(_ dir: UnsafeMutableRawPointer) -> Int32
 
+@_extern(c, "strerror") func c_strerror(_ code: Int32) -> UnsafeMutablePointer<UInt8>
+
+#if os(macOS)
+@_extern(c, "__error") func c_errno() -> UnsafeMutablePointer<Int32>
+#else
+@_extern(c, "__errno_location") func c_errno() -> UnsafeMutablePointer<Int32>
+#endif
+
 #if os(macOS) && arch(x86_64)
 @_extern(c, "opendir$INODE64") func c_opendir(_ path: UnsafeMutablePointer<UInt8>) -> UnsafeMutableRawPointer?
 @_extern(c, "readdir$INODE64") func c_readdir(_ dir: UnsafeMutableRawPointer) -> UnsafeMutablePointer<UInt8>?
@@ -76,6 +84,12 @@ func environment(_ name: String) -> String? {
     let n = cString(name)
     defer { n.deallocate() }
     return c_getenv(n).map { fromCString($0) }
+}
+
+// Why the last call to the system failed, in Rust's words.
+func systemError() -> String {
+    let code = c_errno()[0]
+    return "\(fromCString(c_strerror(code))) (os error \(code))"
 }
 
 func printError(_ text: String) {

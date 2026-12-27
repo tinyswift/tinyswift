@@ -1233,10 +1233,73 @@ fn ported_compiler_builds_itself() {
     assert_eq!(String::from_utf8_lossy(&out.stdout), want, "{}", String::from_utf8_lossy(&out.stderr));
 
     uses_the_driver(&second, &dir);
+    formats_the_same(&second, &dir.join("format"));
     builds_dependencies(&second, &dir);
     registry::package_registry(&|| drive(&second, &dir), &dir.join("registry"));
     publishes_the_same(&second, &dir.join("publish"));
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `fmt` does what the Rust compiler's does: to the corpus with its
+/// indentation, line ends and spaces changed, to files with mistakes, and
+/// for each way to call it.
+fn formats_the_same(exe: &Path, dir: &Path) {
+    let messes: [fn(&str) -> String; 4] = [
+        |src| src.lines().map(|l| format!("  {} \n", l.trim())).collect(),
+        |src| src.replace('\n', "\r\n"),
+        |src| src.replace(" {", "{").replace(" = ", "  =  ").replace(", ", ",").replace(": ", " :"),
+        // Mostly programs that do not lex.
+        |src| src.replacen(") ", "\"\\é", 1).trim_end().to_string(),
+    ];
+    let dirs = [dir.join("rust"), dir.join("port")];
+    let mut names = Vec::new();
+    for (i, file) in corpus().iter().enumerate() {
+        let src = std::fs::read_to_string(file).unwrap();
+        // The port's own sources are large: one mess for each.
+        for (k, mess) in messes.iter().enumerate().filter(|(k, _)| src.len() < 20_000 || i % messes.len() == *k) {
+            let name = format!("{k}/{i}.swift");
+            for d in &dirs {
+                let to = d.join("Sources").join(&name);
+                std::fs::create_dir_all(to.parent().unwrap()).unwrap();
+                std::fs::write(to, mess(&src)).unwrap();
+            }
+            names.push(name);
+        }
+    }
+    for d in &dirs {
+        std::fs::write(d.join("tinyswift.toml"), "[package]\nname = \"f\"\n").unwrap();
+    }
+    let same = |args: &[&str], input: &str| {
+        let (rust, port) = (Command::new(env!("CARGO_BIN_EXE_tinyswift")), drive(exe, dir));
+        let [rust, port] = [(rust, &dirs[0]), (port, &dirs[1])].map(|(mut command, d)| {
+            std::fs::write(d.join("input"), input).unwrap();
+            let input = std::fs::File::open(d.join("input")).unwrap();
+            command.arg("fmt").args(args).current_dir(d).stdin(input).output().unwrap()
+        });
+        let text = |b: &[u8]| String::from_utf8_lossy(b).into_owned();
+        assert_eq!(text(&port.stdout), text(&rust.stdout), "fmt {args:?}");
+        assert_eq!(text(&port.stderr), text(&rust.stderr), "fmt {args:?}");
+        assert_eq!(port.status.code(), rust.status.code(), "fmt {args:?}");
+        port.status.code().unwrap()
+    };
+    assert_eq!(same(&["-"], "func f(x:Int)->Int{\nreturn x*2 // double\n}\n"), 0);
+    assert_eq!(same(&["-"], "let s = \"abc"), 1);
+    assert_eq!(same(&["--check", "."], ""), 1);
+    assert_eq!(same(&["--frobnicate"], ""), 2);
+    assert_eq!(same(&["missing.swift"], ""), 2);
+    for d in &dirs {
+        std::fs::write(d.join("latin1.swift"), b"let a = \"\xe9\"\n").unwrap();
+    }
+    assert_eq!(same(&["latin1.swift"], ""), 2);
+    // The files that do not lex.
+    assert_eq!(same(&[], ""), 1);
+    let mut formatted = 0;
+    for name in &names {
+        let [rust, port] = [&dirs[0], &dirs[1]].map(|d| std::fs::read(d.join("Sources").join(name)).unwrap());
+        assert!(rust == port, "{name} is formatted differently");
+        formatted += usize::from(!name.starts_with('3'));
+    }
+    assert!(formatted > 1000, "only {formatted} files formatted");
 }
 
 /// Packages, options and mistakes, as someone at a terminal uses them.
@@ -1269,6 +1332,11 @@ fn uses_the_driver(exe: &Path, dir: &Path) {
                 @Test func fails() throws { throw Oops() }\n";
     std::fs::write(app.join("Tests/more.swift"), more).unwrap();
     assert_eq!(same(&["test"]), 1);
+
+    // Lines may end as on Windows.
+    std::fs::write(app.join("Sources/greeting.swift"), "func greeting(for n: String) -> String {\r\n    nme\r\n}\r\n")
+        .unwrap();
+    assert_eq!(same(&["check"]), 1);
 
     // Mistakes in a program, in the manifest and on the command line.
     std::fs::write(app.join("Sources/greeting.swift"), "func greeting(for n: String) -> String {\n    nme\n}\n")
