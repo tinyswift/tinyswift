@@ -14,5 +14,5 @@ jobs:
           for f in probe/*.swift; do
             echo "=== $f"
             swiftc -o /tmp/p "$f" 2>&1 | grep -E "error|note|crash|Assert" | head -8
-            if [ -x /tmp/p ]; then /tmp/p 2>&1 | grep -v "^$" | head -40; rm -f /tmp/p; fi
+            if [ -x /tmp/p ]; then /tmp/p 2>&1 | grep -v "^$" | grep -v "Backtrac\|Regis\|Images\|Platform\|crashed" | head -14; rm -f /tmp/p; fi
           done; true
