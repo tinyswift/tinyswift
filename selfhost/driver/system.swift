@@ -21,6 +21,20 @@ import Foundation
 ) -> UnsafeMutablePointer<UInt8>?
 @_extern(c, "mkdir") func c_mkdir(_ path: UnsafeMutablePointer<UInt8>, _ mode: UInt32) -> Int32
 @_extern(c, "rmdir") func c_rmdir(_ path: UnsafeMutablePointer<UInt8>) -> Int32
+@_extern(c, "rename") func c_rename(_ from: UnsafeMutablePointer<UInt8>, _ to: UnsafeMutablePointer<UInt8>) -> Int32
+@_extern(c, "fopen") func c_fopen(
+    _ path: UnsafeMutablePointer<UInt8>, _ mode: UnsafeMutablePointer<UInt8>
+) -> UnsafeMutableRawPointer?
+@_extern(c, "fclose") func c_fclose(_ file: UnsafeMutableRawPointer) -> Int32
+@_extern(c, "fread") func c_fread(
+    _ to: UnsafeMutablePointer<UInt8>, _ size: Int, _ count: Int, _ file: UnsafeMutableRawPointer
+) -> Int
+@_extern(c, "fwrite") func c_fwrite(
+    _ from: UnsafeMutablePointer<UInt8>, _ size: Int, _ count: Int, _ file: UnsafeMutableRawPointer
+) -> Int
+@_extern(c, "ferror") func c_ferror(_ file: UnsafeMutableRawPointer) -> Int32
+@_extern(c, "fileno") func c_fileno(_ file: UnsafeMutableRawPointer) -> Int32
+@_extern(c, "flock") func c_flock(_ fd: Int32, _ operation: Int32) -> Int32
 @_extern(c, "closedir") func c_closedir(_ dir: UnsafeMutableRawPointer) -> Int32
 
 #if os(macOS) && arch(x86_64)
@@ -113,8 +127,13 @@ func wait(_ pid: Int32) -> Int32 {
 
 struct ProgramResult {
     let code: Int32
-    let output: String
+    // What it printed.
+    let bytes: [UInt8]
     let errors: String
+
+    var output: String {
+        return String(decoding: bytes, as: UTF8.self)
+    }
 }
 
 // Runs `command` and keeps what it prints. It must not print more to
@@ -123,12 +142,12 @@ func capture(_ command: [String]) -> ProgramResult {
     let ends = UnsafeMutablePointer<Int32>.allocate(capacity: 4)
     defer { ends.deallocate() }
     if c_pipe(ends) != 0 {
-        return ProgramResult(code: 127, output: "", errors: "")
+        return ProgramResult(code: 127, bytes: [], errors: "")
     }
     if c_pipe(ends.advanced(by: 2)) != 0 {
         _ = c_close(ends[0])
         _ = c_close(ends[1])
-        return ProgramResult(code: 127, output: "", errors: "")
+        return ProgramResult(code: 127, bytes: [], errors: "")
     }
     let pid = c_fork()
     if pid == 0 {
@@ -142,9 +161,9 @@ func capture(_ command: [String]) -> ProgramResult {
     }
     _ = c_close(ends[1])
     _ = c_close(ends[3])
-    let output = readAll(ends[0])
-    let errors = readAll(ends[2])
-    return ProgramResult(code: pid < 0 ? 127 : wait(pid), output: output, errors: errors)
+    let bytes = readAll(ends[0])
+    let errors = String(decoding: readAll(ends[2]), as: UTF8.self)
+    return ProgramResult(code: pid < 0 ? 127 : wait(pid), bytes: bytes, errors: errors)
 }
 
 // What `command` prints, or nil if it fails. Its errors go where this
@@ -164,12 +183,12 @@ func output(_ command: [String]) -> String? {
         c_exitNow(127)
     }
     _ = c_close(ends[1])
-    let text = readAll(ends[0])
-    return pid > 0 && wait(pid) == 0 ? text : nil
+    let bytes = readAll(ends[0])
+    return pid > 0 && wait(pid) == 0 ? String(decoding: bytes, as: UTF8.self) : nil
 }
 
 // Reads `file` to its end and closes it.
-func readAll(_ file: Int32) -> String {
+func readAll(_ file: Int32) -> [UInt8] {
     let size = 65536
     let buffer = UnsafeMutablePointer<UInt8>.allocate(capacity: size)
     var bytes: [UInt8] = []
@@ -184,7 +203,7 @@ func readAll(_ file: Int32) -> String {
     }
     buffer.deallocate()
     _ = c_close(file)
-    return String(decoding: bytes, as: UTF8.self)
+    return bytes
 }
 
 // The names in a directory, but for `.` and `..`, or nil if there is no
@@ -232,6 +251,69 @@ func writeFile(_ path: String, _ text: String) -> Bool {
     } catch {
         return false
     }
+}
+
+func openFile(_ path: String, _ mode: String) -> UnsafeMutableRawPointer? {
+    let p = cString(path)
+    let m = cString(mode)
+    defer {
+        p.deallocate()
+        m.deallocate()
+    }
+    return c_fopen(p, m)
+}
+
+// The contents of a file, or nil if it cannot be read.
+func readBytes(_ path: String) -> [UInt8]? {
+    guard let file = openFile(path, "rb") else {
+        return nil
+    }
+    let size = 65536
+    let buffer = UnsafeMutablePointer<UInt8>.allocate(capacity: size)
+    defer {
+        buffer.deallocate()
+        _ = c_fclose(file)
+    }
+    var bytes: [UInt8] = []
+    while true {
+        let n = c_fread(buffer, 1, size, file)
+        if n == 0 {
+            return c_ferror(file) == 0 ? bytes : nil
+        }
+        for i in 0..<n {
+            bytes.append(buffer[i])
+        }
+    }
+}
+
+// Writes `bytes` to the file `path`, and says whether it could.
+func writeBytes(_ path: String, _ bytes: [UInt8]) -> Bool {
+    guard let file = openFile(path, "wb") else {
+        return false
+    }
+    let buffer = UnsafeMutablePointer<UInt8>.allocate(capacity: bytes.count + 1)
+    defer { buffer.deallocate() }
+    for i in 0..<bytes.count {
+        buffer[i] = bytes[i]
+    }
+    let written = c_fwrite(buffer, 1, bytes.count, file)
+    return c_fclose(file) == 0 && written == bytes.count
+}
+
+func renameFile(_ from: String, _ to: String) -> Bool {
+    let f = cString(from)
+    let t = cString(to)
+    defer {
+        f.deallocate()
+        t.deallocate()
+    }
+    return c_rename(f, t) == 0
+}
+
+// Removes a directory and all that is in it. `rm` does not follow symbolic
+// links.
+func removeTree(_ path: String) -> Bool {
+    return run(["rm", "-rf", "--", path]) == 0
 }
 
 func removeFile(_ path: String) {

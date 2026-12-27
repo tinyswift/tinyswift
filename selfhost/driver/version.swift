@@ -13,6 +13,20 @@ struct Version {
     var patch = 0
     var pre: [PrereleasePart] = []
 
+    var text: String {
+        var out = "\(major).\(minor).\(patch)"
+        for i in 0..<pre.count {
+            out += i == 0 ? "-" : "."
+            switch pre[i] {
+            case .number(let n):
+                out += String(n)
+            case .word(let w):
+                out += w
+            }
+        }
+        return out
+    }
+
     func isRelease(of other: Version) -> Bool {
         return major == other.major && minor == other.minor && patch == other.patch
     }
