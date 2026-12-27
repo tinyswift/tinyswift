@@ -1,6 +1,5 @@
-// Finds the packages a package needs, from paths and git repositories, and
-// keeps the lock file. Ported from src/package.rs. Packages from registries
-// are left to the Rust compiler.
+// Finds the packages a package needs, from paths, git repositories and
+// registries, and keeps the lock file. Ported from src/package.rs.
 import Foundation
 
 let lockName = "tinyswift.lock"
@@ -8,10 +7,13 @@ let lockName = "tinyswift.lock"
 // A dependency, found and checked out.
 struct ResolvedPackage {
     let name: String
-    // As in the lock file: `path+<dir>` or `git+<url>`.
+    // As in the lock file: `path+<dir>`, `git+<url>` or
+    // `registry+<URL or dir>`.
     let source: String
     // For a git dependency: the commit.
-    let revision: String?
+    var revision: String? = nil
+    // For a dependency from a registry: its version there.
+    var release: Release? = nil
     let package: Package
 }
 
@@ -20,6 +22,33 @@ struct Locked {
     var name = ""
     var source = ""
     var revision: String? = nil
+    var version: Version? = nil
+    var checksum: String? = nil
+    // nil if there is a requirement this compiler cannot read.
+    var dependencies: [Requirement]? = []
+
+    // The version of a registry's package, if the entry is complete.
+    var release: Release? {
+        guard let v = version, let c = checksum, let d = dependencies else {
+            return nil
+        }
+        return Release(version: v, checksum: c, dependencies: d)
+    }
+}
+
+// The requirements in a lock file, `["Net >=1.0, <3"]`, or nil. One may have
+// commas itself, so each is what is between quotes.
+func lockedRequirements(_ value: String) -> [Requirement]? {
+    let parts = value.split(separator: "\"", omittingEmptySubsequences: false).map { String($0) }
+    var out: [Requirement] = []
+    for i in stride(from: 1, to: parts.count, by: 2) {
+        let words = parts[i].split(separator: " ", maxSplits: 1, omittingEmptySubsequences: false).map { String($0) }
+        guard words.count == 2, isPackageName(words[0]), let versions = parseRequirement(words[1]) else {
+            return nil
+        }
+        out.append(Requirement(name: words[0], versions: versions))
+    }
+    return out
 }
 
 func readLock(_ path: String) -> [Locked] {
@@ -27,13 +56,19 @@ func readLock(_ path: String) -> [Locked] {
         return []
     }
     var out: [Locked] = []
-    for raw in text.split(separator: "\n") {
-        let line = withoutComment(String(raw))
+    for raw in textLines(text) {
+        let line = withoutComment(raw)
         if line == "[[package]]" {
             out.append(Locked())
             continue
         }
-        guard !out.isEmpty, let field = keyValue(line), let v = stringValue(field.value) else {
+        guard !out.isEmpty, let field = keyValue(line) else {
+            continue
+        }
+        if field.key == "dependencies" {
+            out[out.count - 1].dependencies = lockedRequirements(field.value)
+        }
+        guard let v = stringValue(field.value) else {
             continue
         }
         switch field.key {
@@ -43,6 +78,10 @@ func readLock(_ path: String) -> [Locked] {
             out[out.count - 1].source = v
         case "rev":
             out[out.count - 1].revision = v
+        case "version":
+            out[out.count - 1].version = parseVersion(v)
+        case "checksum":
+            out[out.count - 1].checksum = isChecksum(v) ? v : nil
         default:
             break
         }
@@ -56,6 +95,13 @@ func writeLock(_ path: String, _ deps: [ResolvedPackage]) throws {
         text += "\n[[package]]\nname = \"\(d.name)\"\nsource = \"\(d.source)\"\n"
         if let r = d.revision {
             text += "rev = \"\(r)\"\n"
+        }
+        if let r = d.release {
+            text += "version = \"\(r.version.text)\"\nchecksum = \"\(r.checksum)\"\n"
+            if !r.dependencies.isEmpty {
+                let items = r.dependencies.map { "\"\($0.name) \($0.versions.text)\"" }
+                text += "dependencies = [\(items.joined(separator: ", "))]\n"
+            }
         }
     }
     if let old = try? String(contentsOfFile: path, encoding: .utf8), old == text {
@@ -106,8 +152,7 @@ func checkOut(_ url: String, _ dir: String, _ revision: GitRevision, _ locked: S
     if FileManager.default.fileExists(atPath: marker) {
         let origin = capture(["git", "-C", dir, "remote", "get-url", "origin"])
         if origin.code != 0 || origin.output.trimmingCharacters(in: .whitespacesAndNewlines) != url {
-            // `rm` does not follow symbolic links.
-            if run(["rm", "-rf", "--", dir]) != 0 {
+            if !removeTree(dir) {
                 throw UsageError(message: "cannot remove '\(dir)'")
             }
         }
@@ -166,6 +211,8 @@ final class DependencyFinder {
     var done: [ResolvedPackage] = []
     // The chain of dependencies being resolved, for cycles.
     var stack: [String]
+    // What packages from paths and git require from registries.
+    var wants: [Want] = []
 
     init(_ root: Package, _ lock: [Locked]) {
         self.root = root
@@ -183,8 +230,11 @@ final class DependencyFinder {
             var dir = ""
             var source = ""
             switch dep.source {
-            case .registry:
-                throw NotPorted(what: "packages from a registry")
+            case .registry(let r):
+                let registry = try about(dep.name) { try package.registry(r, root) }
+                wants.append(
+                    Want(name: dep.name, registry: registry, versions: dep.version!, by: package.manifest.name))
+                continue
             case .path(let p):
                 let path = p.hasPrefix("/") ? p : joinPath(package.root, p)
                 guard let real = realPath(path) else {
@@ -214,10 +264,81 @@ final class DependencyFinder {
             stack.append(dep.name)
             try addDependencies(of: found)
             stack.removeLast()
-            // Every package comes after its dependencies.
             done.append(ResolvedPackage(name: dep.name, source: source, revision: revision, package: found))
         }
     }
+
+    // Chooses, downloads and loads the packages from registries.
+    func addRegistryPackages() throws {
+        var local = [root.manifest.name: LocalPackage(version: parseVersion(root.manifest.version))]
+        for d in done {
+            local[d.name] = LocalPackage(version: parseVersion(d.package.manifest.version))
+        }
+        let lock = lock
+        let base = base
+        let locked = { (name: String, registry: Registry) -> Release? in
+            lock.first { $0.name == name && $0.source == registry.source(base) }?.release
+        }
+        // The lock file has everything unless a requirement changed, and
+        // then nothing needs the registry's index.
+        var picks: [Pick] = []
+        do {
+            picks = try VersionSolver(lockOnly: true, local: local, locked: locked).solve(wants)
+        } catch is UsageError {
+            picks = try VersionSolver(lockOnly: false, local: local, locked: locked).solve(wants)
+        }
+        for p in picks {
+            let what = "'\(p.name)' \(p.release.version.text)"
+            if let l = locked(p.name, p.registry), compareVersions(l.version, p.release.version) == 0,
+                l.checksum != p.release.checksum
+            {
+                throw UsageError(
+                    message: "\(what) in \(p.registry.location) is not the one in \(lockName): its checksum changed from \(l.checksum) to \(p.release.checksum)")
+            }
+            let dir = try p.registry.fetch(p.name, p.release, joinPath(root.buildDirectory, "registry"))
+            let package = try loadDependency(p.name, dir)
+            // Versions were chosen by what the index says of the package.
+            if !isAsPublished(package.manifest, p.release) {
+                throw UsageError(
+                    message: "\(what) from \(p.registry.location) has a manifest that differs from the registry's index")
+            }
+            done.append(
+                ResolvedPackage(
+                    name: p.name, source: p.registry.source(base), release: p.release, package: package))
+        }
+    }
+
+    // Moves the dependencies of `package` from `done` to `out`, each after
+    // the ones it needs.
+    func order(_ package: Package, _ out: inout [ResolvedPackage]) throws {
+        for dep in package.manifest.dependencies {
+            if let i = stack.firstIndex(of: dep.name) {
+                throw cycle(stack, i, dep.name)
+            }
+            guard let i = done.firstIndex(where: { $0.name == dep.name }) else {
+                continue
+            }
+            let d = done.remove(at: i)
+            stack.append(dep.name)
+            try order(d.package, &out)
+            stack.removeLast()
+            out.append(d)
+        }
+    }
+}
+
+// Whether a package's manifest says what the registry's index does.
+func isAsPublished(_ m: Manifest, _ release: Release) -> Bool {
+    if m.version != release.version.text || m.dependencies.count != release.dependencies.count {
+        return false
+    }
+    for (d, r) in zip(m.dependencies, release.dependencies) {
+        guard case .registry(let from) = d.source, from == nil, d.name == r.name, d.version?.text == r.versions.text
+        else {
+            return false
+        }
+    }
+    return true
 }
 
 // The package `name` in `dir`, which must be a library of that name.
@@ -246,25 +367,30 @@ func checkVersion(_ dep: Dependency, _ package: Package) throws {
 }
 
 // The dependencies of `package`, each before the ones that use it, checked
-// out; writes the lock file. Dependencies from git keep the commits in the
-// lock file unless `update` is set.
+// out; writes the lock file. Dependencies from git and registries keep the
+// commits and versions in the lock file unless `update` is set.
 func resolveDependencies(_ package: Package, update: Bool) throws -> [ResolvedPackage] {
     let path = joinPath(package.root, lockName)
     let finder = DependencyFinder(package, update ? [] : readLock(path))
     try finder.addDependencies(of: package)
+    if !finder.wants.isEmpty {
+        try finder.addRegistryPackages()
+    }
+    var done: [ResolvedPackage] = []
+    try finder.order(package, &done)
     // `my-lib` and `my_lib` are both the module `my_lib`.
     var owners = [package.module: package.manifest.name]
-    for d in finder.done {
+    for d in done {
         let module = d.package.module
         if let other = owners[module] {
             throw UsageError(message: "the packages '\(other)' and '\(d.name)' are both the module '\(module)'")
         }
         owners[module] = d.name
     }
-    if !finder.done.isEmpty || FileManager.default.fileExists(atPath: path) {
-        try writeLock(path, finder.done)
+    if !done.isEmpty || FileManager.default.fileExists(atPath: path) {
+        try writeLock(path, done)
     }
-    return finder.done
+    return done
 }
 
 // `tinyswift update`: resolves the dependencies again, without the lock
@@ -273,8 +399,13 @@ func updateDependencies() throws -> Int32 {
     let package = try loadPackage(".")
     do {
         for d in try resolveDependencies(package, update: true) {
-            let revision = d.revision.map { " @ " + String($0.prefix(12)) } ?? ""
-            print("\(d.name) \(d.source)\(revision)")
+            var now = ""
+            if let r = d.revision {
+                now = " @ " + String(r.prefix(12))
+            } else if let r = d.release {
+                now = " @ " + r.version.text
+            }
+            print("\(d.name) \(d.source)\(now)")
         }
     } catch let e as UsageError {
         printError("error: \(e.message)")

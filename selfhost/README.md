@@ -238,7 +238,9 @@ Not lowered: C functions that take or return structs or function pointers,
 options, the manifest and the files, runs the ported front end, reports
 errors with their source lines, and hands the finished tinyIR to the Rust
 compiler, which optimizes it, generates code and links. `build`, `run`,
-`check`, `test`, `run-ir`, `emit-ir` and `new` work this way.
+`check`, `test`, `run-ir` and `emit-ir` work this way. It finds the packages
+that a package needs, in directories, git repositories and registries, and has
+the commands `new`, `add`, `update`, `publish` and `yank`.
 `scripts/bootstrap.sh` builds it with itself:
 
 ```sh
@@ -249,8 +251,8 @@ target/selfhost/bin/tinyswift run examples/fib.swift
 The Rust compiler is called `tinyswift-backend` there, and
 `$TINYSWIFT_BACKEND` names another one. What the port cannot do yet is given
 to the Rust compiler with the same arguments, so every command and program
-still works: the C back end, packages from a registry, tasks, JSON
-diagnostics, libraries, the language and tool servers. With
+still works: the C back end, tasks, JSON diagnostics, libraries, the
+language and tool servers. With
 `TINYSWIFT_ONLY_PORTED=1` that is an error instead, which is how the tests
 make sure that the port did the work.
 
@@ -261,9 +263,7 @@ result, and pointers to optional pointers.
 
 ## Next steps
 
-1. Packages from a registry in the driver. Those from paths and git work
-   (`driver/dependencies.swift`).
-2. Real tasks, on the runtime the Rust compiler uses.
+1. Real tasks, on the runtime the Rust compiler uses.
 
 A self-hosted front end was the goal. The back ends can stay in Rust behind
 tinyIR.

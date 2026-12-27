@@ -11,6 +11,8 @@ struct Manifest {
     // C libraries to link with.
     var link: [String] = []
     var dependencies: [Dependency] = []
+    // `[registries]`: names and locations.
+    var registries: [String: String] = [:]
 }
 
 // An entry of `[dependencies]`.
@@ -25,7 +27,8 @@ enum DependencySource {
     // Relative to the package that declares it.
     case path(String)
     case git(String, GitRevision)
-    case registry
+    // One of the names in `[registries]`, or the default registry.
+    case registry(String?)
 }
 
 enum GitRevision {
@@ -62,6 +65,15 @@ func stringArray(_ text: String) -> [String]? {
         out.append(s)
     }
     return out
+}
+
+// The lines of `text`, which may end as on Windows.
+func textLines(_ text: String) -> [String] {
+    var lines = text.replacing("\r\n", with: "\n").split(separator: "\n", omittingEmptySubsequences: false).map { String($0) }
+    if lines.last == "" {
+        lines.removeLast()
+    }
+    return lines
 }
 
 // `key = value`, without the spaces around them, or nil.
@@ -194,20 +206,19 @@ func parseDependency(_ name: String, _ value: String) throws -> Dependency {
     if !isPackageName(name) {
         throw UsageError(message: "'\(name)' cannot be the name of a package in a registry")
     }
-    return Dependency(name: name, source: .registry, version: version)
+    return Dependency(name: name, source: .registry(fields["registry"]), version: version)
 }
 
 func parseManifest(_ text: String) throws -> Manifest {
     var m = Manifest()
     var section = ""
     var number = 0
-    var registries: [String] = []
     func at(_ message: String) -> UsageError {
         return UsageError(message: "\(manifestName):\(number): \(message)")
     }
-    for raw in text.split(separator: "\n", omittingEmptySubsequences: false) {
+    for raw in textLines(text) {
         number += 1
-        let line = withoutComment(String(raw))
+        let line = withoutComment(raw)
         if line.isEmpty {
             continue
         }
@@ -241,10 +252,10 @@ func parseManifest(_ text: String) throws -> Manifest {
             guard let location = stringValue(value), !location.isEmpty else {
                 throw at("the registry '\(key)' must be a string: a URL or a directory")
             }
-            if !isValidName(key) || registries.contains(key) {
+            if !isValidName(key) || m.registries[key] != nil {
                 throw at("invalid or duplicate registry name '\(key)'")
             }
-            registries.append(key)
+            m.registries[key] = location
         } else if section.isEmpty {
             throw at("'\(key)' must be in the [package] section")
         } else if key == "link" {
