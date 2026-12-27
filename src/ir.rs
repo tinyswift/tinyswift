@@ -498,13 +498,17 @@ pub struct Module {
     pub funcs: Vec<Function>,
     /// Top-level variables, zero-initialized; `main` assigns them in order.
     pub globals: Vec<(String, Type)>,
-    /// Functions exported from Wasm (`@_expose(wasm)`).
+    /// Functions exported from Wasm (`@_expose(wasm)`), or to the C source
+    /// of a library.
     pub exports: Vec<Export>,
     /// C source that native code links with: shims through which C
     /// functions taking or returning structs by value are called.
     pub c_source: String,
     /// See `Checked::parallel`.
     pub parallel: bool,
+    /// For a static C library: what the runtime's names end with (see
+    /// `crate::library`). Empty for a program.
+    pub library: String,
 }
 
 /// A function exported from Wasm.

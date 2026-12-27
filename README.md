@@ -542,6 +542,31 @@ tinyswift import-c /usr/include/math.h -o cmath.swift
 tinyswift run main.swift vec.swift vec.c
 ```
 
+### Libraries for C
+
+`build --emit-library` makes a static library of a file or package without
+top-level code, `lib<name>.a`, and a header, `<name>.h`, with its
+`@_cdecl` functions. They take and return numbers, `Bool`, pointers and
+structs of those:
+
+```swift
+struct Vec2 { var x: Double; var y: Double }
+
+@_cdecl("geo_add") func add(_ a: Vec2, _ b: Vec2) -> Vec2 {
+    return Vec2(x: a.x + b.x, y: a.y + b.y)
+}
+```
+
+```sh
+tinyswift build --emit-library geometry.swift   # libgeometry.a, geometry.h
+cc app.c -L. -lgeometry -lm -lpthread -o app
+```
+
+C sources and objects on the command line go into the library too. A
+program can use several such libraries. Each has a state of its own, which
+one thread at a time uses: a call waits for the calls that other threads
+make to the same library.
+
 ## Concurrency
 
 `async` functions, `await`, `Task`, `async let` and actors are type-checked

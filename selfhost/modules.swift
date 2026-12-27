@@ -585,6 +585,9 @@ final class Resolver {
             for i in 0..<out[k].exposed.count {
                 out[k].exposed[i] = try itemName(out[k].exposed[i], out[k].exposedAt[i])
             }
+            for i in 0..<out[k].cdecls.count {
+                out[k].cdecls[i].function = try itemName(out[k].cdecls[i].function, out[k].cdecls[i].at)
+            }
         }
         if !out.isEmpty {
             out[0].overloads = overloads

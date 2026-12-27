@@ -28,6 +28,8 @@ struct Options {
     // Whether errors are printed as JSON.
     var json = false
     var staticLink = false
+    // `build --emit-library`: a C library and its header.
+    var library = false
     // C objects and libraries, for the linker.
     var link: [String] = []
     var runArguments: [String] = []
@@ -77,7 +79,9 @@ func parseOptions(_ args: [String]) throws -> Options {
             }
         } else if a == "--diagnostics=json" || a == "--diagnostics=text" {
             o.json = a.hasSuffix("json")
-        } else if ["--no-alloc", "--strict-memory-safety", "--emit-library"].contains(a) {
+        } else if a == "--emit-library" {
+            o.library = true
+        } else if a == "--no-alloc" || a == "--strict-memory-safety" {
             throw NotPorted(what: "'\(a)'")
         } else if a == "--" {
             o.runArguments = Array(args[(i + 1)...])
@@ -91,6 +95,9 @@ func parseOptions(_ args: [String]) throws -> Options {
             o.inputs.append(a)
         }
         i += 1
+    }
+    if o.library && o.command != "build" {
+        throw UsageError(message: "'--emit-library' works with 'build'")
     }
     if o.command == "run" && o.target != nil {
         throw UsageError(message: "'run' cannot run a cross-compiled program; use 'build'")
