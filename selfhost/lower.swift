@@ -153,6 +153,15 @@ struct Frame {
     var accesses: [Int] = []
     var sites: [Site] = []
     var inSite = false
+    // For parallel.swift: the functions whose addresses it takes, whether
+    // it needs the main thread, the actor it is a member of, and whether a
+    // closure uses the variables of the actor `self`. How many closures it
+    // has.
+    var takes: [String: Bool] = [:]
+    var needsMain = false
+    var actor: String? = nil
+    var usesState = false
+    var closures = 0
 }
 
 // A function made for a type, by what it does.
@@ -249,7 +258,6 @@ final class Lower {
     // Methods of `any P` values and overridden methods: each is a function
     // that picks the method by the object's type, made at the end.
     var dispatchers: [Dispatcher] = []
-    var closures = 0
     // Unqualified `main` scope: every global of the program.
     var allGlobals: [String: VarInfo] = [:]
     // The label of the next statement.
@@ -273,6 +281,8 @@ final class Lower {
     var ownerships: [String: String] = [:]
     // What the closure lowered last captures.
     var lastCaptured: [Int] = []
+    // Whether it uses the variables of the actor `self` (see parallel.swift).
+    var stateUsed = false
     // Every access noted, numbers for the globals used, and the functions
     // whose addresses are taken (see access.swift).
     var accesses: [Access] = []
@@ -282,6 +292,21 @@ final class Lower {
     var passing = false
     var globalNumbers: [String: Int] = [:]
     var addressed: [String: Bool] = [:]
+    // For parallel.swift: whether tasks run on several threads, and what
+    // an earlier lowering found out for that; ...
+    var parallel = false
+    var found = Moves()
+    // ... the child tasks, the tasks that start on their actor, the actors
+    // that need the main thread and the types marked `@MainActor`.
+    var nextTask = TaskKind.none
+    var candidates: [String] = []
+    var onActor: [String: Bool] = [:]
+    var leaky: [String: Bool] = [:]
+    var mainTypes: [String: Bool] = [:]
+    // Numbers for the static properties, and whether any object has a weak
+    // reference.
+    var staticNumbers: [String: Int] = [:]
+    var usesWeak = false
 
     init(_ checker: Checker, _ module: String) {
         c = checker
@@ -356,10 +381,10 @@ final class Lower {
     }
 
     // Where the first property is in objects of type `t`. Those of classes
-    // start with the object's weak box, or 0.
+    // start with the object's weak box, or 0. An actor's lock follows it.
     func start(_ t: Ty) -> Int {
         if case .named(let n) = t, info(n).isClass {
-            return 24
+            return parallel && info(n).isActor ? actorLock + 8 : 24
         }
         return 16
     }
@@ -441,6 +466,7 @@ final class Lower {
     func callRaw(_ name: String, _ args: [Int], _ types: [String]) -> [Int] {
         let n = irName(name)
         calls(n)
+        usesWeak = usesWeak || name == "$weakBox"
         return callText("call \(n)(\(list(args)))", types)
     }
 
@@ -652,6 +678,9 @@ final class Lower {
     func address(_ function: String) -> Int {
         let n = irName(function)
         addressed[n] = true
+        if !n.contains("$destroy") {
+            f.takes[n] = true
+        }
         return op("Int", "addr \(n)")
     }
 
@@ -939,7 +968,8 @@ final class Lower {
             lines.append(b.term.isEmpty ? "    unreachable" : b.term)
         }
         lines.append("}\n")
-        out.append(Code(name: name, lines: lines, next: f.next, calls: f.calls, accesses: f.accesses, sites: f.sites))
+        out.append(Code(name: name, lines: lines, next: f.next, calls: f.calls, accesses: f.accesses, sites: f.sites,
+            takes: f.takes, needsMain: f.needsMain, actor: f.actor))
     }
 
     // The types a function returns: its result, then the variables handed
@@ -981,6 +1011,15 @@ final class Lower {
         enterContext(b.owner, b.types)
         let sig = d.kind == "deinit" ? b.sig : try c.signature(d, b.owner)
         begin(symbol)
+        f.needsMain = d.mainActor
+        var onActor = false
+        if let o = b.owner {
+            f.needsMain = f.needsMain || (d.kind != "deinit" && onMainActor(o))
+            if isActor(o) {
+                f.actor = o
+                onActor = parallel && !d.nonisolated && ["normal", "getter", "setter"].contains(d.kind)
+            }
+        }
         var names: [String: Bool] = [:]
         closureNames(d.body, false, &names)
         f.closureNames = names
@@ -1054,7 +1093,7 @@ final class Lower {
             // An error may be on its way while objects end.
             f.around = takeError().id
         }
-        try body(d.body)
+        try body(onActor ? locked(d.body, f.ret) : d.body)
         if isInit, !delegates, let o = b.owner, let p = info(o).superclass, !callsSuperInit(d.body), !f.dead {
             initialize(p, raw(localNamed("self")!))
         }
@@ -1099,7 +1138,7 @@ final class Lower {
         try unwind(f.base)
         let thrown = error >= 0 ? error : f.around
         if thrown >= 0 {
-            emit("store @$error, %\(thrown)")
+            storeError(thrown)
         }
         var results: [Int] = []
         if v.id >= 0 {
@@ -1183,15 +1222,25 @@ final class Lower {
         c.staticCtx = s.owner
         let name = s.owner + "." + s.name
         begin("$init:" + name)
-        let done = op("Bool", "load \(irName("$done:" + name))")
-        let first = branch(op("Bool", "not %\(done)"))
-        emit("store \(irName("$done:" + name)), %\(op("Bool", "const true"))")
+        let number = staticNumbers[name]!
+        var first: Edge
+        if parallel {
+            let ours = callRaw("c:ts_par_once", [int(number)], ["Int"])[0]
+            first = branch(binary("Bool", "ne", ours, int(0)))
+        } else {
+            let done = op("Bool", "load \(irName("$done:" + name))")
+            first = branch(op("Bool", "not %\(done)"))
+            emit("store \(irName("$done:" + name)), %\(op("Bool", "const true"))")
+        }
         let d = c.staticDecls[name]!
         var names: [String: Bool] = [:]
         closureNames(d.value, false, &names)
         f.closureNames = names
         let v = own(try value(d.value, info(s.owner).statics[s.name]!.ty))
         emit("store \(irName(name)), %\(v.id)")
+        if parallel {
+            _ = callRaw("c:ts_par_once_done", [int(number)], [])
+        }
         let last = edge()
         _ = join([first, last], 0)
         terminate("return")
@@ -1203,7 +1252,7 @@ final class Lower {
     // Checks for an error after a call that may throw.
     // `made` is a new value whose initializer was called.
     func checkError(_ made: Val? = nil) throws {
-        let e = op("Int", "load @$error")
+        let e = loadError()
         let bad = branch(binary("Bool", "eq", e, int(0)))
         let good = edge()
         resume(bad)
@@ -1254,7 +1303,7 @@ final class Lower {
             let error = defers ? takeError().id : -1
             try unwind(h.scopes)
             if defers {
-                emit("store @$error, %\(error)")
+                storeError(error)
             }
             f.handlers[f.handlers.count - 1].edges.append(edge())
             startDead()
@@ -1290,8 +1339,15 @@ final class Lower {
         var names: [String: Bool] = [:]
         var stmts: [Stmt] = []
         for item in items {
-            if case .statement(let s) = item {
+            switch item {
+            case .statement(let s):
                 stmts.append(s)
+            case .typeDecl(let d) where d.mainActor:
+                mainTypes[d.name] = true
+            case .enumDecl(let d) where d.mainActor:
+                mainTypes[d.name] = true
+            default:
+                break
             }
         }
         closureNames(stmts, false, &names)
@@ -1341,6 +1397,11 @@ final class Lower {
         text.append("")
         for code in out {
             text += code.lines
+        }
+        if parallel {
+            text += [
+                "func @$usesWeak() -> (Bool) {", "b0:", "    %0: Bool = const \(usesWeak)", "    return %0", "}", "",
+            ]
         }
         return text.joined(separator: "\n")
     }

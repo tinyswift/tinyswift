@@ -134,7 +134,7 @@ extension Lower {
             try switchStmt(label, subject, cases)
         case .throwStmt(let e):
             let v = try coerce(lower(e, f.errorType), anyError)
-            emit("store @$error, %\(own(v).id)")
+            storeError(own(v).id)
             try propagate()
         case .doCatch(let body, let catches):
             try doCatch(body, catches)
@@ -781,7 +781,7 @@ extension Lower {
         }
         if !f.dead {
             retain(e.id)
-            emit("store @$error, %\(e.id)")
+            storeError(e.id)
             try propagate()
         }
         scopes[scopes.count - 1].locals = []
@@ -803,8 +803,8 @@ extension Lower {
         guard let info = c.scopes[c.scopes.count - 1][key], let unique = info.label, let sig = c.localSigs[unique] else {
             throw missing("this local function")
         }
-        closures += 1
-        let name = "\(f.name) func \(d.name) \(closures)"
+        f.closures += 1
+        let name = "\(f.name) func \(d.name) \(f.closures)"
         let t = Ty.function(sig.params, sig.ret, "")
         // A place for it, so that it can call itself.
         let uid = local("", Val(id: int(0), ty: t, owned: true), false)
@@ -819,6 +819,9 @@ extension Lower {
             single = true
         }
         try closureBody(name, names, sig.params, sig.inouts, sig.ret, d.body, single, uid)
+        if d.mainActor {
+            out[out.count - 1].needsMain = true
+        }
         let object = closureObject(name, t)
         f.env[locals[uid].index] = object.id
     }

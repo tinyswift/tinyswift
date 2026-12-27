@@ -191,7 +191,7 @@ extension Lower {
     func copy(_ name: String, _ t: Ty) throws {
         begin(name)
         let p = fresh()
-        let count = op("Int", "load [%\(p)]")
+        let count = callRaw("$references", [p], ["Int"])[0]
         let shared = branch(binary("Bool", "eq", count, int(1)))
         terminate("return %\(p)")
         resume(shared)
@@ -217,6 +217,9 @@ extension Lower {
         var slots = [int(0)]
         guard case .named(let n) = t else {
             return
+        }
+        if start(t) > 24 {
+            slots.append(int(0))
         }
         for field in info(n).fields {
             if let inner = optionalInner(field.ty!), !field.weak {
@@ -558,6 +561,11 @@ extension Lower {
             case "show", "showNested":
                 terminate("return %\(try show(args[0], v, d.kind == "showNested"))")
             default:
+                if d.kind == "method" {
+                    outsideCall(n, d.sig)
+                } else if isActor(n) {
+                    leaky[n] = true
+                }
                 if let s = memberSig(n, d.kind, d.sig), !s.symbol.isEmpty {
                     let r = callRaw(need(s.symbol), [v.id] + args, results)
                     terminate(r.isEmpty ? "return" : "return %\(own(coerced(Val(id: r[0], ty: s.ret, owned: true), d.sig.ret)).id)")

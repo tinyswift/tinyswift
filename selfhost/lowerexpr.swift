@@ -507,6 +507,7 @@ extension Lower {
 
     func loadGlobal(_ name: String, _ mutable: Bool, _ t: Ty) -> Val {
         var v = movable(Val(id: op(irType(t), "load \(irName(name))"), ty: t, risk: mutable ? 2 : 0), .global(name))
+        usesGlobal(name, mutable, t)
         if mutable {
             let s = globalStorage(name)
             used(s)
@@ -526,6 +527,7 @@ extension Lower {
             asked[ensure] = true
             globals.append("global \(irName(name)): \(irType(c.structs[owner]!.statics[n]!.ty))")
             globals.append("global \(irName("$done:" + name)): Bool")
+            staticNumbers[name] = staticNumbers.count
             staticWork.append(StaticWork(owner: owner, name: n))
         }
         _ = callRaw(ensure, [], [])
@@ -758,6 +760,9 @@ extension Lower {
     func property(_ v: Val, _ n: String, _ field: String, _ t: Ty) throws -> Val {
         if let g = c.getterNamed(n, field) {
             let x = v.risk == 2 ? hold(v) : v
+            if !isSelf(v) {
+                outsideCall(n, g)
+            }
             let r = callRaw(method(g, "getter", n), [x.id], [irType(t)])[0]
             drop(x)
             return Val(id: r, ty: g.ret, owned: true)
@@ -771,6 +776,12 @@ extension Lower {
             return Val(id: x, ty: t, owned: true)
         }
         let changes = info(n).isClass && fieldNamed(info(n), field)!.mutable
+        if info(n).isClass {
+            usesProperty(v, n, field, t)
+            if parallel && changes && isActor(n) && !isSelf(v) {
+                return lockedRead(v, n, field, t)
+            }
+        }
         let s = changes ? propertyStorage(v.id, n, field) : v.storage
         if changes {
             used(s)
@@ -1043,8 +1054,8 @@ extension Lower {
 
     // Takes the thrown error out of `$error`.
     func takeError() -> Val {
-        let e = op("Int", "load @$error")
-        emit("store @$error, %\(int(0))")
+        let e = loadError()
+        storeError(int(0))
         return Val(id: e, ty: anyError, owned: true)
     }
 
@@ -1195,6 +1206,9 @@ extension Lower {
                 throw missing("this subscript")
             }
             let v = try lower(base, nil)
+            if !isSelf(v) {
+                outsideCall(n, sig)
+            }
             return try invoke("call " + irName(method(sig, "getter", n)), v, nil, sig, r.args)
         default:
             throw missing("this subscript")
@@ -1237,6 +1251,8 @@ extension Lower {
         var x = x
         let keeps = !passing
         passing = false
+        let task = nextTask
+        nextTask = .none
         guard case .function(let params, let ret, _) = t else {
             throw missing("this closure")
         }
@@ -1269,6 +1285,7 @@ extension Lower {
             x.captureNames = []
             x.captureValues = []
             passing = !keeps
+            nextTask = task
             let r = try closure(x, t)
             try pop()
             return r
@@ -1277,13 +1294,20 @@ extension Lower {
         for k in 0..<params.count {
             names.append(k < x.params.count ? x.params[k].name : "$\(k)")
         }
-        closures += 1
-        let name = "\(f.name) closure \(closures)"
+        let name = nextClosure
+        f.closures += 1
+        if parallel && found.onActor[name] != nil {
+            x.body = locked(x.body, ret)
+        }
         var single = false
         if x.body.count == 1, case .expr = x.body[0].kind {
             single = true
         }
         try closureBody(name, names, params, [], ret, x.body, single, -1)
+        if x.mainActor {
+            out[out.count - 1].needsMain = true
+        }
+        noteTask(name, task, stateUsed)
         for uid in lastCaptured where keeps {
             escaped["var \(uid)"] = true
         }
@@ -1374,8 +1398,10 @@ extension Lower {
         c.inInit = savedInit
         finish(types, resultTypes(ret, finals))
         lastCaptured = f.captured
+        stateUsed = f.usesState
         outers.removeLast()
         f = outer
+        f.usesState = f.usesState || stateUsed
         tags = savedTags
     }
 }

@@ -138,6 +138,7 @@ extension Lower {
             }
             let t = try typeOf(e, nil)
             if let g = try globalNamed(n) {
+                usesGlobal(g.name, g.mutable, t)
                 return Place(root: .global(g.name), ty: t)
             }
         case .checked(let i):
@@ -164,7 +165,9 @@ extension Lower {
                 return try place(.member(.selfRef, field))
             }
             if let o = typeNamed(base) {
-                return Place(root: .global(try staticGlobal(o, field)), ty: try typeOf(e, nil))
+                let t = try typeOf(e, nil)
+                usesGlobal(o + "." + field, c.structs[o]!.statics[field]?.mutable ?? true, t)
+                return Place(root: .global(try staticGlobal(o, field)), ty: t)
             }
             return try memberPlace(base, field)
         case .subscriptDefault(let base, let key, let other):
@@ -209,6 +212,14 @@ extension Lower {
             if isClass {
                 let v = own(try lower(base, nil))
                 p = Place(root: .value(v), ty: bt, holds: [v])
+                if isActor(n) {
+                    if isSelf(v) {
+                        f.usesState = true
+                    } else {
+                        // Changed from outside.
+                        leaky[n] = true
+                    }
+                }
             } else {
                 p = try place(base)
             }
@@ -221,8 +232,11 @@ extension Lower {
                 p.ty = g.ret
                 return p
             }
-            guard let f = fieldNamed(info(n), field), let t = f.ty else {
+            guard let x = fieldNamed(info(n), field), let t = x.ty else {
                 throw missing("this place")
+            }
+            if isClass, case .function = optionalInner(t) ?? t, !holdsTask(n) {
+                f.needsMain = true
             }
             if case .memory(let at, let offset) = p.root, p.steps.isEmpty {
                 let k = (self.offset(n, field) - 16) / 8
@@ -698,9 +712,10 @@ extension Lower {
             "__tsCoSpawn": "ts_co_spawn", "__tsCoYield": "ts_co_yield", "__tsCoSleep": "ts_co_sleep",
             "__tsCoPark": "ts_co_park", "__tsCoLock": "ts_co_lock", "__tsCoUnlock": "ts_co_unlock",
             "__tsCoWake": "ts_co_wake", "__tsMutexLock": "ts_par_mutex_lock#p.",
-            "__tsMutexUnlock": "ts_par_mutex_unlock#p.",
+            "__tsMutexUnlock": "ts_par_mutex_unlock#p.", "__tsActorEnter": "ts_co_actor_enter#p.",
+            "__tsActorLeave": "ts_co_actor_leave#p..", "__tsRandomShared": "ts_par_random",
         ]
-        guard let name = names[sig.name] else {
+        guard let name = names[sig.name], parallel || sig.name != "__tsRandomShared" else {
             return nil
         }
         var vals: [Val] = []
@@ -712,6 +727,8 @@ extension Lower {
         }
         if sig.name.hasPrefix("__tsMutex"), case .named(let n) = vals[0].ty {
             ids[0] = binary("Int", "wadd", ids[0], int(offset(n, "__lock")))
+        } else if sig.name.hasPrefix("__tsActor") {
+            ids[0] = binary("Int", "wadd", ids[0], int(actorLock))
         } else if sig.name == "__tsCoSpawn" {
             // The task may use what the caller is changing: it then starts
             // later.
@@ -763,11 +780,11 @@ extension Lower {
     // the accesses in progress (`ACCESSES` in src/ir/rt.rs) are put aside:
     // each task has its own.
     func switchCall(_ name: String, _ args: [Int], _ types: [String]) -> [Int] {
-        let quiet = ["c:ts_co_lock", "c:ts_co_unlock", "c:ts_co_wake"]
+        let quiet = ["c:ts_co_lock", "c:ts_co_unlock", "c:ts_co_wake", "c:ts_co_actor_leave#p.."]
         if !name.hasPrefix("c:ts_co_") || quiet.contains(name) {
             return callRaw(name, args, types)
         }
-        let at = int(5136)
+        let at = threadSlot(accessSlot)
         let mine = op("Int", "load [%\(at)]")
         emit("store [%\(at)], %\(int(0))")
         let r = callRaw(name, name == "c:ts_co_spawn" ? args + [mine] : args, types)
@@ -803,8 +820,14 @@ extension Lower {
         let sig = try libraryFunc(names[base]!, types)
         var body = x
         body.isTask = true
+        var moves = false
+        if case .method = callee {
+            moves = mayMove(x)
+        } else {
+            nextTask = .stays
+        }
         return try invoke(
-            "call " + irName(need(sig.symbol)), nil, nil, sig, [unlabeled(.closure(body)), unlabeled(.bool(false))])
+            "call " + irName(need(sig.symbol)), nil, nil, sig, [unlabeled(.closure(body)), unlabeled(.bool(moves))])
     }
 
     func callSig(_ callee: Callee, _ r: CallRecord, _ sig: Sig, _ t: Ty) throws -> Val {
@@ -849,7 +872,7 @@ extension Lower {
             if let v = try intrinsic(sig, r.args, t) {
                 return v
             }
-            return try invoke("call " + irName(need(sig.symbol)), nil, nil, sig, r.args)
+            return try invoke("call " + irName(need(sig.symbol)), nil, nil, sig, flagTask(r.args, sig))
         }
         if d.kind == "static" {
             return try invoke("call " + irName(need(sig.symbol)), nil, nil, sig, r.args)
@@ -864,6 +887,7 @@ extension Lower {
             }
         }
         if d.kind == "init" {
+            outsideCall(owner, sig)
             let target = "call " + irName(need(sig.symbol))
             if isSuper {
                 return try invoke(target, read(localNamed("self")!), nil, sig, r.args, .void)
@@ -888,14 +912,17 @@ extension Lower {
         }
         if !info(owner).isClass && sig.isMutating {
             let p = try place(recv)
-            return try invoke("call " + irName(need(sig.symbol)), nil, p, sig, r.args)
+            return try invoke("call " + irName(need(sig.symbol)), nil, p, sig, flagTask(r.args, sig))
         }
         let v = isSuper ? read(localNamed("self")!) : try lower(recv, nil)
         var target = need(sig.symbol)
         if !isSuper, case .named(let n) = v.ty {
             target = method(sig, "method", n)
         }
-        return try invoke("call " + irName(target), v, nil, sig, r.args)
+        if !isSelf(v) {
+            outsideCall(owner, sig)
+        }
+        return try invoke("call " + irName(target), v, nil, sig, flagTask(r.args, sig))
     }
 
     // `C()` for a class without initializers.
@@ -999,8 +1026,8 @@ extension Lower {
             }
             return r.isEmpty ? voidVal : Val(id: r[0], ty: t, owned: true)
         }
-        if sig.name.hasPrefix("__tsCo") || sig.name.hasPrefix("__tsMutex") {
-            return try taskCall(sig, args)
+        if let v = try taskCall(sig, args) {
+            return v
         }
         if !sig.name.hasPrefix("__ir") {
             return nil

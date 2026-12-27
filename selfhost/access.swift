@@ -45,6 +45,10 @@ struct Code {
     let calls: [String: Bool]
     let accesses: [Int]
     let sites: [Site]
+    // See `Frame`.
+    var takes: [String: Bool] = [:]
+    var needsMain = false
+    var actor: String? = nil
 }
 
 // A call that uses some storage while it runs.

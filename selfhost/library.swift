@@ -12,6 +12,9 @@ struct Library {
     var inlineArray = ""
     // The part of the runtime that is written in tinyIR.
     var runtime = ""
+    // The rest of it, for programs with tasks on one thread or on several.
+    var runtimeOne = ""
+    var runtimeParallel = ""
     // The first part of the main file of a test run.
     var testRunner = ""
 }
@@ -39,6 +42,10 @@ func parseLibrary(_ text: String) throws -> Library {
             library.inlineArray = source
         } else if name == "runtime" {
             library.runtime = source
+        } else if name == "runtimeOne" {
+            library.runtimeOne = source
+        } else if name == "runtimeParallel" {
+            library.runtimeParallel = source
         } else if name == "testRunner" {
             library.testRunner = source + "\n"
         } else if !name.isEmpty {

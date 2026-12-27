@@ -220,6 +220,8 @@ struct Closure {
     var body: [Stmt]
     // The body of `Task { ... }` (set by the type checker).
     var isTask = false
+    // Marked `@MainActor`.
+    var mainActor = false
     // Written `throws`.
     var throws = false
     // Written `async`.
@@ -369,6 +371,8 @@ struct FuncDecl {
     var consuming = false
     // `nonisolated`: an actor member used without `await`.
     var nonisolated = false
+    // Marked `@MainActor`.
+    var mainActor = false
     // The C symbol of an `@_extern(c)` function.
     var externC: String? = nil
     var name: String
@@ -444,6 +448,8 @@ struct TypeDecl {
     var nameAt = noPlace
     var superclassAt = noPlace
     var conformsAt: [Int] = []
+    // Marked `@MainActor`.
+    var mainActor = false
 }
 
 struct TypeBody {
@@ -489,6 +495,7 @@ struct EnumDecl {
     var noncopyable = false
     var nameAt = noPlace
     var conformsAt: [Int] = []
+    var mainActor = false
 }
 
 struct PropReq {
@@ -879,6 +886,7 @@ let noOpAttributes = [
 // is followed on its line by a declaration keyword (or another modifier).
 func dropAccessModifiers(_ tokens: [Token]) -> [Token] {
     var out: [Token] = []
+    let marks = mainActorMarks(tokens).marks
     var newline = false
     var i = 0
     while i < tokens.count {
@@ -904,11 +912,63 @@ func dropAccessModifiers(_ tokens: [Token]) -> [Token] {
             continue
         }
         out.append(Token(tok: t.tok, newlineBefore: t.newlineBefore || newline, spaceBefore: t.spaceBefore,
-            at: t.at))
+            at: t.at, mainActor: t.mainActor || marks[i] != nil))
         newline = false
         i += 1
     }
     return out
+}
+
+// Finds what is marked `@MainActor`, which only matters for the choice of
+// the tasks that may run on other threads: the names of functions and
+// types and the braces of closures, by their number, and whether anything
+// else is.
+func mainActorMarks(_ tokens: [Token]) -> (marks: [Int: Bool], others: Bool) {
+    let modifiers = [
+        "mutating", "final", "static", "override", "public", "private", "fileprivate", "internal", "open", "package",
+    ]
+    var marks: [Int: Bool] = [:]
+    var others = false
+    for i in 0..<tokens.count where identText(tokens[i]) == "@MainActor" {
+        var next = i + 1
+        while next < tokens.count && (word(tokens[next]).hasPrefix("@") || modifiers.contains(word(tokens[next]))) {
+            next += 1
+        }
+        if next + 1 >= tokens.count {
+            others = true
+            continue
+        }
+        // Tasks that use a stored variable are found by that.
+        var stored = ["var", "let"].contains(word(tokens[next]))
+        if stored {
+            var k = next + 1
+            while k < tokens.count && !tokens[k].newlineBefore && !isPunctToken(tokens[k], "=") {
+                if isPunctToken(tokens[k], "{") {
+                    stored = false
+                    break
+                }
+                k += 1
+            }
+        }
+        if ["func", "struct", "enum", "class"].contains(word(tokens[next])) && !identText(tokens[next + 1]).isEmpty {
+            marks[next + 1] = true
+        } else if i > 0 && isPunctToken(tokens[i - 1], "{") && ["in", "(", "["].contains(word(tokens[i + 1])) {
+            marks[i - 1] = true
+        } else if !stored {
+            others = true
+        }
+    }
+    return (marks, others)
+}
+
+// A keyword, name or operator.
+func word(_ t: Token) -> String {
+    switch t.tok {
+    case .ident(let n), .punct(let n):
+        return n
+    default:
+        return ""
+    }
 }
 
 // The memberwise initializer of a noncopyable struct without one.
@@ -2463,6 +2523,7 @@ struct Parser {
         }
         try expect("enum")
         let name = nestPrefix + (try identName("enum name"))
+        let marked = toks[pos - 1].mainActor
         let start = nameAt
         var conformsAt: [Int] = []
         let generics = try genericParams()
@@ -2509,6 +2570,7 @@ struct Parser {
         var d = EnumDecl(name: name, generics: generics, rawType: rawType, conforms: conforms, body: body)
         d.noncopyable = noncopyable
         d.nameAt = start
+        d.mainActor = marked
         d.conformsAt = conformsAt
         return d
     }
@@ -2516,6 +2578,7 @@ struct Parser {
     mutating func structDecl() throws -> TypeDecl {
         try expect("struct")
         let name = nestPrefix + (try identName("struct name"))
+        let marked = toks[pos - 1].mainActor
         let start = nameAt
         var conformsAt: [Int] = []
         let generics = try genericParams()
@@ -2591,7 +2654,7 @@ struct Parser {
         }
         return TypeDecl(
             kind: "struct", name: name, generics: generics, superclass: nil, conforms: conforms,
-            noncopyable: noncopyable, body: body, nameAt: start, conformsAt: conformsAt)
+            noncopyable: noncopyable, body: body, nameAt: start, conformsAt: conformsAt, mainActor: marked)
     }
 
     mutating func classDecl() throws -> TypeDecl {
@@ -2602,6 +2665,7 @@ struct Parser {
         let kind = identAt(0)
         _ = bump()
         let name = nestPrefix + (try identName("class name"))
+        let marked = toks[pos - 1].mainActor
         let start = nameAt
         var superclassAt = noPlace
         var conformsAt: [Int] = []
@@ -2626,7 +2690,8 @@ struct Parser {
         let body = try typeBody("class")
         return TypeDecl(
             kind: kind, name: name, generics: generics, superclass: superclass, conforms: conforms,
-            noncopyable: false, body: body, nameAt: start, superclassAt: superclassAt, conformsAt: conformsAt)
+            noncopyable: false, body: body, nameAt: start, superclassAt: superclassAt, conformsAt: conformsAt,
+            mainActor: marked)
     }
 
     mutating func extensionDecl() throws -> TypeDecl {
@@ -3222,6 +3287,7 @@ struct Parser {
         let start = here()
         try expect("func")
         let place = here()
+        let marked = toks[pos].mainActor
         // `static func == (lhs: T, rhs: T) -> Bool` defines an operator.
         let op = punctAt(0)
         var name = ""
@@ -3268,9 +3334,11 @@ struct Parser {
         } else {
             body = try functionBody()
         }
-        return FuncDecl(
+        var f = FuncDecl(
             name: name, generics: generics, params: params, isAsync: isAsync, throwing: throwing,
             throwsType: throwsType, ret: ret, body: body, at: start, nameAt: place, endAt: lastPlace())
+        f.mainActor = marked
+        return f
     }
 
     // `<T, U: P & Q>` after a declaration's name, if present.
@@ -3426,6 +3494,7 @@ struct Parser {
 
     // After `{`: `{ params in body }` or `{ body }`.
     mutating func closureExpr() throws -> Expr {
+        let marked = pos > 0 && toks[pos - 1].mainActor
         var names: [String] = []
         var values: [Expr] = []
         let listed = isPunct("[") && isCaptureList()
@@ -3506,6 +3575,7 @@ struct Parser {
         var c = Closure(params: params, implicitParams: implicitParams, ret: ret, body: body)
         c.throws = throwing
         c.isAsync = isAsync
+        c.mainActor = marked
         c.captureNames = names
         c.captureValues = values
         c.endAt = lastPlace()
