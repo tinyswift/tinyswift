@@ -36,6 +36,9 @@ hold up the other tasks.
 A peer that hangs up doesn't end the program: `write` returns false (there
 is no SIGPIPE), and reads return what arrived, then nothing.
 
+Closing a connection or listener ends other tasks' waits for it, as if it
+had failed: `accept` returns nil, and a server's loop can end.
+
 Hosts are names, resolved with the system's resolver (`resolveAddress`,
 which prefers IPv4), or IPv4 or IPv6 addresses (`parseIPv6` reads `::1`,
 `2001:db8::1` and `::ffff:10.0.0.1`). `TCPListener.listen(port:address:)`
@@ -55,7 +58,6 @@ wasmtime run -S inherit-network,allow-ip-name-lookup web.wasm serve 8080
 ```
 
 Tasks that wait for the network let the others run there too, so `serveHTTP`
-serves many connections at once. Closing a connection or listener ends the
-waits of other tasks for it, as if it had failed.
+serves many connections at once.
 `TCPConnection.fd` and `waitForIO` (and so the `TLS` package) are for native
 programs only.

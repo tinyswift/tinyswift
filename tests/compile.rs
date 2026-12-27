@@ -776,6 +776,22 @@ fn tasks_suspend() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Waits for file descriptors end when a task on another thread closes them.
+/// Native only: the runtime functions it calls exist nowhere else.
+#[test]
+fn closing_ends_waits() {
+    let clang = Command::new("clang").arg("--version").output().is_ok();
+    let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/native/close_waits.swift");
+    for backend in ["c", "cranelift", "llvm"] {
+        if cfg!(not(feature = "cranelift")) && backend == "cranelift" || backend == "llvm" && !clang {
+            continue;
+        }
+        let out = Command::new(bin()).args(["run", &format!("--backend={backend}")]).arg(&src).output().unwrap();
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(String::from_utf8_lossy(&out.stdout), "400 rounds\n", "{backend}: {err}");
+    }
+}
+
 /// `examples/http_server.swift` serves HTTP over POSIX sockets on every
 /// native backend.
 #[test]
@@ -875,7 +891,7 @@ fn tls_package() {
             return;
         }
         assert!(out.status.success(), "{backend}: {stdout}{stderr}");
-        assert!(stdout.contains("Test run with 3 tests passed"), "{backend}: {stdout}");
+        assert!(stdout.contains("Test run with 4 tests passed"), "{backend}: {stdout}");
     }
 }
 
@@ -890,7 +906,7 @@ fn net_package() {
     let out = Command::new(bin()).arg("test").current_dir(dir.join("packages/Net")).output().unwrap();
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(out.status.success(), "{stdout}{}", String::from_utf8_lossy(&out.stderr));
-    assert!(stdout.contains("Test run with 10 tests passed"), "{stdout}");
+    assert!(stdout.contains("Test run with 11 tests passed"), "{stdout}");
     let web = dir.join("examples/web");
     let backends: &[&str] = if cfg!(feature = "cranelift") { &["c", "cranelift"] } else { &["c"] };
     for backend in backends {
