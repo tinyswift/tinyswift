@@ -158,7 +158,7 @@ func about<T>(_ name: String, _ body: () throws -> T) throws -> T {
     }
 }
 
-final class Resolver {
+final class DependencyFinder {
     let root: Package
     // The root package's directory, without symbolic links.
     let base: String
@@ -250,21 +250,21 @@ func checkVersion(_ dep: Dependency, _ package: Package) throws {
 // lock file unless `update` is set.
 func resolveDependencies(_ package: Package, update: Bool) throws -> [ResolvedPackage] {
     let path = joinPath(package.root, lockName)
-    let resolver = Resolver(package, update ? [] : readLock(path))
-    try resolver.addDependencies(of: package)
+    let finder = DependencyFinder(package, update ? [] : readLock(path))
+    try finder.addDependencies(of: package)
     // `my-lib` and `my_lib` are both the module `my_lib`.
     var owners = [package.module: package.manifest.name]
-    for d in resolver.done {
+    for d in finder.done {
         let module = d.package.module
         if let other = owners[module] {
             throw UsageError(message: "the packages '\(other)' and '\(d.name)' are both the module '\(module)'")
         }
         owners[module] = d.name
     }
-    if !resolver.done.isEmpty || FileManager.default.fileExists(atPath: path) {
-        try writeLock(path, resolver.done)
+    if !finder.done.isEmpty || FileManager.default.fileExists(atPath: path) {
+        try writeLock(path, finder.done)
     }
-    return resolver.done
+    return finder.done
 }
 
 // `tinyswift update`: resolves the dependencies again, without the lock

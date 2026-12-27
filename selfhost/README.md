@@ -249,7 +249,7 @@ target/selfhost/bin/tinyswift run examples/fib.swift
 The Rust compiler is called `tinyswift-backend` there, and
 `$TINYSWIFT_BACKEND` names another one. What the port cannot do yet is given
 to the Rust compiler with the same arguments, so every command and program
-still works: the C back end, packages with dependencies, tasks, JSON
+still works: the C back end, packages from a registry, tasks, JSON
 diagnostics, libraries, the language and tool servers. With
 `TINYSWIFT_ONLY_PORTED=1` that is an error instead, which is how the tests
 make sure that the port did the work.
@@ -261,8 +261,8 @@ result, and pointers to optional pointers.
 
 ## Next steps
 
-1. Dependencies in the driver: path, git and registry packages and the lock
-   file. The checker already keeps their namespaces and access levels.
+1. Packages from a registry in the driver. Those from paths and git work
+   (`driver/dependencies.swift`).
 2. Real tasks, on the runtime the Rust compiler uses.
 
 A self-hosted front end was the goal. The back ends can stay in Rust behind
