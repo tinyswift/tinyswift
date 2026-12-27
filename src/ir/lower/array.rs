@@ -865,21 +865,29 @@ impl<'a> FnBuilder<'a> {
     /// `a[i]` as storage: the array is made unique first.
     pub(super) fn element_place(&mut self, base: &'a Expr, index: &'a Expr, tys: Vec<Type>) -> Result<Place> {
         let elem = base.ty.array_elem().unwrap();
-        let kind = self.cx.array_kind(elem);
         let pb = self.place(base)?;
         let i = self.one(index)?;
+        let place = self.element_of(pb, i, elem);
+        Ok(Place { tys, ..place })
+    }
+
+    /// Element `i` of the array in `pb`, which no other array shares then.
+    pub(super) fn element_of(&mut self, pb: Place, i: Value, elem: Type) -> Place {
+        let kind = self.cx.array_kind(elem);
         let p = self.read_place(&pb)[0];
         let n = self.array_count(p);
         self.check_index(i, n);
         let zero = self.int(0);
-        let p = self.emit_call(&reserve_name(kind), vec![p, zero], &[base.ty])[0];
+        let p = self.emit_call(&reserve_name(kind), vec![p, zero], &[Type::array(elem)])[0];
         self.write_place(&pb, vec![p]);
         let addr = self.element_addr(p, i, elem);
         let keep = match pb.root {
             Root::Mem { keep, .. } => keep,
             Root::Var(_) => None,
         };
-        Ok(Place { root: Root::Mem { addr, header: ITEMS, keep, offsets: None, frozen: false }, offset: 0, tys })
+        let within = Some(std::rc::Rc::new(Within::Array { base: pb, index: i, elem }));
+        let tys = self.cx.leaves(elem).expect("an element");
+        Place { root: Root::Mem { addr, header: ITEMS, keep, offsets: None, frozen: false, within }, offset: 0, tys }
     }
 
     /// `count`, `isEmpty`, `first` and `last`.

@@ -403,7 +403,7 @@ impl Interp<'_> {
             }
             let c = c.split('#').next().unwrap_or(c);
             // No coroutines here: a task runs to completion when it starts.
-            if let ("ts_co_spawn", [Val::Int(f), co, _]) = (c, args.as_slice()) {
+            if let ("ts_co_spawn", [Val::Int(f), co, ..]) = (c, args.as_slice()) {
                 let entry = self.m.funcs[*f as usize].name.clone();
                 self.call(&entry, vec![*co])?;
                 return Ok(vec![]);

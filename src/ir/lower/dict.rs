@@ -521,16 +521,30 @@ impl<'a> FnBuilder<'a> {
         dflt: &'a Expr,
         tys: Vec<Type>,
     ) -> Result<Place> {
-        let t = base.ty;
-        let kind = self.cx.dict_kind(t);
-        let (nk, _, esize) = self.cx.dict_shape(t);
         let k = self.expr(key)?;
         let pb = self.place(base)?;
+        let place = self.entry_of(pb, base.ty, &k, Some(dflt), key.span)?;
+        Ok(Place { tys, ..place })
+    }
+
+    /// The value for key `k` in the dictionary (of type `t`) in `pb`. If there
+    /// is none, it is `dflt`, or zeros, which are no value yet.
+    pub(super) fn entry_of(
+        &mut self,
+        pb: Place,
+        t: Type,
+        k: &[Value],
+        dflt: Option<&'a Expr>,
+        span: Span,
+    ) -> Result<Place> {
+        let kind = self.cx.dict_kind(t);
+        let (nk, _, esize) = self.cx.dict_shape(t);
+        let tys = self.cx.leaves(t.dict_types().unwrap().1).expect("a value");
         let d = self.read_place(&pb)[0];
         let yes = self.boolean(true);
         let d = self.emit_call(&unique_name(kind), vec![d, yes], &[t])[0];
         self.write_place(&pb, vec![d]);
-        let (i, h) = self.dict_find(t, d, &k, key.span)?;
+        let (i, h) = self.dict_find(t, d, k, span)?;
         let (join, ps) = self.join_block(&[Type::Int]);
         let zero = self.int(0);
         let found = self.emit(Type::Bool, Op::Binary(BinOp::Ge, i, zero));
@@ -541,25 +555,28 @@ impl<'a> FnBuilder<'a> {
             Target { block: add, args: vec![] },
         ));
         self.enter(add);
-        let v = self.expr(dflt)?;
+        let v = match dflt {
+            Some(e) => self.expr(e)?,
+            None => self.zeros(&tys),
+        };
         let mut a = vec![d, h];
-        a.extend(&k);
+        a.extend(k);
         a.extend(v);
-        self.retain(&k);
+        self.retain(k);
         self.emit_call(&add_name(kind), a, &[]);
         let used = self.emit(Type::Int, Op::Load(d, USED));
         let one = self.int(1);
         let last = self.emit(Type::Int, Op::Binary(BinOp::WSub, used, one));
         self.jump_with(join, vec![last]);
         self.enter(join);
-        self.release(&k);
         let addr = self.entry_addr(d, ps[0], esize);
         let keep = match pb.root {
             Root::Mem { keep, .. } => keep,
             Root::Var(_) => None,
         };
+        let within = Some(std::rc::Rc::new(Within::Dict { base: pb, t, key: k.to_vec(), span }));
         Ok(Place {
-            root: Root::Mem { addr, header: ENTRIES + 16 + 8 * nk as u32, keep, offsets: None, frozen: false },
+            root: Root::Mem { addr, header: ENTRIES + 16 + 8 * nk as u32, keep, offsets: None, frozen: false, within },
             offset: 0,
             tys,
         })

@@ -3,10 +3,12 @@
 //! time to pass) and let the others run. The C backend includes it in the
 //! program; the native backends compile it with the program's C shims.
 //!
-//! `ts_co_spawn(fn, arg, 0)` starts `fn(arg)` on a new stack and returns when
-//! it finishes or first suspends. A suspended task is either ready (in the
-//! ready queue), or parked: waiting for an object to be woken, for a file
-//! descriptor or for a time. Whoever is outside any task (the program's top
+//! `ts_co_spawn(fn, arg, 0, 0)` starts `fn(arg)` on a new stack and returns
+//! when it finishes or first suspends. If the last argument isn't 0, the
+//! caller is in the middle of changing a variable that the task may use, and
+//! the task starts only when the caller suspends or finishes. A suspended
+//! task is either ready (in the ready queue), or parked: waiting for an
+//! object to be woken, for a file descriptor or for a time. Whoever is outside any task (the program's top
 //! level) runs the ready tasks while it waits itself.
 //!
 //! - `ts_co_park(key)` parks the caller until `ts_co_wake(key)`, `key` being
@@ -22,7 +24,7 @@
 //! - `ts_co_run()` runs one ready task, waiting for one if need be; 0 when
 //!   no task is left that could run.
 //!
-//! With `TS_PARALLEL` (`Checked::parallel`), `ts_co_spawn(fn, arg, 1)` leaves
+//! With `TS_PARALLEL` (`Checked::parallel`), `ts_co_spawn(fn, arg, 1, _)` leaves
 //! `fn(arg)` to whichever worker thread takes it first; there is one per
 //! core (or `TINYSWIFT_THREADS`). A task stays on the thread that started
 //! it, and so does everything about it: other threads only put it in that
@@ -295,8 +297,9 @@ void ts_par_mutex_unlock(int64_t *lock) { (void)lock; ts_par_held--; }
 #endif
 
 /* Starts `fn(arg)` as a task on this thread; returns when it finishes or
-   first suspends, or at once inside `Mutex.withLock`. */
-static void ts_co_begin(ts_co_fn fn, int64_t arg) {
+   first suspends, or at once if it is to start `later` or this is inside
+   `Mutex.withLock`. */
+static void ts_co_begin(ts_co_fn fn, int64_t arg, int later) {
     ts_worker *w = ts_worker_get();
     ts_co *co = w->spare;
     if (co) {
@@ -340,7 +343,7 @@ static void ts_co_begin(ts_co_fn fn, int64_t arg) {
 #ifdef TS_CO_TSAN
     co->fiber = __tsan_create_fiber(0);
 #endif
-    if (ts_par_held) { /* the task may want the same lock */
+    if (later || ts_par_held) { /* the task may want the same lock */
         ts_co_push(w, co);
         return;
     }
@@ -641,7 +644,7 @@ static void *ts_par_thread(void *arg) {
         if (j) {
             ts_job job = *j;
             free(j);
-            ts_co_begin(job.fn, job.arg);
+            ts_co_begin(job.fn, job.arg, 0);
         } else if (co) {
             w->head = co->next;
             if (!w->head) w->tail = 0;
@@ -702,9 +705,9 @@ static void ts_par_init(void) {
     }
 }
 
-void ts_co_spawn(int64_t fn, int64_t arg, int64_t parallel) {
+void ts_co_spawn(int64_t fn, int64_t arg, int64_t parallel, int64_t busy) {
     if (!parallel) {
-        ts_co_begin((ts_co_fn)(intptr_t)fn, arg);
+        ts_co_begin((ts_co_fn)(intptr_t)fn, arg, busy != 0);
         return;
     }
     static pthread_once_t once = PTHREAD_ONCE_INIT;
@@ -713,7 +716,7 @@ void ts_co_spawn(int64_t fn, int64_t arg, int64_t parallel) {
     /* With plenty for the others to steal, starting it here and now saves
        the queueing. */
     if (w == me && __atomic_load_n(&w->njobs, __ATOMIC_RELAXED) >= ts_par_nworkers) {
-        ts_co_begin((ts_co_fn)(intptr_t)fn, arg);
+        ts_co_begin((ts_co_fn)(intptr_t)fn, arg, 0);
         return;
     }
     ts_job *j = malloc(sizeof *j);
@@ -732,9 +735,9 @@ void ts_co_spawn(int64_t fn, int64_t arg, int64_t parallel) {
 }
 #else
 #define ts_co_ready(co) ts_co_push(&ts_main_worker, co)
-void ts_co_spawn(int64_t fn, int64_t arg, int64_t parallel) {
+void ts_co_spawn(int64_t fn, int64_t arg, int64_t parallel, int64_t busy) {
     (void)parallel;
-    ts_co_begin((ts_co_fn)(intptr_t)fn, arg);
+    ts_co_begin((ts_co_fn)(intptr_t)fn, arg, busy != 0);
 }
 #endif
 
@@ -957,7 +960,7 @@ void ts_co_wait_fd(int64_t fd, int64_t events) {
 }
 #else
 /* No stack switching here: a task runs to completion when it starts. */
-void ts_co_spawn(int64_t fn, int64_t arg, int64_t parallel) { (void)parallel; ((ts_co_fn)(intptr_t)fn)(arg); }
+void ts_co_spawn(int64_t fn, int64_t arg, int64_t parallel, int64_t busy) { (void)parallel; (void)busy; ((ts_co_fn)(intptr_t)fn)(arg); }
 int64_t ts_co_yield(void) { return 0; }
 int64_t ts_co_run(void) { return 0; }
 void ts_co_lock(int64_t key) { (void)key; }
