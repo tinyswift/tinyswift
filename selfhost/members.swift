@@ -59,6 +59,11 @@ func isNamed(_ name: String, _ plain: String) -> Bool {
     return name == plain || (isMarked(name) && splitMark(name)!.0 == plain)
 }
 
+// `name` without its mark.
+func sourceMember(_ name: String) -> String {
+    return isMarked(name) ? splitMark(name)!.0 : name
+}
+
 func isStaticKind(_ kind: String) -> Bool {
     return kind == "static" || kind == "staticGetter"
 }
@@ -578,7 +583,7 @@ extension Checker {
         assignTarget = false
         access.recording = false
         defer { (sliceOK, assignTarget, access.recording) = saved }
-        if let t = try? expr(base, nil), case .named(let n) = t {
+        if let t = try? expr(base, nil), let n = memberOwner(t) {
             return memberName(n, false, name, labels, at)
         }
         return name

@@ -21,6 +21,11 @@ pub(super) const BUILTIN_PROTOCOLS: [&str; 8] = [
     "CaseIterable",
 ];
 
+/// Those that the built-in types that can be extended conform to by
+/// themselves.
+const HAVE_ALREADY: [&str; 6] =
+    ["Equatable", "Hashable", "Comparable", "CustomStringConvertible", "Sequence", "Sendable"];
+
 /// Library types that tasks may share.
 const SHARED_HANDLES: [&str; 16] = [
     "__AsyncLet",
@@ -111,6 +116,13 @@ impl Checker {
                     e.target_span,
                     format!("redundant conformance of '{}' to 'Copyable'", e.target),
                 ));
+            }
+        }
+        for ext in &extensions {
+            if builtin_extensions::extendable(&ext.target).is_some()
+                && self.extended_builtins.insert(ext.target.clone())
+            {
+                program.items.push(Item::Struct(builtin_extensions::stand_in(ext)));
             }
         }
         self.user_types = program
@@ -232,6 +244,7 @@ impl Checker {
             };
             let wants_eq = self.protocol_closure(conforms.into_iter().map(|(p, _)| p)).iter().any(|p| p == "Equatable");
             match item {
+                Item::Struct(s) if self.extended_builtins.contains(&s.name) => {}
                 Item::Struct(s) if wants_eq && !s.is_class && !has_eq(&s.methods) => {
                     let f = synthesized_eq(&s.name, &s.fields, None, s.name_span);
                     s.methods.push(f);
@@ -254,7 +267,7 @@ impl Checker {
             let library = |span| super::stdlib::is_library(span);
             if encodable || decodable {
                 match item {
-                    Item::Struct(s) if !library(s.name_span) => {
+                    Item::Struct(s) if !library(s.name_span) && !self.extended_builtins.contains(&s.name) => {
                         super::json::synthesize_struct(s, encodable, decodable)?
                     }
                     Item::Enum(e) if !library(e.name_span) => super::json::synthesize_enum(e, encodable, decodable)?,
@@ -269,7 +282,8 @@ impl Checker {
             let mut seen = HashSet::new();
             for (p, span) in conforms {
                 self.check_protocol_name(p, *span)?;
-                if !seen.insert(p.clone()) {
+                let has = self.extended_builtins.contains(name) && HAVE_ALREADY.contains(&p.as_str());
+                if has || !seen.insert(p.clone()) {
                     return Err(Diagnostic::error(
                         *span,
                         format!("redundant conformance of '{name}' to protocol '{p}'"),
@@ -278,6 +292,11 @@ impl Checker {
             }
             let all = self.protocol_closure(conforms.iter().map(|(p, _)| p.clone()));
             self.declared_conforms.insert(name.clone(), conforms.clone());
+            if self.extended_builtins.contains(name)
+                && let Some((_, span)) = conforms.first()
+            {
+                self.forward_requirements(name, methods, &all, *span);
+            }
             for p in &all {
                 for m in proto_members.get(p).into_iter().flatten() {
                     let has_own = methods
@@ -379,6 +398,14 @@ impl Checker {
         let info = self.struct_info(id);
         let t = self.nominal_type(id);
         let tname = &info.name;
+        if info.builtin.is_some() {
+            return match proto {
+                "Equatable" | "Hashable" | "Comparable" | "CustomStringConvertible" | "Sendable" => Ok(()),
+                _ => {
+                    Err(Diagnostic::error(span, format!("conformance of '{tname}' to '{proto}' is not supported yet")))
+                }
+            };
+        }
         let fail = |note: String| {
             Diagnostic::error(span, format!("type '{tname}' does not conform to protocol '{proto}'")).with_note(note)
         };
@@ -592,6 +619,9 @@ impl Checker {
         if p == "Sendable" {
             return self.is_sendable(t, &mut Vec::new());
         }
+        if self.extension_conforms(t, p) {
+            return true;
+        }
         let (Type::Struct(id) | Type::Enum(id) | Type::Class(id)) = t else {
             return match p {
                 "Equatable" => self.is_equatable(t),
@@ -789,7 +819,7 @@ impl Checker {
         let ok = |arg: Type, p: Type| arg == p || self.upcastable(arg, p);
         let fits = |s: &FuncSig| s.params.len() == 2 && ok(a, s.params[0]) && ok(b, s.params[1]);
         for t in if a == b { vec![a] } else { vec![a, b] } {
-            let (Type::Struct(id) | Type::Enum(id) | Type::Class(id)) = t else { continue };
+            let Some(id) = self.member_owner(t) else { continue };
             let key = member_key(FuncKind::Static, name);
             let mut c = Some(id);
             while let Some(x) = c {
@@ -814,7 +844,7 @@ impl Checker {
     /// Resolves `a op b` on a user type to an operator function, deriving
     /// `!=`, `>`, `<=` and `>=` from `==` and `<` as Swift's protocols do.
     pub(super) fn user_operator(&self, op: BinOp, t: Type, rt: Type) -> Option<OperatorCall> {
-        let nominal = |t: Type| matches!(t, Type::Struct(_) | Type::Enum(_) | Type::Class(_));
+        let nominal = |t: Type| self.member_owner(t).is_some();
         if !nominal(t) && !nominal(rt) {
             return None;
         }

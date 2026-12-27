@@ -803,6 +803,7 @@ const CHECKER: [&str; 12] = [
     "accesslevels.swift",
     "members.swift",
     "checker.swift",
+    "builtinextensions.swift",
     "library.swift",
     "exports.swift",
     "json.swift",

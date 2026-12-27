@@ -1845,3 +1845,765 @@ withUnsafeMutablePointer(to: &a) { p in print(p == 3) }
 @@@@
 var a = 1
 withUnsafeMutablePointer(to: &a) { p in print(p + "a") }
+@@@@
+let s = """
+  one \  
+    two\("""
+      nested \(1 /* ) " */ + 2)
+      """)
+  three \(s2 // )
+  )
+  """
+let s2 = 1
+@@@@
+let s = """ """
+@@@@
+let s = """"""
+@@@@
+let s = """
+  a \q
+  """
+@@@@
+let s = """
+	a
+
+  b
+  c
+ d
+  """
+@@@@
+let s = """
+  a
+@@@@
+let s = """
+\
+  """
+@@@@
+let s = """
+  a
+é
+	b
+	"""
+@@@@
+print("\("""
+  a
+  """) \("b" + "\("c")")")
+@@@@
+print("a\(1
+)")
+@@@@
+let s = """
+  a\("b
+  """
+@@@@
+let s = """
+  \(undefined)
+  \(1 +)
+  """
+@@@@
+extension String {
+ init(b: Int) { self = "b" }
+ init(n: Int) {
+ if n > 1 { self = "a" } else { self = "b" }
+ } }
+func g() throws -> String { "g" }
+print(String(n: 1), String(n: 2))
+@@@@
+extension String {
+ init(b: Int) { self = "b" }
+ init(n: Int) {
+ if n > 1 { self = "a" } else { }
+ } }
+func g() throws -> String { "g" }
+print(String(n: 1), String(n: 2))
+@@@@
+extension String {
+ init(b: Int) { self = "b" }
+ init(n: Int) {
+ if n > 1 { self.init(b: 2) } else { fatalError() }
+ } }
+func g() throws -> String { "g" }
+print(String(n: 1), String(n: 2))
+@@@@
+extension String {
+ init(b: Int) { self = "b" }
+ init(n: Int) {
+ guard n > 1 else { return }
+ self = "a"
+ } }
+func g() throws -> String { "g" }
+print(String(n: 1), String(n: 2))
+@@@@
+extension String {
+ init(b: Int) { self = "b" }
+ init(n: Int) {
+ guard n > 1 else { self = "z"
+ return }
+ self = "a"
+ } }
+func g() throws -> String { "g" }
+print(String(n: 1), String(n: 2))
+@@@@
+extension String {
+ init(b: Int) { self = "b" }
+ init(n: Int) {
+ for i in 0..<n { self = "\(i)" }
+ } }
+func g() throws -> String { "g" }
+print(String(n: 1), String(n: 2))
+@@@@
+extension String {
+ init(b: Int) { self = "b" }
+ init(n: Int) {
+ while true { if n > 0 { self = "a"
+ return } }
+ } }
+func g() throws -> String { "g" }
+print(String(n: 1), String(n: 2))
+@@@@
+extension String {
+ init(b: Int) { self = "b" }
+ init(n: Int) {
+ switch n { case 1: self = "a"
+ case 2: self.init(b: 1)
+ default: self = "c" }
+ } }
+func g() throws -> String { "g" }
+print(String(n: 1), String(n: 2))
+@@@@
+extension String {
+ init(b: Int) { self = "b" }
+ init(n: Int) {
+ switch n { case 1: self = "a"
+ case 2: break
+ default: self = "c" }
+ } }
+func g() throws -> String { "g" }
+print(String(n: 1), String(n: 2))
+@@@@
+extension String {
+ init(b: Int) { self = "b" }
+ init(n: Int) {
+ self += "a"
+ } }
+func g() throws -> String { "g" }
+print(String(n: 1), String(n: 2))
+@@@@
+extension String {
+ init(b: Int) { self = "b" }
+ init(n: Int) {
+ do { self = "a" }
+ } }
+func g() throws -> String { "g" }
+print(String(n: 1), String(n: 2))
+@@@@
+extension String {
+ init(b: Int) { self = "b" }
+ init(n: Int) {
+ var i = 0
+ repeat { i += 1
+ self = "a" } while i < n
+ } }
+func g() throws -> String { "g" }
+print(String(n: 1), String(n: 2))
+@@@@
+extension String {
+ init(b: Int) { self = "b" }
+ init(n: Int) {
+ x: if n > 1 { self = "a" } else { self = "c" }
+ } }
+func g() throws -> String { "g" }
+print(String(n: 1), String(n: 2))
+@@@@
+extension String {
+ init(b: Int) { self = "b" }
+ init(n: Int) {
+ if n > 1 { return }
+ self = "k"
+ } }
+func g() throws -> String { "g" }
+print(String(n: 1), String(n: 2))
+@@@@
+extension String {
+ init(b: Int) { self = "b" }
+ init(n: Int) {
+ if n > 5 { return }
+ for _ in 0..<2 { return }
+ } }
+func g() throws -> String { "g" }
+print(String(n: 1), String(n: 2))
+@@@@
+extension String {
+ init(b: Int) { self = "b" }
+ init(n: Int) {
+ self = "q"
+ if n > 1 { return }
+ self += "r"
+ } }
+func g() throws -> String { "g" }
+print(String(n: 1), String(n: 2))
+@@@@
+extension String {
+ init(b: Int) { self = "b" }
+ init(n: Int) {
+ let f = { self = "a" }
+ f()
+ } }
+func g() throws -> String { "g" }
+print(String(n: 1), String(n: 2))
+@@@@
+extension String {
+ init(b: Int) { self = "b" }
+ init(n: Int) {
+ while n > 1 { self = "q" }
+ } }
+func g() throws -> String { "g" }
+print(String(n: 1), String(n: 2))
+@@@@
+extension String {
+ init(b: Int) { self = "b" }
+ init(n: Int) {
+ do { self = try g() } catch { self = "e" }
+ } }
+func g() throws -> String { "g" }
+print(String(n: 1), String(n: 2))
+@@@@
+extension String {
+ init(b: Int) { self = "b" }
+ init(n: Int) {
+ do { self = try g() } catch { }
+ } }
+func g() throws -> String { "g" }
+print(String(n: 1), String(n: 2))
+@@@@
+extension String { func f() -> Int { 1 }; var g: Int { 2 }; static let z = "z"; static func mk(_ n: Int) -> String { "m" } }
+let a: String = .nope
+@@@@
+extension String { func f() -> Int { 1 }; var g: Int { 2 }; static let z = "z"; static func mk(_ n: Int) -> String { "m" } }
+let a: String = .nope(1)
+@@@@
+extension String { func f() -> Int { 1 }; var g: Int { 2 }; static let z = "z"; static func mk(_ n: Int) -> String { "m" } }
+let a: String = .z + .mk(1)
+print(a, String.z, a == .z)
+@@@@
+extension String { func f() -> Int { 1 }; var g: Int { 2 }; static let z = "z"; static func mk(_ n: Int) -> String { "m" } }
+let a: String? = .z
+print(a == .z, a ?? "")
+@@@@
+extension String { func f() -> Int { 1 }; var g: Int { 2 }; static let z = "z"; static func mk(_ n: Int) -> String { "m" } }
+print(String.nope)
+@@@@
+extension String { func f() -> Int { 1 }; var g: Int { 2 }; static let z = "z"; static func mk(_ n: Int) -> String { "m" } }
+print(String.nope(1))
+@@@@
+extension String { func f() -> Int { 1 }; var g: Int { 2 }; static let z = "z"; static func mk(_ n: Int) -> String { "m" } }
+print(String.mk("a"))
+@@@@
+extension String { func f() -> Int { 1 }; var g: Int { 2 }; static let z = "z"; static func mk(_ n: Int) -> String { "m" } }
+print(String.mk())
+@@@@
+extension String { func f() -> Int { 1 }; var g: Int { 2 }; static let z = "z"; static func mk(_ n: Int) -> String { "m" } }
+print("a".f(1))
+@@@@
+extension String { func f() -> Int { 1 }; var g: Int { 2 }; static let z = "z"; static func mk(_ n: Int) -> String { "m" } }
+print("a".f)
+@@@@
+extension String { func f() -> Int { 1 }; var g: Int { 2 }; static let z = "z"; static func mk(_ n: Int) -> String { "m" } }
+print("a".g())
+@@@@
+extension String { func f() -> Int { 1 }; var g: Int { 2 }; static let z = "z"; static func mk(_ n: Int) -> String { "m" } }
+print("a".count())
+@@@@
+extension String { func f() -> Int { 1 }; var g: Int { 2 }; static let z = "z"; static func mk(_ n: Int) -> String { "m" } }
+print("a"[0])
+@@@@
+extension String { func f() -> Int { 1 }; var g: Int { 2 }; static let z = "z"; static func mk(_ n: Int) -> String { "m" } }
+print("a"[0..<1])
+@@@@
+extension String { func f() -> Int { 1 }; var g: Int { 2 }; static let z = "z"; static func mk(_ n: Int) -> String { "m" } }
+print(String(foo: 1))
+@@@@
+extension String { func f() -> Int { 1 }; var g: Int { 2 }; static let z = "z"; static func mk(_ n: Int) -> String { "m" } }
+print(String(1, 2))
+@@@@
+extension String { func f() -> Int { 1 }; var g: Int { 2 }; static let z = "z"; static func mk(_ n: Int) -> String { "m" } }
+print(String())
+@@@@
+extension String { func f() -> Int { 1 }; var g: Int { 2 }; static let z = "z"; static func mk(_ n: Int) -> String { "m" } }
+print("a".hasPrefix(1))
+@@@@
+extension String { func f() -> Int { 1 }; var g: Int { 2 }; static let z = "z"; static func mk(_ n: Int) -> String { "m" } }
+print("a".hasPrefix())
+@@@@
+extension String { func f() -> Int { 1 }; var g: Int { 2 }; static let z = "z"; static func mk(_ n: Int) -> String { "m" } }
+var s = "a"
+s.g = 3
+@@@@
+extension String { func f() -> Int { 1 }; var g: Int { 2 }; static let z = "z"; static func mk(_ n: Int) -> String { "m" } }
+var s = "a"
+s.count = 3
+@@@@
+extension String { func f() -> Int { 1 }; var g: Int { 2 }; static let z = "z"; static func mk(_ n: Int) -> String { "m" } }
+var s = "a"
+s.g += 3
+@@@@
+extension String { func f() -> Int { 1 }; var g: Int { 2 }; static let z = "z"; static func mk(_ n: Int) -> String { "m" } }
+var s = "a"
+s.z = 3
+@@@@
+extension String { func f() -> Int { 1 }; var g: Int { 2 }; static let z = "z"; static func mk(_ n: Int) -> String { "m" } }
+String.z = "a"
+@@@@
+extension String { init(n: Int) { self = "\(n)" } }
+print(String(n: 1), String(1), String("a"), String(describing: 2), String(repeating: "a", count: 2))
+print(String(n: "a"))
+@@@@
+extension String { init(_ n: Bool) { self = n ? "yes" : "no" } }
+print(String(true), String(1))
+@@@@
+extension String { init(_ n: Int) { self = "i" } }
+print(String(1), String(1.5), String("a"))
+@@@@
+extension String { init(n: Int) { if n > 1 { self = "a" } } }
+print(String(n: 1))
+@@@@
+extension String { init(n: Int) { self.init(m: n) }
+ init(m: Int) { self = "m" } }
+print(String(n: 1))
+@@@@
+extension String { init(n: Int) { count } }
+@@@@
+protocol P { var name: String { get } }
+extension String: P { var name: String { self } }
+let p: any P = "a"
+print(p.name, p is String, (p as! String).count)
+@@@@
+protocol P { var name: String { get } }
+extension String: P { var name: String { self } }
+let p: any P = 1
+@@@@
+protocol P { var name: String { get } }
+extension String: P { var name: String { self } }
+func f<T: P>(_ t: T) -> String { t.name }
+print(f("a"), f(1))
+@@@@
+protocol P { var count: Int { get }
+ func uppercased() -> String
+ func hasPrefix(_ s: String) -> Bool }
+extension String: P {}
+func f(_ p: any P) { print(p.count, p.uppercased(), p.hasPrefix("a")) }
+f("ab")
+print("ab".count, "ab".hasPrefix("a"))
+@@@@
+protocol P { var count: String { get } }
+extension String: P {}
+@@@@
+protocol P { func hasPrefix(_ s: Int) -> Bool }
+extension String: P {}
+@@@@
+protocol P { func uppercased() -> Int }
+extension String: P {}
+@@@@
+protocol P { mutating func append(_ s: String) }
+extension String: P {}
+@@@@
+protocol P { init(n: Int)
+ static func q() -> Self }
+extension String: P { init(n: Int) { self = "a" }
+ static func q() -> String { "q" } }
+print(String.q(), String(n: 2))
+@@@@
+protocol P { init(n: Int) }
+extension String: P {}
+@@@@
+protocol P: CustomStringConvertible { func k() -> Int }
+extension String: P { func k() -> Int { 3 } }
+let a: any P = "x"
+print(a, a.k(), a.description)
+@@@@
+protocol P: Comparable { func k() -> Int }
+extension String: P { func k() -> Int { 3 } }
+print("a" < "b", "a".k())
+@@@@
+extension String: Hashable {}
+@@@@
+extension String: Sequence {}
+@@@@
+extension String: IteratorProtocol {}
+@@@@
+extension String: CaseIterable {}
+@@@@
+extension String: Nope {}
+@@@@
+extension String: Int {}
+@@@@
+import Foundation
+extension String: Codable {}
+@@@@
+import Foundation
+struct S: Codable { var s: String }
+extension String { var q: Int { 1 } }
+print(S(s: "a").s.q, "ab c".capitalized, " a ".trimmingCharacters(in: .whitespaces))
+@@@@
+extension String: Error {}
+do { throw "a" } catch let e as String { print(e) } catch { print("no") }
+func f() throws(String) { throw "b" }
+do { try f() } catch { print(error.count) }
+@@@@
+func f() throws { throw "a" }
+@@@@
+extension String { func f() -> Int { 1 }; var g: Int { 2 }; static let z = "z"; static func mk(_ n: Int) -> String { "m" } }
+func f() throws { throw "a" }
+@@@@
+struct String {}
+@@@@
+struct String {}
+extension String { func f() {} }
+@@@@
+enum String { case a }
+extension String { func f() {} }
+@@@@
+extension String { static func == (a: String, b: String) -> Bool { true } }
+print("a" == "b", "a" != "b")
+@@@@
+extension String { static func * (a: String, b: Int) -> String { String(repeating: a, count: b) }
+ static func - (a: String, b: String) -> String { a } }
+print("a" * 3, "b" - "c")
+print("a" * "b")
+@@@@
+func * (a: String, b: Int) -> String { String(repeating: a, count: b) }
+print("a" * 3)
+@@@@
+extension String { enum K { case a, b }
+ struct T { var v = 1 }
+ var k: K { isEmpty ? .a : .b }
+ func t() -> T { T(v: count) } }
+print("".k, "abc".t().v, String.K.a, String.T().v)
+let x: String.K = .b
+print(x)
+@@@@
+extension String { func f() -> Int { count + self.count }
+ mutating func g() { count = 3 } }
+@@@@
+extension String { func g() { append("a") } }
+@@@@
+extension String { mutating func g() { append("a"); self.append("b") } }
+var s = "c"
+s.g()
+print(s)
+@@@@
+extension String { mutating func g(_ f: () -> Void) { f(); self = "g" } }
+var s = "c"
+s.g { print(s) }
+@@@@
+extension String { mutating func g(_ f: inout String) { f = "x" } }
+var s = "c"
+s.g(&s)
+@@@@
+extension String { func f(a: Int = 1, _ b: Int...) -> Int { a + b.count } }
+print("".f(), "".f(a: 2), "".f(a: 2, 3, 4))
+@@@@
+extension String { func f<T>(_ t: T) -> [T] { [t, t] }
+ static func s<T>(_ t: T) -> T { t } }
+print("".f(1), "".f("a"), String.s(2.5))
+print("".f())
+@@@@
+extension String { subscript(i: Int) -> String { "\(i)" }
+ subscript(a: Int, b: Int) -> Int { a + b }
+ subscript(k k: String) -> String { k } }
+print("a"[1], "a"[1, 2], "a"[k: "z"], "a"["a".startIndex])
+print("a"["b"])
+@@@@
+extension String { subscript(r: Range<Int>) -> Int { r.count } }
+let n = 3
+print("a"[1..<n], "a"[1...n])
+@@@@
+extension String { subscript(r: ClosedRange<Int>) -> Int { r.count } }
+let n = 3
+print("a"[1...n], "a"[n...])
+@@@@
+extension String { func first(_ n: Int) -> String { String(prefix(n)) }
+ var last: Int { 7 } }
+print("abc".first(2), "abc".first!, "abc".last)
+print("abc".first { $0 == "b" }!)
+@@@@
+extension String { func split() -> Int { split(separator: " ").count } }
+print("a b".split(), "a b".split(separator: "a"))
+@@@@
+extension String { var x: Int { 1 } }
+extension String { var x: Int { 2 } }
+@@@@
+extension String { func f() {} }
+extension String { func f() -> Int { 1 } }
+@@@@
+extension String { func f(_ a: Int) -> Int { 1 }
+ func f(_ a: String) -> Int { 2 } }
+print("".f(1), "".f("a"))
+print("".f(1.5))
+@@@@
+extension String { func deep() -> String { let g = { self + "a" }
+ return g() } }
+print("q".deep())
+let h: (String) -> String = { $0.deep() }
+print(h("1"), ["a"].map { $0.deep() })
+@@@@
+extension String { lazy var a = 1 }
+@@@@
+extension String { static var n = 0
+ func t() -> Int { String.n += 1
+ return Self.n } }
+print("".t(), "".t())
+@@@@
+class C { var s = "a"
+ func f() -> String { s.up() } }
+extension String { func up() -> String { uppercased() }
+ mutating func m() { self += "!" } }
+let c = C()
+c.s.m()
+print(c.f())
+let k = "a"
+k.m()
+@@@@
+extension String { func f() -> Int { 1 } }
+let o: String? = "a"
+print(o?.f() ?? 0, o.f())
+@@@@
+extension String { func f() -> Int { 1 } }
+var o: String? = "a"
+o?.append("b")
+print(o!.f(), "\("a".f())")
+@@@@
+extension String where Self == Int {}
+@@@@
+extension String { func min(_ a: Int) -> Int { a }
+ func t() -> Int { max(1, 2) + min(3) } }
+print("".t())
+@@@@
+extension String { func f() -> Character { self.max()! } }
+print("abc".f())
+@@@@
+extension Int { func f() {} }
+extension String { func f() {} }
+@@@@
+extension String { func f() async -> Int { 1 } }
+print(await "a".f())
+print("a".f())
+@@@@
+extension String { func f() throws -> Int { 1 } }
+print("a".f())
+@@@@
+extension String { func f() -> some P { self } }
+protocol P {}
+extension String: P {}
+print("a".f())
+@@@@
+extension String { private var secret: Int { 1 }
+ func f() -> Int { secret } }
+print("a".f(), "a".secret)
+@@@@
+extension String { convenience init(a: Int) { self = "" } }
+@@@@
+extension String { override func f() {} }
+@@@@
+extension String { consuming func f() -> String { self } }
+print("a".f())
+@@@@
+let a = "a".notThere
+@@@@
+let a = "a".notThere()
+@@@@
+extension String { func f() {} }
+let a = "a".notThere
+@@@@
+extension String { func f() {} }
+let a = "a".notThere()
+@@@@
+extension String { func f() {} }
+let a = "a".f()
+@@@@
+protocol Shape { associatedtype U; func area() -> U }
+extension String: Shape { typealias N = Int; enum K { case a, b }
+ func area() -> Int { count } }
+func g<T: Shape>(_ t: T, _ u: T.U) -> [T.U] { [t.area(), u] }
+print(g("abc", 4))
+let x: String.K = .b
+let n: String.N = 3
+print(x, n)
+func t() throws(String) { throw "b" }
+extension String: Error {}
+do { try t() } catch { print(error) }
+@@@@
+extension String {
+    var lines: Int { var n = 1; for c in self where c == "\n" { n += 1 }; return n }
+    func rep(_ n: Int) -> String { (0..<n).map { _ in self }.joined(separator: "-") }
+    func opt() -> String? { isEmpty ? nil : self }
+    static let empty = ""
+}
+let text = """
+  one
+    "two" \("x".rep(3))
+  """
+print(text.lines, text.rep(1).count, "".opt() ?? "none", "k".opt()!.rep(2).opt()?.count ?? 0)
+let d: [String: Int] = ["a".rep(2): "b".lines]
+print(d["a-a"]!, [String.empty.lines, 2])
+switch "a".rep(2) { case "a-a": print("yes"); default: print("no") }
+if case let s? = "q".opt(), s.lines == 1 { print(s) }
+struct W { let s: String; var r: String { s.rep(2) } }
+print(W(s: "w").r, W(s: "w").r.lines)
+@@@@
+extension String {
+    init(x: Int) { print(x) }
+}
+@@@@
+extension String { func h() -> Int { return cnt } }
+@@@@
+extension String { func h() -> Int { self = "a"; return 1 } }
+@@@@
+extension String { func h(_ a: Int) -> Int { return 1 } }
+print("a".h("b"))
+print("a".h)
+@@@@
+extension String { var h: Int { return 1 } }
+"a".h = 2
+var s = "a"
+s.h = 3
+@@@@
+extension String { deinit {} }
+@@@@
+extension String { func count() -> Int { return 1 } }
+print("a".count())
+@@@@
+extension String { var count: Int { return 1 } }
+print("a".count)
+@@@@
+extension String { static let a = "z"; case x }
+@@@@
+extension String { typealias N = Int; func f(_ n: N) -> N { return n } }
+print("a".f(3)); let q: String.N = 3; print(q)
+@@@@
+extension String { static let sep = ", "; static var n = 0; func j(_ o: String) -> String { String.n += 1; return self + Self.sep + o } }
+print("a".j("b"), String.n)
+func g<T>(_ t: T, _ f: (T) -> String) -> String { f(t) }
+print(g("a") { $0.j("z") })
+struct W { var s = "k"; mutating func m() { s.add() ; arr[0].add() } ; var arr = ["p"] }
+extension String { mutating func add() { self += "+"; append("!") ; let c = count; print(c, isEmpty, uppercased()) } }
+var w = W(); w.m(); print(w.s, w.arr)
+class C { var s = "c" }
+let c = C(); c.s.add(); print(c.s)
+print(["a","b"].map { String(x: $0) })
+extension String { init(x: String) { self = x + "x" } 
+ init(m: Int) { self = "\(m)" } }
+print(String(m: -1), String(m: 1) )
+@@@@
+protocol P {}
+extension String: P {}
+extension String: P {}
+@@@@
+extension String { mutating func f() { self = "" } }
+let a = "x"
+a.f()
+@@@@
+extension String { var x: Int = 3 }
+@@@@
+extension String { func f() {} 
+func f() {} }
+@@@@
+extension Int { func f() {} }
+@@@@
+extension String: Equatable {}
+@@@@
+protocol P { func g() }
+extension String: P {}
+@@@@
+extension String { private func h() -> Int { return 1 } }
+print("a".h(), "a".nope())
+@@@@
+protocol Shape { associatedtype Unit; func area() -> Unit; static func make(_ n: Int) -> Self; static var zero: Self { get } }
+extension String: Shape { func area() -> Int { count }; static func make(_ n: Int) -> String { String(n) }; static var zero: String { "0" } }
+struct Sq: Shape { var n: Int; func area() -> Double { 1.5 }; static func make(_ n: Int) -> Sq { Sq(n: n) }; static var zero: Sq { Sq(n: 0) } }
+func build<T: Shape>(_ t: T, _ n: Int) -> T { return t }
+print(build("k", 4).area(), build(Sq(n:1), 2).area())
+protocol Q: Shape { mutating func grow() }
+extension Q { mutating func twice() { grow(); grow() } }
+extension String: Q { mutating func grow() { self += "g" } }
+var s = "a"; s.twice(); print(s)
+func gr<T: Q>(_ t: inout T) { t.twice() }
+gr(&s); print(s)
+protocol R { mutating func twice() }
+extension String: R {}
+
+extension String { struct Parser { var text: String; func go() -> [String] { text.words } }
+ var words: [String] { split(separator: " ").map { String($0) } }
+ func rec(_ n: Int) -> String { n == 0 ? self : (self + "a").rec(n - 1) }
+ func each(_ f: (Character) throws -> Void) rethrows { for c in self { try f(c) } }
+ func thr() throws -> Int { guard let n = Int(self) else { throw E.bad }; return n }
+ func co() async -> Int { count }
+ func gen<U: Shape>(_ u: U) -> String { self + "\(u.area())" } }
+enum E: Error { case bad }
+print(String.Parser(text: "a b c").go(), "z".rec(3)); "hi".each { print($0) }
+do { print(try "12".thr(), "3".gen("abc")); _ = try "x".thr() } catch { print("err", error) }
+let n = await "abc".co(); print(n)
+let opt: String? = nil; print(opt?.words.count ?? -1, "\("a b".words)")
+let sub = "hello world".prefix(5); print(String(sub).words)
+switch "a b".words.count { case 2: print("two") ; default: break }
+@@@@
+extension String {
+    subscript(i: Int) -> Character { get { Array(self)[i] } set { var a = Array(self); a[i] = newValue; self = String(a) } }
+    subscript(r: Range<Int>) -> String { get { String(Array(self)[r.lowerBound..<r.upperBound]) } set { self = String(Array(self)[0..<r.lowerBound]) + newValue + String(Array(self)[r.upperBound..<count]) } }
+    var head: String { get { String(prefix(1)) } set { self = newValue + String(dropFirst()) } }
+    mutating func bump() -> Int { append("."); return count }
+}
+var s = "hello"
+s[0] = "J"
+print(s)
+s[1..<3] = "EL"
+print(s)
+s.head = "M"
+s.head += "x"
+print(s)
+
+struct B { var t = "abc"; var d = ["k": "v"]; mutating func go() { t[1] = "Z"; t.head = "Y"; d["k"]?.head = "w"; print(t.bump()) } }
+extension String { static func ten() -> String { Self(10) + Self("a") } }
+print(String.ten())
+
+var b = B(); b.go(); print(b.t, b.d)
+@@@@
+extension String { func f(_ g: (Character) -> Bool) -> Int { filter(g).count } 
+  func h() -> String { var o = ""; for c in self { o = String(c) + o }; return o }
+  func i() -> Bool { self == h() && !isEmpty && hasPrefix("a") }
+  func j() -> [String] { split(separator: ",").map { $0.trimmed() } }
+  func trimmed() -> String { var s = self; while s.hasPrefix(" ") { s = String(s.dropFirst()) }; return s }
+  static func < (a: String, b: Int) -> Bool { a.count < b }
+  static func make() -> Self { "m" }
+  func me() -> Self { self }
+  func k() -> Int { max(count, 3) + min(1, 2) }
+  func l() -> String { let count = 5; return "\(count) \(self.count) \(first!) \(uppercased())" } }
+print("a,b".f { $0 == "," }, "abc".h(), "aba".i(), "x, y".j(), "abc" < 4, String.make().me(), "ab".k(), "ab".l())
+let q = "zz"
+let w = [1, 2].map { q.h() + "\($0)" }
+print(w)
+print("ab".contains("a"), "ab".max()!, "ba".sorted(), "ab".map { String($0).h() })
+extension String { func contains(_ a: Int, _ b: Int) -> Bool { a < b } ; func sorted() -> String { "S" } ; func map(_ n: Int) -> Int { n } }
+print("x".contains(1, 2), "ba".sorted(), "ba".map(3), "ba".map { $0 })
+print("ab".startIndex == "ab".startIndex)
+@@@@
+struct S { var a = [1, 2]; var d = ["x": 1]
+ subscript(i: Int) -> Int { get { a[i] } set { a[i] = newValue } }
+ subscript(k: String) -> Int { get { d[k]! } set { d[k] = newValue } } }
+var s = S(); s["x"] = 4; s[0] = 5; s["x"] += 1; s[1] += 9; print(s.a, s.d)
+@@@@
+struct S { var a = [1, 2]; var d = ["x": 1]
+ subscript(i: Int) -> Int { get { a[i] } set { a[i] = newValue } }
+ subscript(k: String) -> Int { d[k]! } }
+var s = S(); s[1] = 3; print(s.a, s["x"])
+s["x"] = 4
+@@@@
+struct S { var a = [1, 2]; var d = ["x": 1]
+ subscript(i: Int) -> Int { get { a[i] } set { a[i] = newValue } }
+ subscript(k: String) -> Int { d[k]! } }
+var s = S(); s[1] = 3; print(s.a, s["x"])
+@@@@
+struct S { var a = [1, 2]; 
+ subscript(i: Int) -> Int { get { a[i] } set { a[i] = newValue } }
+ subscript(i: Double) -> Int { a[Int(i)] } }
+var s = S(); s[1] = 3; s[1.0] = 5

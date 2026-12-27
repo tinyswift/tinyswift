@@ -301,7 +301,7 @@ extension Lower {
             if let inner = optionalInner(t), name == "none" {
                 return nilValue(inner)
             }
-            guard case .named(let n) = t else {
+            guard let n = c.memberOwner(t) else {
                 throw missing("this member")
             }
             // A static property's type may differ from the context's.
@@ -310,7 +310,7 @@ extension Lower {
             if let w = expected, let inner = optionalInner(w) {
                 plain = inner
             }
-            if let w = plain, case .named(let m) = w {
+            if let w = plain, let m = c.memberOwner(w) {
                 owner = m
             }
             return try staticMember(owner, name, t)
@@ -619,6 +619,12 @@ extension Lower {
             return try lower(.call(.name("__tsMutableSpan"), [unlabeled(.inOut(place))]), nil)
         }
         let v = try lower(base, nil)
+        if let g = c.extensionGetter(v.ty, field) {
+            let x = v.risk == 2 ? hold(v) : v
+            let r = callRaw(need(g.symbol), [x.id], [irType(t)])[0]
+            drop(x)
+            return Val(id: r, ty: g.ret, owned: true)
+        }
         switch v.ty {
         case .pointer(let to, _):
             return loadC(to, v.id, 0)
@@ -1097,7 +1103,7 @@ extension Lower {
         }
         let target = try c.resolveValue(ref)
         let v = try lower(x, nil)
-        guard case .named(let n) = target else {
+        guard c.memberOwner(target) != nil else {
             throw missing("this cast")
         }
         let is_ = callRaw(typeTest(target), [v.id], ["Bool"])[0]
@@ -1105,7 +1111,7 @@ extension Lower {
             drop(v)
             return Val(id: is_, ty: .bool)
         }
-        let isEnum = info(n).isEnum
+        let isBox = isWrapped(target)
         if kind == "as!" {
             let fails = branch(is_)
             let go = edge()
@@ -1119,12 +1125,12 @@ extension Lower {
             callRaw(dispatcher("castFails", from, Sig(name: qualifiedName(target), labels: [], params: [], ret: .void)), [v.id], [])
             terminate("unreachable")
             resume(go)
-            return isEnum ? slot(v, 16, target, false) : Val(id: v.id, ty: target, owned: v.owned, risk: v.risk)
+            return isBox ? slot(v, 16, target, false) : Val(id: v.id, ty: target, owned: v.owned, risk: v.risk)
         }
         let depth = f.env.count
         let held = own(v)
         let no = branch(is_)
-        let r = isEnum ? slot(held, 16, target, false) : Val(id: held.id, ty: target, owned: true)
+        let r = isBox ? slot(held, 16, target, false) : Val(id: held.id, ty: target, owned: true)
         let yes = edge(r.id)
         resume(no)
         drop(held)
@@ -1192,6 +1198,9 @@ extension Lower {
             let p = try pointee(base, index)
             return try readSlot(open(p, 0).slot, t)
         case .string:
+            if let r = user, let sig = r.sig {
+                return try invoke("call " + irName(need(sig.symbol)), lower(base, nil), nil, sig, r.args)
+            }
             return try lower(.call(.name("__tsStrCharAt"), [unlabeled(base), unlabeled(index)]), nil)
         case .array(let elem):
             var a = try lower(base, nil)

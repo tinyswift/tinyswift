@@ -172,14 +172,18 @@ impl Checker {
 
     /// Whether a value of type `have` can be wrapped as `want` (`any P`).
     pub(super) fn erasable(&self, have: Type, want: Type) -> bool {
-        matches!(have, Type::Struct(_) | Type::Enum(_) | Type::Class(_))
-            && want.existential_protos().is_some_and(|ps| ps.iter().all(|p| self.conforms_to(have, p)))
+        let Some(ps) = want.existential_protos() else { return false };
+        match have {
+            Type::Struct(_) | Type::Enum(_) | Type::Class(_) => ps.iter().all(|p| self.conforms_to(have, p)),
+            // Only what an extension declares has a witness table.
+            _ => ps.iter().any(|p| self.extension_conforms(have, p)) && ps.iter().all(|p| self.conforms_to(have, p)),
+        }
     }
 
     /// Wraps `e` (of a conforming nominal type) as the existential `want`,
     /// recording the concrete type's witness table.
     pub(super) fn erase(&mut self, e: &mut Expr, want: Type) -> Result<()> {
-        let (Type::Struct(id) | Type::Enum(id) | Type::Class(id)) = e.ty else { unreachable!() };
+        let id = self.member_owner(e.ty).expect("a type that can be wrapped");
         let Type::Existential(tid) = want else { unreachable!() };
         if !self.witnesses.contains_key(&(id, tid)) {
             let mut table = Vec::new();

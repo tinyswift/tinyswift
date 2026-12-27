@@ -39,6 +39,17 @@ struct LexError: Error {
     let at: Int
     // Where the text at fault ends.
     var end = noPlace
+    var notes: [String] = []
+}
+
+// What a multi-line string literal looks like: where its text ends (at the
+// line break before the closing quotes), where the literal ends, and how
+// much indentation (that of the closing quotes) its lines have in front of
+// the text.
+struct MultilineText {
+    let textEnd: Int
+    let end: Int
+    let indent: Int
 }
 
 // The characters of a file, each a single Unicode scalar: in a String,
@@ -418,15 +429,33 @@ struct Lexer {
     }
 
     mutating func string(_ start: Int) throws -> Tok {
-        pos += 1
+        let multiline = threeQuotes(start)
+        var lines = MultilineText(textEnd: end, end: end, indent: 0)
+        if multiline {
+            lines = try multilineText(start)
+            pos += 3
+            lineBreak(lines.indent)
+        } else {
+            pos += 1
+        }
         var parts: [Part] = []
         var cur = ""
         while true {
-            if pos >= end || peek(0) == "\n" {
+            if multiline {
+                if pos >= lines.textEnd {
+                    pos = lines.end
+                    break
+                }
+                if isLineBreak(peek(0)) {
+                    lineBreak(lines.indent)
+                    cur.append("\n")
+                    continue
+                }
+            } else if pos >= end || peek(0) == "\n" {
                 throw error("unterminated string literal", start)
             }
             let c = peek(0)
-            if c == "\"" {
+            if c == "\"" && !multiline {
                 pos += 1
                 break
             }
@@ -453,7 +482,7 @@ struct Lexer {
                     parts.append(.lit(cur))
                     cur = ""
                 }
-                let close = try interpolationEnd(escStart)
+                let close = try closingParen(escStart, multiline)
                 var sub = Lexer(src: src, end: close, pos: pos, inner: true, library: library)
                 parts.append(.interp(try sub.run()))
                 pos = close + 1
@@ -469,6 +498,9 @@ struct Lexer {
                 }
                 pos += 1
                 cur.append(Character(scalar))
+            } else if multiline, let lineEnd = escapedLineBreak(escStart) {
+                pos = lineEnd
+                lineBreak(lines.indent)
             } else {
                 throw error("invalid escape sequence in literal", escStart)
             }
@@ -479,22 +511,43 @@ struct Lexer {
         return .str(parts)
     }
 
+    func isLineBreak(_ c: Character) -> Bool {
+        return c == "\n" || c == "\r"
+    }
+
+    func isBlank(_ c: Character) -> Bool {
+        return c == " " || c == "\t"
+    }
+
+    func threeQuotes(_ i: Int) -> Bool {
+        return i + 2 < end && src[i] == "\"" && src[i + 1] == "\"" && src[i + 2] == "\""
+    }
+
     // The ')' that closes an interpolation, past nested parentheses and
     // strings.
-    func interpolationEnd(_ escStart: Int) throws -> Int {
+    func closingParen(_ escStart: Int, _ multiline: Bool) throws -> Int {
+        guard let close = interpolationEnd(pos, multiline) else {
+            throw error("unterminated string interpolation", escStart)
+        }
+        return close
+    }
+
+    // The ')' that closes the interpolation whose expression starts at
+    // `start`, which can only be on another line in a multi-line literal.
+    func interpolationEnd(_ start: Int, _ multiline: Bool) -> Int? {
         var depth = 1
-        var i = pos
-        var inString = false
-        while i < end && src[i] != "\n" {
+        var i = start
+        while i < end {
             let c = src[i]
-            if inString {
-                if c == "\\" {
-                    i += 1
-                } else if c == "\"" {
-                    inString = false
-                }
+            let next: Character = i + 1 < end ? src[i + 1] : "\0"
+            if c == "\n" && !multiline {
+                return nil
             } else if c == "\"" {
-                inString = true
+                guard let after = stringEnd(i) else {
+                    return nil
+                }
+                i = after
+                continue
             } else if c == "(" {
                 depth += 1
             } else if c == ")" {
@@ -502,10 +555,145 @@ struct Lexer {
                 if depth == 0 {
                     return i
                 }
+            } else if multiline && c == "/" && next == "/" {
+                while i < end && src[i] != "\n" {
+                    i += 1
+                }
+                continue
+            } else if multiline && c == "/" && next == "*" {
+                var comment = Lexer(src: src, end: end, pos: i, inner: true)
+                do {
+                    _ = try comment.skipTrivia()
+                } catch {
+                    return nil
+                }
+                i = comment.pos
+                continue
             }
             i += 1
         }
-        throw error("unterminated string interpolation", escStart)
+        return nil
+    }
+
+    // Where the string literal whose opening quote is at `start` ends.
+    func stringEnd(_ start: Int) -> Int? {
+        let multiline = threeQuotes(start)
+        var i = start + (multiline ? 3 : 1)
+        while i < end {
+            let c = src[i]
+            let next: Character = i + 1 < end ? src[i + 1] : "\0"
+            if c == "\n" && !multiline {
+                return nil
+            } else if c == "\"" && !multiline {
+                return i + 1
+            } else if c == "\"" && threeQuotes(i) {
+                return i + 3
+            } else if c == "\\" && next == "(" {
+                guard let close = interpolationEnd(i + 2, multiline) else {
+                    return nil
+                }
+                i = close
+            } else if c == "\\" && next != "\n" {
+                i += 1
+            }
+            i += 1
+        }
+        return nil
+    }
+
+    // Finds the end and the indentation of the multi-line string literal
+    // at `start`, and checks its lines.
+    func multilineText(_ start: Int) throws -> MultilineText {
+        let first = start + 3
+        guard let after = stringEnd(start) else {
+            throw LexError(message: "unterminated string literal", at: start, end: first)
+        }
+        let close = after - 3
+        if !isLineBreak(src[first]) {
+            throw LexError(
+                message: "multi-line string literal content must begin on a new line", at: first, end: first + 1)
+        }
+        var line = close
+        while isBlank(src[line - 1]) {
+            line -= 1
+        }
+        if !isLineBreak(src[line - 1]) {
+            throw LexError(
+                message: "multi-line string literal closing delimiter must begin on a new line", at: close, end: after)
+        }
+        let indent = close - line
+        var last = line - 1
+        if src[last] == "\n" && src[last - 1] == "\r" {
+            last -= 1
+        }
+        // A backslash at the end of the last line, unless it is escaped.
+        var slash = last
+        while isBlank(src[slash - 1]) {
+            slash -= 1
+        }
+        var slashes = 0
+        while slash - slashes > first && src[slash - slashes - 1] == "\\" {
+            slashes += 1
+        }
+        if slashes % 2 == 1 {
+            throw LexError(message: "escaped newline at the last line is not allowed", at: slash - 1, end: last)
+        }
+        // The first lines in a row that differ from the closing quotes'
+        // indentation at the same place.
+        var wrong = noPlace
+        var wrongSame = 0
+        var count = 0
+        var i = first
+        while i < line - 1 {
+            let next = i + 1
+            if src[i] == "\n" && !isLineBreak(src[next]) {
+                var same = 0
+                while same < indent && src[next + same] == src[line + same] {
+                    same += 1
+                }
+                if wrong == noPlace {
+                    if same < indent {
+                        wrong = next + same
+                        wrongSame = same
+                        count = 1
+                    }
+                } else if same == wrongSame {
+                    count += 1
+                } else {
+                    break
+                }
+            }
+            i = next
+        }
+        if wrong != noPlace {
+            let c = src[wrong]
+            let what = c == " " ? "unexpected space in" : c == "\t" ? "unexpected tab in" : "insufficient"
+            let which = count == 1 ? "line" : "next \(count) lines"
+            let these = count == 1 ? "this line" : "these lines"
+            throw LexError(
+                message: "\(what) indentation of \(which) in multi-line string literal", at: wrong, end: wrong + 1,
+                notes: ["change indentation of \(these) to match closing delimiter"])
+        }
+        return MultilineText(textEnd: last, end: after, indent: indent)
+    }
+
+    // Skips a line break in a multi-line literal and the indentation of
+    // the line after it.
+    mutating func lineBreak(_ indent: Int) {
+        pos += peek(0) == "\r" && peek(1) == "\n" ? 2 : 1
+        if !isLineBreak(peek(0)) {
+            pos += indent
+        }
+    }
+
+    // The line break after the backslash at `at`, if only blanks are
+    // between them.
+    func escapedLineBreak(_ at: Int) -> Int? {
+        var i = at + 1
+        while i < end && isBlank(src[i]) {
+            i += 1
+        }
+        return i < end && isLineBreak(src[i]) ? i : nil
     }
 }
 
