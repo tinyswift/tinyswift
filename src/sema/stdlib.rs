@@ -2550,6 +2550,8 @@ pub(super) fn sources() -> String {
         ("inlineArray", &inline_array("$N")),
         ("lowering", include_str!("../../selfhost/support.swift")),
         ("runtime", include_str!("../../selfhost/support.tir")),
+        ("runtimeOne", include_str!("../../selfhost/one.tir")),
+        ("runtimeParallel", include_str!("../../selfhost/parallel.tir")),
         ("testRunner", crate::TEST_RUNNER),
     ];
     sections.iter().map(|(name, text)| format!("// === {name} ===\n{}\n", text.trim_end())).collect()

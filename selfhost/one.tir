@@ -1,0 +1,95 @@
+func @$retain(Int) -> () {
+b0(%0: Int):
+    %1: Int = const 4096
+    %2: Bool = lt %0, %1
+    branch %2, b2, b1
+b1:
+    %3: Int = load [%0]
+    %4: Int = const 1
+    %5: Int = wadd %3, %4
+    store [%0], %5
+    jump b2
+b2:
+    return
+}
+
+func @$release(Int) -> () {
+b0(%0: Int):
+    %1: Int = const 4096
+    %2: Bool = lt %0, %1
+    branch %2, b4, b1
+b1:
+    %3: Int = load [%0]
+    %4: Int = const 1
+    %5: Bool = eq %3, %4
+    branch %5, b2, b3
+b2:
+    call @$free(%0)
+    return
+b3:
+    %6: Int = wsub %3, %4
+    store [%0], %6
+    return
+b4:
+    return
+}
+
+func @$references(Int) -> (Int) {
+b0(%0: Int):
+    %1: Int = load [%0]
+    return %1
+}
+
+func @$weakRead(Int) -> (Int) {
+b0(%0: Int):
+    %1: Int = const 0
+    %2: Bool = eq %0, %1
+    branch %2, b2, b1
+b1:
+    %3: Int = load [%0 + 16]
+    call @$retain(%3)
+    return %3
+b2:
+    return %1
+}
+
+func @$weakBox(Int) -> (Int) {
+b0(%0: Int):
+    %1: Int = const 0
+    %2: Bool = eq %0, %1
+    branch %2, b2, b1
+b1:
+    %3: Int = load [%0 + 16]
+    %4: Bool = eq %3, %1
+    branch %4, b3, b4
+b2:
+    return %1
+b3:
+    %5: Int = const 24
+    %6: Int = call @rt:_tsAlloc(%5)
+    %7: Int = const 1
+    store [%6], %7
+    %8: Int = addr @$destroyWeakBox
+    store [%6 + 8], %8
+    store [%6 + 16], %0
+    store [%0 + 16], %6
+    call @$retain(%6)
+    return %6
+b4:
+    call @$retain(%3)
+    return %3
+}
+
+func @$clearWeak(Int) -> () {
+b0(%0: Int):
+    %1: Int = const 0
+    %2: Int = load [%0 + 16]
+    %3: Bool = eq %2, %1
+    branch %3, b2, b1
+b1:
+    store [%2 + 16], %1
+    call @$release(%2)
+    return
+b2:
+    return
+}

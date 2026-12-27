@@ -1166,26 +1166,27 @@ fn runs_programs(exe: &Path, dir: &Path) {
 }
 
 /// Tasks compiled by the port wait for each other: natively each has its
-/// own stack. (The driver leaves programs whose tasks may run on several
-/// threads to the Rust compiler, so this goes through tinyIR's text.)
+/// own stack. The same programs use several threads as with the Rust front
+/// end.
 fn tasks_suspend(exe: &Path, dir: &Path) {
     let mut files = Vec::new();
     swift_files(&Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/tasks"), &mut files);
-    assert!(!files.is_empty());
+    let mut any = false;
     for file in files {
         let name = file.file_stem().unwrap().to_str().unwrap();
-        let out = drive(exe, dir).arg("emit-ir").arg(&file).output().unwrap();
-        assert!(out.status.success(), "{name}: {}", String::from_utf8_lossy(&out.stderr));
-        let ir = dir.join(format!("{name}.tir"));
-        std::fs::write(&ir, out.stdout).unwrap();
-        let out = Command::new(env!("CARGO_BIN_EXE_tinyswift"))
-            .args(["run", "--backend=cranelift"])
-            .arg(&ir)
-            .output()
-            .unwrap();
+        let threads = |c: &mut Command| {
+            let out = c.arg("emit-ir").arg(&file).output().unwrap();
+            assert!(out.status.success(), "{name}: {}", String::from_utf8_lossy(&out.stderr));
+            out.stdout.starts_with(b"parallel\n")
+        };
+        let several = threads(&mut Command::new(env!("CARGO_BIN_EXE_tinyswift")));
+        assert_eq!(threads(&mut drive(exe, dir)), several, "{name}: whether tasks may move");
+        any |= several;
+        let out = drive(exe, dir).args(["run", "--backend=cranelift"]).arg(&file).output().unwrap();
         let want = std::fs::read_to_string(file.with_extension("out")).unwrap();
         assert_eq!(String::from_utf8_lossy(&out.stdout), want, "{name}: {}", String::from_utf8_lossy(&out.stderr));
     }
+    assert!(any, "no task test uses several threads");
 }
 
 /// The command line tool written in tinyswift builds itself: the copy that
@@ -1291,10 +1292,9 @@ fn uses_the_driver(exe: &Path, dir: &Path) {
     assert!(code == 0 && out.contains(" passed."), "{out}{err}");
 
     // Without TINYSWIFT_ONLY_PORTED, the Rust compiler does the rest.
-    let tasks = dir.join("tasks.swift");
-    std::fs::write(&tasks, "async let n = 41 + 1\nprint(await n)\n").unwrap();
-    assert!(run(dir, &["run", "tasks.swift"]).2.contains("not ported yet: tasks on several threads"));
-    let out = drive(exe, dir).env_remove("TINYSWIFT_ONLY_PORTED").arg("run").arg(&tasks).output().unwrap();
+    let args = ["run", "--backend=c", "task.swift"];
+    assert!(run(dir, &args).2.contains("not ported yet: the C backend"));
+    let out = drive(exe, dir).env_remove("TINYSWIFT_ONLY_PORTED").args(args).output().unwrap();
     assert_eq!(String::from_utf8_lossy(&out.stdout), "42\n", "{}", String::from_utf8_lossy(&out.stderr));
 }
 

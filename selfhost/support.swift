@@ -192,6 +192,8 @@ func __tsSetShared<T>(_ a: [T], _ i: Int, _ x: T) {
 
 // Calls of the C runtime that gives each task its own stack (src/coro.rs);
 // see `Lower.taskCall`.
+func __tsActorEnter<A>(_ actor: A) -> Int { fatalError() }
+func __tsActorLeave<A>(_ actor: A, _ before: Int) { fatalError() }
 func __tsCoSpawn(_ co: __Coroutine, _ parallel: Bool) { fatalError() }
 func __tsCoYield() -> Int { fatalError() }
 func __tsCoSleep(_ nanoseconds: Int) -> Int { fatalError() }

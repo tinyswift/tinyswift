@@ -685,6 +685,9 @@ impl fmt::Display for Function {
 
 impl fmt::Display for Module {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if self.parallel {
+            writeln!(f, "parallel")?;
+        }
         for (g, t) in &self.globals {
             writeln!(f, "global {}: {t}", Name(g))?;
         }

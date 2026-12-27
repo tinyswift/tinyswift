@@ -98,24 +98,10 @@ func sourceFiles(_ sources: Sources, _ o: Options) -> SourceFiles {
 }
 
 // The Rust compiler gets programs with C functions for WebAssembly, where
-// they are unknown here, and native programs with child or detached tasks:
-// those may run on several threads, and here all tasks take turns on one.
+// they are unknown here.
 func requirePorted(_ tokens: [Token], _ o: Options) throws {
-    let native = ["build", "run", "test", "emit-obj", "emit-llvm"].contains(o.command)
-    for k in 0..<tokens.count {
-        guard case .ident(let name) = tokens[k].tok else {
-            continue
-        }
-        if name == "@_extern" && o.command == "emit-wasm" {
-            throw NotPorted(what: "C functions in WebAssembly")
-        }
-        var child = name == "addTask" || name == "addTaskUnlessCancelled" || name == "detached"
-        if name == "async", k + 1 < tokens.count, case .punct("let") = tokens[k + 1].tok {
-            child = true
-        }
-        if native && child {
-            throw NotPorted(what: "tasks on several threads")
-        }
+    for t in tokens where identText(t) == "@_extern" && o.command == "emit-wasm" {
+        throw NotPorted(what: "C functions in WebAssembly")
     }
 }
 
@@ -154,9 +140,12 @@ func compile(_ sources: Sources, _ o: Options, _ library: String) throws -> Stri
         }
         let files = sourceFiles(sources, o)
         let tokens = try fileTokens(sources.chars, files, conditions(o))
+        // The interpreter and WebAssembly have one thread.
+        var threads = !["run-ir", "emit-wasm"].contains(o.command)
         if o.command != "check" {
             for t in tokens {
                 try requirePorted(t, o)
+                threads = threads && !marksOthers(t)
             }
         }
         var file = try parseProgram(sources.names, sources.chars, files, parts, tokens)
@@ -167,7 +156,8 @@ func compile(_ sources: Sources, _ o: Options, _ library: String) throws -> Stri
         if o.command == "check" {
             return ""
         }
-        return try Lower(checker, o.module).program(file.items) + "\n" + parts.runtime
+        let forced = threads && environment("TINYSWIFT_PARALLEL") != nil
+        return try lowered(checker, o.module, file.items, threads, forced, parts)
     }
 }
 

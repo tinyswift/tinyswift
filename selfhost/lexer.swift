@@ -24,6 +24,9 @@ struct Token {
     let spaceBefore: Bool
     // Where it starts: an index into the source's characters.
     var at = noPlace
+    // Whether `@MainActor` marks what it starts or names (see
+    // `mainActorMarks`).
+    var mainActor = false
 }
 
 // The position of what the compiler made up, or took from its library.

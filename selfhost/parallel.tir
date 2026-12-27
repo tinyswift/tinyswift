@@ -1,0 +1,131 @@
+func @$retain(Int) -> () {
+b0(%0: Int):
+    %1: Int = const 4096
+    %2: Bool = lt %0, %1
+    branch %2, b3, b1
+b1:
+    %3: Int = load [%0]
+    %4: Int = const 549755813888
+    %5: Bool = ge %3, %4
+    branch %5, b3, b2
+b2:
+    %6: Int = const 1
+    %7: Int = atomic.add [%0], %6
+    return
+b3:
+    return
+}
+
+func @$release(Int) -> () {
+b0(%0: Int):
+    %1: Int = const 4096
+    %2: Bool = lt %0, %1
+    branch %2, b6, b1
+b1:
+    %3: Int = atomic.load [%0]
+    %4: Int = const 1
+    %5: Bool = call @$usesWeak()
+    branch %5, b3, b2
+b2:
+    %6: Bool = eq %3, %4
+    branch %6, b5, b3
+b3:
+    %7: Int = const 549755813888
+    %8: Bool = ge %3, %7
+    branch %8, b6, b4
+b4:
+    %9: Int = const -1
+    %10: Int = atomic.add [%0], %9
+    %11: Bool = eq %10, %4
+    branch %11, b5, b6
+b5:
+    %12: Int = const 1099511627776
+    store [%0], %12
+    call @$free(%0)
+    return
+b6:
+    return
+}
+
+func @$references(Int) -> (Int) {
+b0(%0: Int):
+    %1: Int = atomic.load [%0]
+    return %1
+}
+
+func @$weakRead(Int) -> (Int) {
+b0(%0: Int):
+    %1: Int = const 0
+    %2: Bool = eq %0, %1
+    branch %2, b6, b1
+b1:
+    call @c:ts_par_weak_lock()
+    %3: Int = load [%0 + 16]
+    %4: Bool = eq %3, %1
+    branch %4, b5, b2
+b2:
+    %5: Int = const 1
+    %6: Int = atomic.add [%3], %5
+    %7: Int = const 549755813888
+    %8: Bool = gt %6, %1
+    %9: Bool = lt %6, %7
+    %10: Bool = and %8, %9
+    branch %10, b3, b4
+b3:
+    call @c:ts_par_weak_unlock()
+    return %3
+b4:
+    %11: Int = const -1
+    %12: Int = atomic.add [%3], %11
+    jump b5
+b5:
+    call @c:ts_par_weak_unlock()
+    return %1
+b6:
+    return %1
+}
+
+func @$weakBox(Int) -> (Int) {
+b0(%0: Int):
+    %1: Int = const 0
+    %2: Bool = eq %0, %1
+    branch %2, b2, b1
+b1:
+    call @c:ts_par_weak_lock()
+    %3: Int = load [%0 + 16]
+    %4: Bool = eq %3, %1
+    branch %4, b3, b4
+b2:
+    return %1
+b3:
+    %5: Int = const 24
+    %6: Int = call @rt:_tsAlloc(%5)
+    %7: Int = const 2
+    store [%6], %7
+    %8: Int = addr @$destroyWeakBox
+    store [%6 + 8], %8
+    store [%6 + 16], %0
+    store [%0 + 16], %6
+    call @c:ts_par_weak_unlock()
+    return %6
+b4:
+    call @$retain(%3)
+    call @c:ts_par_weak_unlock()
+    return %3
+}
+
+func @$clearWeak(Int) -> () {
+b0(%0: Int):
+    %1: Int = const 0
+    %2: Int = load [%0 + 16]
+    %3: Bool = eq %2, %1
+    branch %3, b2, b1
+b1:
+    call @c:ts_par_weak_lock()
+    store [%2 + 16], %1
+    call @c:ts_par_weak_unlock()
+    call @$release(%2)
+    return
+b2:
+    return
+}
