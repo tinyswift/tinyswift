@@ -8,6 +8,7 @@ extension Lower {
         switch t {
         case .named(let n):
             let base = c.genericBase(n)
+            let module = typeModules[splitFirstDot(base).0] ?? self.module
             if base == n {
                 return module + "." + plain(n)
             }

@@ -111,7 +111,44 @@ func wait(_ pid: Int32) -> Int32 {
     return s & 0x7f == 0 ? (s >> 8) & 0xff : 134
 }
 
-// What `command` prints, or nil if it fails.
+struct ProgramResult {
+    let code: Int32
+    let output: String
+    let errors: String
+}
+
+// Runs `command` and keeps what it prints. It must not print more to
+// standard error than a pipe holds, because that is read last.
+func capture(_ command: [String]) -> ProgramResult {
+    let ends = UnsafeMutablePointer<Int32>.allocate(capacity: 4)
+    defer { ends.deallocate() }
+    if c_pipe(ends) != 0 {
+        return ProgramResult(code: 127, output: "", errors: "")
+    }
+    if c_pipe(ends.advanced(by: 2)) != 0 {
+        _ = c_close(ends[0])
+        _ = c_close(ends[1])
+        return ProgramResult(code: 127, output: "", errors: "")
+    }
+    let pid = c_fork()
+    if pid == 0 {
+        _ = c_dup2(ends[1], 1)
+        _ = c_dup2(ends[3], 2)
+        for i in 0..<4 {
+            _ = c_close(ends[i])
+        }
+        become(command)
+        c_exitNow(127)
+    }
+    _ = c_close(ends[1])
+    _ = c_close(ends[3])
+    let output = readAll(ends[0])
+    let errors = readAll(ends[2])
+    return ProgramResult(code: pid < 0 ? 127 : wait(pid), output: output, errors: errors)
+}
+
+// What `command` prints, or nil if it fails. Its errors go where this
+// program's go.
 func output(_ command: [String]) -> String? {
     let ends = UnsafeMutablePointer<Int32>.allocate(capacity: 2)
     defer { ends.deallocate() }
@@ -127,11 +164,17 @@ func output(_ command: [String]) -> String? {
         c_exitNow(127)
     }
     _ = c_close(ends[1])
+    let text = readAll(ends[0])
+    return pid > 0 && wait(pid) == 0 ? text : nil
+}
+
+// Reads `file` to its end and closes it.
+func readAll(_ file: Int32) -> String {
     let size = 65536
     let buffer = UnsafeMutablePointer<UInt8>.allocate(capacity: size)
     var bytes: [UInt8] = []
     while true {
-        let n = c_read(ends[0], buffer, size)
+        let n = c_read(file, buffer, size)
         if n <= 0 {
             break
         }
@@ -140,8 +183,8 @@ func output(_ command: [String]) -> String? {
         }
     }
     buffer.deallocate()
-    _ = c_close(ends[0])
-    return pid > 0 && wait(pid) == 0 ? String(decoding: bytes, as: UTF8.self) : nil
+    _ = c_close(file)
+    return String(decoding: bytes, as: UTF8.self)
 }
 
 // The names in a directory, but for `.` and `..`, or nil if there is no
