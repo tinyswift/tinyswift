@@ -2,6 +2,8 @@
 //! JSON-RPC over stdin/stdout) that gives AI coding agents the compiler as
 //! tools: type-check, run (in the sandboxed tinyIR interpreter, with a step
 //! limit), test and format, on source text or on files and packages.
+//!
+//! Ported to selfhost/driver/toolserver.swift: change both.
 
 use std::io::{self, BufRead, Write};
 use std::path::{Path, PathBuf};
@@ -215,10 +217,10 @@ fn call(name: &str, args: &Json) -> Option<(String, bool)> {
 /// The module to compile: the source text, a file, or a package (with its
 /// dependencies; with `test`, its tests and a generated test runner).
 fn load(source: Option<&str>, path: &Path, test: bool) -> Result<(SourceFile, String), String> {
+    if test && (source.is_some() || path.is_file()) {
+        return Err("`test` needs a package `path`".into());
+    }
     if let Some(s) = source {
-        if test {
-            return Err("`test` needs a package `path`".into());
-        }
         return Ok((SourceFile::new("main.swift", s), "main".into()));
     }
     if path.is_file() {
@@ -230,6 +232,8 @@ fn load(source: Option<&str>, path: &Path, test: bool) -> Result<(SourceFile, St
     }
     let pkg = Package::load(path)?;
     let deps = pkg.resolve(false)?;
+    // As the command line tool shows them: without `./`.
+    let shown = |p: &Path| p.strip_prefix("./").unwrap_or(p).display().to_string();
     let mut paths: Vec<PathBuf> = deps.iter().flat_map(|d| d.package.sources.clone()).collect();
     paths.extend(pkg.sources.iter().cloned());
     if test {
@@ -238,9 +242,9 @@ fn load(source: Option<&str>, path: &Path, test: bool) -> Result<(SourceFile, St
     let mut files = Vec::new();
     for p in paths {
         let text = std::fs::read_to_string(&p).map_err(|e| format!("cannot read '{}': {e}", p.display()))?;
-        files.push((p.display().to_string(), text));
+        files.push((shown(&p), text));
     }
-    let modules = pkg.modules(&deps, |p| p.display().to_string());
+    let modules = pkg.modules(&deps, shown);
     let mut file =
         if test { crate::test_module(files, &modules, &Default::default())?.0 } else { SourceFile::concat(files) };
     file.set_modules(&modules);
@@ -256,16 +260,7 @@ fn run(file: &SourceFile, checked: &crate::sema::Checked, module: &str, steps: u
     };
     ir::opt::optimize_program(&mut m);
     ir::rt::link_portable(&mut m, ir::suspend::Host::Interpreter);
-    let (out, result) = std::thread::Builder::new()
-        .stack_size(1 << 30)
-        .spawn(move || {
-            let mut out = String::new();
-            let r = ir::interp::run_limited(&m, &mut out, steps);
-            (out, r)
-        })
-        .expect("interpreter thread")
-        .join()
-        .unwrap_or_else(|_| (String::new(), Err(ir::interp::Trap("internal error: the interpreter crashed".into()))));
+    let (out, result) = ir::interp::run_sandboxed(m, steps);
     let sep = if out.is_empty() || out.ends_with('\n') { "" } else { "\n" };
     match result {
         Ok(_) => (format!("{out}{sep}[exit status 0]"), false),

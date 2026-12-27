@@ -1056,9 +1056,9 @@ Status: ✅ done · 🚧 in progress · ⏳ planned
   takes 0.44 s on one core and 0.13 s on four.
 * ✅ **The command line tool in tinyswift** (`selfhost/driver`): options,
   packages, tests, error reports (as text and as JSON, with notes and
-  fix-its), `fmt` and the language server. The Rust compiler only optimizes,
-  generates code and links, and does what is not ported yet (the C back end,
-  libraries, C headers and the tool server).
+  fix-its), `fmt`, the language server and the tool server. The Rust compiler
+  only optimizes, interprets, generates code and links, and does what is not
+  ported yet (the C back end, libraries and C headers).
   `scripts/bootstrap.sh` builds the tool with itself.
 
 ## How we keep it honest

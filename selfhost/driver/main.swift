@@ -24,24 +24,25 @@ func findBackend() -> String {
     return name
 }
 
-// Where compiled programs go on their way to the back end.
-func temporaryDirectory() -> String {
+// Calls `body` with the path of a file `name` that holds `text`, on its way
+// to the back end, and removes it.
+func withTemporaryFile<T>(_ name: String, _ text: String, _ body: (String) throws -> T) throws -> T {
     let base = environment("TMPDIR") ?? "/tmp"
-    return joinPath(base.isEmpty ? "/tmp" : base, "tinyswift-ir-\(c_getpid())")
+    let dir = joinPath(base.isEmpty ? "/tmp" : base, "tinyswift-ir-\(c_getpid())")
+    let path = joinPath(dir, name)
+    defer {
+        removeFile(path)
+        removeDirectory(dir)
+    }
+    guard makeDirectory(dir), writeFile(path, text) else {
+        throw UsageError(message: "cannot write '\(path)'")
+    }
+    return try body(path)
 }
 
 // Has the back end do the rest of `o`'s command, from the program's
 // tinyIR. Returns the exit code.
 func runBackend(_ backend: String, _ o: Options, _ ir: String) throws -> Int32 {
-    let dir = temporaryDirectory()
-    let path = joinPath(dir, "program.tir")
-    guard makeDirectory(dir), writeFile(path, ir) else {
-        throw UsageError(message: "cannot write '\(path)'")
-    }
-    defer {
-        removeFile(path)
-        removeDirectory(dir)
-    }
     var command = [backend, o.command, "--backend=" + o.backend, o.optimization]
     if let t = o.target {
         command.append("--target=" + t)
@@ -57,11 +58,11 @@ func runBackend(_ backend: String, _ o: Options, _ ir: String) throws -> Int32 {
         command += ["-o", output]
     }
     command += o.link
-    command.append(path)
+    var rest: [String] = []
     if !o.runArguments.isEmpty {
-        command += ["--"] + o.runArguments
+        rest = ["--"] + o.runArguments
     }
-    let code = run(command)
+    let code = try withTemporaryFile("program.tir", ir) { run(command + [$0] + rest) }
     if code == 127 && o.command != "run" {
         printError("error: cannot run '\(backend)' (set TINYSWIFT_BACKEND to the Rust compiler)")
     }
@@ -103,13 +104,16 @@ func drive(_ args: [String], _ backend: String) -> Int32 {
         if args == ["lsp"] {
             return try serveLanguage(librarySource(backend))
         }
+        if args == ["mcp"] {
+            return try serveTools(backend)
+        }
         guard let command = args.first, compileCommands.contains(command) else {
             throw NotPorted(what: args.first.map { "'\($0)'" } ?? "the usage text")
         }
         let o = try parseOptions(args)
         json = o.json
         sources = try readSources(o)
-        let ir = try compile(sources, o, try librarySource(backend))
+        let ir = try compile(sources, o, try parseLibrary(librarySource(backend)))
         return o.command == "check" ? 0 : try runBackend(backend, o, ir)
     } catch let e as UsageError {
         printError("error: \(e.message)")

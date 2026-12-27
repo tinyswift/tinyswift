@@ -157,8 +157,9 @@ struct ProgramResult {
 }
 
 // Runs `command` and keeps what it prints. It must not print more to
-// standard error than a pipe holds, because that is read last.
-func capture(_ command: [String]) -> ProgramResult {
+// standard error than a pipe holds, because that is read last. Its standard
+// input is the file `input`, or this program's.
+func capture(_ command: [String], input: String? = nil) -> ProgramResult {
     let ends = UnsafeMutablePointer<Int32>.allocate(capacity: 4)
     defer { ends.deallocate() }
     if c_pipe(ends) != 0 {
@@ -175,6 +176,13 @@ func capture(_ command: [String]) -> ProgramResult {
         _ = c_dup2(ends[3], 2)
         for i in 0..<4 {
             _ = c_close(ends[i])
+        }
+        if let path = input {
+            guard let file = openFile(path, "rb") else {
+                c_exitNow(127)
+                return ProgramResult(code: 127, bytes: [], errors: "")
+            }
+            _ = c_dup2(c_fileno(file), 0)
         }
         become(command)
         c_exitNow(127)
@@ -306,6 +314,25 @@ func readBytes(_ path: String) -> [UInt8]? {
     }
 }
 
+// The text of the file `path`.
+func readText(_ path: String) throws -> String {
+    guard let bytes = readBytes(path) else {
+        throw UsageError(message: "cannot read '\(path)': \(systemError())")
+    }
+    guard let text = validText(bytes) else {
+        throw UsageError(message: "cannot read '\(path)': \(invalidText)")
+    }
+    return text
+}
+
+// The text that `bytes` encode, or nil if they are not UTF-8.
+func validText(_ bytes: [UInt8]) -> String? {
+    let text = String(decoding: bytes, as: UTF8.self)
+    return Array(text.utf8) == bytes ? text : nil
+}
+
+let invalidText = "stream did not contain valid UTF-8"
+
 // Writes `bytes` to the file `path`, and says whether it could.
 func writeBytes(_ path: String, _ bytes: [UInt8]) -> Bool {
     guard let file = openFile(path, "wb") else {
@@ -384,7 +411,7 @@ func parentPath(_ path: String) -> String? {
 }
 
 func joinPath(_ dir: String, _ name: String) -> String {
-    return dir == "." ? name : dir.hasSuffix("/") ? dir + name : dir + "/" + name
+    return dir == "." || dir.isEmpty ? name : dir.hasSuffix("/") ? dir + name : dir + "/" + name
 }
 
 // `a/b.swift` without `.swift`.

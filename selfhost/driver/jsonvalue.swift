@@ -1,5 +1,5 @@
-// JSON values of any shape, for the language server's messages. Ported from
-// src/json.rs.
+// JSON values of any shape, for the messages of the language server and the
+// tool server. Ported from src/json.rs.
 
 indirect enum JSONValue {
     case null
@@ -72,7 +72,7 @@ indirect enum JSONValue {
         case .bool(let b):
             out.append(b ? "true" : "false")
         case .number(let n):
-            out.append(n == n.rounded(.towardZero) && abs(n) < 1e15 ? String(Int(n)) : "\(n)")
+            out.append(n == n.rounded(.towardZero) && abs(n) < 9.2e18 ? String(Int(n)) : "\(n)")
         case .string(let s):
             out.append(messageString(s))
         case .array(let items):
@@ -105,26 +105,39 @@ struct JSONField {
     }
 }
 
-// Like `jsonString`, with an escape for "\r" as in src/json.rs.
 func messageString(_ s: String) -> String {
-    let text = jsonString(s)
-    return text.contains("\\u000d") ? text.replacing("\\u000d", with: "\\r") : text
+    return jsonString(s, carriageReturn: "\\r")
+}
+
+// A mistake in JSON text, and where it is.
+struct JSONError: Error {
+    let message: String
+}
+
+// The value that `bytes` hold.
+func readJSON(_ bytes: [UInt8]) throws -> JSONValue {
+    var reader = JSONReader(bytes: bytes)
+    guard let value = reader.value() else {
+        throw JSONError(message: reader.mistake)
+    }
+    reader.skipSpace()
+    if reader.pos != bytes.count {
+        throw JSONError(message: "trailing characters at \(reader.pos)")
+    }
+    return value
 }
 
 // The value that `bytes` hold, or nil if they are not JSON.
 func parseJSON(_ bytes: [UInt8]) -> JSONValue? {
-    var reader = JSONReader(bytes: bytes)
-    guard let value = reader.value() else {
-        return nil
-    }
-    reader.skipSpace()
-    return reader.pos == bytes.count ? value : nil
+    return try? readJSON(bytes)
 }
 
-// Reads JSON text. Its functions return nil at a mistake.
+// Reads JSON text. Its functions return nil at a mistake, which `mistake`
+// then tells.
 struct JSONReader {
     let bytes: [UInt8]
     var pos = 0
+    var mistake = ""
 
     init(bytes: [UInt8]) {
         self.bytes = bytes
@@ -150,8 +163,16 @@ struct JSONReader {
         return true
     }
 
+    // Notes that `what` is wrong at `pos`.
+    mutating func wrong(_ what: String) {
+        mistake = "\(what) at \(pos)"
+    }
+
     mutating func word(_ text: String, _ value: JSONValue) -> JSONValue? {
+        let start = pos
         for b in text.utf8 where !eat(b) {
+            pos = start
+            wrong("invalid literal")
             return nil
         }
         return value
@@ -159,6 +180,10 @@ struct JSONReader {
 
     mutating func value() -> JSONValue? {
         skipSpace()
+        if pos == bytes.count {
+            wrong("unexpected end")
+            return nil
+        }
         switch next {
         case 110:
             return word("null", .null)
@@ -187,6 +212,7 @@ struct JSONReader {
             pos += 1
         }
         guard start < pos, let n = Double(String(decoding: Array(bytes[start..<pos]), as: UTF8.self)) else {
+            wrong("invalid number")
             return nil
         }
         return .number(n)
@@ -209,6 +235,7 @@ struct JSONReader {
                 return .array(items)
             }
             if !eat(44) {
+                wrong("expected ',' or ']'")
                 return nil
             }
         }
@@ -223,11 +250,16 @@ struct JSONReader {
         }
         while true {
             skipSpace()
-            guard next == 34, let key = string() else {
+            if next != 34 {
+                wrong("expected a key")
+                return nil
+            }
+            guard let key = string() else {
                 return nil
             }
             skipSpace()
             if !eat(58) {
+                wrong("expected ':'")
                 return nil
             }
             guard let v = value() else {
@@ -239,6 +271,7 @@ struct JSONReader {
                 return .object(fields)
             }
             if !eat(44) {
+                wrong("expected ',' or '}'")
                 return nil
             }
         }
@@ -247,12 +280,14 @@ struct JSONReader {
     // Four hexadecimal digits.
     mutating func hex4() -> Int? {
         var v = 0
-        for _ in 0..<4 {
-            guard let d = hexDigit(next) else {
+        let start = pos
+        pos += 4
+        for i in start..<pos {
+            guard i < bytes.count, let d = hexDigit(bytes[i]) else {
+                wrong("invalid \\u escape")
                 return nil
             }
             v = v * 16 + d
-            pos += 1
         }
         return v
     }
@@ -271,7 +306,7 @@ struct JSONReader {
                 continue
             }
             if pos == bytes.count {
-                return nil
+                break
             }
             let e = bytes[pos]
             pos += 1
@@ -304,6 +339,7 @@ struct JSONReader {
                 out.append(e)
             }
         }
+        wrong("unterminated string")
         return nil
     }
 }

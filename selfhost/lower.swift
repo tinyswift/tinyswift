@@ -513,8 +513,13 @@ final class Lower {
         f.dead = true
     }
 
+    // Ends the program with "Fatal error: " and `message`.
     func trap(_ message: String) {
-        terminate("trap \(irString("Fatal error: " + message))")
+        trap(with: "Fatal error: " + message)
+    }
+
+    func trap(with text: String) {
+        terminate("trap \(irString(text))")
         startDead()
     }
 

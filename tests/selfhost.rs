@@ -1272,6 +1272,7 @@ fn ported_compiler_builds_itself() {
     uses_the_driver(&second, &dir);
     formats_the_same(&second, &dir.join("format"));
     serves_editors_the_same(&second, &dir.join("editor"));
+    serves_agents_the_same(&second, &dir.join("agent"));
     builds_dependencies(&second, &dir);
     registry::package_registry(&|| drive(&second, &dir), &dir.join("registry"));
     publishes_the_same(&second, &dir.join("publish"));
@@ -1533,6 +1534,158 @@ fn serves_editors_the_same(exe: &Path, dir: &Path) {
     assert_eq!(same("odd", odd.concat().as_bytes()), 5);
     same("empty", b"");
     same("cut", b"Content-Length: 40\r\n\r\n{\"id\":1");
+}
+
+/// `mcp` answers an agent as the Rust compiler does: each tool on each
+/// program of the corpus and on packages, and messages with mistakes.
+fn serves_agents_the_same(exe: &Path, dir: &Path) {
+    use tinyswift::json::Json;
+    std::fs::create_dir_all(dir).unwrap();
+    // The replies, once for both.
+    let same = |name: &str, input: &[u8]| -> Vec<String> {
+        let path = dir.join(name);
+        std::fs::write(&path, input).unwrap();
+        let serve = |mut command: Command| {
+            let input = std::fs::File::open(&path).unwrap();
+            let out = command.current_dir(dir).arg("mcp").stdin(input).output().unwrap();
+            let text = |b: &[u8]| String::from_utf8_lossy(b).into_owned();
+            (text(&out.stdout), text(&out.stderr), out.status.code())
+        };
+        let want = serve(Command::new(env!("CARGO_BIN_EXE_tinyswift")));
+        let got = serve(drive(exe, dir));
+        for (a, b) in got.0.lines().zip(want.0.lines()) {
+            assert_eq!(a, b, "{name}");
+        }
+        assert_eq!((got.1, got.2), (want.1, want.2), "{name}");
+        assert_eq!(got.0.len(), want.0.len(), "{name}");
+        want.0.lines().map(String::from).collect()
+    };
+    let call = |tool: &str, arguments: Vec<(&str, Json)>| {
+        let params = Json::obj(vec![("name", Json::str(tool)), ("arguments", Json::obj(arguments))]);
+        let method = Json::str("tools/call");
+        format!("{}\n", Json::obj(vec![("id", Json::num(1)), ("method", method), ("params", params)]))
+    };
+
+    let programs = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/run");
+    let mut messages = Vec::new();
+    for f in corpus() {
+        let text = std::fs::read_to_string(&f).unwrap();
+        if text.len() > 60_000 {
+            continue;
+        }
+        let path = || vec![("path", Json::str(f.display().to_string()))];
+        messages.push(call("format", vec![("source", Json::str(text.as_str()))]) + &call("check", path()));
+        if f.starts_with(&programs) {
+            messages.push(call("run", path()));
+        }
+    }
+    assert!(messages.len() > 650, "only {} files and programs", messages.len());
+    std::thread::scope(|scope| {
+        for i in 0..8 {
+            let part: String = messages.iter().skip(i).step_by(8).map(String::as_str).collect();
+            let same = &same;
+            scope.spawn(move || same(&format!("corpus{i}"), part.as_bytes()));
+        }
+    });
+
+    // A package with a dependency, tests that pass and one that fails.
+    let files = [
+        ("shapes/tinyswift.toml", "[package]\nname = \"shapes\"\n"),
+        ("shapes/Sources/a.swift", "public func area(_ w: Int, _ h: Int) -> Int { return w * h }\n"),
+        ("app/tinyswift.toml", "[package]\nname = \"my-app\"\n[dependencies]\nshapes = { path = \"../shapes\" }\n"),
+        ("app/Sources/main.swift", "import shapes\nprint(area(2, 3), twice(4))\n"),
+        ("app/Sources/twice.swift", "func twice(_ x: Int) -> Int { return x * 2 }\n"),
+        (
+            "app/Tests/a.swift",
+            "import Testing\n@testable import my_app\n@Test func doubles() { #expect(twice(2) == 4) }\n",
+        ),
+        ("failing/tinyswift.toml", "[package]\nname = \"failing\"\n"),
+        ("failing/Sources/a.swift", "let limit = 3\n"),
+        ("failing/Tests/a.swift", "import Testing\n@Test func small() { #expect(limit < 3) }\n"),
+        ("wrong/tinyswift.toml", "[package]\nname = \"wrong\"\n"),
+        ("wrong/Sources/a.swift", "let limit: String = 3\n"),
+        ("wrong/Tests/a.swift", "import Testing\n@Test func small( { }\n"),
+        ("manifest/tinyswift.toml", "[package]\nnme = \"x\"\n"),
+        ("bare/tinyswift.toml", "[package]\nname = \"bare\"\n"),
+    ];
+    for (name, text) in files {
+        let path = dir.join(name);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
+    }
+    std::fs::write(dir.join("bytes.swift"), b"let x = \"\xff\"\n").unwrap();
+    let mut messages = String::new();
+    for tool in ["check", "run", "test", "format"] {
+        for path in ["app", "./app/", "failing", "wrong", "manifest", "bare", ".", "", "nowhere", "bytes.swift"] {
+            messages += &call(tool, vec![("path", Json::str(path))]);
+        }
+        messages += &call(tool, vec![("path", Json::str("./app/Sources/twice.swift"))]);
+        messages += &call(tool, vec![]);
+        messages += &call(tool, vec![("source", Json::str("let x=1 +2\nprint(x)\nfatalError(\"a\\nb\")"))]);
+        messages += &call(tool, vec![("source", Json::Null), ("path", Json::num(3))]);
+    }
+    // The program's own limits: no files, no input and no arguments.
+    let program = "import Foundation\nprint(CommandLine.arguments, readLine() ?? \"none\")\n\
+                   print(FileManager.default.fileExists(atPath: \"app/tinyswift.toml\"), terminator: \"\")\n";
+    messages += &call("run", vec![("source", Json::str(program))]);
+    // (A limit that is no whole number is ignored.)
+    for (steps, source) in
+        [(-5.0, "while true {}"), (100_000.0, "print(1)\nwhile true {}"), (1e30, "print(1)"), (0.5, "print(1)")]
+    {
+        messages += &call("run", vec![("source", Json::str(source)), ("max_steps", Json::num(steps))]);
+    }
+    let replies = same("packages", messages.as_bytes());
+    assert_eq!(replies.len(), messages.lines().count());
+    let holds = |text: &str| replies.iter().any(|r| r.contains(text));
+    assert!(holds("6 8\\n[exit status 0]") && holds("with 1 test passed.") && holds("failed with 1 issue"));
+    assert!(holds("[\\\"main\\\"] none\\nfalse\\n[exit status 0]") && holds("(step limit reached)"), "{replies:#?}");
+
+    let odd = [
+        r#"{"jsonrpc":"2.0","id":0,"method":"initialize","params":{"protocolVersion":"2024-11-05"}}"#,
+        r#"{"id":1234567890123456,"method":"initialize","params":{"protocolVersion":"1999-01-01"}}"#,
+        r#"{"id":"\u00e9\ud83d\ude00\r\u0001\/","method":"tools/list"}"#,
+        r#"{"method":"notifications/initialized"}"#,
+        "",
+        " \t ",
+        r#" {"id":[null,{"a":-0.5}],"method":"ping"} "#,
+        "[1, 2]",
+        r#"{"id":1,"method":"tools/call","params":{"name":"nope"}}"#,
+        r#"{"id":1,"method":"tools/call"}"#,
+        r#"{"id":1,"method":"nope"}"#,
+        r#"{"id":1"#,
+        r#"{"id" 1}"#,
+        r#"{"id":1]"#,
+        "{1:2}",
+        "[1 2]",
+        "[1,",
+        "nul",
+        "1.2.3",
+        "x",
+        "{} {}",
+        r#""\u12g4""#,
+        r#""\u12"#,
+        r#""a"#,
+        r#""a\"#,
+    ];
+    assert_eq!(same("odd", odd.join("\r\n").as_bytes()).len(), 21);
+    same("empty", b"");
+    assert_eq!(same("bytes", b"{\"id\":1,\"method\":\"ping\"}\n\"\xff\"\n{\"id\":2}\n").len(), 1);
+
+    // The Rust compiler answers for programs that are not ported.
+    let input = dir.join("wasm");
+    let program = "@_extern(wasm, module: \"m\", name: \"f\") func f() -> Int32\nprint(1)\n";
+    let check = call("check", vec![("source", Json::str(program))]);
+    std::fs::write(&input, format!("{check}{check}")).unwrap();
+    let serve = |mut command: Command| {
+        let out = command.arg("mcp").stdin(std::fs::File::open(&input).unwrap()).output().unwrap();
+        String::from_utf8(out.stdout).unwrap()
+    };
+    let want = serve(Command::new(env!("CARGO_BIN_EXE_tinyswift")));
+    assert_eq!(serve(drive(exe, dir)).matches("not ported yet").count(), 2);
+    let mut command = drive(exe, dir);
+    command.env_remove("TINYSWIFT_ONLY_PORTED");
+    assert_eq!(serve(command), want);
+    assert_eq!(want.matches("No errors.").count(), 2, "{want}");
 }
 
 /// Packages, options and mistakes, as someone at a terminal uses them.

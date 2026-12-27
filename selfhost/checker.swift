@@ -999,6 +999,11 @@ func isLiteral(_ e: Expr) -> Bool {
         return isLiteral(inner)
     case .unary(let op, let inner):
         return (op == "-" || op == "~") && isLiteral(inner)
+    case .binary(let op, let l, let r):
+        if ["==", "!=", "<", "<=", ">", ">=", "===", "!==", "&&", "||"].contains(op) {
+            return false
+        }
+        return isLiteral(l) && (["<<", ">>", "&<<", "&>>"].contains(op) || isLiteral(r))
     default:
         return false
     }

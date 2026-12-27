@@ -1258,7 +1258,7 @@ extension Lower {
             {
                 message += ": " + s
             }
-            trap(message)
+            trap(with: message)
             resume(good)
             return voidVal
         case "fatalError":
