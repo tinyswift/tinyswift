@@ -1040,12 +1040,16 @@ Status: ✅ done · 🚧 in progress · ⏳ planned
   (`ported_compiler_builds_itself` in `tests/selfhost.rs`). Every test
   program it compiles prints what it should, including those with C
   pointers, JSON coding, `#if` and checks for overlapping accesses. Left:
-  C functions with structs or callbacks, volatile registers, Wasm exports,
-  and tasks on several threads (they take turns on one).
+  C functions with structs or callbacks, volatile registers and Wasm
+  exports.
+* ✅ **Tasks through the ported front end**: they suspend and wait for each
+  other, and child tasks run on several CPU cores under the same rules as in
+  the Rust front end (`selfhost/parallel.swift`). `pfib(40)` with `async let`
+  takes 0.44 s on one core and 0.13 s on four.
 * ✅ **The command line tool in tinyswift** (`selfhost/driver`): options,
   packages, tests, error reports and `fmt`. The Rust compiler only optimizes,
-  generates code and links, and does what is not ported yet (child tasks on
-  several threads, the C back end, the language server).
+  generates code and links, and does what is not ported yet (the C back end,
+  the language server).
   `scripts/bootstrap.sh` builds the tool with itself.
 
 ## How we keep it honest

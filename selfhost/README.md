@@ -217,7 +217,8 @@ How the code differs from what `src/ir/lower.rs` makes:
   destroys it, which also tells its type (`is`, `as?`, protocol calls).
 * Retains, strings, arrays and dictionaries are in
   [`support.swift`](support.swift), Swift with a few `__ir` intrinsics, and
-  [`support.tir`](support.tir). Only what a program uses is compiled.
+  [`support.tir`](support.tir) (and one of the two files for reference
+  counts, below). Only what a program uses is compiled.
 
 * Overlapping accesses are found on the finished code
   ([`access.swift`](access.swift)): every use of a global, a property or a
@@ -230,12 +231,18 @@ compiler ([`json.swift`](json.swift)), and `#if` is decided before parsing
 
 Tasks use the runtime the Rust compiler uses (`src/coro.rs`): each has its
 own stack, and waits for another task, a continuation or a time while the
-others run. They all take turns on one thread. A task that is suspended
-while it changes a property or a global variable works on a copy, so the
-others find the old value.
+others run. A task that is suspended while it changes a property or a global
+variable works on a copy, so the others find the old value.
+
+Child tasks and detached ones run on several threads where the rules of
+`src/sema/parallel.rs` allow it ([`parallel.swift`](parallel.swift)). Those
+depend on everything a task can reach, so the program is lowered with all
+tasks on one thread first, and again if one may move: with atomic reference
+counts ([`parallel.tir`](parallel.tir) instead of [`one.tir`](one.tir)),
+locks for actors, and an error slot for each thread.
 
 Not lowered: C functions that take or return structs or function pointers,
-`@_expose(wasm)`, volatile registers, and tasks on several threads.
+`@_expose(wasm)` and volatile registers.
 
 ## Step 5: the command line tool (done)
 
@@ -258,9 +265,8 @@ target/selfhost/bin/tinyswift run examples/fib.swift
 The Rust compiler is called `tinyswift-backend` there, and
 `$TINYSWIFT_BACKEND` names another one. What the port cannot do yet is given
 to the Rust compiler with the same arguments, so every command and program
-still works: the C back end, native programs with child or detached tasks
-(which may run on several threads), JSON diagnostics, libraries, the
-language and tool servers. With
+still works: the C back end, JSON diagnostics, libraries, the language and
+tool servers. With
 `TINYSWIFT_ONLY_PORTED=1` that is an error instead, which is how the tests
 make sure that the port did the work.
 
@@ -272,8 +278,8 @@ result, and pointers to optional pointers.
 
 ## Next steps
 
-1. Tasks on several threads: which may move (`src/sema/parallel.rs`), atomic
-   reference counts, and locks for actors.
+1. What isn't lowered yet: C functions with structs or callbacks, Wasm
+   exports, and volatile registers.
 
 A self-hosted front end was the goal. The back ends can stay in Rust behind
 tinyIR.
