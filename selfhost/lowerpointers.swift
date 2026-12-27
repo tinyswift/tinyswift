@@ -237,4 +237,67 @@ extension Lower {
             throw missing("'\(display(rt)).\(m)'")
         }
     }
+
+    // The function `$export:name`, which C code calls as `ts_lib_name`. It
+    // takes C's addresses of structs, of the result last.
+    func lowerExport(_ e: CExport) {
+        let sig = e.sig
+        enterContext(nil, [:])
+        begin("$export:" + e.name)
+        var params: [String] = []
+        for t in sig.params {
+            params.append(isNumeric(t) ? irType(t) : "Int")
+            _ = fresh()
+        }
+        let returnsStruct = c.isCStruct(sig.ret)
+        if returnsStruct {
+            params.append("Int")
+            _ = fresh()
+        }
+        var args: [Int] = []
+        var made: [Val] = []
+        for k in 0..<sig.params.count {
+            let t = sig.params[k]
+            if c.isCStruct(t) {
+                let v = loadC(t, fromC(k), 0)
+                if k < sig.owned.count && sig.owned[k] {
+                    args.append(handOver(v.id, t))
+                } else {
+                    args.append(v.id)
+                    made.append(v)
+                }
+            } else if case .bool = t {
+                args.append(binary("Bool", "ne", k, int(0)))
+            } else {
+                args.append(isStoredPointer(t) ? fromC(k) : k)
+            }
+        }
+        let results = callRaw(need(sig.symbol), args, resultTypes(sig.ret, []))
+        for v in made {
+            drop(v)
+        }
+        var types: [String] = []
+        if returnsStruct {
+            storeC(sig.ret, fromC(sig.params.count), 0, results[0])
+            drop(Val(id: results[0], ty: sig.ret, owned: true))
+            terminate("return")
+        } else if case .bool = sig.ret {
+            types = ["Int"]
+            let yes = newBlock()
+            let no = newBlock()
+            terminate("branch %\(results[0]), b\(yes), b\(no)")
+            f.cur = yes
+            terminate("return %\(int(1))")
+            f.cur = no
+            terminate("return %\(int(0))")
+        } else if results.isEmpty {
+            terminate("return")
+        } else {
+            let r = isStoredPointer(sig.ret) ? toC(results[0]) : results[0]
+            types = [isNumeric(sig.ret) ? irType(sig.ret) : "Int"]
+            terminate("return %\(r)")
+        }
+        finish(params, types)
+        globals.append("export \(irName("$export:" + e.name)) ts_lib_\(e.name)")
+    }
 }

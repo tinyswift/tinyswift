@@ -23,6 +23,8 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+#[path = "common/library.rs"]
+mod library;
 #[path = "common/registry.rs"]
 mod registry;
 
@@ -1608,6 +1610,7 @@ fn c_library() {
     std::fs::write(dir.join("bad.swift"), "print(1)\n").unwrap();
     let out = Command::new(bin()).args(["build", "--emit-library", "bad.swift"]).current_dir(&dir).output().unwrap();
     assert!(String::from_utf8_lossy(&out.stderr).contains("a library cannot have top-level code"));
+    library::c_libraries(&|| Command::new(bin()), &[], &dir.join("three"));
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -1618,7 +1621,7 @@ fn c_library() {
 fn sources_are_formatted() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
     let mut files = Vec::new();
-    for dir in ["tests/run", "tests/errors", "tests/packages", "examples", "selfhost", "benchmarks"] {
+    for dir in ["tests/run", "tests/errors", "tests/packages", "tests/library", "examples", "selfhost", "benchmarks"] {
         tinyswift::package::collect_swift(&root.join(dir), &mut files).unwrap();
     }
     files.push(root.join("src/ir/runtime.swift"));

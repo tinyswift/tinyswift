@@ -268,6 +268,8 @@ final class Lower {
     var temps: [Int] = []
     // Values that `Expr.checked` stands for (see `held`).
     var heldValues: [Int: Val] = [:]
+    // The functions that a library exports to C (see exports.swift).
+    var exports: [CExport] = []
     // The static properties whose values are still to lower.
     var staticWork: [StaticWork] = []
     // The objects of local functions, by `Sig.unique`, and what their
@@ -1372,6 +1374,9 @@ final class Lower {
             c.scopes[0][n] = v
         }
         allGlobals = c.scopes[0]
+        for e in exports {
+            lowerExport(e)
+        }
         var dispatched = -1
         var dispatchText: [Code] = []
         while true {

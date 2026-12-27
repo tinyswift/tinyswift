@@ -109,10 +109,13 @@ typedef struct {
 
 void ts_co_switch(void **save, void *to);
 
+/* The name may be a macro (see `crate::library`). */
+#define TS_CO_TEXT(x) #x
+#define TS_CO_NAME(x) TS_CO_TEXT(x)
 #if defined(__APPLE__)
-#define TS_CO_SYM "_ts_co_switch"
+#define TS_CO_SYM "_" TS_CO_NAME(ts_co_switch)
 #else
-#define TS_CO_SYM "ts_co_switch"
+#define TS_CO_SYM TS_CO_NAME(ts_co_switch)
 #endif
 
 #if defined(__x86_64__)

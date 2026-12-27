@@ -35,17 +35,20 @@ let accessSlot = 5136
 let actorLock = 24
 
 // The program `items` as tinyIR text, without the runtime. `threads`: its
-// child tasks may run on several.
-func lowered(_ checker: Checker, _ module: String, _ items: [Item], _ threads: Bool, _ forced: Bool, _ library: Library)
-throws -> String
-{
+// child tasks may run on several. `exports`: what a library exports to C.
+func lowered(
+    _ checker: Checker, _ module: String, _ items: [Item], _ threads: Bool, _ forced: Bool, _ library: Library,
+    _ exports: [CExport]
+) throws -> String {
     let first = Lower(checker, module)
+    first.exports = exports
     let text = try first.program(items)
     if threads {
         let moves = first.moves()
         if !moves.movable.isEmpty || forced {
             let second = Lower(checker, module)
             second.parallel = true
+            second.exports = exports
             second.found = moves
             return "parallel\n" + (try second.program(items)) + "\n" + library.runtimeParallel + "\n" + library.runtime
         }

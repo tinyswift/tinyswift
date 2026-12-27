@@ -376,19 +376,18 @@ impl Checker {
                     _ => None,
                 })
                 .collect();
-            if decls.len() != 1 {
+            if decls.len() > 1 {
                 return Err(Diagnostic::error(
                     e.span,
                     format!("'@_cdecl' cannot export overloaded function '{}'", e.func),
                 ));
             }
-            let f = decls[0];
+            const PLAIN: &str = "'@_cdecl' functions cannot be generic, throw, be async or take 'inout' parameters";
+            // Generic ones aren't functions yet.
+            let Some(f) = decls.first() else { return Err(Diagnostic::error(e.span, PLAIN)) };
             let Some(sig) = self.all_sigs.get(&f.symbol) else { continue };
             if !f.generics.is_empty() || sig.throws.is_some() || sig.is_async || sig.inouts.iter().any(|i| *i) {
-                return Err(Diagnostic::error(
-                    e.span,
-                    "'@_cdecl' functions cannot be generic, throw, be async or take 'inout' parameters",
-                ));
+                return Err(Diagnostic::error(e.span, PLAIN));
             }
             let c_type = |t: Type| is_c_scalar(t) || t.pointer_info().is_some() || self.is_c_struct(t);
             if let Some(t) = sig.params.iter().chain([&sig.ret]).find(|t| !c_type(**t) && **t != Type::Void) {

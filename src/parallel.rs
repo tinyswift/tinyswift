@@ -115,6 +115,7 @@ pub const MAX_STATICS: usize = 65536;
 pub const PARALLEL_C: &str = r#"
 #include <pthread.h>
 #include <stdint.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
@@ -287,6 +288,9 @@ static _Thread_local char *ts_par_line;
 static _Thread_local int64_t ts_par_line_len, ts_par_line_cap;
 
 static void ts_par_write(const char *p, int64_t n) {
+#ifdef TS_LIBRARY /* after what the C program has printed */
+    if (n > 0) fflush(stdout);
+#endif
     while (n > 0) {
         ssize_t w = write(1, p, (size_t)n);
         if (w <= 0) return;
