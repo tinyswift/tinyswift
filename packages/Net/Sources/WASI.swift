@@ -50,8 +50,10 @@ func wasi_subscribe_addresses(_ stream: Int32) -> Int32
 @_extern(wasm, module: "wasi:sockets/ip-name-lookup@0.2.0", name: "[resource-drop]resolve-address-stream")
 func wasi_drop_addresses(_ stream: Int32)
 
-@_extern(wasm, module: "wasi:io/streams@0.2.0", name: "[method]input-stream.blocking-read")
-func wasi_blocking_read(_ stream: Int32, _ max: UInt64, _ result: UnsafeMutablePointer<UInt32>)
+@_extern(wasm, module: "wasi:io/streams@0.2.0", name: "[method]input-stream.read")
+func wasi_read(_ stream: Int32, _ max: UInt64, _ result: UnsafeMutablePointer<UInt32>)
+@_extern(wasm, module: "wasi:io/streams@0.2.0", name: "[method]input-stream.subscribe")
+func wasi_subscribe_input(_ stream: Int32) -> Int32
 @_extern(wasm, module: "wasi:io/streams@0.2.0", name: "[resource-drop]input-stream")
 func wasi_drop_input(_ stream: Int32)
 @_extern(wasm, module: "wasi:io/streams@0.2.0", name: "[method]output-stream.check-write")
@@ -60,27 +62,72 @@ func wasi_check_write(_ stream: Int32, _ result: UnsafeMutablePointer<UInt32>)
 func wasi_write(
     _ stream: Int32, _ bytes: UnsafePointer<UInt8>, _ count: Int32, _ result: UnsafeMutablePointer<UInt32>
 )
-@_extern(wasm, module: "wasi:io/streams@0.2.0", name: "[method]output-stream.blocking-flush")
-func wasi_blocking_flush(_ stream: Int32, _ result: UnsafeMutablePointer<UInt32>)
+@_extern(wasm, module: "wasi:io/streams@0.2.0", name: "[method]output-stream.flush")
+func wasi_flush(_ stream: Int32, _ result: UnsafeMutablePointer<UInt32>)
 @_extern(wasm, module: "wasi:io/streams@0.2.0", name: "[method]output-stream.subscribe")
 func wasi_subscribe_output(_ stream: Int32) -> Int32
 @_extern(wasm, module: "wasi:io/streams@0.2.0", name: "[resource-drop]output-stream")
 func wasi_drop_output(_ stream: Int32)
 
-@_extern(wasm, module: "wasi:io/poll@0.2.0", name: "[method]pollable.block")
-func wasi_block(_ pollable: Int32)
 @_extern(wasm, module: "wasi:io/poll@0.2.0", name: "[resource-drop]pollable")
 func wasi_drop_pollable(_ pollable: Int32)
 
 @_extern(wasm, module: "wasi:io/error@0.2.0", name: "[resource-drop]error")
 func wasi_drop_error(_ error: Int32)
 
+// tinyswift's task runtime: waits until a pollable is ready while other tasks
+// run, and ends such a wait early.
+@_extern(c) func ts_co_poll(_ pollable: Int) -> Int
+@_extern(c) func ts_co_unpoll(_ pollable: Int)
+
 /// What a connection or listener holds: the socket and, for a connection,
 /// its two streams (0 is never a handle).
-struct SocketHandle {
-    var socket: Int32
-    var input: Int32 = 0
-    var output: Int32 = 0
+final class SocketHandle {
+    let socket: Int32
+    var input: Int32
+    var output: Int32
+    var closed = false
+    /// The pollables that tasks wait for. They have to go before the socket.
+    var waiting: [Int32] = []
+
+    init(socket: Int32, input: Int32 = 0, output: Int32 = 0) {
+        self.socket = socket
+        self.input = input
+        self.output = output
+    }
+
+    /// Waits for `pollable`, of this socket or its streams, and drops it;
+    /// false if the socket was closed in the meantime.
+    func wait(_ pollable: Int32) -> Bool {
+        waiting.append(pollable)
+        _ = ts_co_poll(Int(pollable))
+        if closed {
+            return false
+        }
+        if let i = waiting.firstIndex(of: pollable) {
+            waiting.remove(at: i)
+        }
+        wasi_drop_pollable(pollable)
+        return true
+    }
+
+    /// Closes the socket. Its streams go first.
+    func close() {
+        if closed {
+            return
+        }
+        closed = true
+        for pollable in waiting {
+            ts_co_unpoll(Int(pollable))
+            wasi_drop_pollable(pollable)
+        }
+        waiting = []
+        if input != 0 {
+            wasi_drop_input(input)
+            wasi_drop_output(output)
+        }
+        wasi_drop_socket(socket)
+    }
 }
 
 /// The network the host gives the program, for all its sockets.
@@ -88,12 +135,6 @@ let wasiNetwork: Int32 = wasi_instance_network()
 
 /// The `error-code` for an operation that has not finished yet.
 let wasiWouldBlock: UInt32 = 8
-
-/// Waits for `pollable` and drops it.
-func waitForPollable(_ pollable: Int32) {
-    wasi_block(pollable)
-    wasi_drop_pollable(pollable)
-}
 
 /// Memory for the result of a WASI call.
 final class WASIResult {
@@ -119,10 +160,10 @@ final class WASIResult {
 }
 
 /// Calls `finish` until the operation it finishes is done, waiting for
-/// `socket` in between; false if it failed. `error` is where in the result
-/// the error code is.
-func finishes(_ socket: Int32, _ result: WASIResult, error: Int, _ finish: (UnsafeMutablePointer<UInt32>) -> Void) -> Bool {
-    while true {
+/// `c` in between; false if it failed. `error` is where in the result the
+/// error code is.
+func finishes(_ c: SocketHandle, _ result: WASIResult, error: Int, _ finish: (UnsafeMutablePointer<UInt32>) -> Void) -> Bool {
+    while !c.closed {
         finish(result.words)
         if result.isOK {
             return true
@@ -130,8 +171,9 @@ func finishes(_ socket: Int32, _ result: WASIResult, error: Int, _ finish: (Unsa
         if UInt32(result.byte(error)) != wasiWouldBlock {
             return false
         }
-        waitForPollable(wasi_subscribe_socket(socket))
+        _ = c.wait(wasi_subscribe_socket(c.socket))
     }
+    return false
 }
 
 /// `ip` and `port` as the numbers `start-bind` and `start-connect` take.
@@ -194,7 +236,9 @@ func lookUp(_ host: String, family: Int32) -> [UInt8]? {
             if UInt32(result.byte(2)) != wasiWouldBlock {
                 return nil
             }
-            waitForPollable(wasi_subscribe_addresses(stream))
+            let pollable = wasi_subscribe_addresses(stream)
+            _ = ts_co_poll(Int(pollable))
+            wasi_drop_pollable(pollable)
             continue
         }
         if result.byte(2) == 0 {
@@ -223,14 +267,17 @@ func openConnection(_ ip: [UInt8], _ port: Int) -> SocketHandle? {
     guard port >= 0, port <= 65535, let socket = makeSocket(ipv6: ip.count == 16) else {
         return nil
     }
+    let c = SocketHandle(socket: socket)
     let a = socketAddress(ip, port)
     let result = WASIResult()
     wasi_start_connect(
         socket, wasiNetwork, a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7], a[8], a[9], a[10], a[11], result.words)
-    if result.isOK && finishes(socket, result, error: 4, { wasi_finish_connect(socket, $0) }) {
-        return SocketHandle(socket: socket, input: result.handle(1), output: result.handle(2))
+    if result.isOK && finishes(c, result, error: 4, { wasi_finish_connect(socket, $0) }) {
+        c.input = result.handle(1)
+        c.output = result.handle(2)
+        return c
     }
-    wasi_drop_socket(socket)
+    c.close()
     return nil
 }
 
@@ -239,26 +286,27 @@ func openListener(_ ip: [UInt8], _ port: Int, _ backlog: Int) -> SocketHandle? {
     guard port >= 0, port <= 65535, let socket = makeSocket(ipv6: ip.count == 16) else {
         return nil
     }
+    let c = SocketHandle(socket: socket)
     let a = socketAddress(ip, port)
     let result = WASIResult()
     // Only a hint, like the backlog of POSIX.
     wasi_set_backlog(socket, UInt64(max(backlog, 1)), result.words)
     wasi_start_bind(
         socket, wasiNetwork, a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7], a[8], a[9], a[10], a[11], result.words)
-    if result.isOK && finishes(socket, result, error: 1, { wasi_finish_bind(socket, $0) }) {
+    if result.isOK && finishes(c, result, error: 1, { wasi_finish_bind(socket, $0) }) {
         wasi_start_listen(socket, result.words)
-        if result.isOK && finishes(socket, result, error: 1, { wasi_finish_listen(socket, $0) }) {
-            return SocketHandle(socket: socket)
+        if result.isOK && finishes(c, result, error: 1, { wasi_finish_listen(socket, $0) }) {
+            return c
         }
     }
-    wasi_drop_socket(socket)
+    c.close()
     return nil
 }
 
 /// The next connection to `listener`, or nil if accepting failed.
 func acceptConnection(_ listener: SocketHandle) -> SocketHandle? {
     let result = WASIResult()
-    if !finishes(listener.socket, result, error: 4, { wasi_accept(listener.socket, $0) }) {
+    if !finishes(listener, result, error: 4, { wasi_accept(listener.socket, $0) }) {
         return nil
     }
     return SocketHandle(socket: result.handle(1), input: result.handle(2), output: result.handle(3))
@@ -268,8 +316,8 @@ func acceptConnection(_ listener: SocketHandle) -> SocketHandle? {
 func receiveBytes(_ c: SocketHandle, max: Int) -> [UInt8] {
     let result = WASIResult()
     var out: [UInt8] = []
-    while out.isEmpty {
-        wasi_blocking_read(c.input, UInt64(max), result.words)
+    while !c.closed {
+        wasi_read(c.input, UInt64(max), result.words)
         if !result.isOK {
             _ = dropStreamError(result, 1)
             break
@@ -281,9 +329,32 @@ func receiveBytes(_ c: SocketHandle, max: Int) -> [UInt8] {
                 out.append(bytes[i])
             }
             bytes.deallocate()
+            break
         }
+        // Nothing has arrived yet.
+        _ = c.wait(wasi_subscribe_input(c.input))
     }
     return out
+}
+
+/// How many bytes the output of `c` takes, once it takes any; nil if the
+/// connection failed.
+func roomToSend(_ c: SocketHandle, _ result: WASIResult) -> Int? {
+    while !c.closed {
+        // The result is a `u64`, after 8 bytes.
+        wasi_check_write(c.output, result.words)
+        if !result.isOK {
+            // The error is where the `u64` would be.
+            _ = dropStreamError(result, 2)
+            return nil
+        }
+        let room = Int(result.words[2]) | Int(result.words[3]) << 32
+        if room > 0 {
+            return room
+        }
+        _ = c.wait(wasi_subscribe_output(c.output))
+    }
+    return nil
 }
 
 /// Sends the `count` bytes at `bytes`; false if the connection failed.
@@ -291,16 +362,8 @@ func sendBytes(_ c: SocketHandle, _ bytes: UnsafeMutablePointer<UInt8>, count: I
     let result = WASIResult()
     var sent = 0
     while sent < count {
-        // How much the stream takes now: a `u64`, after 8 bytes.
-        wasi_check_write(c.output, result.words)
-        if !result.isOK {
-            // The error is where the `u64` would be.
-            return dropStreamError(result, 2)
-        }
-        let room = Int(result.words[2]) | Int(result.words[3]) << 32
-        if room == 0 {
-            waitForPollable(wasi_subscribe_output(c.output))
-            continue
+        guard let room = roomToSend(c, result) else {
+            return false
         }
         let n = min(room, count - sent)
         wasi_write(c.output, UnsafePointer(bytes + sent), Int32(n), result.words)
@@ -309,8 +372,15 @@ func sendBytes(_ c: SocketHandle, _ bytes: UnsafeMutablePointer<UInt8>, count: I
         }
         sent += n
     }
-    wasi_blocking_flush(c.output, result.words)
-    return result.isOK || dropStreamError(result, 1)
+    if c.closed {
+        return false
+    }
+    wasi_flush(c.output, result.words)
+    if !result.isOK {
+        return dropStreamError(result, 1)
+    }
+    // The stream takes more once all of that is on its way.
+    return roomToSend(c, result) != nil
 }
 
 /// Drops the error in the `stream-error` at `word`, if it has one (rather
@@ -322,12 +392,9 @@ func dropStreamError(_ result: WASIResult, _ word: Int) -> Bool {
     return false
 }
 
-/// Closes a connection or a listener. A socket's streams go first.
+/// Closes a connection or a listener. Tasks that wait for it go on, as if
+/// it had failed.
 func closeSocket(_ c: SocketHandle) {
-    if c.input != 0 {
-        wasi_drop_input(c.input)
-        wasi_drop_output(c.output)
-    }
-    wasi_drop_socket(c.socket)
+    c.close()
 }
 #endif
