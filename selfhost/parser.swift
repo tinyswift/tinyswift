@@ -55,17 +55,26 @@ struct Expr {
     // Where the name of a member, or of the function called, starts (the
     // operator in `a && b` and the like).
     var nameAt = noPlace
+    // Where it ends.
+    var end = noPlace
 
-    // At `place`, with its name at `name`, unless it has positions already.
-    func placed(_ place: Int, _ name: Int = noPlace) -> Expr {
+    // From `place` to `end`, with its name at `name`, unless it has
+    // positions already.
+    func placed(_ place: Int, _ name: Int = noPlace, end: Int) -> Expr {
         var x = self
         if x.at == noPlace {
             x.at = place
+            x.end = end
         }
         if x.nameAt == noPlace {
             x.nameAt = name
         }
         return x
+    }
+
+    // Where `e` is, unless it has positions already.
+    func placed(like e: Expr) -> Expr {
+        return placed(e.at, e.nameAt, end: e.end)
     }
 
     static func int(_ a: Int) -> Expr {
@@ -271,12 +280,15 @@ struct Stmt {
     var at = noPlace
     // Where the names a declaration or loop introduces start.
     var namesAt: [Int] = []
+    // Where it ends.
+    var end = noPlace
 
-    // At `place`, unless it has a position already.
-    func placed(_ place: Int) -> Stmt {
+    // From `place` to `end`, unless it has a position already.
+    func placed(_ place: Int, end: Int) -> Stmt {
         var x = self
         if x.at == noPlace {
             x.at = place
+            x.end = end
         }
         return x
     }
@@ -872,7 +884,7 @@ func parseTokens(_ tokens: [Token], _ modules: [String] = [], _ source: SourceTe
         file.bodies = bodies
         return file
     } catch let e as ParseError {
-        throw ParseError(message: e.message, at: e.at == noPlace ? parser.here() : e.at)
+        throw e.placed(parser.token())
     }
 }
 
@@ -912,7 +924,7 @@ func dropAccessModifiers(_ tokens: [Token]) -> [Token] {
             continue
         }
         out.append(Token(tok: t.tok, newlineBefore: t.newlineBefore || newline, spaceBefore: t.spaceBefore,
-            at: t.at, mainActor: t.mainActor || marks[i] != nil))
+            at: t.at, end: t.end, mainActor: t.mainActor || marks[i] != nil))
         newline = false
         i += 1
     }
@@ -982,7 +994,7 @@ func memberwiseInit(_ fields: [Field], _ place: Int) -> FuncDecl {
         params.append(
             FuncParam(label: f.name, name: f.name, type: ty, defaultValue: f.defaultValue, isInout: false, convention: "",
                 at: f.at))
-        stmts.append(Stmt.assign(.member(.selfRef, f.name), "=", .name(f.name)).placed(f.at))
+        stmts.append(Stmt.assign(.member(.selfRef, f.name), "=", .name(f.name)).placed(f.at, end: noPlace))
     }
     var f = FuncDecl(
         name: "init", generics: [], params: params, isAsync: false, throwing: false, throwsType: nil, ret: nil,
@@ -1046,12 +1058,15 @@ struct Pattern {
     let kind: PatternKind
     // Where it starts in the source.
     var at = noPlace
+    // Where it ends.
+    var end = noPlace
 
-    // At `place`, unless it has a position already.
-    func placed(_ place: Int) -> Pattern {
+    // From `place` to `end`, unless it has a position already.
+    func placed(_ place: Int, end: Int) -> Pattern {
         var x = self
         if x.at == noPlace {
             x.at = place
+            x.end = end
         }
         return x
     }
@@ -1106,12 +1121,15 @@ struct TypeRef {
     var at = noPlace
     // Where the protocols of an `any` or `some` type start.
     var namesAt: [Int] = []
+    // Where it ends.
+    var end = noPlace
 
-    // At `place`, unless it has a position already.
-    func placed(_ place: Int) -> TypeRef {
+    // From `place` to `end`, unless it has a position already.
+    func placed(_ place: Int, end: Int) -> TypeRef {
         var x = self
         if x.at == noPlace {
             x.at = place
+            x.end = end
         }
         return x
     }
@@ -1175,6 +1193,19 @@ struct ParseError: Error {
     let message: String
     // Where, if not at the parser's next token.
     var at = noPlace
+    // Where that ends, or `noPlace` for the end of the token at `at`.
+    var end = noPlace
+    var notes: [String] = []
+
+    // This error, at `token` if it has no place yet.
+    func placed(_ token: Token) -> ParseError {
+        var e = self
+        if e.at == noPlace {
+            e.at = token.at
+            e.end = token.end
+        }
+        return e
+    }
 }
 
 // Binary operators: precedence, in the Rust parser's numbering.
@@ -1371,6 +1402,11 @@ struct Parser {
         return toks[pos > 0 ? pos - 1 : 0].at
     }
 
+    // Where the last token read ends.
+    func lastEnd() -> Int {
+        return toks[pos > 0 ? pos - 1 : 0].end
+    }
+
     mutating func bump() -> Tok {
         let t = peek(0)
         if pos < toks.count - 1 {
@@ -1488,7 +1524,7 @@ struct Parser {
 
     mutating func expr() throws -> Expr {
         let at = here()
-        return try exprInner().placed(at)
+        return try exprInner().placed(at, end: lastEnd())
     }
 
     mutating func exprInner() throws -> Expr {
@@ -1547,7 +1583,7 @@ struct Parser {
                         kind = "as!"
                     }
                 }
-                lhs = Expr.cast(lhs, kind, try typeRef()).placed(lhs.at)
+                lhs = Expr.cast(lhs, kind, try typeRef()).placed(lhs.at, end: lastEnd())
                 continue
             }
             // `a..<b` and `a...b` as values (a range bound by `)`, `]` or
@@ -1559,13 +1595,13 @@ struct Parser {
                 _ = bump()
                 let rhs = try binary(Prec.range + 1)
                 let ends = [Arg(label: "", value: lhs), Arg(label: "", value: rhs)]
-                lhs = Expr.call(.name(closed ? "__tsClosedRange" : "__tsRange"), ends).placed(lhs.at)
+                lhs = Expr.call(.name(closed ? "__tsClosedRange" : "__tsRange"), ends).placed(lhs.at, end: lastEnd())
                 continue
             }
             if isPunct("??") && Prec.coalesce >= minPrec {
                 let opAt = here()
                 _ = bump()
-                lhs = Expr.coalesce(lhs, try binary(Prec.coalesce)).placed(lhs.at, opAt)
+                lhs = Expr.coalesce(lhs, try binary(Prec.coalesce)).placed(lhs.at, opAt, end: lastEnd())
                 continue
             }
             guard let op = binaryOperator() else {
@@ -1582,14 +1618,14 @@ struct Parser {
                 throw ParseError(
                     message: "adjacent operators are in non-associative precedence group 'ComparisonPrecedence'")
             }
-            lhs = Expr.binary(op, lhs, rhs).placed(lhs.at, opAt)
+            lhs = Expr.binary(op, lhs, rhs).placed(lhs.at, opAt, end: lastEnd())
         }
         return lhs
     }
 
     mutating func unary() throws -> Expr {
         let at = here()
-        return try unaryInner().placed(at)
+        return try unaryInner().placed(at, end: lastEnd())
     }
 
     mutating func unaryInner() throws -> Expr {
@@ -1660,12 +1696,12 @@ struct Parser {
             let tight = !token().spaceBefore
             if isPunct("!") && tight {
                 _ = bump()
-                e = Expr.force(e).placed(e.at)
+                e = Expr.force(e).placed(e.at, end: lastEnd())
                 continue
             }
             if isPunct("?") && tight {
                 _ = bump()
-                e = Expr.bind(e).placed(e.at)
+                e = Expr.bind(e).placed(e.at, end: lastEnd())
                 chained = true
                 // `a?.b`, `a?[i]` or `f?(x)`.
                 let tightOpen = (isPunct("[") || isPunct("(")) && !token().spaceBefore
@@ -1699,7 +1735,7 @@ struct Parser {
                         labels.append(l)
                         elems.append(try expr())
                     }
-                    index = Expr.tuple(labels, elems).placed(open)
+                    index = Expr.tuple(labels, elems).placed(open, end: lastEnd())
                 }
                 if eat(",") {
                     if !isPunct("default") {
@@ -1709,11 +1745,11 @@ struct Parser {
                     try expect(":", "after 'default'")
                     let dflt = try expr()
                     try expect("]", "to end subscript")
-                    e = Expr.subscriptDefault(e, index, dflt).placed(e.at)
+                    e = Expr.subscriptDefault(e, index, dflt).placed(e.at, end: lastEnd())
                     continue
                 }
                 try expect("]", "to end subscript")
-                e = Expr.subscriptExpr(e, index).placed(e.at)
+                e = Expr.subscriptExpr(e, index).placed(e.at, end: lastEnd())
                 continue
             }
             if isPunct("(") && !token().newlineBefore {
@@ -1730,7 +1766,7 @@ struct Parser {
                 _ = bump()
                 let args = try callArgs()
                 try expect(")", "to end argument list")
-                e = Expr.call(.value(e), args).placed(e.at)
+                e = Expr.call(.value(e), args).placed(e.at, end: lastEnd())
                 continue
             }
             if isPunct("{") && !noTrailing && !token().newlineBefore {
@@ -1759,8 +1795,9 @@ struct Parser {
                         closure = Expr.closure(c)
                     }
                     closure.at = open
+                    closure.end = lastEnd()
                     args.append(Arg(label: "", value: closure))
-                    e = Expr(kind: .call(c, args), at: e.at, nameAt: e.nameAt)
+                    e = Expr(kind: .call(c, args), at: e.at, nameAt: e.nameAt, end: lastEnd())
                     continue
                 }
             }
@@ -1773,7 +1810,7 @@ struct Parser {
             let start = here()
             switch bump() {
             case .int(let text):
-                e = Expr.field(e, try intValue(text)).placed(e.at, start)
+                e = Expr.field(e, try intValue(text)).placed(e.at, start, end: lastEnd())
                 continue
             case .ident(let n):
                 name = n
@@ -1786,19 +1823,19 @@ struct Parser {
                 _ = bump()
                 let args = try callArgs()
                 try expect(")", "to end argument list")
-                e = Expr(kind: .call(.method(e, name), args), at: e.at, nameAt: start)
+                e = Expr(kind: .call(.method(e, name), args), at: e.at, nameAt: start, end: lastEnd())
             } else {
-                e = Expr(kind: .member(e, name), at: e.at, nameAt: start)
+                e = Expr(kind: .member(e, name), at: e.at, nameAt: start, end: lastEnd())
             }
         }
-        return chained ? Expr.optional(e).placed(e.at) : e
+        return chained ? Expr.optional(e).placed(e.at, end: lastEnd()) : e
     }
 
     // `a[i]`, or a range (`i..<j`, `i...j`, `i...`, `..<j`, `...j`): a call
     // of the marker `__tsSliceIndex`, as in the Rust parser.
     mutating func subscriptIndex() throws -> Expr {
         let at = here()
-        return try subscriptIndexInner().placed(at)
+        return try subscriptIndexInner().placed(at, end: lastEnd())
     }
 
     mutating func subscriptIndexInner() throws -> Expr {
@@ -1833,7 +1870,7 @@ struct Parser {
 
     mutating func primary() throws -> Expr {
         let at = here()
-        return try primaryParts().placed(at)
+        return try primaryParts().placed(at, end: lastEnd())
     }
 
     mutating func primaryParts() throws -> Expr {
@@ -1872,7 +1909,7 @@ struct Parser {
                     do {
                         pieces.append(.interp(try sub.expr()))
                     } catch let e as ParseError {
-                        throw ParseError(message: e.message, at: e.at == noPlace ? sub.here() : e.at)
+                        throw e.placed(sub.token())
                     }
                     if !sub.atEnd() {
                         throw ParseError(message: "expected ')' in interpolation, found \(sub.found())", at: sub.here())
@@ -2107,9 +2144,9 @@ struct Parser {
             // position sees both.
             let first = Token(
                 tok: .punct(">"), newlineBefore: toks[pos].newlineBefore, spaceBefore: toks[pos].spaceBefore,
-                at: toks[pos].at)
-            let next = first.at == noPlace ? noPlace : first.at + 1
-            toks[pos] = Token(tok: .punct(">"), newlineBefore: false, spaceBefore: false, at: next)
+                at: toks[pos].at, end: toks[pos].at == noPlace ? noPlace : toks[pos].at + 1)
+            toks[pos] = Token(
+                tok: .punct(">"), newlineBefore: false, spaceBefore: false, at: first.end, end: toks[pos].end)
             toks.insert(first, at: pos)
             pos += 1
             return
@@ -2119,7 +2156,7 @@ struct Parser {
 
     mutating func typeRef() throws -> TypeRef {
         let at = here()
-        return try typeRefInner().placed(at)
+        return try typeRefInner().placed(at, end: lastEnd())
     }
 
     mutating func typeRefInner() throws -> TypeRef {
@@ -2171,7 +2208,7 @@ struct Parser {
                 effects += effects.isEmpty ? "throws" : " throws"
             }
             if eat("->") {
-                return TypeRef.function(elems, try typeRef(), effects).placed(start)
+                return TypeRef.function(elems, try typeRef(), effects).placed(start, end: lastEnd())
             }
             if elems.isEmpty {
                 t = .name("Void")
@@ -2246,12 +2283,12 @@ struct Parser {
                 if name == "Range" || name == "ClosedRange" {
                     // Ranges of `Double` are library structs of their own.
                     if args.count == 1, case .name(let a) = args[0].kind, a == "Double" {
-                        return TypeRef.name(name == "Range" ? "__DoubleRange" : "__DoubleClosedRange").placed(start)
+                        return TypeRef.name(name == "Range" ? "__DoubleRange" : "__DoubleClosedRange").placed(start, end: lastEnd())
                     }
                     guard args.count == 1, case .name(let a) = args[0].kind, a == "Int" else {
                         throw ParseError(message: "only '\(name)<Int>' is supported yet", at: start)
                     }
-                    return TypeRef.name(name).placed(start)
+                    return TypeRef.name(name).placed(start, end: lastEnd())
                 }
                 t = .generic(name, args)
             } else {
@@ -2268,15 +2305,15 @@ struct Parser {
                 t = .name(full)
             }
         }
-        t = t.placed(start)
+        t = t.placed(start, end: lastEnd())
         // `Int??` lexes as the `??` operator.
         while (isPunct("?") || isPunct("??")) && !token().spaceBefore {
             let double = isPunct("??")
             _ = bump()
             if double {
-                t = TypeRef.optional(t).placed(start)
+                t = TypeRef.optional(t).placed(start, end: lastEnd())
             }
-            t = TypeRef.optional(t).placed(start)
+            t = TypeRef.optional(t).placed(start, end: lastEnd())
         }
         return t
     }
@@ -2306,9 +2343,9 @@ struct Parser {
             if let op = binaryOperator(), isPunctAt(1, ")") || isPunctAt(1, ",") {
                 let start = here()
                 _ = bump()
-                let body = Stmt.expr(.binary(op, .name("$0"), .name("$1"))).placed(start)
+                let body = Stmt.expr(.binary(op, .name("$0"), .name("$1"))).placed(start, end: lastEnd())
                 let function = Closure(params: [], implicitParams: true, ret: nil, body: [body])
-                args.append(Arg(label: label, value: Expr.closure(function).placed(start)))
+                args.append(Arg(label: label, value: Expr.closure(function).placed(start, end: lastEnd())))
             } else {
                 args.append(Arg(label: label, value: try expr()))
             }
@@ -2634,8 +2671,8 @@ struct Parser {
                 Field(
                     mutable: true, ownership: "", name: "$discarded", type: .name("Bool"), defaultValue: .bool(false),
                     at: old.at))
-            let flag = Expr.unary("!", .member(.selfRef, "$discarded")).placed(old.at)
-            let check = Stmt.ifStmt([.expr(flag)], old.body, nil).placed(old.at)
+            let flag = Expr.unary("!", .member(.selfRef, "$discarded")).placed(old.at, end: noPlace)
+            let check = Stmt.ifStmt([.expr(flag)], old.body, nil).placed(old.at, end: noPlace)
             var wrapped = FuncDecl(
                 name: old.name, generics: old.generics, params: old.params, isAsync: old.isAsync,
                 throwing: old.throwing, throwsType: old.throwsType, ret: old.ret, body: [check],
@@ -2767,7 +2804,7 @@ struct Parser {
         if isIdent("rethrows") {
             // Marked with the error type name `rethrows`, as the compiler does.
             _ = bump()
-            return (true, TypeRef.name("rethrows").placed(lastPlace()))
+            return (true, TypeRef.name("rethrows").placed(lastPlace(), end: lastEnd()))
         }
         return (false, nil)
     }
@@ -2899,10 +2936,10 @@ struct Parser {
         let ty = try typeRef()
         try expect("=", "to give the 'lazy' property its value")
         let value = try expr()
-        let slot = Expr.member(.selfRef, "$lazy_" + name).placed(start)
-        let made = Expr.name("$lazyValue").placed(start)
+        let slot = Expr.member(.selfRef, "$lazy_" + name).placed(start, end: noPlace)
+        let made = Expr.name("$lazyValue").placed(start, end: noPlace)
         body.fields.append(
-            Field(mutable: true, ownership: "", name: "$lazy_" + name, type: TypeRef.optional(ty).placed(ty.at),
+            Field(mutable: true, ownership: "", name: "$lazy_" + name, type: TypeRef.optional(ty).placed(ty.at, end: ty.end),
                 defaultValue: .null, at: start))
         let getter: [Stmt] = [
                 .ifStmt([.bind(false, "$lazyValue", slot)], [.returnStmt(made)], nil),
@@ -2913,7 +2950,7 @@ struct Parser {
         body.methods.append(accessorDecl(name, ty, [], getter, "getter", start, place))
         let param = FuncParam(
             label: nil, name: "newValue", type: ty, defaultValue: nil, isInout: false, convention: "", at: start)
-        let store = Stmt.assign(slot, "=", .name("newValue")).placed(start)
+        let store = Stmt.assign(slot, "=", .name("newValue")).placed(start, end: noPlace)
         var setter = accessorDecl(name, nil, [param], [store], "setter", start, place)
         setter.isMutating = true
         body.methods.append(setter)
@@ -3196,7 +3233,7 @@ struct Parser {
                     // Marked with the error type name `rethrows`, as the compiler does.
                     _ = bump()
                     throwing = true
-                    throwsType = TypeRef.name("rethrows").placed(lastPlace())
+                    throwsType = TypeRef.name("rethrows").placed(lastPlace(), end: lastEnd())
                 }
                 var f = FuncDecl(
                     name: "init", generics: [], params: params, isAsync: false, throwing: throwing,
@@ -3310,7 +3347,7 @@ struct Parser {
                 let t = params[i].type
                 generics.append(
                     GenericParam(name: g, constraints: protocols, assocReqs: [], at: t.at, constraintsAt: t.namesAt))
-                params[i].type = TypeRef.name(g).placed(t.at)
+                params[i].type = TypeRef.name(g).placed(t.at, end: t.end)
             default:
                 break
             }
@@ -3474,7 +3511,7 @@ struct Parser {
             // `xs: Int...`: an array of the arguments.
             let variadic = eat("...")
             if variadic {
-                ty = TypeRef.array(ty).placed(ty.at)
+                ty = TypeRef.array(ty).placed(ty.at, end: ty.end)
             }
             var value: Expr? = nil
             if eat("=") {
@@ -3524,14 +3561,14 @@ struct Parser {
                         throw ParseError(message: "invalid redeclaration of '\(name)'", at: place)
                     }
                     names.append(name)
-                    values.append(Expr.call(.name(marker), [Arg(label: "", value: value)]).placed(place))
+                    values.append(Expr.call(.name(marker), [Arg(label: "", value: value)]).placed(place, end: noPlace))
                 } else if isPunct("self") {
                     // `[self]` only allows implicit `self` in the body.
                     _ = bump()
                 } else {
                     let name = try identName("captured variable name")
                     let place = nameAt
-                    var value = Expr.name(name).placed(place)
+                    var value = Expr.name(name).placed(place, end: noPlace)
                     if eat("=") {
                         value = try expr()
                     }
@@ -3809,7 +3846,7 @@ struct Parser {
     /// `try`/`await` in front of a range operand, as in `for x in try items()`.
     mutating func prefixed() throws -> Expr {
         let at = here()
-        return try prefixedInner().placed(at)
+        return try prefixedInner().placed(at, end: lastEnd())
     }
 
     mutating func prefixedInner() throws -> Expr {
@@ -3845,7 +3882,7 @@ struct Parser {
 
     mutating func stmt() throws -> Stmt {
         let at = here()
-        return try stmtInner().placed(at)
+        return try stmtInner().placed(at, end: lastEnd())
     }
 
     mutating func stmtInner() throws -> Stmt {
@@ -3855,7 +3892,7 @@ struct Parser {
             switch s.kind {
             case .varDecl(let m, let n, let ty, let initial):
                 if let e = initial {
-                    return Stmt(kind: .varDecl(m, n, ty, Expr.asyncLet(e).placed(e.at)), at: s.at, namesAt: s.namesAt)
+                    return Stmt(kind: .varDecl(m, n, ty, Expr.asyncLet(e).placed(like: e)), at: s.at, namesAt: s.namesAt, end: s.end)
                 }
                 return s
             default:
@@ -3898,7 +3935,7 @@ struct Parser {
                     switch stmts[0].kind {
                     case .varDecl(_, let name, _, _):
                         if name == "$asyncIterator" {
-                            return Stmt.block([stmts[0], .labeled(label, stmts[1])]).placed(body.at)
+                            return Stmt.block([stmts[0], .labeled(label, stmts[1])]).placed(body.at, end: body.end)
                         }
                     default:
                         break
@@ -3936,7 +3973,7 @@ struct Parser {
             try expect("=", "after tuple pattern")
             var e = try expr()
             if let t = ty {
-                e = Expr.cast(e, "as", t).placed(e.at)
+                e = Expr.cast(e, "as", t).placed(e.at, end: lastEnd())
             }
             s = .tupleDecl(mutable, names, e)
             s.namesAt = places
@@ -4041,7 +4078,7 @@ struct Parser {
 
     mutating func ifStmt() throws -> Stmt {
         let at = here()
-        return try ifStmtInner().placed(at)
+        return try ifStmtInner().placed(at, end: lastEnd())
     }
 
     mutating func ifStmtInner() throws -> Stmt {
@@ -4106,7 +4143,7 @@ struct Parser {
             _ = bump()
             let a = try exprNoTrailing()
             try expect(":", "in ternary expression")
-            lo = Expr.ternary(lo, a, try exprNoTrailing()).placed(lo.at)
+            lo = Expr.ternary(lo, a, try exprNoTrailing()).placed(lo.at, end: lastEnd())
         }
         var hi: Expr? = nil
         var inclusive = false
@@ -4125,8 +4162,8 @@ struct Parser {
         var body = try loopBody()
         // `for x in r where c { ... }` runs the body only when `c` holds.
         if let c = filter {
-            let skip = Stmt.ifStmt([.expr(Expr.unary("!", .paren(c)).placed(c.at))], [.continueStmt("")], nil)
-            body.insert(skip.placed(c.at), at: 0)
+            let skip = Stmt.ifStmt([.expr(Expr.unary("!", .paren(c)).placed(c.at, end: c.end))], [.continueStmt("")], nil)
+            body.insert(skip.placed(c.at, end: c.end), at: 0)
         }
         if awaited {
             return try forAwait(start, tried, vars, tuple, lo, body)
@@ -4136,6 +4173,7 @@ struct Parser {
             s = .forRange(vars[0], lo, h, inclusive, body)
         }
         s.at = start
+        s.end = lastEnd()
         s.namesAt = places
         return s
     }
@@ -4150,8 +4188,8 @@ struct Parser {
             throw ParseError(message: "tuple patterns in 'for await' loops are not supported yet", at: start)
         }
         let it = "$asyncIterator"
-        let make = Expr.call(.method(seq, "makeAsyncIterator"), []).placed(seq.at)
-        var value = Expr.awaitExpr(.call(.method(.name(it), "next"), [])).placed(seq.at)
+        let make = Expr.call(.method(seq, "makeAsyncIterator"), []).placed(seq.at, end: seq.end)
+        var value = Expr.awaitExpr(.call(.method(.name(it), "next"), [])).placed(seq.at, end: seq.end)
         if tried {
             value = .tryExpr("plain", value)
         }
@@ -4163,7 +4201,7 @@ struct Parser {
         } else {
             loop = .whileStmt([cond], body)
         }
-        return .block([Stmt.varDecl(true, it, nil, make).placed(seq.at), loop.placed(start)])
+        return .block([Stmt.varDecl(true, it, nil, make).placed(seq.at, end: seq.end), loop.placed(start, end: noPlace)])
     }
 
     mutating func loopVar() throws -> String {
@@ -4234,7 +4272,7 @@ struct Parser {
     // introduce variables, and "" outside.
     mutating func pattern(_ bind: String) throws -> Pattern {
         let at = here()
-        return try patternInner(bind).placed(at)
+        return try patternInner(bind).placed(at, end: lastEnd())
     }
 
     mutating func patternInner(_ bind: String) throws -> Pattern {
@@ -4244,9 +4282,9 @@ struct Parser {
             let double = isPunct("??")
             _ = bump()
             if double {
-                p = Pattern.optionalSome(p).placed(p.at)
+                p = Pattern.optionalSome(p).placed(p.at, end: lastEnd())
             }
-            p = Pattern.optionalSome(p).placed(p.at)
+            p = Pattern.optionalSome(p).placed(p.at, end: lastEnd())
         }
         return p
     }
@@ -4262,7 +4300,7 @@ struct Parser {
 
     mutating func patternBase(_ bind: String) throws -> Pattern {
         let at = here()
-        return try patternBaseInner(bind).placed(at)
+        return try patternBaseInner(bind).placed(at, end: lastEnd())
     }
 
     mutating func patternBaseInner(_ bind: String) throws -> Pattern {
@@ -4384,7 +4422,7 @@ struct Parser {
                 let p = try pattern("")
                 switch p.kind {
                 case .enumCase(let typeName, _, _, _) where !typeName.isEmpty:
-                    ty = TypeRef.name(typeName).placed(p.at)
+                    ty = TypeRef.name(typeName).placed(p.at, end: p.end)
                 default:
                     throw ParseError(
                         message: "this 'catch' pattern is not supported yet; use 'catch Type.case' or 'catch let e as Type'",

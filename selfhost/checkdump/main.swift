@@ -1,82 +1,56 @@
 // Type-checks whole files with the ported checker (see ../checker.swift)
-// and prints one verdict for each: "ok", "<line>:<column>: error:
-// <message>", or "skip: <what>" for a file that uses something not ported
-// yet. The input file holds the files separated by lines of "@@@@". With
-// `--module`, it checks the given files together as one program, and names
-// the file of an error too.
+// and prints one verdict for each: "ok", the error as the compiler prints
+// it with `--diagnostics=json`, or "skip: <what>" for a file that uses
+// something not ported yet. The input file holds the files separated by
+// lines of "@@@@". With `--module`, it checks the given files together as
+// one program.
 import Foundation
 
-// A message for the user, and where in the source it belongs.
-struct Failure {
-    let message: String
-    let at: Int
-}
-
-// The verdict on the files named `names`, whose texts start at `starts` in
-// `chars`, as one program.
-func verdict(_ names: [String], _ chars: [Character], _ sources: SourceFiles) -> String {
-    let starts = sources.starts
-    var failure = Failure(message: "", at: 0)
+// The verdict on `sources` as one program, whose files are in the modules
+// that `files` says.
+func verdict(_ sources: Sources, _ files: SourceFiles) -> String {
     do {
-        let file = try parseProgram(names, chars, sources, library, fileTokens(chars, sources))
+        let tokens = try fileTokens(sources.chars, files)
+        let file = try parseProgram(sources.names, sources.chars, files, library, tokens)
         var checker = Checker(library: library)
         try checker.checkFile(file)
         return "ok"
-    } catch let e as LexError {
-        failure = Failure(message: e.message, at: e.at)
-    } catch let e as ParseError {
-        // "unsupported: ..." marks what the ported parser lacks.
-        if e.message.hasPrefix("unsupported:") {
-            return "skip: syntax"
-        }
-        failure = Failure(message: e.message, at: e.at)
-    } catch let e as CheckError {
-        failure = Failure(message: e.message, at: e.at)
     } catch let e as Unsupported {
         return "skip: \(e.what)"
     } catch {
-        return "skip"
+        if let d = diagnostic(error) {
+            return sources.renderJSON(d)
+        }
+        return "skip: syntax"
     }
-    if failure.at < 0 {
-        return "error: \(plainMessage(failure.message))"
-    }
-    var file = 0
-    for k in 0..<starts.count where starts[k] <= failure.at {
-        file = k
-    }
-    let (line, column) = lineColumn(chars, starts[file], failure.at)
-    let name = names.count > 1 ? names[file] + ":" : ""
-    return "\(name)\(line):\(column): error: \(plainMessage(failure.message))"
 }
 
 // `--module a.swift b.swift ...`: one verdict for the files as a module.
 // `Name=a.swift` is a file of the module `Name`; the last file is in the
 // one being built, and the others are its dependencies.
 func checkFiles(_ files: [String]) -> String {
-    var chars: [Character] = []
-    var starts: [Int] = []
-    var paths: [String] = []
+    let sources = Sources()
     var modules: [String] = []
     for f in files {
         let parts = f.split(separator: "=")
-        paths.append(parts.last!)
         modules.append(parts.count > 1 ? parts[0] : "")
         guard let text = try? String(contentsOfFile: parts.last!, encoding: .utf8) else {
             return "cannot read \(f)"
         }
-        if let last = chars.last, last != "\n" {
-            chars.append("\n")
-        }
-        starts.append(chars.count)
-        chars += Array(text)
+        sources.add(parts.last!, text)
     }
     let root = modules.last!
     var dependencies: [String] = []
     for m in modules where m != root && !dependencies.contains(m) {
         dependencies.append(m)
     }
-    let sources = SourceFiles(starts: starts, modules: modules, root: root, dependencies: dependencies)
-    return verdict(paths, chars, sources)
+    return verdict(sources, SourceFiles(starts: sources.starts, modules: modules, root: root, dependencies: dependencies))
+}
+
+func checkText(_ text: String) -> String {
+    let sources = Sources()
+    sources.add("", text)
+    return verdict(sources, SourceFiles(starts: [0]))
 }
 
 let args = CommandLine.arguments
@@ -96,7 +70,7 @@ if args.count < 3 {
     var first = true
     for line in source.split(separator: "\n", omittingEmptySubsequences: false) {
         if line == "@@@@" {
-            print(verdict([""], Array(current), SourceFiles(starts: [0])))
+            print(checkText(current))
             current = ""
             first = true
         } else {

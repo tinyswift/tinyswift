@@ -328,6 +328,7 @@ final class AccessRules {
             throw CheckError(
                 message: "cannot inherit from non-open class '\(parent)' outside of its defining module",
                 at: d.superclassAt)
+                .noted("declare '\(parent)' as 'open class' to allow it")
         }
     }
 

@@ -77,7 +77,7 @@ struct FormatItem {
 
 // The tokens and comments of the file, in order. `ends` says where each
 // token ends.
-func formatItems(_ src: [Character], _ tokens: [Token], _ ends: [Int]) -> [FormatItem] {
+func formatItems(_ src: [Character], _ tokens: [Token]) -> [FormatItem] {
     var out: [FormatItem] = []
     var pos = 0
     for i in 0..<tokens.count {
@@ -127,8 +127,8 @@ func formatItems(_ src: [Character], _ tokens: [Token], _ ends: [Int]) -> [Forma
             }
         }
         if !isLast {
-            out.append(FormatItem(token: i, start: end, end: ends[i], newlines: newlines, space: space))
-            pos = ends[i]
+            out.append(FormatItem(token: i, start: end, end: tokens[i].end, newlines: newlines, space: space))
+            pos = tokens[i].end
         }
     }
     return out
@@ -473,7 +473,7 @@ func formatSource(_ src: [Character]) throws -> [Character] {
     var lexer = Lexer(src: src, end: src.count, pos: 0, inner: false)
     let tokens = try lexer.run()
     let shapes = tokens.map { tokenShape($0) }
-    let items = formatItems(src, tokens, lexer.ends)
+    let items = formatItems(src, tokens)
     let generic = genericBrackets(tokens, shapes)
     let out = SourcePrinter(src, shapes, items, generic).print()
 
@@ -505,7 +505,7 @@ func formatSource(_ src: [Character]) throws -> [Character] {
         }
     }
     let comments = items.filter { $0.token < 0 }
-    let kept = formatItems(out, new, again.ends).filter { $0.token < 0 }
+    let kept = formatItems(out, new).filter { $0.token < 0 }
     if comments.count != kept.count {
         throw failure("comments")
     }
@@ -564,7 +564,7 @@ func formatCommand(_ args: [String]) throws -> Int32 {
         } catch let e as LexError {
             let sources = Sources()
             sources.add(name, text)
-            printError(sources.render(Failure(message: e.message, at: e.at, end: e.end)))
+            printError(sources.render(Diagnostic(e.message, at: e.at, end: e.end)))
             code = 1
             continue
         }

@@ -186,7 +186,8 @@ func joinQualified(_ tokens: [Token], _ top: [String: [String: Bool]], _ visible
                     joined.append(p)
                 }
             }
-            out.append(Token(tok: .str(joined), newlineBefore: t.newlineBefore, spaceBefore: t.spaceBefore, at: t.at))
+            out.append(Token(tok: .str(joined), newlineBefore: t.newlineBefore, spaceBefore: t.spaceBefore, at: t.at,
+                end: t.end))
             continue
         }
         // `module` `.` was pushed, and `t` is the name after it.
@@ -201,7 +202,7 @@ func joinQualified(_ tokens: [Token], _ top: [String: [String: Bool]], _ visible
                 out.append(
                     Token(
                         tok: .ident("\(name)\(renameMark)\(module)"), newlineBefore: m.newlineBefore,
-                        spaceBefore: m.spaceBefore, at: m.at))
+                        spaceBefore: m.spaceBefore, at: m.at, end: t.end))
                 continue
             }
         }
@@ -1014,7 +1015,7 @@ final class Resolver {
         case .existential(let ps):
             kind = .existential(try typeNames(ps, t.namesAt, t.at))
         }
-        return TypeRef(kind: kind, at: t.at, namesAt: t.namesAt)
+        return TypeRef(kind: kind, at: t.at, namesAt: t.namesAt, end: t.end)
     }
 
     func typeRefs(_ ts: [TypeRef]) throws -> [TypeRef] {
@@ -1254,7 +1255,7 @@ final class Resolver {
     }
 
     func rebuilt(_ s: Stmt, _ kind: StmtKind) -> Stmt {
-        return Stmt(kind: kind, at: s.at, namesAt: s.namesAt)
+        return Stmt(kind: kind, at: s.at, namesAt: s.namesAt, end: s.end)
     }
 
     func stmt(_ s: Stmt) throws -> Stmt {
@@ -1383,7 +1384,7 @@ final class Resolver {
         case .tuple(let ps):
             kind = .tuple(try patterns(ps))
         }
-        return Pattern(kind: kind, at: p.at)
+        return Pattern(kind: kind, at: p.at, end: p.end)
     }
 
     func patterns(_ ps: [Pattern]) throws -> [Pattern] {
@@ -1402,7 +1403,7 @@ final class Resolver {
     }
 
     func expr(_ e: Expr) throws -> Expr {
-        return Expr(kind: try exprKind(e), at: e.at, nameAt: e.nameAt)
+        return Expr(kind: try exprKind(e), at: e.at, nameAt: e.nameAt, end: e.end)
     }
 
     func exprs(_ es: [Expr]) throws -> [Expr] {

@@ -102,8 +102,12 @@ func drive(_ args: [String], _ backend: String) -> Int32 {
     } catch let e as UsageError {
         printError("error: \(e.message)")
         return 2
-    } catch let e as Failure {
-        printError(sources.render(e))
+    } catch let e as Diagnostic {
+        if args.contains("--diagnostics=json") {
+            print(sources.renderJSON(e))
+        } else {
+            printError(sources.render(e))
+        }
         return 1
     } catch let e as NotPorted {
         if environment("TINYSWIFT_ONLY_PORTED") != nil {
