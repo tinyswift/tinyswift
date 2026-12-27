@@ -533,7 +533,7 @@ the way Swift imports them. `void *` becomes a raw pointer and a pointer
 to a struct the header doesn't define becomes an `OpaquePointer`: handles
 you keep and pass back to C. Pointer fields and pointers to pointers
 (`char **`) are imported too, as non-optional pointers. What it can't
-represent yet (variadic functions, arrays, function pointers) is listed as
+represent yet (variadic functions, bit fields, unions) is listed as
 `// skipped:` comments.
 
 ```sh
