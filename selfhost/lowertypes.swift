@@ -509,12 +509,10 @@ extension Lower {
                 if n == m || (i.isClass && c.isSubclass(n, m)) {
                     out.append(n)
                 }
-            case .string:
-                if isExtendable(n) {
+            default:
+                if let name = extendableName(t), n == name {
                     out.append(n)
                 }
-            default:
-                break
             }
         }
         return out

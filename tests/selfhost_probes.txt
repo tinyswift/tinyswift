@@ -2607,3 +2607,262 @@ struct S { var a = [1, 2];
  subscript(i: Int) -> Int { get { a[i] } set { a[i] = newValue } }
  subscript(i: Double) -> Int { a[Int(i)] } }
 var s = S(); s[1] = 3; s[1.0] = 5
+@@@@
+extension Int: Comparable {}
+@@@@
+extension Bool: Comparable { static func < (a: Bool, b: Bool) -> Bool { return !a && b } }
+@@@@
+extension Int: Sequence {}
+@@@@
+extension Bool: Hashable {}
+@@@@
+extension Int { var x: Int = 3 }
+@@@@
+extension Int { init(foo: Int) { } }
+@@@@
+extension Int { init(foo: Int) { if foo > 0 { self = 1 } } }
+@@@@
+extension Int { func f() { self += 1 } }
+@@@@
+extension Int { mutating func f() { self += 1 } }
+let n = 3
+n.f()
+@@@@
+extension Int { mutating func f() { self += 1 } }
+3.f()
+@@@@
+extension Int { var sq: Int { return self * self } }
+print(3.0.sq)
+@@@@
+extension Int { var sq: Int { return self * self } }
+print(UInt8(3).sq)
+@@@@
+extension Int { var sq: Int { return self * self } }
+let n = 3
+n.sq = 4
+@@@@
+extension Int { func f(_ s: String) {} }
+3.f(4)
+@@@@
+extension Int { func f(_ s: String) {} }
+3.f()
+@@@@
+extension Int { func f(_ s: String) {} }
+3.g()
+@@@@
+extension Int { static let a = 1 }
+print(Int.b, Int.a)
+@@@@
+extension Int { static let a = 1 }
+print(Double.a)
+@@@@
+extension Int { init(foo: Int) { self = foo } }
+print(Int(bar: 1))
+@@@@
+extension Int { init(foo: Int) { self = foo } }
+print(Int(foo: "x"))
+@@@@
+extension Int { init(foo: Int) { self = foo } }
+print(Int("x", foo: 1))
+@@@@
+protocol P { func p() }
+extension Int: P {}
+@@@@
+protocol P { func p() }
+extension Bool: P { func p() {} }
+let x: any P = 3
+@@@@
+protocol P { func p() }
+extension Bool: P { func p() {} }
+func f<T: P>(_ t: T) {}
+f(3)
+f(true)
+@@@@
+protocol P { func p() }
+extension Bool: P { func p() {} }
+let x: any P = true
+print(x is Int)
+@@@@
+extension Int { subscript(i: Int) -> Int { return i } }
+let q = 3
+print(q["a"])
+@@@@
+extension Int { subscript(i: Int) -> Int { return i } }
+var q = 3
+q[1] = 4
+@@@@
+let q = 3
+print(q[1])
+@@@@
+extension Int { subscript(i: Int) -> Int { return i } }
+print(2.5[1])
+@@@@
+extension Int { func f() {} }
+extension Int { func f() {} }
+@@@@
+extension Int { func f() -> Int { return bogus } }
+@@@@
+extension Foo { }
+@@@@
+extension Void { func f() {} }
+@@@@
+struct Int { }
+extension Int { func f() {} }
+@@@@
+enum Bool { case a }
+extension Bool { func f() {} }
+@@@@
+extension Character { func f() -> Int { return isLetter } }
+@@@@
+extension Character { func f() -> Bool { return isLetter && isVowel } }
+@@@@
+extension Double { func f() -> Double { return rounded() + squareRoot() + magnitude } }
+print(2.0.f())
+@@@@
+extension Double { func rounded(_ s: String) -> Double { return self } }
+print(2.6.rounded(), 2.6.rounded("a"), 2.6.rounded(.down))
+@@@@
+extension Double { func rounded(_ s: String) -> Double { return self } }
+print(2.6.rounded(3))
+@@@@
+let b = true
+b.toggle()
+@@@@
+true.toggle()
+@@@@
+var b = true
+b.toggle(1)
+@@@@
+var b = true
+print(b.toggle())
+@@@@
+var b = true
+b.toggle
+@@@@
+extension Bool { mutating func toggle(_ n: Int) { for _ in 0..<n { toggle() } } }
+var b = true
+b.toggle(3); print(b); b.toggle(); print(b)
+@@@@
+extension Int { func double() -> Int { return self * 2 } ; private func hid() {} }
+print(3.double, 3.hid())
+@@@@
+print("a".description.count, "a".descriptio)
+@@@@
+extension Int { enum Kind { case a, b } ; var kind: Kind { return .a } }
+let k: Int.Kind = .b
+print(k, 3.kind)
+switch 3.kind { case .a: print("a"); case .b: print("b") }
+@@@@
+extension Int { enum Kind { case a, b } ; var kind: Kind { return .a } }
+switch 3.kind { case .a: print("a") }
+@@@@
+extension Int { func max() -> Int { return 5 } }
+print(3.max(), Int.max, max(1, 2))
+@@@@
+extension Int { static var max: Int { return 7 } }
+print(Int.max)
+@@@@
+extension UInt8 { static let nl: UInt8 = 10 ; var isNL: Bool { return self == .nl } }
+print(UInt8(10).isNL, "a\n".utf8.map { $0.isNL })
+@@@@
+extension Int { func callAsX(_ f: (Int) throws -> Int) rethrows -> Int { return try f(self) } }
+print(try 3.callAsX { $0 + 1 })
+@@@@
+extension Int { func t() throws -> Int { return self } }
+print(3.t())
+@@@@
+extension Int { func t() async -> Int { return self } }
+print(await 3.t())
+@@@@
+let x = 5
+extension Int { var plusX: Int { return self + x } }
+print(1.plusX)
+@@@@
+extension Int { lazy var z = 3 }
+@@@@
+extension Int { deinit { } }
+@@@@
+extension Int { func g<T>(_ x: T, _ f: (T) -> Int) -> Int { return f(x) + self } }
+print(3.g("abc") { $0.count })
+@@@@
+extension Int: CustomStringConvertible { public var description: String { return "x" } }
+@@@@
+protocol N { static func + (a: Self, b: Self) -> Self }
+extension Int: N {}
+func add<T: N>(_ a: T, _ b: T) -> T { return a + b }
+print(add(1, 2))
+@@@@
+protocol D { var description: String { get } ; var isNaN: Bool { get } ; func rounded() -> Double }
+extension Double: D {}
+let d: any D = 2.5
+print(d.description, d.isNaN, d.rounded())
+@@@@
+protocol D { var bitWidth: Int { get } ; func signum() -> Int }
+extension Int: D {}
+let d: any D = -7
+print(d.bitWidth, d.signum())
+@@@@
+extension Double: Codable {}
+@@@@
+extension Int: Error {}
+func f() throws { throw 3 }
+do { try f() } catch { print(error) }
+@@@@
+extension Int { static let list = [1, 2, 3] ; static func make() -> [Int] { return list } }
+print(Int.list, Int.make())
+@@@@
+extension Bool { static prefix func ! (b: Bool) -> Bool { return b } }
+@@@@
+typealias ID = Int
+extension ID { var x: Int { return 1 } }
+print(3.x)
+@@@@
+extension Optional { func f() {} }
+@@@@
+print((5).description + 5.description, -5.description)
+@@@@
+extension Int { init?(roman: String) { return nil } }
+@@@@
+extension Float: Equatable {}
+@@@@
+extension Int { mutating func a() { self.b() } ; mutating func b() { self = 9 } ; func c() { a() } }
+@@@@
+var n = 1
+extension Int { mutating func twice(_ f: () -> Void) { f(); self *= 2 } }
+n.twice { n = 5 }
+@@@@
+print(#"a"##)
+@@@@
+let x = #"""abc\n"""#
+@@@@
+print(#"\#(1 + )"#)
+@@@@
+print(#"\#(nope)"#)
+@@@@
+print(#"\#("a)"#)
+@@@@
+print("a"#)
+@@@@
+print(#"a\#u{zz}"#)
+@@@@
+let x: Int = #"a"#
+@@@@
+print(#"""\n\#\n"""#)
+@@@@
+print(#"""\na\\#\n"""#)
+@@@@
+print(#"a\##n"#)
+@@@@
+print(#"a\#q"#)
+@@@@
+print(#"abc")
+@@@@
+print(#"""\na\#\n"""#)
+@@@@
+print(#"""\na\#\#\n"""#)
+@@@@
+print(#"""\n  a\n b\n  """#)
+@@@@
+print(#"""\nabc\n""")
+@@@@
+let x = ## 3
