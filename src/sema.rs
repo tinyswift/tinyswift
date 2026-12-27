@@ -223,9 +223,9 @@ pub struct Checked {
     pub wasm_exports: Vec<crate::ir::Export>,
     /// `@_cdecl` functions: (C name, symbol).
     pub c_exports: Vec<(String, String)>,
-    /// With `record_types(true)`: the types of names, members and calls in
-    /// user code, and of declared variables, by span (for editor hovers).
-    pub types: Vec<(Span, String)>,
+    /// With `record_types(true)`: the types of names and members in user
+    /// code, and of declared variables (for editor hovers).
+    pub types: Vec<NamedType>,
     /// The symbol of the library's `__tsCoEntry`, which a task's coroutine
     /// runs, when the program starts tasks on their own stacks.
     pub co_entry: Option<String>,
@@ -251,6 +251,22 @@ impl Checked {
     pub fn one_thread(mut self) -> Checked {
         self.parallel = false;
         self
+    }
+}
+
+/// The type of something that user code names.
+#[derive(Clone, Debug)]
+pub struct NamedType {
+    /// The name, or expression that ends in it.
+    pub span: Span,
+    pub name: String,
+    pub ty: String,
+}
+
+impl NamedType {
+    fn new(span: Span, name: &str, ty: Type) -> NamedType {
+        let plain = |s: &str| crate::modules::plain(s).into_owned();
+        NamedType { span, name: plain(name), ty: plain(&ty.to_string()) }
     }
 }
 
@@ -1333,7 +1349,7 @@ fn check_program(mut program: Program, intrinsics: bool) -> Result<Checked> {
         existentials: cx.existentials,
         witnesses: cx.witnesses,
         inout_vars: cx.inout_vars,
-        types: cx.types.into_iter().map(|(span, t)| (span, crate::modules::plain(&t).into_owned())).collect(),
+        types: cx.types,
         co_entry: cx.co_entry,
         parallel,
         tracks_access,
@@ -1796,7 +1812,7 @@ struct Checker {
     /// The closure being checked infers an optional result (in `compactMap`).
     nil_returns: bool,
     /// See `Checked::types`; filled only when `record`.
-    types: Vec<(Span, String)>,
+    types: Vec<NamedType>,
     record: bool,
     /// Set for the closure argument of `compactMap`.
     optional_result: bool,
@@ -2585,7 +2601,7 @@ impl Checker {
                 }
                 _ => ty,
             };
-            self.types.push((span, format!("{shown}")));
+            self.types.push(NamedType::new(span, name, shown));
         }
         let locked = self.lock_params.contains(&span.start) && self.is_mutex(ty);
         let scope = self.scopes.last_mut().unwrap();
@@ -4786,11 +4802,17 @@ impl Checker {
         if !self.record {
             return self.expr_unrecorded(e, expected);
         }
-        let kind_ok = matches!(e.kind, ExprKind::Name(_) | ExprKind::Member(..) | ExprKind::Call { .. });
+        let name = match &e.kind {
+            ExprKind::Name(n) | ExprKind::Member(_, n, _) | ExprKind::ImplicitMember(n, _) => Some(n.clone()),
+            _ => None,
+        };
         let span = e.span;
         let t = self.expr_unrecorded(e, expected)?;
-        if kind_ok && !stdlib::is_library(span) && span != Span::default() {
-            self.types.push((span, format!("{t}")));
+        if let Some(name) = name
+            && !stdlib::is_library(span)
+            && span != Span::default()
+        {
+            self.types.push(NamedType::new(span, &name, t));
         }
         Ok(t)
     }

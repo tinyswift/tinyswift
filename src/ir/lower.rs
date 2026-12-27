@@ -1305,6 +1305,9 @@ fn lower_func<'a>(cx: &'a Ctx<'a>, f: &'a FuncDecl, body_only: bool) -> Result<F
             vals = b.hand_over(vals);
         }
         b.declare_ty(name, t);
+        if b.is_boxed(name) {
+            b.new_box(name, t);
+        }
         b.write_var(name, vals);
     };
     // The variables of enclosing functions, or their boxes.
@@ -1327,7 +1330,14 @@ fn lower_func<'a>(cx: &'a Ctx<'a>, f: &'a FuncDecl, body_only: bool) -> Result<F
         }
     }
     for (i, (p, t)) in f.params.iter().zip(&sig.params).enumerate() {
-        take(&mut b, &p.name, *t, p.inout || sig.owned.get(i).copied().unwrap_or(false));
+        let owned = sig.owned.get(i).copied().unwrap_or(false);
+        take(&mut b, &p.name, *t, p.inout || owned);
+        // A `consuming` parameter of a copyable type is a copy, as the
+        // caller keeps its value.
+        if !owned && p.convention == ParamConvention::Consuming {
+            let v = b.read_var(&p.name);
+            b.retain(&v);
+        }
         if p.inout {
             b.inouts.push(p.name.clone());
         }
@@ -1374,15 +1384,13 @@ fn lower_func<'a>(cx: &'a Ctx<'a>, f: &'a FuncDecl, body_only: bool) -> Result<F
     }
     b.push_scope();
     // Parameters the callee owns are released when it returns.
-    if !body_only {
-        for (p, &o) in f.params.iter().zip(&sig.owned) {
-            if o {
-                b.own(&p.name);
-            }
+    for (p, &o) in f.params.iter().zip(&sig.owned) {
+        if o || p.convention == ParamConvention::Consuming {
+            b.own(&p.name);
         }
-        if sig.consuming_self {
-            b.own("self");
-        }
+    }
+    if sig.consuming_self {
+        b.own("self");
     }
     // An error may be on its way while an object ends.
     let around = (f.kind == FuncKind::Deinit).then(|| b.put_error_aside());

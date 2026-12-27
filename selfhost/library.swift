@@ -552,7 +552,7 @@ extension Checker {
             c.implicitParams = false
             c.params = [Param(name: "$0", type: type)]
         } else if c.params.count == 1 && c.params[0].type == nil {
-            c.params = [Param(name: c.params[0].name, type: type)]
+            c.params = [Param(name: c.params[0].name, type: type, at: c.params[0].at)]
         }
         c.ret = c.ret ?? result
         return try redirect(.name("__tsWith" + group), [unlabeled(.closure(c))], nil)

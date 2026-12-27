@@ -1274,8 +1274,8 @@ final class Resolver {
             switch c {
             case .expr(let e):
                 out.append(.expr(try expr(e)))
-            case .bind(let mutable, let n, let e):
-                out.append(.bind(mutable, n, try expr(e)))
+            case .bind(let mutable, let n, let e, let at):
+                out.append(.bind(mutable, n, try expr(e), at))
                 declare(n)
             case .match(let p, let e):
                 let value = try expr(e)

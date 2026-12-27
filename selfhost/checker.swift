@@ -822,7 +822,7 @@ func condValues(_ cs: [Cond]) -> [Expr] {
     var out: [Expr] = []
     for c in cs {
         switch c {
-        case .expr(let x), .bind(_, _, let x), .match(_, let x):
+        case .expr(let x), .bind(_, _, let x, _), .match(_, let x):
             out.append(x)
         }
     }
@@ -1517,6 +1517,40 @@ struct AsyncTask {
     let operation: Closure
 }
 
+// The type of something that the program names.
+struct NamedType {
+    // Where the name, or the expression that ends in it, is. The end may be
+    // `noPlace`: that of the token at `at`.
+    let at: Int
+    let end: Int
+    let name: String
+    let type: String
+}
+
+// Keeps the types that the checker gives to names and members, and to
+// variables where they are declared.
+final class TypeRecorder {
+    var isOn = true
+    var types: [NamedType] = []
+
+    init() {}
+
+    func add(_ name: String, _ t: Ty, _ at: Int, _ end: Int) {
+        if isOn && at >= 0 {
+            types.append(NamedType(at: at, end: end, name: plain(name), type: plain(display(t))))
+        }
+    }
+
+    func add(_ e: Expr, _ t: Ty) {
+        switch e.kind {
+        case .name(let n), .member(_, let n), .implicitMember(let n):
+            add(n, t, e.at, e.end)
+        default:
+            break
+        }
+    }
+}
+
 struct Checker {
     var scopes: [[String: VarInfo]] = [[:]]
     var funcs: [Sig] = []
@@ -1628,6 +1662,9 @@ struct Checker {
     // Set for the closure argument of `compactMap`.
     var optionalResult = false
     var chainedCount = 0
+    // For the language server: where the types of expressions and variables
+    // go.
+    var recorder: TypeRecorder? = nil
     // The struct whose method is being checked, and whether `self` is
     // mutable there.
     var selfType: String? = nil
@@ -2332,10 +2369,11 @@ struct Checker {
 
     // ---- scopes ----------------------------------------------------------
 
-    mutating func declare(_ name: String, _ ty: Ty, _ mutable: Bool, _ place: Int = noPlace) throws {
+    mutating func declare(_ name: String, _ ty: Ty, _ mutable: Bool, _ place: Int = noPlace, end: Int = noPlace) throws {
+        recorder?.add(name, ty, place, end)
         let last = scopes.count - 1
         if scopes[last][name] != nil {
-            throw CheckError(message: "invalid redeclaration of '\(name)'", at: place)
+            throw CheckError(message: "invalid redeclaration of '\(name)'", at: place, end: end)
         }
         scopes[last][name] = VarInfo(ty: ty, mutable: mutable)
     }
@@ -3253,7 +3291,9 @@ struct Checker {
                     if structs[p] != nil || isBuiltinTypeName(p) {
                         throw CheckError(message: "an 'opaque' type must specify only protocols", at: place)
                     }
-                    throw CheckError(message: "cannot find type '\(p)' in scope", at: place)
+                    throw CheckError(
+                        message: "cannot find type '\(p)' in scope", at: place,
+                        end: p.contains(".") ? place + p.count : noPlace)
                 }
                 // Known once the body's return statements are inferred.
                 ret = opaque[opaqueKey(f, owner)] ?? opaqueUnknown
@@ -3792,6 +3832,8 @@ struct Checker {
         for item in file.items where !isLibraryType(itemName(item)) {
             own.append(item)
         }
+        // The types are known: what follows works some out again.
+        recorder?.isOn = false
         try checkUses(own)
         try checkDefinite(own, checkedBodies)
         try checkTryPositions(own)
@@ -5177,7 +5219,8 @@ struct Checker {
             }
         }
         for k in 0..<f.params.count {
-            try declare(f.params[k].name, sig.params[k], f.params[k].isInout || f.params[k].convention == "consuming")
+            try declare(f.params[k].name, sig.params[k], f.params[k].isInout || f.params[k].convention == "consuming",
+                f.params[k].at, end: f.params[k].end)
             if f.params[k].isInout {
                 scopes[scopes.count - 1][f.params[k].name]!.isInout = true
             }
@@ -5512,7 +5555,7 @@ struct Checker {
                 let name = vars[0] == "_" ? "_unused \(counter)" : vars[0]
                 let next = Expr.call(.method(.name(it), "next"), [])
                 try stmt(
-                        .block([.varDecl(true, it, nil, initial), .whileStmt([.bind(false, name, next)], body)]))
+                        .block([.varDecl(true, it, nil, initial), .whileStmt([.bind(false, name, next, s.namesAt.first ?? noPlace)], body)]))
                 return
             }
             var pairs: Ty? = nil
@@ -6086,7 +6129,7 @@ struct Checker {
         case .wildcard:
             return
         case .bind(let mutable, let name):
-            try declare(name, ty, mutable)
+            try declare(name, ty, mutable, p.at, end: p.end)
         case .optionalSome(let sub):
             guard let inner = optionalInner(ty) else {
                 throw CheckError(message: "'?' pattern cannot match values of non-optional type '\(display(ty))'")
@@ -6651,13 +6694,13 @@ struct Checker {
             switch c {
             case .expr(let e):
                 try cond(e)
-            case .bind(let mutable, let name, let value):
+            case .bind(let mutable, let name, let value, let place):
                 let t = try expr(value, nil)
                 guard let inner = optionalInner(t) else {
                     throw CheckError(
                         message: "initializer for conditional binding must have Optional type, not '\(display(t))'", at: value.at, end: value.end)
                 }
-                try declare(name, inner, mutable)
+                try declare(name, inner, mutable, place)
             case .match(let p, let value):
                 try pattern(p, try expr(value, nil))
             }
@@ -6685,7 +6728,9 @@ struct Checker {
             access.place = around
         }
         do {
-            return try exprType(access.shared.isEmpty ? e0 : renamed(e0), expected)
+            let t = try exprType(access.shared.isEmpty ? e0 : renamed(e0), expected)
+            recorder?.add(e0, t)
+            return t
         } catch let error as CheckError {
             throw error.within(expr: e0)
         }
@@ -6837,15 +6882,22 @@ struct Checker {
         case .member(let base, let m):
             if case .typeExpr(let t) = base.kind {
                 let bt = try resolveValue(t)
-                if case .named(let n) = bt {
-                    e = .member(.name(n), m)
+                guard case .named(let n) = bt else {
+                    throw CheckError(
+                        message: "type '\(display(bt))' cannot be used as a value here", at: base.at, end: base.end)
                 }
+                e = .member(.name(n), m)
             }
         case .call(let callee, let args):
             if case .method(let recv, let m) = callee, case .typeExpr(let t) = recv.kind {
                 let bt = try resolve(t)
                 if case .named(let n) = bt {
                     e = .call(.method(.name(n), m), args)
+                } else if case .pointer = bt {
+                    // `UnsafeMutablePointer<T>.allocate(...)` is built in.
+                } else {
+                    throw CheckError(
+                        message: "type '\(display(bt))' cannot be used as a value here", at: recv.at, end: recv.end)
                 }
             }
         default:
@@ -8475,6 +8527,7 @@ struct Checker {
                 }
             }
             let names = c.captureNames
+            let values = c.captureValues
             c.captureNames = []
             c.captureValues = []
             closureBases.append(scopes.count)
@@ -8488,7 +8541,9 @@ struct Checker {
                 closureCaptures.removeLast()
             }
             for k in 0..<names.count {
-                try declare(names[k], types[k], false)
+                // (A weak or unowned reference has a type of its own.)
+                let at = references.contains(names[k]) ? noPlace : values[k].at
+                try declare(names[k], types[k], false, at, end: values[k].end)
                 scopes[scopes.count - 1][names[k]]!.isReference = references.contains(names[k])
             }
             return try closure(c, expected)
@@ -8656,6 +8711,14 @@ struct Checker {
                 }
             }
         }
+    }
+
+    // The function's name in the call being checked, as an expression.
+    func calledName(_ name: String) -> Expr {
+        var e = Expr.name(name)
+        e.at = access.nameAt
+        e.nameAt = access.nameAt
+        return e
     }
 
     // The arguments of a call to a closure of type `ft`.
@@ -8891,7 +8954,7 @@ struct Checker {
         switch lookup(name) {
         case .variable(let v):
             if case .function = v.ty {
-                return try closureArgs(args, try expr(.name(name), nil))
+                return try closureArgs(args, try expr(calledName(name), nil))
             }
             // A method of `self` wins over a global variable.
             var local = false
@@ -8914,7 +8977,7 @@ struct Checker {
             }
         case .selfField(let t):
             if case .function = t {
-                return try closureArgs(args, try expr(.name(name), nil))
+                return try closureArgs(args, try expr(calledName(name), nil))
             }
         case .none:
             break
@@ -10154,7 +10217,7 @@ func checkTry(_ b: [Stmt]) throws {
 func checkTry(_ cs: [Cond]) throws {
     for c in cs {
         switch c {
-        case .expr(let x), .bind(_, _, let x), .match(_, let x):
+        case .expr(let x), .bind(_, _, let x, _), .match(_, let x):
             try checkTry(x)
         }
     }
@@ -10193,7 +10256,7 @@ func checkTry(_ s: Stmt) throws {
     case .whileStmt(let conds, let body):
         for c in conds {
             switch c {
-            case .expr(let x), .bind(_, _, let x), .match(_, let x):
+            case .expr(let x), .bind(_, _, let x, _), .match(_, let x):
                 try checkNoTry(x)
             }
         }
@@ -10763,7 +10826,7 @@ struct Definite {
             switch c {
             case .expr(let e):
                 try expr(e, &st)
-            case .bind(_, let n, let e):
+            case .bind(_, let n, let e, _):
                 try expr(e, &st)
                 bind(n)
             case .match(let p, let e):
@@ -11283,7 +11346,7 @@ struct Mover {
         switch cd {
         case .expr:
             break
-        case .bind(_, let name, _):
+        case .bind(_, let name, _, _):
             try declare(name)
         case .match(let p, _):
             try pattern(p, "owned")
@@ -11345,7 +11408,7 @@ struct Mover {
         let initial = same(itTy, st) ? seq : .call(.method(seq, "makeIterator"), [])
         let name = vs[0] == "_" ? "_unused" : vs[0]
         let next = Expr.call(.method(.name("iterator"), "next"), [])
-        return .block([.varDecl(true, "iterator", nil, initial), .whileStmt([.bind(false, name, next)], body)])
+        return .block([.varDecl(true, "iterator", nil, initial), .whileStmt([.bind(false, name, next, noPlace)], body)])
     }
 
     // The types of the variables `vs` of a `for` loop over `seq`.
@@ -11369,7 +11432,7 @@ struct Mover {
             switch cd {
             case .expr(let e):
                 try expr(e, "copy", .bool)
-            case .bind(_, _, let value):
+            case .bind(_, _, let value, _):
                 // Binding a noncopyable optional consumes it.
                 var nc = false
                 if let t = typeOf(value) {
@@ -12271,7 +12334,7 @@ struct SpanWalk {
     mutating func conds(_ cs: [Cond], _ declares: Bool) throws {
         for cd in cs {
             switch cd {
-            case .expr(let e), .bind(_, _, let e), .match(_, let e):
+            case .expr(let e), .bind(_, _, let e, _), .match(_, let e):
                 try expr(e, false)
             }
             if declares {
@@ -12752,7 +12815,7 @@ func collectPlaces(_ stmts: [Stmt], _ outer: [String], _ out: inout [Expr]) {
         case .ifStmt(let cs, let then, let els):
             for cd in cs {
                 switch cd {
-                case .expr(let x), .bind(_, _, let x), .match(_, let x):
+                case .expr(let x), .bind(_, _, let x, _), .match(_, let x):
                     exprs.append(x)
                 }
             }
@@ -12763,7 +12826,7 @@ func collectPlaces(_ stmts: [Stmt], _ outer: [String], _ out: inout [Expr]) {
         case .guardStmt(let cs, let els), .whileStmt(let cs, let els):
             for cd in cs {
                 switch cd {
-                case .expr(let x), .bind(_, _, let x), .match(_, let x):
+                case .expr(let x), .bind(_, _, let x, _), .match(_, let x):
                     exprs.append(x)
                 }
             }

@@ -5,6 +5,8 @@
 // not ported yet; with TINYSWIFT_ONLY_PORTED set, those are errors.
 import Foundation
 
+let toolVersion = "0.1.0"
+
 // The Rust compiler: $TINYSWIFT_BACKEND, or `tinyswift-backend` next to
 // this program or in PATH.
 func findBackend() -> String {
@@ -66,12 +68,20 @@ func runBackend(_ backend: String, _ o: Options, _ ir: String) throws -> Int32 {
     return code
 }
 
+// The library's source, which the Rust compiler has.
+func librarySource(_ backend: String) throws -> String {
+    guard let library = output([backend, "library-source"]) else {
+        throw UsageError(message: "cannot run '\(backend)' (set TINYSWIFT_BACKEND to the Rust compiler)")
+    }
+    return library
+}
+
 func drive(_ args: [String], _ backend: String) -> Int32 {
     var sources = Sources()
     var json = false
     do {
         if args == ["--version"] || args == ["-V"] || args == ["version"] {
-            printError("tinyswift 0.1.0 (self-hosted)")
+            printError("tinyswift \(toolVersion) (self-hosted)")
             return 0
         }
         if args.first == "new" {
@@ -90,20 +100,23 @@ func drive(_ args: [String], _ backend: String) -> Int32 {
         if args.first == "fmt" {
             return try formatCommand(args)
         }
+        if args == ["lsp"] {
+            return try serveLanguage(librarySource(backend))
+        }
         guard let command = args.first, compileCommands.contains(command) else {
             throw NotPorted(what: args.first.map { "'\($0)'" } ?? "the usage text")
         }
         let o = try parseOptions(args)
         json = o.json
         sources = try readSources(o)
-        guard let library = output([backend, "library-source"]) else {
-            throw UsageError(message: "cannot run '\(backend)' (set TINYSWIFT_BACKEND to the Rust compiler)")
-        }
-        let ir = try compile(sources, o, library)
+        let ir = try compile(sources, o, try librarySource(backend))
         return o.command == "check" ? 0 : try runBackend(backend, o, ir)
     } catch let e as UsageError {
         printError("error: \(e.message)")
         return 2
+    } catch let e as ConnectionError {
+        printError("error: \(e.message)")
+        return 1
     } catch let e as Diagnostic {
         if json {
             print(sources.renderJSON(e))

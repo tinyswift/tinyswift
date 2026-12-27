@@ -1,0 +1,16 @@
+show 1
+read
+deinit 1
+deinit 2
+replaced 5
+deinit 5
+3 [1, 2]
+50 45
+deinit 5
+derived 7
+7
+derived eats
+eat 8
+deinit 8
+deinit 6
+9 [1, 2]

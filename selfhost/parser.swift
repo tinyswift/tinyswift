@@ -400,6 +400,8 @@ struct FuncDecl {
     var at = noPlace
     var nameAt = noPlace
     var endAt = noPlace
+    // Where what declares it ends (for an accessor, its property).
+    var end = noPlace
 }
 
 struct GenericParam {
@@ -1032,7 +1034,8 @@ func isIdentToken(_ t: Token, _ n: String) -> Bool {
 
 enum Cond {
     case expr(Expr)
-    case bind(Bool, String, Expr)
+    // `let name = value`; the `Int` is where the name starts.
+    case bind(Bool, String, Expr, Int)
     case match(Pattern, Expr)
 }
 
@@ -1211,6 +1214,8 @@ struct ParseError: Error {
         var e = self
         if e.at == noPlace {
             e.at = token.at
+        }
+        if e.at == token.at && e.end == noPlace {
             e.end = token.end
         }
         return e
@@ -2710,7 +2715,7 @@ struct Parser {
             var wrapped = FuncDecl(
                 name: old.name, generics: old.generics, params: old.params, isAsync: old.isAsync,
                 throwing: old.throwing, throwsType: old.throwsType, ret: old.ret, body: [check],
-                at: old.at, nameAt: old.nameAt, endAt: old.endAt)
+                at: old.at, nameAt: old.nameAt, endAt: old.endAt, end: old.end)
             wrapped.kind = old.kind
             body.methods[deinitIndex] = wrapped
         }
@@ -2977,7 +2982,7 @@ struct Parser {
             Field(mutable: true, ownership: "", name: "$lazy_" + name, type: TypeRef.optional(ty).placed(ty.at, end: ty.end),
                 defaultValue: .null, at: start, end: end))
         let getter: [Stmt] = [
-                .ifStmt([.bind(false, "$lazyValue", slot)], [.returnStmt(made)], nil),
+                .ifStmt([.bind(false, "$lazyValue", slot, noPlace)], [.returnStmt(made)], nil),
                 .varDecl(false, "$lazyValue", ty, value),
                 .assign(slot, "=", made),
                 .returnStmt(made),
@@ -3099,7 +3104,8 @@ struct Parser {
                 }
                 var f = FuncDecl(
                     name: "deinit", generics: [], params: [], isAsync: false, throwing: false, throwsType: nil,
-                    ret: nil, body: try functionBody(), at: start, nameAt: start, endAt: lastPlace())
+                    ret: nil, body: try functionBody(), at: start, nameAt: start, endAt: lastPlace(),
+                    end: lastEnd())
                 f.kind = "deinit"
                 body.methods.append(f)
                 try endOfStmt()
@@ -3274,7 +3280,7 @@ struct Parser {
                 var f = FuncDecl(
                     name: "init", generics: [], params: params, isAsync: false, throwing: throwing,
                     throwsType: throwsType, ret: nil, body: try functionBody(), at: start, nameAt: start,
-                    endAt: lastPlace())
+                    endAt: lastPlace(), end: lastEnd())
                 f.kind = "init"
                 f.isMutating = kind != "class"
                 body.methods.append(f)
@@ -3351,7 +3357,7 @@ struct Parser {
     ) -> FuncDecl {
         var f = FuncDecl(
             name: name, generics: [], params: params, isAsync: false, throwing: false, throwsType: nil, ret: ret,
-            body: body, at: at, nameAt: nameAt)
+            body: body, at: at, nameAt: nameAt, end: lastEnd())
         f.kind = kind
         return f
     }
@@ -3409,7 +3415,8 @@ struct Parser {
         }
         var f = FuncDecl(
             name: name, generics: generics, params: params, isAsync: isAsync, throwing: throwing,
-            throwsType: throwsType, ret: ret, body: body, at: start, nameAt: place, endAt: lastPlace())
+            throwsType: throwsType, ret: ret, body: body, at: start, nameAt: place, endAt: lastPlace(),
+            end: lastEnd())
         f.mainActor = marked
         return f
     }
@@ -3862,7 +3869,7 @@ struct Parser {
                 if eat("=") {
                     value = try expr()
                 }
-                out.append(.bind(mutable, name, value))
+                out.append(.bind(mutable, name, value, place))
             } else if eat("case") {
                 let p = try pattern("")
                 try expect("=", "after 'case' pattern")
@@ -3922,7 +3929,10 @@ struct Parser {
 
     mutating func stmt() throws -> Stmt {
         let at = here()
-        return try stmtInner().placed(at, end: lastEnd())
+        let s = try stmtInner()
+        // Without the `;` after it.
+        let ends = isPunctToken(toks[pos - 1], ";") ? toks[pos - 2].end : lastEnd()
+        return s.placed(at, end: ends)
     }
 
     mutating func stmtInner() throws -> Stmt {
@@ -4206,7 +4216,7 @@ struct Parser {
             body.insert(skip.placed(c.at, end: c.end), at: 0)
         }
         if awaited {
-            return try forAwait(start, tried, vars, tuple, lo, body)
+            return try forAwait(start, tried, vars, tuple, lo, body, places.first ?? noPlace)
         }
         var s = Stmt.forEach(vars, tuple, lo, body)
         if let h = hi {
@@ -4222,7 +4232,7 @@ struct Parser {
     // `{ var it = seq.makeAsyncIterator(); while let x = [try] await it.next() { body } }`
     // (with `try`, `while true { guard let x = try await it.next() else { break } ... }`).
     func forAwait(
-        _ start: Int, _ tried: Bool, _ vars: [String], _ tuple: Bool, _ seq: Expr, _ body: [Stmt]
+        _ start: Int, _ tried: Bool, _ vars: [String], _ tuple: Bool, _ seq: Expr, _ body: [Stmt], _ place: Int
     ) throws -> Stmt {
         if tuple {
             throw ParseError(message: "tuple patterns in 'for await' loops are not supported yet", at: start)
@@ -4234,7 +4244,7 @@ struct Parser {
             value = .tryExpr("plain", value)
         }
         let name = vars[0] == "_" ? "$asyncElement" : vars[0]
-        let cond = Cond.bind(false, name, value)
+        let cond = Cond.bind(false, name, value, place)
         var loop: Stmt
         if tried {
             loop = .whileStmt([.expr(.bool(true))], [.guardStmt([cond], [.breakStmt("")])] + body)
@@ -4623,7 +4633,7 @@ func condsSexpr(_ conds: [Cond]) -> String {
         switch c {
         case .expr(let e):
             out += " " + sexpr(e)
-        case .bind(let mutable, let name, let e):
+        case .bind(let mutable, let name, let e, _):
             out += " (\(mutable ? "var" : "let") \(name) \(sexpr(e)))"
         case .match(let p, let e):
             out += " (case \(patternSexpr(p)) \(sexpr(e)))"

@@ -16,6 +16,7 @@ use crate::json::Json;
 use crate::lexer::{self, Tok};
 use crate::modules::Modules;
 use crate::package::{MANIFEST, Package};
+use crate::sema::NamedType;
 
 /// Serves one client until it sends `exit` or closes the input.
 pub fn serve(input: impl BufRead, mut output: impl Write) -> io::Result<()> {
@@ -104,14 +105,11 @@ struct Server {
     /// Messages to send.
     out: Vec<Json>,
     /// From the last successful check of each file: its text then, and the
-    /// types the checker recorded (start, end, type).
-    types: HashMap<String, (String, Vec<TypeEntry>)>,
+    /// types the checker recorded, with their places in the file.
+    types: HashMap<String, (String, Vec<NamedType>)>,
     /// The quick fixes of the diagnostic showing: its URI and code actions.
     actions: Vec<(String, Json)>,
 }
-
-/// A recorded type: start and end in the file, and the type.
-type TypeEntry = (usize, usize, String);
 
 /// A declaration, for symbols, definitions and hover.
 struct Symbol {
@@ -377,7 +375,9 @@ impl Server {
 
     /// The type of `name` at byte `at` of `text`, from the last successful
     /// check of the file (if its text is unchanged): the smallest recorded
-    /// expression or declaration that is the name or ends in `.name`.
+    /// expression or declaration that is the name or ends in `.name`. In
+    /// generic code, which is checked for each instance, it is the first
+    /// type in alphabetical order.
     fn type_at(&self, uri: &str, text: &str, at: usize, name: &str) -> Option<String> {
         let (checked_text, entries) = self.types.get(uri)?;
         if checked_text != text {
@@ -386,12 +386,18 @@ impl Server {
         let member = format!(".{name}");
         entries
             .iter()
-            .filter(|(s, e, _)| {
-                let Some(src) = text.get(*s..*e) else { return false };
-                *s <= at && at <= *e && (src == name || (src.ends_with(&member) && at >= e - name.len()))
+            .filter(|t| {
+                let Span { start, end } = t.span;
+                let Some(src) = text.get(start..end) else { return false };
+                // (What the checker makes of an expression has its place but
+                // other names.)
+                t.name == name
+                    && start <= at
+                    && at <= end
+                    && (src == name || (src.ends_with(&member) && at >= end - name.len()))
             })
-            .min_by_key(|(s, e, _)| e - s)
-            .map(|(_, _, t)| t.clone())
+            .min_by_key(|t| (t.span.end - t.span.start, &t.ty))
+            .map(|t| t.ty.clone())
     }
 
     /// The type the last successful check gave `name` nearest before byte
@@ -400,9 +406,11 @@ impl Server {
         let (checked_text, entries) = self.types.get(uri)?;
         entries
             .iter()
-            .filter(|(s, e, _)| *s <= before && checked_text.get(*s..*e) == Some(name))
-            .max_by_key(|(s, _, _)| *s)
-            .map(|(_, _, t)| t.clone())
+            .filter(|t| {
+                t.name == name && t.span.start <= before && checked_text.get(t.span.start..t.span.end) == Some(name)
+            })
+            .max_by_key(|t| (t.span.start, std::cmp::Reverse(&t.ty)))
+            .map(|t| t.ty.clone())
     }
 
     /// Type-checks the module of `uri` and publishes its diagnostic.
@@ -423,8 +431,9 @@ impl Server {
         let result = crate::check_module(&file);
         crate::sema::record_types(false);
         if let Ok(checked) = &result {
-            let mut by_file: HashMap<String, Vec<TypeEntry>> = HashMap::new();
-            for (span, ty) in &checked.types {
+            let mut by_file: HashMap<String, Vec<NamedType>> = HashMap::new();
+            for t in &checked.types {
+                let span = t.span;
                 if span.end > file.text.len() || span.start >= span.end {
                     continue;
                 }
@@ -434,11 +443,8 @@ impl Server {
                 if span.end > end {
                     continue;
                 }
-                by_file.entry(file.file_name(i).to_string()).or_default().push((
-                    span.start - start,
-                    span.end - start,
-                    ty.clone(),
-                ));
+                let span = Span::new(span.start - start, span.end - start);
+                by_file.entry(file.file_name(i).to_string()).or_default().push(NamedType { span, ..t.clone() });
             }
             for (furi, ftext) in &files {
                 let entries = by_file.remove(furi).unwrap_or_default();
@@ -879,7 +885,13 @@ fn symbols(text: &str, modules: &[String]) -> Vec<Symbol> {
     };
     let members = |fields: &[crate::ast::FieldDecl], methods: &[FuncDecl], statics: &[crate::ast::StaticDecl]| {
         let mut out: Vec<Symbol> = Vec::new();
-        out.extend(fields.iter().map(|f| sym(&f.name, PROPERTY, f.span, f.span, Vec::new())));
+        // (A `$` marks the compiler's own.)
+        out.extend(
+            fields
+                .iter()
+                .filter(|f| !f.name.starts_with('$'))
+                .map(|f| sym(&f.name, PROPERTY, f.span, f.span, Vec::new())),
+        );
         out.extend(statics.iter().map(|s| sym(&s.name, PROPERTY, s.name_span, s.name_span, Vec::new())));
         out.extend(methods.iter().filter(|m| m.name_span != Span::default()).map(|m| func(m, true)));
         out.sort_by_key(|s| s.selection.start);

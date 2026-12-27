@@ -445,10 +445,22 @@ pub fn generate(checked: &Checked, module: &str) -> String {
         for cap in sig.captures.iter().filter(|c| c.boxed) {
             g.open_box(cap);
         }
-        // Parameters the callee owns are released when it returns.
+        // Parameters the callee owns are released when it returns. A
+        // `consuming` one of a copyable type is a copy, as the caller keeps
+        // its value.
         for ((p, &o), &t) in f.params.iter().zip(&sig.owned).zip(&sig.params) {
-            if o {
-                g.register_local(var(&p.name), t);
+            if !o && p.convention != ParamConvention::Consuming {
+                continue;
+            }
+            let name = var(&p.name);
+            let v = if o { name.clone() } else { g.retain_e(t, &name) };
+            if checked.boxed.contains(&p.name) {
+                g.new_box(t, &p.name, &v);
+            } else {
+                if v != name {
+                    g.line(&format!("{name} = {v};"));
+                }
+                g.register_local(name, t);
             }
         }
         if sig.consuming_self
@@ -1456,20 +1468,25 @@ impl<'a> Gen<'a> {
         if self.top_level {
             self.line(&format!("{} = {v};", var(name)));
         } else if self.checked.boxed.contains(name) {
-            // Captured by a closure: the variable lives in a shared heap box.
-            let tb = self.box_type(ty);
-            let (bx, p) = (mangle("bx_", name), mangle("p_", name));
-            self.line(&format!("{tb} *{bx} = ts_alloc(sizeof({tb}), ts_boxdestroy_{tb});"));
-            self.line(&format!("{} *{p} = &{bx}->v;", c_type(ty)));
-            self.line(&format!("*{p} = {v};"));
-            // Released like any counted reference when the scope ends.
-            if let Some(sc) = self.scopes.last_mut() {
-                sc.locals.push((bx, Type::String));
-            }
+            self.new_box(ty, name, &v);
         } else {
             let konst = if mutable || self.checked.moved.contains(name) { "" } else { "const " };
             self.line(&format!("{konst}{} {} = {v};", c_type(ty), var(name)));
             self.register_local(var(name), ty);
+        }
+    }
+
+    /// Declares a variable that a closure captures, which lives in a shared
+    /// heap box. The box takes over the reference `value`.
+    fn new_box(&mut self, ty: Type, name: &str, value: &str) {
+        let tb = self.box_type(ty);
+        let (bx, p) = (mangle("bx_", name), mangle("p_", name));
+        self.line(&format!("{tb} *{bx} = ts_alloc(sizeof({tb}), ts_boxdestroy_{tb});"));
+        self.line(&format!("{} *{p} = &{bx}->v;", c_type(ty)));
+        self.line(&format!("*{p} = {value};"));
+        // Released like any counted reference when the scope ends.
+        if let Some(sc) = self.scopes.last_mut() {
+            sc.locals.push((bx, Type::String));
         }
     }
 
@@ -2989,7 +3006,8 @@ impl<'a> Gen<'a> {
                 let owner = struct_c_name(sig.owner.unwrap().0);
                 let me = if self.in_mutating { "(*v_self)" } else { "v_self" };
                 let mut all = vec![format!("({owner}){me}")];
-                all.extend(self.args(args));
+                let owned = sig.owned.clone();
+                all.extend(self.args_owned(args, &owned));
                 if sig.kind == FuncKind::Init {
                     format!("(void){}__i({})", func(symbol), all.join(", "))
                 } else {
