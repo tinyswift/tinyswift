@@ -1,5 +1,6 @@
 // Every object is freed at the end, also when the ported compiler compiles
 // this (see tests/selfhost.rs). Global variables would keep theirs.
+import Synchronization
 struct P { var a: String; var b: [Int] }
 func structs() { var p = P(a: "x\(1)", b: [1]); p.b.append(2); p.a += "y"; let q = p; print(p, q.a) }
 func dictionaries() { var d: [String: [Int]] = [:]; d["a\(1)", default: []].append(3); d["b"] = [4]; for (k, v) in d { print(k, v) }; d["b"] = nil; print(d.count) }
@@ -43,6 +44,56 @@ func halfway() {
         print("thrown")
     }
 }
+// Tasks (which run-ir runs to their end when they start).
+struct Slow: Error { let s: String }
+func slow(_ n: Int) async throws -> String { if n > 5 { throw Slow(s: "s\(n)") }; return "v\(n)" }
+final class Shelf { var books = ["b": ["x\(1)"]]; var names = ["n\(1)"] }
+func add(_ xs: inout [String], _ x: String) async { xs.append(x); await Task.yield(); xs.append(x + "'") }
+func tasks() async {
+    let t = Task { "t\(1)" }
+    print(await t.value)
+    async let a = slow(1)
+    async let b = slow(7)
+    print((try? await a) ?? "none", (try? await b) ?? "none")
+    async let unused = slow(2)
+    do {
+        let all = try await withThrowingTaskGroup(of: String.self) { group in
+            for n in 3...7 { group.addTask { try await slow(n) } }
+            var out: [String] = []
+            for try await s in group { out.append(s) }
+            return out
+        }
+        print(all)
+    } catch let e as Slow { print(e.s) } catch { print("?") }
+    let m = Mutex(["m\(1)"])
+    m.withLock { $0.append("m\(2)") }
+    print(m.withLock { v in v.count }, m.withLock { $0 })
+    do { try m.withLock { v in v.append("m\(3)"); throw Slow(s: "l\(1)") } } catch { print(error) }
+    let shelf = Shelf()
+    await add(&shelf.names, "n\(2)")
+    await add(&shelf.books["b", default: ["d\(1)"]], "x\(2)")
+    await add(&shelf.books["c", default: ["d\(1)"]], "x\(3)")
+    print(shelf.names, shelf.books["b"]!, shelf.books["c"]!)
+    let s = await withCheckedContinuation { (c: CheckedContinuation<String, Never>) in c.resume(returning: "c\(1)") }
+    print(s)
+    let (stream, more) = AsyncStream.makeStream(of: String.self)
+    more.yield("y\(1)"); more.yield("y\(2)"); more.finish()
+    for await y in stream { print(y) }
+}
+// So are the objects whose places wait for a value.
+final class Desk { var name = ""; var all = ["a": ["a\(1)"]]; var list: [String] = [] }
+func waiting() {
+    func attempt(_ f: () throws -> Void) { do { try f() } catch { print("thrown") } }
+    let d = Desk()
+    attempt { d.name = try failing(2) }
+    attempt { d.name += try failing(2) }
+    attempt { d.name.append(try failing(2)) }
+    attempt { d.list.append(try failing(2)) }
+    attempt { d.all["k\(1)"] = [try failing(2)] }
+    attempt { d.all["k\(1)", default: []].append(try failing(2)) }
+    attempt { print(d.all.updateValue([try failing(2)], forKey: "k\(1)") ?? []) }
+    print(d.name, d.all, d.list)
+}
 structs()
 dictionaries()
 errors()
@@ -52,3 +103,5 @@ existentials()
 strings()
 loops()
 halfway()
+waiting()
+await tasks()

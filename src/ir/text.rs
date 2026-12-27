@@ -7,7 +7,8 @@
 //! which is all that back ends need: any type that isn't a number, `Bool`,
 //! a pointer or a built-in object is read as a class of that name, a
 //! counted reference. Wasm exports, C shims and which values are `frozen`
-//! (a hint for the optimizer) aren't written.
+//! (a hint for the optimizer) aren't written. The C runtime for tasks comes
+//! with every program that calls it.
 
 use super::*;
 use crate::ast::{STRUCT_NAMES, StructId};
@@ -24,10 +25,14 @@ pub fn parse(text: &str) -> Result<Module, String> {
         }
         parse_line(&mut c, &mut m, &mut func).map_err(|what| format!("line {}: {what}", i + 1))?;
     }
-    match func {
-        Some(f) => Err(format!("@{} has no end", f.name)),
-        None => Ok(m),
+    if let Some(f) = func {
+        return Err(format!("@{} has no end", f.name));
     }
+    let insts = || m.funcs.iter().flat_map(|f| &f.blocks).flat_map(|b| &b.insts);
+    if insts().any(|i| matches!(&i.op, Op::Call(n, _) if n.strip_prefix("c:").is_some_and(crate::coro::is_runtime))) {
+        m.c_source = format!("#include <stdint.h>\n#include <stdbool.h>\n\n{}", crate::coro::CORO_C);
+    }
+    Ok(m)
 }
 
 fn parse_line(c: &mut Cursor, m: &mut Module, func: &mut Option<Function>) -> Result<(), String> {

@@ -97,17 +97,24 @@ func sourceFiles(_ sources: Sources, _ o: Options) -> SourceFiles {
     return SourceFiles(starts: sources.starts, modules: modules, root: o.module, dependencies: o.dependencies)
 }
 
-// Tasks compiled here run to their end when they start, and C functions
-// are unknown to WebAssembly, so the Rust compiler gets these programs.
+// The Rust compiler gets programs with C functions for WebAssembly, where
+// they are unknown here, and native programs with child or detached tasks:
+// those may run on several threads, and here all tasks take turns on one.
 func requirePorted(_ tokens: [Token], _ o: Options) throws {
-    for t in tokens {
-        if case .ident(let name) = t.tok {
-            if name == "async" || name == "await" || name == "Task" {
-                throw NotPorted(what: "tasks")
-            }
-            if name == "@_extern" && o.command == "emit-wasm" {
-                throw NotPorted(what: "C functions in WebAssembly")
-            }
+    let native = ["build", "run", "test", "emit-obj", "emit-llvm"].contains(o.command)
+    for k in 0..<tokens.count {
+        guard case .ident(let name) = tokens[k].tok else {
+            continue
+        }
+        if name == "@_extern" && o.command == "emit-wasm" {
+            throw NotPorted(what: "C functions in WebAssembly")
+        }
+        var child = name == "addTask" || name == "addTaskUnlessCancelled" || name == "detached"
+        if name == "async", k + 1 < tokens.count, case .punct("let") = tokens[k + 1].tok {
+            child = true
+        }
+        if native && child {
+            throw NotPorted(what: "tasks on several threads")
         }
     }
 }

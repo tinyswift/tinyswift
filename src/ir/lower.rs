@@ -1384,6 +1384,8 @@ fn lower_func<'a>(cx: &'a Ctx<'a>, f: &'a FuncDecl, body_only: bool) -> Result<F
             b.own("self");
         }
     }
+    // An error may be on its way while an object ends.
+    let around = (f.kind == FuncKind::Deinit).then(|| b.put_error_aside());
     b.stmts(&f.body.stmts)?;
     b.pop_scope()?;
     if sig.ret == Type::Void || b.is_init || body_only {
@@ -1391,6 +1393,14 @@ fn lower_func<'a>(cx: &'a Ctx<'a>, f: &'a FuncDecl, body_only: bool) -> Result<F
         b.terminate(Terminator::Return(vals));
     } else {
         b.terminate(Terminator::Unreachable);
+    }
+    if let Some(error) = around {
+        for i in 0..b.f.blocks.len() {
+            if matches!(b.f.blocks[i].term, Terminator::Return(_)) {
+                b.cur = BlockId(i as u32);
+                b.restore_error(error);
+            }
+        }
     }
     Ok(b.finish())
 }
@@ -1430,6 +1440,25 @@ enum Root {
         /// A `let` stored property of the object at `addr`, read outside
         /// initializers: its value lives as long as the object.
         frozen: bool,
+        /// Of an item, where to find it again.
+        within: Option<std::rc::Rc<Within>>,
+    },
+}
+
+/// The array or dictionary that an item is in, which other tasks may replace
+/// during an `async` call.
+enum Within {
+    Array {
+        base: Place,
+        index: Value,
+        elem: Type,
+    },
+    /// Its key is kept alive (+1) until `end_place`.
+    Dict {
+        base: Place,
+        t: Type,
+        key: Vec<Value>,
+        span: Span,
     },
 }
 
@@ -1441,7 +1470,7 @@ struct CMemory {
 
 impl Root {
     fn obj(obj: Value) -> Root {
-        Root::Mem { addr: obj, header: CLASS_HEADER, keep: Some(obj), offsets: None, frozen: false }
+        Root::Mem { addr: obj, header: CLASS_HEADER, keep: Some(obj), offsets: None, frozen: false, within: None }
     }
 
     /// The byte offset of leaf `i` from the address.
@@ -2143,8 +2172,12 @@ impl<'a> FnBuilder<'a> {
 
     /// Calls a function of the task runtime that may run other tasks: the
     /// accesses in progress are this task's own.
-    fn switch_call(&mut self, name: &str, args: Vec<Value>, rets: &[Type]) -> Vec<Value> {
+    fn switch_call(&mut self, name: &str, mut args: Vec<Value>, rets: &[Type]) -> Vec<Value> {
+        let spawns = name == "c:ts_co_spawn";
         if !self.cx.checked.tracks_access {
+            if spawns {
+                args.push(self.int(0));
+            }
             return self.emit_call(name, args, rets);
         }
         let mut slot = self.int(super::rt::ACCESSES as i128);
@@ -2153,6 +2186,9 @@ impl<'a> FnBuilder<'a> {
             slot = self.emit(Type::Int, Op::Binary(BinOp::WAdd, base, slot));
         }
         let mine = self.emit(Type::Int, Op::Load(slot, 0));
+        if spawns {
+            args.push(mine);
+        }
         let zero = self.int(0);
         self.emit_void(Op::Store(slot, zero, 0));
         let r = self.emit_call(name, args, rets);
@@ -2168,7 +2204,11 @@ impl<'a> FnBuilder<'a> {
     /// The pointee of pointer type `pt` at `addr`.
     fn pointee_place(&self, pt: Type, addr: Value, tys: Vec<Type>) -> Place {
         let offsets = self.cx.c_memory(pt.pointer_info().expect("pointer type").0);
-        Place { root: Root::Mem { addr, header: 0, keep: None, offsets: Some(offsets), frozen: false }, offset: 0, tys }
+        Place {
+            root: Root::Mem { addr, header: 0, keep: None, offsets: Some(offsets), frozen: false, within: None },
+            offset: 0,
+            tys,
+        }
     }
 
     /// The leaves stored in a place, not retained.
@@ -2237,9 +2277,56 @@ impl<'a> FnBuilder<'a> {
     }
 
     fn end_place(&mut self, p: &Place) {
-        if let Root::Mem { keep: Some(obj), .. } = p.root {
-            self.release(&[obj]);
+        if let Root::Mem { keep, within, .. } = &p.root {
+            let mut around = within.clone();
+            while let Some(w) = around {
+                let (Within::Array { base, .. } | Within::Dict { base, .. }) = &*w;
+                if let Within::Dict { key, .. } = &*w {
+                    self.release(key);
+                }
+                around = match &base.root {
+                    Root::Mem { within, .. } => within.clone(),
+                    Root::Var(_) => None,
+                };
+            }
+            if let Some(obj) = *keep {
+                self.release(&[obj]);
+            }
         }
+    }
+
+    /// Whether other tasks can get at `p`.
+    fn is_shared(&self, p: &Place) -> bool {
+        match &p.root {
+            Root::Var(var) => self.is_global(var) || self.is_boxed(var),
+            Root::Mem { .. } => true,
+        }
+    }
+
+    /// Stores what an `async` call made of the value of `p`. Other tasks may
+    /// have used `p` meanwhile, or replaced what it is in, so it still holds
+    /// (a reference to) a value of its own.
+    fn write_back(&mut self, p: &Place, vals: Vec<Value>) -> Result<()> {
+        let p = self.find_again(p)?;
+        let old = self.read_place(&p);
+        self.write_place(&p, vals);
+        self.release(&old);
+        Ok(())
+    }
+
+    fn find_again(&mut self, p: &Place) -> Result<Place> {
+        let Root::Mem { within: Some(within), .. } = &p.root else { return Ok(p.clone()) };
+        let found = match &*within.clone() {
+            Within::Array { base, index, elem } => {
+                let base = self.find_again(base)?;
+                self.element_of(base, *index, *elem)
+            }
+            Within::Dict { base, t, key, span } => {
+                let base = self.find_again(base)?;
+                self.entry_of(base, *t, key, None, *span)?
+            }
+        };
+        Ok(Place { root: found.root, offset: p.offset, tys: p.tys.clone() })
     }
 
     // ---- scopes and defer -----------------------------------------------
@@ -2315,10 +2402,10 @@ impl<'a> FnBuilder<'a> {
     /// the program.
     fn raise(&mut self) -> Result<()> {
         if let Some(&(h, depth)) = self.handlers.last() {
-            self.unwind(depth)?;
+            self.unwind_error(depth)?;
             self.jump(h);
         } else if let Some(tys) = self.throws.clone() {
-            self.unwind(0)?;
+            self.unwind_error(0)?;
             let zeros = self.zeros(&tys);
             let mut vals = self.epilogue(zeros);
             if self.is_init && self.class_init {
@@ -2332,6 +2419,34 @@ impl<'a> FnBuilder<'a> {
             self.terminate(Terminator::Trap("Fatal error: Error raised at top level".into()));
         }
         Ok(())
+    }
+
+    /// `unwind` with an error in the error slot. What `defer` blocks throw and
+    /// catch meanwhile is theirs.
+    fn unwind_error(&mut self, depth: usize) -> Result<()> {
+        if self.defers[depth..].iter().all(|d| d.is_empty()) {
+            return self.unwind(depth);
+        }
+        let error = self.put_error_aside();
+        self.unwind(depth)?;
+        self.restore_error(error);
+        Ok(())
+    }
+
+    /// Empties the error slot and returns what was in it.
+    fn put_error_aside(&mut self) -> [Value; 2] {
+        let slot = self.error_slot();
+        let bx = self.emit(Type::Int, Op::Load(slot, 0));
+        let id = self.emit(Type::Int, Op::Load(slot, 8));
+        let zero = self.int(0);
+        self.emit_void(Op::Store(slot, zero, 0));
+        [bx, id]
+    }
+
+    fn restore_error(&mut self, [bx, id]: [Value; 2]) {
+        let slot = self.error_slot();
+        self.emit_void(Op::Store(slot, bx, 0));
+        self.emit_void(Op::Store(slot, id, 8));
     }
 
     fn do_catch(&mut self, body: &'a crate::ast::Block, catches: &'a [CatchClause], error_var: &str) -> Result<()> {
@@ -3923,9 +4038,13 @@ impl<'a> FnBuilder<'a> {
             };
             places.push((at, p));
         }
+        let is_async = self.cx.checked.funcs.get(sym).is_some_and(|s| s.is_async);
         let mut added = 0;
         for (at, p) in places {
             let v = self.read_place(&p);
+            if is_async && self.is_shared(&p) {
+                self.retain(&v);
+            }
             let v = self.hand_over(v);
             let at = at + added;
             added += v.len();
@@ -3955,7 +4074,14 @@ impl<'a> FnBuilder<'a> {
             self.emit_call(name, call.vals, &[]);
             let tys = self.cx.leaves(sig.ret).expect("C struct");
             let place = Place {
-                root: Root::Mem { addr: area, header: 0, keep: None, offsets: Some(offsets), frozen: false },
+                root: Root::Mem {
+                    addr: area,
+                    header: 0,
+                    keep: None,
+                    offsets: Some(offsets),
+                    frozen: false,
+                    within: None,
+                },
                 offset: 0,
                 tys,
             };
@@ -3983,7 +4109,12 @@ impl<'a> FnBuilder<'a> {
         let n = self.cx.count(sig.ret);
         let mut at = n;
         for p in call.recv.iter().chain(&call.places) {
-            self.write_place(p, res[at..at + p.len()].to_vec());
+            let vals = res[at..at + p.len()].to_vec();
+            if sig.is_async && self.is_shared(p) {
+                self.write_back(p, vals)?;
+            } else {
+                self.write_place(p, vals);
+            }
             at += p.len();
             self.end_place(p);
         }
@@ -4019,6 +4150,9 @@ impl<'a> FnBuilder<'a> {
                     self.user_args(symbol, args, &mut args_call)?;
                     let p = self.place(recv)?;
                     let v = self.read_place(&p);
+                    if self.cx.checked.funcs[symbol].is_async && self.is_shared(&p) {
+                        self.retain(&v);
+                    }
                     call.vals = self.hand_over(v);
                     call.recv = Some(p);
                     call.vals.extend(args_call.vals);
@@ -4167,7 +4301,14 @@ impl<'a> FnBuilder<'a> {
                     leaves.extend(self.cx.leaves_at(f.ty, e.span)?);
                 }
                 let at = |addr| Place {
-                    root: Root::Mem { addr, header: CLASS_HEADER, keep: None, offsets: None, frozen: false },
+                    root: Root::Mem {
+                        addr,
+                        header: CLASS_HEADER,
+                        keep: None,
+                        offsets: None,
+                        frozen: false,
+                        within: None,
+                    },
                     offset: 0,
                     tys: leaves.clone(),
                 };
