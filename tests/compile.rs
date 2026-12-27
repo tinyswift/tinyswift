@@ -707,8 +707,10 @@ fn tasks_suspend() {
         "mutex",
         "parallel",
         "sleeping",
+        "start_while_changing",
         "streams",
         "suspend",
+        "suspended_inout",
     ] {
         let src = Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("tests/tasks/{name}.swift"));
         let want = std::fs::read_to_string(src.with_extension("out")).unwrap();

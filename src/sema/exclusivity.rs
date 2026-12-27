@@ -570,6 +570,9 @@ impl Tracker<'_> {
                     out.extend(value(f.ty));
                 }
             }
+            // Starts a task. It has accesses of its own, so it overlaps none
+            // of the caller's: with one noted, it starts later.
+            CallTarget::Builtin(n) if n == "__tsCoSpawn" => out.extend(self.cx.co_entry.clone().map(Node::Code)),
             CallTarget::Builtin(_) => out.extend(args.iter().filter_map(|a| value(a.value.ty))),
             CallTarget::Unresolved | CallTarget::Init(..) | CallTarget::EnumCase(..) | CallTarget::RawInit(_) => {}
         }

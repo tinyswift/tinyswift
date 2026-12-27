@@ -436,6 +436,11 @@ pub fn generate(checked: &Checked, module: &str) -> String {
         g.in_mutating = sig.owner.is_some_and(|(_, m)| m);
         g.in_init = f.kind == FuncKind::Init;
         g.throws_ret = sig.throws.map(|_| sig.ret);
+        if f.kind == FuncKind::Deinit {
+            // An error may be on its way while an object ends.
+            g.line("ts_any around_ __attribute__((cleanup(ts_error_restore))) = ts_error;");
+            g.line("ts_error = (ts_any){ 0 };");
+        }
         g.push_scope(ScopeKind::Function);
         for cap in sig.captures.iter().filter(|c| c.boxed) {
             g.open_box(cap);
@@ -2717,11 +2722,11 @@ impl<'a> Gen<'a> {
     /// clauses, the caller (from a throwing function), or a trap.
     fn raise(&mut self) {
         if let Some((label, idx)) = self.handlers.last().cloned() {
-            self.cleanup_from(idx);
+            self.cleanup_error(idx);
             self.line(&format!("goto {label};"));
         } else if let Some(t) = self.throws_ret {
             let fidx = self.scope_index(|k| matches!(k, ScopeKind::Function));
-            self.cleanup_from(fidx);
+            self.cleanup_error(fidx);
             if t == Type::Void {
                 self.line("return;");
             } else {
@@ -2730,6 +2735,19 @@ impl<'a> Gen<'a> {
         } else {
             self.line("ts_fatal(\"Error raised at top level\");");
         }
+    }
+
+    /// `cleanup_from` with an error on its way. What `defer` blocks throw and
+    /// catch meanwhile is theirs.
+    fn cleanup_error(&mut self, idx: usize) {
+        if self.scopes[idx..].iter().all(|s| s.defers.is_empty()) {
+            return self.cleanup_from(idx);
+        }
+        let e = self.fresh();
+        self.line(&format!("ts_any {e} = ts_error;"));
+        self.line("ts_error = (ts_any){ 0 };");
+        self.cleanup_from(idx);
+        self.line(&format!("ts_error = {e};"));
     }
 
     fn do_catch(&mut self, body: &Block, catches: &[CatchClause], error_var: &str) {
@@ -4054,7 +4072,8 @@ impl<'a> Gen<'a> {
             "__tsCoSpawn" => {
                 self.need_coro = true;
                 let entry = func(self.checked.co_entry.as_deref().expect("checked spawn"));
-                format!("ts_co_spawn((int64_t)(intptr_t){entry}, (int64_t)(intptr_t){}, {})", vals[0], vals[1])
+                let busy = if self.need_access { "ts_accesses != 0" } else { "0" };
+                format!("ts_co_spawn((int64_t)(intptr_t){entry}, (int64_t)(intptr_t){}, {}, {busy})", vals[0], vals[1])
             }
             "__tsCoYield" => {
                 self.need_coro = true;
@@ -4675,6 +4694,7 @@ typedef struct ts_any {
     const void *wt;
 } ts_any;
 static TS_THREAD ts_any ts_error;
+static void ts_error_restore(ts_any *e) { ts_error = *e; }
 static void *ts_ptr_alloc(int64_t n, size_t size) {
     if (n < 0) ts_fatal("UnsafeMutablePointer.allocate with negative capacity");
     void *p = malloc(n ? (size_t)n * size : 1);

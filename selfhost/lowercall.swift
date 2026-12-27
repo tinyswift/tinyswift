@@ -713,6 +713,9 @@ extension Lower {
         if sig.name.hasPrefix("__tsMutex"), case .named(let n) = vals[0].ty {
             ids[0] = binary("Int", "wadd", ids[0], int(offset(n, "__lock")))
         } else if sig.name == "__tsCoSpawn" {
+            // The task may use what the caller is changing: it then starts
+            // later.
+            calls("*")
             ids.insert(address(need(try libraryFunc("__tsCoEntry", []).symbol)), at: 0)
         }
         let r = switchCall("c:" + name, ids, resultTypes(sig.ret, []))
@@ -767,7 +770,7 @@ extension Lower {
         let at = int(5136)
         let mine = op("Int", "load [%\(at)]")
         emit("store [%\(at)], %\(int(0))")
-        let r = callRaw(name, args, types)
+        let r = callRaw(name, name == "c:ts_co_spawn" ? args + [mine] : args, types)
         emit("store [%\(at)], %\(mine)")
         return r
     }
