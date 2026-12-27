@@ -17,7 +17,7 @@ impl Checker {
             return true;
         }
         // Signatures are resolved before conformances are registered.
-        let (Type::Struct(id) | Type::Enum(id) | Type::Class(id)) = t else { return false };
+        let Some(id) = self.member_owner(t) else { return false };
         let name = &self.struct_info(id).name;
         self.declared_conforms
             .get(name)
