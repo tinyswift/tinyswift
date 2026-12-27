@@ -39,6 +39,8 @@ final class Sources {
     var names: [String] = []
     var chars: [Character] = []
     var starts: [Int] = []
+    // Their modules, if they are known.
+    var files: SourceFiles? = nil
 
     init() {}
 
@@ -70,6 +72,9 @@ final class Sources {
         if at >= chars.count {
             return chars.count
         }
+        if let end = files?.joinedEnds[at] {
+            return end
+        }
         var end = at
         if isDigit(chars[at]) && at > 0 && chars[at - 1] == "." && !(at > 1 && chars[at - 2] == ".") {
             // `t.0.1`: a tuple's index.
@@ -89,7 +94,10 @@ final class Sources {
 
     // The fixes of `d` that apply to these sources.
     func fixes(_ d: Diagnostic) -> [FixIt] {
-        return d.fixes.filter { f in
+        let placed = d.fixes.map { f in
+            f.end == noPlace && f.at >= 0 ? FixIt(title: f.title, at: f.at, end: tokenEnd(f.at), old: f.old, text: f.text) : f
+        }
+        return placed.filter { f in
             f.at >= 0 && f.at <= f.end && f.end <= chars.count
                 && (f.old.isEmpty || String(chars[f.at..<f.end]) == f.old)
         }

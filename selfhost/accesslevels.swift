@@ -58,10 +58,13 @@ func article(_ level: AccessLevel) -> String {
     return (word.hasPrefix("i") || word.hasPrefix("o") ? "an " : "a ") + word
 }
 
-// An error found where a member is used.
-struct FoundUse {
-    let at: Int
-    let message: String
+// Where an expression and the name in it are; the name is a token if
+// `nameEnd` is `noPlace`.
+struct ExprPlace {
+    var at = noPlace
+    var end = noPlace
+    var nameAt = noPlace
+    var nameEnd = noPlace
 }
 
 // A type's body that is still open.
@@ -97,10 +100,9 @@ final class AccessRules {
     // `File.overloads`.
     var overloads: [String: [Overload]] = [:]
     // The expression being checked: where it starts, and its name.
-    var at = noPlace
-    var nameAt = noPlace
-    // The uses that are errors, and whether they are noted.
-    var found: [FoundUse] = []
+    var place = ExprPlace()
+    // The errors for uses, and whether they are noted.
+    var found: [CheckError] = []
     var recording = true
 
     func start(_ file: File) {
@@ -359,10 +361,33 @@ final class AccessRules {
         throw CheckError(message: "overriding \(what) must be as accessible as \(than)", at: at)
     }
 
-    func note(_ at: Int, _ message: String) {
-        if recording {
-            found.append(FoundUse(at: at, message: message))
+    // Where the expression being checked starts, and its name.
+    var at: Int {
+        return place.at
+    }
+
+    var nameAt: Int {
+        return place.nameAt
+    }
+
+    // Notes the error `e`, which is about the expression being checked or
+    // its name, whichever is at `at`.
+    func note(_ at: Int, _ e: CheckError) {
+        if !recording {
+            return
         }
+        var error = e
+        error.at = at
+        error.end = at == place.nameAt ? place.nameEnd : at == place.at ? place.end : noPlace
+        found.append(error)
+    }
+
+    // The error for using the member `name`, which has this level and is
+    // declared at `decl`.
+    func inaccessibleMember(_ name: String, _ level: AccessLevel, _ decl: Int) -> CheckError {
+        // Where it is declared, or, for `private` at the top level, not.
+        let module = level == .ownType && owner(decl).isEmpty ? nil : sources.moduleAt(decl)
+        return inaccessible(name, level, noPlace, module)
     }
 }
 
@@ -448,11 +473,11 @@ struct Exposure {
     }
 
     // Checks that the declaration `what` can name `inner` as its `part`.
-    func names(_ what: String, _ part: String, _ inner: HiddenType?, _ at: Int) throws {
+    func names(_ what: String, _ part: String, _ inner: HiddenType?, _ at: Int, end: Int = noPlace) throws {
         if let i = inner, !canName(at, i.scope) {
             throw CheckError(
                 message: "\(what) \(access.must(at, i.scope)) because its \(part) uses \(article(i.level)) type",
-                at: at)
+                at: at, end: end)
         }
     }
 
@@ -551,7 +576,7 @@ extension Checker {
                 try d.members(at, t.body, extended)
                 for f in t.body.fields {
                     if let ft = f.type {
-                        try d.names("property", "type", d.least(ft), f.at)
+                        try d.names("property", "type", d.least(ft), f.at, end: f.end)
                     }
                 }
                 try checkWitnesses(at, t.name, t.conforms, t.conformsAt, t.body)
@@ -642,18 +667,18 @@ extension Checker {
                     throw CheckError(message: "setter for property '\(m.name)' must be \(why)", at: m.nameAt)
                 }
             }
-            var stored: [(String, Int, String)] = body.fields.map { ($0.name, $0.at, "getter") }
-            stored += body.statics.map { ($0.name, $0.nameAt, "staticGetter") }
-            for (f, place, kind) in stored {
+            var stored: [(String, Int, Int, String)] = body.fields.map { ($0.name, $0.at, $0.end, "getter") }
+            stored += body.statics.map { ($0.name, $0.nameAt, noPlace, "staticGetter") }
+            for (f, place, end, kind) in stored {
                 // The compiler's `allCases` is where the protocol is named.
                 if places.contains(place) || !requires(p, kind, f, []) {
                     continue
                 }
                 if !needed.within(a.scopeOf(place)) {
-                    throw CheckError(message: "property '\(f)' must be \(why)", at: place)
+                    throw CheckError(message: "property '\(f)' must be \(why)", at: place, end: end)
                 }
                 if requiresSetter(p, f) && !needed.within(a.scope(place, a.mark(place).set)) {
-                    throw CheckError(message: "setter for property '\(f)' must be \(why)", at: place)
+                    throw CheckError(message: "setter for property '\(f)' must be \(why)", at: place, end: end)
                 }
             }
         }
@@ -747,16 +772,33 @@ extension Checker {
             return
         }
         if sig.kind == "init" {
-            useInit(sig.owner, level, place)
+            useInit(sig.owner, sig.decl, level, nil, place)
+        } else if sig.kind == "setter" {
+            access.note(place, setterError(sig.name, place, "assign to"))
         } else {
-            access.note(place, inaccessible(sig.name, level, place).message)
+            access.note(place, access.inaccessibleMember(sig.name, level, sig.decl))
         }
     }
 
-    func useInit(_ type: String, _ level: AccessLevel, _ at: Int) {
+    // Notes the use of an initializer of `type`, which is declared at
+    // `decl`, or, if it is the memberwise one, made less visible by the
+    // property `field`.
+    func useInit(_ type: String, _ decl: Int, _ level: AccessLevel, _ field: String?, _ at: Int) {
         let base = genericBase(type)
+        let name = splitLastDot(base)?[1] ?? base
+        let module = access.sources.moduleAt(decl)
+        var note =
+            "module '\(module)' declares no 'public init' for '\(name)': the initializer the compiler writes is internal"
+        if let f = field {
+            note = "the initializer the compiler writes for '\(name)' is \(level.word) because '\(f)' is"
+        } else if level.isBelow(.ownModule) {
+            note = "it is declared '\(level.word)'"
+        } else if decl != typePlaces[type] {
+            note = "it is declared in module '\(module)' without 'public'"
+        }
         access.note(
-            at, "'\(splitLastDot(base)?[1] ?? base)' initializer is inaccessible due to '\(level.word)' protection level")
+            at,
+            CheckError(message: "'\(name)' initializer is inaccessible due to '\(level.word)' protection level").noted(note))
     }
 
     // The same for the stored property `name` of `type`.
@@ -767,7 +809,7 @@ extension Checker {
         if let decl = fieldDecl(type, name), let level = access.hidden(decl, access.level(decl), at),
             !isRequired(type, kind, name, [], at)
         {
-            access.note(at, inaccessible(name, level, at).message)
+            access.note(at, access.inaccessibleMember(name, level, decl))
         }
     }
 
@@ -781,19 +823,21 @@ extension Checker {
         if let level = access.hidden(typePlaces[type] ?? noPlace, .ownModule, at),
             !isRequired(type, "init", "init", labels, at)
         {
-            useInit(type, level, at)
+            useInit(type, typePlaces[type] ?? noPlace, level, nil, at)
         }
         // One that sets a private property is as private.
         var decl = noPlace
+        var field = ""
         for f in set {
             if let d = fieldDecl(type, f), access.level(d).isBelow(.ownModule),
                 decl == noPlace || access.level(d).isBelow(access.level(decl))
             {
                 decl = d
+                field = f
             }
         }
         if decl != noPlace && access.hides(decl, access.level(decl), at) {
-            useInit(type, access.level(decl), at)
+            useInit(type, typePlaces[type] ?? noPlace, access.level(decl), field, at)
         }
     }
 
@@ -833,14 +877,14 @@ extension Checker {
     // Reports the first use of a member that is not accessible, or property
     // that is declared without a type and exposes it.
     func checkUses(_ items: [Item]) throws {
-        var all: [FoundUse] = []
+        var all: [CheckError] = []
         if !access.marks.isEmpty {
             for item in items {
                 switch item {
                 case .typeDecl(let d) where d.generics.isEmpty:
                     for f in d.body.fields where f.type == nil {
                         if let t = fieldNamed(structs[d.name]!, f.name)?.ty {
-                            inferred("property", f.at, t, &all)
+                            inferred("property", f.at, end: f.end, t, &all)
                         }
                     }
                     inferredStatics(d.name, d.body.statics, &all)
@@ -863,10 +907,10 @@ extension Checker {
         for u in all where u.at < first.at {
             first = u
         }
-        throw CheckError(message: first.message, at: first.at)
+        throw first
     }
 
-    func inferredStatics(_ type: String, _ statics: [StaticDecl], _ out: inout [FoundUse]) {
+    func inferredStatics(_ type: String, _ statics: [StaticDecl], _ out: inout [CheckError]) {
         for s in statics where s.type == nil {
             if let v = structs[type]!.statics[s.name] {
                 let what = type != globalsEnum ? "property" : s.mutable ? "variable" : "constant"
@@ -876,11 +920,11 @@ extension Checker {
     }
 
     // `public let x = Hidden()`.
-    func inferred(_ what: String, _ at: Int, _ t: Ty, _ out: inout [FoundUse]) {
+    func inferred(_ what: String, _ at: Int, end: Int = noPlace, _ t: Ty, _ out: inout [CheckError]) {
         if access.isUser(at), let h = hiddenType(t), h.scope.rank < 4, !access.scopeOf(at).within(h.scope) {
             let message =
                 "\(what) \(access.must(at, h.scope)) because its type '\(display(t))' uses \(article(h.level)) type"
-            out.append(FoundUse(at: at, message: message))
+            out.append(CheckError(message: message, at: at, end: end))
         }
     }
 

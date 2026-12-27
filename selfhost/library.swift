@@ -455,10 +455,12 @@ extension Checker {
         }
         // Where the task's value is.
         typeAt = kept[0].value.at
+        typeEnd = kept[0].value.end
         if let last = c.body.last {
             switch last.kind {
             case .expr(let e), .returnStmt(.some(let e)):
                 typeAt = e.at
+                typeEnd = e.end
             default:
                 break
             }
@@ -1267,7 +1269,7 @@ extension Checker {
             }
             for f in d.body.fields {
                 guard let t = f.type else {
-                    throw CheckError(message: "add a type annotation to '\(f.name)' to encode it", at: f.at)
+                    throw CheckError(message: "add a type annotation to '\(f.name)' to encode it", at: f.at, end: f.end)
                 }
                 try checkShape(t)
             }
@@ -1336,7 +1338,7 @@ extension Checker {
     mutating func jsonCall(_ coder: String, _ name: String, _ args: [Arg], _ labels: [String]) throws -> Ty? {
         if coder == "JSONEncoder" && name == "encode" && labels == [""] {
             let t = try expr(args[0].value, nil)
-            try checkJSON(t, "Encodable", false, args[0].value.at)
+            try checkJSON(t, "Encodable", false, args[0].value)
             try tryMarked(anyError)
             return .named("Data")
         }
@@ -1345,7 +1347,7 @@ extension Checker {
                 throw CheckError(message: "expected a type, as in 'T.self'", at: args[0].value.at, end: args[0].value.end)
             }
             let t = try resolveValue(r)
-            try checkJSON(t, "Decodable", false, args[0].value.at)
+            try checkJSON(t, "Decodable", false, args[0].value)
             let data = try expr(args[1].value, .named("Data"))
             try convert(data, .named("Data"), args[1].value)
             try tryMarked(anyError)
@@ -1354,7 +1356,7 @@ extension Checker {
         return nil
     }
 
-    func checkJSON(_ t: Ty, _ proto: String, _ inside: Bool, _ place: Int) throws {
+    func checkJSON(_ t: Ty, _ proto: String, _ inside: Bool, _ value: Expr) throws {
         switch t {
         case .int, .double, .bool, .string:
             return
@@ -1365,21 +1367,21 @@ extension Checker {
                 return
             }
         case .optional(let inner):
-            try checkJSON(inner, proto, true, place)
+            try checkJSON(inner, proto, true, value)
             if proto == "Decodable" {
-                throw codableError("an optional inside a collection").within(place)
+                throw codableError("an optional inside a collection").within(expr: value)
             }
             return
         case .array(let e):
-            try checkJSON(e, proto, true, place)
+            try checkJSON(e, proto, true, value)
             return
         case .dict(.string, let v):
-            try checkJSON(v, proto, true, place)
+            try checkJSON(v, proto, true, value)
             return
         default:
             break
         }
-        throw CheckError(message: "type '\(display(t))' does not conform to protocol 'Codable'", at: place)
+        throw CheckError(message: "type '\(display(t))' does not conform to protocol 'Codable'", at: value.at, end: value.end)
     }
 }
 

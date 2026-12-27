@@ -5,12 +5,14 @@ usage: scripts/selfhost-fuzz.py [SEED [COUNT]]
 
 Changes one token, name, line or access modifier in programs of the test
 suite, and in programs of several files and modules (tests/access), and
-prints those for which the two give different verdicts: the first error,
-with its line and column (kept in the directory that is printed first).
+prints those for which the two give different verdicts: the first error as
+`--diagnostics=json` shows it, with its place, notes and suggested fixes
+(the programs are kept in the directory that is printed first).
 Build the compiler first: cargo build --release.
 """
 import concurrent.futures
 import glob
+import json
 import os
 import random
 import re
@@ -90,14 +92,21 @@ def change(src, how):
     return change_access(src) if how == 3 else change_token(src, how == 1)
 
 
+def error(line, names):
+    """The JSON error `line` with the names of files, but not where they are."""
+    e = json.loads(line)
+    for place in [e, *e["fixes"]]:
+        name = place.pop("file")
+        if names:
+            place["file"] = os.path.basename(name)
+    return json.dumps(e)
+
+
 def verdict(command, cwd=None, names=False):
-    r = subprocess.run([tinyswift, "check", *command], capture_output=True, text=True, cwd=cwd)
+    r = subprocess.run([tinyswift, "check", "--diagnostics=json", *command], capture_output=True, text=True, cwd=cwd)
     if r.returncode == 0:
         return "ok"
-    m = re.search(r"([^:\n]*):(\d+:\d+: error: .*)", r.stderr + r.stdout)
-    if m and names:
-        return os.path.basename(m.group(1)) + ":" + m.group(2)
-    return m.group(2) if m else "crash: " + r.stderr[-200:]
+    return error(r.stdout, names) if r.stdout.startswith("{") else "crash: " + r.stderr[-200:]
 
 
 files = []
@@ -154,8 +163,8 @@ for k in range(count // 4):
 
 checker = os.path.join(work, "checker")
 port = [os.path.join(root, "selfhost", f) for f in
-        ("lexer.swift", "conditional.swift", "parser.swift", "modules.swift", "accesslevels.swift", "members.swift",
-         "checker.swift", "library.swift", "json.swift", "checkdump/main.swift")]
+        ("lexer.swift", "diagnostics.swift", "conditional.swift", "parser.swift", "modules.swift", "accesslevels.swift",
+         "members.swift", "checker.swift", "library.swift", "json.swift", "checkdump/main.swift")]
 subprocess.run([tinyswift, "build", "--backend=cranelift", *port, "-o", checker], check=True)
 library = os.path.join(work, "library.txt")
 with open(library, "wb") as out:
@@ -173,14 +182,14 @@ def ported(files, cwd=None, names=True):
     out = r.stdout.strip()
     if r.returncode != 0:
         return "crash: " + r.stderr[-200:].strip()
-    return re.sub(r"^[^:]*/", "", out) if names and ": error: " in out else out
+    return error(out, names) if out.startswith("{") else out
 
 
 batch = os.path.join(work, "programs.txt")
 with open(batch, "w") as out:
     out.write("".join(t + "\n@@@@\n" for t in texts))
 r = run_port([batch])
-got = r.stdout.splitlines()
+got = [error(line, False) if line.startswith("{") else line for line in r.stdout.splitlines()]
 if r.returncode != 0:
     # A crash loses the verdicts not printed yet.
     with concurrent.futures.ThreadPoolExecutor(os.cpu_count()) as pool:

@@ -25,6 +25,8 @@ struct Options {
     var backend = "cranelift"
     var target: String? = nil
     var defines: [String] = []
+    // Whether errors are printed as JSON.
+    var json = false
     var staticLink = false
     // C objects and libraries, for the linker.
     var link: [String] = []
@@ -73,8 +75,9 @@ func parseOptions(_ args: [String]) throws -> Options {
             if o.backend != "cranelift" && o.backend != "llvm" {
                 throw UsageError(message: "unknown backend '\(o.backend)' (expected 'c', 'cranelift' or 'llvm')")
             }
-        } else if a == "--diagnostics=text" {
-        } else if ["--diagnostics=json", "--no-alloc", "--strict-memory-safety", "--emit-library"].contains(a) {
+        } else if a == "--diagnostics=json" || a == "--diagnostics=text" {
+            o.json = a.hasSuffix("json")
+        } else if ["--no-alloc", "--strict-memory-safety", "--emit-library"].contains(a) {
             throw NotPorted(what: "'\(a)'")
         } else if a == "--" {
             o.runArguments = Array(args[(i + 1)...])

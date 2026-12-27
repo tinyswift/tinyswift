@@ -132,7 +132,8 @@ overflow checks, `Unicode.Scalar`, array slices, optional chaining,
 parameter type. A file the ported parser rejects gets the parser's
 error, with the compiler's message. It follows `src/sema.rs` pass by pass:
 function signatures, then top-level statements, then function bodies. It
-gives the same verdict: "ok", or the first error with the same message.
+gives the same verdict: "ok", or the first error with the same message,
+place, notes and fix-its.
 On anything else it gives up and reports what it lacks ("skip: ..."), and
 [`checkdump/main.swift`](checkdump/main.swift) prints the verdict for each
 file.
@@ -150,9 +151,9 @@ checked directly.
 
 `tests/selfhost.rs` (`ported_checker_agrees`) requires the compiler's
 verdict on every corpus file the port covers, and on the small programs
-of `tests/selfhost_probes.txt`: "ok", or the first error with its line and
-column. That is every file today: 527, 316 of them
-with errors. The port still skips a few things that no file there uses.
+of `tests/selfhost_probes.txt`: "ok", or the first error as
+`--diagnostics=json` shows it. That is every file today: about 780, 500 of
+them with errors. The port still skips a few things that no file there uses.
 `scripts/selfhost-fuzz.py` compares the two on programs of the corpus with
 one token, name or line changed; about one in 1,000 gets a different first error.
 
@@ -254,7 +255,12 @@ compiler, which optimizes it, generates code and links. `build`, `run`,
 that a package needs, in directories, git repositories and registries, and has
 the commands `new`, `add`, `update`, `publish` and `yank`. `fmt` is
 [`driver/formatter.swift`](driver/formatter.swift), which works on the ported
-lexer's tokens and gives the same result as `src/fmt.rs`.
+lexer's tokens and gives the same result as `src/fmt.rs`. Errors are shown
+by [`diagnostics.swift`](diagnostics.swift), as text or, with
+`--diagnostics=json`, as JSON, both exactly as `src/diag.rs` shows them. A
+`Diagnostic` has where the error starts and ends, its notes and its fix-its,
+and `Sources` turns positions into files, lines and columns, so a language
+server can use both.
 `scripts/bootstrap.sh` builds it with itself:
 
 ```sh
@@ -265,8 +271,7 @@ target/selfhost/bin/tinyswift run examples/fib.swift
 The Rust compiler is called `tinyswift-backend` there, and
 `$TINYSWIFT_BACKEND` names another one. What the port cannot do yet is given
 to the Rust compiler with the same arguments, so every command and program
-still works: the C back end, JSON diagnostics, libraries, the language and
-tool servers. With
+still works: the C back end, libraries, the language and tool servers. With
 `TINYSWIFT_ONLY_PORTED=1` that is an error instead, which is how the tests
 make sure that the port did the work.
 

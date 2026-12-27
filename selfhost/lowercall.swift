@@ -118,7 +118,7 @@ extension Lower {
     // Where `e` is. Its indices are worked out, and nothing has changed yet.
     func place(_ e0: Expr) throws -> Place {
         let around = c.enter(e0)
-        defer { (c.access.at, c.access.nameAt) = around }
+        defer { c.access.place = around }
         var e = c.hasNested ? c.qualifyNested(e0) : e0
         if !c.access.shared.isEmpty {
             e = c.renamed(e)

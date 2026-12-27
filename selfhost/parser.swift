@@ -430,6 +430,7 @@ struct FuncParam {
     // `xs: T...`, of type `[T]`.
     var variadic = false
     var at = noPlace
+    var end = noPlace
 }
 
 // A top-level declaration or statement.
@@ -458,6 +459,8 @@ struct TypeDecl {
     var copyableWhere: [String]? = nil
     var copyableAt: [Int] = []
     var nameAt = noPlace
+    // Where the name of an extension's type ends.
+    var nameEnd = noPlace
     var superclassAt = noPlace
     var conformsAt: [Int] = []
     // Marked `@MainActor`.
@@ -478,6 +481,7 @@ struct Field {
     let type: TypeRef?
     var defaultValue: Expr?
     var at = noPlace
+    var end = noPlace
 }
 
 struct StaticDecl {
@@ -590,6 +594,8 @@ final class SourceFiles {
     // The module being built, and the modules of its dependencies.
     let root: String
     let dependencies: [String]
+    // Where each `Module.name`, which is one token, ends, by its start.
+    var joinedEnds: [Int: Int] = [:]
 
     init(starts: [Int], modules: [String], root: String, dependencies: [String]) {
         self.starts = starts
@@ -995,7 +1001,7 @@ func memberwiseInit(_ fields: [Field], _ place: Int) -> FuncDecl {
         }
         params.append(
             FuncParam(label: f.name, name: f.name, type: ty, defaultValue: f.defaultValue, isInout: false, convention: "",
-                at: f.at))
+                at: f.at, end: f.end))
         stmts.append(Stmt.assign(.member(.selfRef, f.name), "=", .name(f.name)).placed(f.at, end: noPlace))
     }
     var f = FuncDecl(
@@ -1035,6 +1041,7 @@ struct SwitchCase {
     let guardExpr: Expr?
     let body: [Stmt]
     var at = noPlace
+    var end = noPlace
 }
 
 struct CatchClause {
@@ -1330,6 +1337,30 @@ struct JumpContext {
     var inDefer = false
 }
 
+// The value of the floating-point literal `text` without an exponent and
+// without a fraction of zero, as error messages show it.
+func plainDecimal(_ text: String) -> String {
+    guard let value = Double(text.replacing("_", with: "")) else {
+        // A hexadecimal one.
+        return text
+    }
+    let parts = value.description.split(separator: "e")
+    let halves = parts[0].split(separator: ".")
+    let fraction = halves.count > 1 && halves[1] != "0" ? halves[1] : ""
+    var digits = Array(halves[0] + fraction)
+    // Where the point is among the digits.
+    var point = halves[0].count + (parts.count > 1 ? Int(parts[1]) ?? 0 : 0)
+    while point <= 0 {
+        digits.insert("0", at: 0)
+        point += 1
+    }
+    while digits.count < point {
+        digits.append("0")
+    }
+    let whole = String(digits[..<point])
+    return point == digits.count ? whole : whole + "." + String(digits[point...])
+}
+
 // A file being parsed, which `#expect` quotes in its messages.
 final class SourceText {
     let name: String
@@ -1480,7 +1511,7 @@ struct Parser {
         case .int(let v):
             return "integer literal '\(integerLiteral(v) ?? 0)'"
         case .float(let v):
-            return "floating-point literal '\(v)'"
+            return "floating-point literal '\(plainDecimal(v))'"
         case .str:
             return "string literal"
         case .punct(let p):
@@ -1618,7 +1649,8 @@ struct Parser {
             let rhs = try binary(prec + 1)
             if prec == Prec.cmp, let next = binaryOperator(), binaryPrecedence(next) == Prec.cmp {
                 throw ParseError(
-                    message: "adjacent operators are in non-associative precedence group 'ComparisonPrecedence'")
+                    message: "adjacent operators are in non-associative precedence group 'ComparisonPrecedence'",
+                    notes: ["add parentheses around the '\(op)' comparison"])
             }
             lhs = Expr.binary(op, lhs, rhs).placed(lhs.at, opAt, end: lastEnd())
         }
@@ -2031,7 +2063,7 @@ struct Parser {
                 return .paren(elems[0])
             }
             if elems.count == 1 {
-                throw ParseError(message: "cannot create a single-element tuple with an element label", at: open)
+                throw ParseError(message: "cannot create a single-element tuple with an element label", at: open, end: lastEnd())
             }
             return .tuple(labels, elems)
         default:
@@ -2217,7 +2249,7 @@ struct Parser {
             } else if elems.count == 1 && labels[0].isEmpty {
                 t = elems[0]
             } else if elems.count == 1 {
-                throw ParseError(message: "cannot create a single-element tuple with an element label", at: start)
+                throw ParseError(message: "cannot create a single-element tuple with an element label", at: start, end: lastEnd())
             } else {
                 t = .tuple(labels, elems)
             }
@@ -2288,7 +2320,7 @@ struct Parser {
                         return TypeRef.name(name == "Range" ? "__DoubleRange" : "__DoubleClosedRange").placed(start, end: lastEnd())
                     }
                     guard args.count == 1, case .name(let a) = args[0].kind, a == "Int" else {
-                        throw ParseError(message: "only '\(name)<Int>' is supported yet", at: start)
+                        throw ParseError(message: "only '\(name)<Int>' is supported yet", at: start, end: lastEnd())
                     }
                     return TypeRef.name(name).placed(start, end: lastEnd())
                 }
@@ -2575,7 +2607,7 @@ struct Parser {
                     let start = lastPlace()
                     let p = try identName("protocol name")
                     if p != "Copyable" {
-                        throw ParseError(message: "'~\(p)' is not supported; only '~Copyable' is", at: start)
+                        throw ParseError(message: "'~\(p)' is not supported; only '~Copyable' is", at: start, end: lastEnd())
                     }
                     noncopyable = true
                 } else if rawType == nil && conforms.isEmpty {
@@ -2629,7 +2661,7 @@ struct Parser {
                     let start = lastPlace()
                     let p = try identName("protocol name")
                     if p != "Copyable" {
-                        throw ParseError(message: "'~\(p)' is not supported; only '~Copyable' is", at: start)
+                        throw ParseError(message: "'~\(p)' is not supported; only '~Copyable' is", at: start, end: lastEnd())
                     }
                     noncopyable = true
                 } else {
@@ -2742,6 +2774,7 @@ struct Parser {
             _ = bump()
             target += "." + (try identName("type name"))
         }
+        let end = lastEnd()
         if isPunct("<") {
             throw ParseError(message: "extensions of a specialized generic type are not supported yet")
         }
@@ -2779,15 +2812,14 @@ struct Parser {
             return TypeDecl(
                 kind: "extension", name: target, generics: [], superclass: nil, conforms: conforms,
                 noncopyable: false, body: TypeBody(), copyableWhere: params, copyableAt: paramsAt,
-                nameAt: start,
-                conformsAt: conformsAt)
+                nameAt: start, nameEnd: end, conformsAt: conformsAt)
         }
         aliasOwner = target
         aliasOwnerGeneric = false
         let body = try typeBody("extension")
         return TypeDecl(
             kind: "extension", name: target, generics: [], superclass: nil, conforms: conforms, noncopyable: false,
-            body: body, nameAt: start, conformsAt: conformsAt)
+            body: body, nameAt: start, nameEnd: end, conformsAt: conformsAt)
     }
 
     // `throws`, `throws(E)`, `rethrows` or nothing: whether the function
@@ -2938,11 +2970,12 @@ struct Parser {
         let ty = try typeRef()
         try expect("=", "to give the 'lazy' property its value")
         let value = try expr()
-        let slot = Expr.member(.selfRef, "$lazy_" + name).placed(start, end: noPlace)
-        let made = Expr.name("$lazyValue").placed(start, end: noPlace)
+        let end = lastEnd()
+        let slot = Expr.member(.selfRef, "$lazy_" + name).placed(start, end: end)
+        let made = Expr.name("$lazyValue").placed(start, end: end)
         body.fields.append(
             Field(mutable: true, ownership: "", name: "$lazy_" + name, type: TypeRef.optional(ty).placed(ty.at, end: ty.end),
-                defaultValue: .null, at: start))
+                defaultValue: .null, at: start, end: end))
         let getter: [Stmt] = [
                 .ifStmt([.bind(false, "$lazyValue", slot)], [.returnStmt(made)], nil),
                 .varDecl(false, "$lazyValue", ty, value),
@@ -2951,8 +2984,8 @@ struct Parser {
         ]
         body.methods.append(accessorDecl(name, ty, [], getter, "getter", start, place))
         let param = FuncParam(
-            label: nil, name: "newValue", type: ty, defaultValue: nil, isInout: false, convention: "", at: start)
-        let store = Stmt.assign(slot, "=", .name("newValue")).placed(start, end: noPlace)
+            label: nil, name: "newValue", type: ty, defaultValue: nil, isInout: false, convention: "", at: start, end: end)
+        let store = Stmt.assign(slot, "=", .name("newValue")).placed(start, end: end)
         var setter = accessorDecl(name, nil, [param], [store], "setter", start, place)
         setter.isMutating = true
         body.methods.append(setter)
@@ -2979,7 +3012,8 @@ struct Parser {
             if !nonisolated.isEmpty {
                 for k in firstField..<body.fields.count where body.fields[k].mutable && nonisolated != "unsafe" {
                     throw ParseError(
-                        message: "'nonisolated' cannot be applied to mutable stored properties", at: body.fields[k].at)
+                        message: "'nonisolated' cannot be applied to mutable stored properties", at: body.fields[k].at,
+                        end: body.fields[k].end)
                 }
                 for k in firstMethod..<body.methods.count {
                     body.methods[k].nonisolated = true
@@ -3004,7 +3038,7 @@ struct Parser {
                 try expect("=", "in type alias")
                 let ty = try typeRef()
                 if aliasOwner.isEmpty || aliasOwnerGeneric {
-                    throw ParseError(message: "type aliases inside generic types are not supported yet", at: start)
+                    throw ParseError(message: "type aliases inside generic types are not supported yet", at: start, end: lastEnd())
                 }
                 nested.append(.typeAlias(aliasOwner + "." + name, ty, place))
                 continue
@@ -3154,7 +3188,7 @@ struct Parser {
                 } else {
                     body.fields.append(
                         Field(mutable: mutable, ownership: ownership, name: fname, type: ty, defaultValue: value,
-                            at: start))
+                            at: start, end: lastEnd()))
                 }
                 try endOfStmt()
             } else if isIdent("subscript") && isPunctAt(1, "(") {
@@ -3168,14 +3202,14 @@ struct Parser {
                 var params: [FuncParam] = []
                 for p in try funcParams() {
                     if p.isInout || p.defaultValue != nil {
-                        throw ParseError(message: "this subscript parameter is not supported yet", at: p.at)
+                        throw ParseError(message: "this subscript parameter is not supported yet", at: p.at, end: p.end)
                     }
                     // No argument label unless one is written.
                     let label = p.label == p.name ? nil : p.label
                     params.append(
                         FuncParam(
                             label: label, name: p.name, type: p.type, defaultValue: nil, isInout: false,
-                            convention: p.convention, at: p.at))
+                            convention: p.convention, at: p.at, end: p.end))
                 }
                 try expect("->", "after subscript parameters")
                 let ty = try typeRef()
@@ -3398,7 +3432,7 @@ struct Parser {
                         let start = lastPlace()
                         let p = try identName("protocol name")
                         if p != "Copyable" {
-                            throw ParseError(message: "'~\(p)' is not supported; only '~Copyable' is", at: start)
+                            throw ParseError(message: "'~\(p)' is not supported; only '~Copyable' is", at: start, end: lastEnd())
                         }
                         noncopyable = true
                     } else {
@@ -3513,8 +3547,9 @@ struct Parser {
             // `xs: Int...`: an array of the arguments.
             let variadic = eat("...")
             if variadic {
-                ty = TypeRef.array(ty).placed(ty.at, end: ty.end)
+                ty = TypeRef.array(ty).placed(ty.at, end: lastEnd())
             }
+            let end = lastEnd()
             var value: Expr? = nil
             if eat("=") {
                 value = try expr()
@@ -3522,7 +3557,7 @@ struct Parser {
             params.append(
                 FuncParam(
                     label: label, name: name, type: ty, defaultValue: value, isInout: isInout,
-                    convention: convention, escaping: escaping, variadic: variadic, at: start))
+                    convention: convention, escaping: escaping, variadic: variadic, at: start, end: end))
             if !eat(",") {
                 break
             }
@@ -3748,7 +3783,10 @@ struct Parser {
             throw ParseError(message: "'\(word)' cannot transfer control out of a defer statement", at: place)
         }
         if label.isEmpty {
-            throw ParseError(message: "'\(word)' is only allowed inside a loop", at: place)
+            let labeled = word == "break" && !jumps.labels.isEmpty
+            throw ParseError(
+                message: "'\(word)' is only allowed inside a loop", at: place,
+                notes: labeled ? ["use a labeled 'break' to leave an 'if' or 'do' statement"] : [])
         }
         throw ParseError(message: "cannot find label '\(label)' in scope", at: labelAt)
     }
@@ -4249,6 +4287,7 @@ struct Parser {
                     message: "all statements inside a switch must be covered by a 'case' or 'default', found \(found())")
             }
             try expect(":", "after case pattern")
+            let end = lastEnd()
             var stmts: [Stmt] = []
             while !isPunct("case") && !isPunct("default") && !isPunct("}") && !atEnd() {
                 if !eat(";") {
@@ -4258,9 +4297,10 @@ struct Parser {
             if stmts.isEmpty {
                 let label = patterns.isEmpty ? "default" : "case"
                 throw ParseError(
-                    message: "'\(label)' label in a 'switch' must have at least one executable statement", at: place)
+                    message: "'\(label)' label in a 'switch' must have at least one executable statement", at: place,
+                    end: end, notes: ["add 'break' to do nothing"])
             }
-            cases.append(SwitchCase(patterns: patterns, guardExpr: guardExpr, body: stmts, at: place))
+            cases.append(SwitchCase(patterns: patterns, guardExpr: guardExpr, body: stmts, at: place, end: end))
         }
         _ = bump()
         if cases.isEmpty {
@@ -4428,7 +4468,7 @@ struct Parser {
                 default:
                     throw ParseError(
                         message: "this 'catch' pattern is not supported yet; use 'catch Type.case' or 'catch let e as Type'",
-                        at: p.at)
+                        at: p.at, end: p.end)
                 }
                 pat = p
             }

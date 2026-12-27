@@ -16,11 +16,13 @@ func readSources(_ o: Options) throws -> Sources {
 
 // Where the files of the program start and the modules they belong to.
 func sourceFiles(_ sources: Sources, _ o: Options) -> SourceFiles {
-    if o.dependencies.isEmpty {
-        return SourceFiles(starts: sources.starts)
+    var files = SourceFiles(starts: sources.starts)
+    if !o.dependencies.isEmpty {
+        let modules = sources.names.map { o.fileModules[$0] ?? o.module }
+        files = SourceFiles(starts: sources.starts, modules: modules, root: o.module, dependencies: o.dependencies)
     }
-    let modules = sources.names.map { o.fileModules[$0] ?? o.module }
-    return SourceFiles(starts: sources.starts, modules: modules, root: o.module, dependencies: o.dependencies)
+    sources.files = files
+    return files
 }
 
 // The Rust compiler gets programs with C functions for WebAssembly, where

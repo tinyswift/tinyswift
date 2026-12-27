@@ -792,8 +792,9 @@ fn ported_parser_agrees_on_files() {
 }
 
 /// The ported checker's sources.
-const CHECKER: [&str; 10] = [
+const CHECKER: [&str; 11] = [
     "lexer.swift",
+    "diagnostics.swift",
     "conditional.swift",
     "parser.swift",
     "modules.swift",
@@ -805,8 +806,8 @@ const CHECKER: [&str; 10] = [
     "checkdump/main.swift",
 ];
 
-/// The ported checker's verdict ("ok", or the first error's line, column
-/// and message) is the compiler's on every file of the corpus it covers, and on the small
+/// The ported checker's verdict ("ok", or the first error as JSON, with its
+/// place, notes and fixes) is the compiler's on every file of the corpus it covers, and on the small
 /// programs of `tests/selfhost_probes.txt` (separated by `@@@@` lines).
 #[test]
 fn ported_checker_agrees() {
@@ -817,10 +818,7 @@ fn ported_checker_agrees() {
     sources.extend(include_str!("selfhost_probes.txt").split("\n@@@@\n").map(String::from));
     let verdict = |src: &str| match tinyswift::check(src) {
         Ok(_) => "ok".to_string(),
-        Err(d) => {
-            let (line, column) = SourceFile::new("", src).line_col(d.span.start);
-            format!("{line}:{column}: error: {}", d.message)
-        }
+        Err(d) => SourceFile::new("", src).render_json(&d),
     };
     // Test threads have 2 MB of stack, which nested closures use up in a
     // debug build; the compiler runs on the main thread, with 8 MB.
@@ -854,7 +852,7 @@ fn ported_checker_agrees() {
         compared += 1;
         errors += usize::from(want != "ok");
     }
-    assert!(compared >= 720 && errors >= 450, "only {compared} files compared ({errors} with errors)");
+    assert!(compared >= 750 && errors >= 480, "only {compared} files compared ({errors} with errors)");
 }
 
 /// Bootstrap: the ported front end checks its own sources (as one module,
@@ -885,9 +883,7 @@ fn self_check(exe: &Path, library: &Path, dir: &Path) {
         let module = SourceFile::concat(files);
         let want = match tinyswift::check_module(&module) {
             Ok(_) => "ok".to_string(),
-            Err(d) => {
-                format!("{}: error: {}", module.location(d.span.start), d.message)
-            }
+            Err(d) => module.render_json(&d),
         };
         if from.is_empty() {
             assert_eq!(want, "ok");
@@ -925,14 +921,20 @@ fn access_check(exe: &Path, library: &Path, dir: &Path) {
     let output = |c: &mut Command| {
         let out = c.current_dir(&app).output().unwrap();
         let text = [out.stdout, out.stderr].concat();
-        // The first error, without the directory of its file.
+        // The error, without the directory of its files.
         let line = String::from_utf8_lossy(&text).lines().next().unwrap_or("ok").to_string();
-        let start = line.find(".swift:").and_then(|end| line[..end].rfind('/')).map_or(0, |k| k + 1);
-        line[start..].to_string()
+        let path = "\"file\":\"";
+        let mut parts = line.split(path);
+        let mut shown = parts.next().unwrap().to_string();
+        for p in parts {
+            let name = p.find('"').and_then(|end| p[..end].rfind('/')).map_or(0, |k| k + 1);
+            shown += &format!("{path}{}", &p[name..]);
+        }
+        shown
     };
     for (file, program) in programs {
         let mut check = Command::new(env!("CARGO_BIN_EXE_tinyswift"));
-        check.arg("check");
+        check.args(["check", "--diagnostics=json"]);
         let mut port = Command::new(exe);
         port.arg(library).arg("--module");
         if file == "uses.swift" {
@@ -1125,6 +1127,34 @@ fn drive(exe: &Path, dir: &Path) -> Command {
     c
 }
 
+/// Every error of the error tests is shown as by the Rust compiler, as text
+/// and as JSON.
+fn shows_errors(exe: &Path, dir: &Path) {
+    let mut files = Vec::new();
+    swift_files(&Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/errors"), &mut files);
+    // Wasm imports are not ported.
+    files.retain(|f| !std::fs::read_to_string(f).unwrap().contains("@_extern(wasm"));
+    assert!(files.len() > 250, "only {} files", files.len());
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    std::thread::scope(|scope| {
+        for _ in 0..std::thread::available_parallelism().map_or(2, |n| n.get()) {
+            scope.spawn(|| {
+                while let Some(file) = files.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed)) {
+                    for how in ["--diagnostics=json", "--diagnostics=text"] {
+                        let show = |mut c: Command| {
+                            let out = c.args(["check", how]).arg(file).output().unwrap();
+                            let text = [out.stdout, b"\n---\n".to_vec(), out.stderr].concat();
+                            (out.status.code(), String::from_utf8_lossy(&text).into_owned())
+                        };
+                        let want = show(Command::new(env!("CARGO_BIN_EXE_tinyswift")));
+                        assert_eq!(show(drive(exe, dir)), want, "{how} {}", file.display());
+                    }
+                }
+            });
+        }
+    });
+}
+
 /// Runs the run tests with the driver.
 fn runs_programs(exe: &Path, dir: &Path) {
     let mut files = Vec::new();
@@ -1226,6 +1256,7 @@ fn ported_compiler_builds_itself() {
     let want = std::fs::read_to_string(private.join("main.out")).unwrap();
     assert_eq!(String::from_utf8_lossy(&out.stdout), want, "{}", String::from_utf8_lossy(&out.stderr));
 
+    shows_errors(&second, &dir);
     uses_the_driver(&second, &dir);
     formats_the_same(&second, &dir.join("format"));
     builds_dependencies(&second, &dir);
@@ -1336,6 +1367,16 @@ fn uses_the_driver(exe: &Path, dir: &Path) {
     std::fs::write(app.join("Sources/greeting.swift"), "func greeting(for n: String) -> String {\n    nme\n}\n")
         .unwrap();
     assert_eq!(same(&["check"]), 1);
+    // As JSON, on the standard output.
+    assert_eq!(same(&["check", "--diagnostics=json"]), 1);
+    assert_eq!(same(&["run", "--diagnostics=json"]), 1);
+    assert_eq!(same(&["test", "--diagnostics=json"]), 1);
+    assert_eq!(same(&["check", "--diagnostics=json", "--diagnostics=text"]), 1);
+    let (_, json, err) = run(&app, &["check", "--diagnostics=json"]);
+    assert!(
+        json.starts_with('{') && json.contains("\"line\":2,\"column\":5,\"endLine\":2,\"endColumn\":8"),
+        "{json}{err}"
+    );
     assert_eq!(same(&["run", "--frobnicate"]), 2);
     assert_eq!(same(&["build", "--backend=x"]), 2);
     std::fs::write(app.join("tinyswift.toml"), "[package]\nname = \"a b\"\n").unwrap();

@@ -9,6 +9,7 @@ import Foundation
 // The verdict on `sources` as one program, whose files are in the modules
 // that `files` says.
 func verdict(_ sources: Sources, _ files: SourceFiles) -> String {
+    sources.files = files
     do {
         let tokens = try fileTokens(sources.chars, files)
         let file = try parseProgram(sources.names, sources.chars, files, library, tokens)

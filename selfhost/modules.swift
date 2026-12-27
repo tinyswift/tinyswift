@@ -169,19 +169,21 @@ func qualify(_ files: [[Token]], _ sources: SourceFiles) -> [[Token]] {
                 visible[identText(tokens[i + 1])] = nil
             }
         }
-        out.append(joinQualified(tokens, top, visible))
+        out.append(joinQualified(tokens, top, visible, sources))
     }
     return out
 }
 
-func joinQualified(_ tokens: [Token], _ top: [String: [String: Bool]], _ visible: [String: Bool]) -> [Token] {
+func joinQualified(
+    _ tokens: [Token], _ top: [String: [String: Bool]], _ visible: [String: Bool], _ sources: SourceFiles
+) -> [Token] {
     var out: [Token] = []
     for t in tokens {
         if case .str(let parts) = t.tok {
             var joined: [Part] = []
             for p in parts {
                 if case .interp(let inner) = p {
-                    joined.append(.interp(joinQualified(inner, top, visible)))
+                    joined.append(.interp(joinQualified(inner, top, visible, sources)))
                 } else {
                     joined.append(p)
                 }
@@ -199,6 +201,7 @@ func joinQualified(_ tokens: [Token], _ top: [String: [String: Bool]], _ visible
             if visible[module] != nil, let names = top[module], names[name] != nil {
                 out.removeLast()
                 out.removeLast()
+                sources.joinedEnds[m.at] = t.end
                 out.append(
                     Token(
                         tok: .ident("\(name)\(renameMark)\(module)"), newlineBefore: m.newlineBefore,
@@ -344,8 +347,17 @@ func isInside(_ ty: String, _ outer: String) -> Bool {
 }
 
 // The error for using `name`, which has this level, at `place`.
-func inaccessible(_ name: String, _ level: AccessLevel, _ place: Int) -> CheckError {
-    return CheckError(message: "'\(name)' is inaccessible due to '\(level.word)' protection level", at: place)
+// `module` is the one that declares it.
+func inaccessible(_ name: String, _ level: AccessLevel, _ place: Int, _ module: String?) -> CheckError {
+    let error = CheckError(message: "'\(name)' is inaccessible due to '\(level.word)' protection level", at: place)
+    if level == .ownType && module != nil {
+        return error.noted(
+            "'\(name)' can only be used in the type it is declared in and that type's extensions in the same file")
+    }
+    if level.isBelow(.ownModule) {
+        return error.noted("'\(name)' can only be used in the file it is declared in")
+    }
+    return error.noted("'\(name)' is declared in module '\(module ?? "")' without 'public'")
 }
 
 // The part of a type's name before the first dot, and the rest with it.
@@ -625,7 +637,7 @@ final class Resolver {
             return .protocolDecl(new)
         case .extensionDecl(let d):
             var new = d
-            new.name = try typeName(d.name, d.nameAt)
+            new.name = try typeName(d.name, d.nameAt, end: d.nameEnd)
             record(new.name, d.conforms, d.conformsAt, [], d.body)
             return .extensionDecl(new)
         case .typeAlias(let n, let t, let at):
@@ -770,12 +782,12 @@ final class Resolver {
             let own = m == module ? hidden[file][n] : nil
             if let d = own ?? decls[m]?[n] {
                 if m != module && !d.isPublic {
-                    throw inaccessible(n, d.level, place)
+                    throw inaccessible(n, d.level, place, m)
                 }
                 return d.real
             }
             if let level = hiddenIn(m, n) {
-                throw inaccessible(n, level, place)
+                throw inaccessible(n, level, place, nil)
             }
             return nil
         }
@@ -869,7 +881,7 @@ final class Resolver {
         }
         for m in modules {
             if let level = hiddenIn(m, name) {
-                throw inaccessible(name, level, place)
+                throw inaccessible(name, level, place, nil)
             }
         }
         if rank == 4 {
@@ -877,10 +889,14 @@ final class Resolver {
         }
         let d = decls[best]![name]!
         // A dependency knows nothing of the package that uses it.
-        if best == sources.root || d.isPublic {
+        if best == sources.root {
             throw CheckError(message: "cannot find '\(name)' in scope", at: place)
         }
-        throw inaccessible(name, d.level, place)
+        if d.isPublic {
+            throw CheckError(message: "cannot find '\(name)' in scope", at: place)
+                .noted("'\(name)' is declared in module '\(best)': add 'import \(best)' to this file")
+        }
+        throw inaccessible(name, d.level, place, best)
     }
 
     // The level of the `name` that some file of `m` keeps to itself.
@@ -894,7 +910,17 @@ final class Resolver {
     }
 
     // Resolves a type's name, perhaps with nested types: `Outer.Inner`.
-    func typeName(_ name: String, _ place: Int) throws -> String {
+    // `end` is where that ends, or `noPlace` if it is one token.
+    func typeName(_ name: String, _ place: Int, end: Int = noPlace) throws -> String {
+        do {
+            return try resolvedTypeName(name, place)
+        } catch var e as CheckError {
+            e.end = end
+            throw e
+        }
+    }
+
+    func resolvedTypeName(_ name: String, _ place: Int) throws -> String {
         let (first, rest) = splitFirstDot(name)
         if !rest.isEmpty {
             try moduleMember(first, place, rest.split(separator: ".")[0], place)
@@ -936,7 +962,7 @@ final class Resolver {
             visible = t.file == file && owners.contains(where: { isInside($0, parts[0]) })
         }
         if !visible {
-            throw inaccessible(parts[1], t.level, place)
+            throw inaccessible(parts[1], t.level, place, sources.modules[t.file])
         }
     }
 
@@ -978,6 +1004,7 @@ final class Resolver {
         }
         if sources.dependencies.contains(m) {
             throw CheckError(message: "cannot find '\(m)' in scope", at: at)
+                .noted("'\(m)' is a module: add 'import \(m)' to this file")
         }
     }
 
@@ -998,7 +1025,7 @@ final class Resolver {
         var kind = t.kind
         switch t.kind {
         case .name(let n):
-            kind = .name(try typeName(n, t.at))
+            kind = .name(try typeName(n, t.at, end: t.end))
         case .optional(let i):
             kind = .optional(try typeRef(i))
         case .array(let i):
@@ -1012,7 +1039,7 @@ final class Resolver {
             let params = try typeRefs(ps)
             kind = .function(params, try typeRef(r), effects)
         case .generic(let n, let args):
-            let real = try typeName(n, t.at)
+            let real = try typeName(n, t.at, end: t.end)
             kind = .generic(real, try typeRefs(args))
         case .opaque(let ps):
             kind = .opaque(try typeNames(ps, t.namesAt, t.at))
@@ -1179,7 +1206,7 @@ final class Resolver {
             out.fields.append(
                 Field(
                     mutable: f.mutable, ownership: f.ownership, name: f.name, type: type,
-                    defaultValue: try maybeExpr(f.defaultValue), at: f.at))
+                    defaultValue: try maybeExpr(f.defaultValue), at: f.at, end: f.end))
         }
         out.statics = []
         for s in b.statics {
@@ -1320,7 +1347,7 @@ final class Resolver {
                     patterns.append(try pattern(p))
                 }
                 let test = try maybeExpr(c.guardExpr)
-                out.append(SwitchCase(patterns: patterns, guardExpr: test, body: try block(c.body), at: c.at))
+                out.append(SwitchCase(patterns: patterns, guardExpr: test, body: try block(c.body), at: c.at, end: c.end))
             }
             return .switchStmt(value, out)
         case .forRange(let n, let lo, let hi, let inclusive, let b):
@@ -1381,7 +1408,7 @@ final class Resolver {
             let low = try expr(lo)
             kind = .range(low, try expr(hi), inclusive)
         case .enumCase(let t, let n, let labels, let subs):
-            let real = t.isEmpty ? t : try typeName(t, p.at)
+            let real = t.isEmpty ? t : try typeName(t, p.at, end: p.end)
             kind = .enumCase(real, n, labels, try patterns(subs))
         case .optionalSome(let i):
             kind = .optionalSome(try pattern(i))

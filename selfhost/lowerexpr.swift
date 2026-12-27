@@ -128,7 +128,7 @@ extension Lower {
 
     func lower(_ e0: Expr, _ expected: Ty?) throws -> Val {
         let around = c.enter(e0)
-        defer { (c.access.at, c.access.nameAt) = around }
+        defer { c.access.place = around }
         var e = c.hasNested ? c.qualifyNested(e0) : e0
         if !c.access.shared.isEmpty {
             e = c.renamed(e)
