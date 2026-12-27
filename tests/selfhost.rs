@@ -7,6 +7,9 @@ use std::collections::BTreeSet;
 use std::fmt::Write;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+
+#[path = "common/registry.rs"]
+mod registry;
 use tinyswift::ast::{
     AssignOp, AssocReq, Block, Callee, CastKind, Cond, Expr, ExprKind, FuncDecl, FuncKind, InterpPart, Item, Ownership,
     ParamConvention, Pattern, PatternKind, Stmt, StmtKind, TryKind, TypeRef, TypeRefKind, UnOp,
@@ -1016,7 +1019,7 @@ fn builds_dependencies(exe: &Path, dir: &Path) {
     write(
         "Middle/tinyswift.toml",
         &format!(
-            "[package]\nname = \"Middle\"\nversion = \"1.2.0\"\n[dependencies]\nGreeter = {{ git = \"{url}\" }}\n"
+            "[package]\r\nname = \"Middle\"\r\nversion = \"1.2.0\"\n[dependencies]\nGreeter = {{ git = \"{url}\" }}\n"
         ),
     );
     write(
@@ -1043,6 +1046,48 @@ fn builds_dependencies(exe: &Path, dir: &Path) {
     same("Top", &["run"], Some("hello v2"));
     manifest("~1.1");
     same("Top", &["run"], Some("dependency 'Middle' must have version ~1.1"));
+}
+
+/// The driver `exe` writes the same registry as the Rust compiler.
+fn publishes_the_same(exe: &Path, dir: &Path) {
+    let write = |rel: &str, text: &str| {
+        let p = dir.join(rel);
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(p, text).unwrap();
+    };
+    write("Base/tinyswift.toml", "[package]\nname = \"Base\"\nversion = \"1.0.0-beta.2\"\nlink = [\"m\"]\n");
+    write("Base/Sources/b.swift", "public let base = \"ä\"\n");
+    // A path that needs a tar header's prefix field, and a file of exactly
+    // one block.
+    let long = format!("Base/Sources/{}/{}.swift", "d".repeat(60), "f".repeat(60));
+    write(&long, &format!("//{}\n", "x".repeat(509)));
+    write("Base/LICENSE", "");
+    write(
+        "Top/tinyswift.toml",
+        "[package]\nname = \"Top\"\nversion = \"2.0.0\"\n[dependencies]\nBase = { path = \"../Base\", version = \">=1.0.0-beta, <2\" }\n",
+    );
+    write("Top/Sources/t.swift", "import Base\n\npublic let top = base\n");
+    let publish = |compiler: &dyn Fn() -> Command, registry: &str| {
+        std::fs::create_dir(dir.join(registry)).unwrap();
+        let to = format!("../{registry}");
+        for args in [
+            &["Base", "publish", "--registry", &to][..],
+            &["Top", "publish", "--registry", &to],
+            &["Top", "yank", "Base", "1.0.0-beta.2", "--registry", &to],
+        ] {
+            let out = compiler().args(&args[1..]).current_dir(dir.join(args[0])).output().unwrap();
+            assert!(out.status.success(), "{args:?}: {}", String::from_utf8_lossy(&out.stderr));
+        }
+        let root = dir.join(registry);
+        let mut files = Vec::new();
+        all_files(&root, &mut files);
+        files.sort();
+        files.iter().map(|f| (f.strip_prefix(&root).unwrap().to_owned(), std::fs::read(f).unwrap())).collect::<Vec<_>>()
+    };
+    let port = publish(&|| drive(exe, dir), "port");
+    let rust = publish(&|| Command::new(env!("CARGO_BIN_EXE_tinyswift")), "rust");
+    assert_eq!(port.len(), 5);
+    assert!(port == rust, "the driver's registry differs from the Rust compiler's");
 }
 
 fn all_files(dir: &Path, out: &mut Vec<PathBuf>) {
@@ -1182,6 +1227,8 @@ fn ported_compiler_builds_itself() {
 
     uses_the_driver(&second, &dir);
     builds_dependencies(&second, &dir);
+    registry::package_registry(&|| drive(&second, &dir), &dir.join("registry"));
+    publishes_the_same(&second, &dir.join("publish"));
     let _ = std::fs::remove_dir_all(&dir);
 }
 

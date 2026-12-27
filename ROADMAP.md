@@ -1044,9 +1044,8 @@ Status: ✅ done · 🚧 in progress · ⏳ planned
   and tasks on several threads (they take turns on one).
 * ✅ **The command line tool in tinyswift** (`selfhost/driver`): options,
   packages, tests and error reports. The Rust compiler only optimizes,
-  generates code and links, and does what is not ported yet (packages from
-  a registry, child tasks on several threads, the C back end, the language
-  server).
+  generates code and links, and does what is not ported yet (child tasks on
+  several threads, the C back end, the language server).
   `scripts/bootstrap.sh` builds the tool with itself.
 
 ## How we keep it honest
