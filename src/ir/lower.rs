@@ -4596,6 +4596,10 @@ impl<'a> FnBuilder<'a> {
                 self.emit_call("c:ts_par_free#p...", vec![vals[0], vals[1], vals[2]], &[]);
                 None
             }
+            "_tsCallTask" => {
+                self.emit_void(Op::CallIndirect(vals[0], vec![vals[1]]));
+                None
+            }
             "_tsMemoryGrow" => Some(self.emit(Type::Int, Op::MemoryGrow(vals[0]))),
             _ => return Ok(None),
         }))

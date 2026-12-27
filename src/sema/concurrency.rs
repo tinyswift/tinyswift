@@ -8,8 +8,8 @@
 //! changes it, with the object locked, wakes it. A child task (of a group or `async let`) may
 //! run on any thread if it shares nothing with others (`super::parallel`);
 //! all other tasks run on the thread that started them. An `async`
-//! call runs before the caller continues. The interpreter and Wasm have
-//! no coroutines and run each task to completion when it starts.
+//! call runs before the caller continues. In the interpreter and Wasm,
+//! which can't switch stacks, tasks suspend by returning (`crate::ir::suspend`).
 //!
 //! `@MainActor` needs no `await`; a task that uses code marked with it
 //! stays on the main thread. `nonisolated` actor members are used without

@@ -608,8 +608,10 @@ body at once and runs it until it finishes or waits. Waiting lets the
 other tasks run: for a continuation, for another task's `value`, in
 `Task.sleep` or in `Task.yield()`. A task whose body throws keeps its error
 for `try await task.value`. Stacks switch with a few instructions on x86-64, AArch64 and
-RISC-V 64 (C, Cranelift and LLVM backends). Elsewhere (Wasm, the
-interpreter, bare metal) a task runs to completion when it starts, and a
+RISC-V 64 (C, Cranelift and LLVM backends). WebAssembly and the interpreter
+have no stacks to switch: there a task that waits saves its variables and
+returns, and is called again to go on (`src/ir/suspend.rs`), so that programs
+behave the same. On bare metal a task runs to completion when it starts. A
 wait that nothing can end is reported as a deadlock.
 
 Continuations wrap callback APIs (`withCheckedContinuation`,

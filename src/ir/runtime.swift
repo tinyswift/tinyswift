@@ -1487,6 +1487,345 @@ func _tsParseDouble(_ s: Int) -> (Bool, Double) {
     return (true, neg ? -v : v)
 }
 
+// ---- tasks ------------------------------------------------------------------
+// The scheduler for targets where a program cannot switch stacks (the
+// interpreter and WebAssembly), with the functions of `crate::coro`. There a
+// task suspends by returning: every function it is in saves its state and
+// returns, up to `_coEnter`, and to go on they are all called again and jump
+// to where they were (`ir/suspend.rs` makes them do so). The mode says
+// which: 0 running, 1 being suspended, 2 being resumed.
+//
+// A task is a block of eight words: the next one in its queue, the object it
+// is parked on, whether it is parked, its function and argument, and its
+// saved state (address, capacity and size). Code outside any task never
+// suspends: it runs the others while it waits. It has such a block too.
+
+func _coMode() -> Int { 5152 }
+/// The end of the state saved so far by the running task.
+func _coEnd() -> Int { 5160 }
+/// The running task, or 0 before there was any.
+func _coRunning() -> Int { 5168 }
+/// The ready queue: its first task and its last one.
+func _coHead() -> Int { 5176 }
+func _coTail() -> Int { 5184 }
+/// How many mutexes are held (tasks started meanwhile have to wait).
+func _coHeld() -> Int { 5192 }
+/// Sleeping tasks: a binary heap (the first to wake on top) of three words
+/// each, the time, a number that keeps their order, and the task. Its
+/// address, its size, its capacity and the next number.
+func _coTimers() -> Int { 5200 }
+func _coTimerCount() -> Int { 5208 }
+func _coTimerRoom() -> Int { 5216 }
+func _coTimerNumber() -> Int { 5224 }
+/// The lists of parked tasks: 256 pairs of words, by a hash of the object.
+func _coParked() -> Int { 5232 }
+/// The block of the code outside any task.
+func _coTop() -> Int { 5248 }
+
+func _word(_ at: Int) -> Int { Int(truncatingIfNeeded: _tsLoad64(at)) }
+func _setWord(_ at: Int, _ v: Int) { _tsStore64(at, UInt64(truncatingIfNeeded: v)) }
+
+func _coCurrent() -> Int {
+    let co = _word(_coRunning())
+    return co == 0 ? _coTop() : co
+}
+
+/// Frees memory from `_allocState`.
+func _freeState(_ p: Int, _ size: Int) {
+    _setWord(_heapLive(), _word(_heapLive()) &+ 1)
+    _tsFree(p, size)
+}
+
+/// Memory twice as large (or more, for `need` bytes) with what is in `p`.
+func _growState(_ p: Int, _ used: Int, _ room: Int, _ need: Int) -> Int {
+    let new = _allocState(need)
+    var i = 0
+    while i < used {
+        _tsStore64(new + i, _tsLoad64(p + i))
+        i += 8
+    }
+    if room > 0 {
+        _freeState(p, room)
+    }
+    return new
+}
+
+/// Room for `size` bytes of the state of a function that is being suspended.
+func _tsCoSave(_ size: Int) -> Int {
+    let co = _coCurrent()
+    let base = _word(co + 40)
+    let room = _word(co + 48)
+    let used = _word(_coEnd()) - base
+    if used + size <= room {
+        _setWord(_coEnd(), base + used + size)
+        return base + used
+    }
+    let more = max(256, room * 2, used + size)
+    let new = _growState(base, used, room, more)
+    _setWord(co + 40, new)
+    _setWord(co + 48, more)
+    _setWord(_coEnd(), new + used + size)
+    return new + used
+}
+
+/// Makes a task ready to run. The code outside any task isn't queued: it
+/// runs the scheduler and looks at its flag.
+func _coPush(_ co: Int) {
+    _setWord(co + 16, 0)
+    if co == _coTop() {
+        return
+    }
+    _setWord(co, 0)
+    if _word(_coHead()) == 0 {
+        _setWord(_coHead(), co)
+    } else {
+        _setWord(_word(_coTail()), co)
+    }
+    _setWord(_coTail(), co)
+}
+
+/// Runs a task until it finishes or suspends.
+func _coEnter(_ co: Int) {
+    let before = _word(_coRunning())
+    _setWord(_coRunning(), co)
+    let used = _word(co + 56)
+    if used > 0 {
+        _setWord(_coEnd(), _word(co + 40) + used)
+        _setWord(_coMode(), 2)
+    }
+    _tsCallTask(_word(co + 24), _word(co + 32))
+    _setWord(_coRunning(), before)
+    if _word(_coMode()) == 1 {
+        _setWord(_coMode(), 0)
+        _setWord(co + 56, _word(_coEnd()) - _word(co + 40))
+        return
+    }
+    if _word(co + 48) > 0 {
+        _freeState(_word(co + 40), _word(co + 48))
+    }
+    _freeState(co, 64)
+}
+
+/// Starts a task, which runs at once until it finishes or first suspends;
+/// but if the caller is changing a variable that the task may use (`busy`),
+/// or holds a mutex, only when the caller suspends or finishes.
+func _tsCoSpawn(_ function: Int, _ argument: Int, _ parallel: Bool, _ busy: Int) {
+    let co = _allocState(64)
+    _setWord(co + 24, function)
+    _setWord(co + 32, argument)
+    if busy != 0 || _word(_coHeld()) > 0 {
+        _coPush(co)
+    } else {
+        _coEnter(co)
+    }
+}
+
+func _tsCoHold(_ lock: Int) { _setWord(_coHeld(), _word(_coHeld()) + 1) }
+func _tsCoUnhold(_ lock: Int) { _setWord(_coHeld(), _word(_coHeld()) - 1) }
+
+func _coBefore(_ a: Int, _ b: Int) -> Bool {
+    let x = _word(a)
+    let y = _word(b)
+    return x != y ? x < y : _word(a + 8) < _word(b + 8)
+}
+
+func _coCopyTimer(_ from: Int, _ to: Int) {
+    _setWord(to, _word(from))
+    _setWord(to + 8, _word(from + 8))
+    _setWord(to + 16, _word(from + 16))
+}
+
+func _coAddTimer(_ time: Int, _ co: Int) {
+    let n = _word(_coTimerCount())
+    let room = _word(_coTimerRoom())
+    // One place more than there are timers, to move them through.
+    if (n + 2) * 24 > room {
+        let more = max(384, room * 2)
+        _setWord(_coTimers(), _growState(_word(_coTimers()), n * 24, room, more))
+        _setWord(_coTimerRoom(), more)
+    }
+    let heap = _word(_coTimers())
+    let new = heap + (n + 1) * 24
+    let number = _word(_coTimerNumber())
+    _setWord(_coTimerNumber(), number + 1)
+    _setWord(new, time)
+    _setWord(new + 8, number)
+    _setWord(new + 16, co)
+    var i = n
+    while i > 0 && _coBefore(new, heap + (i - 1) / 2 * 24) {
+        _coCopyTimer(heap + (i - 1) / 2 * 24, heap + i * 24)
+        i = (i - 1) / 2
+    }
+    _coCopyTimer(new, heap + i * 24)
+    _setWord(_coTimerCount(), n + 1)
+}
+
+/// Wakes the sleepers whose time has come. Returns when the next one's
+/// comes, or 0 without any.
+func _coFireTimers() -> Int {
+    var n = _word(_coTimerCount())
+    if n == 0 {
+        return 0
+    }
+    let heap = _word(_coTimers())
+    let now = __tsMonotonicNanos()
+    while n > 0 && _word(heap) <= now {
+        _coPush(_word(heap + 16))
+        n -= 1
+        let last = heap + n * 24
+        var i = 0
+        while 2 * i + 1 < n {
+            var k = 2 * i + 1
+            if k + 1 < n && _coBefore(heap + (k + 1) * 24, heap + k * 24) {
+                k += 1
+            }
+            if !_coBefore(heap + k * 24, last) {
+                break
+            }
+            _coCopyTimer(heap + k * 24, heap + i * 24)
+            i = k
+        }
+        _coCopyTimer(last, heap + i * 24)
+    }
+    _setWord(_coTimerCount(), n)
+    return n == 0 ? 0 : _word(heap)
+}
+
+/// Outside any task: runs the next ready task or, if `block`, waits for a
+/// sleeper. False when there is nothing to run or wait for.
+func _coRunNext(_ block: Bool) -> Bool {
+    let next = _coFireTimers()
+    if block && _word(_coTop() + 16) == 0 {
+        return true
+    }
+    let co = _word(_coHead())
+    if co != 0 {
+        _setWord(_coHead(), _word(co))
+        _coEnter(co)
+        return true
+    }
+    if next == 0 {
+        return false
+    }
+    if block {
+        while __tsMonotonicNanos() < next {}
+    }
+    return true
+}
+
+/// Leaves the running task, which has been parked or made ready. Outside any
+/// task, runs the others until it is woken; 0 if nothing can.
+func _coLeave() -> Int {
+    let co = _coCurrent()
+    if co != _coTop() {
+        _setWord(_coEnd(), _word(co + 40))
+        _setWord(_coMode(), 1)
+        return 1
+    }
+    while _word(co + 16) != 0 {
+        if !_coRunNext(true) {
+            return 0
+        }
+    }
+    return 1
+}
+
+/// Whether the running task is being resumed: it has arrived at the call
+/// that suspended it, which returns now.
+func _coResumed() -> Bool {
+    if _word(_coMode()) != 2 {
+        return false
+    }
+    _setWord(_coMode(), 0)
+    return true
+}
+
+func _tsCoYield() -> Int {
+    if _coResumed() {
+        return 1
+    }
+    let co = _coCurrent()
+    if co == _coTop() {
+        return _coRunNext(false) ? 1 : 0
+    }
+    _coPush(co)
+    return _coLeave()
+}
+
+func _tsCoRun() -> Int {
+    if _coCurrent() != _coTop() {
+        return _tsCoYield()
+    }
+    _setWord(_coTop() + 16, 1)
+    let ran = _coRunNext(true)
+    _setWord(_coTop() + 16, 0)
+    return ran ? 1 : 0
+}
+
+func _tsCoSleep(_ nanoseconds: Int) -> Int {
+    if _coResumed() {
+        return 1
+    }
+    if nanoseconds <= 0 {
+        _ = _tsCoYield()
+        return 1
+    }
+    let co = _coCurrent()
+    let now = __tsMonotonicNanos()
+    _setWord(co + 16, 1)
+    _coAddTimer(nanoseconds > Int.max - now ? Int.max : now + nanoseconds, co)
+    return _coLeave()
+}
+
+/// The list of parked tasks for an object.
+func _coBucket(_ key: Int) -> Int {
+    if _word(_coParked()) == 0 {
+        _setWord(_coParked(), _allocState(4096))
+    }
+    let hash = UInt64(truncatingIfNeeded: key) &* 0x9E37_79B9_7F4A_7C15
+    return _word(_coParked()) + Int(hash >> 56) * 16
+}
+
+func _tsCoPark(_ key: Int) -> Int {
+    if _coResumed() {
+        return 1
+    }
+    let co = _coCurrent()
+    let list = _coBucket(key)
+    _setWord(co, 0)
+    _setWord(co + 8, key)
+    _setWord(co + 16, 1)
+    if _word(list) == 0 {
+        _setWord(list, co)
+    } else {
+        _setWord(_word(list + 8), co)
+    }
+    _setWord(list + 8, co)
+    return _coLeave()
+}
+
+/// Makes the tasks parked on an object ready, in the order they came.
+func _tsCoWake(_ key: Int) {
+    let list = _coBucket(key)
+    var co = _word(list)
+    _setWord(list, 0)
+    while co != 0 {
+        let next = _word(co)
+        if _word(co + 8) == key {
+            _coPush(co)
+        } else {
+            _setWord(co, 0)
+            if _word(list) == 0 {
+                _setWord(list, co)
+            } else {
+                _setWord(_word(list + 8), co)
+            }
+            _setWord(list + 8, co)
+        }
+        co = next
+    }
+}
+
 // ---- the process: arguments and standard input ------------------------------
 // State in scratch memory: the arguments' buffer at 13328 (0 until first
 // used) and their count at 13336; standard input's buffer at 13344, the

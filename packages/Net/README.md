@@ -50,7 +50,8 @@ tinyswift emit-wasm --component -o web.wasm
 wasmtime run -S inherit-network,allow-ip-name-lookup web.wasm serve 8080
 ```
 
-WebAssembly tasks run straight through, so `serveHTTP` serves one connection
-at a time there, and a client that stays silent does hold up the rest.
+In WebAssembly, waiting for the network holds up every task, so `serveHTTP`
+serves one connection at a time there, and a client that stays silent does
+hold up the rest.
 `TCPConnection.fd` and `waitForIO` (and so the `TLS` package) are for native
 programs only.

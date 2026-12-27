@@ -242,7 +242,7 @@ pub fn compile_to_wasm(src: &str, file: &str) -> Result<Vec<u8>, String> {
     let mut source = diag::SourceFile::new(file, src);
     source.conditions = conditional::Conditions::wasi();
     let mut m = check_module(&source).and_then(|c| checked_to_ir(c, &module)).map_err(|d| source.render(&d))?;
-    ir::rt::link(&mut m);
+    ir::rt::link_portable(&mut m);
     wasm::compile(&m).map_err(|what| format!("{file}: error: the WebAssembly backend does not support {what} yet"))
 }
 

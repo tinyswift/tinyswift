@@ -58,6 +58,11 @@ pub(super) fn finish(f: &mut Function) {
     simplify_with(f, false);
 }
 
+/// Simplifies a function that has gone through [`finish`].
+pub(super) fn tidy(f: &mut Function) {
+    simplify_with(f, false);
+}
+
 /// [`optimize`] for a program: only what `main` reaches, which most of the
 /// library isn't, before (to save the work) and after inlining.
 pub fn optimize_program(m: &mut Module) {
@@ -133,6 +138,10 @@ pub fn remove_unused_functions(m: &mut Module) {
                 Op::Call(c, _) | Op::FuncAddr(c) => {
                     if uses.insert(c) && crate::wasm::import_allocates(c) {
                         uses.insert("$cabi_realloc");
+                    }
+                    // Whatever waits will save its state.
+                    if super::suspend::WAITING.contains(&c.as_str()) {
+                        uses.insert(super::suspend::SAVE);
                     }
                 }
                 // The Wasm backend prints floating-point values with these.
@@ -418,7 +427,7 @@ fn forward_values(f: &mut Function) -> bool {
     changed
 }
 
-fn types(f: &Function) -> Vec<Type> {
+pub(super) fn types(f: &Function) -> Vec<Type> {
     let mut t = vec![Type::Void; f.next_value as usize];
     for b in &f.blocks {
         for (v, ty) in &b.params {

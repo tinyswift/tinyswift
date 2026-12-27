@@ -33,7 +33,8 @@
 //!
 //! The context switch is a few lines of assembly per architecture
 //! (x86-64, AArch64, RISC-V 64). Elsewhere (bare metal, 32-bit targets)
-//! a task runs to completion when it is started, as before.
+//! a task runs to completion when it is started, as before. WebAssembly and
+//! the interpreter don't use any of this: see `crate::ir::suspend`.
 
 /// The C source of the coroutine runtime.
 pub const CORO_C: &str = r#"

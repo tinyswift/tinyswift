@@ -9132,6 +9132,14 @@ impl Checker {
                 }
                 Type::Void
             }
+            // A task's entry function (its address) and argument.
+            "_tsCallTask" if self.intrinsics => {
+                expect_args(name, args, &[None, None], span)?;
+                for a in args.iter_mut() {
+                    self.expr(&mut a.value, Some(Type::Int))?;
+                }
+                Type::Void
+            }
             "_tsMemorySize" if self.intrinsics => {
                 expect_args(name, args, &[], span)?;
                 Type::Int
