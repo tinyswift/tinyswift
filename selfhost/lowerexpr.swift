@@ -114,7 +114,12 @@ extension Lower {
     }
 
     func lower(_ e0: Expr, _ expected: Ty?) throws -> Val {
-        let e = c.hasNested ? c.qualifyNested(e0) : e0
+        let around = c.enter(e0)
+        defer { (c.access.at, c.access.nameAt) = around }
+        var e = c.hasNested ? c.qualifyNested(e0) : e0
+        if !c.access.shared.isEmpty {
+            e = c.renamed(e)
+        }
         switch e.kind {
         case .paren(let x), .awaitExpr(let x), .tryExpr("plain", let x):
             return try lower(x, expected)
@@ -420,10 +425,8 @@ extension Lower {
         if n == "rawValue" {
             return try lower(.member(.selfRef, n), nil)
         }
-        for sig in c.funcs where sig.name == n {
-            if case .function(let ps, let r, _) = t, sameTypes(ps, sig.params), same(r, sig.ret) {
-                return Val(id: object(helper("destroy", t), [address(try thunk(sig))]), ty: t, owned: true)
-            }
+        if let sig = c.funcValue(n, t) {
+            return Val(id: object(helper("destroy", t), [address(try thunk(sig))]), ty: t, owned: true)
         }
         throw missing("the value '\(n)'")
     }

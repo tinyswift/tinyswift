@@ -73,8 +73,8 @@ every declaration: functions (generics, `where` clauses, `async`, typed
 `throws`, `inout`, `borrowing`/`consuming`, defaults, operators),
 structs, classes, actors, enums (payloads, raw values, `indirect`),
 protocols, extensions, `@Test` and `@_extern(c)` functions, and imports. It
-also does the Rust parser's rewrites: access modifiers are dropped,
-nested types and type aliases are hoisted to the top level under
+also does the Rust parser's rewrites: access modifiers are read (with the
+places they apply to) and dropped, nested types and type aliases are hoisted to the top level under
 qualified names, computed properties become getter and setter methods,
 `discard self` becomes a hidden flag, and a `for ... where` loop gets an
 `if` that skips. The AST is a set of `indirect enum`s and structs.
@@ -162,8 +162,21 @@ carries no types, so both keep a `Checker` that follows along with the same
 variables in scope and works out the types again; `CallRecord` is how it
 tells them what a call resolved to.
 
-**Bootstrap.** `checkdump library.txt --module lexer.swift parser.swift
-checker.swift library.swift checkdump/main.swift` checks its own sources as one module, as
+**Modules and access levels.** `parseProgram` in
+[`modules.swift`](modules.swift) turns a program's files into one: it finds
+what each file's names mean by module, import and `private`, and renames
+the declarations that would clash (`src/modules.rs`).
+[`members.swift`](members.swift) does that for members of one name that
+cannot see each other (`src/sema/members.rs`), and
+[`accesslevels.swift`](accesslevels.swift) has the rules of
+`src/sema/access.rs`. The compiler walks the program again to check them;
+the port notes every use while it checks types, and reports the first one
+that is not allowed. The test runs the programs of `tests/access` through
+both. `checkdump --module` takes the files of dependencies too, as
+`Name=file.swift`, before those of the module being built.
+
+**Bootstrap.** `checkdump library.txt --module` with the sources of the
+checker and `checkdump/main.swift` checks them as one module, as
 the compiler builds them (only `main.swift` holds top-level code;
 globals elsewhere are lazy, like static properties), and prints "ok".
 The same test checks mutated copies and requires the compiler's error
@@ -248,8 +261,8 @@ result, and pointers to optional pointers.
 
 ## Next steps
 
-1. Dependencies: namespaces and access levels in the checker, then path and
-   git dependencies and the lock file in the driver.
+1. Dependencies in the driver: path, git and registry packages and the lock
+   file. The checker already keeps their namespaces and access levels.
 2. Real tasks, on the runtime the Rust compiler uses.
 
 A self-hosted front end was the goal. The back ends can stay in Rust behind

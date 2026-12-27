@@ -3,10 +3,11 @@
 
 usage: scripts/selfhost-fuzz.py [SEED [COUNT]]
 
-Changes one token, name or line in programs of the test suite, and prints
-those for which the two give different verdicts: the first error, with
-its line and column (kept in the directory
-that is printed first). Build the compiler first: cargo build --release.
+Changes one token, name, line or access modifier in programs of the test
+suite, and in programs of several files and modules (tests/access), and
+prints those for which the two give different verdicts: the first error,
+with its line and column (kept in the directory that is printed first).
+Build the compiler first: cargo build --release.
 """
 import concurrent.futures
 import glob
@@ -67,12 +68,36 @@ def change_token(src, names):
     return "".join(tokens)
 
 
-def verdict(path):
-    r = subprocess.run([tinyswift, "check", path], capture_output=True, text=True)
+ACCESS = r"(?:(?:private|fileprivate|internal|package|public|open)(?:\(set\))? +)"
+DECLARES = re.compile(
+    rf"^( *){ACCESS}*(?=(?:(?:static|final|mutating|override|lazy|weak) +)*"
+    r"(?:func|var|let|struct|class|actor|enum|init|subscript|typealias|protocol|extension)\b)", re.M)
+
+
+def change_access(src):
+    found = list(DECLARES.finditer(src))
+    if not found:
+        return src
+    m = random.choice(found)
+    new = random.choice(["", "private ", "private ", "fileprivate ", "internal ", "public ", "open ",
+                         "private(set) ", "public private(set) "])
+    return src[:m.start()] + m.group(1) + new + src[m.end():]
+
+
+def change(src, how):
+    if how == 0:
+        return change_line(src)
+    return change_access(src) if how == 3 else change_token(src, how == 1)
+
+
+def verdict(command, cwd=None, names=False):
+    r = subprocess.run([tinyswift, "check", *command], capture_output=True, text=True, cwd=cwd)
     if r.returncode == 0:
         return "ok"
-    m = re.search(r":(\d+:\d+: error: .*)", r.stderr + r.stdout)
-    return m.group(1) if m else "crash: " + r.stderr[-200:]
+    m = re.search(r"([^:\n]*):(\d+:\d+: error: .*)", r.stderr + r.stdout)
+    if m and names:
+        return os.path.basename(m.group(1)) + ":" + m.group(2)
+    return m.group(2) if m else "crash: " + r.stderr[-200:]
 
 
 files = []
@@ -82,8 +107,7 @@ sources = [(f, s) for f in files if usable(s := open(f).read())]
 paths, texts = [], []
 while len(paths) < count:
     f, src = random.choice(sources)
-    how = len(paths) % 3
-    new = change_line(src) if how == 0 else change_token(src, how == 1)
+    new = change(src, len(paths) % 4)
     if new == src or not usable(new):
         continue
     path = os.path.join(work, f"{len(paths)}_{os.path.basename(f)}")
@@ -92,27 +116,84 @@ while len(paths) < count:
     paths.append(path)
     texts.append(new)
 
+
+def write(path, text):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "w") as out:
+        out.write(text)
+
+
+# Programs of two files: a package and its dependency, or one module.
+access = os.path.join(root, "tests/access")
+read = lambda name: open(os.path.join(access, name)).read()
+pairs = [("Lib.swift", "main.swift"), ("private/store.swift", "private/main.swift")]
+uses = {"Lib.swift": "uses.swift", "private/store.swift": "private_uses.swift"}
+programs = []
+for k in range(count // 4):
+    first, second = random.choice(pairs)
+    texts2 = [read(first), read(second)]
+    if k % 2:
+        texts2[1] = random.choice(read(uses[first]).split("// ---\n")[1:])
+        if first == "Lib.swift":
+            texts2[1] = "import Lib\n" + texts2[1]
+    for _ in range(random.randrange(1, 3)):
+        i = random.randrange(2)
+        texts2[i] = change(texts2[i], random.choice([0, 1, 1, 2, 3, 3, 3, 3]))
+    place = os.path.join(work, f"program{k}")
+    if first == "Lib.swift":
+        write(f"{place}/Lib/tinyswift.toml", '[package]\nname = "Lib"\n')
+        write(f"{place}/Lib/Sources/lib.swift", texts2[0])
+        write(f"{place}/App/tinyswift.toml",
+              '[package]\nname = "App"\n\n[dependencies]\nLib = { path = "../Lib" }\n')
+        write(f"{place}/App/Sources/main.swift", texts2[1])
+        programs.append((f"{place}/App", [], ["Lib=../Lib/Sources/lib.swift", "App=Sources/main.swift"]))
+    else:
+        write(f"{place}/store.swift", texts2[0])
+        write(f"{place}/main.swift", texts2[1])
+        programs.append((place, ["store.swift", "main.swift"], ["store.swift", "main.swift"]))
+
 checker = os.path.join(work, "checker")
 port = [os.path.join(root, "selfhost", f) for f in
-        ("lexer.swift", "conditional.swift", "parser.swift", "checker.swift", "library.swift", "json.swift", "checkdump/main.swift")]
+        ("lexer.swift", "conditional.swift", "parser.swift", "modules.swift", "accesslevels.swift", "members.swift",
+         "checker.swift", "library.swift", "json.swift", "checkdump/main.swift")]
 subprocess.run([tinyswift, "build", "--backend=cranelift", *port, "-o", checker], check=True)
 library = os.path.join(work, "library.txt")
 with open(library, "wb") as out:
     subprocess.run([tinyswift, "library-source"], stdout=out, check=True)
-got = []
-while len(got) < len(texts):
-    batch = os.path.join(work, "programs.txt")
-    with open(batch, "w") as out:
-        out.write("".join(t + "\n@@@@\n" for t in texts[len(got):]))
-    r = subprocess.run([checker, library, batch], capture_output=True, text=True)
-    lines = r.stdout.splitlines()
-    got += lines
+
+
+def run_port(args, cwd=None):
+    # Deeply nested programs need more than the usual 8 MB of stack.
+    return subprocess.run(["sh", "-c", 'ulimit -s 65536; exec "$@"', "sh", checker, library, *args],
+                          capture_output=True, text=True, cwd=cwd)
+
+
+def ported(files, cwd=None, names=True):
+    r = run_port(["--module", *files], cwd)
+    out = r.stdout.strip()
     if r.returncode != 0:
-        got.append("crash at or after this program: " + r.stderr[-200:].strip())
-    elif not lines:
-        sys.exit("the checker printed nothing")
+        return "crash: " + r.stderr[-200:].strip()
+    return re.sub(r"^[^:]*/", "", out) if names and ": error: " in out else out
+
+
+batch = os.path.join(work, "programs.txt")
+with open(batch, "w") as out:
+    out.write("".join(t + "\n@@@@\n" for t in texts))
+r = run_port([batch])
+got = r.stdout.splitlines()
+if r.returncode != 0:
+    # A crash loses the verdicts not printed yet.
+    with concurrent.futures.ThreadPoolExecutor(os.cpu_count()) as pool:
+        got = list(pool.map(lambda p: ported([p], names=False), paths))
 with concurrent.futures.ThreadPoolExecutor(os.cpu_count()) as pool:
-    want = list(pool.map(verdict, paths))
+    want = list(pool.map(lambda p: verdict([p]), paths))
+with concurrent.futures.ThreadPoolExecutor(os.cpu_count()) as pool:
+    for (cwd, files, port_files), g, w in zip(
+            programs, pool.map(lambda p: ported(p[2], p[0]), programs),
+            pool.map(lambda p: verdict(p[1], p[0], True), programs)):
+        paths.append(cwd)
+        got.append(g)
+        want.append(w)
 differ = [(p, g, w) for p, g, w in zip(paths, got, want) if g != w]
 for p, g, w in differ:
     print(f"{p}\n   port:     {g}\n   compiler: {w}")

@@ -117,7 +117,12 @@ extension Lower {
 
     // Where `e` is. Its indices are worked out, and nothing has changed yet.
     func place(_ e0: Expr) throws -> Place {
-        let e = c.hasNested ? c.qualifyNested(e0) : e0
+        let around = c.enter(e0)
+        defer { (c.access.at, c.access.nameAt) = around }
+        var e = c.hasNested ? c.qualifyNested(e0) : e0
+        if !c.access.shared.isEmpty {
+            e = c.renamed(e)
+        }
         switch e.kind {
         case .paren(let x):
             return try place(x)
@@ -256,7 +261,7 @@ extension Lower {
                 p.holds.append(v)
             }
             var set = get
-            for s in info(n).setters where s.name == "subscript" && s.params.count == get.params.count + 1 {
+            for s in info(n).setters where s.name == get.name && s.params.count == get.params.count + 1 {
                 if sameTypes(Array(s.params[..<get.params.count]), get.params)
                     && Array(s.labels[..<get.params.count]) == get.labels
                 {
@@ -564,7 +569,7 @@ extension Lower {
         }
         if sig.throwsType != nil {
             var new = made
-            if r.id >= 0 && sig.name == "init" {
+            if r.id >= 0 && isNamed(sig.name, "init") {
                 new = r
             }
             try checkError(new)
@@ -687,10 +692,10 @@ extension Lower {
             return try invoke("call " + irName(localNames[sig.unique]!), read(uid), nil, sig, r.args)
         }
         if sig.symbol.isEmpty {
-            if sig.name == "init", case .named(let n) = t {
+            if isNamed(sig.name, "init"), case .named(let n) = t {
                 return newObject(n)
             }
-            if sig.name == "init", case .void = t {
+            if isNamed(sig.name, "init"), case .void = t {
                 // `super.init()` of a class without initializers.
                 initialize(info(c.selfType!).superclass!, raw(localNamed("self")!))
                 return voidVal

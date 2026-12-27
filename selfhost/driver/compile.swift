@@ -78,7 +78,8 @@ func isWord(_ ch: Character) -> Bool {
 // Reads the files that `o` names.
 func readSources(_ o: Options) throws -> Sources {
     let sources = Sources()
-    for path in o.inputs {
+    // The tests have a main file of their own.
+    for path in o.inputs where o.command != "test" || fileName(path) != "main.swift" {
         guard let text = try? String(contentsOfFile: path, encoding: .utf8) else {
             throw UsageError(message: "cannot read '\(path)'")
         }
@@ -102,25 +103,22 @@ func requirePorted(_ tokens: [Token], _ o: Options) throws {
     }
 }
 
-func parseFile(_ sources: Sources, _ k: Int, _ o: Options) throws -> File {
-    var parser = Parser(toks: [], pos: 0)
+// Runs `body`, the front end, whose errors are of its own kinds.
+func reporting(_ body: () throws -> String) throws -> String {
     do {
-        var lexer = Lexer(src: sources.chars, end: sources.end(k), pos: sources.starts[k], inner: false)
-        let tokens = try lexer.run()
-        if o.command != "check" {
-            try requirePorted(tokens, o)
-        }
-        parser = Parser(toks: try parserTokens(tokens, conditions(o)), pos: 0)
-        parser.source = SourceText(sources.names[k], sources.chars, sources.starts[k])
-        return try parser.file()
+        return try body()
     } catch let e as LexError {
-        throw Failure(message: e.message, at: e.at)
+        throw Failure(message: plainMessage(e.message), at: e.at)
     } catch let e as ParseError {
         // "unsupported: ..." marks what the ported parser lacks.
         if e.message.hasPrefix("unsupported:") {
             throw NotPorted(what: String(e.message.dropFirst(13)))
         }
-        throw Failure(message: e.message, at: e.at == noPlace ? parser.here() : e.at)
+        throw Failure(message: plainMessage(e.message), at: e.at)
+    } catch let e as CheckError {
+        throw Failure(message: plainMessage(e.message), at: e.at)
+    } catch let e as Unsupported {
+        throw NotPorted(what: plainMessage(e.what))
     }
 }
 
@@ -128,26 +126,24 @@ func parseFile(_ sources: Sources, _ k: Int, _ o: Options) throws -> File {
 // check. `library` is what `tinyswift library-source` prints.
 func compile(_ sources: Sources, _ o: Options, _ library: String) throws -> String {
     let parts = try parseLibrary(library)
-    var names: [String] = []
-    var files: [File] = []
-    var tests: [TestDecl] = []
-    for k in 0..<sources.starts.count {
-        // The tests have a main file of their own.
-        if o.command == "test" && fileName(sources.names[k]) == "main.swift" {
-            continue
+    return try reporting {
+        if o.command == "test" {
+            var tests: [TestDecl] = []
+            let tokens = try fileTokens(sources.chars, SourceFiles(starts: sources.starts), conditions(o))
+            for k in 0..<tokens.count {
+                let source = SourceText(sources.names[k], sources.chars, sources.starts[k])
+                tests += try parseTokens(tokens[k], [], source).tests
+            }
+            sources.add("<test runner>/main.swift", testRunner(parts.testRunner, tests))
         }
-        let file = try parseFile(sources, k, o)
-        names.append(sources.names[k])
-        files.append(file)
-        tests += file.tests
-    }
-    if o.command == "test" {
-        sources.add("<test runner>/main.swift", testRunner(parts.testRunner, tests))
-        names.append("<test runner>/main.swift")
-        files.append(try parseFile(sources, sources.starts.count - 1, o))
-    }
-    do {
-        var file = try moduleFile(names, files)
+        let files = SourceFiles(starts: sources.starts)
+        let tokens = try fileTokens(sources.chars, files, conditions(o))
+        if o.command != "check" {
+            for t in tokens {
+                try requirePorted(t, o)
+            }
+        }
+        var file = try parseProgram(sources.names, sources.chars, files, parts, tokens)
         file.tests = []
         var checker = Checker(library: parts)
         checker.keepBodies = o.command != "check"
@@ -156,10 +152,6 @@ func compile(_ sources: Sources, _ o: Options, _ library: String) throws -> Stri
             return ""
         }
         return try Lower(checker, o.module).program(file.items) + "\n" + parts.runtime
-    } catch let e as CheckError {
-        throw Failure(message: e.message, at: e.at)
-    } catch let e as Unsupported {
-        throw NotPorted(what: e.what)
     }
 }
 

@@ -789,10 +789,13 @@ fn ported_parser_agrees_on_files() {
 }
 
 /// The ported checker's sources.
-const CHECKER: [&str; 7] = [
+const CHECKER: [&str; 10] = [
     "lexer.swift",
     "conditional.swift",
     "parser.swift",
+    "modules.swift",
+    "accesslevels.swift",
+    "members.swift",
     "checker.swift",
     "library.swift",
     "json.swift",
@@ -835,6 +838,7 @@ fn ported_checker_agrees() {
     std::fs::write(&input, texts.iter().map(|t| format!("{t}\n@@@@\n")).collect::<String>()).unwrap();
     let out = Command::new(&exe).arg(&library).arg(&input).output().unwrap();
     self_check(&exe, &library, &dir);
+    access_check(&exe, &library, &dir);
     let _ = std::fs::remove_dir_all(&dir);
     let got: Vec<String> = String::from_utf8_lossy(&out.stdout).lines().map(String::from).collect();
     assert_eq!(got.len(), want.len(), "the ported checker printed {} verdicts for {} files", got.len(), want.len());
@@ -890,6 +894,56 @@ fn self_check(exe: &Path, library: &Path, dir: &Path) {
         let out = Command::new(exe).arg(library).arg("--module").args(&paths).output().unwrap();
         let got = String::from_utf8_lossy(&out.stdout).trim().to_string();
         assert_eq!(got, want, "the ported checker's verdict on its own sources (mutation {from:?} -> {to:?})");
+    }
+}
+
+/// The ported checker's verdict is the compiler's on the programs of
+/// `tests/access`: a package that uses `Lib.swift`, and files of one module
+/// with private declarations.
+fn access_check(exe: &Path, library: &Path, dir: &Path) {
+    let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/access");
+    let read = |name: &str| std::fs::read_to_string(source.join(name)).unwrap();
+    let write = |rel: &str, text: &str| {
+        let p = dir.join(rel);
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(p, text).unwrap();
+    };
+    write("Lib/tinyswift.toml", "[package]\nname = \"Lib\"\n");
+    write("Lib/Sources/lib.swift", &read("Lib.swift"));
+    write("App/tinyswift.toml", "[package]\nname = \"App\"\n\n[dependencies]\nLib = { path = \"../Lib\" }\n");
+    write("App/one/store.swift", &read("private/store.swift"));
+    let mut programs = vec![("uses.swift", read("main.swift")), ("private_uses.swift", read("private/main.swift"))];
+    for file in ["uses.swift", "private_uses.swift", "declarations.swift"] {
+        let import = if file == "uses.swift" { "import Lib\n" } else { "" };
+        programs.extend(read(file).split("// ---\n").skip(1).map(|p| (file, format!("{import}{p}"))));
+    }
+    assert!(programs.len() > 110, "only {} programs", programs.len());
+    let app = dir.join("App");
+    let output = |c: &mut Command| {
+        let out = c.current_dir(&app).output().unwrap();
+        let text = [out.stdout, out.stderr].concat();
+        // The first error, without the directory of its file.
+        let line = String::from_utf8_lossy(&text).lines().next().unwrap_or("ok").to_string();
+        let start = line.find(".swift:").and_then(|end| line[..end].rfind('/')).map_or(0, |k| k + 1);
+        line[start..].to_string()
+    };
+    for (file, program) in programs {
+        let mut check = Command::new(env!("CARGO_BIN_EXE_tinyswift"));
+        check.arg("check");
+        let mut port = Command::new(exe);
+        port.arg(library).arg("--module");
+        if file == "uses.swift" {
+            write("App/Sources/main.swift", &program);
+            port.args(["Lib=../Lib/Sources/lib.swift", "App=Sources/main.swift"]);
+        } else {
+            write("App/one/main.swift", &program);
+            // (Alone, a file is not named in the port's verdict.)
+            write("App/one/none.swift", "");
+            let other = if file == "private_uses.swift" { "one/store.swift" } else { "one/none.swift" };
+            check.args([other, "one/main.swift"]);
+            port.args([other, "one/main.swift"]);
+        }
+        assert_eq!(output(&mut port), output(&mut check), "the ported checker differs on ({file}):\n{program}");
     }
 }
 
@@ -992,6 +1046,13 @@ fn ported_compiler_builds_itself() {
     let out = drive(&second, &dir).arg("run-ir").arg(leaks).env("TINYSWIFT_DEBUG_ARC", "1").output().unwrap();
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(out.status.success() && stderr.contains(" 0 live objects"), "{stderr}");
+
+    // Two files of a module, each with its own private declarations.
+    let private = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/access/private");
+    let files = [private.join("store.swift"), private.join("main.swift")];
+    let out = drive(&second, &dir).arg("run-ir").args(files).output().unwrap();
+    let want = std::fs::read_to_string(private.join("main.out")).unwrap();
+    assert_eq!(String::from_utf8_lossy(&out.stdout), want, "{}", String::from_utf8_lossy(&out.stderr));
 
     uses_the_driver(&second, &dir);
     let _ = std::fs::remove_dir_all(&dir);

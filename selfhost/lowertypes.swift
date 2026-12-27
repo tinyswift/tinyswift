@@ -9,7 +9,7 @@ extension Lower {
         case .named(let n):
             let base = c.genericBase(n)
             if base == n {
-                return module + "." + n
+                return module + "." + plain(n)
             }
             var generics: [GenericParam] = []
             if let d = c.genericStructs[base] {
@@ -21,7 +21,7 @@ extension Lower {
             for g in generics {
                 args.append(qualifiedName(c.typeMembers[n]!.params[g.name]!))
             }
-            return "\(module).\(base)<\(args.joined(separator: ", "))>"
+            return "\(module).\(plain(base))<\(args.joined(separator: ", "))>"
         case .array(let e):
             return "Swift.Array<\(qualifiedName(e))>"
         case .optional(let e):
@@ -413,11 +413,11 @@ extension Lower {
                     dispatcher("className", v.ty, Sig(name: "", labels: [], params: [], ret: .void)), [v.id, buffer], ["Int"])[
                     0]
             }
-            let name = nested ? qualifiedName(v.ty) : unqualified(n)
+            let name = nested ? qualifiedName(v.ty) : plain(unqualified(n))
             if !i.isEnum {
                 var labels: [String] = []
                 for f in i.fields {
-                    labels.append(f.name)
+                    labels.append(plain(f.name))
                 }
                 let s = append(buffer, text(name + "("))
                 return append(try showSlots(s, v, 16, labels, slotTypes(v.ty)), text(")"))
