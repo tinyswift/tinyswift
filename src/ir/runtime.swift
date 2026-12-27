@@ -1521,6 +1521,13 @@ func _coTimerNumber() -> Int { 5224 }
 func _coParked() -> Int { 5232 }
 /// The block of the code outside any task.
 func _coTop() -> Int { 5248 }
+/// The host's pollables that tasks wait for: pairs of words, a pollable and
+/// its task. Their address, their number and the room for them in bytes.
+func _coPolls() -> Int { 5312 }
+func _coPollCount() -> Int { 5320 }
+func _coPollRoom() -> Int { 5328 }
+/// Counts the tasks run while there are any.
+func _coTurn() -> Int { 5336 }
 
 func _word(_ at: Int) -> Int { Int(truncatingIfNeeded: _tsLoad64(at)) }
 func _setWord(_ at: Int, _ v: Int) { _tsStore64(at, UInt64(truncatingIfNeeded: v)) }
@@ -1692,25 +1699,147 @@ func _coFireTimers() -> Int {
 }
 
 /// Outside any task: runs the next ready task or, if `block`, waits for a
-/// sleeper. False when there is nothing to run or wait for.
+/// sleeper or a pollable. False when there is nothing to run or wait for.
 func _coRunNext(_ block: Bool) -> Bool {
     let next = _coFireTimers()
     if block && _word(_coTop() + 16) == 0 {
         return true
     }
+    let polls = _word(_coPollCount())
     let co = _word(_coHead())
     if co != 0 {
         _setWord(_coHead(), _word(co))
         _coEnter(co)
+        // With tasks ready, look at the pollables only now and then.
+        if polls > 0 {
+            _setWord(_coTurn(), _word(_coTurn()) &+ 1)
+            if _word(_coTurn()) % 32 == 0 {
+                ts_host_wait(-1)
+            }
+        }
         return true
     }
-    if next == 0 {
+    if next == 0 && polls == 0 {
         return false
     }
     if block {
-        while __tsMonotonicNanos() < next {}
+        ts_host_wait(next)
+    } else if polls > 0 {
+        ts_host_wait(-1)
     }
     return true
+}
+
+// Waiting for the host, until a time (0: for as long as it takes, -1: only
+// to look at the pollables). `ts_host_wait` stands for the function below
+// that the target has (see `Host` in `ir/suspend.rs`).
+@_extern(c) func ts_host_wait(_ until: Int)
+
+/// The interpreter: its limit on the steps of a program covers waiting too.
+func _tsWaitSpinning(_ until: Int) {
+    while __tsMonotonicNanos() < until {}
+}
+
+@_extern(wasm, module: "wasi_snapshot_preview1", name: "poll_oneoff")
+func _wasiPollOneoff(_ subscriptions: Int32, _ events: Int32, _ count: Int32, _ happened: Int32) -> Int32
+
+/// WASI preview 1.
+func _tsWaitPreview1(_ until: Int) {
+    let left = until - __tsMonotonicNanos()
+    if left <= 0 {
+        return
+    }
+    // A subscription (48 bytes) to the monotonic clock, 1, for the time from
+    // now at 24; an event (32 bytes); and the number of events. The memory
+    // is zero.
+    let p = _tsAlloc(88)
+    _tsStore32(p + 16, 1)
+    _setWord(p + 24, left)
+    let at = Int32(truncatingIfNeeded: p)
+    if _wasiPollOneoff(at, at + 48, 1, at + 80) != 0 {
+        while __tsMonotonicNanos() < until {}
+    }
+    _tsFree(p, 88)
+}
+
+@_extern(wasm, module: "wasi:clocks/monotonic-clock@0.2.0", name: "subscribe-duration")
+func _wasiSubscribe(_ nanoseconds: Int) -> Int32
+@_extern(wasm, module: "wasi:io/poll@0.2.0", name: "[method]pollable.block")
+func _wasiBlock(_ pollable: Int32)
+@_extern(wasm, module: "wasi:io/poll@0.2.0", name: "[resource-drop]pollable")
+func _wasiDrop(_ pollable: Int32)
+@_extern(wasm, module: "wasi:io/poll@0.2.0", name: "poll")
+func _wasiPoll(_ list: Int32, _ count: Int32, _ result: Int32)
+
+/// WASI 0.2, in programs that never wait for a pollable.
+func _tsWaitPreview2(_ until: Int) {
+    let left = until - __tsMonotonicNanos()
+    if left > 0 {
+        let timer = _wasiSubscribe(left)
+        _wasiBlock(timer)
+        _wasiDrop(timer)
+    }
+}
+
+/// WASI 0.2: also makes the tasks ready whose pollables are.
+func _tsWaitPolling(_ until: Int) {
+    let n = _word(_coPollCount())
+    let polls = _word(_coPolls())
+    // The result (an address and a count), then the list of handles, with a
+    // timer last if there is a limit.
+    let size = 8 + 4 * (n + 1)
+    let p = _tsAlloc(size)
+    var i = 0
+    while i < n {
+        _tsStore32(p + 8 + 4 * i, UInt32(truncatingIfNeeded: _word(polls + 16 * i)))
+        i += 1
+    }
+    var timer: Int32 = 0
+    if until != 0 {
+        timer = _wasiSubscribe(until < 0 ? 0 : max(0, until - __tsMonotonicNanos()))
+        _tsStore32(p + 8 + 4 * n, UInt32(truncatingIfNeeded: timer))
+    }
+    let at = Int32(truncatingIfNeeded: p)
+    _wasiPoll(at + 8, Int32(truncatingIfNeeded: until != 0 ? n + 1 : n), at)
+    if until != 0 {
+        _wasiDrop(timer)
+    }
+    // The places in the list of those that are ready.
+    let ready = Int(_tsLoad32(p))
+    let count = Int(_tsLoad32(p + 4))
+    i = 0
+    while i < count {
+        let k = Int(_tsLoad32(ready + 4 * i))
+        if k < n {
+            _coPush(_word(polls + 16 * k + 8))
+            _setWord(polls + 16 * k + 8, 0)
+        }
+        i += 1
+    }
+    _coRemovePolls()
+    if count > 0 {
+        // From `cabi_realloc`: the block's size comes before it.
+        _tsFree(ready - 8, _word(ready - 8))
+    }
+    _tsFree(p, size)
+}
+
+/// Removes the pollables without a task from the list.
+func _coRemovePolls() {
+    let n = _word(_coPollCount())
+    let polls = _word(_coPolls())
+    var kept = 0
+    var i = 0
+    while i < n {
+        let co = _word(polls + 16 * i + 8)
+        if co != 0 {
+            _setWord(polls + 16 * kept, _word(polls + 16 * i))
+            _setWord(polls + 16 * kept + 8, co)
+            kept += 1
+        }
+        i += 1
+    }
+    _setWord(_coPollCount(), kept)
 }
 
 /// Leaves the running task, which has been parked or made ready. Outside any
@@ -1775,6 +1904,42 @@ func _tsCoSleep(_ nanoseconds: Int) -> Int {
     _setWord(co + 16, 1)
     _coAddTimer(nanoseconds > Int.max - now ? Int.max : now + nanoseconds, co)
     return _coLeave()
+}
+
+/// Parks the running task until the host's `pollable` is ready, or a call
+/// of `_tsCoUnpoll`.
+func _tsCoPoll(_ pollable: Int) -> Int {
+    if _coResumed() {
+        return 1
+    }
+    let co = _coCurrent()
+    let n = _word(_coPollCount())
+    let room = _word(_coPollRoom())
+    if (n + 1) * 16 > room {
+        let more = max(256, room * 2)
+        _setWord(_coPolls(), _growState(_word(_coPolls()), n * 16, room, more))
+        _setWord(_coPollRoom(), more)
+    }
+    let new = _word(_coPolls()) + n * 16
+    _setWord(new, pollable)
+    _setWord(new + 8, co)
+    _setWord(_coPollCount(), n + 1)
+    _setWord(co + 16, 1)
+    return _coLeave()
+}
+
+/// Makes the task ready that waits for `pollable`, which can then be dropped.
+func _tsCoUnpoll(_ pollable: Int) {
+    let polls = _word(_coPolls())
+    var i = 0
+    while i < _word(_coPollCount()) {
+        if _word(polls + 16 * i) == pollable {
+            _coPush(_word(polls + 16 * i + 8))
+            _setWord(polls + 16 * i + 8, 0)
+        }
+        i += 1
+    }
+    _coRemovePolls()
 }
 
 /// The list of parked tasks for an object.

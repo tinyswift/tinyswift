@@ -752,6 +752,17 @@ fn tasks_suspend() {
             }
         }
     }
+    // Components sleep too, by way of WASI 0.2.
+    if wasmtime_available() {
+        let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/tasks/sleeping.swift");
+        let wasm = dir.join("sleeping.wasm");
+        let out =
+            Command::new(bin()).args(["emit-wasm", "--component"]).arg(&src).arg("-o").arg(&wasm).output().unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        let out = Command::new("wasmtime").arg("run").arg(&wasm).output().unwrap();
+        let want = std::fs::read_to_string(src.with_extension("out")).unwrap();
+        assert_eq!(String::from_utf8_lossy(&out.stdout), want, "{}", String::from_utf8_lossy(&out.stderr));
+    }
     // A wait that nothing can end is reported.
     let src = dir.join("deadlock.swift");
     let program = "func never() async -> Int {\n    await withCheckedContinuation { _ in }\n}\n\
@@ -919,7 +930,7 @@ fn net_package_wasm() {
     }
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
     let dir = temp_dir("net-wasm");
-    for p in ["packages/Net", "examples/web", "tests/wasm/net"] {
+    for p in ["packages/Net", "examples/web", "tests/wasm/net", "tests/wasm/net_tasks"] {
         copy_tree(&root.join(p), &dir.join(p));
     }
     let build = |package: &str| {
@@ -951,22 +962,47 @@ fn net_package_wasm() {
         String::from_utf8_lossy(&out.stderr)
     );
 
+    // Tasks that wait for sockets let the others run, as in native code.
+    let tasks = build("tests/wasm/net_tasks");
+    let native = || {
+        let mut c = Command::new(bin());
+        c.arg("run").current_dir(dir.join("tests/wasm/net_tasks"));
+        c
+    };
+    for (how, mut c) in [("component", run(&tasks, &[])), ("native", native())] {
+        let out = c.output().unwrap();
+        assert_eq!(
+            String::from_utf8_lossy(&out.stdout),
+            "clients: 40\n[\"slept\", \"echo late\"] true\ntrue\nreceived: 8000000\nclosed: true true\ndone\n",
+            "{how}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
     // The web service, with its own client and with one that sends more
-    // than any buffer on the way holds.
+    // than any buffer on the way holds. Two that say nothing yet hold
+    // nobody up.
     let web = build("examples/web");
     let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port().to_string();
-    let mut server = run(&web, &["serve", &port, "3"]).stdout(std::process::Stdio::piped()).spawn().unwrap();
+    let mut server = run(&web, &["serve", &port, "5"]).stdout(std::process::Stdio::piped()).spawn().unwrap();
     // What it prints before waiting for connections shows right away.
     let mut line = String::new();
     let mut stdout = std::io::BufReader::new(server.stdout.take().unwrap());
     std::io::BufRead::read_line(&mut stdout, &mut line).unwrap();
     assert_eq!(line, format!("serving on port {port}\n"));
-    let mut big = (0..100)
-        .find_map(|_| {
-            std::thread::sleep(std::time::Duration::from_millis(50));
-            std::net::TcpStream::connect(format!("127.0.0.1:{port}")).ok()
-        })
-        .expect("the server did not start");
+    let connect = || {
+        let stream = (0..100)
+            .find_map(|_| {
+                std::thread::sleep(std::time::Duration::from_millis(50));
+                std::net::TcpStream::connect(format!("127.0.0.1:{port}")).ok()
+            })
+            .expect("the server did not start");
+        stream.set_read_timeout(Some(std::time::Duration::from_secs(60))).unwrap();
+        stream
+    };
+    let mut quiet = [connect(), connect()];
+    write!(quiet[1], "GET /hello HTTP/1.1\r\n").unwrap();
+    let mut big = connect();
     let body = "0123456789".repeat(30_000);
     write!(big, "POST /reverse HTTP/1.1\r\nContent-Length: {}\r\n\r\n{body}", body.len()).unwrap();
     let mut response = String::new();
@@ -976,6 +1012,13 @@ fn net_package_wasm() {
     let client = |args: &[&str]| String::from_utf8(run(&web, args).output().unwrap().stdout).unwrap();
     assert_eq!(client(&["get", &port, "/hello"]), "200 Hello, tinyswift!\n");
     assert_eq!(client(&["post", &port, "/nope", "x"]), "404 no route for POST /nope\n");
+    write!(quiet[0], "GET /hello HTTP/1.1\r\n").unwrap();
+    for q in quiet.iter_mut().rev() {
+        write!(q, "X-Name: late\r\n\r\n").unwrap();
+        let mut response = String::new();
+        q.read_to_string(&mut response).unwrap();
+        assert!(response.ends_with("\r\n\r\nHello, late!\n"), "{response}");
+    }
     assert!(server.wait().unwrap().success());
     let _ = std::fs::remove_dir_all(&dir);
 }

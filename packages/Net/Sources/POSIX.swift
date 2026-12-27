@@ -9,7 +9,7 @@
 @_extern(c, "listen") func c_listen(_ fd: Int32, _ backlog: Int32) -> Int32
 @_extern(c, "accept") func c_accept(_ fd: Int32, _ addr: UnsafeMutableRawPointer?, _ size: UnsafeMutableRawPointer?) -> Int32
 @_extern(c, "read") func c_read(_ fd: Int32, _ buf: UnsafeMutablePointer<UInt8>, _ count: Int) -> Int
-@_extern(c, "write") func c_write(_ fd: Int32, _ buf: UnsafePointer<UInt8>, _ count: Int) -> Int
+@_extern(c, "send") func c_send(_ fd: Int32, _ buf: UnsafePointer<UInt8>, _ count: Int, _ flags: Int32) -> Int
 @_extern(c, "close") func c_close(_ fd: Int32) -> Int32
 // tinyswift's task runtime: waits until `fd` is ready (1: to read, 4: to
 // write) while other tasks run.
@@ -203,12 +203,20 @@ func receiveBytes(_ fd: SocketHandle, max: Int) -> [UInt8] {
     return out
 }
 
+#if os(Linux)
+let sendWithoutWaiting: Int32 = 0x40
+#else
+let sendWithoutWaiting: Int32 = 0x80
+#endif
+
 /// Sends the `count` bytes at `bytes`; false if the connection failed.
 func sendBytes(_ fd: SocketHandle, _ bytes: UnsafeMutablePointer<UInt8>, count: Int) -> Bool {
     var sent = 0
     while sent < count {
         ts_co_wait_fd(Int(fd), 4)
-        let n = c_write(fd, UnsafePointer(bytes + sent), count - sent)
+        // As much as fits (`MSG_DONTWAIT`): waiting for the rest in here
+        // would hold up the other tasks, and one of them may be the reader.
+        let n = c_send(fd, UnsafePointer(bytes + sent), count - sent, sendWithoutWaiting)
         if n <= 0 {
             return false
         }

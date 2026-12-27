@@ -687,7 +687,11 @@ Status: ✅ done · 🚧 in progress · ⏳ planned
 * ✅ Tasks waiting on I/O: `ts_co_wait_fd` parks a task until its file
   descriptor is ready. When only such tasks are left, the scheduler blocks
   in `poll`. The Net package waits this way in `accept`, `read` and
-  `write`, and `serveHTTP` serves each connection in its own task.
+  `write`, and `serveHTTP` serves each connection in its own task. In
+  components, `ts_co_poll` parks a task until a `wasi:io` pollable is
+  ready, and the scheduler waits for all of them, and the next sleeper,
+  with one call of WASI's `poll`. Modules for WASI preview 1 sleep in
+  `poll_oneoff`.
 * ✅ Task groups and async streams wait too: each child task runs as a
   task, `next()` hands back results in the order they finish, a group's
   scope ends once its children have, and a stream's consumer waits for
@@ -918,9 +922,8 @@ Status: ✅ done · 🚧 in progress · ⏳ planned
     runs on `wasi:sockets` (`packages/Net/Sources/WASI.swift`, with
     `@_extern(wasm)`): TCP clients and servers over IPv4 and IPv6, name
     lookup and HTTP, with the same API. CI runs `examples/web` under
-    wasmtime. Waiting for the network still holds up every task there, so
-    a server takes one connection at a time; next, tasks that wait for
-    sockets should let the others run.
+    wasmtime. Tasks that wait for sockets let the others run, so a server
+    takes many connections at once.
   * ✅ Conditional compilation (`src/conditional.rs`): `#if` with `os()`,
     `arch()`, `canImport()`, `swift()`/`compiler()` versions and `-D` names,
     decided before parsing, so libraries can have a version for each
