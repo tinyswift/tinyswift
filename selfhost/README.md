@@ -298,6 +298,19 @@ the names of the exported functions (`export @f name`); `src/library.rs` has
 the rest. `builds_libraries` in `tests/selfhost.rs` runs one C program with
 the libraries of both compilers.
 
+`emit-c`, and `build`, `run` and `test` with `--backend=c`, use the C back end
+in [`driver/cbackend.swift`](driver/cbackend.swift). The Rust compiler
+optimizes the tinyIR and adds the runtime library and its C source
+(`emit-ir --linked`); the port turns that into one C file and
+[`driver/cbuild.swift`](driver/cbuild.swift) runs the C compiler. Unlike
+`src/codegen_c.rs`, which makes C from the syntax tree, it works like
+`src/llvm.rs`: one linear memory, variables for tinyIR's values and labels for
+its blocks. The tests run every run test, task test and library through it.
+Memory is 4 GiB of address space, of which only what is used takes room. On
+hardware without virtual memory it is an array of `TS_MEMORY` bytes (1 MiB
+unless `-DTS_MEMORY=...` says otherwise, and at least 128 KiB):
+`scripts/embedded.sh` runs such a program on an emulated Cortex-M3.
+
 `scripts/bootstrap.sh` builds the tool with itself:
 
 ```sh
@@ -308,7 +321,8 @@ target/selfhost/bin/tinyswift run examples/fib.swift
 The Rust compiler is called `tinyswift-backend` there, and
 `$TINYSWIFT_BACKEND` names another one. What the port cannot do yet is given
 to the Rust compiler with the same arguments, so every command and program
-still works: the C back end. With
+still works: `--no-alloc`, `--strict-memory-safety`, programs with volatile
+registers and what else isn't lowered (below). With
 `TINYSWIFT_ONLY_PORTED=1` that is an error instead, which is how the tests
 make sure that the port did the work.
 
@@ -326,6 +340,8 @@ with imports from Wasm modules (`@_extern(wasm)`), which the port can't check.
 
 1. What isn't lowered yet: C functions with structs or callbacks, Wasm
    exports, and volatile registers.
+2. `--no-alloc` needs a lowering that keeps structs and optional numbers out
+   of the heap.
 
-A self-hosted front end was the goal. The back ends can stay in Rust behind
+The optimizer, the interpreter and the other back ends are in Rust, behind
 tinyIR.

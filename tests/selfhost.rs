@@ -1164,20 +1164,21 @@ fn shows_errors(exe: &Path, dir: &Path) {
     });
 }
 
-/// Runs the run tests with the driver.
+/// Runs the run tests with the driver: in the interpreter, and from the C
+/// that the ported C back end makes.
 fn runs_programs(exe: &Path, dir: &Path) {
     let mut files = Vec::new();
     swift_files(&Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/run"), &mut files);
     files.sort();
-    let check = |file: &PathBuf| {
+    let check = |file: &PathBuf, how: &[&str]| {
         let name = file.file_stem().unwrap().to_str().unwrap();
         // The programs may write files.
-        let work = dir.join(name);
+        let work = dir.join(how[0]).join(name);
         std::fs::create_dir_all(&work).unwrap();
         let src = std::fs::read_to_string(file).unwrap();
         let directive = |key: &str| src.lines().find_map(|l| l.trim().strip_prefix(key)).map(str::trim);
         let mut run = drive(exe, &work);
-        run.arg("run-ir").arg(file).arg("--");
+        run.args(how).arg(file).arg("--");
         run.args(directive("// args:").unwrap_or_default().split_whitespace());
         run.stdin(match std::fs::File::open(file.with_extension("in")) {
             Ok(f) => f.into(),
@@ -1186,10 +1187,10 @@ fn runs_programs(exe: &Path, dir: &Path) {
         let out = run.output().unwrap();
         let stderr = String::from_utf8_lossy(&out.stderr);
         let want = std::fs::read_to_string(file.with_extension("out")).unwrap();
-        assert_eq!(String::from_utf8_lossy(&out.stdout), want, "{name}, compiled by the port: {stderr}");
+        assert_eq!(String::from_utf8_lossy(&out.stdout), want, "{name}, compiled by the port, {how:?}: {stderr}");
         match directive("// expect-trap:") {
-            Some(message) => assert!(!out.status.success() && stderr.contains(message), "{name}: {stderr}"),
-            None => assert!(out.status.success(), "{name}: {stderr}"),
+            Some(message) => assert!(!out.status.success() && stderr.contains(message), "{name}, {how:?}: {stderr}"),
+            None => assert!(out.status.success(), "{name}, {how:?}: {stderr}"),
         }
     };
     let next = std::sync::atomic::AtomicUsize::new(0);
@@ -1197,7 +1198,8 @@ fn runs_programs(exe: &Path, dir: &Path) {
         for _ in 0..std::thread::available_parallelism().map_or(2, |n| n.get()) {
             scope.spawn(|| {
                 while let Some(file) = files.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed)) {
-                    check(file);
+                    check(file, &["run-ir"]);
+                    check(file, &["run", "--backend=c", "-O1"]);
                 }
             });
         }
@@ -1221,9 +1223,12 @@ fn tasks_suspend(exe: &Path, dir: &Path) {
         let several = threads(&mut Command::new(env!("CARGO_BIN_EXE_tinyswift")));
         assert_eq!(threads(&mut drive(exe, dir)), several, "{name}: whether tasks may move");
         any |= several;
-        let out = drive(exe, dir).args(["run", "--backend=cranelift"]).arg(&file).output().unwrap();
         let want = std::fs::read_to_string(file.with_extension("out")).unwrap();
-        assert_eq!(String::from_utf8_lossy(&out.stdout), want, "{name}: {}", String::from_utf8_lossy(&out.stderr));
+        for backend in ["--backend=cranelift", "--backend=c"] {
+            let out = drive(exe, dir).args(["run", backend]).arg(&file).output().unwrap();
+            let err = String::from_utf8_lossy(&out.stderr);
+            assert_eq!(String::from_utf8_lossy(&out.stdout), want, "{name}, {backend}: {err}");
+        }
         // Too much work for the interpreter.
         if name != "large_blocks" {
             let out = drive(exe, dir).arg("run-ir").arg(&file).output().unwrap();
@@ -1239,7 +1244,7 @@ fn builds_libraries(exe: &Path, dir: &Path) {
     std::fs::create_dir_all(dir).unwrap();
     let rust = || Command::new(env!("CARGO_BIN_EXE_tinyswift"));
     let want = library::c_libraries(&rust, &[], &dir.join("rust"));
-    for backend in ["cranelift", "llvm"] {
+    for backend in ["cranelift", "llvm", "c"] {
         if backend == "llvm" && Command::new("clang").arg("--version").output().is_err() {
             continue;
         }
@@ -1838,10 +1843,23 @@ fn uses_the_driver(exe: &Path, dir: &Path) {
         code
     };
     assert_eq!(same(&["test"]), 0);
+    assert_eq!(same(&["test", "--backend=c"]), 0);
     let more = "import Testing\n\nstruct Oops: Error {}\n@Test(\"adds \\\"up\\\"\") func adds() { #expect(1 + 1 == 3 ) }\n\
                 @Test func fails() throws { throw Oops() }\n";
     std::fs::write(app.join("Tests/more.swift"), more).unwrap();
     assert_eq!(same(&["test"]), 1);
+    assert_eq!(same(&["test", "--backend=c"]), 1);
+
+    // The C of a program is one file that any C compiler for the machine takes.
+    assert_eq!(run(&app, &["emit-c", "-o", "app.c"]), (0, String::new(), String::new()));
+    let c = std::fs::read_to_string(app.join("app.c")).unwrap();
+    assert_eq!(run(&app, &["emit-c"]), (0, c, String::new()));
+    let cc = std::env::var("CC").unwrap_or_else(|_| "cc".into());
+    let built = Command::new(cc).args(["-w", "app.c", "-lm", "-o", "from-c"]).current_dir(&app).status().unwrap();
+    assert!(built.success());
+    let out = Command::new(app.join("from-c")).output().unwrap();
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "Hello, world!\n");
+    assert_eq!(run(&app, &["emit-c", "-o", "no/such/place.c"]).0, 1);
 
     // Lines may end as on Windows.
     std::fs::write(app.join("Sources/greeting.swift"), "func greeting(for n: String) -> String {\r\n    nme\r\n}\r\n")
@@ -1892,12 +1910,15 @@ fn uses_the_driver(exe: &Path, dir: &Path) {
         }
     }
     std::fs::copy(from.join("tinyswift.toml"), net.join("tinyswift.toml")).unwrap();
-    let (code, out, err) = run(&net, &["test"]);
-    assert!(code == 0 && out.contains(" passed."), "{out}{err}");
+    for backend in ["--backend=cranelift", "--backend=c"] {
+        let (code, out, err) = run(&net, &["test", backend]);
+        assert!(code == 0 && out.contains(" passed."), "{backend}: {out}{err}");
+    }
 
     // Without TINYSWIFT_ONLY_PORTED, the Rust compiler does the rest.
-    let args = ["run", "--backend=c", "task.swift"];
-    assert!(run(dir, &args).2.contains("not ported yet: the C backend"));
+    std::fs::write(dir.join("plain.swift"), "print(40 + 2)\n").unwrap();
+    let args = ["run", "--backend=c", "--no-alloc", "plain.swift"];
+    assert!(run(dir, &args).2.contains("not ported yet: '--no-alloc'"));
     let out = drive(exe, dir).env_remove("TINYSWIFT_ONLY_PORTED").args(args).output().unwrap();
     assert_eq!(String::from_utf8_lossy(&out.stdout), "42\n", "{}", String::from_utf8_lossy(&out.stderr));
 }
