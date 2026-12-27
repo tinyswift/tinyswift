@@ -33,20 +33,32 @@ func work(_ n: Int) throws {
             print("defer caught", error)
         }
     }
+    _ = try check(n)
+    print("worked")
+}
+
+func own(_ n: Int) throws {
     let g = Guard()
     _ = try check(n)
-    print("worked", g.name)
+    print("owned", g.name)
 }
 
 for n in [1, -1] {
     do {
         try work(n)
+        try own(n)
     } catch {
         print("caught", error)
     }
 }
 do {
+    try own(-3)
+} catch {
+    print("caught", error)
+}
+do {
     let g = Guard()
+    _ = g
     throw Oops(n: -5)
 } catch {
     print("caught", error)

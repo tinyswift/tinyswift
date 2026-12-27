@@ -1,10 +1,12 @@
-worked guard
+worked
 defer 2
 defer caught Oops(n: -2)
+owned guard
 deinit 1
 defer 2
 defer caught Oops(n: -2)
-deinit 1
 caught Oops(n: -1)
+deinit 1
+caught Oops(n: -3)
 deinit 1
 caught Oops(n: -5)

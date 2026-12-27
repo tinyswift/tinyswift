@@ -960,7 +960,7 @@ void ts_co_wait_fd(int64_t fd, int64_t events) {
 }
 #else
 /* No stack switching here: a task runs to completion when it starts. */
-void ts_co_spawn(int64_t fn, int64_t arg, int64_t parallel) { (void)parallel; ((ts_co_fn)(intptr_t)fn)(arg); }
+void ts_co_spawn(int64_t fn, int64_t arg, int64_t parallel, int64_t busy) { (void)parallel; (void)busy; ((ts_co_fn)(intptr_t)fn)(arg); }
 int64_t ts_co_yield(void) { return 0; }
 int64_t ts_co_run(void) { return 0; }
 void ts_co_lock(int64_t key) { (void)key; }
