@@ -1381,6 +1381,30 @@ fn import_c_header() {
             String::from_utf8_lossy(&out.stderr)
         );
     }
+    // Constants keep their values: octal ones, enum values that cannot be
+    // imported and those that follow them.
+    for how in [&[][..], &["--no-cpp"]] {
+        let out = Command::new(bin()).arg("import-c").args(how).arg(src.join("values/values.h")).output().unwrap();
+        let swift = String::from_utf8_lossy(&out.stdout).into_owned();
+        for want in [
+            "let MODE = 0o644",
+            "let LOWEST = -0x10",
+            "let READ: Int32 = 8",
+            "let WRITE: Int32 = 16",
+            "let NEXT: Int32 = 17",
+            "// skipped: SHIFTED: only integer enum values of 32 bits are supported",
+            "// skipped: AFTER_SHIFTED: it follows an enum value that is not supported",
+            "let KNOWN: Int32 = -5",
+            "    var `repeat`: Int32",
+            "func after_all(_ `in`: Int32) -> Int32",
+        ] {
+            assert!(swift.contains(want), "missing {want:?} in:\n{swift}");
+        }
+        assert!(!swift.contains("TWICE"), "{swift}");
+        std::fs::write(dir.join("values.swift"), swift).unwrap();
+        let out = Command::new(bin()).arg("check").arg(dir.join("values.swift")).output().unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    }
     // Pointer fields (a linked list), pointers to pointers (`char **`,
     // `struct handle **`).
     std::fs::create_dir_all(dir.join("list")).unwrap();
