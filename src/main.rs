@@ -1000,7 +1000,12 @@ fn run_backend(opts: &Opts, file: &SourceFile, mut m: tinyswift::ir::Module) -> 
         return ExitCode::SUCCESS;
     }
     if matches!(opts.cmd.as_str(), "run-ir" | "emit-wasm") {
-        ir::rt::link_portable(&mut m);
+        let host = match opts.cmd.as_str() {
+            "run-ir" => ir::suspend::Host::Interpreter,
+            _ if opts.component => ir::suspend::Host::Preview2,
+            _ => ir::suspend::Host::Preview1,
+        };
+        ir::rt::link_portable(&mut m, host);
         debug_assert_eq!(ir::verify(&m), Ok(()));
     } else {
         ir::rt::link(&mut m);

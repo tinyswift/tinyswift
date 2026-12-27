@@ -115,6 +115,16 @@ export async function run(wasm, write, { stdin = "", args = [], files = new Map(
             new DataView(memory.buffer).setBigUint64(time, BigInt(Math.round(ms * 1e6)), true);
             return 0;
         },
+        poll_oneoff(subscriptions, events, count, happened) {
+            // Programs only wait for a time from now on the monotonic clock.
+            const view = new DataView(memory.buffer);
+            if (count !== 1 || view.getUint8(subscriptions + 8) !== 0) return 58; // ENOTSUP
+            const end = performance.now() + Number(view.getBigUint64(subscriptions + 24, true)) / 1e6;
+            while (performance.now() < end) {}
+            new Uint8Array(memory.buffer, events, 32).fill(0);
+            view.setUint32(happened, 1, true);
+            return 0;
+        },
         args_sizes_get(argc, bufSize) {
             const view = new DataView(memory.buffer);
             view.setUint32(argc, argv.length, true);

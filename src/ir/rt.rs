@@ -8,6 +8,10 @@ use std::sync::OnceLock;
 
 const SOURCE: &str = include_str!("runtime.swift");
 
+/// The function that gives the host memory for what it returns; programs
+/// that need one get the same from `lower`.
+const CABI_REALLOC: &str = "$cabi_realloc";
+
 /// Where the heap starts: the first page holds the runtime's data and
 /// scratch memory.
 pub const HEAP_START: u32 = 1 << 16;
@@ -41,11 +45,15 @@ fn functions(parallel: bool) -> &'static [Function] {
             if f.name == "main" || f.name == "$retain" || f.name == "$release" {
                 continue;
             }
-            f.name = names[f.name.as_str()].clone();
+            // For lists that WASI functions return.
+            if f.name != CABI_REALLOC {
+                f.name = names[f.name.as_str()].clone();
+            }
             for b in &mut f.blocks {
                 for i in &mut b.insts {
                     if let Op::Call(callee, _) = &mut i.op
                         && !callee.starts_with("c:")
+                        && !callee.starts_with("rt:")
                     {
                         *callee = names[callee.as_str()].clone();
                     }
@@ -205,17 +213,34 @@ impl StaticData {
 
 /// [`link`] for targets where a program cannot switch stacks (the
 /// interpreter and WebAssembly): tasks suspend by way of [`suspend`].
-pub fn link_portable(m: &mut Module) {
-    suspend::use_scheduler(m);
-    link(m);
+pub fn link_portable(m: &mut Module, host: suspend::Host) {
+    let wait = suspend::use_scheduler(m, host);
+    link_with(m, Some(wait));
     suspend::instrument(m);
 }
 
 /// Adds the runtime library's functions to `m`.
 pub fn link(m: &mut Module) {
+    link_with(m, None);
+}
+
+/// [`link`], with the runtime's function that `ts_host_wait` stands for in
+/// the scheduler, if the program uses that.
+pub(super) fn link_with(m: &mut Module, wait: Option<&str>) {
     // Unoptimized programs still have these.
     m.funcs.iter_mut().for_each(opt::finish);
-    m.funcs.extend(functions(m.parallel).iter().cloned());
+    let program = m.funcs.len();
+    let has_realloc = m.funcs.iter().any(|f| f.name == CABI_REALLOC);
+    m.funcs.extend(functions(m.parallel).iter().filter(|f| !has_realloc || f.name != CABI_REALLOC).cloned());
+    if let Some(wait) = wait {
+        for i in m.funcs[program..].iter_mut().flat_map(|f| &mut f.blocks).flat_map(|b| &mut b.insts) {
+            if let Op::Call(name, _) = &mut i.op
+                && name == "c:ts_host_wait"
+            {
+                *name = wait.to_string();
+            }
+        }
+    }
     if m.parallel {
         m.c_source =
             format!("#define TS_PARALLEL 1\n{}{}{}", m.c_source, crate::parallel::PARALLEL_C, crate::parallel::ONCE_C);

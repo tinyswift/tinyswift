@@ -36,7 +36,7 @@ use super::*;
 use std::collections::{BTreeMap, BTreeSet as Set};
 
 /// The functions of `crate::coro` and the scheduler's for them.
-const SCHEDULER: [(&str, &str); 8] = [
+const SCHEDULER: [(&str, &str); 10] = [
     ("ts_co_spawn", "rt:_tsCoSpawn"),
     ("ts_co_wake", "rt:_tsCoWake"),
     ("ts_par_mutex_lock", "rt:_tsCoHold"),
@@ -45,11 +45,25 @@ const SCHEDULER: [(&str, &str); 8] = [
     ("ts_co_yield", "rt:_tsCoYield"),
     ("ts_co_sleep", "rt:_tsCoSleep"),
     ("ts_co_run", "rt:_tsCoRun"),
+    // Only WebAssembly has these: waiting for a WASI 0.2 pollable.
+    (POLL, "rt:_tsCoPoll"),
+    ("ts_co_unpoll", "rt:_tsCoUnpoll"),
 ];
+const POLL: &str = "ts_co_poll";
 /// Makes room for the state of a function that is being suspended.
 pub(super) const SAVE: &str = "rt:_tsCoSave";
 /// Those that suspend the running task.
-pub(super) const WAITING: [&str; 4] = ["rt:_tsCoPark", "rt:_tsCoYield", "rt:_tsCoSleep", "rt:_tsCoRun"];
+pub(super) const WAITING: [&str; 5] = ["rt:_tsCoPark", "rt:_tsCoYield", "rt:_tsCoSleep", "rt:_tsCoRun", "rt:_tsCoPoll"];
+
+/// What runs the program, and so how it waits when no task can go on.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Host {
+    Interpreter,
+    /// A WebAssembly module for WASI preview 1.
+    Preview1,
+    /// A WASI 0.2 component.
+    Preview2,
+}
 
 const SUSPENDING: i128 = 1;
 const RESUMING: i128 = 2;
@@ -57,8 +71,9 @@ const RESUMING: i128 = 2;
 type Signature = (Vec<Type>, Vec<Type>);
 
 /// Makes the program call the scheduler in the runtime library, before that
-/// is linked.
-pub(super) fn use_scheduler(m: &mut Module) {
+/// is linked. Returns the runtime's function for `ts_host_wait`.
+pub(super) fn use_scheduler(m: &mut Module, host: Host) -> &'static str {
+    let mut polls = false;
     for b in m.funcs.iter_mut().flat_map(|f| &mut f.blocks) {
         b.insts.retain_mut(|i| {
             let Op::Call(name, _) = &mut i.op else { return true };
@@ -68,11 +83,19 @@ pub(super) fn use_scheduler(m: &mut Module) {
             if matches!(c, "ts_co_lock" | "ts_co_unlock") {
                 return false;
             }
-            if let Some((_, ours)) = SCHEDULER.iter().find(|(theirs, _)| *theirs == c) {
+            if let Some((theirs, ours)) = SCHEDULER.iter().find(|(name, _)| *name == c) {
+                polls |= *theirs == POLL;
                 *name = ours.to_string();
             }
             true
         });
+    }
+    match host {
+        // Whatever makes pollables has the functions for them.
+        _ if polls => "rt:_tsWaitPolling",
+        Host::Interpreter => "rt:_tsWaitSpinning",
+        Host::Preview1 => "rt:_tsWaitPreview1",
+        Host::Preview2 => "rt:_tsWaitPreview2",
     }
 }
 
@@ -603,7 +626,7 @@ mod tests {
             if optimize {
                 opt::optimize_program(&mut m);
             }
-            rt::link_portable(&mut m);
+            rt::link_portable(&mut m, Host::Interpreter);
             assert_eq!(verify(&m), Ok(()));
             let mut out = String::new();
             // Nothing leaks either.
@@ -630,8 +653,8 @@ mod tests {
         let checked = crate::check(src).unwrap_or_else(|d| panic!("{}", d.message)).one_thread();
         let mut m = lower::lower(&checked, "main").unwrap_or_else(|d| panic!("{}", d.message));
         opt::optimize_program(&mut m);
-        use_scheduler(&mut m);
-        rt::link(&mut m);
+        let wait = use_scheduler(&mut m, Host::Interpreter);
+        rt::link_with(&mut m, Some(wait));
         let before = m.clone();
         instrument(&mut m);
         let same = |name: &str| before.func(name) == m.func(name);

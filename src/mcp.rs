@@ -259,7 +259,7 @@ fn run(file: &SourceFile, checked: &crate::sema::Checked, module: &str, steps: u
         Err(d) => return (format!("{}\n(the interpreter cannot run this program yet)", file.render(&d)), true),
     };
     ir::opt::optimize_program(&mut m);
-    ir::rt::link_portable(&mut m);
+    ir::rt::link_portable(&mut m, ir::suspend::Host::Interpreter);
     let (out, result) = ir::interp::run_sandboxed(m, steps);
     let sep = if out.is_empty() || out.ends_with('\n') { "" } else { "\n" };
     match result {

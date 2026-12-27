@@ -30,7 +30,8 @@ serveHTTP(port: 8080) { request in
 Accepting, reading and writing wait for the socket to be ready while other
 tasks run, so a server can give each connection its own `Task`, and a
 client that stays silent doesn't hold up the rest. When every task waits
-for I/O, the program sleeps in `poll`.
+for I/O, the program sleeps in `poll`. Looking up a host name natively does
+hold up the other tasks.
 
 Hosts are names, resolved with the system's resolver (`resolveAddress`,
 which prefers IPv4), or IPv4 or IPv6 addresses (`parseIPv6` reads `::1`,
@@ -50,8 +51,8 @@ tinyswift emit-wasm --component -o web.wasm
 wasmtime run -S inherit-network,allow-ip-name-lookup web.wasm serve 8080
 ```
 
-In WebAssembly, waiting for the network holds up every task, so `serveHTTP`
-serves one connection at a time there, and a client that stays silent does
-hold up the rest.
+Tasks that wait for the network let the others run there too, so `serveHTTP`
+serves many connections at once. Closing a connection or listener ends the
+waits of other tasks for it, as if it had failed.
 `TCPConnection.fd` and `waitForIO` (and so the `TLS` package) are for native
 programs only.
