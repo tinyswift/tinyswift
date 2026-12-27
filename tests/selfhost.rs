@@ -839,7 +839,13 @@ fn ported_checker_agrees() {
     std::fs::write(&library, tinyswift::sema::library_source()).unwrap();
     let input = dir.join("files.txt");
     std::fs::write(&input, texts.iter().map(|t| format!("{t}\n@@@@\n")).collect::<String>()).unwrap();
-    let out = Command::new(&exe).arg(&library).arg(&input).output().unwrap();
+    // The Rust compiler passes the checker's large structs by their parts, so
+    // this copy needs a little over 8 MB of stack for `tests/tasks/parallel.swift`.
+    let out = Command::new("sh")
+        .args(["-c", "ulimit -s 32768 && exec \"$0\" \"$@\""])
+        .args([&exe, &library, &input])
+        .output()
+        .unwrap();
     self_check(&exe, &library, &dir);
     access_check(&exe, &library, &dir);
     let _ = std::fs::remove_dir_all(&dir);
