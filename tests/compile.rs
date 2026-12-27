@@ -685,6 +685,29 @@ fn json_diagnostics() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// What is left open in one file is an error at its end, not in the next.
+#[test]
+fn files_end_where_they_end() {
+    let dir = temp_dir("file-ends");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("main.swift"), "print(1)\n").unwrap();
+    for (open, want) in [
+        ("struct A {\n    func f() {\n    }\n", "a.swift:4:1: error: expected '}' at end of struct"),
+        ("struct A {\n    func f() {", "a.swift:2:15: error: expected '}' at end of block"),
+        ("let x = [1,\n", "a.swift:2:1: error: expected expression, found end of file"),
+        ("let x = 1 /* one\n", "a.swift:1:11: error: unterminated '/*' comment"),
+        ("private struct A {\n", "a.swift:2:1: error: expected '}' at end of struct"),
+    ] {
+        std::fs::write(dir.join("a.swift"), open).unwrap();
+        for files in [["a.swift", "main.swift"], ["main.swift", "a.swift"]] {
+            let out = Command::new(bin()).arg("check").args(files).current_dir(&dir).output().unwrap();
+            let err = String::from_utf8_lossy(&out.stderr);
+            assert_eq!(err.lines().next(), Some(want), "{files:?}");
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn examples_compile() {
     for file in swift_files("examples").into_iter().chain(swift_files("benchmarks")) {

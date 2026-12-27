@@ -35,16 +35,14 @@ use diag::Diagnostic;
 
 /// Runs the front end (lex, parse, type check) on one source file.
 pub fn check(src: &str) -> Result<sema::Checked, Diagnostic> {
-    let tokens = lexer::lex(src)?;
-    let program = parser::parse(tokens)?;
-    sema::check(program)
+    check_module(&diag::SourceFile::new("", src))
 }
 
 /// Runs the front end on a module of one or more files. With several
 /// files, only the one named `main.swift` may contain top-level code, as
 /// in Swift.
 pub fn check_module(file: &diag::SourceFile) -> Result<sema::Checked, Diagnostic> {
-    let tokens = lexer::lex(&file.text)?;
+    let tokens = lexer::lex_files(file)?;
     let mut program = parser::parse_source(tokens, Some(std::rc::Rc::new(file.clone())))?;
     modules::resolve(&mut program, file)?;
     if file.file_count() > 1 {
@@ -134,7 +132,7 @@ pub fn test_module(
     let mut file = diag::SourceFile::concat(files.clone());
     file.set_modules(modules);
     file.conditions = conditions.clone();
-    let tests = lexer::lex(&file.text)
+    let tests = lexer::lex_files(&file)
         .and_then(|t| parser::parse_source(t, Some(std::rc::Rc::new(file.clone()))))
         .map_err(|d| file.render(&d))?
         .tests;

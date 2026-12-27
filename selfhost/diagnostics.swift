@@ -49,8 +49,9 @@ final class Sources {
     }
 
     func add(_ name: String, characters: [Character]) {
-        // Every file starts on a new line.
-        if let last = chars.last, last != "\n" {
+        // A line break after each file, so that the end of one is not the
+        // start of the next.
+        if !names.isEmpty {
             chars.append("\n")
         }
         names.append(name)
@@ -81,6 +82,10 @@ final class Sources {
     func tokenEnd(_ at: Int) -> Int {
         if at >= chars.count {
             return chars.count
+        }
+        if chars[at] == "\n" {
+            // The end of a file.
+            return at
         }
         if let end = files?.joinedEnds[at] {
             return end

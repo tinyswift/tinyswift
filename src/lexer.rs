@@ -1,7 +1,7 @@
 //! Lexer: turns source text into tokens.
 
 use crate::ast::BinOp;
-use crate::diag::{Diagnostic, Result, Span};
+use crate::diag::{Diagnostic, Result, SourceFile, Span};
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum StrPart {
@@ -198,6 +198,18 @@ pub struct Token {
 
 pub fn lex(src: &str) -> Result<Vec<Token>> {
     Lexer { src: src.as_bytes(), text: src, pos: 0, base: 0 }.run()
+}
+
+/// The tokens of a module's files, one file after the other, each ending
+/// with `Tok::Eof`.
+pub fn lex_files(file: &SourceFile) -> Result<Vec<Token>> {
+    let mut out = Vec::new();
+    for i in 0..file.file_count() {
+        let base = file.file_start(i);
+        let text = &file.text[base..file.file_end(i)];
+        out.append(&mut Lexer { src: text.as_bytes(), text, pos: 0, base }.run()?);
+    }
+    Ok(out)
 }
 
 struct Lexer<'a> {

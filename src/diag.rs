@@ -59,8 +59,9 @@ impl Diagnostic {
 
 pub type Result<T> = std::result::Result<T, Diagnostic>;
 
-/// The source of a module: one or more files, concatenated (each starting
-/// on a new line), plus a line index, used to render diagnostics. Spans are
+/// The source of a module: one or more files, concatenated (with a
+/// line break after each but the last, so that the end of one is not the
+/// start of the next), plus a line index, used to render diagnostics. Spans are
 /// byte offsets into the concatenated text.
 #[derive(Clone)]
 pub struct SourceFile {
@@ -98,7 +99,7 @@ impl SourceFile {
         let mut text = String::new();
         let mut parts = Vec::new();
         for (name, t) in files {
-            if !text.is_empty() && !text.ends_with('\n') {
+            if !parts.is_empty() {
                 text.push('\n');
             }
             parts.push(Part { name, module: String::new(), start: text.len(), first_line: 0 });
@@ -164,6 +165,11 @@ impl SourceFile {
     /// Where file `i` starts in the text.
     pub fn file_start(&self, i: usize) -> usize {
         self.parts[i].start
+    }
+
+    /// Where the text of file `i` ends.
+    pub fn file_end(&self, i: usize) -> usize {
+        self.parts.get(i + 1).map_or(self.text.len(), |p| p.start - 1)
     }
 
     /// The index of the file containing byte `offset`.

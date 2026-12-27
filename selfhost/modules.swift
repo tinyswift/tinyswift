@@ -274,7 +274,8 @@ func fileTokens(_ chars: [Character], _ sources: SourceFiles, _ conditions: Cond
     var tokens: [[Token]] = []
     let starts = sources.starts
     for k in 0..<starts.count {
-        let end = k + 1 < starts.count ? starts[k + 1] : chars.count
+        // (A line break separates the files.)
+        let end = k + 1 < starts.count ? starts[k + 1] - 1 : chars.count
         var lexer = Lexer(src: chars, end: end, pos: starts[k], inner: false)
         tokens.append(try lexer.run())
     }
@@ -369,8 +370,40 @@ func splitFirstDot(_ name: String) -> (String, String) {
     return (String(chars[..<k]), String(chars[k...]))
 }
 
-// Resolves the names in the files of a program. Without dependencies and
-// private declarations there is one namespace, and nothing to do.
+// Whether a declaration of `name` must be renamed because the library has
+// one. Without dependencies, a function replaces the library's of its name,
+// but a type must not: the library's own code uses it.
+func hidesLibrary(_ name: String, _ library: [String: Bool], _ sources: SourceFiles) -> Bool {
+    guard let isFunc = library[name] else {
+        return false
+    }
+    return sources.hasDependencies || !isFunc
+}
+
+// The names an item declares, and where, if that is not where the item is.
+func declaredNames(_ item: Item) -> ([String], [Int]) {
+    switch item {
+    case .extensionDecl:
+        return ([], [])
+    case .statement(let s):
+        switch s.kind {
+        case .varDecl(_, let n, _, _):
+            return ([n], s.namesAt)
+        case .tupleDecl(_, let ns, _):
+            return (ns, s.namesAt)
+        default:
+            return ([], [])
+        }
+    case .function(let f):
+        return ([f.name], [])
+    default:
+        return ([declaredName(item)], [])
+    }
+}
+
+// Resolves the names in the files of a program. Without dependencies,
+// private declarations and names the library's types have too, there is one
+// namespace, and nothing to do.
 func resolveNames(_ files: [File], _ sources: SourceFiles, _ library: Library) throws -> [File] {
     var restricted = false
     for f in files {
@@ -382,8 +415,17 @@ func resolveNames(_ files: [File], _ sources: SourceFiles, _ library: Library) t
         return files
     }
     var out = files
-    if sources.hasDependencies || restricted {
-        out = try Resolver(files, sources, libraryNames(library)).program(files)
+    let known = libraryNames(library)
+    var clash = false
+    for f in files {
+        for item in f.items {
+            for n in declaredNames(item).0 where hidesLibrary(n, known, sources) {
+                clash = true
+            }
+        }
+    }
+    if sources.hasDependencies || restricted || clash {
+        out = try Resolver(files, sources, known).program(files)
     }
     out[0].sources = sources
     return out
@@ -436,28 +478,8 @@ final class Resolver {
         for k in 0..<files.count {
             for item in files[k].items {
                 let place = itemPlace(item)
-                var names: [String] = []
-                var places: [Int] = []
-                var isFunc = false
-                switch item {
-                case .extensionDecl:
-                    break
-                case .statement(let s):
-                    switch s.kind {
-                    case .varDecl(_, let n, _, _):
-                        names = [n]
-                    case .tupleDecl(_, let ns, _):
-                        names = ns
-                    default:
-                        break
-                    }
-                    places = s.namesAt
-                case .function(let f):
-                    names = [f.name]
-                    isFunc = true
-                default:
-                    names = [declaredName(item)]
-                }
+                let (names, places) = declaredNames(item)
+                let isFunc = isFunction(item)
                 for i in 0..<names.count {
                     // Operators belong to all modules, as in Swift, and a
                     // nested type to the type around it.
@@ -484,12 +506,9 @@ final class Resolver {
                 modulesOf[f.name, default: []].append(m)
             }
         }
-        // Without dependencies, the type checker tells the program's names
-        // from the library's.
-        let deps = sources.hasDependencies
         for f in found {
             let m = sources.modules[f.file]
-            let clash = (m != sources.root && modulesOf[f.name]!.count > 1) || (deps && library[f.name] != nil)
+            let clash = (m != sources.root && modulesOf[f.name]!.count > 1) || hidesLibrary(f.name, library, sources)
             // Overloads: visible if one is.
             var d = decls[m]?[f.name]
                 ?? TopDecl(isFunc: f.isFunc, level: f.level, real: clash ? "\(f.name)\(renameMark)\(m)" : f.name)
@@ -514,7 +533,7 @@ final class Resolver {
             if let d = decls[sources.modules[f.file]]?[f.name], !(d.isFunc && f.isFunc) {
                 // Not overloads: the type checker reports them.
                 real = d.real
-            } else if modulesOf[f.name] != nil || fileOf[f.name]! < 0 || (deps && library[f.name] != nil) {
+            } else if modulesOf[f.name] != nil || fileOf[f.name]! < 0 || hidesLibrary(f.name, library, sources) {
                 real = "\(f.name)\(renameMark)\(privateTag)\(f.file)"
             }
             var d = hidden[f.file][f.name] ?? TopDecl(isFunc: f.isFunc, level: f.level, real: real)

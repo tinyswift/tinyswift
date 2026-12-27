@@ -101,6 +101,7 @@ fn top_level(tokens: &[Token], file: &SourceFile) -> HashMap<String, HashSet<Str
         match &t.tok {
             Tok::LBrace => depth += 1,
             Tok::RBrace => depth = depth.saturating_sub(1),
+            Tok::Eof => depth = 0,
             _ if depth > 0 => {}
             tok => {
                 let keyword = match tok {
@@ -255,12 +256,15 @@ struct Resolver<'a> {
 }
 
 /// Resolves the names in `program`, parsed from `file`. Without
-/// dependencies and private declarations there is one namespace, and
-/// nothing to do.
+/// dependencies, private declarations and names the library's types have
+/// too, there is one namespace, and nothing to do.
 pub fn resolve(program: &mut Program, file: &SourceFile) -> Result<()> {
     program.file_modules =
         (0..file.file_count()).map(|i| file.file_start(i)).map(|s| (s, file.module_at(s).to_string())).collect();
-    if !file.has_dependencies() && !program.access.values().any(AccessMark::restricted) {
+    if !file.has_dependencies()
+        && !program.access.values().any(AccessMark::restricted)
+        && !program.items.iter().any(|i| declared_names(i).iter().any(|(n, _)| hides_library(n, file)))
+    {
         return Ok(());
     }
     let mut imports = vec![HashSet::new(); file.file_count()];
@@ -332,6 +336,29 @@ fn item_span(item: &Item) -> Span {
     }
 }
 
+/// The names an item declares, and where.
+fn declared_names(item: &Item) -> Vec<(&str, Span)> {
+    match item {
+        Item::Protocol(ProtocolDecl { name, .. })
+        | Item::Enum(EnumDecl { name, .. })
+        | Item::TypeAlias { name, .. }
+        | Item::Struct(StructDecl { name, .. })
+        | Item::Func(FuncDecl { name, .. }) => vec![(name, item_span(item))],
+        Item::Stmt(Stmt { kind: StmtKind::VarDecl { name, name_span, .. }, .. }) => vec![(name, *name_span)],
+        Item::Stmt(Stmt { kind: StmtKind::TupleDecl { names, .. }, .. }) => {
+            names.iter().flatten().map(|(n, s)| (n.as_str(), *s)).collect()
+        }
+        Item::Stmt(_) | Item::Extension(_) => Vec::new(),
+    }
+}
+
+/// Whether a declaration of `name` must be renamed because the library
+/// has one. Without dependencies, a function replaces the library's of
+/// its name, but a type must not: the library's own code uses it.
+fn hides_library(name: &str, file: &SourceFile) -> bool {
+    sema::library_names().get(name).is_some_and(|func| file.has_dependencies() || !func)
+}
+
 type Decls = HashMap<String, Decl>;
 
 /// The top-level declarations of each module, with their real names, those
@@ -357,17 +384,8 @@ fn collect(program: &Program, file: &SourceFile) -> (HashMap<String, Decls>, Vec
                 }
             }
         };
-        match item {
-            Item::Protocol(ProtocolDecl { name, .. })
-            | Item::Enum(EnumDecl { name, .. })
-            | Item::TypeAlias { name, .. }
-            | Item::Struct(StructDecl { name, .. }) => add(name, false, span),
-            Item::Func(f) => add(&f.name, true, span),
-            Item::Stmt(Stmt { kind: StmtKind::VarDecl { name, name_span, .. }, .. }) => add(name, false, *name_span),
-            Item::Stmt(Stmt { kind: StmtKind::TupleDecl { names, .. }, .. }) => {
-                names.iter().flatten().for_each(|(n, s)| add(n, false, *s));
-            }
-            Item::Stmt(_) | Item::Extension(_) => {}
+        for (name, at) in declared_names(item) {
+            add(name, matches!(item, Item::Func(_)), at);
         }
     }
     let mut modules_of: HashMap<&str, HashSet<&str>> = HashMap::new();
@@ -375,12 +393,9 @@ fn collect(program: &Program, file: &SourceFile) -> (HashMap<String, Decls>, Vec
         modules_of.entry(name).or_default().insert(module);
     }
     let root = file.root_module();
-    // Without dependencies, the type checker tells the program's names from
-    // the library's.
-    let in_library = |name: &str| file.has_dependencies() && sema::library_names().contains_key(name);
     let mut out: HashMap<String, HashMap<String, Decl>> = HashMap::new();
     for (module, name, func, level) in &found {
-        let clash = module != root && modules_of[name.as_str()].len() > 1 || in_library(name);
+        let clash = module != root && modules_of[name.as_str()].len() > 1 || hides_library(name, file);
         let real = if clash { format!("{name}{MARK}{module}") } else { name.clone() };
         let decls = out.entry(module.clone()).or_default();
         let d = decls.entry(name.clone()).or_insert(Decl { func: *func, level: *level, real });
@@ -396,7 +411,7 @@ fn collect(program: &Program, file: &SourceFile) -> (HashMap<String, Decls>, Vec
         let real = match own {
             // Not overloads: the type checker reports them.
             Some(d) if !(d.func && *func) => d.real.clone(),
-            _ if elsewhere || in_library(name) => format!("{name}{MARK}{PRIVATE}{at}"),
+            _ if elsewhere || hides_library(name, file) => format!("{name}{MARK}{PRIVATE}{at}"),
             _ => name.clone(),
         };
         let d = hidden[*at].entry(name.clone()).or_insert(Decl { func: *func, level: *level, real });
