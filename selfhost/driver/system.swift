@@ -195,8 +195,8 @@ func capture(_ command: [String], input: String? = nil) -> ProgramResult {
 }
 
 // What `command` prints, or nil if it fails. Its errors go where this
-// program's go.
-func output(_ command: [String]) -> String? {
+// program's go, or nowhere if it is to be `quiet`.
+func output(_ command: [String], quiet: Bool = false) -> String? {
     let ends = UnsafeMutablePointer<Int32>.allocate(capacity: 2)
     defer { ends.deallocate() }
     if c_pipe(ends) != 0 {
@@ -207,6 +207,9 @@ func output(_ command: [String]) -> String? {
         _ = c_dup2(ends[1], 1)
         _ = c_close(ends[0])
         _ = c_close(ends[1])
+        if quiet, let null = openFile("/dev/null", "wb") {
+            _ = c_dup2(c_fileno(null), 2)
+        }
         become(command)
         c_exitNow(127)
     }

@@ -12,8 +12,10 @@
 @_extern(c, "send") func c_send(_ fd: Int32, _ buf: UnsafePointer<UInt8>, _ count: Int, _ flags: Int32) -> Int
 @_extern(c, "close") func c_close(_ fd: Int32) -> Int32
 // tinyswift's task runtime: waits until `fd` is ready (1: to read, 4: to
-// write) while other tasks run.
-@_extern(c) func ts_co_wait_fd(_ fd: Int, _ events: Int)
+// write) while other tasks run; 0 if it was closed in the meantime.
+@_extern(c) func ts_co_wait_fd(_ fd: Int, _ events: Int) -> Int
+// Ends every task's wait for `fd`.
+@_extern(c) func ts_co_unwait_fd(_ fd: Int)
 @_extern(c, "getaddrinfo") func c_getaddrinfo(
     _ node: UnsafePointer<Int8>,
     _ service: UnsafeRawPointer?,
@@ -26,9 +28,12 @@
 typealias SocketHandle = Int32
 
 /// Waits until `fd` is readable (or else writable); other tasks run in
-/// the meantime. For libraries that drive a socket themselves, like TLS.
-public func waitForIO(_ fd: Int32, readable: Bool) {
-    ts_co_wait_fd(Int(fd), readable ? 1 : 4)
+/// the meantime. False if the connection was closed while it waited: `fd`
+/// may be another file by then. For libraries that drive a socket
+/// themselves, like TLS.
+@discardableResult
+public func waitForIO(_ fd: Int32, readable: Bool) -> Bool {
+    return ts_co_wait_fd(Int(fd), readable ? 1 : 4) != 0
 }
 
 /// Makes sending on `fd` after the other end hung up an error, instead of
@@ -201,7 +206,9 @@ func openListener(_ ip: [UInt8], _ port: Int, _ backlog: Int) -> SocketHandle? {
 
 /// The next connection to the listener `fd`, or nil if accepting failed.
 func acceptConnection(_ fd: SocketHandle) -> SocketHandle? {
-    ts_co_wait_fd(Int(fd), 1)
+    if !waitForIO(fd, readable: true) {
+        return nil
+    }
     let c = c_accept(fd, nil, nil)
     if c < 0 {
         return nil
@@ -212,9 +219,11 @@ func acceptConnection(_ fd: SocketHandle) -> SocketHandle? {
 
 /// Up to `max` bytes; empty at the end of the stream.
 func receiveBytes(_ fd: SocketHandle, max: Int) -> [UInt8] {
+    if !waitForIO(fd, readable: true) {
+        return []
+    }
     let buf = UnsafeMutablePointer<UInt8>.allocate(capacity: max)
     defer { buf.deallocate() }
-    ts_co_wait_fd(Int(fd), 1)
     let n = c_read(fd, buf, max)
     var out: [UInt8] = []
     var i = 0
@@ -239,7 +248,9 @@ let sendFlags: Int32 = 0x80 | 0x20000
 func sendBytes(_ fd: SocketHandle, _ bytes: UnsafeMutablePointer<UInt8>, count: Int) -> Bool {
     var sent = 0
     while sent < count {
-        ts_co_wait_fd(Int(fd), 4)
+        if !waitForIO(fd, readable: false) {
+            return false
+        }
         // As much as fits: waiting for the rest in here
         // would hold up the other tasks, and one of them may be the reader.
         let n = c_send(fd, UnsafePointer(bytes + sent), count - sent, sendFlags)
@@ -251,7 +262,10 @@ func sendBytes(_ fd: SocketHandle, _ bytes: UnsafeMutablePointer<UInt8>, count: 
     return true
 }
 
+/// Closes a connection or a listener. Tasks that wait for it go on, as if
+/// it had failed.
 func closeSocket(_ fd: SocketHandle) {
+    ts_co_unwait_fd(Int(fd))
     _ = c_close(fd)
 }
 #endif

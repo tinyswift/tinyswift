@@ -118,6 +118,9 @@ func drive(_ args: [String], _ backend: String) -> Int32 {
         if args.first == "fmt" {
             return try formatCommand(args)
         }
+        if args.first == "import-c" {
+            return try importHeader(args, backend)
+        }
         if args == ["lsp"] {
             return try serveLanguage(librarySource(backend))
         }

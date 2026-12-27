@@ -30,6 +30,12 @@ public final class TCPConnection {
         return TCPConnection(handle: handle)
     }
 
+    /// What arrives, past `buffer`; nothing once closed, when the handle
+    /// may be another connection's.
+    func receive(max: Int) -> [UInt8] {
+        return closed ? [] : receiveBytes(handle, max: max)
+    }
+
     /// Up to `max` bytes; empty at the end of the stream.
     public func read(max: Int = 4096) -> [UInt8] {
         if !buffer.isEmpty {
@@ -38,7 +44,7 @@ public final class TCPConnection {
             buffer.removeFirst(n)
             return out
         }
-        return receiveBytes(handle, max: max)
+        return receive(max: max)
     }
 
     /// The next line without its `\r\n` (or `\n`), or nil at the end of
@@ -54,7 +60,7 @@ public final class TCPConnection {
                 return String(decoding: line, as: UTF8.self)
             }
             // Not `read`, which would return the part of a line in `buffer`.
-            let more = receiveBytes(handle, max: 4096)
+            let more = receive(max: 4096)
             if more.isEmpty {
                 if buffer.isEmpty {
                     return nil
@@ -95,6 +101,9 @@ public final class TCPConnection {
     /// Writes all of `bytes`; false if the connection failed.
     @discardableResult
     public func write(bytes: [UInt8]) -> Bool {
+        if closed {
+            return false
+        }
         if bytes.isEmpty {
             return true
         }
@@ -111,6 +120,8 @@ public final class TCPConnection {
         return write(bytes: Array(text.utf8))
     }
 
+    /// Closes the connection. Other tasks' reads and writes that wait for
+    /// it end, as if it had failed.
     public func close() {
         if !closed {
             closed = true
@@ -123,6 +134,7 @@ public final class TCPConnection {
 public final class TCPListener {
     let handle: SocketHandle
     public let port: Int
+    var closed = false
 
     init(handle: SocketHandle, port: Int) {
         self.handle = handle
@@ -138,16 +150,20 @@ public final class TCPListener {
         return TCPListener(handle: handle, port: port)
     }
 
-    /// The next connection, or nil if accepting failed. Other tasks run
-    /// while it waits.
+    /// The next connection, or nil if accepting failed or the listener was
+    /// closed. Other tasks run while it waits.
     public func accept() -> TCPConnection? {
-        guard let c = acceptConnection(handle) else {
+        guard !closed, let c = acceptConnection(handle) else {
             return nil
         }
         return TCPConnection(handle: c)
     }
 
+    /// Closes the listener. Other tasks' `accept` returns nil.
     public func close() {
-        closeSocket(handle)
+        if !closed {
+            closed = true
+            closeSocket(handle)
+        }
     }
 }

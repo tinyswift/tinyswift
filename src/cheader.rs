@@ -10,6 +10,9 @@
 //! (`cc -E -dD`), so headers that build declarations with macros work, and
 //! the types of the headers it includes are known; only the declarations
 //! of the header itself are imported.
+//!
+//! selfhost/driver/cheader.swift is the same in tinyswift: a change here
+//! must be made there too.
 
 use std::collections::HashMap;
 
@@ -37,31 +40,52 @@ struct Importer {
     out: Vec<String>,
 }
 
-/// Removes comments and joins continued lines.
+/// Removes comments and joins continued lines. What looks like a comment in
+/// a string (`#define ALL "/*"`) stays.
 fn strip_comments(src: &str) -> String {
-    let mut out = String::with_capacity(src.len());
+    let mut out = Vec::with_capacity(src.len());
     let b = src.as_bytes();
     let mut i = 0;
+    // The quote that ends the string or character here.
+    let mut quote = None;
     while i < b.len() {
-        if b[i] == b'/' && b.get(i + 1) == Some(&b'*') {
+        if b[i] == b'\\' && b.get(i + 1) == Some(&b'\n') {
+            i += 2;
+        } else if let Some(q) = quote {
+            if b[i] == b'\\' && i + 1 < b.len() {
+                out.push(b[i]);
+                i += 1;
+            } else if b[i] == q || b[i] == b'\n' {
+                quote = None;
+            }
+            out.push(b[i]);
+            i += 1;
+        } else if b[i] == b'/' && b.get(i + 1) == Some(&b'*') {
             i += 2;
             while i + 1 < b.len() && !(b[i] == b'*' && b[i + 1] == b'/') {
                 i += 1;
             }
             i += 2;
-            out.push(' ');
+            out.push(b' ');
         } else if b[i] == b'/' && b.get(i + 1) == Some(&b'/') {
             while i < b.len() && b[i] != b'\n' {
                 i += 1;
             }
-        } else if b[i] == b'\\' && b.get(i + 1) == Some(&b'\n') {
-            i += 2;
         } else {
-            out.push(b[i] as char);
+            if b[i] == b'"' || b[i] == b'\'' {
+                quote = Some(b[i]);
+            }
+            out.push(b[i]);
             i += 1;
         }
     }
-    out
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// Whether `c` can be in a C identifier or number. As C compilers do, this
+/// takes everything outside ASCII for a letter.
+fn is_word(c: char) -> bool {
+    c.is_ascii_alphanumeric() || c == '_' || !c.is_ascii()
 }
 
 /// Splits C source into identifiers, numbers and punctuation.
@@ -71,20 +95,46 @@ fn tokens(src: &str) -> Vec<String> {
     let mut i = 0;
     while i < cs.len() {
         let c = cs[i];
-        if c.is_whitespace() {
-            i += 1;
-        } else if c.is_alphanumeric() || c == '_' {
+        if is_word(c) {
             let s = i;
-            while i < cs.len() && (cs[i].is_alphanumeric() || cs[i] == '_') {
+            while i < cs.len() && is_word(cs[i]) {
                 i += 1;
             }
             out.push(cs[s..i].iter().collect());
         } else {
-            out.push(c.to_string());
+            if !is_space(c) {
+                out.push(c.to_string());
+            }
             i += 1;
         }
     }
     out
+}
+
+fn is_space(c: char) -> bool {
+    matches!(c, ' ' | '\t'..='\r')
+}
+
+/// Whether `t` is a name, not a number or punctuation.
+fn is_name(t: &str) -> bool {
+    t.chars().next().is_some_and(|c| is_word(c) && !c.is_ascii_digit())
+}
+
+/// The value of a C integer constant, `42`, `052` or `0x2aUL`, and how Swift
+/// writes it.
+fn integer(text: &str) -> Option<(i64, String)> {
+    let digits = text.trim_end_matches(['u', 'U', 'l', 'L']);
+    let (prefix, radix, digits) = if let Some(d) = digits.strip_prefix("0x").or(digits.strip_prefix("0X")) {
+        ("0x", 16, d)
+    } else if digits.len() > 1 && digits.starts_with('0') {
+        ("0o", 8, &digits[1..])
+    } else {
+        ("", 10, digits)
+    };
+    if !digits.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    Some((i64::from_str_radix(digits, radix).ok()?, format!("{prefix}{digits}")))
 }
 
 /// Drops what system headers wrap declarations in: attributes and asm
@@ -243,7 +293,7 @@ impl Importer {
     /// Splits `const char *name` into type words, pointer levels and name.
     fn declarator(toks: &[String]) -> Option<(Vec<&str>, Vec<bool>, String)> {
         let name = toks.last()?.clone();
-        if !name.chars().next().is_some_and(|c| c.is_alphabetic() || c == '_') {
+        if !is_name(&name) {
             return None;
         }
         let mut words = Vec::new();
@@ -274,7 +324,7 @@ impl Importer {
                 match self.ctype(&words, &stars) {
                     Ok(t) => {
                         let elem = Self::swift(&t);
-                        fields.push(format!("    var {field}: ({})", vec![elem; n].join(", ")));
+                        fields.push(format!("    var {}: ({})", swift_ident(&field), vec![elem; n].join(", ")));
                         continue;
                     }
                     Err(e) => {
@@ -297,7 +347,7 @@ impl Importer {
             }
             for (stars, n) in names {
                 match self.ctype(&words, &stars) {
-                    Ok(t) => fields.push(format!("    var {n}: {}", Self::swift(&t))),
+                    Ok(t) => fields.push(format!("    var {}: {}", swift_ident(&n), Self::swift(&t))),
                     Err(e) => {
                         self.out.push(format!("// skipped: struct {name}: {e}"));
                         return false;
@@ -320,6 +370,9 @@ impl Importer {
             Ok(t) => t,
             Err(e) => return self.out.push(format!("// skipped: {name}: {e}")),
         };
+        if close < open {
+            return;
+        }
         let inner = &toks[open + 1..close];
         let mut params = Vec::new();
         if !(inner.is_empty() || inner == ["void"]) {
@@ -402,7 +455,7 @@ impl Importer {
             for q in split_top(inner) {
                 // Drop a parameter name: the last word, after a type.
                 let named = q.len() > 1
-                    && q.last().is_some_and(|w| w.chars().all(|c| c.is_alphanumeric() || c == '_'))
+                    && q.last().is_some_and(|w| w.chars().all(is_word))
                     && scalar(&[q.last().unwrap().as_str()]).is_none()
                     && !matches!(
                         q.last().unwrap().as_str(),
@@ -456,13 +509,13 @@ pub fn without_clashes(mut swift: String) -> String {
 
 /// A name reserved for the C implementation (`__x`, `_X`).
 fn reserved(name: &str) -> bool {
-    name.starts_with("__") || (name.starts_with('_') && name[1..].starts_with(char::is_uppercase))
+    name.starts_with("__") || (name.starts_with('_') && name[1..].starts_with(|c: char| c.is_ascii_uppercase()))
 }
 
 /// A C name that is a Swift keyword, in backquotes.
 fn swift_ident(n: &str) -> String {
-    const KEYWORDS: [&str; 12] =
-        ["in", "func", "var", "let", "self", "class", "struct", "protocol", "inout", "is", "as", "where"];
+    const KEYWORDS: [&str; 13] =
+        ["in", "func", "var", "let", "self", "class", "struct", "protocol", "inout", "is", "as", "where", "repeat"];
     if KEYWORDS.contains(&n) { format!("`{n}`") } else { n.to_string() }
 }
 
@@ -496,9 +549,9 @@ fn convert(src: &str, header: &str, main_path: Option<&str>) -> String {
     let mut stack: Vec<bool> = Vec::new();
     let mut extra: HashMap<String, String> = HashMap::new();
     for line in src.lines() {
-        let l = line.trim_start();
+        let l = line.trim_start_matches(is_space);
         if let Some(rest) = l.strip_prefix('#') {
-            let words: Vec<&str> = rest.split_whitespace().collect();
+            let words: Vec<&str> = rest.split(is_space).filter(|w| !w.is_empty()).collect();
             // A line marker, `# 12 "file.h" 2`.
             if let (Some(path), Some(n)) = (main_path, words.first())
                 && n.chars().all(|c| c.is_ascii_digit())
@@ -533,16 +586,13 @@ fn convert(src: &str, header: &str, main_path: Option<&str>) -> String {
             if !in_main {
                 continue;
             }
-            if let ["define", name, value] = words.as_slice() {
+            if let ["define", name, value] = words.as_slice()
+                && name.chars().all(is_word)
+            {
                 let v = value.trim_start_matches('(').trim_end_matches(')');
-                let v = v.trim_end_matches(['u', 'U', 'l', 'L']);
-                let int = v.parse::<i64>().is_ok()
-                    || v.strip_prefix("0x")
-                        .or(v.strip_prefix("0X"))
-                        .is_some_and(|h| i64::from_str_radix(h, 16).is_ok())
-                    || v.strip_prefix('-').is_some_and(|d| d.parse::<i64>().is_ok());
-                if int {
-                    im.out.push(format!("let {name} = {}", v.replace("0X", "0x")));
+                let (sign, v) = v.strip_prefix('-').map_or(("", v), |v| ("-", v));
+                if let Some((_, v)) = integer(v) {
+                    im.out.push(format!("let {name} = {sign}{v}"));
                 }
             }
             continue;
@@ -565,7 +615,6 @@ fn convert(src: &str, header: &str, main_path: Option<&str>) -> String {
         }
     }
     let mut i = 0;
-    let mut enum_value: i64;
     while i < toks.len() {
         // `extern "C" {` (C++ guards).
         if toks[i] == "extern" && toks.get(i + 1).is_some_and(|t| t == "\"") {
@@ -624,6 +673,9 @@ fn convert(src: &str, header: &str, main_path: Option<&str>) -> String {
                 let close = d.iter().rposition(|t| t == "}").unwrap_or(d.len());
                 let alias = if is_typedef { d.get(close + 1).cloned() } else { None };
                 let Some(name) = alias.clone().or(tag.clone()) else { continue };
+                if close <= b {
+                    continue;
+                }
                 if let Some(t) = &tag {
                     im.structs.insert(t.clone(), name.clone());
                     im.complete.insert(t.clone());
@@ -638,21 +690,32 @@ fn convert(src: &str, header: &str, main_path: Option<&str>) -> String {
             (Some("enum"), Some(b)) => {
                 let b = b - (decl.len() - d.len());
                 let close = d.iter().rposition(|t| t == "}").unwrap_or(d.len());
-                enum_value = 0;
-                for case in d[b + 1..close].split(|t| t == ",").filter(|c| !c.is_empty()) {
+                if close <= b {
+                    continue;
+                }
+                // The next value, if it is known.
+                let mut next = Some(0);
+                for case in split_top(&d[b + 1..close]).into_iter().filter(|c| !c.is_empty()) {
                     let name = &case[0];
-                    if case.len() >= 3 && case[1] == "=" {
-                        let (neg, num) = if case[2] == "-" { (true, case.get(3)) } else { (false, case.get(2)) };
-                        match num.and_then(|n| n.parse::<i64>().ok()) {
-                            Some(n) => enum_value = if neg { -n } else { n },
-                            None => {
-                                im.out.push(format!("// skipped: {name}: only integer enum values are supported"));
-                                continue;
-                            }
-                        }
+                    let given = case.len() > 1;
+                    if given {
+                        let text = |i: usize| case.get(i).map_or("", String::as_str);
+                        let (sign, number) = if text(2) == "-" { (-1, 3) } else { (1, 2) };
+                        next = integer(text(number))
+                            .filter(|_| text(1) == "=" && case.len() == number + 1)
+                            .map(|(n, _)| sign * n);
                     }
-                    im.out.push(format!("let {name}: Int32 = {enum_value}"));
-                    enum_value += 1;
+                    let Some(value) = next.filter(|&n| i32::try_from(n).is_ok()) else {
+                        im.out.push(if given || next.is_some() {
+                            format!("// skipped: {name}: only integer enum values of 32 bits are supported")
+                        } else {
+                            format!("// skipped: {name}: it follows an enum value that is not supported")
+                        });
+                        next = None;
+                        continue;
+                    };
+                    im.out.push(format!("let {name}: Int32 = {value}"));
+                    next = Some(value + 1);
                 }
                 if is_typedef && let Some(alias) = d.get(close + 1) {
                     im.aliases.insert(alias.clone(), CType::Named("Int32".into()));
@@ -705,7 +768,7 @@ fn convert(src: &str, header: &str, main_path: Option<&str>) -> String {
     let mut needed: Vec<String> = Vec::new();
     let mut work: Vec<String> = im.out.clone();
     while let Some(line) = work.pop() {
-        for word in line.split(|c: char| !(c.is_alphanumeric() || c == '_')) {
+        for word in line.split(|c: char| !is_word(c)) {
             if let Some(s) = extra.remove(word) {
                 work.push(s.clone());
                 needed.push(s);
