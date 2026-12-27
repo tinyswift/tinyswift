@@ -20,7 +20,11 @@
 //! - `ts_co_yield()` lets the other ready tasks run.
 //! - `ts_co_sleep(ns)` parks the caller for a time (0 if it can't).
 //! - `ts_co_wait_fd(fd, events)` parks it until a file descriptor is ready
-//!   (`poll` events: 1 to read, 4 to write).
+//!   (`poll` events: 1 to read, 4 to write). It returns 1, or 0 if the
+//!   descriptor was closed in the meantime: its number may be another
+//!   file's by then.
+//! - `ts_co_unwait_fd(fd)` ends all waits for a descriptor about to be
+//!   closed.
 //! - `ts_co_run()` runs one ready task, waiting for one if need be; 0 when
 //!   no task is left that could run.
 //!
@@ -149,6 +153,15 @@ __asm__(".text\n.globl " TS_CO_SYM "\n.p2align 2\n" TS_CO_SYM ":\n"
 #define TS_CO_FRAME 208
 #endif
 
+/* A task's wait for a file descriptor, on its stack. */
+typedef struct ts_fd_wait {
+    ts_co *co;
+    int64_t fd;
+    int state;                /* TS_FD_... (atomic); who changes TS_FD_WAITING wakes the task */
+    struct ts_fd_wait *next;  /* in the bucket of `fd` */
+} ts_fd_wait;
+enum { TS_FD_WAITING, TS_FD_READY, TS_FD_CLOSED };
+
 /* What a thread that runs tasks keeps. A task stays on the thread that
    started it, so only `inbox` is touched by other threads. */
 typedef struct ts_worker {
@@ -157,7 +170,7 @@ typedef struct ts_worker {
     ts_co *head, *tail;       /* the ready queue */
     ts_co *spare;             /* finished tasks, whose stacks are used again */
     int nspare;
-    ts_co **waiting;          /* tasks waiting for file descriptors ... */
+    struct ts_fd_wait **waiting; /* tasks waiting for file descriptors ... */
     struct pollfd *fds;       /* ... (first, with threads: the wake pipe) */
     int64_t nwaiting, capwaiting;
     ts_co_timer *timers;      /* sleeping tasks: a binary heap, the first to wake on top */
@@ -205,9 +218,10 @@ static struct ts_bucket {
     _Alignas(64) pthread_mutex_t lock;
 #endif
     ts_co *head, *tail;
+    ts_fd_wait *fds;          /* waits for descriptors: the key is the descriptor */
 } ts_co_parked[TS_CO_BUCKETS]
 #ifdef TS_PARALLEL
-    = { [0 ... TS_CO_BUCKETS - 1] = { PTHREAD_MUTEX_INITIALIZER, 0, 0 } }
+    = { [0 ... TS_CO_BUCKETS - 1] = { PTHREAD_MUTEX_INITIALIZER, 0, 0, 0 } }
 #endif
 ;
 
@@ -419,7 +433,11 @@ static void ts_co_poll(ts_worker *w, int timeout) {
     int64_t k = 0;
     for (int64_t i = 0; i < w->nwaiting; i++) {
         if (w->fds[i + 1].revents) {
-            ts_co_push(w, w->waiting[i]);
+            /* Else it was closed just now, which woke the task. */
+            ts_fd_wait *f = w->waiting[i];
+            int state = TS_FD_WAITING;
+            if (__atomic_compare_exchange_n(&f->state, &state, TS_FD_READY, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST))
+                ts_co_push(w, f->co);
         } else {
             w->waiting[k] = w->waiting[i];
             w->fds[1 + k++] = w->fds[i + 1];
@@ -947,21 +965,54 @@ int64_t ts_co_sleep(int64_t ns) {
     return 1;
 }
 
-void ts_co_wait_fd(int64_t fd, int64_t events) {
+int64_t ts_co_wait_fd(int64_t fd, int64_t events) {
     struct pollfd p = { (int)fd, (short)events, 0 };
-    /* Checks again after waiting: of several tasks woken for the same
-       connection or data, only the first gets it, and the call the others
-       would go on to make would hold up every task. */
-    while (poll(&p, 1, 0) <= 0) {
-        ts_worker *w = ts_worker_get();
+    if (poll(&p, 1, 0) > 0) return 1;
+    ts_worker *w = ts_worker_get();
+    struct ts_bucket *b = ts_co_bucket(fd);
+    ts_fd_wait f = { w->current, fd, TS_FD_WAITING, 0 };
+    ts_co_lock(fd);
+    f.next = b->fds;
+    b->fds = &f;
+    ts_co_unlock(fd);
+    int state;
+    do {
         int64_t cap = w->capwaiting;
         w->waiting = ts_co_grow(w->waiting, w->nwaiting + 1, &cap, sizeof *w->waiting);
         w->fds = ts_co_grow(w->fds, w->nwaiting + 1, &w->capwaiting, sizeof *w->fds);
         w->current->parked = 1;
-        w->waiting[w->nwaiting] = w->current;
+        w->waiting[w->nwaiting] = &f;
         w->fds[++w->nwaiting] = p;
         ts_co_suspend(w);
+        /* Checks again after waiting: of several tasks woken for the same
+           connection or data, only the first gets it, and the call the
+           others would go on to make would hold up every task. */
+        state = TS_FD_READY;
+    } while (__atomic_load_n(&f.state, __ATOMIC_SEQ_CST) == TS_FD_READY && poll(&p, 1, 0) <= 0 &&
+             __atomic_compare_exchange_n(&f.state, &state, TS_FD_WAITING, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST));
+    ts_co_lock(fd);
+    ts_fd_wait **at = &b->fds;
+    while (*at != &f) at = &(*at)->next;
+    *at = f.next;
+    ts_co_unlock(fd);
+    if (f.state != TS_FD_CLOSED) return 1;
+    /* `ts_co_poll` may not have seen it. */
+    for (int64_t i = 0; i < w->nwaiting; i++) {
+        if (w->waiting[i] != &f) continue;
+        w->waiting[i] = w->waiting[--w->nwaiting];
+        w->fds[i + 1] = w->fds[w->nwaiting + 1];
+        break;
     }
+    return 0;
+}
+
+void ts_co_unwait_fd(int64_t fd) {
+    ts_co_lock(fd);
+    for (ts_fd_wait *f = ts_co_bucket(fd)->fds; f; f = f->next) {
+        if (f->fd == fd && __atomic_exchange_n(&f->state, TS_FD_CLOSED, __ATOMIC_SEQ_CST) == TS_FD_WAITING)
+            ts_co_ready(f->co);
+    }
+    ts_co_unlock(fd);
 }
 #else
 /* No stack switching here: a task runs to completion when it starts. */
@@ -979,7 +1030,8 @@ void ts_co_actor_leave(int64_t *lock, int64_t before) { (void)lock; (void)before
 int64_t ts_co_park(int64_t key) { (void)key; return 0; }
 void ts_co_wake(int64_t key) { (void)key; }
 int64_t ts_co_sleep(int64_t ns) { (void)ns; return 0; }
-void ts_co_wait_fd(int64_t fd, int64_t events) { (void)fd; (void)events; }
+int64_t ts_co_wait_fd(int64_t fd, int64_t events) { (void)fd; (void)events; return 1; }
+void ts_co_unwait_fd(int64_t fd) { (void)fd; }
 #endif
 "#;
 
