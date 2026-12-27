@@ -46,10 +46,9 @@ func haveCertificate() -> Bool {
         fail("setup")
         return
     }
-    // The server: a task per connection. It stops accepting before the
-    // listener closes, whose descriptor the next test may get.
+    // The server: a task per connection.
     Task {
-        for _ in 0..<3 {
+        while true {
             guard let tcp = listener.accept() else {
                 break
             }
@@ -95,7 +94,7 @@ func haveCertificate() -> Bool {
     }
     let failures = Failures()
     Task {
-        for _ in 0..<8 {
+        while true {
             guard let tcp = listener.accept() else {
                 break
             }
@@ -172,4 +171,38 @@ func haveCertificate() -> Bool {
 final class Failures {
     var handshakes = 0
     var writes = 0
+}
+
+/// Closing a connection ends another task's read of it.
+@Test func closingEndsWaits() {
+    guard haveCertificate() else {
+        return
+    }
+    guard let listener = freePort(24800),
+        let server = TLSContext.server(certificateFile: "cert.pem", privateKeyFile: "key.pem"),
+        let client = TLSContext.client(caFile: "cert.pem")
+    else {
+        fail("setup")
+        return
+    }
+    Task {
+        if let tcp = listener.accept(), let c = TLSConnection.accept(tcp, context: server) {
+            _ = c.readLine()
+            c.close()
+        }
+    }
+    guard let c = TLSConnection.connect(host: "localhost", port: listener.port, context: client) else {
+        fail("connect")
+        return
+    }
+    let failures = Failures()
+    Task {
+        #expect(c.readLine() == nil)
+        failures.handshakes = 1
+    }
+    c.close()
+    #expect(!c.write("more"))
+    while failures.handshakes < 1 && ts_co_run() > 0 {}
+    #expect(failures.handshakes == 1)
+    listener.close()
 }

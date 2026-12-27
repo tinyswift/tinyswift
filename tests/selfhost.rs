@@ -1274,6 +1274,7 @@ fn ported_compiler_builds_itself() {
     formats_the_same(&second, &dir.join("format"));
     serves_editors_the_same(&second, &dir.join("editor"));
     serves_agents_the_same(&second, &dir.join("agent"));
+    imports_headers_the_same(&second, &dir.join("headers"));
     builds_dependencies(&second, &dir);
     registry::package_registry(&|| drive(&second, &dir), &dir.join("registry"));
     publishes_the_same(&second, &dir.join("publish"));
@@ -1687,6 +1688,76 @@ fn serves_agents_the_same(exe: &Path, dir: &Path) {
     command.env_remove("TINYSWIFT_ONLY_PORTED");
     assert_eq!(serve(command), want);
     assert_eq!(want.matches("No errors.").count(), 2, "{want}");
+}
+
+/// `import-c` does what the Rust compiler's does: to the headers of
+/// `tests/cheader` and of the system, and to headers with mistakes.
+fn imports_headers_the_same(exe: &Path, dir: &Path) {
+    std::fs::create_dir_all(dir).unwrap();
+    let mut headers = Vec::new();
+    all_files(&Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/cheader"), &mut headers);
+    headers.retain(|f| f.extension().is_some_and(|e| e == "h"));
+    headers.sort();
+    assert!(headers.len() >= 6, "only {} headers", headers.len());
+    let mut calls: Vec<Vec<String>> = Vec::new();
+    // Each header, as it is and with a token removed, doubled or replaced.
+    let broken = ["(", ")", "{", "}", ";", "*", "struct", "\"", "/*", "é", "\n#define Z 07\n"];
+    for (i, h) in headers.iter().enumerate() {
+        let src = std::fs::read_to_string(h).unwrap();
+        let path = h.to_str().unwrap().to_string();
+        calls.push(vec![path.clone()]);
+        calls.push(vec!["--no-cpp".into(), path]);
+        let words: Vec<&str> = src.split_inclusive([' ', '(', ')', ';', ',', '\n']).collect();
+        for k in 0..12 {
+            let mut words = words.clone();
+            let at = (k * 7919 + i * 31) % words.len();
+            match k % 3 {
+                0 => drop(words.remove(at)),
+                1 => words.insert(at, words[at]),
+                _ => words[at] = broken[(k + i) % broken.len()],
+            }
+            let name = format!("{i}-{k}.h");
+            std::fs::write(dir.join(&name), words.concat()).unwrap();
+            calls.push(if k % 2 == 0 { vec![name] } else { vec!["--no-cpp".into(), name] });
+        }
+    }
+    for system in ["math.h", "stdlib.h", "string.h", "time.h"] {
+        let path = format!("/usr/include/{system}");
+        if Path::new(&path).exists() {
+            calls.push(vec![path]);
+        }
+    }
+    // Ways to call it.
+    let values = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/cheader/values/values.h");
+    let values = values.to_str().unwrap().to_string();
+    calls.push(vec!["-DWIDE=1".into(), "-I.".into(), values.clone()]);
+    std::fs::write(dir.join("latin1.h"), b"int f(void); // \xe9\n").unwrap();
+    for wrong in [&["latin1.h"][..], &["missing.h"], &[], &["-o"], &["--frobnicate", "a.h"], &["a.h", "b.h"]] {
+        calls.push(wrong.iter().map(|a| a.to_string()).collect());
+    }
+    calls.push(vec![values.clone(), "-o".into(), "no/such/place.swift".into()]);
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    std::thread::scope(|scope| {
+        for _ in 0..std::thread::available_parallelism().map_or(2, |n| n.get()) {
+            scope.spawn(|| {
+                while let Some(args) = calls.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed)) {
+                    let show = |mut c: Command| {
+                        let out = c.arg("import-c").args(args).current_dir(dir).output().unwrap();
+                        let text = [out.stdout, b"\n---\n".to_vec(), out.stderr].concat();
+                        (out.status.code(), String::from_utf8_lossy(&text).into_owned())
+                    };
+                    let want = show(Command::new(env!("CARGO_BIN_EXE_tinyswift")));
+                    assert!(matches!(want.0, Some(0..=2)), "{args:?}: {}", want.1);
+                    assert_eq!(show(drive(exe, dir)), want, "{args:?}");
+                }
+            });
+        }
+    });
+    // To a file, which compiles.
+    let out = drive(exe, dir).args(["import-c", &values, "-o", "values.swift"]).output().unwrap();
+    assert!(out.status.success() && out.stdout.is_empty(), "{}", String::from_utf8_lossy(&out.stderr));
+    let out = drive(exe, dir).args(["check", "values.swift"]).output().unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
 }
 
 /// Packages, options and mistakes, as someone at a terminal uses them.

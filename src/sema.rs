@@ -7030,7 +7030,7 @@ impl Checker {
                 if t.array_elem().is_none() {
                     return Err(Diagnostic::error(tr.span, format!("type '{t}' has no initializers here")));
                 }
-                let op = self.array_init(args, t, span)?;
+                let op = self.array_init(args, t, false, span)?;
                 *target = CallTarget::Builtin(op);
                 e.ty = t;
                 return Ok(t);
@@ -7215,6 +7215,8 @@ impl Checker {
         // `Array(repeating:count:)`, with the element type from context or the value.
         if name == "Array" && self.lookup(&name).is_none() {
             let hint = expected.map(|t| t.optional_inner().unwrap_or(t)).filter(|t| t.array_elem().is_some());
+            // The value is checked only once: that renames its variables.
+            let mut checked = false;
             let t = match (hint, args.first_mut()) {
                 (Some(t), _) => t,
                 (None, Some(a)) if a.label.as_deref() == Some("repeating") => {
@@ -7222,6 +7224,7 @@ impl Checker {
                     if matches!(et, Type::Nil | Type::Void) {
                         return Err(Diagnostic::error(a.value.span, "'nil' requires a contextual type"));
                     }
+                    checked = true;
                     Type::array(et)
                 }
                 _ => {
@@ -7229,7 +7232,7 @@ impl Checker {
                         .with_note("write the element type, as in '[Int]()'"));
                 }
             };
-            let op = self.array_init(args, t, span)?;
+            let op = self.array_init(args, t, checked, span)?;
             *target = CallTarget::Builtin(op);
             e.ty = t;
             return Ok(t);
@@ -7642,14 +7645,17 @@ impl Checker {
         }
     }
 
-    /// Checks the arguments of an array initializer; returns the builtin's name.
-    fn array_init(&mut self, args: &mut [Arg], t: Type, span: Span) -> Result<String> {
+    /// Checks the arguments of an array initializer; returns the builtin's
+    /// name. `checked`: the repeated value has been checked already.
+    fn array_init(&mut self, args: &mut [Arg], t: Type, checked: bool, span: Span) -> Result<String> {
         let elem = t.array_elem().unwrap();
         match args {
             [] => Ok("Array.empty".into()),
             [a, b] if a.label.as_deref() == Some("repeating") && b.label.as_deref() == Some("count") => {
-                self.expr(&mut a.value, Some(elem))?;
-                self.convert(&mut a.value, elem)?;
+                if !checked {
+                    self.expr(&mut a.value, Some(elem))?;
+                    self.convert(&mut a.value, elem)?;
+                }
                 self.expr(&mut b.value, Some(Type::Int))?;
                 self.convert(&mut b.value, Type::Int)?;
                 Ok("Array.repeating".into())

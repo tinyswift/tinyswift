@@ -127,7 +127,7 @@ func fail(_ what: String) {
     }
     // The server: a task per connection.
     Task {
-        for _ in 0..<2 {
+        while true {
             guard let c = listener.accept() else {
                 break
             }
@@ -254,4 +254,53 @@ func expectWritesFail(_ c: TCPConnection) {
     expectWritesFail(client)
     client.close()
     listener.close()
+}
+
+/// Closing a listener or a connection wakes the tasks that wait for it, and
+/// they leave alone whatever gets its descriptor next.
+@Test func closingEndsWaits() {
+    guard let listener = freePort(24800) else {
+        fail("setup")
+        return
+    }
+    let ended = Ended()
+    for _ in 0..<2 {
+        Task {
+            #expect(listener.accept() == nil)
+            ended.count += 1
+        }
+    }
+    listener.close()
+    #expect(listener.accept() == nil)
+    // Very likely with the same descriptor.
+    guard let next = freePort(24800),
+        let client = TCPConnection.connect(host: "127.0.0.1", port: next.port),
+        let server = next.accept()
+    else {
+        fail("setup")
+        return
+    }
+    while ended.count < 2 && ts_co_run() > 0 {}
+    #expect(ended.count == 2)
+
+    Task {
+        #expect(server.readLine() == nil)
+        ended.count += 1
+    }
+    Task {
+        // Nobody reads this, so it waits for room.
+        #expect(!server.write(bytes: [UInt8](repeating: 120, count: 1 << 24)))
+        ended.count += 1
+    }
+    server.close()
+    #expect(server.read() == [])
+    #expect(!server.write("more"))
+    while ended.count < 4 && ts_co_run() > 0 {}
+    #expect(ended.count == 4)
+    client.close()
+    next.close()
+}
+
+final class Ended {
+    var count = 0
 }

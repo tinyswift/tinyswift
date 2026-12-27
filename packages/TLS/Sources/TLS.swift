@@ -225,16 +225,15 @@ public final class TLSConnection {
     }
 
     /// After an OpenSSL call returned `r`: if it needs the socket to be
-    /// readable or writable, waits for that and returns true.
+    /// readable or writable, waits for that and returns true. False if it
+    /// failed or was closed, by another task, which freed `ssl`.
     func wait(_ r: Int32) -> Bool {
         let e = c_SSL_get_error(ssl, r)
         if e == 2 { // SSL_ERROR_WANT_READ
-            waitForIO(socket.fd, readable: true)
-            return true
+            return waitForIO(socket.fd, readable: true)
         }
         if e == 3 { // SSL_ERROR_WANT_WRITE
-            waitForIO(socket.fd, readable: false)
-            return true
+            return waitForIO(socket.fd, readable: false)
         }
         return false
     }
@@ -303,6 +302,9 @@ public final class TLSConnection {
     /// Writes all of `bytes`; false if the connection failed.
     @discardableResult
     public func write(bytes: [UInt8]) -> Bool {
+        if closed {
+            return false
+        }
         if bytes.isEmpty {
             return true
         }
@@ -328,7 +330,8 @@ public final class TLSConnection {
         return write(bytes: Array(text.utf8))
     }
 
-    /// Sends the TLS close notification and closes the socket.
+    /// Sends the TLS close notification and closes the socket. Other tasks'
+    /// reads and writes that wait for it end, as if it had failed.
     public func close() {
         if !closed {
             closed = true

@@ -283,7 +283,13 @@ the port can't compile goes to `mcp` of the Rust compiler. The answers are the
 same as those of `src/mcp.rs` (`serves_agents_the_same` in
 `tests/selfhost.rs`).
 
-`scripts/bootstrap.sh` builds it with itself:
+`import-c`, which declares a C header's functions for Swift, is
+[`driver/cheader.swift`](driver/cheader.swift). It runs the C preprocessor, as
+`src/cheader.rs` does, and writes the same declarations
+(`imports_headers_the_same` in `tests/selfhost.rs`): a change to one must be
+made in the other.
+
+`scripts/bootstrap.sh` builds the tool with itself:
 
 ```sh
 scripts/bootstrap.sh
@@ -293,7 +299,7 @@ target/selfhost/bin/tinyswift run examples/fib.swift
 The Rust compiler is called `tinyswift-backend` there, and
 `$TINYSWIFT_BACKEND` names another one. What the port cannot do yet is given
 to the Rust compiler with the same arguments, so every command and program
-still works: the C back end, libraries, C headers. With
+still works: the C back end and libraries. With
 `TINYSWIFT_ONLY_PORTED=1` that is an error instead, which is how the tests
 make sure that the port did the work.
 
