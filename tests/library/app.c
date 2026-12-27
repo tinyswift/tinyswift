@@ -20,7 +20,8 @@ int main(void) {
     a.next = &b; a.tag = 255;
     Shape f = geo_flip(a, true);
     printf("%d %g %g %d %g %d %s %d %d\n", f.tag, f.corners[0].x, f.corners[1].y, f.mixed._0, f.mixed._1, f.next == 0, f.name, f.data == &here, f.on);
-    printf("%d %d %d\n", geo_last(&a) == &b, b.on, a.on);
+    bool found = geo_last(&a) == &b;
+    printf("%d %d %d\n", found, b.on, a.on);
     printf("%d %d\n", geo_not(true), geo_not(false));
     printf("%d\n", geo_small(-3, 250, -7, 4000000000u, 1.5f, 2.25, 18446744073709551615u, -300));
     printf("%g %d\n", geo_float(3), geo_byte(511));
