@@ -88,6 +88,15 @@ func readSources(_ o: Options) throws -> Sources {
     return sources
 }
 
+// Where the files of the program start and the modules they belong to.
+func sourceFiles(_ sources: Sources, _ o: Options) -> SourceFiles {
+    if o.dependencies.isEmpty {
+        return SourceFiles(starts: sources.starts)
+    }
+    let modules = sources.names.map { o.fileModules[$0] ?? o.module }
+    return SourceFiles(starts: sources.starts, modules: modules, root: o.module, dependencies: o.dependencies)
+}
+
 // The Rust compiler gets programs with C functions for WebAssembly, where
 // they are unknown here, and native programs with child or detached tasks:
 // those may run on several threads, and here all tasks take turns on one.
@@ -136,14 +145,14 @@ func compile(_ sources: Sources, _ o: Options, _ library: String) throws -> Stri
     return try reporting {
         if o.command == "test" {
             var tests: [TestDecl] = []
-            let tokens = try fileTokens(sources.chars, SourceFiles(starts: sources.starts), conditions(o))
+            let tokens = try fileTokens(sources.chars, sourceFiles(sources, o), conditions(o))
             for k in 0..<tokens.count {
                 let source = SourceText(sources.names[k], sources.chars, sources.starts[k])
-                tests += try parseTokens(tokens[k], [], source).tests
+                tests += try parseTokens(tokens[k], o.dependencies, source).tests
             }
             sources.add("<test runner>/main.swift", testRunner(parts.testRunner, tests))
         }
-        let files = SourceFiles(starts: sources.starts)
+        let files = sourceFiles(sources, o)
         let tokens = try fileTokens(sources.chars, files, conditions(o))
         if o.command != "check" {
             for t in tokens {

@@ -947,6 +947,115 @@ fn access_check(exe: &Path, library: &Path, dir: &Path) {
     }
 }
 
+/// Packages with dependencies from paths and git, in the driver `exe`: the
+/// output, the lock file and the first line of each error are those of the
+/// Rust compiler.
+fn builds_dependencies(exe: &Path, dir: &Path) {
+    let packages = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/packages/namespaces");
+    let write = |rel: &str, text: &str| {
+        let p = dir.join(rel);
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(p, text).unwrap();
+    };
+    let mut files = Vec::new();
+    all_files(&packages, &mut files);
+    for f in files {
+        write(f.strip_prefix(&packages).unwrap().to_str().unwrap(), &std::fs::read_to_string(&f).unwrap());
+    }
+    let git = |args: &[&str]| {
+        let out = Command::new("git")
+            .args(["-c", "user.name=t", "-c", "user.email=t@example.com", "-c", "init.defaultBranch=main"])
+            .args(args)
+            .current_dir(dir.join("Greeter"))
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+    };
+    let greeter = |n: i32| {
+        let source = format!("public func greet() -> String {{\n    return \"hello v{n}\"\n}}\n");
+        write("Greeter/Sources/greet.swift", &source);
+    };
+    write("Greeter/tinyswift.toml", "[package]\nname = \"Greeter\"\n");
+    greeter(1);
+    git(&["init", "-q"]);
+    git(&["add", "."]);
+    git(&["commit", "-q", "-m", "v1"]);
+
+    // Runs both compilers; without `expect`, they only have to agree.
+    let same = |app: &str, args: &[&str], expect: Option<&str>| {
+        let app = dir.join(app);
+        let run = |mut c: Command| {
+            let out = c.args(args).current_dir(&app).output().unwrap();
+            let lock = std::fs::read_to_string(app.join("tinyswift.lock")).unwrap_or_default();
+            let error = String::from_utf8_lossy(&out.stderr).lines().next().unwrap_or("").to_string();
+            (out.status.code(), String::from_utf8_lossy(&out.stdout).into_owned(), error, lock)
+        };
+        let port = run(drive(exe, &app));
+        assert_eq!(port, run(Command::new(env!("CARGO_BIN_EXE_tinyswift"))), "{}: {args:?}", app.display());
+        if let Some(e) = expect {
+            assert!(port.1.contains(e) || port.2.contains(e), "{args:?}: {port:?}");
+        }
+    };
+    same("App", &["run"], Some("Entry(json: Json.Value.number(12), xml: Xml.Value(tag: \"a\"))"));
+    same("App", &["run-ir"], None);
+    let both = "import Json\nimport Xml\n";
+    for (program, error) in [
+        (format!("{both}let v: Value = Json.parse(\"x\")\n"), "'Value' is ambiguous"),
+        (format!("{both}print(parse(\"x\"))\n"), "ambiguous use of 'parse'"),
+        ("import Json\nprint(Json.helper(\"x\"))\n".into(), "'helper' is inaccessible"),
+        ("import Json\nprint(Json.nope)\n".into(), "module 'Json' has no member named 'nope'"),
+        ("import Nope\n".into(), "no such module 'Nope'"),
+    ] {
+        write("App/Sources/main.swift", &program);
+        same("App", &["check"], Some(error));
+    }
+
+    // Two levels of dependencies, one from git, used by a program and its
+    // tests.
+    let url = dir.join("Greeter").display().to_string();
+    write(
+        "Middle/tinyswift.toml",
+        &format!(
+            "[package]\nname = \"Middle\"\nversion = \"1.2.0\"\n[dependencies]\nGreeter = {{ git = \"{url}\" }}\n"
+        ),
+    );
+    write(
+        "Middle/Sources/twice.swift",
+        "import Greeter\n\npublic struct Twice {\n    public let text: String\n    public init() {\n        text = greet() + \", \" + greet()\n    }\n}\n",
+    );
+    let manifest = |version: &str| {
+        let dep = format!("Middle = {{ path = \"../Middle\", version = \"{version}\" }}");
+        write("Top/tinyswift.toml", &format!("[package]\nname = \"Top\"\n\n[dependencies]\n{dep}\n"));
+    };
+    manifest("1.1");
+    write("Top/Sources/main.swift", "import Middle\n\nprint([Twice()])\n");
+    write(
+        "Top/Tests/twice.swift",
+        "import Middle\nimport Testing\n\n@Test func twice() {\n    #expect(Twice().text == \"hello v1, hello v1\")\n}\n",
+    );
+    same("Top", &["run"], Some("[Middle.Twice(text: \"hello v1, hello v1\")]"));
+    same("Top", &["test"], Some("Test run with 1 test passed"));
+    // A new commit changes nothing until `update`.
+    greeter(2);
+    git(&["commit", "-q", "-am", "v2"]);
+    same("Top", &["run"], Some("hello v1"));
+    same("Top", &["update"], Some("Greeter git+"));
+    same("Top", &["run"], Some("hello v2"));
+    manifest("~1.1");
+    same("Top", &["run"], Some("dependency 'Middle' must have version ~1.1"));
+}
+
+fn all_files(dir: &Path, out: &mut Vec<PathBuf>) {
+    for e in std::fs::read_dir(dir).unwrap() {
+        let p = e.unwrap().path();
+        if p.is_dir() {
+            all_files(&p, out);
+        } else {
+            out.push(p);
+        }
+    }
+}
+
 /// The sources of the compiler driver: `selfhost/driver` and what it uses.
 fn driver_sources() -> Vec<PathBuf> {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("selfhost");
@@ -1072,6 +1181,7 @@ fn ported_compiler_builds_itself() {
     assert_eq!(String::from_utf8_lossy(&out.stdout), want, "{}", String::from_utf8_lossy(&out.stderr));
 
     uses_the_driver(&second, &dir);
+    builds_dependencies(&second, &dir);
     let _ = std::fs::remove_dir_all(&dir);
 }
 

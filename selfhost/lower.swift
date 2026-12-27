@@ -230,6 +230,8 @@ final class Lower {
     var c: Checker
     // The module's name, which nested enum cases are printed with.
     let module: String
+    // The modules of the top-level types, in a program of several modules.
+    var typeModules: [String: String] = [:]
     var f = Frame(id: 0, name: "")
     // The functions around the closure being lowered.
     var outers: [Frame] = []
@@ -1266,6 +1268,17 @@ final class Lower {
     // ---- the program -----------------------------------------------------
 
     func program(_ items: [Item]) throws -> String {
+        let sources = c.access.sources
+        for item in items where sources.hasDependencies {
+            switch item {
+            case .typeDecl(let d):
+                typeModules[d.name] = sources.moduleAt(d.nameAt)
+            case .enumDecl(let d):
+                typeModules[d.name] = sources.moduleAt(d.nameAt)
+            default:
+                break
+            }
+        }
         globals.append("global @$error: Int")
         allGlobals = c.scopes[0]
         enterContext(nil, [:])
