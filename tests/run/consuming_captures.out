@@ -9,5 +9,8 @@ deinit 5
 deinit 5
 derived 7
 7
+derived eats
+eat 8
+deinit 8
 deinit 6
 9 [1, 2]

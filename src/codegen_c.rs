@@ -3006,7 +3006,8 @@ impl<'a> Gen<'a> {
                 let owner = struct_c_name(sig.owner.unwrap().0);
                 let me = if self.in_mutating { "(*v_self)" } else { "v_self" };
                 let mut all = vec![format!("({owner}){me}")];
-                all.extend(self.args(args));
+                let owned = sig.owned.clone();
+                all.extend(self.args_owned(args, &owned));
                 if sig.kind == FuncKind::Init {
                     format!("(void){}__i({})", func(symbol), all.join(", "))
                 } else {

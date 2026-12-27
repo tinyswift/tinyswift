@@ -36,12 +36,17 @@ class Base {
         xs.append(4)
         n = t.n + xs.count
     }
+    func eat(_ t: consuming Token) { print("eat", t.n) }
 }
 
 class Derived: Base {
     init() {
         super.init(Token(n: 5), [1])
         print("derived", n)
+    }
+    override func eat(_ t: consuming Token) {
+        print("derived eats")
+        super.eat(t)
     }
 }
 
@@ -54,6 +59,7 @@ func main() {
     print(resets(s), s.count)
     let d = Derived()
     print(d.n)
+    d.eat(Token(n: 8))
     let b = Base(Token(n: 6), xs)
     print(b.n, xs)
 }
