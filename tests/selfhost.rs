@@ -1271,6 +1271,7 @@ fn ported_compiler_builds_itself() {
     shows_errors(&second, &dir);
     uses_the_driver(&second, &dir);
     formats_the_same(&second, &dir.join("format"));
+    serves_editors_the_same(&second, &dir.join("editor"));
     builds_dependencies(&second, &dir);
     registry::package_registry(&|| drive(&second, &dir), &dir.join("registry"));
     publishes_the_same(&second, &dir.join("publish"));
@@ -1337,6 +1338,201 @@ fn formats_the_same(exe: &Path, dir: &Path) {
         formatted += usize::from(!name.starts_with('3'));
     }
     assert!(formatted > 1000, "only {formatted} files formatted");
+}
+
+/// The messages of an editor to a language server.
+struct Editor {
+    messages: Vec<String>,
+}
+
+impl Editor {
+    fn send(&mut self, method: &str, params: String) {
+        let id = self.messages.len();
+        self.messages.push(format!(r#"{{"jsonrpc":"2.0","id":{id},"method":"{method}","params":{params}}}"#));
+    }
+
+    /// A request about `line` and `column` of `uri`.
+    fn ask(&mut self, method: &str, uri: &str, line: usize, column: usize) {
+        let more = if method == "rename" { r#","newName":"renamed""# } else { "" };
+        self.send(
+            &format!("textDocument/{method}"),
+            format!(r#"{{"textDocument":{{"uri":"{uri}"}},"position":{{"line":{line},"character":{column}}}{more}}}"#),
+        );
+    }
+
+    /// Opens `text` as `uri` and asks about up to `count` of its words; then
+    /// cuts a word off in the middle, and with `rest` false all that follows.
+    fn edit(&mut self, uri: &str, text: &str, count: usize, rest: bool) {
+        let string = |s: &str| tinyswift::json::Json::str(s).to_string();
+        self.send(
+            "textDocument/didOpen",
+            format!(r#"{{"textDocument":{{"uri":"{uri}","version":1,"text":{}}}}}"#, string(text)),
+        );
+        for method in ["documentSymbol", "formatting", "codeAction"] {
+            self.ask(method, uri, 0, 0);
+        }
+        let mut words = Vec::new();
+        for (line, l) in text.lines().enumerate() {
+            let (mut column, mut before) = (0, ' ');
+            for c in l.chars() {
+                if (c.is_alphanumeric() || c == '_') && !(before.is_alphanumeric() || before == '_') {
+                    words.push((line, column));
+                }
+                before = c;
+                column += c.len_utf16();
+            }
+        }
+        for (i, &(line, column)) in words.iter().step_by((words.len() / count).max(1)).enumerate() {
+            self.ask("hover", uri, line, column);
+            self.ask(["definition", "references", "rename"][i % 3], uri, line, column);
+            self.ask("completion", uri, line, column + i % 2);
+        }
+        let mut end = text.len() * 2 / 3;
+        while !text.is_char_boundary(end) || !text[..end].ends_with(char::is_alphanumeric) && end > 0 {
+            end -= 1;
+        }
+        let half = &text[..end];
+        let after = if rest { text[end..].trim_start_matches(|c: char| c.is_alphanumeric()) } else { "" };
+        let edited = string(&format!("{half}{after}"));
+        self.send(
+            "textDocument/didChange",
+            format!(r#"{{"textDocument":{{"uri":"{uri}","version":2}},"contentChanges":[{{"text":{edited}}}]}}"#),
+        );
+        let last = half.rsplit('\n').next().unwrap_or("");
+        let column = last.chars().map(char::len_utf16).sum();
+        self.ask("completion", uri, half.matches('\n').count(), column);
+        self.ask("codeAction", uri, 0, 0);
+        self.ask("didClose", uri, 0, 0);
+    }
+}
+
+/// `lsp` answers an editor as the Rust compiler does: about each file of the
+/// corpus, a package with a dependency and tests, and messages with mistakes.
+fn serves_editors_the_same(exe: &Path, dir: &Path) {
+    std::fs::create_dir_all(dir).unwrap();
+    let same = |name: &str, input: &[u8]| {
+        let path = dir.join(name);
+        std::fs::write(&path, input).unwrap();
+        let serve = |mut command: Command| {
+            let out = command.arg("lsp").stdin(std::fs::File::open(&path).unwrap()).output().unwrap();
+            let text = |b: &[u8]| String::from_utf8_lossy(b).into_owned();
+            (text(&out.stdout), text(&out.stderr), out.status.code())
+        };
+        let want = serve(Command::new(env!("CARGO_BIN_EXE_tinyswift")));
+        let got = serve(drive(exe, dir));
+        // Message by message, which are long.
+        let split = |s: &str| s.split("Content-Length: ").map(String::from).collect::<Vec<_>>();
+        for (a, b) in split(&got.0).iter().zip(split(&want.0)) {
+            assert_eq!(*a, b, "{name}");
+        }
+        assert_eq!((got.1, got.2), (want.1, want.2), "{name}");
+        assert_eq!(got.0.len(), want.0.len(), "{name}");
+        want.0.matches("Content-Length: ").count()
+    };
+    let session = |name: &str, editor: Editor| {
+        let sent = editor.messages.len();
+        let text: String = editor.messages.iter().map(|m| format!("Content-Length: {}\r\n\r\n{m}", m.len())).collect();
+        assert!(same(name, text.as_bytes()) >= sent, "{name}: messages without a reply");
+        sent
+    };
+
+    let mut files: Vec<(PathBuf, String)> =
+        corpus().into_iter().map(|f| (f.clone(), std::fs::read_to_string(f).unwrap())).collect();
+    files.retain(|(_, text)| text.len() < 60_000);
+    assert!(files.len() > 500, "only {} files", files.len());
+    let sent = std::sync::atomic::AtomicUsize::new(0);
+    std::thread::scope(|scope| {
+        for (i, part) in files.chunks(files.len() / 8 + 1).enumerate() {
+            let (session, sent) = (&session, &sent);
+            scope.spawn(move || {
+                let mut editor = Editor { messages: Vec::new() };
+                editor.send("initialize", r#"{"capabilities":{}}"#.into());
+                for (f, text) in part {
+                    editor.edit(&format!("file:///nowhere/{}", f.file_name().unwrap().display()), text, 12, false);
+                }
+                sent.fetch_add(session(&format!("corpus{i}"), editor), std::sync::atomic::Ordering::Relaxed);
+            });
+        }
+    });
+    let sent = sent.into_inner();
+    assert!(sent > 15_000, "only {sent} messages");
+
+    // Packages: the same name in two modules, private names, unsaved text
+    // and test files.
+    let sources = [
+        ("shapes/tinyswift.toml", "[package]\nname = \"shapes\"\n"),
+        (
+            "shapes/Sources/a.swift",
+            "public struct Point {\n    public var x: Int\n    public init(x: Int) { self.x = x }\n}\n\
+             public func area(_ p: Point) -> Int { return p.x * helper() }\nfunc helper() -> Int { return 2 }\n",
+        ),
+        ("app/tinyswift.toml", "[package]\nname = \"my-app\"\n[dependencies]\nshapes = { path = \"../shapes\" }\n"),
+        (
+            "app/Sources/main.swift",
+            "import shapes\nlet p = shapes.Point(x: 1)\nlet q = Point(name: \"é😀\", age: 3)\n\
+             print(area(p), q.name, p.x, limit)\nlet w = q; print(w.older.name)\n",
+        ),
+        (
+            "app/Sources/point.swift",
+            "struct Point {\n    let name: String\n    var age: Int\n    static let zero = Point(name: \"\", age: 0)\n    \
+             var older: Point {\n        get { return Point(name: name, age: age + 1) }\n        set { age = newValue.age; }\n    \
+             }\n    typealias Id = Int\n    enum Kind { case a(Int), b }\n}\n\
+             private func helper() -> Int { return 1 }\nlet limit = helper()\n\
+             final class Cache {\n    lazy var value: Int = 7 * 6\n    deinit { print(\"bye\") }\n}\n\
+             extension Point: Equatable {\n    static func == (a: Point, b: Point) -> Bool { return a.age == b.age }\n}\n",
+        ),
+        (
+            "app/Tests/a b.swift",
+            "import Testing\n@testable import my_app\n@Test func ages() {\n    let p = Point(name: \"a\", age: 1)\n    \
+             #expect(p.older.age == 2)\n    #expect(limit == 1)\n}\n",
+        ),
+        ("app/Tests/b.swift", "import Testing\n@Test(\"more\") func more() throws { #expect([1, 2].count == 2) }\n"),
+    ];
+    for (name, text) in sources {
+        let path = dir.join(name);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
+    }
+    let root = dir.canonicalize().unwrap();
+    let mut editor = Editor { messages: Vec::new() };
+    let files: Vec<(String, &str)> = sources
+        .iter()
+        .filter(|(name, _)| name.ends_with(".swift"))
+        .map(|(name, text)| (format!("file://{}/{}", root.display(), name.replace(' ', "%20")), *text))
+        .collect();
+    // The rest of a file stays: the Rust compiler reads on in the next file
+    // where a `}` is missing.
+    for (uri, text) in &files {
+        editor.edit(uri, text, 1000, true);
+    }
+    // An error in one open document while another is edited.
+    let open = |editor: &mut Editor, uri: &str, text: &str| {
+        let text = tinyswift::json::Json::str(text);
+        editor.send("textDocument/didOpen", format!(r#"{{"textDocument":{{"uri":"{uri}","text":{text}}}}}"#));
+        editor.ask("codeAction", uri, 0, 0);
+    };
+    open(&mut editor, &files[2].0, &files[2].1.replace("limit = helper", "limit: String = helper"));
+    open(&mut editor, &files[1].0, files[1].1);
+    open(&mut editor, &files[1].0, "let n = 1\nn = 2\n");
+    open(&mut editor, &files[2].0, files[2].1);
+    editor.ask("didSave", &files[1].0, 0, 0);
+    session("package", editor);
+
+    let message = |m: &str| format!("Content-Length: {}\r\n\r\n{m}", m.len());
+    let odd = [
+        "\r\nContent-Type: x\r\nContent-Length:   35 \r\n\r\n{\"id\": 1.5e1, \"method\": \"shutdown\"}".to_string(),
+        message("{\"id\":"),
+        message("[1, 2]"),
+        message(r#"{"id":"\u00e9\ud83d\ude00\r\u0001\/","method":"nothing"}"#),
+        message(r#"{"id":null,"method":"$/cancelRequest"}"#),
+        message(r#"{"id":[true,{"a":-0.5}],"method":"x","params":{"textDocument":{}}}"#),
+        message(r#"{"id":2,"method":"textDocument/hover","params":{"textDocument":{"uri":"file:///nowhere.swift"}}}"#),
+        message(r#"{"method":"exit"}"#),
+        message(r#"{"id":3,"method":"shutdown"}"#),
+    ];
+    assert_eq!(same("odd", odd.concat().as_bytes()), 5);
+    same("empty", b"");
+    same("cut", b"Content-Length: 40\r\n\r\n{\"id\":1");
 }
 
 /// Packages, options and mistakes, as someone at a terminal uses them.

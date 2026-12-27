@@ -292,7 +292,7 @@ extension Lower {
             switch cond {
             case .expr(let e):
                 no += try leaving(test(e))
-            case .bind(let mutable, let name, let e):
+            case .bind(let mutable, let name, let e, _):
                 let v = try lower(e, nil)
                 no += try leaving([branch(isSome(v))])
                 try declare(name, payload(v), mutable)
@@ -622,7 +622,7 @@ extension Lower {
                 initial = .call(.method(seq, "makeIterator"), [])
             }
             let next = Expr.call(.method(.name(it), "next"), [])
-            let loop = Stmt.whileStmt([.bind(false, vars[0], next)], body)
+            let loop = Stmt.whileStmt([.bind(false, vars[0], next, noPlace)], body)
             try stmt(.block([.varDecl(true, it, nil, initial), label.isEmpty ? loop : .labeled(label, loop)]))
             return
         }

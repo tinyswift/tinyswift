@@ -93,17 +93,23 @@ func systemError() -> String {
 }
 
 func printError(_ text: String) {
-    let bytes = cString(text + "\n")
-    let count = text.utf8.count + 1
+    _ = writeAll(2, text + "\n")
+}
+
+// Writes `text` to the open file `file`, and says whether it could.
+func writeAll(_ file: Int32, _ text: String) -> Bool {
+    let bytes = cString(text)
+    defer { bytes.deallocate() }
+    let count = text.utf8.count
     var done = 0
     while done < count {
-        let n = c_write(2, bytes.advanced(by: done), count - done)
+        let n = c_write(file, bytes.advanced(by: done), count - done)
         if n <= 0 {
-            break
+            return false
         }
         done += n
     }
-    bytes.deallocate()
+    return true
 }
 
 // Replaces this process by `command`, which is looked up in PATH if it has

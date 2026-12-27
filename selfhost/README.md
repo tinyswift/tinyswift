@@ -260,8 +260,20 @@ lexer's tokens and gives the same result as `src/fmt.rs`. Errors are shown
 by [`diagnostics.swift`](diagnostics.swift), as text or, with
 `--diagnostics=json`, as JSON, both exactly as `src/diag.rs` shows them. A
 `Diagnostic` has where the error starts and ends, its notes and its fix-its,
-and `Sources` turns positions into files, lines and columns, so a language
-server can use both.
+and `Sources` turns positions into files, lines and columns.
+
+`lsp`, the language server, is
+[`driver/languageserver.swift`](driver/languageserver.swift): it reads an
+editor's messages, checks the package with its unsaved text and answers from
+the last check that passed. The checker writes down the types of names in a
+`TypeRecorder` for it, as `sema::check_source_types` does.
+[`driver/symbols.swift`](driver/symbols.swift) finds declarations from tokens,
+which also works in the middle of an edit, and
+[`driver/jsonvalue.swift`](driver/jsonvalue.swift) reads and writes the
+messages. It sends the same bytes as `src/lsp.rs`:
+`serves_editors_the_same` in `tests/selfhost.rs` holds the same sessions with
+both.
+
 `scripts/bootstrap.sh` builds it with itself:
 
 ```sh
@@ -272,7 +284,7 @@ target/selfhost/bin/tinyswift run examples/fib.swift
 The Rust compiler is called `tinyswift-backend` there, and
 `$TINYSWIFT_BACKEND` names another one. What the port cannot do yet is given
 to the Rust compiler with the same arguments, so every command and program
-still works: the C back end, libraries, the language and tool servers. With
+still works: the C back end, libraries, C headers, the tool server. With
 `TINYSWIFT_ONLY_PORTED=1` that is an error instead, which is how the tests
 make sure that the port did the work.
 
@@ -280,7 +292,11 @@ make sure that the port did the work.
 processes and directories. The driver found these gaps in tinyswift:
 multi-line strings (`"""`), `Array.dropFirst()`, a `case` with several
 patterns that each bind names in a tuple, `try?` on calls without a
-result, and pointers to optional pointers.
+result, and pointers to optional pointers. The language server found
+`while let x = try f()`, `.indices` on arrays of the program's own types,
+overloaded methods that differ only in a parameter's type, and `map` with a
+closure that makes `.case(...)` values. It also reports nothing for a file
+with imports from Wasm modules (`@_extern(wasm)`), which the port can't check.
 
 ## Next steps
 

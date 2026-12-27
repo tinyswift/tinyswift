@@ -45,13 +45,23 @@ final class Sources {
     init() {}
 
     func add(_ name: String, _ text: String) {
+        add(name, characters: sourceCharacters(text))
+    }
+
+    func add(_ name: String, characters: [Character]) {
         // Every file starts on a new line.
         if let last = chars.last, last != "\n" {
             chars.append("\n")
         }
         names.append(name)
         starts.append(chars.count)
-        chars += sourceCharacters(text)
+        chars += characters
+    }
+
+    func clear() {
+        names = []
+        chars = []
+        starts = []
     }
 
     func fileOf(_ at: Int) -> Int {

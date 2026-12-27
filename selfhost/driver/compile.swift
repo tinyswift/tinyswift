@@ -34,7 +34,7 @@ func requirePorted(_ tokens: [Token], _ o: Options) throws {
 }
 
 // Runs `body`, the front end, whose errors are of its own kinds.
-func reporting(_ body: () throws -> String) throws -> String {
+func reporting<T>(_ body: () throws -> T) throws -> T {
     do {
         return try body()
     } catch let e as Unsupported {
@@ -57,13 +57,7 @@ func compile(_ sources: Sources, _ o: Options, _ library: String) throws -> Stri
     let parts = try parseLibrary(library)
     return try reporting {
         if o.command == "test" {
-            var tests: [TestDecl] = []
-            let tokens = try fileTokens(sources.chars, sourceFiles(sources, o), conditions(o))
-            for k in 0..<tokens.count {
-                let source = SourceText(sources.names[k], sources.chars, sources.starts[k])
-                tests += try parseTokens(tokens[k], o.dependencies, source).tests
-            }
-            sources.add("<test runner>/main.swift", testRunner(parts.testRunner, tests))
+            try addTestRunner(sources, o, parts)
         }
         let files = sourceFiles(sources, o)
         let tokens = try fileTokens(sources.chars, files, conditions(o))
@@ -85,6 +79,32 @@ func compile(_ sources: Sources, _ o: Options, _ library: String) throws -> Stri
         }
         let forced = threads && environment("TINYSWIFT_PARALLEL") != nil
         return try lowered(checker, o.module, file.items, threads, forced, parts)
+    }
+}
+
+// Adds the main file of a run of the tests in `sources`.
+func addTestRunner(_ sources: Sources, _ o: Options, _ library: Library) throws {
+    var tests: [TestDecl] = []
+    let tokens = try fileTokens(sources.chars, sourceFiles(sources, o), conditions(o))
+    for k in 0..<tokens.count {
+        let source = SourceText(sources.names[k], sources.chars, sources.starts[k])
+        tests += try parseTokens(tokens[k], o.dependencies, source).tests
+    }
+    sources.add("<test runner>/main.swift", testRunner(library.testRunner, tests))
+}
+
+// Checks the program in `sources` for the language server, with the types
+// of what it names going to `recorder`.
+func checkSources(_ sources: Sources, _ o: Options, _ library: Library, _ recorder: TypeRecorder) throws {
+    _ = try reporting { () throws -> Bool in
+        let files = sourceFiles(sources, o)
+        let tokens = try fileTokens(sources.chars, files, conditions(o))
+        var file = try parseProgram(sources.names, sources.chars, files, library, tokens)
+        file.tests = []
+        var checker = Checker(library: library)
+        checker.recorder = recorder
+        try checker.checkFile(file)
+        return true
     }
 }
 
