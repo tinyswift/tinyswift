@@ -409,7 +409,7 @@ fn component_type(t: Type, records: &[ir::Record]) -> Result<component::CompType
             }
         }
         // `Pair<Int>` is `pair-int`, `Shape.Point` `shape-point`.
-        let name = name
+        let name = crate::modules::plain(name)
             .replace(['<', '>', ',', ' ', '.'], "-")
             .split('-')
             .filter(|p| !p.is_empty())

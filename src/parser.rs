@@ -195,6 +195,14 @@ fn access_marks(tokens: &[Token]) -> (HashMap<usize, AccessMark>, Vec<(usize, Sp
                 }
                 (level, set) = (None, None);
             }
+            // Braces left open in one file (an error found later) say
+            // nothing about the next.
+            Tok::Eof => {
+                around.truncate(1);
+                open.clear();
+                next_body = None;
+                (level, set) = (None, None);
+            }
             _ => {}
         }
         let Some(&Some((default, most))) = around.last() else {
@@ -503,7 +511,15 @@ impl Parser {
         let mut tests = Vec::new();
         let mut exposes = Vec::new();
         let mut cdecls = Vec::new();
-        while *self.peek() != Tok::Eof {
+        loop {
+            if *self.peek() == Tok::Eof {
+                // The end of a file; the last one's token stays.
+                if self.pos + 1 == self.toks.len() {
+                    break;
+                }
+                self.bump();
+                continue;
+            }
             items.append(&mut self.nested_aliases);
             if self.eat(&Tok::Semi) {
                 continue;

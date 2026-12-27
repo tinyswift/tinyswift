@@ -1571,6 +1571,16 @@ fn uses_the_driver(exe: &Path, dir: &Path) {
         .unwrap();
     assert_eq!(same(&["check"]), 1);
 
+    // What is left open in one file is an error at its end.
+    for open in
+        ["struct A {\n    func f() {\n    }\n", "struct A {\n    func f() {", "let x = [1,\n", "let x = 1 /* one\n", ""]
+    {
+        std::fs::write(app.join("Sources/greeting.swift"), open).unwrap();
+        for how in ["--diagnostics=text", "--diagnostics=json"] {
+            assert_eq!(same(&["check", how]), 1, "{open:?}");
+        }
+    }
+
     // Mistakes in a program, in the manifest and on the command line.
     std::fs::write(app.join("Sources/greeting.swift"), "func greeting(for n: String) -> String {\n    nme\n}\n")
         .unwrap();
