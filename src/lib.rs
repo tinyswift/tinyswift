@@ -10,6 +10,7 @@ pub mod fmt;
 pub mod ir;
 pub mod json;
 pub mod lexer;
+pub mod library;
 pub mod llvm;
 pub mod lsp;
 pub mod mcp;

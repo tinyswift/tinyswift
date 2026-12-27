@@ -525,13 +525,24 @@ pub fn generate(checked: &Checked, module: &str) -> String {
     }
 
     // `@_cdecl` functions, under their C names.
+    if !checked.c_exports.is_empty() {
+        g.out.push_str(LIBRARY_LOCK);
+    }
     for (cname, sym) in &checked.c_exports {
         let sig = &checked.funcs[sym];
         let ps: Vec<String> = sig.params.iter().enumerate().map(|(i, t)| format!("{} a{i}", c_type(*t))).collect();
         let args: Vec<String> = (0..sig.params.len()).map(|i| format!("a{i}")).collect();
         let ps = if ps.is_empty() { "void".to_string() } else { ps.join(", ") };
-        let ret = if sig.ret == Type::Void { "" } else { "return " };
-        writeln!(g.out, "{} {cname}({ps}) {{ {ret}{}({}); }}\n", c_type(sig.ret), func(sym), args.join(", ")).unwrap();
+        let ret = c_type(sig.ret);
+        let (result, back) =
+            if sig.ret == Type::Void { (String::new(), "") } else { (format!("{ret} r = "), " return r;") };
+        writeln!(
+            g.out,
+            "{ret} {cname}({ps}) {{ TS_LIB_ENTER(); {result}{}({}); TS_LIB_LEAVE();{back} }}\n",
+            func(sym),
+            args.join(", ")
+        )
+        .unwrap();
     }
     // A library (built with TS_NO_MAIN) has no `main`.
     g.out.push_str("#ifndef TS_NO_MAIN\n");
@@ -5702,54 +5713,110 @@ static bool ts_dict_eq(const ts_dict *a, const ts_dict *b, ts_eq_fn veq) {
 
 "#;
 
+/// In a library, one thread at a time runs `@_cdecl` functions, because the
+/// others would share the program's state. C code that they call may call
+/// them again.
+const LIBRARY_LOCK: &str = r#"#if defined(TS_NO_MAIN) && (defined(__linux__) || defined(__APPLE__))
+#include <pthread.h>
+static pthread_mutex_t ts_lib_lock = PTHREAD_MUTEX_INITIALIZER;
+static _Thread_local int ts_lib_calls;
+#define TS_LIB_ENTER() do { if (ts_lib_calls++ == 0) pthread_mutex_lock(&ts_lib_lock); } while (0)
+#define TS_LIB_LEAVE() do { if (--ts_lib_calls == 0) pthread_mutex_unlock(&ts_lib_lock); } while (0)
+#else
+#define TS_LIB_ENTER() ((void)0)
+#define TS_LIB_LEAVE() ((void)0)
+#endif
+
+"#;
+
+/// The C type of `t` with the name `name` after it, as headers declare
+/// parameters, results and fields.
+fn c_declarator(checked: &Checked, t: Type, name: &str) -> String {
+    let spaced = |t: String| if name.is_empty() { t } else { format!("{t} {name}") };
+    if let Some(elems) = t.tuple_elems() {
+        // A C array, or parts of several types.
+        return if elems.iter().all(|(_, e)| *e == elems[0].1) {
+            c_declarator(checked, elems[0].1, &format!("{name}[{}]", elems.len()))
+        } else {
+            let parts: Vec<String> =
+                elems.iter().enumerate().map(|(i, (_, e))| c_declarator(checked, *e, &format!("_{i}"))).collect();
+            spaced(format!("struct {{ {}; }}", parts.join("; ")))
+        };
+    }
+    let pointer = t.optional_inner().unwrap_or(t);
+    spaced(match (pointer.pointer_info(), t) {
+        (Some((p, mutable)), _) => {
+            format!("{}{} *", if mutable { "" } else { "const " }, c_declarator(checked, p, ""))
+        }
+        (_, Type::Struct(id)) => {
+            // `Pair_Int32_Bool` for `Pair<Int32, Bool>`.
+            let name = crate::modules::plain(&checked.structs[id.0 as usize].name);
+            let words = name.split(|c: char| !c.is_alphanumeric() && c != '_').filter(|w| !w.is_empty());
+            words.collect::<Vec<_>>().join("_")
+        }
+        _ => c_type(t),
+    })
+}
+
+/// Puts the structs that `t` holds into `out`, each after those it holds,
+/// and those it points to into `later`.
+fn c_structs(checked: &Checked, t: Type, out: &mut Vec<Type>, later: &mut Vec<Type>) {
+    if let Some((p, _)) = t.optional_inner().unwrap_or(t).pointer_info() {
+        later.push(p);
+    } else if let Some(elems) = t.tuple_elems() {
+        elems.iter().for_each(|(_, e)| c_structs(checked, *e, out, later));
+    } else if let Type::Struct(id) = t
+        && !out.contains(&t)
+    {
+        checked.structs[id.0 as usize].fields.iter().for_each(|f| c_structs(checked, f.ty, out, later));
+        out.push(t);
+    }
+}
+
 /// The C header of a library built from `checked`: the structs its
 /// `@_cdecl` functions take or return, and their prototypes.
 pub fn c_header(checked: &Checked, name: &str) -> String {
-    fn type_name(checked: &Checked, t: Type) -> String {
-        match t {
-            Type::Struct(id) => crate::modules::plain(&checked.structs[id.0 as usize].name).replace('.', "_"),
-            _ => match t.pointer_info() {
-                Some((p, mutable)) => format!("{}{} *", if mutable { "" } else { "const " }, type_name(checked, p)),
-                None => c_type(t),
-            },
-        }
-    }
-    fn declare(checked: &Checked, t: Type, done: &mut Vec<Type>, out: &mut String) {
-        let t = t.pointer_info().map_or(t, |(p, _)| p);
-        let Type::Struct(id) = t else { return };
-        if done.contains(&t) {
-            return;
-        }
-        done.push(t);
-        let info = &checked.structs[id.0 as usize];
-        for f in &info.fields {
-            declare(checked, f.ty, done, out);
-        }
-        let n = type_name(checked, t);
-        out.push_str(&format!("typedef struct {n} {{\n"));
-        for f in &info.fields {
-            out.push_str(&format!("    {} {};\n", type_name(checked, f.ty), f.name));
-        }
-        out.push_str(&format!("}} {n};\n\n"));
-    }
     let guard: String =
         name.chars().map(|c| if c.is_ascii_alphanumeric() { c.to_ascii_uppercase() } else { '_' }).collect();
     let mut out = format!(
         "// Generated by tinyswift from the module's '@_cdecl' functions.\n#ifndef {guard}_H\n#define {guard}_H\n\n\
          #include <stdbool.h>\n#include <stdint.h>\n\n#ifdef __cplusplus\nextern \"C\" {{\n#endif\n\n"
     );
-    let mut done = Vec::new();
-    for (_, sym) in &checked.c_exports {
+    let signature = |sym: &String| {
         let sig = &checked.funcs[sym];
-        for t in sig.params.iter().chain([&sig.ret]) {
-            declare(checked, *t, &mut done, &mut out);
+        (&sig.params, sig.ret)
+    };
+    let (mut structs, mut later) = (Vec::new(), Vec::new());
+    for (_, sym) in &checked.c_exports {
+        let (params, ret) = signature(sym);
+        for t in params.iter().chain([&ret]) {
+            later.push(*t);
+            while let Some(t) = later.pop() {
+                c_structs(checked, t, &mut structs, &mut later);
+            }
         }
     }
+    // First the names, for pointers.
+    for t in &structs {
+        let n = c_declarator(checked, *t, "");
+        out.push_str(&format!("typedef struct {n} {n};\n"));
+    }
+    for t in &structs {
+        let Type::Struct(id) = t else { continue };
+        out.push_str(&format!("\nstruct {} {{\n", c_declarator(checked, *t, "")));
+        for f in &checked.structs[id.0 as usize].fields {
+            out.push_str(&format!("    {};\n", c_declarator(checked, f.ty, &f.name)));
+        }
+        out.push_str("};\n");
+    }
+    if !structs.is_empty() {
+        out.push('\n');
+    }
     for (cname, sym) in &checked.c_exports {
-        let sig = &checked.funcs[sym];
-        let ps: Vec<String> = sig.params.iter().map(|t| type_name(checked, *t)).collect();
+        let (params, ret) = signature(sym);
+        let ps: Vec<String> = params.iter().map(|t| c_declarator(checked, *t, "")).collect();
         let ps = if ps.is_empty() { "void".to_string() } else { ps.join(", ") };
-        out.push_str(&format!("{} {cname}({ps});\n", type_name(checked, sig.ret)));
+        out.push_str(&format!("{};\n", c_declarator(checked, ret, &format!("{cname}({ps})"))));
     }
     out.push_str("\n#ifdef __cplusplus\n}\n#endif\n\n#endif\n");
     out

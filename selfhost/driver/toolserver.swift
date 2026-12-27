@@ -148,7 +148,7 @@ final class ToolServer {
             if name == "test" {
                 try reporting { try addTestRunner(sources, o, library) }
             }
-            let ir = try compile(sources, o, library)
+            let ir = try compile(sources, o, library).ir
             if name == "check" {
                 return ToolResult(text: "No errors.", isError: false)
             }

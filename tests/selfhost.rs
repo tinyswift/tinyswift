@@ -8,6 +8,8 @@ use std::fmt::Write;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+#[path = "common/library.rs"]
+mod library;
 #[path = "common/registry.rs"]
 mod registry;
 use tinyswift::ast::{
@@ -792,7 +794,7 @@ fn ported_parser_agrees_on_files() {
 }
 
 /// The ported checker's sources.
-const CHECKER: [&str; 11] = [
+const CHECKER: [&str; 12] = [
     "lexer.swift",
     "diagnostics.swift",
     "conditional.swift",
@@ -802,6 +804,7 @@ const CHECKER: [&str; 11] = [
     "members.swift",
     "checker.swift",
     "library.swift",
+    "exports.swift",
     "json.swift",
     "checkdump/main.swift",
 ];
@@ -1231,6 +1234,55 @@ fn tasks_suspend(exe: &Path, dir: &Path) {
     assert!(any, "no task test uses several threads");
 }
 
+/// C libraries work as those of the Rust compiler do, with the same headers.
+fn builds_libraries(exe: &Path, dir: &Path) {
+    std::fs::create_dir_all(dir).unwrap();
+    let rust = || Command::new(env!("CARGO_BIN_EXE_tinyswift"));
+    let want = library::c_libraries(&rust, &[], &dir.join("rust"));
+    for backend in ["cranelift", "llvm"] {
+        if backend == "llvm" && Command::new("clang").arg("--version").output().is_err() {
+            continue;
+        }
+        let flag = format!("--backend={backend}");
+        assert_eq!(library::c_libraries(&|| drive(exe, dir), &[&flag], &dir.join(backend)), want, "{backend}");
+    }
+
+    // A package builds to `.build`, and mistakes are reported alike.
+    let same = |mut c: Command, args: &[&str], at: &Path| {
+        let out = c.args(args).current_dir(at).output().unwrap();
+        (out.status.code(), [out.stdout, out.stderr].map(|b| String::from_utf8_lossy(&b).into_owned()))
+    };
+    let package = dir.join("package");
+    std::fs::create_dir_all(package.join("Sources")).unwrap();
+    std::fs::write(package.join("tinyswift.toml"), "[package]\nname = \"my-lib\"\n").unwrap();
+    std::fs::write(package.join("Sources/a.swift"), "let base = [40]\n").unwrap();
+    std::fs::write(package.join("Sources/b.swift"), "@_cdecl(\"answer\") func f() -> Int { base[0] + 2 }\n").unwrap();
+    std::fs::write(dir.join("top.swift"), "var x = 1\n@_cdecl(\"f\") func f() {}\n").unwrap();
+    std::fs::write(dir.join("none.swift"), "func f() {}\n").unwrap();
+    let header = |c: Command| {
+        let built = same(c, &["build", "--emit-library"], &package);
+        assert_eq!(built.0, Some(0), "{built:?}");
+        let header = package.join(".build/my-lib.h");
+        let text = std::fs::read_to_string(&header).unwrap();
+        std::fs::rename(&header, package.join("my-lib.h")).unwrap();
+        text
+    };
+    assert_eq!(header(rust()), header(drive(exe, dir)));
+    let app = "#include \"my-lib.h\"\nint main(void) { return (int)answer(); }\n";
+    std::fs::write(package.join("app.c"), app).unwrap();
+    let cc = std::env::var("CC").unwrap_or_else(|_| "cc".into());
+    let args = ["app.c", ".build/libmy-lib.a", "-lm", "-lpthread", "-o", "app"];
+    assert!(Command::new(cc).args(args).current_dir(&package).status().unwrap().success());
+    assert_eq!(Command::new(package.join("app")).status().unwrap().code(), Some(42));
+    for (file, how) in [("top.swift", "text"), ("top.swift", "json"), ("none.swift", "text")] {
+        let how = format!("--diagnostics={how}");
+        let args = ["build", "--emit-library", how.as_str(), file];
+        assert_eq!(same(drive(exe, dir), &args, dir), same(rust(), &args, dir), "{args:?}");
+    }
+    let run = same(drive(exe, dir), &["run", "--emit-library", "none.swift"], dir);
+    assert_eq!(run, (Some(2), [String::new(), "error: '--emit-library' works with 'build'\n".into()]));
+}
+
 /// The command line tool written in tinyswift builds itself: the copy that
 /// it builds makes the same executable of its sources again, and compiles
 /// the run tests.
@@ -1274,6 +1326,7 @@ fn ported_compiler_builds_itself() {
     serves_editors_the_same(&second, &dir.join("editor"));
     serves_agents_the_same(&second, &dir.join("agent"));
     imports_headers_the_same(&second, &dir.join("headers"));
+    builds_libraries(&second, &dir.join("library"));
     builds_dependencies(&second, &dir);
     registry::package_registry(&|| drive(&second, &dir), &dir.join("registry"));
     publishes_the_same(&second, &dir.join("publish"));

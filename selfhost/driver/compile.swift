@@ -48,9 +48,18 @@ func reporting<T>(_ body: () throws -> T) throws -> T {
     }
 }
 
-// The program in `sources` as tinyIR text, or "" if `o` only asks for a
-// check.
-func compile(_ sources: Sources, _ o: Options, _ library: Library) throws -> String {
+// What the front end makes of a program.
+struct Compiled {
+    // The program as tinyIR text.
+    var ir = ""
+    // The header of a C library, and whether that declares anything.
+    var header = ""
+    var hasExports = false
+}
+
+// Compiles the program in `sources`, or only checks it, if `o` asks for
+// that.
+func compile(_ sources: Sources, _ o: Options, _ library: Library) throws -> Compiled {
     return try reporting {
         if o.command == "test" {
             try addTestRunner(sources, o, library)
@@ -71,11 +80,32 @@ func compile(_ sources: Sources, _ o: Options, _ library: Library) throws -> Str
         checker.keepBodies = o.command != "check"
         try checker.checkFile(file)
         if o.command == "check" {
-            return ""
+            return Compiled()
         }
         let forced = threads && environment("TINYSWIFT_PARALLEL") != nil
-        return try lowered(checker, o.module, file.items, threads, forced, library)
+        if !o.library {
+            return Compiled(ir: try lowered(checker, o.module, file.items, threads, forced, library, []))
+        }
+        for item in file.items {
+            if case .statement(let s) = item {
+                throw CheckError(
+                    message: "a library cannot have top-level code, which only runs in a program", at: s.at, end: s.end
+                )
+                    .noted("move it into a function, or into a static property, which is initialized on first use")
+            }
+        }
+        let exports = checker.cExports
+        let header = checker.cHeader(fileName(outputPath(o)))
+        let ir = try lowered(checker, o.module, file.items, threads, forced, library, exports)
+        let source = "source \(irString(checker.cSource(header)))\n"
+        return Compiled(ir: ir + "\n" + source, header: header, hasExports: !exports.isEmpty)
     }
+}
+
+// Where `build` writes to: the path of the executable, or of a library
+// without its `lib` and `.a`.
+func outputPath(_ o: Options) -> String {
+    return o.output ?? o.stem
 }
 
 // Adds the main file of a run of the tests in `sources`.

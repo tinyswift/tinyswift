@@ -62,6 +62,9 @@ static int ts_argc;
 static char **ts_argv;
 
 static void ts_write(int fd, const char *p, int64_t n) {
+#ifdef TS_LIBRARY /* after what the C program has printed */
+    if (fd == 1 && n > 0) fflush(stdout);
+#endif
     while (n > 0) {
         ssize_t w = write(fd, p, (size_t)n);
         if (w <= 0) return;
@@ -291,7 +294,8 @@ impl Gen<'_> {
     }
 }
 
-/// Compiles `m` to an LLVM IR module that defines `main`.
+/// Compiles `m` to an LLVM IR module that defines `main`, or, for a
+/// library, `ts_lib_start` and the functions it exports.
 pub fn compile(m: &ir::Module) -> Result<String, String> {
     let (data, strings) = ir::rt::StaticData::new(m);
     let (segments, pages) = data.segments();
@@ -336,8 +340,17 @@ pub fn compile(m: &ir::Module) -> Result<String, String> {
     // main: reserve linear memory, copy the static data in, run the
     // program, flush its output.
     let main = *g.index.get("main").ok_or("no main function")?;
-    out.push_str("define i32 @main(i32 %argc, ptr %argv) {\nentry:\n");
-    out.push_str("  %base = call ptr @ts_rt_start(i32 %argc, ptr %argv)\n  store ptr %base, ptr @ts_base\n");
+    let library = !m.library.is_empty();
+    if library {
+        let start = crate::library::START;
+        let _ = writeln!(out, "define void @{start}() {{\nentry:\n  %old = load ptr, ptr @ts_base");
+        out.push_str("  %new = icmp eq ptr %old, null\n  br i1 %new, label %start, label %done\n");
+        out.push_str("done:\n  ret void\nstart:\n  %base = call ptr @ts_rt_start(i32 0, ptr null)\n");
+    } else {
+        out.push_str("define i32 @main(i32 %argc, ptr %argv) {\nentry:\n");
+        out.push_str("  %base = call ptr @ts_rt_start(i32 %argc, ptr %argv)\n");
+    }
+    out.push_str("  store ptr %base, ptr @ts_base\n");
     for (i, (addr, bytes)) in segments.iter().enumerate() {
         let _ = writeln!(out, "  %d{i} = getelementptr i8, ptr %base, i64 {addr}");
         let _ = writeln!(
@@ -349,7 +362,22 @@ pub fn compile(m: &ir::Module) -> Result<String, String> {
     // Not inlined: the program's loads of the (invariant) base address
     // must stay after the store above.
     let _ = writeln!(out, "  call {} @ts_f{main}() noinline", ret_type(&m.funcs[main].ret));
-    out.push_str("  call void @ts_rt_flush()\n  ret i32 0\n}\n\n");
+    out.push_str(if library { "  ret void\n}\n\n" } else { "  call void @ts_rt_flush()\n  ret i32 0\n}\n\n" });
+    if library {
+        for e in &m.exports {
+            let i = *g.index.get(e.func.as_str()).ok_or_else(|| format!("exporting unknown function {}", e.func))?;
+            let f = &m.funcs[i];
+            let types: Vec<&str> = f.params.iter().map(|t| lt(*t)).collect();
+            let args: Vec<String> = types.iter().enumerate().map(|(i, t)| format!("{t} %a{i}")).collect();
+            let (ret, args) = (ret_type(&f.ret), args.join(", "));
+            let _ = writeln!(out, "define {ret} @{}({args}) {{\nentry:", e.name);
+            if f.ret.is_empty() {
+                let _ = writeln!(out, "  call void @ts_f{i}({args})\n  ret void\n}}\n");
+            } else {
+                let _ = writeln!(out, "  %r = call {ret} @ts_f{i}({args})\n  ret {ret} %r\n}}\n");
+            }
+        }
+    }
     // The weights of the branches to trap blocks: rarely taken.
     out.push_str("!0 = !{!\"branch_weights\", i32 1, i32 2000}\n");
     // Type-based alias analysis: linear memory (!3) never aliases the
@@ -362,7 +390,7 @@ pub fn compile(m: &ir::Module) -> Result<String, String> {
         "!5 = !{!4, !4, i64 0}\n",
         "!6 = !{}\n",
     ));
-    Ok(out)
+    Ok(crate::library::rename_llvm(&out, &m.library))
 }
 
 /// One function's code generation.

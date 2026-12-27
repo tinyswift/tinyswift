@@ -283,6 +283,7 @@ the port can't compile goes to `mcp` of the Rust compiler. The answers are the
 same as those of `src/mcp.rs` (`serves_agents_the_same` in
 `tests/selfhost.rs`).
 
+<<<<<<< HEAD
 `import-c`, which declares a C header's functions for Swift, is
 [`driver/cheader.swift`](driver/cheader.swift). It runs the C preprocessor, as
 `src/cheader.rs` does, and writes the same declarations
@@ -290,6 +291,18 @@ same as those of `src/mcp.rs` (`serves_agents_the_same` in
 made in the other.
 
 `scripts/bootstrap.sh` builds the tool with itself:
+=======
+`build --emit-library` makes a C library. [`exports.swift`](exports.swift)
+checks the `@_cdecl` functions and writes the header, the same as the Rust
+compiler's, and C source with the functions that C code calls. Those pass
+structs on by address to tinyIR functions that `lowerExport` makes. The C
+source goes to the Rust compiler in the tinyIR file (`source "..."`), with
+the names of the exported functions (`export @f name`); `src/library.rs` has
+the rest. `builds_libraries` in `tests/selfhost.rs` runs one C program with
+the libraries of both compilers.
+
+`scripts/bootstrap.sh` builds it with itself:
+>>>>>>> origin/claude/project-thread-1xafel
 
 ```sh
 scripts/bootstrap.sh
@@ -299,7 +312,11 @@ target/selfhost/bin/tinyswift run examples/fib.swift
 The Rust compiler is called `tinyswift-backend` there, and
 `$TINYSWIFT_BACKEND` names another one. What the port cannot do yet is given
 to the Rust compiler with the same arguments, so every command and program
+<<<<<<< HEAD
 still works: the C back end and libraries. With
+=======
+still works: the C back end and C headers. With
+>>>>>>> origin/claude/project-thread-1xafel
 `TINYSWIFT_ONLY_PORTED=1` that is an error instead, which is how the tests
 make sure that the port did the work.
 
