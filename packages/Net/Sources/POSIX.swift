@@ -203,10 +203,13 @@ func receiveBytes(_ fd: SocketHandle, max: Int) -> [UInt8] {
     return out
 }
 
+// The flags for `send` to take what fits and return (`MSG_DONTWAIT`). On
+// macOS that flag doesn't stop a stream socket from waiting for room, but
+// the kernel's `MSG_NBIO` does, whose bit is `MSG_NOSIGNAL` on FreeBSD.
 #if os(Linux)
 let sendWithoutWaiting: Int32 = 0x40
 #else
-let sendWithoutWaiting: Int32 = 0x80
+let sendWithoutWaiting: Int32 = 0x80 | 0x20000
 #endif
 
 /// Sends the `count` bytes at `bytes`; false if the connection failed.
@@ -214,7 +217,7 @@ func sendBytes(_ fd: SocketHandle, _ bytes: UnsafeMutablePointer<UInt8>, count: 
     var sent = 0
     while sent < count {
         ts_co_wait_fd(Int(fd), 4)
-        // As much as fits (`MSG_DONTWAIT`): waiting for the rest in here
+        // As much as fits: waiting for the rest in here
         // would hold up the other tasks, and one of them may be the reader.
         let n = c_send(fd, UnsafePointer(bytes + sent), count - sent, sendWithoutWaiting)
         if n <= 0 {
