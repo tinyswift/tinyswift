@@ -31,7 +31,8 @@ while let tcp = listener.accept() {
 Clients check the server's certificate and its name, against the
 system's trusted certificates or those in `TLSContext.client(caFile:)`;
 `verify: false` turns that off. Handshakes, reads and writes wait for
-the socket the way Net's do, so other tasks run in the meantime.
+the socket the way Net's do, so other tasks run in the meantime. A peer
+that hangs up is an error for its connection only, as in Net.
 
 The manifest links `ssl` and `crypto` (`link = ["ssl", "crypto"]`). On
 macOS, Homebrew's OpenSSL needs its library path:

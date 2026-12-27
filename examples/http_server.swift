@@ -14,6 +14,7 @@
 @_extern(c) func read(_ fd: Int32, _ buf: UnsafeMutablePointer<UInt8>, _ count: Int) -> Int
 @_extern(c) func write(_ fd: Int32, _ buf: UnsafePointer<UInt8>, _ count: Int) -> Int
 @_extern(c) func close(_ fd: Int32) -> Int32
+@_extern(c) func signal(_ number: Int32, _ handler: Int) -> Int
 
 let afInet: Int32 = 2
 let sockStream: Int32 = 1
@@ -89,6 +90,9 @@ let args = CommandLine.arguments
 let port = args.count > 1 ? Int(args[1]) ?? 8080 : 8080
 let requests = args.count > 2 ? Int(args[2]) ?? 1 : 1
 
+// SIG_IGN for SIGPIPE: writing to a client that hung up fails, instead of
+// ending the program.
+_ = signal(13, 1)
 let server = socket(afInet, sockStream, 0)
 reuseAddress(server)
 if server < 0 || !bindAny(server, port) || listen(server, 16) != 0 {

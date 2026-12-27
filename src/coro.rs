@@ -949,15 +949,19 @@ int64_t ts_co_sleep(int64_t ns) {
 
 void ts_co_wait_fd(int64_t fd, int64_t events) {
     struct pollfd p = { (int)fd, (short)events, 0 };
-    if (poll(&p, 1, 0) > 0) return;
-    ts_worker *w = ts_worker_get();
-    int64_t cap = w->capwaiting;
-    w->waiting = ts_co_grow(w->waiting, w->nwaiting + 1, &cap, sizeof *w->waiting);
-    w->fds = ts_co_grow(w->fds, w->nwaiting + 1, &w->capwaiting, sizeof *w->fds);
-    w->current->parked = 1;
-    w->waiting[w->nwaiting] = w->current;
-    w->fds[++w->nwaiting] = p;
-    ts_co_suspend(w);
+    /* Checks again after waiting: of several tasks woken for the same
+       connection or data, only the first gets it, and the call the others
+       would go on to make would hold up every task. */
+    while (poll(&p, 1, 0) <= 0) {
+        ts_worker *w = ts_worker_get();
+        int64_t cap = w->capwaiting;
+        w->waiting = ts_co_grow(w->waiting, w->nwaiting + 1, &cap, sizeof *w->waiting);
+        w->fds = ts_co_grow(w->fds, w->nwaiting + 1, &w->capwaiting, sizeof *w->fds);
+        w->current->parked = 1;
+        w->waiting[w->nwaiting] = w->current;
+        w->fds[++w->nwaiting] = p;
+        ts_co_suspend(w);
+    }
 }
 #else
 /* No stack switching here: a task runs to completion when it starts. */
