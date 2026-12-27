@@ -577,8 +577,8 @@ program but `Sendable` values and actors; a task that uses a global variable,
 or code marked `@MainActor`, takes turns with the others on one thread.
 `Mutex` (`import Synchronization`) holds a value that such tasks change in
 turns: `hits.withLock { $0 += 1 }`.
-`TINYSWIFT_THREADS` sets the number of threads. In WebAssembly, tasks run one
-after the other.
+`TINYSWIFT_THREADS` sets the number of threads. In WebAssembly, tasks take
+turns on one thread.
 
 Task groups (`withTaskGroup`, `withThrowingTaskGroup`), `for await` and
 `for try await` loops over task groups and your own `AsyncSequence`s, and

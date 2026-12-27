@@ -121,8 +121,8 @@ public func writeResponse(_ c: TCPConnection, _ r: HTTPResponse) {
     c.write(bytes: r.body)
 }
 
-/// Serves HTTP on `port`, calling `handler` for each request, one
-/// connection at a time. Stops after `limit` requests if given. Returns
+/// Serves HTTP on `port`, calling `handler` for each request; each
+/// connection is a task of its own. Stops after `limit` requests if given. Returns
 /// false if it could not listen.
 @discardableResult
 public func serveHTTP(port: Int, limit: Int? = nil, _ handler: @escaping (HTTPRequest) -> HTTPResponse) -> Bool {
