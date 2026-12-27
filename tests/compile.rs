@@ -694,11 +694,15 @@ fn examples_compile() {
 }
 
 /// Tasks that wait (for a continuation resumed later, `Task.yield`,
-/// `Task.sleep`, another task's value) let the others run, on every native
-/// backend: each task has its own stack.
+/// `Task.sleep`, another task's value) let the others run: natively each
+/// task has its own stack; in WebAssembly and the interpreter it saves its
+/// state and returns.
 #[test]
 fn tasks_suspend() {
     let clang = Command::new("clang").arg("--version").output().is_ok();
+    let node = node_available();
+    let dir = temp_dir("tasks");
+    std::fs::create_dir_all(&dir).unwrap();
     for name in [
         "accesses",
         "actors",
@@ -713,6 +717,7 @@ fn tasks_suspend() {
         "start_while_changing",
         "streams",
         "suspend",
+        "suspend_deep",
         "suspended_inout",
     ] {
         let src = Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("tests/tasks/{name}.swift"));
@@ -729,12 +734,35 @@ fn tasks_suspend() {
                 String::from_utf8_lossy(&out.stderr)
             );
         }
+        for opt in ["-O0", "-O2"] {
+            // Too much work for the interpreter.
+            if name != "large_blocks" {
+                let out = Command::new(bin()).args(["run-ir", opt]).arg(&src).output().unwrap();
+                let err = String::from_utf8_lossy(&out.stderr);
+                assert_eq!(String::from_utf8_lossy(&out.stdout), want, "{name} interpreter {opt}: {err}");
+            }
+            if node {
+                let wasm = dir.join("task.wasm");
+                let out = Command::new(bin()).args(["emit-wasm", opt]).arg(&src).arg("-o").arg(&wasm).output().unwrap();
+                assert!(out.status.success(), "{name}: {}", String::from_utf8_lossy(&out.stderr));
+                let runner = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/support/wasi_run.mjs");
+                let out = Command::new("node").arg("--no-warnings").arg(runner).arg(&wasm).output().unwrap();
+                let err = String::from_utf8_lossy(&out.stderr);
+                assert_eq!(String::from_utf8_lossy(&out.stdout), want, "{name} WebAssembly {opt}: {err}");
+            }
+        }
     }
-    let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/tasks/suspend.swift");
-    // Without coroutines (the interpreter), a wait nothing can end is
-    // reported.
-    let out = Command::new(bin()).arg("run-ir").arg(&src).output().unwrap();
-    assert!(String::from_utf8_lossy(&out.stderr).contains("deadlock"), "{}", String::from_utf8_lossy(&out.stderr));
+    // A wait that nothing can end is reported.
+    let src = dir.join("deadlock.swift");
+    let program = "func never() async -> Int {\n    await withCheckedContinuation { _ in }\n}\n\
+                   let t = Task { await never() }\nprint(\"waiting\")\nprint(await t.value)\n";
+    std::fs::write(&src, program).unwrap();
+    for how in [&["run"][..], &["run-ir"]] {
+        let out = Command::new(bin()).args(how).arg(&src).output().unwrap();
+        assert_eq!(String::from_utf8_lossy(&out.stdout), "waiting\n", "{how:?}");
+        assert!(String::from_utf8_lossy(&out.stderr).contains("deadlock"), "{}", String::from_utf8_lossy(&out.stderr));
+    }
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// `examples/http_server.swift` serves HTTP over POSIX sockets on every

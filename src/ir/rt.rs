@@ -102,6 +102,11 @@ pub const ERROR_SLOT: u32 = 5120;
 /// Where the list of the accesses in progress starts (`_accesses()`).
 pub const ACCESSES: u32 = 5136;
 
+/// Whether the running task is being suspended or resumed (`_coMode()`), and
+/// the end of the state it has saved (`_coEnd()`); see [`super::suspend`].
+pub const TASK_MODE: u32 = 5152;
+pub const TASK_STATE_END: u32 = 5160;
+
 /// Where the allocator keeps the top of the heap (`_heapTop()`).
 pub const HEAP_TOP: u32 = 12288;
 
@@ -196,6 +201,14 @@ impl StaticData {
         }
         (out, top.div_ceil(interp::PAGE).max(interp::INITIAL_PAGES))
     }
+}
+
+/// [`link`] for targets where a program cannot switch stacks (the
+/// interpreter and WebAssembly): tasks suspend by way of [`suspend`].
+pub fn link_portable(m: &mut Module) {
+    suspend::use_scheduler(m);
+    link(m);
+    suspend::instrument(m);
 }
 
 /// Adds the runtime library's functions to `m`.

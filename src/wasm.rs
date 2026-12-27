@@ -343,7 +343,7 @@ fn runtime(data: &mut Data, main: u32, component: bool) -> Vec<Func> {
 }
 
 /// Compiles a tinyIR module, with the runtime library linked in
-/// (`ir::rt::link`), to a WebAssembly binary. Fails with a description of
+/// (`ir::rt::link_portable`), to a WebAssembly binary. Fails with a description of
 /// the first construct the backend cannot handle yet.
 pub fn compile(m: &ir::Module) -> Result<Vec<u8>, String> {
     Ok(core_module(m, false)?.encode())
@@ -1024,33 +1024,6 @@ impl<'a> FnGen<'a> {
                 }
                 // The C math functions Wasm has instructions for.
                 let c = name[2..].split('#').next().unwrap_or_default();
-                // No coroutines in Wasm: a task runs to completion when it
-                // starts, and there is never another task to yield to.
-                if matches!(
-                    c,
-                    "ts_co_lock" | "ts_co_unlock" | "ts_co_wake" | "ts_par_mutex_lock" | "ts_par_mutex_unlock"
-                ) {
-                    return Ok(());
-                }
-                if matches!(c, "ts_co_yield" | "ts_co_run" | "ts_co_park" | "ts_co_sleep") {
-                    self.code.i64(0);
-                    self.code.set(self.local[inst.results[0].0.0 as usize]);
-                    return Ok(());
-                }
-                if let ("ts_co_spawn", [f, co, ..]) = (c, args.as_slice()) {
-                    self.get(*co);
-                    self.get(*f).op(op::I32_WRAP_I64);
-                    let key = (vec![valtype(self.ty(*co))], vec![]);
-                    let ty = match self.sigs.iter().position(|t| *t == key) {
-                        Some(i) => i,
-                        None => {
-                            self.sigs.push(key);
-                            self.sigs.len() - 1
-                        }
-                    } as u32;
-                    self.code.call_indirect(ty);
-                    return Ok(());
-                }
                 let x = self.local[args[0].0 as usize];
                 match c {
                     "ts_ptr_from_raw" | "ts_ptr_to_raw" => {

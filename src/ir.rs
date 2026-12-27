@@ -16,6 +16,7 @@ pub mod interp;
 pub mod lower;
 pub mod opt;
 pub mod rt;
+pub mod suspend;
 pub mod text;
 
 use crate::ast::{BinOp, Type};
@@ -779,81 +780,100 @@ fn verify_function(f: &Function, funcs: &FastMap<&str, &Function>) -> Result<(),
     dominance(f)
 }
 
+/// Which blocks control always passes through on its way to others.
+pub(crate) struct Dominators {
+    /// The reachable blocks in reverse postorder.
+    pub order: Vec<usize>,
+    /// The reachable predecessors of each block.
+    pub preds: Vec<Vec<usize>>,
+    idom: Vec<usize>,
+}
+
+impl Dominators {
+    pub fn new(f: &Function) -> Dominators {
+        let n = f.blocks.len();
+        let mut order = Vec::new();
+        let mut seen = vec![false; n];
+        let mut stack = vec![(0usize, 0usize)];
+        seen[0] = true;
+        while let Some((b, i)) = stack.pop() {
+            let targets = f.blocks[b].term.targets();
+            if let Some(t) = targets.get(i) {
+                stack.push((b, i + 1));
+                let s = t.block.0 as usize;
+                if !seen[s] {
+                    seen[s] = true;
+                    stack.push((s, 0));
+                }
+            } else {
+                order.push(b);
+            }
+        }
+        order.reverse();
+        let mut rpo = vec![usize::MAX; n];
+        for (i, b) in order.iter().enumerate() {
+            rpo[*b] = i;
+        }
+        let mut preds = vec![Vec::new(); n];
+        for &b in &order {
+            for t in f.blocks[b].term.targets() {
+                preds[t.block.0 as usize].push(b);
+            }
+        }
+        // Cooper, Harvey and Kennedy's iterative algorithm.
+        let mut idom = vec![usize::MAX; n];
+        idom[0] = 0;
+        let mut changed = true;
+        while changed {
+            changed = false;
+            for &b in order.iter().skip(1) {
+                let mut new = usize::MAX;
+                for &p in &preds[b] {
+                    if idom[p] == usize::MAX {
+                        continue;
+                    }
+                    new = if new == usize::MAX {
+                        p
+                    } else {
+                        let (mut x, mut y) = (p, new);
+                        while x != y {
+                            while rpo[x] > rpo[y] {
+                                x = idom[x];
+                            }
+                            while rpo[y] > rpo[x] {
+                                y = idom[y];
+                            }
+                        }
+                        x
+                    };
+                }
+                if idom[b] != new {
+                    idom[b] = new;
+                    changed = true;
+                }
+            }
+        }
+        Dominators { order, preds, idom }
+    }
+
+    /// Whether `a` dominates `b`, a reachable block.
+    pub fn dominates(&self, a: usize, mut b: usize) -> bool {
+        loop {
+            if a == b {
+                return true;
+            }
+            if b == 0 {
+                return false;
+            }
+            b = self.idom[b];
+        }
+    }
+}
+
 /// Checks that every use of a value in a reachable block is dominated by
 /// its definition.
 fn dominance(f: &Function) -> Result<(), String> {
-    let n = f.blocks.len();
-    // Reverse postorder of the reachable blocks.
-    let mut order = Vec::new();
-    let mut seen = vec![false; n];
-    let mut stack = vec![(0usize, 0usize)];
-    seen[0] = true;
-    while let Some((b, i)) = stack.pop() {
-        let targets = f.blocks[b].term.targets();
-        if let Some(t) = targets.get(i) {
-            stack.push((b, i + 1));
-            let s = t.block.0 as usize;
-            if !seen[s] {
-                seen[s] = true;
-                stack.push((s, 0));
-            }
-        } else {
-            order.push(b);
-        }
-    }
-    order.reverse();
-    let mut rpo = vec![usize::MAX; n];
-    for (i, b) in order.iter().enumerate() {
-        rpo[*b] = i;
-    }
-    let mut preds = vec![Vec::new(); n];
-    for &b in &order {
-        for t in f.blocks[b].term.targets() {
-            preds[t.block.0 as usize].push(b);
-        }
-    }
-    // Cooper, Harvey and Kennedy's iterative algorithm.
-    let mut idom = vec![usize::MAX; n];
-    idom[0] = 0;
-    let mut changed = true;
-    while changed {
-        changed = false;
-        for &b in order.iter().skip(1) {
-            let mut new = usize::MAX;
-            for &p in &preds[b] {
-                if idom[p] == usize::MAX {
-                    continue;
-                }
-                new = if new == usize::MAX {
-                    p
-                } else {
-                    let (mut x, mut y) = (p, new);
-                    while x != y {
-                        while rpo[x] > rpo[y] {
-                            x = idom[x];
-                        }
-                        while rpo[y] > rpo[x] {
-                            y = idom[y];
-                        }
-                    }
-                    x
-                };
-            }
-            if idom[b] != new {
-                idom[b] = new;
-                changed = true;
-            }
-        }
-    }
-    let dominates = |a: usize, mut b: usize| loop {
-        if a == b {
-            return true;
-        }
-        if b == 0 {
-            return false;
-        }
-        b = idom[b];
-    };
+    let doms = Dominators::new(f);
     // Where each value is defined: (block, position; 0 for parameters).
     let mut at = vec![(usize::MAX, 0usize); f.next_value as usize];
     for (bi, b) in f.blocks.iter().enumerate() {
@@ -868,13 +888,13 @@ fn dominance(f: &Function) -> Result<(), String> {
     }
     let check = |v: Value, b: usize, pos: usize| -> Result<(), String> {
         let (db, dpos) = at[v.0 as usize];
-        if (db == b && dpos <= pos) || (db != b && dominates(db, b)) {
+        if (db == b && dpos <= pos) || (db != b && doms.dominates(db, b)) {
             Ok(())
         } else {
             Err(format!("@{}: {v} is used in b{b} where its definition does not dominate", f.name))
         }
     };
-    for &b in &order {
+    for &b in &doms.order {
         let blk = &f.blocks[b];
         for (k, inst) in blk.insts.iter().enumerate() {
             for v in inst.op.operands() {

@@ -987,7 +987,12 @@ fn run_backend(opts: &Opts, file: &SourceFile, mut m: tinyswift::ir::Module) -> 
         print!("{m}");
         return ExitCode::SUCCESS;
     }
-    ir::rt::link(&mut m);
+    if matches!(opts.cmd.as_str(), "run-ir" | "emit-wasm") {
+        ir::rt::link_portable(&mut m);
+        debug_assert_eq!(ir::verify(&m), Ok(()));
+    } else {
+        ir::rt::link(&mut m);
+    }
     if opts.cmd == "emit-llvm" || (opts.backend == "llvm" && matches!(opts.cmd.as_str(), "build" | "run")) {
         return llvm(opts, file, &m);
     }

@@ -679,8 +679,11 @@ Status: ✅ done · 🚧 in progress · ⏳ planned
   small C runtime that switches stacks in assembly on x86-64, AArch64
   and RISC-V 64). A task starts at once and runs until it waits. Waiting
   for a continuation, another task's value, `Task.sleep` or
-  `Task.yield()` lets the other tasks run, round robin. Wasm, the
-  interpreter and bare metal run each task to completion when it starts.
+  `Task.yield()` lets the other tasks run, round robin. In Wasm and the
+  interpreter, which can't switch stacks, `src/ir/suspend.rs` changes the
+  functions a task can wait in: they save their variables and return, and
+  are called again to go on. Bare metal runs each task to completion when it
+  starts.
 * ✅ Tasks waiting on I/O: `ts_co_wait_fd` parks a task until its file
   descriptor is ready. When only such tasks are left, the scheduler blocks
   in `poll`. The Net package waits this way in `accept`, `read` and
@@ -739,8 +742,8 @@ Status: ✅ done · 🚧 in progress · ⏳ planned
     ready queue, the sleepers and the descriptors waited for.
   * **Actors** hold a lock while one of their methods runs, and give it up
     while the method waits, as Swift's reentrant actors do.
-* Concurrency, later: Wasm stack switching, and region-based checks of
-  values sent into tasks and actors.
+* Concurrency, later: region-based checks of values sent into tasks and
+  actors, and Wasm's own stack switching once engines have it.
 * ✅ C interop, step 1: `@_extern(c)` functions with scalar types, called
   with the C ABI by the C and Cranelift backends, and C sources, objects
   and libraries on the command line. The interpreter and Wasm provide the
@@ -915,9 +918,9 @@ Status: ✅ done · 🚧 in progress · ⏳ planned
     runs on `wasi:sockets` (`packages/Net/Sources/WASI.swift`, with
     `@_extern(wasm)`): TCP clients and servers over IPv4 and IPv6, name
     lookup and HTTP, with the same API. CI runs `examples/web` under
-    wasmtime. Tasks run straight through in WebAssembly, so a server takes
-    one connection at a time; suspending tasks there is next (WASI 0.3's
-    async, or stack switching).
+    wasmtime. Waiting for the network still holds up every task there, so
+    a server takes one connection at a time; next, tasks that wait for
+    sockets should let the others run.
   * ✅ Conditional compilation (`src/conditional.rs`): `#if` with `os()`,
     `arch()`, `canImport()`, `swift()`/`compiler()` versions and `-D` names,
     decided before parsing, so libraries can have a version for each

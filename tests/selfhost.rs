@@ -839,7 +839,13 @@ fn ported_checker_agrees() {
     std::fs::write(&library, tinyswift::sema::library_source()).unwrap();
     let input = dir.join("files.txt");
     std::fs::write(&input, texts.iter().map(|t| format!("{t}\n@@@@\n")).collect::<String>()).unwrap();
-    let out = Command::new(&exe).arg(&library).arg(&input).output().unwrap();
+    // The Rust compiler passes the checker's large structs by their parts, so
+    // this copy needs a little over 8 MB of stack for `tests/tasks/parallel.swift`.
+    let out = Command::new("sh")
+        .args(["-c", "ulimit -s 32768 && exec \"$0\" \"$@\""])
+        .args([&exe, &library, &input])
+        .output()
+        .unwrap();
     self_check(&exe, &library, &dir);
     access_check(&exe, &library, &dir);
     let _ = std::fs::remove_dir_all(&dir);
@@ -1166,7 +1172,7 @@ fn runs_programs(exe: &Path, dir: &Path) {
 }
 
 /// Tasks compiled by the port wait for each other: natively each has its
-/// own stack. The same programs use several threads as with the Rust front
+/// own stack, and in the interpreter (and so WebAssembly) it returns. The same programs use several threads as with the Rust front
 /// end.
 fn tasks_suspend(exe: &Path, dir: &Path) {
     let mut files = Vec::new();
@@ -1185,6 +1191,12 @@ fn tasks_suspend(exe: &Path, dir: &Path) {
         let out = drive(exe, dir).args(["run", "--backend=cranelift"]).arg(&file).output().unwrap();
         let want = std::fs::read_to_string(file.with_extension("out")).unwrap();
         assert_eq!(String::from_utf8_lossy(&out.stdout), want, "{name}: {}", String::from_utf8_lossy(&out.stderr));
+        // Too much work for the interpreter.
+        if name != "large_blocks" {
+            let out = drive(exe, dir).arg("run-ir").arg(&file).output().unwrap();
+            let err = String::from_utf8_lossy(&out.stderr);
+            assert_eq!(String::from_utf8_lossy(&out.stdout), want, "{name}, interpreted: {err}");
+        }
     }
     assert!(any, "no task test uses several threads");
 }

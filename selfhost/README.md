@@ -231,7 +231,8 @@ compiler ([`json.swift`](json.swift)), and `#if` is decided before parsing
 
 Tasks use the runtime the Rust compiler uses (`src/coro.rs`): each has its
 own stack, and waits for another task, a continuation or a time while the
-others run. A task that is suspended while it changes a property or a global
+others run (in WebAssembly and the interpreter, `src/ir/suspend.rs` changes
+the lowered program so that they can). A task that is suspended while it changes a property or a global
 variable works on a copy, so the others find the old value.
 
 Child tasks and detached ones run on several threads where the rules of
