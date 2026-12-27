@@ -998,6 +998,23 @@ fn embedded_examples() {
     assert!(String::from_utf8_lossy(&out.stderr).contains("memory-mapped registers"));
 }
 
+/// Closures that outlive the call can use its `consuming` parameters. (Swift
+/// asks for `copy f` here, so this is not in `tests/run`.)
+#[test]
+fn escaping_consuming_captures() {
+    let dir = work_dir("consuming_captures");
+    let file = dir.join("main.swift");
+    let src = "func count(_ xs: consuming [Int]) -> () -> Int { return { xs.append(1); return xs.count } }\n\
+               func next(_ f: consuming @escaping (Int) -> Int) -> () -> Int { f = { $0 + 2 }; return { f(1) } }\n\
+               let xs = [1, 2]\nlet c = count(xs)\nprint(c(), c(), xs.count, next({ $0 })())\n";
+    std::fs::write(&file, src).unwrap();
+    for args in [&["run-ir"][..], &["run", "--backend=c"], &["run", "--backend=cranelift"]] {
+        let out = Command::new(bin()).args(args).arg(&file).output().unwrap();
+        assert_eq!(String::from_utf8_lossy(&out.stdout), "3 4 2 3\n", "{}", String::from_utf8_lossy(&out.stderr));
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// Retains and releases that cancel out are removed: here every count
 /// operation on the borrowed parameter goes away.
 #[test]
