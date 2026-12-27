@@ -543,9 +543,9 @@ extension Checker {
         let at = access.isUser(e.nameAt) ? e.nameAt : access.isUser(e.at) ? e.at : access.nameAt
         switch e.kind {
         case .name(let n) where access.shared[n] != nil:
-            return Expr.name(implicitName(n, nil, at)).placed(e.at, e.nameAt)
+            return Expr.name(implicitName(n, nil, at)).placed(like: e)
         case .member(let base, let m) where access.shared[m] != nil:
-            return Expr.member(base, memberOf(base, m, nil, at)).placed(e.at, e.nameAt)
+            return Expr.member(base, memberOf(base, m, nil, at)).placed(like: e)
         case .call(let callee, let args):
             let labels = args.map { $0.label }
             var new = callee
@@ -557,7 +557,7 @@ extension Checker {
             default:
                 return e
             }
-            return Expr.call(new, args).placed(e.at, e.nameAt)
+            return Expr.call(new, args).placed(like: e)
         default:
             return e
         }

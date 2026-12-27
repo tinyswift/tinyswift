@@ -68,6 +68,7 @@ func runBackend(_ backend: String, _ o: Options, _ ir: String) throws -> Int32 {
 
 func drive(_ args: [String], _ backend: String) -> Int32 {
     var sources = Sources()
+    var json = false
     do {
         if args == ["--version"] || args == ["-V"] || args == ["version"] {
             printError("tinyswift 0.1.0 (self-hosted)")
@@ -93,6 +94,7 @@ func drive(_ args: [String], _ backend: String) -> Int32 {
             throw NotPorted(what: args.first.map { "'\($0)'" } ?? "the usage text")
         }
         let o = try parseOptions(args)
+        json = o.json
         sources = try readSources(o)
         guard let library = output([backend, "library-source"]) else {
             throw UsageError(message: "cannot run '\(backend)' (set TINYSWIFT_BACKEND to the Rust compiler)")
@@ -102,8 +104,12 @@ func drive(_ args: [String], _ backend: String) -> Int32 {
     } catch let e as UsageError {
         printError("error: \(e.message)")
         return 2
-    } catch let e as Failure {
-        printError(sources.render(e))
+    } catch let e as Diagnostic {
+        if json {
+            print(sources.renderJSON(e))
+        } else {
+            printError(sources.render(e))
+        }
         return 1
     } catch let e as NotPorted {
         if environment("TINYSWIFT_ONLY_PORTED") != nil {

@@ -1,90 +1,6 @@
 // From source files to tinyIR, with the ported front end.
 import Foundation
 
-// A mistake in the program being compiled, and where it is in the sources.
-struct Failure: Error {
-    let message: String
-    let at: Int
-    // Where the text at fault ends, if that is known.
-    var end = noPlace
-}
-
-// The files of a program, one after the other. Positions are indices into
-// `chars`.
-final class Sources {
-    var names: [String] = []
-    var chars: [Character] = []
-    var starts: [Int] = []
-
-    init() {}
-
-    func add(_ name: String, _ text: String) {
-        names.append(name)
-        starts.append(chars.count)
-        chars += sourceCharacters(text)
-        if let last = chars.last, last != "\n" {
-            chars.append("\n")
-        }
-    }
-
-    func end(_ file: Int) -> Int {
-        return file + 1 < starts.count ? starts[file + 1] : chars.count
-    }
-
-    func fileOf(_ at: Int) -> Int {
-        var file = 0
-        for k in 0..<starts.count where starts[k] <= at {
-            file = k
-        }
-        return file
-    }
-
-    // `message` with its place and the line it is about.
-    func render(_ failure: Failure) -> String {
-        if failure.at < 0 || starts.isEmpty {
-            return "error: \(failure.message)"
-        }
-        let file = fileOf(failure.at)
-        let (line, column) = lineColumn(chars, starts[file], failure.at)
-        func isEnd(_ i: Int) -> Bool {
-            return i >= chars.count || chars[i] == "\n"
-        }
-        var from = failure.at
-        while from > starts[file] && !isEnd(from - 1) {
-            from -= 1
-        }
-        var to = failure.at
-        while !isEnd(to) {
-            to += 1
-        }
-        // What is marked: up to the end if it is on this line, or else the
-        // whole word there.
-        var width = 0
-        if failure.end >= 0 {
-            width = failure.end <= to ? failure.end - failure.at : 1
-        } else {
-            while !isEnd(failure.at + width) && isWord(chars[failure.at + width]) {
-                width += 1
-            }
-        }
-        while to > from && chars[to - 1] == "\r" {
-            to -= 1
-        }
-        let number = String(line)
-        let gutter = String(repeating: " ", count: number.count) + " |"
-        return [
-            "\(names[file]):\(line):\(column): error: \(failure.message)",
-            "\(gutter)",
-            "\(number) | \(String(chars[from..<to]))",
-            "\(gutter) \(String(repeating: " ", count: column - 1))\(String(repeating: "^", count: width > 0 ? width : 1))",
-        ].joined(separator: "\n")
-    }
-}
-
-func isWord(_ ch: Character) -> Bool {
-    return ch.isLetter || ch.isNumber || ch == "_"
-}
-
 // Reads the files that `o` names.
 func readSources(_ o: Options) throws -> Sources {
     let sources = Sources()
@@ -100,11 +16,13 @@ func readSources(_ o: Options) throws -> Sources {
 
 // Where the files of the program start and the modules they belong to.
 func sourceFiles(_ sources: Sources, _ o: Options) -> SourceFiles {
-    if o.dependencies.isEmpty {
-        return SourceFiles(starts: sources.starts)
+    var files = SourceFiles(starts: sources.starts)
+    if !o.dependencies.isEmpty {
+        let modules = sources.names.map { o.fileModules[$0] ?? o.module }
+        files = SourceFiles(starts: sources.starts, modules: modules, root: o.module, dependencies: o.dependencies)
     }
-    let modules = sources.names.map { o.fileModules[$0] ?? o.module }
-    return SourceFiles(starts: sources.starts, modules: modules, root: o.module, dependencies: o.dependencies)
+    sources.files = files
+    return files
 }
 
 // The Rust compiler gets programs with C functions for WebAssembly, where
@@ -119,18 +37,17 @@ func requirePorted(_ tokens: [Token], _ o: Options) throws {
 func reporting(_ body: () throws -> String) throws -> String {
     do {
         return try body()
-    } catch let e as LexError {
-        throw Failure(message: plainMessage(e.message), at: e.at, end: e.end)
-    } catch let e as ParseError {
-        // "unsupported: ..." marks what the ported parser lacks.
-        if e.message.hasPrefix("unsupported:") {
-            throw NotPorted(what: String(e.message.dropFirst(13)))
-        }
-        throw Failure(message: plainMessage(e.message), at: e.at)
-    } catch let e as CheckError {
-        throw Failure(message: plainMessage(e.message), at: e.at)
     } catch let e as Unsupported {
         throw NotPorted(what: plainMessage(e.what))
+    } catch {
+        if let d = diagnostic(error) {
+            throw d
+        }
+        // "unsupported: ..." marks what the ported parser lacks.
+        if let e = error as? ParseError {
+            throw NotPorted(what: String(e.message.dropFirst(13)))
+        }
+        throw error
     }
 }
 

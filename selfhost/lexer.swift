@@ -24,6 +24,8 @@ struct Token {
     let spaceBefore: Bool
     // Where it starts: an index into the source's characters.
     var at = noPlace
+    // Where it ends.
+    var end = noPlace
     // Whether `@MainActor` marks what it starts or names (see
     // `mainActorMarks`).
     var mainActor = false
@@ -149,8 +151,6 @@ struct Lexer {
     let inner: Bool
     // The library's text: its tokens have no position in the program.
     var library = false
-    // Where each token that `run` returns ends.
-    var ends: [Int] = []
 
     func peek(_ n: Int) -> Character {
         return pos + n < end ? src[pos + n] : "\0"
@@ -233,8 +233,7 @@ struct Lexer {
             let newline = try skipTrivia() || (out.isEmpty && !inner)
             let space = pos != before || out.isEmpty
             if pos >= end {
-                out.append(Token(tok: .eof, newlineBefore: true, spaceBefore: true, at: place(pos)))
-                ends.append(pos)
+                out.append(Token(tok: .eof, newlineBefore: true, spaceBefore: true, at: place(pos), end: place(pos)))
                 return out
             }
             let start = pos
@@ -254,8 +253,7 @@ struct Lexer {
             default:
                 afterDot = false
             }
-            out.append(Token(tok: tok, newlineBefore: newline, spaceBefore: space, at: place(start)))
-            ends.append(pos)
+            out.append(Token(tok: tok, newlineBefore: newline, spaceBefore: space, at: place(start), end: place(pos)))
         }
     }
 
