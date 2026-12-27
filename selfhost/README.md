@@ -226,11 +226,16 @@ How the code differs from what `src/ir/lower.rs` makes:
 
 The code for JSON coding is written as Swift source, as in the Rust
 compiler ([`json.swift`](json.swift)), and `#if` is decided before parsing
-([`conditional.swift`](conditional.swift)). Tasks run to their end when they
-start, as in the interpreter.
+([`conditional.swift`](conditional.swift)).
+
+Tasks use the runtime the Rust compiler uses (`src/coro.rs`): each has its
+own stack, and waits for another task, a continuation or a time while the
+others run. They all take turns on one thread. A task that is suspended
+while it changes a property or a global variable works on a copy, so the
+others find the old value.
 
 Not lowered: C functions that take or return structs or function pointers,
-`@_expose(wasm)`, volatile registers, and tasks that wait for each other.
+`@_expose(wasm)`, volatile registers, and tasks on several threads.
 
 ## Step 5: the command line tool (done)
 
@@ -249,7 +254,8 @@ target/selfhost/bin/tinyswift run examples/fib.swift
 The Rust compiler is called `tinyswift-backend` there, and
 `$TINYSWIFT_BACKEND` names another one. What the port cannot do yet is given
 to the Rust compiler with the same arguments, so every command and program
-still works: the C back end, packages with dependencies, tasks, JSON
+still works: the C back end, packages with dependencies, native programs
+with child or detached tasks (which may run on several threads), JSON
 diagnostics, libraries, the language and tool servers. With
 `TINYSWIFT_ONLY_PORTED=1` that is an error instead, which is how the tests
 make sure that the port did the work.
@@ -263,7 +269,8 @@ result, and pointers to optional pointers.
 
 1. Dependencies in the driver: path, git and registry packages and the lock
    file. The checker already keeps their namespaces and access levels.
-2. Real tasks, on the runtime the Rust compiler uses.
+2. Tasks on several threads: which may move (`src/sema/parallel.rs`), atomic
+   reference counts, and locks for actors.
 
 A self-hosted front end was the goal. The back ends can stay in Rust behind
 tinyIR.

@@ -145,12 +145,13 @@ extension Lower {
 
     func variable(_ mutable: Bool, _ name: String, _ ty: TypeRef?, _ initial: Expr?) throws {
         if let e = initial, !c.userTask, case .asyncLet(let value) = e.kind {
-            // Tasks run to their end when they start, so nothing waits for
-            // this one at the end of the scope.
             try c.asyncLet(name, ty, value, 0)
             let t = c.asyncTask[0]
             let task = try lower(.call(.name(t.start), [Arg(label: "operation", value: .closure(t.operation))]), nil)
             try declare("task of " + name, task, false)
+            // Its scope ends once the task has.
+            let end = Expr.call(.method(.name("task of " + name), "__end"), [])
+            scopes[scopes.count - 1].defers.append([Stmt(kind: .expr(end), at: e.at)])
             return
         }
         var value = initial
@@ -225,12 +226,12 @@ extension Lower {
         push()
         let p = try place(target)
         if o == "=" {
-            let v = own(try self.value(value, tt))
+            let v = own(try self.value(value, tt, after: p.holds))
             try assign(p, v)
         } else {
             let name = String(o.dropLast())
             let isShift = name.hasSuffix("<<") || name.hasSuffix(">>")
-            let v = hold(isShift ? try lower(value, nil) : try self.value(value, tt))
+            let v = hold(try self.value(value, isShift ? nil : tt, after: p.holds))
             used(storage(p), true)
             let at = try open(p, p.steps.count)
             let old = readSlot(at.slot, tt)

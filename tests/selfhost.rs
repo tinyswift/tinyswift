@@ -976,7 +976,6 @@ fn runs_programs(exe: &Path, dir: &Path) {
     let mut files = Vec::new();
     swift_files(&Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/run"), &mut files);
     files.sort();
-    let skipped = std::sync::atomic::AtomicUsize::new(0);
     let check = |file: &PathBuf| {
         let name = file.file_stem().unwrap().to_str().unwrap();
         // The programs may write files.
@@ -993,10 +992,6 @@ fn runs_programs(exe: &Path, dir: &Path) {
         });
         let out = run.output().unwrap();
         let stderr = String::from_utf8_lossy(&out.stderr);
-        if stderr.contains("not ported yet: tasks") {
-            skipped.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            return;
-        }
         let want = std::fs::read_to_string(file.with_extension("out")).unwrap();
         assert_eq!(String::from_utf8_lossy(&out.stdout), want, "{name}, compiled by the port: {stderr}");
         match directive("// expect-trap:") {
@@ -1014,8 +1009,29 @@ fn runs_programs(exe: &Path, dir: &Path) {
             });
         }
     });
-    let skipped = skipped.into_inner();
-    assert!(skipped <= 10, "{skipped} programs were left to the Rust compiler");
+}
+
+/// Tasks compiled by the port wait for each other: natively each has its
+/// own stack. (The driver leaves programs whose tasks may run on several
+/// threads to the Rust compiler, so this goes through tinyIR's text.)
+fn tasks_suspend(exe: &Path, dir: &Path) {
+    let mut files = Vec::new();
+    swift_files(&Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/tasks"), &mut files);
+    assert!(!files.is_empty());
+    for file in files {
+        let name = file.file_stem().unwrap().to_str().unwrap();
+        let out = drive(exe, dir).arg("emit-ir").arg(&file).output().unwrap();
+        assert!(out.status.success(), "{name}: {}", String::from_utf8_lossy(&out.stderr));
+        let ir = dir.join(format!("{name}.tir"));
+        std::fs::write(&ir, out.stdout).unwrap();
+        let out = Command::new(env!("CARGO_BIN_EXE_tinyswift"))
+            .args(["run", "--backend=cranelift"])
+            .arg(&ir)
+            .output()
+            .unwrap();
+        let want = std::fs::read_to_string(file.with_extension("out")).unwrap();
+        assert_eq!(String::from_utf8_lossy(&out.stdout), want, "{name}: {}", String::from_utf8_lossy(&out.stderr));
+    }
 }
 
 /// The command line tool written in tinyswift builds itself: the copy that
@@ -1041,6 +1057,7 @@ fn ported_compiler_builds_itself() {
         assert!(same, "the port, built by itself, compiles itself differently");
     }
     runs_programs(&second, &dir);
+    tasks_suspend(&second, &dir);
 
     let leaks = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/selfhost_leaks.swift");
     let out = drive(&second, &dir).arg("run-ir").arg(leaks).env("TINYSWIFT_DEBUG_ARC", "1").output().unwrap();
@@ -1098,9 +1115,28 @@ fn uses_the_driver(exe: &Path, dir: &Path) {
     std::fs::write(app.join("tinyswift.toml"), "[package]\nname = \"a b\"\n").unwrap();
     assert_eq!(same(&["check"]), 2);
 
+    let task = dir.join("task.swift");
+    std::fs::write(&task, "let t = Task { 41 + 1 }\nprint(await t.value)\n").unwrap();
+    assert_eq!(run(dir, &["run", "task.swift"]), (0, "42\n".into(), String::new()));
+
+    // Tasks that wait for sockets (in a copy, for the package's `.build`).
+    let net = dir.join("Net");
+    let from = Path::new(env!("CARGO_MANIFEST_DIR")).join("packages/Net");
+    for part in ["Sources", "Tests"] {
+        std::fs::create_dir_all(net.join(part)).unwrap();
+        for f in std::fs::read_dir(from.join(part)).unwrap() {
+            let f = f.unwrap();
+            std::fs::copy(f.path(), net.join(part).join(f.file_name())).unwrap();
+        }
+    }
+    std::fs::copy(from.join("tinyswift.toml"), net.join("tinyswift.toml")).unwrap();
+    let (code, out, err) = run(&net, &["test"]);
+    assert!(code == 0 && out.contains(" passed."), "{out}{err}");
+
     // Without TINYSWIFT_ONLY_PORTED, the Rust compiler does the rest.
     let tasks = dir.join("tasks.swift");
-    std::fs::write(&tasks, "let t = Task { 41 + 1 }\nprint(await t.value)\n").unwrap();
+    std::fs::write(&tasks, "async let n = 41 + 1\nprint(await n)\n").unwrap();
+    assert!(run(dir, &["run", "tasks.swift"]).2.contains("not ported yet: tasks on several threads"));
     let out = drive(exe, dir).env_remove("TINYSWIFT_ONLY_PORTED").arg("run").arg(&tasks).output().unwrap();
     assert_eq!(String::from_utf8_lossy(&out.stdout), "42\n", "{}", String::from_utf8_lossy(&out.stderr));
 }

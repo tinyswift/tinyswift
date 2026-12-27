@@ -172,8 +172,8 @@ extension Lower {
             guard case .dict(let k, let v) = p.ty else {
                 throw missing("this place")
             }
-            let x = own(try value(key, k))
-            let y = own(try value(other, v))
+            let x = own(try value(key, k, after: p.holds))
+            let y = own(try value(other, v, after: p.holds + [x]))
             p.steps.append(.keyDefault(x, y, k, v))
             p.holds.append(x)
             p.ty = v
@@ -256,7 +256,7 @@ extension Lower {
             }
             var vals: [Val] = []
             for k in 0..<r.args.count {
-                let v = own(try value(r.args[k].value, get.params[k]))
+                let v = own(try value(r.args[k].value, get.params[k], after: p.holds))
                 vals.append(v)
                 p.holds.append(v)
             }
@@ -278,10 +278,10 @@ extension Lower {
         var p = try place(base)
         switch bt {
         case .array:
-            let i = try value(index, .int)
+            let i = try value(index, .int, after: p.holds)
             p.steps.append(.element(i.id, bt))
         case .dict(let k, let v):
-            let x = own(try value(index, k))
+            let x = own(try value(index, k, after: p.holds))
             p.steps.append(.key(x, k, v))
             p.holds.append(x)
         default:
@@ -541,8 +541,23 @@ extension Lower {
         var opened: [Opened] = []
         var finals: [Ty] = []
         for (p, k) in places {
+            if sig.isAsync && isShared(p) {
+                for s in p.steps {
+                    if case .keyDefault(_, let other, _, _) = s, other.owned, isCounted(other.ty) {
+                        // Opening the place, which happens twice, releases it.
+                        retain(other.id)
+                    }
+                }
+            }
             let o = try open(p, p.steps.count)
-            ids[k] = handOver(readSlot(o.slot, p.ty).id, p.ty)
+            if sig.isAsync && isShared(p) {
+                // Other tasks may use the variable meanwhile: they find the
+                // value it had.
+                ids[k] = handOver(own(readSlot(o.slot, p.ty)).id, p.ty)
+                try close(o)
+            } else {
+                ids[k] = handOver(readSlot(o.slot, p.ty).id, p.ty)
+            }
             opened.append(o)
             finals.append(p.ty)
         }
@@ -555,14 +570,19 @@ extension Lower {
         } else {
             r = Val(id: results.removeFirst(), ty: ret, owned: true)
         }
-        for k in 0..<places.count {
+        let copied = places.map { sig.isAsync && isShared($0.0) }
+        for k in 0..<places.count where !copied[k] {
             writeSlot(opened[k].slot, results[k])
         }
-        for o in opened.reversed() {
-            try close(o)
+        for k in (0..<places.count).reversed() where !copied[k] {
+            try close(opened[k])
         }
-        for (p, _) in places {
-            releaseHeld(p)
+        for k in 0..<places.count {
+            if copied[k] {
+                try assign(places[k].0, Val(id: results[k], ty: finals[k], owned: true))
+            } else {
+                releaseHeld(places[k].0)
+            }
         }
         for v in done.reversed() {
             drop(v)
@@ -577,11 +597,29 @@ extension Lower {
         return r
     }
 
+    // Whether other tasks can get at `p`, whose value can be copied out and
+    // stored back later.
+    func isShared(_ p: Place) -> Bool {
+        if storage(p) == nil || c.isNoncopyable(p.ty) {
+            return false
+        }
+        for s in p.steps {
+            switch s {
+            case .computed, .reference:
+                return false
+            default:
+                break
+            }
+        }
+        return true
+    }
+
     func callClosure(_ v: Val, _ args: [Arg]) throws -> Val {
         guard case .function(let ps, let ret, let effects) = v.ty else {
             throw missing("this call")
         }
         var sig = Sig(name: "", labels: [], params: ps, ret: ret)
+        sig.isAsync = effects.hasPrefix("async")
         if effects.hasSuffix("throws") {
             sig.throwsType = anyError
         }
@@ -652,6 +690,88 @@ extension Lower {
         }
     }
 
+    // ---- tasks -----------------------------------------------------------
+
+    // The library's calls of the runtime for tasks, src/coro.rs.
+    func taskCall(_ sig: Sig, _ args: [Arg]) throws -> Val? {
+        let names = [
+            "__tsCoSpawn": "ts_co_spawn", "__tsCoYield": "ts_co_yield", "__tsCoSleep": "ts_co_sleep",
+            "__tsCoPark": "ts_co_park", "__tsCoLock": "ts_co_lock", "__tsCoUnlock": "ts_co_unlock",
+            "__tsCoWake": "ts_co_wake", "__tsMutexLock": "ts_par_mutex_lock#p.",
+            "__tsMutexUnlock": "ts_par_mutex_unlock#p.",
+        ]
+        guard let name = names[sig.name] else {
+            return nil
+        }
+        var vals: [Val] = []
+        var ids: [Int] = []
+        for k in 0..<args.count {
+            let v = try hold(value(args[k].value, sig.params[k]))
+            vals.append(v)
+            ids.append(v.id)
+        }
+        if sig.name.hasPrefix("__tsMutex"), case .named(let n) = vals[0].ty {
+            ids[0] = binary("Int", "wadd", ids[0], int(offset(n, "__lock")))
+        } else if sig.name == "__tsCoSpawn" {
+            ids.insert(address(need(try libraryFunc("__tsCoEntry", []).symbol)), at: 0)
+        }
+        let r = switchCall("c:" + name, ids, resultTypes(sig.ret, []))
+        for v in vals {
+            drop(v)
+        }
+        return r.isEmpty ? voidVal : Val(id: r[0], ty: sig.ret)
+    }
+
+    // `m.withLock { v in ... }`, of type `t`, on a mutex of class `n`:
+    //
+    //     __tsWithLock(m) { $mutex in
+    //         var v = (the value, taken out of $mutex)
+    //         defer { $mutex.__value = v }
+    //         ...
+    //     }
+    func withLock(_ mutex: Expr, _ n: String, _ x: Closure, _ t: Ty) throws -> Val {
+        let sig = try libraryFunc("__tsWithLock", [fieldNamed(info(n), "__value")!.ty!, t])
+        let name = x.implicitParams ? "$0" : x.params[0].name
+        let inside = Expr.member(.name("$mutex"), "__value")
+        var rest = x.body
+        if rest.count == 1, case .expr(let e) = rest[0].kind {
+            if case .void = t {
+            } else {
+                rest = [Stmt(kind: .returnStmt(e), at: rest[0].at)]
+            }
+        }
+        var body = x
+        body.implicitParams = false
+        body.params = [Param(name: "$mutex", type: nil)]
+        if name != "_" {
+            let taken = Expr.call(.name("__tsTakeValue"), [unlabeled(.inOut(inside))])
+            rest = [
+                Stmt(kind: .varDecl(true, name, nil, taken)),
+                Stmt(kind: .deferStmt([Stmt(kind: .assign(inside, "=", .name(name)))])),
+                Stmt(kind: .block(rest)),
+            ]
+        }
+        body.body = rest
+        return try invoke(
+            "call " + irName(need(sig.symbol)), nil, nil, sig, [unlabeled(mutex), unlabeled(.closure(body))])
+    }
+
+    // Calls a function of that runtime. If other tasks may run meanwhile,
+    // the accesses in progress (`ACCESSES` in src/ir/rt.rs) are put aside:
+    // each task has its own.
+    func switchCall(_ name: String, _ args: [Int], _ types: [String]) -> [Int] {
+        let quiet = ["c:ts_co_lock", "c:ts_co_unlock", "c:ts_co_wake"]
+        if !name.hasPrefix("c:ts_co_") || quiet.contains(name) {
+            return callRaw(name, args, types)
+        }
+        let at = int(5136)
+        let mine = op("Int", "load [%\(at)]")
+        emit("store [%\(at)], %\(int(0))")
+        let r = callRaw(name, args, types)
+        emit("store [%\(at)], %\(mine)")
+        return r
+    }
+
     // `Task { ... }` and `Task.detached { ... }`, of the library type `t`.
     func startTask(_ callee: Callee, _ args: [Arg], _ t: Ty) throws -> Val? {
         var isTask = false
@@ -710,6 +830,15 @@ extension Lower {
         }
         let b = c.bodies[sig.symbol]!
         let d = b.decl
+        if let symbol = d.externC, symbol.hasPrefix("ts_co_") {
+            // Part of the runtime for tasks, such as waiting for a socket.
+            var ids: [Int] = []
+            for k in 0..<r.args.count {
+                ids.append(try value(r.args[k].value, sig.params[k]).id)
+            }
+            let results = switchCall("c:" + symbol, ids, resultTypes(sig.ret, []))
+            return results.isEmpty ? voidVal : Val(id: results[0], ty: sig.ret)
+        }
         if let symbol = d.externC {
             return try invoke("call " + (try cFunction(symbol, sig)), nil, nil, sig, r.args)
         }
@@ -867,6 +996,9 @@ extension Lower {
             }
             return r.isEmpty ? voidVal : Val(id: r[0], ty: t, owned: true)
         }
+        if sig.name.hasPrefix("__tsCo") || sig.name.hasPrefix("__tsMutex") {
+            return try taskCall(sig, args)
+        }
         if !sig.name.hasPrefix("__ir") {
             return nil
         }
@@ -907,14 +1039,6 @@ extension Lower {
             try close(o)
             releaseHeld(p)
             return voidVal
-        case "__irAccesses":
-            // The accesses in progress (`ACCESSES` in src/ir/rt.rs), and
-            // others in their place.
-            let new = try value(args[0].value, .int)
-            let at = int(5136)
-            let old = op("Int", "load [%\(at)]")
-            emit("store [%\(at)], %\(new.id)")
-            return Val(id: old, ty: .int)
         case "__irNow":
             guard case .bool(let wall) = args[0].value.kind else {
                 return nil
@@ -1205,9 +1329,10 @@ extension Lower {
             var vals: [Val] = []
             if m == "updateValue" {
                 name = "__dictUpdate"
-                vals = [hold(try value(args[1].value, k)), hold(try value(args[0].value, v))]
+                vals = [hold(try value(args[1].value, k, after: p.holds))]
+                vals.append(hold(try value(args[0].value, v, after: p.holds + vals)))
             } else if m == "removeValue" {
-                vals = [hold(try value(args[0].value, k))]
+                vals = [hold(try value(args[0].value, k, after: p.holds))]
             } else {
                 try assign(p, Val(id: int(0), ty: rt, owned: true))
                 return voidVal
@@ -1231,7 +1356,10 @@ extension Lower {
             return try lower(codingCall(recv, display(try typeOf(x, nil)), x, true), nil)
         case .named("JSONDecoder"):
             return try lower(codingCall(recv, display(t), args[1].value, false), nil)
-        case .named:
+        case .named(let n):
+            if m == "withLock", c.isInstance(rt, "Mutex"), case .closure(let x) = args[0].value.kind {
+                return try withLock(recv, n, x, t)
+            }
             return try callClosure(lower(.member(recv, m), nil), args)
         case .int where m == "signum":
             return try library("__intSignum", [lower(recv, nil)])
@@ -1247,7 +1375,7 @@ extension Lower {
         switch m {
         case "append":
             let p = try place(recv)
-            let v = try lower(args[0].value, .string)
+            let v = try value(args[0].value, .string, after: p.holds)
             used(storage(p), true)
             let o = try open(p, p.steps.count)
             writeSlot(o.slot, append(readSlot(o.slot, .string).id, v.id))
@@ -1288,14 +1416,14 @@ extension Lower {
             // The value may use the array, so it comes first.
             let p = try place(recv)
             if labels == "contentsOf:" {
-                let v = hold(try value(args[0].value, at))
+                let v = hold(try value(args[0].value, at, after: p.holds))
                 used(storage(p), true)
                 let o = try open(p, p.steps.count)
                 writeSlot(o.slot, try libraryRaw("__arrAppendAll", [elem], [readSlot(o.slot, at).id, v.id])[0])
                 try close(o)
                 drop(v)
             } else {
-                let v = own(try value(args[0].value, elem))
+                let v = own(try value(args[0].value, elem, after: p.holds))
                 used(storage(p), true)
                 let o = try open(p, p.steps.count)
                 let a = reserve(readSlot(o.slot, at).id, 1, at)

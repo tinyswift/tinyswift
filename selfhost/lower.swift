@@ -131,6 +131,8 @@ struct Frame {
     var chains: [[Edge]] = []
     // The scopes outside the function.
     var base = 1
+    // The error on its way when a deinitializer starts, or -1.
+    var around = -1
     // Captured variables' values here, and in what order a closure's
     // object holds them.
     var captures: [Int: Int] = [:]
@@ -1046,6 +1048,10 @@ final class Lower {
         if isInit, !delegates, let o = b.owner, info(o).isClass {
             _ = callRaw(helper("defaults", .named(o)), [raw(localNamed("self")!)], [])
         }
+        if d.kind == "deinit" {
+            // An error may be on its way while objects end.
+            f.around = takeError().id
+        }
         try body(d.body)
         if isInit, !delegates, let o = b.owner, let p = info(o).superclass, !callsSuperInit(d.body), !f.dead {
             initialize(p, raw(localNamed("self")!))
@@ -1081,14 +1087,18 @@ final class Lower {
         }
     }
 
-    // Returns `v` (an owned value, or nothing).
-    func leave(_ v: Val) throws {
+    // Returns `v` (an owned value, or nothing), or throws `error`.
+    func leave(_ v: Val, _ error: Int = -1) throws {
         if f.dead {
             terminate("unreachable")
             return
         }
         let env = f.env
         try unwind(f.base)
+        let thrown = error >= 0 ? error : f.around
+        if thrown >= 0 {
+            emit("store @$error, %\(thrown)")
+        }
         var results: [Int] = []
         if v.id >= 0 {
             results.append(v.id)
@@ -1235,14 +1245,21 @@ final class Lower {
             k -= 1
             drop(f.pending[k])
         }
+        // What `defer` blocks throw and catch meanwhile is theirs.
+        let from = f.handlers.last?.scopes ?? f.base
+        let defers = scopes[min(from, scopes.count)...].contains { !$0.defers.isEmpty }
         if let h = f.handlers.last {
+            let error = defers ? takeError().id : -1
             try unwind(h.scopes)
+            if defers {
+                emit("store @$error, %\(error)")
+            }
             f.handlers[f.handlers.count - 1].edges.append(edge())
             startDead()
         } else if f.isMain {
             trap("Error raised at top level")
         } else {
-            try leave(voidVal)
+            try leave(voidVal, defers ? takeError().id : -1)
         }
     }
 

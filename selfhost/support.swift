@@ -13,7 +13,6 @@ func __irIsZero<T>(_ x: T) -> Bool { fatalError() }
 func __irShow<T>(_ out: String, _ x: T) -> String { fatalError() }
 func __irEqual<T>(_ a: T, _ b: T) -> Bool { fatalError() }
 func __irHash<T>(_ x: T) -> Int { fatalError() }
-func __irAccesses(_ new: Int) -> Int { fatalError() }
 func __irSetShared<T>(_ a: [T], _ i: Int, _ x: T) { fatalError() }
 func __irNow(_ wall: Bool) -> Int { fatalError() }
 func __irByte(_ s: String, _ i: Int) -> UInt8 { fatalError() }
@@ -191,29 +190,22 @@ func __tsSetShared<T>(_ a: [T], _ i: Int, _ x: T) {
 
 // ---- tasks ---------------------------------------------------------------
 
-// Tasks run one after another: each to its end when it is started.
-func __tsCoSpawn(_ co: __Coroutine, _ parallel: Bool) {
-    // The accesses in progress are not the new task's.
-    let accesses = __irAccesses(0)
-    __tsCoEntry(co)
-    _ = __irAccesses(accesses)
-}
+// Calls of the C runtime that gives each task its own stack (src/coro.rs);
+// see `Lower.taskCall`.
+func __tsCoSpawn(_ co: __Coroutine, _ parallel: Bool) { fatalError() }
+func __tsCoYield() -> Int { fatalError() }
+func __tsCoSleep(_ nanoseconds: Int) -> Int { fatalError() }
+func __tsCoPark<T>(_ x: T) -> Int { fatalError() }
+func __tsCoLock<T>(_ x: T) { fatalError() }
+func __tsCoUnlock<T>(_ x: T) { fatalError() }
+func __tsCoWake<T>(_ x: T) { fatalError() }
+func __tsMutexLock<T>(_ x: T) { fatalError() }
+func __tsMutexUnlock<T>(_ x: T) { fatalError() }
 
-func __tsCoYield() -> Int {
-    return 0
+// The value of `x`, which nothing may use until it has another.
+func __tsTakeValue<T>(_ x: inout T) -> T {
+    return __irTake(&x)
 }
-
-func __tsCoSleep(_ nanoseconds: Int) -> Int {
-    return 0
-}
-
-func __tsCoPark<T>(_ x: T) -> Int {
-    return 0
-}
-
-func __tsCoLock<T>(_ x: T) {}
-func __tsCoUnlock<T>(_ x: T) {}
-func __tsCoWake<T>(_ x: T) {}
 
 // ---- arrays --------------------------------------------------------------
 

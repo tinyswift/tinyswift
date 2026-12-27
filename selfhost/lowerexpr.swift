@@ -40,6 +40,19 @@ extension Lower {
         return try coerce(v, want)
     }
 
+    // The same (of its own type without `want`), while `holds` wait: they
+    // are released if it throws.
+    func value(_ e: Expr, _ want: Ty?, after holds: [Val]) throws -> Val {
+        let mark = f.pending.count
+        f.pending += holds
+        var v = try lower(e, want)
+        if let t = want {
+            v = try coerce(v, t)
+        }
+        forget(mark)
+        return v
+    }
+
     // An expression that stands for `v`, to be used once.
     func held(_ v: Val) -> Expr {
         c.checkedTypes.append(v.ty)
