@@ -127,7 +127,7 @@ func fail(_ what: String) {
     }
     // The server: a task per connection.
     Task {
-        while true {
+        for _ in 0..<2 {
             guard let c = listener.accept() else {
                 break
             }
@@ -177,6 +177,81 @@ func fail(_ what: String) {
     let response = String(decoding: client.readAll(), as: UTF8.self)
     #expect(response.hasPrefix("HTTP/1.1 201 Created\r\n"))
     #expect(response.hasSuffix("\r\n\r\ngot abcde"))
+    client.close()
+    listener.close()
+}
+
+/// Two tasks waiting for connections to one listener: a single client wakes
+/// both, and the one that gets nothing waits on, without holding up the rest.
+@Test func sharesAListener() {
+    guard let listener = freePort(24000) else {
+        fail("setup")
+        return
+    }
+    for _ in 0..<2 {
+        Task {
+            guard let c = listener.accept() else {
+                return
+            }
+            c.write("echo \(c.readLine() ?? "")\n")
+            c.close()
+        }
+    }
+    for name in ["one", "two"] {
+        guard let client = TCPConnection.connect(host: "127.0.0.1", port: listener.port) else {
+            fail("setup")
+            return
+        }
+        client.write("\(name)\n")
+        #expect(client.readLine() == "echo \(name)")
+        client.close()
+    }
+    listener.close()
+}
+
+/// Writes until it fails. The first writes may still succeed: the other
+/// end's system answers them with a reset.
+func expectWritesFail(_ c: TCPConnection) {
+    let big = [UInt8](repeating: 120, count: 1 << 16)
+    var writes = 0
+    while writes < 1000 && c.write(bytes: big) {
+        writes += 1
+    }
+    #expect(writes < 1000)
+    #expect(!c.write("more"))
+}
+
+/// A client that hangs up before it has the whole response: writing to it
+/// fails, and the program goes on.
+@Test func survivesClientsThatHangUp() {
+    guard let listener = freePort(24400) else {
+        fail("setup")
+        return
+    }
+    for _ in 0..<3 {
+        guard let client = TCPConnection.connect(host: "127.0.0.1", port: listener.port), let c = listener.accept() else {
+            fail("setup")
+            return
+        }
+        client.close()
+        expectWritesFail(c)
+        c.close()
+    }
+    // Gone before it is accepted.
+    if let client = TCPConnection.connect(host: "127.0.0.1", port: listener.port) {
+        client.close()
+        if let c = listener.accept() {
+            expectWritesFail(c)
+            c.close()
+        }
+    }
+    // The other end too: a server that hangs up on a client.
+    guard let client = TCPConnection.connect(host: "127.0.0.1", port: listener.port), let c = listener.accept() else {
+        fail("setup")
+        return
+    }
+    c.close()
+    expectWritesFail(client)
     client.close()
     listener.close()
 }

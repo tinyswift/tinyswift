@@ -33,6 +33,9 @@ client that stays silent doesn't hold up the rest. When every task waits
 for I/O, the program sleeps in `poll`. Looking up a host name natively does
 hold up the other tasks.
 
+A peer that hangs up doesn't end the program: `write` returns false (there
+is no SIGPIPE), and reads return what arrived, then nothing.
+
 Hosts are names, resolved with the system's resolver (`resolveAddress`,
 which prefers IPv4), or IPv4 or IPv6 addresses (`parseIPv6` reads `::1`,
 `2001:db8::1` and `::ffff:10.0.0.1`). `TCPListener.listen(port:address:)`

@@ -875,7 +875,7 @@ fn tls_package() {
             return;
         }
         assert!(out.status.success(), "{backend}: {stdout}{stderr}");
-        assert!(stdout.contains("Test run with 2 tests passed"), "{backend}: {stdout}");
+        assert!(stdout.contains("Test run with 3 tests passed"), "{backend}: {stdout}");
     }
 }
 
@@ -890,7 +890,7 @@ fn net_package() {
     let out = Command::new(bin()).arg("test").current_dir(dir.join("packages/Net")).output().unwrap();
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(out.status.success(), "{stdout}{}", String::from_utf8_lossy(&out.stderr));
-    assert!(stdout.contains("Test run with 8 tests passed"), "{stdout}");
+    assert!(stdout.contains("Test run with 10 tests passed"), "{stdout}");
     let web = dir.join("examples/web");
     let backends: &[&str] = if cfg!(feature = "cranelift") { &["c", "cranelift"] } else { &["c"] };
     for backend in backends {

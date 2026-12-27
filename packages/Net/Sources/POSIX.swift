@@ -31,6 +31,23 @@ public func waitForIO(_ fd: Int32, readable: Bool) {
     ts_co_wait_fd(Int(fd), readable ? 1 : 4)
 }
 
+/// Makes sending on `fd` after the other end hung up an error, instead of
+/// the signal (SIGPIPE) that ends the program. Linux has no such setting:
+/// there `send` takes a flag for it (`sendFlags`).
+func disableSignals(_ fd: Int32) {
+    #if !os(Linux)
+    let one = UnsafeMutablePointer<Int32>.allocate(capacity: 1)
+    one.pointee = 1
+    // SO_NOSIGPIPE.
+    #if os(FreeBSD)
+    _ = c_setsockopt(fd, 0xffff, 0x800, UnsafePointer(one), 4)
+    #else
+    _ = c_setsockopt(fd, 0xffff, 0x1022, UnsafePointer(one), 4)
+    #endif
+    one.deallocate()
+    #endif
+}
+
 /// An IPv4 address and port, as `struct sockaddr_in` bytes. Linux starts
 /// it with a 16-bit family; BSD and macOS with a length and a family byte.
 func socketAddress(_ ip: [UInt8], _ port: Int, bsd: Bool) -> UnsafeMutablePointer<UInt8> {
@@ -88,6 +105,7 @@ func openSocket(_ ip: [UInt8], _ port: Int, _ attach: (Int32, UnsafePointer<UInt
         if fd < 0 {
             continue
         }
+        disableSignals(fd)
         let addr = ip.count == 16 ? socketAddress6(ip, port, family: family, bsd: bsd) : socketAddress(ip, port, bsd: bsd)
         let ok = attach(fd, UnsafePointer(addr), ip.count == 16 ? 28 : 16)
         addr.deallocate()
@@ -185,7 +203,11 @@ func openListener(_ ip: [UInt8], _ port: Int, _ backlog: Int) -> SocketHandle? {
 func acceptConnection(_ fd: SocketHandle) -> SocketHandle? {
     ts_co_wait_fd(Int(fd), 1)
     let c = c_accept(fd, nil, nil)
-    return c < 0 ? nil : c
+    if c < 0 {
+        return nil
+    }
+    disableSignals(c)
+    return c
 }
 
 /// Up to `max` bytes; empty at the end of the stream.
@@ -203,13 +225,14 @@ func receiveBytes(_ fd: SocketHandle, max: Int) -> [UInt8] {
     return out
 }
 
-// The flags for `send` to take what fits and return (`MSG_DONTWAIT`). On
+// The flags for `send` to take what fits and return (`MSG_DONTWAIT`), and
+// on Linux not to signal a closed connection (`MSG_NOSIGNAL`, 0x4000). On
 // macOS that flag doesn't stop a stream socket from waiting for room, but
 // the kernel's `MSG_NBIO` does, whose bit is `MSG_NOSIGNAL` on FreeBSD.
 #if os(Linux)
-let sendWithoutWaiting: Int32 = 0x40
+let sendFlags: Int32 = 0x40 | 0x4000
 #else
-let sendWithoutWaiting: Int32 = 0x80 | 0x20000
+let sendFlags: Int32 = 0x80 | 0x20000
 #endif
 
 /// Sends the `count` bytes at `bytes`; false if the connection failed.
@@ -219,7 +242,7 @@ func sendBytes(_ fd: SocketHandle, _ bytes: UnsafeMutablePointer<UInt8>, count: 
         ts_co_wait_fd(Int(fd), 4)
         // As much as fits: waiting for the rest in here
         // would hold up the other tasks, and one of them may be the reader.
-        let n = c_send(fd, UnsafePointer(bytes + sent), count - sent, sendWithoutWaiting)
+        let n = c_send(fd, UnsafePointer(bytes + sent), count - sent, sendFlags)
         if n <= 0 {
             return false
         }

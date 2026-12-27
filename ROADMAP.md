@@ -918,6 +918,8 @@ Status: ✅ done · 🚧 in progress · ⏳ planned
     TLS clients and servers over OpenSSL, with certificate and host name
     checks; handshakes and I/O wait without blocking other tasks. A
     package manifest's `link = [...]` names the C libraries to link.
+    A peer that hangs up is an error for its connection only: no SIGPIPE,
+    in TLS either.
   * ✅ Networking, step 3: WASI sockets. In a component the `Net` package
     runs on `wasi:sockets` (`packages/Net/Sources/WASI.swift`, with
     `@_extern(wasm)`): TCP clients and servers over IPv4 and IPv6, name

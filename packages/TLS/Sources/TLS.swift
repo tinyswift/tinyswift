@@ -31,7 +31,57 @@ import Net
 @_extern(c, "SSL_write") func c_SSL_write(_ ssl: UnsafeMutableRawPointer, _ buf: UnsafePointer<UInt8>, _ count: Int32) -> Int32
 @_extern(c, "SSL_get_error") func c_SSL_get_error(_ ssl: UnsafeMutableRawPointer, _ ret: Int32) -> Int32
 @_extern(c, "SSL_shutdown") func c_SSL_shutdown(_ ssl: UnsafeMutableRawPointer) -> Int32
+@_extern(c, "ERR_clear_error") func c_ERR_clear_error()
 @_extern(c, "BIO_socket_nbio") func c_BIO_socket_nbio(_ fd: Int32, _ on: Int32) -> Int32
+
+#if os(Linux)
+@_extern(c, "pthread_sigmask") func c_pthread_sigmask(_ how: Int32, _ set: UnsafePointer<Int>, _ old: UnsafeMutablePointer<Int>?) -> Int32
+@_extern(c, "sigtimedwait") func c_sigtimedwait(_ set: UnsafePointer<Int>, _ info: UnsafeMutableRawPointer?, _ timeout: UnsafePointer<Int>) -> Int32
+
+/// SIGPIPE (13) in the first word of a `sigset_t`.
+let sigpipe = 1 << 12
+
+/// Runs `call`, an OpenSSL call that may write to a socket. OpenSSL writes
+/// with `write`, which on a connection the other end closed raises SIGPIPE
+/// and ends the program; here it is an error like any other. (Elsewhere
+/// Net turns the signal off for the socket.) Only this thread's signal is
+/// held back and only for the call, so the rest of the program keeps
+/// whatever it does about SIGPIPE.
+func withoutSignals(_ call: () -> Int32) -> Int32 {
+    // Three `sigset_t`s of 128 bytes; `none` doubles as a zero `timespec`.
+    let sets = UnsafeMutablePointer<Int>.allocate(capacity: 48)
+    defer { sets.deallocate() }
+    for i in 0..<48 {
+        sets[i] = 0
+    }
+    let pipe = sets
+    let old = sets + 16
+    let none = sets + 32
+    pipe[0] = sigpipe
+    _ = c_pthread_sigmask(0, UnsafePointer(pipe), old) // SIG_BLOCK
+    let r = call()
+    if old[0] & sigpipe == 0 {
+        // Take the signal, if there is one, before letting it through. The
+        // call may have succeeded all the same: a server's handshake does
+        // when the client leaves just before the end.
+        while c_sigtimedwait(UnsafePointer(pipe), nil, UnsafePointer(none)) == 13 {}
+        _ = c_pthread_sigmask(2, UnsafePointer(old), nil) // SIG_SETMASK
+    }
+    return r
+}
+#else
+func withoutSignals(_ call: () -> Int32) -> Int32 {
+    return call()
+}
+#endif
+
+/// Runs `call`, which may use a connection's socket. OpenSSL keeps a list
+/// of errors for each thread, not each connection, and `SSL_get_error`
+/// blames whatever is in it: what another connection left there goes first.
+func openSSL(_ call: () -> Int32) -> Int32 {
+    c_ERR_clear_error()
+    return withoutSignals(call)
+}
 
 /// `text` as a NUL-terminated C string; the caller deallocates it.
 func cString(_ text: String) -> UnsafeMutablePointer<Int8> {
@@ -164,7 +214,7 @@ public final class TLSConnection {
             return false
         }
         while true {
-            let r = client ? c_SSL_connect(ssl) : c_SSL_accept(ssl)
+            let r = openSSL { client ? c_SSL_connect(ssl) : c_SSL_accept(ssl) }
             if r == 1 {
                 return true
             }
@@ -203,7 +253,7 @@ public final class TLSConnection {
         let buf = UnsafeMutablePointer<UInt8>.allocate(capacity: max)
         defer { buf.deallocate() }
         while true {
-            let n = c_SSL_read(ssl, buf, Int32(max))
+            let n = openSSL { c_SSL_read(ssl, buf, Int32(max)) }
             if n > 0 {
                 var out: [UInt8] = []
                 for i in 0..<Int(n) {
@@ -263,7 +313,7 @@ public final class TLSConnection {
         }
         var sent = 0
         while sent < bytes.count {
-            let n = c_SSL_write(ssl, UnsafePointer(buf + sent), Int32(bytes.count - sent))
+            let n = openSSL { c_SSL_write(ssl, UnsafePointer(buf + sent), Int32(bytes.count - sent)) }
             if n > 0 {
                 sent += Int(n)
             } else if !wait(n) {
@@ -282,7 +332,7 @@ public final class TLSConnection {
     public func close() {
         if !closed {
             closed = true
-            _ = c_SSL_shutdown(ssl)
+            _ = openSSL { c_SSL_shutdown(ssl) }
             c_SSL_free(ssl)
             socket.close()
         }
