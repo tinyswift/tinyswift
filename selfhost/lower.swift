@@ -357,7 +357,7 @@ final class Lower {
     // object which tells its type.
     func isWrapped(_ t: Ty) -> Bool {
         switch t {
-        case .string:
+        case .string, .character, .bool, .int, .double, .sized:
             return true
         case .named(let n):
             return info(n).isEnum
@@ -1201,7 +1201,7 @@ final class Lower {
     func unset(_ n: String) -> Val {
         let t = selfTypeOf(n)
         if info(n).isEnum || isExtendable(n) {
-            return Val(id: int(0), ty: t, owned: true)
+            return Val(id: zero(t), ty: t, owned: true)
         }
         var slots: [Int] = []
         for field in info(n).fields {

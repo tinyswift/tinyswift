@@ -40,6 +40,8 @@ def usable(src):
 def change_line(src):
     lines = src.split("\n")
     code = [i for i, l in enumerate(lines) if l.strip() and not l.strip().startswith("//")]
+    if not code:
+        return src
     a, b = random.choice(code), random.choice(code)
     how = random.randrange(3)
     if how == 0:

@@ -335,7 +335,7 @@ impl<'a> Lexer<'a> {
         if c.is_ascii_digit() {
             return self.number(start);
         }
-        if c == b'"' {
+        if c == b'"' || (c == b'#' && self.src.get(self.pos + self.hashes(self.pos)) == Some(&b'"')) {
             return self.string(start);
         }
         // Bitwise, shift and wrapping operators, longest first.
@@ -612,9 +612,13 @@ impl<'a> Lexer<'a> {
     }
 
     fn string(&mut self, start: usize) -> Result<Tok> {
+        // `#"..."#`: escapes and the closing quotes need as many `#`.
+        let hashes = self.hashes(start);
+        self.pos += hashes;
         // Where a multi-line literal's text and the literal itself end, and
         // its indentation.
-        let lines = if self.src[start..].starts_with(b"\"\"\"") { Some(self.multiline_text(start)?) } else { None };
+        let lines =
+            if self.opens_multiline(self.pos, hashes) { Some(self.multiline_text(start, hashes)?) } else { None };
         match lines {
             Some((_, _, indent)) => {
                 self.pos += 3;
@@ -639,13 +643,16 @@ impl<'a> Lexer<'a> {
                 return Err(self.err(start, "unterminated string literal"));
             }
             match self.peek() {
-                b'"' if lines.is_none() => {
-                    self.pos += 1;
+                b'"' if lines.is_none() && self.hashes(self.pos + 1) >= hashes => {
+                    self.pos += 1 + hashes;
                     break;
                 }
-                b'\\' => {
+                b'\\' if self.hashes(self.pos + 1) >= hashes => {
                     let esc_start = self.pos;
-                    self.pos += 1;
+                    self.pos += 1 + hashes;
+                    if hashes > 0 {
+                        self.no_more_hashes("delimited escape")?;
+                    }
                     let e = self.peek();
                     self.pos += 1;
                     match e {
@@ -704,7 +711,7 @@ impl<'a> Lexer<'a> {
                         }
                         b' ' | b'\t' | b'\n' | b'\r'
                             if let Some((.., indent)) = lines
-                                && let Some(end) = self.escaped_line_break(esc_start) =>
+                                && let Some(end) = self.escaped_line_break(esc_start + hashes) =>
                         {
                             self.pos = end;
                             self.line_break(indent);
@@ -726,10 +733,35 @@ impl<'a> Lexer<'a> {
                 }
             }
         }
+        if hashes > 0 {
+            self.no_more_hashes("closing delimiter")?;
+        }
         if !cur.is_empty() || parts.is_empty() {
             parts.push(StrPart::Lit(cur));
         }
         Ok(Tok::Str(parts))
+    }
+
+    /// How many `#` are at `i`.
+    fn hashes(&self, i: usize) -> usize {
+        self.src[i.min(self.src.len())..].iter().take_while(|&&c| c == b'#').count()
+    }
+
+    /// Reports `#`s after those that `what` needs.
+    fn no_more_hashes(&mut self, what: &str) -> Result<()> {
+        let start = self.pos;
+        self.pos += self.hashes(start);
+        if self.pos > start { Err(self.err(start, format!("too many '#' characters in {what}"))) } else { Ok(()) }
+    }
+
+    /// Whether the quote at `i`, after `hashes` times `#`, starts a
+    /// multi-line literal. `#"""#` is one line: a quote in quotes.
+    fn opens_multiline(&self, i: usize, hashes: usize) -> bool {
+        if !self.src[i..].starts_with(b"\"\"\"") {
+            return false;
+        }
+        let line = self.src[i + 2..].iter().take_while(|&&c| c != b'\n' && c != b'\r').count();
+        hashes == 0 || !(i + 2..i + 2 + line).any(|q| self.src[q] == b'"' && self.hashes(q + 1) >= hashes)
     }
 
     /// Finds the ')' that closes an interpolation, skipping nested parens and strings.
@@ -746,7 +778,15 @@ impl<'a> Lexer<'a> {
             match rest[0] {
                 b'\n' if !multiline => return None,
                 b'"' => {
-                    i = self.string_end(i)?;
+                    i = self.string_end(i, 0)?;
+                    continue;
+                }
+                b'#' => {
+                    let hashes = self.hashes(i);
+                    i += hashes;
+                    if self.src.get(i) == Some(&b'"') {
+                        i = self.string_end(i, hashes)?;
+                    }
                     continue;
                 }
                 b'(' => depth += 1,
@@ -773,18 +813,26 @@ impl<'a> Lexer<'a> {
         None
     }
 
-    /// Where the string literal whose opening quote is at `i` ends.
-    fn string_end(&self, mut i: usize) -> Option<usize> {
-        let multiline = self.src[i..].starts_with(b"\"\"\"");
-        i += if multiline { 3 } else { 1 };
+    /// Where the string literal ends whose opening quote is at `i`, after
+    /// `hashes` times `#`.
+    fn string_end(&self, mut i: usize, hashes: usize) -> Option<usize> {
+        let multiline = self.opens_multiline(i, hashes);
+        let quotes = if multiline { 3 } else { 1 };
+        i += quotes;
         while i < self.src.len() {
-            let next = self.src.get(i + 1).copied().unwrap_or(0);
             match self.src[i] {
                 b'\n' if !multiline => return None,
-                b'"' if !multiline => return Some(i + 1),
-                b'"' if self.src[i..].starts_with(b"\"\"\"") => return Some(i + 3),
-                b'\\' if next == b'(' => i = self.interp_end(i + 2, multiline)?,
-                b'\\' if next != b'\n' => i += 1,
+                b'"' if (!multiline || self.src[i..].starts_with(b"\"\"\"")) && self.hashes(i + quotes) >= hashes => {
+                    return Some(i + quotes + hashes);
+                }
+                b'\\' if self.hashes(i + 1) >= hashes => {
+                    i += hashes;
+                    match self.src.get(i + 1) {
+                        Some(b'(') => i = self.interp_end(i + 2, multiline)?,
+                        Some(b'\n') => {}
+                        _ => i += 1,
+                    }
+                }
                 _ => {}
             }
             i += 1;
@@ -795,17 +843,17 @@ impl<'a> Lexer<'a> {
     /// Where the text of the multi-line string literal at `start` ends (at
     /// the line break before the closing quotes), where the literal ends, and
     /// how much indentation (that of the closing quotes) its lines have in
-    /// front of the text.
-    fn multiline_text(&self, start: usize) -> Result<(usize, usize, usize)> {
+    /// front of the text. The literal starts with `hashes` times `#`.
+    fn multiline_text(&self, start: usize, hashes: usize) -> Result<(usize, usize, usize)> {
         let error =
             |at: usize, end: usize, msg: String| Diagnostic::error(Span::new(self.base + at, self.base + end), msg);
         let after = |at: usize| at + self.text[at..].chars().next().map_or(1, char::len_utf8);
         let blank = |c: u8| c == b' ' || c == b'\t';
-        let first = start + 3;
-        let Some(end) = self.string_end(start) else {
+        let first = start + hashes + 3;
+        let Some(end) = self.string_end(start + hashes, hashes) else {
             return Err(error(start, first, "unterminated string literal".into()));
         };
-        let close = end - 3;
+        let close = end - hashes - 3;
         if !matches!(self.src[first], b'\n' | b'\r') {
             return Err(error(
                 first,
@@ -829,14 +877,16 @@ impl<'a> Lexer<'a> {
         if self.src[last] == b'\n' && self.src[last - 1] == b'\r' {
             last -= 1;
         }
-        // A backslash at the end of the last line, unless it is escaped.
+        // A backslash (and its `#`s) at the end of the last line, unless it
+        // is escaped.
         let mut slash = last;
         while blank(self.src[slash - 1]) {
             slash -= 1;
         }
-        let slashes = self.src[first..slash.max(first)].iter().rev().take_while(|&&c| c == b'\\').count();
+        let escape = [b"\\", &b"#".repeat(hashes)[..]].concat();
+        let slashes = self.src[first..slash.max(first)].rchunks(escape.len()).take_while(|c| *c == escape).count();
         if slashes % 2 == 1 {
-            return Err(error(slash - 1, last, "escaped newline at the last line is not allowed".into()));
+            return Err(error(slash - escape.len(), last, "escaped newline at the last line is not allowed".into()));
         }
         // The first lines in a row that differ from the closing quotes'
         // indentation at the same place.
@@ -883,8 +933,8 @@ impl<'a> Lexer<'a> {
         }
     }
 
-    /// The line break after the backslash at `at`, if only blanks are
-    /// between them.
+    /// The line break after the escape that ends at `at`, if only blanks
+    /// are between them.
     fn escaped_line_break(&self, at: usize) -> Option<usize> {
         let blanks = self.src[at + 1..].iter().take_while(|&&c| c == b' ' || c == b'\t').count();
         let end = at + 1 + blanks;
@@ -963,6 +1013,27 @@ mod tests {
         ] {
             let e = lex(src).unwrap_err();
             assert_eq!((e.span.start, e.message.as_str()), (at, want), "{src}");
+        }
+    }
+
+    #[test]
+    fn raw_strings() {
+        assert_eq!(text(r###"#"a\n"b"\#n"#"###), "a\\n\"b\"\n");
+        assert_eq!(text(r###"#"""#"###), "\"");
+        assert_eq!(text(r####"##"a"#\#n"##"####), "a\"#\\#n");
+        assert_eq!(text("#\"\"\"\n  a\\\n  \"\"\"b\\#\n  c\n  \"\"\"#"), "a\\\n\"\"\"bc");
+        let toks = toks(r###"#"\(x) \#(f(#")"#))"#"###);
+        let Tok::Str(parts) = &toks[0] else { panic!("{toks:?}") };
+        assert!(matches!(parts.as_slice(), [StrPart::Lit(a), StrPart::Interp(_)] if a == "\\(x) "), "{parts:?}");
+        for (src, want) in [
+            (r###"#"a""###, "unterminated string literal"),
+            (r###"#"a"##"###, "too many '#' characters in closing delimiter"),
+            (r###"#"a\##n"#"###, "too many '#' characters in delimited escape"),
+            (r###"#"a\#q"#"###, "invalid escape sequence in literal"),
+            ("#\"\"\"\na\\#\n\"\"\"#", "escaped newline at the last line is not allowed"),
+            ("## x", "unexpected character '#'"),
+        ] {
+            assert_eq!(lex(src).unwrap_err().message, want, "{src}");
         }
     }
 

@@ -197,13 +197,13 @@ extension Lower {
         switch bt {
         case .pointer:
             return try pointee(base, nil)
-        case .string:
-            guard let get = c.extensionGetter(bt, field) else {
+        case .string, .character, .bool, .int, .double, .sized:
+            guard let get = c.extensionGetter(bt, field), let n = c.extendedName(bt) else {
                 throw missing("this place")
             }
             var p = try place(base)
-            let set = info("String").setters.first(where: { $0.name == get.name }) ?? get
-            p.steps.append(.computed(get, set, [], "String"))
+            let set = info(n).setters.first(where: { $0.name == get.name }) ?? get
+            p.steps.append(.computed(get, set, [], n))
             p.ty = get.ret
             return p
         case .tuple(let labels, let ts):
@@ -674,7 +674,7 @@ extension Lower {
             if c.structs[n] != nil && !isExtendable(n) {
                 return try fromRaw(t, args)
             }
-            // `Self(...)` in an extension of `String`.
+            // `Self(...)` in an extension of a built-in type.
             return try builtin(n == "Self" ? c.selfType ?? c.staticCtx ?? n : n, args, t, expected)
         case .method(let recv, let m):
             if case .name("Bool") = recv.kind, m == "random", !c.isVariable("Bool") {

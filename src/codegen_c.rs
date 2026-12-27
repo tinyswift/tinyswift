@@ -581,7 +581,9 @@ pub fn generate(checked: &Checked, module: &str) -> String {
 
 /// The witness table of concrete type `t` for the existential `tid`.
 fn witness_table_name(tid: TyId, t: Type) -> String {
-    format!("ts_wt_{}_{}", tid.0, c_type(t))
+    // Several built-in types are the same in C.
+    let name = if t.is_numeric() || t == Type::Character { format!("swift_{t}") } else { c_type(t) };
+    format!("ts_wt_{}_{name}", tid.0)
 }
 
 /// Collects every function declared inside `b`, including nested ones.

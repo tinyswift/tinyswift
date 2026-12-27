@@ -1,0 +1,24 @@
+Int: 9.0
+int 4
+Double: 2.5
+Bool: 1.0
+bool
+UInt8: 8.0
+u8 3
+Sq: 4.0
+Character: 0.5
+14.0 3.5
+Int Bool Int: 9.0
+1
+false
+2.5
+caught 7
+0 0.0
+0 3.0 4
+Int 1 true false 0 0.0
+Int64 2 false true 0 0.0
+UInt 3 false false 0 0.0
+UInt64 4 false false 4 0.0
+Int8 5 false false 0 0.0
+Float 6.5 false false 0 6.5
+1 2
