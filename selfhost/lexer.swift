@@ -32,6 +32,18 @@ let noPlace = -1
 struct LexError: Error {
     let message: String
     let at: Int
+    // Where the text at fault ends.
+    var end = noPlace
+}
+
+// The characters of a file, each a single Unicode scalar: in a String,
+// "\r\n" is one Character.
+func sourceCharacters(_ text: String) -> [Character] {
+    var out: [Character] = []
+    for u in text.unicodeScalars {
+        out.append(Character(u))
+    }
+    return out
 }
 
 // The line and column of the character at `at`, counted from 1 as the
@@ -134,6 +146,8 @@ struct Lexer {
     let inner: Bool
     // The library's text: its tokens have no position in the program.
     var library = false
+    // Where each token that `run` returns ends.
+    var ends: [Int] = []
 
     func peek(_ n: Int) -> Character {
         return pos + n < end ? src[pos + n] : "\0"
@@ -141,6 +155,10 @@ struct Lexer {
 
     func place(_ at: Int) -> Int {
         return library ? noPlace : at
+    }
+
+    func error(_ message: String, _ start: Int) -> LexError {
+        return LexError(message: message, at: start, end: max(min(pos, end), start + 1))
     }
 
     func text(_ from: Int, _ to: Int) -> String {
@@ -183,7 +201,7 @@ struct Lexer {
                 var depth = 1
                 while depth > 0 {
                     if pos >= end {
-                        throw LexError(message: "unterminated '/*' comment", at: start)
+                        throw error("unterminated '/*' comment", start)
                     }
                     if peek(0) == "/" && peek(1) == "*" {
                         depth += 1
@@ -213,6 +231,7 @@ struct Lexer {
             let space = pos != before || out.isEmpty
             if pos >= end {
                 out.append(Token(tok: .eof, newlineBefore: true, spaceBefore: true, at: place(pos)))
+                ends.append(pos)
                 return out
             }
             let start = pos
@@ -233,6 +252,7 @@ struct Lexer {
                 afterDot = false
             }
             out.append(Token(tok: tok, newlineBefore: newline, spaceBefore: space, at: place(start)))
+            ends.append(pos)
         }
     }
 
@@ -261,7 +281,7 @@ struct Lexer {
                 pos += 1
             }
             if peek(0) != "`" || pos == s {
-                throw LexError(message: "malformed escaped identifier", at: start)
+                throw error("malformed escaped identifier", start)
             }
             pos += 1
             return .ident(text(s, pos - 1))
@@ -301,14 +321,14 @@ struct Lexer {
             }
         }
         pos += 1
-        throw LexError(message: "unexpected character '\(c)'", at: start)
+        throw error("unexpected character '\(c)'", start)
     }
 
     mutating func number(_ start: Int) throws -> Tok {
         if peek(0) == "0" && peek(1) == "x", let end = hexFloatEnd() {
             pos = end
             if isAlpha(peek(0)) || isDigit(peek(0)) {
-                throw LexError(message: "invalid character in numeric literal", at: start)
+                throw error("invalid character in numeric literal", start)
             }
             return .float(text(start, pos))
         }
@@ -318,7 +338,7 @@ struct Lexer {
                 pos += 1
             }
             if integerLiteral(text(start, pos)) == nil {
-                throw LexError(message: "invalid integer literal", at: start)
+                throw error("invalid integer literal", start)
             }
             return .int(text(start, pos))
         }
@@ -353,13 +373,13 @@ struct Lexer {
             while isAlpha(peek(0)) || isDigit(peek(0)) {
                 pos += 1
             }
-            throw LexError(message: "invalid character in numeric literal", at: start)
+            throw error("invalid character in numeric literal", start)
         }
         if isFloat {
             return .float(text(start, pos))
         }
         if integerLiteral(text(start, pos)) == nil {
-            throw LexError(message: "integer literal is too large", at: start)
+            throw error("integer literal is too large", start)
         }
         return .int(text(start, pos))
     }
@@ -402,7 +422,7 @@ struct Lexer {
         var cur = ""
         while true {
             if pos >= end || peek(0) == "\n" {
-                throw LexError(message: "unterminated string literal", at: start)
+                throw error("unterminated string literal", start)
             }
             let c = peek(0)
             if c == "\"" {
@@ -444,12 +464,12 @@ struct Lexer {
                 }
                 let digits = text(s, pos)
                 guard peek(0) == "}", let v = Int(digits, radix: 16), let scalar = Unicode.Scalar(v) else {
-                    throw LexError(message: "invalid unicode scalar escape", at: escStart)
+                    throw error("invalid unicode scalar escape", escStart)
                 }
                 pos += 1
                 cur.append(Character(scalar))
             } else {
-                throw LexError(message: "invalid escape sequence in literal", at: escStart)
+                throw error("invalid escape sequence in literal", escStart)
             }
         }
         if !cur.isEmpty || parts.isEmpty {
@@ -484,7 +504,7 @@ struct Lexer {
             }
             i += 1
         }
-        throw LexError(message: "unterminated string interpolation", at: escStart)
+        throw error("unterminated string interpolation", escStart)
     }
 }
 

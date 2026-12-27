@@ -345,8 +345,12 @@ func swiftFiles(_ dir: String) throws -> [String] {
             out.append(path)
         }
     }
-    // Directory by directory, as Rust orders paths.
-    return out.sorted { $0.replacing("/", with: "\u{1}") < $1.replacing("/", with: "\u{1}") }
+    return sortedPaths(out)
+}
+
+// Directory by directory, as Rust orders paths.
+func sortedPaths(_ paths: [String]) -> [String] {
+    return paths.sorted { $0.replacing("/", with: "\u{1}") < $1.replacing("/", with: "\u{1}") }
 }
 
 // Makes the package in `dir` what `o` compiles.
