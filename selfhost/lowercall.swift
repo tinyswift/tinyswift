@@ -16,7 +16,7 @@ struct Place {
             case .force(let t):
                 return .optional(t)
             case .computed(_, _, _, let n):
-                return .named(n)
+                return selfTypeOf(n)
             default:
                 break
             }
@@ -197,6 +197,15 @@ extension Lower {
         switch bt {
         case .pointer:
             return try pointee(base, nil)
+        case .string:
+            guard let get = c.extensionGetter(bt, field) else {
+                throw missing("this place")
+            }
+            var p = try place(base)
+            let set = info("String").setters.first(where: { $0.name == get.name }) ?? get
+            p.steps.append(.computed(get, set, [], "String"))
+            p.ty = get.ret
+            return p
         case .tuple(let labels, let ts):
             let k = labels.firstIndex(of: field)!
             var p = try place(base)
@@ -260,7 +269,7 @@ extension Lower {
         let t = try typeOf(e, nil)
         let user = c.lastSubscript
         let bt = try typeOf(base, nil)
-        if case .named(let n) = bt, let r = user, let get = r.sig {
+        if let n = c.memberOwner(bt), let r = user, let get = r.sig {
             var p: Place
             if info(n).isClass {
                 let v = own(try lower(base, nil))
@@ -363,7 +372,7 @@ extension Lower {
                     o.slot = .memory(unique, 16)
                 }
             case .computed(let get, let set, let args, let n):
-                let holder = readSlot(o.slot, .named(n))
+                let holder = readSlot(o.slot, selfTypeOf(n))
                 var ids = [holder.id]
                 for a in args {
                     ids.append(a.id)
@@ -399,7 +408,7 @@ extension Lower {
     }
 
     func callSetter(_ slot: Slot, _ set: Sig, _ args: [Val], _ n: String, _ v: Val) throws {
-        let holder = readSlot(slot, .named(n))
+        let holder = readSlot(slot, selfTypeOf(n))
         var ids = [info(n).isClass ? holder.id : handOver(holder.id, holder.ty)]
         for a in args {
             ids.append(a.id)
@@ -662,10 +671,11 @@ extension Lower {
             if case .named(let s) = t, c.structs[n] != nil || c.genericStructs[n] != nil || n == "Self" {
                 return try memberwise(s, record?.args ?? args)
             }
-            if c.structs[n] != nil {
+            if c.structs[n] != nil && !isExtendable(n) {
                 return try fromRaw(t, args)
             }
-            return try builtin(n, args, t, expected)
+            // `Self(...)` in an extension of `String`.
+            return try builtin(n == "Self" ? c.selfType ?? c.staticCtx ?? n : n, args, t, expected)
         case .method(let recv, let m):
             if case .name("Bool") = recv.kind, m == "random", !c.isVariable("Bool") {
                 return try library("__tsRandomBool", [])
@@ -892,7 +902,7 @@ extension Lower {
             if isSuper {
                 return try invoke(target, read(localNamed("self")!), nil, sig, r.args, .void)
             }
-            guard case .named(let n) = t else {
+            guard let n = c.memberOwner(t) else {
                 throw missing("this initializer")
             }
             if info(n).isClass {
@@ -1348,7 +1358,7 @@ extension Lower {
             drop(v)
             return Val(id: r, ty: .string, owned: true)
         case .string:
-            return try stringMethod(recv, m, args, t)
+            return try stringMethod(recv, sourceMember(m), args, t)
         case .array(let elem):
             return try arrayMethod(recv, m, args, elem, rt, t)
         case .pointer:

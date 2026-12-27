@@ -201,7 +201,7 @@ func jsonString(_ s: String, carriageReturn: String = "\\u000d") -> String {
 // errors are about what the front end does not support yet.
 func diagnostic(_ e: Error) -> Diagnostic? {
     if let e = e as? LexError {
-        return Diagnostic(e.message, at: e.at, end: e.end)
+        return Diagnostic(e.message, at: e.at, end: e.end, notes: e.notes)
     }
     if let e = e as? ParseError {
         // "unsupported: ..." marks what the ported parser lacks.

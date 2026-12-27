@@ -44,7 +44,7 @@ if args.count != 2 && mode != "--stmts" && mode != "--items" {
 } else if let source = try? String(contentsOfFile: args[args.count - 1], encoding: .utf8) {
     var current = ""
     var first = true
-    for line in source.split(separator: "\n") {
+    for line in source.split(separator: "\n", omittingEmptySubsequences: false) {
         if line == "@@@@" {
             print(parseOne(current, mode))
             current = ""

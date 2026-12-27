@@ -560,7 +560,7 @@ func formatCommand(_ args: [String]) throws -> Int32 {
         } catch let e as LexError {
             let sources = Sources()
             sources.add(name, text)
-            printError(sources.render(Diagnostic(e.message, at: e.at, end: e.end)))
+            printError(sources.render(Diagnostic(e.message, at: e.at, end: e.end, notes: e.notes)))
             code = 1
             continue
         }

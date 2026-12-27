@@ -255,6 +255,16 @@ Status: ✅ done · 🚧 in progress · ⏳ planned
 * ✅ Extensions of structs, classes, enums and generic types: methods,
   computed properties, static members and initializers (a struct keeps its
   memberwise initializer when the extra ones come from an extension).
+* ✅ Extensions of `String`: methods, computed properties, subscripts (also
+  by `Int` and `Range<Int>`), static members, initializers, operators,
+  nested types and conformances to the program's own protocols, whose
+  requirements `String`'s built-in members can meet. An extension's member
+  may share a built-in one's name: it is used where it accepts the
+  arguments (`src/sema/builtin_extensions.rs`). Other built-in types
+  cannot be extended yet.
+* ✅ Multi-line string literals (`"""`): the closing delimiter's
+  indentation is removed from every line, with Swift's errors for lines
+  that lack it, and `\` at a line's end joins it to the next.
 * ✅ Default argument values (`func f(x: Int, scale: Int = 1)`) for
   functions, methods, initializers and generic functions; each call that
   leaves an argument out gets its own copy of the default.

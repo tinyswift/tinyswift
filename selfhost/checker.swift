@@ -1710,6 +1710,10 @@ struct Checker {
     var protocolOrder: [String] = []
     // Each type's protocols, inherited ones included.
     var conformances: [String: [String]] = [:]
+    // The program extends `String` (see builtinextensions.swift), and the
+    // members of it that only stand for the built-in ones.
+    var extended = false
+    var forwarded: [String] = []
     // Where the names of types and (as `Type.case`) enum cases are.
     var typePlaces: [String: Int] = [:]
     var casePlaces: [String: Int] = [:]
@@ -2016,7 +2020,7 @@ struct Checker {
                     guard let s = resolveSelf ?? selfType ?? staticCtx else {
                         throw CheckError(message: "'Self' is only available in a type")
                     }
-                    return .named(s)
+                    return selfTypeOf(s)
                 }
                 if isProtocolName(n) {
                     // A bare protocol name is the existential `any P`.
@@ -2220,7 +2224,14 @@ struct Checker {
 
     // Whether a value of type `have` can be wrapped as `want` (`any P`).
     func erasable(_ have: Ty, _ want: Ty) -> Bool {
-        guard case .named(let n) = have, case .existential(let ps) = want else {
+        guard case .existential(let ps) = want else {
+            return false
+        }
+        if case .string = have {
+            // Only what an extension declares counts.
+            return ps.contains(where: { extensionConforms(have, $0) }) && ps.allSatisfy { conforms(have, $0) }
+        }
+        guard case .named(let n) = have else {
             return false
         }
         for p in ps where !conformsTo(n, p) {
@@ -2398,6 +2409,9 @@ struct Checker {
         if let s = selfType, let g = getterNamed(s, name) {
             return .selfField(g.ret)
         }
+        if let s = selfType, isExtendable(s), let t = builtinProperty(name) {
+            return .selfField(t)
+        }
         if let s = staticCtx {
             if let v = structs[s]!.statics[name] {
                 return .variable(v)
@@ -2535,6 +2549,15 @@ struct Checker {
         for e in conditional {
             try conditionalCopyable(e, kept)
         }
+        for e in extensions where isExtendable(e.name) && !extended {
+            for item in kept {
+                if case .enumDecl(let d) = item, d.name == e.name {
+                    throw CheckError(message: "invalid redeclaration of '\(e.name)'", at: e.nameAt)
+                }
+            }
+            extended = true
+            kept.append(.typeDecl(standIn(e)))
+        }
         var userTypes: [String] = []
         for item in kept {
             switch item {
@@ -2671,7 +2694,8 @@ struct Checker {
                 hasEq = true
             }
             let closure = protocolClosure(cs)
-            if closure.contains("Equatable") && !hasEq {
+            let builtin = extended && isExtendable(name)
+            if closure.contains("Equatable") && !hasEq && !builtin {
                 switch item {
                 case .typeDecl:
                     if !isClass {
@@ -2683,7 +2707,7 @@ struct Checker {
                     }
                 }
             }
-            if !isLibraryType(name) {
+            if !isLibraryType(name) && !builtin {
                 try checkCodable(item, closure.contains("Encodable"), closure.contains("Decodable"), methods[name]!)
             }
             var seen: [String] = []
@@ -2691,14 +2715,18 @@ struct Checker {
                 let p = cs[k]
                 let place = placeAt(places[name]!, k)
                 try checkProtocolName(p, userTypes, place)
-                if seen.contains(p) {
+                if seen.contains(p) || (builtin && haveAlready.contains(p)) {
                     throw CheckError(message: "redundant conformance of '\(name)' to protocol '\(p)'", at: place)
                 }
                 seen.append(p)
             }
             var ms = methods[name]!
             let codable = closure.contains("Encodable") || closure.contains("Decodable")
-            if keepBodies && codable && !isLibraryType(name) {
+            if builtin && !cs.isEmpty {
+                let at = placeAt(places[name]!, 0)
+                forwardRequirements(&ms, closure, at, at + cs[0].count)
+            }
+            if keepBodies && codable && !isLibraryType(name) && !builtin {
                 ms += try codingMembers(item, closure.contains("Encodable"), closure.contains("Decodable"))
             }
             for p in closure {
@@ -2824,7 +2852,7 @@ struct Checker {
             types.append(rhs)
         }
         for t in types {
-            guard case .named(let n) = t else {
+            guard let n = memberOwner(t) else {
                 continue
             }
             var c: String? = n
@@ -2854,10 +2882,8 @@ struct Checker {
     // Swift's protocols do.
     func userOperator(_ op: String, _ t: Ty, _ rt: Ty) -> Ty? {
         var nominal = false
-        for x in [t, rt] {
-            if case .named = x {
-                nominal = true
-            }
+        for x in [t, rt] where memberOwner(x) != nil {
+            nominal = true
         }
         if !nominal {
             return nil
@@ -2877,7 +2903,7 @@ struct Checker {
         default:
             return nil
         }
-        guard case .named(let n) = t, conformsTo(n, base == "==" ? "Equatable" : "Comparable") else {
+        guard conforms(t, base == "==" ? "Equatable" : "Comparable") else {
             return nil
         }
         return operatorFunc(base, t)?.ret
@@ -2897,6 +2923,12 @@ struct Checker {
         let fail = CheckError(message: "type '\(name)' does not conform to protocol")
         for p in conformances[name] ?? [] {
             let failP = CheckError(message: "\(fail.message) '\(p)'")
+            if isExtendable(name) && protocols[p] == nil {
+                if haveAlready.contains(p) && p != "Sequence" {
+                    continue
+                }
+                throw CheckError(message: "conformance of '\(name)' to '\(p)' is not supported yet")
+            }
             switch p {
             case "Equatable":
                 var simple = info.isEnum
@@ -3004,10 +3036,10 @@ struct Checker {
         if member == "Element", case .array(let e) = base {
             return e
         }
-        if case .named(let n) = base, structs[n + "." + member] != nil {
+        if let n = memberOwner(base), structs[n + "." + member] != nil {
             return .named(n + "." + member)
         }
-        if case .named(let n) = base {
+        if let n = memberOwner(base) {
             let bound = try assocBinding(n, member)
             if let t = bound {
                 return t
@@ -3189,7 +3221,7 @@ struct Checker {
             var want = try signature(f, nil)
             let wantInouts = want.inouts
             if f.kind == "init" {
-                want = Sig(name: want.name, labels: want.labels, params: want.params, ret: .named(name))
+                want = Sig(name: want.name, labels: want.labels, params: want.params, ret: selfTypeOf(name))
             }
             var kind = "function"
             if f.kind == "init" {
@@ -3307,7 +3339,7 @@ struct Checker {
             }
         }
         if f.kind == "init", let o = owner {
-            ret = .named(o)
+            ret = selfTypeOf(o)
         }
         for p in f.params where p.isInout && p.defaultValue != nil {
             throw CheckError(message: "cannot provide default value to inout parameter", at: p.at, end: p.end)
@@ -3499,7 +3531,8 @@ struct Checker {
                     throw Unsupported(what: "this type")
                 }
                 if structs[d.name] != nil || genericStructs[d.name] != nil || genericEnums[d.name] != nil
-                    || isBuiltinTypeName(d.name) || isBuiltinFuncName(d.name)
+                    || (isBuiltinTypeName(d.name) && !(extended && isExtendable(d.name)))
+                    || isBuiltinFuncName(d.name)
                 {
                     throw CheckError(message: "invalid redeclaration of '\(d.name)'", at: d.nameAt)
                 }
@@ -5277,6 +5310,10 @@ struct Checker {
         ret = nil
         scopes = saved
         if isInit, let o = owner {
+            if isExtendable(o) && leavesSelfUnset(f.body) {
+                throw CheckError(
+                    message: "'self.init' isn't called on all paths before returning from initializer", at: f.nameAt)
+            }
             if assignedSelf {
                 return
             }
@@ -5435,6 +5472,8 @@ struct Checker {
                 guard inInit, let s = selfType else {
                     throw CheckError(message: "'self.init' can only be called inside an initializer", at: inner.nameAt)
                 }
+                let around = enter(inner)
+                defer { access.place = around }
                 try stmt(.assign(.selfRef, "=", .call(.name(s), args)))
                 return
             }
@@ -6330,6 +6369,9 @@ struct Checker {
                     return
                 }
             default:
+                if extensionGetter(bt, field) != nil {
+                    throw CheckError(message: "cannot \(verb) this expression: it is not a variable")
+                }
                 throw CheckError(message: "cannot \(verb) property: '\(field)' is a get-only property", at: namePlace)
             }
             do {
@@ -6354,7 +6396,7 @@ struct Checker {
             }
         case .subscriptExpr(let base, _), .subscriptDefault(let base, _, _):
             let bt = try expr(base, nil)
-            if case .named(let s) = bt, hasSubscript(s) {
+            if case .subscriptExpr(_, let index) = e.kind, try subscriptOwner(bt, index) != nil {
                 // An assignment to a part changes a copy of the element and
                 // assigns that.
                 if verb == "assign to" {
@@ -6404,17 +6446,23 @@ struct Checker {
         let target = access.shared.isEmpty ? target0 : renamed(target0)
         var base = Expr.selfRef
         var field = ""
-        if case .subscriptExpr(let b, let index) = target.kind, case .named(let s) = try expr(b, nil), hasSubscript(s) {
+        if case .subscriptExpr(let b, let index) = target.kind, let s = try subscriptOwner(try expr(b, nil), index) {
             // A subscript's setter takes its index arguments first.
             var labels: [String] = []
             for a in subscriptArgs(index) {
                 labels.append(a.label)
             }
             let name = memberName(s, false, "subscript", labels, access.at)
-            let getter = structs[s]!.getters.first(where: { $0.name == name && $0.labels == labels })
+            let recording = access.recording
+            access.recording = false
+            let getter = try? userSubscript(s, index)
+            access.recording = recording
             labels.append("")
+            // Subscripts can be overloaded by parameter type.
+            let params = getter?.params ?? []
             var found = false
-            for g in structs[s]!.setters where g.name == name && g.labels == labels {
+            for g in structs[s]!.setters
+            where g.name == name && g.labels == labels && sameTypes(Array(g.params[..<params.count]), params) {
                 if !found {
                     try useSetter(g, getter, access.at, noPlace)
                 }
@@ -6454,7 +6502,11 @@ struct Checker {
         if typeNamed(base) != nil {
             return false
         }
-        guard case .named(let s) = try expr(base, nil), let getter = getterNamed(s, field) else {
+        let bt = try expr(base, nil)
+        guard let s = memberOwner(bt), let getter = getterNamed(s, field) else {
+            return false
+        }
+        if case .string = bt, extensionGetter(bt, field) == nil {
             return false
         }
         guard let setter = structs[s]!.setters.first(where: { $0.name == field }) else {
@@ -7083,7 +7135,7 @@ struct Checker {
                 throw CheckError(message: "cannot find 'self' in scope; 'self' is only available in methods")
             }
             try selfCapture()
-            return .named(s)
+            return selfTypeOf(s)
         case .name(let n):
             useName(n)
             switch lookup(n) {
@@ -7251,6 +7303,10 @@ struct Checker {
         case .subscriptExpr(let base, let index):
             if case .call(let c, let bounds) = index.kind, case .name(let m) = c, m.hasPrefix("__tsSliceIndex") {
                 if plainExpr(base), let bt = try? expr(base, nil), case .string = bt {
+                    if let range = rangeIndex(index, bounds), let sig = try extensionSubscript(bt, range) {
+                        rewrite = Rewrite(depth: exprDepth, expr: .subscriptExpr(base, range), expected: nil)
+                        return sig.ret
+                    }
                     return try stringSlice(bounds)
                 }
                 if !allowSlice {
@@ -7281,6 +7337,9 @@ struct Checker {
             }
             if case .named(let n) = bt, hasSubscript(n) {
                 return try userSubscript(n, index).ret
+            }
+            if let sig = try extensionSubscript(bt, index) {
+                return sig.ret
             }
             if case .dict(let k, let v) = bt {
                 try exprOf(index, k)
@@ -7346,6 +7405,10 @@ struct Checker {
             }
             sliceOK = ["count", "isEmpty", "first", "last"].contains(field)
             let bt = try expr(base, nil)
+            if let g = extensionGetter(bt, field) {
+                use(g)
+                return g.ret
+            }
             // The bytes and the scalars, as arrays (Swift's views, copied).
             if field == "utf8" && same(bt, .string) {
                 return .array(.sized("UInt8"))
@@ -7489,7 +7552,7 @@ struct Checker {
                 return t
             }
             let vt = try expr(value, nil)
-            if case .existential = vt, case .named = t {
+            if case .existential = vt, memberOwner(t) != nil {
                 // Inspecting the dynamic type of an `any P` value.
                 if !erasable(t, vt) {
                     throw CheckError(
@@ -7555,14 +7618,14 @@ struct Checker {
             return ts[i]
         case .implicitMember(let name0):
             var name = name0
-            if access.shared[name0] != nil, let w = plain, case .named(let n) = w, caseNamed(structs[n]!, name0) == nil {
+            if access.shared[name0] != nil, let w = plain, let n = memberOwner(w), caseNamed(structs[n]!, name0) == nil {
                 name = memberName(n, true, name0, nil, access.nameAt)
             }
             // `.none` where an optional is expected is `nil`.
             if name == "none", let want = expected, optionalInner(want) != nil {
                 return want
             }
-            guard let w = plain, case .named(let n) = w else {
+            guard let w = plain, let n = memberOwner(w) else {
                 throw CheckError(
                     message: "cannot infer contextual base in reference to member '\(name)'", at: namePlace)
             }
@@ -8043,6 +8106,8 @@ struct Checker {
             return ps.count == 1 && ps[0] == "Error"
         case .named(let n):
             return conformsTo(n, "Error")
+        case .string:
+            return extensionConforms(t, "Error")
         default:
             return false
         }
@@ -8921,7 +8986,7 @@ struct Checker {
             if let t = expected, let inner = optionalInner(t) {
                 plain = inner
             }
-            guard let w = plain, case .named(let n) = w else {
+            guard let w = plain, let n = memberOwner(w) else {
                 throw CheckError(message: "cannot infer contextual base in reference to member '\(m)'", at: namePlace)
             }
             if caseNamed(structs[n]!, m) == nil {
@@ -8998,6 +9063,14 @@ struct Checker {
             try captureForCall(sig)
             return sig.ret
         }
+        // The built-in methods of an extended type, by themselves. (`max(a,
+        // b)` stays the function.)
+        if let s = selfType, isExtendable(s), isBuiltinMethod(name),
+            !((name == "min" || name == "max") && args.count > 1)
+        {
+            let at = access.nameAt
+            return try redirectMethod(Expr.selfRef.placed(at, end: at + name.count), name, args, labels, expected)
+        }
         if let s = staticCtx {
             var cands: [Sig] = []
             for sig in structs[s]!.staticMethods where sig.name == name {
@@ -9058,7 +9131,7 @@ struct Checker {
                 return sig.ret
             }
         }
-        if let info = structs[name] {
+        if let info = structs[name], try !isExtendable(name) || isExtensionInit(args, labels) {
             return try initCall(name, info, args, labels)
         }
         if genericStructs[name] != nil || genericEnums[name] != nil {
@@ -9640,6 +9713,9 @@ struct Checker {
         if case .named(let n) = t {
             return conformsTo(n, p)
         }
+        if extensionConforms(t, p) {
+            return true
+        }
         switch p {
         case "Equatable":
             return equatable(t)
@@ -9745,7 +9821,7 @@ struct Checker {
                 let matches = info.inits.filter { $0.labels == labels }
                 if let sig = matches.first(where: { $0.name == real }) ?? matches.first {
                     try checkArgs(args, sig)
-                    return .named(name)
+                    return selfTypeOf(name)
                 }
                 throw CheckError(
                     message: "no '\(name)' initializer accepts the argument labels '(\(labelsText(labels)))'")
@@ -9874,10 +9950,17 @@ struct Checker {
     }
 
     mutating func methodCall(_ recv: Expr, _ name: String, _ args: [Arg], _ labels: [String], _ expected: Ty? = nil) throws -> Ty {
+        if let t = try extensionCall(recv, name, args, labels, expected) {
+            return t
+        }
         if let t = try libraryMethod(recv, name, args, labels, expected) {
             return t
         }
         let rt = try expr(recv, nil)
+        var name = name
+        if extended, case .string = rt {
+            name = sourceMember(name)
+        }
         if let t = try libraryMethodOn(rt, recv, name, args, labels, expected) {
             return t
         }
@@ -10004,6 +10087,14 @@ struct Checker {
             }
             throw CheckError(message: "value of type '\(display(rt))' has no member '\(name)'", at: namePlace)
         }
+        return try memberCall(recv, rt, s, name, args, labels, expected)
+    }
+
+    // `recv.name(...)`, a method of the type `s` or a stored property that
+    // holds a closure, on a value of type `rt`.
+    mutating func memberCall(
+        _ recv: Expr, _ rt: Ty, _ s: String, _ name: String, _ args: [Arg], _ labels: [String], _ expected: Ty?
+    ) throws -> Ty {
         let info = structs[s]!
         var cands: [Sig] = []
         for sig in info.methods where sig.name == name {

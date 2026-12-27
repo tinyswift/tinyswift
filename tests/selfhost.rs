@@ -792,7 +792,7 @@ fn ported_parser_agrees_on_files() {
 }
 
 /// The ported checker's sources.
-const CHECKER: [&str; 11] = [
+const CHECKER: [&str; 12] = [
     "lexer.swift",
     "diagnostics.swift",
     "conditional.swift",
@@ -801,6 +801,7 @@ const CHECKER: [&str; 11] = [
     "accesslevels.swift",
     "members.swift",
     "checker.swift",
+    "builtinextensions.swift",
     "library.swift",
     "json.swift",
     "checkdump/main.swift",

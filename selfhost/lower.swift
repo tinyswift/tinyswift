@@ -353,6 +353,19 @@ final class Lower {
         }
     }
 
+    // Whether an `any P` holds a `t` in a box of its own: a value that is no
+    // object which tells its type.
+    func isWrapped(_ t: Ty) -> Bool {
+        switch t {
+        case .string:
+            return true
+        case .named(let n):
+            return info(n).isEnum
+        default:
+            return false
+        }
+    }
+
     // Whether values of `t` are counted references.
     func isCounted(_ t: Ty) -> Bool {
         switch t {
@@ -760,7 +773,7 @@ final class Lower {
                 if isBoxed(have) || isBoxed(inner) || nilBits(have) != nilBits(inner) {
                     throw missing("optional conversions")
                 }
-                if case .existential = inner, case .named(let n) = have, info(n).isEnum {
+                if case .existential = inner, isWrapped(have) {
                     throw missing("optional conversions")
                 }
                 x.ty = want
@@ -768,7 +781,7 @@ final class Lower {
             }
             return wrap(try coerce(v, inner))
         case .existential:
-            if case .named(let n) = v.ty, info(n).isEnum {
+            if isWrapped(v.ty) {
                 let held = own(v)
                 return Val(id: object(helper("destroyAny", v.ty), [held.id]), ty: want, owned: true)
             }
@@ -1042,7 +1055,7 @@ final class Lower {
             if isStatic {
                 c.staticCtx = o
             } else {
-                let me = Ty.named(o)
+                let me = selfTypeOf(o)
                 let isClass = info(o).isClass
                 c.selfType = o
                 c.inInit = isInit
@@ -1169,6 +1182,9 @@ final class Lower {
     // A struct whose properties have their default values, or a new enum
     // value to be set.
     func blank(_ n: String) throws -> Val {
+        if isExtendable(n) {
+            return unset(n)
+        }
         let t = Ty.named(n)
         let i = info(n)
         if i.isEnum {
@@ -1183,8 +1199,8 @@ final class Lower {
 
     // A struct whose properties hold nothing yet.
     func unset(_ n: String) -> Val {
-        let t = Ty.named(n)
-        if info(n).isEnum {
+        let t = selfTypeOf(n)
+        if info(n).isEnum || isExtendable(n) {
             return Val(id: int(0), ty: t, owned: true)
         }
         var slots: [Int] = []

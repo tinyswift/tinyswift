@@ -11,6 +11,7 @@ use std::collections::{HashMap, HashSet};
 
 mod access;
 mod assoc;
+mod builtin_extensions;
 mod concurrency;
 pub(crate) mod definite;
 mod exclusivity;
@@ -157,9 +158,25 @@ pub struct StructInfo {
     /// For an instance of a generic type: the template's name and the type
     /// arguments.
     pub type_args: Option<(String, Vec<Type>)>,
+    /// The built-in type whose extensions' members this holds (see
+    /// `builtin_extensions`).
+    pub builtin: Option<Type>,
 }
 
 impl StructInfo {
+    /// The type of `self` in the members of this type, `id`.
+    pub fn self_type(&self, id: StructId) -> Type {
+        if let Some(t) = self.builtin {
+            t
+        } else if self.is_enum {
+            Type::Enum(id)
+        } else if self.is_class {
+            Type::Class(id)
+        } else {
+            Type::Struct(id)
+        }
+    }
+
     pub fn field(&self, name: &str) -> Option<(usize, &FieldInfo)> {
         self.fields.iter().enumerate().find(|(_, f)| f.name == name)
     }
@@ -239,6 +256,15 @@ pub struct Checked {
 }
 
 impl Checked {
+    /// The declared type `t` is, or what holds the members that extensions
+    /// add to the built-in type `t`.
+    pub(crate) fn member_owner(&self, t: Type) -> Option<StructId> {
+        match t {
+            Type::Struct(id) | Type::Enum(id) | Type::Class(id) => Some(id),
+            _ => self.structs.iter().position(|s| s.builtin == Some(t)).map(|i| StructId(i as u32)),
+        }
+    }
+
     /// The module that declares the type `name`, in a program with
     /// dependencies.
     pub(crate) fn module_of(&self, name: &str) -> Option<&str> {
@@ -653,6 +679,8 @@ fn check_program(mut program: Program, intrinsics: bool) -> Result<Checked> {
         task_closures: HashSet::new(),
         user_task: false,
         proto_ext_members: HashMap::new(),
+        extended_builtins: HashSet::new(),
+        forwarded: HashSet::new(),
         user_span: Span::default(),
         unchecked_sendable: program.unchecked_sendable.iter().map(|(n, _)| n.clone()).collect(),
         final_classes: program.final_classes.iter().map(|(n, _)| n.clone()).collect(),
@@ -742,7 +770,7 @@ fn check_program(mut program: Program, intrinsics: bool) -> Result<Checked> {
         if cx.struct_ids.contains_key(name)
             || cx.generic_types.contains_key(name)
             || is_builtin(name)
-            || is_builtin_type(name)
+            || (is_builtin_type(name) && !cx.extended_builtins.contains(name))
         {
             return Err(Diagnostic::error(span, format!("invalid redeclaration of '{name}'")));
         }
@@ -761,6 +789,7 @@ fn check_program(mut program: Program, intrinsics: bool) -> Result<Checked> {
             superclass: None,
             own_start: 0,
             type_args: None,
+            builtin: builtin_extensions::extendable(name),
         });
     }
     STRUCT_NAMES.with(|n| *n.borrow_mut() = cx.structs.iter().map(|s| s.name.clone()).collect());
@@ -1269,7 +1298,7 @@ fn check_program(mut program: Program, intrinsics: bool) -> Result<Checked> {
     for i in 0..cx.structs.len() {
         let id = StructId(i as u32);
         let t = cx.nominal_type(id);
-        if cx.struct_info(id).is_simple_enum() {
+        if cx.struct_info(id).is_simple_enum() || cx.struct_info(id).builtin.is_some() {
             continue;
         }
         let eq = cx.conforms_to(t, "Equatable").then(|| cx.operator_func("==", t)).flatten().map(|s| s.symbol);
@@ -1284,7 +1313,8 @@ fn check_program(mut program: Program, intrinsics: bool) -> Result<Checked> {
     let mut descriptions = HashMap::new();
     for i in 0..cx.structs.len() {
         let id = StructId(i as u32);
-        if cx.conforms_to(cx.nominal_type(id), "CustomStringConvertible")
+        if cx.struct_info(id).builtin.is_none()
+            && cx.conforms_to(cx.nominal_type(id), "CustomStringConvertible")
             && let Some(d) = cx.description_of(id)
         {
             descriptions.insert(id, d);
@@ -1891,6 +1921,11 @@ struct Checker {
     task_closures: HashSet<(usize, usize)>,
     /// The program declares its own `Task`.
     user_task: bool,
+    /// The built-in types that the program extends, by name.
+    extended_builtins: HashSet<String>,
+    /// Members of those that only stand for the built-in ones, by type,
+    /// `member_key` and labels (see `forward_requirements`).
+    forwarded: HashSet<(String, String, Vec<Option<String>>)>,
     /// The members that extensions of each protocol add.
     proto_ext_members: HashMap<String, Vec<FuncDecl>>,
     /// The user expression being checked: where errors in library code
@@ -2092,14 +2127,7 @@ impl Checker {
     }
 
     fn nominal_type(&self, id: StructId) -> Type {
-        let info = self.struct_info(id);
-        if info.is_enum {
-            Type::Enum(id)
-        } else if info.is_class {
-            Type::Class(id)
-        } else {
-            Type::Struct(id)
-        }
+        self.struct_info(id).self_type(id)
     }
 
     /// A struct's or class's stored properties with their annotated types.
@@ -2632,6 +2660,9 @@ impl Checker {
             if self.methods.contains_key(&(id, member_key(FuncKind::Getter, name), vec![])) {
                 return Some(Resolved::SelfField);
             }
+            if self.struct_info(id).builtin.is_some() && self.is_builtin_property(name) {
+                return Some(Resolved::SelfField);
+            }
         }
         if let Some(id) = self.static_ctx {
             if let Some(v) = self.statics.get(&(id, name.to_string())) {
@@ -3124,6 +3155,7 @@ impl Checker {
             superclass: None,
             own_start: 0,
             type_args: Some((name.to_string(), types.clone())),
+            builtin: None,
         });
         self.struct_ids.insert(inst_name.clone(), id);
         self.struct_spans.push(decl_span);
@@ -3505,7 +3537,13 @@ impl Checker {
         if has_call(base) || !plain_expr(base) || !plain {
             return false;
         }
-        let user = matches!(self.expr(&mut (**base).clone(), None), Ok(Type::Struct(_) | Type::Class(_)));
+        let base = self.expr(&mut (**base).clone(), None);
+        if base.as_ref().is_ok_and(|t| self.extended(*t).is_some()) {
+            let mut e = e.clone();
+            return self.expr(&mut e, None).is_ok()
+                && matches!(e.kind, ExprKind::Call { target: CallTarget::Method { .. }, .. });
+        }
+        let user = matches!(base, Ok(Type::Struct(_) | Type::Class(_)));
         user && self.expr(&mut e.clone(), None).is_ok_and(|t| !matches!(t, Type::Class(_)))
     }
 
@@ -3724,6 +3762,12 @@ impl Checker {
         if f.kind == FuncKind::Init {
             let id = owner.unwrap().0;
             let info = self.struct_info(id);
+            if info.builtin.is_some() && builtin_extensions::leaves_self_unset(&f.body) {
+                return Err(Diagnostic::error(
+                    f.name_span,
+                    "'self.init' isn't called on all paths before returning from initializer",
+                ));
+            }
             if !assigns_self(&f.body) {
                 let missing: Vec<&FieldInfo> = info.fields[info.own_start..]
                     .iter()
@@ -4443,7 +4487,14 @@ impl Checker {
         // A subscript's setter takes its index arguments first.
         let mut labels: Vec<Option<String>> = index.iter().map(|a| a.label.clone()).collect();
         labels.push(None);
-        let Some(setter) = self.methods.get(&(id, member_key(FuncKind::Setter, name), labels)).cloned() else {
+        let key = (id, member_key(FuncKind::Setter, name), labels);
+        // Subscripts can be overloaded by parameter type.
+        let same = |s: &&FuncSig| s.params[..index.len()] == sig.params[..];
+        let setter = match self.method_overloads.get(&key) {
+            Some(all) => all.iter().find(same),
+            None => self.methods.get(&key).filter(same),
+        };
+        let Some(setter) = setter.cloned() else {
             if is_named(name, "subscript") {
                 return Err(Diagnostic::error(getter.span, "cannot assign through subscript: subscript is get-only"));
             }
@@ -4621,7 +4672,9 @@ impl Checker {
                     (Err(d), _) => Err(d),
                 }
             }
-            ExprKind::Paren(inner) | ExprKind::TupleField(inner, _) => self.check_assignable(inner, verb),
+            ExprKind::Paren(inner) | ExprKind::TupleField(inner, _) | ExprKind::Checked(inner) => {
+                self.check_assignable(inner, verb)
+            }
             ExprKind::Subscript(base, _) | ExprKind::DictDefault(base, ..) => {
                 match (self.check_assignable(base, verb), &base.kind) {
                     (Ok(()), _) => Ok(()),
@@ -5176,6 +5229,18 @@ impl Checker {
                 )
                 .then(|| (**base).clone());
                 let bt = self.expr(base, None)?;
+                if let Some(sig) = self.extension_getter(bt, field, *fspan) {
+                    let ExprKind::Member(base, _, nspan) = std::mem::replace(&mut e.kind, ExprKind::Nil) else {
+                        unreachable!()
+                    };
+                    e.kind = ExprKind::Call {
+                        callee: Callee::Method(base, sig.name.clone(), nspan),
+                        args: vec![],
+                        target: CallTarget::Method { symbol: sig.symbol.clone(), mutating: false },
+                    };
+                    e.ty = sig.ret;
+                    return Ok(sig.ret);
+                }
                 if field == "unicodeScalars"
                     && matches!(bt, Type::String | Type::Character)
                     && let Some(base) = unchecked.clone()
@@ -5538,7 +5603,7 @@ impl Checker {
                     return Ok(e.ty);
                 }
                 let vt = self.expr(value, None)?;
-                if let (Type::Existential(_), Type::Struct(_) | Type::Enum(_) | Type::Class(_)) = (vt, t) {
+                if matches!(vt, Type::Existential(_)) && self.member_owner(t).is_some() {
                     // Inspecting the dynamic type of an `any P` value.
                     if !self.erasable(t, vt) {
                         return Err(Diagnostic::error(
@@ -6011,8 +6076,12 @@ impl Checker {
             {
                 return self.slice(e);
             }
-            ExprKind::Subscript(base, index) => {
+            ExprKind::Subscript(base, _) => {
                 let bt = self.expr(base, None)?;
+                if let Some(t) = self.extension_subscript(e) {
+                    return Ok(t);
+                }
+                let ExprKind::Subscript(_, index) = &mut e.kind else { unreachable!() };
                 if let Some((pt, _)) = bt.pointer_info() {
                     if pt == Type::Void {
                         return Err(Diagnostic::error(
@@ -6098,6 +6167,25 @@ impl Checker {
                 .iter()
                 .any(|a| plain_expr(&a.value) && self.expr(&mut a.value.clone(), None).is_ok_and(|t| t.is_integer()))
             {
+                // An extension's `subscript(r: Range<Int>)`.
+                let range = match args.as_slice() {
+                    [_, Arg { label: Some(l), .. }] if l == "upTo" => Some("__tsRange"),
+                    [_, Arg { label: Some(l), .. }] if l == "through" => Some("__tsClosedRange"),
+                    _ => None,
+                };
+                if let Some(range) = range {
+                    let args = args.iter().map(|a| Arg { label: None, value: a.value.clone() }).collect();
+                    let callee = Callee::Name(range.into(), index.span);
+                    let call = ExprKind::Call { callee, args, target: CallTarget::Unresolved };
+                    let mut base = base.clone();
+                    self.expr(&mut base, None)?;
+                    let kind = ExprKind::Subscript(base, Box::new(Expr::new(call, index.span)));
+                    let mut subscript = Expr::new(kind, span);
+                    if let Some(t) = self.extension_subscript(&mut subscript) {
+                        *e = subscript;
+                        return Ok(t);
+                    }
+                }
                 return Err(Diagnostic::error(
                     span,
                     "'subscript(_:)' is unavailable: cannot subscript String with an integer range, use a String.Index range instead",
@@ -6365,6 +6453,9 @@ impl Checker {
             let r = self.call(e, expected);
             strip_checked(e);
             return r;
+        }
+        if let Some(t) = self.extension_call(e, expected)? {
+            return Ok(t);
         }
         if self.foundation {
             stdlib::foundation_call(e)?;
@@ -6899,50 +6990,15 @@ impl Checker {
                     return self.expr(e, expected);
                 }
                 let (Type::Struct(id) | Type::Enum(id) | Type::Class(id)) = rt else {
+                    if rt.optional_inner().is_some() {
+                        return Err(Diagnostic::error(
+                            *name_span,
+                            format!("value of optional type '{rt}' must be unwrapped to refer to member '{name}'"),
+                        ));
+                    }
                     return Err(Diagnostic::error(*name_span, format!("value of type '{rt}' has no member '{name}'")));
                 };
-                if let Some(real) = self.member_name(id, false, name, Some(&labels), name_span.start) {
-                    *name = real;
-                }
-                self.fill_member_defaults(id, name, args, &mut labels);
-                let key = (id, name.clone(), labels.clone());
-                // A stored property holding a closure: `obj.handler(x)`.
-                if !self.methods.contains_key(&key)
-                    && let Some((_, f)) = self.struct_info(id).field(name)
-                    && f.ty.func_parts().is_some()
-                {
-                    let ft = f.ty;
-                    let Callee::Method(recv, name, nspan) =
-                        std::mem::replace(callee, Callee::Name(String::new(), span))
-                    else {
-                        unreachable!()
-                    };
-                    let mut m = Expr::new(ExprKind::Member(recv, name, nspan), span);
-                    m.ty = ft;
-                    *callee = Callee::Value(Box::new(m));
-                    let r = self.closure_args(args, ft, span)?;
-                    *target = CallTarget::Closure;
-                    e.ty = r;
-                    return Ok(r);
-                }
-                let sig = match self.methods.get(&key).cloned() {
-                    Some(sig) => self.overload(&key, sig, args, span)?,
-                    None => match self.generic_method_call(&key, args, expected, span)? {
-                        Some(sig) => sig,
-                        None => return Err(self.no_method(id, name, &labels, *name_span, span)),
-                    },
-                };
-                let mutating = sig.owner.unwrap().1;
-                if mutating || self.nc_mutating.contains(&sig.symbol) {
-                    self.check_assignable(recv, "use mutating member on immutable")?;
-                }
-                self.check_args(args, &sig)?;
-                if mutating || self.nc_mutating.contains(&sig.symbol) {
-                    receiver_overlap(recv, args)?;
-                }
-                *target = CallTarget::Method { symbol: sig.symbol.clone(), mutating };
-                e.ty = sig.ret;
-                return Ok(sig.ret);
+                return self.member_call(e, id, expected);
             }
             Callee::Value(f) => {
                 let ft = self.expr(f, None)?;
@@ -7211,6 +7267,16 @@ impl Checker {
             return Ok(sig.ret);
         }
 
+        // The built-in methods of an extended type, by themselves. (`max(a,
+        // b)` stays the function.)
+        if self.self_ctx.is_some_and(|(id, _)| self.struct_info(id).builtin.is_some())
+            && self.is_builtin_method(&name)
+            && !(matches!(name.as_str(), "min" | "max") && args.len() > 1)
+        {
+            *callee = Callee::Method(Box::new(Expr::new(ExprKind::SelfRef, name_span)), name, name_span);
+            return self.call(e, expected);
+        }
+
         // Unqualified static method inside a static context.
         if let Some(id) = self.static_ctx {
             self.fill_member_defaults(id, &member_key(FuncKind::Static, &name), args, &mut labels);
@@ -7286,7 +7352,9 @@ impl Checker {
         };
 
         // Memberwise initializer.
-        if let Some(&id) = self.struct_ids.get(&name) {
+        if let Some(&id) = self.struct_ids.get(&name)
+            && (self.struct_info(id).builtin.is_none() || self.is_extension_init(id, args, name_span))
+        {
             let info = self.struct_info(id).clone();
             if info.is_enum
                 && let Some(rt) = info.raw_type
@@ -7446,6 +7514,56 @@ impl Checker {
         };
         self.check_args(args, &sig)?;
         *target = CallTarget::Func(sig.symbol.clone());
+        e.ty = sig.ret;
+        Ok(sig.ret)
+    }
+
+    /// Checks a call `x.f(...)` of a method (or of a stored property that
+    /// holds a closure) of type `id`, which the receiver `x`, checked
+    /// already, has.
+    fn member_call(&mut self, e: &mut Expr, id: StructId, expected: Option<Type>) -> Result<Type> {
+        let span = e.span;
+        let ExprKind::Call { callee, args, target } = &mut e.kind else { unreachable!() };
+        let Callee::Method(recv, name, name_span) = callee else { unreachable!() };
+        let mut labels: Vec<Option<String>> = args.iter().map(|a| a.label.clone()).collect();
+        if let Some(real) = self.member_name(id, false, name, Some(&labels), name_span.start) {
+            *name = real;
+        }
+        self.fill_member_defaults(id, name, args, &mut labels);
+        let key = (id, name.clone(), labels.clone());
+        // A stored property holding a closure: `obj.handler(x)`.
+        if !self.methods.contains_key(&key)
+            && let Some((_, f)) = self.struct_info(id).field(name)
+            && f.ty.func_parts().is_some()
+        {
+            let ft = f.ty;
+            let Callee::Method(recv, name, nspan) = std::mem::replace(callee, Callee::Name(String::new(), span)) else {
+                unreachable!()
+            };
+            let mut m = Expr::new(ExprKind::Member(recv, name, nspan), span);
+            m.ty = ft;
+            *callee = Callee::Value(Box::new(m));
+            let r = self.closure_args(args, ft, span)?;
+            *target = CallTarget::Closure;
+            e.ty = r;
+            return Ok(r);
+        }
+        let sig = match self.methods.get(&key).cloned() {
+            Some(sig) => self.overload(&key, sig, args, span)?,
+            None => match self.generic_method_call(&key, args, expected, span)? {
+                Some(sig) => sig,
+                None => return Err(self.no_method(id, name, &labels, *name_span, span)),
+            },
+        };
+        let mutating = sig.owner.unwrap().1;
+        if mutating || self.nc_mutating.contains(&sig.symbol) {
+            self.check_assignable(recv, "use mutating member on immutable")?;
+        }
+        self.check_args(args, &sig)?;
+        if mutating || self.nc_mutating.contains(&sig.symbol) {
+            receiver_overlap(recv, args)?;
+        }
+        *target = CallTarget::Method { symbol: sig.symbol.clone(), mutating };
         e.ty = sig.ret;
         Ok(sig.ret)
     }
@@ -7713,7 +7831,7 @@ impl Checker {
     /// enum without such a case), such as `.zero`: an expression naming the
     /// type, to look up a static member in.
     fn implicit_static_base(&self, expected: Option<Type>, name: &str, span: Span) -> Option<Expr> {
-        let Some(Type::Struct(id) | Type::Class(id) | Type::Enum(id)) = expected else { return None };
+        let id = self.member_owner(expected?)?;
         let info = self.struct_info(id);
         if info.cases.iter().any(|c| c.name == name) || self.struct_ids.get(&info.name) != Some(&id) {
             return None;

@@ -119,7 +119,7 @@ with the unrelated-cast check, `===`, `weak`/`unowned` properties,
 `deinit`, and property changes through `let` references. Protocols
 too: method and property requirements, refinement and its cycles,
 protocol extensions copied into conforming types, extensions of user
-types, and `Equatable` (synthesized `==`) and `CustomStringConvertible`
+types and of `String` ([`builtinextensions.swift`](builtinextensions.swift)), and `Equatable` (synthesized `==`) and `CustomStringConvertible`
 conformances. Computed properties (getters, setters, overrides, protocol
 requirements) and enums with `Int` or `String` raw values come too,
 and so do generic structs, enums and classes, checked once per
@@ -299,7 +299,7 @@ make sure that the port did the work.
 
 [`driver/system.swift`](driver/system.swift) calls the C library for
 processes and directories. The driver found these gaps in tinyswift:
-multi-line strings (`"""`), `Array.dropFirst()`, a `case` with several
+`Array.dropFirst()`, a `case` with several
 patterns that each bind names in a tuple, `try?` on calls without a
 result, and pointers to optional pointers. The language server found
 `while let x = try f()`, `.indices` on arrays of the program's own types,

@@ -493,7 +493,7 @@ extension Lower {
     func dynamicTypes(_ t: Ty) -> [String] {
         var out: [String] = []
         for (n, i) in c.structs {
-            if asked["$\(i.isEnum ? "destroyAny" : "destroy"):" + display(.named(n))] == nil {
+            if asked["$\(isWrapped(selfTypeOf(n)) ? "destroyAny" : "destroy"):" + n] == nil {
                 continue
             }
             switch t {
@@ -507,6 +507,10 @@ extension Lower {
                 }
             case .named(let m):
                 if n == m || (i.isClass && c.isSubclass(n, m)) {
+                    out.append(n)
+                }
+            case .string:
+                if isExtendable(n) {
                     out.append(n)
                 }
             default:
@@ -543,12 +547,12 @@ extension Lower {
         }
         kind = op("Int", "load [%\(p) + 8]")
         for n in dynamicTypes(d.ty) {
-            let t = Ty.named(n)
+            let t = selfTypeOf(n)
             let i = info(n)
-            let kinds = self.address(helper(i.isEnum ? "destroyAny" : "destroy", t))
+            let kinds = self.address(helper(isWrapped(t) ? "destroyAny" : "destroy", t))
             let next = branch(binary("Bool", "eq", kind, kinds))
             var v = Val(id: p, ty: t)
-            if i.isEnum && d.kind != "is" {
+            if isWrapped(t) && d.kind != "is" {
                 v.id = load(t, p, 16)
             }
             switch d.kind {
