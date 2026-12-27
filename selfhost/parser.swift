@@ -578,6 +578,8 @@ struct File {
 struct Overload {
     let name: String
     let distance: Int
+    // The module that declares it, or "" for the library.
+    let module: String
 }
 
 // The files of a program, in order: where the text of each starts, and the

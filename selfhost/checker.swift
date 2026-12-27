@@ -351,7 +351,47 @@ struct CheckError: Error {
     }
 
     func within(expr e: Expr) -> CheckError {
-        return within(e.at, e.nameAt, end: e.end)
+        if at == calleePlace {
+            var error = self
+            error.at = e.at
+            if case .call(.type(let t), _) = e.kind {
+                error.end = t.end
+            }
+            return error.placingFixes()
+        }
+        return within(e.at, e.nameAt, end: e.end).placingFixes()
+    }
+
+    // The fixes that replace what is at fault, now that its place is known.
+    func placingFixes() -> CheckError {
+        if at < 0 || !fixes.contains(where: { $0.at == noPlace }) {
+            return self
+        }
+        var e = self
+        e.fixes = fixes.map { $0.at == noPlace ? FixIt(title: $0.title, at: at, end: end, old: $0.old, text: $0.text) : $0 }
+        return e
+    }
+
+    func fixed(_ fix: FixIt) -> CheckError {
+        var e = self
+        e.fixes.append(fix)
+        return e
+    }
+
+    // The note (and, with the place of the constant's `let`, the fix) for
+    // an error about changing a constant.
+    func letToVar(_ letAt: Int) -> CheckError {
+        let e = noted("change 'let' to 'var' to make it mutable")
+        if letAt == noPlace {
+            return e
+        }
+        return e.fixed(FixIt(title: "Change 'let' to 'var'", at: letAt, end: letAt + 3, old: "let", text: "var"))
+    }
+
+    func noted(all notes: [String]) -> CheckError {
+        var e = self
+        e.notes += notes
+        return e
     }
 
     func noted(_ note: String) -> CheckError {
@@ -362,6 +402,8 @@ struct CheckError: Error {
 }
 
 let namePlace = -2
+// The place of the function or type that a call names.
+let calleePlace = -3
 
 func placeAt(_ places: [Int], _ k: Int) -> Int {
     return k < places.count ? places[k] : noPlace
@@ -379,6 +421,8 @@ struct VarInfo {
     var label: String? = nil
     // A `let` declared without a value, assigned later.
     var deferred = false
+    // Where the `let` of its declaration is.
+    var letAt = noPlace
     // An `inout` parameter (closures may not capture it).
     var isInout = false
     // An `async let`: reading it waits for its value ("async", or
@@ -432,6 +476,16 @@ struct Sig {
     // `f(_:to:)`.
     var shown: String {
         return "\(name)(\(labelsText(labels)))"
+    }
+
+    // `(Int) throws -> String`.
+    var functionType: String {
+        let types = params.map { display($0) }
+        var result = "()"
+        if !same(ret, .void) {
+            result = display(ret)
+        }
+        return "(\(types.joined(separator: ", ")))\(throwsType == nil ? "" : " throws") -> \(result)"
     }
 
     // `f(_: Int, to: String)`, to tell overloads apart.
@@ -1990,14 +2044,16 @@ struct Checker {
             }
             if selfProtocols.contains(p) {
                 throw CheckError(message: "'any \(p)' is not supported yet", at: place)
+                    .noted("use a generic parameter such as '<T: \(p)>'")
             }
         }
         for p in protocolClosure(ps) {
             guard let d = protocols[p] else {
                 continue
             }
-            if !d.assoc.isEmpty {
+            if let a = d.assoc.first {
                 throw CheckError(message: "'any \(p)' is not supported yet", at: places.first ?? noPlace)
+                    .noted("protocol '\(p)' has associated type '\(a.name)'")
             }
             for f in d.funcs where f.kind == "normal" {
                 var uses = false
@@ -2009,10 +2065,12 @@ struct Checker {
                 }
                 if uses {
                     throw CheckError(message: "'any \(p)' is not supported yet", at: places.first ?? noPlace)
+                        .noted("protocol '\(p)' requirement '\(f.name)' uses 'Self'")
                 }
             }
             for r in d.props where !r.isStatic && mentionsSelf(r.type) {
                 throw CheckError(message: "'any \(p)' is not supported yet", at: places.first ?? noPlace)
+                    .noted("protocol '\(p)' property '\(r.name)' uses 'Self'")
             }
         }
         var once: [String] = []
@@ -2079,13 +2137,22 @@ struct Checker {
 
     // `x.name` or `x.name(...)` on an `any P` value.
     mutating func existentialMember(_ ps: [String], _ name: String, _ kind: String, _ labels: [String]) throws -> Sig {
-        for r in try existentialReqs(ps) where r.kind == kind && r.name == name && (kind == "getter" || r.labels == labels) {
+        let reqs = try existentialReqs(ps)
+        for r in reqs where r.kind == kind && r.name == name && (kind == "getter" || r.labels == labels) {
             if r.isMutating {
                 throw CheckError(message: "cannot use mutating member '\(name)' on an 'any' value yet", at: namePlace)
             }
             return r
         }
+        var note = "only protocol requirements can be used on an 'any' value"
+        if reqs.contains(where: { $0.name == name }) {
+            note = "'\(name)' is a requirement with different argument labels or a property"
+            if kind == "getter" {
+                note = "'\(name)' is a method; call it with '\(name)(...)'"
+            }
+        }
         throw CheckError(message: "value of type '\(display(.existential(ps)))' has no member '\(name)'", at: namePlace)
+            .noted(note)
     }
 
     // Whether nominal type `t` (or a superclass) conforms to `p`.
@@ -2204,12 +2271,14 @@ struct Checker {
 
     // Checks that a value of type `have` can be used as a `want`, wrapping
     // it in optionals where Swift does so implicitly.
-    func convert(_ have: Ty, _ want: Ty, _ value: Expr? = nil) throws {
+    // Checks that `value`, which is a `have`, can be used as a `want`; the
+    // error says where that is needed (`note`).
+    func convert(_ have: Ty, _ want: Ty, _ value: Expr? = nil, _ note: String = "") throws {
         if !convertible(have, want) {
             do {
                 try convertFunction(have, want)
             } catch let error as CheckError {
-                throw error.within(value?.at ?? noPlace, end: value?.end ?? noPlace)
+                throw (note.isEmpty ? error : error.noted(note)).within(value?.at ?? noPlace, end: value?.end ?? noPlace)
             }
         }
     }
@@ -2789,7 +2858,7 @@ struct Checker {
                 }
                 if !synthesizedEq.contains(name) {
                     guard let f = operatorFunc("==", .named(name)), same(f.ret, .bool) else {
-                        throw failP
+                        throw failP.noted("protocol requires function '==' with type '(\(name), \(name)) -> Bool'")
                     }
                     continue
                 }
@@ -2804,7 +2873,9 @@ struct Checker {
                     }
                 }
                 for t in members where !equatable(t) {
-                    throw failP
+                    throw failP.noted(
+                        "stored property type '\(display(t))' does not conform to protocol 'Equatable', preventing synthesized conformance of '\(name)' to 'Equatable'"
+                    )
                 }
             case "CustomStringConvertible":
                 if let f = fieldNamed(info, "description"), let t = f.ty, same(t, .string) {
@@ -2813,7 +2884,7 @@ struct Checker {
                 if let g = getterNamed(name, "description"), same(g.ret, .string) {
                     continue
                 }
-                throw failP
+                throw failP.noted("protocol requires property 'description' with type 'String'")
             case "Hashable":
                 var simple = info.isEnum
                 for c in info.cases where !c.payload.isEmpty {
@@ -2827,19 +2898,22 @@ struct Checker {
                         .noted("structs and enums without associated values can be 'Hashable' for now")
                 }
                 for f in info.fields where !isHashable(f.ty!) {
-                    throw failP
+                    throw failP.noted(
+                        "stored property type '\(display(f.ty!))' does not conform to protocol 'Hashable', preventing synthesized conformance of '\(name)' to 'Hashable'"
+                    )
                 }
             case "Comparable":
                 guard let f = operatorFunc("<", .named(name)), same(f.ret, .bool) else {
-                    throw failP
+                    throw failP.noted("protocol requires function '<' with type '(\(name), \(name)) -> Bool'")
                 }
             case "IteratorProtocol":
                 if iteratorElement(name) == nil {
-                    throw failP
+                    throw failP.noted("protocol requires function 'next()' with type '() -> Element?'")
                 }
             case "Sequence":
                 if sequenceIterator(name) == nil {
-                    throw failP
+                    throw failP.noted(
+                        "protocol requires function 'makeIterator()' returning an 'IteratorProtocol' type")
                 }
             case "Sendable":
                 try checkSendable(name, info)
@@ -2986,7 +3060,9 @@ struct Checker {
 
     // Checks `where C.Item: P` and `where C.Item == T` for the bound type
     // arguments of generic function `fname`.
-    mutating func checkAssocReqs(_ fname: String, _ generics: [GenericParam], _ bound: [String: Ty]) throws {
+    mutating func checkAssocReqs(
+        _ fname: String, _ generics: [GenericParam], _ bound: [String: Ty], _ place: Int
+    ) throws {
         for g in generics {
             let base = bound[g.name]!
             for req in g.assocReqs {
@@ -2995,7 +3071,7 @@ struct Checker {
                     let t = try memberType(base, m, at)
                     for p in protos where !conforms(t, p) {
                         throw CheckError(
-                            message: "global function '\(fname)' requires that '\(display(t))' conform to '\(p)'")
+                            message: "global function '\(fname)' requires that '\(display(t))' conform to '\(p)'", at: place)
                     }
                 case .same(let m, let at, let tr):
                     let t = try memberType(base, m, at)
@@ -3006,7 +3082,7 @@ struct Checker {
                     if !same(t, other) {
                         throw CheckError(
                             message:
-                            "global function '\(fname)' requires the types '\(display(t))' and '\(display(other))' be equivalent")
+                            "global function '\(fname)' requires the types '\(display(t))' and '\(display(other))' be equivalent", at: place)
                     }
                 }
             }
@@ -3051,10 +3127,11 @@ struct Checker {
         defer { typeParams = savedParams }
         for a in decl.assoc {
             guard let at = try assocBinding(name, a.name) else {
-                throw fail
+                throw fail.noted("protocol requires nested type '\(a.name)'")
+                    .noted("add 'typealias \(a.name) = ...' to '\(name)'")
             }
             for c in a.constraints where !conforms(at, c) {
-                throw fail
+                throw fail.noted("associated type '\(a.name)' ('\(display(at))') must conform to '\(c)'")
             }
             typeParams[a.name] = at
         }
@@ -3064,6 +3141,13 @@ struct Checker {
             if f.kind == "init" {
                 want = Sig(name: want.name, labels: want.labels, params: want.params, ret: .named(name))
             }
+            var kind = "function"
+            if f.kind == "init" {
+                kind = "initializer"
+            } else if f.kind == "static" {
+                kind = "static function"
+            }
+            let failed = fail.noted("protocol requires \(kind) '\(want.shown)' with type '\(want.functionType)'")
             var have: Sig? = nil
             let candidates = f.kind == "init" ? info.inits : f.kind == "static" ? info.staticMethods : info.methods
             for s in candidates where s.name == want.name && s.labels == want.labels {
@@ -3072,44 +3156,53 @@ struct Checker {
                 }
             }
             guard let h = have else {
-                throw fail
+                throw failed
             }
             let mutatingOK = f.isMutating || !h.isMutating || f.kind == "init"
             if !sameTypes(h.params, want.params) || !same(h.ret, want.ret) || !mutatingOK {
-                throw fail
+                throw failed
             }
             // A requirement that throws may be met by a method that doesn't,
             // but not the other way around.
-            if h.throwsType != nil && !f.throwing || h.isAsync && !f.isAsync || h.inouts != wantInouts {
-                throw fail
+            if h.throwsType != nil && !f.throwing {
+                throw failed.noted("candidate throws, but protocol does not allow it")
+            }
+            if h.isAsync && !f.isAsync {
+                throw failed.noted("candidate is 'async', but protocol requirement is not")
+            }
+            if h.inouts != wantInouts {
+                throw failed.noted("candidate has different 'inout' parameters")
             }
         }
         for p in decl.props {
             let want = try resolveValue(p.type)
+            let kind = p.isStatic ? "static property" : "property"
+            let access = p.settable ? " { get set }" : ""
+            let failed = fail.noted("protocol requires \(kind) '\(p.name)' with type '\(display(want))'\(access)")
             if p.isStatic {
                 if let v = info.statics[p.name] {
                     if !same(v.ty, want) || (p.settable && !v.mutable) {
-                        throw fail
+                        throw failed
                     }
                 } else if let v = staticMember(name, p.name), !p.settable {
                     if !same(v.ty, want) {
-                        throw fail
+                        throw failed
                     }
                 } else {
-                    throw fail
+                    throw failed
                 }
                 continue
             }
             if let f = fieldNamed(info, p.name), let t = f.ty {
                 if !same(t, want) || (p.settable && !f.mutable) {
-                    throw fail
+                    throw failed
                 }
             } else if let g = getterNamed(name, p.name) {
                 if !same(g.ret, want) || (p.settable && !hasSetter(name, p.name)) {
-                    throw fail
+                    throw failed
                 }
             } else {
-                throw fail
+                throw failed
             }
         }
     }
@@ -4169,9 +4262,23 @@ struct Checker {
             return best[0]
         }
         if best.isEmpty {
-            throw CheckError(message: "no exact matches in call to '\(first.name)'")
+            throw CheckError(message: "no exact matches in call to '\(first.name)'").noted(all: candidateNotes(set, cands))
         }
-        throw CheckError(message: "ambiguous use of '\(first.name)'")
+        throw CheckError(message: "ambiguous use of '\(first.name)'").noted(all: candidateNotes(set, best))
+    }
+
+    // The notes that list the overloads `all` of a function, which the name
+    // `set` may stand for in several modules.
+    func candidateNotes(_ set: String, _ all: [Sig]) -> [String] {
+        var notes: [String] = []
+        for s in set.isEmpty ? all : all.sorted(by: { $0.name < $1.name }) {
+            var note = "found candidate '\(s.shownTyped)'"
+            for o in access.overloads[set] ?? [] where o.name == s.name && !o.module.isEmpty {
+                note += " in module '\(o.module)'"
+            }
+            notes.append(note)
+        }
+        return notes
     }
 
     // The arguments of an array initializer: `[T]()` or
@@ -4185,7 +4292,7 @@ struct Checker {
             try exprOf(args[1].value, .int)
             return
         }
-        throw CheckError(message: "no '\(display(t))' initializer matches this call")
+        throw CheckError(message: "no '\(display(t))' initializer matches this call").noted("arrays are created with '[]', '[T]()' or '[T](repeating:count:)'")
     }
 
     // `Unicode.Scalar(v)`: failable except from a `UInt8` (the library's
@@ -4399,7 +4506,7 @@ struct Checker {
             }
         }
         guard let d = genericStructs[name] else {
-            throw CheckError(message: "generic parameter could not be inferred in '\(name)'")
+            throw CheckError(message: "generic parameter could not be inferred in '\(name)'", at: calleePlace)
         }
         var names: [String] = []
         for g in d.generics {
@@ -4452,7 +4559,7 @@ struct Checker {
         var types: [Ty] = []
         for g in d.generics {
             guard let t = bound[g.name] else {
-                throw CheckError(message: "generic parameter '\(g.name)' could not be inferred")
+                throw CheckError(message: "generic parameter '\(g.name)' could not be inferred", at: calleePlace)
                     .noted("write the type arguments, as in '\(name)<Int>(...)'")
             }
             types.append(t)
@@ -5199,6 +5306,7 @@ struct Checker {
                 try declare(name, want, mutable, s.namesAt.first ?? noPlace)
                 if !mutable {
                     scopes[scopes.count - 1][name]!.deferred = true
+                    scopes[scopes.count - 1][name]!.letAt = s.at
                 }
                 return
             }
@@ -5217,6 +5325,9 @@ struct Checker {
                 break
             }
             try declare(name, actual, mutable, s.namesAt.first ?? noPlace)
+            if !mutable {
+                scopes[scopes.count - 1][name]!.letAt = s.at
+            }
         case .tupleDecl(let mutable, let names, let e):
             let t = try expr(e, nil)
             guard case .tuple(_, let ts) = t else {
@@ -5227,6 +5338,9 @@ struct Checker {
             }
             for k in 0..<names.count where names[k] != "_" {
                 try declare(names[k], ts[k], mutable, s.namesAt[k])
+                if !mutable {
+                    scopes[scopes.count - 1][names[k]]!.letAt = s.at
+                }
             }
         case .assign(let target, let op, let value):
             if op == "=", case .tuple(_, let targets) = target.kind {
@@ -6035,6 +6149,7 @@ struct Checker {
             case .variable(let v):
                 if !v.mutable && !v.deferred {
                     throw CheckError(message: "cannot \(verb) value: '\(v.label ?? n)' is a 'let' constant")
+                        .letToVar(v.letAt)
                 }
                 if access.checks, let owner = staticOwner(n) {
                     try checkSetter(owner, n, verb, noPlace)
@@ -6070,6 +6185,7 @@ struct Checker {
                 }
                 if !v.mutable {
                     throw CheckError(message: "cannot \(verb) value: '\(v.label!)' is a 'let' constant")
+                        .letToVar(noPlace)
                 }
                 try checkSetter(t, field, verb, noPlace)
                 return
@@ -6122,8 +6238,9 @@ struct Checker {
                 switch base.kind {
                 case .name(let u):
                     switch lookup(u) {
-                    case .variable:
+                    case .variable(let v):
                         throw CheckError(message: "cannot \(verb) property: '\(displayName(u))' is a 'let' constant")
+                            .letToVar(v.letAt)
                     default:
                         throw err
                     }
@@ -6157,9 +6274,10 @@ struct Checker {
                 case .name(let u):
                     if verb == "assign to" && isVariable(u) {
                         switch lookup(u) {
-                        case .variable:
+                        case .variable(let v):
                             throw CheckError(
                                 message: "cannot assign through subscript: '\(displayName(u))' is a 'let' constant")
+                                .letToVar(v.letAt)
                         default:
                             throw err
                         }
@@ -6515,6 +6633,50 @@ struct Checker {
         }
     }
 
+    // The error for the name `n`, which means nothing here.
+    func unknownName(_ n: String) -> CheckError {
+        let error = CheckError(message: "cannot find '\(n)' in scope")
+        let names = functionNames(n)
+        if funcs.contains(where: { names.contains($0.name) }) {
+            return error.noted("'\(n)' is a function; call it with '\(n)(...)'")
+        }
+        if structs[n] != nil {
+            return error.noted("'\(n)' is a type; create a value with '\(n)(...)'")
+        }
+        return similarName(error, n)
+    }
+
+    // `error`, which is about the unknown name `n`, with the variable in
+    // scope or function whose name is closest to it, if one is close enough
+    // to be a likely typo.
+    func similarName(_ error: CheckError, _ n: String) -> CheckError {
+        var best = ""
+        var least = max(n.count / 3, 1)
+        func consider(_ name: String) {
+            if name == n || name.hasPrefix("$") || name.hasPrefix("__") || name.contains(" ") {
+                return
+            }
+            let d = editDistance(n, name)
+            if d < least || d == least && (best.isEmpty || name < best) {
+                best = name
+                least = d
+            }
+        }
+        for scope in scopes {
+            for name in scope.keys {
+                consider(name)
+            }
+        }
+        for f in funcs {
+            consider(f.name)
+        }
+        if best.isEmpty {
+            return error
+        }
+        return error.noted("did you mean '\(best)'?")
+            .fixed(FixIt(title: "Replace with '\(best)'", at: noPlace, end: noPlace, old: n, text: best))
+    }
+
     // The function that the name `n` means as a value, of the type `t` if
     // there are several.
     func funcValue(_ n: String, _ t: Ty?) -> Sig? {
@@ -6839,7 +7001,7 @@ struct Checker {
                 }
                 return .function(sig.params, sig.ret, sig.throwsType == nil ? "" : "throws")
             }
-            throw CheckError(message: "cannot find '\(n)' in scope")
+            throw unknownName(n)
         case .paren(let inner):
             return try expr(inner, expected)
         case .unary(let op, let inner):
@@ -7698,7 +7860,7 @@ struct Checker {
                 nonescapingArg = false
                 throw error
             }
-            try convert(t, want, args[k].value)
+            try convert(t, want, args[k].value, "in call to '\(sig.shown)'")
             if case .function(_, _, let effects) = optionalInner(t) ?? t, effects.hasSuffix("throws") {
                 throwingArg = true
             }
@@ -8412,12 +8574,15 @@ struct Checker {
         }
         for a in args where !a.label.isEmpty {
             throw CheckError(message: "extraneous argument label '\(a.label):' in call", at: a.value.at, end: a.value.end)
+                .noted("closures are called without argument labels")
         }
         if args.count > ps.count {
             throw CheckError(message: "extra argument in call", at: args[ps.count].value.at, end: args[ps.count].value.end)
+                .noted("the closure has type '\(display(ft))'")
         }
         if args.count < ps.count {
             throw CheckError(message: "missing argument #\(args.count + 1) in call")
+                .noted("the closure has type '\(display(ft))'")
         }
         for k in 0..<args.count {
             try exprOf(args[k].value, ps[k])
@@ -8608,7 +8773,7 @@ struct Checker {
             let t = try resolveValue(tr)
             if case .dict = t {
                 if !args.isEmpty {
-                    throw CheckError(message: "no '\(display(t))' initializer matches this call")
+                    throw CheckError(message: "no '\(display(t))' initializer matches this call").noted("dictionaries are created with '[:]' or '[K: V]()'")
                 }
                 return t
             }
@@ -8700,7 +8865,7 @@ struct Checker {
             for first in structs[s]!.methods where first.name == name && first.labels == labels {
                 let sig = try overload(structs[s]!.methods, first, args)
                 if sig.isMutating && !selfMutating {
-                    throw CheckError(message: "cannot use mutating member on immutable value: 'self' is immutable")
+                    throw CheckError(message: "cannot use mutating member on immutable value: 'self' is immutable", at: calleePlace)
                         .noted("mark method 'mutating' to make 'self' mutable")
                 }
                 try checkArgs(args, sig)
@@ -8725,7 +8890,7 @@ struct Checker {
         if let s = selfType {
             if let sig = try genericMethodCall(s, name, false, args, labels, expected) {
                 if sig.isMutating && !selfMutating {
-                    throw CheckError(message: "cannot use mutating member on immutable value: 'self' is immutable")
+                    throw CheckError(message: "cannot use mutating member on immutable value: 'self' is immutable", at: calleePlace)
                         .noted("mark method 'mutating' to make 'self' mutable")
                 }
                 try checkArgs(args, sig)
@@ -8756,7 +8921,7 @@ struct Checker {
                 }
             }
             guard let at = t, case .array(let elem) = at else {
-                throw CheckError(message: "generic parameter 'Element' could not be inferred")
+                throw CheckError(message: "generic parameter 'Element' could not be inferred", at: calleePlace)
                     .noted("write the element type, as in '[Int]()'")
             }
             try arrayInit(args, labels, at, elem)
@@ -8968,17 +9133,17 @@ struct Checker {
             }
         }
         if let t = variable {
-            throw CheckError(message: "cannot call value of non-function type '\(display(t))'")
+            throw CheckError(message: "cannot call value of non-function type '\(display(t))'", at: calleePlace)
         }
         if !named {
             for g in genericFuncs where names.contains(g.name) {
-                throw CheckError(message: "cannot find '\(name)' in scope")
+                throw similarName(CheckError(message: "cannot find '\(name)' in scope", at: calleePlace), name)
             }
         }
         if named {
-            throw CheckError(message: "no '\(name)' accepts the argument labels '(\(labelsText(labels)))'")
+            throw CheckError(message: "no '\(name)' accepts the argument labels '(\(labelsText(labels)))'").noted(all: foundCandidates(pool.map { $0.shown }))
         }
-        throw CheckError(message: "cannot find '\(name)' in scope")
+        throw similarName(CheckError(message: "cannot find '\(name)' in scope", at: calleePlace), name)
     }
 
     // Records a generic function after checking its signature with
@@ -9133,6 +9298,8 @@ struct Checker {
     mutating func instantiate(
         _ g: FuncDecl, _ args: [Arg], _ expected: Ty?, _ owner: String? = nil, _ outer: [String: Ty] = [:]
     ) throws -> Sig {
+        // Errors are about the function's name, or the call of a method.
+        let place = owner == nil ? calleePlace : noPlace
         var names: [String] = []
         for p in g.generics {
             names.append(p.name)
@@ -9187,11 +9354,11 @@ struct Checker {
         }
         for p in g.generics {
             guard let t = bound[p.name] else {
-                throw CheckError(message: "generic parameter '\(p.name)' could not be inferred")
+                throw CheckError(message: "generic parameter '\(p.name)' could not be inferred", at: place)
             }
             if !p.noncopyable && isNoncopyable(t) {
                 throw CheckError(
-                    message: "noncopyable type '\(display(t))' cannot be substituted for copyable generic parameter '\(p.name)' in '\(g.name)'")
+                    message: "noncopyable type '\(display(t))' cannot be substituted for copyable generic parameter '\(p.name)' in '\(g.name)'", at: place)
                     .noted("declare it as '\(p.name): ~Copyable'")
             }
             var what = "global function"
@@ -9199,11 +9366,11 @@ struct Checker {
                 what = g.kind == "static" ? "static method" : "instance method"
             }
             for c in p.constraints where !conforms(t, c) {
-                throw CheckError(message: "\(what) '\(g.name)' requires that '\(display(t))' conform to '\(c)'")
+                throw CheckError(message: "\(what) '\(g.name)' requires that '\(display(t))' conform to '\(c)'", at: place)
             }
             key += display(t) + ","
         }
-        try checkAssocReqs(g.name, g.generics, bound)
+        try checkAssocReqs(g.name, g.generics, bound, place)
         let saved = (typeParams, genericsOK)
         typeParams = bound
         genericsOK = true
@@ -9382,6 +9549,15 @@ struct Checker {
     }
 
     // `S(...)`: a declared initializer, or else the memberwise one.
+    // The notes that list `candidates`, each once.
+    func foundCandidates(_ candidates: [String]) -> [String] {
+        var out: [String] = []
+        for c in candidates.sorted() where out.last != "found candidate '\(c)'" {
+            out.append("found candidate '\(c)'")
+        }
+        return out
+    }
+
     mutating func initCall(_ name: String, _ info: StructInfo, _ args: [Arg], _ labels: [String]) throws -> Ty {
         if let rt = info.rawType, args.count == 1, labels[0] == "rawValue" {
             let t = try expr(args[0].value, rt)
@@ -9413,11 +9589,13 @@ struct Checker {
                 }
                 throw CheckError(
                     message: "no '\(name)' initializer accepts the argument labels '(\(labelsText(labels)))'")
+                    .noted(all: foundCandidates(info.inits.map { "\(name)(\(labelsText($0.labels)))" }))
             }
         }
         if info.isEnum || info.isClass {
             throw CheckError(
-                message: "'\(name)' cannot be constructed because it has no accessible initializers", at: namePlace)
+                message: "'\(name)' cannot be constructed because it has no accessible initializers", at: calleePlace)
+                .noted(info.isClass ? "its superclass has none that this class can use" : "create a value with a case, like '\(name).someCase'")
         }
         var next = 0
         var set: [String] = []
@@ -9442,12 +9620,15 @@ struct Checker {
                 try convert(t, ft, args[next].value)
                 next += 1
             } else if !f.hasDefault {
+                let all = info.fields.filter { $0.mutable || !$0.hasDefault }.map { $0.name }
+                let memberwise = "the memberwise initializer is '\(name)(\(labelsText(all)))'"
                 if next < args.count {
                     let have = args[next].label.isEmpty ? "_" : args[next].label
                     throw CheckError(
                         message: "incorrect argument label in call (have '\(have):', expected '\(f.name):')", at: args[next].value.at, end: args[next].value.end)
+                        .noted(memberwise)
                 }
-                throw CheckError(message: "missing argument for parameter '\(f.name)' in call")
+                throw CheckError(message: "missing argument for parameter '\(f.name)' in call").noted(memberwise)
             }
         }
         if next < args.count {
@@ -9487,10 +9668,10 @@ struct Checker {
     // Inside a subclass member: the superclass, for `super`.
     func superclassOfSelf() throws -> String {
         guard let s = selfType, structs[s]!.isClass else {
-            throw CheckError(message: "'super' cannot be used outside of class members")
+            throw CheckError(message: "'super' cannot be used outside of class members", at: calleePlace)
         }
         guard let p = structs[s]!.superclass else {
-            throw CheckError(message: "'super' members cannot be referenced in a root class")
+            throw CheckError(message: "'super' members cannot be referenced in a root class", at: calleePlace)
         }
         return p
     }
@@ -9521,7 +9702,7 @@ struct Checker {
             }
         }
         if named {
-            throw CheckError(message: "no '\(name)' accepts the argument labels '(\(labelsText(labels)))'")
+            throw CheckError(message: "no '\(name)' accepts the argument labels '(\(labelsText(labels)))'").noted(all: foundCandidates(candidates.filter { $0.name == name }.map { $0.shown }))
         }
         throw CheckError(message: "value of type '\(p)' has no member '\(name)'", at: namePlace)
     }
@@ -9702,7 +9883,7 @@ struct Checker {
             return sig.ret
         }
         if named {
-            throw CheckError(message: "no '\(name)' accepts the argument labels '(\(labelsText(labels)))'")
+            throw CheckError(message: "no '\(name)' accepts the argument labels '(\(labelsText(labels)))'").noted(all: foundCandidates(info.methods.filter { $0.name == name }.map { $0.shown }))
         }
         throw CheckError(message: "value of type '\(s)' has no member '\(name)'", at: namePlace)
     }
@@ -12688,3 +12869,21 @@ func moduleFile(_ names: [String], _ files: [File]) throws -> File {
 }
 
 let globalsEnum = "__tsGlobals"
+
+// How many characters to insert, remove or replace to turn `a` into `b`.
+func editDistance(_ a: String, _ b: String) -> Int {
+    let to = Array(b)
+    var row = Array(0...to.count)
+    var i = 0
+    for x in a {
+        var before = row[0]
+        i += 1
+        row[0] = i
+        for j in 0..<to.count {
+            let above = row[j + 1]
+            row[j + 1] = min(before + (x == to[j] ? 0 : 1), row[j] + 1, above + 1)
+            before = above
+        }
+    }
+    return row[to.count]
+}

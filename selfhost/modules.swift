@@ -793,9 +793,11 @@ final class Resolver {
             return d.real
         }
         var seen: [TopDecl] = []
+        var seenIn: [String] = []
         for m in imports[file].keys.sorted() {
             if let d = decls[m]?[name], d.isPublic {
                 seen.append(d)
+                seenIn.append(m)
             }
         }
         if own.isEmpty && seen.isEmpty {
@@ -807,24 +809,26 @@ final class Resolver {
         if !own.isEmpty {
             // Its functions are overloads of other modules' functions, but
             // hide anything else.
+            seenIn = seenIn.filter { decls[$0]![name]!.isFunc }
             seen = seen.filter { $0.isFunc }
         } else if seen.count > 1 && seen.contains(where: { !$0.isFunc }) {
             throw CheckError(
                 message: asType
                 ? "'\(name)' is ambiguous for type lookup in this context": "ambiguous use of '\(name)'",
                 at: place)
+                .noted(all: seenIn.map { "found in module '\($0)': write '\($0).\(name)' to use this one" })
         }
         // The module's own functions are the nearest, the library's the
         // farthest.
         var names: [Overload] = []
         for d in own {
-            names.append(Overload(name: d.real, distance: 0))
+            names.append(Overload(name: d.real, distance: 0, module: module))
         }
-        for d in seen {
-            names.append(Overload(name: d.real, distance: 1))
+        for k in 0..<seen.count {
+            names.append(Overload(name: seen[k].real, distance: 1, module: seenIn[k]))
         }
         if !own.isEmpty || seen[0].isFunc, library[name] == true, sources.hasDependencies {
-            names.append(Overload(name: name, distance: 2))
+            names.append(Overload(name: name, distance: 2, module: ""))
         }
         if names.count == 1 {
             return names[0].name

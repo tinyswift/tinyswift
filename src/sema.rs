@@ -7400,7 +7400,9 @@ impl Checker {
             if let Some(Resolved::Var(v)) = self.lookup(&name) {
                 return Err(Diagnostic::error(name_span, format!("cannot call value of non-function type '{}'", v.ty)));
             }
-            let candidates: Vec<String> = self.funcs_named(&name).map(|s| s.display()).collect();
+            let mut candidates: Vec<String> = self.funcs_named(&name).map(|s| s.display()).collect();
+            candidates.sort();
+            candidates.dedup();
             if candidates.is_empty() {
                 let d = Diagnostic::error(name_span, format!("cannot find '{name}' in scope"));
                 return Err(match self.similar_name(&name) {
@@ -8580,8 +8582,9 @@ impl Checker {
         span: Span,
     ) -> Diagnostic {
         let sname = &self.struct_info(id).name;
-        let candidates: Vec<String> =
+        let mut candidates: Vec<String> =
             self.methods.iter().filter(|((sid, n, _), _)| *sid == id && n == name).map(|(_, s)| s.display()).collect();
+        candidates.sort();
         if candidates.is_empty() {
             let mut d = Diagnostic::error(name_span, format!("value of type '{sname}' has no member '{name}'"));
             if self.struct_info(id).field(name).is_some() {
