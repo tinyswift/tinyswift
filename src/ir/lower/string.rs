@@ -231,7 +231,8 @@ impl<'a> FnBuilder<'a> {
         let ok = self.emit(Type::Bool, Op::Binary(BinOp::Eq, n, one));
         self.emit_void(Op::Check(
             ok,
-            "Can't form a Character from a String containing more than one extended grapheme cluster".into(),
+            "Fatal error: Can't form a Character from a String containing more than one extended grapheme cluster"
+                .into(),
         ));
         Ok(vec![s])
     }

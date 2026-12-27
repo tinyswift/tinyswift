@@ -314,10 +314,7 @@ struct Package {
 // The package whose manifest is in `dir`.
 func loadPackage(_ dir: String) throws -> Package {
     let path = joinPath(dir, manifestName)
-    guard let text = try? String(contentsOfFile: path, encoding: .utf8) else {
-        throw UsageError(message: "cannot read '\(path)'")
-    }
-    let manifest = try parseManifest(text)
+    let manifest = try parseManifest(try readText(path))
     let sources = try swiftFiles(joinPath(dir, "Sources"))
     if sources.isEmpty {
         throw UsageError(message: "no Swift files in '\(joinPath(dir, "Sources"))'")
@@ -332,7 +329,7 @@ func loadPackage(_ dir: String) throws -> Package {
 // The `.swift` files under `dir`, in order, without hidden directories.
 func swiftFiles(_ dir: String) throws -> [String] {
     guard let names = directory(dir) else {
-        throw UsageError(message: "cannot read '\(dir)'")
+        throw UsageError(message: "cannot read '\(dir)': \(systemError())")
     }
     var out: [String] = []
     for n in names {
@@ -365,26 +362,40 @@ func usePackage(_ dir: String, _ o: inout Options) throws {
     if !makeDirectory(build) {
         throw UsageError(message: "cannot create '\(build)'")
     }
-    o.module = package.module
     o.stem = joinPath(build, package.manifest.name)
+    try addPackage(package, &o)
+}
+
+// Makes the sources of `package` and of its dependencies what `o` compiles.
+func addPackage(_ package: Package, _ o: inout Options) throws {
+    o.module = package.module
     var packages: [Package] = []
     for d in try resolveDependencies(package, update: false) {
         packages.append(d.package)
         o.dependencies.append(d.package.module)
         for f in d.package.sources {
-            o.fileModules[f] = d.package.module
+            o.fileModules[shownPath(f)] = d.package.module
         }
     }
     packages.append(package)
     for p in packages {
-        o.inputs += p.sources
+        o.inputs += p.sources.map { shownPath($0) }
         for l in p.manifest.link where !o.link.contains("-l" + l) {
             o.link.append("-l" + l)
         }
     }
     if o.command == "test" {
-        o.inputs += package.tests
+        o.inputs += package.tests.map { shownPath($0) }
     }
+}
+
+// `path` without `./` at its start.
+func shownPath(_ path: String) -> String {
+    var path = path
+    while path.hasPrefix("./") {
+        path = String(path.dropFirst(2))
+    }
+    return path
 }
 
 // Creates a package named like the directory `dir`, which must not exist

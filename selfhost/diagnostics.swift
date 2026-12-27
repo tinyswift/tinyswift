@@ -166,7 +166,9 @@ final class Sources {
     }
 }
 
-func jsonString(_ s: String) -> String {
+// `s` as a JSON string, in which "\r" is `carriageReturn`: src/diag.rs and
+// src/json.rs write it differently.
+func jsonString(_ s: String, carriageReturn: String = "\\u000d") -> String {
     var out = "\""
     for u in s.unicodeScalars {
         switch u.value {
@@ -178,6 +180,8 @@ func jsonString(_ s: String) -> String {
             out += "\\n"
         case 9:
             out += "\\t"
+        case 13:
+            out += carriageReturn
         case 0..<32:
             let digits = String(Int(u.value), radix: 16)
             out += "\\u" + String(repeating: "0", count: 4 - digits.count) + digits

@@ -274,6 +274,15 @@ messages. It sends the same bytes as `src/lsp.rs`:
 `serves_editors_the_same` in `tests/selfhost.rs` holds the same sessions with
 both.
 
+`mcp`, the tool server for AI agents, is
+[`driver/toolserver.swift`](driver/toolserver.swift). It checks and formats
+code itself. To run programs and tests, it compiles them to tinyIR and has the
+Rust compiler interpret that with `run-ir --sandbox=N`: without files, input
+or arguments, and for at most `N` basic blocks. A request with a program that
+the port can't compile goes to `mcp` of the Rust compiler. The answers are the
+same as those of `src/mcp.rs` (`serves_agents_the_same` in
+`tests/selfhost.rs`).
+
 `scripts/bootstrap.sh` builds it with itself:
 
 ```sh
@@ -284,7 +293,7 @@ target/selfhost/bin/tinyswift run examples/fib.swift
 The Rust compiler is called `tinyswift-backend` there, and
 `$TINYSWIFT_BACKEND` names another one. What the port cannot do yet is given
 to the Rust compiler with the same arguments, so every command and program
-still works: the C back end, libraries, C headers, the tool server. With
+still works: the C back end, libraries, C headers. With
 `TINYSWIFT_ONLY_PORTED=1` that is an error instead, which is how the tests
 make sure that the port did the work.
 

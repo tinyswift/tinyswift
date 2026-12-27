@@ -6,10 +6,7 @@ func readSources(_ o: Options) throws -> Sources {
     let sources = Sources()
     // The tests have a main file of their own.
     for path in o.inputs where o.command != "test" || fileName(path) != "main.swift" {
-        guard let text = try? String(contentsOfFile: path, encoding: .utf8) else {
-            throw UsageError(message: "cannot read '\(path)'")
-        }
-        sources.add(path, text)
+        sources.add(path, try readText(path))
     }
     return sources
 }
@@ -52,12 +49,11 @@ func reporting<T>(_ body: () throws -> T) throws -> T {
 }
 
 // The program in `sources` as tinyIR text, or "" if `o` only asks for a
-// check. `library` is what `tinyswift library-source` prints.
-func compile(_ sources: Sources, _ o: Options, _ library: String) throws -> String {
-    let parts = try parseLibrary(library)
+// check.
+func compile(_ sources: Sources, _ o: Options, _ library: Library) throws -> String {
     return try reporting {
         if o.command == "test" {
-            try addTestRunner(sources, o, parts)
+            try addTestRunner(sources, o, library)
         }
         let files = sourceFiles(sources, o)
         let tokens = try fileTokens(sources.chars, files, conditions(o))
@@ -69,16 +65,16 @@ func compile(_ sources: Sources, _ o: Options, _ library: String) throws -> Stri
                 threads = threads && !marksOthers(t)
             }
         }
-        var file = try parseProgram(sources.names, sources.chars, files, parts, tokens)
+        var file = try parseProgram(sources.names, sources.chars, files, library, tokens)
         file.tests = []
-        var checker = Checker(library: parts)
+        var checker = Checker(library: library)
         checker.keepBodies = o.command != "check"
         try checker.checkFile(file)
         if o.command == "check" {
             return ""
         }
         let forced = threads && environment("TINYSWIFT_PARALLEL") != nil
-        return try lowered(checker, o.module, file.items, threads, forced, parts)
+        return try lowered(checker, o.module, file.items, threads, forced, library)
     }
 }
 

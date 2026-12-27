@@ -33,6 +33,21 @@ pub fn run_limited(m: &Module, out: &mut String, steps: u64) -> Result<u64, Trap
     run_with(m, out, steps, Process { args: vec!["main".into()], stdin: None, files: false })
 }
 
+/// `run_limited` on a thread with enough stack for deeply recursive
+/// programs: the output and how it ended.
+pub fn run_sandboxed(m: Module, steps: u64) -> (String, Result<u64, Trap>) {
+    std::thread::Builder::new()
+        .stack_size(1 << 30)
+        .spawn(move || {
+            let mut out = String::new();
+            let r = run_limited(&m, &mut out, steps);
+            (out, r)
+        })
+        .expect("interpreter thread")
+        .join()
+        .unwrap_or_else(|_| (String::new(), Err(Trap("internal error: the interpreter crashed".into()))))
+}
+
 /// What a program sees of its process: its command-line arguments (the
 /// first is the program's path) and its standard input (empty if `None`).
 /// The time of a clock (see [`Op::Now`]) in nanoseconds.

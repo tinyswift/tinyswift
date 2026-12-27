@@ -41,8 +41,8 @@ struct MessageReader {
         return true
     }
 
-    // The next line, or nil at the end of the input.
-    mutating func line() -> String? {
+    // The next line without its end, or nil at the end of the input.
+    mutating func lineBytes() -> [UInt8]? {
         var end = pos
         while true {
             while end < bytes.count && bytes[end] != 10 {
@@ -60,9 +60,15 @@ struct MessageReader {
             }
             end = pos + seen
         }
-        let text = String(decoding: Array(bytes[pos..<end]), as: UTF8.self)
+        let line = Array(bytes[pos..<end])
         pos = min(end + 1, bytes.count)
-        return text.trimmingCharacters(in: .whitespacesAndNewlines)
+        return line
+    }
+
+    // The next line without the spaces around it, or nil at the end of the
+    // input.
+    mutating func line() -> String? {
+        return lineBytes().map { String(decoding: $0, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines) }
     }
 
     // The next message's body, or nil at the end of the input.

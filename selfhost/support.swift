@@ -171,7 +171,9 @@ func __charNumber(_ c: String) -> Int? {
 
 func __strToCharacter(_ s: String) -> Character {
     let n = _tsStrCount(s)
-    precondition(n > 0, "Can't form a Character from an empty String")
+    if n <= 0 {
+        fatalError("Can't form a Character from an empty String")
+    }
     if _tsGraphemeEnd(s, 0) != n {
         fatalError("Can't form a Character from a String containing more than one extended grapheme cluster")
     }
@@ -253,7 +255,9 @@ func __arrAppendAll<T>(_ xs: inout [T], _ ys: [T]) {
 }
 
 func __arrRepeating<T>(_ x: T, _ n: Int) -> [T] {
-    precondition(n >= 0, "Can't construct Array with count < 0")
+    if n < 0 {
+        fatalError("Can't construct Array with count < 0")
+    }
     var out: [T] = []
     for _ in 0..<n {
         out.append(x)
@@ -262,7 +266,9 @@ func __arrRepeating<T>(_ x: T, _ n: Int) -> [T] {
 }
 
 func __arrInsert<T>(_ xs: inout [T], _ x: T, _ i: Int) {
-    precondition(i >= 0 && i <= xs.count, "Array index is out of range")
+    if i < 0 || i > xs.count {
+        fatalError("Array index is out of range")
+    }
     xs.append(x)
     var k = xs.count - 1
     while k > i {
@@ -282,7 +288,9 @@ func __arrPop<T>(_ xs: inout [T]) -> T {
 func __irDropLast<T>(_ xs: inout [T]) { fatalError() }
 
 func __arrRemove<T>(_ xs: inout [T], _ i: Int) -> T {
-    precondition(i >= 0 && i < xs.count, "Index out of range")
+    if i < 0 || i >= xs.count {
+        fatalError("Index out of range")
+    }
     var k = i
     while k < xs.count - 1 {
         xs.swapAt(k, k + 1)
@@ -292,12 +300,16 @@ func __arrRemove<T>(_ xs: inout [T], _ i: Int) -> T {
 }
 
 func __arrRemoveFirst<T>(_ xs: inout [T]) -> T {
-    precondition(!xs.isEmpty, "Can't remove first element from an empty collection")
+    if xs.isEmpty {
+        fatalError("Can't remove first element from an empty collection")
+    }
     return __arrRemove(&xs, 0)
 }
 
 func __arrRemoveLast<T>(_ xs: inout [T]) -> T {
-    precondition(!xs.isEmpty, "Can't remove last element from an empty collection")
+    if xs.isEmpty {
+        fatalError("Can't remove last element from an empty collection")
+    }
     return __arrPop(&xs)
 }
 
@@ -539,7 +551,9 @@ func __dictSet<K, V>(_ d: inout [K: V], _ key: K, _ value: V?) {
 
 func __dictAdd<K, V>(_ d: inout [K: V], _ key: K, _ value: V) {
     var t = __dictOpen(&d)
-    precondition(t.find(key) < 0, "Dictionary literal contains duplicate keys")
+    if t.find(key) >= 0 {
+        fatalError("Dictionary literal contains duplicate keys")
+    }
     t.add(key, value)
     d = __irTake(&t)
 }

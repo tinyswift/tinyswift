@@ -106,6 +106,9 @@ struct Opts {
     out_stem: PathBuf,
     output: Option<PathBuf>,
     json: bool,
+    /// `run-ir --sandbox=N`: no files, arguments or input, and at most `N`
+    /// basic blocks (for the self-hosted tool server).
+    sandbox: Option<u64>,
     opt: String,
     no_alloc: bool,
     strict_memory_safety: bool,
@@ -152,6 +155,7 @@ fn parse_args() -> Result<Opts, String> {
     let mut inputs = Vec::new();
     let mut output = None;
     let mut json = false;
+    let mut sandbox = None;
     let mut opt = "-O2".to_string();
     let mut no_alloc = false;
     let mut strict_memory_safety = false;
@@ -172,6 +176,10 @@ fn parse_args() -> Result<Opts, String> {
             s if s.starts_with("-D") => defines.push(s[2..].to_string()),
             "--diagnostics=json" => json = true,
             "--diagnostics=text" => json = false,
+            s if s.starts_with("--sandbox=") => {
+                let steps = s["--sandbox=".len()..].parse();
+                sandbox = Some(steps.map_err(|_| "error: '--sandbox' needs a number of steps")?);
+            }
             "-O0" | "-O1" | "-O2" | "-O3" | "-Os" => opt = a,
             "--no-alloc" => no_alloc = true,
             "--strict-memory-safety" => strict_memory_safety = true,
@@ -205,6 +213,9 @@ fn parse_args() -> Result<Opts, String> {
     if library && (cmd != "build" || backend != "c") {
         return Err("error: '--emit-library' works with 'build' and the C backend".into());
     }
+    if sandbox.is_some() && cmd != "run-ir" {
+        return Err("error: '--sandbox' works with 'run-ir'".into());
+    }
     if cmd == "run" && target.is_some() {
         return Err("error: 'run' cannot run a cross-compiled program; use 'build'".into());
     }
@@ -217,6 +228,7 @@ fn parse_args() -> Result<Opts, String> {
         out_stem,
         output,
         json,
+        sandbox,
         opt,
         no_alloc,
         strict_memory_safety,
@@ -1015,6 +1027,12 @@ fn run_backend(opts: &Opts, file: &SourceFile, mut m: tinyswift::ir::Module) -> 
         }
         return ExitCode::SUCCESS;
     }
+    if let Some(steps) = opts.sandbox {
+        // Only the trap's message goes to standard error.
+        std::panic::set_hook(Box::new(|_| {}));
+        let (out, result) = ir::interp::run_sandboxed(m, steps);
+        return interpreted(&out, result);
+    }
     // The program's path comes first, as in a compiled program's argv.
     let program = opts.inputs.first().map_or_else(|| "main".to_string(), |p| p.display().to_string());
     let run_args: Vec<String> = std::iter::once(program).chain(opts.run_args.iter().cloned()).collect();
@@ -1031,15 +1049,20 @@ fn run_backend(opts: &Opts, file: &SourceFile, mut m: tinyswift::ir::Module) -> 
         .expect("interpreter thread")
         .join()
         .expect("interpreter panicked");
-    print!("{}", result.0);
-    match result.1 {
+    interpreted(&result.0, result.1)
+}
+
+/// Prints what a program printed in the interpreter and how it ended.
+fn interpreted(out: &str, result: Result<u64, tinyswift::ir::interp::Trap>) -> ExitCode {
+    print!("{out}");
+    match result {
         Ok(live) => {
             if std::env::var_os("TINYSWIFT_DEBUG_ARC").is_some() {
                 eprintln!("tinyswift: {live} live objects at exit");
             }
             ExitCode::SUCCESS
         }
-        Err(ir::interp::Trap(msg)) => {
+        Err(tinyswift::ir::interp::Trap(msg)) => {
             use std::io::Write;
             let _ = std::io::stdout().flush();
             eprintln!("{msg}");

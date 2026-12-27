@@ -551,12 +551,8 @@ func formatCommand(_ args: [String]) throws -> Int32 {
     for path in try filesToFormat(paths) {
         let isInput = path == "-"
         let name = isInput ? "<stdin>" : path
-        guard let bytes = isInput ? readAll(0) : readBytes(path) else {
-            throw UsageError(message: "cannot read '\(name)': \(systemError())")
-        }
-        let text = String(decoding: bytes, as: UTF8.self)
-        if Array(text.utf8) != bytes {
-            throw UsageError(message: "cannot read '\(name)': stream did not contain valid UTF-8")
+        guard let text = isInput ? validText(readAll(0)) : try readText(path) else {
+            throw UsageError(message: "cannot read '\(name)': \(invalidText)")
         }
         var formatted = ""
         do {

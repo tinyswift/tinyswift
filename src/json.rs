@@ -170,7 +170,8 @@ impl Parser<'_> {
     }
 
     fn hex4(&mut self) -> Result<u32, String> {
-        let h = self.s.get(self.pos..self.pos + 4).and_then(|h| std::str::from_utf8(h).ok());
+        let h = self.s.get(self.pos..self.pos + 4).filter(|h| h.iter().all(u8::is_ascii_hexdigit));
+        let h = h.and_then(|h| std::str::from_utf8(h).ok());
         let v = h.and_then(|h| u32::from_str_radix(h, 16).ok());
         self.pos += 4;
         v.ok_or_else(|| format!("invalid \\u escape at {}", self.pos))
@@ -202,7 +203,11 @@ impl Parser<'_> {
                             }
                             char::from_u32(u).unwrap_or('\u{FFFD}')
                         }
-                        other => other as char,
+                        // Any other byte stands for itself.
+                        other => {
+                            out.push(other);
+                            continue;
+                        }
                     };
                     let mut buf = [0; 4];
                     out.extend_from_slice(ch.encode_utf8(&mut buf).as_bytes());
@@ -218,7 +223,7 @@ impl fmt::Display for Json {
         match self {
             Json::Null => f.write_str("null"),
             Json::Bool(b) => write!(f, "{b}"),
-            Json::Num(n) if n.fract() == 0.0 && n.abs() < 1e15 => write!(f, "{}", *n as i64),
+            Json::Num(n) if n.fract() == 0.0 && n.abs() < 9.2e18 => write!(f, "{}", *n as i64),
             Json::Num(n) => write!(f, "{n}"),
             Json::Str(s) => {
                 f.write_str("\"")?;
