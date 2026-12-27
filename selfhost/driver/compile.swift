@@ -5,6 +5,8 @@ import Foundation
 struct Failure: Error {
     let message: String
     let at: Int
+    // Where the text at fault ends, if that is known.
+    var end = noPlace
 }
 
 // The files of a program, one after the other. Positions are indices into
@@ -19,8 +21,8 @@ final class Sources {
     func add(_ name: String, _ text: String) {
         names.append(name)
         starts.append(chars.count)
-        chars += Array(text)
-        if let last = chars.last, last != "\n" && last != "\r\n" {
+        chars += sourceCharacters(text)
+        if let last = chars.last, last != "\n" {
             chars.append("\n")
         }
     }
@@ -45,7 +47,7 @@ final class Sources {
         let file = fileOf(failure.at)
         let (line, column) = lineColumn(chars, starts[file], failure.at)
         func isEnd(_ i: Int) -> Bool {
-            return i >= chars.count || chars[i] == "\n" || chars[i] == "\r\n"
+            return i >= chars.count || chars[i] == "\n"
         }
         var from = failure.at
         while from > starts[file] && !isEnd(from - 1) {
@@ -55,10 +57,18 @@ final class Sources {
         while !isEnd(to) {
             to += 1
         }
-        // The whole word there is marked.
+        // What is marked: up to the end if it is on this line, or else the
+        // whole word there.
         var width = 0
-        while !isEnd(failure.at + width) && isWord(chars[failure.at + width]) {
-            width += 1
+        if failure.end >= 0 {
+            width = failure.end <= to ? failure.end - failure.at : 1
+        } else {
+            while !isEnd(failure.at + width) && isWord(chars[failure.at + width]) {
+                width += 1
+            }
+        }
+        while to > from && chars[to - 1] == "\r" {
+            to -= 1
         }
         let number = String(line)
         let gutter = String(repeating: " ", count: number.count) + " |"
@@ -110,7 +120,7 @@ func reporting(_ body: () throws -> String) throws -> String {
     do {
         return try body()
     } catch let e as LexError {
-        throw Failure(message: plainMessage(e.message), at: e.at)
+        throw Failure(message: plainMessage(e.message), at: e.at, end: e.end)
     } catch let e as ParseError {
         // "unsupported: ..." marks what the ported parser lacks.
         if e.message.hasPrefix("unsupported:") {

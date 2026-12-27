@@ -445,7 +445,7 @@ fn fmt(args: &[String]) -> ExitCode {
         let formatted = match tinyswift::fmt::format(&text) {
             Ok(f) => f,
             Err(d) => {
-                eprint!("{}", SourceFile::new(&name, text.as_str()).render(&d));
+                eprintln!("{}", SourceFile::new(&name, text.as_str()).render(&d));
                 code = ExitCode::FAILURE;
                 continue;
             }

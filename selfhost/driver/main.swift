@@ -86,6 +86,9 @@ func drive(_ args: [String], _ backend: String) -> Int32 {
         if let command = args.first, ["add", "publish", "yank"].contains(command) {
             return registryCommand(args)
         }
+        if args.first == "fmt" {
+            return try formatCommand(args)
+        }
         guard let command = args.first, compileCommands.contains(command) else {
             throw NotPorted(what: args.first.map { "'\($0)'" } ?? "the usage text")
         }
