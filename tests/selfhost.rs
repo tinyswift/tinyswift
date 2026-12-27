@@ -1331,7 +1331,6 @@ fn ported_compiler_builds_itself() {
     formats_the_same(&second, &dir.join("format"));
     serves_editors_the_same(&second, &dir.join("editor"));
     serves_agents_the_same(&second, &dir.join("agent"));
-    builds_libraries(&second, &dir.join("library"));
     imports_headers_the_same(&second, &dir.join("headers"));
     builds_libraries(&second, &dir.join("library"));
     builds_dependencies(&second, &dir);
