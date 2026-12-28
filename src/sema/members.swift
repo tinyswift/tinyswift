@@ -500,18 +500,17 @@ func __String_removeAll(_ s: inout String, keepingCapacity: Bool = false) {
     s = ""
 }
 func __String_insert(_ s: inout String, _ c: Character, at i: __StringIndex) {
-    if i == __tsStrEndIndex(s) {
-        s.append(c)
-        return
-    }
-    s = __tsStrPrefixUpTo(s, upTo: i) + String(c) + __tsStrSuffixFrom(s, from: i)
+    __String_insert(&s, contentsOf: String(c), at: i)
 }
 func __String_insert(_ s: inout String, contentsOf new: String, at i: __StringIndex) {
     if i == __tsStrEndIndex(s) {
         s += new
         return
     }
-    s = __tsStrPrefixUpTo(s, upTo: i) + new + __tsStrSuffixFrom(s, from: i)
+    var out = __tsStrPrefixUpTo(s, upTo: i)
+    out += new
+    out += __tsStrSuffixFrom(s, from: i)
+    s = out
 }
 func __String_remove(_ s: inout String, at i: __StringIndex) -> Character {
     let c = __tsStrCharAt(s, i)
@@ -566,13 +565,19 @@ func __String_get_utf16(_ s: String) -> [UInt16] {
     }
     return out
 }
+func __tsStrEndWhile(_ s: String, _ test: (Character) throws -> Bool) rethrows -> Int {
+    let n = _tsStrCount(s)
+    var i = 0
+    while i < n, try test(_tsCharacterAt(s, i)) {
+        i = _tsGraphemeEnd(s, i)
+    }
+    return i
+}
 func __String_prefix(_ s: String, while test: (Character) throws -> Bool) rethrows -> String {
-    let kept = try __Array_prefix(Array(s), while: test)
-    return String(kept.__items())
+    return _tsSubstring(s, 0, try __tsStrEndWhile(s, test))
 }
 func __String_drop(_ s: String, while test: (Character) throws -> Bool) rethrows -> String {
-    let kept = try __Array_drop(Array(s), while: test)
-    return String(kept.__items())
+    return _tsSubstring(s, try __tsStrEndWhile(s, test), _tsStrCount(s))
 }
 func __String_elementsEqual(_ s: String, _ other: String) -> Bool {
     return s == other

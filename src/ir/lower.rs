@@ -4744,6 +4744,14 @@ impl<'a> FnBuilder<'a> {
                 self.emit_void(Op::TrapMem(vals[0], vals[1]));
                 None
             }
+            "_tsStrCount" | "_tsGraphemeEnd" | "_tsGraphemeStart" | "_tsScalarStart" | "_tsSubstring"
+            | "_tsCharacterAt"
+                if args[0].value.ty == Type::String =>
+            {
+                let r = self.emit_call(&format!("rt:{name}"), vals.clone(), &[e.ty])[0];
+                self.release(&vals[..1]);
+                Some(r)
+            }
             "_tsDoubleBits" | "_tsFloatBits" | "_tsDoubleFromBits" => Some(self.emit(e.ty, Op::Bitcast(vals[0]))),
             "_tsMemorySize" => Some(self.emit(Type::Int, Op::MemorySize)),
             "_tsRead" => Some(self.emit(Type::Int, Op::ReadMem(vals[0], vals[1]))),

@@ -10102,6 +10102,28 @@ impl Checker {
                 self.convert(&mut args[0].value, Type::UInt64)?;
                 Type::Double
             }
+            // Strings by byte offset, as functions of the runtime library.
+            "_tsStrCount" | "_tsGraphemeEnd" | "_tsGraphemeStart" | "_tsScalarStart" | "_tsSubstring"
+            | "_tsCharacterAt"
+                if stdlib::is_library(span) =>
+            {
+                let offsets = match name {
+                    "_tsStrCount" => 0,
+                    "_tsSubstring" => 2,
+                    _ => 1,
+                };
+                expect_args(name, args, &[None; 3][..1 + offsets], span)?;
+                for (i, a) in args.iter_mut().enumerate() {
+                    let t = if i == 0 { Type::String } else { Type::Int };
+                    self.expr(&mut a.value, Some(t))?;
+                    self.convert(&mut a.value, t)?;
+                }
+                match name {
+                    "_tsSubstring" => Type::String,
+                    "_tsCharacterAt" => Type::Character,
+                    _ => Type::Int,
+                }
+            }
             "_tsDoubleBits" if stdlib::is_library(span) => {
                 expect_args(name, args, &[None], span)?;
                 self.expr(&mut args[0].value, Some(Type::Double))?;

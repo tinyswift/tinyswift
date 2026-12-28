@@ -127,7 +127,17 @@ pub fn props_table() -> Vec<u8> {
 /// The Unicode tables that `m` reads: (address, bytes) pairs.
 pub(super) fn tables(m: &Module) -> Vec<(u32, Vec<u8>)> {
     let mut out = Vec::new();
-    if uses(m, &["rt:_tsGraphemeEnd", "rt:_tsCharCount", "rt:_tsLastGrapheme", "rt:_tsNextPiece"]) {
+    if uses(
+        m,
+        &[
+            "rt:_tsGraphemeEnd",
+            "rt:_tsCharCount",
+            "rt:_tsLastGrapheme",
+            "rt:_tsNextPiece",
+            "rt:_tsGraphemeStart",
+            "rt:_tsCharacterAt",
+        ],
+    ) {
         out.push((GRAPHEME_TABLE, grapheme_table()));
     }
     if uses(m, &["rt:_tsCharProps"]) {

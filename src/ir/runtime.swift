@@ -1361,7 +1361,7 @@ func _utf8Next(_ p: Int, _ end: Int) -> (Int, Int) {
 
 /// Whether there is a grapheme cluster boundary between break values
 /// `prev` and `next`.
-func _gcBreak(_ prev: Int, _ next: Int, _ riOdd: Bool, _ pictZwj: Bool) -> Bool {
+func _gcBreak(_ prev: Int, _ next: Int, _ riOdd: Bool, _ pictZwj: Bool, _ linked: Bool) -> Bool {
     let p = prev & 0x7F
     let n = next & 0x7F
     if p == 1 && n == 2 { return false }
@@ -1369,10 +1369,20 @@ func _gcBreak(_ prev: Int, _ next: Int, _ riOdd: Bool, _ pictZwj: Bool) -> Bool 
     if p == 9 && (n == 9 || n == 10 || n == 12 || n == 13) { return false }
     if (p == 12 || p == 10) && (n == 10 || n == 11) { return false }
     if (p == 13 || p == 11) && n == 11 { return false }
-    if n == 4 || n == 5 || n == 8 || p == 7 { return false }
+    if n == 4 || n == 5 || n == 8 || n >= 15 || p == 7 { return false }
     if p == 5 && pictZwj && (next & 0x80) != 0 { return false }
+    if n == 14 && linked { return false }
     if p == 6 && n == 6 { return !riOdd }
     return true
+}
+
+/// Whether an Indic consonant and its extenders end with break value `g`:
+/// 1, or 2 with a linker among them, which joins the next consonant. `indic`
+/// is the answer before `g`.
+func _gcIndic(_ indic: Int, _ g: Int) -> Int {
+    if g == 14 { return 1 }
+    if g == 15 && indic > 0 { return 2 }
+    return g == 4 || g == 5 ? indic : 0
 }
 
 /// The end (byte offset) of the grapheme cluster of string `s` that
@@ -1392,14 +1402,16 @@ func _tsGraphemeEnd(_ s: Int, _ i: Int) -> Int {
     var ri = (prev & 0x7F) == 6 ? 1 : 0
     var inPict = (prev & 0x80) != 0
     var pictZwj = false
+    var indic = _gcIndic(0, prev)
     while at < end {
         let (cp2, after) = _utf8Next(at, end)
         let g = _gcb(cp2)
-        if _gcBreak(prev, g, ri % 2 == 1, pictZwj) {
+        if _gcBreak(prev, g, ri % 2 == 1, pictZwj, indic == 2) {
             break
         }
         pictZwj = inPict && (g & 0x7F) == 5
-        inPict = (g & 0x80) != 0 || (inPict && (g & 0x7F) == 4)
+        inPict = (g & 0x80) != 0 || (inPict && (g == 4 || g >= 15 && g <= 16))
+        indic = _gcIndic(indic, g)
         ri = (g & 0x7F) == 6 ? ri + 1 : 0
         prev = g
         at = after
@@ -1419,17 +1431,55 @@ func _tsCharCount(_ s: Int) -> Int {
     return k
 }
 
+/// The start (byte offset) of the scalar that has the byte at offset `i`
+/// of `s`, or `i` at the end.
+func _tsScalarStart(_ s: Int, _ i: Int) -> Int {
+    if i >= _tsStrCount(s) {
+        return i
+    }
+    var at = i
+    while at > 0 && _tsLoad8(s + 32 + at) & 0xC0 == 0x80 {
+        at -= 1
+    }
+    return at
+}
+
+/// The start (byte offset) of the grapheme cluster of `s` that ends at byte
+/// offset `end` (more than 0).
+func _tsGraphemeStart(_ s: Int, _ end: Int) -> Int {
+    let base = s + 32
+    let stop = base + _tsStrCount(s)
+    // Back to a place that starts a cluster whatever is before it. Then
+    // forward, a cluster at a time.
+    var i = _tsScalarStart(s, end - 1)
+    var next = _gcb(_utf8Next(base + i, stop).0)
+    while i > 0 {
+        let before = _tsScalarStart(s, i - 1)
+        let g = _gcb(_utf8Next(base + before, stop).0)
+        if _gcBreak(g, next, true, g == 5, g == 4 || g == 5 || g == 15) {
+            break
+        }
+        i = before
+        next = g
+    }
+    while true {
+        let after = _tsGraphemeEnd(s, i)
+        if after >= end {
+            return i
+        }
+        i = after
+    }
+}
+
 /// The start (byte offset) of the last grapheme cluster of the non-empty
 /// string `s`.
 func _tsLastGrapheme(_ s: Int) -> Int {
-    let n = _tsStrCount(s)
-    var i = 0
-    var last = 0
-    while i < n {
-        last = i
-        i = _tsGraphemeEnd(s, i)
-    }
-    return last
+    _tsGraphemeStart(s, _tsStrCount(s))
+}
+
+/// The grapheme cluster of `s` that starts at byte offset `i`.
+func _tsCharacterAt(_ s: Int, _ i: Int) -> Int {
+    _tsSubstring(s, i, _tsGraphemeEnd(s, i))
 }
 
 /// A new string holding bytes `i..<j` of `s`.

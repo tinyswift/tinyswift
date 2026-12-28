@@ -4129,6 +4129,18 @@ impl<'a> Gen<'a> {
                     format!("ts_from_u64_{sfx}((uint64_t)({v}))")
                 }
             }
+            "_tsStrCount" => format!("({}->len)", vals[0]),
+            "_tsGraphemeEnd" | "_tsGraphemeStart" | "_tsScalarStart" | "_tsSubstring" | "_tsCharacterAt" => {
+                self.need_unicode = true;
+                let args = vals.join(", ");
+                match name {
+                    "_tsGraphemeEnd" => format!("ts_grapheme_end({0}->data, {0}->len, {1})", vals[0], vals[1]),
+                    "_tsGraphemeStart" => format!("ts_grapheme_start({args})"),
+                    "_tsScalarStart" => format!("ts_scalar_start({args})"),
+                    "_tsSubstring" => format!("((ts_str)ts_autorelease(ts_substring({args})))"),
+                    _ => format!("((ts_str)ts_autorelease(ts_char_at({args})))"),
+                }
+            }
             "_tsDoubleBits" => format!("ts_double_bits({})", vals[0]),
             "_tsDoubleFromBits" => format!("ts_double_from_bits({})", vals[0]),
             "abs" if e.ty.is_integer() => format!("ts_abs_{}({})", int_suffix(e.ty), vals[0]),

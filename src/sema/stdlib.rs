@@ -364,33 +364,45 @@ func __tsQuotientAndRemainder(_ x: Int, dividingBy other: Int) -> (quotient: Int
 }
 func __tsStrDropFirst(_ s: String, _ k: Int = 1) -> String {
     precondition(k >= 0, "Can't drop a negative number of elements from a collection")
-    return __tsStrRange(s, k, Int.max)
+    return _tsSubstring(s, __tsStrAdvance(s, 0, k), _tsStrCount(s))
 }
 func __tsStrDropLast(_ s: String, _ k: Int = 1) -> String {
     precondition(k >= 0, "Can't drop a negative number of elements from a collection")
-    return __tsStrRange(s, 0, s.count - k)
+    return _tsSubstring(s, 0, __tsStrRetreat(s, _tsStrCount(s), k))
 }
 func __tsStrPrefix(_ s: String, _ k: Int) -> String {
     precondition(k >= 0, "Can't take a prefix of negative length from a collection")
-    return __tsStrRange(s, 0, k)
+    return _tsSubstring(s, 0, __tsStrAdvance(s, 0, k))
 }
 func __tsStrSuffix(_ s: String, _ k: Int) -> String {
     precondition(k >= 0, "Can't take a suffix of negative length from a collection")
-    return __tsStrRange(s, s.count - k, Int.max)
+    let n = _tsStrCount(s)
+    return _tsSubstring(s, __tsStrRetreat(s, n, k), n)
 }
-func __tsStrRange(_ s: String, _ from: Int, _ to: Int) -> String {
-    var out = ""
-    var i = 0
-    for c in s {
-        if i >= from && i < to {
-            out.append(c)
-        }
-        i += 1
+// The byte offset `k` characters after or before the offset `i`, or the
+// end of `s` that is nearer.
+func __tsStrAdvance(_ s: String, _ i: Int, _ k: Int) -> Int {
+    let n = _tsStrCount(s)
+    var at = i
+    var left = k
+    while left > 0 && at < n {
+        at = _tsGraphemeEnd(s, at)
+        left -= 1
     }
-    return out
+    return at
 }
-// `String.Index`: a character offset (indices of a string and of its
-// substrings are not shared, a known difference from Swift).
+func __tsStrRetreat(_ s: String, _ i: Int, _ k: Int) -> Int {
+    var at = i
+    var left = k
+    while left > 0 && at > 0 {
+        at = _tsGraphemeStart(s, at)
+        left -= 1
+    }
+    return at
+}
+// `String.Index`: the offset of a character's first byte (indices of a
+// string and of its substrings are not shared, a known difference from
+// Swift).
 struct __StringIndex: Comparable {
     let _offset: Int
     static func < (a: __StringIndex, b: __StringIndex) -> Bool {
@@ -400,94 +412,119 @@ struct __StringIndex: Comparable {
         return a._offset == b._offset
     }
 }
+// The offset that `i` stands for in `s`. An index of another string may be
+// inside a scalar here; as in Swift, it then means the scalar.
+func __tsStrOffset(_ s: String, _ i: __StringIndex) -> Int {
+    precondition(i._offset >= 0 && i._offset <= _tsStrCount(s), "String index is out of bounds")
+    return _tsScalarStart(s, i._offset)
+}
 func __tsStrStartIndex(_ s: String) -> __StringIndex {
     return __StringIndex(_offset: 0)
 }
 func __tsStrEndIndex(_ s: String) -> __StringIndex {
-    return __StringIndex(_offset: s.count)
+    return __StringIndex(_offset: _tsStrCount(s))
 }
 func __tsStrIndexAfter(_ s: String, after i: __StringIndex) -> __StringIndex {
-    precondition(i._offset < s.count, "String index is out of bounds")
-    return __StringIndex(_offset: i._offset + 1)
+    precondition(i._offset < _tsStrCount(s), "String index is out of bounds")
+    return __StringIndex(_offset: _tsGraphemeEnd(s, __tsStrOffset(s, i)))
 }
 func __tsStrIndexBefore(_ s: String, before i: __StringIndex) -> __StringIndex {
-    precondition(i._offset > 0, "String index is out of bounds")
-    return __StringIndex(_offset: i._offset - 1)
+    let o = __tsStrOffset(s, i)
+    precondition(o > 0, "String index is out of bounds")
+    return __StringIndex(_offset: _tsGraphemeStart(s, o))
 }
 func __tsStrIndexOffset(_ s: String, _ i: __StringIndex, offsetBy n: Int) -> __StringIndex {
-    let o = i._offset + n
-    precondition(o >= 0 && o <= s.count, "String index is out of bounds")
-    return __StringIndex(_offset: o)
+    var at = i
+    var left = n
+    while left > 0 {
+        at = __tsStrIndexAfter(s, after: at)
+        left -= 1
+    }
+    while left < 0 {
+        at = __tsStrIndexBefore(s, before: at)
+        left += 1
+    }
+    return at
 }
 func __tsStrIndexOffsetLimited(
     _ s: String, _ i: __StringIndex, offsetBy n: Int, limitedBy limit: __StringIndex
 ) -> __StringIndex? {
-    let o = i._offset + n
-    if n >= 0 ? (i._offset <= limit._offset && o > limit._offset) : (i._offset >= limit._offset && o < limit._offset) {
-        return nil
+    var at = i
+    var left = n
+    while left > 0 {
+        if at == limit {
+            return nil
+        }
+        at = __tsStrIndexAfter(s, after: at)
+        left -= 1
     }
-    precondition(o >= 0 && o <= s.count, "String index is out of bounds")
-    return __StringIndex(_offset: o)
+    while left < 0 {
+        if at == limit {
+            return nil
+        }
+        at = __tsStrIndexBefore(s, before: at)
+        left += 1
+    }
+    return at
 }
 func __tsStrDistance(_ s: String, from a: __StringIndex, to b: __StringIndex) -> Int {
-    return b._offset - a._offset
+    if b < a {
+        return -__tsStrDistance(s, from: b, to: a)
+    }
+    let end = __tsStrOffset(s, b)
+    var at = __tsStrOffset(s, a)
+    var n = 0
+    while at < end {
+        at = _tsGraphemeEnd(s, at)
+        n += 1
+    }
+    return n
 }
 func __tsStrCharAt(_ s: String, _ i: __StringIndex) -> Character {
-    var k = 0
-    for c in s {
-        if k == i._offset {
-            return c
-        }
-        k += 1
-    }
-    fatalError("String index is out of bounds")
+    precondition(i._offset < _tsStrCount(s), "String index is out of bounds")
+    return _tsCharacterAt(s, __tsStrOffset(s, i))
 }
 func __tsStrFirstIndexOf(_ s: String, of x: Character) -> __StringIndex? {
-    var k = 0
-    for c in s {
-        if c == x {
-            return __StringIndex(_offset: k)
-        }
-        k += 1
-    }
-    return nil
+    return __tsStrFirstIndexWhere(s) { $0 == x }
 }
 func __tsStrFirstIndexWhere(_ s: String, where test: (Character) throws -> Bool) rethrows -> __StringIndex? {
-    var k = 0
-    for c in s {
-        if try test(c) {
-            return __StringIndex(_offset: k)
+    let n = _tsStrCount(s)
+    var i = 0
+    while i < n {
+        if try test(_tsCharacterAt(s, i)) {
+            return __StringIndex(_offset: i)
         }
-        k += 1
+        i = _tsGraphemeEnd(s, i)
     }
     return nil
 }
 func __tsStrLastIndexOf(_ s: String, of x: Character) -> __StringIndex? {
-    var found: __StringIndex? = nil
-    var k = 0
-    for c in s {
-        if c == x {
-            found = __StringIndex(_offset: k)
+    var i = _tsStrCount(s)
+    while i > 0 {
+        i = _tsGraphemeStart(s, i)
+        if _tsCharacterAt(s, i) == x {
+            return __StringIndex(_offset: i)
         }
-        k += 1
     }
-    return found
+    return nil
 }
 func __tsStrSliceIndex(_ s: String, _ lo: __StringIndex, _ hi: __StringIndex) -> String {
-    precondition(lo._offset >= 0 && lo._offset <= hi._offset && hi._offset <= s.count, "String index range is out of bounds")
-    return __tsStrRange(s, lo._offset, hi._offset)
+    precondition(
+        lo._offset >= 0 && lo._offset <= hi._offset && hi._offset <= _tsStrCount(s),
+        "String index range is out of bounds")
+    return _tsSubstring(s, _tsScalarStart(s, lo._offset), _tsScalarStart(s, hi._offset))
 }
 func __tsStrSliceThrough(_ s: String, _ lo: __StringIndex, _ hi: __StringIndex) -> String {
-    return __tsStrSliceIndex(s, lo, __StringIndex(_offset: hi._offset + 1))
+    return __tsStrSliceIndex(s, lo, __tsStrIndexAfter(s, after: hi))
 }
 func __tsStrPrefixUpTo(_ s: String, upTo i: __StringIndex) -> String {
     return __tsStrSliceIndex(s, __StringIndex(_offset: 0), i)
 }
 func __tsStrPrefixThrough(_ s: String, through i: __StringIndex) -> String {
-    return __tsStrSliceIndex(s, __StringIndex(_offset: 0), __StringIndex(_offset: i._offset + 1))
+    return __tsStrPrefixUpTo(s, upTo: __tsStrIndexAfter(s, after: i))
 }
 func __tsStrSuffixFrom(_ s: String, from i: __StringIndex) -> String {
-    return __tsStrSliceIndex(s, i, __StringIndex(_offset: s.count))
+    return __tsStrSliceIndex(s, i, __tsStrEndIndex(s))
 }
 func __tsStrSplit(
     _ s: String, separator: Character, maxSplits: Int = Int.max, omittingEmptySubsequences: Bool = true
@@ -502,23 +539,21 @@ func __tsStrSplitWhere(
 ) rethrows -> [String] {
     precondition(maxSplits >= 0, "Must take zero or more splits")
     var out: [String] = []
-    var current = ""
-    var splitting = maxSplits > 0
-    for c in s {
-        if splitting, try isSeparator(c) {
-            if !(omittingEmptySubsequences && current.isEmpty) {
-                out.append(current)
-                if out.count == maxSplits {
-                    splitting = false
-                }
+    let n = _tsStrCount(s)
+    var start = 0
+    var i = 0
+    while i < n && out.count < maxSplits {
+        let after = _tsGraphemeEnd(s, i)
+        if try isSeparator(_tsCharacterAt(s, i)) {
+            if i > start || !omittingEmptySubsequences {
+                out.append(_tsSubstring(s, start, i))
             }
-            current = ""
-        } else {
-            current.append(c)
+            start = after
         }
+        i = after
     }
-    if !(omittingEmptySubsequences && current.isEmpty) {
-        out.append(current)
+    if start < n || !omittingEmptySubsequences {
+        out.append(_tsSubstring(s, start, n))
     }
     return out
 }
@@ -2281,16 +2316,19 @@ func __tsStrCapitalized(_ s: String) -> String {
     return out
 }
 func __tsStrTrimming(_ s: String, in set: CharacterSet) -> String {
-    let cs = Array(s)
     var from = 0
-    var to = cs.count
-    while from < to && set.__has(cs[from]) {
-        from += 1
+    var to = _tsStrCount(s)
+    while from < to && set.__has(_tsCharacterAt(s, from)) {
+        from = _tsGraphemeEnd(s, from)
     }
-    while to > from && set.__has(cs[to - 1]) {
-        to -= 1
+    while to > from {
+        let last = _tsGraphemeStart(s, to)
+        if !set.__has(_tsCharacterAt(s, last)) {
+            break
+        }
+        to = last
     }
-    return __tsStrRange(s, from, to)
+    return _tsSubstring(s, from, to)
 }
 func __tsStrReplacingOccurrences(_ s: String, of target: String, with replacement: String) -> String {
     return __tsStrReplacing(s, target, with: replacement)
