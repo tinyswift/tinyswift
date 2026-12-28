@@ -139,6 +139,7 @@ fn parameter(name: &str, ty: TypeRef, span: Span) -> Param {
         convention: ParamConvention::Default,
         escaping: false,
         variadic: false,
+        autoclosure: false,
     }
 }
 

@@ -1,0 +1,587 @@
+// Members of built-in types (see `library_members.rs`): `__Array_prefix(xs,
+// 2)` is `xs.prefix(2)`. Slices share the array they are of and keep its
+// indices, as Swift's do.
+struct ArraySlice<Element>: Sequence, CustomStringConvertible {
+    var __base: [Element]
+    var startIndex: Int
+    var endIndex: Int
+    init(__base: [Element], __from: Int, __to: Int) {
+        self.__base = __base
+        startIndex = __from
+        endIndex = __to
+    }
+    init() {
+        __base = []
+        startIndex = 0
+        endIndex = 0
+    }
+    init(_ elements: [Element]) {
+        __base = elements
+        startIndex = 0
+        endIndex = elements.count
+    }
+    static func __fromArrayLiteral(_ elements: [Element]) -> ArraySlice<Element> {
+        return ArraySlice<Element>(elements)
+    }
+    var count: Int {
+        return endIndex - startIndex
+    }
+    var isEmpty: Bool {
+        return endIndex == startIndex
+    }
+    var first: Element? {
+        return isEmpty ? nil : __base[startIndex]
+    }
+    var last: Element? {
+        return isEmpty ? nil : __base[endIndex - 1]
+    }
+    var indices: Range {
+        return startIndex..<endIndex
+    }
+    func index(after i: Int) -> Int {
+        return i + 1
+    }
+    func index(before i: Int) -> Int {
+        return i - 1
+    }
+    func index(_ i: Int, offsetBy n: Int) -> Int {
+        return i + n
+    }
+    func distance(from a: Int, to b: Int) -> Int {
+        return b - a
+    }
+    subscript(position: Int) -> Element {
+        get {
+            precondition(position >= startIndex && position < endIndex, "Index out of bounds")
+            return __base[position]
+        }
+        set {
+            precondition(position >= startIndex && position < endIndex, "Index out of bounds")
+            __base[position] = newValue
+        }
+    }
+    subscript(bounds: Range) -> ArraySlice<Element> {
+        return __tsSubSlice(self, bounds.lowerBound, bounds.upperBound)
+    }
+    func __items() -> [Element] {
+        return startIndex == 0 && endIndex == __base.count ? __base : __tsArraySlice(__base, startIndex, endIndex)
+    }
+    // The same elements at the same indices, in an array of its own.
+    mutating func __own() {
+        if endIndex != __base.count {
+            __tsArrayRemoveLastN(&__base, __base.count - endIndex)
+        }
+    }
+    mutating func append(_ x: Element) {
+        __own()
+        __base.append(x)
+        endIndex += 1
+    }
+    mutating func append(contentsOf xs: [Element]) {
+        __own()
+        __base.append(contentsOf: xs)
+        endIndex += xs.count
+    }
+    mutating func popFirst() -> Element? {
+        if isEmpty {
+            return nil
+        }
+        startIndex += 1
+        return __base[startIndex - 1]
+    }
+    mutating func popLast() -> Element? {
+        if isEmpty {
+            return nil
+        }
+        endIndex -= 1
+        return __base[endIndex]
+    }
+    mutating func removeFirst() -> Element {
+        precondition(!isEmpty, "Can't remove items from an empty collection")
+        startIndex += 1
+        return __base[startIndex - 1]
+    }
+    mutating func removeLast() -> Element {
+        precondition(!isEmpty, "Can't remove last element from an empty collection")
+        endIndex -= 1
+        return __base[endIndex]
+    }
+    mutating func removeFirst(_ k: Int) {
+        precondition(k >= 0 && k <= count, "Can't remove more items from a collection than it contains")
+        startIndex += k
+    }
+    mutating func removeLast(_ k: Int) {
+        precondition(k >= 0 && k <= count, "Can't remove more items from a collection than it contains")
+        endIndex -= k
+    }
+    mutating func swapAt(_ i: Int, _ j: Int) {
+        precondition(i >= startIndex && i < endIndex && j >= startIndex && j < endIndex, "Index out of bounds")
+        __base.swapAt(i, j)
+    }
+    func prefix(_ n: Int) -> ArraySlice<Element> {
+        precondition(n >= 0, "Can't take a prefix of negative length from a collection")
+        return __tsSubSlice(self, startIndex, startIndex + __tsAtMost(n, count))
+    }
+    func suffix(_ n: Int) -> ArraySlice<Element> {
+        precondition(n >= 0, "Can't take a suffix of negative length from a collection")
+        return __tsSubSlice(self, endIndex - __tsAtMost(n, count), endIndex)
+    }
+    func dropFirst(_ n: Int = 1) -> ArraySlice<Element> {
+        precondition(n >= 0, "Can't drop a negative number of elements from a collection")
+        return __tsSubSlice(self, startIndex + __tsAtMost(n, count), endIndex)
+    }
+    func dropLast(_ n: Int = 1) -> ArraySlice<Element> {
+        precondition(n >= 0, "Can't drop a negative number of elements from a collection")
+        return __tsSubSlice(self, startIndex, endIndex - __tsAtMost(n, count))
+    }
+    func prefix(upTo end: Int) -> ArraySlice<Element> {
+        return __tsSubSlice(self, startIndex, end)
+    }
+    func prefix(through end: Int) -> ArraySlice<Element> {
+        return __tsSubSlice(self, startIndex, end + 1)
+    }
+    func suffix(from start: Int) -> ArraySlice<Element> {
+        return __tsSubSlice(self, start, endIndex)
+    }
+    func __end(_ test: (Element) throws -> Bool) rethrows -> Int {
+        var i = startIndex
+        while i < endIndex, try test(__base[i]) {
+            i += 1
+        }
+        return i
+    }
+    func prefix(while test: (Element) throws -> Bool) rethrows -> ArraySlice<Element> {
+        let end = try __end(test)
+        return __tsSubSlice(self, startIndex, end)
+    }
+    func drop(while test: (Element) throws -> Bool) rethrows -> ArraySlice<Element> {
+        let start = try __end(test)
+        return __tsSubSlice(self, start, endIndex)
+    }
+    func makeIterator() -> __SliceIterator<Element> {
+        return __SliceIterator<Element>(__base: __base, __next: startIndex, __end: endIndex)
+    }
+    var description: String {
+        return "\(__items())"
+    }
+}
+extension ArraySlice: Equatable where Element: Equatable {
+    static func == (a: ArraySlice<Element>, b: ArraySlice<Element>) -> Bool {
+        if a.count != b.count {
+            return false
+        }
+        for i in 0..<a.count where a.__base[a.startIndex + i] != b.__base[b.startIndex + i] {
+            return false
+        }
+        return true
+    }
+    func firstIndex(of x: Element) -> Int? {
+        for i in indices where __base[i] == x {
+            return i
+        }
+        return nil
+    }
+    func lastIndex(of x: Element) -> Int? {
+        for i in indices.reversed() where __base[i] == x {
+            return i
+        }
+        return nil
+    }
+}
+struct __SliceIterator<Element>: IteratorProtocol {
+    let __base: [Element]
+    var __next: Int
+    let __end: Int
+    mutating func next() -> Element? {
+        if __next == __end {
+            return nil
+        }
+        __next += 1
+        return __base[__next - 1]
+    }
+}
+func __tsSlice<T>(_ xs: [T], _ lo: Int, _ hi: Int) -> ArraySlice<T> {
+    precondition(lo >= 0, "Array index is out of range")
+    precondition(hi <= xs.count, "Array index is out of range")
+    precondition(lo <= hi, "Range requires lowerBound <= upperBound")
+    return ArraySlice<T>(__base: xs, __from: lo, __to: hi)
+}
+func __tsSliceThrough<T>(_ xs: [T], _ lo: Int, _ hi: Int) -> ArraySlice<T> {
+    return __tsSlice(xs, lo, hi + 1)
+}
+func __tsSliceFrom<T>(_ xs: [T], _ lo: Int) -> ArraySlice<T> {
+    return __tsSlice(xs, lo, xs.count)
+}
+func __tsSubSlice<T>(_ xs: ArraySlice<T>, _ lo: Int, _ hi: Int) -> ArraySlice<T> {
+    precondition(lo <= hi, "Range requires lowerBound <= upperBound")
+    precondition(lo >= xs.startIndex && hi <= xs.endIndex, "Index out of bounds")
+    return ArraySlice<T>(__base: xs.__base, __from: lo, __to: hi)
+}
+func __tsSubSliceThrough<T>(_ xs: ArraySlice<T>, _ lo: Int, _ hi: Int) -> ArraySlice<T> {
+    return __tsSubSlice(xs, lo, hi + 1)
+}
+func __tsSubSliceFrom<T>(_ xs: ArraySlice<T>, _ lo: Int) -> ArraySlice<T> {
+    return __tsSubSlice(xs, lo, xs.endIndex)
+}
+// Slices from the start, which is not 0 for a slice.
+func __tsSubSliceUpTo<T>(_ xs: ArraySlice<T>, _ hi: Int) -> ArraySlice<T> {
+    return __tsSubSlice(xs, xs.startIndex, hi)
+}
+func __tsSubSliceUpThrough<T>(_ xs: ArraySlice<T>, _ hi: Int) -> ArraySlice<T> {
+    return __tsSubSlice(xs, xs.startIndex, hi + 1)
+}
+func __tsSubSliceAll<T>(_ xs: ArraySlice<T>) -> ArraySlice<T> {
+    return xs
+}
+func __Array_prefix<T>(_ xs: [T], _ n: Int) -> ArraySlice<T> {
+    return ArraySlice<T>(xs).prefix(n)
+}
+func __Array_suffix<T>(_ xs: [T], _ n: Int) -> ArraySlice<T> {
+    return ArraySlice<T>(xs).suffix(n)
+}
+func __Array_dropFirst<T>(_ xs: [T], _ n: Int = 1) -> ArraySlice<T> {
+    return ArraySlice<T>(xs).dropFirst(n)
+}
+func __Array_dropLast<T>(_ xs: [T], _ n: Int = 1) -> ArraySlice<T> {
+    return ArraySlice<T>(xs).dropLast(n)
+}
+func __Array_prefix<T>(_ xs: [T], upTo end: Int) -> ArraySlice<T> {
+    return ArraySlice<T>(xs).prefix(upTo: end)
+}
+func __Array_prefix<T>(_ xs: [T], through end: Int) -> ArraySlice<T> {
+    return ArraySlice<T>(xs).prefix(through: end)
+}
+func __Array_suffix<T>(_ xs: [T], from start: Int) -> ArraySlice<T> {
+    return ArraySlice<T>(xs).suffix(from: start)
+}
+func __Array_prefix<T>(_ xs: [T], while test: (T) throws -> Bool) rethrows -> ArraySlice<T> {
+    return try ArraySlice<T>(xs).prefix(while: test)
+}
+func __Array_drop<T>(_ xs: [T], while test: (T) throws -> Bool) rethrows -> ArraySlice<T> {
+    return try ArraySlice<T>(xs).drop(while: test)
+}
+func __Array_count<T>(_ xs: [T], where test: (T) throws -> Bool) rethrows -> Int {
+    var n = 0
+    for x in xs where try test(x) {
+        n += 1
+    }
+    return n
+}
+func __Array_elementsEqual<T: Equatable, S: Sequence>(_ xs: [T], _ other: S) -> Bool where S.Element == T {
+    return xs == __tsCollect(other)
+}
+func __Array_starts<T: Equatable, S: Sequence>(_ xs: [T], with other: S) -> Bool where S.Element == T {
+    let start = __tsCollect(other)
+    if start.count > xs.count {
+        return false
+    }
+    for i in 0..<start.count where start[i] != xs[i] {
+        return false
+    }
+    return true
+}
+func __Array_lexicographicallyPrecedes<T: Comparable, S: Sequence>(_ xs: [T], _ other: S) -> Bool
+where S.Element == T {
+    let ys = __tsCollect(other)
+    for i in 0..<__tsAtMost(xs.count, ys.count) {
+        if xs[i] < ys[i] {
+            return true
+        }
+        if ys[i] < xs[i] {
+            return false
+        }
+    }
+    return xs.count < ys.count
+}
+func __tsSplit<T>(
+    _ xs: [T], _ most: Int, _ omit: Bool, _ isSeparator: (T) throws -> Bool
+) rethrows -> [ArraySlice<T>] {
+    precondition(most >= 0, "Must take zero or more splits")
+    var out: [ArraySlice<T>] = []
+    var start = 0
+    var i = 0
+    while i < xs.count && out.count < most {
+        if try isSeparator(xs[i]) {
+            if i > start || !omit {
+                out.append(__tsSlice(xs, start, i))
+            }
+            start = i + 1
+        }
+        i += 1
+    }
+    if start < xs.count || !omit {
+        out.append(__tsSlice(xs, start, xs.count))
+    }
+    return out
+}
+func __Array_split<T: Equatable>(
+    _ xs: [T], separator: T, maxSplits: Int = 9_223_372_036_854_775_807, omittingEmptySubsequences: Bool = true
+) -> [ArraySlice<T>] {
+    return __tsSplit(xs, maxSplits, omittingEmptySubsequences) { $0 == separator }
+}
+func __Array_split<T>(
+    _ xs: [T], maxSplits: Int = 9_223_372_036_854_775_807, omittingEmptySubsequences: Bool = true,
+    whereSeparator isSeparator: (T) throws -> Bool
+) rethrows -> [ArraySlice<T>] {
+    return try __tsSplit(xs, maxSplits, omittingEmptySubsequences, isSeparator)
+}
+func __Array_partition<T>(_ xs: inout [T], by second: (T) throws -> Bool) rethrows -> Int {
+    var lo = 0
+    var hi = xs.count
+    while true {
+        while lo < hi, try !second(xs[lo]) {
+            lo += 1
+        }
+        if lo >= hi {
+            return lo
+        }
+        hi -= 1
+        while lo < hi, try second(xs[hi]) {
+            hi -= 1
+        }
+        if lo >= hi {
+            return lo
+        }
+        xs.swapAt(lo, hi)
+        lo += 1
+    }
+}
+func __Array_get_startIndex<T>(_ xs: [T]) -> Int {
+    return 0
+}
+func __Array_get_endIndex<T>(_ xs: [T]) -> Int {
+    return xs.count
+}
+func __Array_get_indices<T>(_ xs: [T]) -> Range {
+    return 0..<xs.count
+}
+func __Array_get_capacity<T>(_ xs: [T]) -> Int {
+    return xs.count
+}
+func __Array_get_lazy<T>(_ xs: [T]) -> [T] {
+    return xs
+}
+func __Array_index<T>(_ xs: [T], after i: Int) -> Int {
+    return i + 1
+}
+func __Array_index<T>(_ xs: [T], before i: Int) -> Int {
+    return i - 1
+}
+func __Array_index<T>(_ xs: [T], _ i: Int, offsetBy n: Int) -> Int {
+    return i + n
+}
+func __Array_index<T>(_ xs: [T], _ i: Int, offsetBy n: Int, limitedBy limit: Int) -> Int? {
+    let room = limit - i
+    if n > 0 ? room >= 0 && room < n : room <= 0 && n < room {
+        return nil
+    }
+    return i + n
+}
+func __Array_distance<T>(_ xs: [T], from a: Int, to b: Int) -> Int {
+    return b - a
+}
+func __Array_reserveCapacity<T>(_ xs: inout [T], _ n: Int) {
+}
+func __Array_removeAll<T>(_ xs: inout [T], keepingCapacity: Bool) {
+    xs.removeAll()
+}
+func __Array_reverse<T>(_ xs: inout [T]) {
+    var i = 0
+    var j = xs.count - 1
+    while i < j {
+        xs.swapAt(i, j)
+        i += 1
+        j -= 1
+    }
+}
+func __tsReplace<T, S: Sequence>(_ xs: inout [T], _ lo: Int, _ hi: Int, _ other: S) where S.Element == T {
+    let new = __tsCollect(other)
+    precondition(lo >= 0, "Array replace: subrange start is negative")
+    precondition(hi <= xs.count, "Array replace: subrange extends past the end")
+    if hi - lo == new.count {
+        for i in 0..<new.count {
+            xs[lo + i] = new[i]
+        }
+        return
+    }
+    let rest = __tsArraySlice(xs, hi, xs.count)
+    __tsArrayRemoveLastN(&xs, xs.count - lo)
+    xs.append(contentsOf: new)
+    xs.append(contentsOf: rest)
+}
+func __tsReplaceFrom<T, S: Sequence>(_ xs: inout [T], _ lo: Int, _ other: S) where S.Element == T {
+    __tsReplace(&xs, lo, xs.count, other)
+}
+func __Array_replaceSubrange<T, R: RangeExpression, S: Sequence>(_ xs: inout [T], _ subrange: R, with new: S)
+where S.Element == T {
+    let r = subrange.__range()
+    __tsReplace(&xs, r.lowerBound, r.upperBound, new)
+}
+func __Array_removeSubrange<T, R: RangeExpression>(_ xs: inout [T], _ subrange: R) {
+    let r = subrange.__range()
+    let none: [T] = []
+    __tsReplace(&xs, r.lowerBound, r.upperBound, none)
+}
+func __Array_insert<T, S: Sequence>(_ xs: inout [T], contentsOf new: S, at i: Int) where S.Element == T {
+    __tsReplace(&xs, i, i, new)
+}
+func __Array_joined<T>(_ xs: [[T]]) -> [T] {
+    var out: [T] = []
+    for x in xs {
+        out.append(contentsOf: x)
+    }
+    return out
+}
+func __Array_makeIterator<T>(_ xs: [T]) -> __SliceIterator<T> {
+    return __SliceIterator<T>(__base: xs, __next: 0, __end: xs.count)
+}
+func __Dictionary_init<K: Hashable, V, S: Sequence>(uniqueKeysWithValues pairs: S) -> [K: V]
+where S.Element == (K, V) {
+    var out: [K: V] = [:]
+    for (k, v) in __tsCollect(pairs) {
+        precondition(out[k] == nil, "Duplicate values for key: '\(k)'")
+        out[k] = v
+    }
+    return out
+}
+func __Dictionary_init<K: Hashable, V, S: Sequence>(
+    _ pairs: S, uniquingKeysWith combine: (V, V) throws -> V
+) rethrows -> [K: V] where S.Element == (K, V) {
+    var out: [K: V] = [:]
+    for (k, v) in __tsCollect(pairs) {
+        if let old = out[k] {
+            out[k] = try combine(old, v)
+        } else {
+            out[k] = v
+        }
+    }
+    return out
+}
+func __Dictionary_init<K: Hashable, S: Sequence>(
+    grouping values: S, by key: (S.Element) throws -> K
+) rethrows -> [K: [S.Element]] {
+    var out: [K: [S.Element]] = [:]
+    for x in __tsCollect(values) {
+        let k = try key(x)
+        out[k, default: []].append(x)
+    }
+    return out
+}
+func __Dictionary_init<K: Hashable, V>(minimumCapacity: Int) -> [K: V] {
+    return [:]
+}
+func __Dictionary_get_first<K, V>(_ d: [K: V]) -> (key: K, value: V)? {
+    return __tsDictPairs(d).first
+}
+func __Dictionary_reserveCapacity<K, V>(_ d: inout [K: V], _ n: Int) {
+}
+func __Dictionary_removeAll<K, V>(_ d: inout [K: V], keepingCapacity: Bool) {
+    d.removeAll()
+}
+func __Dictionary_merge<K, V>(_ d: inout [K: V], _ other: [K: V], uniquingKeysWith combine: (V, V) throws -> V) rethrows {
+    for (k, v) in other {
+        if let old = d[k] {
+            d[k] = try combine(old, v)
+        } else {
+            d[k] = v
+        }
+    }
+}
+func __Dictionary_merging<K, V>(
+    _ d: [K: V], _ other: [K: V], uniquingKeysWith combine: (V, V) throws -> V
+) rethrows -> [K: V] {
+    var out = d
+    try __Dictionary_merge(&out, other, uniquingKeysWith: combine)
+    return out
+}
+func __String_reserveCapacity(_ s: inout String, _ n: Int) {
+}
+func __String_removeAll(_ s: inout String, keepingCapacity: Bool = false) {
+    s = ""
+}
+func __String_insert(_ s: inout String, _ c: Character, at i: __StringIndex) {
+    s = __tsStrPrefixUpTo(s, upTo: i) + String(c) + __tsStrSuffixFrom(s, from: i)
+}
+func __String_insert(_ s: inout String, contentsOf new: String, at i: __StringIndex) {
+    s = __tsStrPrefixUpTo(s, upTo: i) + new + __tsStrSuffixFrom(s, from: i)
+}
+func __String_remove(_ s: inout String, at i: __StringIndex) -> Character {
+    let c = __tsStrCharAt(s, i)
+    s = __tsStrPrefixUpTo(s, upTo: i) + __tsStrSuffixFrom(s, from: __tsStrIndexAfter(s, after: i))
+    return c
+}
+func __String_removeFirst(_ s: inout String) -> Character {
+    guard let c = s.first else {
+        fatalError("Can't remove first element from an empty collection")
+    }
+    s = __tsStrDropFirst(s)
+    return c
+}
+func __String_removeLast(_ s: inout String) -> Character {
+    guard let c = s.last else {
+        fatalError("Can't remove last element from an empty collection")
+    }
+    s = __tsStrDropLast(s)
+    return c
+}
+func __String_removeFirst(_ s: inout String, _ n: Int) {
+    precondition(n <= s.count, "Can't remove more items from a collection than it contains")
+    s = __tsStrDropFirst(s, n)
+}
+func __String_removeLast(_ s: inout String, _ n: Int) {
+    precondition(n <= s.count, "Can't remove more items from a collection than it contains")
+    s = __tsStrDropLast(s, n)
+}
+func __String_popLast(_ s: inout String) -> Character? {
+    return s.isEmpty ? nil : __String_removeLast(&s)
+}
+func __String_get_indices(_ s: String) -> [__StringIndex] {
+    var out: [__StringIndex] = []
+    var i = __tsStrStartIndex(s)
+    let end = __tsStrEndIndex(s)
+    while i < end {
+        out.append(i)
+        i = __tsStrIndexAfter(s, after: i)
+    }
+    return out
+}
+func __String_get_utf16(_ s: String) -> [UInt16] {
+    var out: [UInt16] = []
+    for u in s.unicodeScalars {
+        if u.value < 65536 {
+            out.append(UInt16(u.value))
+        } else {
+            let v = u.value - 65536
+            out.append(UInt16(55296 + (v >> 10)))
+            out.append(UInt16(56320 + (v & 1023)))
+        }
+    }
+    return out
+}
+func __String_prefix(_ s: String, while test: (Character) throws -> Bool) rethrows -> String {
+    let kept = try __Array_prefix(Array(s), while: test)
+    return String(kept.__items())
+}
+func __String_drop(_ s: String, while test: (Character) throws -> Bool) rethrows -> String {
+    let kept = try __Array_drop(Array(s), while: test)
+    return String(kept.__items())
+}
+func __String_elementsEqual(_ s: String, _ other: String) -> Bool {
+    return s == other
+}
+func swap<T>(_ a: inout T, _ b: inout T) {
+    let x = a
+    a = b
+    b = x
+}
+func assert(_ condition: @autoclosure () -> Bool, _ message: @autoclosure () -> String = "") {
+    precondition(condition(), message())
+}
+func assertionFailure(_ message: @autoclosure () -> String = "") {
+    let text = message()
+    fatalError(text)
+}
+func preconditionFailure(_ message: @autoclosure () -> String = "") -> Never {
+    let text = message()
+    fatalError(text)
+}

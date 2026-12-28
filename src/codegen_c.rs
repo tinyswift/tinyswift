@@ -4,8 +4,12 @@
 //! runtime) so any C compiler — gcc, clang, or a cross toolchain for a
 //! microcontroller — can turn it into a native binary.
 
+mod order;
+
 use crate::ast::*;
-use crate::sema::{Checked, Description, FuncSig, OperatorSymbols, Witness, is_mutating_array_op, is_nil_lit};
+use crate::sema::{
+    Checked, Description, FuncSig, OperatorSymbols, Witness, bound_before_arguments, is_mutating_array_op, is_nil_lit,
+};
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write;
 
@@ -47,6 +51,7 @@ pub fn generate(checked: &Checked, module: &str) -> String {
         checked,
         in_mutating: false,
         in_init: false,
+        held: HashSet::new(),
         statics: HashSet::new(),
         scopes: Vec::new(),
         lits: std::collections::HashMap::new(),
@@ -911,6 +916,8 @@ struct Gen<'a> {
     indent: usize,
     tmp: usize,
     checked: &'a Checked,
+    /// The operands to copy at once (see `order`).
+    held: HashSet<*const Expr>,
     /// Inside a `mutating` method, `self` is a pointer.
     in_mutating: bool,
     /// Inside an `init`, which returns `self`.
@@ -1551,6 +1558,7 @@ impl<'a> Gen<'a> {
     }
 
     fn stmt(&mut self, s: &Stmt) {
+        self.note_held(s);
         match &s.kind {
             StmtKind::VarDecl { name, init: None, resolved, .. } => {
                 // Zero (and so releasable) until assigned. Globals start zeroed.
@@ -1965,6 +1973,15 @@ impl<'a> Gen<'a> {
     /// Returns a C expression. Calls are hoisted into temporaries where
     /// needed so that evaluation order matches Swift's left-to-right order.
     fn expr(&mut self, e: &Expr) -> String {
+        let v = self.expr_inner(e);
+        if self.held.is_empty() || !self.held.remove(&std::ptr::from_ref(e)) {
+            return v;
+        }
+        let v = self.hoist(e.ty, v);
+        if self.managed(e.ty) { self.owned(e.ty, &self.retain_e(e.ty, &v)) } else { v }
+    }
+
+    fn expr_inner(&mut self, e: &Expr) -> String {
         match &e.kind {
             ExprKind::Try(_, x) | ExprKind::Await(x) | ExprKind::Checked(x) => self.expr(x),
             ExprKind::Int(v) => {
@@ -2047,10 +2064,7 @@ impl<'a> Gen<'a> {
             ExprKind::ForceUnwrap(x) => {
                 let v = self.expr(x);
                 let t = self.hoist(x.ty, v);
-                self.line(&format!(
-                    "if (!{}) ts_fatal(\"Unexpectedly found nil while unwrapping an Optional value\");",
-                    opt_has(x.ty, &t)
-                ));
+                self.line(&format!("if (!{}) ts_fatal(\"{NIL_MSG}\");", opt_has(x.ty, &t)));
                 format!("{t}.val")
             }
             ExprKind::BindOptional(x) => {
@@ -2069,6 +2083,9 @@ impl<'a> Gen<'a> {
                 self.line("{");
                 self.indent += 1;
                 self.opt_labels.push(label.clone());
+                if let Some(bound) = bound_before_arguments(inner) {
+                    self.expr(bound);
+                }
                 let v = self.expr(inner);
                 self.opt_labels.pop();
                 if e.ty == Type::Void {
@@ -3123,6 +3140,30 @@ impl<'a> Gen<'a> {
             ExprKind::TupleField(base, i) => format!("{}.p{i}", self.place(base)),
             ExprKind::Paren(inner) => self.place(inner),
             ExprKind::Access(x, a) => self.access(x, a),
+            ExprKind::ForceUnwrap(x) | ExprKind::BindOptional(x) => {
+                let absent = match &e.kind {
+                    ExprKind::ForceUnwrap(_) => format!("ts_fatal(\"{NIL_MSG}\")"),
+                    _ => format!("goto {}", self.opt_labels.last().expect("optional chain label")),
+                };
+                if let ExprKind::Subscript(base, index) = &x.without_parens().kind
+                    && base.ty.dict_types().is_some()
+                {
+                    let kv = self.expr(index);
+                    let k = self.hoist(index.ty, kv);
+                    let b = self.place(base);
+                    self.line(&format!("if (!ts_dict_get({b}, &{k})) {absent};"));
+                    let p = self.fresh();
+                    self.line(&format!(
+                        "{} *{p} = ts_dict_slot(&{b}, &{}, &{k}, NULL);",
+                        c_type(e.ty),
+                        dict_desc(base.ty)
+                    ));
+                    return format!("(*{p})");
+                }
+                let p = self.place(x);
+                self.line(&format!("if (!{}) {absent};", opt_has(x.ty, &p)));
+                format!("{p}.val")
+            }
             _ => self.expr(e),
         }
     }
@@ -4303,6 +4344,8 @@ fn is_equatable(checked: &Checked, t: Type) -> bool {
 fn contains_call_any(args: &[Arg]) -> bool {
     args.iter().any(|a| contains_call(&a.value))
 }
+
+const NIL_MSG: &str = "Unexpectedly found nil while unwrapping an Optional value";
 
 /// Exclusive access (`sema::exclusivity`): the accesses in progress, a list
 /// through the stack frames of the calls they last for.

@@ -889,10 +889,25 @@ impl Normalizer<'_> {
     }
 
     fn stmt(&mut self, mut s: Stmt, out: &mut Vec<Stmt>) -> Result<()> {
+        let span = s.span;
         if let StmtKind::If { conds, .. } | StmtKind::Guard { conds, .. } = &mut s.kind
             && let Some(k) = self.later_effect(conds)
         {
             return self.split_conds(s, k, out);
+        }
+        // A loop's condition is evaluated again every time around, so one that
+        // can throw moves into the loop: `while true { guard c else { break } ... }`.
+        if let StmtKind::While { conds, body } = &mut s.kind {
+            let mut effect = |c: &mut Cond| match c {
+                Cond::Expr(e) | Cond::Let { value: e, .. } | Cond::Case { value: e, .. } => self.effect(e),
+            };
+            if conds.iter_mut().any(&mut effect) {
+                let mut always = Expr::new(ExprKind::Bool(true), span);
+                always.ty = Type::Bool;
+                let conds = std::mem::replace(conds, vec![Cond::Expr(always)]);
+                let els = Block { stmts: vec![Stmt { kind: StmtKind::Break(None), span }] };
+                body.stmts.insert(0, Stmt { kind: StmtKind::Guard { conds, els }, span });
+            }
         }
         // `await print(x)` is `print(x)`, which the back ends only take as a
         // statement, and `c ? print(x) : print(y)` is an `if`.

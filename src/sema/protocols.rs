@@ -729,6 +729,7 @@ impl Checker {
             return match p {
                 "Equatable" => self.is_equatable(t),
                 "Hashable" => self.is_hashable(t),
+                "Sequence" => builtin_element(t).is_some(),
                 "Comparable" => t.is_numeric() || matches!(t, Type::String | Type::Character),
                 "CustomStringConvertible" => t.is_numeric() || matches!(t, Type::String | Type::Character | Type::Bool),
                 _ => false,
@@ -833,9 +834,6 @@ impl Checker {
         let Some(it_ty) = self.sequence_iterator(id) else {
             return Err(Diagnostic::error(seq.span, format!("for-in loop requires '{t}' to conform to 'Sequence'")));
         };
-        if *tuple {
-            return Err(Diagnostic::error(span, "tuple patterns over a custom sequence are not supported yet"));
-        }
         self.counter += 1;
         let it = format!("iterator {}", self.counter);
         let seq = std::mem::replace(seq, Expr::new(ExprKind::Nil, span));
@@ -866,9 +864,18 @@ impl Checker {
             target: CallTarget::Unresolved,
         };
         self.counter += 1;
-        let (name, name_span) = vars[0].clone().unwrap_or((format!("_unused {}", self.counter), span));
+        let (mut name, mut name_span) = (format!("_unused {}", self.counter), span);
+        let mut body = std::mem::take(body);
+        if *tuple {
+            // `let (a, b) = element` at the start of the body.
+            name = format!("element {}", self.counter);
+            let init = Expr::new(ExprKind::Name(name.clone()), span);
+            let kind = StmtKind::TupleDecl { mutable: false, names: std::mem::take(vars), init, types: Vec::new() };
+            body.stmts.insert(0, Stmt { kind, span });
+        } else if let Some(var) = vars[0].take() {
+            (name, name_span) = var;
+        }
         let cond = Cond::Let { mutable: false, name, name_span, value: Expr::new(next, span), ty: Type::Unknown };
-        let body = std::mem::take(body);
         let lp = Stmt { kind: StmtKind::While { conds: vec![cond], body }, span };
         *s = Stmt { kind: StmtKind::Block(Block { stmts: vec![decl, lp] }), span };
         self.stmt(s)
@@ -1064,6 +1071,7 @@ fn synthesized_eq(type_name: &str, fields: &[FieldDecl], cases: Option<&[EnumCas
         convention: ParamConvention::Default,
         escaping: false,
         variadic: false,
+        autoclosure: false,
     };
     FuncDecl {
         body_end: None,

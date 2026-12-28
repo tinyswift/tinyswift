@@ -1,8 +1,11 @@
 # Files of Swift's benchmark/single-source that tinyswift must build and run
 # correctly (scripts/swift-bench.py).
 Ackermann
+AngryPhonebook
 ArrayLiteral
+ArrayOfGenericRef
 ArrayOfPOD
+ArrayOfRef
 ArraySetElement
 ArraySubscript
 COWArrayGuaranteedParameterOverhead
@@ -14,7 +17,9 @@ DeadArray
 DictionaryLiteralTest
 Exclusivity
 Fibonacci
+FlattenList
 Hanoi
+InsertCharacter
 Integrate
 Join
 LinkedList
@@ -26,10 +31,12 @@ ObjectAllocation
 ObserverClosure
 ObserverForwarderStruct
 OpenClose
+Phonebook
 PolymorphicCalls
 ProtocolDispatch
 ProtocolDispatch2
 RC4
+RangeOverlaps
 RecursiveOwnedParameter
 Sim2DArray
 SortArrayInClass
@@ -38,6 +45,7 @@ SortLettersInPlace
 SortStrings
 StrComplexWalk
 StrToInt
+StringBuilder
 StringEnum
 StringRepeating
 StringSwitch

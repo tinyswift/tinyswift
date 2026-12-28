@@ -527,6 +527,18 @@ impl<'a> FnBuilder<'a> {
         Ok(Place { tys, ..place })
     }
 
+    /// The value in `d[key]!`, or `d[key]?` if not `forced`, as storage.
+    pub(super) fn dict_value_place(&mut self, base: &'a Expr, key: &'a Expr, forced: bool) -> Result<Place> {
+        let k = self.expr(key)?;
+        let pb = self.place(base)?;
+        let d = self.read_place(&pb)[0];
+        let (i, _) = self.dict_find(base.ty, d, &k, key.span)?;
+        let zero = self.int(0);
+        let found = self.emit(Type::Bool, Op::Binary(BinOp::Ge, i, zero));
+        self.need_value(found, forced, &pb, &k);
+        self.entry_of(pb, base.ty, &k, None, key.span)
+    }
+
     /// The value for key `k` in the dictionary (of type `t`) in `pb`. If there
     /// is none, it is `dflt`, or zeros, which are no value yet.
     pub(super) fn entry_of(

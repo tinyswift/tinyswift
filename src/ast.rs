@@ -677,6 +677,29 @@ pub struct Closure {
     pub ret_type: Type,
 }
 
+impl Closure {
+    /// The closure that an `@autoclosure` parameter gets for `value`.
+    pub fn delaying(value: Expr) -> Expr {
+        let span = value.span;
+        let c = Closure {
+            params: Vec::new(),
+            implicit_params: true,
+            used_params: 0,
+            ret: None,
+            is_async: false,
+            throws: false,
+            trailing: false,
+            body: Block { stmts: vec![Stmt { kind: StmtKind::Expr(value), span }] },
+            symbol: String::new(),
+            capture_list: Vec::new(),
+            captures: Vec::new(),
+            param_types: Vec::new(),
+            ret_type: Type::Unknown,
+        };
+        Expr::new(ExprKind::Closure(Box::new(c)), span)
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TryKind {
     Plain,
@@ -705,6 +728,14 @@ pub struct Expr {
 impl Expr {
     pub fn new(kind: ExprKind, span: Span) -> Self {
         Expr { kind, span, ty: Type::Unknown }
+    }
+
+    /// `x` in `((x))`.
+    pub fn without_parens(&self) -> &Expr {
+        match &self.kind {
+            ExprKind::Paren(x) => x.without_parens(),
+            _ => self,
+        }
     }
 }
 
@@ -915,6 +946,30 @@ pub struct Param {
     /// `xs: Int...`: the arguments in its place are passed as an array
     /// (the parameter's type, `[Int]`).
     pub variadic: bool,
+    /// `@autoclosure`: the argument is an expression that the function
+    /// evaluates by calling the parameter.
+    pub autoclosure: bool,
+}
+
+/// How a call's arguments become the argument of a parameter.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Passing {
+    /// One argument, as it is written.
+    Value,
+    /// The arguments of a variadic parameter: an array.
+    Pack,
+    /// The expression for an `@autoclosure` parameter: a closure.
+    Autoclosure,
+}
+
+impl Param {
+    pub fn passing(&self) -> Passing {
+        match self {
+            Param { variadic: true, .. } => Passing::Pack,
+            Param { autoclosure: true, .. } => Passing::Autoclosure,
+            _ => Passing::Value,
+        }
+    }
 }
 
 /// How a parameter receives its argument.

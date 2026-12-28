@@ -158,6 +158,8 @@ extension Lower {
             p.steps.append(.force(inner))
             p.ty = inner
             return p
+        case .bind(let x):
+            return try boundPlace(x)
         case .field(let base, let k):
             let t = try typeOf(e, nil)
             var p = try place(base)
@@ -197,6 +199,32 @@ extension Lower {
         // copy.
         let v = own(try lower(e, nil))
         return Place(root: .local(local("", v, true)), ty: v.ty)
+    }
+
+    // `x?` in `x?.append(1)`: leaves the optional chain if `x` is nil.
+    func boundPlace(_ x: Expr) throws -> Place {
+        if !hasCall(x) {
+            // Reading it twice makes no difference, and copies nothing.
+            let v = borrowed(try lower(x, nil))
+            f.chains[f.chains.count - 1].append(branch(isSome(v)))
+            return try place(.force(x))
+        }
+        var p = try place(x)
+        guard let inner = optionalInner(p.ty) else {
+            throw missing("this place")
+        }
+        let o = try open(p, p.steps.count)
+        let has = isSome(readSlot(o.slot, p.ty))
+        try close(o)
+        let none = branch(has)
+        let go = edge()
+        resume(none)
+        releaseHeld(p)
+        f.chains[f.chains.count - 1].append(edge())
+        resume(go)
+        p.steps.append(.force(inner))
+        p.ty = inner
+        return p
     }
 
     func memberPlace(_ base: Expr, _ field: String) throws -> Place {

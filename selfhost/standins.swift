@@ -849,7 +849,7 @@ extension Checker {
         ret = nil
         (inInit, selfMutating, nonisolatedCtx, genericsOK) = (false, false, false, false)
         (optDepth, tryDepth, awaitDepth, exprDepth, callDepth) = (0, 0, 0, 0, 0)
-        (nonescapingArg, assignTarget, localFunction, sliceOK) = (false, false, false, false)
+        (nonescapingArg, assignTarget, localFunction) = (false, false, false)
         (lockClosure, optionalResult, nilReturns) = (false, false, false)
         starting = Starting()
     }
