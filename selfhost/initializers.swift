@@ -77,6 +77,19 @@ func addFlags(_ items: [Item]) -> [Item] {
     return out
 }
 
+// How far the initializer being checked is. An object of its own, because
+// each value in `Checker` itself takes stack space in all its methods.
+final class Starting {
+    // Where it may not use `self` yet, and what keeps the expression being
+    // checked from it (at most one).
+    var unsetAt: [Int: [NotSet]] = [:]
+    var unset: [NotSet] = []
+    // Whether this is inside a `defer`.
+    var inDefer = false
+    // How many closures there are around the function being checked.
+    var outerClosures = 0
+}
+
 // Whether `e` has a `try` whose errors leave it.
 func throwsOut(_ e: Expr) -> Bool {
     switch e.kind {
@@ -562,7 +575,7 @@ extension Checker {
             break
         }
         // Swift checks a `defer` block like a function of its own.
-        return isOwn(field) && !inDefer && closureBases.count == outerClosures && !unset.contains { $0.call == "self.init" }
+        return isOwn(field) && !starting.inDefer && closureBases.count == starting.outerClosures && !starting.unset.contains { $0.call == "self.init" }
     }
 
     // Whether the type being checked declares the stored property `name`
@@ -580,11 +593,11 @@ extension Checker {
     // Rejects a use of `self` before it has a value: `how` is what it is
     // used in (or empty), and `name` its name.
     func checkSelfSet(_ how: String, _ name: String, _ at: Int) throws {
-        guard let u = unset.first else {
+        guard let u = starting.unset.first else {
             return
         }
         let notes = u.fields.filter { $0 != "self" }.map { "'self.\($0)' not initialized" }
-        if closureBases.count > outerClosures {
+        if closureBases.count > starting.outerClosures {
             throw CheckError(message: "'self' captured by a closure before all members were initialized", at: at)
                 .noted(all: notes)
         }

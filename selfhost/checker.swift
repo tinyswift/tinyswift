@@ -1648,14 +1648,9 @@ struct Checker {
     // The type whose static member is being checked.
     var staticCtx: String? = nil
     var inInit = false
-    // Where an initializer may not use `self` yet, and what keeps the
-    // expression being checked from it (at most one).
-    var unsetAt: [Int: [NotSet]] = [:]
-    var unset: [NotSet] = []
-    // Whether this is inside a `defer`.
-    var inDefer = false
-    // How many closures there are around the function being checked.
-    var outerClosures = 0
+    // What the function being checked may not use yet, if it is an
+    // initializer.
+    var starting = Starting()
     // The structs in declaration order.
     var structOrder: [String] = []
     // The classes, superclasses first.
@@ -3964,7 +3959,7 @@ struct Checker {
         if !structs.keys.contains(where: { spanType(.named($0)) != nil }) {
             return
         }
-        var top = SpanWalk(Mover(self))
+        let top = SpanWalk(Mover(self))
         for item in items {
             if case .statement(let st) = item {
                 try top.stmt(st)
@@ -3993,7 +3988,7 @@ struct Checker {
         var m = Mover(self)
         m.c.typeParams = types
         try m.enter(f, sig, owner)
-        var walk = SpanWalk(m)
+        let walk = SpanWalk(m)
         try walk.block(f.body)
     }
 
@@ -5208,16 +5203,14 @@ struct Checker {
             }
         }
         var missing: [String] = []
-        let outside = (unsetAt, unset, inDefer, outerClosures)
-        unsetAt = [:]
+        let outside = starting
+        starting = Starting()
         if f.kind == "init", let o = owner {
             let found = try followInit(f, o)
             missing = found.0
-            unsetAt = found.2
+            starting.unsetAt = found.2
         }
-        unset = []
-        inDefer = false
-        outerClosures = closureBases.count
+        starting.outerClosures = closureBases.count
         let saved = scopes
         let isLocal = localFunction
         localFunction = false
@@ -5282,7 +5275,7 @@ struct Checker {
         staticCtx = nil
         selfMutating = false
         inInit = false
-        (unsetAt, unset, inDefer, outerClosures) = outside
+        starting = outside
         ret = nil
         scopes = saved
         if isInit, let o = owner {
@@ -5337,11 +5330,11 @@ struct Checker {
     }
 
     mutating func stmt(_ s: Stmt) throws {
-        let outer = unset
-        if !unsetAt.isEmpty, let u = unsetAt[s.at] {
-            unset = u
+        let outer = starting.unset
+        if !starting.unsetAt.isEmpty, let u = starting.unsetAt[s.at] {
+            starting.unset = u
         }
-        defer { unset = outer }
+        defer { starting.unset = outer }
         do {
             try checkStmt(s)
             if safety != nil {
@@ -5501,12 +5494,12 @@ struct Checker {
             scopes.removeLast()
         case .repeatWhile(let body, let c):
             try block(body)
-            let outer = unset
-            if let u = unsetAt[c.at] {
-                unset = u
+            let outer = starting.unset
+            if let u = starting.unsetAt[c.at] {
+                starting.unset = u
             }
             try cond(c)
-            unset = outer
+            starting.unset = outer
         case .forRange(let v, let lo, let hi, _, let body):
             var lt = Ty.int
             var ht = Ty.int
@@ -5676,11 +5669,11 @@ struct Checker {
         case .deferStmt(let b):
             // Errors cannot leave a `defer` body.
             throwCtx.append(ThrowCtx(kind: "func"))
-            let outer = inDefer
-            inDefer = true
+            let outer = starting.inDefer
+            starting.inDefer = true
             defer {
                 throwCtx.removeLast()
-                inDefer = outer
+                starting.inDefer = outer
             }
             try block(b)
         case .block(let b):
@@ -6561,9 +6554,9 @@ struct Checker {
         }
         forcedTarget = nil
         assignTarget = true
-        let outer = unset
+        let outer = starting.unset
         if op == "=" && maySet(target) {
-            unset = []
+            starting.unset = []
         }
         let tt: Ty
         do {
@@ -6574,7 +6567,7 @@ struct Checker {
         }
         assignTarget = false
         // What follows looks at the target again.
-        unset = []
+        starting.unset = []
         var called = false
         do {
             called = try setterTarget(target)
@@ -6589,7 +6582,7 @@ struct Checker {
             }
             try checkAssignable(target, "assign to")
         }
-        unset = outer
+        starting.unset = outer
         // The changed copy is written back last (see `checkAssignable`).
         let forced = forcedTarget
         forcedTarget = nil
@@ -7381,13 +7374,13 @@ struct Checker {
                 break
             }
             sliceOK = ["count", "isEmpty", "first", "last"].contains(field)
-            let outer = unset
-            if !unset.isEmpty, case .selfRef = base.kind {
+            let outer = starting.unset
+            if !starting.unset.isEmpty, case .selfRef = base.kind {
                 try checkSelfSet("property access", field, access.nameAt)
-                unset = []
+                starting.unset = []
             }
             let bt = try expr(base, nil)
-            unset = outer
+            starting.unset = outer
             if let g = try extensionGetter(bt, field) {
                 use(g)
                 return g.ret
@@ -12375,8 +12368,10 @@ func spanType(_ t: Ty?) -> Bool? {
 }
 
 // Rejects the use of a span after its array was changed, or, for a
-// `MutableSpan`, used (src/sema/spans.rs).
-struct SpanWalk {
+// `MutableSpan`, used (src/sema/spans.rs). A class, because its methods call
+// each other for nested statements, and each would otherwise take stack space
+// for a copy of the `Checker` in it.
+final class SpanWalk {
     // Follows along for the types and the variables in scope.
     var m: Mover
     // By the variables' keys.
@@ -12398,6 +12393,18 @@ struct SpanWalk {
         m = mover
     }
 
+    func copy() -> SpanWalk {
+        let new = SpanWalk(m)
+        new.views = views
+        new.held = held
+        new.ended = ended
+        new.endedAt = endedAt
+        new.lent = lent
+        new.collecting = collecting
+        new.collected = collected
+        return new
+    }
+
     func joined(_ a: [String]?, _ b: [String]?) -> [String]? {
         guard let x = a else {
             return b
@@ -12415,7 +12422,7 @@ struct SpanWalk {
 
     // ---- statements ----
 
-    mutating func block(_ b: [Stmt]) throws {
+    func block(_ b: [Stmt]) throws {
         m.pushScope()
         defer { m.popScope() }
         var deferred: [Stmt] = []
@@ -12436,12 +12443,12 @@ struct SpanWalk {
         }
     }
 
-    mutating func release(_ name: String) {
+    func release(_ name: String) {
         held.removeAll(where: { $0 == name })
     }
 
     // The state after `b`, which runs from the state `start`.
-    mutating func branch(_ b: [Stmt], _ start: [String]?) throws -> [String]? {
+    func branch(_ b: [Stmt], _ start: [String]?) throws -> [String]? {
         let saved = ended
         ended = start
         try block(b)
@@ -12451,13 +12458,13 @@ struct SpanWalk {
     }
 
     // A loop body, which may run again after itself.
-    mutating func repeated(_ b: [Stmt]) throws {
+    func repeated(_ b: [Stmt]) throws {
         for _ in 0..<2 {
             ended = joined(ended, try branch(b, ended))
         }
     }
 
-    mutating func conds(_ cs: [Cond], _ declares: Bool) throws {
+    func conds(_ cs: [Cond], _ declares: Bool) throws {
         for cd in cs {
             switch cd {
             case .expr(let e), .bind(_, _, let e, _), .match(_, let e):
@@ -12469,14 +12476,14 @@ struct SpanWalk {
         }
     }
 
-    mutating func loop(_ vs: [String], _ types: [Ty], _ body: [Stmt]) throws {
+    func loop(_ vs: [String], _ types: [Ty], _ body: [Stmt]) throws {
         m.pushScope()
         try m.declareAll(vs, types)
         try repeated(body)
         m.popScope()
     }
 
-    mutating func stmt(_ s: Stmt) throws {
+    func stmt(_ s: Stmt) throws {
         do {
             try walkStmt(s)
         } catch let error as CheckError {
@@ -12484,7 +12491,7 @@ struct SpanWalk {
         }
     }
 
-    mutating func walkStmt(_ s: Stmt) throws {
+    func walkStmt(_ s: Stmt) throws {
         switch s.kind {
         case .varDecl(_, let name, _, let initial):
             var view: SpanView? = nil
@@ -12573,7 +12580,7 @@ struct SpanWalk {
             guard let sig = m.c.localFuncSig(f.name, paramLabels(f)) else {
                 return
             }
-            var inner = self
+            let inner = copy()
             inner.m = try m.localFunction(f, sig)
             inner.collecting = true
             inner.collected = []
@@ -12604,14 +12611,14 @@ struct SpanWalk {
     }
 
     // The variable `name` holds a new value.
-    mutating func bind(_ name: String, _ view: SpanView?) {
+    func bind(_ name: String, _ view: SpanView?) {
         views[name] = view
         release(name)
         ended = ended?.filter { $0 != name }
     }
 
     // What the span `e` views, if that is (part of) a variable.
-    mutating func spanView(_ e: Expr) -> SpanView? {
+    func spanView(_ e: Expr) -> SpanView? {
         guard let mutable = spanType(m.typeOf(e)) else {
             return nil
         }
@@ -12631,7 +12638,7 @@ struct SpanWalk {
 
     // What a span made from `b` views. A part of a `Span`, which is a copy,
     // views what that does, and that of a `MutableSpan` borrows it.
-    mutating func viewFrom(_ b: Expr, _ mutable: Bool) -> SpanView? {
+    func viewFrom(_ b: Expr, _ mutable: Bool) -> SpanView? {
         if spanType(m.typeOf(b)) != false, let p = path(b) {
             return SpanView(of: p.0, mutable: mutable)
         }
@@ -12643,7 +12650,7 @@ struct SpanWalk {
 
     // ---- expressions ----
 
-    mutating func expr(_ e: Expr, _ write: Bool, _ want: Ty? = nil) throws {
+    func expr(_ e: Expr, _ write: Bool, _ want: Ty? = nil) throws {
         do {
             try walkExpr(e, write, want)
         } catch let error as CheckError {
@@ -12651,7 +12658,7 @@ struct SpanWalk {
         }
     }
 
-    mutating func walkExpr(_ e: Expr, _ write: Bool, _ want: Ty?) throws {
+    func walkExpr(_ e: Expr, _ write: Bool, _ want: Ty?) throws {
         if !collecting {
             try closures(e, want)
         }
@@ -12696,14 +12703,14 @@ struct SpanWalk {
     }
 
     // A closure captures these variables.
-    mutating func hold(_ names: [String]) {
+    func hold(_ names: [String]) {
         for n in names where views[unique(n)] != nil {
             held.append(unique(n))
         }
     }
 
     // The bodies of the closures in `e`, which run apart from it.
-    mutating func closures(_ e: Expr, _ want: Ty?) throws {
+    func closures(_ e: Expr, _ want: Ty?) throws {
         switch e.kind {
         case .name(let n):
             if m.key(n) == nil, let sig = m.c.localFuncs(n).first {
@@ -12714,7 +12721,7 @@ struct SpanWalk {
             guard let inner = m.enter(cl, m.typeOf(e, want), false) else {
                 return
             }
-            var walk = self
+            let walk = copy()
             walk.m = inner
             walk.ended = []
             try walk.block(cl.body)
@@ -12738,7 +12745,7 @@ struct SpanWalk {
     }
 
     // `span.bytes` and `span.mutableBytes`, which are calls.
-    mutating func isBytes(_ e: Expr) -> Bool {
+    func isBytes(_ e: Expr) -> Bool {
         if case .member(let b, let f) = e.kind, f == "bytes" || f == "mutableBytes" {
             return m.c.typeNamed(b) == nil && spanType(m.typeOf(b)) != nil
         }
@@ -12747,7 +12754,7 @@ struct SpanWalk {
 
     // The variable and stored properties that `e` is, and whether that is
     // the way to only a part of them.
-    mutating func path(_ e: Expr) -> ([String], Bool)? {
+    func path(_ e: Expr) -> ([String], Bool)? {
         switch e.kind {
         case .name(let n):
             if m.key(n) == nil, case .selfField = m.c.lookup(n) {
@@ -12796,7 +12803,7 @@ struct SpanWalk {
     }
 
     // The path of `b`, then `name` (some part of it when empty).
-    mutating func step(_ b: Expr, _ name: String) -> ([String], Bool)? {
+    func step(_ b: Expr, _ name: String) -> ([String], Bool)? {
         guard let found = path(b) else {
             return nil
         }
@@ -12805,7 +12812,7 @@ struct SpanWalk {
     }
 
     // What `e` uses, in the order it runs.
-    mutating func uses(_ e: Expr, _ write: Bool, _ want: Ty?, _ out: inout [SpanUse]) throws {
+    func uses(_ e: Expr, _ write: Bool, _ want: Ty?, _ out: inout [SpanUse]) throws {
         if case .member(let b, "mutableSpan") = e.kind, spanType(m.typeOf(e)) == true {
             try uses(b, true, nil, &out)
             return
@@ -12836,7 +12843,7 @@ struct SpanWalk {
             guard let inner = m.enter(cl, m.typeOf(e, want), true) else {
                 return
             }
-            var walk = self
+            let walk = copy()
             walk.m = inner
             walk.collecting = true
             walk.collected = []
