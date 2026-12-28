@@ -14,6 +14,10 @@ func __irShow<T>(_ out: String, _ x: T) -> String { fatalError() }
 func __irEqual<T>(_ a: T, _ b: T) -> Bool { fatalError() }
 func __irHash<T>(_ x: T) -> Int { fatalError() }
 func __irSetShared<T>(_ a: [T], _ i: Int, _ x: T) { fatalError() }
+// Makes room for `n` (more than 0) more items.
+func __irRoom<T>(_ xs: inout [T], _ n: Int) { fatalError() }
+// The address, less 32, of an item that may be changed there.
+func __irPlace<T>(_ xs: inout [T], _ i: Int) -> Int { fatalError() }
 func __irNow(_ wall: Bool) -> Int { fatalError() }
 func __irByte(_ s: String, _ i: Int) -> UInt8 { fatalError() }
 func __irAppendByte(_ s: inout String, _ b: UInt8) { fatalError() }
@@ -249,6 +253,10 @@ func __arrAppendAll<T>(_ xs: inout [T], _ ys: [T]) {
         xs = ys
         return
     }
+    if ys.isEmpty {
+        return
+    }
+    __irRoom(&xs, ys.count)
     for y in ys {
         xs.append(y)
     }
@@ -259,6 +267,9 @@ func __arrRepeating<T>(_ x: T, _ n: Int) -> [T] {
         fatalError("Can't construct Array with count < 0")
     }
     var out: [T] = []
+    if n > 0 {
+        __irRoom(&out, n)
+    }
     for _ in 0..<n {
         out.append(x)
     }
@@ -434,9 +445,8 @@ struct __Dict<K, V> {
     var slots: [Int] = []
     var count = 0
 
-    // The place of `key`'s entry, or -1.
-    func find(_ key: K) -> Int {
-        let h = __irHash(key) & 0x7FFF_FFFF_FFFF
+    // The place of the entry of `key`, whose hash is `h`, or -1.
+    func find(_ key: K, _ h: Int) -> Int {
         let mask = slots.count - 1
         var i = h & mask
         while true {
@@ -487,11 +497,10 @@ struct __Dict<K, V> {
         }
     }
 
-    mutating func add(_ key: K, _ value: V) {
+    mutating func add(_ key: K, _ value: V, _ h: Int) {
         if (hashes.count + 1) * 4 > slots.count * 3 {
             rebuild(2 * (count + 1))
         }
-        let h = __irHash(key) & 0x7FFF_FFFF_FFFF
         place(h, hashes.count)
         keys.append(key)
         values.append(value)
@@ -507,12 +516,16 @@ struct __Dict<K, V> {
     }
 }
 
+func __dictHash<K>(_ key: K) -> Int {
+    return __irHash(key) & 0x7FFF_FFFF_FFFF
+}
+
 func __dictGet<K, V>(_ d: [K: V], _ key: K) -> V? {
     if __irIsZero(d) {
         return nil
     }
     let t: __Dict<K, V> = __irCast(d)
-    let i = t.find(key)
+    let i = t.find(key, __dictHash(key))
     if i < 0 {
         return nil
     }
@@ -534,10 +547,11 @@ func __dictSet<K, V>(_ d: inout [K: V], _ key: K, _ value: V?) {
         return
     }
     var t = __dictOpen(&d)
-    let i = t.find(key)
+    let h = __dictHash(key)
+    let i = t.find(key, h)
     if let v = value {
         if i < 0 {
-            t.add(key, v)
+            t.add(key, v, h)
         } else {
             t.values[i] = v
         }
@@ -551,10 +565,11 @@ func __dictSet<K, V>(_ d: inout [K: V], _ key: K, _ value: V?) {
 
 func __dictAdd<K, V>(_ d: inout [K: V], _ key: K, _ value: V) {
     var t = __dictOpen(&d)
-    if t.find(key) >= 0 {
+    let h = __dictHash(key)
+    if t.find(key, h) >= 0 {
         fatalError("Dictionary literal contains duplicate keys")
     }
-    t.add(key, value)
+    t.add(key, value, h)
     d = __irTake(&t)
 }
 
@@ -564,7 +579,7 @@ func __dictTake<K, V>(_ d: inout [K: V], _ key: K) -> V? {
         return nil
     }
     var t = __dictOpen(&d)
-    let i = t.find(key)
+    let i = t.find(key, __dictHash(key))
     if i < 0 {
         d = __irTake(&t)
         return nil
@@ -574,11 +589,19 @@ func __dictTake<K, V>(_ d: inout [K: V], _ key: K) -> V? {
     return v
 }
 
-func __dictTakeOr<K, V>(_ d: inout [K: V], _ key: K, _ other: V) -> V {
-    if let v = __dictTake(&d, key) {
-        return v
+// Where the value for `key` is, to be changed there; `other` is added if
+// there is none.
+func __dictPlace<K, V>(_ d: inout [K: V], _ key: K, _ other: V) -> Int {
+    var t = __dictOpen(&d)
+    let h = __dictHash(key)
+    var i = t.find(key, h)
+    if i < 0 {
+        t.add(key, other, h)
+        i = t.hashes.count - 1
     }
-    return other
+    let place = __irPlace(&t.values, i)
+    d = __irTake(&t)
+    return place
 }
 
 func __dictUpdate<K, V>(_ d: inout [K: V], _ key: K, _ value: V) -> V? {

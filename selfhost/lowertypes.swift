@@ -113,7 +113,9 @@ extension Lower {
             terminate("return")
             finish(["Int"], [])
         case "own":
-            try copy(name, h.ty)
+            copy(name, h.ty)
+        case "copy":
+            copyObject(name, h.ty)
         case "new":
             makeObject(name, h.ty)
         case "defaults", "setup":
@@ -148,7 +150,7 @@ extension Lower {
     func destroy(_ p: Int, _ t: Ty) throws {
         switch t {
         case .array(let elem):
-            _ = callRaw("$destroyArray", [p, int(isCounted(elem) ? 1 : 0)], [])
+            _ = callRaw("$destroyArray", [p, int(isCounted(elem) ? 1 : 0), int(stride(elem))], [])
             return
         case .function:
             free(p, 24)
@@ -188,18 +190,26 @@ extension Lower {
 
     // A function that gives an object that only the caller holds, for one
     // that is to be changed.
-    func copy(_ name: String, _ t: Ty) throws {
+    func copy(_ name: String, _ t: Ty) {
         begin(name)
         let p = fresh()
-        let count = callRaw("$references", [p], ["Int"])[0]
-        let shared = branch(binary("Bool", "eq", count, int(1)))
-        terminate("return %\(p)")
-        resume(shared)
         if case .named(let n) = t, info(n).noncopyable {
             terminate("return %\(p)")
             finish(["Int"], ["Int"])
             return
         }
+        let count = callRaw("$references", [p], ["Int"])[0]
+        let shared = branch(binary("Bool", "eq", count, int(1)))
+        terminate("return %\(p)")
+        resume(shared)
+        terminate("return %\(callRaw(helper("copy", t), [p], ["Int"])[0])")
+        finish(["Int"], ["Int"])
+    }
+
+    // The part of it that copies.
+    func copyObject(_ name: String, _ t: Ty) {
+        begin(name)
+        let p = fresh()
         var slots: [Int] = []
         for (k, x) in slotTypes(t).enumerated() {
             slots.append(own(Val(id: load(x, p, 16 + 8 * k), ty: x)).id)

@@ -66,9 +66,9 @@ enum Slot {
 
 // What storing a value back takes, in the slot of what holds it.
 enum Writeback {
-    // The dictionary's, the key, their types, the value in `Lower.temps`,
-    // and whether that isn't an optional.
-    case key(Slot, Val, Ty, Ty, Int, Bool)
+    // The dictionary's, the key, their types, and the value in
+    // `Lower.temps`.
+    case key(Slot, Val, Ty, Ty, Int)
     case setter(Slot, Sig, [Val], String, Int)
 }
 
@@ -345,24 +345,22 @@ extension Lower {
                 throw missing("this use of a weak or unowned property")
             case .element(let index, let array):
                 let old = readSlot(o.slot, array)
-                let unique = reserve(old.id, 0, array)
+                let unique = unique(old.id, array)
                 writeSlot(o.slot, unique)
-                o.slot = .memory(callRaw("$at", [unique, index], ["Int"])[0], 32)
+                o.slot = .memory(at(unique, index, arrayElem(array)!), 32)
             case .key(let key, let k, let v):
                 let old = readSlot(o.slot, .dict(k, v))
                 let r = try libraryRaw("__dictTake", [k, v], [old.id, key.id])
                 writeSlot(o.slot, r[1])
                 temps.append(r[0])
-                o.back.append(.key(o.slot, key, k, v, temps.count - 1, false))
+                o.back.append(.key(o.slot, key, k, v, temps.count - 1))
                 o.slot = .temp(temps.count - 1)
             case .keyDefault(let key, let other, let k, let v):
                 let old = readSlot(o.slot, .dict(k, v))
-                let r = try libraryRaw("__dictTakeOr", [k, v], [old.id, key.id, other.id])
+                let r = try libraryRaw("__dictPlace", [k, v], [old.id, key.id, other.id])
                 drop(other)
                 writeSlot(o.slot, r[1])
-                temps.append(r[0])
-                o.back.append(.key(o.slot, key, k, v, temps.count - 1, true))
-                o.slot = .temp(temps.count - 1)
+                o.slot = .memory(r[0], 32)
             case .force(let inner):
                 let old = readSlot(o.slot, .optional(inner))
                 check(isSome(old), "Unexpectedly found nil while unwrapping an Optional value")
@@ -393,11 +391,8 @@ extension Lower {
     func close(_ o: Opened) throws {
         for b in o.back.reversed() {
             switch b {
-            case .key(let slot, let key, let k, let v, let temp, let plain):
-                var x = Val(id: temps[temp], ty: plain ? v : .optional(v), owned: true)
-                if plain {
-                    x = wrap(x)
-                }
+            case .key(let slot, let key, let k, let v, let temp):
+                let x = Val(id: temps[temp], ty: .optional(v), owned: true)
                 let old = readSlot(slot, .dict(k, v))
                 writeSlot(slot, try libraryRaw("__dictSet", [k, v], [old.id, key.id, x.id])[0])
                 drop(x)
@@ -479,11 +474,20 @@ extension Lower {
         releaseHeld(p)
     }
 
-    // An array with room for `extra` more items that nothing else holds.
-    func reserve(_ a: Int, _ extra: Int, _ t: Ty) -> Int {
+    // An array that nothing else holds, ...
+    func unique(_ a: Int, _ t: Ty) -> Int {
+        return callRaw("$unique", ownArray(a, t), ["Int"])[0]
+    }
+
+    // ... with room for one more item.
+    func reserve(_ a: Int, _ t: Ty) -> Int {
+        return callRaw("$reserve", ownArray(a, t), ["Int"])[0]
+    }
+
+    func ownArray(_ a: Int, _ t: Ty) -> [Int] {
         let elem = arrayElem(t)!
         let kind = address(helper("destroy", t))
-        return callRaw("$reserve", [handOver(a, t), int(extra), int(isCounted(elem) ? 1 : 0), kind], ["Int"])[0]
+        return [handOver(a, t), int(isCounted(elem) ? 1 : 0), kind, int(stride(elem))]
     }
 
     // ---- calls -----------------------------------------------------------
@@ -1069,9 +1073,9 @@ extension Lower {
             } else if sig.name == "__irRepairUTF8" {
                 writeSlot(o.slot, callRaw("rt:_tsStrRepairUTF8", [v.id], ["Int"])[0])
             } else if let elem = arrayElem(p.ty) {
-                let a = reserve(v.id, 0, p.ty)
+                let a = unique(v.id, p.ty)
                 let last = binary("Int", "wsub", op("Int", "load [%\(a) + 16]"), int(1))
-                let gone = Val(id: load(elem, element(a, last), 32), ty: elem, owned: true)
+                let gone = Val(id: load(elem, element(a, last, elem), 32), ty: elem, owned: true)
                 store(a, 16, last)
                 writeSlot(o.slot, a)
                 drop(gone)
@@ -1079,6 +1083,28 @@ extension Lower {
             try close(o)
             releaseHeld(p)
             return voidVal
+        case "__irPlace", "__irRoom":
+            guard case .inOut(let x) = args[0].value.kind else {
+                return nil
+            }
+            let p = try place(x)
+            used(storage(p), true)
+            let o = try open(p, p.steps.count)
+            var a = readSlot(o.slot, p.ty).id
+            if sig.name == "__irRoom" {
+                let n = try value(args[1].value, .int)
+                let array = ownArray(a, p.ty)
+                a = callRaw("$room", [array[0], n.id, array[1], array[2], array[3]], ["Int"])[0]
+            } else {
+                a = unique(a, p.ty)
+            }
+            writeSlot(o.slot, a)
+            try close(o)
+            releaseHeld(p)
+            if sig.name == "__irRoom" {
+                return voidVal
+            }
+            return Val(id: at(a, try value(args[1].value, .int).id, arrayElem(p.ty)!), ty: .int)
         case "__irNow":
             guard case .bool(let wall) = args[0].value.kind else {
                 return nil
@@ -1097,7 +1123,7 @@ extension Lower {
             return Val(id: a.id, ty: t, owned: a.owned, risk: a.risk)
         case "__irSetShared":
             // Other references to the array see the change.
-            let at = callRaw("$at", [a.id, vals[1].id], ["Int"])[0]
+            let at = at(a.id, vals[1].id, vals[2].ty)
             let old = load(vals[2].ty, at, 32)
             store(at, 32, own(vals[2]).id)
             if isCounted(vals[2].ty) {
@@ -1466,9 +1492,9 @@ extension Lower {
                 let v = own(try value(args[0].value, elem, after: p.holds))
                 used(storage(p), true)
                 let o = try open(p, p.steps.count)
-                let a = reserve(readSlot(o.slot, at).id, 1, at)
+                let a = reserve(readSlot(o.slot, at).id, at)
                 let n = op("Int", "load [%\(a) + 16]")
-                store(element(a, n), 32, v.id)
+                store(element(a, n, elem), 32, v.id)
                 store(a, 16, binary("Int", "wadd", n, int(1)))
                 writeSlot(o.slot, a)
                 try close(o)
