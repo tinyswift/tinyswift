@@ -9,7 +9,8 @@
 // but no global variables. `_tsThread()` is the address of the running
 // thread's state (0 in programs with one thread), to which the addresses of
 // scratch space and allocator state below are relative.
-// Memory from 8192 to 32768 is its scratch space; the heap starts at 65536.
+// The first 32 bytes stay 0: the counts of null strings and arrays. Memory
+// from 8192 to 32768 is its scratch space; the heap starts at 65536.
 //
 // Floating-point printing: Swift prints the shortest decimal digits that
 // read back as the same value (and, among those, the closest). The digits
@@ -467,62 +468,390 @@ func _largeList(_ size: Int, _ step: Int) -> Int {
     return list + (size / step - 5) * 8
 }
 
+/// The size of the block for `size` bytes.
+func _blockSize(_ size: Int) -> Int {
+    let n = (size + 7) & -8
+    return n <= 1024 ? n : _largeBlock(n)
+}
+
+func _largeBlock(_ n: Int) -> Int {
+    let step = _largeStep(n)
+    return (n + step - 1) / step * step
+}
+
+/// Whether memory reaches (or now reaches) up to `end`.
+func _growMemory(_ end: Int) -> Bool {
+    let have = _tsMemorySize() * 65536
+    return end <= have || _tsMemoryGrow((end - have + 65535) / 65536) >= 0
+}
+
 func _tsAlloc(_ size: Int) -> Int {
-    var n = (size + 7) / 8 * 8
     if _tsParallel() {
-        return _allocParallel(n)
+        return _allocParallel((size + 7) & -8)
     }
+    let n = _blockSize(size)
+    let p = _allocDirty(n)
+    if p < 0 {
+        // The first use of this memory: it is zero.
+        return 0 &- p
+    }
+    var i = 0
+    while i < n {
+        _tsStore64(p &+ i, 0)
+        i += 8
+    }
+    return p
+}
+
+/// `_tsAlloc`, for memory that is written right away: it isn't always zero.
+func _allocBytes(_ size: Int) -> Int {
+    if _tsParallel() {
+        return _allocParallel((size + 7) & -8)
+    }
+    let p = _allocDirty(_blockSize(size))
+    return p < 0 ? 0 &- p : p
+}
+
+/// A block of `n` bytes that was used before, or minus the address of a new
+/// one.
+func _allocDirty(_ n: Int) -> Int {
     _tsStore64(_heapLive(), _tsLoad64(_heapLive()) &+ 1)
-    var list = 0
-    if n <= 1024 {
-        list = _freeList(n)
-    } else {
-        let step = _largeStep(n)
-        n = (n + step - 1) / step * step
-        list = _largeList(n, step)
+    var list = _freeList(n)
+    if n > 1024 {
+        list = _largeList(n, _largeStep(n))
     }
-    let head = Int(_tsLoad64(list))
+    let head = Int(truncatingIfNeeded: _tsLoad64(list))
     if head != 0 {
         _tsStore64(list, _tsLoad64(head))
-        var i = 0
-        while i < n {
-            _tsStore64(head + i, 0)
-            i += 8
-        }
         return head
     }
+    return 0 &- _allocFresh(n)
+}
+
+/// The next `n` bytes of the heap.
+func _allocFresh(_ n: Int) -> Int {
     var top = Int(_tsLoad64(_heapTop()))
     if top == 0 {
         top = 65536
     }
     let end = top + n
-    let have = _tsMemorySize() * 65536
-    if end > have {
-        if _tsMemoryGrow((end - have + 65535) / 65536) < 0 {
-            fatalError("out of memory")
-        }
+    if !_growMemory(end) {
+        fatalError("out of memory")
     }
     _tsStore64(_heapTop(), UInt64(end))
     return top
 }
 
 func _tsFree(_ p: Int, _ size: Int) {
-    let n = (size + 7) / 8 * 8
     if _tsParallel() {
-        _freeParallel(p, n)
+        _freeParallel(p, (size + 7) & -8)
         return
     }
+    let n = _blockSize(size)
     _tsStore64(_heapLive(), _tsLoad64(_heapLive()) &- 1)
     var list = _freeList(n)
     if n > 1024 {
-        let step = _largeStep(n)
-        list = _largeList((n + step - 1) / step * step, step)
+        list = _largeList(n, _largeStep(n))
     }
     _tsStore64(p, _tsLoad64(list))
-    _tsStore64(list, UInt64(p))
+    _tsStore64(list, UInt64(truncatingIfNeeded: p))
+}
+
+// The same for arrays, which the LLVM backend keeps apart (`memory_tag`).
+func _tsAllocArray(_ size: Int) -> Int { _tsAlloc(size) }
+func _tsFreeArray(_ p: Int, _ size: Int) { _tsFree(p, size) }
+
+/// Makes the block of `old` bytes at `p` one of `new` bytes if nothing comes
+/// after it, as when a program builds one large array or string: that
+/// neither copies it each time nor leaves the smaller blocks behind.
+func _tsExtend(_ p: Int, _ old: Int, _ new: Int) -> Bool {
+    if _tsParallel() || p + _blockSize(old) != Int(_tsLoad64(_heapTop())) {
+        return false
+    }
+    let end = p + _blockSize(new)
+    if !_growMemory(end) {
+        return false
+    }
+    _tsStore64(_heapTop(), UInt64(end))
+    return true
 }
 
 /// The number of blocks allocated and not yet freed.
+// ---- sorting ------------------------------------------------------------------
+// A stable sort for arrays of any type. Each of its functions first takes
+// what is the same in all of one sort: the size `w` of an item, a function
+// that says whether the item at one address comes before the one at another
+// (`$arr_less...`), and the program's comparison with its environment, which
+// that function passes on. `ir::specialize` makes a version of the functions
+// for every combination of these in a program, with the comparison inlined.
+//
+// Runs that are already in order are kept and merged. Everything else goes
+// through a quicksort that moves items without branching on what it compared:
+// the processor can't predict that, and a wrong guess costs more than the
+// comparison. Whatever the comparison answers, the result has the same items.
+
+/// How many items are few enough for `_sortFew`.
+func _sortSmall() -> Int { 20 }
+
+/// Sorts the `n` items at `p`.
+func _tsSort(_ w: Int, _ less: Int, _ f: Int, _ env: Int, _ p: Int, _ n: Int) {
+    if n < 2 {
+        return
+    }
+    // Space to move items to, and for one more. The quicksort needs as much
+    // as it sorts, but merging only half of it: what is large is sorted in
+    // two halves.
+    var room = 0
+    if n > _sortSmall() {
+        room = n * w <= 8_388_608 ? n : n - n / 2
+    }
+    let t = _tsAlloc(room * w + w)
+    _sortItems(w, less, f, env, p, n, t, room)
+    _tsFree(t, room * w + w)
+}
+
+/// Copies an item.
+func _sortMove(_ w: Int, _ to: Int, _ from: Int) {
+    if w == 8 {
+        _tsStore64(to, _tsLoad64(from))
+        return
+    }
+    if w == 16 {
+        let a = _tsLoad64(from)
+        let b = _tsLoad64(from &+ 8)
+        _tsStore64(to, a)
+        _tsStore64(to &+ 8, b)
+        return
+    }
+    if w == 4 {
+        _tsStore32(to, _tsLoad32(from))
+        return
+    }
+    var i = 0
+    if w < 8 {
+        while i < w {
+            _tsStore8(to &+ i, _tsLoad8(from &+ i))
+            i = i &+ 1
+        }
+        return
+    }
+    while i < w {
+        _tsStore64(to &+ i, _tsLoad64(from &+ i))
+        i = i &+ 8
+    }
+}
+
+/// Sorts `n` items; there is space for `room` and one more at `t`.
+func _sortItems(_ w: Int, _ less: Int, _ f: Int, _ env: Int, _ p: Int, _ n: Int, _ t: Int, _ room: Int) {
+    if n <= _sortSmall() {
+        _sortFew(w, less, f, env, p, n, t)
+        return
+    }
+    let run = _sortRun(w, less, f, env, p, n)
+    if run == n {
+        return
+    }
+    if run * 4 >= n {
+        _sortItems(w, less, f, env, p + run * w, n - run, t, room)
+        _sortMerge(w, less, f, env, p, run, n, t)
+        return
+    }
+    if n <= room {
+        var limit = 0
+        while n >> limit > 0 {
+            limit += 1
+        }
+        _sortQuick(w, less, f, env, p, n, t, limit * 2)
+        return
+    }
+    let half = n / 2
+    _sortItems(w, less, f, env, p, half, t, room)
+    _sortItems(w, less, f, env, p + half * w, n - half, t, room)
+    _sortMerge(w, less, f, env, p, half, n, t)
+}
+
+/// How many items from the first on are in order. If each comes before the
+/// one it follows, it turns them around first.
+func _sortRun(_ w: Int, _ less: Int, _ f: Int, _ env: Int, _ p: Int, _ n: Int) -> Int {
+    let end = p + n * w
+    var q = p + w
+    if !_tsCallLess(less, f, env, q, p) {
+        q = q &+ w
+        while q < end && !_tsCallLess(less, f, env, q, q &- w) {
+            q = q &+ w
+        }
+        return (q - p) / w
+    }
+    q = q &+ w
+    while q < end && _tsCallLess(less, f, env, q, q &- w) {
+        q = q &+ w
+    }
+    let run = (q - p) / w
+    var a = p
+    var b = q &- w
+    while a < b {
+        _sortSwap(w, a, b)
+        a = a &+ w
+        b = b &- w
+    }
+    return run
+}
+
+func _sortSwap(_ w: Int, _ a: Int, _ b: Int) {
+    let step = w < 8 ? 1 : 8
+    var i = 0
+    while i < w {
+        if step == 8 {
+            let x = _tsLoad64(a &+ i)
+            _tsStore64(a &+ i, _tsLoad64(b &+ i))
+            _tsStore64(b &+ i, x)
+        } else {
+            let x = _tsLoad8(a &+ i)
+            _tsStore8(a &+ i, _tsLoad8(b &+ i))
+            _tsStore8(b &+ i, x)
+        }
+        i = i &+ step
+    }
+}
+
+/// Sorts a few items by inserting one after another.
+func _sortFew(_ w: Int, _ less: Int, _ f: Int, _ env: Int, _ p: Int, _ n: Int, _ t: Int) {
+    let end = p + n * w
+    var next = p + w
+    while next < end {
+        var q = next
+        if _tsCallLess(less, f, env, q, q &- w) {
+            _sortMove(w, t, q)
+            repeat {
+                _sortMove(w, q, q &- w)
+                q = q &- w
+            } while q > p && _tsCallLess(less, f, env, t, q &- w)
+            _sortMove(w, q, t)
+        }
+        next = next &+ w
+    }
+}
+
+/// Merges the first `m` items with those after them, up to the `n`th.
+func _sortMerge(_ w: Int, _ less: Int, _ f: Int, _ env: Int, _ p: Int, _ m: Int, _ n: Int, _ t: Int) {
+    let middle = p + m * w
+    let end = p + n * w
+    if !_tsCallLess(less, f, env, middle, middle - w) {
+        return
+    }
+    if m <= n - m {
+        // The first items make place, and it fills up from the start.
+        _tsCopyBytes(t, p, m * w)
+        let stop = t + m * w
+        var a = t
+        var b = middle
+        var to = p
+        while a < stop && b < end {
+            let second = _tsCallLess(less, f, env, b, a)
+            _sortMove(w, to, second ? b : a)
+            let step = second ? w : 0
+            b = b &+ step
+            a = a &+ (w &- step)
+            to = to &+ w
+        }
+        _tsCopyBytes(to, a, stop - a)
+        return
+    }
+    // The last ones do, and it fills up from the end.
+    _tsCopyBytes(t, middle, (n - m) * w)
+    var a = middle - w
+    var b = t + (n - m - 1) * w
+    var to = end - w
+    while a >= p && b >= t {
+        let first = _tsCallLess(less, f, env, b, a)
+        _sortMove(w, to, first ? a : b)
+        let step = first ? w : 0
+        a = a &- step
+        b = b &- (w &- step)
+        to = to &- w
+    }
+    _tsCopyBytes(p, t, b + w - t)
+}
+
+/// Sorts `n` items, with space for one more at `t`. After `limit` bad
+/// choices of what to split them at, it merges instead.
+func _sortQuick(_ w: Int, _ less: Int, _ f: Int, _ env: Int, _ first: Int, _ count: Int, _ t: Int, _ limit: Int) {
+    var p = first
+    var n = count
+    var left = limit
+    while n > _sortSmall() {
+        if left == 0 {
+            let half = n / 2
+            _sortQuick(w, less, f, env, p, half, t, 0)
+            _sortQuick(w, less, f, env, p + half * w, n - half, t, 0)
+            _sortMerge(w, less, f, env, p, half, n, t)
+            return
+        }
+        left -= 1
+        let end = p + n * w
+        let pivot = t + n * w
+        let eighth = n / 8
+        _sortMove(w, pivot, _sortMedian(w, less, f, env, p, p + eighth * 4 * w, p + eighth * 7 * w, eighth))
+        // Those before the pivot stay, the others go to `t`: each item is
+        // written to both places, and only one of them moves on.
+        var a = p
+        var b = t
+        var q = p
+        while q < end {
+            let before = _tsCallLess(less, f, env, q, pivot)
+            _sortMove(w, a, q)
+            _sortMove(w, b, q)
+            let step = before ? w : 0
+            a = a &+ step
+            b = b &+ (w &- step)
+            q = q &+ w
+        }
+        _tsCopyBytes(a, t, b - t)
+        if a > p {
+            let before = (a - p) / w
+            _sortQuick(w, less, f, env, p, before, t, left)
+            p = a
+            n -= before
+            continue
+        }
+        // Nothing comes before the pivot: whatever equals it is in place.
+        b = t
+        q = p
+        while q < end {
+            let after = _tsCallLess(less, f, env, pivot, q)
+            _sortMove(w, a, q)
+            _sortMove(w, b, q)
+            let step = after ? 0 : w
+            a = a &+ step
+            b = b &+ (w &- step)
+            q = q &+ w
+        }
+        _tsCopyBytes(a, t, b - t)
+        n -= (a - p) / w
+        p = a
+    }
+    _sortFew(w, less, f, env, p, n, t)
+}
+
+/// The address of about the median of the items around three addresses:
+/// `n` items follow each.
+func _sortMedian(_ w: Int, _ less: Int, _ f: Int, _ env: Int, _ x: Int, _ y: Int, _ z: Int, _ n: Int) -> Int {
+    var a = x
+    var b = y
+    var c = z
+    if n >= 8 {
+        let m = n / 8
+        a = _sortMedian(w, less, f, env, a, a + m * 4 * w, a + m * 7 * w, m)
+        b = _sortMedian(w, less, f, env, b, b + m * 4 * w, b + m * 7 * w, m)
+        c = _sortMedian(w, less, f, env, c, c + m * 4 * w, c + m * 7 * w, m)
+    }
+    let ab = _tsCallLess(less, f, env, a, b)
+    if ab != _tsCallLess(less, f, env, a, c) {
+        return a
+    }
+    return _tsCallLess(less, f, env, b, c) == ab ? b : c
+}
+
 // ---- exclusive access -------------------------------------------------------
 // The accesses to variables in progress (`sema/exclusivity.rs`), innermost
 // first, as blocks of three words: the next one, what identifies the
@@ -591,18 +920,53 @@ func _tsLiveBlocks() -> Int { Int(_tsLoad64(_heapLive())) }
 func _strKind() -> UInt64 { 0x7FFF_FFFF }
 func _intText() -> Int { _tsThread() + 11776 }
 
-func _tsStrCount(_ s: Int) -> Int { s == 0 ? 0 : Int(_tsLoad64(s + 16)) }
+// (The null string's count is 0 as well: the first 32 bytes of memory are.)
+func _tsStrCount(_ s: Int) -> Int { Int(truncatingIfNeeded: _tsLoad64(s &+ 16)) }
 
-func _copyBytes(_ dst: Int, _ src: Int, _ n: Int) {
+/// Copies `n` bytes.
+func _tsCopyBytes(_ dst: Int, _ src: Int, _ n: Int) {
     var i = 0
-    while i + 8 <= n {
-        _tsStore64(dst + i, _tsLoad64(src + i))
-        i += 8
+    while i &+ 8 <= n {
+        _tsStore64(dst &+ i, _tsLoad64(src &+ i))
+        i = i &+ 8
     }
     while i < n {
-        _tsStore8(dst + i, _tsLoad8(src + i))
-        i += 1
+        _tsStore8(dst &+ i, _tsLoad8(src &+ i))
+        i = i &+ 1
     }
+}
+
+// Text is searched and compared 8 bytes at a time. `_ones` has a 1 in every
+// byte and `_highs` the highest bit of every byte.
+func _ones() -> UInt64 { 0x0101_0101_0101_0101 }
+func _highs() -> UInt64 { 0x8080_8080_8080_8080 }
+
+/// The highest bit of the first byte of `w` that is 0. (Later bytes may
+/// have theirs too.)
+func _zeroBytes(_ w: UInt64) -> UInt64 { (w &- _ones()) & (w ^ 0xFFFF_FFFF_FFFF_FFFF) & _highs() }
+
+/// Which byte the lowest bit of `m` is in; each byte has its highest bit or
+/// none.
+func _firstByte(_ m: UInt64) -> Int {
+    let lowest = (m & (0 &- m)) >> 7
+    return Int(truncatingIfNeeded: (lowest &* 0x0001_0203_0405_0607) >> 56)
+}
+
+/// The address of the first byte `b` from `p` on, or `end`.
+func _findByte(_ p: Int, _ end: Int, _ b: UInt8) -> Int {
+    let all = UInt64(b) &* _ones()
+    var at = p
+    while at &+ 8 <= end {
+        let found = _zeroBytes(_tsLoad64(at) ^ all)
+        if found != 0 {
+            return at &+ _firstByte(found)
+        }
+        at = at &+ 8
+    }
+    while at < end && _tsLoad8(at) != b {
+        at = at &+ 1
+    }
+    return at
 }
 
 /// Appends `n` bytes at `src` to `b`. A shared or full string is copied
@@ -614,7 +978,7 @@ func _tsStrAppendBytes(_ b: Int, _ src: Int, _ n: Int) -> Int {
     let have = _tsStrCount(b)
     let need = have + n
     if b != 0 && _tsLoad64(b) == 1 && Int(_tsLoad64(b + 24)) >= need {
-        _copyBytes(b + 32 + have, src, n)
+        _tsCopyBytes(b + 32 + have, src, n)
         _tsStore64(b + 16, UInt64(need))
         return b
     }
@@ -626,15 +990,21 @@ func _tsStrAppendBytes(_ b: Int, _ src: Int, _ n: Int) -> Int {
     if cap < 16 {
         cap = 16
     }
-    let out = _tsAlloc(32 + cap)
+    if b != 0 && _tsLoad64(b) == 1 && _tsExtend(b, 32 + Int(_tsLoad64(b + 24)), 32 + cap) {
+        _tsCopyBytes(b + 32 + have, src, n)
+        _tsStore64(b + 16, UInt64(need))
+        _tsStore64(b + 24, UInt64(cap))
+        return b
+    }
+    let out = _allocBytes(32 + cap)
     _tsStore64(out, 1)
     _tsStore64(out + 8, _strKind())
     _tsStore64(out + 16, UInt64(need))
     _tsStore64(out + 24, UInt64(cap))
     if b != 0 {
-        _copyBytes(out + 32, b + 32, have)
+        _tsCopyBytes(out + 32, b + 32, have)
     }
-    _copyBytes(out + 32 + have, src, n)
+    _tsCopyBytes(out + 32 + have, src, n)
     if b != 0 {
         let rc = _tsLoad64(b)
         if rc == 1 {
@@ -810,7 +1180,7 @@ func _tsStrAppendEscaped(_ b: Int, _ s: Int) -> Int {
         let k = _escape(Int(_tsLoad8(s + 32 + i)))
         if k != 0 {
             out = _tsStrAppendBytes(out, s + 32 + start, i - start)
-            _copyBytes(_intText() + 16, _intText(), k)
+            _tsCopyBytes(_intText() + 16, _intText(), k)
             out = _tsStrAppendBytes(out, _intText() + 16, k)
             start = i + 1
         }
@@ -852,17 +1222,7 @@ func _tsWriteEscaped(_ s: Int) {
 
 func _tsStrEq(_ a: Int, _ b: Int) -> Bool {
     let n = _tsStrCount(a)
-    if n != _tsStrCount(b) {
-        return false
-    }
-    var i = 0
-    while i < n {
-        if _tsLoad8(a + 32 + i) != _tsLoad8(b + 32 + i) {
-            return false
-        }
-        i += 1
-    }
-    return true
+    return n == _tsStrCount(b) && _bytesEqual(a &+ 32, b &+ 32, n)
 }
 
 /// Swift orders strings by their Unicode scalars, which is the order of
@@ -870,14 +1230,20 @@ func _tsStrEq(_ a: Int, _ b: Int) -> Bool {
 func _tsStrLess(_ a: Int, _ b: Int) -> Bool {
     let na = _tsStrCount(a)
     let nb = _tsStrCount(b)
+    let n = min(na, nb)
+    let p = a &+ 32
+    let q = b &+ 32
     var i = 0
-    while i < na && i < nb {
-        let x = _tsLoad8(a + 32 + i)
-        let y = _tsLoad8(b + 32 + i)
+    while i &+ 8 <= n && _tsLoad64(p &+ i) == _tsLoad64(q &+ i) {
+        i = i &+ 8
+    }
+    while i < n {
+        let x = _tsLoad8(p &+ i)
+        let y = _tsLoad8(q &+ i)
         if x != y {
             return x < y
         }
-        i += 1
+        i = i &+ 1
     }
     return na < nb
 }
@@ -1025,11 +1391,17 @@ func _tsSubstring(_ s: Int, _ i: Int, _ j: Int) -> Int {
 /// Whether bytes `n` bytes at `a` and at `b` are equal.
 func _bytesEqual(_ a: Int, _ b: Int, _ n: Int) -> Bool {
     var i = 0
-    while i < n {
-        if _tsLoad8(a + i) != _tsLoad8(b + i) {
+    while i &+ 8 <= n {
+        if _tsLoad64(a &+ i) != _tsLoad64(b &+ i) {
             return false
         }
-        i += 1
+        i = i &+ 8
+    }
+    while i < n {
+        if _tsLoad8(a &+ i) != _tsLoad8(b &+ i) {
+            return false
+        }
+        i = i &+ 1
     }
     return true
 }
@@ -1103,6 +1475,34 @@ func _tsNextPiece(_ s: Int, _ start: Int, _ sep: Int) -> (Int, Int) {
     let n = _tsStrCount(s)
     let m = _tsStrCount(sep)
     var i = start
+    let c = _tsLoad8(sep + 32)
+    if m == 1 && c != 10 && c != 13 {
+        // A byte of ASCII is a character unless a line break or the byte
+        // after it says otherwise.
+        let base = s &+ 32
+        let all = UInt64(c) &* _ones()
+        while i &+ 8 < n {
+            let w = _tsLoad64(base &+ i)
+            let found = _zeroBytes(w ^ all) | (w & _highs())
+            if found == 0 {
+                // The last of these may go on.
+                i = i &+ 7
+                continue
+            }
+            let k = _firstByte(found)
+            let isSeparator = _tsLoad8(base &+ i &+ k) == c
+            if isSeparator {
+                i = i &+ k
+            } else if k > 0 {
+                i = i &+ k &- 1
+            }
+            let next = _tsGraphemeEnd(s, i)
+            if isSeparator && next == i &+ 1 {
+                return (i, next)
+            }
+            i = next
+        }
+    }
     while i < n {
         let j = _tsGraphemeEnd(s, i)
         if j - i == m && _bytesEqual(s + 32 + i, sep + 32, m) {
@@ -1114,8 +1514,9 @@ func _tsNextPiece(_ s: Int, _ start: Int, _ sep: Int) -> (Int, Int) {
 }
 
 // ---- hashing ------------------------------------------------------------------
-// Dictionary keys hash like the C backend's: SplitMix64's finalizer over
-// the value's bits, FNV-1a over a string's bytes.
+// Dictionary keys hash with SplitMix64's finalizer over the value's bits, or
+// over a string's bytes folded into a word. (Dictionaries keep the order of
+// insertion, so programs don't notice what the hashes are.)
 
 func _tsMix(_ v: Int) -> Int {
     var x = UInt64(truncatingIfNeeded: v) &+ 0x9E37_79B9_7F4A_7C15
@@ -1125,14 +1526,21 @@ func _tsMix(_ v: Int) -> Int {
 }
 
 func _tsStrHash(_ s: Int) -> Int {
-    var h: UInt64 = 0xCBF2_9CE4_8422_2325
     let n = _tsStrCount(s)
+    let p = s &+ 32
+    var h = UInt64(truncatingIfNeeded: n)
     var i = 0
-    while i < n {
-        h = (h ^ UInt64(_tsLoad8(s + 32 + i))) &* 0x100_0000_01B3
-        i += 1
+    while i &+ 8 <= n {
+        h = (h ^ _tsLoad64(p &+ i)) &* 0x9E37_79B9_7F4A_7C15
+        h = h ^ (h >> 32)
+        i = i &+ 8
     }
-    return _tsMix(Int(truncatingIfNeeded: h))
+    var rest: UInt64 = 0
+    while i < n {
+        rest = rest << 8 | UInt64(_tsLoad8(p &+ i))
+        i = i &+ 1
+    }
+    return _tsMix(Int(truncatingIfNeeded: (h ^ rest) &* 0x9E37_79B9_7F4A_7C15))
 }
 
 /// Folds hash `x` into `h` (for structs, field by field).
@@ -1213,11 +1621,12 @@ func _tsParseInt(_ s: Int, _ lo: Int, _ hi: Int) -> (Bool, Int) {
         if d < 0 || d > 9 {
             return (false, 0)
         }
-        if v < (Int.min + d) / 10 {
+        // 18 digits always fit.
+        if i >= 18 && v < (Int.min + d) / 10 {
             return (false, 0)
         }
-        v = v * 10 - d
-        i += 1
+        v = v &* 10 &- d
+        i = i &+ 1
     }
     if !neg {
         if v == Int.min {
@@ -1249,11 +1658,12 @@ func _tsParseUInt(_ s: Int, _ hi: UInt64) -> (Bool, UInt64) {
             return (false, 0)
         }
         let dd = UInt64(d)
-        if v > (UInt64.max - dd) / 10 {
+        // 19 digits always fit.
+        if i >= 19 && v > (UInt64.max - dd) / 10 {
             return (false, 0)
         }
-        v = v * 10 + dd
-        i += 1
+        v = v &* 10 &+ dd
+        i = i &+ 1
     }
     if v > hi {
         return (false, 0)
@@ -2035,7 +2445,7 @@ func _argsCount() -> Int { 13336 }
 func _inBuf() -> Int { 13344 }
 func _inPos() -> Int { 13352 }
 func _inLen() -> Int { 13360 }
-func _inSize() -> Int { 4096 }
+func _inSize() -> Int { 16384 }
 
 /// Memory for the runtime's own state: never freed, and not counted as a
 /// live block.
@@ -2104,10 +2514,7 @@ func _tsReadLine(_ strip: Bool) -> (Bool, Int) {
             }
         }
         any = true
-        var end = pos
-        while end < len && _tsLoad8(buf + end) != 10 {
-            end += 1
-        }
+        let end = _findByte(buf + pos, buf + len, 10) - buf
         if end == len {
             s = _tsStrAppendBytes(s, buf + pos, end - pos)
             _tsStore64(_inPos(), UInt64(len))
@@ -2132,7 +2539,7 @@ func _cPath(_ s: Int) -> Int {
     let n = _tsStrCount(s)
     let p = _tsAlloc(n + 1)
     if n > 0 {
-        _copyBytes(p, s + 32, n)
+        _tsCopyBytes(p, s + 32, n)
     }
     _tsStore8(p + n, 0)
     return p

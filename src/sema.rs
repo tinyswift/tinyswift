@@ -9526,6 +9526,15 @@ impl Checker {
                 }
                 Type::Void
             }
+            // A function (its address) that compares two items of an array
+            // for the program's function and environment.
+            "_tsCallLess" if self.intrinsics => {
+                expect_args(name, args, &[None; 5], span)?;
+                for a in args.iter_mut() {
+                    self.expr(&mut a.value, Some(Type::Int))?;
+                }
+                Type::Bool
+            }
             "_tsMemorySize" if self.intrinsics => {
                 expect_args(name, args, &[], span)?;
                 Type::Int

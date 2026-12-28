@@ -946,6 +946,12 @@ Status: ✅ done · 🚧 in progress · ⏳ planned
   5× faster than Cranelift and matches or beats the C backend. Packing
   narrow array elements made the `[Bool]` sieve 4× faster (2.4 s → 0.6 s,
   equal to C).
+* ✅ Faster sorting, text and arrays. `sort` is written in Swift in the
+  runtime library and compiled once per comparison, with the comparison
+  inlined (`src/ir/specialize.rs`); it keeps runs that are in order, needs
+  less memory and is almost 3× faster. Arrays at the end of memory grow in
+  place. `split`, `readLine`, string comparison, hashing and `Int(_:)` read
+  8 bytes at a time or in blocks.
 * 🚧 Standard library: files, JSON and time are done; networking (HTTP
   client/server) is next.
   * ✅ Networking, step 1: sockets through C interop.
