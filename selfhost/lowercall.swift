@@ -15,8 +15,8 @@ struct Place {
             switch first {
             case .force(let t):
                 return .optional(t)
-            case .computed(_, _, _, let n):
-                return selfTypeOf(n)
+            case .computed(_, _, _, _, let holder):
+                return holder
             default:
                 break
             }
@@ -50,7 +50,7 @@ enum Step {
     // The value in an optional.
     case force(Ty)
     // A computed property or subscript of a type.
-    case computed(Sig, Sig, [Val], String)
+    case computed(Sig, Sig, [Val], String, Ty)
 }
 
 // Where a place's value is while it is used.
@@ -197,13 +197,13 @@ extension Lower {
         switch bt {
         case .pointer:
             return try pointee(base, nil)
-        case .string, .character, .bool, .int, .double, .sized:
-            guard let get = c.extensionGetter(bt, field), let n = c.extendedName(bt) else {
+        case .string, .character, .bool, .int, .double, .sized, .array, .dict, .optional:
+            guard let get = try c.extensionGetter(bt, field), let n = c.extendedName(bt) else {
                 throw missing("this place")
             }
             var p = try place(base)
             let set = info(n).setters.first(where: { $0.name == get.name }) ?? get
-            p.steps.append(.computed(get, set, [], n))
+            p.steps.append(.computed(get, set, [], n, bt))
             p.ty = get.ret
             return p
         case .tuple(let labels, let ts):
@@ -237,7 +237,7 @@ extension Lower {
                 for s in info(n).setters where s.name == field {
                     set = s
                 }
-                p.steps.append(.computed(g, set, [], n))
+                p.steps.append(.computed(g, set, [], n, bt))
                 p.ty = g.ret
                 return p
             }
@@ -291,7 +291,7 @@ extension Lower {
                     set = s
                 }
             }
-            p.steps.append(.computed(get, set, vals, n))
+            p.steps.append(.computed(get, set, vals, n, bt))
             p.ty = t
             return p
         }
@@ -371,8 +371,8 @@ extension Lower {
                     writeSlot(o.slot, unique)
                     o.slot = .memory(unique, 16)
                 }
-            case .computed(let get, let set, let args, let n):
-                let holder = readSlot(o.slot, selfTypeOf(n))
+            case .computed(let get, let set, let args, let n, let whole):
+                let holder = readSlot(o.slot, whole)
                 var ids = [holder.id]
                 for a in args {
                     ids.append(a.id)
@@ -408,7 +408,7 @@ extension Lower {
     }
 
     func callSetter(_ slot: Slot, _ set: Sig, _ args: [Val], _ n: String, _ v: Val) throws {
-        let holder = readSlot(slot, selfTypeOf(n))
+        let holder = readSlot(slot, c.selfTypeOf(n))
         var ids = [info(n).isClass ? holder.id : handOver(holder.id, holder.ty)]
         for a in args {
             ids.append(a.id)
@@ -452,7 +452,7 @@ extension Lower {
                 }
                 releaseHeld(p)
                 return
-            case .computed(_, let set, let args, let n):
+            case .computed(_, let set, let args, let n, _):
                 let o = try open(p, p.steps.count - 1)
                 try callSetter(o.slot, set, args, n, v)
                 try close(o)
@@ -671,7 +671,7 @@ extension Lower {
             if case .named(let s) = t, c.structs[n] != nil || c.genericStructs[n] != nil || n == "Self" {
                 return try memberwise(s, record?.args ?? args)
             }
-            if c.structs[n] != nil && !isExtendable(n) {
+            if c.structs[n] != nil && c.builtinSelf(n) == nil {
                 return try fromRaw(t, args)
             }
             // `Self(...)` in an extension of a built-in type.

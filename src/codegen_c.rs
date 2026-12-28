@@ -172,6 +172,7 @@ pub fn generate(checked: &Checked, module: &str) -> String {
     for id in &checked.struct_order {
         let info = &checked.structs[id.0 as usize];
         if let Some(t) = info.builtin {
+            g.ensure_type(t);
             writeln!(g.out, "typedef {} {};", c_type(t), struct_c_name(*id)).unwrap();
             continue;
         }

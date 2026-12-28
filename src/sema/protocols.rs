@@ -114,9 +114,7 @@ impl Checker {
             }
         }
         for ext in &extensions {
-            if builtin_extensions::extendable(&ext.target).is_some()
-                && self.extended_builtins.insert(ext.target.clone())
-            {
+            if builtin_extensions::is_extendable(&ext.target) && self.extended_builtins.insert(ext.target.clone()) {
                 program.items.push(Item::Struct(builtin_extensions::stand_in(ext)));
             }
         }
@@ -192,6 +190,7 @@ impl Checker {
             if let Some(f) = ext.fields.first() {
                 return Err(Diagnostic::error(f.span, "extensions must not contain stored properties"));
             }
+            builtin_extensions::check_members(&ext)?;
             if self.protocols.contains_key(&ext.target) {
                 if let Some((_, span)) = ext.conforms.first() {
                     return Err(Diagnostic::error(*span, "extension of protocol cannot have an inheritance clause"));
@@ -394,12 +393,14 @@ impl Checker {
         let t = self.nominal_type(id);
         let tname = &info.name;
         if info.builtin.is_some() {
-            return match proto {
-                _ if builtin_extensions::conforms_already(tname, proto) => Ok(()),
-                _ => {
-                    Err(Diagnostic::error(span, format!("conformance of '{tname}' to '{proto}' is not supported yet")))
-                }
-            };
+            let base = info.type_args.as_ref().map_or(tname, |(n, _)| n);
+            if builtin_extensions::conforms_already(base, proto) {
+                return Ok(());
+            }
+            if proto != "CustomStringConvertible" {
+                let message = format!("conformance of '{tname}' to '{proto}' is not supported yet");
+                return Err(Diagnostic::error(span, message));
+            }
         }
         let fail = |note: String| {
             Diagnostic::error(span, format!("type '{tname}' does not conform to protocol '{proto}'")).with_note(note)

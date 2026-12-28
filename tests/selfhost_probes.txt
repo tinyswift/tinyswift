@@ -2847,9 +2847,13 @@ print(#"a\#u{zz}"#)
 @@@@
 let x: Int = #"a"#
 @@@@
-print(#"""\n\#\n"""#)
+print(#"""
+\#
+"""#)
 @@@@
-print(#"""\na\\#\n"""#)
+print(#"""
+a\\#
+"""#)
 @@@@
 print(#"a\##n"#)
 @@@@
@@ -2857,12 +2861,402 @@ print(#"a\#q"#)
 @@@@
 print(#"abc")
 @@@@
-print(#"""\na\#\n"""#)
+print(#"""
+a\#
+"""#)
 @@@@
-print(#"""\na\#\#\n"""#)
+print(#"""
+a\#\#
+"""#)
 @@@@
-print(#"""\n  a\n b\n  """#)
+print(#"""
+  a
+ b
+  """#)
 @@@@
-print(#"""\nabc\n""")
+print(#"""
+abc
+""")
 @@@@
 let x = ## 3
+@@@@
+protocol Named { associatedtype Item; var top: Item? { get }; func names() -> [String] }
+extension Array: Named { var top: Element? { return last }; func names() -> [String] { return map { "\($0)" } } }
+func show<T: Named>(_ t: T) -> Int { return t.names().count }
+extension Array: Error {}
+func boom() throws { throw ["a", "b"] }
+final class Box { let n: Int; init(_ n: Int) { self.n = n }; deinit { print("free", n) } }
+extension Array {
+    static func + (a: [Element], b: Int) -> Int { return a.count + b }
+    static var none: [Element] { return [] }
+    mutating func swapEnds() { let t = self[0]; self[0] = self[count - 1]; self[count - 1] = t }
+    func sum(_ f: (Element) -> Int) -> Int { var s = 0; for x in self { s += f(x) }; return s }
+    func contains(where p: (Element) -> Bool, atLeast n: Int) -> Bool { var c = 0; for x in self where p(x) { c += 1 }; return c >= n }
+    var indicesList: [Int] { return Array(0..<count) }
+    subscript(from a: Int, to b: Int) -> [Element] { return Array(self[a..<b]) }
+    func pairs() -> [(Int, Element)] { var o: [(Int, Element)] = []; for (i, x) in enumerated() { o.append((i, x)) }; return o }
+}
+func use() {
+    var bs = [Box(1), Box(2), Box(3)]
+    bs.swapEnds()
+    print(bs[0].n, bs.top!.n, bs.sum { $0.n })
+    let any: any Error = bs
+    print(any is [Box])
+}
+use()
+print(show([1, 2, 3]), [1, 2] + 5, [1] + [2])
+do { try boom() } catch let e as [String] { print("strings", e) } catch { print("other") }
+let q: [Int] = .none
+print(q.count, [1, 5, 9].contains(where: { $0 > 3 }, atLeast: 2), [1, 5].contains(5), [7, 8, 9][from: 1, to: 3], [4, 4].indicesList)
+for (i, x) in ["x", "y"].pairs() { print(i, x) }
+struct Holder { var m: [String: [Int]] = ["a": [1, 2]]; var o: [Int]? = [3, 4] }
+var h = Holder()
+var ma = h.m["a"]!; ma.swapEnds(); h.m["a"] = ma
+print(h.m["a"]!, h.o!, h.o?.top ?? 0, h.m["zz"]?.top ?? -1)
+extension Optional {
+    static func orNone(_ x: Wrapped) -> Wrapped? { return x }
+    func unwrap() throws -> Wrapped { guard let x = self else { throw ["missing"] }; return x }
+}
+let no: Box? = nil
+do { _ = try no.unwrap() } catch { print("caught", error) }
+print(Optional<Int>.orNone(4)!)
+extension Dictionary { func inverted<K2: Hashable>(_ f: (Value) -> K2) -> [K2: Key] { var o: [K2: Key] = [:]; for (k, v) in self { o[f(v)] = k }; return o } }
+print(["a": 1].inverted { $0 + 1 }[2]!)
+extension String { var chars: [Character] { return map { $0 } } }
+print("hey".chars.top!, "hey".chars.names())
+@@@@
+extension Optional { func z() -> Int { return 0 } }
+extension Array { func z() -> Int { return 0 } }
+extension Dictionary { func z() -> Int { return 0 } }
+let a = Array(repeating: 1, count: 3)
+print(a, Array(1...4), Array("abc"), Array([1: 2].keys), Array<Int>(), Array(Set([1])), Array([3, 4].reversed()))
+print(Dictionary<String, Int>().count, [String: Int]().count, [Int](repeating: 2, count: 2))
+let e: [Int] = []
+print(e, [[1], [2]].flatMap { $0 }, a == [1, 1, 1])
+let y: Optional<Int> = .some(3)
+print(y ?? 0)
+let w: Array<Int> = [1]
+print(w as [Int])
+@@@@
+extension Array { func same() -> Array { return self } 
+ func same2() -> Array<Element> { return self } 
+ static func mk(_ x: Element) -> Array { return [x] } 
+ func again(_ x: Element) -> Self { return self + [x] } 
+ func viaStatic() -> Self { return Self.mk(self[0]) } 
+ func viaStatic2() -> [Element] { return Self.mk(self[0]) } 
+ func fresh() -> [Element] { var a: Array = []; a.append(self[0]); return a } 
+ func fresh2() -> [Element] { return Array(repeating: self[0], count: 2) } }
+extension Dictionary { func same() -> Dictionary { return self } }
+extension Optional { func same() -> Optional { return self } }
+print([1].same(), [1].same2(), Array<Int>.mk(2), [2].again(3), ["a": 1].same())
+print([1].viaStatic(), [1].viaStatic2())
+print([1].fresh(), [1].fresh2())
+@@@@
+// comparing, hashing, nesting, exclusivity, in generic functions and closures
+extension Array {
+    func any(_ f: (Element) -> Bool) -> Bool { for x in self { if f(x) { return true } }; return false }
+    func zipped<B>(_ o: [B]) -> [(Element, B)] { var r: [(Element, B)] = []; for i in 0..<(count < o.count ? count : o.count) { r.append((self[i], o[i])) }; return r }
+    func reducedRight<A>(_ a: A, _ f: (Element, A) -> A) -> A { var r = a; var i = count - 1; while i >= 0 { r = f(self[i], r); i -= 1 }; return r }
+}
+var a = [1, 2, 3]
+a[1] *= 10
+print(a, a.any { $0 > 10 }, a.any { $0 > 100 })
+for (x, y) in a.zipped(["a", "b"]) { print(x, y) }
+print(a.reducedRight("") { "\($0)." + $1 })
+func gen<T>(_ xs: [T], _ x: T?) -> Int { return xs.zipped(xs).count + (x.present ? 1 : 0) }
+extension Optional { var present: Bool { return self != nil } 
+  func filter(_ f: (Wrapped) -> Bool) -> Wrapped? { if let x = self, f(x) { return x }; return nil } }
+print(gen(["q", "r"], "z"), gen([1.5], nil))
+let k: Int? = 7
+print(k.filter { $0 > 5 } ?? 0, k.filter { $0 > 50 } ?? 0, k.map { $0 * 2 } ?? 0)
+struct Grid { var rows: [[Int]]
+  mutating func bump() { rows[0].swapEnds() ; for i in 0..<rows.count { rows[i].appendTwice(i) } } }
+var g = Grid(rows: [[1, 2], [3, 4]]); g.bump(); print(g.rows)
+let nested: [[Int]?] = [[1], nil]
+print(nested[0].present, nested[1].present, nested.any { !$0.present })
+let deep: [String: [Int?]] = ["a": [1, nil]]
+print(deep["a"]!.any { !$0.present })
+extension Dictionary { mutating func bump(_ k: Key, _ f: (Value?) -> Value) { self[k] = f(self[k]) } 
+ var sortedKeys: [String] { return keys.map { "\($0)" }.sorted() } }
+var m = ["x": 1]; m.bump("x") { ($0 ?? 0) + 1 }; m.bump("y") { ($0 ?? 0) + 1 }
+print(m["x"]!, m["y"]!, m.sortedKeys)
+enum E: Error { case bad }
+extension Array { func tryEach(_ f: (Element) throws -> Void) throws { for x in self { try f(x) } } 
+  func firstThrowing() throws -> Element { if isEmpty { throw E.bad }; return self[0] } }
+do { try [1, 2, 3].tryEach { if $0 == 3 { throw E.bad }; print("it", $0) } } catch { print("bad", error) }
+print((try? [Int]().firstThrowing()) ?? -9, (try? ["s"].firstThrowing()) ?? "none")
+extension Array { func deferred() -> () -> Int { return { self.count } } }
+print(["a", "b"].deferred()())
+let lazyF: ([Int]) -> Int = { $0.zipped($0).count }
+print(lazyF([1, 2]))
+extension Array { mutating func swapEnds() { let t = self[0]; self[0] = self[count - 1]; self[count - 1] = t }
+ mutating func appendTwice(_ x: Element) { append(x); append(x) } }
+@@@@
+extension Array { init(twice x: Element) { self = [x, x] } }
+print(Array<Int>(twice: 3))
+@@@@
+extension Array { mutating func f() { append(self[0]) } }
+let a = [1]
+a.f()
+@@@@
+extension Array { func f() { append(self[0]) } }
+@@@@
+extension Array { func f() -> Bool { return self[0] == self[1] } }
+print([1].f())
+@@@@
+extension Array { func f() -> Int { return self[0] + 1 } }
+print([1].f())
+@@@@
+extension Array { func f() -> Int { return 1 }
+ func f() -> Int { return 2 } }
+print([1].f())
+@@@@
+extension Set { func f() -> Int { return count } }
+print(Set([1,2]).f())
+@@@@
+extension Array<Int> { func f() -> Int { return count } }
+print([1].f())
+@@@@
+extension Array where Element == Int { func f() -> Int { return count } }
+print([1].f())
+@@@@
+extension Optional { var or: Wrapped { return self! } }
+let x: Int? = 3
+print(x.or, x.nope)
+@@@@
+extension Dictionary { func f(_ k: Key) -> Value? { return self[k] } }
+print(["a": 1].f("a"), ["a": 1].f(2))
+@@@@
+extension Array { static let zero = 3 }
+print(Array<Int>.zero)
+@@@@
+extension Array { struct Inner { var x = 1 } }
+print(Array<Int>.Inner().x)
+@@@@
+extension Array { enum Kind { case a } 
+ func k() -> Int { return 1 } }
+print([1].k())
+@@@@
+extension Array { static func f() -> Int { return 1 } }
+print(Array.f())
+@@@@
+struct Array { var x = 1 }
+print(Array().x)
+@@@@
+extension Array { func f() -> Int { return "a" } }
+@@@@
+extension Optional: Error { }
+do { let x: Int? = 3; throw x } catch { print("c") }
+@@@@
+extension Array { func f<T>(_ g: (Element) -> T) -> [T] { return map(g) }
+ private func h() -> Int { return 1 } 
+ func i() -> Int { return h() } }
+print([1].f { "\($0)" }, [1].i())
+@@@@
+protocol P { associatedtype A; func p() -> A }
+extension Array: P { func p() -> Element { return self[0] } }
+func g<T: P>(_ t: T) -> T.A { return t.p() }
+print(g([4,5]))
+@@@@
+extension Array: CustomStringConvertible { var description: String { return "x" } }
+print([1])
+@@@@
+extension Optional: CustomStringConvertible { public var description: String { return "x" } }
+let a: Int? = 3
+print(a.description)
+@@@@
+extension Array { var x: Int = 3 }
+@@@@
+extension Array { static func == (a: [Element], b: [Element]) -> Bool { return true } }
+print([1] == [2])
+@@@@
+extension Dictionary { subscript(at i: Int) -> Value { return Array(values)[i] } }
+print(["a": 1][at: 0])
+@@@@
+extension Array { subscript(safe i: Int) -> Element? { get { return i < count ? self[i] : nil } set { if let n = newValue { self[i] = n } } } }
+var a = [1, 2]
+a[safe: 0] = 9
+print(a[safe: 0] ?? 0, a[safe: 7] ?? -1, a)
+@@@@
+extension Array { func f() -> Int { return total } }
+print([1].f())
+@@@@
+extension Array { func f(_ e: Element) -> Int { return 1 } }
+print([1].f("a"))
+@@@@
+extension Array { func f() -> Int { return 1 } }
+print([1].g())
+@@@@
+extension Array: Comparable { }
+@@@@
+extension Array: Equatable { }
+@@@@
+protocol P { func p() -> Int }
+extension Array: P { }
+@@@@
+extension Optional: CustomStringConvertible { }
+let a: Int? = 3
+print(a.description)
+@@@@
+extension Optional: CustomStringConvertible { }
+let a: Int? = 3
+let b: any CustomStringConvertible = a
+print(b)
+@@@@
+extension Array: Comparable { func f() -> Int { return 1 } }
+print([1].f())
+@@@@
+protocol P { func p() -> Int }
+extension Array: P { }
+let x: any P = [1]
+@@@@
+protocol P { func p() -> Int }
+extension Array: P { }
+print([1].count)
+print([1].p())
+@@@@
+protocol P { func p() -> Int }
+extension Array: P { func p() -> Int { return bad } }
+let x: any P = [1]
+let y: any P = 3
+@@@@
+protocol P { func p() -> Int }
+extension Array: P { func p() -> Int { return bad } }
+let y: Int = "a"
+let x: any P = [1]
+@@@@
+protocol P { func p() -> Int }
+extension Array: P { func p() -> Int { return bad } }
+let y: [any P] = [[1], [2]]
+@@@@
+protocol P { func p() -> Int }
+extension Array: P { func q() -> Int { return bad } }
+let y: [any P] = [[1], [2]]
+@@@@
+protocol P { func p() -> Int }
+extension Array: P { func p() -> Int { return bad } }
+func f(_ x: any P) {}
+f([1])
+@@@@
+protocol P { func p() -> Int }
+extension Array: P { }
+func f<T: P>(_ x: T) {}
+f([1])
+@@@@
+extension Array { func f() -> Int { return 1 } }
+let g: () -> Int = [1].f
+@@@@
+extension Array { static func == (a: [Element], b: [Element]) -> Bool { return bad } }
+print([1] == [2])
+@@@@
+extension Array { static func < (a: [Element], b: [Element]) -> Bool { return a.count < b.count } }
+print([1] < [2, 3], [1] > [2], [1] <= [2])
+@@@@
+extension Array { static func < (a: [Element], b: [Element]) -> Bool { return a.count < b.count } }
+print([1] < ["a"])
+@@@@
+extension Array { func f() -> Int { return 1 } }
+extension Array { func f() -> Int { return 1 } }
+@@@@
+extension Array { var count: Int { return 7 } }
+print([1].count)
+@@@@
+extension Array { func map<T>(_ f: (Element) -> T) -> [T] { return [] } 
+ func filter(_ f: (Element) -> Bool) -> [Element] { return [] } }
+print([1].map { $0 }, [1].filter { $0 > 0 })
+@@@@
+extension Array { func f(_ x: Int) -> Int { return x } 
+ func f(_ x: String) -> Int { return 9 } }
+print([1].f(3), [1].f("a"))
+@@@@
+extension Array { private func h() -> Int { return 1 } 
+ private(set) var z: Int { get { return 1 } set { } } }
+print([1].h())
+@@@@
+extension Array { func f() -> Int { return span.count } }
+print([1, 2].f())
+@@@@
+extension Dictionary { func f() -> Int { return keys.count + values.count } 
+ func g() -> [Key] { return keys.map { $0 } } }
+print([1: 2].f(), [1: 2].g())
+@@@@
+extension Array { mutating func f() { self = [] } 
+ mutating func g() { self += self } 
+ mutating func h() { self[0] = self[1] } }
+let a = [1, 2]
+var b = a
+b.g(); print(b); b.h(); print(b); b.f(); print(b)
+a.g()
+@@@@
+extension Optional { mutating func f() { self = nil } }
+struct S { let x: Int? = 1 }
+var s = S()
+s.x.f()
+@@@@
+extension Array { func f() async -> Int { return count } }
+print(await [1, 2].f())
+@@@@
+extension Array { func f() async -> Int { return count } }
+func g() -> Int { return [1, 2].f() }
+@@@@
+extension Array { var a: Int { return 1 } }
+var x = [1]
+x.a = 3
+@@@@
+extension Array { var a: Int { get { return 1 } set { append(self[0]) } } }
+let x = [1]
+x.a = 3
+@@@@
+extension Array { subscript(k: String) -> Int { return k.count } }
+let x = [1]
+print(x["abc"], x[0])
+print(x[1.5])
+@@@@
+extension Dictionary { subscript(i: Int) -> Int { return i } }
+let x = ["a": 5]
+print(x[7], x["a"]!)
+@@@@
+extension Array { subscript(r: Range<Int>) -> Int { return r.lowerBound } }
+let x = [1, 2, 3]
+print(x[1..<2])
+@@@@
+extension Array { func f() -> Element { return self["a"] } }
+print([1].f())
+@@@@
+extension Array: Error { }
+func f() throws([Int]) { throw [1] }
+do { try f() } catch { print(error.count) }
+@@@@
+protocol Q { static func make() -> Self }
+extension Array: Q { static func make() -> [Element] { return [] } }
+extension Optional: Q { static func make() -> Wrapped? { return nil } }
+func f<T: Q>(_ t: T) -> T { return T.make() }
+print(f([1]).count, f(Optional.some(3)) == nil)
+@@@@
+extension Optional { static func mk(_ x: Wrapped) -> Wrapped? { return x } 
+ static var five: Int { return 5 } }
+let a: Int? = .mk(4)
+print(a ?? 0, Optional<Int>.five)
+let b: Int?? = .mk(4)
+@@@@
+extension Array { func f() -> Int { return 1 } }
+extension Array where Element: Equatable { func g() -> Int { return 1 } }
+@@@@
+struct S { var n = 1 }
+extension Array { func eq(_ x: Element) -> Bool { return contains(x) } }
+print([1].eq(1))
+print([S()].eq(S()))
+@@@@
+extension Array { func grow() -> Int { if count > 3 { return 0 }; return [self].grow() } }
+print([1].grow())
+@@@@
+extension Array { func f() { let s = Self.self; print(s) } }
+[1].f()
+@@@@
+class A { }
+class B: A { }
+extension Array { func f() -> Int { return count } }
+let xs: [A] = [B(), B()]
+print(xs.f(), [B()].f())
+@@@@
+print([1].description, ["a": 1].description)

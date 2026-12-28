@@ -261,7 +261,10 @@ Status: ✅ done · 🚧 in progress · ⏳ planned
   program's own protocols, whose requirements the type's built-in members
   can meet. An extension's member may share a built-in one's name: it is
   used where it accepts the arguments (`src/sema/builtin_extensions.rs`).
-  `Array`, `Dictionary` and `Optional` cannot be extended yet.
+* ✅ Extensions of `Array`, `Dictionary` and `Optional`, in the same way:
+  the members are made for each list of type arguments, like those of
+  generic types. Missing: initializers, constraints (`where Element:
+  Comparable`) and `extension [Int]`.
 * ✅ Multi-line string literals (`"""`): the closing delimiter's
   indentation is removed from every line, with Swift's errors for lines
   that lack it, and `\` at a line's end joins it to the next. Raw

@@ -27,23 +27,59 @@ let stringMethods = [
 // Those that Foundation adds.
 let foundationMethods = ["trimmingCharacters", "replacingOccurrences", "components", "write"]
 
+let dictionaryMethods = [
+    "removeValue", "updateValue", "removeAll", "mapValues", "compactMapValues", "filter", "sorted", "map",
+    "compactMap", "flatMap", "forEach", "contains", "first", "reduce", "min", "max", "allSatisfy",
+]
+
 // Whether the built-in type called `n` conforms to `p` by itself.
 func conformsAlready(_ n: String, _ p: String) -> Bool {
     switch p {
-    case "Equatable", "Hashable", "CustomStringConvertible", "Sendable":
+    case "Equatable", "Hashable", "Sendable":
         return true
+    case "CustomStringConvertible":
+        return n != "Optional"
     case "Codable", "Encodable", "Decodable":
         return n != "Character"
     case "Comparable":
-        return n != "Bool"
+        return n != "Bool" && genericParameters(n).isEmpty
     case "Sequence":
-        return n == "String"
+        return n == "String" || n == "Array" || n == "Dictionary"
     default:
         return false
     }
 }
 
-// The built-in type called `n`, if it can be extended.
+// The generic parameters of the built-in type called `n`, if it is generic
+// and can be extended.
+func genericParameters(_ n: String) -> [String] {
+    switch n {
+    case "Array":
+        return ["Element"]
+    case "Optional":
+        return ["Wrapped"]
+    case "Dictionary":
+        return ["Key", "Value"]
+    default:
+        return []
+    }
+}
+
+// The name and type arguments of a generic built-in type.
+func genericParts(_ t: Ty) -> (String, [Ty])? {
+    switch t {
+    case .array(let e):
+        return ("Array", [e])
+    case .optional(let w):
+        return ("Optional", [w])
+    case .dict(let k, let v):
+        return ("Dictionary", [k, v])
+    default:
+        return nil
+    }
+}
+
+// The built-in type called `n`, if it can be extended and is not generic.
 func extendable(_ n: String) -> Ty? {
     switch n {
     case "String":
@@ -58,15 +94,11 @@ func extendable(_ n: String) -> Ty? {
 }
 
 func isExtendable(_ n: String) -> Bool {
-    return extendable(n) != nil
+    return extendable(n) != nil || !genericParameters(n).isEmpty
 }
 
-// The type of `self` in the members of the type `n`.
-func selfTypeOf(_ n: String) -> Ty {
-    return extendable(n) ?? .named(n)
-}
-
-// The name of the built-in type `t`, if it can be extended.
+// The name of the built-in type `t`, if it can be extended and is not
+// generic.
 func extendableName(_ t: Ty) -> String? {
     switch t {
     case .string, .character, .bool, .int, .double, .sized:
@@ -78,9 +110,29 @@ func extendableName(_ t: Ty) -> String? {
 
 // What the members in the first extension of a built-in type are added to.
 func standIn(_ e: TypeDecl) -> TypeDecl {
+    var generics: [GenericParam] = []
+    for n in genericParameters(e.name) {
+        generics.append(
+            GenericParam(name: n, constraints: n == "Key" ? ["Hashable"] : [], assocReqs: [], at: e.nameAt))
+    }
     return TypeDecl(
-        kind: "struct", name: e.name, generics: [], superclass: nil, conforms: [], noncopyable: false,
+        kind: "struct", name: e.name, generics: generics, superclass: nil, conforms: [], noncopyable: false,
         body: TypeBody(), nameAt: e.nameAt)
+}
+
+// Rejects what extensions of generic built-in types cannot contain.
+func checkMembers(_ e: TypeDecl) throws {
+    if genericParameters(e.name).isEmpty {
+        return
+    }
+    if let m = e.body.methods.first(where: { $0.kind == "init" }) {
+        throw CheckError(
+            message: "initializers in extensions of '\(e.name)' are not supported yet", at: m.nameAt)
+            .noted("declare a static method instead")
+    }
+    if let s = e.body.statics.first {
+        throw CheckError(message: "static stored properties not supported in generic types", at: s.nameAt)
+    }
 }
 
 // A member that is `value`.
@@ -174,16 +226,57 @@ extension Checker {
     }
 
     // What holds the members that extensions add to the built-in type `t`.
+    // For a generic one, only `instantiateExtended` makes that.
     func extendedName(_ t: Ty) -> String? {
-        guard extended, let n = extendableName(t), extendedTypes.contains(n) else {
+        if !extended {
             return nil
         }
-        return n
+        if let n = extendableName(t) {
+            return extendedTypes.contains(n) ? n : nil
+        }
+        if extendedGenerics.isEmpty || genericParts(t) == nil {
+            return nil
+        }
+        let n = swiftTypeName(t)
+        return builtinInstances[n] != nil ? n : nil
+    }
+
+    // Makes what `extendedName` finds for a generic built-in type `t`, if
+    // the program extends that.
+    mutating func instantiateExtended(_ t: Ty) throws {
+        if extendedGenerics.isEmpty || hasUnknown(t) {
+            return
+        }
+        guard let parts = genericParts(t), let d = extendedGenerics[parts.0] else {
+            return
+        }
+        if builtinInstances[swiftTypeName(t)] == nil {
+            _ = try typeInstance(parts.0, parts.1, d, nil, t)
+        }
+    }
+
+    // The type of `self` in the members of the type `n`.
+    func selfTypeOf(_ n: String) -> Ty {
+        return builtinSelf(n) ?? .named(n)
+    }
+
+    // The built-in type whose extensions' members `n` holds.
+    func builtinSelf(_ n: String) -> Ty? {
+        return extended ? extendable(n) ?? builtinInstances[n] : nil
+    }
+
+    // The type `n` without its type arguments, if it stands for a built-in
+    // type.
+    func declaredName(_ n: String) -> String {
+        return builtinInstances.isEmpty || builtinInstances[n] == nil ? n : genericBase(n)
     }
 
     // Whether the extended built-in type `t` conforms to `p` because an
     // extension says so.
     func extensionConforms(_ t: Ty, _ p: String) -> Bool {
+        if let parts = genericParts(t) {
+            return extendedGenerics[parts.0] != nil && (conformances[parts.0] ?? []).contains(p)
+        }
         guard let n = extendedName(t), let ps = conformances[n] else {
             return false
         }
@@ -192,8 +285,43 @@ extension Checker {
 
     // The type of the built-in property `name` of the type `t`.
     func builtinProperty(_ t: Ty, _ name: String) -> Ty? {
-        if name == "description" {
-            return .string
+        switch t {
+        case .array(let e):
+            switch name {
+            case "count":
+                return .int
+            case "isEmpty":
+                return .bool
+            case "first", "last":
+                return .optional(e)
+            case "span":
+                return .named("Span<\(swiftTypeName(e))>")
+            case "description":
+                return .string
+            default:
+                return nil
+            }
+        case .dict(let k, let v):
+            switch name {
+            case "count":
+                return .int
+            case "isEmpty":
+                return .bool
+            case "keys":
+                return .array(k)
+            case "values":
+                return .array(v)
+            case "description":
+                return .string
+            default:
+                return nil
+            }
+        case .optional:
+            return nil
+        default:
+            if name == "description" {
+                return .string
+            }
         }
         switch t {
         case .string:
@@ -254,10 +382,17 @@ extension Checker {
 
     // Whether the built-in type called `n` has a method `name` by itself.
     func isBuiltinMethod(_ n: String, _ name: String) -> Bool {
-        switch n {
+        switch declaredName(n) {
         case "String":
             return stringMethods.contains(name) || (sequenceMethods.contains(name) && name != "joined")
                 || (foundation && foundationMethods.contains(name))
+        case "Array":
+            return arrayMethods.contains(name) || sequenceMethods.contains(name)
+                || ["last", "lastIndex", "randomElement", "shuffle"].contains(name)
+        case "Dictionary":
+            return dictionaryMethods.contains(name)
+        case "Optional":
+            return name == "map" || name == "flatMap" || name == "take"
         case "Character":
             return name == "uppercased" || name == "lowercased"
         case "Bool":
@@ -278,9 +413,16 @@ extension Checker {
         _ n: String, _ methods: inout [FuncDecl], _ all: [String], _ at: Int, _ end: Int
     ) {
         var new: [FuncDecl] = []
+        // (Which properties there are does not depend on the type arguments.)
+        var t = extendable(n) ?? .optional(.int)
+        if n == "Array" {
+            t = .array(.int)
+        } else if n == "Dictionary" {
+            t = .dict(.int, .int)
+        }
         let me = Expr.selfRef.placed(at, end: end)
         for p in all {
-            if p == "CustomStringConvertible" {
+            if p == "CustomStringConvertible" && n != "Optional" {
                 let string = TypeRef.name("String").placed(at, end: end)
                 let text = Expr.member(me, "description").placed(at, at, end: end)
                 new.append(forwarder("getter", "description", [], string, text, at, end))
@@ -288,7 +430,7 @@ extension Checker {
             guard let d = protocols[p] else {
                 continue
             }
-            for r in d.props where !r.isStatic && !r.settable && builtinProperty(selfTypeOf(n), r.name) != nil {
+            for r in d.props where !r.isStatic && !r.settable && builtinProperty(t, r.name) != nil {
                 let value = Expr.member(me, r.name).placed(at, at, end: end)
                 new.append(forwarder("getter", r.name, [], r.type, value, at, end))
             }
@@ -317,7 +459,7 @@ extension Checker {
 
     // Whether `sig` only stands for a built-in member of the type `n`.
     func isForwarded(_ n: String, _ sig: Sig) -> Bool {
-        return !forwarded.isEmpty && forwarded.contains("\(n) \(sig.kind) \(sig.name)(\(labelsText(sig.labels)))")
+        return !forwarded.isEmpty && forwarded.contains("\(declaredName(n)) \(sig.kind) \(sig.name)(\(labelsText(sig.labels)))")
     }
 
     // Whether the expression being checked can use what extensions add to a
@@ -327,8 +469,12 @@ extension Checker {
     }
 
     // The getter of the property `field` that an extension adds to `t`.
-    func extensionGetter(_ t: Ty, _ field: String) -> Sig? {
-        guard usesExtensions, let n = extendedName(t), let g = getterNamed(n, field), !isForwarded(n, g) else {
+    mutating func extensionGetter(_ t: Ty, _ field: String) throws -> Sig? {
+        if !usesExtensions {
+            return nil
+        }
+        try instantiateExtended(t)
+        guard let n = extendedName(t), let g = getterNamed(n, field), !isForwarded(n, g) else {
             return nil
         }
         return g
@@ -337,7 +483,7 @@ extension Checker {
     // Whether an extension declares the static property `name` of the
     // built-in type called `n`.
     func hasStatic(_ n: String, _ name: String) -> Bool {
-        return usesExtensions && extendedTypes.contains(n) && staticMember(n, name) != nil
+        return usesExtensions && extendedTypes.contains(n) && structs[n] != nil && staticMember(n, name) != nil
     }
 
     // Whether one of `sigs` accepts the arguments.
@@ -361,6 +507,9 @@ extension Checker {
     // Whether an extension declares a method `name` for the built-in type
     // called `n`.
     func declares(_ n: String, _ name: String) -> Bool {
+        if let d = extendedGenerics[n] {
+            return d.body.methods.contains(where: { $0.name == name })
+        }
         return structs[n]!.methods.contains(where: { $0.name == name })
             || (genericMethods[n] ?? []).contains(where: { $0.decl.name == name && $0.decl.kind != "static" })
     }
@@ -380,7 +529,11 @@ extension Checker {
         access.recording = false
         let t = try? expr(recv, nil)
         (sliceOK, access.recording) = saved
-        guard let rt = t, let n = extendedName(rt), declares(n, name) else {
+        guard let rt = t else {
+            return nil
+        }
+        try instantiateExtended(rt)
+        guard let n = extendedName(rt), declares(n, name) else {
             return nil
         }
         if isBuiltinMethod(n, sourceMember(name)) {
@@ -405,7 +558,11 @@ extension Checker {
     // Checks `s[i]` with a subscript that an extension of `s`'s built-in
     // type `t` declares, or returns nil if none accepts the index.
     mutating func extensionSubscript(_ t: Ty, _ index: Expr) throws -> Sig? {
-        guard usesExtensions, let n = extendedName(t), hasSubscript(n) else {
+        if !usesExtensions {
+            return nil
+        }
+        try instantiateExtended(t)
+        guard let n = extendedName(t), hasSubscript(n) else {
             return nil
         }
         let recording = access.recording

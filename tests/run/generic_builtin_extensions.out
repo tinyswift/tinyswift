@@ -1,0 +1,24 @@
+false 3 4 [3] true
+true 5 []
+x ["x"] 1 x
+x
+caught ["nothing", "here"]
+caught 2
+2 true false 7 a
+3 12 10
+[1, 2] 3
+true true
+[1] false
+true
+Array 2 4 Dictionary 1 2 Array 1 2 Int 4 8 Optional 1 2 Optional 0 0
+Array 3 6 [1, 2, 3]
+ints 2
+Dictionary 1 2 ["a": 2.5]
+Int 7 14 7
+Array 2 4 ["s", "t"]
+strings
+1 false
+1 false
+3 false
+0 true
+[1, 2] b [1, 2]
