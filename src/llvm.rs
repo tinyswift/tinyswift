@@ -518,8 +518,16 @@ impl<'g, 'm> FnGen<'g, 'm> {
     fn finish(&mut self, index: usize) -> String {
         let f = self.f;
         let params: Vec<String> = f.params.iter().enumerate().map(|(i, t)| format!("{} %a{i}", lt(*t))).collect();
-        let mut out =
-            format!("define internal {} @ts_f{index}({}) nounwind {{\nentry:\n", ret_type(&f.ret), params.join(", "));
+        // What the self-hosted compiler's loops call all the time
+        // (`isFast` in selfhost/driver/cbackend.swift).
+        let fast = matches!(&*f.name, "$count" | "$references" | "$at" | "$unique" | "$reserve")
+            || f.name.starts_with("$own:");
+        let hint = if fast { " inlinehint" } else { "" };
+        let mut out = format!(
+            "define internal {} @ts_f{index}({}) nounwind{hint} {{\nentry:\n",
+            ret_type(&f.ret),
+            params.join(", ")
+        );
         out.push_str("  %base = load ptr, ptr @ts_base, !tbaa !5, !invariant.load !6\n  %basei = ptrtoint ptr %base to i64\n  br label %b0\n");
         for (b, body) in self.bodies.iter().enumerate() {
             let Some(body) = body else { continue };

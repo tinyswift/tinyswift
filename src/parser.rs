@@ -488,7 +488,7 @@ impl Parser {
             Tok::Ident(n) if n == "try" => {
                 Err(Diagnostic::error(self.span(), "keyword 'try' cannot be used as an identifier here"))
             }
-            Tok::Ident(n) => Ok((n, self.bump().span)),
+            Tok::Ident(n) if !n.starts_with('@') => Ok((n, self.bump().span)),
             other => Err(Diagnostic::error(self.span(), format!("expected {what}, found {}", other.describe()))),
         }
     }
@@ -2371,7 +2371,7 @@ impl Parser {
                     self.bump();
                     None
                 }
-                Tok::Ident(n) => {
+                Tok::Ident(n) if !n.starts_with('@') => {
                     self.bump();
                     Some(n)
                 }
@@ -2387,7 +2387,9 @@ impl Parser {
                     ));
                 }
             };
-            let (label, name) = if let Tok::Ident(n) = self.peek().clone() {
+            let (label, name) = if let Tok::Ident(n) = self.peek().clone()
+                && !n.starts_with('@')
+            {
                 self.bump();
                 (first, n)
             } else {
