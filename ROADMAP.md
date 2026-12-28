@@ -776,7 +776,9 @@ Status: ✅ done · 🚧 in progress · ⏳ planned
 * ✅ C libraries: `build --emit-library` compiles a module without
   top-level code to `lib<name>.a` and writes `<name>.h`, declaring its
   `@_cdecl("c_name")` functions (scalars, pointers and structs of C
-  scalars) for C and C++ programs to call.
+  scalars) for C and C++ programs to call. A program can use several, from
+  any thread. The command in tinyswift builds them through tinyIR, with
+  Cranelift or LLVM.
 * ✅ C header importer: `tinyswift import-c header.h` writes Swift
   declarations for a header's prototypes (`@_extern(c)`), structs (tagged
   and typedef'd), enums and integer `#define`s, mapping C types the way
@@ -1067,10 +1069,10 @@ Status: ✅ done · 🚧 in progress · ⏳ planned
   the Rust front end (`selfhost/parallel.swift`). `pfib(40)` with `async let`
   takes 0.44 s on one core and 0.13 s on four.
 * ✅ **The command line tool in tinyswift** (`selfhost/driver`): options,
-  packages, tests, error reports (as text and as JSON, with notes and
-  fix-its), `fmt`, the language server, the tool server and `import-c`. The Rust
-  compiler only optimizes, interprets, generates code and links, and does what
-  is not ported yet (the C back end and libraries).
+  packages, tests, C libraries, error reports (as text and as JSON, with
+  notes and fix-its), `fmt`, the language server, the tool server and
+  `import-c`. The Rust compiler only optimizes, interprets, generates code and
+  links, and does what is not ported yet (the C back end).
   `scripts/bootstrap.sh` builds the tool with itself.
 
 ## How we keep it honest

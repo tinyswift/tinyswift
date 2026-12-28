@@ -16,6 +16,7 @@
 
 use crate::ast::{BinOp, Type};
 use crate::ir::{self, Const, Op, Terminator, UnaryOp, Value};
+use crate::library;
 use cranelift_codegen::ir::condcodes::{FloatCC, IntCC};
 use cranelift_codegen::ir::{self as cl, AbiParam, AtomicRmwOp, BlockArg, InstBuilder, MemFlagsData, TrapCode, types};
 use cranelift_codegen::settings::{self, Configurable};
@@ -273,6 +274,8 @@ struct Gen<'m> {
     static_data: Option<ir::rt::StaticData>,
     /// Functions built but not yet compiled to machine code.
     pending: Vec<(FuncId, cl::Function, String)>,
+    /// `ir::Module::library`.
+    library: &'m str,
     /// The machine code cache file and its entries (`compile_cached`).
     code_cache: Option<(std::path::PathBuf, CodeCache)>,
     os: Os,
@@ -317,13 +320,13 @@ impl<'m> Gen<'m> {
                     }
                 }
             }
-            module.declare_function(name, linkage, &s).map_err(err)
+            module.declare_function(&library::symbol(name, &m.library), linkage, &s).map_err(err)
         };
         // Threads share the output (`crate::parallel`).
         let (flush, out, linkage) = if m.parallel {
             ("ts_par_flush", "ts_par_out", Linkage::Import)
         } else {
-            ("ts_rt_flush", "ts_rt_out", Linkage::Local)
+            ("ts_rt_flush", "ts_rt_out", if m.library.is_empty() { Linkage::Local } else { Linkage::Export })
         };
         let funcs = Funcs {
             write: decl("write", Linkage::Import, &[I32, I64, I64], &[I64])?,
@@ -355,10 +358,12 @@ impl<'m> Gen<'m> {
             let params: Vec<cl::Type> = f.params.iter().map(|t| valty(*t)).collect();
             let results: Vec<cl::Type> = f.ret.iter().map(|t| valty(*t)).collect();
             let s = user_sig(&module, &params, &results);
-            user.insert(
-                f.name.as_str(),
-                module.declare_function(&format!("ts_f{i}"), Linkage::Local, &s).map_err(err)?,
-            );
+            let export = m.exports.iter().find(|e| e.func == f.name && !m.library.is_empty());
+            let (name, linkage) = match export {
+                Some(e) => (e.name.clone(), Linkage::Export),
+                None => (format!("ts_f{i}"), Linkage::Local),
+            };
+            user.insert(f.name.as_str(), module.declare_function(&name, linkage, &s).map_err(err)?);
         }
         let mut zeroed = |name: &str, size: usize| -> Result<DataId, String> {
             let id = module.declare_data(name, Linkage::Local, true, false).map_err(err)?;
@@ -378,7 +383,8 @@ impl<'m> Gen<'m> {
             globals.insert(g.as_str(), (zeroed(&format!("ts_global{i}"), 8)?, *t));
         }
         let thread_base = if m.parallel {
-            Some(module.declare_data("ts_thread_base", Linkage::Import, true, true).map_err(err)?)
+            let name = library::symbol("ts_thread_base", &m.library);
+            Some(module.declare_data(&name, Linkage::Import, true, true).map_err(err)?)
         } else {
             None
         };
@@ -414,6 +420,7 @@ impl<'m> Gen<'m> {
             code_cache: None,
             os: Os::Linux,
             overflow_ops: true,
+            library: &m.library,
         })
     }
 
@@ -504,6 +511,7 @@ impl<'m> Gen<'m> {
     /// `flush` and `out`: buffered output for programs with one thread.
     fn output(&mut self, cfg: cranelift_codegen::isa::TargetFrontendConfig) -> Result<(), String> {
         use types::{I32, I64};
+        let library = !self.library.is_empty();
         // flush(): write the buffered bytes to stdout.
         self.ctx.func.signature = sig(&self.module, &[], &[]);
         {
@@ -515,6 +523,11 @@ impl<'m> Gen<'m> {
             let (yes, done) = (h.fb.create_block(), h.fb.create_block());
             h.fb.ins().brif(has, yes, &[], done, &[]);
             h.fb.switch_to_block(yes);
+            // After what a library's C program has printed.
+            if library {
+                let null = h.fb.ins().iconst(I64, 0);
+                h.call(h.funcs.fflush, &[null]);
+            }
             let buf = h.data_addr(h.buf);
             let fd = h.fb.ins().iconst(I32, 1);
             h.call(h.funcs.write, &[fd, buf, n]);
@@ -547,6 +560,10 @@ impl<'m> Gen<'m> {
             let direct = h.fb.create_block();
             h.fb.ins().brif(big, direct, &[], copy, &[]);
             h.fb.switch_to_block(direct);
+            if library {
+                let null = h.fb.ins().iconst(I64, 0);
+                h.call(h.funcs.fflush, &[null]);
+            }
             let fd = h.fb.ins().iconst(I32, 1);
             h.call(h.funcs.write, &[fd, ptr, len]);
             h.fb.ins().return_(&[]);
@@ -768,7 +785,8 @@ impl<'m> Gen<'m> {
     }
 
     /// `main`: reserve linear memory, copy the static data in, run the
-    /// program, flush its output.
+    /// program, flush its output. A library's `ts_lib_start` does the first
+    /// two (and what little `main` has to do there), once.
     fn entry(&mut self) -> Result<(), String> {
         use types::{I32, I64};
         let cfg = self.module.isa().frontend_config();
@@ -778,15 +796,23 @@ impl<'m> Gen<'m> {
             segments.push((addr, self.bytes(&format!("ts_static{i}"), &bytes)?, bytes.len()));
         }
         let main = *self.user.get("main").ok_or("no main function")?;
-        let id = self
-            .module
-            .declare_function("main", Linkage::Export, &sig(&self.module, &[I32, I64], &[I32]))
-            .map_err(err)?;
-        self.ctx.func.signature = sig(&self.module, &[I32, I64], &[I32]);
+        let library = !self.library.is_empty();
+        let name = if library { library::symbol(library::START, self.library) } else { "main".into() };
+        let signature = if library { sig(&self.module, &[], &[]) } else { sig(&self.module, &[I32, I64], &[I32]) };
+        let id = self.module.declare_function(&name, Linkage::Export, &signature).map_err(err)?;
+        self.ctx.func.signature = signature;
         {
             let mut fb = FunctionBuilder::new(&mut self.ctx.func, &mut self.fctx);
             let mut h = Helpers::new(&mut self.module, &mut fb, &self.funcs, self.buf, self.outpos);
             let params = h.entry();
+            if library {
+                let old = h.load_data(self.base, I64);
+                let (done, start) = (h.fb.create_block(), h.fb.create_block());
+                h.fb.ins().brif(old, done, &[], start, &[]);
+                h.fb.switch_to_block(done);
+                h.fb.ins().return_(&[]);
+                h.fb.switch_to_block(start);
+            }
             // PROT_READ | PROT_WRITE; MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE.
             let flags = self.os.map_flags();
             let args = [
@@ -798,10 +824,12 @@ impl<'m> Gen<'m> {
                 h.fb.ins().iconst(I64, 0),
             ];
             let base = h.call(h.funcs.mmap, &args)[0];
-            let argc = h.fb.ins().sextend(I64, params[0]);
-            let at = h.data_addr(self.args);
-            h.fb.ins().store(MemFlagsData::trusted(), argc, at, 0);
-            h.fb.ins().store(MemFlagsData::trusted(), params[1], at, 8);
+            if !library {
+                let argc = h.fb.ins().sextend(I64, params[0]);
+                let at = h.data_addr(self.args);
+                h.fb.ins().store(MemFlagsData::trusted(), argc, at, 0);
+                h.fb.ins().store(MemFlagsData::trusted(), params[1], at, 8);
+            }
             h.store_data(self.base, base);
             let pages = h.fb.ins().iconst(I64, pages as i64);
             h.store_data(self.pages, pages);
@@ -812,14 +840,18 @@ impl<'m> Gen<'m> {
                 h.call(h.funcs.memcpy, &[dst, src, n]);
             }
             h.call(main, &[]);
-            h.call(h.funcs.flush, &[]);
-            let zero = h.fb.ins().iconst(I32, 0);
-            h.fb.ins().return_(&[zero]);
+            if library {
+                h.fb.ins().return_(&[]);
+            } else {
+                h.call(h.funcs.flush, &[]);
+                let zero = h.fb.ins().iconst(I32, 0);
+                h.fb.ins().return_(&[zero]);
+            }
             h.fb.seal_all_blocks();
             drop(h);
             fb.finalize(cfg);
         }
-        self.define(id, "main")
+        self.define(id, &name)
     }
 
     fn function(&mut self, index: usize, f: &'m ir::Function) -> Result<(), String> {
@@ -866,6 +898,7 @@ impl<'m> Gen<'m> {
             base_data: self.base,
             strings: &self.strings,
             sigs: HashMap::new(),
+            library: self.library,
         };
         g.run()?;
         drop(g);
@@ -988,6 +1021,8 @@ impl<'a, 'b> Helpers<'a, 'b> {
 
 struct FnGen<'a, 'b, 'm> {
     h: Helpers<'a, 'b>,
+    /// `ir::Module::library`.
+    library: &'m str,
     f: &'m ir::Function,
     tys: Vec<Type>,
     vals: Vec<Option<cl::Value>>,
@@ -1530,7 +1565,8 @@ impl FnGen<'_, '_, '_> {
         let mut sig = self.h.module.make_signature();
         sig.params.extend(args.iter().map(|a| ctype(self.ty(*a))));
         sig.returns.extend(results.iter().map(|r| ctype(r.1)));
-        let id = self.h.module.declare_function(name, Linkage::Import, &sig).map_err(err)?;
+        let id =
+            self.h.module.declare_function(&library::symbol(name, self.library), Linkage::Import, &sig).map_err(err)?;
         let pure = crate::ir::is_c_math(name) || crate::coro::is_quiet(name);
         if !pure {
             self.h.call(self.h.funcs.flush, &[]);

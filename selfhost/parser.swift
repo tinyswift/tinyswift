@@ -547,6 +547,13 @@ struct TestDecl {
     let throwing: Bool
 }
 
+// A function that `@_cdecl("name")` exports to C.
+struct CDecl {
+    let name: String
+    var function: String
+    let at: Int
+}
+
 // A whole file.
 struct File {
     var items: [Item]
@@ -557,6 +564,7 @@ struct File {
     // The functions they export.
     var exposed: [String] = []
     var exposedAt: [Int] = []
+    var cdecls: [CDecl] = []
     // The types declared `@unchecked Sendable`, and the `final` classes.
     var uncheckedSendable: [String] = []
     var uncheckedAt: [Int] = []
@@ -1412,6 +1420,7 @@ struct Parser {
     var exposes: [String] = []
     var exposed: [String] = []
     var exposedAt: [Int] = []
+    var cdecls: [CDecl] = []
     // Whether the conformance list just read said `@unchecked Sendable`.
     var unchecked = false
     var uncheckedSendable: [String] = []
@@ -2445,6 +2454,27 @@ struct Parser {
                 try endOfStmt()
                 continue
             }
+            if isIdent("@_cdecl") {
+                let start = here()
+                _ = bump()
+                try expect("(", "after '@_cdecl'")
+                var cname = ""
+                if case .str(let parts) = bump(), parts.count == 1, case .lit(let n) = parts[0] {
+                    cname = n
+                }
+                if cname.isEmpty {
+                    throw ParseError(message: "expected a string literal naming the C symbol", at: lastPlace())
+                }
+                try expect(")", "to end '@_cdecl'")
+                if !isPunct("func") {
+                    throw ParseError(message: "'@_cdecl' must be followed by a top-level 'func'", at: start)
+                }
+                let f = try funcDecl()
+                cdecls.append(CDecl(name: cname, function: f.name, at: f.nameAt))
+                out.append(.function(f))
+                try endOfStmt()
+                continue
+            }
             if isIdent("@_extern") {
                 let start = here()
                 _ = bump()
@@ -2549,6 +2579,7 @@ struct Parser {
         nested = []
         return File(
             items: out, imports: imports, tests: tests, exposes: exposes, exposed: exposed, exposedAt: exposedAt,
+            cdecls: cdecls,
             uncheckedSendable: uncheckedSendable, uncheckedAt: uncheckedAt, finalClasses: finalClasses,
             finalAt: finalAt, inlineArrays: inlineArrays, moduleImports: moduleImports,
             moduleImportsAt: moduleImportsAt)

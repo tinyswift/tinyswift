@@ -210,7 +210,8 @@ fn parse_args() -> Result<Opts, String> {
         _ => (inputs.clone(), "main".to_string(), PathBuf::from("main"), Default::default(), Vec::new()),
     };
     link.extend(libs);
-    if library && (cmd != "build" || backend != "c") {
+    let tinyir = inputs.iter().any(|i| i.extension().is_some_and(|e| e == "tir"));
+    if library && (cmd != "build" || (backend != "c" && !tinyir)) {
         return Err("error: '--emit-library' works with 'build' and the C backend".into());
     }
     if sandbox.is_some() && cmd != "run-ir" {
@@ -722,52 +723,31 @@ fn library(opts: &Opts, file: &SourceFile, checked: &tinyswift::sema::Checked, c
             "a library cannot have top-level code, which only runs in a program",
         )
         .with_note("move it into a function, or into a static property, which is initialized on first use");
-        eprintln!("{}", file.render(&d));
+        report(opts, file, &d);
         return ExitCode::FAILURE;
     }
     if checked.c_exports.is_empty() {
         eprintln!("warning: the library exports no functions (mark them '@_cdecl(\"name\")')");
     }
-    let (exe, _tmp) = exe_path(opts);
-    let name = exe.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "main".into());
-    let dir = exe.parent().map(Path::to_path_buf).unwrap_or_default();
-    let (lib, header, obj, c_path) = (
-        dir.join(format!("lib{name}.a")),
-        dir.join(format!("{name}.h")),
-        dir.join(format!("{name}.o")),
-        dir.join(format!("{name}.lib.c")),
-    );
-    let result = (|| -> Result<(), String> {
-        std::fs::write(&c_path, c_src).map_err(|e| format!("error: cannot write '{}': {e}", c_path.display()))?;
-        let (compiler, mut cmd) = c_compiler(opts);
-        let out = cmd
-            .args([opts.opt.as_str(), "-std=c11", "-w", "-DTS_NO_MAIN", "-c", "-o"])
-            .arg(&obj)
-            .arg(&c_path)
-            .output()
-            .map_err(|e| format!("error: cannot run C compiler '{compiler}': {e} (set CC to choose one)"))?;
-        if !out.status.success() {
-            return Err(format!(
-                "internal error: the C compiler rejected generated code; please report this\n{}",
-                String::from_utf8_lossy(&out.stderr)
-            ));
-        }
-        let ar = std::env::var("AR").unwrap_or_else(|_| "ar".into());
-        let _ = std::fs::remove_file(&lib);
-        let out = Command::new(&ar)
-            .arg("rcs")
-            .arg(&lib)
-            .arg(&obj)
-            .output()
-            .map_err(|e| format!("error: cannot run '{ar}': {e} (set AR to choose an archiver)"))?;
-        if !out.status.success() {
-            return Err(format!("error: '{ar}' failed\n{}", String::from_utf8_lossy(&out.stderr)));
-        }
+    let (exe, name) = library_path(opts);
+    let source = format!("{}{c_src}", tinyswift::library::defines(&tinyswift::library::suffix(&name)));
+    let result = archive(opts, &exe, &[("c", source.as_bytes())], &["-std=c11", "-DTS_NO_MAIN"]).and_then(|_| {
+        let header = exe.with_file_name(format!("{name}.h"));
         std::fs::write(&header, tinyswift::codegen_c::c_header(checked, &name))
             .map_err(|e| format!("error: cannot write '{}': {e}", header.display()))
-    })();
-    let _ = std::fs::remove_file(&obj);
-    let _ = std::fs::remove_file(&c_path);
+    });
+    finish_library(result)
+}
+
+/// The path that `build --emit-library` adds `lib`, `.a` and `.h` to, and
+/// the library's name.
+fn library_path(opts: &Opts) -> (PathBuf, String) {
+    let (exe, _) = exe_path(opts);
+    let name = exe.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "main".into());
+    (exe, name)
+}
+
+fn finish_library(result: Result<(), String>) -> ExitCode {
     match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
@@ -775,6 +755,83 @@ fn library(opts: &Opts, file: &SourceFile, checked: &tinyswift::sema::Checked, c
             ExitCode::FAILURE
         }
     }
+}
+
+/// Writes `lib<name>.a` for the path `exe` of a library: `parts` are its C
+/// ("c") or LLVM IR ("ll") source, compiled with `flags`, or objects ("o").
+/// The C sources and objects on the command line go into it too.
+fn archive(opts: &Opts, exe: &Path, parts: &[(&str, &[u8])], flags: &[&str]) -> Result<(), String> {
+    let name = exe.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let lib = exe.with_file_name(format!("lib{name}.a"));
+    let dir = exe.with_file_name(format!(".{name}.lib{}", std::process::id()));
+    std::fs::create_dir_all(&dir).map_err(|e| format!("error: cannot create '{}': {e}", dir.display()))?;
+    let _dir = TempDir(dir.clone());
+    let mut objects = Vec::new();
+    let compile = |source: &Path, object: &Path, flags: &[&str], own: bool| -> Result<(), String> {
+        let (compiler, mut cmd) =
+            if source.extension().is_some_and(|e| e == "ll") { clang(opts) } else { c_compiler(opts) };
+        let out = cmd
+            .arg(opts.opt.as_str())
+            .args(flags)
+            .args(["-c", "-o"])
+            .arg(object)
+            .arg(source)
+            .output()
+            .map_err(|e| format!("error: cannot run C compiler '{compiler}': {e} (set CC to choose one)"))?;
+        if out.status.success() {
+            return Ok(());
+        }
+        let what = if own {
+            "internal error: the C compiler rejected generated code; please report this".to_string()
+        } else {
+            format!("error: cannot compile '{}'", source.display())
+        };
+        Err(format!("{what}\n{}", String::from_utf8_lossy(&out.stderr)))
+    };
+    for (i, (kind, bytes)) in parts.iter().enumerate() {
+        let path = dir.join(format!("{name}{i}.{kind}"));
+        std::fs::write(&path, bytes).map_err(|e| format!("error: cannot write '{}': {e}", path.display()))?;
+        let object = path.with_extension("o");
+        if *kind != "o" {
+            let flags: Vec<&str> = flags.iter().copied().chain(["-w"]).collect();
+            compile(&path, &object, &flags, true)?;
+        }
+        objects.push(object);
+    }
+    for (i, l) in opts.link.iter().enumerate() {
+        if l.ends_with(".c") {
+            let object = dir.join(format!("{name}.c{i}.o"));
+            compile(Path::new(l), &object, &[], false)?;
+            objects.push(object);
+        } else if l.ends_with(".o") {
+            objects.push(PathBuf::from(l));
+        }
+    }
+    let ar = std::env::var("AR").unwrap_or_else(|_| "ar".into());
+    let _ = std::fs::remove_file(&lib);
+    let out = Command::new(&ar)
+        .arg("rcs")
+        .arg(&lib)
+        .args(&objects)
+        .output()
+        .map_err(|e| format!("error: cannot run '{ar}': {e} (set AR to choose an archiver)"))?;
+    if !out.status.success() {
+        return Err(format!("error: '{ar}' failed\n{}", String::from_utf8_lossy(&out.stderr)));
+    }
+    Ok(())
+}
+
+/// The library of a module in tinyIR: `object` is its code ("o" or "ll").
+/// Whoever wrote the tinyIR writes the header.
+fn ir_library(opts: &Opts, m: &tinyswift::ir::Module, object: (&str, &[u8])) -> ExitCode {
+    let runtime = if object.0 == "ll" { tinyswift::llvm::RUNTIME_C } else { "" };
+    let source = format!(
+        "#define TS_LIBRARY 1\n{}{}{runtime}\n{}",
+        if m.parallel { "#define TS_PARALLEL 1\n" } else { "" },
+        tinyswift::library::defines(&m.library),
+        m.c_source
+    );
+    finish_library(archive(opts, &library_path(opts).0, &[object, ("c", source.as_bytes())], &[]))
 }
 
 /// Where `build` and `run` put the executable (`run` in a temporary
@@ -989,6 +1046,9 @@ fn tinyir_file(opts: &Opts, input: &Path) -> ExitCode {
             return ExitCode::FAILURE;
         }
     }
+    if opts.library {
+        m.library = tinyswift::library::suffix(&library_path(opts).1);
+    }
     run_backend(opts, &SourceFile::concat(Vec::new()), m)
 }
 
@@ -1098,6 +1158,9 @@ fn llvm(opts: &Opts, file: &SourceFile, m: &tinyswift::ir::Module) -> ExitCode {
         }
         return ExitCode::SUCCESS;
     }
+    if opts.library {
+        return ir_library(opts, m, ("ll", ll.as_bytes()));
+    }
     let (exe, _tmp) = exe_path(opts);
     let ll_path = exe.with_extension("ll");
     let rt_path = exe.with_extension("rt.c");
@@ -1108,17 +1171,7 @@ fn llvm(opts: &Opts, file: &SourceFile, m: &tinyswift::ir::Module) -> ExitCode {
         eprintln!("error: cannot write '{}': {e}", ll_path.display());
         return ExitCode::FAILURE;
     }
-    let cc = std::env::var("CC").ok().filter(|c| c.contains("clang"));
-    let compiler = cc.unwrap_or_else(|| "clang".into());
-    let mut words = compiler.split_whitespace();
-    let mut cmd = Command::new(words.next().unwrap_or("clang"));
-    cmd.args(words);
-    if let Some(t) = &opts.target {
-        cmd.args(["-target", t]);
-    }
-    if opts.static_link {
-        cmd.arg("-static");
-    }
+    let (compiler, mut cmd) = clang(opts);
     let out = cmd
         .args(m.parallel.then_some("-pthread"))
         .args([opts.opt.as_str(), "-w", "-o"])
@@ -1145,6 +1198,23 @@ fn llvm(opts: &Opts, file: &SourceFile, m: &tinyswift::ir::Module) -> ExitCode {
         Ok(_) => {}
     }
     finish(opts, &exe)
+}
+
+/// The clang that the LLVM backend uses, `$CC` if it is one, with the target
+/// and static-linking options.
+fn clang(opts: &Opts) -> (String, Command) {
+    let cc = std::env::var("CC").ok().filter(|c| c.contains("clang"));
+    let compiler = cc.unwrap_or_else(|| "clang".into());
+    let mut words = compiler.split_whitespace();
+    let mut cmd = Command::new(words.next().unwrap_or("clang"));
+    cmd.args(words);
+    if let Some(t) = &opts.target {
+        cmd.args(["-target", t]);
+    }
+    if opts.static_link {
+        cmd.arg("-static");
+    }
+    (compiler, cmd)
 }
 
 /// Runs one phase of the compiler; with `TINYSWIFT_TIME_PASSES` set, also
@@ -1179,6 +1249,9 @@ fn native(opts: &Opts, file: &SourceFile, m: &tinyswift::ir::Module) -> ExitCode
             return ExitCode::FAILURE;
         }
         return ExitCode::SUCCESS;
+    }
+    if opts.library {
+        return ir_library(opts, m, ("o", &obj));
     }
     let (exe, _tmp) = exe_path(opts);
     if let Err(e) = timed("linking", || link(&obj, &m.c_source, m.parallel, &exe, opts)) {

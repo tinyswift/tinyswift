@@ -1732,6 +1732,8 @@ struct Checker {
     // Where they are, and where the generic type being resolved is.
     var pointerPlaces: [Int] = []
     var pointerEnds: [Int] = []
+    // The functions that `@_cdecl` exports (see exports.swift).
+    var cExports: [CExport] = []
     var typeAt = noPlace
     var typeEnd = noPlace
     // Who can use what (see accesslevels.swift).
@@ -3891,6 +3893,7 @@ struct Checker {
                 end: pointerEnds[k]
             )
         }
+        cExports = try checkCDecls(source)
     }
 
     // Ownership checking for noncopyable values, as in src/sema/moves.rs:
@@ -13092,6 +13095,7 @@ func moduleFile(_ names: [String], _ files: [File]) throws -> File {
     var exposes: [String] = []
     var exposed: [String] = []
     var exposedAt: [Int] = []
+    var cdecls: [CDecl] = []
     var unchecked: [String] = []
     var finals: [String] = []
     var inlineArrays: [Int] = []
@@ -13110,6 +13114,7 @@ func moduleFile(_ names: [String], _ files: [File]) throws -> File {
         exposes += files[k].exposes
         exposed += files[k].exposed
         exposedAt += files[k].exposedAt
+        cdecls += files[k].cdecls
         unchecked += files[k].uncheckedSendable
         finals += files[k].finalClasses
         tests += files[k].tests
@@ -13150,7 +13155,7 @@ func moduleFile(_ names: [String], _ files: [File]) throws -> File {
     }
     return File(
         items: items, imports: imports, tests: tests, exposes: exposes, exposed: exposed, exposedAt: exposedAt,
-        uncheckedSendable: unchecked, finalClasses: finals, inlineArrays: inlineArrays, access: access,
+        cdecls: cdecls, uncheckedSendable: unchecked, finalClasses: finals, inlineArrays: inlineArrays, access: access,
         bodies: bodies, sources: files[0].sources, overloads: files[0].overloads)
 }
 

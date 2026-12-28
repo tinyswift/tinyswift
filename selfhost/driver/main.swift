@@ -50,6 +50,9 @@ func runBackend(_ backend: String, _ o: Options, _ ir: String) throws -> Int32 {
     if o.staticLink {
         command.append("--static")
     }
+    if o.library {
+        command.append("--emit-library")
+    }
     if o.component {
         command.append("--component")
     }
@@ -65,6 +68,20 @@ func runBackend(_ backend: String, _ o: Options, _ ir: String) throws -> Int32 {
     let code = try withTemporaryFile("program.tir", ir) { run(command + [$0] + rest) }
     if code == 127 && o.command != "run" {
         printError("error: cannot run '\(backend)' (set TINYSWIFT_BACKEND to the Rust compiler)")
+    }
+    return code
+}
+
+// Has the back end make the C library `lib<name>.a`, and writes its header.
+func buildLibrary(_ backend: String, _ o: Options, _ program: Compiled) throws -> Int32 {
+    if !program.hasExports {
+        printError("warning: the library exports no functions (mark them '@_cdecl(\"name\")')")
+    }
+    let code = try runBackend(backend, o, program.ir)
+    let header = outputPath(o) + ".h"
+    if code == 0 && !writeFile(header, program.header) {
+        printError("error: cannot write '\(header)'")
+        return 1
     }
     return code
 }
@@ -116,8 +133,11 @@ func drive(_ args: [String], _ backend: String) -> Int32 {
         let o = try parseOptions(args)
         json = o.json
         sources = try readSources(o)
-        let ir = try compile(sources, o, try parseLibrary(librarySource(backend)))
-        return o.command == "check" ? 0 : try runBackend(backend, o, ir)
+        let program = try compile(sources, o, try parseLibrary(librarySource(backend)))
+        if o.library {
+            return try buildLibrary(backend, o, program)
+        }
+        return o.command == "check" ? 0 : try runBackend(backend, o, program.ir)
     } catch let e as UsageError {
         printError("error: \(e.message)")
         return 2
