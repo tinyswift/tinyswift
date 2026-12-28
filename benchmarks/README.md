@@ -50,6 +50,98 @@ differences below 10%.
 
 ## Results
 
-RESULTS
+Measured on 2026-12-28 with tinyswift 0.1.0 before its release
+([the run](https://github.com/tinyswift/tinyswift/actions/runs/52239521606)).
+The best of each row is in bold.
 
-READING
+* CPU: AMD EPYC 7763 64-Core Processor, 4 cores
+* System: Linux 7.0.0-1020-azure
+* C compiler: cc (Ubuntu 13.3.0-6ubuntu2~24.04.1) 13.3.0
+* clang: Ubuntu clang version 18.1.3 (1ubuntu1)
+* Go: go version go1.27.5 linux/amd64
+* Rust: rustc 1.100.1 (20ddd0171 2026-11-25)
+* Median of 11 runs
+
+### Run time
+
+| | tinyswift (LLVM) | tinyswift (C) | tinyswift (Cranelift) | Go | Rust | Rust, overflow checks |
+|---|---|---|---|---|---|---|
+| `fib` | 0.53 s | 0.62 s | 0.81 s | 0.60 s | **0.31 s** | 0.53 s |
+| `sieve` | 0.12 s | 0.17 s | 0.27 s | 0.07 s | 0.07 s | **0.06 s** |
+| `nbody` | 0.46 s | 1.77 s | 1.00 s | 0.42 s | **0.26 s** | **0.26 s** |
+| `fannkuch` | 0.29 s | 0.56 s | 0.61 s | 0.22 s | 0.21 s | **0.20 s** |
+| `trees` | **0.18 s** | 0.54 s | 0.31 s | 0.31 s | 0.27 s | 0.29 s |
+| `sort` | 0.52 s | 0.69 s | 0.73 s | 0.61 s | **0.14 s** | **0.14 s** |
+| `words` | 0.13 s | 0.17 s | 0.22 s | **0.10 s** | 0.17 s | 0.17 s |
+| `lines` | 0.35 s | 0.71 s | 0.61 s | **0.17 s** | 0.19 s | 0.19 s |
+| `parallel` | 0.81 s | 0.94 s | 0.96 s | 0.93 s | **0.80 s** | **0.80 s** |
+
+### Start and exit
+
+| | tinyswift (LLVM) | tinyswift (C) | tinyswift (Cranelift) | Go | Rust | Rust, overflow checks |
+|---|---|---|---|---|---|---|
+| `hello` | 0.8 ms | **0.6 ms** | 0.7 ms | 1.4 ms | 0.8 ms | 0.8 ms |
+
+### Peak memory
+
+| | tinyswift (LLVM) | tinyswift (C) | tinyswift (Cranelift) | Go | Rust | Rust, overflow checks |
+|---|---|---|---|---|---|---|
+| `hello` | 1.5 MB | 1.3 MB | **1.2 MB** | 1.8 MB | 1.9 MB | 2.0 MB |
+| `fib` | 2.4 MB | **1.3 MB** | 1.9 MB | 1.8 MB | 1.9 MB | 1.9 MB |
+| `sieve` | 21.4 MB | **20.4 MB** | 21.0 MB | 21.2 MB | 20.9 MB | 20.9 MB |
+| `nbody` | 2.3 MB | **1.5 MB** | 2.3 MB | 1.9 MB | 1.9 MB | 2.0 MB |
+| `fannkuch` | 2.3 MB | **1.3 MB** | 1.9 MB | 1.9 MB | 1.9 MB | 2.0 MB |
+| `trees` | 22.3 MB | 33.3 MB | 21.9 MB | 20.8 MB | **17.9 MB** | **17.9 MB** |
+| `sort` | 226.7 MB | 92.8 MB | 226.3 MB | 152.1 MB | **47.8 MB** | **47.8 MB** |
+| `words` | 2.5 MB | **1.3 MB** | 2.0 MB | 6.9 MB | 2.0 MB | 2.0 MB |
+| `lines` | 3.6 MB | **2.2 MB** | 3.2 MB | 7.6 MB | 2.4 MB | 2.4 MB |
+| `parallel` | 2.7 MB | **1.7 MB** | 2.2 MB | 2.1 MB | 2.2 MB | 2.2 MB |
+
+### Build time
+
+| | tinyswift (LLVM) | tinyswift (C) | tinyswift (Cranelift) | Go | Rust | Rust, overflow checks |
+|---|---|---|---|---|---|---|
+| `hello` | 0.18 s | 0.21 s | **0.05 s** | 0.14 s | **0.05 s** | **0.05 s** |
+| `fib` | 0.18 s | 0.23 s | **0.05 s** | 0.14 s | **0.05 s** | **0.05 s** |
+| `sieve` | 0.27 s | 0.26 s | **0.06 s** | 0.14 s | 0.07 s | 0.07 s |
+| `nbody` | 0.31 s | 0.33 s | **0.06 s** | 0.14 s | 0.12 s | 0.12 s |
+| `fannkuch` | 0.35 s | 0.33 s | **0.06 s** | 0.14 s | 0.10 s | 0.10 s |
+| `trees` | 0.25 s | 0.28 s | **0.05 s** | 0.14 s | 0.07 s | 0.07 s |
+| `sort` | 0.31 s | 0.29 s | **0.06 s** | 0.15 s | 0.17 s | 0.17 s |
+| `words` | 0.32 s | 0.35 s | **0.06 s** | 0.14 s | 0.19 s | 0.19 s |
+| `lines` | 0.47 s | 0.51 s | **0.06 s** | 0.14 s | 0.24 s | 0.24 s |
+| `parallel` | 0.53 s | 0.71 s | 0.41 s | **0.15 s** | 0.28 s | 0.29 s |
+
+### Executable size
+
+| | tinyswift (LLVM) | tinyswift (C) | tinyswift (Cranelift) | Go | Rust | Rust, overflow checks |
+|---|---|---|---|---|---|---|
+| `hello` | **0.02 MB** | **0.02 MB** | **0.02 MB** | 2.35 MB | 0.45 MB | 0.45 MB |
+| `fib` | **0.02 MB** | **0.02 MB** | **0.02 MB** | 2.35 MB | 0.45 MB | 0.45 MB |
+| `sieve` | **0.02 MB** | **0.02 MB** | **0.02 MB** | 2.35 MB | 0.45 MB | 0.45 MB |
+| `nbody` | **0.03 MB** | **0.03 MB** | **0.03 MB** | 2.36 MB | 0.45 MB | 0.45 MB |
+| `fannkuch` | **0.03 MB** | **0.03 MB** | **0.03 MB** | 2.35 MB | 0.45 MB | 0.45 MB |
+| `trees` | **0.02 MB** | **0.02 MB** | **0.02 MB** | 2.35 MB | 0.45 MB | 0.45 MB |
+| `sort` | 0.03 MB | **0.02 MB** | 0.03 MB | 2.37 MB | 0.45 MB | 0.45 MB |
+| `words` | **0.03 MB** | **0.03 MB** | **0.03 MB** | 2.35 MB | 0.47 MB | 0.47 MB |
+| `lines` | **0.04 MB** | **0.04 MB** | **0.04 MB** | 2.41 MB | 0.49 MB | 0.49 MB |
+| `parallel` | **0.05 MB** | **0.05 MB** | **0.05 MB** | 2.35 MB | 0.51 MB | 0.51 MB |
+
+### What the numbers say
+
+* **tinyswift with LLVM is in the range of Go and Rust.** It is ahead of both
+  on `trees`, level with Rust on `parallel`, and level with Rust with
+  overflow checks on `fib`. Rust without those checks is the fastest on most
+  of the rest.
+* **It is slower at arrays and text.** `sieve`, `fannkuch` and `lines` take
+  up to twice as long as in Go or Rust. In `lines`, each field is a string
+  of its own, where Rust and Go point into the line.
+* **`sort` is far behind Rust**, whose sort is about four times as fast and
+  uses a fifth of the memory. Go is not far from tinyswift.
+* **The C back end, still the default, is the slowest to run** on `nbody`,
+  `trees` and `lines`, so use `--backend=llvm` for a release.
+* **Cranelift builds are the fastest**, at about 0.06 s, except for programs
+  with tasks (0.4 s), where the C code for running them is compiled each time.
+* **Executables are small:** 20 to 50 KB, against 0.45 MB for Rust and 2.4 MB
+  for Go, which bring more of their libraries along. Programs start in about a
+  millisecond in all three.

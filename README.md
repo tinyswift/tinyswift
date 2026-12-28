@@ -285,7 +285,7 @@ RP2040, STM32F4 and ESP32-C6.
 
 `--backend=llvm` turns tinyIR into LLVM IR and lets clang optimize it
 (inlining, loop optimizations, vectorization) and compile it, with a small
-C runtime. It needs clang; `emit-llvm` prints the IR.
+C runtime. It needs clang 15 or later; `emit-llvm` prints the IR.
 
 ```
 tinyswift build --backend=llvm robots.swift -o robots

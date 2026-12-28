@@ -302,7 +302,7 @@ Each connection has a task of its own, so a slow client holds up nobody.
 ## Build for release
 
 By default tinyswift compiles through C. For the fastest program, let LLVM
-optimize it (this needs clang); while you work, Cranelift builds fastest:
+optimize it (this needs clang 15 or later); while you work, Cranelift builds fastest:
 
 <!-- run -->
 ```sh

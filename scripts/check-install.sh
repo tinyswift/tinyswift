@@ -23,6 +23,11 @@ if [ "$(uname -s)" = Linux ] && [ "$(id -u)" = 0 ]; then
         export DEBIAN_FRONTEND=noninteractive
         apt-get update -qq
         apt-get install -qq -y gcc libc6-dev clang curl python3 >/dev/null
+        # Ubuntu 22.04 has clang 14, which is too old, and newer ones.
+        if clang --version | grep -q 'version 14'; then
+            apt-get install -qq -y clang-15 >/dev/null
+            ln -sf /usr/bin/clang-15 /usr/local/bin/clang
+        fi
     elif command -v apk >/dev/null; then
         apk add --quiet build-base clang curl python3
     elif command -v dnf >/dev/null; then

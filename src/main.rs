@@ -1213,6 +1213,13 @@ fn llvm(opts: &Opts, file: &SourceFile, m: &tinyswift::ir::Module) -> ExitCode {
             eprintln!("error: cannot run '{compiler}': {e} (the LLVM backend needs clang; set CC to choose one)");
             return ExitCode::FAILURE;
         }
+        // LLVM IR without typed pointers.
+        Ok(o) if !o.status.success() && String::from_utf8_lossy(&o.stderr).contains("-opaque-pointers mode") => {
+            eprintln!(
+                "error: '{compiler}' is too old: the LLVM backend needs clang 15 or later (set CC to choose one)"
+            );
+            return ExitCode::FAILURE;
+        }
         Ok(o) if !o.status.success() => {
             eprintln!(
                 "internal error: clang rejected the generated LLVM IR; please report this\n{}",
