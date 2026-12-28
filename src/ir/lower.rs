@@ -4744,6 +4744,12 @@ impl<'a> FnBuilder<'a> {
                 self.emit_void(Op::TrapMem(vals[0], vals[1]));
                 None
             }
+            "_tsStrMoveEnd" if args[0].value.ty == Type::String => {
+                self.emit_call("rt:_tsStrMoveEnd", vals.clone(), &[]);
+                self.release(&vals[..1]);
+                self.release(&vals[2..]);
+                None
+            }
             "_tsStrCount" | "_tsGraphemeEnd" | "_tsGraphemeStart" | "_tsScalarStart" | "_tsSubstring"
             | "_tsCharacterAt"
                 if args[0].value.ty == Type::String =>

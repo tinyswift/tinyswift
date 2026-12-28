@@ -20,7 +20,7 @@ pub fn parse_source(tokens: Vec<Token>, source: Option<std::rc::Rc<crate::diag::
         None => tokens,
     };
     crate::token_rules::check(&tokens)?;
-    let (access, bodies) = access_marks(&tokens);
+    let (mut access, bodies) = access_marks(&tokens);
     let (main_actor, main_actor_elsewhere) = main_actor_marks(&tokens);
     let tokens = drop_access_modifiers(tokens);
     let (tokens, unsafe_decls) = take_safety_attributes(tokens);
@@ -29,6 +29,8 @@ pub fn parse_source(tokens: Vec<Token>, source: Option<std::rc::Rc<crate::diag::
         source,
         toks: tokens,
         pos: 0,
+        vars_from: None,
+        same_access: Vec::new(),
         loop_depth: 0,
         switch_depth: 0,
         labels: Vec::new(),
@@ -52,6 +54,11 @@ pub fn parse_source(tokens: Vec<Token>, source: Option<std::rc::Rc<crate::diag::
         module_imports: Vec::new(),
     };
     let mut program = p.program()?;
+    for (from, to) in std::mem::take(&mut p.same_access) {
+        if let Some(&mark) = access.get(&from) {
+            access.insert(to, mark);
+        }
+    }
     program.access = access;
     program.bodies = bodies;
     program.unsafe_decls = unsafe_decls;
@@ -297,6 +304,11 @@ fn drop_access_modifiers(tokens: Vec<Token>) -> Vec<Token> {
             i = next;
             continue;
         }
+        if let Some(next) = no_op_attribute_end(&tokens, i) {
+            newline |= t.newline_before;
+            i = next;
+            continue;
+        }
         if let Some((_, _, next)) = access_modifier(&tokens, i)
             && tokens.get(next).is_some_and(continues_decl)
         {
@@ -385,6 +397,117 @@ const NO_OP_ATTRIBUTES: [&str; 8] = [
     "@inline",
 ];
 
+/// The systems `@available` and `#available` may name.
+const PLATFORMS: [&str; 14] = [
+    "macOS",
+    "OSX",
+    "iOS",
+    "tvOS",
+    "watchOS",
+    "visionOS",
+    "macCatalyst",
+    "macOSApplicationExtension",
+    "iOSApplicationExtension",
+    "tvOSApplicationExtension",
+    "watchOSApplicationExtension",
+    "visionOSApplicationExtension",
+    "macCatalystApplicationExtension",
+    "Android",
+];
+
+/// The end of a version (`13`, `10.15` or `10.15.4`) that starts at token `i`.
+fn version_end(tokens: &[Token], i: usize) -> Option<usize> {
+    let number = |i: usize| matches!(tokens.get(i).map(|t| &t.tok), Some(Tok::Int(..) | Tok::Float(..)));
+    if !number(i) {
+        return None;
+    }
+    Some(match tokens.get(i + 1).map(|t| &t.tok) {
+        Some(Tok::Dot) if number(i + 2) => i + 3,
+        _ if number(i + 1) && !tokens[i + 1].space_before => i + 2,
+        _ => i + 1,
+    })
+}
+
+/// The end of `macOS 10.15, iOS 13,` at token `i`, with its last comma.
+fn platform_versions(tokens: &[Token], mut i: usize) -> Option<usize> {
+    let from = i;
+    while matches!(tokens.get(i).map(|t| &t.tok), Some(Tok::Ident(n)) if PLATFORMS.contains(&n.as_str())) {
+        i = version_end(tokens, i + 1)?;
+        if tokens.get(i)?.tok != Tok::Comma {
+            return None;
+        }
+        i += 1;
+    }
+    (i > from).then_some(i)
+}
+
+/// The end of the attribute at token `i`, if it has arguments and changes
+/// nothing: `@available` is about other platforms or, with `deprecated`,
+/// about warnings. (What it makes unavailable is not supported.)
+fn no_op_attribute_end(tokens: &[Token], i: usize) -> Option<usize> {
+    let Tok::Ident(name) = &tokens[i].tok else { return None };
+    let is = |i: usize, tok: Tok| tokens.get(i).is_some_and(|t| t.tok == tok);
+    let word = |i: usize| match tokens.get(i).map(|t| &t.tok) {
+        Some(Tok::Ident(n)) => n.as_str(),
+        _ => "",
+    };
+    if !is(i + 1, Tok::LParen) {
+        return None;
+    }
+    if name == "@_semantics" {
+        // Hints for Swift's optimizer; others ask for checks.
+        let hint = match tokens.get(i + 2).map(|t| &t.tok) {
+            Some(Tok::Str(parts)) => match parts.as_slice() {
+                [StrPart::Lit(s)] => s.starts_with("optimize.") || s.starts_with("array."),
+                _ => false,
+            },
+            _ => false,
+        };
+        return (hint && is(i + 3, Tok::RParen)).then_some(i + 4);
+    }
+    if name == "@_optimize" || name == "@_effects" {
+        return is(i + 3, Tok::RParen).then_some(i + 4);
+    }
+    if name != "@available" {
+        return None;
+    }
+    let mut at = i + 2;
+    if is(at, Tok::Star) {
+        // `*, deprecated, message: "..."`
+        at += 1;
+    } else {
+        // `macOS 10.15, iOS 13, *` or `swift 5.9`
+        if let Some(end) = platform_versions(tokens, at)
+            && is(end, Tok::Star)
+        {
+            return is(end + 1, Tok::RParen).then_some(end + 2);
+        }
+        if word(at) == "swift" {
+            let known = matches!(&tokens.get(at + 1)?.tok, Tok::Int(v) if *v <= 6)
+                || matches!(&tokens.get(at + 1)?.tok, Tok::Float(v) if *v < 7.0);
+            if known {
+                let end = version_end(tokens, at + 1)?;
+                return is(end, Tok::RParen).then_some(end + 1);
+            }
+        } else if !PLATFORMS.contains(&word(at)) {
+            return None;
+        }
+        at += 1;
+    }
+    // The long form is about one platform: `macOS, introduced: 10.15`.
+    let platform = at;
+    while is(at, Tok::Comma) {
+        let named = is(at + 2, Tok::Colon);
+        at = match word(at + 1) {
+            "introduced" | "deprecated" if named => version_end(tokens, at + 3)?,
+            "deprecated" => at + 2,
+            "message" | "renamed" if named && matches!(tokens.get(at + 3).map(|t| &t.tok), Some(Tok::Str(_))) => at + 4,
+            _ => return None,
+        };
+    }
+    (at > platform && platform == i + 3 && is(at, Tok::RParen)).then_some(at + 1)
+}
+
 /// The hidden field `discard self` sets.
 pub const DISCARDED: &str = "$discarded";
 
@@ -394,6 +517,12 @@ struct Parser {
     source: Option<std::rc::Rc<crate::diag::SourceFile>>,
     toks: Vec<Token>,
     pos: usize,
+    /// After a declaration of a variable: its first token, and where its
+    /// name starts. A comma may follow, and another variable.
+    vars_from: Option<(usize, usize)>,
+    /// Variables with the access level of another one: where the names of
+    /// both start.
+    same_access: Vec<(usize, usize)>,
     loop_depth: usize,
     switch_depth: usize,
     /// Enclosing statement labels, and whether each labels a loop.
@@ -515,6 +644,22 @@ impl Parser {
 
     /// After a statement: require a newline, ';', '}' or end of file.
     fn end_of_stmt(&mut self) -> Result<()> {
+        let vars = self.vars_from.take();
+        if *self.peek() == Tok::Comma
+            && let Some((from, name)) = vars
+        {
+            // `let a = 1, b = 2` is `let a = 1; let b = 2`.
+            let len = self.toks[from..].iter().position(|t| matches!(t.tok, Tok::Let | Tok::Var)).unwrap() + 1;
+            let mut again = self.toks[from..from + len].to_vec();
+            for t in &mut again {
+                t.newline_before = false;
+            }
+            self.toks[self.pos].tok = Tok::Semi;
+            self.bump();
+            self.same_access.push((name, self.span().start));
+            self.toks.splice(self.pos..self.pos, again);
+            return Ok(());
+        }
         if self.eat(&Tok::Semi) {
             return Ok(());
         }
@@ -524,6 +669,26 @@ impl Parser {
         } else {
             Err(Diagnostic::error(t.span, "consecutive statements on a line must be separated by ';'"))
         }
+    }
+
+    /// The type of a variable: `: T`, or for `a` in `var a, b: T` the one
+    /// that follows the last name.
+    fn var_type(&mut self) -> Result<Option<TypeRef>> {
+        if self.eat(&Tok::Colon) {
+            return self.type_ref().map(Some);
+        }
+        let mut n = 0;
+        while *self.peek_at(n) == Tok::Comma && matches!(self.peek_at(n + 1), Tok::Ident(_)) {
+            n += 2;
+        }
+        if n == 0 || *self.peek_at(n) != Tok::Colon {
+            return Ok(None);
+        }
+        let saved = self.pos;
+        self.pos += n + 1;
+        let ty = self.type_ref();
+        self.pos = saved;
+        ty.map(Some)
     }
 
     fn program(&mut self) -> Result<Program> {
@@ -1175,6 +1340,34 @@ impl Parser {
                     let value = self.expr()?;
                     out.push(Cond::Case { pattern: Box::new(pattern), value });
                 }
+                // `#available(macOS 13, *)`: there are no versions to check here.
+                Tok::Ident(n) if n == "#available" || n == "#unavailable" => {
+                    let available = n == "#available";
+                    let start = self.bump().span;
+                    self.expect(&Tok::LParen, "in availability query")?;
+                    if available {
+                        if let Some(end) = platform_versions(&self.toks, self.pos) {
+                            self.pos = end;
+                        }
+                        self.expect(&Tok::Star, "after the platforms of an availability query")?;
+                    } else {
+                        loop {
+                            let (name, span) = self.ident("platform name")?;
+                            let Some(end) = version_end(&self.toks, self.pos) else {
+                                return Err(Diagnostic::error(self.span(), "expected version number"));
+                            };
+                            if !PLATFORMS.contains(&name.as_str()) {
+                                return Err(Diagnostic::error(span, format!("unrecognized platform name '{name}'")));
+                            }
+                            self.pos = end;
+                            if !self.eat(&Tok::Comma) {
+                                break;
+                            }
+                        }
+                    }
+                    let end = self.expect(&Tok::RParen, "to end availability query")?;
+                    out.push(Cond::Expr(Expr::new(ExprKind::Bool(available), start.to(end))));
+                }
                 _ => out.push(Cond::Expr(self.expr()?)),
             }
             if !self.eat(&Tok::Comma) {
@@ -1308,6 +1501,7 @@ impl Parser {
                     m.is_override = true;
                 }
             }
+            let from = self.pos;
             // `final` changes nothing yet; `override` is checked by the type checker.
             let mut is_override = false;
             let mut is_required = false;
@@ -1475,7 +1669,7 @@ impl Parser {
                     let start = self.span();
                     let mutable = self.bump().tok == Tok::Var;
                     let (fname, fspan) = self.ident("property name")?;
-                    let ty = if self.eat(&Tok::Colon) { Some(self.type_ref()?) } else { None };
+                    let ty = self.var_type()?;
                     if *self.peek() == Tok::LBrace {
                         // Computed property.
                         let Some(ty) = ty else {
@@ -1522,6 +1716,7 @@ impl Parser {
                             span,
                         });
                     }
+                    self.vars_from = Some((from, fspan.start));
                     self.end_of_stmt()?;
                 }
                 // `subscript(i: Int) -> T { ... }`: a computed property with
@@ -2918,6 +3113,11 @@ impl Parser {
             }
             return Ok(Stmt { kind: StmtKind::Labeled { label, body: Box::new(body) }, span });
         }
+        let async_let = self.pos > 0
+            && matches!(&self.toks[self.pos - 1].tok, Tok::Ident(n) if n == "async")
+            && *self.peek() == Tok::Let;
+        let from = self.pos - usize::from(async_let);
+        let mut vars = None;
         let kind = match self.peek().clone() {
             Tok::Let | Tok::Var if *self.peek_at(1) == Tok::LParen => {
                 let mutable = self.bump().tok == Tok::Var;
@@ -2957,13 +3157,29 @@ impl Parser {
             }
             Tok::Let | Tok::Var => {
                 let mutable = self.bump().tok == Tok::Var;
-                let (name, name_span) = self.ident("variable name")?;
-                let ty = if self.eat(&Tok::Colon) { Some(self.type_ref()?) } else { None };
-                let init = if self.eat(&Tok::Assign) { Some(self.expr()?) } else { None };
-                if ty.is_none() && init.is_none() {
-                    return Err(Diagnostic::error(name_span, "type annotation missing in pattern"));
+                if *self.peek() == Tok::Underscore {
+                    // `let _: T = e` checks `e` against the type and drops it.
+                    vars = Some(self.bump().span.start);
+                    let ty = if self.eat(&Tok::Colon) { Some(self.type_ref()?) } else { None };
+                    self.expect(&Tok::Assign, "after '_'")?;
+                    let mut value = self.expr()?;
+                    let span = value.span;
+                    if let Some(ty) = ty {
+                        let kind = CastKind::As;
+                        value =
+                            Expr::new(ExprKind::Cast { value: Box::new(value), kind, ty, target: Type::Unknown }, span);
+                    }
+                    StmtKind::Block(Block { stmts: vec![Stmt { kind: StmtKind::Expr(value), span }] })
+                } else {
+                    let (name, name_span) = self.ident("variable name")?;
+                    let ty = self.var_type()?;
+                    let init = if self.eat(&Tok::Assign) { Some(self.expr()?) } else { None };
+                    if ty.is_none() && init.is_none() {
+                        return Err(Diagnostic::error(name_span, "type annotation missing in pattern"));
+                    }
+                    vars = Some(name_span.start);
+                    StmtKind::VarDecl { mutable, name, name_span, ty, init, resolved: Type::Unknown }
                 }
-                StmtKind::VarDecl { mutable, name, name_span, ty, init, resolved: Type::Unknown }
             }
             Tok::If => return self.if_stmt(),
             Tok::Switch => return self.switch_stmt(),
@@ -3219,6 +3435,7 @@ impl Parser {
             }
         };
         let span = start.to(self.prev_span());
+        self.vars_from = vars.map(|name| (from, name));
         self.end_of_stmt()?;
         Ok(Stmt { kind, span })
     }
@@ -3974,6 +4191,8 @@ impl Parser {
                                 source: self.source.clone(),
                                 toks,
                                 pos: 0,
+                                vars_from: None,
+                                same_access: Vec::new(),
                                 loop_depth: 0,
                                 switch_depth: 0,
                                 labels: Vec::new(),

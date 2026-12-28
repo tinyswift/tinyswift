@@ -1482,6 +1482,25 @@ func _tsCharacterAt(_ s: Int, _ i: Int) -> Int {
     _tsSubstring(s, i, _tsGraphemeEnd(s, i))
 }
 
+/// Moves the last characters of `s`, which `new` was just appended to and
+/// nothing else holds, to byte offset `i`: `new` is written there after
+/// the bytes from there on have moved up.
+func _tsStrMoveEnd(_ s: Int, _ i: Int, _ new: Int) {
+    let n = _tsStrCount(new)
+    let from = s + 32 + i
+    let to = from + n
+    var left = _tsStrCount(s) - n - i
+    while left >= 8 {
+        left = left &- 8
+        _tsStore64(to &+ left, _tsLoad64(from &+ left))
+    }
+    while left > 0 {
+        left = left &- 1
+        _tsStore8(to &+ left, _tsLoad8(from &+ left))
+    }
+    _tsCopyBytes(from, new + 32, n)
+}
+
 /// A new string holding bytes `i..<j` of `s`.
 func _tsSubstring(_ s: Int, _ i: Int, _ j: Int) -> Int {
     _tsStrAppendBytes(0, s + 32 + i, j - i)

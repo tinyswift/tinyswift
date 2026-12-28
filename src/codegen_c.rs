@@ -4135,12 +4135,14 @@ impl<'a> Gen<'a> {
                 }
             }
             "_tsStrCount" => format!("({}->len)", vals[0]),
-            "_tsGraphemeEnd" | "_tsGraphemeStart" | "_tsScalarStart" | "_tsSubstring" | "_tsCharacterAt" => {
+            "_tsGraphemeEnd" | "_tsGraphemeStart" | "_tsScalarStart" | "_tsSubstring" | "_tsCharacterAt"
+            | "_tsStrMoveEnd" => {
                 self.need_unicode = true;
                 let args = vals.join(", ");
                 match name {
                     "_tsGraphemeEnd" => format!("ts_grapheme_end({0}->data, {0}->len, {1})", vals[0], vals[1]),
                     "_tsGraphemeStart" => format!("ts_grapheme_start({args})"),
+                    "_tsStrMoveEnd" => format!("ts_str_move_end({args})"),
                     "_tsScalarStart" => format!("ts_scalar_start({args})"),
                     "_tsSubstring" => format!("((ts_str)ts_autorelease(ts_substring({args})))"),
                     _ => format!("((ts_str)ts_autorelease(ts_char_at({args})))"),

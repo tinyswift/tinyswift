@@ -970,12 +970,17 @@ func accessMarks(_ tokens: [Token]) -> ([Int: AccessMark], [BodyMark]) {
 // `modules` are the dependencies that it can import.
 func parseTokens(_ tokens: [Token], _ modules: [String] = [], _ source: SourceText? = nil) throws -> File {
     try TokenRules(tokens: tokens).check()
-    let (access, bodies) = accessMarks(tokens)
+    var (access, bodies) = accessMarks(tokens)
     var parser = Parser(toks: dropAccessModifiers(tokens), pos: 0)
     parser.modules = modules
     parser.source = source
     do {
         var file = try parser.file()
+        for (from, to) in parser.sameAccess {
+            if let mark = access[from] {
+                access[to] = mark
+            }
+        }
         file.access = access
         file.bodies = bodies
         file.unsafeSpans = parser.unsafeSpans
@@ -991,6 +996,120 @@ let noOpAttributes = [
     "@MainActor", "@Sendable", "@preconcurrency", "@discardableResult", "@inlinable", "@usableFromInline", "@frozen",
     "@inline", "@safe", "@unsafe",
 ]
+
+// The systems `@available` and `#available` may name.
+let platforms = [
+    "macOS", "OSX", "iOS", "tvOS", "watchOS", "visionOS", "macCatalyst", "macOSApplicationExtension",
+    "iOSApplicationExtension", "tvOSApplicationExtension", "watchOSApplicationExtension",
+    "visionOSApplicationExtension", "macCatalystApplicationExtension", "Android",
+]
+
+func isNumberToken(_ tokens: [Token], _ i: Int) -> Bool {
+    if i >= tokens.count {
+        return false
+    }
+    switch tokens[i].tok {
+    case .int(_), .float(_):
+        return true
+    default:
+        return false
+    }
+}
+
+// The end of a version (`13`, `10.15` or `10.15.4`) that starts at token `i`.
+func versionEnd(_ tokens: [Token], _ i: Int) -> Int? {
+    if !isNumberToken(tokens, i) {
+        return nil
+    }
+    if i + 1 < tokens.count && isPunctToken(tokens[i + 1], ".") && isNumberToken(tokens, i + 2) {
+        return i + 3
+    }
+    return isNumberToken(tokens, i + 1) && !tokens[i + 1].spaceBefore ? i + 2 : i + 1
+}
+
+// The end of `macOS 10.15, iOS 13,` at token `i`, with its last comma.
+func platformVersions(_ tokens: [Token], _ i: Int) -> Int? {
+    var at = i
+    while at < tokens.count && platforms.contains(identText(tokens[at])) {
+        guard let end = versionEnd(tokens, at + 1), end < tokens.count, isPunctToken(tokens[end], ",") else {
+            return nil
+        }
+        at = end + 1
+    }
+    return at > i ? at : nil
+}
+
+// The end of the attribute at token `i`, if it has arguments and changes
+// nothing: `@available` is about other platforms or, with `deprecated`,
+// about warnings. (What it makes unavailable is not supported.)
+func noOpAttributeEnd(_ tokens: [Token], _ i: Int) -> Int? {
+    let name = identText(tokens[i])
+    if !name.hasPrefix("@") || i + 4 > tokens.count || !isPunctToken(tokens[i + 1], "(") {
+        return nil
+    }
+    func closed(_ k: Int) -> Int? {
+        k < tokens.count && isPunctToken(tokens[k], ")") ? k + 1 : nil
+    }
+    if name == "@_semantics" {
+        // Hints for Swift's optimizer; others ask for checks.
+        if case .str(let parts) = tokens[i + 2].tok, parts.count == 1, case .lit(let s) = parts[0],
+            s.hasPrefix("optimize.") || s.hasPrefix("array.")
+        {
+            return closed(i + 3)
+        }
+        return nil
+    }
+    if name == "@_optimize" || name == "@_effects" {
+        return closed(i + 3)
+    }
+    if name != "@available" {
+        return nil
+    }
+    var at = i + 2
+    if !isPunctToken(tokens[at], "*") {
+        // `macOS 10.15, iOS 13, *` or `swift 5.9`
+        if let end = platformVersions(tokens, at), end < tokens.count, isPunctToken(tokens[end], "*") {
+            return closed(end + 1)
+        }
+        let word = identText(tokens[at])
+        if word == "swift" {
+            var known = false
+            if case .int(let v) = tokens[at + 1].tok {
+                known = (Int(v) ?? 7) < 7
+            } else if case .float(let v) = tokens[at + 1].tok {
+                known = (Double(v) ?? 7) < 7
+            }
+            if known, let end = versionEnd(tokens, at + 1) {
+                return closed(end)
+            }
+        } else if !platforms.contains(word) {
+            return nil
+        }
+    }
+    at += 1
+    // The long form is about one platform: `macOS, introduced: 10.15`.
+    let platform = at
+    while at + 2 < tokens.count && isPunctToken(tokens[at], ",") {
+        let word = identText(tokens[at + 1])
+        let named = isPunctToken(tokens[at + 2], ":")
+        if named && (word == "introduced" || word == "deprecated") {
+            guard let end = versionEnd(tokens, at + 3) else {
+                return nil
+            }
+            at = end
+        } else if word == "deprecated" {
+            at += 2
+        } else if named && (word == "message" || word == "renamed") && at + 3 < tokens.count {
+            guard case .str(_) = tokens[at + 3].tok else {
+                return nil
+            }
+            at += 4
+        } else {
+            return nil
+        }
+    }
+    return at > platform ? closed(at) : nil
+}
 
 // Drops the access modifiers, once `accessMarks` has read them: a modifier
 // is followed on its line by a declaration keyword (or another modifier).
@@ -1012,6 +1131,11 @@ func dropAccessModifiers(_ tokens: [Token]) -> [Token] {
             if let last = out.last, isPunctToken(last, "{"), next < tokens.count, isPunctToken(tokens[next], "in") {
                 next += 1
             }
+            newline = newline || t.newlineBefore
+            i = next
+            continue
+        }
+        if let next = noOpAttributeEnd(tokens, i) {
             newline = newline || t.newlineBefore
             i = next
             continue
@@ -1475,6 +1599,12 @@ struct Parser {
     // Where the last name read starts, and the names of the last list.
     var nameAt = noPlace
     var namesAt: [Int] = []
+    // After a declaration of a variable: its first token, and where its name
+    // starts. A comma may follow, and another variable.
+    var varsFrom: (Int, Int)? = nil
+    // Variables with the access level of another one: where the names of both
+    // start.
+    var sameAccess: [(Int, Int)] = []
     // Inside conditions and `switch`/`for` heads, `{` starts the body,
     // not a trailing closure.
     var noTrailing = false
@@ -3233,6 +3363,7 @@ struct Parser {
                     body.methods[k].nonisolated = true
                 }
             }
+            let from = pos
             var isOverride = false
             var isRequired = false
             while kind == "class" && (isIdent("final") || isIdent("override") || isIdent("required")) {
@@ -3374,10 +3505,7 @@ struct Parser {
                 _ = bump()
                 let fname = try identName("property name")
                 let place = nameAt
-                var ty: TypeRef? = nil
-                if eat(":") {
-                    ty = try typeRef()
-                }
+                let ty = try varType()
                 if isPunct("{") {
                     guard let t = ty else {
                         throw ParseError(message: "computed property must have an explicit type", at: place)
@@ -3409,6 +3537,7 @@ struct Parser {
                         Field(mutable: mutable, ownership: ownership, name: fname, type: ty, defaultValue: value,
                             at: start, end: lastEnd(), nameAt: place))
                 }
+                varsFrom = (from, place)
                 try endOfStmt()
             } else if isIdent("subscript") && isPunctAt(1, "(") {
                 // `subscript(i: Int) -> T { ... }`: a computed property with
@@ -4113,7 +4242,49 @@ struct Parser {
         return stmts
     }
 
+    // The type of a variable: `: T`, or for `a` in `var a, b: T` the one
+    // that follows the last name.
+    mutating func varType() throws -> TypeRef? {
+        if eat(":") {
+            return try typeRef()
+        }
+        var n = 0
+        while isPunctAt(n, ",") && !identAt(n + 1).isEmpty {
+            n += 2
+        }
+        if n == 0 || !isPunctAt(n, ":") {
+            return nil
+        }
+        let saved = pos
+        pos += n + 1
+        let ty = try typeRef()
+        pos = saved
+        return ty
+    }
+
     mutating func endOfStmt() throws {
+        let from = varsFrom
+        varsFrom = nil
+        if let vars = from, isPunct(",") {
+            // `let a = 1, b = 2` is `let a = 1; let b = 2`.
+            var again: [Token] = []
+            var k = vars.0
+            while true {
+                let t = toks[k]
+                again.append(Token(tok: t.tok, newlineBefore: false, spaceBefore: t.spaceBefore, at: t.at, end: t.end,
+                    mainActor: t.mainActor))
+                if isPunctToken(t, "let") || isPunctToken(t, "var") {
+                    break
+                }
+                k += 1
+            }
+            let comma = token()
+            toks[pos] = Token(tok: .punct(";"), newlineBefore: false, spaceBefore: false, at: comma.at, end: comma.end)
+            _ = bump()
+            sameAccess.append((vars.1, here()))
+            toks.insert(contentsOf: again, at: pos)
+            return
+        }
         if eat(";") {
             return
         }
@@ -4154,6 +4325,31 @@ struct Parser {
                 let p = try pattern("")
                 try expect("=", "after 'case' pattern")
                 out.append(.match(p, try expr()))
+            } else if isIdent("#available") || isIdent("#unavailable") {
+                // `#available(macOS 13, *)`: there are no versions to check here.
+                let available = isIdent("#available")
+                let place = here()
+                _ = bump()
+                try expect("(", "in availability query")
+                if available {
+                    if let end = platformVersions(toks, pos) {
+                        pos = end
+                    }
+                    try expect("*", "after the platforms of an availability query")
+                } else {
+                    repeat {
+                        let name = try identName("platform name")
+                        guard let end = versionEnd(toks, pos) else {
+                            throw ParseError(message: "expected version number")
+                        }
+                        if !platforms.contains(name) {
+                            throw ParseError(message: "unrecognized platform name '\(name)'", at: nameAt)
+                        }
+                        pos = end
+                    } while eat(",")
+                }
+                try expect(")", "to end availability query")
+                out.append(.expr(Expr.bool(available).placed(place, end: lastEnd())))
             } else {
                 out.append(.expr(try expr()))
             }
@@ -4279,6 +4475,11 @@ struct Parser {
             return .labeled(label, body)
         }
         var s = Stmt.expr(.null)
+        var from = pos
+        if pos > 0 && identText(toks[pos - 1]) == "async" && isPunct("let") {
+            from -= 1
+        }
+        var vars: Int? = nil
         if (isPunct("let") || isPunct("var")) && isPunctAt(1, "(") {
             let mutable = isPunct("var")
             _ = bump()
@@ -4312,21 +4513,35 @@ struct Parser {
         } else if isPunct("let") || isPunct("var") {
             let mutable = isPunct("var")
             _ = bump()
-            let name = try identName("variable name")
-            let place = nameAt
-            var ty: TypeRef? = nil
-            if eat(":") {
-                ty = try typeRef()
+            if eat("_") {
+                // `let _: T = e` checks `e` against the type and drops it.
+                vars = toks[pos - 1].at
+                var ty: TypeRef? = nil
+                if eat(":") {
+                    ty = try typeRef()
+                }
+                try expect("=", "after '_'")
+                let start = here()
+                var e = try expr()
+                if let t = ty {
+                    e = Expr.cast(e, "as", t).placed(start, end: lastEnd())
+                }
+                s = .block([Stmt.expr(e).placed(start, end: lastEnd())])
+            } else {
+                let name = try identName("variable name")
+                let place = nameAt
+                let ty = try varType()
+                var initial: Expr? = nil
+                if eat("=") {
+                    initial = try expr()
+                }
+                if ty == nil && initial == nil {
+                    throw ParseError(message: "type annotation missing in pattern", at: place)
+                }
+                s = .varDecl(mutable, name, ty, initial)
+                s.namesAt = [place]
+                vars = place
             }
-            var initial: Expr? = nil
-            if eat("=") {
-                initial = try expr()
-            }
-            if ty == nil && initial == nil {
-                throw ParseError(message: "type annotation missing in pattern", at: place)
-            }
-            s = .varDecl(mutable, name, ty, initial)
-            s.namesAt = [place]
         } else if isPunct("if") {
             return try ifStmt()
         } else if isPunct("switch") {
@@ -4411,6 +4626,9 @@ struct Parser {
             } else {
                 s = .expr(e)
             }
+        }
+        if let name = vars {
+            varsFrom = (from, name)
         }
         try endOfStmt()
         return s

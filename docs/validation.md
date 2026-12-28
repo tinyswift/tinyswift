@@ -20,8 +20,8 @@ small programs, and runs each with tinyswift. No test file is copied here.
 
 | Kind | As in Swift | Not supported | Wrong |
 | --- | ---: | ---: | ---: |
-| Checks of the type checker: a declaration that must be accepted, or rejected on a given line | 7,245 | 8,700 | 87 |
-| Unit tests of the standard library | 52 | 878 | 0 |
+| Checks of the type checker: a declaration that must be accepted, or rejected on a given line | 7,364 | 8,576 | 92 |
+| Unit tests of the standard library | 61 | 869 | 0 |
 | Programs whose output is checked | 37 | 195 | 1 |
 
 * *Not supported* means that tinyswift reports an error for valid Swift. It
@@ -70,8 +70,7 @@ The features that Swift's tests use most and tinyswift lacks:
   clauses on types, the `Collection` family, extensions of `Sequence`,
   `Hasher` and `hash(into:)`, `ExpressibleBy...Literal`.
 * **Declarations:** `willSet` and `didSet`, property wrappers, result
-  builders, macros, `callAsFunction`, globals without an initial value,
-  several names in one declaration with a type (`let a, b: Int`).
+  builders, macros, `callAsFunction`, globals without an initial value.
 * **Expressions:** `if` and `switch` as expressions, `type(of:)`, `inout` in
   function types (so no `reduce(into:)`), names of types used as functions
   (`map(String.init)`), `#line` and `#function`.

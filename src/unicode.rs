@@ -238,6 +238,14 @@ static int64_t ts_grapheme_start(ts_str s, int64_t end) {
 /* The start of the last grapheme cluster of s (s must not be empty). */
 static int64_t ts_grapheme_last(ts_str s) { return ts_grapheme_start(s, s->len); }
 
+/* Moves the end of s, to which b was just appended and which nothing else
+   holds, to byte i. */
+static void ts_str_move_end(ts_str s, int64_t i, ts_str b) {
+    char *buf = (char *)(s + 1);
+    memmove(buf + i + b->len, buf + i, (size_t)(s->len - b->len - i));
+    memcpy(buf + i, b->data, (size_t)b->len);
+}
+
 /* The characters of s from byte i to byte j, and the one at byte i. */
 static ts_str ts_substring(ts_str s, int64_t i, int64_t j) { return ts_str_new(s->data + i, j - i); }
 static ts_str ts_char_at(ts_str s, int64_t i) { return ts_substring(s, i, ts_grapheme_end(s->data, s->len, i)); }

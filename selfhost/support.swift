@@ -31,6 +31,7 @@ func _tsStrCount(_ s: String) -> Int { fatalError() }
 func _tsGraphemeEnd(_ s: String, _ i: Int) -> Int { fatalError() }
 func _tsLastGrapheme(_ s: String) -> Int { fatalError() }
 func _tsSubstring(_ s: String, _ i: Int, _ j: Int) -> String { fatalError() }
+func _tsStrMoveEnd(_ s: String, _ i: Int, _ new: String) { fatalError() }
 func _tsScalarStart(_ s: String, _ i: Int) -> Int { fatalError() }
 func _tsGraphemeStart(_ s: String, _ end: Int) -> Int { fatalError() }
 func _tsCharacterAt(_ s: String, _ i: Int) -> Character { fatalError() }

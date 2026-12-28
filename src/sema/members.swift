@@ -507,10 +507,11 @@ func __String_insert(_ s: inout String, contentsOf new: String, at i: __StringIn
         s += new
         return
     }
-    var out = __tsStrPrefixUpTo(s, upTo: i)
-    out += new
-    out += __tsStrSuffixFrom(s, from: i)
-    s = out
+    let at = __tsStrOffset(s, i)
+    if _tsStrCount(new) > 0 {
+        s += new
+        _tsStrMoveEnd(s, at, new)
+    }
 }
 func __String_remove(_ s: inout String, at i: __StringIndex) -> Character {
     let c = __tsStrCharAt(s, i)

@@ -10102,6 +10102,14 @@ impl Checker {
                 self.convert(&mut args[0].value, Type::UInt64)?;
                 Type::Double
             }
+            "_tsStrMoveEnd" if stdlib::is_library(span) => {
+                expect_args(name, args, &[None; 3], span)?;
+                for (a, t) in args.iter_mut().zip([Type::String, Type::Int, Type::String]) {
+                    self.expr(&mut a.value, Some(t))?;
+                    self.convert(&mut a.value, t)?;
+                }
+                Type::Void
+            }
             // Strings by byte offset, as functions of the runtime library.
             "_tsStrCount" | "_tsGraphemeEnd" | "_tsGraphemeStart" | "_tsScalarStart" | "_tsSubstring"
             | "_tsCharacterAt"
