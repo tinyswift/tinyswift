@@ -11,6 +11,20 @@ use super::exclusivity::{Path, Scan, Use, overlap, path, uses};
 use super::parallel::{Part, functions, stmt_parts};
 use super::*;
 
+/// The place whose elements `e` views, if `e` is `place.mutableSpan`.
+pub(super) fn mutable_span_of<'e>(cx: &Checker, e: &'e Expr) -> Option<&'e Expr> {
+    match &e.kind {
+        ExprKind::Paren(x) => mutable_span_of(cx, x),
+        ExprKind::Call { target: CallTarget::Func(f), args, .. } => match args.as_slice() {
+            [Arg { value: Expr { kind: ExprKind::InOut(place), .. }, .. }] => {
+                cx.all_sigs.get(f).is_some_and(|s| s.name == MUTABLE_SPAN).then_some(place)
+            }
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
 const MUTABLE: &str = "MutableSpan";
 /// Spans of the bytes of an array's elements.
 const RAW: &str = "RawSpan";

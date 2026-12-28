@@ -2140,7 +2140,15 @@ impl<'a> FnBuilder<'a> {
             }
             _ => self.int(-(a.number as i128)),
         };
-        if a.long {
+        if let Some(hold) = &a.hold {
+            let write = self.boolean(a.write);
+            let held = self.emit_call("rt:_tsAccessHold", vec![id, write], &[Type::Int])[0];
+            self.write_var(hold, vec![held]);
+            let zero = self.int(0);
+            let ok = self.emit(Type::Bool, Op::Binary(BinOp::Ne, held, zero));
+            let message = crate::codegen_c::overlap_message(&a.name);
+            self.emit_void(Op::Check(ok, format!("Fatal error: {message}")));
+        } else if a.long {
             self.accesses.push((id, a.write, a.name.clone()));
         } else {
             self.check_access("rt:_tsAccessOK", id, a.write, &a.name);
@@ -4369,6 +4377,10 @@ impl<'a> FnBuilder<'a> {
                 let v = self.expr(&args[2].value)?;
                 self.set_shared(p, i, args[0].value.ty.array_elem().unwrap(), &v);
                 return Ok(None);
+            }
+            crate::sema::holds::DROP => {
+                let held = self.one(&args[0].value)?;
+                return Ok(Some(self.emit_call("rt:_tsAccessDrop", vec![held], &[Type::Int])[0]));
             }
             "__tsRawItems" => return Ok(Some(self.one(&args[0].value)?)),
             "__tsRawLoad" | "__tsRawStore" => {

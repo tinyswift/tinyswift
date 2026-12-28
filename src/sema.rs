@@ -16,6 +16,7 @@ mod concurrency;
 pub(crate) mod definite;
 mod exclusivity;
 mod existentials;
+pub mod holds;
 mod inout_capture;
 mod json;
 mod members;
@@ -636,6 +637,7 @@ fn check_program(mut program: Program, intrinsics: bool) -> Result<Checked> {
         statics: HashMap::new(),
         aliases: HashMap::new(),
         opt_depth: 0,
+        declared_span: None,
         globals: Vec::new(),
         all_sigs: HashMap::new(),
         generic_funcs: HashMap::new(),
@@ -1357,7 +1359,12 @@ fn check_program(mut program: Program, intrinsics: bool) -> Result<Checked> {
     if parallel {
         parallel::lock_actors(&mut program, &mut cx);
     }
-    let tracks_access = !cx.intrinsics && exclusivity::track(&mut program, &cx, &overrides, &implicit);
+    let mut tracks_access = false;
+    if !cx.intrinsics {
+        let (tracks, variables) = exclusivity::track(&mut program, &cx, &overrides, &implicit);
+        tracks_access = tracks;
+        cx.globals.extend(variables.into_iter().map(|v| (v, Type::Int)));
+    }
     let wasm_exports = wasm_exports(&program, &cx.all_sigs, &cx.structs)?;
     let c_exports = cx.c_exports(&program)?;
     Ok(Checked {
@@ -1819,6 +1826,10 @@ struct Checker {
     static_ctx: Option<StructId>,
     /// Inside an `init`.
     in_init: bool,
+    /// The initial value of the variable being declared, if it is
+    /// `place.mutableSpan`: the span uses the place while it lasts, which
+    /// `holds` can only tell for a variable.
+    declared_span: Option<Span>,
     /// `self_ctx`, `static_ctx` and `nonisolated_ctx` where the local
     /// function to check next is declared.
     enclosing: Option<Enclosing>,
@@ -3872,7 +3883,10 @@ impl Checker {
                     }
                 }
                 let init = init.as_mut().unwrap();
+                let spans = matches!(&init.kind, ExprKind::Member(_, f, _) if f == "mutableSpan");
+                self.declared_span = spans.then_some(init.span);
                 let mut actual = self.expr(init, annotated)?;
+                self.declared_span = None;
                 if let Some(want) = annotated {
                     self.convert(init, want)?;
                     actual = want;
@@ -5312,12 +5326,12 @@ impl Checker {
                 }
                 let inline = matches!(bt, Type::Struct(id) if self.struct_info(id).name.starts_with("InlineArray<"));
                 if field == "mutableSpan" && (bt.array_elem().is_some() || inline) {
-                    if self.shared_storage(base) {
+                    if self.shared_storage(base) && self.declared_span != Some(e.span) {
                         return Err(Diagnostic::error(
                             *fspan,
-                            "a 'MutableSpan' of an object's property is not supported yet",
+                            "a 'MutableSpan' of an object's property must be the initial value of a variable",
                         )
-                        .with_note("move the array to a local variable first"));
+                        .with_note("declare one, as in 'var span = object.array.mutableSpan'"));
                     }
                     let span = e.span;
                     let Some(mut place) = unchecked.clone() else {

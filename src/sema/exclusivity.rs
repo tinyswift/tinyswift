@@ -14,7 +14,8 @@
 //! could happen (`track`). An access to some storage is noted only if the
 //! function called may get to code that uses the same storage, and only
 //! what those functions can reach looks for noted accesses. Most programs
-//! need no checks at all.
+//! need no checks at all. An access that lasts for several statements
+//! (`holds`) counts as a call of those statements.
 
 use super::moves::for_each_child;
 use super::parallel::{Part, functions, stmt_parts};
@@ -56,7 +57,7 @@ fn receiver_use(cx: &Checker, recv: &Expr, target: &CallTarget) -> Option<bool> 
 }
 
 impl Checker {
-    fn noncopyable(&self, t: Type) -> bool {
+    pub(super) fn noncopyable(&self, t: Type) -> bool {
         match t {
             Type::Class(id) | Type::Enum(id) => self.struct_info(id).noncopyable,
             _ => t.optional_inner().is_some_and(|i| self.noncopyable(i)),
@@ -362,6 +363,8 @@ enum Node {
     /// ... what runs without a call in sight: `deinit`s, default values,
     /// and the functions that compare, print and hash values, ...
     Implicit,
+    /// ... statements that run while an access lasts, ...
+    Region(usize),
     /// ... and top-level code.
     Top,
 }
@@ -374,7 +377,7 @@ struct Facts {
     writes: HashSet<Key>,
 }
 
-/// A call that uses some storage while it runs.
+/// A call (or a region) that uses some storage while it runs.
 struct Site {
     node: Node,
     keys: Vec<(Key, bool)>,
@@ -390,26 +393,36 @@ struct Plan {
     checked: HashMap<Key, HashSet<Node>>,
 }
 
-struct Tracker<'a> {
+/// Which storage different parts of the program can get at.
+pub(super) struct Shared<'a> {
     cx: &'a Checker,
-    overrides: &'a HashMap<String, Vec<(StructId, String)>>,
     globals: HashMap<String, usize>,
-    lazy: HashSet<String>,
     /// Variables that closures captured to keep.
     escaped: HashSet<String>,
+}
+
+struct Tracker<'a> {
+    cx: &'a Checker,
+    shared: &'a Shared<'a>,
+    overrides: &'a HashMap<String, Vec<(StructId, String)>>,
+    lazy: HashSet<String>,
     facts: HashMap<Node, Facts>,
     sites: Vec<Site>,
     /// Set when the checks are put in, after the facts are known.
     plan: Option<Plan>,
     next_site: usize,
+    /// The holds in progress in the current code, with their sites, and the
+    /// region the current statement is in.
+    holds: Vec<(String, usize)>,
+    region: Option<Node>,
+    regions: usize,
+    /// The holds that the program needs.
+    kept: HashSet<String>,
 }
 
-impl Tracker<'_> {
-    fn facts(&mut self, node: &Node) -> &mut Facts {
-        if !self.facts.contains_key(node) {
-            self.facts.insert(node.clone(), Facts::default());
-        }
-        self.facts.get_mut(node).unwrap()
+impl Shared<'_> {
+    pub(super) fn is_shared(&self, e: &Expr) -> bool {
+        self.storage(&mut e.clone()).is_some()
     }
 
     /// The class that declares property `name` of `id`, if it can change.
@@ -425,7 +438,8 @@ impl Tracker<'_> {
     /// The storage that place `e` is in or part of, with the expression to
     /// mark for a check of it: the variable, or the object.
     fn storage<'e>(&self, e: &'e mut Expr) -> Option<(Key, &'e mut Expr, Access)> {
-        let access = |name: String, field, number| Access { name, field, number, write: false, long: false };
+        let access =
+            |name: String, field, number| Access { name, field, number, write: false, long: false, hold: None };
         if matches!(&e.kind, ExprKind::Member(b, ..) if b.ty.pointer_info().is_none() && self.cx.shared_object(b.ty)) {
             let ExprKind::Member(b, f, _) = &mut e.kind else { unreachable!() };
             let Type::Class(id) = b.ty else { unreachable!() };
@@ -455,11 +469,20 @@ impl Tracker<'_> {
             _ => None,
         }
     }
+}
+
+impl Tracker<'_> {
+    fn facts(&mut self, node: &Node) -> &mut Facts {
+        if !self.facts.contains_key(node) {
+            self.facts.insert(node.clone(), Facts::default());
+        }
+        self.facts.get_mut(node).unwrap()
+    }
 
     /// A use of the place `e` that is over at once.
     fn brief(&mut self, node: &Node, e: &mut Expr, write: bool) {
         self.inner(node, e);
-        let Some((key, at, access)) = self.storage(e) else { return };
+        let Some((key, at, access)) = self.shared.storage(e) else { return };
         if let Some(plan) = &self.plan {
             if plan.checked.get(&key).is_some_and(|c| c.contains(node)) {
                 mark(at, Access { write, ..access });
@@ -525,8 +548,9 @@ impl Tracker<'_> {
                     let value = Node::Value(c.param_types.clone());
                     self.facts(&value).calls.insert(code.clone());
                 }
-                self.block(&code, &mut c.body);
+                self.code(&code, &mut c.body);
             }
+            ExprKind::Access(_, Access { hold: Some(_), .. }) => self.open(node, e),
             ExprKind::FuncRef(s) => {
                 if self.plan.is_none() {
                     let params = e.ty.func_parts().map(|p| p.0).unwrap_or_default();
@@ -613,7 +637,7 @@ impl Tracker<'_> {
         }
         let mut keys = Vec::new();
         for (place, write) in places {
-            let Some((key, at, access)) = self.storage(place) else { continue };
+            let Some((key, at, access)) = self.shared.storage(place) else { continue };
             if let Some(plan) = &self.plan
                 && plan.noted[self.next_site][keys.len()]
             {
@@ -636,17 +660,83 @@ impl Tracker<'_> {
         }
     }
 
-    fn block(&mut self, node: &Node, b: &mut Block) {
+    /// Starts an access that lasts for the statements that follow.
+    fn open(&mut self, node: &Node, e: &mut Expr) {
+        let ExprKind::Access(inner, Access { write, hold: Some(hold), .. }) = &mut e.kind else { unreachable!() };
+        let (write, hold) = (*write, std::mem::take(hold));
+        let mut inner = std::mem::replace(&mut **inner, Expr::new(ExprKind::Nil, e.span));
+        // The array of `array.mutableSpan`, or what a `switch` is about.
+        let place = match &mut inner.kind {
+            ExprKind::Call { args, .. } if write => {
+                let ExprKind::InOut(x) = &mut args[0].value.kind else { unreachable!("a mutable span") };
+                &mut **x
+            }
+            _ => &mut inner,
+        };
+        self.inner(node, place);
+        let (key, at, access) = self.shared.storage(place).expect("shared storage");
+        let site = self.next_site;
+        self.next_site += 1;
+        if let Some(plan) = &self.plan {
+            if plan.noted[site][0] {
+                self.kept.insert(hold.clone());
+                mark(at, Access { write, long: true, hold: Some(hold.clone()), ..access });
+            }
+            *e = inner;
+        } else {
+            let facts = self.facts(node);
+            if write { &mut facts.writes } else { &mut facts.reads }.insert(key.clone());
+            self.sites.push(Site { node: node.clone(), keys: vec![(key, write)], calls: HashSet::new() });
+            let ExprKind::Access(x, a) = &mut e.kind else { unreachable!() };
+            **x = inner;
+            a.hold = Some(hold.clone());
+        }
+        self.holds.push((hold, site));
+    }
+
+    /// Statements from here on are in a new region, of the holds in
+    /// progress; they are part of the code `node`.
+    fn enter_region(&mut self, node: &Node) {
+        self.region = None;
+        if self.holds.is_empty() {
+            return;
+        }
+        self.regions += 1;
+        let region = Node::Region(self.regions);
+        if self.plan.is_none() {
+            self.facts(node).calls.insert(region.clone());
+            for (_, site) in &self.holds {
+                self.sites[*site].calls.insert(region.clone());
+            }
+        }
+        self.region = Some(region);
+    }
+
+    /// The body of a function or closure, which runs apart from the code
+    /// around it.
+    fn code(&mut self, node: &Node, b: &mut Block) {
+        let around = (std::mem::take(&mut self.holds), self.region.take());
         for s in &mut b.stmts {
             self.stmt(node, s);
         }
+        (self.holds, self.region) = around;
     }
 
     fn stmt(&mut self, node: &Node, s: &mut Stmt) {
-        stmt_parts(s, &mut |part| match part {
-            Part::Value(e) => self.expr(node, e),
-            Part::Target(e) => self.brief(node, e, true),
-            Part::Func(f) => self.block(&Node::Code(f.symbol.clone()), &mut f.body),
+        stmt_parts(s, &mut |part| {
+            let current = self.region.clone().unwrap_or_else(|| node.clone());
+            let open = self.holds.len();
+            match part {
+                Part::Value(e) => self.expr(&current, e),
+                Part::Target(Expr { kind: ExprKind::Name(n), .. }) if holds::is_hold(n) => {
+                    self.holds.retain(|h| h.0 != *n);
+                }
+                Part::Target(e) => self.brief(&current, e, true),
+                Part::Func(f) => self.code(&Node::Code(f.symbol.clone()), &mut f.body),
+            }
+            if self.holds.len() != open {
+                self.enter_region(node);
+            }
         });
     }
 
@@ -671,7 +761,7 @@ impl Tracker<'_> {
                 if f.kind == FuncKind::Deinit && self.plan.is_none() {
                     self.facts(&Node::Implicit).calls.insert(code.clone());
                 }
-                self.block(&code, &mut f.body);
+                self.code(&code, &mut f.body);
             }
         }
     }
@@ -813,13 +903,13 @@ fn escaped(program: &mut Program, cx: &Checker) -> HashSet<String> {
 
 /// Marks the accesses that the running program checks. `implicit` are the
 /// functions that run without being called by name. Returns whether there
-/// are any such accesses.
+/// are any such accesses, and the variables this adds to top-level code.
 pub(super) fn track(
     program: &mut Program,
     cx: &Checker,
     overrides: &HashMap<String, Vec<(StructId, String)>>,
     implicit: &[String],
-) -> bool {
+) -> (bool, Vec<String>) {
     let globals = global_names(program, &cx.globals).into_iter().enumerate().map(|(i, n)| (n, i + 1)).collect();
     let mut lazy = HashSet::new();
     for item in &program.items {
@@ -827,26 +917,35 @@ pub(super) fn track(
             lazy.extend(statics.iter().map(|s| s.unique.clone()));
         }
     }
-    let escaped = escaped(program, cx);
+    let shared = Shared { cx, globals, escaped: escaped(program, cx) };
+    let (held, mut variables) = holds::insert(program, cx, &shared);
     let mut t = Tracker {
         cx,
+        shared: &shared,
         overrides,
-        globals,
         lazy,
-        escaped,
         facts: HashMap::new(),
         sites: Vec::new(),
         plan: None,
         next_site: 0,
+        holds: Vec::new(),
+        region: None,
+        regions: 0,
+        kept: HashSet::new(),
     };
     t.facts(&Node::Implicit).calls.extend(implicit.iter().map(|s| Node::Code(s.clone())));
     t.program(program);
     let plan = t.plan();
-    if plan.checked.is_empty() {
-        return false;
+    let any = !plan.checked.is_empty();
+    if any || held {
+        t.plan = Some(plan);
+        t.next_site = 0;
+        t.regions = 0;
+        t.program(program);
     }
-    t.plan = Some(plan);
-    t.next_site = 0;
-    t.program(program);
-    true
+    if held {
+        holds::sweep(program, &t.kept);
+        variables.retain(|v| t.kept.contains(v));
+    }
+    (any, variables)
 }

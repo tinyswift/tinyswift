@@ -634,6 +634,9 @@ pub struct Access {
     /// The access lasts for the call that this is an argument (or the
     /// receiver) of. Otherwise it is over at once.
     pub long: bool,
+    /// The variable for an access that lasts until `__tsAccessDrop` is
+    /// called with it (see `sema::holds`).
+    pub hold: Option<String>,
 }
 
 /// A variable a closure captures.

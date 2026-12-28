@@ -2720,7 +2720,10 @@ impl<'a> Gen<'a> {
             }
             None => (v.clone(), format!("(int64_t)(intptr_t)&{v}")),
         };
-        if a.long {
+        if let Some(hold) = &a.hold {
+            let msg = c_string(&overlap_message(&a.name));
+            self.line(&format!("if (!({} = ts_access_hold({id}, {}))) ts_fatal({msg});", var(hold), a.write));
+        } else if a.long {
             self.accesses.push((id, a.write, a.name.clone()));
         } else {
             let msg = c_string(&overlap_message(&a.name));
@@ -4139,6 +4142,7 @@ impl<'a> Gen<'a> {
                 self.line(&format!("{ct} {t} = (({ct} *){}->items)[{}];", vals[0], vals[1]));
                 t
             }
+            crate::sema::holds::DROP => format!("ts_access_drop({})", vals[0]),
             "__tsRawItems" => vals[0].clone(),
             "__tsRawLoad" => {
                 let t = self.fresh();
@@ -4308,6 +4312,22 @@ static inline bool ts_access_begin(ts_access *a, int64_t id, bool write) {
     return true;
 }
 static inline void ts_access_end(void) { ts_accesses = ts_accesses->outer; }
+/* One that lasts until ts_access_drop is given the result; 0 if ruled out. */
+static inline int64_t ts_access_hold(int64_t id, bool write) {
+    ts_access *a = malloc(sizeof *a);
+    if (!a) ts_fatal("out of memory");
+    return ts_access_begin(a, id, write) ? (int64_t)(intptr_t)a : 0;
+}
+/* Ends the access (0 for none), which others may have followed. */
+static inline int64_t ts_access_drop(int64_t access) {
+    if (access) {
+        ts_access *a = (ts_access *)(intptr_t)access, **link = &ts_accesses;
+        while (*link != a) link = &(*link)->outer;
+        *link = a->outer;
+        free(a);
+    }
+    return 0;
+}
 "#;
 
 pub(crate) fn is_inout(a: &Arg) -> bool {
