@@ -1646,6 +1646,14 @@ struct Checker {
     // The type whose static member is being checked.
     var staticCtx: String? = nil
     var inInit = false
+    // Where an initializer may not use `self` yet, and what keeps the
+    // expression being checked from it (at most one).
+    var unsetAt: [Int: [NotSet]] = [:]
+    var unset: [NotSet] = []
+    // Whether this is inside a `defer`.
+    var inDefer = false
+    // How many closures there are around the function being checked.
+    var outerClosures = 0
     // The structs in declaration order.
     var structOrder: [String] = []
     // The classes, superclasses first.
@@ -5187,9 +5195,16 @@ struct Checker {
             }
         }
         var missing: [String] = []
+        let outside = (unsetAt, unset, inDefer, outerClosures)
+        unsetAt = [:]
         if f.kind == "init", let o = owner {
-            missing = try followInit(f, o).0
+            let found = try followInit(f, o)
+            missing = found.0
+            unsetAt = found.2
         }
+        unset = []
+        inDefer = false
+        outerClosures = closureBases.count
         let saved = scopes
         let isLocal = localFunction
         localFunction = false
@@ -5254,6 +5269,7 @@ struct Checker {
         staticCtx = nil
         selfMutating = false
         inInit = false
+        (unsetAt, unset, inDefer, outerClosures) = outside
         ret = nil
         scopes = saved
         if isInit, let o = owner {
@@ -5308,6 +5324,11 @@ struct Checker {
     }
 
     mutating func stmt(_ s: Stmt) throws {
+        let outer = unset
+        if !unsetAt.isEmpty, let u = unsetAt[s.at] {
+            unset = u
+        }
+        defer { unset = outer }
         do {
             try checkStmt(s)
         } catch let error as CheckError {
@@ -5464,7 +5485,12 @@ struct Checker {
             scopes.removeLast()
         case .repeatWhile(let body, let c):
             try block(body)
+            let outer = unset
+            if let u = unsetAt[c.at] {
+                unset = u
+            }
             try cond(c)
+            unset = outer
         case .forRange(let v, let lo, let hi, _, let body):
             var lt = Ty.int
             var ht = Ty.int
@@ -5634,7 +5660,12 @@ struct Checker {
         case .deferStmt(let b):
             // Errors cannot leave a `defer` body.
             throwCtx.append(ThrowCtx(kind: "func"))
-            defer { throwCtx.removeLast() }
+            let outer = inDefer
+            inDefer = true
+            defer {
+                throwCtx.removeLast()
+                inDefer = outer
+            }
             try block(b)
         case .block(let b):
             try block(b)
@@ -5778,6 +5809,7 @@ struct Checker {
     mutating func captureForCall(_ sig: Sig) throws {
         for c in sig.captures {
             if c.scope == 0 {
+                try checkSelfSet("method call", sig.name, access.nameAt)
                 try selfCapture()
             } else if let v = scopes[c.scope][c.name] {
                 try capture(c.name, v, c.scope)
@@ -6276,7 +6308,7 @@ struct Checker {
                     // a call, not a variable; `assign` handles a whole target.
                     throw CheckError(message: "cannot \(verb) this expression: it is not a variable")
                 }
-                if !f.mutable && !(inInit && isSelf) {
+                if !f.mutable && !(inInit && isSelf && isOwn(field)) {
                     throw CheckError(message: "cannot \(verb) property: '\(field)' is a 'let' constant", at: namePlace)
                 }
                 try checkSetter(s, field, verb, namePlace)
@@ -6513,6 +6545,10 @@ struct Checker {
         }
         forcedTarget = nil
         assignTarget = true
+        let outer = unset
+        if op == "=" && maySet(target) {
+            unset = []
+        }
         let tt: Ty
         do {
             tt = try expr(target, nil)
@@ -6521,6 +6557,8 @@ struct Checker {
             throw error
         }
         assignTarget = false
+        // What follows looks at the target again.
+        unset = []
         var called = false
         do {
             called = try setterTarget(target)
@@ -6535,6 +6573,7 @@ struct Checker {
             }
             try checkAssignable(target, "assign to")
         }
+        unset = outer
         // The changed copy is written back last (see `checkAssignable`).
         let forced = forcedTarget
         forcedTarget = nil
@@ -7042,6 +7081,7 @@ struct Checker {
             guard let s = selfType else {
                 throw CheckError(message: "cannot find 'self' in scope; 'self' is only available in methods")
             }
+            try checkSelfSet("", "", access.nameAt)
             try selfCapture()
             return selfTypeOf(s)
         case .name(let n):
@@ -7064,6 +7104,7 @@ struct Checker {
                     // `span` in an extension of `Array`.
                     return try expr(.member(.selfRef, n), expected)
                 }
+                try checkSelfSet("property access", n, access.nameAt)
                 try selfCapture()
                 return t
             case .none:
@@ -7299,6 +7340,7 @@ struct Checker {
                 }
                 if n == "super" && !isVariable(n) {
                     let p = try superclassOfSelf()
+                    try checkSelfSet("property access", field, access.nameAt)
                     // An inherited stored property is the same as `self.x`.
                     if let f = fieldNamed(structs[p]!, field), let t = f.ty {
                         useStored(p, "getter", field, access.nameAt)
@@ -7320,7 +7362,13 @@ struct Checker {
                 break
             }
             sliceOK = ["count", "isEmpty", "first", "last"].contains(field)
+            let outer = unset
+            if !unset.isEmpty, case .selfRef = base.kind {
+                try checkSelfSet("property access", field, access.nameAt)
+                unset = []
+            }
             let bt = try expr(base, nil)
+            unset = outer
             if let g = try extensionGetter(bt, field) {
                 use(g)
                 return g.ret
@@ -8906,6 +8954,9 @@ struct Checker {
                     "'init' is a member of the type; use 'type(of: ...)' to initialize a new object of the same dynamic type", at: namePlace
                 )
             }
+            if case .selfRef = recv.kind {
+                try checkSelfSet("method call", m, access.nameAt)
+            }
             return try methodCall(recv, m, args, labels, expected)
         case .implicit(let m):
             // `.some(x)` where an optional is expected wraps `x`.
@@ -9040,6 +9091,7 @@ struct Checker {
                         .noted("mark method 'mutating' to make 'self' mutable")
                 }
                 try checkArgs(args, sig)
+                try checkSelfSet("method call", name, calleePlace)
                 lastCall?.onSelf = true
                 if !sig.isAsync && !sig.nonisolated && foreignActor(.named(s)) {
                     try asyncOp("call to an actor-isolated method")
@@ -9862,6 +9914,9 @@ struct Checker {
         let info = structs[p]!
         var named = false
         let isInit = name == "init"
+        if !isInit {
+            try checkSelfSet("method call", name, access.nameAt)
+        }
         let candidates = isInit ? info.inits : info.methods
         let name = isInit ? initName(p, labels, access.nameAt) : name
         var cands: [Sig] = []

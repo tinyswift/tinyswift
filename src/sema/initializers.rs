@@ -5,8 +5,7 @@
 //! missing, `self` is no value yet: if it is given up then, because the
 //! initializer throws or replaces it, no `deinit` runs. Types where that can
 //! happen have a hidden stored property that is `true` meanwhile and that
-//! the `deinit` checks first (`add_flags`, `follow_init`), one for each class of
-//! a hierarchy that has a `deinit`. In a noncopyable type it is an error if
+//! the `deinit` checks first (`add_flags`, `follow_init`). In a noncopyable type it is an error if
 //! only some properties are set then, or if that differs between errors, as
 //! in Swift.
 //!
@@ -27,23 +26,27 @@ fn member(field: &str, span: Span) -> Expr {
     Expr::new(ExprKind::Member(Box::new(Expr::new(ExprKind::SelfRef, span)), field.into(), span), span)
 }
 
-/// Adds the flag `name` to the type `s`, whose `deinit` then does nothing
-/// if it is set.
-fn add_flag(s: &mut StructDecl, name: String) {
-    let Some(deinit) = s.methods.iter_mut().find(|m| m.kind == FuncKind::Deinit) else { return };
-    let span = deinit.span;
-    let not = Expr::new(ExprKind::Unary(UnOp::Not, Box::new(member(&name, span))), span);
-    let then = Block { stmts: std::mem::take(&mut deinit.body.stmts) };
-    let kind = StmtKind::If { conds: vec![Cond::Expr(not)], then, els: None };
-    deinit.body.stmts = vec![Stmt { kind, span }];
+/// Adds the flag `name` to the type `s`.
+fn add_flag(s: &mut StructDecl, name: &str) {
+    let span = s.methods.iter().find(|m| m.kind == FuncKind::Deinit).map_or(s.name_span, |d| d.span);
     s.fields.push(FieldDecl {
         mutable: true,
         ownership: Ownership::Strong,
-        name,
+        name: name.into(),
         ty: Some(TypeRef { kind: TypeRefKind::Name("Bool".into()), span }),
         default: Some(Expr::new(ExprKind::Bool(false), span)),
         span,
     });
+}
+
+/// Makes the `deinit` of `s` do nothing if the flag `name` is set.
+fn heed_flag(s: &mut StructDecl, name: &str) {
+    let Some(deinit) = s.methods.iter_mut().find(|m| m.kind == FuncKind::Deinit) else { return };
+    let span = deinit.span;
+    let not = Expr::new(ExprKind::Unary(UnOp::Not, Box::new(member(name, span))), span);
+    let then = Block { stmts: std::mem::take(&mut deinit.body.stmts) };
+    let kind = StmtKind::If { conds: vec![Cond::Expr(not)], then, els: None };
+    deinit.body.stmts = vec![Stmt { kind, span }];
 }
 
 fn can_fail(s: &StructDecl) -> bool {
@@ -52,39 +55,58 @@ fn can_fail(s: &StructDecl) -> bool {
 }
 
 /// Gives the types whose initializers can throw, and that have a `deinit`,
-/// their flags.
+/// their flags. A hierarchy of classes has one, in the root class: a class
+/// sets its own properties before it calls `super.init`, so all are set once
+/// those of the root class are.
 pub(super) fn add_flags(program: &mut Program) {
-    let mut classes: HashMap<String, (Option<String>, bool)> = HashMap::new();
+    let mut parents: HashMap<String, Option<String>> = HashMap::new();
     for item in &program.items {
         if let Item::Struct(s) = item
             && s.is_class
         {
-            classes.insert(s.name.clone(), (s.superclass.as_ref().map(|c| c.0.clone()), can_fail(s)));
+            parents.insert(s.name.clone(), s.superclass.as_ref().map(|c| c.0.clone()));
         }
     }
-    // What a class inherits may fail, and so may what inherits from it.
-    let chain = |name: &str| {
-        let mut out = vec![name.to_string()];
-        while let Some((Some(up), _)) = classes.get(out.last().expect("not empty"))
-            && !out.contains(up)
+    let root = |name: &str| {
+        let mut seen = vec![name];
+        while let Some(Some(up)) = parents.get(*seen.last().expect("not empty"))
+            && !seen.contains(&up.as_str())
+            && parents.contains_key(up)
         {
-            out.push(up.clone());
+            seen.push(up);
         }
-        out
+        seen.pop().expect("not empty").to_string()
     };
-    let mut flagged: HashSet<String> = HashSet::new();
-    for name in classes.keys() {
-        let up = chain(name);
-        if up.iter().any(|c| classes.get(c).is_some_and(|c| c.1)) {
-            flagged.extend(up);
+    // The root classes of what can fail, and of what has a `deinit`.
+    let mut failing: HashSet<String> = HashSet::new();
+    let mut ending: HashSet<String> = HashSet::new();
+    for item in &program.items {
+        let Item::Struct(s) = item else { continue };
+        if s.is_class && can_fail(s) {
+            failing.insert(root(&s.name));
+        }
+        if s.is_class && s.methods.iter().any(|m| m.kind == FuncKind::Deinit) {
+            ending.insert(root(&s.name));
         }
     }
     for item in &mut program.items {
         let Item::Struct(s) = item else { continue };
-        if s.is_class && flagged.contains(&s.name) {
-            add_flag(s, format!("{DISCARDED} {}", s.name));
-        } else if s.noncopyable && can_fail(s) && !s.fields.iter().any(|f| f.name == DISCARDED) {
-            add_flag(s, DISCARDED.into());
+        if s.is_class {
+            let top = root(&s.name);
+            if failing.contains(&top) && ending.contains(&top) {
+                let name = format!("{DISCARDED} {top}");
+                heed_flag(s, &name);
+                if s.name == top {
+                    add_flag(s, &name);
+                }
+            }
+        } else if s.noncopyable
+            && can_fail(s)
+            && s.methods.iter().any(|m| m.kind == FuncKind::Deinit)
+            && !s.fields.iter().any(|f| f.name == DISCARDED)
+        {
+            heed_flag(s, DISCARDED);
+            add_flag(s, DISCARDED);
         }
     }
 }
@@ -126,6 +148,9 @@ struct Set {
     all: Vec<String>,
     /// Whether one is on some way there.
     some: bool,
+    /// Whether `super.init`, or the other initializer that this one calls,
+    /// has returned on every way there (also when there is none to call).
+    called: bool,
 }
 
 /// `None` when the point is unreachable.
@@ -135,12 +160,28 @@ fn join(a: Flow, b: Flow) -> Flow {
     match (a, b) {
         (None, x) | (x, None) => x,
         (Some(a), Some(b)) => {
-            Some(Set { all: a.all.into_iter().filter(|f| b.all.contains(f)).collect(), some: a.some || b.some })
+            let all = a.all.into_iter().filter(|f| b.all.contains(f)).collect();
+            Some(Set { all, some: a.some || b.some, called: a.called && b.called })
         }
     }
 }
 
+/// Why `self` is no value yet when a statement starts.
+#[derive(Clone)]
+pub(super) struct Unset {
+    /// The stored properties that may not have a value.
+    pub fields: Vec<String>,
+    /// The call that has to come first: "super.init" or "self.init".
+    pub call: Option<&'static str>,
+}
+
+/// `Unset` for the statements of an initializer, by their places. `None`
+/// for those that may use `self` freely.
+pub(super) type UnsetAt = HashMap<Span, Option<Unset>>;
+
 struct Target {
+    /// How many `defer`s were waiting outside it.
+    defers: usize,
     label: Option<String>,
     is_loop: bool,
     /// An unlabeled `break` leaves this statement (loops and `switch`).
@@ -170,6 +211,13 @@ struct Walk<'a> {
     subclass: bool,
     /// The address of a `super.init()` that is not in the source.
     implicit: Option<usize>,
+    delegates: bool,
+    /// The states in which statements start.
+    before: HashMap<Span, Flow>,
+    /// The `defer` blocks that have yet to run.
+    defers: Vec<&'a Block>,
+    /// How many of `defers` there were outside each `do` of `throws`.
+    kept: Vec<usize>,
 }
 
 impl Checker {
@@ -183,7 +231,7 @@ impl Checker {
         id: StructId,
         throws: bool,
         implicit: bool,
-    ) -> Result<Vec<String>> {
+    ) -> Result<(Vec<String>, UnsetAt)> {
         let info = self.struct_info(id);
         let delegates = walk_stmts(&f.body, &mut is_self_init);
         let own = &info.fields[info.own_start..];
@@ -211,8 +259,12 @@ impl Checker {
             replaces: false,
             subclass,
             implicit: f.body.stmts.last().filter(|_| implicit).map(address),
+            delegates,
+            before: HashMap::new(),
+            defers: Vec::new(),
+            kept: Vec::new(),
         };
-        let start = Set { some: !preset.is_empty(), all: preset };
+        let start = Set { some: !preset.is_empty(), all: preset, called: !subclass && !delegates };
         let complete = !subclass && start.all.len() == fields.len() && !delegates;
         let mut state = Some(start);
         let at = f.name_span;
@@ -225,6 +277,8 @@ impl Checker {
             Some(end) => fields.iter().filter(|f| !end.all.contains(f)).cloned().collect(),
             None => Vec::new(),
         };
+        let before = std::mem::take(&mut walk.before);
+        let unset = before.into_iter().map(|(at, st)| (at, st.and_then(|st| walk.unset(&st)))).collect();
         let flags: Vec<String> = info.fields.iter().filter(|f| is_flag(&f.name)).map(|f| f.name.clone()).collect();
         if !flags.is_empty() && (throws || walk.replaces) {
             let completes = std::mem::take(&mut walk.completes);
@@ -232,7 +286,77 @@ impl Checker {
             let first = set_flags(&flags, !complete, f.name_span);
             f.body.stmts.splice(0..0, first);
         }
-        Ok(missing)
+        Ok((missing, unset))
+    }
+}
+
+impl Checker {
+    /// Whether an initializer may assign `e` before `self` has a value: a
+    /// stored property that it has to set, or `self`.
+    pub(super) fn may_set(&self, e: &Expr) -> bool {
+        let field = match &e.kind {
+            ExprKind::SelfRef => return true,
+            ExprKind::Paren(e) => return self.may_set(e),
+            ExprKind::Member(b, f, _) if matches!(b.kind, ExprKind::SelfRef) => match is_flag(f) {
+                true => return true,
+                false => f,
+            },
+            ExprKind::Name(n) if matches!(self.lookup(n), Some(Resolved::SelfField)) => n,
+            _ => return false,
+        };
+        // Swift checks a `defer` block like a function of its own.
+        let delegates = self.unset.as_ref().is_some_and(|u| u.call == Some("self.init"));
+        self.is_own(field) && !delegates && !self.in_defer && self.closures.is_empty()
+    }
+
+    /// Whether the type being checked declares the stored property `name`
+    /// itself.
+    pub(super) fn is_own(&self, name: &str) -> bool {
+        self.own_field(name).is_some()
+    }
+
+    fn own_field(&self, name: &str) -> Option<&FieldInfo> {
+        let info = self.struct_info(self.self_ctx?.0);
+        info.fields[info.own_start..].iter().find(|f| f.name == name)
+    }
+
+    /// Rejects a use of `self` before it has a value: `how` is what it is
+    /// used in, and its name.
+    pub(super) fn check_self_set(&self, how: Option<(&str, &str)>, span: Span) -> Result<()> {
+        let Some(unset) = &self.unset else { return Ok(()) };
+        let notes = |mut d: Diagnostic| {
+            for f in unset.fields.iter().filter(|f| *f != "self") {
+                d = d.with_note(format!("'self.{f}' not initialized"));
+            }
+            d
+        };
+        if !self.closures.is_empty() {
+            return Err(notes(Diagnostic::error(
+                span,
+                "'self' captured by a closure before all members were initialized",
+            )));
+        }
+        if unset.call == Some("self.init") {
+            return Err(Diagnostic::error(span, "'self' used before 'self.init' call or assignment to 'self'"));
+        }
+        if let Some((_, name)) = how
+            && let Some(field) = self.own_field(name)
+        {
+            if !unset.fields.iter().any(|f| f == name) {
+                return Ok(());
+            }
+            let what = if field.mutable { "variable" } else { "constant" };
+            return Err(Diagnostic::error(span, format!("{what} 'self.{name}' used before being initialized")));
+        }
+        let class = self.self_ctx.is_some_and(|(id, _)| self.struct_info(id).is_class);
+        let used = match how {
+            Some((how, name)) if class => format!("'self' used in {how} '{name}'"),
+            _ => "'self' used".into(),
+        };
+        Err(match unset.call {
+            Some(call) => Diagnostic::error(span, format!("{used} before '{call}' call")),
+            None => notes(Diagnostic::error(span, format!("{used} before all stored properties are initialized"))),
+        })
     }
 }
 
@@ -267,9 +391,35 @@ fn address(s: &Stmt) -> usize {
 /// `Err(None)` for `self` given up with only some properties set.
 type Res = std::result::Result<(), Option<Diagnostic>>;
 
-impl Walk<'_> {
+impl<'a> Walk<'a> {
     fn is_complete(&self, st: &Set) -> bool {
         st.all.len() == self.fields.len()
+    }
+
+    /// Why `self` is no value in state `st`.
+    fn unset(&self, st: &Set) -> Option<Unset> {
+        let fields: Vec<String> = self.fields.iter().filter(|f| !st.all.contains(f)).cloned().collect();
+        let call = (!st.called).then_some(if self.delegates { "self.init" } else { "super.init" });
+        (call.is_some() || !fields.is_empty()).then_some(Unset { fields, call })
+    }
+
+    /// Notes that what is at `at` runs in state `st`, perhaps not only.
+    fn starts(&mut self, at: Span, st: &Flow) {
+        let known = self.before.remove(&at).flatten();
+        self.before.insert(at, join(known, st.clone()));
+    }
+
+    /// The state after leaving all but the first `kept` of the `defer`
+    /// blocks that wait.
+    fn leave(&mut self, kept: usize, st: &Flow) -> std::result::Result<Flow, Option<Diagnostic>> {
+        let mut st = st.clone();
+        let waiting = self.defers.clone();
+        while self.defers.len() > kept && st.is_some() {
+            let b = self.defers.pop().expect("more than `kept`");
+            self.block(b, &mut st)?;
+        }
+        self.defers = waiting;
+        Ok(st)
     }
 
     /// `self` is given up here.
@@ -280,8 +430,12 @@ impl Walk<'_> {
         }
     }
 
-    fn block(&mut self, b: &Block, st: &mut Flow) -> Res {
-        b.stmts.iter().try_for_each(|s| self.stmt(s, st, None))
+    fn block(&mut self, b: &'a Block, st: &mut Flow) -> Res {
+        let outside = self.defers.len();
+        b.stmts.iter().try_for_each(|s| self.stmt(s, st, None))?;
+        *st = self.leave(outside, st)?;
+        self.defers.truncate(outside);
+        Ok(())
     }
 
     /// Runs `f` with a break target pushed; returns its breaks and continues.
@@ -293,7 +447,8 @@ impl Walk<'_> {
         f: impl FnOnce(&mut Self) -> Res,
     ) -> std::result::Result<(Flow, Flow), Option<Diagnostic>> {
         let label = label.map(str::to_string);
-        self.targets.push(Target { label, is_loop, unlabeled, breaks: None, continues: None });
+        let defers = self.defers.len();
+        self.targets.push(Target { label, is_loop, unlabeled, breaks: None, continues: None, defers });
         let r = f(self);
         let t = self.targets.pop().expect("pushed above");
         r.map(|()| (t.breaks, t.continues))
@@ -303,7 +458,7 @@ impl Walk<'_> {
     fn repeated(
         &mut self,
         label: Option<&str>,
-        b: &Block,
+        b: &'a Block,
         st: &mut Flow,
         exits: bool,
         head: &[Cond],
@@ -317,6 +472,7 @@ impl Walk<'_> {
             let (breaks, continues) = self.target(label, true, true, |w| w.block(b, &mut state))?;
             let back = join(state, continues);
             if let Some(e) = tail {
+                self.starts(e.span, &back);
                 self.expr(e, &back)?;
             }
             let next = join(entry.clone(), back.clone());
@@ -329,8 +485,13 @@ impl Walk<'_> {
         }
     }
 
-    fn stmt(&mut self, s: &Stmt, st: &mut Flow, label: Option<&str>) -> Res {
-        let Some(before) = st.clone() else { return Ok(()) };
+    fn stmt(&mut self, s: &'a Stmt, st: &mut Flow, label: Option<&str>) -> Res {
+        let Some(before) = st.clone() else {
+            // It never runs.
+            self.before.entry(s.span).or_insert(None);
+            return Ok(());
+        };
+        self.starts(s.span, st);
         if calls_init(s, "super") {
             let StmtKind::Expr(e) = &s.kind else { unreachable!() };
             self.expr(e, st)?;
@@ -343,6 +504,7 @@ impl Walk<'_> {
                 )));
             }
             self.completes.insert(address(s));
+            *st = Some(Set { called: true, ..before });
             return Ok(());
         }
         let whole = match &s.kind {
@@ -354,7 +516,7 @@ impl Walk<'_> {
             self.expr(value, st)?;
             self.give_up(st, self.strict[1])?;
             self.replaces = true;
-            *st = Some(Set { all: self.fields.to_vec(), some: true });
+            *st = Some(Set { all: self.fields.to_vec(), some: true, called: true });
             return Ok(());
         }
         match &s.kind {
@@ -423,7 +585,9 @@ impl Walk<'_> {
             StmtKind::RepeatWhile { body, cond } => self.repeated(label, body, st, true, &[], Some(cond))?,
             StmtKind::Return(e) => {
                 e.iter().try_for_each(|e| self.expr(e, st))?;
-                self.end = join(self.end.take(), st.take());
+                let end = self.leave(0, st)?;
+                self.end = join(self.end.take(), end);
+                *st = None;
             }
             StmtKind::Throw(e) => {
                 self.expr(e, st)?;
@@ -431,38 +595,40 @@ impl Walk<'_> {
                 *st = None;
             }
             StmtKind::Break(l) => {
-                let flow = st.take();
-                let found = self.targets.iter_mut().rev().find(|t| match l {
+                let found = self.targets.iter().rposition(|t| match l {
                     Some(l) => t.label.as_ref() == Some(l),
                     None => t.unlabeled,
                 });
-                if let Some(t) = found {
+                if let Some(i) = found {
+                    let flow = self.leave(self.targets[i].defers, st)?;
+                    let t = &mut self.targets[i];
                     t.breaks = join(t.breaks.take(), flow);
                 }
+                *st = None;
             }
             StmtKind::Continue(l) => {
-                let flow = st.take();
-                let found = self
-                    .targets
-                    .iter_mut()
-                    .rev()
-                    .find(|t| t.is_loop && (l.is_none() || t.label.as_ref() == l.as_ref()));
-                if let Some(t) = found {
+                let found =
+                    self.targets.iter().rposition(|t| t.is_loop && (l.is_none() || t.label.as_ref() == l.as_ref()));
+                if let Some(i) = found {
+                    let flow = self.leave(self.targets[i].defers, st)?;
+                    let t = &mut self.targets[i];
                     t.continues = join(t.continues.take(), flow);
                 }
+                *st = None;
             }
             StmtKind::Block(b) => {
                 let mut state = st.clone();
                 let (breaks, _) = self.target(label, false, false, |w| w.block(b, &mut state))?;
                 *st = join(state, breaks);
             }
-            // Followed where it is written; what it sets counts from there.
-            StmtKind::Defer(b) => self.block(b, st)?,
+            StmtKind::Defer(b) => self.defers.push(b),
             StmtKind::DoCatch { body, catches, .. } => {
                 let mut end = st.clone();
                 let (breaks, _) = self.target(label, false, false, |w| {
                     w.throws.push(None);
+                    w.kept.push(w.defers.len());
                     let r = w.block(body, &mut end);
+                    w.kept.pop();
                     let caught = w.throws.pop().expect("pushed above");
                     r?;
                     if !catches.iter().any(|c| c.ty.is_none() && c.pattern.is_none() && c.guard.is_none()) {
@@ -504,15 +670,16 @@ impl Walk<'_> {
 
     /// An error may leave the enclosing `do`, or the initializer.
     fn thrown(&mut self, st: &Flow) -> Res {
+        let st = self.leave(self.kept.last().copied().unwrap_or(0), st)?;
         match self.throws.last_mut() {
             Some(t) => {
-                *t = join(t.take(), st.clone());
+                *t = join(t.take(), st);
                 Ok(())
             }
             None => {
-                self.give_up(st, self.strict[0])?;
+                self.give_up(&st, self.strict[0])?;
                 // It must be the same for every error.
-                let Some(s) = st else { return Ok(()) };
+                let Some(s) = &st else { return Ok(()) };
                 let complete = self.is_complete(s);
                 match self.left.replace(complete) {
                     Some(other) if self.strict[0] && other != complete => Err(None),

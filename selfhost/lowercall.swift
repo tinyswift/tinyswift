@@ -913,23 +913,11 @@ extension Lower {
                 borrowed.owned = false
                 // Subclasses that inherit the initializer.
                 var from = n
-                var flags: [Int] = []
                 while from != owner {
                     _ = callRaw(helper("defaults", .named(from)), [v.id], [])
-                    let flag = discardedFlag + " " + from
-                    if sig.throwsType != nil && fieldNamed(info(from), flag) != nil {
-                        flags.append(offset(from, flag))
-                    }
                     from = info(from).superclass!
                 }
-                // Their part is not complete before that of the superclass.
-                for o in flags {
-                    store(v.id, o, op("Bool", "const true"))
-                }
                 _ = try invoke(target, borrowed, nil, sig, r.args, .void, v)
-                for o in flags {
-                    store(v.id, o, op("Bool", "const false"))
-                }
                 return v
             }
             return try invoke(target, nil, nil, sig, r.args, t)

@@ -677,10 +677,11 @@ Status: ✅ done · 🚧 in progress · ⏳ planned
   (`func load() throws -> T`, `init(...) throws`); a method that doesn't
   throw still meets them, and calls through `any P` check for errors.
   Class initializers may throw too, also through `try super.init(...)`;
-  a failing one frees the new object, and runs the `deinit` of each class
-  in the hierarchy whose stored properties were all set, as in Swift
+  a failing one frees the new object, and runs its `deinit`s only once the
+  stored properties of all its classes were set, as in Swift
   (`src/sema/initializers.rs`, which also checks that every path through an
-  initializer sets all of them).
+  initializer sets all of them, and that none reads one, calls a method or
+  captures `self` before that).
 * ✅ Concurrency, step 1: `async` functions, `await`, `Task` (and
   `Task<T, Never>`), `async let` and actors, type-checked as in Swift
   (await marking, async contexts, actor isolation), with tasks run eagerly

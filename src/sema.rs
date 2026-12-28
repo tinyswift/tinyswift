@@ -632,6 +632,9 @@ fn check_program(mut program: Program, intrinsics: bool) -> Result<Checked> {
         self_ctx: None,
         static_ctx: None,
         in_init: false,
+        unset_at: HashMap::new(),
+        unset: None,
+        in_defer: false,
         enclosing: None,
         closures: Vec::new(),
         boxed: HashSet::new(),
@@ -1749,6 +1752,12 @@ struct Checker {
     static_ctx: Option<StructId>,
     /// Inside an `init`.
     in_init: bool,
+    /// Where an initializer may not use `self` yet, and whether the
+    /// expression being checked may not.
+    unset_at: initializers::UnsetAt,
+    unset: Option<initializers::Unset>,
+    /// Whether this is inside a `defer`.
+    in_defer: bool,
     /// The initial value of the variable being declared, if it is
     /// `place.mutableSpan`: the span uses the place while it lasts, which
     /// `holds` can only tell for a variable.
@@ -3618,9 +3627,9 @@ impl Checker {
             f.body.stmts.push(Stmt { kind: StmtKind::Expr(Expr::new(call, span)), span });
             implicit = true;
         }
-        let missing = match owner {
+        let (missing, unset_at) = match owner {
             Some((id, _)) if f.kind == FuncKind::Init => self.follow_init(f, id, sig.throws.is_some(), implicit)?,
-            _ => Vec::new(),
+            _ => Default::default(),
         };
         self.scopes.push(HashMap::new());
         // Default values are checked here once; each call that uses one
@@ -3696,6 +3705,8 @@ impl Checker {
             }
         }
         self.in_init = f.kind == FuncKind::Init;
+        let outside = (std::mem::replace(&mut self.unset_at, unset_at), self.unset.take(), self.in_defer);
+        self.in_defer = false;
         self.nonisolated_ctx = self.nonisolated.contains(&sig.symbol);
         if let Some(outer) = enclosing {
             (self.self_ctx, self.static_ctx, self.nonisolated_ctx) = outer;
@@ -3707,6 +3718,7 @@ impl Checker {
         self.self_ctx = None;
         self.static_ctx = None;
         self.in_init = false;
+        (self.unset_at, self.unset, self.in_defer) = outside;
         self.ret_ty = None;
         self.scopes.pop();
         r?;
@@ -3765,6 +3777,19 @@ impl Checker {
     }
 
     fn stmt(&mut self, s: &mut Stmt) -> Result<()> {
+        if self.unset_at.is_empty() {
+            return self.checked_stmt(s);
+        }
+        let outer = self.unset.clone();
+        if let Some(unset) = self.unset_at.get(&s.span) {
+            self.unset = unset.clone();
+        }
+        let r = self.checked_stmt(s);
+        self.unset = outer;
+        r
+    }
+
+    fn checked_stmt(&mut self, s: &mut Stmt) -> Result<()> {
         let stmt_start = s.span.start;
         match &mut s.kind {
             StmtKind::VarDecl { mutable, name, name_span, ty, init, resolved } => {
@@ -4013,7 +4038,12 @@ impl Checker {
                     return Err(Diagnostic::error(target.span.to(value.span), "assigning a variable to itself"));
                 }
                 self.assign_target = true;
+                let outer = self.unset.clone();
+                if *op == AssignOp::Assign && self.may_set(target) {
+                    self.unset = None;
+                }
                 let tt = self.expr(target, None);
+                self.unset = outer;
                 self.assign_target = false;
                 let tt = tt?;
                 if let ExprKind::Call { target: CallTarget::Func(sym) | CallTarget::Method { symbol: sym, .. }, .. } =
@@ -4216,7 +4246,12 @@ impl Checker {
             }
             StmtKind::RepeatWhile { body, cond } => {
                 self.block(body)?;
+                let outer = self.unset.clone();
+                if let Some(unset) = self.unset_at.get(&cond.span) {
+                    self.unset = unset.clone();
+                }
                 self.cond(cond)?;
+                self.unset = outer;
             }
             StmtKind::ForRange { var, var_span, lo, hi, body, .. } => {
                 // A literal bound takes its type from the other bound.
@@ -4339,7 +4374,9 @@ impl Checker {
             StmtKind::Defer(b) => {
                 // Errors cannot leave a `defer` body.
                 self.throw_ctx.push(ThrowCtx::Func(None));
+                let outer = std::mem::replace(&mut self.in_defer, true);
                 let r = self.block(b);
+                self.in_defer = outer;
                 self.throw_ctx.pop();
                 r?
             }
@@ -4603,7 +4640,7 @@ impl Checker {
                 // A class property can change through any reference to the object.
                 let Type::Class(id) = base.ty else { unreachable!() };
                 let (_, info) = self.struct_info(id).field(field).expect("checked member");
-                if !info.mutable && !(self.in_init && matches!(base.kind, ExprKind::SelfRef)) {
+                if !info.mutable && !(self.in_init && matches!(base.kind, ExprKind::SelfRef) && self.is_own(field)) {
                     return Err(Diagnostic::error(
                         *fspan,
                         format!("cannot {verb} property: '{field}' is a 'let' constant"),
@@ -4619,7 +4656,7 @@ impl Checker {
                     ));
                 };
                 let (_, info) = self.struct_info(id).field(field).expect("checked member");
-                if !info.mutable && !(self.in_init && matches!(base.kind, ExprKind::SelfRef)) {
+                if !info.mutable && !(self.in_init && matches!(base.kind, ExprKind::SelfRef) && self.is_own(field)) {
                     return Err(Diagnostic::error(
                         *fspan,
                         format!("cannot {verb} property: '{field}' is a 'let' constant"),
@@ -5104,6 +5141,7 @@ impl Checker {
             }
             ExprKind::SelfRef => match self.self_ctx {
                 Some((id, mutating)) => {
+                    self.check_self_set(None, e.span)?;
                     let t = self.nominal_type(id);
                     self.capture_self(t, mutating, e.span)?;
                     t
@@ -5119,6 +5157,7 @@ impl Checker {
                 if matches!(&base.kind, ExprKind::Name(n) if n == "super") && self.lookup("super").is_none() =>
             {
                 let (id, pid) = self.super_ctx(base.span)?;
+                self.check_self_set(Some(("property access", field)), *fspan)?;
                 if let Some(real) = self.member_name(pid, false, field, None, fspan.start) {
                     *field = real;
                 }
@@ -5205,7 +5244,14 @@ impl Checker {
                         | "capitalized"
                 )
                 .then(|| (**base).clone());
-                let bt = self.expr(base, None)?;
+                let outer = self.unset.clone();
+                if outer.is_some() && matches!(base.kind, ExprKind::SelfRef) {
+                    self.check_self_set(Some(("property access", field)), *fspan)?;
+                    self.unset = None;
+                }
+                let bt = self.expr(base, None);
+                self.unset = outer;
+                let bt = bt?;
                 if let Some(sig) = self.extension_getter(bt, field, *fspan)? {
                     let ExprKind::Member(base, _, nspan) = std::mem::replace(&mut e.kind, ExprKind::Nil) else {
                         unreachable!()
@@ -6519,6 +6565,9 @@ impl Checker {
                     let (name, nspan) = (name.clone(), *name_span);
                     let (id, pid) = self.super_ctx(recv.span)?;
                     let is_init = name == "init";
+                    if !is_init {
+                        self.check_self_set(Some(("method call", &name)), nspan)?;
+                    }
                     if is_init && !self.in_init {
                         return Err(Diagnostic::error(
                             nspan,
@@ -6573,6 +6622,9 @@ impl Checker {
                         *name_span,
                         "'init' is a member of the type; use 'type(of: ...)' to initialize a new object of the same dynamic type",
                     ));
+                }
+                if matches!(recv.kind, ExprKind::SelfRef) && name != "init" {
+                    self.check_self_set(Some(("method call", name)), *name_span)?;
                 }
                 // `x.take()` on an optional variable: the library's `__tsTake(&x)`.
                 if name == "take"
@@ -7356,6 +7408,7 @@ impl Checker {
                 .with_note("mark method 'mutating' to make 'self' mutable"));
             }
             self.check_args(args, &sig)?;
+            self.check_self_set(Some(("method call", &name)), name_span)?;
             // Checked like an explicit `self` (a closure captures it).
             let mut recv = Expr::new(ExprKind::SelfRef, name_span);
             self.expr(&mut recv, None)?;
@@ -8428,6 +8481,10 @@ impl Checker {
     /// Records the captures of the closures being checked that a call of
     /// the local function `symbol` needs.
     fn capture_for_call(&mut self, symbol: &str, span: Span) -> Result<()> {
+        if self.unset.is_some() && self.all_sigs[symbol].captures.iter().any(|c| c.name == "self") {
+            let name = self.all_sigs[symbol].name.clone();
+            self.check_self_set(Some(("method call", &name)), span)?;
+        }
         if self.closures.is_empty() {
             return Ok(());
         }

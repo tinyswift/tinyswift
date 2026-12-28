@@ -254,18 +254,24 @@ func isFlag(_ name: String) -> Bool {
     return name.hasPrefix(discardedFlag)
 }
 
-// Adds the flag `name` to a type, whose `deinit` then does nothing if it is
-// set.
-func addFlag(_ body: inout TypeBody, _ name: String) {
+// Adds the flag `name` to a type.
+func addFlag(_ body: inout TypeBody, _ name: String, _ at: Int) {
+    body.fields.append(
+        Field(mutable: true, ownership: "", name: name, type: .name("Bool"), defaultValue: .bool(false), at: at))
+}
+
+// Makes the `deinit` of a type do nothing if the flag `name` is set.
+func heedFlag(_ body: inout TypeBody, _ name: String) {
     for i in 0..<body.methods.count where body.methods[i].kind == "deinit" {
         let old = body.methods[i]
-        body.fields.append(
-            Field(
-                mutable: true, ownership: "", name: name, type: .name("Bool"), defaultValue: .bool(false), at: old.at))
         let flag = Expr.unary("!", .member(.selfRef, name)).placed(old.at, end: noPlace)
         body.methods[i].body = [Stmt.ifStmt([.expr(flag)], old.body, nil).placed(old.at, end: noPlace)]
         return
     }
+}
+
+func hasDeinit(_ body: TypeBody) -> Bool {
+    return body.methods.contains { $0.kind == "deinit" }
 }
 
 struct Param {
@@ -2760,7 +2766,8 @@ struct Parser {
                 throw ParseError(message: "'discard' requires a deinitializer in '\(name)'", at: start)
             }
             // `discard self` sets a hidden flag that the deinitializer checks first.
-            addFlag(&body, discardedFlag)
+            heedFlag(&body, discardedFlag)
+            addFlag(&body, discardedFlag, start)
         }
         if noncopyable {
             if let p = conforms.first {

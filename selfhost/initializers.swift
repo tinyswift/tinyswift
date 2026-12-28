@@ -5,9 +5,9 @@
 // missing, `self` is no value yet: if it is given up then, because the
 // initializer throws or replaces it, no `deinit` runs. Types where that can
 // happen have a hidden stored property that is `true` meanwhile and that
-// the `deinit` checks first, one for each class of a hierarchy that has a
-// `deinit`. `addFlags` adds them, and `Checker.followInit` the statements that
-// change them, which only the lowering sees.
+// the `deinit` checks first. `addFlags` adds them, and `Checker.followInit`
+// the statements that change them, which only the lowering sees. It also
+// says where the initializer may not use `self` yet.
 
 func canFail(_ d: TypeDecl) -> Bool {
     for m in d.body.methods where m.kind == "init" && m.throwing {
@@ -17,33 +17,39 @@ func canFail(_ d: TypeDecl) -> Bool {
 }
 
 // Gives the types whose initializers can throw, and that have a `deinit`,
-// their flags.
+// their flags. A hierarchy of classes has one, in the root class: a class
+// sets its own properties before it calls `super.init`, so all are set once
+// those of the root class are.
 func addFlags(_ items: [Item]) -> [Item] {
     var parents: [String: String] = [:]
-    var failing: [String: Bool] = [:]
-    var names: [String] = []
+    var classes: [String: Bool] = [:]
     for item in items {
-        if case .typeDecl(let d) = item, d.kind == "class" || d.kind == "actor" {
-            names.append(d.name)
-            failing[d.name] = canFail(d)
+        if case .typeDecl(let d) = item, d.kind != "struct" {
+            classes[d.name] = true
             if let up = d.superclass {
                 parents[d.name] = up
             }
         }
     }
-    // What a class inherits may fail, and so may what inherits from it.
-    var flags: [String: Bool] = [:]
-    for name in names {
-        var up = [name]
-        var fails = failing[name] ?? false
-        while let p = parents[up[up.count - 1]], !up.contains(p) {
-            up.append(p)
-            fails = fails || (failing[p] ?? false)
+    // The root classes of what can fail, and of what has a `deinit`.
+    var roots: [String: String] = [:]
+    var failing: [String: Bool] = [:]
+    var ending: [String: Bool] = [:]
+    for item in items {
+        guard case .typeDecl(let d) = item, d.kind != "struct" else {
+            continue
         }
-        if fails {
-            for n in up {
-                flags[n] = true
-            }
+        var seen = [d.name]
+        while let p = parents[seen[seen.count - 1]], !seen.contains(p), classes[p] != nil {
+            seen.append(p)
+        }
+        let root = seen[seen.count - 1]
+        roots[d.name] = root
+        if canFail(d) {
+            failing[root] = true
+        }
+        if hasDeinit(d.body) {
+            ending[root] = true
         }
     }
     var out: [Item] = []
@@ -52,10 +58,19 @@ func addFlags(_ items: [Item]) -> [Item] {
             out.append(item)
             continue
         }
-        if flags[d.name] != nil && d.kind != "struct" {
-            addFlag(&d.body, discardedFlag + " " + d.name)
-        } else if d.noncopyable && canFail(d) && !d.body.fields.contains(where: { $0.name == discardedFlag }) {
-            addFlag(&d.body, discardedFlag)
+        if let root = roots[d.name] {
+            if failing[root] != nil && ending[root] != nil {
+                let name = discardedFlag + " " + root
+                heedFlag(&d.body, name)
+                if d.name == root {
+                    addFlag(&d.body, name, d.nameAt)
+                }
+            }
+        } else if d.noncopyable && canFail(d) && hasDeinit(d.body)
+            && !d.body.fields.contains(where: { $0.name == discardedFlag })
+        {
+            heedFlag(&d.body, discardedFlag)
+            addFlag(&d.body, discardedFlag, d.nameAt)
         }
         out.append(.typeDecl(d))
     }
@@ -82,6 +97,17 @@ func throwsOut(_ e: Expr) -> Bool {
 struct SetFields: Equatable {
     var all: [String]
     var some: Bool
+    // Whether `super.init`, or the other initializer that this one calls,
+    // has returned on every way there (also when there is none to call).
+    var called: Bool
+}
+
+// Why `self` is no value yet when a statement starts.
+struct NotSet {
+    // The stored properties that may not have a value.
+    let fields: [String]
+    // The call that has to come first: "super.init", "self.init" or "".
+    let call: String
 }
 
 // The state is nil when the point is unreachable.
@@ -92,7 +118,8 @@ func joinSet(_ a: SetFields?, _ b: SetFields?) -> SetFields? {
     guard let y = b else {
         return a
     }
-    return SetFields(all: x.all.filter { y.all.contains($0) }, some: x.some || y.some)
+    return SetFields(
+        all: x.all.filter { y.all.contains($0) }, some: x.some || y.some, called: x.called && y.called)
 }
 
 struct SetTarget {
@@ -100,6 +127,8 @@ struct SetTarget {
     let isLoop: Bool
     // An unlabeled `break` leaves this statement (loops and `switch`).
     let unlabeled: Bool
+    // How many `defer`s were waiting outside it.
+    let defers: Int
     var breaks: SetFields? = nil
     var continues: SetFields? = nil
 }
@@ -127,6 +156,41 @@ struct InitWalk {
     // Where the statements after which `self` is a value start.
     var completes: [Int: Bool] = [:]
     var replaces = false
+    let delegates: Bool
+    // The states in which statements start, by their places.
+    var before: [Int: SetFields] = [:]
+    var dead: [Int: Bool] = [:]
+    // The `defer` blocks that have yet to run, and how many there were
+    // outside each `do` of `throwing`.
+    var defers: [[Stmt]] = []
+    var kept: [Int] = []
+
+    // Why `self` is no value in state `st`, if it is none.
+    func unset(_ st: SetFields) -> [NotSet] {
+        let missing = fields.filter { !st.all.contains($0) }
+        let call = st.called ? "" : delegates ? "self.init" : "super.init"
+        return call.isEmpty && missing.isEmpty ? [] : [NotSet(fields: missing, call: call)]
+    }
+
+    // Notes that what is at `at` runs in state `st`, perhaps not only.
+    mutating func starts(_ at: Int, _ st: SetFields?) {
+        if at != noPlace, let s = joinSet(before[at], st) {
+            before[at] = s
+        }
+    }
+
+    // The state after leaving all but the first `count` of the `defer`
+    // blocks that wait.
+    mutating func leave(_ count: Int, _ st: SetFields?) throws -> SetFields? {
+        var state = st
+        let waiting = defers
+        while defers.count > count && state != nil {
+            let b = defers.removeLast()
+            state = try block(b, state)
+        }
+        defers = waiting
+        return state
+    }
 
     func isComplete(_ s: SetFields) -> Bool {
         return s.all.count == fields.count
@@ -147,8 +211,13 @@ struct InitWalk {
 
     mutating func block(_ b: [Stmt], _ st: SetFields?) throws -> SetFields? {
         var state = st
+        let outside = defers.count
         for s in b {
             state = try stmt(s, state, "")
+        }
+        state = try leave(outside, state)
+        while defers.count > outside {
+            defers.removeLast()
         }
         return state
     }
@@ -160,11 +229,12 @@ struct InitWalk {
         var entry = st
         while true {
             try conds(head, entry)
-            targets.append(SetTarget(label: label, isLoop: true, unlabeled: true))
+            targets.append(SetTarget(label: label, isLoop: true, unlabeled: true, defers: defers.count))
             let end = try block(b, entry)
             let t = targets.removeLast()
             let back = joinSet(end, t.continues)
             if let e = tail {
+                starts(e.at, back)
                 try expr(e, back)
             }
             let next = joinSet(entry, back)
@@ -179,8 +249,11 @@ struct InitWalk {
     // `s` runs in state `st`. Gives the state after it.
     mutating func stmt(_ s: Stmt, _ st: SetFields?, _ label: String) throws -> SetFields? {
         guard let before = st else {
+            // It never runs.
+            dead[s.at] = s.at != noPlace
             return nil
         }
+        starts(s.at, st)
         if isSuperInit(s), case .expr(let e) = s.kind {
             try expr(e, st)
             for f in fields where !before.all.contains(f) {
@@ -188,7 +261,9 @@ struct InitWalk {
                 throw CheckError(message: "property 'self.\(f)' not initialized at \(call) call", at: s.at, end: s.end)
             }
             completes[s.at] = true
-            return st
+            var after = before
+            after.called = true
+            return after
         }
         var whole: Expr? = nil
         if case .assign(let target, _, let value) = s.kind, isSelf(target) {
@@ -200,7 +275,7 @@ struct InitWalk {
             try expr(value, st)
             try giveUp(st, strictReplace)
             replaces = true
-            return SetFields(all: fields, some: true)
+            return SetFields(all: fields, some: true, called: true)
         }
         switch s.kind {
         case .varDecl(_, _, _, let initial):
@@ -227,7 +302,7 @@ struct InitWalk {
             }
         case .ifStmt(let cs, let then, let els):
             try conds(cs, st)
-            targets.append(SetTarget(label: label, isLoop: false, unlabeled: false))
+            targets.append(SetTarget(label: label, isLoop: false, unlabeled: false, defers: defers.count))
             let a = try block(then, st)
             let b = try block(els ?? [], st)
             let t = targets.removeLast()
@@ -237,7 +312,7 @@ struct InitWalk {
             _ = try block(els, st)
         case .switchStmt(let subject, let cases):
             try expr(subject, st)
-            targets.append(SetTarget(label: label, isLoop: false, unlabeled: true))
+            targets.append(SetTarget(label: label, isLoop: false, unlabeled: true, defers: defers.count))
             var ends: SetFields? = nil
             for c in cases {
                 if let g = c.guardExpr {
@@ -267,7 +342,8 @@ struct InitWalk {
             if let e = value {
                 try expr(e, st)
             }
-            ended = joinSet(ended, st)
+            let end = try leave(0, st)
+            ended = joinSet(ended, end)
             return nil
         case .throwStmt(let e):
             try expr(e, st)
@@ -277,7 +353,8 @@ struct InitWalk {
             var i = targets.count - 1
             while i >= 0 {
                 if l.isEmpty ? targets[i].unlabeled : targets[i].label == l {
-                    targets[i].breaks = joinSet(targets[i].breaks, st)
+                    let end = try leave(targets[i].defers, st)
+                    targets[i].breaks = joinSet(targets[i].breaks, end)
                     break
                 }
                 i -= 1
@@ -287,24 +364,26 @@ struct InitWalk {
             var i = targets.count - 1
             while i >= 0 {
                 if targets[i].isLoop && (l.isEmpty || targets[i].label == l) {
-                    targets[i].continues = joinSet(targets[i].continues, st)
+                    let end = try leave(targets[i].defers, st)
+                    targets[i].continues = joinSet(targets[i].continues, end)
                     break
                 }
                 i -= 1
             }
             return nil
         case .block(let b):
-            targets.append(SetTarget(label: label, isLoop: false, unlabeled: false))
+            targets.append(SetTarget(label: label, isLoop: false, unlabeled: false, defers: defers.count))
             let end = try block(b, st)
             let t = targets.removeLast()
             return joinSet(end, t.breaks)
         case .deferStmt(let b):
-            // Followed where it is written; what it sets counts from there.
-            return try block(b, st)
+            defers.append(b)
         case .doCatch(let body, let catches):
-            targets.append(SetTarget(label: label, isLoop: false, unlabeled: false))
+            targets.append(SetTarget(label: label, isLoop: false, unlabeled: false, defers: defers.count))
             throwing.append(nil)
+            kept.append(defers.count)
             var end = try block(body, st)
+            kept.removeLast()
             let caught = throwing.removeLast()
             var all = false
             for c in catches where c.type == nil && c.pattern == nil && c.guardExpr == nil {
@@ -356,7 +435,8 @@ struct InitWalk {
     }
 
     // An error may leave the enclosing `do`, or the initializer.
-    mutating func thrown(_ st: SetFields?) throws {
+    mutating func thrown(_ from: SetFields?) throws {
+        let st = try leave(kept.last ?? 0, from)
         if throwing.isEmpty {
             try giveUp(st, strictThrow)
             if let s = st {
@@ -463,9 +543,73 @@ func setFlags(_ flags: [String], _ value: Bool) -> [Stmt] {
 }
 
 extension Checker {
+    // Whether an initializer may assign `e` before `self` has a value: a
+    // stored property that it has to set, or `self`.
+    func maySet(_ e: Expr) -> Bool {
+        var field = ""
+        switch e.kind {
+        case .selfRef:
+            return true
+        case .paren(let x):
+            return maySet(x)
+        case .member(let b, let f) where isSelf(b):
+            field = f
+        case .name(let n):
+            if case .selfField = lookup(n) {
+                field = n
+            }
+        default:
+            break
+        }
+        // Swift checks a `defer` block like a function of its own.
+        return isOwn(field) && !inDefer && closureBases.count == outerClosures && !unset.contains { $0.call == "self.init" }
+    }
+
+    // Whether the type being checked declares the stored property `name`
+    // itself.
+    func isOwn(_ name: String) -> Bool {
+        guard let s = selfType, let info = structs[s] else {
+            return false
+        }
+        for k in info.ownStart..<info.fields.count where info.fields[k].name == name {
+            return true
+        }
+        return false
+    }
+
+    // Rejects a use of `self` before it has a value: `how` is what it is
+    // used in (or empty), and `name` its name.
+    func checkSelfSet(_ how: String, _ name: String, _ at: Int) throws {
+        guard let u = unset.first else {
+            return
+        }
+        let notes = u.fields.filter { $0 != "self" }.map { "'self.\($0)' not initialized" }
+        if closureBases.count > outerClosures {
+            throw CheckError(message: "'self' captured by a closure before all members were initialized", at: at)
+                .noted(all: notes)
+        }
+        if u.call == "self.init" {
+            throw CheckError(message: "'self' used before 'self.init' call or assignment to 'self'", at: at)
+        }
+        let info = structs[selfType!]!
+        if how == "property access" && isOwn(name) {
+            if u.fields.contains(name) {
+                let what = fieldNamed(info, name)!.mutable ? "variable" : "constant"
+                throw CheckError(message: "\(what) 'self.\(name)' used before being initialized", at: at)
+            }
+            return
+        }
+        let used = !how.isEmpty && info.isClass ? "'self' used in \(how) '\(name)'" : "'self' used"
+        if !u.call.isEmpty {
+            throw CheckError(message: "\(used) before '\(u.call)' call", at: at)
+        }
+        throw CheckError(message: "\(used) before all stored properties are initialized", at: at).noted(all: notes)
+    }
+
     // Follows the initializer `f` of type `name`. Gives the properties it
-    // may leave unset, and its body with the statements for the flags.
-    func followInit(_ f: FuncDecl, _ name: String) throws -> ([String], [Stmt]) {
+    // may leave unset, its body with the statements for the flags, and
+    // where it may not use `self` yet.
+    func followInit(_ f: FuncDecl, _ name: String) throws -> ([String], [Stmt], [Int: [NotSet]]) {
         let info = structs[name]!
         let delegates = hasStmt(f.body) { isSelfInit($0) }
         // An enum has none, but must become one of its cases.
@@ -492,16 +636,25 @@ extension Checker {
         var walk = InitWalk(
             fields: fields, strictThrow: info.noncopyable && !flags.isEmpty,
             strictReplace: info.noncopyable && !info.isEnum, subclass: subclass, place: f.nameAt,
-            implicit: body.count > f.body.count ? f.endAt : noPlace)
+            implicit: body.count > f.body.count ? f.endAt : noPlace,
+            delegates: delegates)
         let complete = !subclass && preset.count == fields.count && !delegates
-        let last = try walk.block(body, SetFields(all: preset, some: !preset.isEmpty))
+        let last = try walk.block(
+            body, SetFields(all: preset, some: !preset.isEmpty, called: !subclass && !delegates))
         var missing: [String] = []
         if let end = joinSet(walk.ended, last) {
             missing = fields.filter { !end.all.contains($0) }
         }
-        if flags.isEmpty || (!f.throwing && !walk.replaces) {
-            return (missing, body)
+        var unsetAt: [Int: [NotSet]] = [:]
+        for (at, st) in walk.before {
+            unsetAt[at] = walk.unset(st)
         }
-        return (missing, setFlags(flags, !complete) + walk.put(body, flags))
+        for (at, d) in walk.dead where d && walk.before[at] == nil {
+            unsetAt[at] = []
+        }
+        if flags.isEmpty || (!f.throwing && !walk.replaces) {
+            return (missing, body, unsetAt)
+        }
+        return (missing, setFlags(flags, !complete) + walk.put(body, flags), unsetAt)
     }
 }
