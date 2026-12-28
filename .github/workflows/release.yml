@@ -1,0 +1,148 @@
+# Builds the downloads of a release and tries them on each platform. It runs
+# for pull requests that touch them and by hand, never for a push or a merge.
+#
+# It publishes nothing by itself. Started by hand with "draft" ticked, it also
+# puts the downloads into a draft release, which only people who can write to
+# this repository see, and which one of them has to publish. See
+# docs/releasing.md.
+name: Release downloads
+
+on:
+  pull_request:
+    paths:
+      - .github/workflows/release.yml
+      - Cargo.toml
+      - docs/getting-started.md
+      - install.sh
+      - packages/**
+      - scripts/archive.py
+      - scripts/check-*
+      - scripts/dist*
+      - scripts/third-party-licenses.py
+  workflow_dispatch:
+    inputs:
+      draft:
+        description: Put the downloads into a draft release
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    name: Build (${{ matrix.platforms }})
+    runs-on: ${{ startsWith(matrix.platforms, 'macos') && 'macos-latest' || 'ubuntu-24.04' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        # One job for both kinds of Mac, as GitHub has few of them.
+        platforms: [linux-x86_64, linux-aarch64, linux-riscv64, macos-aarch64 macos-x86_64]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.platforms }}
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - if: startsWith(matrix.platforms, 'linux')
+        run: pip install -r scripts/dist-requirements.txt
+      - run: scripts/dist.sh ${{ matrix.platforms }}
+      - uses: actions/upload-artifact@v4
+        with:
+          name: download-${{ matrix.platforms }}
+          path: target/downloads/*.tar.gz
+          if-no-files-found: error
+
+  downloads:
+    name: Checksums
+    needs: build
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: download-*
+          merge-multiple: true
+          path: downloads
+      - run: |
+          cd downloads
+          python3 ../scripts/archive.py --checksums *.tar.gz > SHA256SUMS
+          cat SHA256SUMS
+          [ "$(wc -l < SHA256SUMS)" = 5 ]
+      - uses: actions/upload-artifact@v4
+        with:
+          name: downloads
+          path: downloads
+
+  # Installs the download as a user would and follows the getting started
+  # guide with it.
+  try-linux:
+    name: Try on ${{ matrix.image }} (${{ matrix.arch }})
+    needs: downloads
+    runs-on: ${{ matrix.arch == 'arm64' && 'ubuntu-24.04-arm' || 'ubuntu-24.04' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { image: "ubuntu:22.04", arch: amd64 }
+          - { image: "fedora:latest", arch: amd64 }
+          - { image: "alpine:latest", arch: amd64 }
+          - { image: "debian:stable", arch: arm64 }
+          - { image: "ubuntu:24.04", arch: riscv64 }
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: downloads
+          path: downloads
+      - if: matrix.arch == 'riscv64'
+        uses: docker/setup-qemu-action@v3
+        with:
+          platforms: riscv64
+      - run: |
+          docker run --rm --platform linux/${{ matrix.arch }} -v "$PWD:/tinyswift:ro" -w /tinyswift \
+              ${{ matrix.image }} sh scripts/check-install.sh downloads
+
+  try-macos:
+    name: Try on macOS (${{ matrix.arch }})
+    needs: downloads
+    runs-on: ${{ matrix.arch == 'arm64' && 'macos-latest' || 'macos-15-intel' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [arm64, x86_64]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: downloads
+          path: downloads
+      - run: sh scripts/check-install.sh downloads
+
+  draft:
+    name: Draft release
+    if: github.event_name == 'workflow_dispatch' && inputs.draft
+    needs: [downloads, try-linux, try-macos]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: downloads
+          path: downloads
+      # The tag is only made when someone publishes the draft.
+      - run: |
+          version=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -1)
+          [ -f LICENSE ] || { echo "error: a release needs a LICENSE file"; exit 1; }
+          gh release create "v$version" --draft --target "$GITHUB_SHA" --title "tinyswift $version" \
+              --notes-file "docs/release-notes/$version.md" downloads/*
+        env:
+          GH_TOKEN: ${{ github.token }}

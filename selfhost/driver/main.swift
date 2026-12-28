@@ -102,7 +102,7 @@ func drive(_ args: [String], _ backend: String) -> Int32 {
     var json = false
     do {
         if args == ["--version"] || args == ["-V"] || args == ["version"] {
-            printError("tinyswift \(toolVersion) (self-hosted)")
+            print("tinyswift \(toolVersion) (self-hosted)")
             return 0
         }
         if args.first == "new" {

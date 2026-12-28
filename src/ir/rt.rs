@@ -248,4 +248,22 @@ pub(super) fn link_with(m: &mut Module, wait: Option<&str>) {
     }
     // Only what the program uses.
     opt::remove_unused_functions(m);
+    if !m.parallel && m.library.is_empty() {
+        drop_unused_task_runtime(m);
+    }
+}
+
+/// Leaves out the C code for tasks if the program has none: library functions
+/// that were removed asked for it, and compiling it takes longer than all
+/// the rest of a small program.
+fn drop_unused_task_runtime(m: &mut Module) {
+    let insts = m.funcs.iter().flat_map(|f| &f.blocks).flat_map(|b| &b.insts);
+    let used = |n: &str| n.strip_prefix("c:").is_some_and(crate::coro::is_runtime);
+    if insts.into_iter().any(|i| matches!(&i.op, Op::Call(n, _) | Op::FuncAddr(n) if used(n))) {
+        return;
+    }
+    m.c_source = m.c_source.replace(crate::coro::CORO_C, "");
+    if m.c_source.lines().all(|l| l.is_empty() || l.starts_with("#include ")) {
+        m.c_source.clear();
+    }
 }

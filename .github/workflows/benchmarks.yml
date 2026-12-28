@@ -1,0 +1,35 @@
+# The benchmarks against Swift, Go and Rust, with pinned toolchains (Swift is
+# the one that GitHub's image has), so that anyone can see where the numbers
+# in benchmarks/README.md come from and repeat them.
+name: Benchmarks
+
+on:
+  pull_request:
+    paths:
+      - .github/workflows/benchmarks.yml
+      - benchmarks/**
+      - scripts/bench.py
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  benchmarks:
+    name: tinyswift, Swift, Go and Rust
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.100.1"
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.27.5"
+          cache: false
+      - run: scripts/bench.py --runs 11 --json benchmarks.json | tee benchmarks.md
+      - run: cat benchmarks.md >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: benchmarks
+          path: benchmarks.*
