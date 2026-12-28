@@ -202,7 +202,7 @@ extension Lower {
                     }
                     return
                 }
-                try assignment(.selfRef, "=", .call(.name(s), args))
+                try assignment(.selfRef, "=", .call(selfInitializer(s), args))
                 return
             }
         case .tryExpr("optional", let call):

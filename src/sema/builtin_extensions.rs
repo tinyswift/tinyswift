@@ -86,10 +86,6 @@ pub(super) fn check_members(ext: &ExtensionDecl) -> Result<()> {
     if parameters(&ext.target).is_empty() {
         return Ok(());
     }
-    if let Some(m) = ext.methods.iter().find(|m| m.kind == FuncKind::Init) {
-        let message = format!("initializers in extensions of '{}' are not supported yet", ext.target);
-        return Err(Diagnostic::error(m.name_span, message).with_note("declare a static method instead"));
-    }
     match ext.statics.first() {
         Some(s) => Err(Diagnostic::error(s.name_span, "static stored properties not supported in generic types")),
         None => Ok(()),
@@ -97,13 +93,22 @@ pub(super) fn check_members(ext: &ExtensionDecl) -> Result<()> {
 }
 
 /// The name and type arguments of a generic built-in type.
-fn generic_parts(t: Type) -> Option<(&'static str, Vec<Type>)> {
+pub(super) fn generic_parts(t: Type) -> Option<(&'static str, Vec<Type>)> {
     if let Some(e) = t.array_elem() {
         Some(("Array", vec![e]))
     } else if let Some(w) = t.optional_inner() {
         Some(("Optional", vec![w]))
     } else {
         t.dict_types().map(|(k, v)| ("Dictionary", vec![k, v]))
+    }
+}
+
+/// The generic built-in type called `name` with these type arguments.
+pub(super) fn with_arguments(name: &str, types: &[Type]) -> Type {
+    match name {
+        "Array" => Type::array(types[0]),
+        "Optional" => Type::optional(types[0]),
+        _ => Type::dict(types[0], types[1]),
     }
 }
 
@@ -178,10 +183,15 @@ pub(super) fn conforms_already(name: &str, p: &str) -> bool {
 /// What the members in the first extension of a built-in type, `ext`, are
 /// added to.
 pub(super) fn stand_in(ext: &ExtensionDecl) -> StructDecl {
+    let mut span = ext.target_span;
+    if ext.arguments.as_ref().is_some_and(|(_, all)| *all == span) {
+        // `[` in `extension [Int]`
+        span.end = span.start + 1;
+    }
     let parameter = |name: &&str| GenericParam {
         name: name.to_string(),
-        span: ext.target_span,
-        constraints: if *name == "Key" { vec![("Hashable".into(), ext.target_span)] } else { Vec::new() },
+        span,
+        constraints: if *name == "Key" { vec![("Hashable".into(), span)] } else { Vec::new() },
         assoc_reqs: Vec::new(),
         noncopyable: false,
     };
@@ -192,7 +202,7 @@ pub(super) fn stand_in(ext: &ExtensionDecl) -> StructDecl {
         superclass: None,
         conforms: Vec::new(),
         name: ext.target.clone(),
-        name_span: ext.target_span,
+        name_span: span,
         generics: parameters(&ext.target).iter().map(parameter).collect(),
         fields: Vec::new(),
         methods: Vec::new(),
@@ -247,12 +257,16 @@ impl Checker {
     /// Whether the extended built-in type `t` conforms to `p` because an
     /// extension says so.
     pub(super) fn extension_conforms(&self, t: Type, p: &str) -> bool {
-        if let Some((name, _)) = generic_parts(t) {
-            return self.extended_builtins.contains(name)
-                && self
-                    .declared_conforms
-                    .get(name)
-                    .is_some_and(|d| self.protocol_closure(d.iter().map(|(p, _)| p.clone())).iter().any(|q| q == p));
+        if let Some((name, types)) = generic_parts(t) {
+            let Some(declared) = self.declared_conforms.get(name) else { return false };
+            let args: Vec<(&str, Type)> = parameters(name).iter().copied().zip(types).collect();
+            return declared.iter().any(|(q, _)| {
+                self.protocol_closure([q.clone()]).iter().any(|x| x == p)
+                    && self
+                        .conditions
+                        .get(&(name.to_string(), q.clone()))
+                        .is_none_or(|all| all.iter().all(|r| self.holds(r, &args)))
+            });
         }
         self.extended(t).is_some_and(|id| self.conformances.get(&id).is_some_and(|ps| ps.iter().any(|q| q == p)))
     }
@@ -456,6 +470,52 @@ impl Checker {
         Ok(t)
     }
 
+    /// What holds the extension's initializer that `T(...)` means, if one
+    /// does. (`t`: a generic built-in type.)
+    pub(super) fn extension_init(&mut self, t: Type, args: &[Arg], at: Span) -> Result<Option<StructId>> {
+        self.instantiate_extended(t)?;
+        let Some(id) = self.extended(t) else { return Ok(None) };
+        if self.is_extension_init(id, args, at) {
+            return Ok(Some(id));
+        }
+        let labels: Vec<Option<String>> = args.iter().map(|a| a.label.clone()).collect();
+        match self.unmet_init(t, &labels, at).filter(|_| labels != [None]) {
+            Some(d) if !stdlib::is_library(at) => Err(d),
+            _ => Ok(None),
+        }
+    }
+
+    /// The type that `Array(...)` makes with an extension's initializer, if
+    /// one has these labels.
+    pub(super) fn inferred_extension_init(
+        &mut self,
+        name: &str,
+        args: &[Arg],
+        expected: Option<Type>,
+        at: Span,
+    ) -> Result<Option<Type>> {
+        let Some(Item::Struct(s)) = self.extended_generics.get(name) else { return Ok(None) };
+        let fits = |f: &FuncDecl| {
+            let defaults: Vec<Option<Expr>> = f.params.iter().map(|p| p.default.clone()).collect();
+            f.kind == FuncKind::Init
+                && fill_defaults(&param_labels(f), &defaults, &param_variadic(f), &mut args.to_vec())
+        };
+        if stdlib::is_library(at) || !s.methods.iter().any(fits) || self.lookup(name).is_some() {
+            return Ok(None);
+        }
+        // `Array(xs)` is a built-in initializer.
+        if let ("Array", [a]) = (name, args)
+            && a.label.is_none()
+            && (self.is_sequence(&a.value, None)
+                || self.expr(&mut a.value.clone(), None).is_ok_and(|t| t == Type::String || t.array_elem().is_some()))
+        {
+            return Ok(None);
+        }
+        let labels: Vec<Option<String>> = args.iter().map(|a| a.label.clone()).collect();
+        let t = self.infer_generic_init(name, args, &labels, expected, at)?;
+        Ok(self.extension_init(t, args, at)?.map(|_| t))
+    }
+
     /// Whether `T(...)` of the extended built-in type `id` means an
     /// extension's initializer.
     pub(super) fn is_extension_init(&mut self, id: StructId, args: &[Arg], at: Span) -> bool {
@@ -494,6 +554,7 @@ fn forwarder(
         name: name.to_string(),
         name_span: span,
         generics: Vec::new(),
+        requires: Vec::new(),
         params,
         ret,
         body: Block { stmts: vec![Stmt { kind: value, span }] },

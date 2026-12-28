@@ -960,10 +960,31 @@ pub struct FuncDecl {
     pub name_span: Span,
     /// `<T, U: Comparable>` plus any `where` requirements.
     pub generics: Vec<GenericParam>,
+    /// What the type arguments of the type it belongs to must meet for the
+    /// type to have this member: from `extension Box where T: P` or from
+    /// the member's own `where`.
+    pub requires: Vec<Requirement>,
     pub params: Vec<Param>,
     pub ret: Option<TypeRef>,
     pub body: Block,
     pub span: Span,
+}
+
+/// `T: P & Q`, `T == Int`, `T.Item: P` or `T.Item == Int` in the `where` of
+/// an extension or a member.
+#[derive(Clone, Debug)]
+pub struct Requirement {
+    pub name: String,
+    pub span: Span,
+    /// `Item`
+    pub member: Option<(String, Span)>,
+    pub kind: RequirementKind,
+}
+
+#[derive(Clone, Debug)]
+pub enum RequirementKind {
+    Conforms(Vec<(String, Span)>),
+    Same(TypeRef),
 }
 
 /// A generic parameter and the protocols it must conform to.
@@ -1105,6 +1126,11 @@ pub struct ExtensionDecl {
     /// `extension Box: Copyable where T: Copyable {}`: the generic
     /// parameters that must be copyable for the type to be.
     pub copyable_where: Option<Vec<(String, Span)>>,
+    /// `where T: P`: what the type arguments must meet.
+    pub requires: Vec<Requirement>,
+    /// `extension Box<Int>`, `extension [Int]`: the type arguments, and
+    /// where they are.
+    pub arguments: Option<(Vec<TypeRef>, Span)>,
     pub fields: Vec<FieldDecl>,
     pub methods: Vec<FuncDecl>,
     pub statics: Vec<StaticDecl>,

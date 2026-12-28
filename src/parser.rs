@@ -557,7 +557,7 @@ impl Parser {
                 if *self.peek() != Tok::Func {
                     return Err(Diagnostic::error(start, "'@_expose(wasm)' must be followed by a top-level 'func'"));
                 }
-                let f = self.func(false)?;
+                let f = self.func(false, false)?;
                 if !f.generics.is_empty() {
                     return Err(Diagnostic::error(f.name_span, "'@_expose(wasm)' cannot export a generic function"));
                 }
@@ -586,7 +586,7 @@ impl Parser {
                 if *self.peek() != Tok::Func {
                     return Err(Diagnostic::error(start, "'@_cdecl' must be followed by a top-level 'func'"));
                 }
-                let f = self.func(false)?;
+                let f = self.func(false, false)?;
                 cdecls.push(Expose { func: f.name.clone(), name: cname, params: Vec::new(), span: f.name_span });
                 items.push(Item::Func(f));
                 self.end_of_stmt()?;
@@ -632,7 +632,7 @@ impl Parser {
                     ));
                 }
                 self.pending_extern = Some(conv);
-                let mut f = self.func(false)?;
+                let mut f = self.func(false, false)?;
                 f.extern_c = Some(cname.unwrap_or_else(|| f.name.clone()));
                 items.push(Item::Func(f));
                 self.end_of_stmt()?;
@@ -655,7 +655,7 @@ impl Parser {
                 if *self.peek() != Tok::Func {
                     return Err(Diagnostic::error(start, "'@Test' must be followed by a top-level 'func'"));
                 }
-                let f = self.func(false)?;
+                let f = self.func(false, false)?;
                 if !f.params.is_empty() || !f.generics.is_empty() {
                     return Err(Diagnostic::error(f.name_span, "a test function cannot take parameters"));
                 }
@@ -663,7 +663,7 @@ impl Parser {
                 items.push(Item::Func(f));
                 self.end_of_stmt()?;
             } else if *self.peek() == Tok::Func {
-                items.push(Item::Func(self.func(false)?));
+                items.push(Item::Func(self.func(false, false)?));
                 self.end_of_stmt()?;
             } else if *self.peek() == Tok::Mutating {
                 return Err(Diagnostic::error(self.span(), "'mutating' is only valid on methods"));
@@ -1357,6 +1357,7 @@ impl Parser {
                         name: "deinit".into(),
                         name_span: start,
                         generics: Vec::new(),
+                        requires: Vec::new(),
                         params: Vec::new(),
                         ret: None,
                         body: body_block,
@@ -1480,7 +1481,7 @@ impl Parser {
                     self.end_of_stmt()?;
                 }
                 Tok::Func => {
-                    let mut f = self.func(false)?;
+                    let mut f = self.func(false, true)?;
                     if is_static {
                         f.kind = FuncKind::Static;
                     }
@@ -1497,7 +1498,7 @@ impl Parser {
                             format!("'{n}' methods are only supported in noncopyable structs and enums"),
                         ));
                     }
-                    let mut f = self.func(false)?;
+                    let mut f = self.func(false, true)?;
                     f.consuming = n == "consuming";
                     body.methods.push(f);
                     self.end_of_stmt()?;
@@ -1510,7 +1511,7 @@ impl Parser {
                     if *self.peek() != Tok::Func {
                         return Err(Diagnostic::error(self.span(), "expected 'func' after 'mutating'"));
                     }
-                    body.methods.push(self.func(true)?);
+                    body.methods.push(self.func(true, true)?);
                     self.end_of_stmt()?;
                 }
                 Tok::Init if !is_static => {
@@ -1520,6 +1521,7 @@ impl Parser {
                     }
                     let params = self.params()?;
                     let throws = self.throws_clause()?;
+                    let requires = self.where_clause(&mut [], true)?;
                     let body_block = self.func_body_block()?;
                     body.methods.push(FuncDecl {
                         is_override: false,
@@ -1533,6 +1535,7 @@ impl Parser {
                         name: "init".into(),
                         name_span: start,
                         generics: Vec::new(),
+                        requires,
                         params,
                         ret: None,
                         body: body_block,
@@ -1745,6 +1748,7 @@ impl Parser {
             name: name.to_string(),
             name_span,
             generics: Vec::new(),
+            requires: Vec::new(),
             params,
             ret,
             body,
@@ -2088,7 +2092,24 @@ impl Parser {
 
     fn extension_decl(&mut self) -> Result<ExtensionDecl> {
         self.bump(); // extension
-        let (mut target, mut target_span) = self.ident("type name")?;
+        let start = self.span();
+        let mut arguments = None;
+        let (mut target, mut target_span);
+        if *self.peek() == Tok::LBracket {
+            // `extension [Int]`, `extension [String: Int]`
+            let t = self.type_ref()?;
+            target_span = t.span;
+            let (name, args) = match t.kind {
+                TypeRefKind::Array(e) => ("Array", vec![*e]),
+                TypeRefKind::Dict(k, v) => ("Dictionary", vec![*k, *v]),
+                TypeRefKind::Optional(w) => ("Optional", vec![*w]),
+                _ => unreachable!(),
+            };
+            target = name.to_string();
+            arguments = Some((args, target_span));
+        } else {
+            (target, target_span) = self.ident("type name")?;
+        }
         // `extension Outer.Inner`
         while *self.peek() == Tok::Dot && matches!(self.peek_at(1), Tok::Ident(_)) {
             self.bump();
@@ -2097,17 +2118,29 @@ impl Parser {
             target_span = target_span.to(span);
         }
         if *self.peek() == Tok::Lt {
-            return Err(Diagnostic::error(
-                self.span(),
-                "extensions of a specialized generic type are not supported yet",
-            ));
+            self.bump();
+            let mut args = vec![self.type_ref()?];
+            while self.eat(&Tok::Comma) {
+                args.push(self.type_ref()?);
+            }
+            self.close_angle()?;
+            arguments = Some((args, start.to(self.prev_span())));
+        }
+        while *self.peek() == Tok::Question {
+            // `extension Int?`
+            let kind = match arguments {
+                Some((args, _)) => TypeRefKind::Generic(target, args),
+                None => TypeRefKind::Name(target),
+            };
+            let wrapped = TypeRef { kind, span: start.to(self.prev_span()) };
+            self.bump();
+            target_span = start;
+            target = "Optional".into();
+            arguments = Some((vec![wrapped], start.to(self.prev_span())));
         }
         let conforms = if self.eat(&Tok::Colon) { self.name_list()? } else { Vec::new() };
         self.note_unchecked(&target);
-        if *self.peek() == Tok::Where {
-            if conforms.len() != 1 || conforms[0].0 != "Copyable" {
-                return Err(Diagnostic::error(self.span(), "constrained extensions are not supported yet"));
-            }
+        if *self.peek() == Tok::Where && conforms.len() == 1 && conforms[0].0 == "Copyable" {
             // Conditional `Copyable` conformance.
             self.bump();
             let mut params = Vec::new();
@@ -2139,11 +2172,14 @@ impl Parser {
                 target_span,
                 conforms,
                 copyable_where: Some(params),
+                requires: Vec::new(),
+                arguments: None,
                 fields: Vec::new(),
                 methods: Vec::new(),
                 statics: Vec::new(),
             });
         }
+        let requires = self.where_clause(&mut [], true)?;
         self.alias_owner = Some((target.clone(), false));
         let body = self.type_body(Kind::Extension)?;
         Ok(ExtensionDecl {
@@ -2151,6 +2187,8 @@ impl Parser {
             target_span,
             conforms,
             copyable_where: None,
+            requires,
+            arguments,
             fields: body.fields,
             methods: body.methods,
             statics: body.statics,
@@ -2217,6 +2255,7 @@ impl Parser {
                         name: fname,
                         name_span: fspan,
                         generics: Vec::new(),
+                        requires: Vec::new(),
                         params,
                         ret,
                         body: Block::default(),
@@ -2239,6 +2278,7 @@ impl Parser {
                         name: "init".into(),
                         name_span: ispan,
                         generics: Vec::new(),
+                        requires: Vec::new(),
                         params,
                         ret: None,
                         body: Block::default(),
@@ -2436,7 +2476,7 @@ impl Parser {
         }
     }
 
-    fn func(&mut self, mutating: bool) -> Result<FuncDecl> {
+    fn func(&mut self, mutating: bool, member: bool) -> Result<FuncDecl> {
         let start = self.expect(&Tok::Func, "")?;
         // `static func == (lhs: T, rhs: T) -> Bool` defines an operator.
         let (name, name_span) = match self.peek() {
@@ -2478,7 +2518,7 @@ impl Parser {
         let is_async = self.eat_word("async");
         let throws = self.throws_clause()?;
         let ret = if self.eat(&Tok::Arrow) { Some(self.type_ref()?) } else { None };
-        self.where_clause(&mut generics)?;
+        let requires = self.where_clause(&mut generics, member)?;
         let extern_c = self.pending_extern.take();
         let body = if let Some(conv) = &extern_c {
             if *self.peek() == Tok::LBrace {
@@ -2503,6 +2543,7 @@ impl Parser {
             name,
             name_span,
             generics,
+            requires,
             params,
             ret,
             body,
@@ -2560,24 +2601,40 @@ impl Parser {
         Ok(out)
     }
 
-    /// `where T: P, U: Q & R`, adding the requirements to `generics`.
-    fn where_clause(&mut self, generics: &mut [GenericParam]) -> Result<()> {
+    /// `where T: P, U: Q & R`, adding the requirements to `generics`. In a
+    /// `member`, or an extension, there can be some on the type's own
+    /// parameters, too, which are returned.
+    fn where_clause(&mut self, generics: &mut [GenericParam], member: bool) -> Result<Vec<Requirement>> {
+        let mut others = Vec::new();
         if !self.eat(&Tok::Where) {
-            return Ok(());
+            return Ok(others);
         }
         loop {
             let (name, span) = self.ident("generic parameter name")?;
             // `C.Item: P` / `C.Item == T` constrain an associated type.
-            let member = if *self.peek() == Tok::Dot {
+            let assoc = if *self.peek() == Tok::Dot {
                 self.bump();
                 Some(self.ident("associated type name")?)
             } else {
                 None
             };
             let Some(g) = generics.iter_mut().find(|g| g.name == name) else {
-                return Err(Diagnostic::error(span, format!("cannot find type '{name}' in scope")));
+                if !member {
+                    return Err(Diagnostic::error(span, format!("cannot find type '{name}' in scope")));
+                }
+                let kind = if self.eat(&Tok::EqEq) {
+                    RequirementKind::Same(self.type_ref()?)
+                } else {
+                    self.expect(&Tok::Colon, "in 'where' requirement")?;
+                    RequirementKind::Conforms(self.protocol_list()?)
+                };
+                others.push(Requirement { name, span, member: assoc, kind });
+                if !self.eat(&Tok::Comma) {
+                    return Ok(others);
+                }
+                continue;
             };
-            match member {
+            match assoc {
                 None => {
                     self.expect(&Tok::Colon, "in 'where' requirement")?;
                     g.constraints.extend(self.protocol_list()?);
@@ -2594,7 +2651,7 @@ impl Parser {
                 }
             }
             if !self.eat(&Tok::Comma) {
-                return Ok(());
+                return Ok(others);
             }
         }
     }
@@ -2661,7 +2718,7 @@ impl Parser {
     fn stmt(&mut self) -> Result<Stmt> {
         let start = self.span();
         if *self.peek() == Tok::Func {
-            let f = self.func(false)?;
+            let f = self.func(false, false)?;
             return Ok(Stmt { kind: StmtKind::LocalFunc(Box::new(f)), span: start.to(self.prev_span()) });
         }
         // `async let x = f()`: a `let` whose value a task works out
@@ -4085,6 +4142,7 @@ fn memberwise_init(fields: &[FieldDecl], span: Span) -> FuncDecl {
         name: "init".into(),
         name_span: span,
         generics: Vec::new(),
+        requires: Vec::new(),
         params,
         ret: None,
         body: Block { stmts },

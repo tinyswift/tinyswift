@@ -794,7 +794,7 @@ fn ported_parser_agrees_on_files() {
 }
 
 /// The ported checker's sources.
-const CHECKER: [&str; 13] = [
+const CHECKER: [&str; 14] = [
     "lexer.swift",
     "diagnostics.swift",
     "conditional.swift",
@@ -804,6 +804,7 @@ const CHECKER: [&str; 13] = [
     "members.swift",
     "checker.swift",
     "builtinextensions.swift",
+    "constraints.swift",
     "library.swift",
     "exports.swift",
     "json.swift",
@@ -862,7 +863,7 @@ fn ported_checker_agrees() {
         compared += 1;
         errors += usize::from(want != "ok");
     }
-    assert!(compared >= 830 && errors >= 530, "only {compared} files compared ({errors} with errors)");
+    assert!(compared >= 885 && errors >= 565, "only {compared} files compared ({errors} with errors)");
 }
 
 /// Bootstrap: the ported front end checks its own sources (as one module,

@@ -11,8 +11,8 @@ Every tinyswift program is also a valid Swift program. See
 > trapping arithmetic, structs, enums with payloads, optionals, tuples,
 > classes with inheritance and ARC (`weak`/`unowned`, `deinit`), `String`
 > (with `"""` and `#"..."#` literals), `Character`, `Array`, `Dictionary`,
-> closures, generics, protocols with extensions and associated types, `some
-> P`/`any P`, `inout` and `defer`, compiled to native code through C. Every test program is checked against
+> closures, generics, protocols with extensions (also constrained ones) and
+> associated types, `some P`/`any P`, `inout` and `defer`, compiled to native code through C. Every test program is checked against
 > the official Swift toolchain in CI. M4 is under way: tinyswift's own SSA
 > IR (tinyIR) and a WebAssembly backend that needs no external tools.
 

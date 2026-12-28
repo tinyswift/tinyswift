@@ -13,6 +13,7 @@ mod access;
 mod assoc;
 mod builtin_extensions;
 mod concurrency;
+mod constraints;
 pub(crate) mod definite;
 mod exclusivity;
 mod existentials;
@@ -678,6 +679,11 @@ fn check_program(mut program: Program, intrinsics: bool) -> Result<Checked> {
         task_closures: HashSet::new(),
         user_task: false,
         proto_ext_members: HashMap::new(),
+        conditions: HashMap::new(),
+        requirement_types: Vec::new(),
+        default_of: HashMap::new(),
+        unmet: HashMap::new(),
+        payload_enums: HashSet::new(),
         extended_builtins: HashSet::new(),
         extended_generics: HashMap::new(),
         forwarded: HashSet::new(),
@@ -794,6 +800,12 @@ fn check_program(mut program: Program, intrinsics: bool) -> Result<Checked> {
             type_args: None,
             builtin: builtin_extensions::extendable(name),
         });
+        if matches!(item, Item::Enum(e) if e.cases.iter().any(|c| !c.payload.is_empty())) {
+            cx.payload_enums.insert(id);
+        }
+        // Constraints ask for these while signatures are resolved.
+        let name = name.clone();
+        cx.register_conformances(id, &name)?;
     }
     STRUCT_NAMES.with(|n| *n.borrow_mut() = cx.structs.iter().map(|s| s.name.clone()).collect());
     cx.has_nested = cx.structs.iter().any(|s| s.name.contains('.'));
@@ -808,6 +820,7 @@ fn check_program(mut program: Program, intrinsics: bool) -> Result<Checked> {
             cx.aliases.insert(name.clone(), t);
         }
     }
+    cx.check_requirement_types()?;
 
     // Pass 1a'': superclasses, and the classes in parent-first order.
     let mut item_of: HashMap<StructId, usize> = HashMap::new();
@@ -900,11 +913,13 @@ fn check_program(mut program: Program, intrinsics: bool) -> Result<Checked> {
             Item::Func(f) if !f.generics.is_empty() => cx.declare_generic(f)?,
             Item::Struct(mut s) => {
                 let id = cx.struct_ids[&s.name];
+                cx.constrained_members(id, &mut s.methods, &s.fields, &s.name)?;
                 cx.take_generic_methods(id, &mut s.methods, s.is_class, &HashMap::new())?;
                 kept.push(Item::Struct(s));
             }
             Item::Enum(mut e) => {
                 let id = cx.struct_ids[&e.name];
+                cx.constrained_members(id, &mut e.methods, &[], &e.name)?;
                 cx.take_generic_methods(id, &mut e.methods, false, &HashMap::new())?;
                 kept.push(Item::Enum(e));
             }
@@ -1085,14 +1100,6 @@ fn check_program(mut program: Program, intrinsics: bool) -> Result<Checked> {
                 return Err(Diagnostic::error(*span, "initializers of classes with a 'deinit' cannot throw yet"));
             }
             anc = cx.struct_info(c).superclass;
-        }
-    }
-
-    // Stored properties may hold `any P` values, so which types conform to
-    // which protocols is known before their values are checked.
-    for item in &program.items {
-        if let Item::Struct(StructDecl { name, .. }) | Item::Enum(EnumDecl { name, .. }) = item {
-            cx.register_conformances(cx.struct_ids[name], name);
         }
     }
 
@@ -1554,6 +1561,7 @@ fn synthesize_class_inits(s: &mut StructDecl, parent_inits: Option<Vec<FuncDecl>
         name: name.into(),
         name_span: span,
         generics: Vec::new(),
+        requires: Vec::new(),
         params,
         ret: None,
         body,
@@ -1619,6 +1627,15 @@ fn assigns_self(b: &Block) -> bool {
         StmtKind::Expr(Expr { kind: ExprKind::Call { callee: Callee::Name(n, _), .. }, .. }) => n == SWAP_CONTENTS,
         _ => false,
     })
+}
+
+/// `{ $0 + $1 }` (or just `+`), whose operands have the same type.
+fn combines(f: &Expr) -> bool {
+    let ExprKind::Closure(c) = &f.kind else { return false };
+    let [Stmt { kind: StmtKind::Expr(e), .. }] = c.body.stmts.as_slice() else { return false };
+    let ExprKind::Binary(op, a, b) = &e.kind else { return false };
+    let param = |e: &Expr, n: &str| matches!(&e.kind, ExprKind::Name(m) if m == n);
+    matches!(op, BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Rem) && param(a, "$0") && param(b, "$1")
 }
 
 /// `self.init(...)`, before it is checked.
@@ -1934,6 +1951,18 @@ struct Checker {
     forwarded: HashSet<(String, String, Vec<Option<String>>)>,
     /// The members that extensions of each protocol add.
     proto_ext_members: HashMap<String, Vec<FuncDecl>>,
+    /// What a type's arguments must meet for it to conform to a protocol.
+    conditions: HashMap<(String, String), Vec<Requirement>>,
+    /// The types in `T == Type` requirements, with the names of the generic
+    /// parameters there, to check.
+    requirement_types: Vec<(Vec<String>, TypeRef)>,
+    /// The protocols that the members copied from protocol extensions come
+    /// from, by where their names are.
+    default_of: HashMap<usize, String>,
+    /// The members that instances lack, by the type's name.
+    unmet: HashMap<String, Vec<constraints::Unmet>>,
+    /// Enums with associated values (known before their cases are).
+    payload_enums: HashSet<StructId>,
     /// The user expression being checked: where errors in library code
     /// it uses are reported.
     user_span: Span,
@@ -2807,7 +2836,7 @@ impl Checker {
                 return Err(Diagnostic::error(g.span, format!("invalid redeclaration of '{}'", g.name)));
             }
             for (c, span) in &g.constraints {
-                if !protocols::BUILTIN_PROTOCOLS.contains(&c.as_str()) && !self.protocols.contains_key(c) {
+                if !self.is_constraint(c) {
                     return Err(Diagnostic::error(*span, format!("cannot find type '{c}' in scope")));
                 }
             }
@@ -2861,7 +2890,7 @@ impl Checker {
                     return Err(Diagnostic::error(g.span, format!("invalid redeclaration of '{}'", g.name)));
                 }
                 for (c, span) in &g.constraints {
-                    if !protocols::BUILTIN_PROTOCOLS.contains(&c.as_str()) && !self.protocols.contains_key(c) {
+                    if !self.is_constraint(c) {
                         return Err(Diagnostic::error(*span, format!("cannot find type '{c}' in scope")));
                     }
                 }
@@ -3187,6 +3216,9 @@ impl Checker {
             type_args: Some((name.to_string(), types.clone())),
             builtin,
         });
+        if matches!(&item, Item::Enum(e) if e.cases.iter().any(|c| !c.payload.is_empty())) {
+            self.payload_enums.insert(id);
+        }
         self.struct_ids.insert(inst_name.clone(), id);
         self.struct_spans.push(decl_span);
         STRUCT_NAMES.with(|n| n.borrow_mut().push(inst_name.clone()));
@@ -3205,6 +3237,23 @@ impl Checker {
             self.finish_instances()?;
         }
         Ok(self.nominal_type(id))
+    }
+
+    /// Leaves out the members of a type whose requirements it does not meet.
+    fn constrained_members(
+        &mut self,
+        id: StructId,
+        methods: &mut Vec<FuncDecl>,
+        fields: &[FieldDecl],
+        owner: &str,
+    ) -> Result<()> {
+        if methods.iter().all(|m| m.requires.is_empty()) {
+            return Ok(());
+        }
+        // (For its associated types.)
+        let params = self.type_params.clone();
+        self.type_decls.insert(id, assoc::TypeDecls { methods: methods.clone(), fields: fields.to_vec(), params });
+        self.applicable(id, methods, owner)
     }
 
     /// Registers an instance's stored properties, cases and method signatures.
@@ -3229,6 +3278,8 @@ impl Checker {
                 }
                 s.name = inst_name.to_string();
                 s.generics.clear();
+                self.register_conformances(id, template)?;
+                self.constrained_members(id, &mut s.methods, &s.fields, template)?;
                 let decls = assoc::TypeDecls {
                     methods: s.methods.clone(),
                     fields: s.fields.clone(),
@@ -3242,7 +3293,6 @@ impl Checker {
                 let params = self.type_params.clone();
                 self.take_generic_methods(id, &mut s.methods, s.is_class, &params)?;
                 self.method_sigs(id, &mut s.methods, &mut declared)?;
-                self.register_conformances(id, template);
                 self.check_conformances(id, template, s.name_span)?;
                 Item::Struct(s)
             }
@@ -3255,6 +3305,8 @@ impl Checker {
                 }
                 e.name = inst_name.to_string();
                 e.generics.clear();
+                self.register_conformances(id, template)?;
+                self.constrained_members(id, &mut e.methods, &[], template)?;
                 let decls = assoc::TypeDecls {
                     methods: e.methods.clone(),
                     fields: Vec::new(),
@@ -3265,7 +3317,6 @@ impl Checker {
                 let params = self.type_params.clone();
                 self.take_generic_methods(id, &mut e.methods, false, &params)?;
                 self.method_sigs(id, &mut e.methods, &mut declared)?;
-                self.register_conformances(id, template);
                 self.check_conformances(id, template, e.name_span)?;
                 Item::Enum(e)
             }
@@ -3401,13 +3452,19 @@ impl Checker {
         expected: Option<Type>,
         span: Span,
     ) -> Result<Type> {
-        if let Some(t) = expected.map(|t| t.optional_inner().unwrap_or(t))
-            && let Type::Struct(id) | Type::Class(id) | Type::Enum(id) = t
-            && self.type_instances.iter().any(|((n, _), &i)| i == id && n == name)
-        {
-            return Ok(t);
+        for t in expected.into_iter().chain(expected.and_then(Type::optional_inner)) {
+            let made = match t {
+                Type::Struct(id) | Type::Class(id) | Type::Enum(id) => {
+                    self.type_instances.iter().any(|((n, _), &i)| i == id && n == name)
+                }
+                _ => builtin_extensions::generic_parts(t).is_some_and(|(n, _)| n == name),
+            };
+            if made {
+                return Ok(t);
+            }
         }
-        let item = self.generic_types[name].clone();
+        let builtin = !self.generic_types.contains_key(name);
+        let item = if builtin { self.extended_generics[name].clone() } else { self.generic_types[name].clone() };
         let Item::Struct(s) = &item else {
             return Err(Diagnostic::error(span, format!("generic parameter could not be inferred in '{name}'")));
         };
@@ -3439,6 +3496,19 @@ impl Checker {
             self.boxed = saved_boxed;
             unify(pt, t?, &names, &mut bound, a.value.span, &self.instance_args)?;
         }
+        // `extension Stack where Element == Int { init(upTo: Int) ... }`
+        for r in init.iter().flat_map(|f| &f.requires) {
+            if let (RequirementKind::Same(t), None) = (&r.kind, &r.member)
+                && !bound.contains_key(&r.name)
+            {
+                let saved = std::mem::replace(&mut self.type_params, bound.clone());
+                let t = self.resolve_type(t);
+                self.type_params = saved;
+                if let Ok(t) = t {
+                    bound.insert(r.name.clone(), t);
+                }
+            }
+        }
         let mut types = Vec::new();
         for g in &s.generics {
             match bound.get(&g.name) {
@@ -3451,6 +3521,9 @@ impl Checker {
                     .with_note(format!("write the type arguments, as in '{name}<Int>(...)'")));
                 }
             }
+        }
+        if builtin {
+            return Ok(builtin_extensions::with_arguments(name, &types));
         }
         self.generic_type(name, types, span)
     }
@@ -4182,7 +4255,12 @@ impl Checker {
                     let Some((id, _)) = self.self_ctx.filter(|_| self.in_init) else {
                         return Err(Diagnostic::error(*nspan, "'self.init' can only be called inside an initializer"));
                     };
-                    let callee = Callee::Name(self.struct_info(id).name.clone(), *nspan);
+                    let info = self.struct_info(id);
+                    let callee = if info.builtin.is_some() && info.type_args.is_some() {
+                        Callee::Type(TypeRef { kind: TypeRefKind::Name("Self".into()), span: *nspan })
+                    } else {
+                        Callee::Name(info.name.clone(), *nspan)
+                    };
                     let value = Expr::new(
                         ExprKind::Call { callee, args: std::mem::take(args), target: CallTarget::Unresolved },
                         e.span,
@@ -4883,14 +4961,14 @@ impl Checker {
     /// to give integer literals the type `Double` where needed.
     fn expr(&mut self, e: &mut Expr, expected: Option<Type>) -> Result<Type> {
         if !self.record {
-            return self.expr_unrecorded(e, expected);
+            return self.expr_unrecorded(e, expected).map_err(|d| self.explain_unmet(d));
         }
         let name = match &e.kind {
             ExprKind::Name(n) | ExprKind::Member(_, n, _) | ExprKind::ImplicitMember(n, _) => Some(n.clone()),
             _ => None,
         };
         let span = e.span;
-        let t = self.expr_unrecorded(e, expected)?;
+        let t = self.expr_unrecorded(e, expected).map_err(|d| self.explain_unmet(d))?;
         if let Some(name) = name
             && !stdlib::is_library(span)
             && span != Span::default()
@@ -7082,6 +7160,10 @@ impl Checker {
                     *callee = Callee::Name(n, sp);
                     return self.call(e, expected);
                 }
+                if let Some(id) = self.extension_init(t, args, tr.span)? {
+                    *callee = Callee::Name(self.struct_info(id).name.clone(), tr.span);
+                    return self.call(e, expected);
+                }
                 if t.dict_types().is_some() {
                     if !args.is_empty() {
                         return Err(Diagnostic::error(span, format!("no '{t}' initializer matches this call"))
@@ -7260,6 +7342,13 @@ impl Checker {
             *callee = Callee::Name("__tsRadixString".into(), name_span);
             return self.call(e, expected);
         }
+        // `Array(twice: 1)`, an extension's initializer.
+        if let Some(t) = self.inferred_extension_init(&name, args, expected, name_span)?
+            && let Some(id) = self.extended(t)
+        {
+            *callee = Callee::Name(self.struct_info(id).name.clone(), name_span);
+            return self.call(e, expected);
+        }
         // `Array("abc")` (the characters) or `Array(xs)` (a copy).
         if name == "Array" && self.lookup(&name).is_none() && args.len() == 1 && args[0].label.is_none() {
             if self.is_sequence(&args[0].value, None) {
@@ -7306,9 +7395,9 @@ impl Checker {
         let name = match self.self_ctx.map(|c| c.0).or(self.static_ctx) {
             Some(id) if name == "Self" && self.lookup(&name).is_none() => {
                 let info = self.struct_info(id);
-                if let (Some(_), Some((base, _))) = (info.builtin, &info.type_args) {
-                    let message = format!("'Self(...)' is not supported in extensions of '{base}' yet");
-                    return Err(Diagnostic::error(name_span, message));
+                if info.builtin.is_some() && info.type_args.is_some() {
+                    *callee = Callee::Type(TypeRef { kind: TypeRefKind::Name(name), span: name_span });
+                    return self.call(e, expected);
                 }
                 info.name.clone()
             }
@@ -7452,6 +7541,14 @@ impl Checker {
             let real = self.init_name(id, &labels, name_span.start);
             if !inits.is_empty() {
                 self.fill_member_defaults(id, &real, args, &mut labels);
+            }
+            let memberwise = keeps_memberwise
+                && labels.iter().all(|l| info.fields.iter().any(|f| Some(f.name.as_str()) == l.as_deref()));
+            if !memberwise
+                && !inits.iter().any(|s| s.labels == labels)
+                && let Some(d) = self.unmet_init(self.nominal_type(id), &labels, name_span)
+            {
+                return Err(d);
             }
             if !inits.is_empty() && !(keeps_memberwise && !inits.iter().any(|s| s.labels == labels)) {
                 let Some(sig) = inits.iter().filter(|s| s.labels == labels).min_by_key(|s| s.name != real) else {
@@ -7836,9 +7933,15 @@ impl Checker {
             }
             ("reduce", [None, None]) => {
                 // `[1.5, 2].reduce(0, +)`: an integer literal takes a
-                // floating-point element type.
+                // floating-point element type, and any number type if the
+                // elements are added to it.
                 let float = matches!(elem, Type::Double | Type::Float);
-                let hint = (float && matches!(args[0].value.kind, ExprKind::Int(_))).then_some(elem);
+                let takes = match args[0].value.kind {
+                    ExprKind::Int(_) => float || combines(&args[1].value),
+                    ExprKind::Float(_) => float && combines(&args[1].value),
+                    _ => false,
+                };
+                let hint = (elem.is_numeric() && takes).then_some(elem);
                 let rt = self.expr(&mut args[0].value, hint)?;
                 if matches!(rt, Type::Nil | Type::Void) {
                     return Err(Diagnostic::error(args[0].value.span, "'nil' requires a contextual type"));
