@@ -2,8 +2,11 @@
 // an object that a class adds, whose stored properties were all set.
 enum E: Error { case bad }
 struct N: ~Copyable { var a: Int; var b: String
-    init(_ a: Int) throws { if a == 1 { throw E.bad }; self.a = a; self.b = "b"; if a == 2 { throw E.bad } }
-    init(x a: Int) throws { try self.init(a); if a == 3 { throw E.bad } }
+    init(_ a: Int) throws { if a == 1 { throw E.bad }; self.a = a; self.b = "b" }
+    init(v a: Int) { self.a = a; self.b = "v" }
+    init(w a: Int) throws { self.a = a; self.b = "w"; if a == 2 { throw E.bad } }
+    init(x a: Int) throws { self.init(v: a); if a == 3 { throw E.bad } }
+    init(z a: Int) throws { try self.init(a) }
     init(y a: Int) throws { self.a = 100; self.b = "y"; self = try N(a); self.b = "z"; if a == 3 { throw E.bad } }
     deinit { print("bye", a, b) }
 }
@@ -17,6 +20,8 @@ class I: B { let k: Int; init(i: Int) throws { if i == 4 { throw E.bad }; k = i;
 class J: H { deinit { print("J") } }
 func f() { for i in 0..<5 {
     do { let n = try N(i); print("ok", n.a) } catch { print("caught", i) }
+    do { let n = try N(w: i); print("ok w", n.a) } catch { print("caught w", i) }
+    do { let n = try N(z: i); print("ok z", n.a) } catch { print("caught z", i) }
     do { let n = try N(x: i); print("ok x", n.a) } catch { print("caught x", i) }
     do { let n = try N(y: i); print("ok y", n.a) } catch { print("caught y", i) }
     do { let n = try P(i); print("ok p", n.a) } catch { print("caught p", i) }

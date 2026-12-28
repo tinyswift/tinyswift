@@ -1,7 +1,11 @@
 ok 0
 bye 0 b
-ok x 0
+ok w 0
+bye 0 w
+ok z 0
 bye 0 b
+ok x 0
+bye 0 v
 bye 100 y
 ok y 0
 bye 0 z
@@ -11,7 +15,11 @@ caught h 0
 caught i 0
 caught j 0
 caught 1
-caught x 1
+ok w 1
+bye 1 w
+caught z 1
+ok x 1
+bye 1 v
 bye 100 y
 caught y 1
 caught p 1
@@ -23,13 +31,17 @@ B 1
 caught i 1
 B 1
 caught j 1
+ok 2
 bye 2 b
-caught 2
+bye 2 w
+caught w 2
+ok z 2
 bye 2 b
-caught x 2
-bye 2 b
+ok x 2
+bye 2 v
 bye 100 y
-caught y 2
+ok y 2
+bye 2 z
 ok p 2
 ok g s
 G s
@@ -42,7 +54,11 @@ B 2
 caught j 2
 ok 3
 bye 3 b
+ok w 3
+bye 3 w
+ok z 3
 bye 3 b
+bye 3 v
 caught x 3
 bye 100 y
 bye 3 z
@@ -60,8 +76,12 @@ J
 B 3
 ok 4
 bye 4 b
-ok x 4
+ok w 4
+bye 4 w
+ok z 4
 bye 4 b
+ok x 4
+bye 4 v
 bye 100 y
 ok y 4
 bye 4 z

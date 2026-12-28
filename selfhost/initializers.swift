@@ -120,6 +120,8 @@ struct InitWalk {
     // For each enclosing `do` with `catch` clauses: the state where an
     // error can be thrown.
     var throwing: [SetFields?] = []
+    // Whether `self` was complete where an error left the initializer.
+    var left: Bool? = nil
     // The state where the initializer ends.
     var ended: SetFields? = nil
     // Where the statements after which `self` is a value start.
@@ -133,10 +135,14 @@ struct InitWalk {
     // `self` is given up here.
     func giveUp(_ s: SetFields?, _ strict: Bool) throws {
         if let x = s, strict && x.some && !isComplete(x) {
-            throw CheckError(
-                message:
-                "conditional initialization or destruction of noncopyable types is not supported; this variable must be consistently in an initialized or uninitialized state through every code path", at: place)
+            throw conditional()
         }
+    }
+
+    func conditional() -> CheckError {
+        return CheckError(
+            message:
+            "conditional initialization or destruction of noncopyable types is not supported; this variable must be consistently in an initialized or uninitialized state through every code path", at: place)
     }
 
     mutating func block(_ b: [Stmt], _ st: SetFields?) throws -> SetFields? {
@@ -353,6 +359,14 @@ struct InitWalk {
     mutating func thrown(_ st: SetFields?) throws {
         if throwing.isEmpty {
             try giveUp(st, strictThrow)
+            if let s = st {
+                // It must be the same for every error.
+                let complete = isComplete(s)
+                if strictThrow, let other = left, other != complete {
+                    throw conditional()
+                }
+                left = complete
+            }
         } else {
             throwing[throwing.count - 1] = joinSet(throwing[throwing.count - 1], st)
         }

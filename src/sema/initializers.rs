@@ -7,7 +7,8 @@
 //! happen have a hidden stored property that is `true` meanwhile and that
 //! the `deinit` checks first (`add_flags`, `follow_init`), one for each class of
 //! a hierarchy that has a `deinit`. In a noncopyable type it is an error if
-//! only some properties are set then, as in Swift.
+//! only some properties are set then, or if that differs between errors, as
+//! in Swift.
 //!
 //! This looks at bodies before they are checked, as `follow_init` puts in the
 //! statements that change the flag.
@@ -158,6 +159,8 @@ struct Walk<'a> {
     /// For each enclosing `do` with `catch` clauses: the state where an
     /// error can be thrown.
     throws: Vec<Flow>,
+    /// Whether `self` was complete where an error left the initializer.
+    left: Option<bool>,
     /// The state where the initializer ends.
     end: Flow,
     /// The statements after which `self` is a value, by address.
@@ -202,6 +205,7 @@ impl Checker {
             strict: [ends, info.noncopyable && !info.is_enum],
             targets: Vec::new(),
             throws: Vec::new(),
+            left: None,
             end: None,
             completes: HashSet::new(),
             replaces: false,
@@ -505,7 +509,16 @@ impl Walk<'_> {
                 *t = join(t.take(), st.clone());
                 Ok(())
             }
-            None => self.give_up(st, self.strict[0]),
+            None => {
+                self.give_up(st, self.strict[0])?;
+                // It must be the same for every error.
+                let Some(s) = st else { return Ok(()) };
+                let complete = self.is_complete(s);
+                match self.left.replace(complete) {
+                    Some(other) if self.strict[0] && other != complete => Err(None),
+                    _ => Ok(()),
+                }
+            }
         }
     }
 
