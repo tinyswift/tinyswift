@@ -511,6 +511,7 @@ struct Field {
     var defaultValue: Expr?
     var at = noPlace
     var end = noPlace
+    var nameAt = noPlace
 }
 
 struct StaticDecl {
@@ -2116,6 +2117,7 @@ struct Parser {
             if elems.count == 1 {
                 throw ParseError(message: "cannot create a single-element tuple with an element label", at: open, end: lastEnd())
             }
+            try distinctLabels(labels, open)
             return .tuple(labels, elems)
         default:
             throw ParseError(message: "expected expression, found '\(p)'", at: lastPlace())
@@ -2239,6 +2241,13 @@ struct Parser {
         try expect(">", "to end generic argument list")
     }
 
+    // `(a: 1, a: 2)`: the elements of a tuple have names of their own.
+    func distinctLabels(_ labels: [String], _ open: Int) throws {
+        for k in 0..<labels.count where !labels[k].isEmpty && labels[..<k].contains(labels[k]) {
+            throw ParseError(message: "cannot create a tuple with a duplicate element label", at: open, end: lastEnd())
+        }
+    }
+
     mutating func typeRef() throws -> TypeRef {
         let at = here()
         return try typeRefInner().placed(at, end: lastEnd())
@@ -2302,6 +2311,7 @@ struct Parser {
             } else if elems.count == 1 {
                 throw ParseError(message: "cannot create a single-element tuple with an element label", at: start, end: lastEnd())
             } else {
+                try distinctLabels(labels, start)
                 t = .tuple(labels, elems)
             }
         } else if eat("[") {
@@ -3297,7 +3307,7 @@ struct Parser {
                 } else {
                     body.fields.append(
                         Field(mutable: mutable, ownership: ownership, name: fname, type: ty, defaultValue: value,
-                            at: start, end: lastEnd()))
+                            at: start, end: lastEnd(), nameAt: place))
                 }
                 try endOfStmt()
             } else if isIdent("subscript") && isPunctAt(1, "(") {

@@ -969,7 +969,7 @@ extension Checker {
                 && sameTypes(s.params, f.params) && access.sameModule(s.decl, f.decl)
             {
                 throw CheckError(
-                    message: "invalid redeclaration of '\(f.name)(\(labelsText(f.labels)))'", at: max(s.decl, f.decl))
+                    message: "invalid redeclaration of '\(redeclaredName(f.name, f.labels))'", at: max(s.decl, f.decl))
             }
         }
     }
