@@ -467,14 +467,7 @@ extension Lower {
         writeSlot(o.slot, v.id)
         try close(o)
         if isCounted(p.ty) {
-            if c.inInit, p.steps.isEmpty, c.isNoncopyable(p.ty), case .local(let uid) = p.root, uid == localNamed("self") {
-                // What an initializer starts with is not a value yet.
-                var gone = old
-                gone.owned = true
-                discard(gone)
-            } else {
-                release(old.id)
-            }
+            release(old.id)
         }
         releaseHeld(p)
     }
@@ -911,11 +904,23 @@ extension Lower {
                 borrowed.owned = false
                 // Subclasses that inherit the initializer.
                 var from = n
+                var flags: [Int] = []
                 while from != owner {
                     _ = callRaw(helper("defaults", .named(from)), [v.id], [])
+                    let flag = discardedFlag + " " + from
+                    if sig.throwsType != nil && fieldNamed(info(from), flag) != nil {
+                        flags.append(offset(from, flag))
+                    }
                     from = info(from).superclass!
                 }
+                // Their part is not complete before that of the superclass.
+                for o in flags {
+                    store(v.id, o, op("Bool", "const true"))
+                }
                 _ = try invoke(target, borrowed, nil, sig, r.args, .void, v)
+                for o in flags {
+                    store(v.id, o, op("Bool", "const false"))
+                }
                 return v
             }
             return try invoke(target, nil, nil, sig, r.args, t)

@@ -1621,6 +1621,7 @@ fn walk_stmts(b: &Block, pred: &mut dyn FnMut(&Stmt) -> bool) -> bool {
                 StmtKind::DoCatch { body, catches, .. } => {
                     walk_stmts(body, pred) || catches.iter().any(|c| walk_stmts(&c.body, pred))
                 }
+                StmtKind::Labeled { body, .. } => walk_stmts(&Block { stmts: vec![(**body).clone()] }, pred),
                 _ => false,
             }
     })
@@ -3565,6 +3566,7 @@ impl Checker {
     fn func_body_inner(&mut self, f: &mut FuncDecl, owner: Option<(StructId, bool)>, sig: FuncSig) -> Result<()> {
         // A subclass initializer must call `super.init`; Swift calls a
         // superclass `init()` implicitly at the end.
+        let mut implicit = false;
         if f.kind == FuncKind::Init
             && let Some(pid) = owner.and_then(|o| self.struct_info(o.0).superclass)
             && !calls_super_init(&f.body)
@@ -3582,9 +3584,10 @@ impl Checker {
                 target: CallTarget::Unresolved,
             };
             f.body.stmts.push(Stmt { kind: StmtKind::Expr(Expr::new(call, span)), span });
+            implicit = true;
         }
         let missing = match owner {
-            Some((id, _)) if f.kind == FuncKind::Init => self.follow_init(f, id, sig.throws.is_some())?,
+            Some((id, _)) if f.kind == FuncKind::Init => self.follow_init(f, id, sig.throws.is_some(), implicit)?,
             _ => Vec::new(),
         };
         self.scopes.push(HashMap::new());

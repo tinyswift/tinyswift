@@ -2736,19 +2736,7 @@ struct Parser {
                 throw ParseError(message: "'discard' requires a deinitializer in '\(name)'", at: start)
             }
             // `discard self` sets a hidden flag that the deinitializer checks first.
-            let old = body.methods[deinitIndex]
-            body.fields.append(
-                Field(
-                    mutable: true, ownership: "", name: "$discarded", type: .name("Bool"), defaultValue: .bool(false),
-                    at: old.at))
-            let flag = Expr.unary("!", .member(.selfRef, "$discarded")).placed(old.at, end: noPlace)
-            let check = Stmt.ifStmt([.expr(flag)], old.body, nil).placed(old.at, end: noPlace)
-            var wrapped = FuncDecl(
-                name: old.name, generics: old.generics, params: old.params, isAsync: old.isAsync,
-                throwing: old.throwing, throwsType: old.throwsType, ret: old.ret, body: [check],
-                at: old.at, nameAt: old.nameAt, endAt: old.endAt, end: old.end)
-            wrapped.kind = old.kind
-            body.methods[deinitIndex] = wrapped
+            addFlag(&body, discardedFlag)
         }
         if noncopyable {
             if let p = conforms.first {

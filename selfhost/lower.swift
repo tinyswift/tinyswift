@@ -1113,10 +1113,11 @@ final class Lower {
             // An error may be on its way while objects end.
             f.around = takeError().id
         }
-        try body(onActor ? locked(d.body, f.ret) : d.body)
-        if isInit, !delegates, let o = b.owner, let p = info(o).superclass, !callsSuperInit(d.body), !f.dead {
-            initialize(p, raw(localNamed("self")!))
+        var code = d.body
+        if isInit, let o = b.owner {
+            code = try c.followInit(d, o).1
         }
+        try body(onActor ? locked(code, f.ret) : code)
         try leave(voidVal)
         var types: [Ty] = []
         for uid in finals {
@@ -1280,20 +1281,10 @@ final class Lower {
         let good = edge()
         resume(bad)
         if let v = made {
-            discard(v)
+            drop(v)
         }
         try propagate()
         resume(good)
-    }
-
-    // Releases what the owned `v`, which is not initialized, holds so far:
-    // its deinitializer does not run.
-    func discard(_ v: Val) {
-        if case .named(let n) = v.ty, !info(n).isEnum {
-            _ = callRaw(helper("discard", v.ty), [v.id], [])
-        } else {
-            drop(v)
-        }
     }
 
     // Keeps the value `v` in mind while others are worked out. Returns it.

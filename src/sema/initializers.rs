@@ -165,12 +165,22 @@ struct Walk<'a> {
     replaces: bool,
     /// Whether `super.init` must return first.
     subclass: bool,
+    /// The address of a `super.init()` that is not in the source.
+    implicit: Option<usize>,
 }
 
 impl Checker {
     /// Follows the unchecked initializer `f` and puts in the statements that
     /// keep the flags right. Returns the properties it may leave unset.
-    pub(super) fn follow_init(&self, f: &mut FuncDecl, id: StructId, throws: bool) -> Result<Vec<String>> {
+    /// `implicit` is whether its last statement is a `super.init()` that is
+    /// not in the source.
+    pub(super) fn follow_init(
+        &self,
+        f: &mut FuncDecl,
+        id: StructId,
+        throws: bool,
+        implicit: bool,
+    ) -> Result<Vec<String>> {
         let info = self.struct_info(id);
         let delegates = walk_stmts(&f.body, &mut is_self_init);
         let own = &info.fields[info.own_start..];
@@ -196,6 +206,7 @@ impl Checker {
             completes: HashSet::new(),
             replaces: false,
             subclass,
+            implicit: f.body.stmts.last().filter(|_| implicit).map(address),
         };
         let start = Set { some: !preset.is_empty(), all: preset };
         let complete = !subclass && start.all.len() == fields.len() && !delegates;
@@ -320,9 +331,10 @@ impl Walk<'_> {
             let StmtKind::Expr(e) = &s.kind else { unreachable!() };
             self.expr(e, st)?;
             if let Some(f) = self.fields.iter().find(|f| !before.all.contains(f)) {
+                let call = if self.implicit == Some(address(s)) { "implicitly generated super.init" } else { "super.init" };
                 return Err(Some(Diagnostic::error(
                     s.span,
-                    format!("property 'self.{f}' not initialized at super.init call"),
+                    format!("property 'self.{f}' not initialized at {call} call"),
                 )));
             }
             self.completes.insert(address(s));

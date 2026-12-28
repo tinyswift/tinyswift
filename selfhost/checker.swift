@@ -1231,10 +1231,14 @@ func isSelf(_ e: Expr) -> Bool {
     return false
 }
 
-// The arguments of `self.init(...)`.
-func selfInitArgs(_ e: Expr) -> [Arg]? {
+// What `self.init(...)`, perhaps after `try`, gives `self` in type `t`:
+// `T(...)`.
+func selfInitValue(_ e: Expr, _ t: String) -> Expr? {
+    if case .tryExpr("plain", let inner) = e.kind, let value = selfInitValue(inner, t) {
+        return Expr.tryExpr("plain", value).placed(like: e)
+    }
     if case .call(.method(let base, "init"), let args) = e.kind, isSelf(base) {
-        return args
+        return Expr.call(.name(t), args).placed(like: e)
     }
     return nil
 }
@@ -1282,6 +1286,17 @@ func hasStmt(_ b: [Stmt], _ pred: (Stmt) -> Bool) -> Bool {
             for c in cases where hasStmt(c.body, pred) {
                 return true
             }
+        case .doCatch(let body, let catches):
+            if hasStmt(body, pred) {
+                return true
+            }
+            for c in catches where hasStmt(c.body, pred) {
+                return true
+            }
+        case .labeled(_, let body):
+            if hasStmt([body], pred) {
+                return true
+            }
         default:
             break
         }
@@ -1296,7 +1311,7 @@ func callsSuperInit(_ b: [Stmt]) -> Bool {
 // `self.init(...)`, before it is checked.
 func isSelfInit(_ s: Stmt) -> Bool {
     if case .expr(let e) = s.kind {
-        return selfInitArgs(e) != nil
+        return selfInitValue(e, "") != nil
     }
     return false
 }
@@ -1434,78 +1449,6 @@ func isOpaqueUnknown(_ t: Ty) -> Bool {
 
 func opaqueKey(_ f: FuncDecl, _ owner: String?) -> String {
     return (owner ?? "") + "." + f.kind + "." + f.name + "(" + paramLabels(f).joined(separator: ":") + ")"
-}
-
-// Whether the initializer body `b` assigns `self` (or calls another
-// initializer) after a value was already given to `self` or one of its
-// stored properties `fields`. `set` is whether one was.
-func replacesSelf(_ b: [Stmt], _ fields: [FieldInfo], _ set: inout Bool) -> Stmt? {
-    for s in b {
-        var whole = false
-        var found: Stmt? = nil
-        switch s.kind {
-        case .expr(let e) where selfInitArgs(e) != nil:
-            whole = true
-        case .assign(let target, _, _) where isSelf(target):
-            whole = true
-        case .assign(let target, _, _):
-            switch target.kind {
-            case .name(let n):
-                for f in fields where f.name == n {
-                    set = true
-                }
-            case .member(let base, _) where isSelf(base):
-                set = true
-            default:
-                break
-            }
-        case .ifStmt(_, let then, let els):
-            found = replacesSelfIn([then, els ?? []], fields, &set)
-        case .switchStmt(_, let cases):
-            found = replacesSelfIn(cases.map { $0.body }, fields, &set)
-        case .doCatch(let body, let catches):
-            found = replacesSelf(body, fields, &set)
-            if found == nil {
-                found = replacesSelfIn(catches.map { $0.body }, fields, &set)
-            }
-        case .guardStmt(_, let els):
-            found = replacesSelfIn([els], fields, &set)
-        case .block(let inner), .deferStmt(let inner):
-            found = replacesSelf(inner, fields, &set)
-        case .whileStmt(_, let body), .repeatWhile(let body, _), .forRange(_, _, _, _, let body),
-                .forEach(_, _, _, let body):
-            found = replacesSelf(body, fields, &set)
-            if found == nil {
-                // The body may run again.
-                found = replacesSelf(body, fields, &set)
-            }
-        default:
-            break
-        }
-        if found != nil {
-            return found
-        }
-        if whole {
-            if set {
-                return s
-            }
-            set = true
-        }
-    }
-    return nil
-}
-
-func replacesSelfIn(_ branches: [[Stmt]], _ fields: [FieldInfo], _ set: inout Bool) -> Stmt? {
-    let before = set
-    for b in branches {
-        var inner = before
-        let found = replacesSelf(b, fields, &inner)
-        set = set || inner
-        if found != nil {
-            return found
-        }
-    }
-    return nil
 }
 
 struct InstanceWork {
@@ -1698,9 +1641,6 @@ struct Checker {
     // The type whose static member is being checked.
     var staticCtx: String? = nil
     var inInit = false
-    // The stored properties an initializer assigns.
-    var assigned: [String] = []
-    var assignedSelf = false
     // The structs in declaration order.
     var structOrder: [String] = []
     // The classes, superclasses first.
@@ -3473,7 +3413,7 @@ struct Checker {
         }
         let libraryDecls = try libraryItems(source)
         items += libraryDecls
-        let merged = try resolveExtensions(items)
+        let merged = addFlags(try resolveExtensions(items))
         try checkExposure(merged)
         for item in merged {
             switch item {
@@ -4147,7 +4087,7 @@ struct Checker {
             if fieldNamed(info, f.name) != nil {
                 throw CheckError(message: "invalid redeclaration of '\(f.name)'", at: f.at, end: f.end)
             }
-            if f.name.hasPrefix("$") && f.name != "$discarded" && !f.name.hasPrefix("$lazy_") {
+            if f.name.hasPrefix("$") && !isFlag(f.name) && !f.name.hasPrefix("$lazy_") {
                 throw Unsupported(what: "this field")
             }
             var ty: Ty? = nil
@@ -5097,32 +5037,6 @@ struct Checker {
             }
             structs[name] = info
         }
-        // A failing class initializer frees its object without running
-        // `deinit`, which Swift runs once all stored properties are set.
-        var deinits: [String] = []
-        var failing: [String: Int] = [:]
-        for item in file.items {
-            if case .typeDecl(let d) = item {
-                for m in d.body.methods {
-                    if m.kind == "deinit" {
-                        deinits.append(d.name)
-                    } else if m.kind == "init" && m.throwing {
-                        if failing[d.name] == nil {
-                            failing[d.name] = m.nameAt
-                        }
-                    }
-                }
-            }
-        }
-        for name in classOrder where deinits.contains(name) {
-            var c: String? = name
-            while let n = c {
-                if let place = failing[n] {
-                    throw CheckError(message: "initializers of classes with a 'deinit' cannot throw yet", at: place)
-                }
-                c = structs[n]!.superclass
-            }
-        }
     }
 
     // The `init()` that class `name` gets from the compiler.
@@ -5239,17 +5153,9 @@ struct Checker {
                     message: "'super.init' isn't called on all paths before returning from initializer", at: f.nameAt)
             }
         }
-        if f.kind == "init", let o = owner, isNoncopyableStruct(.named(o)) {
-            // Only an initializer without `self.init` sets the defaults.
-            var set = structs[o]!.fields.contains(where: { $0.hasDefault && $0.name != "$discarded" })
-                && !hasStmt(f.body) { isSelfInit($0) }
-            if let s = replacesSelf(f.body, structs[o]!.fields, &set) {
-                throw CheckError(
-                    message:
-                    "replacing a 'self' that already has values is not supported yet in an initializer of a noncopyable type", at: s.at,
-                    end: s.end
-                )
-            }
+        var missing: [String] = []
+        if f.kind == "init", let o = owner {
+            missing = try followInit(f, o).0
         }
         let saved = scopes
         let isLocal = localFunction
@@ -5298,8 +5204,6 @@ struct Checker {
             selfMutating = sig.isMutating || (f.consuming && owner != nil && structs[owner!]!.noncopyable)
         }
         inInit = isInit
-        assigned = []
-        assignedSelf = false
         let savedThrows = (throwCtx, tryDepth)
         throwCtx = [ThrowCtx(kind: "func", ty: sig.throwsType)]
         tryDepth = 0
@@ -5324,21 +5228,11 @@ struct Checker {
                 throw CheckError(
                     message: "'self.init' isn't called on all paths before returning from initializer", at: f.nameAt)
             }
-            if assignedSelf {
-                return
-            }
-            let info = structs[o]!
-            var missing: [String] = info.isEnum ? ["assign 'self' to a case"] : []
-            for k in info.ownStart..<info.fields.count {
-                let fi = info.fields[k]
-                if !fi.hasDefault && !fi.weak && !assigned.contains(fi.name) {
-                    missing.append("'self.\(fi.name)' not initialized")
-                }
-            }
             if !missing.isEmpty {
                 throw CheckError(
                     message: "return from initializer without initializing all stored properties", at: f.nameAt)
-                    .noted(all: missing)
+                    .noted(all: structs[o]!.isEnum
+                    ? ["assign 'self' to a case"]: missing.map { "'self.\($0)' not initialized" })
             }
             return
         }
@@ -5476,15 +5370,13 @@ struct Checker {
                 }
             }
             // `self.init(...)` delegates to another initializer: `self = T(...)`.
-            if case .call(let callee, let args) = inner.kind, case .method(let recv, let name) = callee, name == "init",
-            case .selfRef = recv.kind
-            {
+            if selfInitValue(inner, "") != nil {
                 guard inInit, let s = selfType else {
                     throw CheckError(message: "'self.init' can only be called inside an initializer", at: inner.nameAt)
                 }
                 let around = enter(inner)
                 defer { access.place = around }
-                try stmt(.assign(.selfRef, "=", .call(.name(s), args)))
+                try stmt(.assign(.selfRef, "=", selfInitValue(inner, s)!))
                 return
             }
             // `try? f()` ignores the result and any error, so `f` may return
@@ -5753,7 +5645,7 @@ struct Checker {
         localSigs[unique] = sig
         scopes[scopes.count - 1][key] = VarInfo(ty: .void, mutable: false, label: unique)
         let saved = (selfType, staticCtx, inInit, ret, selfMutating)
-        let savedInit = (assigned, assignedSelf, optDepth)
+        let savedDepth = optDepth
         let savedScopes = scopes
         // A recursive function passes what it captures on to itself: check
         // it again until all of that is known.
@@ -5780,7 +5672,7 @@ struct Checker {
             checkedLocals.removeLast()
             let found = localCaptures.removeLast()
             (selfType, staticCtx, inInit, ret, selfMutating) = saved
-            (assigned, assignedSelf, optDepth) = savedInit
+            optDepth = savedDepth
             scopes = savedScopes
             if let e = failure {
                 throw e
@@ -6261,28 +6153,6 @@ struct Checker {
         }
     }
 
-    // The stored property of `self` that `e` names, if any.
-    func selfFieldName(_ e: Expr) -> String? {
-        switch e.kind {
-        case .member(let base, let f):
-            switch base.kind {
-            case .selfRef:
-                return f
-            default:
-                return nil
-            }
-        case .name(let n):
-            switch lookup(n) {
-            case .selfField:
-                return n
-            default:
-                return nil
-            }
-        default:
-            return nil
-        }
-    }
-
     // Whether `e` may be changed, in the Rust checker's words for `verb`
     // ("assign to", "use mutating member on immutable").
     mutating func checkAssignable(_ e: Expr, _ verb: String) throws {
@@ -6665,17 +6535,6 @@ struct Checker {
         try convert(vt, tt, value)
         if let f = forced {
             try checkAssignable(f, "assign to")
-        }
-        if op == "=" && inInit, let f = selfFieldName(access.shared.isEmpty ? target : renamed(target)) {
-            assigned.append(f)
-        }
-        switch target.kind {
-        case .selfRef:
-            if op == "=" {
-                assignedSelf = true
-            }
-        default:
-            break
         }
     }
 
@@ -11655,9 +11514,8 @@ struct Mover {
         case .assign(let target, let op, let value):
             try assign(target, op, value)
         case .expr(let e):
-            if let args = selfInitArgs(e), let t = c.selfType {
-                // `self.init(...)` is `self = T(...)`.
-                try assign(Expr.selfRef.placed(e.at, end: e.end), "=", Expr.call(.name(t), args).placed(e.at, end: e.end))
+            if let t = c.selfType, let value = selfInitValue(e, t) {
+                try assign(Expr.selfRef.placed(e.at, end: e.end), "=", value)
                 break
             }
             try expr(e, "borrow")

@@ -804,6 +804,7 @@ const CHECKER: [&str; 13] = [
     "members.swift",
     "checker.swift",
     "builtinextensions.swift",
+    "initializers.swift",
     "library.swift",
     "exports.swift",
     "json.swift",

@@ -185,26 +185,16 @@ extension Lower {
     }
 
     func expression(_ e: Expr) throws {
+        if let s = c.selfType, let value = selfInitValue(e, s) {
+            let around = c.enter(e)
+            defer { c.access.place = around }
+            try assignment(.selfRef, "=", value)
+            return
+        }
         switch e.kind {
         case .paren(let x):
             try expression(x)
             return
-        case .call(.method(let recv, "init"), let args):
-            if case .selfRef = recv.kind, let s = c.selfType {
-                let around = c.enter(e)
-                defer { c.access.place = around }
-                if info(s).isClass {
-                    // Another initializer sets this object up.
-                    _ = try typeOf(.call(.name(s), args), nil)
-                    if let r = c.lastCall, let sig = r.sig, !sig.symbol.isEmpty {
-                        let me = read(localNamed("self")!)
-                        _ = try invoke("call " + irName(need(sig.symbol)), me, nil, sig, r.args, .void)
-                    }
-                    return
-                }
-                try assignment(.selfRef, "=", .call(.name(s), args))
-                return
-            }
         case .tryExpr("optional", let call):
             let all = CatchClause(type: nil, pattern: nil, guardExpr: nil, body: [])
             try doCatch([.expr(.tryExpr("plain", call))], [all])

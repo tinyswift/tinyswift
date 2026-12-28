@@ -86,17 +86,6 @@ extension Lower {
             try destroy(p, h.ty)
             terminate("return")
             finish(["Int"], [])
-        case "discard":
-            begin(name)
-            let p = fresh()
-            if case .named(let n) = h.ty, info(n).isClass {
-                _ = callRaw("$clearWeak", [p], [])
-            }
-            let types = slotTypes(h.ty)
-            releaseSlots(p, start(h.ty), types)
-            free(p, start(h.ty) + 8 * types.count)
-            terminate("return")
-            finish(["Int"], [])
         case "destroyAny", "destroyCell":
             begin(name)
             let p = fresh()
