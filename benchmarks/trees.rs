@@ -1,8 +1,6 @@
-use std::rc::Rc;
-
 struct Node {
-    left: Option<Rc<Node>>,
-    right: Option<Rc<Node>>,
+    left: Option<Box<Node>>,
+    right: Option<Box<Node>>,
 }
 
 impl Node {
@@ -18,11 +16,11 @@ impl Node {
     }
 }
 
-fn make(depth: i64) -> Rc<Node> {
+fn make(depth: i64) -> Box<Node> {
     if depth == 0 {
-        return Rc::new(Node { left: None, right: None });
+        return Box::new(Node { left: None, right: None });
     }
-    Rc::new(Node { left: Some(make(depth - 1)), right: Some(make(depth - 1)) })
+    Box::new(Node { left: Some(make(depth - 1)), right: Some(make(depth - 1)) })
 }
 
 fn main() {
