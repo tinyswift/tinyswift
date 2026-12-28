@@ -553,6 +553,7 @@ pub(super) fn add_actor_locks(program: &mut Program) {
                 mutable: true,
                 ownership: Ownership::Strong,
                 name: ACTOR_LOCK.into(),
+                name_span: span,
                 ty: Some(TypeRef { kind: TypeRefKind::Name("Int".into()), span }),
                 default: Some(Expr::new(ExprKind::Int(0), span)),
                 span,

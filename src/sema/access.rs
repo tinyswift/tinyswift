@@ -155,7 +155,7 @@ impl Access {
     }
 
     /// The module of the code at `at`: `None` for the library's.
-    fn module(&self, at: usize) -> Option<&str> {
+    pub(super) fn module(&self, at: usize) -> Option<&str> {
         if stdlib::is_library(Span::new(at, at)) {
             return None;
         }
@@ -1169,7 +1169,7 @@ pub(super) fn redeclared(cx: &Checker) -> Result<()> {
         });
         if let Some(s) = twice {
             let last = if s.decl.start > f.decl.start { s } else { f };
-            return Err(Diagnostic::error(last.decl, format!("invalid redeclaration of '{}'", f.display())));
+            return Err(redeclared::redeclaration(&f.name, Some(&f.labels), last.decl));
         }
     }
     Ok(())

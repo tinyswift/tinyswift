@@ -3494,6 +3494,7 @@ struct Checker {
             throw Unsupported(what: "tests")
         }
         access.start(source)
+        try checkRedeclared(source.items, access)
         safety?.marked = source.unsafeSpans
         for at in source.unsafeFunctions {
             safety?.unsafeFunctions[at] = true
@@ -3763,7 +3764,7 @@ struct Checker {
                 sig.decl = f.nameAt
                 for s in funcs where s.name == f.name && s.labels == sig.labels && sameTypes(s.params, sig.params) {
                     throw CheckError(
-                        message: "invalid redeclaration of '\(sig.name)(\(labelsText(sig.labels)))'", at: f.nameAt)
+                        message: "invalid redeclaration of '\(redeclaredName(sig.name, sig.labels))'", at: f.nameAt)
                 }
                 try checkFuncName(f)
                 funcs.append(keep(f, sig, nil))
@@ -4260,7 +4261,8 @@ struct Checker {
         var raws: [String] = []
         for c in d.body.cases {
             if caseNamed(info, c.name) != nil {
-                throw CheckError(message: "invalid redeclaration of '\(c.name)'", at: c.at)
+                // Exact repeats have been reported (see `checkRedeclared`).
+                throw CheckError(message: "overloading enum case '\(c.name)' by its labels is not supported yet", at: c.at)
             }
             var payload: [Ty] = []
             for p in c.payload {
@@ -4859,7 +4861,7 @@ struct Checker {
                 for s in existing where s.name == m.name && s.labels == sig.labels {
                     if m.kind == "staticGetter" || sameTypes(s.params, sig.params) {
                         throw CheckError(
-                            message: "invalid redeclaration of '\(sig.name)(\(labelsText(sig.labels)))'", at: m.nameAt)
+                            message: "invalid redeclaration of '\(redeclaredName(sig.name, sig.labels))'", at: m.nameAt)
                     }
                 }
                 for s in existing where s.name == m.name && s.labels == sig.labels && info.isClass {
@@ -4883,7 +4885,7 @@ struct Checker {
                     // Subscripts can be overloaded by parameter type.
                     if !isNamed(m.name, "subscript") || sameTypes(s.params, sig.params) {
                         throw CheckError(
-                            message: "invalid redeclaration of '\(sig.name)(\(labelsText(sig.labels)))'", at: m.nameAt)
+                            message: "invalid redeclaration of '\(redeclaredName(sig.name, sig.labels))'", at: m.nameAt)
                     }
                     if info.isClass {
                         throw CheckError(
@@ -4905,7 +4907,7 @@ struct Checker {
             for s in info.methods + info.inits where s.name == m.name && s.labels == sig.labels {
                 if m.kind == "init" || sameTypes(s.params, sig.params) {
                     throw CheckError(
-                        message: "invalid redeclaration of '\(sig.name)(\(labelsText(sig.labels)))'", at: m.nameAt)
+                        message: "invalid redeclaration of '\(redeclaredName(sig.name, sig.labels))'", at: m.nameAt)
                 }
             }
             for s in info.methods where s.name == m.name && s.labels == sig.labels {
@@ -5864,7 +5866,7 @@ struct Checker {
         var sig = try signature(f, nil)
         let key = "func \(sig.name)(\(labelsText(sig.labels)))"
         if scopes[scopes.count - 1][key] != nil {
-            throw CheckError(message: "invalid redeclaration of '\(sig.name)(\(labelsText(sig.labels)))'", at: f.nameAt)
+            throw CheckError(message: "invalid redeclaration of '\(redeclaredName(sig.name, sig.labels))'", at: f.nameAt)
         }
         counter += 1
         let unique = "\(sig.name)_\(counter)"
@@ -9579,7 +9581,7 @@ struct Checker {
         let sig = try signature(f, nil)
         try noncopyableParams(f)
         for g in genericFuncs where g.name == f.name && paramLabels(g) == sig.labels {
-            throw CheckError(message: "invalid redeclaration of '\(sig.name)(\(labelsText(sig.labels)))'", at: f.nameAt)
+            throw CheckError(message: "invalid redeclaration of '\(redeclaredName(sig.name, sig.labels))'", at: f.nameAt)
         }
         genericFuncs.append(f)
     }
@@ -9669,7 +9671,7 @@ struct Checker {
             for other in genericMethods[name] ?? [] where other.decl.kind == m.kind && other.decl.name == m.name {
                 if paramLabels(other.decl) == sig.labels {
                     throw CheckError(
-                        message: "invalid redeclaration of '\(m.name)(\(labelsText(sig.labels)))'", at: m.nameAt)
+                        message: "invalid redeclaration of '\(redeclaredName(m.name, sig.labels))'", at: m.nameAt)
                 }
             }
             genericMethods[name, default: []].append(GenericMethod(decl: m, outer: outer))

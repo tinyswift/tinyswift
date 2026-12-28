@@ -482,7 +482,8 @@ extension Checker {
         let less = x.allSatisfy { y.contains($0) }
         let more = y.allSatisfy { x.contains($0) }
         if p == q && less && more {
-            throw CheckError(message: "invalid redeclaration of '\(memberDisplay(b))'", at: b.nameAt)
+            let shown = memberDisplay(b) == b.name ? b.name : redeclaredName(b.name, paramLabels(b))
+            throw CheckError(message: "invalid redeclaration of '\(shown)'", at: b.nameAt)
         }
         // A type's own members come before those of protocols, and those of
         // a protocol before those of what it inherits from. What a protocol
