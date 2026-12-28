@@ -4,6 +4,7 @@ version = "0.1.0"
 edition = "2024"
 rust-version = "1.97"
 description = "A small, fast compiler for a subset of Swift"
+license = "Apache-2.0 WITH Swift-exception"
 repository = "https://github.com/tinyswift/tinyswift"
 # Releases are made with scripts/dist.sh (see docs/releasing.md), not on
 # crates.io.

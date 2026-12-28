@@ -778,3 +778,9 @@ cargo fmt
 * `tests/run/*.swift` with `.out` golden files (and optionally a `.in` file
   for standard input and an `// args: ...` line); `tests/errors/*.swift`
   with an `// expect-error: line:col: message` line.
+
+## License
+
+[Apache 2.0 with the runtime library exception](LICENSE), as Swift itself:
+programs you build with tinyswift contain parts of its runtime and need not
+mention it.
