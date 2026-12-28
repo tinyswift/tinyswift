@@ -5,6 +5,9 @@ edition = "2024"
 rust-version = "1.97"
 description = "A small, fast compiler for a subset of Swift"
 repository = "https://github.com/tinyswift/tinyswift"
+# Releases are made with scripts/dist.sh (see docs/releasing.md), not on
+# crates.io.
+publish = false
 
 [features]
 default = ["cranelift"]
@@ -17,6 +20,10 @@ cranelift = [
     "dep:cranelift-native",
     "dep:cranelift-object",
 ]
+# mimalloc instead of the system's allocator. The Linux downloads are static
+# musl executables, and with musl's own allocator the compiler takes twice as
+# long.
+mimalloc = ["dep:mimalloc"]
 
 [dependencies]
 # Every target tinyswift can cross-compile to, not just the host.
@@ -25,3 +32,10 @@ cranelift-frontend = { version = "0.138", optional = true }
 cranelift-module = { version = "0.138", optional = true }
 cranelift-native = { version = "0.138", optional = true }
 cranelift-object = { version = "0.138", optional = true }
+mimalloc = { version = "0.1", optional = true, default-features = false }
+
+# The profile of the downloads (scripts/dist.sh).
+[profile.dist]
+inherits = "release"
+lto = "thin"
+strip = true

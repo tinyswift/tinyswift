@@ -5,6 +5,10 @@ use tinyswift::diag::SourceFile;
 use tinyswift::package::Package;
 use tinyswift::registry::{Registry, Release};
 
+#[cfg(feature = "mimalloc")]
+#[global_allocator]
+static ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 const USAGE: &str = "\
 tinyswift — a small, fast compiler for a subset of Swift
 
@@ -610,6 +614,11 @@ fn main() -> ExitCode {
     let opts = match parse_args() {
         Ok(o) => o,
         Err(msg) => {
+            // The help or the version, asked for.
+            if msg.starts_with("tinyswift") {
+                println!("{msg}");
+                return ExitCode::SUCCESS;
+            }
             eprintln!("{msg}");
             return if msg.starts_with("error") { ExitCode::from(2) } else { ExitCode::SUCCESS };
         }

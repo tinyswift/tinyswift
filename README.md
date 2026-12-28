@@ -7,18 +7,22 @@ WebAssembly.
 Every tinyswift program is also a valid Swift program. See
 [ROADMAP.md](ROADMAP.md) for the vision and milestones.
 
-> **Status:** early. Milestones 0–3 are done: sized integers with Swift's
-> trapping arithmetic, structs, enums with payloads, optionals, tuples,
-> classes with inheritance and ARC (`weak`/`unowned`, `deinit`), `String`
-> (with `"""` and `#"..."#` literals), `Character`, `Array`, `Dictionary`,
-> closures, generics, protocols with extensions and associated types, `some
-> P`/`any P`, `inout` and `defer`, compiled to native code through C. Every test program is checked against
-> the official Swift toolchain in CI. M4 is under way: tinyswift's own SSA
-> IR (tinyIR) and a WebAssembly backend that needs no external tools.
+> **Status:** early, and not released yet. The language covers most of
+> what everyday Swift code uses: structs, enums, classes with ARC, generics,
+> protocols, closures, typed throws, `async`/`await` and actors on all CPU
+> cores, noncopyable types and spans. Much of Swift's standard library is
+> still missing. Every test program is checked against the official Swift
+> toolchain in CI.
 
 ## Quick start
 
-You need Rust (1.97+) and a C compiler (`cc`, `gcc` or `clang`).
+**[Getting started](docs/getting-started.md)** goes from installing tinyswift
+to a web server and a WebAssembly module in ten minutes. Or try it in the
+[playground](https://tinyswift.github.io/tinyswift/), without installing
+anything.
+
+There are no downloads yet, so for now build it from source, with Rust
+(1.97+) and a C compiler (`cc`, `gcc` or `clang`):
 
 ```sh
 cargo build --release
@@ -754,10 +758,9 @@ the program with a clear message.
 
 ## Benchmarks
 
-[benchmarks/](benchmarks/README.md) has the same programs in tinyswift, Go
-and Rust, with build and run times for each backend (`scripts/bench.sh`).
-Cranelift builds as fast as Go, and the LLVM backend runs calls, arrays and
-dictionaries at Go's speed.
+[benchmarks/](benchmarks/README.md) compares ten programs in tinyswift, Go
+and Rust: run time, memory, build time and size, including where tinyswift is
+slower. `scripts/bench.py` repeats them on your machine.
 
 ## Development
 
