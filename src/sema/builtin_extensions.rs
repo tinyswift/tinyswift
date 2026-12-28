@@ -1,4 +1,4 @@
-//! Extensions of built-in types: `extension String { ... }`.
+//! Extensions of built-in types: `extension Int { ... }`.
 //!
 //! The members belong to a `StructInfo` of the type's name that has no
 //! fields and says which type it stands for (`builtin`), so that they are
@@ -38,9 +38,70 @@ const STRING_METHODS: &[&str] = &[
 /// Those that Foundation adds.
 const FOUNDATION_METHODS: &[&str] = &["trimmingCharacters", "replacingOccurrences", "components", "write"];
 
+const CHARACTER_PROPERTIES: &[&str] = &[
+    "isLetter",
+    "isNumber",
+    "isWhitespace",
+    "isUppercase",
+    "isLowercase",
+    "isPunctuation",
+    "isASCII",
+    "isNewline",
+    "asciiValue",
+    "wholeNumberValue",
+    "unicodeScalars",
+];
+
+const INTEGER_PROPERTIES: &[&str] = &["leadingZeroBitCount", "trailingZeroBitCount", "nonzeroBitCount", "bitWidth"];
+
+const DOUBLE_PROPERTIES: &[&str] = &["isNaN", "isInfinite", "isFinite", "isZero", "magnitude", "sign", "bitPattern"];
+
 /// The built-in type called `name`, if it can be extended.
 pub(super) fn extendable(name: &str) -> Option<Type> {
-    (name == "String").then_some(Type::String)
+    match name {
+        "String" => Some(Type::String),
+        "Character" => Some(Type::Character),
+        "Bool" => Some(Type::Bool),
+        _ => Type::numeric_by_name(name),
+    }
+}
+
+/// Whether the built-in type `t` has a property `name` by itself.
+fn has_property(t: Type, name: &str, foundation: bool) -> bool {
+    match t {
+        _ if name == "description" => true,
+        Type::String => STRING_PROPERTIES.contains(&name) || (name == "capitalized" && foundation),
+        Type::Character => CHARACTER_PROPERTIES.contains(&name),
+        Type::Double => DOUBLE_PROPERTIES.contains(&name),
+        _ => t.int_info().is_some() && INTEGER_PROPERTIES.contains(&name),
+    }
+}
+
+/// Whether the built-in type `t` has a method `name` by itself.
+fn has_method(t: Type, name: &str, foundation: bool) -> bool {
+    match t {
+        Type::String => {
+            STRING_METHODS.contains(&name)
+                || SEQUENCE_METHODS.contains(&name) && name != "joined"
+                || (foundation && FOUNDATION_METHODS.contains(&name))
+        }
+        Type::Character => matches!(name, "uppercased" | "lowercased"),
+        Type::Bool => name == "toggle",
+        Type::Double => matches!(name, "rounded" | "squareRoot" | "truncatingRemainder"),
+        Type::Int => matches!(name, "isMultiple" | "signum" | "quotientAndRemainder"),
+        _ => false,
+    }
+}
+
+/// Whether the built-in type called `name` conforms to `p` by itself.
+pub(super) fn conforms_already(name: &str, p: &str) -> bool {
+    match p {
+        "Equatable" | "Hashable" | "CustomStringConvertible" | "Sendable" => true,
+        "Codable" | "Encodable" | "Decodable" => name != "Character",
+        "Comparable" => name != "Bool",
+        "Sequence" => name == "String",
+        _ => false,
+    }
 }
 
 /// What the members in the first extension of a built-in type, `ext`, are
@@ -64,10 +125,17 @@ pub(super) fn stand_in(ext: &ExtensionDecl) -> StructDecl {
 impl Checker {
     /// What holds the members that extensions add to the built-in type `t`.
     pub(super) fn extended(&self, t: Type) -> Option<StructId> {
-        match t {
-            Type::String => self.struct_ids.get("String").copied(),
-            _ => None,
+        if self.extended_builtins.is_empty() {
+            return None;
         }
+        let name = match t {
+            Type::String => "String".to_string(),
+            Type::Character => "Character".to_string(),
+            Type::Bool => "Bool".to_string(),
+            _ if t.is_numeric() => t.to_string(),
+            _ => return None,
+        };
+        self.struct_ids.get(&name).copied()
     }
 
     /// The declared type `t` is, or what holds its extensions' members.
@@ -84,29 +152,32 @@ impl Checker {
         self.extended(t).is_some_and(|id| self.conformances.get(&id).is_some_and(|ps| ps.iter().any(|q| q == p)))
     }
 
-    pub(super) fn is_builtin_property(&self, name: &str) -> bool {
-        STRING_PROPERTIES.contains(&name) || (name == "capitalized" && self.foundation)
+    /// Whether `id` stands for a built-in type with a property `name`.
+    pub(super) fn is_builtin_property(&self, id: StructId, name: &str) -> bool {
+        self.struct_info(id).builtin.is_some_and(|t| has_property(t, name, self.foundation))
     }
 
-    pub(super) fn is_builtin_method(&self, name: &str) -> bool {
-        STRING_METHODS.contains(&name)
-            || SEQUENCE_METHODS.contains(&name) && name != "joined"
-            || (self.foundation && FOUNDATION_METHODS.contains(&name))
+    /// Whether `id` stands for a built-in type with a method `name`.
+    pub(super) fn is_builtin_method(&self, id: StructId, name: &str) -> bool {
+        self.struct_info(id).builtin.is_some_and(|t| has_method(t, name, self.foundation))
     }
 
     /// Declares the built-in members of `ty` that the requirements of the
     /// protocols `all` ask for, for witness tables and `check_requirements`.
     /// Calls use the built-in ones (see `forwarded`).
     pub(super) fn forward_requirements(&mut self, ty: &str, methods: &mut Vec<FuncDecl>, all: &[String], span: Span) {
+        let Some(t) = extendable(ty) else { return };
         let mut new = Vec::new();
         let me = || Expr::new(ExprKind::SelfRef, span);
         for p in all {
             if p == "CustomStringConvertible" {
                 let string = TypeRef { kind: TypeRefKind::Name("String".into()), span };
-                new.push(forwarder(FuncKind::Getter, "description", Vec::new(), Some(string), me(), span));
+                let text = Expr::new(ExprKind::Member(Box::new(me()), "description".into(), span), span);
+                new.push(forwarder(FuncKind::Getter, "description", Vec::new(), Some(string), text, span));
             }
             let Some(d) = self.protocols.get(p) else { continue };
-            for r in d.props.iter().filter(|r| !r.is_static && !r.settable && self.is_builtin_property(&r.name)) {
+            for r in d.props.iter().filter(|r| !r.is_static && !r.settable && has_property(t, &r.name, self.foundation))
+            {
                 let value = Expr::new(ExprKind::Member(Box::new(me()), r.name.clone(), span), span);
                 new.push(forwarder(FuncKind::Getter, &r.name, Vec::new(), Some(r.ty.clone()), value, span));
             }
@@ -115,7 +186,7 @@ impl Checker {
                     && r.generics.is_empty()
                     && !r.mutating
                     && !r.params.iter().any(|p| p.inout || p.variadic);
-                if !simple || !self.is_builtin_method(&r.name) {
+                if !simple || !has_method(t, &r.name, self.foundation) {
                     continue;
                 }
                 let args = r
@@ -156,6 +227,16 @@ impl Checker {
         self.extension_member(&(id, member_key(FuncKind::Getter, field), vec![]), at).cloned()
     }
 
+    /// Whether an extension declares the static property `name` of the
+    /// built-in type `t`.
+    pub(super) fn extension_static(&self, t: Type, name: &str, at: Span) -> bool {
+        self.extended(t).is_some_and(|id| {
+            !stdlib::is_library(at)
+                && (self.statics.contains_key(&(id, name.to_string()))
+                    || self.methods.contains_key(&(id, member_key(FuncKind::StaticGetter, name), vec![])))
+        })
+    }
+
     /// Checks `x.f(...)` where an extension of `x`'s built-in type declares
     /// a method `f` for these arguments. Otherwise the receiver may have
     /// been checked (`ExprKind::Checked`), but nothing else has changed.
@@ -163,10 +244,12 @@ impl Checker {
         let ExprKind::Call { callee: Callee::Method(recv, name, name_span), args, .. } = &mut e.kind else {
             return Ok(None);
         };
-        let Some(id) = self.extended(Type::String) else { return Ok(None) };
-        let named = |(t, k, _): &MethodKey| *t == id && is_named(k, name);
+        let named = |id: StructId, (t, k, _): &MethodKey| *t == id && is_named(k, name);
+        let named =
+            |c: &Checker, id| c.methods.keys().any(|k| named(id, k)) || c.generic_methods.keys().any(|k| named(id, k));
+        let mut types = self.extended_builtins.iter().filter_map(|n| self.struct_ids.get(n));
         if stdlib::is_library(*name_span)
-            || !(self.methods.keys().any(named) || self.generic_methods.keys().any(named))
+            || !types.any(|&id| named(self, id))
             || self.type_name_expr(recv).is_some()
             || matches!(&recv.kind, ExprKind::Name(n) if n == "super")
         {
@@ -183,16 +266,14 @@ impl Checker {
             recv.ty = t;
             t
         };
-        if self.extended(t) != Some(id) {
-            return Ok(None);
-        }
+        let Some(id) = self.extended(t).filter(|&id| named(self, id)) else { return Ok(None) };
         let mut trial = args.clone();
         let mut labels: Vec<Option<String>> = args.iter().map(|a| a.label.clone()).collect();
         let real = self.member_name(id, false, name, Some(&labels), name_span.start).unwrap_or_else(|| name.clone());
         self.fill_member_defaults(id, &real, &mut trial, &mut labels);
         let key = (id, real, labels);
         let sig = self.extension_member(&key, *name_span).cloned();
-        if self.is_builtin_method(name) {
+        if self.is_builtin_method(id, name) {
             let fits = match sig {
                 Some(sig) => {
                     let all = self.method_overloads.get(&key).cloned().unwrap_or_else(|| vec![sig]);
@@ -233,7 +314,7 @@ impl Checker {
         let name = self.init_name(id, &labels, at.start);
         self.fill_member_defaults(id, &name, &mut args, &mut labels);
         let Some(sig) = self.methods.get(&(id, name, labels.clone())).cloned() else { return false };
-        // `String(x)` is a built-in initializer, too.
+        // `Int(x)` is a built-in initializer, too.
         labels != [None] || self.check_args(&mut args, &sig).is_ok()
     }
 }

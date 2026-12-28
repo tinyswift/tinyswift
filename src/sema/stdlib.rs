@@ -47,6 +47,9 @@ func __tsConstRawFromBitsOpt(_ x: Int) -> UnsafeRawPointer? {
     }
     return UnsafeRawPointer(__tsRawFromBits(x))
 }
+func __tsToggle(_ b: inout Bool) {
+    b = !b
+}
 func __tsArrayRemoveFirstN<T>(_ a: inout [T], _ k: Int) {
     precondition(k >= 0, "Number of elements to remove should be non-negative")
     precondition(a.count >= k, "Can't remove more items from a collection than it contains")

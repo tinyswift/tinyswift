@@ -1,0 +1,12 @@
+a\n"b"
+\(name) x
+" a"#b true \
+one \(name) \
+two "three" x\q """
+\t|	|
+in raw ")" deep \d out
+"""#
+same
+A\u{41} http://a//b /* c
+é"ü 3
+2

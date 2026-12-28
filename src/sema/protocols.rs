@@ -21,11 +21,6 @@ pub(super) const BUILTIN_PROTOCOLS: [&str; 8] = [
     "CaseIterable",
 ];
 
-/// Those that the built-in types that can be extended conform to by
-/// themselves.
-const HAVE_ALREADY: [&str; 6] =
-    ["Equatable", "Hashable", "Comparable", "CustomStringConvertible", "Sequence", "Sendable"];
-
 /// Library types that tasks may share.
 const SHARED_HANDLES: [&str; 16] = [
     "__AsyncLet",
@@ -282,7 +277,7 @@ impl Checker {
             let mut seen = HashSet::new();
             for (p, span) in conforms {
                 self.check_protocol_name(p, *span)?;
-                let has = self.extended_builtins.contains(name) && HAVE_ALREADY.contains(&p.as_str());
+                let has = self.extended_builtins.contains(name) && builtin_extensions::conforms_already(name, p);
                 if has || !seen.insert(p.clone()) {
                     return Err(Diagnostic::error(
                         *span,
@@ -400,7 +395,7 @@ impl Checker {
         let tname = &info.name;
         if info.builtin.is_some() {
             return match proto {
-                "Equatable" | "Hashable" | "Comparable" | "CustomStringConvertible" | "Sendable" => Ok(()),
+                _ if builtin_extensions::conforms_already(tname, proto) => Ok(()),
                 _ => {
                     Err(Diagnostic::error(span, format!("conformance of '{tname}' to '{proto}' is not supported yet")))
                 }

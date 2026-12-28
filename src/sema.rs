@@ -768,8 +768,7 @@ fn check_program(mut program: Program, intrinsics: bool) -> Result<Checked> {
         };
         if cx.struct_ids.contains_key(name)
             || cx.generic_types.contains_key(name)
-            || is_builtin(name)
-            || (is_builtin_type(name) && !cx.extended_builtins.contains(name))
+            || ((is_builtin(name) || is_builtin_type(name)) && !cx.extended_builtins.contains(name))
         {
             return Err(Diagnostic::error(span, format!("invalid redeclaration of '{name}'")));
         }
@@ -2659,7 +2658,7 @@ impl Checker {
             if self.methods.contains_key(&(id, member_key(FuncKind::Getter, name), vec![])) {
                 return Some(Resolved::SelfField);
             }
-            if self.struct_info(id).builtin.is_some() && self.is_builtin_property(name) {
+            if self.is_builtin_property(id, name) {
                 return Some(Resolved::SelfField);
             }
         }
@@ -5181,6 +5180,7 @@ impl Checker {
                 if let ExprKind::Name(tn) = &base.kind
                     && self.lookup(tn).is_none()
                     && let Some(nt) = Type::numeric_by_name(tn)
+                    && !self.extension_static(nt, field, *fspan)
                 {
                     let (field, fspan) = (field.clone(), *fspan);
                     let kind = match (field.as_str(), nt.int_range()) {
@@ -5239,6 +5239,30 @@ impl Checker {
                     };
                     e.ty = sig.ret;
                     return Ok(sig.ret);
+                }
+                // `x.description`: `String(x)`. (`Int` and `Double` have
+                // library functions.)
+                if field == "description"
+                    && !matches!(bt, Type::Int | Type::Double)
+                    && (bt.is_numeric() || matches!(bt, Type::Bool | Type::String | Type::Character))
+                {
+                    let ExprKind::Member(base, _, nspan) = std::mem::replace(&mut e.kind, ExprKind::Nil) else {
+                        unreachable!()
+                    };
+                    if bt == Type::String {
+                        *e = *base;
+                        return Ok(bt);
+                    }
+                    let mut checked = Expr::new(ExprKind::Checked(base), nspan);
+                    checked.ty = bt;
+                    e.kind = ExprKind::Call {
+                        callee: Callee::Name("String".into(), nspan),
+                        args: vec![Arg { label: None, value: checked }],
+                        target: CallTarget::Unresolved,
+                    };
+                    let r = self.expr(e, expected);
+                    strip_checked(e);
+                    return r;
                 }
                 if field == "unicodeScalars"
                     && matches!(bt, Type::String | Type::Character)
@@ -6959,6 +6983,17 @@ impl Checker {
                     e.ty = ret;
                     return Ok(ret);
                 }
+                if rt == Type::Bool
+                    && name == "toggle"
+                    && args.is_empty()
+                    && let Some(r) = unchecked_recv.clone()
+                {
+                    self.check_assignable(recv, "use mutating member on immutable")?;
+                    let rspan = r.span;
+                    *args = vec![Arg { label: None, value: Expr::new(ExprKind::InOut(Box::new(r)), rspan) }];
+                    *callee = Callee::Name("__tsToggle".into(), *name_span);
+                    return self.expr(e, expected);
+                }
                 // Number methods from the library, taking the number first.
                 let arg_labels: Vec<Option<&str>> = args.iter().map(|a| a.label.as_deref()).collect();
                 let library = match (rt, name.as_str(), arg_labels.as_slice()) {
@@ -7271,8 +7306,7 @@ impl Checker {
 
         // The built-in methods of an extended type, by themselves. (`max(a,
         // b)` stays the function.)
-        if self.self_ctx.is_some_and(|(id, _)| self.struct_info(id).builtin.is_some())
-            && self.is_builtin_method(&name)
+        if self.self_ctx.is_some_and(|(id, _)| self.is_builtin_method(id, &name))
             && !(matches!(name.as_str(), "min" | "max") && args.len() > 1)
         {
             *callee = Callee::Method(Box::new(Expr::new(ExprKind::SelfRef, name_span)), name, name_span);
