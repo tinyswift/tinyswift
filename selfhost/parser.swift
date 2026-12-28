@@ -244,6 +244,30 @@ struct Closure {
     var endAt = noPlace
 }
 
+// The hidden stored property of a type whose `deinit` must not always run
+// (selfhost/initializers.swift).
+let discardedFlag = "$discarded"
+
+// Whether the hidden stored property `name` says that there is no value yet
+// (or that `discard self` ended it).
+func isFlag(_ name: String) -> Bool {
+    return name.hasPrefix(discardedFlag)
+}
+
+// Adds the flag `name` to a type, whose `deinit` then does nothing if it is
+// set.
+func addFlag(_ body: inout TypeBody, _ name: String) {
+    for i in 0..<body.methods.count where body.methods[i].kind == "deinit" {
+        let old = body.methods[i]
+        body.fields.append(
+            Field(
+                mutable: true, ownership: "", name: name, type: .name("Bool"), defaultValue: .bool(false), at: old.at))
+        let flag = Expr.unary("!", .member(.selfRef, name)).placed(old.at, end: noPlace)
+        body.methods[i].body = [Stmt.ifStmt([.expr(flag)], old.body, nil).placed(old.at, end: noPlace)]
+        return
+    }
+}
+
 struct Param {
     let name: String
     let type: TypeRef?

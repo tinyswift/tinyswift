@@ -6,30 +6,8 @@
 // initializer throws or replaces it, no `deinit` runs. Types where that can
 // happen have a hidden stored property that is `true` meanwhile and that
 // the `deinit` checks first, one for each class of a hierarchy that has a
-// `deinit`. `addFlags` adds them, and `Checker.flagged` the statements that
+// `deinit`. `addFlags` adds them, and `Checker.followInit` the statements that
 // change them, which only the lowering sees.
-
-let discardedFlag = "$discarded"
-
-// Whether the hidden stored property `name` says that there is no value yet
-// (or that `discard self` ended it).
-func isFlag(_ name: String) -> Bool {
-    return name.hasPrefix(discardedFlag)
-}
-
-// Adds the flag `name` to a type, whose `deinit` then does nothing if it is
-// set.
-func addFlag(_ body: inout TypeBody, _ name: String) {
-    for i in 0..<body.methods.count where body.methods[i].kind == "deinit" {
-        let old = body.methods[i]
-        body.fields.append(
-            Field(
-                mutable: true, ownership: "", name: name, type: .name("Bool"), defaultValue: .bool(false), at: old.at))
-        let flag = Expr.unary("!", .member(.selfRef, name)).placed(old.at, end: noPlace)
-        body.methods[i].body = [Stmt.ifStmt([.expr(flag)], old.body, nil).placed(old.at, end: noPlace)]
-        return
-    }
-}
 
 func canFail(_ d: TypeDecl) -> Bool {
     for m in d.body.methods where m.kind == "init" && m.throwing {
