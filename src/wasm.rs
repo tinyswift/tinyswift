@@ -25,11 +25,14 @@ use std::collections::HashMap;
 
 // ---- memory layout ---------------------------------------------------------
 
-/// `iovec` for `fd_write` at 0, `nwritten` at 8.
-const IOVEC: i32 = 0;
-const NWRITTEN: i32 = 8;
+// The first 32 bytes stay 0: what a null reference to an array has for a
+// count (`FnBuilder::load_or_zero`).
+/// `iovec` for `fd_write` at 32, `nwritten` at 40. (The adapter of
+/// components uses 48 to 60.)
+const IOVEC: i32 = 32;
+const NWRITTEN: i32 = 40;
 /// Scratch space for formatting numbers (digits are written backwards).
-const SCRATCH_END: i32 = 64;
+const SCRATCH_END: i32 = 96;
 const OUT_BUF: i32 = 1024;
 const OUT_BUF_SIZE: i32 = 4096;
 // 8192..32768 is scratch memory for the Swift part of the runtime

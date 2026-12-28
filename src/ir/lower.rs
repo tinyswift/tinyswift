@@ -36,6 +36,7 @@ use crate::sema::{Checked, FuncSig};
 use std::collections::{HashMap, HashSet};
 
 mod array;
+pub use array::ITEMS as ARRAY_ITEMS;
 mod class;
 mod closure;
 mod dict;
@@ -1260,6 +1261,8 @@ fn e_recv_ty(callee: &Callee) -> Type {
     }
 }
 const FREE: &str = "rt:_tsFree";
+/// ... and what makes a block larger where it is, if it can.
+const EXTEND: &str = "rt:_tsExtend";
 
 /// The function that destroys objects of this kind (a class id, or an
 /// array kind).
@@ -4338,25 +4341,19 @@ impl<'a> FnBuilder<'a> {
                 let s = self.one(&args[0].value)?;
                 let n = self.emit_call("rt:_tsStrCount", vec![s], &[Type::Int])[0];
                 let p = self.new_array(ty, n);
-                self.for_index(n, |b, i| {
-                    let at = b.emit(Type::Int, Op::Binary(BinOp::WAdd, s, i));
-                    let byte = b.emit(Type::UInt8, Op::Load(at, 32));
-                    b.store_element(p, i, Type::UInt8, &[byte]);
-                    Ok(())
-                })?;
+                let header = self.int(array::ITEMS as i128);
+                let [to, from] = [p, s].map(|x| self.emit(Type::Int, Op::Binary(BinOp::WAdd, x, header)));
+                self.emit_call("rt:_tsCopyBytes", vec![to, from, n], &[]);
                 self.release(&[s]);
                 return Ok(Some(p));
             }
             "__tsStringFromUTF8" => {
                 let p = self.one(&args[0].value)?;
                 let n = self.array_count(p);
-                let s = self.build_string(|b| {
-                    b.for_index(n, |b, i| {
-                        let byte = b.load_element(p, i, Type::UInt8);
-                        b.append("rt:_tsStrAppendByte", byte);
-                        Ok(())
-                    })
-                })?;
+                let empty = self.constant(Type::String, Const::Int(0));
+                let header = self.int(array::ITEMS as i128);
+                let from = self.emit(Type::Int, Op::Binary(BinOp::WAdd, p, header));
+                let s = self.emit_call("rt:_tsStrAppendBytes", vec![empty, from, n], &[Type::String])[0];
                 let s = self.emit_call("rt:_tsStrRepairUTF8", vec![s], &[Type::String])[0];
                 self.release(&[p]);
                 return Ok(Some(s));
@@ -4516,6 +4513,9 @@ impl<'a> FnBuilder<'a> {
                 // What `print` would show.
                 let x = &args[0].value;
                 let v = self.expr(x)?;
+                if x.ty == Type::String {
+                    return Ok(Some(v[0]));
+                }
                 let s = self.build_string(|b| b.print_leaves(x.ty, &v, false, x.span))?;
                 self.release(&v);
                 return Ok(Some(s));
@@ -4626,6 +4626,7 @@ impl<'a> FnBuilder<'a> {
                 self.emit_void(Op::CallIndirect(vals[0], vec![vals[1]]));
                 None
             }
+            "_tsCallLess" => Some(self.emit(Type::Bool, Op::CallIndirect(vals[0], vals[1..].to_vec()))),
             "_tsMemoryGrow" => Some(self.emit(Type::Int, Op::MemoryGrow(vals[0]))),
             _ => return Ok(None),
         }))

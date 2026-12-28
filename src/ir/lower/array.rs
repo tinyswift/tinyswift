@@ -13,7 +13,7 @@ use super::*;
 
 const COUNT: u32 = 16;
 const CAP: u32 = 24;
-pub(super) const ITEMS: u32 = 32;
+pub const ITEMS: u32 = 32;
 
 const INDEX_MSG: &str = "Fatal error: Index out of range";
 
@@ -72,16 +72,24 @@ impl Ctx<'_> {
     }
 }
 
-fn sort_name(kind: u32) -> String {
-    format!("$arr_sort{kind}")
+fn less_name(kind: u32) -> String {
+    format!("$arr_less{kind}")
 }
 
-fn sort_by_name(kind: u32) -> String {
-    format!("$arr_sortby{kind}")
+fn less_by_name(kind: u32) -> String {
+    format!("$arr_lessby{kind}")
 }
 
 fn alloc_name(kind: u32) -> String {
     format!("$arr_alloc{kind}")
+}
+
+fn grow_name(kind: u32) -> String {
+    format!("$arr_grow{kind}")
+}
+
+fn unique_name(kind: u32) -> String {
+    format!("$arr_unique{kind}")
 }
 
 fn reserve_name(kind: u32) -> String {
@@ -102,11 +110,8 @@ pub(super) fn functions<'a>(cx: &'a Ctx<'a>) -> Vec<Function> {
         // $arr_alloc(capacity) -> [T]: an empty buffer.
         let mut b = FnBuilder::new(cx, alloc_name(kind), vec![Type::Int], vec![at]);
         let cap = b.f.blocks[0].params[0].0;
-        let stride = b.int(cx.stride(elem));
-        let items = b.emit(Type::Int, Op::Binary(BinOp::WMul, cap, stride));
-        let header = b.int(ITEMS as i128);
-        let size = b.emit(Type::Int, Op::Binary(BinOp::WAdd, items, header));
-        let p = b.emit_call(ALLOC, vec![size], &[at])[0];
+        let size = b.array_bytes(cap, elem);
+        let p = b.emit_call("rt:_tsAllocArray", vec![size], &[at])[0];
         let one = b.int(1);
         b.emit_void(Op::Store(p, one, 0));
         let k = b.int(kind as i128);
@@ -119,6 +124,7 @@ pub(super) fn functions<'a>(cx: &'a Ctx<'a>) -> Vec<Function> {
 
         // $arr_reserve(array, need) -> [T]: the same buffer when it is
         // unique and has room for `need` elements, else a copy that has.
+        // Loops that change elements call it all the time, so it is small.
         let mut b = FnBuilder::new(cx, reserve_name(kind), vec![at, Type::Int], vec![at]);
         let (p, need) = (b.f.blocks[0].params[0].0, b.f.blocks[0].params[1].0);
         let zero = b.int(0);
@@ -137,6 +143,31 @@ pub(super) fn functions<'a>(cx: &'a Ctx<'a>) -> Vec<Function> {
         b.enter(keep);
         b.terminate(Terminator::Return(vec![p]));
         b.enter(grow);
+        let q = b.emit_call(&grow_name(kind), vec![p, need], &[at])[0];
+        b.terminate(Terminator::Return(vec![q]));
+        out.push(b.finish());
+
+        // $arr_unique(array) -> [T]: the same for an array that isn't empty
+        // and needs no more room.
+        let mut b = FnBuilder::new(cx, unique_name(kind), vec![at], vec![at]);
+        let p = b.f.blocks[0].params[0].0;
+        let rc = b.load_count(p);
+        let one = b.int(1);
+        let unique = b.emit(Type::Bool, Op::Binary(BinOp::Eq, rc, one));
+        let (keep, copy) = (b.new_block(), b.new_block());
+        b.branch(unique, keep, copy);
+        b.enter(keep);
+        b.terminate(Terminator::Return(vec![p]));
+        b.enter(copy);
+        let zero = b.int(0);
+        let q = b.emit_call(&grow_name(kind), vec![p, zero], &[at])[0];
+        b.terminate(Terminator::Return(vec![q]));
+        out.push(b.finish());
+
+        // $arr_grow(array, need) -> [T]: the rest of `$arr_reserve`, for a
+        // buffer that is null, shared or full.
+        let mut b = FnBuilder::new(cx, grow_name(kind), vec![at, Type::Int], vec![at]);
+        let (p, need) = (b.f.blocks[0].params[0].0, b.f.blocks[0].params[1].0);
         let n = b.array_count(p);
         let cap = b.load_or_zero(p, CAP);
         // Only a full buffer grows. (A shared one with room is copied as
@@ -149,6 +180,24 @@ pub(super) fn functions<'a>(cx: &'a Ctx<'a>) -> Vec<Function> {
         let four = b.int(4);
         let c = b.max_int(c, four);
         let c = b.max_int(c, need);
+        // A unique buffer may have free memory after it.
+        let zero = b.int(0);
+        let null = b.emit(Type::Bool, Op::Binary(BinOp::Eq, p, zero));
+        let (check, extend, extended, copy) = (b.new_block(), b.new_block(), b.new_block(), b.new_block());
+        b.branch(null, copy, check);
+        b.enter(check);
+        let rc = b.load_count(p);
+        let one = b.int(1);
+        let unique = b.emit(Type::Bool, Op::Binary(BinOp::Eq, rc, one));
+        b.branch(unique, extend, copy);
+        b.enter(extend);
+        let [old, new] = [cap, c].map(|c| b.array_bytes(c, elem));
+        let done = b.emit_call(EXTEND, vec![p, old, new], &[Type::Bool])[0];
+        b.branch(done, extended, copy);
+        b.enter(extended);
+        b.emit_void(Op::Store(p, c, CAP));
+        b.terminate(Terminator::Return(vec![p]));
+        b.enter(copy);
         let q = b.emit_call(&alloc_name(kind), vec![c], &[at])[0];
         b.for_index(n, |b, i| {
             let from = b.element_addr(p, i, elem);
@@ -185,19 +234,16 @@ pub(super) fn functions<'a>(cx: &'a Ctx<'a>) -> Vec<Function> {
             .expect("releasing cannot fail");
         }
         let cap = b.emit(Type::Int, Op::Load(p, CAP));
-        let stride = b.int(cx.stride(elem));
-        let items = b.emit(Type::Int, Op::Binary(BinOp::WMul, cap, stride));
-        let header = b.int(ITEMS as i128);
-        let size = b.emit(Type::Int, Op::Binary(BinOp::WAdd, items, header));
-        b.emit_call(FREE, vec![p, size], &[]);
+        let size = b.array_bytes(cap, elem);
+        b.emit_call("rt:_tsFreeArray", vec![p, size], &[]);
         b.terminate(Terminator::Return(vec![]));
         out.push(b.finish());
 
         if cx.sorted.borrow().contains(&elem) {
-            out.push(sort_function(cx, elem, kind, false));
+            out.push(less_function(cx, elem, kind, false));
         }
         if cx.sorted_by.borrow().contains(&elem) {
-            out.push(sort_function(cx, elem, kind, true));
+            out.push(less_function(cx, elem, kind, true));
         }
     }
     out
@@ -239,152 +285,32 @@ pub(super) fn describe_function<'a>(cx: &'a Ctx<'a>, index: usize, t: Type, span
     Ok(b.finish())
 }
 
-/// `$arr_sort(array)`: sorts a unique buffer in place with a stable,
-/// bottom-up merge sort (like the C runtime's), comparing with `<`.
-fn sort_function<'a>(cx: &'a Ctx<'a>, elem: Type, kind: u32, by: bool) -> Function {
-    let at = Type::array(elem);
-    let (name, params) =
-        if by { (sort_by_name(kind), vec![at, Type::Int, Type::Object]) } else { (sort_name(kind), vec![at]) };
-    let mut b = FnBuilder::new(cx, name, params, vec![]);
-    let p = b.f.blocks[0].params[0].0;
-    // With `by`, the comparison is a function value: code and environment.
-    let less_fn: Vec<Value> = b.f.blocks[0].params[1..].iter().map(|p| p.0).collect();
-    let n = b.array_count(p);
-    let two = b.int(2);
-    let small = b.emit(Type::Bool, Op::Binary(BinOp::Lt, n, two));
-    let (ret, go) = (b.new_block(), b.new_block());
-    b.branch(small, ret, go);
-    b.enter(ret);
-    b.terminate(Terminator::Return(vec![]));
-    b.enter(go);
-    let stride = b.int(cx.stride(elem));
-    let bytes = b.emit(Type::Int, Op::Binary(BinOp::WMul, n, stride));
-    let raw = b.emit_call(ALLOC, vec![bytes], &[Type::Int])[0];
-    // Addressed like an array's elements (which start ITEMS bytes in).
-    let header = b.int(ITEMS as i128);
-    let tmp = b.emit(Type::Int, Op::Binary(BinOp::WSub, raw, header));
-    let [w, lo, i, j, k] = ["w", "lo", "i", "j", "k"].map(|v| {
-        b.hidden += 1;
-        let name = format!("$sort{}{v}", b.hidden);
-        b.declare_ty(&name, Type::Int);
-        name
-    });
-    let zero = b.int(0);
-    for v in [&lo, &i, &j, &k] {
-        b.write_var(v, vec![zero]);
-    }
-    let one = b.int(1);
-    b.write_var(&w, vec![one]);
-    b.loop_while(
-        |b| {
-            let wv = b.read_var(&w)[0];
-            b.emit(Type::Bool, Op::Binary(BinOp::Lt, wv, n))
-        },
-        |b| {
-            let zero = b.int(0);
-            b.write_var(&lo, vec![zero]);
-            b.loop_while(
-                |b| {
-                    let (wv, lv) = (b.read_var(&w)[0], b.read_var(&lo)[0]);
-                    let limit = b.emit(Type::Int, Op::Binary(BinOp::WSub, n, wv));
-                    b.emit(Type::Bool, Op::Binary(BinOp::Lt, lv, limit))
-                },
-                |b| {
-                    let (wv, lv) = (b.read_var(&w)[0], b.read_var(&lo)[0]);
-                    let mid = b.emit(Type::Int, Op::Binary(BinOp::WAdd, lv, wv));
-                    let end = b.emit(Type::Int, Op::Binary(BinOp::WAdd, mid, wv));
-                    let past = b.emit(Type::Bool, Op::Binary(BinOp::Lt, n, end));
-                    let hi = b.select(past, n, end, Type::Int);
-                    let zero = b.int(0);
-                    b.write_var(&i, vec![lv]);
-                    b.write_var(&j, vec![mid]);
-                    b.write_var(&k, vec![zero]);
-                    // Merge while both runs have elements; ties take the left.
-                    b.loop_while(
-                        |b| {
-                            let (iv, jv) = (b.read_var(&i)[0], b.read_var(&j)[0]);
-                            let x = b.emit(Type::Bool, Op::Binary(BinOp::Lt, iv, mid));
-                            let y = b.emit(Type::Bool, Op::Binary(BinOp::Lt, jv, hi));
-                            b.emit(Type::Bool, Op::Binary(BinOp::And, x, y))
-                        },
-                        |b| {
-                            let (iv, jv, kv) = (b.read_var(&i)[0], b.read_var(&j)[0], b.read_var(&k)[0]);
-                            let x = b.load_element(p, jv, elem);
-                            let y = b.load_element(p, iv, elem);
-                            let right = if by {
-                                let mut a = x.clone();
-                                a.extend(&y);
-                                b.call_fn(&less_fn, a, &[Type::Bool])[0]
-                            } else {
-                                b.less(elem, &x, &y).expect("checked comparable")
-                            };
-                            let one = b.int(1);
-                            let (take_j, take_i, next) = (b.new_block(), b.new_block(), b.new_block());
-                            b.branch(right, take_j, take_i);
-                            b.enter(take_j);
-                            b.copy_element(p, jv, tmp, kv, elem);
-                            let j1 = b.emit(Type::Int, Op::Binary(BinOp::WAdd, jv, one));
-                            b.write_var(&j, vec![j1]);
-                            b.jump(next);
-                            b.enter(take_i);
-                            b.copy_element(p, iv, tmp, kv, elem);
-                            let i1 = b.emit(Type::Int, Op::Binary(BinOp::WAdd, iv, one));
-                            b.write_var(&i, vec![i1]);
-                            b.jump(next);
-                            b.enter(next);
-                            let k1 = b.emit(Type::Int, Op::Binary(BinOp::WAdd, kv, one));
-                            b.write_var(&k, vec![k1]);
-                        },
-                    );
-                    for (var, stop) in [(&i, mid), (&j, hi)] {
-                        b.loop_while(
-                            |b| {
-                                let v = b.read_var(var)[0];
-                                b.emit(Type::Bool, Op::Binary(BinOp::Lt, v, stop))
-                            },
-                            |b| {
-                                let (v, kv) = (b.read_var(var)[0], b.read_var(&k)[0]);
-                                b.copy_element(p, v, tmp, kv, elem);
-                                let one = b.int(1);
-                                let v1 = b.emit(Type::Int, Op::Binary(BinOp::WAdd, v, one));
-                                b.write_var(var, vec![v1]);
-                                let k1 = b.emit(Type::Int, Op::Binary(BinOp::WAdd, kv, one));
-                                b.write_var(&k, vec![k1]);
-                            },
-                        );
-                    }
-                    let kv = b.read_var(&k)[0];
-                    b.for_index(kv, |b, t| {
-                        let to = b.emit(Type::Int, Op::Binary(BinOp::WAdd, lv, t));
-                        b.copy_element(tmp, t, p, to, elem);
-                        Ok(())
-                    })
-                    .expect("copying cannot fail");
-                    let lo2 = b.emit(Type::Int, Op::Binary(BinOp::WAdd, lv, wv));
-                    let lo2 = b.emit(Type::Int, Op::Binary(BinOp::WAdd, lo2, wv));
-                    b.write_var(&lo, vec![lo2]);
-                },
-            );
-            let wv = b.read_var(&w)[0];
-            let two = b.int(2);
-            let w2 = b.emit(Type::Int, Op::Binary(BinOp::WMul, wv, two));
-            b.write_var(&w, vec![w2]);
-        },
-    );
-    b.emit_call(FREE, vec![raw, bytes], &[]);
-    b.terminate(Terminator::Return(vec![]));
+/// `$arr_less(f, env, a, b)`: whether the element at address `a` comes
+/// before the one at `b`: by `<`, or (`by`) what the function value `f`
+/// says. The runtime library's sort calls it.
+fn less_function<'a>(cx: &'a Ctx<'a>, elem: Type, kind: u32, by: bool) -> Function {
+    let name = if by { less_by_name(kind) } else { less_name(kind) };
+    let mut b = FnBuilder::new(cx, name, vec![Type::Int, Type::Object, Type::Int, Type::Int], vec![Type::Bool]);
+    let params: Vec<Value> = b.f.blocks[0].params.iter().map(|p| p.0).collect();
+    let tys = cx.leaves(elem).unwrap_or_default();
+    let offsets = cx.leaf_offsets(elem);
+    let [x, y] = [params[2], params[3]]
+        .map(|at| Vec::from_iter(tys.iter().zip(&offsets).map(|(t, o)| b.emit(*t, Op::Load(at, *o)))));
+    let less = if by {
+        b.call_fn(&params[..2], [x, y].concat(), &[Type::Bool])[0]
+    } else {
+        b.less(elem, &x, &y).expect("checked comparable")
+    };
+    b.terminate(Terminator::Return(vec![less]));
     b.finish()
 }
 
 impl<'a> FnBuilder<'a> {
-    /// A header field of an array, or 0 for the empty (null) array.
+    /// A header field of an array or dictionary, or 0 for the empty (null)
+    /// one: the first 32 bytes of memory are always 0.
     pub(super) fn load_or_zero(&mut self, p: Value, off: u32) -> Value {
-        // Reading the first page through a null reference is harmless; the
-        // value is then discarded.
-        let v = self.emit(Type::Int, Op::Load(p, off));
-        let zero = self.int(0);
-        let null = self.emit(Type::Bool, Op::Binary(BinOp::Eq, p, zero));
-        self.select(null, zero, v, Type::Int)
+        debug_assert!(off < 32);
+        self.emit(Type::Int, Op::Load(p, off))
     }
 
     pub(super) fn array_count(&mut self, p: Value) -> Value {
@@ -394,6 +320,14 @@ impl<'a> FnBuilder<'a> {
     pub(super) fn max_int(&mut self, a: Value, b: Value) -> Value {
         let gt = self.emit(Type::Bool, Op::Binary(BinOp::Gt, a, b));
         self.select(gt, a, b, Type::Int)
+    }
+
+    /// The size of a buffer for `cap` elements.
+    fn array_bytes(&mut self, cap: Value, elem: Type) -> Value {
+        let stride = self.int(self.cx.stride(elem));
+        let items = self.emit(Type::Int, Op::Binary(BinOp::WMul, cap, stride));
+        let header = self.int(ITEMS as i128);
+        self.emit(Type::Int, Op::Binary(BinOp::WAdd, items, header))
     }
 
     /// The address of element `i`, minus the header (`ITEMS`), which loads
@@ -569,8 +503,8 @@ impl<'a> FnBuilder<'a> {
                     Target { block: go, args: vec![] },
                 ));
                 b.enter(go);
-                let q = b.emit_call(&reserve_name(kind), vec![p, zero], &[at])[0];
-                b.emit_call(&sort_by_name(kind), vec![q, f[0], f[1]], &[]);
+                let q = b.emit_call(&unique_name(kind), vec![p], &[at])[0];
+                b.sort_items(elem, q, n, &less_by_name(kind), f[0], f[1]);
                 b.jump_with(join, vec![q]);
                 b.enter(join);
                 ps[0]
@@ -773,9 +707,20 @@ impl<'a> FnBuilder<'a> {
         Ok(())
     }
 
+    /// Sorts the `n` elements of the unique array `p`, compared by the
+    /// function `less` (`less_function`) for `f` with its environment.
+    fn sort_items(&mut self, elem: Type, p: Value, n: Value, less: &str, f: Value, env: Value) {
+        let stride = self.int(self.cx.stride(elem));
+        let less = self.emit(Type::Int, Op::FuncAddr(less.to_string()));
+        let header = self.int(ITEMS as i128);
+        let items = self.emit(Type::Int, Op::Binary(BinOp::WAdd, p, header));
+        self.emit_call(super::super::specialize::SORT, vec![stride, less, f, env, items, n], &[]);
+    }
+
     /// Sorts the owned array `p` (copying it first when it is shared).
     fn sorted_copy(&mut self, t: Type, p: Value) -> Value {
-        let kind = self.cx.array_kind(t.array_elem().unwrap());
+        let elem = t.array_elem().unwrap();
+        let kind = self.cx.array_kind(elem);
         let n = self.array_count(p);
         let (join, ps) = self.join_block(&[t]);
         let zero = self.int(0);
@@ -787,8 +732,9 @@ impl<'a> FnBuilder<'a> {
             Target { block: go, args: vec![] },
         ));
         self.enter(go);
-        let q = self.emit_call(&reserve_name(kind), vec![p, zero], &[t])[0];
-        self.emit_call(&sort_name(kind), vec![q], &[]);
+        let q = self.emit_call(&unique_name(kind), vec![p], &[t])[0];
+        let nothing = self.constant(Type::Object, Const::Int(0));
+        self.sort_items(elem, q, n, &less_name(kind), zero, nothing);
         self.jump_with(join, vec![q]);
         self.enter(join);
         ps[0]
@@ -876,8 +822,7 @@ impl<'a> FnBuilder<'a> {
         let p = self.read_place(&pb)[0];
         let n = self.array_count(p);
         self.check_index(i, n);
-        let zero = self.int(0);
-        let p = self.emit_call(&reserve_name(kind), vec![p, zero], &[Type::array(elem)])[0];
+        let p = self.emit_call(&unique_name(kind), vec![p], &[Type::array(elem)])[0];
         self.write_place(&pb, vec![p]);
         let addr = self.element_addr(p, i, elem);
         let keep = match pb.root {
@@ -1023,7 +968,7 @@ impl<'a> FnBuilder<'a> {
                     self.jump_with(join, z);
                     self.enter(some);
                 }
-                let p = self.emit_call(&reserve_name(kind), vec![p, zero], &[recv.ty])[0];
+                let p = self.emit_call(&unique_name(kind), vec![p], &[recv.ty])[0];
                 let one = self.int(1);
                 let last = self.emit(Type::Int, Op::Binary(BinOp::WSub, n, one));
                 // The element moves out of the buffer.
@@ -1105,8 +1050,7 @@ impl<'a> FnBuilder<'a> {
                         zero
                     }
                 };
-                let zero = self.int(0);
-                let p = self.emit_call(&reserve_name(kind), vec![p, zero], &[recv.ty])[0];
+                let p = self.emit_call(&unique_name(kind), vec![p], &[recv.ty])[0];
                 let v = self.load_element(p, i, elem);
                 let one = self.int(1);
                 let last = self.emit(Type::Int, Op::Binary(BinOp::WSub, n, one));
@@ -1131,8 +1075,7 @@ impl<'a> FnBuilder<'a> {
                 let n = self.array_count(p);
                 self.check_index(i, n);
                 self.check_index(j, n);
-                let zero = self.int(0);
-                let p = self.emit_call(&reserve_name(kind), vec![p, zero], &[recv.ty])[0];
+                let p = self.emit_call(&unique_name(kind), vec![p], &[recv.ty])[0];
                 let x = self.load_element(p, i, elem);
                 let y = self.load_element(p, j, elem);
                 self.store_element(p, i, elem, &y);
@@ -1319,6 +1262,15 @@ impl<'a> FnBuilder<'a> {
         elem: Type,
     ) -> Result<()> {
         let label = self.pending_label.take();
+        // `for (i, x) in a.enumerated()` walks `a` without building pairs.
+        let (seq, enumerated) = match &seq.kind {
+            ExprKind::Call { callee: Callee::Method(recv, ..), target: CallTarget::Builtin(b), .. }
+                if b == "Array.enumerated" && recv.ty != Type::String =>
+            {
+                (&**recv, true)
+            }
+            _ => (seq, false),
+        };
         let a = self.expr(seq)?;
         self.push_scope();
         self.hidden += 1;
@@ -1351,6 +1303,10 @@ impl<'a> FnBuilder<'a> {
             let end = self.emit_call("rt:_tsGraphemeEnd", vec![p, i], &[Type::Int])[0];
             self.write_var(&end_var, vec![end]);
             self.emit_call("rt:_tsSubstring", vec![p, i, end], &[elem])
+        } else if enumerated {
+            let mut v = vec![i];
+            v.extend(self.load_element(p, i, seq.ty.array_elem().unwrap()));
+            v
         } else {
             self.load_element(p, i, elem)
         };

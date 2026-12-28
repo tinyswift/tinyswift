@@ -241,6 +241,7 @@ pub(super) fn link_with(m: &mut Module, wait: Option<&str>) {
             }
         }
     }
+    specialize::specialize(m);
     if m.parallel {
         m.c_source =
             format!("#define TS_PARALLEL 1\n{}{}{}", m.c_source, crate::parallel::PARALLEL_C, crate::parallel::ONCE_C);
