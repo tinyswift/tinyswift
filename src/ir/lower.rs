@@ -4373,9 +4373,10 @@ impl<'a> FnBuilder<'a> {
             "__tsRawItems" => return Ok(Some(self.one(&args[0].value)?)),
             "__tsRawLoad" | "__tsRawStore" => {
                 let p = self.one(&args[0].value)?;
-                let i = self.one(&args[1].value)?;
+                // The elements are packed: only the offset counts.
+                let i = self.one(&args[2].value)?;
                 let at = self.emit(Type::Int, Op::Binary(BinOp::WAdd, p, i));
-                let r = match args.get(2) {
+                let r = match args.get(4) {
                     Some(v) => {
                         let v = self.one(&v.value)?;
                         self.emit_void(Op::Store(at, v, array::ITEMS));

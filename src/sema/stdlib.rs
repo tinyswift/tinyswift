@@ -845,20 +845,23 @@ func __tsMutableSpan<Element>(_ items: inout [Element]) -> MutableSpan<Element> 
 }
 
 // The bytes of a span's elements (`span.bytes`). `__items` is the array that
-// holds them, whatever its elements are: only `__tsRawLoad` and
-// `__tsRawStore` may use it. The type checker turns `unsafeLoad` into
+// holds them, whatever its elements are (they take `__width` bytes each):
+// only `__tsRawLoad` and `__tsRawStore` may use it. The type checker turns `unsafeLoad` into
 // `__load` with the size and alignment of the type, or `__loadStruct`.
 struct RawSpan {
     let __items: [UInt8]
+    let __width: Int
     let __start: Int
     let __count: Int
     init() {
         __items = []
+        __width = 1
         __start = 0
         __count = 0
     }
-    init(__items: [UInt8], __start: Int, __count: Int) {
+    init(__items: [UInt8], __width: Int, __start: Int, __count: Int) {
         self.__items = __items
+        self.__width = __width
         self.__start = __start
         self.__count = __count
     }
@@ -873,14 +876,14 @@ struct RawSpan {
     }
     func __load<T>(_ offset: Int, _ size: Int, _ alignment: Int) -> T {
         __tsCheckBytes(__start, offset, size, alignment, __count)
-        return __tsRawLoad(__items, __start + offset)
+        return __tsRawLoad(__items, __width, __start + offset, size)
     }
     func __loadStruct<T>(_ offset: Int, _ size: Int, _ alignment: Int) -> T {
         __tsCheckBytes(__start, offset, size, alignment, __count)
         let p = UnsafeMutablePointer<T>.allocate(capacity: 1)
         let bytes = UnsafeMutableRawPointer(p).assumingMemoryBound(to: UInt8.self)
         for i in 0..<size {
-            bytes[i] = __tsRawLoad(__items, __start + offset + i)
+            bytes[i] = __tsRawLoad(__items, __width, __start + offset + i, 1)
         }
         let value = p[0]
         p.deallocate()
@@ -888,7 +891,7 @@ struct RawSpan {
     }
     func extracting(_ bounds: Range) -> RawSpan {
         __tsCheckByteRange(bounds.lowerBound, bounds.upperBound, __count)
-        return RawSpan(__items: __items, __start: __start + bounds.lowerBound, __count: bounds.count)
+        return RawSpan(__items: __items, __width: __width, __start: __start + bounds.lowerBound, __count: bounds.count)
     }
     func extracting(_ bounds: ClosedRange) -> RawSpan {
         return extracting(bounds.lowerBound..<bounds.upperBound + 1)
@@ -926,10 +929,12 @@ func __tsCheckBytes(_ start: Int, _ offset: Int, _ size: Int, _ alignment: Int, 
 // The same for changing the bytes (`mutableSpan.mutableBytes`).
 struct MutableRawSpan: ~Copyable {
     let __items: [UInt8]
+    let __width: Int
     let __start: Int
     let __count: Int
-    init(__items: [UInt8], __start: Int, __count: Int) {
+    init(__items: [UInt8], __width: Int, __start: Int, __count: Int) {
         self.__items = __items
+        self.__width = __width
         self.__start = __start
         self.__count = __count
     }
@@ -943,7 +948,7 @@ struct MutableRawSpan: ~Copyable {
         return 0..<__count
     }
     var bytes: RawSpan {
-        return RawSpan(__items: __items, __start: __start, __count: __count)
+        return RawSpan(__items: __items, __width: __width, __start: __start, __count: __count)
     }
     func __load<T>(_ offset: Int, _ size: Int, _ alignment: Int) -> T {
         return bytes.__load(offset, size, alignment)
@@ -953,7 +958,7 @@ struct MutableRawSpan: ~Copyable {
     }
     mutating func __store<T>(_ value: T, _ offset: Int, _ size: Int) {
         __tsCheckBytes(__start, offset, size, 1, __count)
-        __tsRawStore(__items, __start + offset, value)
+        __tsRawStore(__items, __width, __start + offset, size, value)
     }
     mutating func __storeStruct<T>(_ value: T, _ offset: Int, _ size: Int) {
         __tsCheckBytes(__start, offset, size, 1, __count)
@@ -961,13 +966,13 @@ struct MutableRawSpan: ~Copyable {
         p[0] = value
         let bytes = UnsafeMutableRawPointer(p).assumingMemoryBound(to: UInt8.self)
         for i in 0..<size {
-            __tsRawStore(__items, __start + offset + i, bytes[i])
+            __tsRawStore(__items, __width, __start + offset + i, 1, bytes[i])
         }
         p.deallocate()
     }
     mutating func extracting(_ bounds: Range) -> MutableRawSpan {
         __tsCheckByteRange(bounds.lowerBound, bounds.upperBound, __count)
-        return MutableRawSpan(__items: __items, __start: __start + bounds.lowerBound, __count: bounds.count)
+        return MutableRawSpan(__items: __items, __width: __width, __start: __start + bounds.lowerBound, __count: bounds.count)
     }
     mutating func extracting(_ bounds: ClosedRange) -> MutableRawSpan {
         return extracting(bounds.lowerBound..<bounds.upperBound + 1)
@@ -988,7 +993,8 @@ struct MutableRawSpan: ~Copyable {
 
 // `s.bytes` for elements of `stride` bytes each: numbers, `Bool`s, ...
 func __tsSpanBytes<Element>(_ s: Span<Element>, _ stride: Int) -> RawSpan {
-    return RawSpan(__items: __tsRawItems(s.__items), __start: s.__start * stride, __count: s.__count * stride)
+    return RawSpan(
+        __items: __tsRawItems(s.__items), __width: stride, __start: s.__start * stride, __count: s.__count * stride)
 }
 
 // ... and structs, which are laid out in memory for it as in C.
@@ -1009,11 +1015,12 @@ func __tsStructSpanBytes<Element>(_ s: Span<Element>, _ stride: Int) -> RawSpan 
         }
         p.deallocate()
     }
-    return RawSpan(__items: items, __start: 0, __count: n)
+    return RawSpan(__items: items, __width: 1, __start: 0, __count: n)
 }
 
 func __tsMutableBytes<Element>(_ s: borrowing MutableSpan<Element>, _ stride: Int) -> MutableRawSpan {
-    return MutableRawSpan(__items: __tsRawItems(s.__items), __start: s.__start * stride, __count: s.__count * stride)
+    return MutableRawSpan(
+        __items: __tsRawItems(s.__items), __width: stride, __start: s.__start * stride, __count: s.__count * stride)
 }
 
 // A dictionary's elements, for its `Sequence` methods (`d.sorted(by:)`).

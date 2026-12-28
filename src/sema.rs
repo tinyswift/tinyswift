@@ -5224,7 +5224,15 @@ impl Checker {
                 // from the unchecked base.
                 let unchecked = matches!(
                     field.as_str(),
-                    "utf8" | "unicodeScalars" | "span" | "mutableSpan" | "bytes" | "mutableBytes" | "startIndex" | "endIndex" | "capitalized"
+                    "utf8"
+                        | "unicodeScalars"
+                        | "span"
+                        | "mutableSpan"
+                        | "bytes"
+                        | "mutableBytes"
+                        | "startIndex"
+                        | "endIndex"
+                        | "capitalized"
                 )
                 .then(|| (**base).clone());
                 let bt = self.expr(base, None)?;
@@ -9186,8 +9194,9 @@ impl Checker {
                 t.array_elem().expect("array")
             }
             // The array of numbers or `Bool`s itself, for `__tsRawLoad` and
-            // `__tsRawStore`: they read and write a scalar at a byte offset
-            // from its first element (`RawSpan`).
+            // `__tsRawStore`: given the width of its elements, a byte offset
+            // from its first one and a size, they read and write a scalar
+            // (`RawSpan`).
             "__tsRawItems" => {
                 expect_args(name, args, &[None], span)?;
                 self.expr(&mut args[0].value, None)?;
@@ -9195,12 +9204,14 @@ impl Checker {
             }
             "__tsRawLoad" | "__tsRawStore" => {
                 let store = name == "__tsRawStore";
-                expect_args(name, args, &[None, None, None][..2 + store as usize], span)?;
+                expect_args(name, args, &[None; 5][..4 + store as usize], span)?;
                 self.expr(&mut args[0].value, None)?;
-                self.expr(&mut args[1].value, Some(Type::Int))?;
-                self.convert(&mut args[1].value, Type::Int)?;
+                for a in &mut args[1..4] {
+                    self.expr(&mut a.value, Some(Type::Int))?;
+                    self.convert(&mut a.value, Type::Int)?;
+                }
                 if store {
-                    self.expr(&mut args[2].value, None)?;
+                    self.expr(&mut args[4].value, None)?;
                     Type::Void
                 } else {
                     expected.unwrap_or(Type::Void)

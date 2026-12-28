@@ -1120,6 +1120,14 @@ extension Lower {
             let r = op("UInt8", "load [%\(binary("Int", "wadd", a.id, vals[1].id)) + 32]")
             drop(a)
             return Val(id: r, ty: t)
+        case "__irRawLoad":
+            let r = load(t, binary("Int", "wadd", a.id, vals[1].id), 32)
+            drop(a)
+            return Val(id: r, ty: t)
+        case "__irRawStore":
+            store(binary("Int", "wadd", a.id, vals[1].id), 32, vals[2].id)
+            drop(a)
+            return voidVal
         case "__irHash":
             let r = try hash(a)
             drop(a)

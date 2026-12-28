@@ -14,6 +14,8 @@ func __irShow<T>(_ out: String, _ x: T) -> String { fatalError() }
 func __irEqual<T>(_ a: T, _ b: T) -> Bool { fatalError() }
 func __irHash<T>(_ x: T) -> Int { fatalError() }
 func __irSetShared<T>(_ a: [T], _ i: Int, _ x: T) { fatalError() }
+func __irRawLoad<T>(_ a: [UInt8], _ offset: Int) -> T { fatalError() }
+func __irRawStore<T>(_ a: [UInt8], _ offset: Int, _ x: T) { fatalError() }
 func __irNow(_ wall: Bool) -> Int { fatalError() }
 func __irByte(_ s: String, _ i: Int) -> UInt8 { fatalError() }
 func __irAppendByte(_ s: inout String, _ b: UInt8) { fatalError() }
@@ -188,6 +190,47 @@ func __tsRawFromBits(_ x: Int) -> UnsafeMutableRawPointer {
 // Changes an element of an array that a `MutableSpan` shares.
 func __tsSetShared<T>(_ a: [T], _ i: Int, _ x: T) {
     __irSetShared(a, i, x)
+}
+
+func __tsGetShared<T>(_ a: [T], _ i: Int) -> T {
+    return a[i]
+}
+
+// The bytes of an array's elements, for `RawSpan`. Each element has 8 bytes
+// to itself here, of which its value takes the first `width`.
+func __tsRawItems<T>(_ a: [T]) -> [UInt8] {
+    return __irCast(a)
+}
+
+func __tsRawAt(_ width: Int, _ offset: Int) -> Int {
+    return offset / width * 8 + offset % width
+}
+
+func __tsRawLoad<T>(_ a: [UInt8], _ width: Int, _ offset: Int, _ size: Int) -> T {
+    if offset % width + size <= width {
+        return __irRawLoad(a, __tsRawAt(width, offset))
+    }
+    let whole: [UInt64] = [0]
+    let bytes: [UInt8] = __tsRawItems(whole)
+    for i in 0..<size {
+        let byte: UInt8 = __irRawLoad(a, __tsRawAt(width, offset + i))
+        __irRawStore(bytes, i, byte)
+    }
+    return __irRawLoad(bytes, 0)
+}
+
+func __tsRawStore<T>(_ a: [UInt8], _ width: Int, _ offset: Int, _ size: Int, _ x: T) {
+    if offset % width + size <= width {
+        __irRawStore(a, __tsRawAt(width, offset), x)
+        return
+    }
+    let whole: [UInt64] = [0]
+    let bytes: [UInt8] = __tsRawItems(whole)
+    __irRawStore(bytes, 0, x)
+    for i in 0..<size {
+        let byte: UInt8 = __irRawLoad(bytes, i)
+        __irRawStore(a, __tsRawAt(width, offset + i), byte)
+    }
 }
 
 // ---- tasks ---------------------------------------------------------------

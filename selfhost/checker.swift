@@ -1303,7 +1303,7 @@ func isSelfInit(_ s: Stmt) -> Bool {
 
 let builtinProtocols = [
     "Equatable", "Hashable", "Comparable", "CustomStringConvertible", "Sequence", "IteratorProtocol", "Sendable",
-    "CaseIterable",
+    "CaseIterable", "BitwiseCopyable",
 ]
 
 // Rust's `is_builtin_type`.
@@ -3001,6 +3001,20 @@ struct Checker {
                 }
             case "Sendable":
                 try checkSendable(name, info)
+            case "BitwiseCopyable":
+                var held: [Ty] = []
+                for f in info.fields {
+                    held.append(f.ty ?? .void)
+                }
+                for c in info.cases {
+                    held += c.payload
+                }
+                for t in held where !isBitwiseCopyable(t) {
+                    throw failP.noted("it holds a '\(display(t))', which is not 'BitwiseCopyable'")
+                }
+                if info.isClass {
+                    throw failP.noted("a class is a reference")
+                }
             case "CaseIterable":
                 break
             case "Encodable", "Decodable":
@@ -3444,13 +3458,7 @@ struct Checker {
         uncheckedSendable = source.uncheckedSendable
         finalClasses = source.finalClasses
         foundation = source.imports.contains("Foundation")
-        var ownSpan = false
-        for item in source.items where itemName(item) == "Span" {
-            ownSpan = true
-        }
-        if !ownSpan {
-            try checkSpans(source.items)
-        }
+        try checkSpans(source.items)
         var kept: [Item] = []
         var items = source.items
         for item in items {
@@ -9715,6 +9723,9 @@ struct Checker {
         if p == "Sendable" {
             return isSendable(t, [])
         }
+        if p == "BitwiseCopyable" {
+            return isBitwiseCopyable(t)
+        }
         if case .named(let n) = t {
             return conformsTo(n, p)
         }
@@ -11975,6 +11986,10 @@ struct Mover {
             }
             return
         }
+        if (field == "bytes" || field == "mutableBytes") && spanType(typeOf(base)) != nil {
+            try expr(base, "borrow")
+            return
+        }
         if field == "mutableSpan" && nc {
             // It changes the array in place.
             try expr(base, "borrow")
@@ -12343,10 +12358,10 @@ func spanType(_ t: Ty?) -> Bool? {
     guard let ty = t, case .named(let n) = ty else {
         return nil
     }
-    if n.hasPrefix("Span<") {
+    if n.hasPrefix("Span<") || n == "RawSpan" {
         return false
     }
-    return n.hasPrefix("MutableSpan<") ? true : nil
+    return n.hasPrefix("MutableSpan<") || n == "MutableRawSpan" ? true : nil
 }
 
 // Rejects the use of a span after its array was changed, or, for a
@@ -12596,13 +12611,24 @@ struct SpanWalk {
         case .paren(let x), .consume(let x):
             return spanView(x)
         case .member(let b, _):
-            if let p = path(b) {
-                return SpanView(of: p.0, mutable: mutable)
-            }
-            return nil
+            return viewFrom(b, mutable)
+        case .call(.method(let b, _), _):
+            return viewFrom(b, mutable)
         default:
             return nil
         }
+    }
+
+    // What a span made from `b` views. A part of a `Span`, which is a copy,
+    // views what that does, and that of a `MutableSpan` borrows it.
+    mutating func viewFrom(_ b: Expr, _ mutable: Bool) -> SpanView? {
+        if spanType(m.typeOf(b)) != false, let p = path(b) {
+            return SpanView(of: p.0, mutable: mutable)
+        }
+        guard let v = spanView(b) else {
+            return nil
+        }
+        return SpanView(of: v.of, mutable: mutable)
     }
 
     // ---- expressions ----
@@ -12701,6 +12727,14 @@ struct SpanWalk {
         }
     }
 
+    // `span.bytes` and `span.mutableBytes`, which are calls.
+    mutating func isBytes(_ e: Expr) -> Bool {
+        if case .member(let b, let f) = e.kind, f == "bytes" || f == "mutableBytes" {
+            return m.c.typeNamed(b) == nil && spanType(m.typeOf(b)) != nil
+        }
+        return false
+    }
+
     // The variable and stored properties that `e` is, and whether that is
     // the way to only a part of them.
     mutating func path(_ e: Expr) -> ([String], Bool)? {
@@ -12715,7 +12749,7 @@ struct SpanWalk {
         case .paren(let x):
             return path(x)
         case .member(let b, let f):
-            if m.c.typeNamed(b) != nil {
+            if m.c.typeNamed(b) != nil || isBytes(e) {
                 return nil
             }
             guard let bt = m.typeOf(b) else {
@@ -12764,6 +12798,12 @@ struct SpanWalk {
     mutating func uses(_ e: Expr, _ write: Bool, _ want: Ty?, _ out: inout [SpanUse]) throws {
         if case .member(let b, "mutableSpan") = e.kind, spanType(m.typeOf(e)) == true {
             try uses(b, true, nil, &out)
+            return
+        }
+        if isBytes(e) {
+            for b in children(e) {
+                try uses(b, false, nil, &out)
+            }
             return
         }
         if let p = path(e) {

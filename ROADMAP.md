@@ -629,8 +629,16 @@ Status: ✅ done · 🚧 in progress · ⏳ planned
   shares the array's elements and keeps them alive, so it is safe whatever
   happens; `src/sema/spans.rs` also rejects, as Swift does, changing the
   array (using it, for a `MutableSpan`) while the span is still going to be
-  used. Still to come: storage inline rather than in a fixed-size array,
-  `RawSpan`, `mutableSpan` of an object's property. (Functions that return
+  used. `extracting(_:)`, `extracting(first:)` and the like give a part of a
+  span without a copy. `span.bytes` is a `RawSpan` of the elements' bytes
+  (`unsafeLoad(fromByteOffset:as:)`, `unsafeLoadUnaligned`, `byteCount`,
+  `extracting`) and `mutableSpan.mutableBytes` a `MutableRawSpan`
+  (`storeBytes(of:toByteOffset:as:)`), with bounds and alignment checked,
+  for integers, floating point, `Bool` and structs of those (whose bytes
+  are a copy, so `mutableBytes` needs numbers). `BitwiseCopyable` is a
+  constraint for generic code.
+  Still to come: storage inline rather than in a fixed-size array,
+  `mutableSpan` of an object's property. (Functions that return
   spans need `@_lifetime`, which is experimental in Swift 6.2.)
 * ✅ Changing a part of what a type's own subscript returns
   (`grid[row, column].count += 1`): the element is read, changed and

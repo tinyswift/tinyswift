@@ -119,7 +119,10 @@ impl Checker {
             Type::Enum(id) => {
                 let info = self.struct_info(id);
                 !info.noncopyable
-                    && info.cases.iter().all(|c| c.boxed.is_none() && c.payload.iter().all(|p| self.is_bitwise_copyable(p.1)))
+                    && info
+                        .cases
+                        .iter()
+                        .all(|c| c.boxed.is_none() && c.payload.iter().all(|p| self.is_bitwise_copyable(p.1)))
             }
             _ => is_c_scalar(t) || t.pointer_info().is_some(),
         }
@@ -161,14 +164,7 @@ impl Checker {
 
     /// Turns `span.bytes` and `span.mutableBytes` into a call of the
     /// library's function. `base` is unchecked and `elem` its elements' type.
-    pub(super) fn span_bytes(
-        &mut self,
-        e: &mut Expr,
-        base: Expr,
-        elem: Type,
-        field: &str,
-        fspan: Span,
-    ) -> Result<()> {
+    pub(super) fn span_bytes(&mut self, e: &mut Expr, base: Expr, elem: Type, field: &str, fspan: Span) -> Result<()> {
         if !self.is_bitwise_copyable(elem) {
             return Err(Diagnostic::error(
                 fspan,

@@ -5,6 +5,15 @@
 // checker trusts the library's function bodies and only uses its
 // signatures.
 
+// How the values of a type are laid out in memory, in bytes. `stride` is
+// from one element of an array to the next.
+struct RawLayout {
+    let size: Int
+    let stride: Int
+    let alignment: Int
+    let scalar: Bool
+}
+
 struct Library {
     // The declarations of each section, and the source of `InlineArray`,
     // where `$N` stands for the count.
@@ -74,13 +83,18 @@ func itemName(_ item: Item) -> String {
 // Spans may not outlive the value they view, so functions do not return
 // them and types do not store them.
 func checkSpans(_ items: [Item]) throws {
+    // The program's own types may have these names.
+    var own: [String] = []
+    for item in items {
+        own.append(itemName(item))
+    }
     for item in items {
         switch item {
         case .function(let f):
-            try checkSpanResult(f)
+            try checkSpanResult(f, own)
         case .typeDecl(let d):
             for f in d.body.fields {
-                if let t = f.type, case .generic(let n, _) = t.kind, n == "Span" || n == "MutableSpan" {
+                if let t = f.type, spanName(t, own) != nil {
                     let kind = d.kind == "struct" ? "struct" : "class"
                     throw CheckError(
                         message:
@@ -89,7 +103,7 @@ func checkSpans(_ items: [Item]) throws {
                 }
             }
             for m in d.body.methods {
-                try checkSpanResult(m)
+                try checkSpanResult(m, own)
             }
         default:
             break
@@ -97,8 +111,20 @@ func checkSpans(_ items: [Item]) throws {
     }
 }
 
-func checkSpanResult(_ f: FuncDecl) throws {
-    if let t = f.ret, case .generic(let n, _) = t.kind, n == "Span" || n == "MutableSpan" {
+// The name of the span type that `t` is.
+func spanName(_ t: TypeRef, _ own: [String]) -> String? {
+    switch t.kind {
+    case .generic(let n, _):
+        return (n == "Span" || n == "MutableSpan") && !own.contains(n) ? n : nil
+    case .name(let n):
+        return (n == "RawSpan" || n == "MutableRawSpan") && !own.contains(n) ? n : nil
+    default:
+        return nil
+    }
+}
+
+func checkSpanResult(_ f: FuncDecl, _ own: [String]) throws {
+    if let t = f.ret, let n = spanName(t, own) {
         throw CheckError(
             message: "a function cannot return a '\(n)': a span may not outlive the value it views", at: t.at, end: t.end)
     }
@@ -831,6 +857,13 @@ extension Checker {
             if let f = f {
                 return try redirect(.name(f), [unlabeled(checked(rt, recv))] + all, expected)
             }
+        case .named(let owner) where owner == "RawSpan" || owner == "MutableRawSpan":
+            if name == "unsafeLoad" || name == "unsafeLoadUnaligned" {
+                return try rawLoad(checked(rt, recv), name, args)
+            }
+            if name == "storeBytes" && owner == "MutableRawSpan" {
+                return try rawStore(recv, args)
+            }
         case .dict:
             switch (name, key) {
             case ("mapValues", "") where args.count == 1:
@@ -980,6 +1013,9 @@ extension Checker {
                 return .string
             }
         case .named:
+            if field == "bytes" || field == "mutableBytes", let elem = spanElement(bt) {
+                return try spanBytes(bt, base, elem, field)
+            }
             // `task.value` waits for the task.
             if field == "value" && !userTask {
                 for n in ["Task", "__VoidTask", "__ThrowingTask", "__ThrowingVoidTask"] where isInstance(bt, n) {
@@ -990,6 +1026,142 @@ extension Checker {
             break
         }
         return nil
+    }
+
+    // ---- the bytes of spans (src/sema/spans.rs) ----
+
+    // Whether values of type `t` are nothing but bits, without references.
+    func isBitwiseCopyable(_ t: Ty) -> Bool {
+        switch t {
+        case .optional(let e):
+            return isBitwiseCopyable(e)
+        case .tuple(_, let elems):
+            return elems.allSatisfy { isBitwiseCopyable($0) }
+        case .named(let n):
+            guard let info = structs[n], !info.isClass, !info.noncopyable, spanType(t) == nil else {
+                return false
+            }
+            for c in info.cases where c.indirect || !c.payload.allSatisfy({ isBitwiseCopyable($0) }) {
+                return false
+            }
+            for f in info.fields {
+                guard let ft = f.ty, isBitwiseCopyable(ft) else {
+                    return false
+                }
+            }
+            return true
+        default:
+            return isNumeric(t) || same(t, .bool) || isPointer(t)
+        }
+    }
+
+    // How a `t` is laid out in memory, if raw spans can tell: numbers,
+    // `Bool`s and structs of those.
+    func rawLayout(_ t: Ty) -> RawLayout? {
+        if isNumeric(t) || same(t, .bool) {
+            var size = 8
+            if let info = intInfo(t) {
+                size = info.0 / 8
+            } else if same(t, .bool) {
+                size = 1
+            } else if same(t, .sized("Float")) {
+                size = 4
+            }
+            return RawLayout(size: size, stride: size, alignment: size, scalar: true)
+        }
+        guard case .named(let n) = t, let info = structs[n], !info.isEnum, !info.isClass, !info.noncopyable else {
+            return nil
+        }
+        var size = 0
+        var alignment = 1
+        for f in info.fields {
+            // Swift puts what follows a struct right after its last
+            // property, C after its padding.
+            guard let ft = f.ty, let l = rawLayout(ft), l.size == l.stride else {
+                return nil
+            }
+            size = (size + l.alignment - 1) / l.alignment * l.alignment + l.size
+            alignment = max(alignment, l.alignment)
+        }
+        if size == 0 {
+            return nil
+        }
+        let stride = (size + alignment - 1) / alignment * alignment
+        return RawLayout(size: size, stride: stride, alignment: alignment, scalar: false)
+    }
+
+    func noRawLayout(_ t: Ty, _ at: Int, _ end: Int) -> CheckError {
+        return CheckError(message: "raw spans of '\(display(t))' values are not supported yet", at: at, end: end)
+            .noted("they can hold integers, floating point, Bool and structs of those")
+    }
+
+    // The type of the elements of span type `t` (not of a raw span).
+    func spanElement(_ t: Ty) -> Ty? {
+        guard spanType(t) != nil, case .named(let n) = t else {
+            return nil
+        }
+        return typeMembers[n]?.params["Element"]
+    }
+
+    // `span.bytes` and `span.mutableBytes`.
+    mutating func spanBytes(_ bt: Ty, _ base: Expr, _ elem: Ty, _ field: String) throws -> Ty? {
+        if !isBitwiseCopyable(elem) {
+            throw CheckError(
+                message: "property '\(field)' requires that '\(display(elem))' conform to 'BitwiseCopyable'",
+                at: namePlace)
+        }
+        let mutable = spanType(bt) == true
+        let change = field == "mutableBytes"
+        if change && !mutable {
+            throw CheckError(message: "value of type '\(display(bt))' has no member '\(field)'", at: namePlace)
+        }
+        guard let layout = rawLayout(elem), layout.scalar || !change else {
+            throw noRawLayout(elem, namePlace, noPlace)
+        }
+        let stride = unlabeled(.int(layout.stride))
+        if change {
+            try checkAssignable(base, "use mutating getter on")
+            return try redirect(.name("__tsMutableBytes"), [unlabeled(checked(bt, base)), stride], nil)
+        }
+        let f = layout.scalar ? "__tsSpanBytes" : "__tsStructSpanBytes"
+        let span = mutable ? Expr.member(checked(bt, base), "span") : checked(bt, base)
+        return try redirect(.name(f), [unlabeled(span), stride], nil)
+    }
+
+    // The arguments of `unsafeLoad(fromByteOffset:as:)` and the like, of
+    // which the offset may be left out, and the type that the last one is.
+    mutating func rawArguments(_ name: String, _ args: [Arg], _ want: [String]) throws -> ([Arg], TypeRef, Ty, RawLayout) {
+        var args = args
+        let at = want.count - 2
+        if args.count > at && args[at].label == "as" {
+            args.insert(Arg(label: want[at], value: .int(0)), at: at)
+        }
+        try expectArgs(name, args.map { $0.label }, want)
+        let of = args.removeLast().value
+        guard let tr = typeSelf(of) else {
+            throw CheckError(message: "expected a type, as in 'UInt8.self'", at: of.at, end: of.end)
+        }
+        let t = try resolve(tr)
+        guard let layout = rawLayout(t) else {
+            throw noRawLayout(t, of.at, of.end)
+        }
+        return (withoutLabels(args), tr, t, layout)
+    }
+
+    mutating func rawLoad(_ recv: Expr, _ name: String, _ args: [Arg]) throws -> Ty {
+        let (all, _, t, layout) = try rawArguments(name, args, ["fromByteOffset", "as"])
+        let alignment = name == "unsafeLoad" ? layout.alignment : 1
+        return try redirect(
+                .method(recv, layout.scalar ? "__load" : "__loadStruct"),
+            all + [unlabeled(.int(layout.size)), unlabeled(.int(alignment))], t)
+    }
+
+    mutating func rawStore(_ recv: Expr, _ args: [Arg]) throws -> Ty {
+        let (all, tr, _, layout) = try rawArguments("storeBytes", args, ["of", "toByteOffset", "as"])
+        let value = Expr.cast(all[0].value, "as", tr).placed(all[0].value.at, end: all[0].value.end)
+        return try redirect(
+                .method(recv, layout.scalar ? "__store" : "__storeStruct"),
+            [unlabeled(value), all[1], unlabeled(.int(layout.size))], nil)
     }
 
     // The library type a generic type written with a failure type stands

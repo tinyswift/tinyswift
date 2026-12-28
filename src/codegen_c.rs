@@ -4143,13 +4143,16 @@ impl<'a> Gen<'a> {
             "__tsRawLoad" => {
                 let t = self.fresh();
                 let ct = c_type(e.ty);
-                self.line(&format!("{ct} {t}; memcpy(&{t}, {}->items + {}, sizeof {t});", vals[0], vals[1]));
+                self.line(&format!("{ct} {t}; memcpy(&{t}, {}->items + {}, sizeof {t});", vals[0], vals[2]));
                 t
             }
             "__tsRawStore" => {
                 let t = self.fresh();
-                let ct = c_type(args[2].value.ty);
-                self.line(&format!("{ct} {t} = {}; memcpy({}->items + {}, &{t}, sizeof {t});", vals[2], vals[0], vals[1]));
+                let ct = c_type(args[4].value.ty);
+                self.line(&format!(
+                    "{ct} {t} = {}; memcpy({}->items + {}, &{t}, sizeof {t});",
+                    vals[4], vals[0], vals[2]
+                ));
                 "0".into()
             }
             // Memory-mapped hardware registers (`import _Volatile`).
