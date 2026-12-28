@@ -287,7 +287,7 @@ pub(super) fn functions<'a>(cx: &'a Ctx<'a>) -> Vec<Function> {
         out.push(b.finish());
 
         // $destroy: releases the live entries' references, frees the table.
-        let mut b = FnBuilder::new(cx, destroy_name(kind), vec![t], vec![]);
+        let mut b = FnBuilder::destructor(cx, kind, t);
         let d = b.f.blocks[0].params[0].0;
         if leaf_tys.iter().any(|t| is_ref(*t)) {
             let n = b.emit(Type::Int, Op::Load(d, USED));
@@ -525,6 +525,18 @@ impl<'a> FnBuilder<'a> {
         let pb = self.place(base)?;
         let place = self.entry_of(pb, base.ty, &k, Some(dflt), key.span)?;
         Ok(Place { tys, ..place })
+    }
+
+    /// The value in `d[key]!`, or `d[key]?` if not `forced`, as storage.
+    pub(super) fn dict_value_place(&mut self, base: &'a Expr, key: &'a Expr, forced: bool) -> Result<Place> {
+        let k = self.expr(key)?;
+        let pb = self.place(base)?;
+        let d = self.read_place(&pb)[0];
+        let (i, _) = self.dict_find(base.ty, d, &k, key.span)?;
+        let zero = self.int(0);
+        let found = self.emit(Type::Bool, Op::Binary(BinOp::Ge, i, zero));
+        self.need_value(found, forced, &pb, &k);
+        self.entry_of(pb, base.ty, &k, None, key.span)
     }
 
     /// The value for key `k` in the dictionary (of type `t`) in `pb`. If there

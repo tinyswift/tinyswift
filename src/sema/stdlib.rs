@@ -7,6 +7,9 @@
 use crate::ast::{Arg, CallTarget, Callee, Expr, ExprKind, Item, Program};
 use crate::diag::{Diagnostic, Result};
 
+/// Slices, and the members of built-in types that `library_members` finds.
+const MEMBERS: &str = include_str!("members.swift");
+
 const PRELUDE: &str = r#"enum CommandLine {
     static var arguments: [String] {
         var args: [String] = []
@@ -604,8 +607,10 @@ func __tsLastWhere<T>(_ xs: [T], _ test: (T) throws -> Bool) rethrows -> T? {
     }
     return nil
 }
-func zip<A, B>(_ a: [A], _ b: [B]) -> [(A, B)] {
-    var out: [(A, B)] = []
+func zip<S: Sequence, T: Sequence>(_ first: S, _ second: T) -> [(S.Element, T.Element)] {
+    let a = __tsCollect(first)
+    let b = __tsCollect(second)
+    var out: [(S.Element, T.Element)] = []
     var i = 0
     while i < a.count && i < b.count {
         out.append((a[i], b[i]))
@@ -1130,8 +1135,24 @@ struct Set<Element: Hashable>: Sequence, Equatable, CustomStringConvertible {
         }
         return nil
     }
-    mutating func removeAll() {
+    mutating func removeAll(keepingCapacity: Bool = false) {
         __storage = [:]
+    }
+    mutating func reserveCapacity(_ minimumCapacity: Int) {
+    }
+    mutating func removeFirst() -> Element {
+        guard let x = first else {
+            fatalError("Can't remove first element from an empty collection")
+        }
+        __storage[x] = nil
+        return x
+    }
+    mutating func popFirst() -> Element? {
+        guard let x = first else {
+            return nil
+        }
+        __storage[x] = nil
+        return x
     }
     func union(_ other: Set<Element>) -> Set<Element> {
         var out = self
@@ -1140,8 +1161,8 @@ struct Set<Element: Hashable>: Sequence, Equatable, CustomStringConvertible {
         }
         return out
     }
-    func union(_ other: [Element]) -> Set<Element> {
-        return union(Set<Element>(other))
+    func union<S: Sequence>(_ other: S) -> Set<Element> where S.Element == Element {
+        return union(Set<Element>(__tsCollect(other)))
     }
     func intersection(_ other: Set<Element>) -> Set<Element> {
         var out = Set<Element>()
@@ -1150,8 +1171,8 @@ struct Set<Element: Hashable>: Sequence, Equatable, CustomStringConvertible {
         }
         return out
     }
-    func intersection(_ other: [Element]) -> Set<Element> {
-        return intersection(Set<Element>(other))
+    func intersection<S: Sequence>(_ other: S) -> Set<Element> where S.Element == Element {
+        return intersection(Set<Element>(__tsCollect(other)))
     }
     func subtracting(_ other: Set<Element>) -> Set<Element> {
         var out = Set<Element>()
@@ -1160,8 +1181,8 @@ struct Set<Element: Hashable>: Sequence, Equatable, CustomStringConvertible {
         }
         return out
     }
-    func subtracting(_ other: [Element]) -> Set<Element> {
-        return subtracting(Set<Element>(other))
+    func subtracting<S: Sequence>(_ other: S) -> Set<Element> where S.Element == Element {
+        return subtracting(Set<Element>(__tsCollect(other)))
     }
     func symmetricDifference(_ other: Set<Element>) -> Set<Element> {
         return subtracting(other).union(other.subtracting(self))
@@ -1169,8 +1190,8 @@ struct Set<Element: Hashable>: Sequence, Equatable, CustomStringConvertible {
     mutating func formUnion(_ other: Set<Element>) {
         self = union(other)
     }
-    mutating func formUnion(_ other: [Element]) {
-        self = union(other)
+    mutating func formUnion<S: Sequence>(_ other: S) where S.Element == Element {
+        self = union(Set<Element>(__tsCollect(other)))
     }
     mutating func formIntersection(_ other: Set<Element>) {
         self = intersection(other)
@@ -1178,8 +1199,8 @@ struct Set<Element: Hashable>: Sequence, Equatable, CustomStringConvertible {
     mutating func subtract(_ other: Set<Element>) {
         self = subtracting(other)
     }
-    mutating func subtract(_ other: [Element]) {
-        self = subtracting(other)
+    mutating func subtract<S: Sequence>(_ other: S) where S.Element == Element {
+        self = subtracting(Set<Element>(__tsCollect(other)))
     }
     mutating func formSymmetricDifference(_ other: Set<Element>) {
         self = symmetricDifference(other)
@@ -1304,7 +1325,13 @@ func __tsShuffle<T>(_ xs: inout [T]) {
         i -= 1
     }
 }
-struct Range: Sequence, Equatable, CustomStringConvertible {
+func __tsBetween(_ x: Int, _ low: Int, _ high: Int) -> Int {
+    return x < low ? low : x > high ? high : x
+}
+protocol RangeExpression {
+    func __range() -> Range
+}
+struct Range: Sequence, Equatable, CustomStringConvertible, RangeExpression {
     let lowerBound: Int
     let upperBound: Int
     var count: Int {
@@ -1315,6 +1342,56 @@ struct Range: Sequence, Equatable, CustomStringConvertible {
     }
     func contains(_ value: Int) -> Bool {
         return value >= lowerBound && value < upperBound
+    }
+    func __range() -> Range {
+        return self
+    }
+    func overlaps(_ other: Range) -> Bool {
+        return !isEmpty && !other.isEmpty && lowerBound < other.upperBound && other.lowerBound < upperBound
+    }
+    func overlaps(_ other: ClosedRange) -> Bool {
+        return !isEmpty && lowerBound <= other.upperBound && other.lowerBound < upperBound
+    }
+    func clamped(to limits: Range) -> Range {
+        let lower = __tsBetween(lowerBound, limits.lowerBound, limits.upperBound)
+        return __tsRange(lower, __tsBetween(upperBound, limits.lowerBound, limits.upperBound))
+    }
+    var first: Int? {
+        return isEmpty ? nil : lowerBound
+    }
+    var last: Int? {
+        return isEmpty ? nil : upperBound - 1
+    }
+    func min() -> Int? {
+        return first
+    }
+    func max() -> Int? {
+        return last
+    }
+    var startIndex: Int {
+        return lowerBound
+    }
+    var endIndex: Int {
+        return upperBound
+    }
+    var indices: Range {
+        return __tsRange(lowerBound, upperBound)
+    }
+    func prefix(_ n: Int) -> Range {
+        precondition(n >= 0, "Can't take a prefix of negative length from a collection")
+        return __tsRange(lowerBound, lowerBound + __tsAtMost(n, count))
+    }
+    func suffix(_ n: Int) -> Range {
+        precondition(n >= 0, "Can't take a suffix of negative length from a collection")
+        return __tsRange(endIndex - __tsAtMost(n, count), endIndex)
+    }
+    func dropFirst(_ n: Int = 1) -> Range {
+        precondition(n >= 0, "Can't drop a negative number of elements from a collection")
+        return __tsRange(lowerBound + __tsAtMost(n, count), endIndex)
+    }
+    func dropLast(_ n: Int = 1) -> Range {
+        precondition(n >= 0, "Can't drop a negative number of elements from a collection")
+        return __tsRange(lowerBound, endIndex - __tsAtMost(n, count))
     }
     func randomElement() -> Int? {
         return isEmpty ? nil : __tsRandomInt(lowerBound, upperBound, false)
@@ -1329,7 +1406,7 @@ struct Range: Sequence, Equatable, CustomStringConvertible {
         return "\(lowerBound)..<\(upperBound)"
     }
 }
-struct ClosedRange: Sequence, Equatable, CustomStringConvertible {
+struct ClosedRange: Sequence, Equatable, CustomStringConvertible, RangeExpression {
     let lowerBound: Int
     let upperBound: Int
     var count: Int {
@@ -1340,6 +1417,53 @@ struct ClosedRange: Sequence, Equatable, CustomStringConvertible {
     }
     func contains(_ value: Int) -> Bool {
         return value >= lowerBound && value <= upperBound
+    }
+    func __range() -> Range {
+        return __tsRange(lowerBound, upperBound + 1)
+    }
+    func overlaps(_ other: ClosedRange) -> Bool {
+        return lowerBound <= other.upperBound && other.lowerBound <= upperBound
+    }
+    func overlaps(_ other: Range) -> Bool {
+        return !other.isEmpty && lowerBound < other.upperBound && other.lowerBound <= upperBound
+    }
+    func clamped(to limits: ClosedRange) -> ClosedRange {
+        let lower = __tsBetween(lowerBound, limits.lowerBound, limits.upperBound)
+        return lower...__tsBetween(upperBound, limits.lowerBound, limits.upperBound)
+    }
+    var first: Int? {
+        return isEmpty ? nil : lowerBound
+    }
+    var last: Int? {
+        return isEmpty ? nil : upperBound
+    }
+    func min() -> Int? {
+        return first
+    }
+    func max() -> Int? {
+        return last
+    }
+    var __end: Int {
+        return upperBound + 1
+    }
+    var indices: Range {
+        return __tsRange(lowerBound, upperBound + 1)
+    }
+    func prefix(_ n: Int) -> Range {
+        precondition(n >= 0, "Can't take a prefix of negative length from a collection")
+        return __tsRange(lowerBound, lowerBound + __tsAtMost(n, count))
+    }
+    func suffix(_ n: Int) -> Range {
+        precondition(n >= 0, "Can't take a suffix of negative length from a collection")
+        return __tsRange(__end - __tsAtMost(n, count), __end)
+    }
+    func dropFirst(_ n: Int = 1) -> Range {
+        precondition(n >= 0, "Can't drop a negative number of elements from a collection")
+        return __tsRange(lowerBound + __tsAtMost(n, count), __end)
+    }
+    func dropLast(_ n: Int = 1) -> Range {
+        precondition(n >= 0, "Can't drop a negative number of elements from a collection")
+        return __tsRange(lowerBound, __end - __tsAtMost(n, count))
     }
     func randomElement() -> Int? {
         return __tsRandomInt(lowerBound, upperBound, true)
@@ -1503,6 +1627,9 @@ func readLine(strippingNewline: Bool = true) -> String? {
 }
 struct Duration: Comparable, CustomStringConvertible {
     let _nanoseconds: Int
+    var components: (seconds: Int64, attoseconds: Int64) {
+        return (Int64(_nanoseconds / 1_000_000_000), Int64(_nanoseconds % 1_000_000_000) * 1_000_000_000)
+    }
     static var zero: Duration {
         return Duration(_nanoseconds: 0)
     }
@@ -2732,7 +2859,7 @@ pub(super) fn add_prelude(program: &mut Program, foundation: bool) {
     let (volatile, synchronization) = (imports("_Volatile"), imports("Synchronization"));
     let own: std::collections::HashSet<String> =
         program.items.iter().filter_map(item_name).map(str::to_string).collect();
-    let mut sources = vec![PRELUDE];
+    let mut sources = vec![PRELUDE, MEMBERS];
     if foundation {
         sources.extend([FOUNDATION, FORMAT, JSON, FOUNDATION_JSON]);
     } else if uses_codable(program) {
@@ -2828,6 +2955,7 @@ pub(super) fn inline_array(n: impl std::fmt::Display) -> String {
 pub(super) fn sources() -> String {
     let sections = [
         ("prelude", PRELUDE),
+        ("members", MEMBERS),
         ("foundation", FOUNDATION),
         ("format", FORMAT),
         ("json", JSON),
@@ -2852,6 +2980,7 @@ pub(super) fn library_names() -> &'static std::collections::HashMap<String, bool
     NAMES.get_or_init(|| {
         let sources = [
             PRELUDE,
+            MEMBERS,
             FOUNDATION,
             FORMAT,
             JSON,

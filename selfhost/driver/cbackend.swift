@@ -1040,6 +1040,9 @@ final class CBackend {
         case "write":
             let a = try address()
             emit("ts_rt_out(\(memory(a)), \(values[try nextValue()]));")
+        case "trap.write":
+            let a = try address()
+            emit("ts_rt_trap(\(memory(a)), \(values[try nextValue()]));")
         case "args.get":
             emit("ts_rt_args_get(m + \(try address()));")
         case "jump":

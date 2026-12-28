@@ -643,7 +643,10 @@ extension Checker {
         // Swift calls a superclass `init()` implicitly at the end.
         var body = f.body
         if subclass && !callsSuperInit(body) {
-            let call = Expr.call(.method(.name("super"), "init"), []).placed(f.endAt, end: noPlace)
+            var call = Expr.call(.method(.name("super"), "init"), []).placed(f.endAt, end: noPlace)
+            for s in structs[info.superclass!]!.inits where s.labels.isEmpty && s.throwsType != nil {
+                call = Expr.tryExpr("plain", call).placed(f.endAt, end: noPlace)
+            }
             body.append(Stmt.expr(call).placed(f.endAt, end: noPlace))
         }
         var walk = InitWalk(

@@ -1132,7 +1132,7 @@ impl Checker {
     /// `task.value` is a call of the task's `__value()`, which waits.
     pub(super) fn throwing_task_value(&mut self, e: &mut Expr) -> Result<()> {
         let ExprKind::Member(base, name, span) = &e.kind else { return Ok(()) };
-        if name != "value" || self.user_task {
+        if name != "value" || self.user_task || self.type_name_expr(base).is_some() {
             return Ok(());
         }
         let t = self.expr(&mut (**base).clone(), None)?;
@@ -1232,6 +1232,7 @@ impl Checker {
         let closure = Closure {
             params: Vec::new(),
             implicit_params: false,
+            used_params: 0,
             ret,
             throws,
             is_async: true,

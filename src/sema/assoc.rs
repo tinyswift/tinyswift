@@ -40,7 +40,7 @@ impl Checker {
     /// `base.Member`: an associated type or nested alias of a resolved type.
     pub(super) fn member_type(&mut self, base: Type, member: &str, span: Span) -> Result<Type> {
         if member == "Element"
-            && let Some(e) = base.array_elem()
+            && let Some(e) = builtin_element(base)
         {
             return Ok(e);
         }
@@ -103,6 +103,12 @@ impl Checker {
         let Some(declared) = self.declared_conforms.get(&decl_name) else { return Ok(None) };
         let protos = self.protocol_closure(declared.iter().map(|(p, _)| p.clone()));
         let Some(decls) = self.type_decls.get(&id) else { return Ok(None) };
+        // A type parameter of that name is the associated type.
+        if let Some(t) = decls.params.get(member)
+            && *member != decl_name
+        {
+            return Ok(Some(*t));
+        }
         let mut found: Option<TypeRef> = None;
         for p in protos {
             let Some(pd) = self.protocols.get(&p) else { continue };
@@ -159,6 +165,7 @@ impl Checker {
         &mut self,
         fname: &str,
         generics: &[GenericParam],
+        outer: &HashMap<String, Type>,
         bound: &HashMap<String, Type>,
         span: Span,
     ) -> Result<()> {
@@ -179,7 +186,9 @@ impl Checker {
                     }
                     AssocReq::Same(m, mspan, tr) => {
                         let t = self.member_type(base, m, *mspan)?;
-                        let saved = std::mem::replace(&mut self.type_params, bound.clone());
+                        let mut scope = outer.clone();
+                        scope.extend(bound.iter().map(|(n, t)| (n.clone(), *t)));
+                        let saved = std::mem::replace(&mut self.type_params, scope);
                         let other = self.resolve_type(tr);
                         self.type_params = saved;
                         let other = other?;

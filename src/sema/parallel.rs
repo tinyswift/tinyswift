@@ -696,6 +696,7 @@ pub(super) fn lock_actors(program: &mut Program, cx: &mut Checker) {
         let mut body = Block { stmts: vec![Stmt { kind: StmtKind::Return(Some(read)), span }] };
         on_actor(&mut body, Type::Class(id), span);
         decl.methods.push(FuncDecl {
+            body_end: None,
             is_override: false,
             consuming: false,
             extern_c: None,
@@ -728,7 +729,7 @@ pub(super) fn lock_actors(program: &mut Program, cx: &mut Checker) {
                 inouts: Vec::new(),
                 escaping: Vec::new(),
                 captures: Vec::new(),
-                variadic: Vec::new(),
+                passing: Vec::new(),
                 rethrows: false,
                 owned: Vec::new(),
                 consuming_self: false,

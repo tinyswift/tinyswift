@@ -26,6 +26,7 @@ pub mod sema;
 pub mod semver;
 pub mod sha256;
 pub mod tar;
+pub mod token_rules;
 pub mod unicode;
 pub mod unsafety;
 pub mod wasm;

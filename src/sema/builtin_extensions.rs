@@ -498,7 +498,7 @@ impl Checker {
         let fits = |f: &FuncDecl| {
             let defaults: Vec<Option<Expr>> = f.params.iter().map(|p| p.default.clone()).collect();
             f.kind == FuncKind::Init
-                && fill_defaults(&param_labels(f), &defaults, &param_variadic(f), &mut args.to_vec())
+                && fill_defaults(&param_labels(f), &defaults, &param_passing(f), &mut args.to_vec())
         };
         if stdlib::is_library(at) || !s.methods.iter().any(fits) || self.lookup(name).is_some() {
             return Ok(None);
@@ -543,6 +543,7 @@ fn forwarder(
 ) -> FuncDecl {
     let value = if ret.is_some() { StmtKind::Return(Some(value)) } else { StmtKind::Expr(value) };
     FuncDecl {
+        body_end: None,
         is_override: false,
         consuming: false,
         throws: None,

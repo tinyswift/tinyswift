@@ -4,8 +4,13 @@
 //! runtime) so any C compiler — gcc, clang, or a cross toolchain for a
 //! microcontroller — can turn it into a native binary.
 
+mod order;
+
 use crate::ast::*;
-use crate::sema::{Checked, Description, FuncSig, OperatorSymbols, Witness, is_mutating_array_op, is_nil_lit};
+use crate::sema::{
+    Checked, Description, FuncSig, Nested, OperatorSymbols, Witness, bound_before_arguments, is_mutating_array_op,
+    is_nil_lit,
+};
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write;
 
@@ -47,6 +52,7 @@ pub fn generate(checked: &Checked, module: &str) -> String {
         checked,
         in_mutating: false,
         in_init: false,
+        held: HashSet::new(),
         statics: HashSet::new(),
         scopes: Vec::new(),
         lits: std::collections::HashMap::new(),
@@ -412,9 +418,9 @@ pub fn generate(checked: &Checked, module: &str) -> String {
             let args: Vec<String> = f.params.iter().map(|p| var(&p.name)).collect();
             // A failing initializer frees the new object.
             let run = if sig.throws.is_some() {
-                "(void){}__i({});\n    if (ts_error.box) {{ ts_release(v_self); return NULL; }}\n    return v_self;"
+                "(void){}_u2E_new({});\n    if (ts_error.box) {{ ts_release(v_self); return NULL; }}\n    return v_self;"
             } else {
-                "return {}__i({});"
+                "return {}_u2E_new({});"
             };
             let run = run
                 .replacen("{}", &func(&sig.symbol), 1)
@@ -911,6 +917,8 @@ struct Gen<'a> {
     indent: usize,
     tmp: usize,
     checked: &'a Checked,
+    /// The operands to copy at once (see `order`).
+    held: HashSet<*const Expr>,
     /// Inside a `mutating` method, `self` is a pointer.
     in_mutating: bool,
     /// Inside an `init`, which returns `self`.
@@ -1268,7 +1276,7 @@ impl<'a> Gen<'a> {
         for (p, t) in f.params.iter().zip(&sig.params) {
             ps.push(format!("{} {}", c_type(*t), var(&p.name)));
         }
-        Some(format!("static {n} {}__i({})", func(&sig.symbol), ps.join(", ")))
+        Some(format!("static {n} {}_u2E_new({})", func(&sig.symbol), ps.join(", ")))
     }
 
     /// One function per overridden method that calls the implementation
@@ -1551,6 +1559,7 @@ impl<'a> Gen<'a> {
     }
 
     fn stmt(&mut self, s: &Stmt) {
+        self.note_held(s);
         match &s.kind {
             StmtKind::VarDecl { name, init: None, resolved, .. } => {
                 // Zero (and so releasable) until assigned. Globals start zeroed.
@@ -1965,6 +1974,15 @@ impl<'a> Gen<'a> {
     /// Returns a C expression. Calls are hoisted into temporaries where
     /// needed so that evaluation order matches Swift's left-to-right order.
     fn expr(&mut self, e: &Expr) -> String {
+        let v = self.expr_inner(e);
+        if self.held.is_empty() || !self.held.remove(&std::ptr::from_ref(e)) {
+            return v;
+        }
+        let v = self.hoist(e.ty, v);
+        if self.managed(e.ty) { self.owned(e.ty, &self.retain_e(e.ty, &v)) } else { v }
+    }
+
+    fn expr_inner(&mut self, e: &Expr) -> String {
         match &e.kind {
             ExprKind::Try(_, x) | ExprKind::Await(x) | ExprKind::Checked(x) => self.expr(x),
             ExprKind::Int(v) => {
@@ -2047,10 +2065,7 @@ impl<'a> Gen<'a> {
             ExprKind::ForceUnwrap(x) => {
                 let v = self.expr(x);
                 let t = self.hoist(x.ty, v);
-                self.line(&format!(
-                    "if (!{}) ts_fatal(\"Unexpectedly found nil while unwrapping an Optional value\");",
-                    opt_has(x.ty, &t)
-                ));
+                self.line(&format!("if (!{}) ts_fatal(\"{NIL_MSG}\");", opt_has(x.ty, &t)));
                 format!("{t}.val")
             }
             ExprKind::BindOptional(x) => {
@@ -2069,6 +2084,9 @@ impl<'a> Gen<'a> {
                 self.line("{");
                 self.indent += 1;
                 self.opt_labels.push(label.clone());
+                if let Some(bound) = bound_before_arguments(inner) {
+                    self.expr(bound);
+                }
                 let v = self.expr(inner);
                 self.opt_labels.pop();
                 if e.ty == Type::Void {
@@ -3012,7 +3030,7 @@ impl<'a> Gen<'a> {
                 let owned = sig.owned.clone();
                 all.extend(self.args_owned(args, &owned));
                 if sig.kind == FuncKind::Init {
-                    format!("(void){}__i({})", func(symbol), all.join(", "))
+                    format!("(void){}_u2E_new({})", func(symbol), all.join(", "))
                 } else {
                     format!("{}({})", func(symbol), all.join(", "))
                 }
@@ -3123,6 +3141,30 @@ impl<'a> Gen<'a> {
             ExprKind::TupleField(base, i) => format!("{}.p{i}", self.place(base)),
             ExprKind::Paren(inner) => self.place(inner),
             ExprKind::Access(x, a) => self.access(x, a),
+            ExprKind::ForceUnwrap(x) | ExprKind::BindOptional(x) => {
+                let absent = match &e.kind {
+                    ExprKind::ForceUnwrap(_) => format!("ts_fatal(\"{NIL_MSG}\")"),
+                    _ => format!("goto {}", self.opt_labels.last().expect("optional chain label")),
+                };
+                if let ExprKind::Subscript(base, index) = &x.without_parens().kind
+                    && base.ty.dict_types().is_some()
+                {
+                    let kv = self.expr(index);
+                    let k = self.hoist(index.ty, kv);
+                    let b = self.place(base);
+                    self.line(&format!("if (!ts_dict_get({b}, &{k})) {absent};"));
+                    let p = self.fresh();
+                    self.line(&format!(
+                        "{} *{p} = ts_dict_slot(&{b}, &{}, &{k}, NULL);",
+                        c_type(e.ty),
+                        dict_desc(base.ty)
+                    ));
+                    return format!("(*{p})");
+                }
+                let p = self.place(x);
+                self.line(&format!("if (!{}) {absent};", opt_has(x.ty, &p)));
+                format!("{p}.val")
+            }
             _ => self.expr(e),
         }
     }
@@ -3587,7 +3629,14 @@ impl<'a> Gen<'a> {
             return String::new();
         }
         let n = struct_c_name(id);
-        format!("    {{ ts_str d_ = ts_desc_{n}(v); ts_print_str(d_); ts_release(d_); return; }}\n")
+        let print = match self.checked.nested_description(id) {
+            Nested::Plain => "ts_print_str(d_);".to_string(),
+            Nested::Quoted => "if (qualified) ts_print_quoted(d_); else ts_print_str(d_);".to_string(),
+            Nested::Named(name) => format!(
+                "if (qualified) ts_print_cstr(\"{name}(\"); ts_print_str(d_); if (qualified) ts_print_cstr(\")\");"
+            ),
+        };
+        format!("    {{ ts_str d_ = ts_desc_{n}(v); {print} ts_release(d_); return; }}\n")
     }
 
     fn ensure_type(&mut self, t: Type) {
@@ -3598,6 +3647,11 @@ impl<'a> Gen<'a> {
         if let Some((k, v)) = t.dict_types() {
             self.ensure_elem(k);
             return self.ensure_elem(v);
+        }
+        if self.ensuring > 0 && matches!(t, Type::Class(_)) {
+            // Only pointed to, and its object may hold the type being defined.
+            self.deferred.push(t);
+            return;
         }
         self.ensuring += 1;
         self.ensure_value_type(t);
@@ -4014,6 +4068,20 @@ impl<'a> Gen<'a> {
         if name == crate::sema::SWAP_CONTENTS {
             return self.swap_contents(args);
         }
+        // The message is only computed if the condition is false.
+        if let ("precondition", [cond, message]) = (name, args)
+            && contains_call(&message.value)
+        {
+            let c = self.expr(&cond.value);
+            let c = self.hoist(Type::Bool, c);
+            self.line(&format!("if (!{c}) {{"));
+            self.indent += 1;
+            let m = self.expr(&message.value);
+            self.line(&format!("ts_precondition(false, {m});"));
+            self.indent -= 1;
+            self.line("}");
+            return "((void)0)".into();
+        }
         let vals = self.args(args);
         match name {
             "print" => unreachable!("print is a statement-level builtin"),
@@ -4284,6 +4352,8 @@ fn is_equatable(checked: &Checked, t: Type) -> bool {
 fn contains_call_any(args: &[Arg]) -> bool {
     args.iter().any(|a| contains_call(&a.value))
 }
+
+const NIL_MSG: &str = "Unexpectedly found nil while unwrapping an Optional value";
 
 /// Exclusive access (`sema::exclusivity`): the accesses in progress, a list
 /// through the stack frames of the calls they last for.
@@ -4698,6 +4768,35 @@ static void ts_report_live(void) { fprintf(stderr, "tinyswift: %lld live objects
 #define TS_LIVE(d) ((void)0)
 #endif
 
+/* Destroying an object releases what it holds, which may destroy more. So
+   that a long list doesn't need a stack as deep as it is long, objects that
+   would be destroyed at more than this depth wait on a list, linked through
+   their (negative) reference counts, for the outermost one to finish. */
+#define TS_MAX_DYING 500
+static TS_THREAD int ts_dying;
+static TS_THREAD ts_obj *ts_dying_next;
+static void ts_destroy(ts_obj *o) {
+    if (o->destroy) {
+        if (ts_dying >= TS_MAX_DYING) {
+            o->rc = INT64_MIN / 2 + (int64_t)(intptr_t)ts_dying_next;
+            ts_dying_next = o;
+            return;
+        }
+        ts_dying++;
+        o->destroy(o);
+        while (ts_dying == 1 && ts_dying_next) {
+            TS_LIVE(-1);
+            free(o);
+            o = ts_dying_next;
+            ts_dying_next = (ts_obj *)(intptr_t)(o->rc - INT64_MIN / 2);
+            o->destroy(o);
+        }
+        ts_dying--;
+    }
+    TS_LIVE(-1);
+    free(o);
+}
+
 static inline void ts_release(void *p) {
     ts_obj *o = p;
 #if defined(TS_PARALLEL) && !defined(TS_WEAK)
@@ -4708,9 +4807,7 @@ static inline void ts_release(void *p) {
 #else
     if (o && TS_RC_LOAD(o) > 0 && TS_RC_ADD(o, -1) == 0) {
 #endif
-        if (o->destroy) o->destroy(o);
-        TS_LIVE(-1);
-        free(o);
+        ts_destroy(o);
     }
 }
 
@@ -4843,7 +4940,10 @@ static void *ts_weak_load(const ts_wbox *b) {
     return o;
 }
 #else
-static inline void *ts_weak_get(const ts_wbox *b) { return b ? b->target : NULL; }
+/* The object, unless it is waiting to be destroyed. */
+static inline void *ts_weak_get(const ts_wbox *b) {
+    return b && b->target && ((ts_obj *)b->target)->rc > 0 ? b->target : NULL;
+}
 #endif
 
 static void ts_weak_assign(ts_wbox **slot, void *obj) {

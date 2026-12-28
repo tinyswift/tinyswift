@@ -670,8 +670,20 @@ fn error_tests() {
 /// `scripts/swift-redeclarations.sh` asks about the same programs.
 #[test]
 fn redeclarations() {
+    first_errors(include_str!("redeclarations.txt"), 650);
+}
+
+/// Programs that break one rule each, and valid ones close to them.
+/// `scripts/swift-rejected.sh` asks Swift about the same programs.
+#[test]
+fn rejected() {
+    first_errors(include_str!("rejected.txt"), 80);
+}
+
+/// Checks the programs in `text`, each of which starts with the line
+/// `// name: line:column message` or `// name: ok`.
+fn first_errors(text: &str, least: usize) {
     let mut failures = Vec::new();
-    let text = include_str!("redeclarations.txt");
     let programs = text.strip_prefix("// ").unwrap().split("\n// ");
     let mut count = 0;
     for program in programs {
@@ -687,7 +699,7 @@ fn redeclarations() {
         }
         count += 1;
     }
-    assert!(failures.is_empty() && count > 650, "{count} programs\n{}", failures.join("\n"));
+    assert!(failures.is_empty() && count > least, "{count} programs\n{}", failures.join("\n"));
 }
 
 #[test]

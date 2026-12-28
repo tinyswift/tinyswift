@@ -3,7 +3,7 @@
 // interpreter or as WebAssembly.
 //
 // It may use the memory intrinsics `_tsLoad8/32/64`, `_tsStore8/32/64`,
-// `_tsWrite(address, count)`, `_tsDoubleBits`/`_tsFloatBits`/`_tsDoubleFromBits` and
+// `_tsWrite(address, count)`, `_tsTrapWrite(address, count)`, `_tsDoubleBits`/`_tsFloatBits`/`_tsDoubleFromBits` and
 // `_tsMemorySize()`/`_tsMemoryGrow(pages)`, `_tsRead(address, count)`,
 // `_tsArgsSizes()`/`_tsArgsGet(address)`, `_tsFileOpen/Read/Write/Close/Remove`,
 // but no global variables. `_tsThread()` is the address of the running
@@ -574,6 +574,57 @@ func _tsExtend(_ p: Int, _ old: Int, _ new: Int) -> Bool {
     }
     _tsStore64(_heapTop(), UInt64(end))
     return true
+}
+
+// ---- destroying objects ----------------------------------------------------
+// Destroying an object releases what it holds, which may destroy more. So
+// that a long list doesn't need a stack as deep as it is long, objects that
+// would be destroyed at a depth of more than 500 wait on a list, linked
+// through their reference counts, until the outermost one is destroyed.
+// Those counts stay above the ones of living objects (see `DYING` in
+// ir/lower.rs).
+
+func _waiting() -> Int { _tsThread() + 5344 }
+/// Whether the objects that waited are being destroyed now.
+func _destroysWaiting() -> Int { _tsThread() + 5352 }
+/// The depth, for the self-hosted front end (which passes it to no function).
+func _dying() -> Int { _tsThread() + 5360 }
+
+func _tsWait(_ p: Int) {
+    _tsStore64(p, _tsLoad64(_waiting()) &+ 1_099_511_627_776)
+    _tsStore64(_waiting(), UInt64(p))
+}
+
+func _tsAnyWaiting() -> Bool {
+    _tsLoad64(_waiting()) != 0 && _tsLoad64(_destroysWaiting()) == 0
+}
+
+/// The next object that waited, or 0.
+func _tsNextWaiting() -> Int {
+    let p = Int(_tsLoad64(_waiting()))
+    _tsStore64(_destroysWaiting(), p == 0 ? 0 : 1)
+    if p != 0 {
+        _tsStore64(_waiting(), _tsLoad64(p) &- 1_099_511_627_776)
+    }
+    return p
+}
+
+/// Before the object `p` is destroyed: the depth for `_tsDestroyed`, or -1
+/// if it has to wait.
+func _tsDestroys(_ p: Int) -> Int {
+    let depth = Int(_tsLoad64(_dying()))
+    if depth >= 500 {
+        _tsWait(p)
+        return -1
+    }
+    _tsStore64(_dying(), UInt64(depth + 1))
+    return depth
+}
+
+/// When an object has been destroyed: the next one to destroy, or 0.
+func _tsDestroyed(_ depth: Int) -> Int {
+    _tsStore64(_dying(), UInt64(depth))
+    return depth == 0 ? _tsNextWaiting() : 0
 }
 
 /// The number of blocks allocated and not yet freed.
@@ -2601,6 +2652,12 @@ func _tsWriteFile(_ path: Int, _ s: Int) -> Bool {
         done += wrote
     }
     return _tsFileClose(h) == 0 && ok
+}
+
+/// Traps with a message made of strings `prefix` and `s`.
+func _tsTrapSaying(_ prefix: Int, _ s: Int) {
+    let line = _tsStrAppendByte(_tsStrAppend(_tsStrAppend(0, prefix), s), 10)
+    _tsTrapWrite(line + 32, _tsStrCount(line))
 }
 
 func _tsFileExists(_ path: Int) -> Bool {

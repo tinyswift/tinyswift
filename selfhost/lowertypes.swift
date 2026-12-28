@@ -382,6 +382,29 @@ extension Lower {
         return out
     }
 
+    // How the description of a library type shows inside another value,
+    // where Swift prints its `debugDescription`: "quoted", as the argument
+    // of a name, or "" (as anywhere else).
+    func nestedDescription(_ n: String) -> String {
+        if !c.isLibraryType(n) {
+            return ""
+        }
+        switch c.genericBase(n) {
+        case "Set":
+            return "Set"
+        case "ArraySlice":
+            return "ArraySlice"
+        case "Range", "__DoubleRange":
+            return "Range"
+        case "ClosedRange", "__DoubleClosedRange":
+            return "ClosedRange"
+        case "Unicode.Scalar":
+            return "quoted"
+        default:
+            return ""
+        }
+    }
+
     func showValue(_ buffer: Int, _ v: Val, _ nested: Bool) throws -> Int {
         switch v.ty {
         case .bool:
@@ -407,7 +430,15 @@ extension Lower {
             let i = info(n)
             if c.conformsTo(n, "CustomStringConvertible") {
                 let s = try property(v, n, "description", .string)
-                let r = append(buffer, s.id)
+                let kind = nested ? nestedDescription(n) : ""
+                var r = buffer
+                if kind == "quoted" {
+                    r = callRaw("rt:_tsStrAppendEscaped", [r, s.id], ["Int"])[0]
+                } else if kind == "" {
+                    r = append(r, s.id)
+                } else {
+                    r = append(append(append(r, text(kind + "(")), s.id), text(")"))
+                }
                 drop(s)
                 return r
             }

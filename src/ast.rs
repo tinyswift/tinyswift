@@ -656,6 +656,8 @@ pub struct Closure {
     pub params: Vec<(String, Option<TypeRef>, Span)>,
     /// No `in` header: parameters are `$0`, `$1`, ...
     pub implicit_params: bool,
+    /// How many parameters its body uses, by the highest of `$0`, `$1`, ...
+    pub used_params: usize,
     pub ret: Option<TypeRef>,
     /// Written `throws`, or (after type checking) a body that throws.
     pub throws: bool,
@@ -673,6 +675,29 @@ pub struct Closure {
     pub captures: Vec<Capture>,
     pub param_types: Vec<Type>,
     pub ret_type: Type,
+}
+
+impl Closure {
+    /// The closure that an `@autoclosure` parameter gets for `value`.
+    pub fn delaying(value: Expr) -> Expr {
+        let span = value.span;
+        let c = Closure {
+            params: Vec::new(),
+            implicit_params: true,
+            used_params: 0,
+            ret: None,
+            is_async: false,
+            throws: false,
+            trailing: false,
+            body: Block { stmts: vec![Stmt { kind: StmtKind::Expr(value), span }] },
+            symbol: String::new(),
+            capture_list: Vec::new(),
+            captures: Vec::new(),
+            param_types: Vec::new(),
+            ret_type: Type::Unknown,
+        };
+        Expr::new(ExprKind::Closure(Box::new(c)), span)
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -703,6 +728,14 @@ pub struct Expr {
 impl Expr {
     pub fn new(kind: ExprKind, span: Span) -> Self {
         Expr { kind, span, ty: Type::Unknown }
+    }
+
+    /// `x` in `((x))`.
+    pub fn without_parens(&self) -> &Expr {
+        match &self.kind {
+            ExprKind::Paren(x) => x.without_parens(),
+            _ => self,
+        }
     }
 }
 
@@ -913,6 +946,30 @@ pub struct Param {
     /// `xs: Int...`: the arguments in its place are passed as an array
     /// (the parameter's type, `[Int]`).
     pub variadic: bool,
+    /// `@autoclosure`: the argument is an expression that the function
+    /// evaluates by calling the parameter.
+    pub autoclosure: bool,
+}
+
+/// How a call's arguments become the argument of a parameter.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Passing {
+    /// One argument, as it is written.
+    Value,
+    /// The arguments of a variadic parameter: an array.
+    Pack,
+    /// The expression for an `@autoclosure` parameter: a closure.
+    Autoclosure,
+}
+
+impl Param {
+    pub fn passing(&self) -> Passing {
+        match self {
+            Param { variadic: true, .. } => Passing::Pack,
+            Param { autoclosure: true, .. } => Passing::Autoclosure,
+            _ => Passing::Value,
+        }
+    }
 }
 
 /// How a parameter receives its argument.
@@ -970,6 +1027,9 @@ pub struct FuncDecl {
     pub params: Vec<Param>,
     pub ret: Option<TypeRef>,
     pub body: Block,
+    /// Where the body ends, if not where the declaration does: that of
+    /// `get { ... }` in a property.
+    pub body_end: Option<usize>,
     pub span: Span,
 }
 
@@ -1253,6 +1313,8 @@ pub struct Program {
     pub final_classes: Vec<(String, Span)>,
     /// Where the names of the methods declared `nonisolated` start.
     pub nonisolated: Vec<usize>,
+    /// Where the initializers marked `required` are.
+    pub required_inits: Vec<usize>,
     /// Where the names of the constants declared `async let` start.
     pub async_lets: Vec<usize>,
     /// What is marked `@MainActor`: where the names of functions and types,

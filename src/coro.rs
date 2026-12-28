@@ -716,9 +716,14 @@ static void ts_par_init(void) {
     }
     ts_par_nworkers = (int)n;
     ts_par_running = (int)n + 1;
+    /* As much stack as the main thread has: some systems give new threads
+       far less (128 KB with musl, 512 KB on macOS). */
+    pthread_attr_t attr;
+    pthread_attr_init(&attr);
+    pthread_attr_setstacksize(&attr, (size_t)8 << 20);
     for (int i = 0; i < n; i++) {
         pthread_t t;
-        if (pthread_create(&t, 0, ts_par_thread, ts_par_workers[i]) != 0) {
+        if (pthread_create(&t, &attr, ts_par_thread, ts_par_workers[i]) != 0) {
             static const char msg[] = "Fatal error: cannot start a thread\n";
             (void)!write(2, msg, sizeof msg - 1);
             abort();

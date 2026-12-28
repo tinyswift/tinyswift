@@ -1,0 +1,856 @@
+// Checks generic code on its own, as src/sema/standins.rs does, not only
+// the instances that a program makes: a second pass over a program that
+// passed the first uses each generic declaration with stand-ins for its
+// parameters, made-up types that have what the parameters' constraints
+// promise and nothing else.
+//
+// Stand-ins are ordinary declarations added to the program,
+// `struct T: P { ... }` with a trap in every member. Where none can be made
+// (numbers), a type that meets the constraints takes its place. Nothing of
+// this pass is compiled, and what it finds "not supported yet" is no error.
+
+// What follows the mark in the names of stand-ins. (Like `privateTag`, no
+// module's name.)
+let standInTag = "0s"
+
+// Whether `name` is that of a stand-in.
+func isStandIn(_ name: String) -> Bool {
+    guard isMarked(name), let parts = splitMark(name) else {
+        return false
+    }
+    return parts.1.hasPrefix(standInTag)
+}
+
+// Types for type parameters, by name.
+typealias Chosen = [(String, TypeRef)]
+
+func chosen(_ map: Chosen, _ name: String) -> TypeRef? {
+    for (n, t) in map where n == name {
+        return t
+    }
+    return nil
+}
+
+// A generic method of a type, by where it is named.
+struct MethodUse {
+    let owner: TypeRef
+    let at: Int
+    let types: Chosen
+}
+
+// How to use what is generic with stand-ins.
+struct StandInUses {
+    // Generic functions, by where they are named.
+    var functions: [(Int, Chosen)] = []
+    // Instances of generic types.
+    var types: [TypeRef] = []
+    var methods: [MethodUse] = []
+}
+
+// A type parameter, and what is known about it.
+struct Subject {
+    let name: String
+    let shown: String
+    let at: Int
+    var protocols: [String]
+    var requirements: [AssocReq]
+    var noncopyable = false
+}
+
+func genericRef(_ name: String, _ args: [TypeRef], _ at: Int) -> TypeRef {
+    var t = TypeRef.generic(name, args)
+    if name == "Array" {
+        t = .array(args[0])
+    } else if name == "Optional" {
+        t = .optional(args[0])
+    } else if name == "Dictionary" {
+        t = .dict(args[0], args[1])
+    }
+    return t.placed(at, end: noPlace)
+}
+
+// `T` and `Item` of `T.Item`; `T` and "" of `T`.
+func memberPath(_ path: String) -> (String, String) {
+    let (first, rest) = splitFirstDot(path)
+    return (first, String(rest.dropFirst()))
+}
+
+// `t` with the parameters in `map` replaced (`T`, and `T` in `T.Item`).
+func replacedNames(_ t: TypeRef, _ map: Chosen) -> TypeRef {
+    let kind: TypeRefKind
+    switch t.kind {
+    case .name(let n):
+        let (first, rest) = memberPath(n)
+        guard let to = chosen(map, first) else {
+            return t
+        }
+        if rest.isEmpty {
+            kind = to.kind
+        } else if case .name(let owner) = to.kind {
+            kind = .name("\(owner).\(rest)")
+        } else {
+            return t
+        }
+    case .optional(let a):
+        kind = .optional(replacedNames(a, map))
+    case .array(let a):
+        kind = .array(replacedNames(a, map))
+    case .dict(let k, let v):
+        kind = .dict(replacedNames(k, map), replacedNames(v, map))
+    case .tuple(let labels, let ts):
+        kind = .tuple(labels, ts.map { replacedNames($0, map) })
+    case .function(let ps, let r, let effects):
+        kind = .function(ps.map { replacedNames($0, map) }, replacedNames(r, map), effects)
+    case .generic(let n, let args):
+        kind = .generic(n, args.map { replacedNames($0, map) })
+    case .opaque, .existential:
+        return t
+    }
+    return TypeRef(kind: kind, at: t.at, namesAt: t.namesAt, end: t.end)
+}
+
+// `{ fatalError(); fatalError() }`: one alone would be the result.
+func trapBody(_ at: Int) -> [Stmt] {
+    let call = Stmt.expr(Expr.call(.name("fatalError"), []).placed(at, end: noPlace)).placed(at, end: noPlace)
+    return [call, call]
+}
+
+func standInMember(_ kind: String, _ name: String, _ params: [FuncParam], _ ret: TypeRef?, _ at: Int) -> FuncDecl {
+    var m = FuncDecl(
+        kind: kind, name: name, generics: [], params: params, isAsync: false, throwing: false, throwsType: nil,
+        ret: ret, body: trapBody(at), at: at, nameAt: at, endAt: at)
+    m.isMutating = kind == "setter"
+    return m
+}
+
+func standInParameter(_ name: String, _ type: TypeRef, _ at: Int) -> FuncParam {
+    return FuncParam(label: nil, name: name, type: type, defaultValue: nil, isInout: false, convention: "", at: at)
+}
+
+// Whether the name `n` (or `n.Item`) is in `t`.
+func mentions(_ t: TypeRef, _ n: String) -> Bool {
+    var word = ""
+    for c in writtenText(t) {
+        if isNameCharacter(c) {
+            word.append(c)
+            continue
+        }
+        if word == n {
+            return true
+        }
+        word = ""
+    }
+    return word == n
+}
+
+// The types in the signature of `f`.
+func signatureTypes(_ f: FuncDecl) -> [TypeRef] {
+    var types = f.params.map { $0.type }
+    if let r = f.ret {
+        types.append(r)
+    }
+    return types
+}
+
+// The different sets of requirements among `all`.
+func distinctSets(_ all: [[TypeRequirement]]) -> [[TypeRequirement]] {
+    var seen: [String: Bool] = [:]
+    var out: [[TypeRequirement]] = []
+    for set in all {
+        var texts: [String] = []
+        for text in requirementTexts(set) where !texts.contains(text) {
+            texts.append(text)
+        }
+        let key = texts.sorted().joined(separator: "\n")
+        if seen[key] == nil {
+            seen[key] = true
+            out.append(set)
+        }
+    }
+    return out
+}
+
+// A number type that conforms to `protocols`, if one of these is only for
+// numbers.
+func numberFor(_ protocols: [String]) -> String? {
+    if !protocols.contains(where: { numberProtocols.contains($0) }) {
+        return nil
+    }
+    if protocols.contains("FloatingPoint") || protocols.contains("BinaryFloatingPoint") {
+        return "Double"
+    }
+    return protocols.contains("UnsignedInteger") ? "UInt" : "Int"
+}
+
+struct StandInMaker {
+    var protocols: [String: ProtocolDecl] = [:]
+    // The parameters of generic types.
+    var generics: [String: [GenericParam]] = [:]
+    var items: [Item] = []
+    // Aliases for what associated types are said to be equal to: these may
+    // use all other stand-ins.
+    var equal: [Item] = []
+    var count = 0
+    var finalClasses: [String] = []
+    var uses = StandInUses()
+
+    // `names` and all they inherit from.
+    func closure(_ names: [String]) -> [String] {
+        var out: [String] = []
+        var stack: [String] = names.reversed()
+        while let p = stack.popLast() {
+            if !out.contains(p) {
+                stack += protocols[p]?.parents ?? []
+                out.append(p)
+            }
+        }
+        return out
+    }
+
+    // Whether a type can be made that conforms to `p`.
+    func knows(_ p: String) -> Bool {
+        let builtin = [
+            "Equatable", "Hashable", "Comparable", "CustomStringConvertible", "Sequence", "IteratorProtocol",
+            "Sendable", "BitwiseCopyable", "Error", "AnyObject",
+        ]
+        return protocols[p] != nil || builtin.contains(p)
+    }
+
+    // A type for the parameter `s`; `nil` if none can be made. `map`: the
+    // types for the other ones. `outer`: the stand-ins this is an
+    // associated type of, with their protocols.
+    mutating func make(_ s: Subject, _ map: Chosen, _ outer: [([String], TypeRef)]) -> TypeRef? {
+        let all = closure(s.protocols)
+        let at = s.at
+        if let number = numberFor(all) {
+            let user = all.contains { protocols[$0] != nil }
+            return user || !s.requirements.isEmpty ? nil : TypeRef.name(number).placed(at, end: noPlace)
+        }
+        let sorted = all.sorted()
+        // `associatedtype Next: P` in `P`: the same type again.
+        if s.requirements.isEmpty && !sorted.isEmpty {
+            for (names, t) in outer where names == sorted {
+                return t
+            }
+        }
+        if outer.count > 4 || !all.allSatisfy({ knows($0) }) || (s.noncopyable && !all.isEmpty) {
+            return nil
+        }
+        let isClass = all.contains("AnyObject")
+        if isClass && ["Equatable", "Hashable", "Comparable", "BitwiseCopyable"].contains(where: { all.contains($0) }) {
+            return nil
+        }
+        count += 1
+        let name = "\(s.shown)\(renameMark)\(standInTag)\(count)"
+        let me = TypeRef.name(name).placed(at, end: noPlace)
+        if !associate(s, name, all, map, outer + [(sorted, me)]) {
+            return nil
+        }
+        guard let methods = members(s, name, all, isClass) else {
+            return nil
+        }
+        var conforms: [String] = []
+        for p in s.protocols where p != "AnyObject" && !conforms.contains(p) {
+            conforms.append(p)
+        }
+        if isClass {
+            finalClasses.append(name)
+        }
+        var body = TypeBody()
+        // A property without a value: nothing can make one.
+        body.fields = [
+            Field(mutable: false, ownership: "", name: "$opaque", type: .name("Int"), defaultValue: nil, at: at, nameAt: at)
+        ]
+        body.methods = methods
+        items.append(
+                .typeDecl(
+                TypeDecl(
+                    kind: isClass ? "class" : "struct", name: name, generics: [], superclass: nil, conforms: conforms,
+                    noncopyable: s.noncopyable, body: body, nameAt: at, conformsAt: conforms.map { _ in at })))
+        return me
+    }
+
+    // Declares the associated types of the stand-in `name` for `s`, which
+    // conforms to `all`. `false` if one cannot be made.
+    mutating func associate(
+        _ s: Subject, _ name: String, _ all: [String], _ map: Chosen, _ around: [([String], TypeRef)]
+    ) -> Bool {
+        let types = map + [(s.name, TypeRef.name(name).placed(s.at, end: noPlace))]
+        var names: [String] = []
+        var wanted: [String: [String]] = [:]
+        func add(_ member: String, _ more: [String]) {
+            if wanted[member] == nil {
+                names.append(member)
+                wanted[member] = []
+            }
+            for p in more where !wanted[member]!.contains(p) {
+                wanted[member, default: []].append(p)
+            }
+        }
+        for p in all {
+            for a in protocols[p]?.assoc ?? [] {
+                add(a.name, a.constraints)
+            }
+        }
+        if all.contains("Sequence") || all.contains("IteratorProtocol") {
+            add("Element", [])
+        }
+        for r in s.requirements {
+            if case .conforms(let m, _, let more) = r {
+                add(m, more)
+            }
+        }
+        for member in names {
+            let protos = wanted[member]!
+            if !protos.allSatisfy({ knows($0) || numberProtocols.contains($0) }) {
+                return false
+            }
+            var same: TypeRef? = nil
+            for r in s.requirements {
+                if case .same(let m, _, let t) = r, m == member, same == nil {
+                    same = replacedNames(t, types)
+                }
+            }
+            if let t = same {
+                equal.append(.typeAlias("\(name).\(member)", t, s.at))
+                continue
+            }
+            let subject = Subject(
+                name: "\(s.shown).\(member)", shown: "\(s.shown).\(member)", at: s.at, protocols: protos, requirements: [])
+            guard let t = make(subject, map, around) else {
+                return false
+            }
+            items.append(.typeAlias("\(name).\(member)", t, s.at))
+        }
+        return true
+    }
+
+    // The members that the protocols `all` require of the stand-in `name`
+    // for `s`; `nil` if they cannot be made.
+    mutating func members(_ s: Subject, _ name: String, _ all: [String], _ isClass: Bool) -> [FuncDecl]? {
+        let at = s.at
+        let me = TypeRef.name(name).placed(at, end: noPlace)
+        var methods: [FuncDecl] = []
+        func has(_ kind: String, _ name: String) -> Bool {
+            return methods.contains { $0.kind == kind && $0.name == name }
+        }
+        for p in all {
+            guard let d = protocols[p] else {
+                continue
+            }
+            for f in d.funcs where !methods.contains(where: { sameMember($0, f) }) {
+                var m = f
+                m.isMutating = f.isMutating && !isClass
+                m.body = trapBody(f.nameAt)
+                methods.append(m)
+            }
+            for p in d.props {
+                if p.isStatic && p.settable {
+                    return nil
+                }
+                let kind = p.isStatic ? "staticGetter" : "getter"
+                if !has(kind, p.name) {
+                    methods.append(standInMember(kind, p.name, [], p.type, p.at))
+                }
+                if p.settable && !has("setter", p.name) {
+                    methods.append(
+                        standInMember("setter", p.name, [standInParameter("newValue", p.type, p.at)], nil, p.at))
+                }
+            }
+        }
+        if all.contains("Comparable") && !has("static", "<") {
+            let params = [standInParameter("a", me, at), standInParameter("b", me, at)]
+            methods.append(standInMember("static", "<", params, .name("Bool"), at))
+        }
+        if all.contains("CustomStringConvertible") && !has("getter", "description") {
+            methods.append(standInMember("getter", "description", [], .name("String"), at))
+        }
+        let element = TypeRef.name("\(name).Element").placed(at, end: noPlace)
+        if all.contains("IteratorProtocol") && !has("normal", "next") {
+            var next = standInMember("normal", "next", [], .optional(element), at)
+            next.isMutating = true
+            methods.append(next)
+        }
+        if all.contains("Sequence") {
+            let iterator = Subject(
+                name: "\(s.shown).Iterator", shown: "\(s.shown).Iterator", at: at, protocols: ["IteratorProtocol"],
+                requirements: [.same("Element", at, element)])
+            guard let t = make(iterator, [], []) else {
+                return nil
+            }
+            if !has("normal", "makeIterator") {
+                methods.append(standInMember("normal", "makeIterator", [], t, at))
+            }
+        }
+        if isClass || s.noncopyable {
+            methods.append(standInMember("init", "init", [standInParameter("$opaque", .name("Int"), at)], nil, at))
+        }
+        return methods
+    }
+
+    // The protocols that `member` of `s` is known to conform to.
+    func memberProtocols(_ s: Subject, _ member: String) -> [String] {
+        var all: [String] = []
+        for p in closure(s.protocols) {
+            for a in protocols[p]?.assoc ?? [] where a.name == member {
+                all += a.constraints
+            }
+        }
+        for r in s.requirements {
+            if case .conforms(let m, _, let protos) = r, m == member {
+                all += protos
+            }
+        }
+        return all
+    }
+
+    // Adds `proto` to what is known about `path` (`T` or `T.Item`). Whether
+    // that is new; `nil` if `path` is about none of `subjects`.
+    func add(_ subjects: inout [Subject], _ path: String, _ proto: String) -> Bool? {
+        let (first, member) = memberPath(path)
+        guard let k = subjects.firstIndex(where: { $0.name == first }) else {
+            return nil
+        }
+        if member.isEmpty {
+            if closure(subjects[k].protocols).contains(proto) {
+                return false
+            }
+            subjects[k].protocols.append(proto)
+        } else {
+            if memberProtocols(subjects[k], member).contains(proto) {
+                return false
+            }
+            subjects[k].requirements.append(.conforms(member, subjects[k].at, [proto]))
+        }
+        return true
+    }
+
+    // Requirements that follow from others: types that are the same conform
+    // to the same protocols, and what is written in a signature must make
+    // sense (`Set<T>` needs a hashable `T`). `false` if types from outside
+    // are concerned.
+    func infer(_ subjects: inout [Subject], _ types: [TypeRef]) -> Bool {
+        var needs: [(String, String)] = []
+        for t in types {
+            typeNeeds(t, &needs)
+        }
+        for (path, proto) in needs {
+            _ = add(&subjects, path, proto)
+        }
+        var changed = true
+        while changed {
+            changed = false
+            for k in 0..<subjects.count {
+                var pairs: [(String, String)] = []
+                for r in subjects[k].requirements {
+                    if case .same(let m, _, let t) = r, case .name(let n) = t.kind {
+                        pairs.append(("\(subjects[k].name).\(m)", n))
+                        pairs.append((n, "\(subjects[k].name).\(m)"))
+                    }
+                }
+                for (from, to) in pairs {
+                    let (first, member) = memberPath(from)
+                    guard let s = subjects.first(where: { $0.name == first }) else {
+                        continue
+                    }
+                    for p in member.isEmpty ? s.protocols : memberProtocols(s, member) {
+                        if let new = add(&subjects, to, p) {
+                            changed = changed || new
+                        } else if to.contains(".") {
+                            // A type parameter from outside. (Any other
+                            // type is known to conform.)
+                            return false
+                        }
+                    }
+                }
+            }
+        }
+        return true
+    }
+
+    // What the type arguments in `t` must conform to.
+    func typeNeeds(_ t: TypeRef, _ needs: inout [(String, String)]) {
+        func need(_ t: TypeRef, _ proto: String, _ needs: inout [(String, String)]) {
+            if case .name(let n) = t.kind {
+                needs.append((n, proto))
+            }
+        }
+        var inner: [TypeRef] = []
+        switch t.kind {
+        case .name, .opaque, .existential:
+            return
+        case .optional(let a), .array(let a):
+            inner = [a]
+        case .dict(let k, let v):
+            need(k, "Hashable", &needs)
+            inner = [k, v]
+        case .tuple(_, let ts):
+            inner = ts
+        case .function(let ps, let r, _):
+            inner = ps + [r]
+        case .generic(let n, let args):
+            if let params = generics[n] {
+                for k in 0..<min(params.count, args.count) {
+                    for p in params[k].constraints {
+                        need(args[k], p, &needs)
+                    }
+                }
+            } else if n == "Set" || n == "Dictionary", let first = args.first {
+                need(first, "Hashable", &needs)
+            }
+            inner = args
+        }
+        for t in inner {
+            typeNeeds(t, &needs)
+        }
+    }
+
+    // Types for `generics`, when `more` holds as well. `types`: those in
+    // the signature.
+    mutating func parameters(
+        _ generics: [GenericParam], _ more: [TypeRequirement], _ outer: Chosen, _ types: [TypeRef]
+    ) -> Chosen? {
+        // Names first: requirements can mention any parameter. Those that
+        // are the same as some type are that type.
+        var subjects: [Subject] = []
+        var map = outer
+        for g in generics {
+            let mine = more.filter { $0.name == g.name }
+            if let r = mine.first(where: { $0.member.isEmpty && $0.same != nil }), let t = r.same {
+                // `T == U`, another parameter, or `T == [T]`. (Swift only
+                // warns about a type that is not `Sendable`.)
+                if generics.contains(where: { mentions(t, $0.name) }) || g.constraints.contains("Sendable") {
+                    return nil
+                }
+                map.append((g.name, t))
+                continue
+            }
+            var s = Subject(
+                name: g.name, shown: g.name, at: g.at, protocols: g.constraints, requirements: g.assocReqs,
+                noncopyable: g.noncopyable)
+            for r in mine {
+                if r.member.isEmpty {
+                    s.protocols += r.protocols
+                } else if let t = r.same {
+                    s.requirements.append(.same(r.member, r.memberAt, t))
+                } else {
+                    s.requirements.append(.conforms(r.member, r.memberAt, r.protocols))
+                }
+            }
+            subjects.append(s)
+        }
+        for s in subjects {
+            for r in s.requirements {
+                switch r {
+                case .conforms("Type", _, _), .same("Type", _, _):
+                    return nil
+                default:
+                    break
+                }
+            }
+        }
+        if !infer(&subjects, types) {
+            return nil
+        }
+        // Parameters whose associated types are said to be equal to others'
+        // come after those.
+        while !subjects.isEmpty {
+            var next = 0
+            while next < subjects.count && waits(next, subjects) {
+                next += 1
+            }
+            if next == subjects.count {
+                return nil
+            }
+            let s = subjects.remove(at: next)
+            guard let t = make(s, map, []) else {
+                return nil
+            }
+            map.append((s.name, t))
+        }
+        return map
+    }
+
+    func waits(_ k: Int, _ subjects: [Subject]) -> Bool {
+        for r in subjects[k].requirements {
+            if case .same(_, _, let t) = r {
+                for i in 0..<subjects.count where i != k && mentions(t, subjects[i].name) {
+                    return true
+                }
+            }
+        }
+        return false
+    }
+
+    mutating func useMethods(_ methods: [FuncDecl], _ owner: TypeRef, _ outer: Chosen) {
+        for m in methods where !m.generics.isEmpty {
+            if let types = parameters(m.generics, [], outer, signatureTypes(m)) {
+                uses.methods.append(MethodUse(owner: owner, at: m.nameAt, types: types))
+            }
+        }
+    }
+
+    // The uses of one type: an instance for each set of requirements that
+    // some of its members have.
+    mutating func useType(
+        _ name: String, _ at: Int, _ generics: [GenericParam], _ methods: [FuncDecl], _ extensions: [TypeDecl]
+    ) {
+        var all = methods
+        for e in extensions {
+            all += e.body.methods
+        }
+        if generics.isEmpty {
+            useMethods(all, TypeRef.name(name).placed(at, end: noPlace), [])
+            return
+        }
+        var sets: [[TypeRequirement]] = [[]]
+        sets += methods.map { $0.requires }
+        for e in extensions where e.copyableWhere == nil {
+            var own: [TypeRequirement] = []
+            let args = e.arguments ?? []
+            for k in 0..<min(generics.count, args.count) {
+                own.append(TypeRequirement(name: generics[k].name, at: args[k].at, same: args[k]))
+            }
+            own += e.requires
+            sets.append(own)
+            sets += e.body.methods.map { own + $0.requires }
+        }
+        for set in distinctSets(sets) {
+            guard let map = parameters(generics, set, [], []) else {
+                continue
+            }
+            let me = genericRef(name, generics.map { chosen(map, $0.name)! }, at)
+            uses.types.append(me)
+            useMethods(all, me, map)
+        }
+    }
+
+    // The uses of the generic methods in extensions of the protocol `p`.
+    mutating func useProtocol(_ p: ProtocolDecl, _ extensions: [TypeDecl]) {
+        // `Item: P` is short for `Self.Item: P`.
+        var names: Chosen = []
+        for a in p.assoc {
+            names.append((a.name, TypeRef.name("Self.\(a.name)").placed(p.nameAt, end: noPlace)))
+        }
+        var sets: [[TypeRequirement]] = []
+        for e in extensions {
+            sets += e.body.methods.map { e.requires + $0.requires }
+        }
+        for set in distinctSets(sets) {
+            var own: [TypeRequirement] = []
+            for r in set {
+                var r = r
+                if let t = r.same {
+                    r.same = replacedNames(t, names)
+                }
+                if r.name != "Self" && r.member.isEmpty && chosen(names, r.name) != nil {
+                    r.member = r.name
+                    r.memberAt = r.at
+                    r.name = "Self"
+                }
+                own.append(r)
+            }
+            let me = GenericParam(name: "Self", constraints: [p.name], assocReqs: [], at: p.nameAt)
+            if own.contains(where: { $0.name != "Self" }) {
+                continue
+            }
+            if let map = parameters([me], own, [], []) {
+                for e in extensions {
+                    useMethods(e.body.methods, map[0].1, map)
+                }
+            }
+        }
+    }
+}
+
+// Adds stand-ins to `file`, and says how to use them; `nil` if it has
+// nothing generic.
+func addStandIns(_ file: inout File) -> StandInUses? {
+    var maker = StandInMaker()
+    var extensions: [String: [TypeDecl]] = [:]
+    for item in file.items {
+        switch item {
+        case .protocolDecl(let p):
+            maker.protocols[p.name] = p
+        case .typeDecl(let d):
+            maker.generics[d.name] = d.generics
+        case .enumDecl(let d):
+            maker.generics[d.name] = d.generics
+        case .extensionDecl(let e):
+            extensions[e.name, default: []].append(e)
+        default:
+            break
+        }
+    }
+    for item in file.items {
+        switch item {
+        case .function(let f) where !f.generics.isEmpty:
+            if let types = maker.parameters(f.generics, [], [], signatureTypes(f)) {
+                maker.uses.functions.append((f.nameAt, types))
+            }
+        case .typeDecl(let d):
+            maker.useType(d.name, d.nameAt, d.generics, d.body.methods, extensions[d.name] ?? [])
+        case .enumDecl(let d):
+            maker.useType(d.name, d.nameAt, d.generics, d.body.methods, extensions[d.name] ?? [])
+        case .protocolDecl(let p):
+            if let all = extensions[p.name] {
+                maker.useProtocol(p, all)
+            }
+        default:
+            break
+        }
+    }
+    for name in ["Array", "Optional", "Dictionary"] {
+        if let all = extensions[name] {
+            var params: [GenericParam] = []
+            for n in name == "Array" ? ["Element"] : name == "Optional" ? ["Wrapped"] : ["Key", "Value"] {
+                params.append(
+                    GenericParam(
+                        name: n, constraints: n == "Key" ? ["Hashable"] : [], assocReqs: [], at: all[0].nameAt))
+            }
+            maker.useType(name, all[0].nameAt, params, [], all)
+        }
+    }
+    let uses = maker.uses
+    if uses.functions.isEmpty && uses.types.isEmpty && uses.methods.isEmpty && maker.items.isEmpty {
+        return nil
+    }
+    file.items += maker.items + maker.equal
+    file.finalClasses += maker.finalClasses
+    return uses
+}
+
+// Whether `e` only says that tinyswift lacks something. (Swift does not
+// specialize generic code that makes ever larger types, unless asked to.)
+func isGap(_ e: Error) -> Bool {
+    if let e = e as? CheckError {
+        let words = ["not supported", "yet", "for now", "unsupported", "nested too deeply", "too many generic"]
+        return words.contains { e.message.contains($0) }
+    }
+    return true
+}
+
+extension Checker {
+    // Checks the program `source`, and then what is generic in it.
+    mutating func checkFile(_ source: File) throws {
+        try checkProgram(source, nil)
+        var file = source
+        if let uses = addStandIns(&file) {
+            var second = Checker(library: library)
+            do {
+                try second.checkProgram(file, uses)
+            } catch {
+                if !isGap(error) {
+                    throw error
+                }
+            }
+        }
+    }
+
+    // Uses everything generic with stand-ins and checks what that makes.
+    mutating func checkStandIns(_ uses: StandInUses, _ items: [Item]) throws {
+        for (at, types) in uses.functions {
+            guard let decl = genericFuncs.first(where: { $0.nameAt == at }) else {
+                continue
+            }
+            do {
+                try useStandIns(decl, nil, [:], types)
+            } catch {
+                try tolerate(error)
+            }
+        }
+        for t in uses.types {
+            do {
+                try instantiateExtended(try resolve(t))
+            } catch {
+                try tolerate(error)
+            }
+        }
+        for m in uses.methods {
+            guard let t = try? resolve(m.owner), let owner = memberOwner(t),
+                let method = (genericMethods[owner] ?? []).first(where: { $0.decl.nameAt == m.at })
+            else {
+                continue
+            }
+            do {
+                try useStandIns(method.decl, owner, method.outer, m.types)
+            } catch {
+                try tolerate(error)
+            }
+        }
+        try checkPending()
+        for item in items {
+            guard case .typeDecl(let d) = item, isStandIn(d.name) else {
+                continue
+            }
+            for m in d.body.methods {
+                do {
+                    let sig = try signature(m, d.name)
+                    try funcBody(m, sig, d.name)
+                    checkedBodies.append(PendingBody(decl: m, sig: sig, types: [:], owner: d.name))
+                } catch {
+                    try tolerate(error)
+                }
+            }
+        }
+        try checkPending()
+        try checkDefinite([], checkedBodies, never)
+    }
+
+    // Checks the bodies of the instances that were made.
+    mutating func checkPending() throws {
+        while true {
+            do {
+                try finishInstances()
+            } catch {
+                try tolerate(error)
+            }
+            guard let p = pending.popLast() else {
+                return
+            }
+            do {
+                typeParams = p.types
+                try funcBody(p.decl, p.sig, p.owner)
+                checkedBodies.append(p)
+                typeParams = [:]
+            } catch {
+                try tolerate(error)
+            }
+        }
+    }
+
+    // Makes the instance of `decl` for `types`.
+    mutating func useStandIns(_ decl: FuncDecl, _ owner: String?, _ outer: [String: Ty], _ types: Chosen) throws {
+        var bound = outer
+        for g in decl.generics {
+            bound[g.name] = try resolve(chosen(types, g.name)!)
+        }
+        _ = try instance(decl, bound, owner, decl.nameAt)
+    }
+
+    // Goes on after an error that is no error of the program.
+    mutating func tolerate(_ error: Error) throws {
+        if !isGap(error) {
+            throw error
+        }
+        scopes = [scopes[0]]
+        throwCtx = [throwCtx[0]]
+        asyncCtx = [asyncCtx[0]]
+        closureBases = []
+        closureCaptures = []
+        closureNonescaping = []
+        localCaptures = []
+        localDepths = []
+        typeParams = [:]
+        placeholders = [:]
+        selfType = nil
+        staticCtx = nil
+        resolveSelf = nil
+        ret = nil
+        (inInit, selfMutating, nonisolatedCtx, genericsOK) = (false, false, false, false)
+        (optDepth, tryDepth, awaitDepth, exprDepth, callDepth) = (0, 0, 0, 0, 0)
+        (nonescapingArg, assignTarget, localFunction) = (false, false, false)
+        (lockClosure, optionalResult, nilReturns) = (false, false, false)
+        starting = Starting()
+    }
+}

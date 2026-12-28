@@ -574,7 +574,20 @@ fn conditions(opts: &Opts) -> tinyswift::conditional::Conditions {
     c
 }
 
+/// How much stack compiling may take: every pass follows the nesting of
+/// expressions, and a sum of a thousand terms is a thousand levels deep.
+const STACK: usize = 1 << 30;
+
 fn main() -> ExitCode {
+    std::thread::Builder::new()
+        .stack_size(STACK)
+        .spawn(compiler)
+        .expect("the compiler's thread")
+        .join()
+        .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+}
+
+fn compiler() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.first().is_some_and(|a| a == "fmt") {
         return fmt(&args[1..]);
@@ -1129,7 +1142,7 @@ fn run_backend(opts: &Opts, file: &SourceFile, mut m: tinyswift::ir::Module) -> 
     let run_args: Vec<String> = std::iter::once(program).chain(opts.run_args.iter().cloned()).collect();
     // Deeply recursive programs need more stack than the main thread has.
     let result = std::thread::Builder::new()
-        .stack_size(1 << 30)
+        .stack_size(STACK)
         .spawn(move || {
             let mut out = String::new();
             let mut stdin = std::io::stdin().lock();

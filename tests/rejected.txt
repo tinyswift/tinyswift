@@ -1,0 +1,251 @@
+// tokens reserved word: 2:5 keyword 'class' cannot be used as an identifier here
+let class = 1
+// tokens reserved word in quotes: ok
+let `class` = 1
+print(`class`)
+// tokens lone semicolon: 2:12 ';' statements are not allowed
+func f() { ; }
+// tokens open struct: 2:1 only classes and overridable class members can be declared 'open'; use 'public'
+open struct S {}
+// tokens open static: 2:16 static declarations are implicitly 'final'; use 'public' instead of 'open'
+open class C { open static func f() {} }
+// tokens final init: 2:11 'final' modifier cannot be applied to this declaration
+class C { final init() {} }
+// tokens inout before name: 2:8 'inout' before a parameter name is not allowed, place it before the parameter type instead
+func f(inout x: Int) {}
+// tokens indirect without value: 2:10 enum case 'a' without associated value cannot be 'indirect'
+enum E { indirect case a, b(Int) }
+// types unknown attribute: 2:13 unknown attribute 'nothing'
+func f(_ g: @nothing () -> Int) {}
+// types convention: 2:8 convention 'java' not supported
+let f: @convention(java) () -> Int = { 1 }
+// types autoclosure of a value: 2:13 '@autoclosure' only applies to function types
+func f(_ g: @autoclosure Int) {}
+// types autoclosure with parameters: 2:13 argument type of '@autoclosure' parameter must be '()'
+func f(_ g: @autoclosure (Int) -> Int) {}
+// enum indirect twice: 2:33 enum case in 'indirect' enum cannot also be 'indirect'
+indirect enum E { indirect case a(E); case b }
+// enum noncopyable indirect: 2:6 noncopyable enum 'E' cannot be marked indirect or have indirect cases yet
+enum E: ~Copyable { indirect case a(Int); case b }
+// class required func: 2:20 'required' may only be used on 'init' declarations
+class C { required func f() {} }
+// protocol default argument: 2:30 default argument not permitted in a protocol method
+protocol P { func f(a: Int = 1) }
+// protocol setter alone: 2:18 variable with a setter must also have a getter
+protocol P { var x: Int { set } }
+// protocol property without accessors: 2:18 property in protocol must have explicit { get } or { get set } specifier
+protocol P { var x: Int {} }
+// parameter variadic default: 2:20 variadic parameter cannot have a default value
+func f(_ x: Int... = 3) {}
+// parameter variadic inout: 2:8 'inout' must not be used on variadic parameters
+func f(_ x: inout Int...) {}
+// parameter unlabeled after variadic: 2:21 a parameter following a variadic parameter requires a label
+func f(_ x: Int..., _ y: Int) {}
+// parameter consuming closure: 2:8 'consuming' cannot be applied to nonescaping closure
+func f(_ g: consuming () -> Int) {}
+// return in a discarded value: 2:25 missing return in global function expected to return 'Int'
+func f() -> Int { _ = 0 }
+// return missing in an empty getter: 2:30 missing return in instance method expected to return 'Int'
+struct S { var x: Int { get {} set {} } }
+// return never: ok
+func stop() -> Never { fatalError() }
+func f(_ x: Int) -> Int { if x > 0 { return x }; stop() }
+func g() -> Int { stop() }
+let h: () -> Int = { stop() }
+// closure ignored argument: 2:23 contextual type for closure argument list expects 1 argument, which cannot be implicitly ignored
+let f: (Int) -> Int = { 1 }
+// closure too few arguments: 2:28 contextual closure type '(Int, Int) -> Int' expects 2 arguments, but 1 was used in closure body
+let f: (Int, Int) -> Int = { $0 }
+// override throws: 3:28 cannot override non-throwing instance method with throwing instance method
+class A { func f() {} }
+class B: A { override func f() throws {} }
+// override async: 3:28 cannot override non-async instance method with async instance method
+class A { func f() {} }
+class B: A { override func f() async {} }
+// override inout: 3:28 method does not override any method from its superclass
+class A { func f(_ x: Int) {} }
+class B: A { override func f(_ x: inout Int) {} }
+// required missing: 3:7 'required' initializer 'init(x:)' must be provided by subclass of 'A'
+class A { required init(x: Int) {} }
+class B: A { init() { super.init(x: 1) } }
+// required not repeated: 3:23 'required' modifier must be present on all overrides of a required initializer
+class A { required init(x: Int) {} }
+class B: A { override init(x: Int) { super.init(x: x) } }
+// required repeated: ok
+class A { required init(x: Int) {} }
+class B: A { required init(x: Int) { super.init(x: x) } }
+class C: A {}
+print(B(x: 1), C(x: 2))
+// required by a protocol: 3:14 initializer requirement 'init(x:)' can only be satisfied by a 'required' initializer in non-final class 'A'
+protocol P { init(x: Int) }
+class A: P { init(x: Int) {} }
+// required by a protocol, final: ok
+protocol P { init(x: Int) }
+final class A: P { init(x: Int) {} }
+// superclass init that throws: 3:14 missing call to superclass's initializer; 'super.init' is a throwing initializer and requires either an explicit call or that this initializer is also marked as 'throws'
+class A { init() throws {} }
+class B: A { init(x: Int) {} }
+// superclass init that throws, in one that throws: ok
+class A { init() throws {} }
+class B: A { init(x: Int) throws {} }
+// superclass of an actor: 3:10 actor types do not support inheritance
+actor A {}
+actor B: A {}
+// assign property to itself: 3:18 assigning a property to itself
+class A { var x = 1 }
+func f(_ a: A) { a.x = a.x }
+// assign computed property to itself: ok
+struct S {
+    var y = 1
+    var x: Int { get { return y } set { y = newValue } }
+    mutating func f() { x = x }
+}
+// assign constant after another init: 5:36 cannot assign to property: 'x' is a 'let' constant
+struct S {
+    let x: Int
+    init(x: Int) { self.x = x }
+    init() { self.init(x: 1); self.x = 2 }
+}
+// assign through a constant: 4:1 cannot assign to value: 's' is a 'let' constant
+struct S { var x: Int? = nil }
+let s: S? = S()
+s!.x! = 1
+// await in defer: 3:36 'async' call in a function that does not support concurrency
+func g() async -> Int { return 1 }
+func f() async { defer { _ = await g() } }
+// await in a property's value: 3:26 'async' call in a function that does not support concurrency
+func g() async -> Int { return 1 }
+struct S { var x = await g() }
+// defer that initializes too late: 2:47 constant 'x' used before being initialized
+func f(_ b: Bool) { let x: Int; defer { print(x) }; if b { return }; x = 1 }
+// defer that sees a later value: ok
+func f() { let x: Int; defer { print(x) }; x = 1 }
+f()
+// recursive in a tuple: 2:8 value type 'S' cannot have a stored property that recursively contains it
+struct S { let a: (Int, S) }
+// noncopyable in a tuple: 3:36 type 'N' does not conform to protocol 'Copyable'
+struct N: ~Copyable {}
+func f(_ n: consuming N) { let t = (1, n); print(t.0) }
+// escaping kept: 3:33 using non-escaping parameter 'g' in a context expecting an '@escaping' closure
+var kept: () -> Int = { 0 }
+func f(_ g: () -> Int) { kept = g }
+// escaping kept by a parameter: 3:31 using non-escaping parameter 'g' in a context expecting an '@escaping' closure
+func keep(_ g: @escaping () -> Int) {}
+func f(_ g: () -> Int) { keep(g) }
+// escaping captured: 3:33 escaping closure captures non-escaping parameter 'g'
+var kept: () -> Int = { 0 }
+func f(_ g: () -> Int) { kept = { g() } }
+// escaping captured by one inside another: 4:33 escaping closure captures non-escaping parameter 'g'
+var kept: () -> Int = { 0 }
+func use(_ g: () -> Int) -> Int { return g() }
+func f(_ g: () -> Int) { kept = { use { g() } } }
+// escaping returned: 2:46 using non-escaping parameter 'g' in a context expecting an '@escaping' closure
+func f(_ g: () -> Int) -> () -> Int { return g }
+// escaping in an optional: 3:31 using non-escaping parameter 'g' in a context expecting an '@escaping' closure
+func keep(_ g: (() -> Int)?) {}
+func f(_ g: () -> Int) { keep(g) }
+// escaping used: ok
+func use(_ g: () -> Int) -> Int { return g() }
+func f(_ g: () -> Int, _ xs: [Int], _ h: (Int) -> Int) -> [Int] {
+    func local() -> Int { return g() }
+    return xs.map(h) + [use(g), use((g)), use { g() }, local(), { g() }()]
+}
+print(f({ 1 }, [2]) { $0 + 1 })
+// generic unused parameter: 2:8 generic parameter 'T' is not used in function signature
+func f<T>() {}
+// generic unused parameter that others fix: ok
+func f<S: Sequence, T>(_ s: S) where S.Element == T {}
+// generic unknown constraint: 2:13 cannot find type 'Nothing' in scope
+struct S<T: Nothing> {}
+// generic static property: 2:26 static stored properties not supported in generic types
+struct S<T> { static var x = 1 }
+// generic two types: 3:45 no type for 'T' can satisfy both 'T == Bool' and 'T == Int'
+struct S<T> {}
+extension S where T == Int { func f() where T == Bool {} }
+// generic nested in a protocol extension: 3:22 type 'S' cannot be nested in protocol extension of 'P'
+protocol P {}
+extension P { struct S {} }
+// generic body unknown member: 2:37 value of type 'T' has no member 'count'
+func f<T>(_ x: T) -> Int { return x.count }
+// generic body unknown operator: 2:55 binary operator '<' cannot be applied to two 'T' operands
+func f<T: Equatable>(_ x: T, _ y: T) -> Bool { return x < y }
+// generic body concrete result: 2:33 cannot convert value of type 'Int' to specified type 'T'
+func f<T>(_ x: T) -> T { return 1 }
+// generic body other parameter: 2:44 cannot convert value of type 'U' to specified type 'T'
+func f<T, U>(_ x: T, _ y: U) -> T { return y }
+// generic body missing conformance: 3:36 global function 'same' requires that 'T' conform to 'Equatable'
+func same<T: Equatable>(_ x: T, _ y: T) -> Bool { return x == y }
+func f<T>(_ x: T) -> Bool { return same(x, x) }
+// generic body missing requirement: 3:33 value of type 'T' has no member 'b'
+protocol P { func a() }
+func f<T: P>(_ x: T) { x.a(); x.b() }
+// generic body of a type: 2:53 cannot convert value of type 'T' to specified type 'String'
+struct S<T> { var x: T; func f() -> String { return x } }
+// generic body of an extension: 4:47 binary operator '<' cannot be applied to two 'T' operands
+struct S<T> { var x: T }
+extension S where T: Comparable { func f(_ y: S) -> Bool { return x < y.x } }
+extension S { func g(_ y: S) -> Bool { return x < y.x } }
+// generic body of a method: 2:49 cannot convert value of type 'T' to specified type 'String'
+struct S { func f<T>(_ x: T) -> String { return x } }
+// generic body of an enum: 2:79 cannot convert value of type 'T' to specified type 'Int'
+enum E<T> { case a(T); func f() -> Int { switch self { case .a(let x): return x } } }
+// generic body of a built-in extension: 2:44 cannot convert value of type 'Element' to specified type 'Int'
+extension Array { func f() -> Int { return self[0] } }
+// generic body of a built-in extension with a constraint: ok
+extension Array where Element == Int { func f() -> Int { return self[0] } }
+// generic body associated types: 4:38 cannot convert value of type 'T.Item' to specified type 'Int'
+protocol P { associatedtype Item; func get() -> Item }
+func f<T: P>(_ x: T) -> T.Item { return x.get() }
+func g<T: P>(_ x: T) -> Int { return x.get() }
+// generic body associated types that are the same: 4:55 cannot convert value of type 'U.Item' to specified type 'T.Item'
+protocol P { associatedtype Item; func get() -> Item }
+func f<T: P, U: P>(_ x: T, _ y: U) -> T.Item where T.Item == U.Item { return y.get() }
+func g<T: P, U: P>(_ x: T, _ y: U) -> T.Item { return y.get() }
+// generic body sequence: 3:67 cannot convert value of type 'S.Element' to specified type 'Int'
+func f<S: Sequence>(_ s: S) -> Int where S.Element == Int { var n = 0; for x in s { n += x }; return n }
+func g<S: Sequence>(_ s: S) -> Int { var n = 0; for x in s { n += x }; return n }
+// generic body numbers: ok
+func f<T: Numeric>(_ x: T, _ y: T) -> T { return x * y + .zero }
+// generic body hashable: 3:39 type 'T' does not conform to protocol 'Hashable'
+func f<T: Hashable>(_ x: T) -> Set<T> { return [x] }
+func g<T>(_ xs: [T]) -> Int { var d: [T: Int] = [:]; for x in xs { d[x] = 1 }; return d.count }
+// generic body class: ok
+func f<T: AnyObject>(_ x: T, _ y: T) -> Bool { return x === y }
+// generic body missing return: 2:25 missing return in global function expected to return 'T'
+func f<T>(_ x: T) -> T {}
+// generic body uninitialized: 2:43 constant 'y' used before being initialized
+func f<T>(_ x: T) -> T { let y: T; return y }
+// generic conformance missing: 2:8 type 'S<T>' does not conform to protocol 'Sequence'
+struct S<T>: Sequence {}
+// generic conformance member: 3:8 type 'S<T>' does not conform to protocol 'P'
+protocol P { func a() -> Int }
+struct S<T>: P { func a() -> String { return "" } }
+// generic alias: ok
+struct S<T> { typealias Pair = (T, T); var x: Pair; func f() -> Pair { return (x.1, x.0) } }
+print(S(x: (1, 2)).f().0)
+// generic alias of a missing type: 2:29 cannot find type 'Nothing' in scope
+struct S<T> { typealias A = Nothing; var x: A }
+// class protocol: 3:8 non-class type 'S' cannot conform to class protocol 'P'
+protocol P: AnyObject {}
+struct S: P {}
+// class protocol of a type: 2:8 only protocols can inherit from 'AnyObject'
+struct S: AnyObject {}
+// class constraint: 3:1 global function 'f' requires that 'Int' conform to 'AnyObject'
+func f<T: AnyObject>(_ x: T) {}
+f(3)
+// delegating to another initializer in a class: 2:42 'self.init' in a class is not supported yet
+class A { init(x: Int) {}; init() { self.init(x: 1) } }
+// closure with too many tuple parts: 2:16 contextual closure type '((key: Int, value: Int)) -> ()' expects 1 argument, but 3 were used in closure body
+[1: 2].forEach { a, b, c in print(a) }
+// closure that changes a tuple's part: 2:26 cannot assign to value: 'b' is a 'let' constant
+[1: 2].forEach { a, b in b = 3 }
+// closure that names a tuple's parts: ok
+[1: 2].forEach { a, b in print(a + b) }
+// number without that member: 2:15 type 'Int' has no member 'pi'
+let x: Int = .pi
+// parameter without a name: ok
+func f(_: Int, x _: Int) -> Int { return 1 }
+print(f(1, x: 2))
+// implicit super.init with several to choose from: 3:14 'super.init' isn't called on all paths before returning from initializer
+class A { init() {} ; init(x: Int) {} }
+class B: A { init(y: Int) { } }

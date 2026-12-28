@@ -546,6 +546,12 @@ impl Interp<'_> {
                         self.out.push_str(&String::from_utf8_lossy(&self.memory[at..at + n]));
                         Val::Void
                     }
+                    Op::TrapMem(a, n) => {
+                        let (at, n) = (int(get(a)) as usize, int(get(n)) as usize);
+                        return Err(Trap(
+                            String::from_utf8_lossy(&self.memory[at..at + n]).trim_end_matches('\n').into(),
+                        ));
+                    }
                     Op::ReadMem(a, n) => {
                         let (at, n) = (int(get(a)) as usize, int(get(n)) as usize);
                         let got = match &mut self.process.stdin {

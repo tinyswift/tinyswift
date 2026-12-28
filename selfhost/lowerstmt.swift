@@ -218,7 +218,12 @@ extension Lower {
             try chainedAssignment(inner, o, value)
             return
         }
+        if o == "=", let call = c.sliceAssignment(target, value) {
+            drop(try lower(call, nil))
+            return
+        }
         let tt = try typeOf(target, nil)
+        let value = o == "+=" ? c.arrayOfSequence(tt, value) ?? value : value
         // What a place in a value being replaced refers to goes last.
         let start = f.env.count
         push()
@@ -621,7 +626,9 @@ extension Lower {
                 initial = .call(.method(seq, "makeIterator"), [])
             }
             let next = Expr.call(.method(.name(it), "next"), [])
-            let loop = Stmt.whileStmt([.bind(false, vars[0], next, noPlace)], body)
+            let name = tuple ? "element \(c.counter)" : vars[0]
+            let body = tuple ? tupleBody(vars, name, body, []) : body
+            let loop = Stmt.whileStmt([.bind(false, name, next, noPlace)], body)
             try stmt(.block([.varDecl(true, it, nil, initial), label.isEmpty ? loop : .labeled(label, loop)]))
             return
         }
@@ -816,7 +823,7 @@ extension Lower {
             names.append(p.name)
         }
         var single = false
-        if d.body.count == 1, case .expr = d.body[0].kind {
+        if d.body.count == 1, case .expr(let e) = d.body[0].kind, !c.neverReturns(e) {
             single = true
         }
         try closureBody(name, names, sig.params, sig.inouts, sig.ret, d.body, single, uid)
