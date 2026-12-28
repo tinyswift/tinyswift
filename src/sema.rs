@@ -17,6 +17,7 @@ pub(crate) mod definite;
 mod exclusivity;
 mod existentials;
 pub mod holds;
+mod initializers;
 mod inout_capture;
 mod json;
 mod members;
@@ -70,7 +71,7 @@ pub struct FuncSig {
     /// `@_extern(c)`: the C function's symbol name.
     pub extern_c: Option<String>,
     pub is_async: bool,
-    /// An initializer that starts with `self.init(...)`, which leaves the
+    /// An initializer with a `self.init(...)`, which leaves the
     /// stored properties' defaults to that other initializer.
     pub delegates: bool,
 }
@@ -737,6 +738,7 @@ fn check_program(mut program: Program, intrinsics: bool) -> Result<Checked> {
         }
     }
     cx.resolve_extensions(&mut program)?;
+    initializers::add_flags(&mut program);
     access::declarations(&program, &cx)?;
 
     // Generic types are templates, instantiated per list of type arguments.
@@ -1067,24 +1069,6 @@ fn check_program(mut program: Program, intrinsics: bool) -> Result<Checked> {
     for v in overrides.values_mut() {
         v.sort_by_key(|(id, _)| id.0);
     }
-    // A failing class initializer frees its object without running
-    // `deinit`, which Swift runs once all stored properties are set.
-    for &id in &class_order {
-        if !cx.methods.keys().any(|(s, k, _)| *s == id && k == "~deinit") {
-            continue;
-        }
-        let mut anc = Some(id);
-        while let Some(c) = anc {
-            let failing = declared.iter().find(|(key, _, _, kind, _)| {
-                key.0 == c && *kind == FuncKind::Init && cx.methods.get(key).is_some_and(|sig| sig.throws.is_some())
-            });
-            if let Some((_, _, span, _, _)) = failing {
-                return Err(Diagnostic::error(*span, "initializers of classes with a 'deinit' cannot throw yet"));
-            }
-            anc = cx.struct_info(c).superclass;
-        }
-    }
-
     // Stored properties may hold `any P` values, so which types conform to
     // which protocols is known before their values are checked.
     for item in &program.items {
@@ -1577,8 +1561,12 @@ fn synthesize_class_inits(s: &mut StructDecl, parent_inits: Option<Vec<FuncDecl>
             args,
             target: CallTarget::Unresolved,
         };
-        let body = Block { stmts: vec![Stmt { kind: StmtKind::Expr(Expr::new(call, span)), span }] };
-        s.methods.push(synthesized(&p.name, p.params.clone(), body, true));
+        let mut call = Expr::new(call, span);
+        if p.throws.is_some() {
+            call = Expr::new(ExprKind::Try(TryKind::Plain, Box::new(call)), span);
+        }
+        let body = Block { stmts: vec![Stmt { kind: StmtKind::Expr(call), span }] };
+        s.methods.push(FuncDecl { throws: p.throws, ..synthesized(&p.name, p.params, body, true) });
     }
     Ok(())
 }
@@ -1612,77 +1600,6 @@ fn calls_super_init(b: &Block) -> bool {
         }
         matches!(&e.kind, ExprKind::Call { callee: Callee::Method(recv, name, _), .. }
             if name == "init" && matches!(&recv.kind, ExprKind::Name(n) if n == "super"))
-    })
-}
-
-fn assigns_self(b: &Block) -> bool {
-    walk_stmts(b, &mut |s| match &s.kind {
-        StmtKind::Assign { target: Expr { kind: ExprKind::SelfRef, .. }, .. } => true,
-        StmtKind::Expr(Expr { kind: ExprKind::Call { callee: Callee::Name(n, _), .. }, .. }) => n == SWAP_CONTENTS,
-        _ => false,
-    })
-}
-
-/// `self.init(...)`, before it is checked.
-fn is_self_init(s: &Stmt) -> bool {
-    matches!(&s.kind, StmtKind::Expr(Expr { kind: ExprKind::Call { callee: Callee::Method(r, n, _), .. }, .. })
-        if n == "init" && matches!(r.kind, ExprKind::SelfRef))
-}
-
-/// In the unchecked initializer body `b`: where `self` is assigned (or
-/// another initializer called) after a value was already given to `self` or
-/// one of its stored properties `fields`. `set` is whether one was.
-fn replaces_self(b: &Block, fields: &[FieldInfo], set: &mut bool) -> Option<Span> {
-    let is_field = |e: &Expr| match &e.kind {
-        ExprKind::Name(n) => fields.iter().any(|f| f.name == *n),
-        ExprKind::Member(b, ..) => matches!(b.kind, ExprKind::SelfRef),
-        _ => false,
-    };
-    let branches = |blocks: Vec<&Block>, set: &mut bool| {
-        let before = *set;
-        blocks.into_iter().find_map(|b| {
-            let mut inner = before;
-            let found = replaces_self(b, fields, &mut inner);
-            *set |= inner;
-            found
-        })
-    };
-    b.stmts.iter().find_map(|s| {
-        let whole = match &s.kind {
-            StmtKind::Assign { target, .. } => matches!(target.kind, ExprKind::SelfRef),
-            _ => is_self_init(s),
-        };
-        if whole {
-            return std::mem::replace(set, true).then_some(s.span);
-        }
-        match &s.kind {
-            StmtKind::Assign { target, .. } => {
-                *set |= is_field(target);
-                None
-            }
-            StmtKind::If { then, els, .. } => branches(std::iter::once(then).chain(els).collect(), set),
-            StmtKind::Switch { cases, .. } => branches(cases.iter().map(|c| &c.body).collect(), set),
-            StmtKind::DoCatch { body, catches, .. } => {
-                replaces_self(body, fields, set).or_else(|| branches(catches.iter().map(|c| &c.body).collect(), set))
-            }
-            StmtKind::Guard { els: b, .. } => branches(vec![b], set),
-            StmtKind::Block(b) | StmtKind::Defer(b) => replaces_self(b, fields, set),
-            StmtKind::While { body, .. }
-            | StmtKind::RepeatWhile { body, .. }
-            | StmtKind::ForRange { body, .. }
-            | StmtKind::ForEach { body, .. } => {
-                // The body may run again.
-                replaces_self(body, fields, set).or_else(|| replaces_self(body, fields, set))
-            }
-            _ => None,
-        }
-    })
-}
-
-fn assigns_field(b: &Block, field: &str) -> bool {
-    walk_stmts(b, &mut |s| {
-        matches!(&s.kind, StmtKind::Assign { target: Expr { kind: ExprKind::Member(base, f, _), .. }, op: AssignOp::Assign, .. }
-            if f == field && matches!(base.kind, ExprKind::SelfRef))
     })
 }
 
@@ -2564,7 +2481,7 @@ impl Checker {
         }
         Ok(FuncSig {
             extern_c: f.extern_c.clone(),
-            delegates: f.kind == FuncKind::Init && f.body.stmts.first().is_some_and(is_self_init),
+            delegates: f.kind == FuncKind::Init && walk_stmts(&f.body, &mut initializers::is_self_init),
             is_async: f.is_async,
             throws,
             name: f.name.clone(),
@@ -3666,20 +3583,10 @@ impl Checker {
             };
             f.body.stmts.push(Stmt { kind: StmtKind::Expr(Expr::new(call, span)), span });
         }
-        if f.kind == FuncKind::Init
-            && let Some((id, _)) = owner
-            && self.struct_info(id).noncopyable
-            && !self.struct_info(id).is_enum
-            // Only an initializer without `self.init` sets the defaults.
-            && let mut set = self.struct_info(id).fields.iter().any(|f| f.has_default && f.name != crate::parser::DISCARDED)
-                && !walk_stmts(&f.body, &mut is_self_init)
-            && let Some(span) = replaces_self(&f.body, &self.struct_info(id).fields, &mut set)
-        {
-            return Err(Diagnostic::error(
-                span,
-                "replacing a 'self' that already has values is not supported yet in an initializer of a noncopyable type",
-            ));
-        }
+        let missing = match owner {
+            Some((id, _)) if f.kind == FuncKind::Init => self.follow_init(f, id, sig.throws.is_some())?,
+            _ => Vec::new(),
+        };
         self.scopes.push(HashMap::new());
         // Default values are checked here once; each call that uses one
         // gets its own copy.
@@ -3777,26 +3684,18 @@ impl Checker {
                     "'self.init' isn't called on all paths before returning from initializer",
                 ));
             }
-            if !assigns_self(&f.body) {
-                let missing: Vec<&FieldInfo> = info.fields[info.own_start..]
-                    .iter()
-                    .filter(|fi| {
-                        !fi.has_default && fi.ownership != Ownership::Weak && !assigns_field(&f.body, &fi.name)
-                    })
-                    .collect();
-                if info.is_enum || !missing.is_empty() {
-                    let mut d = Diagnostic::error(
-                        f.name_span,
-                        "return from initializer without initializing all stored properties",
-                    );
-                    for m in missing {
-                        d = d.with_note(format!("'self.{}' not initialized", m.name));
-                    }
-                    if info.is_enum {
-                        d = d.with_note("assign 'self' to a case");
-                    }
-                    return Err(d);
+            if !missing.is_empty() {
+                let mut d = Diagnostic::error(
+                    f.name_span,
+                    "return from initializer without initializing all stored properties",
+                );
+                for m in missing.iter().filter(|_| !info.is_enum) {
+                    d = d.with_note(format!("'self.{m}' not initialized"));
                 }
+                if info.is_enum {
+                    d = d.with_note("assign 'self' to a case");
+                }
+                return Err(d);
             }
         }
         if sig.ret != Type::Void && f.kind != FuncKind::Init && !block_returns(&f.body) {
@@ -4103,6 +4002,25 @@ impl Checker {
                 // contents are swapped into `self`'s object, and the old
                 // ones are destroyed with the new value's object.
                 if matches!(target.kind, ExprKind::SelfRef) && self.is_noncopyable(tt) && matches!(tt, Type::Class(_)) {
+                    if initializers::throws_out(value) {
+                        // `let new = try value; self = new`: only then does
+                        // it touch `self`.
+                        let (span, name) = (s.span, "$new".to_string());
+                        let new = Expr::new(ExprKind::Name(name.clone()), span);
+                        let init = Some(std::mem::replace(value, new));
+                        let new = StmtKind::VarDecl {
+                            mutable: false,
+                            name,
+                            name_span: span,
+                            ty: None,
+                            init,
+                            resolved: Type::Unknown,
+                        };
+                        let set = std::mem::replace(&mut s.kind, StmtKind::Return(None));
+                        let stmts = vec![Stmt { kind: new, span }, Stmt { kind: set, span }];
+                        s.kind = StmtKind::Block(Block { stmts });
+                        return self.stmt(s);
+                    }
                     self.expr(value, Some(tt))?;
                     self.convert(value, tt)?;
                     let mut v = value.clone();
@@ -4111,12 +4029,7 @@ impl Checker {
                         v = Expr { kind: ExprKind::Consume(Box::new(v)), span, ty: tt };
                     }
                     let span = s.span;
-                    let mut args = vec![Arg { label: None, value: target.clone() }, Arg { label: None, value: v }];
-                    if self.in_init {
-                        // Nothing was there yet that a `deinit` could end
-                        // (see `replaces_self`).
-                        args.push(Arg { label: None, value: Expr::new(ExprKind::Bool(true), span) });
-                    }
+                    let args = vec![Arg { label: None, value: target.clone() }, Arg { label: None, value: v }];
                     let call = Expr {
                         kind: ExprKind::Call {
                             callee: Callee::Name(SWAP_CONTENTS.into(), span),
@@ -4157,6 +4070,10 @@ impl Checker {
                     *e = std::mem::replace(&mut **inner, Expr::new(ExprKind::Nil, e.span));
                 }
                 // `self.init(...)` delegates to another initializer: `self = T(...)`.
+                let tried = matches!(e.kind, ExprKind::Try(TryKind::Plain, _)) && initializers::is_self_init_call(e);
+                if tried && let ExprKind::Try(_, inner) = &mut e.kind {
+                    *e = std::mem::replace(&mut **inner, Expr::new(ExprKind::Nil, e.span));
+                }
                 if let ExprKind::Call { callee: Callee::Method(recv, name, nspan), args, .. } = &mut e.kind
                     && name == "init"
                     && matches!(recv.kind, ExprKind::SelfRef)
@@ -4169,6 +4086,10 @@ impl Checker {
                         ExprKind::Call { callee, args: std::mem::take(args), target: CallTarget::Unresolved },
                         e.span,
                     );
+                    let value = match tried {
+                        true => Expr::new(ExprKind::Try(TryKind::Plain, Box::new(value)), e.span),
+                        false => value,
+                    };
                     let target = Expr::new(ExprKind::SelfRef, recv.span);
                     s.kind = StmtKind::Assign { target, op: AssignOp::Assign, value };
                     return self.stmt(s);

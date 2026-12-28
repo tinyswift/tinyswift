@@ -1,0 +1,81 @@
+ok 0
+bye 0 b
+ok x 0
+bye 0 b
+bye 100 y
+ok y 0
+bye 0 z
+ok p 0
+caught g 0
+caught h 0
+caught i 0
+caught j 0
+caught 1
+caught x 1
+bye 100 y
+caught y 1
+caught p 1
+G s
+caught g 1
+B 1
+caught h 1
+B 1
+caught i 1
+B 1
+caught j 1
+bye 2 b
+caught 2
+bye 2 b
+caught x 2
+bye 2 b
+bye 100 y
+caught y 2
+ok p 2
+ok g s
+G s
+B 2
+caught h 2
+ok i 2
+I 2
+B 2
+B 2
+caught j 2
+ok 3
+bye 3 b
+bye 3 b
+caught x 3
+bye 100 y
+bye 3 z
+caught y 3
+ok p 3
+ok g s
+G s
+ok h 3
+B 3
+ok i 3
+I 3
+B 3
+ok j 3
+J
+B 3
+ok 4
+bye 4 b
+ok x 4
+bye 4 b
+bye 100 y
+ok y 4
+bye 4 z
+ok p 4
+ok g s
+G s
+ok h 4
+B 4
+caught i 4
+ok j 4
+J
+B 4
+c
+s
+B s
+A 1
+true 1

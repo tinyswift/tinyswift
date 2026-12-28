@@ -72,6 +72,8 @@ struct Mover<'a> {
     escaped: HashSet<String>,
     /// Inside a `consuming` method (where `discard self` is allowed).
     consuming_method: bool,
+    /// Inside an initializer, which sets the hidden flag itself.
+    initializer: bool,
     /// The variable being used is the base of a stored property access,
     /// which may be partially consumed.
     member_base: bool,
@@ -247,6 +249,7 @@ fn function(
         );
     }
     m.consuming_method = sig.consuming_self;
+    m.initializer = sig.kind == FuncKind::Init;
     if m.block(&mut f.body)? {
         m.check_inouts()?;
     }
@@ -273,6 +276,7 @@ impl<'a> Mover<'a> {
             moved,
             escaped: HashSet::new(),
             consuming_method: false,
+            initializer: false,
             member_base: false,
             arg_escaping: None,
             nonescaping_closure: false,
@@ -457,7 +461,7 @@ impl Mover<'_> {
                     // Like Swift, a partially consumed value may only be
                     // reinitialized as a whole.
                     ExprKind::Member(base, field, _)
-                        if field != crate::parser::DISCARDED
+                        if (self.initializer || field != crate::parser::DISCARDED)
                             && matches!(base.kind, ExprKind::Name(_) | ExprKind::SelfRef) =>
                     {
                         let root = match &base.kind {
@@ -477,7 +481,9 @@ impl Mover<'_> {
                         self.expr(target, Ctx::Borrow)?;
                     }
                     ExprKind::Member(base, field, _)
-                        if field == crate::parser::DISCARDED && matches!(base.kind, ExprKind::SelfRef) =>
+                        if !self.initializer
+                            && field == crate::parser::DISCARDED
+                            && matches!(base.kind, ExprKind::SelfRef) =>
                     {
                         if !self.consuming_method {
                             return Err(Diagnostic::error(
