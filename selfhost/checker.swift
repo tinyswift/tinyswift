@@ -1596,6 +1596,11 @@ struct Checker {
     var finalClasses: [String] = []
     // How many optional chains (`a?.b`) enclose the expression.
     var optDepth = 0
+    // Where the name `mutableSpan` is, if the initial value of the variable
+    // being declared is `place.mutableSpan`: the span uses the place while
+    // it lasts, which selfhost/access.swift can only tell for a variable.
+    // `noPlace - 1` once all of them are known to be right.
+    var declaredSpan = noPlace
     // Numbers hidden temporaries.
     var counter = 0
     // How the call checked last was resolved, for the ownership checker,
@@ -5320,6 +5325,9 @@ struct Checker {
                 }
                 return
             }
+            if declaredSpan != noPlace - 1, case .member(_, "mutableSpan") = e.kind {
+                declaredSpan = e.nameAt
+            }
             var actual = try expr(e, annotated)
             if let want = annotated {
                 try convert(actual, want, e)
@@ -6249,7 +6257,7 @@ struct Checker {
                     return
                 }
             default:
-                if extensionGetter(bt, field) != nil {
+                if extensionGetter(bt, field) != nil || (field == "mutableSpan" && arrayElem(bt) != nil) {
                     throw CheckError(message: "cannot \(verb) this expression: it is not a variable")
                 }
                 throw CheckError(message: "cannot \(verb) property: '\(field)' is a get-only property", at: namePlace)
@@ -7291,10 +7299,12 @@ struct Checker {
                 return .array(.named("Unicode.Scalar"))
             }
             if field == "mutableSpan", let elem = arrayElem(bt) ?? inlineElem(bt) {
-                if try inObject(base) {
+                let place = access.nameAt
+                if declaredSpan != noPlace - 1, declaredSpan != place || place == noPlace, try inObject(base) {
                     throw CheckError(
-                        message: "a 'MutableSpan' of an object's property is not supported yet", at: namePlace)
-                        .noted("move the array to a local variable first")
+                        message: "a 'MutableSpan' of an object's property must be the initial value of a variable",
+                        at: namePlace)
+                        .noted("declare one, as in 'var span = object.array.mutableSpan'")
                 }
                 try checkAssignable(base, "pass immutable")
                 return try genericType("MutableSpan", [elem])
@@ -11063,6 +11073,7 @@ struct Mover {
 
     init(_ checker: Checker) {
         c = checker
+        c.declaredSpan = noPlace - 1
         // Everything was checked before: no expression is out of place now.
         c.tryDepth = 1
         c.awaitDepth = 1

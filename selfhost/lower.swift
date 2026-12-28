@@ -70,8 +70,10 @@ struct Scope {
     var names: [String: Int] = [:]
     var locals: [Int] = []
     var defers: [[Stmt]] = []
-    // How many variables were live when it started.
+    // How many variables were live when it started, and how many accesses
+    // that last for several statements were in progress.
     var start = 0
+    var holds = 0
 }
 
 struct Block {
@@ -153,6 +155,11 @@ struct Frame {
     var accesses: [Int] = []
     var sites: [Site] = []
     var inSite = false
+    // The holds in progress (see access.swift), the one that the last
+    // statement began, and whether the next `mutableSpan` begins one.
+    var held: [Hold] = []
+    var begun: Hold? = nil
+    var declaresSpan = false
     // For parallel.swift: the functions whose addresses it takes, whether
     // it needs the main thread, the actor it is a member of, and whether a
     // closure uses the variables of the actor `self`. How many closures it
@@ -288,6 +295,8 @@ final class Lower {
     // Every access noted, numbers for the globals used, and the functions
     // whose addresses are taken (see access.swift).
     var accesses: [Access] = []
+    // The program, while its top-level code is lowered.
+    var mainItems: [Item] = []
     // The variables that closures may keep, by `Storage.key`, and whether
     // the closure lowered next is only passed to a call.
     var escaped: [String: Bool] = [:]
@@ -313,6 +322,7 @@ final class Lower {
     init(_ checker: Checker, _ module: String) {
         c = checker
         self.module = module
+        c.declaredSpan = noPlace - 1
         // The checker has seen to who uses what.
         c.access.recording = false
     }
@@ -808,7 +818,7 @@ final class Lower {
 
     func push() {
         c.scopes.append([:])
-        scopes.append(Scope(start: f.env.count))
+        scopes.append(Scope(start: f.env.count, holds: f.held.count))
     }
 
     // Leaves the innermost scope.
@@ -823,6 +833,9 @@ final class Lower {
         }
         while f.live.count > s.start {
             f.live.removeLast()
+        }
+        while f.held.count > s.holds {
+            f.held.removeLast()
         }
     }
 
@@ -1144,9 +1157,7 @@ final class Lower {
                 return
             }
         }
-        for s in stmts {
-            try stmt(s)
-        }
+        try statements(stmts)
     }
 
     // Returns `v` (an owned value, or nothing), or throws `error`.
@@ -1366,9 +1377,9 @@ final class Lower {
         }
         closureNames(stmts, false, &names)
         f.closureNames = names
-        for s in stmts {
-            try stmt(s)
-        }
+        mainItems = items
+        try statements(stmts)
+        mainItems = []
         if !f.dead {
             try unwind(0)
             for (n, t) in guardGlobals.reversed() where isCounted(t) {

@@ -553,6 +553,12 @@ extension Lower {
                 lasting.append((s, false))
             }
         }
+        var spanHold: Hold? = nil
+        if f.declaresSpan, sig.name == "__tsMutableSpan", let first = lasting.first {
+            // The span uses it until its last use.
+            spanHold = hold(first.0, true)
+            lasting = []
+        }
         beginSite(lasting)
         var opened: [Opened] = []
         var finals: [Ty] = []
@@ -581,6 +587,9 @@ extension Lower {
         calls(target.hasPrefix("call_indirect") ? "*" : String(target.dropFirst(5)))
         var results = callText("\(target)(\(list(ids)))", resultTypes(ret, finals))
         endSite()
+        if let h = spanHold {
+            keepHeld(h)
+        }
         var r = voidVal
         if case .void = ret {
         } else {

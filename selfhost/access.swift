@@ -25,14 +25,37 @@ enum AccessKind {
     // Lasts until the next `end`.
     case begin
     case end
+    // Lasts until the `drop` with its result.
+    case hold
+    case drop
 }
 
 struct Access {
     let kind: AccessKind
     let of: Storage
     let write: Bool
-    // Of an `end`, the number of its `begin`.
+    // Of an `end` or a `drop`, the number of its start.
     let start: Int
+    // Of a `hold`, the value that stands for it; of a `drop`, the one
+    // given, and its result, 0.
+    var held = -1
+    var result = -1
+}
+
+// What begins the name in an expression statement that ends a hold.
+let dropPrefix = "$drop "
+
+// An access that lasts for several statements: a `MutableSpan` uses the
+// array from its declaration to its last use, and a `switch` over a
+// noncopyable value uses the value while its cases run. The local variable
+// `name` has the access, or 0 once it is over, and its scope ends it.
+struct Hold {
+    let name: String
+    let value: Int
+    // Its number in `Frame.sites`: the statements count as one call.
+    let site: Int
+    // The spans that depend on it.
+    var spans: [String] = []
 }
 
 // A finished function.
@@ -55,6 +78,185 @@ struct Code {
 struct Site {
     var accesses: [Int] = []
     var calls: [String: Bool] = [:]
+    // Of a hold, what the function itself uses meanwhile.
+    var uses: [Int] = []
+}
+
+// The names that code uses of what is declared outside of it.
+struct NameUses {
+    var names: [String: Bool] = [:]
+    // Whether to look for what closures and local functions use only.
+    var closuresOnly = false
+
+    init(closuresOnly: Bool = false) {
+        self.closuresOnly = closuresOnly
+    }
+
+    // `hidden` are the names that mean something else here.
+    mutating func block(_ stmts: [Stmt], _ hidden: [String]) {
+        var hidden = hidden
+        for s in stmts {
+            stmt(s, hidden)
+            switch s.kind {
+            case .varDecl(_, let name, _, _):
+                hidden.append(name)
+            case .tupleDecl(_, let names, _):
+                hidden += names
+            case .guardStmt(let conds, _):
+                hidden += bound(conds)
+            default:
+                break
+            }
+        }
+    }
+
+    func bound(_ conds: [Cond]) -> [String] {
+        var out: [String] = []
+        for c in conds {
+            switch c {
+            case .bind(_, let name, _, _):
+                out.append(name)
+            case .match(let p, _):
+                out += boundNames(p)
+            case .expr:
+                break
+            }
+        }
+        return out
+    }
+
+    mutating func conditions(_ conds: [Cond], _ hidden: [String]) {
+        for k in 0..<conds.count {
+            let names = hidden + bound(Array(conds[0..<k]))
+            if case .match(let p, _) = conds[k] {
+                pattern(p, names)
+            }
+            for e in condValues([conds[k]]) {
+                expr(e, names)
+            }
+        }
+    }
+
+    mutating func stmt(_ s: Stmt, _ hidden: [String]) {
+        switch s.kind {
+        case .localFunc(let d):
+            function(d, hidden)
+        case .labeled(_, let inner):
+            stmt(inner, hidden)
+        case .ifStmt(let conds, let then, let els):
+            conditions(conds, hidden)
+            block(then, hidden + bound(conds))
+            block(els ?? [], hidden)
+        case .guardStmt(let conds, let els):
+            conditions(conds, hidden)
+            block(els, hidden)
+        case .whileStmt(let conds, let body):
+            conditions(conds, hidden)
+            block(body, hidden + bound(conds))
+        case .forRange(let name, let lo, let hi, _, let body):
+            expr(lo, hidden)
+            expr(hi, hidden)
+            block(body, hidden + [name])
+        case .forEach(let names, _, let seq, let body):
+            expr(seq, hidden)
+            block(body, hidden + names)
+        case .switchStmt(let subject, let cases):
+            expr(subject, hidden)
+            for c in cases {
+                var names = hidden
+                for p in c.patterns {
+                    pattern(p, hidden)
+                    names += boundNames(p)
+                }
+                if let g = c.guardExpr {
+                    expr(g, names)
+                }
+                block(c.body, names)
+            }
+        case .doCatch(let body, let catches):
+            block(body, hidden)
+            for c in catches {
+                var names = hidden + ["error"]
+                if let p = c.pattern {
+                    pattern(p, hidden)
+                    names = hidden + boundNames(p)
+                }
+                if let g = c.guardExpr {
+                    expr(g, names)
+                }
+                block(c.body, names)
+            }
+        default:
+            let (es, bs) = stmtParts(s)
+            for e in es {
+                expr(e, hidden)
+            }
+            for b in bs {
+                block(b, hidden)
+            }
+        }
+    }
+
+    mutating func pattern(_ p: Pattern, _ hidden: [String]) {
+        switch p.kind {
+        case .expr(let e):
+            expr(e, hidden)
+        case .range(let a, let b, _):
+            expr(a, hidden)
+            expr(b, hidden)
+        case .enumCase(_, _, _, let subs), .tuple(let subs):
+            for s in subs {
+                pattern(s, hidden)
+            }
+        case .optionalSome(let s):
+            pattern(s, hidden)
+        default:
+            break
+        }
+    }
+
+    mutating func function(_ d: FuncDecl, _ hidden: [String] = []) {
+        let outer = closuresOnly
+        closuresOnly = false
+        var names = hidden
+        for p in d.params {
+            if let e = p.defaultValue {
+                expr(e, hidden)
+            }
+            names.append(p.name)
+        }
+        block(d.body, names)
+        closuresOnly = outer
+    }
+
+    mutating func expr(_ e: Expr, _ hidden: [String]) {
+        switch e.kind {
+        case .name(let n):
+            use(n, hidden)
+        case .call(.name(let n), _):
+            use(n, hidden)
+        case .closure(let c):
+            for v in c.captureValues {
+                expr(v, hidden)
+            }
+            let outer = closuresOnly
+            closuresOnly = false
+            block(c.body, hidden + c.params.map { $0.name })
+            closuresOnly = outer
+            return
+        default:
+            break
+        }
+        for x in children(e) {
+            expr(x, hidden)
+        }
+    }
+
+    mutating func use(_ n: String, _ hidden: [String]) {
+        if !closuresOnly && !hidden.contains(n) {
+            names[n] = true
+        }
+    }
 }
 
 extension Lower {
@@ -64,6 +266,9 @@ extension Lower {
         accesses.append(Access(kind: kind, of: s, write: write, start: start))
         f.blocks[f.cur].lines.append("#\(accesses.count - 1)")
         f.accesses.append(accesses.count - 1)
+        for h in f.held {
+            f.sites[h.site].uses.append(accesses.count - 1)
+        }
     }
 
     func used(_ s: Storage?, _ write: Bool = false) {
@@ -102,6 +307,123 @@ extension Lower {
         if f.inSite {
             f.sites[f.sites.count - 1].calls[name] = true
         }
+        for h in f.held {
+            f.sites[h.site].calls[name] = true
+        }
+    }
+
+    // ---- accesses that last for several statements -----------------------
+
+    // Starts one, which counts as in progress after `keepHeld`.
+    func hold(_ s: Storage, _ write: Bool) -> Hold {
+        let v = fresh()
+        note(.hold, s, write)
+        accesses[accesses.count - 1].held = v
+        f.sites.append(Site(accesses: [accesses.count - 1]))
+        return Hold(name: "$hold \(accesses.count - 1)", value: v, site: f.sites.count - 1)
+    }
+
+    // The innermost scope ends it.
+    func keepHeld(_ h: Hold) {
+        _ = local(h.name, Val(id: h.value, ty: .int), true)
+        scopes[scopes.count - 1].defers.append([Stmt(kind: .expr(.name(dropPrefix + h.name)))])
+        f.held.append(h)
+        f.begun = h
+    }
+
+    // Ends the hold in the variable `name`, if it has not ended yet.
+    func dropHeld(_ name: String) {
+        guard let uid = localNamed(name), let n = Int(name.dropFirst(6)) else {
+            return
+        }
+        let k = locals[uid].index
+        let v = fresh()
+        note(.drop, accesses[n].of, accesses[n].write, n)
+        accesses[accesses.count - 1].held = f.env[k]
+        accesses[accesses.count - 1].result = v
+        f.env[k] = v
+    }
+
+    // Lowers statements, and ends the holds that they begin after the last
+    // use of the span.
+    func statements(_ stmts: [Stmt]) throws {
+        var open: [Hold] = []
+        for k in 0..<stmts.count {
+            try stmt(stmts[k])
+            if var h = f.begun {
+                f.begun = nil
+                if case .varDecl(_, let name, _, _) = stmts[k].kind {
+                    h.spans = [name]
+                    if scopes.count > 1 || !usedInFunctions(name) {
+                        open.append(h)
+                    }
+                }
+            }
+            if !open.isEmpty {
+                try endHolds(&open, stmts[k], Array(stmts[(k + 1)...]))
+            }
+        }
+    }
+
+    func endHolds(_ open: inout [Hold], _ s: Stmt, _ rest: [Stmt]) throws {
+        var used = NameUses()
+        used.stmt(s, [])
+        // Closures and what is deferred may run later.
+        var later = used
+        if case .deferStmt = s.kind {
+        } else {
+            later = NameUses(closuresOnly: true)
+            later.stmt(s, [])
+        }
+        var left = NameUses()
+        left.block(rest, [])
+        var still: [Hold] = []
+        for one in open {
+            var h = one
+            if case .varDecl(_, let name, _, _) = s.kind, h.spans.contains(where: { used.names[$0] != nil }),
+                let v = c.scopes[c.scopes.count - 1][name], spanType(v.ty) != nil
+            {
+                h.spans.append(name)
+                if scopes.count == 1 && usedInFunctions(name) {
+                    continue
+                }
+            }
+            if h.spans.contains(where: { later.names[$0] != nil }) {
+                // Until the end of the scope.
+                continue
+            }
+            if h.spans.contains(where: { left.names[$0] != nil }) {
+                still.append(h)
+                continue
+            }
+            if !f.dead {
+                dropHeld(h.name)
+            }
+            f.held.removeAll { $0.site == h.site }
+        }
+        open = still
+    }
+
+    // Whether a function uses the variable `name` of top-level code.
+    func usedInFunctions(_ name: String) -> Bool {
+        var used = NameUses()
+        for item in mainItems {
+            switch item {
+            case .function(let d):
+                used.function(d)
+            case .typeDecl(let d), .extensionDecl(let d):
+                for m in d.body.methods {
+                    used.function(m)
+                }
+            case .enumDecl(let d):
+                for m in d.body.methods {
+                    used.function(m)
+                }
+            default:
+                break
+            }
+        }
+        return used.names[name] != nil
     }
 
     // ---- storage ---------------------------------------------------------
@@ -201,8 +523,11 @@ extension Lower {
         for k in 0..<out.count {
             for n in out[k].accesses {
                 let a = accesses[n]
-                if case .end = a.kind {
+                switch a.kind {
+                case .end, .drop:
                     continue
+                default:
+                    break
                 }
                 readers[a.of.key, default: []].append(k)
                 if a.write {
@@ -221,7 +546,7 @@ extension Lower {
         var kept: [Int: Bool] = [:]
         var starts: [String: [Int]] = [:]
         var reach: [String: [Bool]] = [:]
-        for (_, s) in sites {
+        for (own, s) in sites {
             var to: [Int] = []
             for (n, _) in s.calls {
                 to.append(node(n, number, closure, destruction))
@@ -237,6 +562,10 @@ extension Lower {
                 for m in s.accesses where m != n && accesses[m].of.key == key && (a.write || accesses[m].write) {
                     noted = true
                 }
+                var itself = false
+                for m in s.uses where accesses[m].of.key == key && (a.write || accesses[m].write) {
+                    itself = true
+                }
                 // A change overlaps any use, and a use only changes.
                 let which = (a.write ? "r " : "w ") + key
                 if reach[which] == nil {
@@ -246,9 +575,12 @@ extension Lower {
                 for k in to where k >= 0 && users[k] {
                     noted = true
                 }
-                if noted {
+                if noted || itself {
                     kept[n] = true
                     starts[key, default: []] += to
+                }
+                if itself {
+                    starts[key, default: []].append(own)
                 }
             }
         }
@@ -284,6 +616,19 @@ extension Lower {
                     if kept[a.start] != nil {
                         lines.append("    call @rt:_tsAccessEnd()")
                     }
+                case .hold:
+                    if kept[n] != nil {
+                        lines += checkText("Hold", a, next)
+                        next += 5
+                    } else {
+                        lines.append("    %\(a.held): Int = const 0")
+                    }
+                case .drop:
+                    if kept[a.start] != nil {
+                        lines.append("    %\(a.result): Int = call @rt:_tsAccessDrop(%\(a.held))")
+                    } else {
+                        lines.append("    %\(a.result): Int = const 0")
+                    }
                 case .begin:
                     if kept[n] != nil {
                         lines += checkText("Begin", a, next)
@@ -307,6 +652,14 @@ extension Lower {
             lines.append("    %\(n + 1): Int = wadd %\(a.of.object), %\(n)")
         }
         lines.append("    %\(n + 2): Bool = const \(a.write)")
+        if case .hold = a.kind {
+            lines.append(
+                "    %\(a.held): Int = call @rt:_tsAccessHold(%\(a.of.object >= 0 ? n + 1 : n), %\(n + 2))")
+            lines.append("    %\(n + 4): Int = const 0")
+            lines.append("    %\(n + 3): Bool = ne %\(a.held), %\(n + 4)")
+            lines.append("    check %\(n + 3), \(irString("Fatal error: " + message))")
+            return lines
+        }
         lines.append("    %\(n + 3): Bool = call @rt:_tsAccess\(call)(%\(a.of.object >= 0 ? n + 1 : n), %\(n + 2))")
         lines.append("    check %\(n + 3), \(irString("Fatal error: " + message))")
         return lines
