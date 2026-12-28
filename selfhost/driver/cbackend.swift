@@ -132,6 +132,12 @@ let cPrelude = [
     "#define TS_STR_(x) #x",
     "#define TS_STR(x) TS_STR_(x)",
     "#define TS_SYM(n) TS_STR(__USER_LABEL_PREFIX__) n",
+    "/* Short functions that loops call all the time. */",
+    "#if defined(__OPTIMIZE__) && !defined(__OPTIMIZE_SIZE__)",
+    "#define TS_FAST inline __attribute__((always_inline))",
+    "#else",
+    "#define TS_FAST inline",
+    "#endif",
     "#define TS_RARE(c) __builtin_expect(!!(c), 0)",
     "#define TS_TRAP(s) ts_rt_trap(s \"\\n\", (int64_t)sizeof(s))",
     "#define TS_OVERFLOW \"Fatal error: Arithmetic overflow\"",
@@ -577,6 +583,12 @@ final class CBackend {
         return s
     }
 
+    // The functions of support.tir (and those lower.swift makes) that only
+    // check something, unless there is work to do for another function.
+    func isFast(_ name: String) -> Bool {
+        return ["$count", "$references", "$at", "$unique", "$reserve"].contains(name) || name.hasPrefix("$own:")
+    }
+
     func prototype(_ i: Int, _ names: Bool) -> String {
         let f = functions[i]
         var params: [String] = []
@@ -584,7 +596,8 @@ final class CBackend {
             params.append(f.params[k] + (names ? " v\(parameters[0][k])" : ""))
         }
         let list = params.isEmpty ? "void" : params.joined(separator: ", ")
-        return "static \(resultType(f.results)) \(f.symbol)(\(list))"
+        let fast = isFast(f.name) ? "TS_FAST " : ""
+        return "static \(fast)\(resultType(f.results)) \(f.symbol)(\(list))"
     }
 
     // The program in C.
