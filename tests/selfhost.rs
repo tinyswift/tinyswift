@@ -1259,7 +1259,11 @@ fn runs_programs(exe: &Path, dir: &Path) {
         for _ in 0..std::thread::available_parallelism().map_or(2, |n| n.get()) {
             scope.spawn(|| {
                 while let Some(file) = files.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed)) {
-                    check(file, &["run-ir"]);
+                    // The interpreter calls no C libraries.
+                    let src = std::fs::read_to_string(file).unwrap();
+                    if !flags(&src).iter().any(|f| f.starts_with("-l")) {
+                        check(file, &["run-ir"]);
+                    }
                     check(file, &["run", "--backend=c", "-O1"]);
                 }
             });
