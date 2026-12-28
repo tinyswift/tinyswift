@@ -36,18 +36,23 @@ let actorLock = 24
 
 // The program `items` as tinyIR text, without the runtime. `threads`: its
 // child tasks may run on several. `exports`: what a library exports to C.
+// `noAlloc`: it must not have a heap.
+// `registers`: the back end has memory-mapped registers.
 func lowered(
     _ checker: Checker, _ module: String, _ items: [Item], _ threads: Bool, _ forced: Bool, _ library: Library,
-    _ exports: [CExport]
+    _ exports: [CExport], _ noAlloc: Bool, _ registers: Bool
 ) throws -> String {
     let first = Lower(checker, module)
+    first.flat = noAlloc
+    first.registers = registers
     first.exports = exports
     let text = try first.program(items)
-    if threads {
+    if threads && !noAlloc {
         let moves = first.moves()
         if !moves.movable.isEmpty || forced {
             let second = Lower(checker, module)
             second.parallel = true
+            second.registers = registers
             second.exports = exports
             second.found = moves
             return "parallel\n" + (try second.program(items)) + "\n" + library.runtimeParallel + "\n" + library.runtime

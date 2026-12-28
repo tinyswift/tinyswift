@@ -64,6 +64,8 @@ struct Local {
     // holds the object without counting a reference.
     var ownership = ""
     var name = ""
+    // The type of what a local function captures (see flatten.swift).
+    var flat = ""
 }
 
 // Mirrors one of the checker's scopes.
@@ -310,6 +312,22 @@ final class Lower {
     // reference.
     var staticNumbers: [String: Int] = [:]
     var usesWeak = false
+    // Whether it can use memory-mapped registers.
+    var registers = false
+    // Whether the program has no heap, and for that (see flatten.swift) the
+    // types whose values are several numbers, by their name too, and the
+    // global variables that count accesses.
+    var flat = false
+    var flatTypes: [FlatType] = []
+    var flatNumbers: [String: Int] = [:]
+    var counters: [String: Bool] = [:]
+    // Where the program uses each function or helper, for errors in those
+    // of the library.
+    var origins: [String: ExprPlace] = [:]
+    // The string literals in the function being lowered, by value, and the
+    // type of the first parameter of the closure lowered last.
+    var literals: [Int: String] = [:]
+    var lastEnvironment = ""
 
     init(_ checker: Checker, _ module: String) {
         c = checker
@@ -371,6 +389,9 @@ final class Lower {
 
     // Whether values of `t` are counted references.
     func isCounted(_ t: Ty) -> Bool {
+        if flat {
+            return false
+        }
         switch t {
         case .string, .character, .array, .dict, .function, .tuple, .existential:
             return true
@@ -392,7 +413,7 @@ final class Lower {
         case .sized(let n):
             return n
         default:
-            return "Int"
+            return flat && isFlat(t) ? flatType(t) : "Int"
         }
     }
 
@@ -455,8 +476,16 @@ final class Lower {
         case .bool:
             return op("Bool", "const false")
         default:
-            return op(irType(t), "const 0")
+            let type = irType(t)
+            return op(type, zeroText(type))
         }
+    }
+
+    func zeroText(_ type: String) -> String {
+        if type.hasPrefix("&") {
+            return "flat.make"
+        }
+        return type == "Double" || type == "Float" ? "const 0.0" : type == "Bool" ? "const false" : "const 0"
     }
 
     func binary(_ type: String, _ name: String, _ a: Int, _ b: Int) -> Int {
@@ -561,7 +590,7 @@ final class Lower {
             while f.env.count > depth {
                 f.env.removeLast()
             }
-            return type.isEmpty ? -1 : op(type, type == "Double" || type == "Float" ? "const 0.0" : type == "Bool" ? "const false" : "const 0")
+            return type.isEmpty ? -1 : op(type, zeroText(type))
         }
         var params: [String] = []
         var args: [[Int]] = []
@@ -580,7 +609,7 @@ final class Lower {
             }
             let p = fresh()
             let l = locals[f.live[k]]
-            params.append("%\(p): \(l.cell ? "Int" : irType(l.ty))")
+            params.append("%\(p): \(localType(l))")
             for i in 0..<from.count {
                 args[i].append(from[i].env[k])
             }
@@ -642,7 +671,9 @@ final class Lower {
     // `v`, owned.
     func own(_ v: Val) -> Val {
         var x = v
-        if !v.owned, let o = v.origin {
+        if flat {
+            // Nothing is counted, or destroyed.
+        } else if !v.owned, let o = v.origin {
             writeSlot(o, zero(v.ty))
         } else if !v.owned && isCounted(v.ty) {
             retain(v.id)
@@ -710,6 +741,7 @@ final class Lower {
         let name = "$\(kind):\(display(t))"
         if asked[name] == nil {
             asked[name] = true
+            origins[name] = c.access.place
             helpers.append(Helper(kind: kind, ty: t))
         }
         return name
@@ -733,20 +765,24 @@ final class Lower {
     // ---- optionals and conversions ---------------------------------------
 
     func nilValue(_ inner: Ty) -> Val {
-        return Val(id: int(nilBits(inner)), ty: .optional(inner), owned: true)
+        let t = Ty.optional(inner)
+        return Val(id: flat ? zero(t) : int(nilBits(inner)), ty: t, owned: true)
     }
 
     func wrap(_ v: Val) -> Val {
         let t = Ty.optional(v.ty)
-        if !isBoxed(v.ty) {
+        if !flat && !isBoxed(v.ty) {
             return Val(id: v.id, ty: t, owned: v.owned, risk: v.risk, origin: v.origin)
         }
         let x = own(v)
-        return Val(id: object(helper("destroy", t), [x.id]), ty: t, owned: true)
+        return Val(id: make(t, [x.id]), ty: t, owned: true)
     }
 
     // Whether the optional `v` holds a value.
     func isSome(_ v: Val) -> Int {
+        if flat {
+            return op("Bool", "load [%\(v.id) + 8]")
+        }
         let inner = optionalInner(v.ty) ?? .void
         return binary("Bool", "ne", v.id, int(nilBits(inner)))
     }
@@ -754,7 +790,7 @@ final class Lower {
     // The value in the optional `v`, which holds one.
     func payload(_ v: Val) -> Val {
         let inner = optionalInner(v.ty)!
-        if isBoxed(inner) {
+        if flat || isBoxed(inner) {
             return slot(v, 16, inner, false)
         }
         return Val(id: v.id, ty: inner, owned: v.owned, risk: v.risk, origin: v.origin)
@@ -773,7 +809,7 @@ final class Lower {
             }
             if case .optional(let have) = v.ty, !same(have, inner), !c.convertible(v.ty, inner) {
                 // `Sub?` as `Super?`.
-                if isBoxed(have) || isBoxed(inner) || nilBits(have) != nilBits(inner) {
+                if flat || isBoxed(have) || isBoxed(inner) || nilBits(have) != nilBits(inner) {
                     throw missing("optional conversions")
                 }
                 if case .existential = inner, isWrapped(have) {
@@ -785,6 +821,7 @@ final class Lower {
             return wrap(try coerce(v, inner))
         case .existential:
             if isWrapped(v.ty) {
+                try allocates("wrapping a value in an 'any' type")
                 try c.instantiateExtended(v.ty)
                 let held = own(v)
                 return Val(id: object(helper("destroyAny", v.ty), [held.id]), ty: want, owned: true)
@@ -797,7 +834,7 @@ final class Lower {
                     slots.append(own(try coerce(element, wants[k])).id)
                 }
                 drop(v)
-                return Val(id: object(helper("destroy", want), slots), ty: want, owned: true)
+                return Val(id: make(want, slots), ty: want, owned: true)
             }
         default:
             break
@@ -880,7 +917,7 @@ final class Lower {
         if mutable || value.risk > 0 || value.origin != nil {
             v = own(value)
         }
-        if cell {
+        if cell && !flat {
             v.id = object(helper("destroyCell", v.ty), [v.id])
         }
         let uid = locals.count
@@ -920,7 +957,7 @@ final class Lower {
             return v
         }
         let v = fresh()
-        f.prologue.append("    %\(v): \(l.cell ? "Int" : irType(l.ty)) = load [%0 + \(24 + 8 * f.captured.count)]")
+        f.prologue.append("    %\(v): \(localType(l)) = load [%0 + \(24 + 8 * f.captured.count)]")
         f.captures[uid] = v
         f.captured.append(uid)
         return v
@@ -959,6 +996,7 @@ final class Lower {
     func need(_ symbol: String) -> String {
         if asked[symbol] == nil {
             asked[symbol] = true
+            origins[symbol] = c.access.place
             work.append(symbol)
         }
         return symbol
@@ -968,6 +1006,7 @@ final class Lower {
         frames += 1
         f = Frame(id: frames, name: name)
         tags = [:]
+        literals = [:]
     }
 
     // Writes the current function out. Its first `params.count` values are
@@ -1068,7 +1107,7 @@ final class Lower {
                 if isInit && !isClass {
                     // Filled in below, once the parameters have their numbers.
                 } else {
-                    params.append("Int")
+                    params.append(irType(me))
                     this = Val(id: fresh(), ty: me, owned: changes || sig.consumingSelf)
                     returnsSelf = changes
                 }
@@ -1192,13 +1231,13 @@ final class Lower {
         let t = Ty.named(n)
         let i = info(n)
         if i.isEnum {
-            return Val(id: int(0), ty: t, owned: true)
+            return Val(id: zero(t), ty: t, owned: true)
         }
         var slots: [Int] = []
         for k in 0..<i.fields.count {
             slots.append(try defaultValue(n, i.fields[k]).id)
         }
-        return Val(id: object(helper("destroy", t), slots), ty: t, owned: true)
+        return Val(id: make(t, slots), ty: t, owned: true)
     }
 
     // A struct whose properties hold nothing yet.
@@ -1211,7 +1250,7 @@ final class Lower {
         for field in info(n).fields {
             slots.append(zero(field.ty!))
         }
-        return Val(id: object(helper("destroy", t), slots), ty: t, owned: true)
+        return Val(id: make(t, slots), ty: t, owned: true)
     }
 
     // What a stored property of type `n` holds before it is initialized.
@@ -1402,8 +1441,10 @@ final class Lower {
                 if let s = staticWork.popLast() {
                     try lowerStatic(s)
                 } else if let symbol = work.popLast() {
+                    c.access.place = origins[symbol]!
                     try lowerFunction(symbol)
                 } else if let h = helpers.popLast() {
+                    c.access.place = origins["$\(h.kind):\(display(h.ty))"]!
                     try lowerHelper(h)
                 }
             }
@@ -1423,8 +1464,11 @@ final class Lower {
         placeChecks()
         var text = globals
         text.append("")
+        if flat {
+            text = try flattened(text)
+        }
         for code in out {
-            text += code.lines
+            text += flat ? try flattened(code.lines) : code.lines
         }
         if parallel {
             text += [

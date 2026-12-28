@@ -1670,6 +1670,8 @@ struct Checker {
     // For the language server: where the types of expressions and variables
     // go.
     var recorder: TypeRecorder? = nil
+    // The rules of `--no-alloc` and `--strict-memory-safety`.
+    var safety: SafetyRules? = nil
     // The struct whose method is being checked, and whether `self` is
     // mutable there.
     var selfType: String? = nil
@@ -2341,6 +2343,9 @@ struct Checker {
     mutating func convert(_ have: Ty, _ want: Ty, _ value: Expr? = nil, _ note: String = "") throws {
         if extended && erasable(have, want) {
             try instantiateExtended(have)
+        }
+        if let rules = safety, rules.isOn, rules.noAlloc, let e = value, access.isUser(e.at), erases(have, want) {
+            rules.allocates("wrapping a value in an 'any' type", e.at, e.end)
         }
         if !convertible(have, want) {
             do {
@@ -3452,6 +3457,10 @@ struct Checker {
             throw Unsupported(what: "tests")
         }
         access.start(source)
+        safety?.marked = source.unsafeSpans
+        for at in source.unsafeFunctions {
+            safety?.unsafeFunctions[at] = true
+        }
         uncheckedSendable = source.uncheckedSendable
         finalClasses = source.finalClasses
         foundation = source.imports.contains("Foundation")
@@ -3887,6 +3896,7 @@ struct Checker {
         }
         // The types are known: what follows works some out again.
         recorder?.isOn = false
+        safety?.isOn = false
         try checkUses(own)
         try checkDefinite(own, checkedBodies)
         try checkTryPositions(own)
@@ -3908,6 +3918,9 @@ struct Checker {
             )
         }
         cExports = try checkCDecls(source)
+        if let rules = safety {
+            try rules.finish()
+        }
     }
 
     // Ownership checking for noncopyable values, as in src/sema/moves.rs:
@@ -5403,6 +5416,9 @@ struct Checker {
     mutating func stmt(_ s: Stmt) throws {
         do {
             try checkStmt(s)
+            if safety != nil {
+                noteSafety(s)
+            }
         } catch let error as CheckError {
             throw error.within(s.at, end: s.end)
         }
@@ -6818,6 +6834,9 @@ struct Checker {
         do {
             let t = try exprType(access.shared.isEmpty ? e0 : renamed(e0), expected)
             recorder?.add(e0, t)
+            if safety != nil {
+                noteSafety(e0, t, expected)
+            }
             return t
         } catch let error as CheckError {
             throw error.within(expr: e0)
@@ -13152,6 +13171,8 @@ func moduleFile(_ names: [String], _ files: [File]) throws -> File {
     var exposed: [String] = []
     var exposedAt: [Int] = []
     var cdecls: [CDecl] = []
+    var unsafeSpans: [(Int, Int)] = []
+    var unsafeFunctions: [Int] = []
     var unchecked: [String] = []
     var finals: [String] = []
     var inlineArrays: [Int] = []
@@ -13171,6 +13192,8 @@ func moduleFile(_ names: [String], _ files: [File]) throws -> File {
         exposed += files[k].exposed
         exposedAt += files[k].exposedAt
         cdecls += files[k].cdecls
+        unsafeSpans += files[k].unsafeSpans
+        unsafeFunctions += files[k].unsafeFunctions
         unchecked += files[k].uncheckedSendable
         finals += files[k].finalClasses
         tests += files[k].tests
@@ -13212,7 +13235,7 @@ func moduleFile(_ names: [String], _ files: [File]) throws -> File {
     return File(
         items: items, imports: imports, tests: tests, exposes: exposes, exposed: exposed, exposedAt: exposedAt,
         cdecls: cdecls, uncheckedSendable: unchecked, finalClasses: finals, inlineArrays: inlineArrays, access: access,
-        bodies: bodies, sources: files[0].sources, overloads: files[0].overloads)
+        bodies: bodies, unsafeSpans: unsafeSpans, unsafeFunctions: unsafeFunctions, sources: files[0].sources, overloads: files[0].overloads)
 }
 
 let globalsEnum = "__tsGlobals"

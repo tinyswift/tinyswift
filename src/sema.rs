@@ -4385,7 +4385,21 @@ impl Checker {
             StmtKind::Switch { subject, cases } => self.switch(subject, cases, s.span)?,
             StmtKind::ForEach { .. } => self.for_each(s)?,
             StmtKind::Break(_) | StmtKind::Continue(_) => {}
-            StmtKind::Labeled { body, .. } => self.stmt(body)?,
+            StmtKind::Labeled { label, body } => {
+                let each = matches!(body.kind, StmtKind::ForEach { .. });
+                self.stmt(body)?;
+                // A loop over a `Sequence` is a block around a `while` now:
+                // the label goes on the loop.
+                if each
+                    && let StmtKind::Block(b) = &mut body.kind
+                    && let Some(lp) = b.stmts.last_mut()
+                {
+                    let span = lp.span;
+                    let inner = std::mem::replace(lp, Stmt { kind: StmtKind::Break(None), span });
+                    lp.kind = StmtKind::Labeled { label: std::mem::take(label), body: Box::new(inner) };
+                    *s = std::mem::replace(&mut **body, Stmt { kind: StmtKind::Break(None), span });
+                }
+            }
             StmtKind::LocalFunc(f) if !f.generics.is_empty() => {
                 return Err(Diagnostic::error(f.generics[0].span, "generic local functions are not supported yet"));
             }
