@@ -47,8 +47,12 @@ pub const RUNTIME_C: &str = r#"#define _GNU_SOURCE 1
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#if defined(__unix__) || defined(__APPLE__)
 #include <unistd.h>
 #include <sys/mman.h>
+#elif !defined(TS_MEMORY)
+#define TS_MEMORY (1 << 20)
+#endif
 #ifndef MAP_NORESERVE
 #define MAP_NORESERVE 0
 #endif
@@ -56,7 +60,16 @@ pub const RUNTIME_C: &str = r#"#define _GNU_SOURCE 1
 #define MAP_ANONYMOUS MAP_ANON
 #endif
 
+/* Linear memory is 4 GiB of address space, or with TS_MEMORY (for hardware
+   without virtual memory) an array of that many bytes. */
+#ifdef TS_MEMORY
+#define TS_MAX_PAGES ((int64_t)(TS_MEMORY) >> 16)
+static _Alignas(16) char ts_memory[TS_MEMORY];
+static char ts_buf[256];
+#else
+#define TS_MAX_PAGES 65536
 static char ts_buf[1 << 16];
+#endif
 static int64_t ts_pos;
 static int ts_argc;
 static char **ts_argv;
@@ -65,12 +78,17 @@ static void ts_write(int fd, const char *p, int64_t n) {
 #ifdef TS_LIBRARY /* after what the C program has printed */
     if (fd == 1 && n > 0) fflush(stdout);
 #endif
+#if defined(__unix__) || defined(__APPLE__)
     while (n > 0) {
         ssize_t w = write(fd, p, (size_t)n);
         if (w <= 0) return;
         p += w;
         n -= w;
     }
+#else
+    fwrite(p, 1, (size_t)n, fd == 1 ? stdout : stderr);
+    fflush(fd == 1 ? stdout : stderr);
+#endif
 }
 
 #ifdef TS_PARALLEL
@@ -132,24 +150,37 @@ _Noreturn void ts_rt_trap(const char *msg, int64_t n) {
 void *ts_rt_start(int argc, char **argv) {
     ts_argc = argc;
     ts_argv = argv;
+#ifdef TS_MEMORY
+    return ts_memory;
+#else
     void *p = mmap(0, (size_t)1 << 32, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
     if (p == MAP_FAILED) {
         static const char msg[] = "Fatal error: cannot reserve memory\n";
         ts_rt_trap(msg, sizeof msg - 1);
     }
     return p;
+#endif
 }
 
 int64_t ts_rt_read(char *p, int64_t n) {
     ts_rt_flush();
+#if defined(__unix__) || defined(__APPLE__)
     ssize_t r = read(0, p, (size_t)n);
     return r < 0 ? 0 : (int64_t)r;
+#else
+    return (int64_t)fread(p, 1, (size_t)n, stdin);
+#endif
 }
 
 int64_t ts_rt_now(int32_t clock) {
+#if defined(__unix__) || defined(__APPLE__)
     struct timespec ts;
     clock_gettime(clock ? CLOCK_MONOTONIC : CLOCK_REALTIME, &ts);
     return (int64_t)ts.tv_sec * 1000000000 + ts.tv_nsec;
+#else
+    (void)clock;
+    return 0;
+#endif
 }
 
 int64_t ts_rt_args_sizes(void) {
