@@ -10,6 +10,8 @@ cargo build --release
 bin=target/release/tinyswift
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
+# Many tests end with a trap, and qemu-aarch64 writes 4 GB for each.
+ulimit -c 0
 fail=0
 for spec in "aarch64-unknown-linux-gnu aarch64-linux-gnu-gcc qemu-aarch64" \
     "riscv64gc-unknown-linux-gnu riscv64-linux-gnu-gcc qemu-riscv64" \

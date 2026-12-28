@@ -2642,11 +2642,6 @@ impl<'a> Gen<'a> {
             let (n, t) = (field(&f.name), self.fresh());
             self.line(&format!("{{ {} {t} = {obj}->{n}; {obj}->{n} = {v}->{n}; {v}->{n} = {t}; }}", c_type(f.ty)));
         }
-        let discarded = self.checked.structs[id.0 as usize].field(crate::parser::DISCARDED).is_some();
-        if args.len() > 2 && discarded {
-            // An initializer: the old contents are no value yet.
-            self.line(&format!("{v}->{} = true;", field(crate::parser::DISCARDED)));
-        }
         self.line(&format!("ts_release({v});"));
         "0".into()
     }
@@ -2721,7 +2716,10 @@ impl<'a> Gen<'a> {
             }
             None => (v.clone(), format!("(int64_t)(intptr_t)&{v}")),
         };
-        if a.long {
+        if let Some(hold) = &a.hold {
+            let msg = c_string(&overlap_message(&a.name));
+            self.line(&format!("if (!({} = ts_access_hold({id}, {}))) ts_fatal({msg});", var(hold), a.write));
+        } else if a.long {
             self.accesses.push((id, a.write, a.name.clone()));
         } else {
             let msg = c_string(&overlap_message(&a.name));
@@ -4125,13 +4123,36 @@ impl<'a> Gen<'a> {
                 let (at, old) = (self.fresh(), self.fresh());
                 let ct = c_type(t);
                 let v = self.retain_e(t, &vals[2]);
-                self.line(&format!("{ct} *{at} = ({ct} *)ts_arr_at({}, {});", vals[0], vals[1]));
+                self.line(&format!("{ct} *{at} = ({ct} *){}->items + {};", vals[0], vals[1]));
                 self.line(&format!("{ct} {old} = *{at};"));
                 self.line(&format!("*{at} = {v};"));
                 match self.release_s(t, &old) {
                     Some(r) => self.line(&r),
                     None => self.line(&format!("(void){old};")),
                 }
+                "0".into()
+            }
+            "__tsGetShared" => {
+                let t = self.fresh();
+                let ct = c_type(e.ty);
+                self.line(&format!("{ct} {t} = (({ct} *){}->items)[{}];", vals[0], vals[1]));
+                t
+            }
+            crate::sema::holds::DROP => format!("ts_access_drop({})", vals[0]),
+            "__tsRawItems" => vals[0].clone(),
+            "__tsRawLoad" => {
+                let t = self.fresh();
+                let ct = c_type(e.ty);
+                self.line(&format!("{ct} {t}; memcpy(&{t}, {}->items + {}, sizeof {t});", vals[0], vals[2]));
+                t
+            }
+            "__tsRawStore" => {
+                let t = self.fresh();
+                let ct = c_type(args[4].value.ty);
+                self.line(&format!(
+                    "{ct} {t} = {}; memcpy({}->items + {}, &{t}, sizeof {t});",
+                    vals[4], vals[0], vals[2]
+                ));
                 "0".into()
             }
             // Memory-mapped hardware registers (`import _Volatile`).
@@ -4287,6 +4308,22 @@ static inline bool ts_access_begin(ts_access *a, int64_t id, bool write) {
     return true;
 }
 static inline void ts_access_end(void) { ts_accesses = ts_accesses->outer; }
+/* One that lasts until ts_access_drop is given the result; 0 if ruled out. */
+static inline int64_t ts_access_hold(int64_t id, bool write) {
+    ts_access *a = malloc(sizeof *a);
+    if (!a) ts_fatal("out of memory");
+    return ts_access_begin(a, id, write) ? (int64_t)(intptr_t)a : 0;
+}
+/* Ends the access (0 for none), which others may have followed. */
+static inline int64_t ts_access_drop(int64_t access) {
+    if (access) {
+        ts_access *a = (ts_access *)(intptr_t)access, **link = &ts_accesses;
+        while (*link != a) link = &(*link)->outer;
+        *link = a->outer;
+        free(a);
+    }
+    return 0;
+}
 "#;
 
 pub(crate) fn is_inout(a: &Arg) -> bool {

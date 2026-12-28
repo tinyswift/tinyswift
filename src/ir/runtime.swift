@@ -560,6 +560,25 @@ func _tsAccessEnd() {
     _tsFree(a, 24)
 }
 
+/// Notes an access that lasts until `_tsAccessDrop` is given the result;
+/// 0 if another in progress rules it out.
+func _tsAccessHold(_ id: Int, _ write: Bool) -> Int {
+    return _tsAccessBegin(id, write) ? Int(_tsLoad64(_accesses())) : 0
+}
+
+/// Ends the access `a` (0 for none), which others may have followed.
+func _tsAccessDrop(_ a: Int) -> Int {
+    if a != 0 {
+        var link = _accesses()
+        while Int(_tsLoad64(link)) != a {
+            link = Int(_tsLoad64(link))
+        }
+        _tsStore64(link, _tsLoad64(a))
+        _tsFree(a, 24)
+    }
+    return 0
+}
+
 func _tsLiveBlocks() -> Int { Int(_tsLoad64(_heapLive())) }
 
 // ---- strings ----------------------------------------------------------------

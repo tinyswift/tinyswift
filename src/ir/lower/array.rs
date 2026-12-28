@@ -852,10 +852,9 @@ impl<'a> FnBuilder<'a> {
         Ok(v)
     }
 
-    /// Replaces element `i` of the array `p`, even if others share it.
+    /// Replaces element `i` of the array `p`, even if others share it. The
+    /// caller has checked `i`.
     pub(super) fn set_shared(&mut self, p: Value, i: Value, elem: Type, v: &[Value]) {
-        let n = self.array_count(p);
-        self.check_index(i, n);
         let old = self.load_element(p, i, elem);
         self.store_element(p, i, elem, v);
         self.release(&old);

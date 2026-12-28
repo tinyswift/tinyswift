@@ -2140,7 +2140,15 @@ impl<'a> FnBuilder<'a> {
             }
             _ => self.int(-(a.number as i128)),
         };
-        if a.long {
+        if let Some(hold) = &a.hold {
+            let write = self.boolean(a.write);
+            let held = self.emit_call("rt:_tsAccessHold", vec![id, write], &[Type::Int])[0];
+            self.write_var(hold, vec![held]);
+            let zero = self.int(0);
+            let ok = self.emit(Type::Bool, Op::Binary(BinOp::Ne, held, zero));
+            let message = crate::codegen_c::overlap_message(&a.name);
+            self.emit_void(Op::Check(ok, format!("Fatal error: {message}")));
+        } else if a.long {
             self.accesses.push((id, a.write, a.name.clone()));
         } else {
             self.check_access("rt:_tsAccessOK", id, a.write, &a.name);
@@ -4235,6 +4243,14 @@ impl<'a> FnBuilder<'a> {
                 let strip = self.one(&args[0].value)?;
                 Ok(self.emit_call("rt:_tsReadLine", vec![strip], &[Type::Bool, Type::String]))
             }
+            CallTarget::Builtin(name) if name == "__tsGetShared" => {
+                let p = self.one(&args[0].value)?;
+                let i = self.one(&args[1].value)?;
+                let v = self.load_element(p, i, e.ty);
+                self.retain(&v);
+                self.release(&[p]);
+                Ok(v)
+            }
             CallTarget::Builtin(name) => self.builtin(e, name, args).map(|v| v.into_iter().collect()),
             _ => Err(unsupported(e.span, "this kind of call")),
         }
@@ -4315,16 +4331,6 @@ impl<'a> FnBuilder<'a> {
                 let (x, y) = (self.read_place(&a), self.read_place(&b));
                 self.write_place(&a, y);
                 self.write_place(&b, x);
-                let mut offset = 0;
-                for f in &self.cx.info(id).fields {
-                    if args.len() > 2 && f.name == crate::parser::DISCARDED {
-                        // An initializer: the old contents are no value yet.
-                        let yes = self.constant(Type::Bool, Const::Bool(true));
-                        let flag = Place { offset, tys: vec![Type::Bool], ..at(v) };
-                        self.write_place(&flag, vec![yes]);
-                    }
-                    offset += self.cx.count(f.ty);
-                }
                 self.release(&[obj, v]);
                 return Ok(None);
             }
@@ -4361,6 +4367,27 @@ impl<'a> FnBuilder<'a> {
                 let v = self.expr(&args[2].value)?;
                 self.set_shared(p, i, args[0].value.ty.array_elem().unwrap(), &v);
                 return Ok(None);
+            }
+            crate::sema::holds::DROP => {
+                let held = self.one(&args[0].value)?;
+                return Ok(Some(self.emit_call("rt:_tsAccessDrop", vec![held], &[Type::Int])[0]));
+            }
+            "__tsRawItems" => return Ok(Some(self.one(&args[0].value)?)),
+            "__tsRawLoad" | "__tsRawStore" => {
+                let p = self.one(&args[0].value)?;
+                // The elements are packed: only the offset counts.
+                let i = self.one(&args[2].value)?;
+                let at = self.emit(Type::Int, Op::Binary(BinOp::WAdd, p, i));
+                let r = match args.get(4) {
+                    Some(v) => {
+                        let v = self.one(&v.value)?;
+                        self.emit_void(Op::Store(at, v, array::ITEMS));
+                        None
+                    }
+                    None => Some(self.emit(e.ty, Op::Load(at, array::ITEMS))),
+                };
+                self.release(&[p]);
+                return Ok(r);
             }
             "__tsVolatileLoad" | "__tsVolatileStore" => {
                 return Err(unsupported(e.span, "memory-mapped registers (they need the C backend)"));

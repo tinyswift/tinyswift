@@ -3,9 +3,7 @@
 extension Lower {
     func block(_ stmts: [Stmt]) throws {
         push()
-        for s in stmts {
-            try stmt(s)
-        }
+        try statements(stmts)
         try pop()
     }
 
@@ -177,7 +175,11 @@ extension Lower {
             try declare(name, v, true)
             return
         }
+        if case .member(_, "mutableSpan") = e.kind {
+            f.declaresSpan = true
+        }
         var v = try lower(e, want)
+        f.declaresSpan = false
         if let w = want {
             v = try coerce(v, w)
         }
@@ -185,26 +187,20 @@ extension Lower {
     }
 
     func expression(_ e: Expr) throws {
+        if case .name(let n) = e.kind, n.hasPrefix(dropPrefix) {
+            dropHeld(String(n.dropFirst(dropPrefix.count)))
+            return
+        }
+        if let s = c.selfType, let value = selfInitValue(e, s) {
+            let around = c.enter(e)
+            defer { c.access.place = around }
+            try assignment(.selfRef, "=", value)
+            return
+        }
         switch e.kind {
         case .paren(let x):
             try expression(x)
             return
-        case .call(.method(let recv, "init"), let args):
-            if case .selfRef = recv.kind, let s = c.selfType {
-                let around = c.enter(e)
-                defer { c.access.place = around }
-                if info(s).isClass {
-                    // Another initializer sets this object up.
-                    _ = try typeOf(.call(.name(s), args), nil)
-                    if let r = c.lastCall, let sig = r.sig, !sig.symbol.isEmpty {
-                        let me = read(localNamed("self")!)
-                        _ = try invoke("call " + irName(need(sig.symbol)), me, nil, sig, r.args, .void)
-                    }
-                    return
-                }
-                try assignment(.selfRef, "=", .call(selfInitializer(s), args))
-                return
-            }
         case .tryExpr("optional", let call):
             let all = CatchClause(type: nil, pattern: nil, guardExpr: nil, body: [])
             try doCatch([.expr(.tryExpr("plain", call))], [all])
@@ -677,7 +673,13 @@ extension Lower {
     func switchStmt(_ label: String, _ subject: Expr, _ cases: [SwitchCase]) throws {
         let depth = f.env.count
         push()
-        let v = self.subject(try lower(subject, nil))
+        let found = try lower(subject, nil)
+        let v = self.subject(found)
+        if let s = found.storage, c.isNoncopyable(found.ty) {
+            // The value stays what it is while the cases run.
+            keepHeld(hold(s, false))
+            f.begun = nil
+        }
         let savedTags = tags
         if case .named(let n) = v.ty, info(n).isEnum, !isPlainEnum(n) {
             tags[v.id] = tag(v)
@@ -701,9 +703,7 @@ extension Lower {
                     let last = i == k.patterns.count - 1
                     push()
                     let no = try matching(k.patterns[i], v, last ? k.guardExpr : nil)
-                    for s in k.body {
-                        try stmt(s)
-                    }
+                    try statements(k.body)
                     try pop()
                     f.loops[f.loops.count - 1].breaks.append(edge())
                     _ = join(no, inside)
@@ -772,9 +772,7 @@ extension Lower {
             } else if let g = k.guardExpr {
                 no += try leaving(test(g))
             }
-            for s in k.body {
-                try stmt(s)
-            }
+            try statements(k.body)
             try pop()
             if !f.dead {
                 try unwind(scopes.count - 1)

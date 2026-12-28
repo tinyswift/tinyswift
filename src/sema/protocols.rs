@@ -10,7 +10,7 @@
 use super::*;
 
 /// Protocols the compiler knows without a declaration.
-pub(super) const BUILTIN_PROTOCOLS: [&str; 8] = [
+pub(super) const BUILTIN_PROTOCOLS: [&str; 9] = [
     "Equatable",
     "Hashable",
     "Comparable",
@@ -19,6 +19,7 @@ pub(super) const BUILTIN_PROTOCOLS: [&str; 8] = [
     "IteratorProtocol",
     "Sendable",
     "CaseIterable",
+    "BitwiseCopyable",
 ];
 
 /// Library types that tasks may share.
@@ -484,6 +485,11 @@ impl Checker {
                 Err(fail("protocol requires property 'description' with type 'String'".to_string()))
             }
             "Sendable" => self.check_sendable(id, decl_name, span),
+            "BitwiseCopyable" => match member_types.iter().find(|t| !self.is_bitwise_copyable(**t)) {
+                Some(bad) => Err(fail(format!("it holds a '{bad}', which is not 'BitwiseCopyable'"))),
+                None if info.is_class => Err(fail("a class is a reference".into())),
+                None => Ok(()),
+            },
             "Comparable" if self.operator_func("<", t).is_none_or(|s| s.ret != Type::Bool) => {
                 Err(fail(format!("protocol requires function '<' with type '({tname}, {tname}) -> Bool'")))
             }
@@ -656,6 +662,9 @@ impl Checker {
     pub(super) fn conforms_to(&self, t: Type, p: &str) -> bool {
         if p == "Sendable" {
             return self.is_sendable(t, &mut Vec::new());
+        }
+        if p == "BitwiseCopyable" {
+            return self.is_bitwise_copyable(t);
         }
         if self.extension_conforms(t, p) || self.number_conforms(t, p) {
             return true;

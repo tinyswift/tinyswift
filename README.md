@@ -437,8 +437,13 @@ read-only `Span` that may not outlive what it views: functions do not return
 spans, types do not store them and escaping closures do not capture them.
 `xs.mutableSpan` is a `MutableSpan`, which changes the elements in place. The
 compiler rejects changing an array (or, with a `MutableSpan`, using it at all)
-while a span of it is still going to be used. See
-`tests/run/inline_arrays.swift` and `tests/run/mutable_spans.swift`.
+while a span of it is still going to be used; for a property of an object,
+`var span = object.array.mutableSpan`, such a use stops the program instead.
+`span.extracting(2..<5)` is a
+part of a span, and `span.bytes` a `RawSpan` that reads the elements' bytes:
+`bytes.unsafeLoad(fromByteOffset: 4, as: UInt32.self)`, checked for bounds and
+alignment. See `tests/run/inline_arrays.swift`, `tests/run/mutable_spans.swift`
+and `tests/run/raw_spans.swift`.
 
 ## Exclusive access
 

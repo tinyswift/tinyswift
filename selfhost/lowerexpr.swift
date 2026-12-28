@@ -1452,15 +1452,11 @@ extension Lower {
             }
         }
         if case .void = ret {
-            for s in body {
-                try stmt(s)
-            }
+            try statements(body)
         } else if single, case .expr(let e) = body[0].kind {
             try stmt(.returnStmt(e))
         } else {
-            for s in body {
-                try stmt(s)
-            }
+            try statements(body)
         }
         try leave(voidVal)
         scopes.removeLast()
