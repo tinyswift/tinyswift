@@ -1,3 +1,4 @@
+// expect-trap: overlapping accesses to 'C.slot', but modification requires exclusive access
 // A `switch` over a noncopyable property uses it while its cases run.
 struct T: ~Copyable { var n = 1; deinit { print("T gone", n) } }
 enum Slot: ~Copyable { case empty; case held(T) }
