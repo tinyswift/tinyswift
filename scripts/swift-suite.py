@@ -515,7 +515,9 @@ def main():
 
     # Inherited by everything the script starts.
     resource.setrlimit(resource.RLIMIT_AS, (8 << 30, 8 << 30))
-    resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
+    # One byte, not zero: with that, Linux does not hand a trap's core dump to
+    # a program either (Ubuntu's waits 30 seconds for the one before it).
+    resource.setrlimit(resource.RLIMIT_CORE, (1, 1))
 
     shim = chunks(open(os.path.join(SUITE, "StdlibUnittest.swift")).read())
     found = []
