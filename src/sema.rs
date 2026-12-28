@@ -542,7 +542,8 @@ fn nullable_externs(program: &mut Program) -> String {
         let Some(params) = f
             .params
             .iter()
-            .map(|p| Some(format!("{} a_{}: {}", p.label.as_deref().unwrap_or("_"), p.name, json::type_text(&p.ty)?)))
+            .enumerate()
+            .map(|(i, p)| Some(format!("{} a{i}: {}", p.label.as_deref().unwrap_or("_"), json::type_text(&p.ty)?)))
             .collect::<Option<Vec<String>>>()
         else {
             continue;
@@ -550,18 +551,15 @@ fn nullable_externs(program: &mut Program) -> String {
         let Some(args) = f
             .params
             .iter()
-            .map(|p| {
+            .enumerate()
+            .map(|(i, p)| {
                 if let Some((mutable, t)) = typed_optional(&p.ty) {
                     let null = format!("__tsRawFromBits(0).assumingMemoryBound(to: {}.self)", json::type_text(t)?);
-                    Some(if mutable {
-                        format!("a_{} ?? {null}", p.name)
-                    } else {
-                        format!("a_{} ?? UnsafePointer({null})", p.name)
-                    })
+                    Some(if mutable { format!("a{i} ?? {null}") } else { format!("a{i} ?? UnsafePointer({null})") })
                 } else if raw_optional(&p.ty) {
-                    Some(format!("a_{} ?? __tsRawFromBits(0)", p.name))
+                    Some(format!("a{i} ?? __tsRawFromBits(0)"))
                 } else {
-                    Some(format!("a_{}", p.name))
+                    Some(format!("a{i}"))
                 }
             })
             .collect::<Option<Vec<String>>>()
