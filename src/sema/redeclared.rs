@@ -14,13 +14,16 @@ enum What {
     /// The labels, the parameter types and result as written, and whether
     /// it is generic.
     Function(Vec<Option<String>>, String, bool),
-    /// An enum case and the labels of its values.
-    Case(Vec<Option<String>>),
+    /// An enum case: the labels of its values, and the types that the
+    /// function that makes it has.
+    Case(Vec<Option<String>>, String),
 }
 
 struct Declared {
     what: What,
     at: Span,
+    /// Where its access level is noted.
+    mark: usize,
     /// Members of the type itself; types and enum cases are such members.
     is_static: bool,
     /// Only some instances of the generic type have it.
@@ -46,17 +49,27 @@ pub(super) fn redeclaration(name: &str, labels: Option<&[Option<String>]>, at: S
 
 /// Whether two declarations of one name in one scope exclude each other.
 fn conflict(a: &Declared, b: &Declared) -> bool {
-    if a.is_static != b.is_static || a.conditional || b.conditional {
-        return false;
-    }
-    match (&a.what, &b.what) {
-        (What::Type, _) | (_, What::Type) | (What::Variable, What::Variable) => true,
-        (What::Variable, What::Function(labels, ..) | What::Case(labels))
-        | (What::Function(labels, ..) | What::Case(labels), What::Variable) => labels.is_empty(),
-        (What::Case(x), What::Case(y)) => x.is_empty() || y.is_empty() || x == y,
-        (What::Function(x, s, false), What::Function(y, t, false)) => x == y && s == t,
-        (What::Function(..), What::Function(..) | What::Case(_)) | (What::Case(_), What::Function(..)) => false,
-    }
+    // Constraints tell functions apart, and variables, but not one from the
+    // other.
+    let apart = a.conditional || b.conditional;
+    a.is_static == b.is_static
+        && match (&a.what, &b.what) {
+            (What::Type, _) | (_, What::Type) => true,
+            (What::Variable, What::Variable) => !apart,
+            (What::Variable, What::Function(labels, ..) | What::Case(labels, _))
+            | (What::Function(labels, ..) | What::Case(labels, _), What::Variable) => labels.is_empty(),
+            (What::Case(x, _), What::Case(y, _)) => x.is_empty() || y.is_empty() || x == y,
+            (What::Function(x, s, false), What::Function(y, t, false)) => !apart && x == y && s == t,
+            (What::Function(x, s, false), What::Case(y, t)) | (What::Case(x, s), What::Function(y, t, false)) => {
+                !apart && x == y && s == t
+            }
+            (What::Function(..), _) | (_, What::Function(..)) => false,
+        }
+}
+
+/// The types of a function as written: of its parameters, and its result.
+fn signature(params: impl Iterator<Item = String>, result: &str, is_async: bool) -> String {
+    format!("({}) {is_async} -> {result}", params.collect::<Vec<_>>().join(", "))
 }
 
 struct Finder<'a> {
@@ -71,12 +84,17 @@ impl Finder<'_> {
         let labels = |d: &Declared| match &d.what {
             What::Type | What::Variable => None,
             What::Function(labels, ..) => Some(labels.clone()),
-            What::Case(labels) => Some(labels.clone()).filter(|l| !l.is_empty()),
+            What::Case(labels, _) => Some(labels.clone()).filter(|l| !l.is_empty()),
         };
         let key = (self.access.module(new.at.start), scope.to_string(), name.to_string());
         let all = self.scopes.entry(key).or_default();
         let mut repeated = Vec::new();
-        for old in all.iter().filter(|old| conflict(old, &new)) {
+        // Two that cannot see each other, private to their files, are apart.
+        let access = self.access;
+        let meet = |a: &Declared, b: &Declared| {
+            access.allows_member(a.mark, b.at.start) || access.allows_member(b.mark, a.at.start)
+        };
+        for old in all.iter().filter(|old| conflict(old, &new) && meet(old, &new)) {
             let later = if old.at.start > new.at.start { old } else { &new };
             repeated.push((later.at, redeclaration(name, labels(later).as_deref(), later.at)));
         }
@@ -87,7 +105,7 @@ impl Finder<'_> {
     /// A type's name, which has the types around it in front.
     fn type_name(&mut self, name: &str, at: Span) {
         let (scope, name) = name.rsplit_once('.').unwrap_or(("", name));
-        self.add(scope, name, Declared { what: What::Type, at, is_static: true, conditional: false });
+        self.add(scope, name, Declared { what: What::Type, at, mark: at.start, is_static: true, conditional: false });
     }
 
     /// `struct S<T, T>`
@@ -113,18 +131,18 @@ impl Finder<'_> {
             FuncKind::Setter | FuncKind::Deinit => return,
             FuncKind::Getter | FuncKind::StaticGetter if !is_named(&f.name, "subscript") => What::Variable,
             _ => {
-                let mut types: Vec<String> =
-                    f.params.iter().map(|p| format!("{} {} {}", p.inout, p.variadic, text(&p.ty))).collect();
-                types.push(f.ret.as_ref().map(text).unwrap_or_default());
-                types.push(f.is_async.to_string());
-                What::Function(param_labels(f), types.join(", "), !f.generics.is_empty())
+                let params = f.params.iter().map(|p| format!("{}{}", if p.inout { "&" } else { "" }, text(&p.ty)));
+                let result = f.ret.as_ref().map_or("Void".to_string(), text);
+                let own = result == "Self" || scope.rsplit('.').next() == Some(&result);
+                let types = signature(params, if own { scope } else { &result }, f.is_async);
+                What::Function(param_labels(f), types, !f.generics.is_empty())
             }
         };
-        self.add(scope, &f.name, Declared { what, at: f.name_span, is_static, conditional });
+        self.add(scope, &f.name, Declared { what, at: f.name_span, mark: f.name_span.start, is_static, conditional });
     }
 
     fn variable(&mut self, scope: &str, name: &str, at: Span, is_static: bool, conditional: bool) {
-        self.add(scope, name, Declared { what: What::Variable, at, is_static, conditional });
+        self.add(scope, name, Declared { what: What::Variable, at, mark: at.start, is_static, conditional });
     }
 
     fn members(
@@ -135,7 +153,10 @@ impl Finder<'_> {
         statics: &[StaticDecl],
         conditional: bool,
     ) {
-        fields.iter().for_each(|f| self.variable(scope, &f.name, f.name_span, false, conditional));
+        for f in fields {
+            let (what, at, mark) = (What::Variable, f.name_span, f.span.start);
+            self.add(scope, &f.name, Declared { what, at, mark, is_static: false, conditional });
+        }
         methods.iter().for_each(|f| self.function(scope, f, conditional));
         statics.iter().for_each(|s| self.variable(scope, &s.name, s.name_span, true, conditional));
     }
@@ -176,8 +197,10 @@ pub(super) fn check(program: &Program, access: &Access) -> Result<()> {
                 finder.generics(&e.generics);
                 for c in &e.cases {
                     let labels = c.payload.iter().map(|(l, _)| l.clone()).collect();
-                    let what = What::Case(labels);
-                    finder.add(&e.name, &c.name, Declared { what, at: c.span, is_static: true, conditional: false });
+                    let types = signature(c.payload.iter().map(|(_, t)| text(t)), &e.name, false);
+                    let what = What::Case(labels, types);
+                    let (at, mark) = (c.span, c.span.start);
+                    finder.add(&e.name, &c.name, Declared { what, at, mark, is_static: true, conditional: false });
                 }
                 finder.members(&e.name, &[], &e.methods, &e.statics, false);
             }

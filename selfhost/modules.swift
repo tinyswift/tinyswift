@@ -1243,7 +1243,7 @@ final class Resolver {
             out.fields.append(
                 Field(
                     mutable: f.mutable, ownership: f.ownership, name: f.name, type: type,
-                    defaultValue: try maybeExpr(f.defaultValue), at: f.at, end: f.end))
+                    defaultValue: try maybeExpr(f.defaultValue), at: f.at, end: f.end, nameAt: f.nameAt))
         }
         out.statics = []
         for s in b.statics {

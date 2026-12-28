@@ -3494,7 +3494,7 @@ struct Checker {
             throw Unsupported(what: "tests")
         }
         access.start(source)
-        try checkRedeclared(source.items, access.sources)
+        try checkRedeclared(source.items, access)
         safety?.marked = source.unsafeSpans
         for at in source.unsafeFunctions {
             safety?.unsafeFunctions[at] = true

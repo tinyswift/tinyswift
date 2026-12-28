@@ -9,10 +9,13 @@ struct Declared {
     let kind: String
     // Of a function's parameters or an enum case's values.
     var labels: [String] = []
-    // A function's parameter types and result as written.
+    // The types of a function, or of the one that makes an enum case, as
+    // written: of its parameters, and its result.
     var types = ""
     var generic = false
     let at: Int
+    // Where its access level is noted, if not at `at`.
+    var mark = noPlace
     // Members of the type itself; types and enum cases are such members.
     let isStatic: Bool
     // Only some instances of the generic type have it.
@@ -35,26 +38,30 @@ func redeclaredName(_ name: String, _ labels: [String]) -> String {
 
 // Whether two declarations of one name in one scope exclude each other.
 func conflicts(_ a: Declared, _ b: Declared) -> Bool {
-    if a.isStatic != b.isStatic || a.conditional || b.conditional {
+    if a.isStatic != b.isStatic {
         return false
     }
     if a.kind == "type" || b.kind == "type" {
         return true
     }
+    // Constraints tell functions apart, and variables, but not one from the
+    // other.
+    let apart = a.conditional || b.conditional
     if a.kind == "variable" || b.kind == "variable" {
-        return a.labels.isEmpty && b.labels.isEmpty
+        return a.labels.isEmpty && b.labels.isEmpty && (a.kind != b.kind || !apart)
     }
-    if a.kind != b.kind {
-        return false
-    }
-    if a.kind == "case" {
+    if a.kind == "case" && b.kind == "case" {
         return a.labels.isEmpty || b.labels.isEmpty || a.labels == b.labels
     }
-    return !a.generic && !b.generic && a.labels == b.labels && a.types == b.types
+    return !apart && !a.generic && !b.generic && a.labels == b.labels && a.types == b.types
+}
+
+func signatureText(_ params: [String], _ result: String, _ isAsync: Bool) -> String {
+    return "(\(params.joined(separator: ", "))) \(isAsync) -> \(result)"
 }
 
 struct RedeclarationFinder {
-    let sources: SourceFiles
+    let access: AccessRules
     // By module, by the type they are in, and by name.
     var scopes: [String: [Declared]] = [:]
     // The first declaration in the source that repeats an earlier one.
@@ -67,14 +74,22 @@ struct RedeclarationFinder {
         first = CheckError(message: "invalid redeclaration of '\(shown)'", at: at)
     }
 
+    // Whether one of them can see the other. Two that cannot, private to
+    // their files, are apart.
+    func meet(_ a: Declared, _ b: Declared) -> Bool {
+        let x = a.mark == noPlace ? a.at : a.mark
+        let y = b.mark == noPlace ? b.at : b.mark
+        return access.allows(x, access.level(x), b.at) || access.allows(y, access.level(y), a.at)
+    }
+
     mutating func add(_ scope: String, _ name: String, _ new: Declared) {
-        let module = sources.hasDependencies ? sources.moduleAt(new.at) : ""
+        let module = access.sources.hasDependencies ? access.sources.moduleAt(new.at) : ""
         let key = "\(module) \(scope) \(name)"
         guard let all = scopes[key] else {
             scopes[key] = [new]
             return
         }
-        for old in all where conflicts(old, new) {
+        for old in all where conflicts(old, new) && meet(old, new) {
             let later = old.at > new.at ? old : new
             let labeled = later.kind == "function" || (later.kind == "case" && !later.labels.isEmpty)
             report(labeled ? redeclaredName(name, later.labels) : name, later.at)
@@ -115,13 +130,14 @@ struct RedeclarationFinder {
             variable(scope, f.name, f.nameAt, isStatic, conditional)
             return
         }
-        var types = f.isAsync ? "async" : ""
-        for p in f.params {
-            types += " \(p.isInout) \(p.variadic) \(writtenText(p.type)),"
-        }
+        var result = "Void"
         if let r = f.ret {
-            types += writtenText(r)
+            result = writtenText(r)
         }
+        if result == "Self" || result == scope || result == splitLastDot(scope)?.last {
+            result = scope
+        }
+        let types = signatureText(f.params.map { ($0.isInout ? "&" : "") + writtenText($0.type) }, result, f.isAsync)
         add(
             scope, f.name,
             Declared(
@@ -131,10 +147,13 @@ struct RedeclarationFinder {
 
     mutating func members(_ scope: String, _ body: TypeBody, _ conditional: Bool) {
         for c in body.cases {
-            add(scope, c.name, Declared(kind: "case", labels: c.labels, at: c.at, isStatic: true))
+            let types = signatureText(c.payload.map { writtenText($0) }, scope, false)
+            add(scope, c.name, Declared(kind: "case", labels: c.labels, types: types, at: c.at, isStatic: true))
         }
         for f in body.fields {
-            variable(scope, f.name, f.nameAt, false, conditional)
+            add(
+                scope, f.name,
+                Declared(kind: "variable", at: f.nameAt, mark: f.at, isStatic: false, conditional: conditional))
         }
         for f in body.methods {
             function(scope, f, conditional)
@@ -194,14 +213,14 @@ struct RedeclarationFinder {
     }
 }
 
-func checkRedeclared(_ items: [Item], _ sources: SourceFiles) throws {
+func checkRedeclared(_ items: [Item], _ access: AccessRules) throws {
     var protocols: [String: Bool] = [:]
     for item in items {
         if case .protocolDecl(let p) = item {
             protocols[p.name] = true
         }
     }
-    var finder = RedeclarationFinder(sources: sources)
+    var finder = RedeclarationFinder(access: access)
     for item in items {
         finder.item(item, protocols)
     }

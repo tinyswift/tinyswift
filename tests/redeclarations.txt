@@ -3438,7 +3438,7 @@ struct S {
     func a<T>(_ x: T) {}
     func a<T>(_ x: T) {}
 }
-// case and static function of its type: ok
+// case and static function of its type: 4:17 invalid redeclaration of 'B(x:)'
 enum S {
     case B(x: Int)
     static func B(x: Int) -> S { .B(x: x) }
@@ -3470,7 +3470,7 @@ struct S {
 struct S<T> { var t: T }
 extension S { var a: Int { 1 } }
 extension S where T: Equatable { var a: Int { 2 } }
-// constrained function and variable: ok
+// constrained function and variable: 4:38 invalid redeclaration of 'a'
 struct S<T> { var t: T }
 extension S where T: Comparable { func a() -> Int { 1 } }
 extension S where T: Equatable { var a: Int { 2 } }
