@@ -144,6 +144,10 @@ impl Checker {
         // table: every conforming type has a copy (or its own version).
         for p in self.protocol_closure(t.existential_protos().unwrap()) {
             for f in self.proto_ext_members.get(&p).cloned().unwrap_or_default() {
+                // An `any P` does not know whether it meets requirements.
+                if !f.requires.is_empty() {
+                    continue;
+                }
                 let usable = matches!(f.kind, FuncKind::Normal | FuncKind::Getter)
                     && f.generics.is_empty()
                     && !f.mutating

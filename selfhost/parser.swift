@@ -432,6 +432,27 @@ struct FuncDecl {
     var endAt = noPlace
     // Where what declares it ends (for an accessor, its property).
     var end = noPlace
+    // What the type arguments of the type it belongs to must meet for the
+    // type to have this member: from `extension Box where T: P` or from the
+    // member's own `where`.
+    var requires: [TypeRequirement] = []
+}
+
+// `T: P & Q`, `T == Int`, `T.Item: P` or `T.Item == Int` in the `where` of
+// an extension or a member.
+struct TypeRequirement {
+    var name: String
+    var at = noPlace
+    // `Item`, or "".
+    var member = ""
+    var memberAt = noPlace
+    var protocols: [String] = []
+    var protocolsAt: [Int] = []
+    var same: TypeRef? = nil
+
+    var subject: String {
+        return member.isEmpty ? name : "\(name).\(member)"
+    }
 }
 
 struct GenericParam {
@@ -497,6 +518,12 @@ struct TypeDecl {
     var conformsAt: [Int] = []
     // Marked `@MainActor`.
     var mainActor = false
+    // `extension Box where T: P`: what the type arguments must meet.
+    var requires: [TypeRequirement] = []
+    // `extension Box<Int>`, `extension [Int]`: the type arguments, and
+    // where they end.
+    var arguments: [TypeRef]? = nil
+    var argumentsEnd = noPlace
 }
 
 struct TypeBody {
@@ -2832,27 +2859,59 @@ struct Parser {
 
     mutating func extensionDecl() throws -> TypeDecl {
         _ = bump()
-        var target = try identName("type name")
-        let start = nameAt
+        let start = here()
         var conformsAt: [Int] = []
+        var target = ""
+        var arguments: [TypeRef]? = nil
+        if isPunct("[") {
+            // `extension [Int]`, `extension [String: Int]`
+            let t = try typeRef()
+            switch t.kind {
+            case .array(let e):
+                target = "Array"
+                arguments = [e]
+            case .dict(let k, let v):
+                target = "Dictionary"
+                arguments = [k, v]
+            case .optional(let w):
+                target = "Optional"
+                arguments = [w]
+            default:
+                break
+            }
+        } else {
+            target = try identName("type name")
+        }
         while isPunct(".") && !identAt(1).isEmpty {
             _ = bump()
             target += "." + (try identName("type name"))
         }
         let end = lastEnd()
-        if isPunct("<") {
-            throw ParseError(message: "extensions of a specialized generic type are not supported yet")
+        if eat("<") {
+            var args = [try typeRef()]
+            while eat(",") {
+                args.append(try typeRef())
+            }
+            try closeAngle()
+            arguments = args
         }
+        while eat("?") {
+            // `extension Int?`
+            var wrapped = TypeRef.name(target)
+            if let args = arguments {
+                wrapped = .generic(target, args)
+            }
+            arguments = [wrapped.placed(start, end: lastEnd() - 1)]
+            target = "Optional"
+        }
+        let argumentsEnd = lastEnd()
         var conforms: [String] = []
         if eat(":") {
             conforms = try nameList()
             conformsAt = namesAt
         }
         noteUnchecked(target, start)
-        if isPunct("where") {
-            if conforms != ["Copyable"] {
-                throw ParseError(message: "constrained extensions are not supported yet")
-            }
+        if isPunct("where") && conforms == ["Copyable"] {
             // A conditional `Copyable` conformance.
             var paramsAt: [Int] = []
             _ = bump()
@@ -2879,12 +2938,15 @@ struct Parser {
                 noncopyable: false, body: TypeBody(), copyableWhere: params, copyableAt: paramsAt,
                 nameAt: start, nameEnd: end, conformsAt: conformsAt)
         }
+        var none: [GenericParam] = []
+        let requires = try whereClause(&none, true)
         aliasOwner = target
         aliasOwnerGeneric = false
         let body = try typeBody("extension")
         return TypeDecl(
             kind: "extension", name: target, generics: [], superclass: nil, conforms: conforms, noncopyable: false,
-            body: body, nameAt: start, nameEnd: end, conformsAt: conformsAt)
+            body: body, nameAt: start, nameEnd: end, conformsAt: conformsAt, requires: requires, arguments: arguments,
+            argumentsEnd: argumentsEnd)
     }
 
     // `throws`, `throws(E)`, `rethrows` or nothing: whether the function
@@ -3285,7 +3347,7 @@ struct Parser {
                 try computed(&body, "subscript", start, ty, false, params)
                 try endOfStmt()
             } else if isPunct("func") {
-                var f = try funcDecl()
+                var f = try funcDecl(member: true)
                 if isStatic {
                     f.kind = "static"
                 }
@@ -3298,7 +3360,7 @@ struct Parser {
                     throw ParseError(
                         message: "'\(word)' methods are only supported in noncopyable structs and enums", at: lastPlace())
                 }
-                var f = try funcDecl()
+                var f = try funcDecl(member: true)
                 f.consuming = word == "consuming"
                 body.methods.append(f)
                 try endOfStmt()
@@ -3310,7 +3372,7 @@ struct Parser {
                 if !isPunct("func") {
                     throw ParseError(message: "expected 'func' after 'mutating'")
                 }
-                var f = try funcDecl()
+                var f = try funcDecl(member: true)
                 f.isMutating = true
                 body.methods.append(f)
                 try endOfStmt()
@@ -3337,10 +3399,13 @@ struct Parser {
                     throwing = true
                     throwsType = TypeRef.name("rethrows").placed(lastPlace(), end: lastEnd())
                 }
+                var none: [GenericParam] = []
+                let requires = try whereClause(&none, true)
                 var f = FuncDecl(
                     name: "init", generics: [], params: params, isAsync: false, throwing: throwing,
                     throwsType: throwsType, ret: nil, body: try functionBody(), at: start, nameAt: start,
                     endAt: lastPlace(), end: lastEnd())
+                f.requires = requires
                 f.kind = "init"
                 f.isMutating = kind != "class"
                 body.methods.append(f)
@@ -3422,7 +3487,7 @@ struct Parser {
         return f
     }
 
-    mutating func funcDecl() throws -> FuncDecl {
+    mutating func funcDecl(member: Bool = false) throws -> FuncDecl {
         let start = here()
         try expect("func")
         let place = here()
@@ -3463,7 +3528,7 @@ struct Parser {
         if eat("->") {
             ret = try typeRef()
         }
-        try whereClause(&generics)
+        let requires = try whereClause(&generics, member)
         var body: [Stmt] = []
         if pendingExtern {
             pendingExtern = false
@@ -3478,6 +3543,7 @@ struct Parser {
             throwsType: throwsType, ret: ret, body: body, at: start, nameAt: place, endAt: lastPlace(),
             end: lastEnd())
         f.mainActor = marked
+        f.requires = requires
         return f
     }
 
@@ -3524,10 +3590,13 @@ struct Parser {
         return out
     }
 
-    // `where T: P, C.Item == U`, adding the requirements to `generics`.
-    mutating func whereClause(_ generics: inout [GenericParam]) throws {
+    // `where T: P, C.Item == U`, adding the requirements to `generics`. In
+    // a `member`, or an extension, there can be some on the type's own
+    // parameters, too, which are returned.
+    mutating func whereClause(_ generics: inout [GenericParam], _ inMember: Bool) throws -> [TypeRequirement] {
+        var others: [TypeRequirement] = []
         if !eat("where") {
-            return
+            return others
         }
         while true {
             let name = try identName("generic parameter name")
@@ -3542,7 +3611,22 @@ struct Parser {
                 index = i
             }
             if index < 0 {
-                throw ParseError(message: "cannot find type '\(name)' in scope", at: place)
+                if !inMember {
+                    throw ParseError(message: "cannot find type '\(name)' in scope", at: place)
+                }
+                var r = TypeRequirement(name: name, at: place, member: member, memberAt: memberAt)
+                if eat("==") {
+                    r.same = try typeRef()
+                } else {
+                    try expect(":", "in 'where' requirement")
+                    r.protocols = try protocolList()
+                    r.protocolsAt = namesAt
+                }
+                others.append(r)
+                if !eat(",") {
+                    return others
+                }
+                continue
             }
             if member.isEmpty {
                 try expect(":", "in 'where' requirement")
@@ -3555,7 +3639,7 @@ struct Parser {
                 generics[index].assocReqs.append(.conforms(member, memberAt, try protocolList()))
             }
             if !eat(",") {
-                return
+                return others
             }
         }
     }

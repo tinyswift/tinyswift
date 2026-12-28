@@ -1113,6 +1113,17 @@ final class Resolver {
         return out
     }
 
+    func requirements(_ all: [TypeRequirement]) throws -> [TypeRequirement] {
+        var out: [TypeRequirement] = []
+        for r in all {
+            var new = r
+            new.protocols = try typeNames(r.protocols, r.protocolsAt, r.at)
+            new.same = try maybeType(r.same)
+            out.append(new)
+        }
+        return out
+    }
+
     func item(_ item: Item) throws -> Item {
         switch item {
         case .typeDecl(let d):
@@ -1172,6 +1183,10 @@ final class Resolver {
             defer { leaveType() }
             var new = d
             new.conforms = try typeNames(d.conforms, d.conformsAt, d.nameAt)
+            new.requires = try requirements(d.requires)
+            if let args = d.arguments {
+                new.arguments = try typeRefs(args)
+            }
             new.body = try members(d.body)
             return .extensionDecl(new)
         case .typeAlias(let n, let t, let at):
