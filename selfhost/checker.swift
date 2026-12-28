@@ -5563,10 +5563,11 @@ struct Checker {
             return // a C function: no body
         }
         // A subclass initializer must call `super.init`; Swift calls a
-        // superclass `init()` implicitly at the end.
+        // superclass `init()` implicitly at the end, if that is its only one.
         if f.kind == "init", let o = owner, let p = structs[o]!.superclass, !callsSuperInit(f.body) {
             var implicit = false
-            for s in structs[p]!.inits where s.labels.isEmpty {
+            let inits = structs[p]!.inits
+            for s in inits where s.labels.isEmpty && inits.count == 1 {
                 implicit = true
                 if s.throwsType != nil && (sig.throwsType == nil || sig.isRethrows) {
                     throw CheckError(

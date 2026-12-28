@@ -1503,6 +1503,9 @@ func readLine(strippingNewline: Bool = true) -> String? {
 }
 struct Duration: Comparable, CustomStringConvertible {
     let _nanoseconds: Int
+    var components: (seconds: Int64, attoseconds: Int64) {
+        return (Int64(_nanoseconds / 1_000_000_000), Int64(_nanoseconds % 1_000_000_000) * 1_000_000_000)
+    }
     static var zero: Duration {
         return Duration(_nanoseconds: 0)
     }

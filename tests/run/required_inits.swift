@@ -106,6 +106,7 @@ final class Twice: Counter {
 
     init(_ n: Int) {
         twice = n * 2
+        super.init()
     }
 
     init(both n: Int) {

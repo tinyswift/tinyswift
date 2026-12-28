@@ -246,3 +246,6 @@ let x: Int = .pi
 // parameter without a name: ok
 func f(_: Int, x _: Int) -> Int { return 1 }
 print(f(1, x: 2))
+// implicit super.init with several to choose from: 3:14 'super.init' isn't called on all paths before returning from initializer
+class A { init() {} ; init(x: Int) {} }
+class B: A { init(y: Int) { } }

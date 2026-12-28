@@ -3909,14 +3909,14 @@ impl Checker {
 
     fn func_body_inner(&mut self, f: &mut FuncDecl, owner: Option<(StructId, bool)>, sig: FuncSig) -> Result<()> {
         // A subclass initializer must call `super.init`; Swift calls a
-        // superclass `init()` implicitly at the end.
+        // superclass `init()` implicitly at the end, if that is its only one.
         let mut implicit = false;
         if f.kind == FuncKind::Init
             && let Some(pid) = owner.and_then(|o| self.struct_info(o.0).superclass)
             && !calls_super_init(&f.body)
         {
-            let mut inits = self.methods.iter();
-            let found = inits.find(|((id, k, labels), _)| *id == pid && is_named(k, "init") && labels.is_empty());
+            let mut inits = self.methods.iter().filter(|((id, k, _), _)| *id == pid && is_named(k, "init"));
+            let found = inits.next().filter(|((_, _, labels), _)| labels.is_empty() && inits.next().is_none());
             let Some((_, parent)) = found else {
                 return Err(Diagnostic::error(
                     f.name_span,
