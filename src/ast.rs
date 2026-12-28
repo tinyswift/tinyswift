@@ -1014,6 +1014,7 @@ pub struct FieldDecl {
     pub mutable: bool,
     pub ownership: Ownership,
     pub name: String,
+    pub name_span: Span,
     pub ty: Option<TypeRef>,
     pub default: Option<Expr>,
     pub span: Span,

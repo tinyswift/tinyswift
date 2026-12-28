@@ -176,6 +176,11 @@ that is not allowed. The test runs the programs of `tests/access` through
 both. `checkdump --module` takes the files of dependencies too, as
 `Name=file.swift`, before those of the module being built.
 
+[`redeclared.swift`](redeclared.swift) rejects declarations that may not
+share a name, as `src/sema/redeclared.rs` does. `tests/redeclarations.txt`
+has a program for each pair of kinds, with Swift's answer, which
+`scripts/swift-redeclarations.sh` checks in CI.
+
 **Bootstrap.** `checkdump library.txt --module` with the sources of the
 checker and `checkdump/main.swift` checks them as one module, as
 the compiler builds them (only `main.swift` holds top-level code;

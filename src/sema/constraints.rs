@@ -58,7 +58,7 @@ impl Unmet {
 
 /// How the types and requirements of a declaration are written, to compare
 /// two of them.
-fn text(t: &TypeRef) -> String {
+pub(super) fn text(t: &TypeRef) -> String {
     let list = |ts: &[TypeRef]| ts.iter().map(text).collect::<Vec<_>>().join(", ");
     let names = |ps: &[(String, Span)]| ps.iter().map(|p| p.0.as_str()).collect::<Vec<_>>().join(" & ");
     match &t.kind {
@@ -419,7 +419,12 @@ impl Checker {
         let (p, q) = (self.default_of.get(&a.name_span.start), self.default_of.get(&b.name_span.start));
         let (x, y) = (texts(&a.requires), texts(&b.requires));
         if p == q && x == y {
-            return Err(Diagnostic::error(b.name_span, format!("invalid redeclaration of '{}'", display(b))));
+            return Err(match b.kind {
+                FuncKind::Getter | FuncKind::Setter | FuncKind::StaticGetter if !is_named(&b.name, "subscript") => {
+                    redeclared::redeclaration(&b.name, None, b.name_span)
+                }
+                _ => redeclared::redeclaration(&b.name, Some(&param_labels(b)), b.name_span),
+            });
         }
         // A type's own members come before those of protocols, and those of
         // a protocol before those of what it inherits from. What a protocol

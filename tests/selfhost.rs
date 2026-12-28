@@ -794,7 +794,7 @@ fn ported_parser_agrees_on_files() {
 }
 
 /// The ported checker's sources.
-const CHECKER: [&str; 15] = [
+const CHECKER: [&str; 16] = [
     "lexer.swift",
     "diagnostics.swift",
     "conditional.swift",
@@ -806,6 +806,7 @@ const CHECKER: [&str; 15] = [
     "safety.swift",
     "builtinextensions.swift",
     "constraints.swift",
+    "redeclared.swift",
     "library.swift",
     "exports.swift",
     "json.swift",
@@ -814,7 +815,8 @@ const CHECKER: [&str; 15] = [
 
 /// The ported checker's verdict ("ok", or the first error as JSON, with its
 /// place, notes and fixes) is the compiler's on every file of the corpus it covers, and on the small
-/// programs of `tests/selfhost_probes.txt` (separated by `@@@@` lines).
+/// programs of `tests/selfhost_probes.txt` (separated by `@@@@` lines) and
+/// `tests/redeclarations.txt`.
 #[test]
 fn ported_checker_agrees() {
     let mut texts = Vec::new();
@@ -822,6 +824,7 @@ fn ported_checker_agrees() {
     let mut sources: Vec<String> = corpus().iter().map(|f| std::fs::read_to_string(f).unwrap()).collect();
     sources.retain(|src| !src.lines().any(|l| l == "@@@@"));
     sources.extend(include_str!("selfhost_probes.txt").split("\n@@@@\n").map(String::from));
+    sources.extend(include_str!("redeclarations.txt").split("\n// ").map(|p| format!("// {p}\n")));
     let verdict = |src: &str| match tinyswift::check(src) {
         Ok(_) => "ok".to_string(),
         Err(d) => SourceFile::new("", src).render_json(&d),
@@ -864,7 +867,7 @@ fn ported_checker_agrees() {
         compared += 1;
         errors += usize::from(want != "ok");
     }
-    assert!(compared >= 885 && errors >= 565, "only {compared} files compared ({errors} with errors)");
+    assert!(compared >= 1550 && errors >= 890, "only {compared} files compared ({errors} with errors)");
 }
 
 /// Bootstrap: the ported front end checks its own sources (as one module,

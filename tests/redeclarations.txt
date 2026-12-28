@@ -1,0 +1,3514 @@
+// top struct struct: 3:8 invalid redeclaration of 'B'
+struct B {}
+struct B {}
+// top struct generic: 3:8 invalid redeclaration of 'B'
+struct B {}
+struct B<T> { var t: T }
+// top struct class: 3:7 invalid redeclaration of 'B'
+struct B {}
+class B {}
+// top struct enum: 3:6 invalid redeclaration of 'B'
+struct B {}
+enum B { case q }
+// top struct actor: 3:7 invalid redeclaration of 'B'
+struct B {}
+actor B {}
+// top struct protocol: 3:10 invalid redeclaration of 'B'
+struct B {}
+protocol B {}
+// top struct alias: 3:11 invalid redeclaration of 'B'
+struct B {}
+typealias B = Int
+// top struct func: 3:6 invalid redeclaration of 'B()'
+struct B {}
+func B() {}
+// top struct func1: 3:6 invalid redeclaration of 'B(x:)'
+struct B {}
+func B(x: Int) {}
+// top struct gfunc: 3:6 invalid redeclaration of 'B'
+struct B {}
+func B<T>(_ t: T) {}
+// top struct let: 3:5 invalid redeclaration of 'B'
+struct B {}
+let B = 1
+// top generic struct: 3:8 invalid redeclaration of 'B'
+struct B<T> { var t: T }
+struct B {}
+// top generic generic: 3:8 invalid redeclaration of 'B'
+struct B<T> { var t: T }
+struct B<T> { var t: T }
+// top generic class: 3:7 invalid redeclaration of 'B'
+struct B<T> { var t: T }
+class B {}
+// top generic enum: 3:6 invalid redeclaration of 'B'
+struct B<T> { var t: T }
+enum B { case q }
+// top generic actor: 3:7 invalid redeclaration of 'B'
+struct B<T> { var t: T }
+actor B {}
+// top generic protocol: 3:10 invalid redeclaration of 'B'
+struct B<T> { var t: T }
+protocol B {}
+// top generic alias: 3:11 invalid redeclaration of 'B'
+struct B<T> { var t: T }
+typealias B = Int
+// top generic func: 3:6 invalid redeclaration of 'B()'
+struct B<T> { var t: T }
+func B() {}
+// top generic func1: 3:6 invalid redeclaration of 'B(x:)'
+struct B<T> { var t: T }
+func B(x: Int) {}
+// top generic gfunc: 3:6 invalid redeclaration of 'B'
+struct B<T> { var t: T }
+func B<T>(_ t: T) {}
+// top generic let: 3:5 invalid redeclaration of 'B'
+struct B<T> { var t: T }
+let B = 1
+// top class struct: 3:8 invalid redeclaration of 'B'
+class B {}
+struct B {}
+// top class generic: 3:8 invalid redeclaration of 'B'
+class B {}
+struct B<T> { var t: T }
+// top class class: 3:7 invalid redeclaration of 'B'
+class B {}
+class B {}
+// top class enum: 3:6 invalid redeclaration of 'B'
+class B {}
+enum B { case q }
+// top class actor: 3:7 invalid redeclaration of 'B'
+class B {}
+actor B {}
+// top class protocol: 3:10 invalid redeclaration of 'B'
+class B {}
+protocol B {}
+// top class alias: 3:11 invalid redeclaration of 'B'
+class B {}
+typealias B = Int
+// top class func: 3:6 invalid redeclaration of 'B()'
+class B {}
+func B() {}
+// top class func1: 3:6 invalid redeclaration of 'B(x:)'
+class B {}
+func B(x: Int) {}
+// top class gfunc: 3:6 invalid redeclaration of 'B'
+class B {}
+func B<T>(_ t: T) {}
+// top class let: 3:5 invalid redeclaration of 'B'
+class B {}
+let B = 1
+// top enum struct: 3:8 invalid redeclaration of 'B'
+enum B { case q }
+struct B {}
+// top enum generic: 3:8 invalid redeclaration of 'B'
+enum B { case q }
+struct B<T> { var t: T }
+// top enum class: 3:7 invalid redeclaration of 'B'
+enum B { case q }
+class B {}
+// top enum enum: 3:6 invalid redeclaration of 'B'
+enum B { case q }
+enum B { case q }
+// top enum actor: 3:7 invalid redeclaration of 'B'
+enum B { case q }
+actor B {}
+// top enum protocol: 3:10 invalid redeclaration of 'B'
+enum B { case q }
+protocol B {}
+// top enum alias: 3:11 invalid redeclaration of 'B'
+enum B { case q }
+typealias B = Int
+// top enum func: 3:6 invalid redeclaration of 'B()'
+enum B { case q }
+func B() {}
+// top enum func1: 3:6 invalid redeclaration of 'B(x:)'
+enum B { case q }
+func B(x: Int) {}
+// top enum gfunc: 3:6 invalid redeclaration of 'B'
+enum B { case q }
+func B<T>(_ t: T) {}
+// top enum let: 3:5 invalid redeclaration of 'B'
+enum B { case q }
+let B = 1
+// top actor struct: 3:8 invalid redeclaration of 'B'
+actor B {}
+struct B {}
+// top actor generic: 3:8 invalid redeclaration of 'B'
+actor B {}
+struct B<T> { var t: T }
+// top actor class: 3:7 invalid redeclaration of 'B'
+actor B {}
+class B {}
+// top actor enum: 3:6 invalid redeclaration of 'B'
+actor B {}
+enum B { case q }
+// top actor actor: 3:7 invalid redeclaration of 'B'
+actor B {}
+actor B {}
+// top actor protocol: 3:10 invalid redeclaration of 'B'
+actor B {}
+protocol B {}
+// top actor alias: 3:11 invalid redeclaration of 'B'
+actor B {}
+typealias B = Int
+// top actor func: 3:6 invalid redeclaration of 'B()'
+actor B {}
+func B() {}
+// top actor func1: 3:6 invalid redeclaration of 'B(x:)'
+actor B {}
+func B(x: Int) {}
+// top actor gfunc: 3:6 invalid redeclaration of 'B'
+actor B {}
+func B<T>(_ t: T) {}
+// top actor let: 3:5 invalid redeclaration of 'B'
+actor B {}
+let B = 1
+// top protocol struct: 3:8 invalid redeclaration of 'B'
+protocol B {}
+struct B {}
+// top protocol generic: 3:8 invalid redeclaration of 'B'
+protocol B {}
+struct B<T> { var t: T }
+// top protocol class: 3:7 invalid redeclaration of 'B'
+protocol B {}
+class B {}
+// top protocol enum: 3:6 invalid redeclaration of 'B'
+protocol B {}
+enum B { case q }
+// top protocol actor: 3:7 invalid redeclaration of 'B'
+protocol B {}
+actor B {}
+// top protocol protocol: 3:10 invalid redeclaration of 'B'
+protocol B {}
+protocol B {}
+// top protocol alias: 3:11 invalid redeclaration of 'B'
+protocol B {}
+typealias B = Int
+// top protocol func: 3:6 invalid redeclaration of 'B()'
+protocol B {}
+func B() {}
+// top protocol func1: 3:6 invalid redeclaration of 'B(x:)'
+protocol B {}
+func B(x: Int) {}
+// top protocol gfunc: 3:6 invalid redeclaration of 'B'
+protocol B {}
+func B<T>(_ t: T) {}
+// top protocol let: 3:5 invalid redeclaration of 'B'
+protocol B {}
+let B = 1
+// top alias struct: 3:8 invalid redeclaration of 'B'
+typealias B = Int
+struct B {}
+// top alias generic: 3:8 invalid redeclaration of 'B'
+typealias B = Int
+struct B<T> { var t: T }
+// top alias class: 3:7 invalid redeclaration of 'B'
+typealias B = Int
+class B {}
+// top alias enum: 3:6 invalid redeclaration of 'B'
+typealias B = Int
+enum B { case q }
+// top alias actor: 3:7 invalid redeclaration of 'B'
+typealias B = Int
+actor B {}
+// top alias protocol: 3:10 invalid redeclaration of 'B'
+typealias B = Int
+protocol B {}
+// top alias alias: 3:11 invalid redeclaration of 'B'
+typealias B = Int
+typealias B = Int
+// top alias func: 3:6 invalid redeclaration of 'B()'
+typealias B = Int
+func B() {}
+// top alias func1: 3:6 invalid redeclaration of 'B(x:)'
+typealias B = Int
+func B(x: Int) {}
+// top alias gfunc: 3:6 invalid redeclaration of 'B'
+typealias B = Int
+func B<T>(_ t: T) {}
+// top alias let: 3:5 invalid redeclaration of 'B'
+typealias B = Int
+let B = 1
+// top func struct: 3:8 invalid redeclaration of 'B'
+func B() {}
+struct B {}
+// top func generic: 3:8 invalid redeclaration of 'B'
+func B() {}
+struct B<T> { var t: T }
+// top func class: 3:7 invalid redeclaration of 'B'
+func B() {}
+class B {}
+// top func enum: 3:6 invalid redeclaration of 'B'
+func B() {}
+enum B { case q }
+// top func actor: 3:7 invalid redeclaration of 'B'
+func B() {}
+actor B {}
+// top func protocol: 3:10 invalid redeclaration of 'B'
+func B() {}
+protocol B {}
+// top func alias: 3:11 invalid redeclaration of 'B'
+func B() {}
+typealias B = Int
+// top func func: 3:6 invalid redeclaration of 'B()'
+func B() {}
+func B() {}
+// top func func1: ok
+func B() {}
+func B(x: Int) {}
+// top func gfunc: ok
+func B() {}
+func B<T>(_ t: T) {}
+// top func let: 3:5 invalid redeclaration of 'B'
+func B() {}
+let B = 1
+// top func1 struct: 3:8 invalid redeclaration of 'B'
+func B(x: Int) {}
+struct B {}
+// top func1 generic: 3:8 invalid redeclaration of 'B'
+func B(x: Int) {}
+struct B<T> { var t: T }
+// top func1 class: 3:7 invalid redeclaration of 'B'
+func B(x: Int) {}
+class B {}
+// top func1 enum: 3:6 invalid redeclaration of 'B'
+func B(x: Int) {}
+enum B { case q }
+// top func1 actor: 3:7 invalid redeclaration of 'B'
+func B(x: Int) {}
+actor B {}
+// top func1 protocol: 3:10 invalid redeclaration of 'B'
+func B(x: Int) {}
+protocol B {}
+// top func1 alias: 3:11 invalid redeclaration of 'B'
+func B(x: Int) {}
+typealias B = Int
+// top func1 func: ok
+func B(x: Int) {}
+func B() {}
+// top func1 func1: 3:6 invalid redeclaration of 'B(x:)'
+func B(x: Int) {}
+func B(x: Int) {}
+// top func1 gfunc: ok
+func B(x: Int) {}
+func B<T>(_ t: T) {}
+// top func1 let: ok
+func B(x: Int) {}
+let B = 1
+// top gfunc struct: 3:8 invalid redeclaration of 'B'
+func B<T>(_ t: T) {}
+struct B {}
+// top gfunc generic: 3:8 invalid redeclaration of 'B'
+func B<T>(_ t: T) {}
+struct B<T> { var t: T }
+// top gfunc class: 3:7 invalid redeclaration of 'B'
+func B<T>(_ t: T) {}
+class B {}
+// top gfunc enum: 3:6 invalid redeclaration of 'B'
+func B<T>(_ t: T) {}
+enum B { case q }
+// top gfunc actor: 3:7 invalid redeclaration of 'B'
+func B<T>(_ t: T) {}
+actor B {}
+// top gfunc protocol: 3:10 invalid redeclaration of 'B'
+func B<T>(_ t: T) {}
+protocol B {}
+// top gfunc alias: 3:11 invalid redeclaration of 'B'
+func B<T>(_ t: T) {}
+typealias B = Int
+// top gfunc func: ok
+func B<T>(_ t: T) {}
+func B() {}
+// top gfunc func1: ok
+func B<T>(_ t: T) {}
+func B(x: Int) {}
+// top gfunc gfunc: 3:6 invalid redeclaration of 'B'
+func B<T>(_ t: T) {}
+func B<T>(_ t: T) {}
+// top gfunc let: ok
+func B<T>(_ t: T) {}
+let B = 1
+// top let struct: 3:8 invalid redeclaration of 'B'
+let B = 1
+struct B {}
+// top let generic: 3:8 invalid redeclaration of 'B'
+let B = 1
+struct B<T> { var t: T }
+// top let class: 3:7 invalid redeclaration of 'B'
+let B = 1
+class B {}
+// top let enum: 3:6 invalid redeclaration of 'B'
+let B = 1
+enum B { case q }
+// top let actor: 3:7 invalid redeclaration of 'B'
+let B = 1
+actor B {}
+// top let protocol: 3:10 invalid redeclaration of 'B'
+let B = 1
+protocol B {}
+// top let alias: 3:11 invalid redeclaration of 'B'
+let B = 1
+typealias B = Int
+// top let func: 3:6 invalid redeclaration of 'B()'
+let B = 1
+func B() {}
+// top let func1: ok
+let B = 1
+func B(x: Int) {}
+// top let gfunc: ok
+let B = 1
+func B<T>(_ t: T) {}
+// top let let: 3:5 invalid redeclaration of 'B'
+let B = 1
+let B = 1
+// member struct struct: 4:12 invalid redeclaration of 'B'
+struct S {
+    struct B {}
+    struct B {}
+}
+// member struct enum: 4:10 invalid redeclaration of 'B'
+struct S {
+    struct B {}
+    enum B { case q }
+}
+// member struct alias: 4:15 invalid redeclaration of 'B'
+struct S {
+    struct B {}
+    typealias B = Int
+}
+// member struct field: ok
+struct S {
+    struct B {}
+    var B: Int = 0
+}
+// member struct computed: ok
+struct S {
+    struct B {}
+    var B: Int { 1 }
+}
+// member struct static: 4:16 invalid redeclaration of 'B'
+struct S {
+    struct B {}
+    static let B = 1
+}
+// member struct scomputed: 4:16 invalid redeclaration of 'B'
+struct S {
+    struct B {}
+    static var B: Int { 1 }
+}
+// member struct func: ok
+struct S {
+    struct B {}
+    func B() {}
+}
+// member struct func1: ok
+struct S {
+    struct B {}
+    func B(x: Int) {}
+}
+// member struct sfunc: 4:17 invalid redeclaration of 'B()'
+struct S {
+    struct B {}
+    static func B() {}
+}
+// member struct sfunc1: 4:17 invalid redeclaration of 'B(x:)'
+struct S {
+    struct B {}
+    static func B(x: Int) {}
+}
+// member enum struct: 4:12 invalid redeclaration of 'B'
+struct S {
+    enum B { case q }
+    struct B {}
+}
+// member enum enum: 4:10 invalid redeclaration of 'B'
+struct S {
+    enum B { case q }
+    enum B { case q }
+}
+// member enum alias: 4:15 invalid redeclaration of 'B'
+struct S {
+    enum B { case q }
+    typealias B = Int
+}
+// member enum field: ok
+struct S {
+    enum B { case q }
+    var B: Int = 0
+}
+// member enum computed: ok
+struct S {
+    enum B { case q }
+    var B: Int { 1 }
+}
+// member enum static: 4:16 invalid redeclaration of 'B'
+struct S {
+    enum B { case q }
+    static let B = 1
+}
+// member enum scomputed: 4:16 invalid redeclaration of 'B'
+struct S {
+    enum B { case q }
+    static var B: Int { 1 }
+}
+// member enum func: ok
+struct S {
+    enum B { case q }
+    func B() {}
+}
+// member enum func1: ok
+struct S {
+    enum B { case q }
+    func B(x: Int) {}
+}
+// member enum sfunc: 4:17 invalid redeclaration of 'B()'
+struct S {
+    enum B { case q }
+    static func B() {}
+}
+// member enum sfunc1: 4:17 invalid redeclaration of 'B(x:)'
+struct S {
+    enum B { case q }
+    static func B(x: Int) {}
+}
+// member alias struct: 4:12 invalid redeclaration of 'B'
+struct S {
+    typealias B = Int
+    struct B {}
+}
+// member alias enum: 4:10 invalid redeclaration of 'B'
+struct S {
+    typealias B = Int
+    enum B { case q }
+}
+// member alias alias: 4:15 invalid redeclaration of 'B'
+struct S {
+    typealias B = Int
+    typealias B = Int
+}
+// member alias field: ok
+struct S {
+    typealias B = Int
+    var B: Int = 0
+}
+// member alias computed: ok
+struct S {
+    typealias B = Int
+    var B: Int { 1 }
+}
+// member alias static: 4:16 invalid redeclaration of 'B'
+struct S {
+    typealias B = Int
+    static let B = 1
+}
+// member alias scomputed: 4:16 invalid redeclaration of 'B'
+struct S {
+    typealias B = Int
+    static var B: Int { 1 }
+}
+// member alias func: ok
+struct S {
+    typealias B = Int
+    func B() {}
+}
+// member alias func1: ok
+struct S {
+    typealias B = Int
+    func B(x: Int) {}
+}
+// member alias sfunc: 4:17 invalid redeclaration of 'B()'
+struct S {
+    typealias B = Int
+    static func B() {}
+}
+// member alias sfunc1: 4:17 invalid redeclaration of 'B(x:)'
+struct S {
+    typealias B = Int
+    static func B(x: Int) {}
+}
+// member field struct: ok
+struct S {
+    var B: Int = 0
+    struct B {}
+}
+// member field enum: ok
+struct S {
+    var B: Int = 0
+    enum B { case q }
+}
+// member field alias: ok
+struct S {
+    var B: Int = 0
+    typealias B = Int
+}
+// member field field: 4:9 invalid redeclaration of 'B'
+struct S {
+    var B: Int = 0
+    var B: Int = 0
+}
+// member field computed: 4:9 invalid redeclaration of 'B'
+struct S {
+    var B: Int = 0
+    var B: Int { 1 }
+}
+// member field static: ok
+struct S {
+    var B: Int = 0
+    static let B = 1
+}
+// member field scomputed: ok
+struct S {
+    var B: Int = 0
+    static var B: Int { 1 }
+}
+// member field func: 4:10 invalid redeclaration of 'B()'
+struct S {
+    var B: Int = 0
+    func B() {}
+}
+// member field func1: ok
+struct S {
+    var B: Int = 0
+    func B(x: Int) {}
+}
+// member field sfunc: ok
+struct S {
+    var B: Int = 0
+    static func B() {}
+}
+// member field sfunc1: ok
+struct S {
+    var B: Int = 0
+    static func B(x: Int) {}
+}
+// member computed struct: ok
+struct S {
+    var B: Int { 1 }
+    struct B {}
+}
+// member computed enum: ok
+struct S {
+    var B: Int { 1 }
+    enum B { case q }
+}
+// member computed alias: ok
+struct S {
+    var B: Int { 1 }
+    typealias B = Int
+}
+// member computed field: 4:9 invalid redeclaration of 'B'
+struct S {
+    var B: Int { 1 }
+    var B: Int = 0
+}
+// member computed computed: 4:9 invalid redeclaration of 'B'
+struct S {
+    var B: Int { 1 }
+    var B: Int { 1 }
+}
+// member computed static: ok
+struct S {
+    var B: Int { 1 }
+    static let B = 1
+}
+// member computed scomputed: ok
+struct S {
+    var B: Int { 1 }
+    static var B: Int { 1 }
+}
+// member computed func: 4:10 invalid redeclaration of 'B()'
+struct S {
+    var B: Int { 1 }
+    func B() {}
+}
+// member computed func1: ok
+struct S {
+    var B: Int { 1 }
+    func B(x: Int) {}
+}
+// member computed sfunc: ok
+struct S {
+    var B: Int { 1 }
+    static func B() {}
+}
+// member computed sfunc1: ok
+struct S {
+    var B: Int { 1 }
+    static func B(x: Int) {}
+}
+// member static struct: 4:12 invalid redeclaration of 'B'
+struct S {
+    static let B = 1
+    struct B {}
+}
+// member static enum: 4:10 invalid redeclaration of 'B'
+struct S {
+    static let B = 1
+    enum B { case q }
+}
+// member static alias: 4:15 invalid redeclaration of 'B'
+struct S {
+    static let B = 1
+    typealias B = Int
+}
+// member static field: ok
+struct S {
+    static let B = 1
+    var B: Int = 0
+}
+// member static computed: ok
+struct S {
+    static let B = 1
+    var B: Int { 1 }
+}
+// member static static: 4:16 invalid redeclaration of 'B'
+struct S {
+    static let B = 1
+    static let B = 1
+}
+// member static scomputed: 4:16 invalid redeclaration of 'B'
+struct S {
+    static let B = 1
+    static var B: Int { 1 }
+}
+// member static func: ok
+struct S {
+    static let B = 1
+    func B() {}
+}
+// member static func1: ok
+struct S {
+    static let B = 1
+    func B(x: Int) {}
+}
+// member static sfunc: 4:17 invalid redeclaration of 'B()'
+struct S {
+    static let B = 1
+    static func B() {}
+}
+// member static sfunc1: ok
+struct S {
+    static let B = 1
+    static func B(x: Int) {}
+}
+// member scomputed struct: 4:12 invalid redeclaration of 'B'
+struct S {
+    static var B: Int { 1 }
+    struct B {}
+}
+// member scomputed enum: 4:10 invalid redeclaration of 'B'
+struct S {
+    static var B: Int { 1 }
+    enum B { case q }
+}
+// member scomputed alias: 4:15 invalid redeclaration of 'B'
+struct S {
+    static var B: Int { 1 }
+    typealias B = Int
+}
+// member scomputed field: ok
+struct S {
+    static var B: Int { 1 }
+    var B: Int = 0
+}
+// member scomputed computed: ok
+struct S {
+    static var B: Int { 1 }
+    var B: Int { 1 }
+}
+// member scomputed static: 4:16 invalid redeclaration of 'B'
+struct S {
+    static var B: Int { 1 }
+    static let B = 1
+}
+// member scomputed scomputed: 4:16 invalid redeclaration of 'B'
+struct S {
+    static var B: Int { 1 }
+    static var B: Int { 1 }
+}
+// member scomputed func: ok
+struct S {
+    static var B: Int { 1 }
+    func B() {}
+}
+// member scomputed func1: ok
+struct S {
+    static var B: Int { 1 }
+    func B(x: Int) {}
+}
+// member scomputed sfunc: 4:17 invalid redeclaration of 'B()'
+struct S {
+    static var B: Int { 1 }
+    static func B() {}
+}
+// member scomputed sfunc1: ok
+struct S {
+    static var B: Int { 1 }
+    static func B(x: Int) {}
+}
+// member func struct: ok
+struct S {
+    func B() {}
+    struct B {}
+}
+// member func enum: ok
+struct S {
+    func B() {}
+    enum B { case q }
+}
+// member func alias: ok
+struct S {
+    func B() {}
+    typealias B = Int
+}
+// member func field: 4:9 invalid redeclaration of 'B'
+struct S {
+    func B() {}
+    var B: Int = 0
+}
+// member func computed: 4:9 invalid redeclaration of 'B'
+struct S {
+    func B() {}
+    var B: Int { 1 }
+}
+// member func static: ok
+struct S {
+    func B() {}
+    static let B = 1
+}
+// member func scomputed: ok
+struct S {
+    func B() {}
+    static var B: Int { 1 }
+}
+// member func func: 4:10 invalid redeclaration of 'B()'
+struct S {
+    func B() {}
+    func B() {}
+}
+// member func func1: ok
+struct S {
+    func B() {}
+    func B(x: Int) {}
+}
+// member func sfunc: ok
+struct S {
+    func B() {}
+    static func B() {}
+}
+// member func sfunc1: ok
+struct S {
+    func B() {}
+    static func B(x: Int) {}
+}
+// member func1 struct: ok
+struct S {
+    func B(x: Int) {}
+    struct B {}
+}
+// member func1 enum: ok
+struct S {
+    func B(x: Int) {}
+    enum B { case q }
+}
+// member func1 alias: ok
+struct S {
+    func B(x: Int) {}
+    typealias B = Int
+}
+// member func1 field: ok
+struct S {
+    func B(x: Int) {}
+    var B: Int = 0
+}
+// member func1 computed: ok
+struct S {
+    func B(x: Int) {}
+    var B: Int { 1 }
+}
+// member func1 static: ok
+struct S {
+    func B(x: Int) {}
+    static let B = 1
+}
+// member func1 scomputed: ok
+struct S {
+    func B(x: Int) {}
+    static var B: Int { 1 }
+}
+// member func1 func: ok
+struct S {
+    func B(x: Int) {}
+    func B() {}
+}
+// member func1 func1: 4:10 invalid redeclaration of 'B(x:)'
+struct S {
+    func B(x: Int) {}
+    func B(x: Int) {}
+}
+// member func1 sfunc: ok
+struct S {
+    func B(x: Int) {}
+    static func B() {}
+}
+// member func1 sfunc1: ok
+struct S {
+    func B(x: Int) {}
+    static func B(x: Int) {}
+}
+// member sfunc struct: 4:12 invalid redeclaration of 'B'
+struct S {
+    static func B() {}
+    struct B {}
+}
+// member sfunc enum: 4:10 invalid redeclaration of 'B'
+struct S {
+    static func B() {}
+    enum B { case q }
+}
+// member sfunc alias: 4:15 invalid redeclaration of 'B'
+struct S {
+    static func B() {}
+    typealias B = Int
+}
+// member sfunc field: ok
+struct S {
+    static func B() {}
+    var B: Int = 0
+}
+// member sfunc computed: ok
+struct S {
+    static func B() {}
+    var B: Int { 1 }
+}
+// member sfunc static: 4:16 invalid redeclaration of 'B'
+struct S {
+    static func B() {}
+    static let B = 1
+}
+// member sfunc scomputed: 4:16 invalid redeclaration of 'B'
+struct S {
+    static func B() {}
+    static var B: Int { 1 }
+}
+// member sfunc func: ok
+struct S {
+    static func B() {}
+    func B() {}
+}
+// member sfunc func1: ok
+struct S {
+    static func B() {}
+    func B(x: Int) {}
+}
+// member sfunc sfunc: 4:17 invalid redeclaration of 'B()'
+struct S {
+    static func B() {}
+    static func B() {}
+}
+// member sfunc sfunc1: ok
+struct S {
+    static func B() {}
+    static func B(x: Int) {}
+}
+// member sfunc1 struct: 4:12 invalid redeclaration of 'B'
+struct S {
+    static func B(x: Int) {}
+    struct B {}
+}
+// member sfunc1 enum: 4:10 invalid redeclaration of 'B'
+struct S {
+    static func B(x: Int) {}
+    enum B { case q }
+}
+// member sfunc1 alias: 4:15 invalid redeclaration of 'B'
+struct S {
+    static func B(x: Int) {}
+    typealias B = Int
+}
+// member sfunc1 field: ok
+struct S {
+    static func B(x: Int) {}
+    var B: Int = 0
+}
+// member sfunc1 computed: ok
+struct S {
+    static func B(x: Int) {}
+    var B: Int { 1 }
+}
+// member sfunc1 static: ok
+struct S {
+    static func B(x: Int) {}
+    static let B = 1
+}
+// member sfunc1 scomputed: ok
+struct S {
+    static func B(x: Int) {}
+    static var B: Int { 1 }
+}
+// member sfunc1 func: ok
+struct S {
+    static func B(x: Int) {}
+    func B() {}
+}
+// member sfunc1 func1: ok
+struct S {
+    static func B(x: Int) {}
+    func B(x: Int) {}
+}
+// member sfunc1 sfunc: ok
+struct S {
+    static func B(x: Int) {}
+    static func B() {}
+}
+// member sfunc1 sfunc1: 4:17 invalid redeclaration of 'B(x:)'
+struct S {
+    static func B(x: Int) {}
+    static func B(x: Int) {}
+}
+// class member struct struct: 4:12 invalid redeclaration of 'B'
+class S {
+    struct B {}
+    struct B {}
+}
+// class member struct enum: 4:10 invalid redeclaration of 'B'
+class S {
+    struct B {}
+    enum B { case q }
+}
+// class member struct alias: 4:15 invalid redeclaration of 'B'
+class S {
+    struct B {}
+    typealias B = Int
+}
+// class member struct field: ok
+class S {
+    struct B {}
+    var B: Int = 0
+}
+// class member struct computed: ok
+class S {
+    struct B {}
+    var B: Int { 1 }
+}
+// class member struct static: 4:16 invalid redeclaration of 'B'
+class S {
+    struct B {}
+    static let B = 1
+}
+// class member struct scomputed: 4:16 invalid redeclaration of 'B'
+class S {
+    struct B {}
+    static var B: Int { 1 }
+}
+// class member struct func: ok
+class S {
+    struct B {}
+    func B() {}
+}
+// class member struct func1: ok
+class S {
+    struct B {}
+    func B(x: Int) {}
+}
+// class member struct sfunc: 4:17 invalid redeclaration of 'B()'
+class S {
+    struct B {}
+    static func B() {}
+}
+// class member struct sfunc1: 4:17 invalid redeclaration of 'B(x:)'
+class S {
+    struct B {}
+    static func B(x: Int) {}
+}
+// class member enum struct: 4:12 invalid redeclaration of 'B'
+class S {
+    enum B { case q }
+    struct B {}
+}
+// class member enum enum: 4:10 invalid redeclaration of 'B'
+class S {
+    enum B { case q }
+    enum B { case q }
+}
+// class member enum alias: 4:15 invalid redeclaration of 'B'
+class S {
+    enum B { case q }
+    typealias B = Int
+}
+// class member enum field: ok
+class S {
+    enum B { case q }
+    var B: Int = 0
+}
+// class member enum computed: ok
+class S {
+    enum B { case q }
+    var B: Int { 1 }
+}
+// class member enum static: 4:16 invalid redeclaration of 'B'
+class S {
+    enum B { case q }
+    static let B = 1
+}
+// class member enum scomputed: 4:16 invalid redeclaration of 'B'
+class S {
+    enum B { case q }
+    static var B: Int { 1 }
+}
+// class member enum func: ok
+class S {
+    enum B { case q }
+    func B() {}
+}
+// class member enum func1: ok
+class S {
+    enum B { case q }
+    func B(x: Int) {}
+}
+// class member enum sfunc: 4:17 invalid redeclaration of 'B()'
+class S {
+    enum B { case q }
+    static func B() {}
+}
+// class member enum sfunc1: 4:17 invalid redeclaration of 'B(x:)'
+class S {
+    enum B { case q }
+    static func B(x: Int) {}
+}
+// class member alias struct: 4:12 invalid redeclaration of 'B'
+class S {
+    typealias B = Int
+    struct B {}
+}
+// class member alias enum: 4:10 invalid redeclaration of 'B'
+class S {
+    typealias B = Int
+    enum B { case q }
+}
+// class member alias alias: 4:15 invalid redeclaration of 'B'
+class S {
+    typealias B = Int
+    typealias B = Int
+}
+// class member alias field: ok
+class S {
+    typealias B = Int
+    var B: Int = 0
+}
+// class member alias computed: ok
+class S {
+    typealias B = Int
+    var B: Int { 1 }
+}
+// class member alias static: 4:16 invalid redeclaration of 'B'
+class S {
+    typealias B = Int
+    static let B = 1
+}
+// class member alias scomputed: 4:16 invalid redeclaration of 'B'
+class S {
+    typealias B = Int
+    static var B: Int { 1 }
+}
+// class member alias func: ok
+class S {
+    typealias B = Int
+    func B() {}
+}
+// class member alias func1: ok
+class S {
+    typealias B = Int
+    func B(x: Int) {}
+}
+// class member alias sfunc: 4:17 invalid redeclaration of 'B()'
+class S {
+    typealias B = Int
+    static func B() {}
+}
+// class member alias sfunc1: 4:17 invalid redeclaration of 'B(x:)'
+class S {
+    typealias B = Int
+    static func B(x: Int) {}
+}
+// class member field struct: ok
+class S {
+    var B: Int = 0
+    struct B {}
+}
+// class member field enum: ok
+class S {
+    var B: Int = 0
+    enum B { case q }
+}
+// class member field alias: ok
+class S {
+    var B: Int = 0
+    typealias B = Int
+}
+// class member field field: 4:9 invalid redeclaration of 'B'
+class S {
+    var B: Int = 0
+    var B: Int = 0
+}
+// class member field computed: 4:9 invalid redeclaration of 'B'
+class S {
+    var B: Int = 0
+    var B: Int { 1 }
+}
+// class member field static: ok
+class S {
+    var B: Int = 0
+    static let B = 1
+}
+// class member field scomputed: ok
+class S {
+    var B: Int = 0
+    static var B: Int { 1 }
+}
+// class member field func: 4:10 invalid redeclaration of 'B()'
+class S {
+    var B: Int = 0
+    func B() {}
+}
+// class member field func1: ok
+class S {
+    var B: Int = 0
+    func B(x: Int) {}
+}
+// class member field sfunc: ok
+class S {
+    var B: Int = 0
+    static func B() {}
+}
+// class member field sfunc1: ok
+class S {
+    var B: Int = 0
+    static func B(x: Int) {}
+}
+// class member computed struct: ok
+class S {
+    var B: Int { 1 }
+    struct B {}
+}
+// class member computed enum: ok
+class S {
+    var B: Int { 1 }
+    enum B { case q }
+}
+// class member computed alias: ok
+class S {
+    var B: Int { 1 }
+    typealias B = Int
+}
+// class member computed field: 4:9 invalid redeclaration of 'B'
+class S {
+    var B: Int { 1 }
+    var B: Int = 0
+}
+// class member computed computed: 4:9 invalid redeclaration of 'B'
+class S {
+    var B: Int { 1 }
+    var B: Int { 1 }
+}
+// class member computed static: ok
+class S {
+    var B: Int { 1 }
+    static let B = 1
+}
+// class member computed scomputed: ok
+class S {
+    var B: Int { 1 }
+    static var B: Int { 1 }
+}
+// class member computed func: 4:10 invalid redeclaration of 'B()'
+class S {
+    var B: Int { 1 }
+    func B() {}
+}
+// class member computed func1: ok
+class S {
+    var B: Int { 1 }
+    func B(x: Int) {}
+}
+// class member computed sfunc: ok
+class S {
+    var B: Int { 1 }
+    static func B() {}
+}
+// class member computed sfunc1: ok
+class S {
+    var B: Int { 1 }
+    static func B(x: Int) {}
+}
+// class member static struct: 4:12 invalid redeclaration of 'B'
+class S {
+    static let B = 1
+    struct B {}
+}
+// class member static enum: 4:10 invalid redeclaration of 'B'
+class S {
+    static let B = 1
+    enum B { case q }
+}
+// class member static alias: 4:15 invalid redeclaration of 'B'
+class S {
+    static let B = 1
+    typealias B = Int
+}
+// class member static field: ok
+class S {
+    static let B = 1
+    var B: Int = 0
+}
+// class member static computed: ok
+class S {
+    static let B = 1
+    var B: Int { 1 }
+}
+// class member static static: 4:16 invalid redeclaration of 'B'
+class S {
+    static let B = 1
+    static let B = 1
+}
+// class member static scomputed: 4:16 invalid redeclaration of 'B'
+class S {
+    static let B = 1
+    static var B: Int { 1 }
+}
+// class member static func: ok
+class S {
+    static let B = 1
+    func B() {}
+}
+// class member static func1: ok
+class S {
+    static let B = 1
+    func B(x: Int) {}
+}
+// class member static sfunc: 4:17 invalid redeclaration of 'B()'
+class S {
+    static let B = 1
+    static func B() {}
+}
+// class member static sfunc1: ok
+class S {
+    static let B = 1
+    static func B(x: Int) {}
+}
+// class member scomputed struct: 4:12 invalid redeclaration of 'B'
+class S {
+    static var B: Int { 1 }
+    struct B {}
+}
+// class member scomputed enum: 4:10 invalid redeclaration of 'B'
+class S {
+    static var B: Int { 1 }
+    enum B { case q }
+}
+// class member scomputed alias: 4:15 invalid redeclaration of 'B'
+class S {
+    static var B: Int { 1 }
+    typealias B = Int
+}
+// class member scomputed field: ok
+class S {
+    static var B: Int { 1 }
+    var B: Int = 0
+}
+// class member scomputed computed: ok
+class S {
+    static var B: Int { 1 }
+    var B: Int { 1 }
+}
+// class member scomputed static: 4:16 invalid redeclaration of 'B'
+class S {
+    static var B: Int { 1 }
+    static let B = 1
+}
+// class member scomputed scomputed: 4:16 invalid redeclaration of 'B'
+class S {
+    static var B: Int { 1 }
+    static var B: Int { 1 }
+}
+// class member scomputed func: ok
+class S {
+    static var B: Int { 1 }
+    func B() {}
+}
+// class member scomputed func1: ok
+class S {
+    static var B: Int { 1 }
+    func B(x: Int) {}
+}
+// class member scomputed sfunc: 4:17 invalid redeclaration of 'B()'
+class S {
+    static var B: Int { 1 }
+    static func B() {}
+}
+// class member scomputed sfunc1: ok
+class S {
+    static var B: Int { 1 }
+    static func B(x: Int) {}
+}
+// class member func struct: ok
+class S {
+    func B() {}
+    struct B {}
+}
+// class member func enum: ok
+class S {
+    func B() {}
+    enum B { case q }
+}
+// class member func alias: ok
+class S {
+    func B() {}
+    typealias B = Int
+}
+// class member func field: 4:9 invalid redeclaration of 'B'
+class S {
+    func B() {}
+    var B: Int = 0
+}
+// class member func computed: 4:9 invalid redeclaration of 'B'
+class S {
+    func B() {}
+    var B: Int { 1 }
+}
+// class member func static: ok
+class S {
+    func B() {}
+    static let B = 1
+}
+// class member func scomputed: ok
+class S {
+    func B() {}
+    static var B: Int { 1 }
+}
+// class member func func: 4:10 invalid redeclaration of 'B()'
+class S {
+    func B() {}
+    func B() {}
+}
+// class member func func1: ok
+class S {
+    func B() {}
+    func B(x: Int) {}
+}
+// class member func sfunc: ok
+class S {
+    func B() {}
+    static func B() {}
+}
+// class member func sfunc1: ok
+class S {
+    func B() {}
+    static func B(x: Int) {}
+}
+// class member func1 struct: ok
+class S {
+    func B(x: Int) {}
+    struct B {}
+}
+// class member func1 enum: ok
+class S {
+    func B(x: Int) {}
+    enum B { case q }
+}
+// class member func1 alias: ok
+class S {
+    func B(x: Int) {}
+    typealias B = Int
+}
+// class member func1 field: ok
+class S {
+    func B(x: Int) {}
+    var B: Int = 0
+}
+// class member func1 computed: ok
+class S {
+    func B(x: Int) {}
+    var B: Int { 1 }
+}
+// class member func1 static: ok
+class S {
+    func B(x: Int) {}
+    static let B = 1
+}
+// class member func1 scomputed: ok
+class S {
+    func B(x: Int) {}
+    static var B: Int { 1 }
+}
+// class member func1 func: ok
+class S {
+    func B(x: Int) {}
+    func B() {}
+}
+// class member func1 func1: 4:10 invalid redeclaration of 'B(x:)'
+class S {
+    func B(x: Int) {}
+    func B(x: Int) {}
+}
+// class member func1 sfunc: ok
+class S {
+    func B(x: Int) {}
+    static func B() {}
+}
+// class member func1 sfunc1: ok
+class S {
+    func B(x: Int) {}
+    static func B(x: Int) {}
+}
+// class member sfunc struct: 4:12 invalid redeclaration of 'B'
+class S {
+    static func B() {}
+    struct B {}
+}
+// class member sfunc enum: 4:10 invalid redeclaration of 'B'
+class S {
+    static func B() {}
+    enum B { case q }
+}
+// class member sfunc alias: 4:15 invalid redeclaration of 'B'
+class S {
+    static func B() {}
+    typealias B = Int
+}
+// class member sfunc field: ok
+class S {
+    static func B() {}
+    var B: Int = 0
+}
+// class member sfunc computed: ok
+class S {
+    static func B() {}
+    var B: Int { 1 }
+}
+// class member sfunc static: 4:16 invalid redeclaration of 'B'
+class S {
+    static func B() {}
+    static let B = 1
+}
+// class member sfunc scomputed: 4:16 invalid redeclaration of 'B'
+class S {
+    static func B() {}
+    static var B: Int { 1 }
+}
+// class member sfunc func: ok
+class S {
+    static func B() {}
+    func B() {}
+}
+// class member sfunc func1: ok
+class S {
+    static func B() {}
+    func B(x: Int) {}
+}
+// class member sfunc sfunc: 4:17 invalid redeclaration of 'B()'
+class S {
+    static func B() {}
+    static func B() {}
+}
+// class member sfunc sfunc1: ok
+class S {
+    static func B() {}
+    static func B(x: Int) {}
+}
+// class member sfunc1 struct: 4:12 invalid redeclaration of 'B'
+class S {
+    static func B(x: Int) {}
+    struct B {}
+}
+// class member sfunc1 enum: 4:10 invalid redeclaration of 'B'
+class S {
+    static func B(x: Int) {}
+    enum B { case q }
+}
+// class member sfunc1 alias: 4:15 invalid redeclaration of 'B'
+class S {
+    static func B(x: Int) {}
+    typealias B = Int
+}
+// class member sfunc1 field: ok
+class S {
+    static func B(x: Int) {}
+    var B: Int = 0
+}
+// class member sfunc1 computed: ok
+class S {
+    static func B(x: Int) {}
+    var B: Int { 1 }
+}
+// class member sfunc1 static: ok
+class S {
+    static func B(x: Int) {}
+    static let B = 1
+}
+// class member sfunc1 scomputed: ok
+class S {
+    static func B(x: Int) {}
+    static var B: Int { 1 }
+}
+// class member sfunc1 func: ok
+class S {
+    static func B(x: Int) {}
+    func B() {}
+}
+// class member sfunc1 func1: ok
+class S {
+    static func B(x: Int) {}
+    func B(x: Int) {}
+}
+// class member sfunc1 sfunc: ok
+class S {
+    static func B(x: Int) {}
+    static func B() {}
+}
+// class member sfunc1 sfunc1: 4:17 invalid redeclaration of 'B(x:)'
+class S {
+    static func B(x: Int) {}
+    static func B(x: Int) {}
+}
+// extension struct struct: 6:12 invalid redeclaration of 'B'
+struct S {
+    struct B {}
+}
+extension S {
+    struct B {}
+}
+// extension struct enum: 6:10 invalid redeclaration of 'B'
+struct S {
+    struct B {}
+}
+extension S {
+    enum B { case q }
+}
+// extension struct alias: 6:15 invalid redeclaration of 'B'
+struct S {
+    struct B {}
+}
+extension S {
+    typealias B = Int
+}
+// extension struct computed: ok
+struct S {
+    struct B {}
+}
+extension S {
+    var B: Int { 1 }
+}
+// extension struct static: 6:16 invalid redeclaration of 'B'
+struct S {
+    struct B {}
+}
+extension S {
+    static let B = 1
+}
+// extension struct scomputed: 6:16 invalid redeclaration of 'B'
+struct S {
+    struct B {}
+}
+extension S {
+    static var B: Int { 1 }
+}
+// extension struct func: ok
+struct S {
+    struct B {}
+}
+extension S {
+    func B() {}
+}
+// extension struct func1: ok
+struct S {
+    struct B {}
+}
+extension S {
+    func B(x: Int) {}
+}
+// extension struct sfunc: 6:17 invalid redeclaration of 'B()'
+struct S {
+    struct B {}
+}
+extension S {
+    static func B() {}
+}
+// extension struct sfunc1: 6:17 invalid redeclaration of 'B(x:)'
+struct S {
+    struct B {}
+}
+extension S {
+    static func B(x: Int) {}
+}
+// extension enum struct: 6:12 invalid redeclaration of 'B'
+struct S {
+    enum B { case q }
+}
+extension S {
+    struct B {}
+}
+// extension enum enum: 6:10 invalid redeclaration of 'B'
+struct S {
+    enum B { case q }
+}
+extension S {
+    enum B { case q }
+}
+// extension enum alias: 6:15 invalid redeclaration of 'B'
+struct S {
+    enum B { case q }
+}
+extension S {
+    typealias B = Int
+}
+// extension enum computed: ok
+struct S {
+    enum B { case q }
+}
+extension S {
+    var B: Int { 1 }
+}
+// extension enum static: 6:16 invalid redeclaration of 'B'
+struct S {
+    enum B { case q }
+}
+extension S {
+    static let B = 1
+}
+// extension enum scomputed: 6:16 invalid redeclaration of 'B'
+struct S {
+    enum B { case q }
+}
+extension S {
+    static var B: Int { 1 }
+}
+// extension enum func: ok
+struct S {
+    enum B { case q }
+}
+extension S {
+    func B() {}
+}
+// extension enum func1: ok
+struct S {
+    enum B { case q }
+}
+extension S {
+    func B(x: Int) {}
+}
+// extension enum sfunc: 6:17 invalid redeclaration of 'B()'
+struct S {
+    enum B { case q }
+}
+extension S {
+    static func B() {}
+}
+// extension enum sfunc1: 6:17 invalid redeclaration of 'B(x:)'
+struct S {
+    enum B { case q }
+}
+extension S {
+    static func B(x: Int) {}
+}
+// extension alias struct: 6:12 invalid redeclaration of 'B'
+struct S {
+    typealias B = Int
+}
+extension S {
+    struct B {}
+}
+// extension alias enum: 6:10 invalid redeclaration of 'B'
+struct S {
+    typealias B = Int
+}
+extension S {
+    enum B { case q }
+}
+// extension alias alias: 6:15 invalid redeclaration of 'B'
+struct S {
+    typealias B = Int
+}
+extension S {
+    typealias B = Int
+}
+// extension alias computed: ok
+struct S {
+    typealias B = Int
+}
+extension S {
+    var B: Int { 1 }
+}
+// extension alias static: 6:16 invalid redeclaration of 'B'
+struct S {
+    typealias B = Int
+}
+extension S {
+    static let B = 1
+}
+// extension alias scomputed: 6:16 invalid redeclaration of 'B'
+struct S {
+    typealias B = Int
+}
+extension S {
+    static var B: Int { 1 }
+}
+// extension alias func: ok
+struct S {
+    typealias B = Int
+}
+extension S {
+    func B() {}
+}
+// extension alias func1: ok
+struct S {
+    typealias B = Int
+}
+extension S {
+    func B(x: Int) {}
+}
+// extension alias sfunc: 6:17 invalid redeclaration of 'B()'
+struct S {
+    typealias B = Int
+}
+extension S {
+    static func B() {}
+}
+// extension alias sfunc1: 6:17 invalid redeclaration of 'B(x:)'
+struct S {
+    typealias B = Int
+}
+extension S {
+    static func B(x: Int) {}
+}
+// extension field struct: ok
+struct S {
+    var B: Int = 0
+}
+extension S {
+    struct B {}
+}
+// extension field enum: ok
+struct S {
+    var B: Int = 0
+}
+extension S {
+    enum B { case q }
+}
+// extension field alias: ok
+struct S {
+    var B: Int = 0
+}
+extension S {
+    typealias B = Int
+}
+// extension field computed: 6:9 invalid redeclaration of 'B'
+struct S {
+    var B: Int = 0
+}
+extension S {
+    var B: Int { 1 }
+}
+// extension field static: ok
+struct S {
+    var B: Int = 0
+}
+extension S {
+    static let B = 1
+}
+// extension field scomputed: ok
+struct S {
+    var B: Int = 0
+}
+extension S {
+    static var B: Int { 1 }
+}
+// extension field func: 6:10 invalid redeclaration of 'B()'
+struct S {
+    var B: Int = 0
+}
+extension S {
+    func B() {}
+}
+// extension field func1: ok
+struct S {
+    var B: Int = 0
+}
+extension S {
+    func B(x: Int) {}
+}
+// extension field sfunc: ok
+struct S {
+    var B: Int = 0
+}
+extension S {
+    static func B() {}
+}
+// extension field sfunc1: ok
+struct S {
+    var B: Int = 0
+}
+extension S {
+    static func B(x: Int) {}
+}
+// extension computed struct: ok
+struct S {
+    var B: Int { 1 }
+}
+extension S {
+    struct B {}
+}
+// extension computed enum: ok
+struct S {
+    var B: Int { 1 }
+}
+extension S {
+    enum B { case q }
+}
+// extension computed alias: ok
+struct S {
+    var B: Int { 1 }
+}
+extension S {
+    typealias B = Int
+}
+// extension computed computed: 6:9 invalid redeclaration of 'B'
+struct S {
+    var B: Int { 1 }
+}
+extension S {
+    var B: Int { 1 }
+}
+// extension computed static: ok
+struct S {
+    var B: Int { 1 }
+}
+extension S {
+    static let B = 1
+}
+// extension computed scomputed: ok
+struct S {
+    var B: Int { 1 }
+}
+extension S {
+    static var B: Int { 1 }
+}
+// extension computed func: 6:10 invalid redeclaration of 'B()'
+struct S {
+    var B: Int { 1 }
+}
+extension S {
+    func B() {}
+}
+// extension computed func1: ok
+struct S {
+    var B: Int { 1 }
+}
+extension S {
+    func B(x: Int) {}
+}
+// extension computed sfunc: ok
+struct S {
+    var B: Int { 1 }
+}
+extension S {
+    static func B() {}
+}
+// extension computed sfunc1: ok
+struct S {
+    var B: Int { 1 }
+}
+extension S {
+    static func B(x: Int) {}
+}
+// extension static struct: 6:12 invalid redeclaration of 'B'
+struct S {
+    static let B = 1
+}
+extension S {
+    struct B {}
+}
+// extension static enum: 6:10 invalid redeclaration of 'B'
+struct S {
+    static let B = 1
+}
+extension S {
+    enum B { case q }
+}
+// extension static alias: 6:15 invalid redeclaration of 'B'
+struct S {
+    static let B = 1
+}
+extension S {
+    typealias B = Int
+}
+// extension static computed: ok
+struct S {
+    static let B = 1
+}
+extension S {
+    var B: Int { 1 }
+}
+// extension static static: 6:16 invalid redeclaration of 'B'
+struct S {
+    static let B = 1
+}
+extension S {
+    static let B = 1
+}
+// extension static scomputed: 6:16 invalid redeclaration of 'B'
+struct S {
+    static let B = 1
+}
+extension S {
+    static var B: Int { 1 }
+}
+// extension static func: ok
+struct S {
+    static let B = 1
+}
+extension S {
+    func B() {}
+}
+// extension static func1: ok
+struct S {
+    static let B = 1
+}
+extension S {
+    func B(x: Int) {}
+}
+// extension static sfunc: 6:17 invalid redeclaration of 'B()'
+struct S {
+    static let B = 1
+}
+extension S {
+    static func B() {}
+}
+// extension static sfunc1: ok
+struct S {
+    static let B = 1
+}
+extension S {
+    static func B(x: Int) {}
+}
+// extension scomputed struct: 6:12 invalid redeclaration of 'B'
+struct S {
+    static var B: Int { 1 }
+}
+extension S {
+    struct B {}
+}
+// extension scomputed enum: 6:10 invalid redeclaration of 'B'
+struct S {
+    static var B: Int { 1 }
+}
+extension S {
+    enum B { case q }
+}
+// extension scomputed alias: 6:15 invalid redeclaration of 'B'
+struct S {
+    static var B: Int { 1 }
+}
+extension S {
+    typealias B = Int
+}
+// extension scomputed computed: ok
+struct S {
+    static var B: Int { 1 }
+}
+extension S {
+    var B: Int { 1 }
+}
+// extension scomputed static: 6:16 invalid redeclaration of 'B'
+struct S {
+    static var B: Int { 1 }
+}
+extension S {
+    static let B = 1
+}
+// extension scomputed scomputed: 6:16 invalid redeclaration of 'B'
+struct S {
+    static var B: Int { 1 }
+}
+extension S {
+    static var B: Int { 1 }
+}
+// extension scomputed func: ok
+struct S {
+    static var B: Int { 1 }
+}
+extension S {
+    func B() {}
+}
+// extension scomputed func1: ok
+struct S {
+    static var B: Int { 1 }
+}
+extension S {
+    func B(x: Int) {}
+}
+// extension scomputed sfunc: 6:17 invalid redeclaration of 'B()'
+struct S {
+    static var B: Int { 1 }
+}
+extension S {
+    static func B() {}
+}
+// extension scomputed sfunc1: ok
+struct S {
+    static var B: Int { 1 }
+}
+extension S {
+    static func B(x: Int) {}
+}
+// extension func struct: ok
+struct S {
+    func B() {}
+}
+extension S {
+    struct B {}
+}
+// extension func enum: ok
+struct S {
+    func B() {}
+}
+extension S {
+    enum B { case q }
+}
+// extension func alias: ok
+struct S {
+    func B() {}
+}
+extension S {
+    typealias B = Int
+}
+// extension func computed: 6:9 invalid redeclaration of 'B'
+struct S {
+    func B() {}
+}
+extension S {
+    var B: Int { 1 }
+}
+// extension func static: ok
+struct S {
+    func B() {}
+}
+extension S {
+    static let B = 1
+}
+// extension func scomputed: ok
+struct S {
+    func B() {}
+}
+extension S {
+    static var B: Int { 1 }
+}
+// extension func func: 6:10 invalid redeclaration of 'B()'
+struct S {
+    func B() {}
+}
+extension S {
+    func B() {}
+}
+// extension func func1: ok
+struct S {
+    func B() {}
+}
+extension S {
+    func B(x: Int) {}
+}
+// extension func sfunc: ok
+struct S {
+    func B() {}
+}
+extension S {
+    static func B() {}
+}
+// extension func sfunc1: ok
+struct S {
+    func B() {}
+}
+extension S {
+    static func B(x: Int) {}
+}
+// extension func1 struct: ok
+struct S {
+    func B(x: Int) {}
+}
+extension S {
+    struct B {}
+}
+// extension func1 enum: ok
+struct S {
+    func B(x: Int) {}
+}
+extension S {
+    enum B { case q }
+}
+// extension func1 alias: ok
+struct S {
+    func B(x: Int) {}
+}
+extension S {
+    typealias B = Int
+}
+// extension func1 computed: ok
+struct S {
+    func B(x: Int) {}
+}
+extension S {
+    var B: Int { 1 }
+}
+// extension func1 static: ok
+struct S {
+    func B(x: Int) {}
+}
+extension S {
+    static let B = 1
+}
+// extension func1 scomputed: ok
+struct S {
+    func B(x: Int) {}
+}
+extension S {
+    static var B: Int { 1 }
+}
+// extension func1 func: ok
+struct S {
+    func B(x: Int) {}
+}
+extension S {
+    func B() {}
+}
+// extension func1 func1: 6:10 invalid redeclaration of 'B(x:)'
+struct S {
+    func B(x: Int) {}
+}
+extension S {
+    func B(x: Int) {}
+}
+// extension func1 sfunc: ok
+struct S {
+    func B(x: Int) {}
+}
+extension S {
+    static func B() {}
+}
+// extension func1 sfunc1: ok
+struct S {
+    func B(x: Int) {}
+}
+extension S {
+    static func B(x: Int) {}
+}
+// extension sfunc struct: 6:12 invalid redeclaration of 'B'
+struct S {
+    static func B() {}
+}
+extension S {
+    struct B {}
+}
+// extension sfunc enum: 6:10 invalid redeclaration of 'B'
+struct S {
+    static func B() {}
+}
+extension S {
+    enum B { case q }
+}
+// extension sfunc alias: 6:15 invalid redeclaration of 'B'
+struct S {
+    static func B() {}
+}
+extension S {
+    typealias B = Int
+}
+// extension sfunc computed: ok
+struct S {
+    static func B() {}
+}
+extension S {
+    var B: Int { 1 }
+}
+// extension sfunc static: 6:16 invalid redeclaration of 'B'
+struct S {
+    static func B() {}
+}
+extension S {
+    static let B = 1
+}
+// extension sfunc scomputed: 6:16 invalid redeclaration of 'B'
+struct S {
+    static func B() {}
+}
+extension S {
+    static var B: Int { 1 }
+}
+// extension sfunc func: ok
+struct S {
+    static func B() {}
+}
+extension S {
+    func B() {}
+}
+// extension sfunc func1: ok
+struct S {
+    static func B() {}
+}
+extension S {
+    func B(x: Int) {}
+}
+// extension sfunc sfunc: 6:17 invalid redeclaration of 'B()'
+struct S {
+    static func B() {}
+}
+extension S {
+    static func B() {}
+}
+// extension sfunc sfunc1: ok
+struct S {
+    static func B() {}
+}
+extension S {
+    static func B(x: Int) {}
+}
+// extension sfunc1 struct: 6:12 invalid redeclaration of 'B'
+struct S {
+    static func B(x: Int) {}
+}
+extension S {
+    struct B {}
+}
+// extension sfunc1 enum: 6:10 invalid redeclaration of 'B'
+struct S {
+    static func B(x: Int) {}
+}
+extension S {
+    enum B { case q }
+}
+// extension sfunc1 alias: 6:15 invalid redeclaration of 'B'
+struct S {
+    static func B(x: Int) {}
+}
+extension S {
+    typealias B = Int
+}
+// extension sfunc1 computed: ok
+struct S {
+    static func B(x: Int) {}
+}
+extension S {
+    var B: Int { 1 }
+}
+// extension sfunc1 static: ok
+struct S {
+    static func B(x: Int) {}
+}
+extension S {
+    static let B = 1
+}
+// extension sfunc1 scomputed: ok
+struct S {
+    static func B(x: Int) {}
+}
+extension S {
+    static var B: Int { 1 }
+}
+// extension sfunc1 func: ok
+struct S {
+    static func B(x: Int) {}
+}
+extension S {
+    func B() {}
+}
+// extension sfunc1 func1: ok
+struct S {
+    static func B(x: Int) {}
+}
+extension S {
+    func B(x: Int) {}
+}
+// extension sfunc1 sfunc: ok
+struct S {
+    static func B(x: Int) {}
+}
+extension S {
+    static func B() {}
+}
+// extension sfunc1 sfunc1: 6:17 invalid redeclaration of 'B(x:)'
+struct S {
+    static func B(x: Int) {}
+}
+extension S {
+    static func B(x: Int) {}
+}
+// generic extension field alias: ok
+struct S<T> {
+    var t: T
+    var B: Int = 0
+}
+extension S {
+    typealias B = Int
+}
+// generic extension field computed: 7:9 invalid redeclaration of 'B'
+struct S<T> {
+    var t: T
+    var B: Int = 0
+}
+extension S {
+    var B: Int { 1 }
+}
+// generic extension field scomputed: ok
+struct S<T> {
+    var t: T
+    var B: Int = 0
+}
+extension S {
+    static var B: Int { 1 }
+}
+// generic extension field func: 7:10 invalid redeclaration of 'B()'
+struct S<T> {
+    var t: T
+    var B: Int = 0
+}
+extension S {
+    func B() {}
+}
+// generic extension field func1: ok
+struct S<T> {
+    var t: T
+    var B: Int = 0
+}
+extension S {
+    func B(x: Int) {}
+}
+// generic extension field sfunc: ok
+struct S<T> {
+    var t: T
+    var B: Int = 0
+}
+extension S {
+    static func B() {}
+}
+// generic extension field sfunc1: ok
+struct S<T> {
+    var t: T
+    var B: Int = 0
+}
+extension S {
+    static func B(x: Int) {}
+}
+// generic extension computed alias: ok
+struct S<T> {
+    var t: T
+    var B: Int { 1 }
+}
+extension S {
+    typealias B = Int
+}
+// generic extension computed computed: 7:9 invalid redeclaration of 'B'
+struct S<T> {
+    var t: T
+    var B: Int { 1 }
+}
+extension S {
+    var B: Int { 1 }
+}
+// generic extension computed scomputed: ok
+struct S<T> {
+    var t: T
+    var B: Int { 1 }
+}
+extension S {
+    static var B: Int { 1 }
+}
+// generic extension computed func: 7:10 invalid redeclaration of 'B()'
+struct S<T> {
+    var t: T
+    var B: Int { 1 }
+}
+extension S {
+    func B() {}
+}
+// generic extension computed func1: ok
+struct S<T> {
+    var t: T
+    var B: Int { 1 }
+}
+extension S {
+    func B(x: Int) {}
+}
+// generic extension computed sfunc: ok
+struct S<T> {
+    var t: T
+    var B: Int { 1 }
+}
+extension S {
+    static func B() {}
+}
+// generic extension computed sfunc1: ok
+struct S<T> {
+    var t: T
+    var B: Int { 1 }
+}
+extension S {
+    static func B(x: Int) {}
+}
+// generic extension scomputed alias: 7:15 invalid redeclaration of 'B'
+struct S<T> {
+    var t: T
+    static var B: Int { 1 }
+}
+extension S {
+    typealias B = Int
+}
+// generic extension scomputed computed: ok
+struct S<T> {
+    var t: T
+    static var B: Int { 1 }
+}
+extension S {
+    var B: Int { 1 }
+}
+// generic extension scomputed scomputed: 7:16 invalid redeclaration of 'B'
+struct S<T> {
+    var t: T
+    static var B: Int { 1 }
+}
+extension S {
+    static var B: Int { 1 }
+}
+// generic extension scomputed func: ok
+struct S<T> {
+    var t: T
+    static var B: Int { 1 }
+}
+extension S {
+    func B() {}
+}
+// generic extension scomputed func1: ok
+struct S<T> {
+    var t: T
+    static var B: Int { 1 }
+}
+extension S {
+    func B(x: Int) {}
+}
+// generic extension scomputed sfunc: 7:17 invalid redeclaration of 'B()'
+struct S<T> {
+    var t: T
+    static var B: Int { 1 }
+}
+extension S {
+    static func B() {}
+}
+// generic extension scomputed sfunc1: ok
+struct S<T> {
+    var t: T
+    static var B: Int { 1 }
+}
+extension S {
+    static func B(x: Int) {}
+}
+// generic extension func alias: ok
+struct S<T> {
+    var t: T
+    func B() {}
+}
+extension S {
+    typealias B = Int
+}
+// generic extension func computed: 7:9 invalid redeclaration of 'B'
+struct S<T> {
+    var t: T
+    func B() {}
+}
+extension S {
+    var B: Int { 1 }
+}
+// generic extension func scomputed: ok
+struct S<T> {
+    var t: T
+    func B() {}
+}
+extension S {
+    static var B: Int { 1 }
+}
+// generic extension func func: 7:10 invalid redeclaration of 'B()'
+struct S<T> {
+    var t: T
+    func B() {}
+}
+extension S {
+    func B() {}
+}
+// generic extension func func1: ok
+struct S<T> {
+    var t: T
+    func B() {}
+}
+extension S {
+    func B(x: Int) {}
+}
+// generic extension func sfunc: ok
+struct S<T> {
+    var t: T
+    func B() {}
+}
+extension S {
+    static func B() {}
+}
+// generic extension func sfunc1: ok
+struct S<T> {
+    var t: T
+    func B() {}
+}
+extension S {
+    static func B(x: Int) {}
+}
+// generic extension func1 alias: ok
+struct S<T> {
+    var t: T
+    func B(x: Int) {}
+}
+extension S {
+    typealias B = Int
+}
+// generic extension func1 computed: ok
+struct S<T> {
+    var t: T
+    func B(x: Int) {}
+}
+extension S {
+    var B: Int { 1 }
+}
+// generic extension func1 scomputed: ok
+struct S<T> {
+    var t: T
+    func B(x: Int) {}
+}
+extension S {
+    static var B: Int { 1 }
+}
+// generic extension func1 func: ok
+struct S<T> {
+    var t: T
+    func B(x: Int) {}
+}
+extension S {
+    func B() {}
+}
+// generic extension func1 func1: 7:10 invalid redeclaration of 'B(x:)'
+struct S<T> {
+    var t: T
+    func B(x: Int) {}
+}
+extension S {
+    func B(x: Int) {}
+}
+// generic extension func1 sfunc: ok
+struct S<T> {
+    var t: T
+    func B(x: Int) {}
+}
+extension S {
+    static func B() {}
+}
+// generic extension func1 sfunc1: ok
+struct S<T> {
+    var t: T
+    func B(x: Int) {}
+}
+extension S {
+    static func B(x: Int) {}
+}
+// generic extension sfunc alias: 7:15 invalid redeclaration of 'B'
+struct S<T> {
+    var t: T
+    static func B() {}
+}
+extension S {
+    typealias B = Int
+}
+// generic extension sfunc computed: ok
+struct S<T> {
+    var t: T
+    static func B() {}
+}
+extension S {
+    var B: Int { 1 }
+}
+// generic extension sfunc scomputed: 7:16 invalid redeclaration of 'B'
+struct S<T> {
+    var t: T
+    static func B() {}
+}
+extension S {
+    static var B: Int { 1 }
+}
+// generic extension sfunc func: ok
+struct S<T> {
+    var t: T
+    static func B() {}
+}
+extension S {
+    func B() {}
+}
+// generic extension sfunc func1: ok
+struct S<T> {
+    var t: T
+    static func B() {}
+}
+extension S {
+    func B(x: Int) {}
+}
+// generic extension sfunc sfunc: 7:17 invalid redeclaration of 'B()'
+struct S<T> {
+    var t: T
+    static func B() {}
+}
+extension S {
+    static func B() {}
+}
+// generic extension sfunc sfunc1: ok
+struct S<T> {
+    var t: T
+    static func B() {}
+}
+extension S {
+    static func B(x: Int) {}
+}
+// generic extension sfunc1 alias: 7:15 invalid redeclaration of 'B'
+struct S<T> {
+    var t: T
+    static func B(x: Int) {}
+}
+extension S {
+    typealias B = Int
+}
+// generic extension sfunc1 computed: ok
+struct S<T> {
+    var t: T
+    static func B(x: Int) {}
+}
+extension S {
+    var B: Int { 1 }
+}
+// generic extension sfunc1 scomputed: ok
+struct S<T> {
+    var t: T
+    static func B(x: Int) {}
+}
+extension S {
+    static var B: Int { 1 }
+}
+// generic extension sfunc1 func: ok
+struct S<T> {
+    var t: T
+    static func B(x: Int) {}
+}
+extension S {
+    func B() {}
+}
+// generic extension sfunc1 func1: ok
+struct S<T> {
+    var t: T
+    static func B(x: Int) {}
+}
+extension S {
+    func B(x: Int) {}
+}
+// generic extension sfunc1 sfunc: ok
+struct S<T> {
+    var t: T
+    static func B(x: Int) {}
+}
+extension S {
+    static func B() {}
+}
+// generic extension sfunc1 sfunc1: 7:17 invalid redeclaration of 'B(x:)'
+struct S<T> {
+    var t: T
+    static func B(x: Int) {}
+}
+extension S {
+    static func B(x: Int) {}
+}
+// case struct case: 5:10 invalid redeclaration of 'B'
+enum S {
+    case z
+    struct B {}
+    case B
+}
+// case struct pcase: 5:10 invalid redeclaration of 'B'
+enum S {
+    case z
+    struct B {}
+    case B(Int)
+}
+// case struct lcase: 5:10 invalid redeclaration of 'B(x:)'
+enum S {
+    case z
+    struct B {}
+    case B(x: Int)
+}
+// case enum case: 5:10 invalid redeclaration of 'B'
+enum S {
+    case z
+    enum B { case q }
+    case B
+}
+// case enum pcase: 5:10 invalid redeclaration of 'B'
+enum S {
+    case z
+    enum B { case q }
+    case B(Int)
+}
+// case enum lcase: 5:10 invalid redeclaration of 'B(x:)'
+enum S {
+    case z
+    enum B { case q }
+    case B(x: Int)
+}
+// case alias case: 5:10 invalid redeclaration of 'B'
+enum S {
+    case z
+    typealias B = Int
+    case B
+}
+// case alias pcase: 5:10 invalid redeclaration of 'B'
+enum S {
+    case z
+    typealias B = Int
+    case B(Int)
+}
+// case alias lcase: 5:10 invalid redeclaration of 'B(x:)'
+enum S {
+    case z
+    typealias B = Int
+    case B(x: Int)
+}
+// case computed case: ok
+enum S {
+    case z
+    var B: Int { 1 }
+    case B
+}
+// case computed pcase: ok
+enum S {
+    case z
+    var B: Int { 1 }
+    case B(Int)
+}
+// case computed lcase: ok
+enum S {
+    case z
+    var B: Int { 1 }
+    case B(x: Int)
+}
+// case static case: 5:10 invalid redeclaration of 'B'
+enum S {
+    case z
+    static let B = 1
+    case B
+}
+// case static pcase: ok
+enum S {
+    case z
+    static let B = 1
+    case B(Int)
+}
+// case static lcase: ok
+enum S {
+    case z
+    static let B = 1
+    case B(x: Int)
+}
+// case scomputed case: 5:10 invalid redeclaration of 'B'
+enum S {
+    case z
+    static var B: Int { 1 }
+    case B
+}
+// case scomputed pcase: ok
+enum S {
+    case z
+    static var B: Int { 1 }
+    case B(Int)
+}
+// case scomputed lcase: ok
+enum S {
+    case z
+    static var B: Int { 1 }
+    case B(x: Int)
+}
+// case func case: ok
+enum S {
+    case z
+    func B() {}
+    case B
+}
+// case func pcase: ok
+enum S {
+    case z
+    func B() {}
+    case B(Int)
+}
+// case func lcase: ok
+enum S {
+    case z
+    func B() {}
+    case B(x: Int)
+}
+// case func1 case: ok
+enum S {
+    case z
+    func B(x: Int) {}
+    case B
+}
+// case func1 pcase: ok
+enum S {
+    case z
+    func B(x: Int) {}
+    case B(Int)
+}
+// case func1 lcase: ok
+enum S {
+    case z
+    func B(x: Int) {}
+    case B(x: Int)
+}
+// case sfunc case: ok
+enum S {
+    case z
+    static func B() {}
+    case B
+}
+// case sfunc pcase: ok
+enum S {
+    case z
+    static func B() {}
+    case B(Int)
+}
+// case sfunc lcase: ok
+enum S {
+    case z
+    static func B() {}
+    case B(x: Int)
+}
+// case sfunc1 case: ok
+enum S {
+    case z
+    static func B(x: Int) {}
+    case B
+}
+// case sfunc1 pcase: ok
+enum S {
+    case z
+    static func B(x: Int) {}
+    case B(Int)
+}
+// case sfunc1 lcase: ok
+enum S {
+    case z
+    static func B(x: Int) {}
+    case B(x: Int)
+}
+// case case struct: 5:12 invalid redeclaration of 'B'
+enum S {
+    case z
+    case B
+    struct B {}
+}
+// case case enum: 5:10 invalid redeclaration of 'B'
+enum S {
+    case z
+    case B
+    enum B { case q }
+}
+// case case alias: 5:15 invalid redeclaration of 'B'
+enum S {
+    case z
+    case B
+    typealias B = Int
+}
+// case case computed: ok
+enum S {
+    case z
+    case B
+    var B: Int { 1 }
+}
+// case case static: 5:16 invalid redeclaration of 'B'
+enum S {
+    case z
+    case B
+    static let B = 1
+}
+// case case scomputed: 5:16 invalid redeclaration of 'B'
+enum S {
+    case z
+    case B
+    static var B: Int { 1 }
+}
+// case case func: ok
+enum S {
+    case z
+    case B
+    func B() {}
+}
+// case case func1: ok
+enum S {
+    case z
+    case B
+    func B(x: Int) {}
+}
+// case case sfunc: ok
+enum S {
+    case z
+    case B
+    static func B() {}
+}
+// case case sfunc1: ok
+enum S {
+    case z
+    case B
+    static func B(x: Int) {}
+}
+// case case case: 5:10 invalid redeclaration of 'B'
+enum S {
+    case z
+    case B
+    case B
+}
+// case case pcase: 5:10 invalid redeclaration of 'B'
+enum S {
+    case z
+    case B
+    case B(Int)
+}
+// case case lcase: 5:10 invalid redeclaration of 'B(x:)'
+enum S {
+    case z
+    case B
+    case B(x: Int)
+}
+// case pcase struct: 5:12 invalid redeclaration of 'B'
+enum S {
+    case z
+    case B(Int)
+    struct B {}
+}
+// case pcase enum: 5:10 invalid redeclaration of 'B'
+enum S {
+    case z
+    case B(Int)
+    enum B { case q }
+}
+// case pcase alias: 5:15 invalid redeclaration of 'B'
+enum S {
+    case z
+    case B(Int)
+    typealias B = Int
+}
+// case pcase computed: ok
+enum S {
+    case z
+    case B(Int)
+    var B: Int { 1 }
+}
+// case pcase static: ok
+enum S {
+    case z
+    case B(Int)
+    static let B = 1
+}
+// case pcase scomputed: ok
+enum S {
+    case z
+    case B(Int)
+    static var B: Int { 1 }
+}
+// case pcase func: ok
+enum S {
+    case z
+    case B(Int)
+    func B() {}
+}
+// case pcase func1: ok
+enum S {
+    case z
+    case B(Int)
+    func B(x: Int) {}
+}
+// case pcase sfunc: ok
+enum S {
+    case z
+    case B(Int)
+    static func B() {}
+}
+// case pcase sfunc1: ok
+enum S {
+    case z
+    case B(Int)
+    static func B(x: Int) {}
+}
+// case pcase case: 5:10 invalid redeclaration of 'B'
+enum S {
+    case z
+    case B(Int)
+    case B
+}
+// case pcase pcase: 5:10 invalid redeclaration of 'B'
+enum S {
+    case z
+    case B(Int)
+    case B(Int)
+}
+// case lcase struct: 5:12 invalid redeclaration of 'B'
+enum S {
+    case z
+    case B(x: Int)
+    struct B {}
+}
+// case lcase enum: 5:10 invalid redeclaration of 'B'
+enum S {
+    case z
+    case B(x: Int)
+    enum B { case q }
+}
+// case lcase alias: 5:15 invalid redeclaration of 'B'
+enum S {
+    case z
+    case B(x: Int)
+    typealias B = Int
+}
+// case lcase computed: ok
+enum S {
+    case z
+    case B(x: Int)
+    var B: Int { 1 }
+}
+// case lcase static: ok
+enum S {
+    case z
+    case B(x: Int)
+    static let B = 1
+}
+// case lcase scomputed: ok
+enum S {
+    case z
+    case B(x: Int)
+    static var B: Int { 1 }
+}
+// case lcase func: ok
+enum S {
+    case z
+    case B(x: Int)
+    func B() {}
+}
+// case lcase func1: ok
+enum S {
+    case z
+    case B(x: Int)
+    func B(x: Int) {}
+}
+// case lcase sfunc: ok
+enum S {
+    case z
+    case B(x: Int)
+    static func B() {}
+}
+// case lcase sfunc1: ok
+enum S {
+    case z
+    case B(x: Int)
+    static func B(x: Int) {}
+}
+// case lcase case: 5:10 invalid redeclaration of 'B'
+enum S {
+    case z
+    case B(x: Int)
+    case B
+}
+// case lcase lcase: 5:10 invalid redeclaration of 'B(x:)'
+enum S {
+    case z
+    case B(x: Int)
+    case B(x: Int)
+}
+// protocol assoc assoc: 4:20 invalid redeclaration of 'B'
+protocol S {
+    associatedtype B
+    associatedtype B
+}
+// protocol assoc var: ok
+protocol S {
+    associatedtype B
+    var B: Int { get }
+}
+// protocol assoc svar: 4:16 invalid redeclaration of 'B'
+protocol S {
+    associatedtype B
+    static var B: Int { get }
+}
+// protocol assoc func: ok
+protocol S {
+    associatedtype B
+    func B()
+}
+// protocol assoc func1: ok
+protocol S {
+    associatedtype B
+    func B(x: Int)
+}
+// protocol assoc sfunc: 4:17 invalid redeclaration of 'B()'
+protocol S {
+    associatedtype B
+    static func B()
+}
+// protocol var assoc: ok
+protocol S {
+    var B: Int { get }
+    associatedtype B
+}
+// protocol var var: 4:9 invalid redeclaration of 'B'
+protocol S {
+    var B: Int { get }
+    var B: Int { get }
+}
+// protocol var svar: ok
+protocol S {
+    var B: Int { get }
+    static var B: Int { get }
+}
+// protocol var func: 4:10 invalid redeclaration of 'B()'
+protocol S {
+    var B: Int { get }
+    func B()
+}
+// protocol var func1: ok
+protocol S {
+    var B: Int { get }
+    func B(x: Int)
+}
+// protocol var sfunc: ok
+protocol S {
+    var B: Int { get }
+    static func B()
+}
+// protocol svar assoc: 4:20 invalid redeclaration of 'B'
+protocol S {
+    static var B: Int { get }
+    associatedtype B
+}
+// protocol svar var: ok
+protocol S {
+    static var B: Int { get }
+    var B: Int { get }
+}
+// protocol svar svar: 4:16 invalid redeclaration of 'B'
+protocol S {
+    static var B: Int { get }
+    static var B: Int { get }
+}
+// protocol svar func: ok
+protocol S {
+    static var B: Int { get }
+    func B()
+}
+// protocol svar func1: ok
+protocol S {
+    static var B: Int { get }
+    func B(x: Int)
+}
+// protocol svar sfunc: 4:17 invalid redeclaration of 'B()'
+protocol S {
+    static var B: Int { get }
+    static func B()
+}
+// protocol func assoc: ok
+protocol S {
+    func B()
+    associatedtype B
+}
+// protocol func var: 4:9 invalid redeclaration of 'B'
+protocol S {
+    func B()
+    var B: Int { get }
+}
+// protocol func svar: ok
+protocol S {
+    func B()
+    static var B: Int { get }
+}
+// protocol func func: 4:10 invalid redeclaration of 'B()'
+protocol S {
+    func B()
+    func B()
+}
+// protocol func func1: ok
+protocol S {
+    func B()
+    func B(x: Int)
+}
+// protocol func sfunc: ok
+protocol S {
+    func B()
+    static func B()
+}
+// protocol func1 assoc: ok
+protocol S {
+    func B(x: Int)
+    associatedtype B
+}
+// protocol func1 var: ok
+protocol S {
+    func B(x: Int)
+    var B: Int { get }
+}
+// protocol func1 svar: ok
+protocol S {
+    func B(x: Int)
+    static var B: Int { get }
+}
+// protocol func1 func: ok
+protocol S {
+    func B(x: Int)
+    func B()
+}
+// protocol func1 func1: 4:10 invalid redeclaration of 'B(x:)'
+protocol S {
+    func B(x: Int)
+    func B(x: Int)
+}
+// protocol func1 sfunc: ok
+protocol S {
+    func B(x: Int)
+    static func B()
+}
+// protocol sfunc assoc: 4:20 invalid redeclaration of 'B'
+protocol S {
+    static func B()
+    associatedtype B
+}
+// protocol sfunc var: ok
+protocol S {
+    static func B()
+    var B: Int { get }
+}
+// protocol sfunc svar: 4:16 invalid redeclaration of 'B'
+protocol S {
+    static func B()
+    static var B: Int { get }
+}
+// protocol sfunc func: ok
+protocol S {
+    static func B()
+    func B()
+}
+// protocol sfunc func1: ok
+protocol S {
+    static func B()
+    func B(x: Int)
+}
+// protocol sfunc sfunc: 4:17 invalid redeclaration of 'B()'
+protocol S {
+    static func B()
+    static func B()
+}
+// local let let: 4:9 invalid redeclaration of 'B'
+func f() {
+    let B = 1
+    let B = 1
+}
+// local let func: ok
+func f() {
+    let B = 1
+    func B() {}
+}
+// local let func1: ok
+func f() {
+    let B = 1
+    func B(x: Int) {}
+}
+// local func let: ok
+func f() {
+    func B() {}
+    let B = 1
+}
+// local func func: 4:10 invalid redeclaration of 'B()'
+func f() {
+    func B() {}
+    func B() {}
+}
+// local func func1: ok
+func f() {
+    func B() {}
+    func B(x: Int) {}
+}
+// local func1 let: ok
+func f() {
+    func B(x: Int) {}
+    let B = 1
+}
+// local func1 func: ok
+func f() {
+    func B(x: Int) {}
+    func B() {}
+}
+// local func1 func1: 4:10 invalid redeclaration of 'B(x:)'
+func f() {
+    func B(x: Int) {}
+    func B(x: Int) {}
+}
+// typaram twice: 2:13 invalid redeclaration of 'T'
+struct S<T, T> { var t: T }
+// enum typaram twice: 2:11 invalid redeclaration of 'T'
+enum S<T, T> { case t(T) }
+// func typaram twice: 2:11 invalid redeclaration of 'T'
+func f<T, T>(_ t: T) {}
+// param twice: 2:16 invalid redeclaration of 'a'
+func f(a: Int, a: Int) {}
+// closure param twice: 2:20 invalid redeclaration of 'a'
+let f = { (a: Int, a: Int) in a }
+// tuple label twice: 2:9 cannot create a tuple with a duplicate element label
+let t = (a: 1, a: 2)
+// tuple type label twice: 2:8 cannot create a tuple with a duplicate element label
+var t: (a: Int, a: Int) = (1, 2)
+// protocol extension var: ok
+protocol P { var a: Int { get } }
+extension P { var a: Int { 1 } }
+// protocol extensions: 4:19 invalid redeclaration of 'a'
+protocol P {}
+extension P { var a: Int { 1 } }
+extension P { var a: Int { 1 } }
+// protocol extensions func: 4:20 invalid redeclaration of 'a()'
+protocol P {}
+extension P { func a() {} }
+extension P { func a() {} }
+// three: 3:8 invalid redeclaration of 'B'
+protocol B {}
+struct B {}
+enum B {}
+// destructure: 2:9 invalid redeclaration of 'a'
+let (a, a) = (1, 2)
+// throws: 3:6 invalid redeclaration of 'B()'
+func B() {}
+func B() throws {}
+// inner outer: ok
+struct B { struct B {} }
+// init: 4:5 invalid redeclaration of 'init()'
+struct S {
+    init() {}
+    init() {}
+}
+// subscript: 4:5 invalid redeclaration of 'subscript(_:)'
+struct S {
+    subscript(i: Int) -> Int { i }
+    subscript(j: Int) -> Int { j }
+}
+// static subscript: ok
+struct S {
+    subscript(i: Int) -> Int { i }
+    func B(i: Int) -> Int { i }
+}
+// field params: 4:10 invalid redeclaration of 'B()'
+struct S {
+    var B: () -> Int
+    func B() -> Int { 1 }
+}
+// init unlabeled twice: 4:5 invalid redeclaration of 'init(_:)'
+struct S {
+    init(_ x: Int) {}
+    init(_ y: Int) {}
+}
+// method unlabeled twice: 4:10 invalid redeclaration of 'a'
+struct S {
+    func a(_ x: Int, _ y: Int) {}
+    func a(_ x: Int, _ y: Int) {}
+}
+// function partly labeled twice: 3:6 invalid redeclaration of 'a(_:to:)'
+func a(_ x: Int, to y: Int) {}
+func a(_ x: Int, to y: Int) {}
+// function alias types: 4:6 invalid redeclaration of 'a'
+typealias N = Int
+func a(_ x: Int) {}
+func a(_ x: N) {}
+// generic method twice: 4:10 invalid redeclaration of 'a'
+struct S {
+    func a<T>(_ x: T) {}
+    func a<T>(_ x: T) {}
+}
+// case and static function of its type: 4:17 invalid redeclaration of 'B(x:)'
+enum S {
+    case B(x: Int)
+    static func B(x: Int) -> S { .B(x: x) }
+}
+// mutating and not: 5:19 invalid redeclaration of 'a()'
+struct S {
+    var n = 0
+    func a() {}
+    mutating func a() { n = 1 }
+}
+// operator twice: 4:17 invalid redeclaration of '+'
+struct S {
+    static func + (a: S, b: S) -> S { a }
+    static func + (a: S, b: S) -> S { b }
+}
+// extension and extension: 5:20 invalid redeclaration of 'a()'
+struct S {}
+extension S { func a(n: Int) {} }
+extension S { var a: Int { 1 } }
+extension S { func a() {} }
+// nested deeper: 5:20 invalid redeclaration of 'B'
+struct S {
+    struct A {
+        struct B {}
+        static let B = 1
+    }
+}
+// constrained and not: ok
+struct S<T> { var t: T }
+extension S { var a: Int { 1 } }
+extension S where T: Equatable { var a: Int { 2 } }
+// constrained function and variable: 4:38 invalid redeclaration of 'a'
+struct S<T> { var t: T }
+extension S where T: Comparable { func a() -> Int { 1 } }
+extension S where T: Equatable { var a: Int { 2 } }
+// protocol function types: 5:10 invalid redeclaration of 'a'
+protocol P {
+    func a(_ x: Int)
+    func a(_ x: String)
+    func a(_ x: Int)
+}
+// protocol and its extension: ok
+protocol P { func a() }
+extension P { var a: Int { 1 } }
+// extension of a built-in type: 4:9 invalid redeclaration of 'a'
+extension Int {
+    func a() {}
+    var a: Int { 1 }
+}
+// extension of arrays: 6:9 invalid redeclaration of 'a'
+extension Array {
+    func a() {}
+}
+extension Array {
+    var a: Int { 1 }
+}
+// labels of a longer tuple: 2:9 cannot create a tuple with a duplicate element label
+let t = (1, a: 2, b: 3, a: 4)
+// class function and static variable: 4:16 invalid redeclaration of 'a'
+class S {
+    static func a() {}
+    static let a = 1
+}
+// variable and type used: 3:5 invalid redeclaration of 'Point'
+struct Point { var x: Int }
+let Point = 1
+print(Point)
+// throwing getter: ok
+struct S {
+    subscript(i: Int) -> Int { i }
+    subscript(s: String) -> Int { 1 }
+    subscript(at i: Int) -> Int { i }
+}
