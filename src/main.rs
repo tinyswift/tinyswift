@@ -120,6 +120,9 @@ struct Opts {
     static_link: bool,
     /// `build --emit-library`: a static C library and header.
     library: bool,
+    /// `emit-ir --linked`: with the runtime library, for the C back end of
+    /// the self-hosted compiler.
+    linked: bool,
     /// C sources, objects and libraries (`x.c`, `x.o`, `x.a`, `-lname`,
     /// `-Ldir`), passed to the C compiler when linking.
     link: Vec<String>,
@@ -165,6 +168,7 @@ fn parse_args() -> Result<Opts, String> {
     let mut defines = Vec::new();
     let mut static_link = false;
     let mut library = false;
+    let mut linked = false;
     let mut run_args = Vec::new();
     let mut link = Vec::new();
     while let Some(a) = args.next() {
@@ -186,6 +190,7 @@ fn parse_args() -> Result<Opts, String> {
             "--component" => component = true,
             "--static" => static_link = true,
             "--emit-library" => library = true,
+            "--linked" => linked = true,
             s if s.starts_with("--target=") => target = Some(s["--target=".len()..].to_string()),
             s if s.starts_with("--backend=") => {
                 backend = s["--backend=".len()..].to_string();
@@ -211,7 +216,10 @@ fn parse_args() -> Result<Opts, String> {
     };
     link.extend(libs);
     let tinyir = inputs.iter().any(|i| i.extension().is_some_and(|e| e == "tir"));
-    if library && (cmd != "build" || (backend != "c" && !tinyir)) {
+    if linked && (cmd != "emit-ir" || !tinyir) {
+        return Err("error: '--linked' works with 'emit-ir' and tinyIR".into());
+    }
+    if library && !linked && (cmd != "build" || (backend != "c" && !tinyir)) {
         return Err("error: '--emit-library' works with 'build' and the C backend".into());
     }
     if sandbox.is_some() && cmd != "run-ir" {
@@ -239,6 +247,7 @@ fn parse_args() -> Result<Opts, String> {
         defines,
         static_link,
         library,
+        linked,
         link,
         run_args,
     })
@@ -742,7 +751,7 @@ fn library(opts: &Opts, file: &SourceFile, checked: &tinyswift::sema::Checked, c
 /// The path that `build --emit-library` adds `lib`, `.a` and `.h` to, and
 /// the library's name.
 fn library_path(opts: &Opts) -> (PathBuf, String) {
-    let (exe, _) = exe_path(opts);
+    let exe = opts.output.clone().unwrap_or_else(|| exe_path(opts).0);
     let name = exe.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "main".into());
     (exe, name)
 }
@@ -825,13 +834,16 @@ fn archive(opts: &Opts, exe: &Path, parts: &[(&str, &[u8])], flags: &[&str]) -> 
 /// Whoever wrote the tinyIR writes the header.
 fn ir_library(opts: &Opts, m: &tinyswift::ir::Module, object: (&str, &[u8])) -> ExitCode {
     let runtime = if object.0 == "ll" { tinyswift::llvm::RUNTIME_C } else { "" };
-    let source = format!(
-        "#define TS_LIBRARY 1\n{}{}{runtime}\n{}",
-        if m.parallel { "#define TS_PARALLEL 1\n" } else { "" },
-        tinyswift::library::defines(&m.library),
-        m.c_source
-    );
+    let source = native_source(m, runtime);
     finish_library(archive(opts, &library_path(opts).0, &[object, ("c", source.as_bytes())], &[]))
+}
+
+/// The C source that a module's code is linked with, after `runtime`.
+fn native_source(m: &tinyswift::ir::Module, runtime: &str) -> String {
+    let library = if m.library.is_empty() { "" } else { "#define TS_LIBRARY 1\n" };
+    let parallel = if m.parallel { "#define TS_PARALLEL 1\n" } else { "" };
+    let names = if m.library.is_empty() { String::new() } else { tinyswift::library::defines(&m.library) };
+    format!("{library}{parallel}{names}{runtime}\n{}", m.c_source)
 }
 
 /// Where `build` and `run` put the executable (`run` in a temporary
@@ -1055,6 +1067,11 @@ fn tinyir_file(opts: &Opts, input: &Path) -> ExitCode {
 /// What the command asks for, from a program's (optimized) tinyIR.
 fn run_backend(opts: &Opts, file: &SourceFile, mut m: tinyswift::ir::Module) -> ExitCode {
     use tinyswift::ir;
+    if opts.linked {
+        ir::rt::link(&mut m);
+        print!("{}", ir::text::linked(&m, &native_source(&m, tinyswift::llvm::RUNTIME_C)));
+        return ExitCode::SUCCESS;
+    }
     if opts.cmd == "emit-ir" {
         print!("{m}");
         return ExitCode::SUCCESS;
@@ -1164,9 +1181,8 @@ fn llvm(opts: &Opts, file: &SourceFile, m: &tinyswift::ir::Module) -> ExitCode {
     let (exe, _tmp) = exe_path(opts);
     let ll_path = exe.with_extension("ll");
     let rt_path = exe.with_extension("rt.c");
-    let parallel = if m.parallel { "#define TS_PARALLEL 1\n" } else { "" };
     let written = std::fs::write(&ll_path, ll)
-        .and_then(|_| std::fs::write(&rt_path, format!("{parallel}{}\n{}", tinyswift::llvm::RUNTIME_C, m.c_source)));
+        .and_then(|_| std::fs::write(&rt_path, native_source(m, tinyswift::llvm::RUNTIME_C)));
     if let Err(e) = written {
         eprintln!("error: cannot write '{}': {e}", ll_path.display());
         return ExitCode::FAILURE;

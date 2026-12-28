@@ -1658,6 +1658,10 @@ struct Checker {
     // The program extends `String` (see builtinextensions.swift), and the
     // members of it that only stand for the built-in ones.
     var extendedTypes: [String] = []
+    // What holds the members that extensions add to the generic ones of
+    // those, and the instances of that, by name.
+    var extendedGenerics: [String: TypeDecl] = [:]
+    var builtinInstances: [String: Ty] = [:]
     var forwarded: [String] = []
     // Where the names of types and (as `Type.case`) enum cases are.
     var typePlaces: [String: Int] = [:]
@@ -2174,7 +2178,7 @@ struct Checker {
         guard case .existential(let ps) = want else {
             return false
         }
-        if extendedName(have) != nil {
+        if extended && (extendedName(have) != nil || genericParts(have) != nil) {
             // Only what an extension declares counts.
             return ps.contains(where: { extensionConforms(have, $0) }) && ps.allSatisfy { conforms(have, $0) }
         }
@@ -2279,7 +2283,10 @@ struct Checker {
     // it in optionals where Swift does so implicitly.
     // Checks that `value`, which is a `have`, can be used as a `want`; the
     // error says where that is needed (`note`).
-    func convert(_ have: Ty, _ want: Ty, _ value: Expr? = nil, _ note: String = "") throws {
+    mutating func convert(_ have: Ty, _ want: Ty, _ value: Expr? = nil, _ note: String = "") throws {
+        if extended && erasable(have, want) {
+            try instantiateExtended(have)
+        }
         if !convertible(have, want) {
             do {
                 try convertFunction(have, want)
@@ -2356,7 +2363,7 @@ struct Checker {
         if let s = selfType, let g = getterNamed(s, name) {
             return .selfField(g.ret)
         }
-        if let s = selfType, let me = extendable(s), let t = builtinProperty(me, name) {
+        if let s = selfType, let me = builtinSelf(s), let t = builtinProperty(me, name) {
             return .selfField(t)
         }
         if let s = staticCtx {
@@ -2589,6 +2596,7 @@ struct Checker {
                 throw CheckError(message: "extensions must not contain stored properties", at: ext.body.fields[0].at,
                     end: ext.body.fields[0].end)
             }
+            try checkMembers(ext)
             if protocols[ext.name] != nil {
                 if !ext.conforms.isEmpty {
                     throw CheckError(
@@ -2870,11 +2878,13 @@ struct Checker {
         let fail = CheckError(message: "type '\(name)' does not conform to protocol")
         for p in conformances[name] ?? [] {
             let failP = CheckError(message: "\(fail.message) '\(p)'")
-            if isExtendable(name) && protocols[p] == nil {
-                if conformsAlready(name, p) {
+            if builtinSelf(name) != nil && protocols[p] == nil {
+                if conformsAlready(declaredName(name), p) {
                     continue
                 }
-                throw CheckError(message: "conformance of '\(name)' to '\(p)' is not supported yet")
+                if p != "CustomStringConvertible" {
+                    throw CheckError(message: "conformance of '\(name)' to '\(p)' is not supported yet")
+                }
             }
             switch p {
             case "Equatable":
@@ -2997,6 +3007,7 @@ struct Checker {
         if member == "Element", case .array(let e) = base {
             return e
         }
+        try instantiateExtended(base)
         if let n = memberOwner(base), structs[n + "." + member] != nil {
             return .named(n + "." + member)
         }
@@ -3422,6 +3433,9 @@ struct Checker {
         try checkExposure(merged)
         for item in merged {
             switch item {
+            case .typeDecl(let d) where !d.generics.isEmpty && extendedTypes.contains(d.name):
+                extendedGenerics[d.name] = d
+                typePlaces[d.name] = d.nameAt
             case .typeDecl(let d) where !d.generics.isEmpty:
                 if isBuiltinTypeName(d.name) || isBuiltinFuncName(d.name) {
                     throw CheckError(message: "invalid redeclaration of '\(d.name)'", at: d.nameAt)
@@ -4415,6 +4429,16 @@ struct Checker {
                 throw CheckError(message: "type '\(display(types[k]))' does not conform to protocol '\(c)'", at: place, end: end)
             }
         }
+        return try typeInstance(name, types, genericStructs[name], genericEnums[name], nil)
+    }
+
+    // The instance of the generic type `name`, declared by `decl` or
+    // `enumDecl`, for `types`. (`builtin`: it only holds the members that
+    // extensions add to this built-in type.)
+    mutating func typeInstance(
+        _ name: String, _ types: [Ty], _ decl: TypeDecl?, _ enumDecl: EnumDecl?, _ builtin: Ty?
+    ) throws -> Ty {
+        let generics = decl?.generics ?? enumDecl!.generics
         var shown: [String] = []
         for t in types {
             shown.append(swiftTypeName(t))
@@ -4433,7 +4457,8 @@ struct Checker {
             nesting += 1
         }
         if nesting > 32 {
-            throw CheckError(message: "generic type '\(name)' is nested too deeply")
+            throw CheckError(
+                message: "generic type '\(name)' is nested too deeply", at: builtin == nil ? noPlace : typePlaces[name]!)
                 .noted("a generic type cannot contain an instance of itself with a larger type argument")
         }
         typePlaces[inst] = typePlaces[name]
@@ -4441,11 +4466,11 @@ struct Checker {
         for k in 0..<generics.count {
             params[generics[k].name] = types[k]
         }
-        params[name] = .named(inst)
+        params[name] = builtin ?? .named(inst)
         var info = StructInfo()
-        info.isEnum = genericEnums[name] != nil
-        info.isClass = genericStructs[name]?.kind == "class"
-        info.noncopyable = genericStructs[name]?.noncopyable ?? genericEnums[name]!.noncopyable
+        info.isEnum = enumDecl != nil
+        info.isClass = decl?.kind == "class"
+        info.noncopyable = decl?.noncopyable ?? enumDecl!.noncopyable
         if info.noncopyable, let when = copyableWhen[name] {
             // Copyable when the parameters it names are.
             info.noncopyable = false
@@ -4454,13 +4479,16 @@ struct Checker {
             }
         }
         structs[inst] = info
+        if let t = builtin {
+            builtinInstances[inst] = t
+        }
         if !isLibraryType(name) {
             typeInstances.append(inst)
         }
         conformances[inst] = conformances[name]
-        if let d = genericStructs[name] {
+        if let d = decl {
             typeMembers[inst] = TypeMembers(methods: d.body.methods, fields: d.body.fields, params: params)
-        } else if let d = genericEnums[name] {
+        } else if let d = enumDecl {
             typeMembers[inst] = TypeMembers(methods: d.body.methods, fields: [], params: params)
         }
         if synthesizedEq.contains(name) {
@@ -4471,7 +4499,7 @@ struct Checker {
         var fields: [Field] = []
         var methods: [FuncDecl] = []
         do {
-            if let d = genericStructs[name] {
+            if let d = decl {
                 if d.superclass != nil {
                     throw CheckError(message: "generic classes cannot have a superclass yet", at: d.superclassAt)
                 }
@@ -4493,7 +4521,7 @@ struct Checker {
                             .noted("stored property '\(f.name)' has no default value; add one or write an 'init'")
                     }
                 }
-            } else if let d = genericEnums[name] {
+            } else if let d = enumDecl {
                 if !d.body.statics.isEmpty {
                     throw CheckError(
                         message: "static stored properties not supported in generic types",
@@ -5229,7 +5257,7 @@ struct Checker {
         ret = nil
         scopes = saved
         if isInit, let o = owner {
-            if isExtendable(o) && leavesSelfUnset(f.body) {
+            if builtinSelf(o) != nil && leavesSelfUnset(f.body) {
                 throw CheckError(
                     message: "'self.init' isn't called on all paths before returning from initializer", at: f.nameAt)
             }
@@ -6257,7 +6285,7 @@ struct Checker {
                     return
                 }
             default:
-                if extensionGetter(bt, field) != nil || (field == "mutableSpan" && arrayElem(bt) != nil) {
+                if try extensionGetter(bt, field) != nil || (field == "mutableSpan" && arrayElem(bt) != nil) {
                     throw CheckError(message: "cannot \(verb) this expression: it is not a variable")
                 }
                 throw CheckError(message: "cannot \(verb) property: '\(field)' is a get-only property", at: namePlace)
@@ -6391,10 +6419,11 @@ struct Checker {
             return false
         }
         let bt = try expr(base, nil)
+        try instantiateExtended(bt)
         guard let s = memberOwner(bt), let getter = getterNamed(s, field) else {
             return false
         }
-        if extendedName(bt) != nil, extensionGetter(bt, field) == nil {
+        if try extendedName(bt) != nil && extensionGetter(bt, field) == nil {
             return false
         }
         guard let setter = structs[s]!.setters.first(where: { $0.name == field }) else {
@@ -6816,7 +6845,8 @@ struct Checker {
         case .member(let base, let m):
             if case .typeExpr(let t) = base.kind {
                 let bt = try resolveValue(t)
-                guard case .named(let n) = bt else {
+                try instantiateExtended(bt)
+                guard let n = memberOwner(bt) else {
                     throw CheckError(
                         message: "type '\(display(bt))' cannot be used as a value here", at: base.at, end: base.end)
                 }
@@ -6825,7 +6855,8 @@ struct Checker {
         case .call(let callee, let args):
             if case .method(let recv, let m) = callee, case .typeExpr(let t) = recv.kind {
                 let bt = try resolve(t)
-                if case .named(let n) = bt {
+                try instantiateExtended(bt)
+                if let n = memberOwner(bt) {
                     e = .call(.method(.name(n), m), args)
                 } else if case .pointer = bt {
                     // `UnsafeMutablePointer<T>.allocate(...)` is built in.
@@ -7029,6 +7060,10 @@ struct Checker {
                 if nonisolatedCtx {
                     return try expr(.member(.selfRef, n), expected)
                 }
+                if case .named(let s) = t, structs[s] == nil {
+                    // `span` in an extension of `Array`.
+                    return try expr(.member(.selfRef, n), expected)
+                }
                 try selfCapture()
                 return t
             case .none:
@@ -7179,7 +7214,9 @@ struct Checker {
             return v
         case .subscriptExpr(let base, let index):
             if case .call(let c, let bounds) = index.kind, case .name(let m) = c, m.hasPrefix("__tsSliceIndex") {
-                if plainExpr(base), let bt = try? expr(base, nil), extendableName(bt) != nil {
+                if plainExpr(base), let bt = try? expr(base, nil),
+                    extendableName(bt) != nil || (!extendedGenerics.isEmpty && genericParts(bt) != nil)
+                {
                     if let range = rangeIndex(index, bounds), let sig = try extensionSubscript(bt, range) {
                         rewrite = Rewrite(depth: exprDepth, expr: .subscriptExpr(base, range), expected: nil)
                         return sig.ret
@@ -7284,12 +7321,15 @@ struct Checker {
             }
             sliceOK = ["count", "isEmpty", "first", "last"].contains(field)
             let bt = try expr(base, nil)
-            if let g = extensionGetter(bt, field) {
+            if let g = try extensionGetter(bt, field) {
                 use(g)
                 return g.ret
             }
             if field == "description", extendableName(bt) != nil {
                 return .string
+            }
+            if field == "description" && (genericParts(bt)?.0 ?? "Optional") != "Optional" {
+                return try redirect(.name("String"), [Arg(label: "describing", value: base)], nil)
             }
             // The bytes and the scalars, as arrays (Swift's views, copied).
             if field == "utf8" && same(bt, .string) {
@@ -7436,6 +7476,7 @@ struct Checker {
                 return t
             }
             let vt = try expr(value, nil)
+            try instantiateExtended(t)
             if case .existential = vt, memberOwner(t) != nil {
                 // Inspecting the dynamic type of an `any P` value.
                 if !erasable(t, vt) {
@@ -7502,6 +7543,9 @@ struct Checker {
             return ts[i]
         case .implicitMember(let name0):
             var name = name0
+            if let w = plain {
+                try instantiateExtended(w)
+            }
             if access.shared[name0] != nil, let w = plain, let n = memberOwner(w), caseNamed(structs[n]!, name0) == nil {
                 name = memberName(n, true, name0, nil, access.nameAt)
             }
@@ -7757,6 +7801,10 @@ struct Checker {
             }
         default:
             break
+        }
+        if usesExtensions {
+            try instantiateExtended(lt)
+            try instantiateExtended(rt)
         }
         var mixed: Ty? = nil
         if !same(lt, rt) {
@@ -8170,7 +8218,8 @@ struct Checker {
         }
         if !needs.isEmpty && !conforms(elem, needs) {
             throw CheckError(
-                message: "referencing instance method '\(name)' on 'Array' requires that '\(display(elem))' conform to '\(needs)'", at: namePlace
+                message: "referencing instance method '\(name)' on 'Array' requires that '\(display(elem))' conform to '\(needs)'", at: isSelf(recv) ? access.nameAt : namePlace,
+                end: isSelf(recv) ? access.nameAt + name.count : noPlace
             )
         }
         if mutates {
@@ -8824,6 +8873,10 @@ struct Checker {
                 }
             }
             if n == "Self" && !isVariable(n), let s = selfType ?? staticCtx {
+                if builtinInstances[s] != nil {
+                    throw CheckError(
+                        message: "'Self(...)' is not supported in extensions of '\(declaredName(s))' yet", at: calleePlace)
+                }
                 name = s
             }
         case .method(let recv, let m):
@@ -8867,6 +8920,9 @@ struct Checker {
             var plain = expected
             if let t = expected, let inner = optionalInner(t) {
                 plain = inner
+            }
+            if let w = plain {
+                try instantiateExtended(w)
             }
             guard let w = plain, let n = memberOwner(w) else {
                 throw CheckError(message: "cannot infer contextual base in reference to member '\(m)'", at: namePlace)
@@ -9013,7 +9069,7 @@ struct Checker {
                 return sig.ret
             }
         }
-        if let info = structs[name], try !isExtendable(name) || isExtensionInit(name, args, labels) {
+        if let info = structs[name], try builtinSelf(name) == nil || isExtensionInit(name, args, labels) {
             return try initCall(name, info, args, labels)
         }
         if genericStructs[name] != nil || genericEnums[name] != nil {

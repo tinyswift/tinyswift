@@ -43,3 +43,14 @@ for spec in "rp2040 arm-none-eabi-gcc -mcpu=cortex-m0plus -mthumb" \
     "$@" $cflags -c "$tmp/$board.c" -o "$tmp/$board.o"
     echo "ok: $board"
 done
+
+# A program that uses the heap, from the C back end written in tinyswift: its
+# memory is an array of 1 MiB.
+scripts/bootstrap.sh >/dev/null
+TINYSWIFT_ONLY_PORTED=1 target/selfhost/bin/tinyswift emit-c tests/embedded/heap.swift -o "$tmp/heap.c"
+arm-none-eabi-gcc -mcpu=cortex-m3 -mthumb $cflags -w --specs=nano.specs -nostartfiles -Wl,--gc-sections \
+    -DTS_MEMORY="(1 << 20)" -T $dir/qemu-mps2/link.ld "$tmp/heap.c" $dir/qemu-mps2/startup.c \
+    -o "$tmp/heap.elf" -lm 2>"$tmp/ld.log" || { cat "$tmp/ld.log"; exit 1; }
+timeout 30 qemu-system-arm -M mps2-an385 -nographic -semihosting -kernel "$tmp/heap.elf" >"$tmp/out.txt"
+tr -d '\r' <"$tmp/out.txt" | diff tests/embedded/heap.out -
+echo "ok: heap (self-hosted C back end, Cortex-M3 under QEMU)"

@@ -72,8 +72,8 @@ extension Lower {
     // The type that `e` names, if it does.
     func typeNamed(_ e: Expr) -> String? {
         if case .typeExpr(let r) = e.kind {
-            if let t = try? c.resolveValue(r), case .named(let n) = t {
-                return n
+            if let t = try? c.resolveValue(r) {
+                return c.memberOwner(t)
             }
             return nil
         }
@@ -619,7 +619,7 @@ extension Lower {
             return try lower(.call(.name("__tsMutableSpan"), [unlabeled(.inOut(place))]), nil)
         }
         let v = try lower(base, nil)
-        if let g = c.extensionGetter(v.ty, field) {
+        if let g = try c.extensionGetter(v.ty, field) {
             let x = v.risk == 2 ? hold(v) : v
             let r = callRaw(need(g.symbol), [x.id], [irType(t)])[0]
             drop(x)

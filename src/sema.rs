@@ -682,6 +682,7 @@ fn check_program(mut program: Program, intrinsics: bool) -> Result<Checked> {
         user_task: false,
         proto_ext_members: HashMap::new(),
         extended_builtins: HashSet::new(),
+        extended_generics: HashMap::new(),
         forwarded: HashSet::new(),
         user_span: Span::default(),
         unchecked_sendable: program.unchecked_sendable.iter().map(|(n, _)| n.clone()).collect(),
@@ -754,6 +755,10 @@ fn check_program(mut program: Program, intrinsics: bool) -> Result<Checked> {
         };
         if !generic {
             kept.push(item);
+            continue;
+        }
+        if cx.extended_builtins.contains(&name) {
+            cx.extended_generics.insert(name, item);
             continue;
         }
         if cx.generic_types.contains_key(&name) || is_builtin(&name) || is_builtin_type(&name) {
@@ -1850,6 +1855,9 @@ struct Checker {
     user_task: bool,
     /// The built-in types that the program extends, by name.
     extended_builtins: HashSet<String>,
+    /// What holds the members that extensions add to the generic ones of
+    /// those, before `instantiate_extended`.
+    extended_generics: HashMap<String, Item>,
     /// Members of those that only stand for the built-in ones, by type,
     /// `member_key` and labels (see `forward_requirements`).
     forwarded: HashSet<(String, String, Vec<Option<String>>)>,
@@ -2280,7 +2288,7 @@ impl Checker {
             state[id.0 as usize] = 1;
             let info = cx.struct_info(id);
             let contained = info.fields.iter().map(|f| f.ty).chain(info.cases.iter().flat_map(|c| c.stored()));
-            let mut stack: Vec<Type> = contained.collect();
+            let mut stack: Vec<Type> = contained.chain(info.builtin).collect();
             while let Some(t) = stack.pop() {
                 match t {
                     Type::Struct(inner) | Type::Enum(inner) => visit(cx, inner, state, order, spans)?,
@@ -3048,6 +3056,25 @@ impl Checker {
                 }
             }
         }
+        self.type_instance(name, types, item, is_class, noncopyable, None, (decl_span, span))
+    }
+
+    /// The instance of the generic type `name`, declared by `item`, for
+    /// `types`. (`builtin`: it only holds the members that extensions add to
+    /// this built-in type; the spans are those of the declaration and the
+    /// use.)
+    #[allow(clippy::too_many_arguments)]
+    fn type_instance(
+        &mut self,
+        name: &str,
+        types: Vec<Type>,
+        item: Item,
+        is_class: bool,
+        noncopyable: bool,
+        builtin: Option<Type>,
+        (decl_span, span): (Span, Span),
+    ) -> Result<Type> {
+        let is_enum = matches!(item, Item::Enum(_));
         let key = (name.to_string(), types.clone());
         if let Some(&id) = self.type_instances.get(&key) {
             return Ok(self.nominal_type(id));
@@ -3058,6 +3085,11 @@ impl Checker {
         if !self.placeholders.is_empty() {
             return Ok(Type::Unknown);
         }
+        let generics = match &item {
+            Item::Struct(s) => s.generics.clone(),
+            Item::Enum(e) => e.generics.clone(),
+            _ => unreachable!(),
+        };
         let mut inst_name =
             format!("{name}<{}>", types.iter().map(|t| swift_type_name(*t)).collect::<Vec<_>>().join(", "));
         if let Some(n) = inline_array_count(name) {
@@ -3082,7 +3114,7 @@ impl Checker {
             superclass: None,
             own_start: 0,
             type_args: Some((name.to_string(), types.clone())),
-            builtin: None,
+            builtin,
         });
         self.struct_ids.insert(inst_name.clone(), id);
         self.struct_spans.push(decl_span);
@@ -5174,7 +5206,7 @@ impl Checker {
                 )
                 .then(|| (**base).clone());
                 let bt = self.expr(base, None)?;
-                if let Some(sig) = self.extension_getter(bt, field, *fspan) {
+                if let Some(sig) = self.extension_getter(bt, field, *fspan)? {
                     let ExprKind::Member(base, _, nspan) = std::mem::replace(&mut e.kind, ExprKind::Nil) else {
                         unreachable!()
                     };
@@ -5186,11 +5218,12 @@ impl Checker {
                     e.ty = sig.ret;
                     return Ok(sig.ret);
                 }
-                // `x.description`: `String(x)`. (`Int` and `Double` have
+                // `x.description`: `String(x)`, or `String(describing: x)`. (`Int` and `Double` have
                 // library functions.)
                 if field == "description"
                     && !matches!(bt, Type::Int | Type::Double)
-                    && (bt.is_numeric() || matches!(bt, Type::Bool | Type::String | Type::Character))
+                    && (bt.is_numeric()
+                        || matches!(bt, Type::Bool | Type::String | Type::Character | Type::Array(_) | Type::Dict(_)))
                 {
                     let ExprKind::Member(base, _, nspan) = std::mem::replace(&mut e.kind, ExprKind::Nil) else {
                         unreachable!()
@@ -5201,9 +5234,10 @@ impl Checker {
                     }
                     let mut checked = Expr::new(ExprKind::Checked(base), nspan);
                     checked.ty = bt;
+                    let label = matches!(bt, Type::Array(_) | Type::Dict(_)).then(|| "describing".to_string());
                     e.kind = ExprKind::Call {
                         callee: Callee::Name("String".into(), nspan),
-                        args: vec![Arg { label: None, value: checked }],
+                        args: vec![Arg { label, value: checked }],
                         target: CallTarget::Unresolved,
                     };
                     let r = self.expr(e, expected);
@@ -5580,6 +5614,7 @@ impl Checker {
                     return Ok(e.ty);
                 }
                 let vt = self.expr(value, None)?;
+                self.instantiate_extended(t)?;
                 if matches!(vt, Type::Existential(_)) && self.member_owner(t).is_some() {
                     // Inspecting the dynamic type of an `any P` value.
                     if !self.erasable(t, vt) {
@@ -5891,6 +5926,11 @@ impl Checker {
                 if lt == Type::Nil && rt == Type::Nil {
                     return Err(Diagnostic::error(e.span, "'nil' requires a contextual type"));
                 }
+                for t in [lt, rt] {
+                    if !stdlib::is_library(e.span) {
+                        self.instantiate_extended(t)?;
+                    }
+                }
                 let mixed = if lt != rt { self.user_operator(op, lt, rt) } else { None };
                 if lt != rt && mixed.is_none() {
                     return Err(Diagnostic::error(
@@ -6055,7 +6095,7 @@ impl Checker {
             }
             ExprKind::Subscript(base, _) => {
                 let bt = self.expr(base, None)?;
-                if let Some(t) = self.extension_subscript(e) {
+                if let Some(t) = self.extension_subscript(e)? {
                     return Ok(t);
                 }
                 let ExprKind::Subscript(_, index) = &mut e.kind else { unreachable!() };
@@ -6135,33 +6175,24 @@ impl Checker {
     /// function that copies the elements.
     fn slice(&mut self, e: &mut Expr) -> Result<Type> {
         let span = e.span;
+        let ExprKind::Subscript(base, _) = &e.kind else { unreachable!() };
+        let plain = if plain_expr(base) { self.expr(&mut base.clone(), None).ok() } else { None };
+        if matches!(plain, Some(Type::Array(_) | Type::Dict(_) | Type::Optional(_)))
+            && let Some(t) = self.extension_slice(e)?
+        {
+            return Ok(t);
+        }
         let ExprKind::Subscript(base, index) = &mut e.kind else { unreachable!() };
         let ExprKind::Call { callee: Callee::Name(marker, _), args, .. } = &mut index.kind else { unreachable!() };
         // `s[i..<j]`, `s[i...]`, ... with `String.Index` bounds: a copy (a
         // `Substring` is a `String` here).
-        if plain_expr(base) && self.expr(&mut base.clone(), None).ok() == Some(Type::String) {
+        if plain == Some(Type::String) {
             if args
                 .iter()
                 .any(|a| plain_expr(&a.value) && self.expr(&mut a.value.clone(), None).is_ok_and(|t| t.is_integer()))
             {
-                // An extension's `subscript(r: Range<Int>)`.
-                let range = match args.as_slice() {
-                    [_, Arg { label: Some(l), .. }] if l == "upTo" => Some("__tsRange"),
-                    [_, Arg { label: Some(l), .. }] if l == "through" => Some("__tsClosedRange"),
-                    _ => None,
-                };
-                if let Some(range) = range {
-                    let args = args.iter().map(|a| Arg { label: None, value: a.value.clone() }).collect();
-                    let callee = Callee::Name(range.into(), index.span);
-                    let call = ExprKind::Call { callee, args, target: CallTarget::Unresolved };
-                    let mut base = base.clone();
-                    self.expr(&mut base, None)?;
-                    let kind = ExprKind::Subscript(base, Box::new(Expr::new(call, index.span)));
-                    let mut subscript = Expr::new(kind, span);
-                    if let Some(t) = self.extension_subscript(&mut subscript) {
-                        *e = subscript;
-                        return Ok(t);
-                    }
+                if let Some(t) = self.extension_slice(e)? {
+                    return Ok(t);
                 }
                 return Err(Diagnostic::error(
                     span,
@@ -6335,12 +6366,11 @@ impl Checker {
         };
         if let ExprKind::TypeExpr(tr) = &base.kind {
             let t = self.resolve_value_type(&tr.clone())?;
-            match t {
-                Type::Struct(id) | Type::Class(id) | Type::Enum(id) => {
-                    base.kind = ExprKind::Name(self.struct_info(id).name.clone());
-                }
-                _ => return Err(Diagnostic::error(base.span, format!("type '{t}' cannot be used as a value here"))),
-            }
+            self.instantiate_extended(t)?;
+            let Some(id) = self.member_owner(t) else {
+                return Err(Diagnostic::error(base.span, format!("type '{t}' cannot be used as a value here")));
+            };
+            base.kind = ExprKind::Name(self.struct_info(id).name.clone());
         }
         Ok(())
     }
@@ -7231,7 +7261,14 @@ impl Checker {
 
         // `Self(...)` inside a type.
         let name = match self.self_ctx.map(|c| c.0).or(self.static_ctx) {
-            Some(id) if name == "Self" && self.lookup(&name).is_none() => self.struct_info(id).name.clone(),
+            Some(id) if name == "Self" && self.lookup(&name).is_none() => {
+                let info = self.struct_info(id);
+                if let (Some(_), Some((base, _))) = (info.builtin, &info.type_args) {
+                    let message = format!("'Self(...)' is not supported in extensions of '{base}' yet");
+                    return Err(Diagnostic::error(name_span, message));
+                }
+                info.name.clone()
+            }
             _ => name,
         };
 
@@ -7826,7 +7863,8 @@ impl Checker {
     /// For an implicit member `.name` of a struct or class type (or of an
     /// enum without such a case), such as `.zero`: an expression naming the
     /// type, to look up a static member in.
-    fn implicit_static_base(&self, expected: Option<Type>, name: &str, span: Span) -> Option<Expr> {
+    fn implicit_static_base(&mut self, expected: Option<Type>, name: &str, span: Span) -> Option<Expr> {
+        self.instantiate_extended(expected?).ok()?;
         let id = self.member_owner(expected?)?;
         let info = self.struct_info(id);
         if info.cases.iter().any(|c| c.name == name) || self.struct_ids.get(&info.name) != Some(&id) {

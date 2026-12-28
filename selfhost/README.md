@@ -119,7 +119,7 @@ with the unrelated-cast check, `===`, `weak`/`unowned` properties,
 `deinit`, and property changes through `let` references. Protocols
 too: method and property requirements, refinement and its cycles,
 protocol extensions copied into conforming types, extensions of user
-types and of `String` ([`builtinextensions.swift`](builtinextensions.swift)), and `Equatable` (synthesized `==`) and `CustomStringConvertible`
+types and of built-in ones ([`builtinextensions.swift`](builtinextensions.swift)), and `Equatable` (synthesized `==`) and `CustomStringConvertible`
 conformances. Computed properties (getters, setters, overrides, protocol
 requirements) and enums with `Int` or `String` raw values come too,
 and so do generic structs, enums and classes, checked once per
@@ -283,6 +283,12 @@ the port can't compile goes to `mcp` of the Rust compiler. The answers are the
 same as those of `src/mcp.rs` (`serves_agents_the_same` in
 `tests/selfhost.rs`).
 
+`import-c`, which declares a C header's functions for Swift, is
+[`driver/cheader.swift`](driver/cheader.swift). It runs the C preprocessor, as
+`src/cheader.rs` does, and writes the same declarations
+(`imports_headers_the_same` in `tests/selfhost.rs`): a change to one must be
+made in the other.
+
 `build --emit-library` makes a C library. [`exports.swift`](exports.swift)
 checks the `@_cdecl` functions and writes the header, the same as the Rust
 compiler's, and C source with the functions that C code calls. Those pass
@@ -292,11 +298,18 @@ the names of the exported functions (`export @f name`); `src/library.rs` has
 the rest. `builds_libraries` in `tests/selfhost.rs` runs one C program with
 the libraries of both compilers.
 
-`import-c`, which declares a C header's functions for Swift, is
-[`driver/cheader.swift`](driver/cheader.swift). It runs the C preprocessor, as
-`src/cheader.rs` does, and writes the same declarations
-(`imports_headers_the_same` in `tests/selfhost.rs`): a change to one must be
-made in the other.
+`emit-c`, and `build`, `run` and `test` with `--backend=c`, use the C back end
+in [`driver/cbackend.swift`](driver/cbackend.swift). The Rust compiler
+optimizes the tinyIR and adds the runtime library and its C source
+(`emit-ir --linked`); the port turns that into one C file and
+[`driver/cbuild.swift`](driver/cbuild.swift) runs the C compiler. Unlike
+`src/codegen_c.rs`, which makes C from the syntax tree, it works like
+`src/llvm.rs`: one linear memory, variables for tinyIR's values and labels for
+its blocks. The tests run every run test, task test and library through it.
+Memory is 4 GiB of address space, of which only what is used takes room. On
+hardware without virtual memory it is an array of `TS_MEMORY` bytes (1 MiB
+unless `-DTS_MEMORY=...` says otherwise, and at least 128 KiB):
+`scripts/embedded.sh` runs such a program on an emulated Cortex-M3.
 
 `scripts/bootstrap.sh` builds the tool with itself:
 
@@ -308,7 +321,8 @@ target/selfhost/bin/tinyswift run examples/fib.swift
 The Rust compiler is called `tinyswift-backend` there, and
 `$TINYSWIFT_BACKEND` names another one. What the port cannot do yet is given
 to the Rust compiler with the same arguments, so every command and program
-still works: the C back end. With
+still works: `--no-alloc`, `--strict-memory-safety`, programs with volatile
+registers and what else isn't lowered (below). With
 `TINYSWIFT_ONLY_PORTED=1` that is an error instead, which is how the tests
 make sure that the port did the work.
 
@@ -326,6 +340,8 @@ with imports from Wasm modules (`@_extern(wasm)`), which the port can't check.
 
 1. What isn't lowered yet: C functions with structs or callbacks, Wasm
    exports, and volatile registers.
+2. `--no-alloc` needs a lowering that keeps structs and optional numbers out
+   of the heap.
 
-A self-hosted front end was the goal. The back ends can stay in Rust behind
+The optimizer, the interpreter and the other back ends are in Rust, behind
 tinyIR.

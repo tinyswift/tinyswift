@@ -44,6 +44,7 @@ impl Checker {
         {
             return Ok(e);
         }
+        self.instantiate_extended(base)?;
         let owner = self.member_owner(base);
         if let Some(id) = owner {
             let full = format!("{}.{member}", self.struct_info(id).name);

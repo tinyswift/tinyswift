@@ -35,7 +35,9 @@ struct Options {
     var runArguments: [String] = []
 }
 
-let compileCommands = ["run", "build", "test", "check", "emit-ir", "run-ir", "emit-wasm", "emit-obj", "emit-llvm"]
+let compileCommands = [
+    "run", "build", "test", "check", "emit-c", "emit-ir", "run-ir", "emit-wasm", "emit-obj", "emit-llvm",
+]
 
 // The options in `args`, which start with the command.
 func parseOptions(_ args: [String]) throws -> Options {
@@ -71,10 +73,7 @@ func parseOptions(_ args: [String]) throws -> Options {
             o.target = String(a.dropFirst(9))
         } else if a.hasPrefix("--backend=") {
             o.backend = String(a.dropFirst(10))
-            if o.backend == "c" {
-                throw NotPorted(what: "the C backend")
-            }
-            if o.backend != "cranelift" && o.backend != "llvm" {
+            if !["c", "cranelift", "llvm"].contains(o.backend) {
                 throw UsageError(message: "unknown backend '\(o.backend)' (expected 'c', 'cranelift' or 'llvm')")
             }
         } else if a == "--diagnostics=json" || a == "--diagnostics=text" {
@@ -95,6 +94,9 @@ func parseOptions(_ args: [String]) throws -> Options {
             o.inputs.append(a)
         }
         i += 1
+    }
+    if o.command == "emit-c" {
+        o.backend = "c"
     }
     if o.library && o.command != "build" {
         throw UsageError(message: "'--emit-library' works with 'build'")

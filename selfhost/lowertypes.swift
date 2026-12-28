@@ -482,7 +482,8 @@ extension Lower {
     func dynamicTypes(_ t: Ty) -> [String] {
         var out: [String] = []
         for (n, i) in c.structs {
-            if asked["$\(isWrapped(selfTypeOf(n)) ? "destroyAny" : "destroy"):" + n] == nil {
+            let me = c.selfTypeOf(n)
+            if asked["$\(isWrapped(me) ? "destroyAny" : "destroy"):" + display(me)] == nil {
                 continue
             }
             switch t {
@@ -499,7 +500,7 @@ extension Lower {
                     out.append(n)
                 }
             default:
-                if let name = extendableName(t), n == name {
+                if same(me, t) {
                     out.append(n)
                 }
             }
@@ -534,7 +535,7 @@ extension Lower {
         }
         kind = op("Int", "load [%\(p) + 8]")
         for n in dynamicTypes(d.ty) {
-            let t = selfTypeOf(n)
+            let t = c.selfTypeOf(n)
             let i = info(n)
             let kinds = self.address(helper(isWrapped(t) ? "destroyAny" : "destroy", t))
             let next = branch(binary("Bool", "eq", kind, kinds))

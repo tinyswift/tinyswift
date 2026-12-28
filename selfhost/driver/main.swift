@@ -43,6 +43,9 @@ func withTemporaryFile<T>(_ name: String, _ text: String, _ body: (String) throw
 // Has the back end do the rest of `o`'s command, from the program's
 // tinyIR. Returns the exit code.
 func runBackend(_ backend: String, _ o: Options, _ ir: String) throws -> Int32 {
+    if o.backend == "c" && ["emit-c", "build", "run", "test"].contains(o.command) {
+        return try runCBackend(backend, o, ir)
+    }
     var command = [backend, o.command, "--backend=" + o.backend, o.optimization]
     if let t = o.target {
         command.append("--target=" + t)
@@ -143,6 +146,9 @@ func drive(_ args: [String], _ backend: String) -> Int32 {
         return 2
     } catch let e as ConnectionError {
         printError("error: \(e.message)")
+        return 1
+    } catch let e as CBackendError {
+        printError("internal error: \(e.message)")
         return 1
     } catch let e as Diagnostic {
         if json {

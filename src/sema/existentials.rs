@@ -183,6 +183,7 @@ impl Checker {
     /// Wraps `e` (of a conforming nominal type) as the existential `want`,
     /// recording the concrete type's witness table.
     pub(super) fn erase(&mut self, e: &mut Expr, want: Type) -> Result<()> {
+        self.instantiate_extended(e.ty)?;
         let id = self.member_owner(e.ty).expect("a type that can be wrapped");
         let Type::Existential(tid) = want else { unreachable!() };
         if !self.witnesses.contains_key(&(id, tid)) {

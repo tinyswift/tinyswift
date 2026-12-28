@@ -38,6 +38,31 @@ pub fn parse(text: &str) -> Result<Module, String> {
     Ok(m)
 }
 
+/// What the C back end of the self-hosted compiler
+/// (`selfhost/driver/cbackend.swift`) reads: `m`, linked with the runtime
+/// library, and what else goes into the program. That is lines like
+/// `export @f name` and `data 16384 0x2 0x7f` (the Unicode tables, as 64-bit
+/// words), the line `library` for a C library, and at the end the line
+/// `source` followed by the runtime's C source.
+pub fn linked(m: &Module, source: &str) -> String {
+    let mut out = String::new();
+    if !m.library.is_empty() {
+        out.push_str("library\n");
+    }
+    for (at, bytes) in rt::tables(m) {
+        let _ = write!(out, "data {at}");
+        for w in bytes.as_chunks::<8>().0 {
+            let _ = write!(out, " {:#x}", u64::from_le_bytes(*w));
+        }
+        out.push('\n');
+    }
+    for e in &m.exports {
+        let _ = writeln!(out, "export {} {}", Name(&e.func), e.name);
+    }
+    let _ = write!(out, "{m}\nsource\n{source}");
+    out
+}
+
 fn parse_line(c: &mut Cursor, m: &mut Module, func: &mut Option<Function>) -> Result<(), String> {
     let Some(f) = func else {
         if c.rest == "parallel" {
