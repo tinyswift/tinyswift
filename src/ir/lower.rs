@@ -1150,38 +1150,73 @@ fn arc_functions<'a>(cx: &'a Ctx<'a>) -> Vec<Function> {
     b.terminate(Terminator::Return(vec![]));
     out.push(b.finish());
 
-    let mut b = FnBuilder::new(cx, RELEASE.into(), vec![Type::Int], vec![]);
-    let p = b.f.blocks[0].params[0].0;
-    b.if_nonnull(p);
-    let rc = b.load_count(p);
-    let one = b.int(1);
-    let (dec, destroy) = (b.new_block(), b.new_block());
-    if cx.checked.parallel && cx.uses_weak() {
-        // A weak reference may be turned into a strong one at any time, so
-        // even the last reference is given up atomically (`weak_read`).
-        b.jump(dec);
-    } else {
-        // The last reference: no other thread has the object.
-        let last = b.emit(Type::Bool, Op::Binary(BinOp::Eq, rc, one));
-        b.branch(last, destroy, dec);
+    for name in [RELEASE, RELEASE_AT] {
+        let params = if name == RELEASE { vec![Type::Int] } else { vec![Type::Int, Type::Int] };
+        let mut b = FnBuilder::new(cx, name.into(), params, vec![]);
+        let p = b.f.blocks[0].params[0].0;
+        let depth = b.f.blocks[0].params.get(1).map(|d| d.0);
+        b.if_nonnull(p);
+        let rc = b.load_count(p);
+        let one = b.int(1);
+        let (dec, destroy) = (b.new_block(), b.new_block());
+        if cx.checked.parallel && cx.uses_weak() {
+            // A weak reference may be turned into a strong one at any time, so
+            // even the last reference is given up atomically (`weak_read`).
+            b.jump(dec);
+        } else {
+            // The last reference: no other thread has the object.
+            let last = b.emit(Type::Bool, Op::Binary(BinOp::Eq, rc, one));
+            b.branch(last, destroy, dec);
+        }
+        b.enter(dec);
+        if cx.checked.parallel {
+            b.return_if_uncounted(rc);
+            let minus = b.int(-1);
+            let before = b.emit(Type::Int, Op::AtomicAdd(p, minus));
+            let last = b.emit(Type::Bool, Op::Binary(BinOp::Eq, before, one));
+            let keep = b.new_block();
+            b.branch(last, destroy, keep);
+            b.enter(keep);
+        } else {
+            let n = b.emit(Type::Int, Op::Binary(BinOp::WSub, rc, one));
+            b.emit_void(Op::Store(p, n, 0));
+        }
+        b.terminate(Terminator::Return(vec![]));
+        b.enter(destroy);
+        let dying = b.int(DYING);
+        b.emit_void(Op::Store(p, dying, 0));
+        match depth {
+            Some(depth) => {
+                b.emit_call(DESTROY, vec![p, depth], &[]);
+            }
+            None => {
+                let zero = b.int(0);
+                b.emit_call(DESTROY, vec![p, zero], &[]);
+                let waiting = b.emit_call("rt:_tsAnyWaiting", vec![], &[Type::Bool])[0];
+                let (some, none) = (b.new_block(), b.new_block());
+                b.branch(waiting, some, none);
+                b.enter(some);
+                b.emit_call(DESTROY_WAITING, vec![], &[]);
+                b.jump(none);
+                b.enter(none);
+            }
+        }
+        b.terminate(Terminator::Return(vec![]));
+        out.push(b.finish());
     }
-    b.enter(dec);
-    if cx.checked.parallel {
-        b.return_if_uncounted(rc);
-        let minus = b.int(-1);
-        let before = b.emit(Type::Int, Op::AtomicAdd(p, minus));
-        let last = b.emit(Type::Bool, Op::Binary(BinOp::Eq, before, one));
-        let keep = b.new_block();
-        b.branch(last, destroy, keep);
-        b.enter(keep);
-    } else {
-        let n = b.emit(Type::Int, Op::Binary(BinOp::WSub, rc, one));
-        b.emit_void(Op::Store(p, n, 0));
-    }
+
+    let mut b = FnBuilder::new(cx, DESTROY.into(), vec![Type::Int, Type::Int], vec![]);
+    let (p, depth) = (b.f.blocks[0].params[0].0, b.f.blocks[0].params[1].0);
+    let limit = b.int(MAX_DEPTH);
+    let deep = b.emit(Type::Bool, Op::Binary(BinOp::Ge, depth, limit));
+    let (wait, go) = (b.new_block(), b.new_block());
+    b.branch(deep, wait, go);
+    b.enter(wait);
+    b.emit_call("rt:_tsWait", vec![p], &[]);
     b.terminate(Terminator::Return(vec![]));
-    b.enter(destroy);
-    let dying = b.int(DYING);
-    b.emit_void(Op::Store(p, dying, 0));
+    b.enter(go);
+    let one = b.int(1);
+    let below = b.emit(Type::Int, Op::Binary(BinOp::WAdd, depth, one));
     let class = b.emit(Type::Int, Op::Load(p, 8));
     for kind in &kinds {
         let k = b.int(*kind as i128);
@@ -1189,16 +1224,29 @@ fn arc_functions<'a>(cx: &'a Ctx<'a>) -> Vec<Function> {
         let (yes, no) = (b.new_block(), b.new_block());
         b.branch(is, yes, no);
         b.enter(yes);
-        b.emit_call(&destroy_name(*kind), vec![p], &[]);
+        b.emit_call(&destroy_name(*kind), vec![p, below], &[]);
         b.terminate(Terminator::Return(vec![]));
         b.enter(no);
     }
     b.terminate(Terminator::Unreachable);
     out.push(b.finish());
 
+    // The objects that had to wait, once the outermost one is destroyed.
+    let mut b = FnBuilder::new(cx, DESTROY_WAITING.into(), vec![], vec![]);
+    let zero = b.int(0);
+    let again = b.new_block();
+    b.jump(again);
+    b.switch_to(again);
+    let next = b.emit_call("rt:_tsNextWaiting", vec![], &[Type::Int])[0];
+    b.if_nonnull(next);
+    b.emit_call(DESTROY, vec![next, zero], &[]);
+    b.jump(again);
+    b.seal(again);
+    out.push(b.finish());
+
     for id in classes {
         let t = Type::Class(id);
-        let mut b = FnBuilder::new(cx, destroy_name(cx.type_number(id)), vec![t], vec![]);
+        let mut b = FnBuilder::destructor(cx, cx.type_number(id), t);
         let p = b.f.blocks[0].params[0].0;
         if cx.uses_weak() {
             b.clear_weak(p);
@@ -1236,7 +1284,7 @@ fn arc_functions<'a>(cx: &'a Ctx<'a>) -> Vec<Function> {
     out.extend(class::weak_box_destructor(cx));
     if strings {
         // A string's buffer: the header, then `capacity` bytes.
-        let mut b = FnBuilder::new(cx, destroy_name(super::rt::STRING_KIND), vec![Type::Int], vec![]);
+        let mut b = FnBuilder::destructor(cx, super::rt::STRING_KIND, Type::Int);
         let p = b.f.blocks[0].params[0].0;
         let cap = b.emit(Type::Int, Op::Load(p, 24));
         let header = b.int(32);
@@ -1250,6 +1298,15 @@ fn arc_functions<'a>(cx: &'a Ctx<'a>) -> Vec<Function> {
 
 const RETAIN: &str = "$retain";
 const RELEASE: &str = "$release";
+/// `$releaseAt(object, depth)`: a release by an object that is being
+/// destroyed. Destroying an object may release others, and so on, so at
+/// `MAX_DEPTH` they wait until the outermost one is destroyed: a long list
+/// must not need a stack as deep as it is long.
+const RELEASE_AT: &str = "$releaseAt";
+const MAX_DEPTH: i128 = 500;
+/// `$destroy(object, depth)` calls the destructor for the object's kind.
+const DESTROY: &str = "$destroy";
+const DESTROY_WAITING: &str = "$destroyWaiting";
 /// The runtime library's allocator (see `rt`).
 const ALLOC: &str = "rt:_tsAlloc";
 
@@ -1510,6 +1567,8 @@ struct FnBuilder<'a> {
     cx: &'a Ctx<'a>,
     f: Function,
     cur: BlockId,
+    /// In a destructor, the depth it runs at (`RELEASE_AT`).
+    dying: Option<Value>,
     /// Whether the current block already has its terminator.
     done: bool,
     preds: Vec<Vec<BlockId>>,
@@ -1558,6 +1617,14 @@ struct FnBuilder<'a> {
 }
 
 impl<'a> FnBuilder<'a> {
+    /// The function that destroys an object of type `t`, of this kind. Its
+    /// second parameter is how many destructors are running.
+    fn destructor(cx: &'a Ctx<'a>, kind: u32, t: Type) -> Self {
+        let mut b = FnBuilder::new(cx, destroy_name(kind), vec![t, Type::Int], vec![]);
+        b.dying = Some(b.f.blocks[0].params[1].0);
+        b
+    }
+
     fn new(cx: &'a Ctx<'a>, name: String, params: Vec<Type>, ret: Vec<Type>) -> Self {
         if params.contains(&Type::String) {
             cx.uses_strings.set(true);
@@ -1599,6 +1666,7 @@ impl<'a> FnBuilder<'a> {
             self_out: false,
             inouts: Vec::new(),
             types: params,
+            dying: None,
             owned: Vec::new(),
             sink: None,
             throws: None,
@@ -1948,7 +2016,10 @@ impl<'a> FnBuilder<'a> {
     fn release(&mut self, vals: &[Value]) {
         for v in vals {
             if is_ref(self.types[v.0 as usize]) {
-                self.emit_call(RELEASE, vec![*v], &[]);
+                match self.dying {
+                    Some(depth) => self.emit_call(RELEASE_AT, vec![*v, depth], &[]),
+                    None => self.emit_call(RELEASE, vec![*v], &[]),
+                };
             }
         }
     }
@@ -4300,6 +4371,15 @@ impl<'a> FnBuilder<'a> {
         Ok(ps)
     }
 
+    /// Traps with a computed message.
+    fn trap_saying(&mut self, prefix: &str, message: &'a Expr) -> Result<()> {
+        let s = self.one(message)?;
+        let prefix = self.emit(Type::String, Op::StrConst(prefix.to_string()));
+        self.emit_call("rt:_tsTrapSaying", vec![prefix, s], &[]);
+        self.terminate(Terminator::Unreachable);
+        Ok(())
+    }
+
     fn builtin(&mut self, e: &'a Expr, name: &str, args: &'a [Arg]) -> Result<Option<Value>> {
         let ty = e.ty;
         let message = |i: usize| -> Result<String> {
@@ -4308,7 +4388,22 @@ impl<'a> FnBuilder<'a> {
                 None => Ok(String::new()),
             }
         };
+        let computed = |i: usize| args.get(i).is_some_and(|a| literal(&a.value).is_none());
         match name {
+            "precondition" if computed(1) => {
+                // The message is only computed if the condition is false.
+                let c = self.one(&args[0].value)?;
+                let (fail, good) = (self.new_block(), self.new_block());
+                self.branch(c, good, fail);
+                self.enter(fail);
+                self.trap_saying("Precondition failed: ", &args[1].value)?;
+                self.enter(good);
+                return Ok(None);
+            }
+            "fatalError" if computed(0) => {
+                self.trap_saying("Fatal error: ", &args[0].value)?;
+                return Ok(None);
+            }
             // `self = value` in a noncopyable struct (see `codegen_c`).
             crate::sema::SWAP_CONTENTS => {
                 let obj = self.one(&args[0].value)?;
@@ -4595,6 +4690,10 @@ impl<'a> FnBuilder<'a> {
             }
             "_tsWrite" => {
                 self.emit_void(Op::WriteMem(vals[0], vals[1]));
+                None
+            }
+            "_tsTrapWrite" => {
+                self.emit_void(Op::TrapMem(vals[0], vals[1]));
                 None
             }
             "_tsDoubleBits" | "_tsFloatBits" | "_tsDoubleFromBits" => Some(self.emit(e.ty, Op::Bitcast(vals[0]))),

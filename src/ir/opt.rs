@@ -755,7 +755,10 @@ fn consumes(inst: &Inst, v: Value) -> bool {
         Op::Call(_, args) if !args.contains(&v) => false,
         Op::Call(name, args) if name.starts_with("rt:") => args.first() == Some(&v),
         Op::Call(name, _) => {
-            name.starts_with("$arr") || name.starts_with("$dict") || name.starts_with("$destroy") || name == "$release"
+            name.starts_with("$arr")
+                || name.starts_with("$dict")
+                || name.starts_with("$destroy")
+                || name.starts_with("$release")
         }
         Op::CallIndirect(_, args) => args.contains(&v),
         _ => false,

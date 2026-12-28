@@ -662,6 +662,7 @@ fn encode_op(w: &mut Writer, op: &Op) {
         Op::AtomicLoad(a) => tagged(34, &[*a]),
         Op::AtomicAdd(a, n) => tagged(35, &[*a, *n]),
         Op::ThreadBase => tagged(36, &[]),
+        Op::TrapMem(a, n) => tagged(38, &[*a, *n]),
     }
 }
 
@@ -711,6 +712,7 @@ fn decode_op(r: &mut Reader) -> Option<Op> {
         34 => Op::AtomicLoad(r.value()?),
         35 => Op::AtomicAdd(r.value()?, r.value()?),
         36 => Op::ThreadBase,
+        38 => Op::TrapMem(r.value()?, r.value()?),
         _ => return None,
     })
 }

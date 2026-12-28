@@ -1,0 +1,192 @@
+// What Swift rejects that shows in a program's tokens alone, ported from
+// src/token_rules.rs: words that cannot be names, stray semicolons, and
+// modifiers and attributes that do not go with what follows them. The
+// parser is lenient about these.
+
+// Words that name something only in backquotes. (The others are keywords
+// of the lexer's.)
+let reservedWords = [
+    "Any", "Self", "associatedtype", "class", "deinit", "extension", "fileprivate", "internal", "operator",
+    "precedencegroup", "private", "protocol", "public", "typealias",
+]
+
+// The attributes of types that Swift knows and that say nothing here, or
+// that the parser reads.
+let typeAttributes = [
+    "@escaping", "@autoclosure", "@Sendable", "@MainActor", "@convention", "@concurrent", "@preconcurrency", "@safe",
+]
+
+// The modifiers that can follow another one.
+let ruledModifiers = [
+    "final", "override", "static", "lazy", "weak", "unowned", "nonisolated", "required", "convenience", "public",
+    "private", "fileprivate", "internal", "package", "nonmutating", "open",
+]
+
+struct TokenRules {
+    let tokens: [Token]
+
+    func word(_ i: Int) -> String {
+        return i >= 0 && i < tokens.count ? identText(tokens[i]) : ""
+    }
+
+    func isPunct(_ i: Int, _ p: String) -> Bool {
+        return i >= 0 && i < tokens.count && isPunctToken(tokens[i], p)
+    }
+
+    func error(_ i: Int, _ message: String) -> ParseError {
+        return ParseError(message: message, at: tokens[i].at, end: tokens[i].end)
+    }
+
+    // Whether the word at `i` is in backquotes.
+    func quoted(_ i: Int) -> Bool {
+        return tokens[i].end - tokens[i].at > word(i).count
+    }
+
+    // The declared name at `i`: an identifier that is not a reserved word,
+    // nor an operator in backquotes.
+    func name(_ i: Int) throws {
+        let n = word(i)
+        if n.isEmpty {
+            return
+        }
+        if !quoted(i) && reservedWords.contains(n) {
+            throw error(i, "keyword '\(n)' cannot be used as an identifier here")
+        }
+        if quoted(i) {
+            for c in n where !"/=-+!*%<>&|^~?.".contains(c) {
+                return
+            }
+            throw error(i, "expected pattern")
+        }
+    }
+
+    func check() throws {
+        // For each open brace: whether an enum's body, in which `case`
+        // declares.
+        var enums = [false]
+        var enumNext = false
+        for i in 0..<tokens.count {
+            switch tokens[i].tok {
+            case .punct(let p):
+                switch p {
+                case "{":
+                    enums.append(enumNext)
+                    enumNext = false
+                case "}":
+                    if enums.count > 1 {
+                        _ = enums.removeLast()
+                    }
+                case ";":
+                    if i == 0 || isPunct(i - 1, "{") || isPunct(i - 1, ";") || isEnd(i - 1) {
+                        throw error(i, "';' statements are not allowed")
+                    }
+                case "enum":
+                    enumNext = true
+                    try name(i + 1)
+                case "struct", "func", "let", "var":
+                    try name(i + 1)
+                case "case":
+                    if enums[enums.count - 1] {
+                        try name(i + 1)
+                    }
+                default:
+                    break
+                }
+            case .ident(let w):
+                try wordAt(i, w)
+            default:
+                break
+            }
+        }
+    }
+
+    func isEnd(_ i: Int) -> Bool {
+        if case .eof = tokens[i].tok {
+            return true
+        }
+        return false
+    }
+
+    func wordAt(_ i: Int, _ w: String) throws {
+        switch w {
+        case "protocol", "typealias", "associatedtype":
+            if !isPunct(i - 1, ".") {
+                try name(i + 1)
+            }
+        case "open":
+            try open(i)
+        case "final":
+            try final_(i)
+        case "inout":
+            if isPunct(i + 2, ":") && !word(i + 1).isEmpty && !quoted(i) && (isPunct(i - 1, "(") || isPunct(i - 1, ",")) {
+                throw error(
+                    i,
+                    "'inout' before a parameter name is not allowed, place it before the parameter type instead")
+            }
+        case "indirect":
+            if isPunct(i + 1, "case") {
+                try indirect_(i)
+            }
+        default:
+            break
+        }
+    }
+
+    // `open`, the modifier: for classes, and what subclasses can override.
+    func open(_ i: Int) throws {
+        var isStatic = false
+        var j = i + 1
+        while j < tokens.count && !tokens[j].newlineBefore {
+            let w = word(j)
+            if w == "static" {
+                isStatic = true
+            } else if ruledModifiers.contains(w) {
+            } else if isStatic && (isPunct(j, "func") || isPunct(j, "var") || isPunct(j, "let")) {
+                throw error(i, "static declarations are implicitly 'final'; use 'public' instead of 'open'")
+            } else if isPunct(j, "struct") || isPunct(j, "enum") || isPunct(j, "init") || w == "actor" || w == "protocol" {
+                throw error(i, "only classes and overridable class members can be declared 'open'; use 'public'")
+            } else {
+                return
+            }
+            j += 1
+        }
+    }
+
+    // `final`, the modifier: not for initializers.
+    func final_(_ i: Int) throws {
+        var j = i + 1
+        while ruledModifiers.contains(word(j)) {
+            j += 1
+        }
+        if isPunct(j, "init") {
+            throw error(i, "'final' modifier cannot be applied to this declaration")
+        }
+    }
+
+    // `indirect case A(T), B(T)`: every case has something to put elsewhere.
+    func indirect_(_ i: Int) throws {
+        var j = i + 2
+        while !word(j).isEmpty {
+            if !isPunct(j + 1, "(") {
+                throw error(i, "enum case '\(word(j))' without associated value cannot be 'indirect'")
+            }
+            var depth = 0
+            j += 1
+            while j < tokens.count {
+                j += 1
+                if isPunct(j - 1, "(") {
+                    depth += 1
+                } else if isPunct(j - 1, ")") {
+                    if depth == 1 {
+                        break
+                    }
+                    depth -= 1
+                }
+            }
+            if !isPunct(j, ",") {
+                return
+            }
+            j += 1
+        }
+    }
+}

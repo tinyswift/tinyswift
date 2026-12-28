@@ -19,6 +19,7 @@ pub fn parse_source(tokens: Vec<Token>, source: Option<std::rc::Rc<crate::diag::
         Some(f) => crate::modules::qualify(tokens, f),
         None => tokens,
     };
+    crate::token_rules::check(&tokens)?;
     let (access, bodies) = access_marks(&tokens);
     let (main_actor, main_actor_elsewhere) = main_actor_marks(&tokens);
     let tokens = drop_access_modifiers(tokens);
@@ -43,6 +44,8 @@ pub fn parse_source(tokens: Vec<Token>, source: Option<std::rc::Rc<crate::diag::
         unchecked_sendable: Vec::new(),
         final_classes: Vec::new(),
         nonisolated: Vec::new(),
+        required_inits: Vec::new(),
+        used_params: 0,
         async_lets: Vec::new(),
         nest_prefix: String::new(),
         imports: Vec::new(),
@@ -417,6 +420,9 @@ struct Parser {
     final_classes: Vec<(String, Span)>,
     /// Where the names of the methods declared `nonisolated` start.
     nonisolated: Vec<usize>,
+    required_inits: Vec<usize>,
+    /// Of the closure being parsed: see `Closure::used_params`.
+    used_params: usize,
     /// Where the names of the constants declared `async let` start.
     async_lets: Vec<usize>,
     /// While parsing a nested type, its enclosing type's name and a dot.
@@ -463,6 +469,11 @@ impl Parser {
     }
 
     fn bump(&mut self) -> Token {
+        if let Tok::Ident(n) = self.peek()
+            && let Some(Ok(n)) = n.strip_prefix('$').map(str::parse::<usize>)
+        {
+            self.used_params = self.used_params.max(n + 1);
+        }
         let t = self.toks[self.pos].clone();
         if self.pos < self.toks.len() - 1 {
             self.pos += 1;
@@ -729,6 +740,7 @@ impl Parser {
             unchecked_sendable: std::mem::take(&mut self.unchecked_sendable),
             final_classes: std::mem::take(&mut self.final_classes),
             nonisolated: std::mem::take(&mut self.nonisolated),
+            required_inits: std::mem::take(&mut self.required_inits),
             async_lets: std::mem::take(&mut self.async_lets),
             main_actor: Vec::new(),
             main_actor_elsewhere: false,
@@ -884,14 +896,38 @@ impl Parser {
         // Attributes; a parameter's `@escaping` is read by `params`.
         // `@convention(c)` marks a C function pointer, which is what a
         // function type is in an `@_extern(c)` function's parameters.
-        while matches!(self.peek(), Tok::Ident(a) if a.starts_with('@')) {
-            let convention = matches!(self.peek(), Tok::Ident(a) if a == "@convention");
+        let attributes = self.span();
+        let (mut autoclosure, mut concurrent) = (false, false);
+        while let Tok::Ident(a) = self.peek().clone()
+            && a.starts_with('@')
+        {
+            crate::token_rules::type_attribute(&a, self.span())?;
+            autoclosure |= a == "@autoclosure";
+            concurrent |= a == "@concurrent";
             self.bump();
-            if convention && *self.peek() == Tok::LParen && *self.peek_at(2) == Tok::RParen {
+            if a == "@convention" && *self.peek() == Tok::LParen && *self.peek_at(2) == Tok::RParen {
                 self.bump();
-                self.bump();
+                let (convention, _) = self.ident("the name of a convention")?;
+                if !matches!(convention.as_str(), "c" | "block" | "thin" | "swift") {
+                    return Err(Diagnostic::error(attributes, format!("convention '{convention}' not supported")));
+                }
                 self.bump();
             }
+        }
+        if autoclosure || concurrent {
+            let t = self.type_ref()?;
+            let message = match &t.kind {
+                TypeRefKind::Func(params, ..) if autoclosure && !params.is_empty() => {
+                    "argument type of '@autoclosure' parameter must be '()'"
+                }
+                TypeRefKind::Func(_, _, _, false) if concurrent => {
+                    "cannot use '@concurrent' on non-async function type"
+                }
+                TypeRefKind::Func(..) => return Ok(t),
+                _ if autoclosure => "'@autoclosure' only applies to function types",
+                _ => return Ok(t),
+            };
+            return Err(Diagnostic::error(attributes, message));
         }
         let start = self.span();
         let mut t = if self.eat(&Tok::LParen) {
@@ -1214,9 +1250,18 @@ impl Parser {
             ));
         }
         if indirect {
+            if let Some(c) = body.cases.iter().find(|c| c.indirect) {
+                return Err(Diagnostic::error(c.span, "enum case in 'indirect' enum cannot also be 'indirect'"));
+            }
             for c in &mut body.cases {
                 c.indirect = true;
             }
+        }
+        if noncopyable && body.cases.iter().any(|c| c.indirect) {
+            return Err(Diagnostic::error(
+                name_span,
+                format!("noncopyable enum '{name}' cannot be marked indirect or have indirect cases yet"),
+            ));
         }
         Ok(EnumDecl {
             name,
@@ -1264,12 +1309,20 @@ impl Parser {
             }
             // `final` changes nothing yet; `override` is checked by the type checker.
             let mut is_override = false;
+            let mut is_required = false;
             while let Tok::Ident(n) = self.peek()
-                && (n == "final" || n == "override")
+                && (n == "final" || n == "override" || n == "required")
                 && kind == Kind::Class
             {
                 is_override |= n == "override";
+                is_required |= n == "required";
                 self.bump();
+            }
+            if is_required {
+                if *self.peek() != Tok::Init {
+                    return Err(Diagnostic::error(self.span(), "'required' may only be used on 'init' declarations"));
+                }
+                self.required_inits.push(self.span().start);
             }
             if is_override {
                 overriding = Some(body.methods.len());
@@ -1285,14 +1338,9 @@ impl Parser {
                 self.expect(&Tok::Assign, "in type alias")?;
                 let ty = self.type_ref()?;
                 let span = start.to(self.prev_span());
-                match &self.alias_owner {
-                    Some((owner, false)) => {
-                        let name = format!("{owner}.{name}");
-                        self.nested_aliases.push(Item::TypeAlias { name, name_span, ty, span });
-                    }
-                    _ => {
-                        return Err(Diagnostic::error(span, "type aliases inside generic types are not supported yet"));
-                    }
+                if let Some((owner, _)) = &self.alias_owner {
+                    let name = format!("{owner}.{name}");
+                    self.nested_aliases.push(Item::TypeAlias { name, name_span, ty, span });
                 }
                 continue;
             }
@@ -1358,6 +1406,7 @@ impl Parser {
                     }
                     let body_block = self.func_body_block()?;
                     body.methods.push(FuncDecl {
+                        body_end: None,
                         is_override: false,
                         consuming: false,
                         throws: None,
@@ -1481,11 +1530,14 @@ impl Parser {
                     if is_static {
                         return Err(Diagnostic::error(span, "static subscripts are not supported yet"));
                     }
+                    let from = self.pos;
                     let mut params = self.params()?;
                     // Subscript parameters have no argument label unless
                     // one is written: `subscript(row r: Int)`.
                     for p in &mut params {
-                        if p.label.as_deref() == Some(p.name.as_str()) {
+                        let at = self.toks[from..self.pos].iter().position(|t| t.span.start == p.span.start);
+                        let single = at.is_none_or(|i| self.toks[from + i + 1].tok == Tok::Colon);
+                        if single {
                             p.label = None;
                         }
                         if p.inout || p.default.is_some() {
@@ -1544,6 +1596,7 @@ impl Parser {
                     let requires = self.where_clause(&mut [], true)?;
                     let body_block = self.func_body_block()?;
                     body.methods.push(FuncDecl {
+                        body_end: None,
                         is_override: false,
                         consuming: false,
                         throws,
@@ -1597,7 +1650,7 @@ impl Parser {
                 match acc.as_str() {
                     "get" => {
                         let b = self.func_body_block()?;
-                        getter = Some(b);
+                        getter = Some((b, self.prev_span()));
                     }
                     "set" => {
                         let mut pname = "newValue".to_string();
@@ -1613,7 +1666,7 @@ impl Parser {
                 self.eat(&Tok::Semi);
             }
             self.bump(); // }
-            let Some(g) = getter else {
+            let Some((g, end)) = getter else {
                 return Err(Diagnostic::error(start, "computed property must have a getter"));
             };
             body.methods.push(self.accessor(
@@ -1626,6 +1679,7 @@ impl Parser {
                 is_static,
                 start,
             ));
+            body.methods.last_mut().unwrap().body_end = Some(end.end);
             if let Some((pname, b, span)) = setter {
                 if is_static {
                     return Err(Diagnostic::error(
@@ -1758,6 +1812,7 @@ impl Parser {
             (k, _) => k,
         };
         FuncDecl {
+            body_end: None,
             is_override: false,
             consuming: false,
             throws: None,
@@ -2262,10 +2317,14 @@ impl Parser {
                     let is_async = self.eat_word("async");
                     let throws = self.throws_clause()?;
                     let ret = if self.eat(&Tok::Arrow) { Some(self.type_ref()?) } else { None };
+                    if let Some(d) = params.iter().find_map(|p| p.default.as_ref()) {
+                        return Err(Diagnostic::error(d.span, "default argument not permitted in a protocol method"));
+                    }
                     if *self.peek() == Tok::LBrace {
                         return Err(Diagnostic::error(self.span(), "protocol methods must not have bodies"));
                     }
                     funcs.push(FuncDecl {
+                        body_end: None,
                         is_override: false,
                         consuming: false,
                         throws,
@@ -2289,6 +2348,7 @@ impl Parser {
                     let params = self.params()?;
                     let throws = self.throws_clause()?;
                     funcs.push(FuncDecl {
+                        body_end: None,
                         is_override: false,
                         consuming: false,
                         throws,
@@ -2314,9 +2374,10 @@ impl Parser {
                     let ty = self.type_ref()?;
                     self.expect(&Tok::LBrace, "for property requirement ('{ get }' or '{ get set }')")?;
                     let mut settable = false;
+                    let mut gettable = false;
                     while let Tok::Ident(w) = self.peek().clone() {
                         match w.as_str() {
-                            "get" => {}
+                            "get" => gettable = true,
                             "set" => settable = true,
                             _ => {
                                 return Err(Diagnostic::error(
@@ -2328,6 +2389,16 @@ impl Parser {
                         self.bump();
                     }
                     self.expect(&Tok::RBrace, "to end property requirement")?;
+                    if !gettable {
+                        return Err(Diagnostic::error(
+                            pspan,
+                            if settable {
+                                "variable with a setter must also have a getter"
+                            } else {
+                                "property in protocol must have explicit { get } or { get set } specifier"
+                            },
+                        ));
+                    }
                     props.push(PropReq { name: pname, name_span: pspan, ty, settable, is_static });
                 }
                 Tok::Let => {
@@ -2414,13 +2485,13 @@ impl Parser {
             {
                 self.bump();
                 (first, n)
+            } else if first.is_none() && *self.peek() != Tok::Colon {
+                return Err(Diagnostic::error(self.span(), "expected parameter name after '_'"));
+            } else if first.is_none() || self.eat(&Tok::Underscore) {
+                // `_: T` and `label _: T`: nothing in the body names it.
+                (first, format!("$unused{}", params.len()))
             } else {
-                match first {
-                    Some(n) => (Some(n.clone()), n),
-                    None => {
-                        return Err(Diagnostic::error(self.span(), "expected parameter name after '_'"));
-                    }
-                }
+                (first.clone(), first.unwrap())
             };
             self.expect(&Tok::Colon, "after parameter name")?;
             let inout = matches!(self.peek(), Tok::Ident(n) if n == "inout");
@@ -2437,17 +2508,39 @@ impl Parser {
             }
             // `@escaping`: the closure may outlive the call.
             let escaping = matches!(self.peek(), Tok::Ident(a) if a == "@escaping");
+            if escaping && inout {
+                return Err(Diagnostic::error(self.span(), "inout expression is implicitly escaping"));
+            }
+            let autoclosure = matches!(self.peek(), Tok::Ident(a) if a == "@autoclosure");
             let mut ty = self.type_ref()?;
+            if convention == ParamConvention::Consuming && matches!(ty.kind, TypeRefKind::Func(..)) && !escaping {
+                return Err(Diagnostic::error(
+                    pstart.to(ty.span),
+                    "'consuming' cannot be applied to nonescaping closure",
+                ));
+            }
             let mut span = pstart.to(ty.span);
             // `xs: Int...`: an array of the arguments.
             let variadic = *self.peek() == Tok::Closed;
             if variadic {
                 let end = self.bump().span;
+                if inout || autoclosure {
+                    let word = if inout { "'inout'" } else { "'@autoclosure'" };
+                    let message = format!("{word} must not be used on variadic parameters");
+                    return Err(Diagnostic::error(pstart.to(end), message));
+                }
+                if *self.peek() == Tok::Assign {
+                    return Err(Diagnostic::error(self.span(), "variadic parameter cannot have a default value"));
+                }
                 span = pstart.to(end);
                 let tspan = ty.span.to(end);
                 ty = TypeRef { kind: TypeRefKind::Array(Box::new(ty)), span: tspan };
             }
             let default = if self.eat(&Tok::Assign) { Some(self.expr()?) } else { None };
+            // Where a variadic parameter's arguments end shows by the next label.
+            if label.is_none() && params.last().is_some_and(|p: &Param| p.variadic) {
+                return Err(Diagnostic::error(pstart, "a parameter following a variadic parameter requires a label"));
+            }
             params.push(Param { label, name, span, ty, default, inout, convention, escaping, variadic });
             if !self.eat(&Tok::Comma) {
                 break;
@@ -2556,6 +2649,7 @@ impl Parser {
             self.func_body_block()?
         };
         Ok(FuncDecl {
+            body_end: None,
             is_override: false,
             consuming: false,
             throws,
@@ -3079,7 +3173,10 @@ impl Parser {
             Tok::Underscore if *self.peek_at(1) == Tok::Assign => {
                 self.bump();
                 self.bump();
-                StmtKind::Expr(self.expr()?)
+                let e = self.expr()?;
+                let span = e.span;
+                // In a block: it is no value of the body it is alone in.
+                StmtKind::Block(Block { stmts: vec![Stmt { kind: StmtKind::Expr(e), span }] })
             }
             _ => {
                 let marked = self.unsafe_keyword();
@@ -3653,12 +3750,15 @@ impl Parser {
         };
         let saved = (self.loop_depth, self.switch_depth, std::mem::take(&mut self.labels), self.in_defer);
         (self.loop_depth, self.switch_depth, self.in_defer) = (0, 0, false);
+        let outer_params = std::mem::take(&mut self.used_params);
         let body = self.trailing(true, Self::block_rest);
+        let used_params = std::mem::replace(&mut self.used_params, outer_params);
         (self.loop_depth, self.switch_depth, self.labels, self.in_defer) = saved;
         let body = body?;
         let c = Closure {
             params,
             implicit_params,
+            used_params,
             ret,
             throws,
             is_async,
@@ -3878,6 +3978,8 @@ impl Parser {
                                 final_classes: Vec::new(),
                                 async_lets: Vec::new(),
                                 nonisolated: Vec::new(),
+                                required_inits: Vec::new(),
+                                used_params: 0,
                                 nest_prefix: String::new(),
                                 imports: Vec::new(),
                                 module_imports: Vec::new(),
@@ -3892,6 +3994,7 @@ impl Parser {
                                     format!("expected ')' in interpolation, found {}", sub.peek().describe()),
                                 ));
                             }
+                            self.used_params = self.used_params.max(sub.used_params);
                             out.push(InterpPart::Expr(e));
                         }
                     }
@@ -4068,6 +4171,7 @@ impl Parser {
                 let c = Closure {
                     params: Vec::new(),
                     implicit_params: true,
+                    used_params: 2,
                     ret: None,
                     is_async: false,
                     throws: false,
@@ -4156,6 +4260,7 @@ fn memberwise_init(fields: &[FieldDecl], span: Span) -> FuncDecl {
         stmts.push(Stmt { kind: StmtKind::Assign { target, op: AssignOp::Assign, value }, span: f.span });
     }
     FuncDecl {
+        body_end: None,
         is_override: false,
         consuming: false,
         throws: None,

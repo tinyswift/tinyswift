@@ -669,8 +669,9 @@ extension Lower {
     }
 
     // The call of `callee`, which `record` resolves, of type `t`.
-    func call(_ callee: Callee, _ args: [Arg], _ record: CallRecord?, _ t: Ty, _ expected: Ty?) throws -> Val
+    func call(_ written: Callee, _ args: [Arg], _ record: CallRecord?, _ t: Ty, _ expected: Ty?) throws -> Val
     {
+        let callee = c.constructed(written)
         if let r = record, let sig = r.sig {
             return try callSig(callee, r, sig, t)
         }
@@ -1328,22 +1329,21 @@ extension Lower {
             }
             let good = edge()
             _ = join(no, depth)
-            var message = "Precondition failed"
-            if args.count == 2, case .str(let pieces) = args[1].value.kind, pieces.count == 1,
-            case .lit(let s) = pieces[0]
-            {
-                message += ": " + s
+            if args.count == 2, let s = literalText(args[1].value) {
+                trap(with: s.isEmpty ? "Precondition failed" : "Precondition failed: " + s)
+            } else if args.count == 2 {
+                try trap("Precondition failed: ", saying: args[1].value)
+            } else {
+                trap(with: "Precondition failed")
             }
-            trap(with: message)
             resume(good)
             return voidVal
         case "fatalError":
-            var message = ""
-            if args.count == 1, case .str(let pieces) = args[0].value.kind, pieces.count == 1, case .lit(let s) = pieces[0]
-            {
-                message = s
+            if args.count == 1, literalText(args[0].value) == nil {
+                try trap("Fatal error: ", saying: args[0].value)
+            } else {
+                trap(args.count == 1 ? literalText(args[0].value)! : "")
             }
-            trap(message)
             return voidVal
         default:
             throw missing("'\(n)'")

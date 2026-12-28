@@ -43,6 +43,8 @@ struct Target {
     unlabeled: bool,
     breaks: Flow,
     continues: Flow,
+    /// How many `defer`s are outside.
+    defers: usize,
 }
 
 struct Di<'a> {
@@ -55,7 +57,9 @@ struct Di<'a> {
     targets: Vec<Target>,
     /// For each enclosing `do` with `catch` clauses: the states where an
     /// error can be thrown.
-    throws: Vec<Flow>,
+    throws: Vec<(Flow, usize)>,
+    /// The `defer` statements to run when the blocks they are in end.
+    defers: Vec<Block>,
 }
 
 pub(super) fn check(program: &Program, sigs: &HashMap<String, FuncSig>) -> Result<()> {
@@ -79,7 +83,14 @@ pub(super) fn check(program: &Program, sigs: &HashMap<String, FuncSig>) -> Resul
 }
 
 fn body(b: &Block, frozen: &HashSet<String>, sigs: &HashMap<String, FuncSig>) -> Result<()> {
-    let mut di = Di { sigs, tracked: HashMap::new(), frozen: frozen.clone(), targets: Vec::new(), throws: Vec::new() };
+    let mut di = Di {
+        sigs,
+        tracked: HashMap::new(),
+        frozen: frozen.clone(),
+        targets: Vec::new(),
+        throws: Vec::new(),
+        defers: Vec::new(),
+    };
     di.block(b, &mut Some(St::default()))
 }
 
@@ -93,9 +104,24 @@ fn is_true(conds: &[Cond]) -> bool {
 
 impl Di<'_> {
     fn block(&mut self, b: &Block, st: &mut Flow) -> Result<()> {
+        let outside = self.defers.len();
         for s in &b.stmts {
             self.stmt(s, st, None)?;
         }
+        self.leave(outside, st)?;
+        self.defers.truncate(outside);
+        Ok(())
+    }
+
+    /// Runs the `defer` statements after the first `outside` ones, the last
+    /// one first.
+    fn leave(&mut self, outside: usize, st: &mut Flow) -> Result<()> {
+        let all = self.defers.clone();
+        for i in (outside..all.len()).rev() {
+            self.defers.truncate(i);
+            self.block(&all[i], st)?;
+        }
+        self.defers = all;
         Ok(())
     }
 
@@ -113,6 +139,7 @@ impl Di<'_> {
             unlabeled,
             breaks: None,
             continues: None,
+            defers: self.defers.len(),
         });
         let r = f(self);
         let t = self.targets.pop().unwrap();
@@ -272,33 +299,39 @@ impl Di<'_> {
                 if let Some(e) = e {
                     self.expr(e, st)?;
                 }
+                self.leave(0, st)?;
                 *st = None;
             }
             StmtKind::Throw(e) => {
                 self.expr(e, st)?;
+                self.leave(self.throws.last().map_or(0, |t| t.1), st)?;
                 self.thrown(st);
                 *st = None;
             }
             StmtKind::Break(l) => {
-                let flow = st.take();
-                let t = self.targets.iter_mut().rev().find(|t| match l {
+                let i = self.targets.iter().rposition(|t| match l {
                     Some(l) => t.label.as_deref() == Some(l.as_str()),
                     None => t.unlabeled,
                 });
-                if let Some(t) = t {
+                if let Some(i) = i {
+                    self.leave(self.targets[i].defers, st)?;
+                    let flow = st.take();
+                    let t = &mut self.targets[i];
                     t.breaks = join(t.breaks.take(), flow);
                 }
             }
             StmtKind::Continue(l) => {
-                let flow = st.take();
-                let t = self.targets.iter_mut().rev().find(|t| {
+                let i = self.targets.iter().rposition(|t| {
                     t.is_loop
                         && match l {
                             Some(l) => t.label.as_deref() == Some(l.as_str()),
                             None => true,
                         }
                 });
-                if let Some(t) = t {
+                if let Some(i) = i {
+                    self.leave(self.targets[i].defers, st)?;
+                    let flow = st.take();
+                    let t = &mut self.targets[i];
                     t.continues = join(t.continues.take(), flow);
                 }
             }
@@ -311,16 +344,15 @@ impl Di<'_> {
                 })?;
                 *st = join(end, breaks);
             }
-            // Checked where it is written, which is stricter than Swift.
-            StmtKind::Defer(b) => self.block(b, &mut st.clone())?,
+            StmtKind::Defer(b) => self.defers.push(b.clone()),
             StmtKind::DoCatch { body, catches, .. } => {
                 let entry = st.clone();
                 let catch_all = catches.iter().any(|c| c.ty.is_none() && c.pattern.is_none() && c.guard.is_none());
                 let (end, breaks, _) = self.target(label, false, false, |di| {
-                    di.throws.push(None);
+                    di.throws.push((None, di.defers.len()));
                     let mut end = entry;
                     let r = di.block(body, &mut end);
-                    let caught = di.throws.pop().unwrap();
+                    let caught = di.throws.pop().unwrap().0;
                     r?;
                     if !catch_all {
                         di.thrown(&caught);
@@ -358,7 +390,7 @@ impl Di<'_> {
     /// An error may be thrown in state `st`.
     fn thrown(&mut self, st: &Flow) {
         if let Some(t) = self.throws.last_mut() {
-            *t = join(t.take(), st.clone());
+            t.0 = join(t.0.take(), st.clone());
         }
     }
 

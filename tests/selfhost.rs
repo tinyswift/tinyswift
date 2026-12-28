@@ -794,10 +794,11 @@ fn ported_parser_agrees_on_files() {
 }
 
 /// The ported checker's sources.
-const CHECKER: [&str; 17] = [
+const CHECKER: [&str; 21] = [
     "lexer.swift",
     "diagnostics.swift",
     "conditional.swift",
+    "tokenrules.swift",
     "parser.swift",
     "modules.swift",
     "accesslevels.swift",
@@ -808,6 +809,9 @@ const CHECKER: [&str; 17] = [
     "initializers.swift",
     "constraints.swift",
     "redeclared.swift",
+    "standins.swift",
+    "genericrules.swift",
+    "escaping.swift",
     "library.swift",
     "exports.swift",
     "json.swift",
@@ -817,7 +821,7 @@ const CHECKER: [&str; 17] = [
 /// The ported checker's verdict ("ok", or the first error as JSON, with its
 /// place, notes and fixes) is the compiler's on every file of the corpus it covers, and on the small
 /// programs of `tests/selfhost_probes.txt` (separated by `@@@@` lines) and
-/// `tests/redeclarations.txt`.
+/// `tests/redeclarations.txt` and `tests/rejected.txt`.
 #[test]
 fn ported_checker_agrees() {
     let mut texts = Vec::new();
@@ -826,6 +830,7 @@ fn ported_checker_agrees() {
     sources.retain(|src| !src.lines().any(|l| l == "@@@@"));
     sources.extend(include_str!("selfhost_probes.txt").split("\n@@@@\n").map(String::from));
     sources.extend(include_str!("redeclarations.txt").split("\n// ").map(|p| format!("// {p}\n")));
+    sources.extend(include_str!("rejected.txt").split("\n// ").map(|p| format!("// {p}\n")));
     let verdict = |src: &str| match tinyswift::check(src) {
         Ok(_) => "ok".to_string(),
         Err(d) => SourceFile::new("", src).render_json(&d),
@@ -1254,7 +1259,11 @@ fn runs_programs(exe: &Path, dir: &Path) {
         for _ in 0..std::thread::available_parallelism().map_or(2, |n| n.get()) {
             scope.spawn(|| {
                 while let Some(file) = files.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed)) {
-                    check(file, &["run-ir"]);
+                    // The interpreter calls no C libraries.
+                    let src = std::fs::read_to_string(file).unwrap();
+                    if !flags(&src).iter().any(|f| f.starts_with("-l")) {
+                        check(file, &["run-ir"]);
+                    }
                     check(file, &["run", "--backend=c", "-O1"]);
                 }
             });
@@ -2034,7 +2043,11 @@ fn parse_stmts(text: &str) -> Option<Block> {
 /// Runs the ported parser on `snippets`, in the given mode.
 fn run_port(name: &str, mode: Option<&str>, snippets: &[String]) -> Vec<String> {
     let dir = work_dir(name);
-    let exe = build(&dir, "parser", &["lexer.swift", "conditional.swift", "parser.swift", "parsedump/main.swift"]);
+    let exe = build(
+        &dir,
+        "parser",
+        &["lexer.swift", "conditional.swift", "tokenrules.swift", "parser.swift", "parsedump/main.swift"],
+    );
     let input = dir.join("snippets.txt");
     let mut text = String::new();
     for s in snippets {

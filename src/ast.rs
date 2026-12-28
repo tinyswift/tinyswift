@@ -656,6 +656,8 @@ pub struct Closure {
     pub params: Vec<(String, Option<TypeRef>, Span)>,
     /// No `in` header: parameters are `$0`, `$1`, ...
     pub implicit_params: bool,
+    /// How many parameters its body uses, by the highest of `$0`, `$1`, ...
+    pub used_params: usize,
     pub ret: Option<TypeRef>,
     /// Written `throws`, or (after type checking) a body that throws.
     pub throws: bool,
@@ -970,6 +972,9 @@ pub struct FuncDecl {
     pub params: Vec<Param>,
     pub ret: Option<TypeRef>,
     pub body: Block,
+    /// Where the body ends, if not where the declaration does: that of
+    /// `get { ... }` in a property.
+    pub body_end: Option<usize>,
     pub span: Span,
 }
 
@@ -1253,6 +1258,8 @@ pub struct Program {
     pub final_classes: Vec<(String, Span)>,
     /// Where the names of the methods declared `nonisolated` start.
     pub nonisolated: Vec<usize>,
+    /// Where the initializers marked `required` are.
+    pub required_inits: Vec<usize>,
     /// Where the names of the constants declared `async let` start.
     pub async_lets: Vec<usize>,
     /// What is marked `@MainActor`: where the names of functions and types,

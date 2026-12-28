@@ -30,7 +30,7 @@ pub enum Witness {
 }
 
 /// Protocols whose requirements use `Self` and so cannot be `any` types here.
-const SELF_PROTOCOLS: [&str; 5] = ["Equatable", "Hashable", "Comparable", "Sequence", "IteratorProtocol"];
+const SELF_PROTOCOLS: [&str; 6] = ["Equatable", "Hashable", "Comparable", "Sequence", "IteratorProtocol", "AnyObject"];
 
 fn mentions_self(t: &TypeRef) -> bool {
     match &t.kind {

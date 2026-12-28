@@ -543,6 +543,7 @@ fn forwarder(
 ) -> FuncDecl {
     let value = if ret.is_some() { StmtKind::Return(Some(value)) } else { StmtKind::Expr(value) };
     FuncDecl {
+        body_end: None,
         is_override: false,
         consuming: false,
         throws: None,

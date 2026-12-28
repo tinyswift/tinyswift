@@ -3,3 +3,4 @@
 1.0 seconds true true
 1.5 seconds 2.25 seconds 0.75 seconds 4.5 seconds 1.125 seconds
 true true 5e-07 seconds
+2 500000000000000000 (seconds: -1, attoseconds: -500000000000000000)

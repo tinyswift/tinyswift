@@ -84,7 +84,7 @@ pub(super) fn functions<'a>(cx: &'a Ctx<'a>) -> Result<Vec<Function>> {
     for id in boxes {
         let t = cx.self_type(id);
         let tys = cx.leaves_at(t, Span::default())?;
-        let mut b = FnBuilder::new(cx, destroy_name(EBOX_KINDS + cx.type_number(id)), vec![Type::Object], vec![]);
+        let mut b = FnBuilder::destructor(cx, EBOX_KINDS + cx.type_number(id), Type::Object);
         let p = b.f.blocks[0].params[0].0;
         let vals: Vec<Value> =
             tys.iter().enumerate().map(|(i, t)| b.emit(*t, Op::Load(p, OBJ_HEADER + 8 * i as u32))).collect();

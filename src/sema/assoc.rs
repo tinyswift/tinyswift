@@ -103,6 +103,12 @@ impl Checker {
         let Some(declared) = self.declared_conforms.get(&decl_name) else { return Ok(None) };
         let protos = self.protocol_closure(declared.iter().map(|(p, _)| p.clone()));
         let Some(decls) = self.type_decls.get(&id) else { return Ok(None) };
+        // A type parameter of that name is the associated type.
+        if let Some(t) = decls.params.get(member)
+            && *member != decl_name
+        {
+            return Ok(Some(*t));
+        }
         let mut found: Option<TypeRef> = None;
         for p in protos {
             let Some(pd) = self.protocols.get(&p) else { continue };

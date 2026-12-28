@@ -165,9 +165,10 @@ for k in range(count // 4):
 
 checker = os.path.join(work, "checker")
 port = [os.path.join(root, "selfhost", f) for f in
-        ("lexer.swift", "diagnostics.swift", "conditional.swift", "parser.swift", "modules.swift", "accesslevels.swift",
+        ("lexer.swift", "diagnostics.swift", "conditional.swift", "tokenrules.swift", "parser.swift", "modules.swift", "accesslevels.swift",
          "members.swift", "checker.swift", "safety.swift", "builtinextensions.swift", "initializers.swift",
-         "constraints.swift", "redeclared.swift", "library.swift", "exports.swift", "json.swift",
+         "constraints.swift", "redeclared.swift", "standins.swift", "genericrules.swift",
+         "escaping.swift", "library.swift", "exports.swift", "json.swift",
          "checkdump/main.swift")]
 subprocess.run([tinyswift, "build", "--backend=cranelift", *port, "-o", checker], check=True)
 library = os.path.join(work, "library.txt")

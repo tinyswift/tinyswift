@@ -95,6 +95,24 @@ fn texts(all: &[Requirement]) -> HashSet<String> {
     out
 }
 
+/// `all`, as text that is the same for the same requirements.
+pub(super) fn sorted_texts(all: &[Requirement]) -> Vec<String> {
+    let mut out: Vec<String> = texts(all).into_iter().collect();
+    out.sort();
+    out
+}
+
+/// A number type that conforms to `protocols`, if one of these is only for
+/// numbers.
+pub(super) fn number_for(protocols: &[String]) -> Option<&'static str> {
+    let has = |all: &[&str]| protocols.iter().any(|p| all.contains(&p.as_str()));
+    has(&NUMBER_PROTOCOLS).then(|| match () {
+        _ if has(&["FloatingPoint", "BinaryFloatingPoint"]) => "Double",
+        _ if has(&["UnsignedInteger"]) => "UInt",
+        _ => "Int",
+    })
+}
+
 /// Whether two members look the same to a caller.
 fn same_member(a: &FuncDecl, b: &FuncDecl) -> bool {
     a.kind == b.kind

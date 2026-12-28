@@ -854,51 +854,137 @@ fn for_each_part(program: &mut Program, f: &mut dyn FnMut(Part)) {
     }
 }
 
-/// The variables that closures capture by reference and may keep: all but
-/// those that are only passed to non-escaping parameters.
-fn escaped(program: &mut Program, cx: &Checker) -> HashSet<String> {
-    fn expr(cx: &Checker, e: &mut Expr, keeps: bool, out: &mut HashSet<String>) {
-        if let ExprKind::Closure(c) = &mut e.kind {
-            if keeps {
-                out.extend(c.captures.iter().filter(|v| v.boxed).map(|v| v.name.clone()));
-            }
+/// Calls `f` on every variable and closure in `e`, with whether what gets
+/// it may keep it: only arguments for non-escaping parameters, and closures
+/// called on the spot, are not kept. (`by_closures`: whether to say so of
+/// what closures are called with.)
+fn walk_kept(
+    cx: &Checker,
+    e: &mut Expr,
+    keeps: bool,
+    by_closures: bool,
+    f: &mut dyn FnMut(&Expr, bool) -> Result<()>,
+) -> Result<()> {
+    match &mut e.kind {
+        ExprKind::Name(_) => f(e, keeps),
+        ExprKind::Paren(e) => walk_kept(cx, e, keeps, by_closures, f),
+        ExprKind::Closure(_) => {
+            f(e, keeps)?;
+            let ExprKind::Closure(c) = &mut e.kind else { unreachable!() };
+            let mut r = Ok(());
             for s in &mut c.body.stmts {
                 stmt_parts(s, &mut |part| match part {
-                    Part::Value(x) | Part::Target(x) => expr(cx, x, true, out),
-                    Part::Func(_) => {}
+                    Part::Value(x) | Part::Target(x) if r.is_ok() => r = walk_kept(cx, x, true, by_closures, f),
+                    _ => {}
                 });
             }
-            return;
+            r
         }
-        if let ExprKind::Call { callee, args, target } = &mut e.kind {
+        ExprKind::Call { callee, args, target } => {
             let escaping = match target {
                 CallTarget::Func(s) | CallTarget::Super(s) | CallTarget::Method { symbol: s, .. } => {
-                    cx.all_sigs.get(&**s).map(|s| s.escaping.clone())
+                    cx.all_sigs.get(&**s).filter(|s| s.kind != FuncKind::Setter).map(|s| s.escaping.clone())
                 }
                 CallTarget::Builtin(_) => Some(Vec::new()),
+                CallTarget::Closure if !by_closures => Some(Vec::new()),
                 _ => None,
             };
             match callee {
-                Callee::Method(r, ..) => expr(cx, r, true, out),
+                Callee::Method(r, ..) => walk_kept(cx, r, true, by_closures, f)?,
                 // A closure called on the spot.
-                Callee::Value(f) => expr(cx, f, false, out),
+                Callee::Value(c) => walk_kept(cx, c, false, by_closures, f)?,
                 _ => {}
             }
             for (i, a) in args.iter_mut().enumerate() {
                 let keeps = escaping.as_ref().is_none_or(|e| e.get(i).copied().unwrap_or(false));
-                expr(cx, &mut a.value, keeps, out);
+                walk_kept(cx, &mut a.value, keeps, by_closures, f)?;
             }
-            return;
+            Ok(())
         }
-        for_each_child(e, &mut |c| expr(cx, c, true, out));
+        _ => {
+            let mut r = Ok(());
+            for_each_child(e, &mut |c| {
+                if r.is_ok() {
+                    r = walk_kept(cx, c, true, by_closures, f);
+                }
+            });
+            r
+        }
     }
+}
+
+/// The variables that closures capture by reference and may keep: all but
+/// those that are only passed to non-escaping parameters.
+fn escaped(program: &mut Program, cx: &Checker) -> HashSet<String> {
     let mut out = HashSet::new();
     for_each_part(program, &mut |part| {
         if let Part::Value(e) | Part::Target(e) = part {
-            expr(cx, e, true, &mut out);
+            let all = walk_kept(cx, e, true, true, &mut |e, keeps| {
+                if let ExprKind::Closure(c) = &e.kind
+                    && keeps
+                {
+                    out.extend(c.captures.iter().filter(|v| v.boxed).map(|v| v.name.clone()));
+                }
+                Ok(())
+            });
+            all.expect("nothing fails");
         }
     });
     out
+}
+
+/// Rejects keeping a closure that a function gets as a parameter without
+/// `@escaping`: it may use variables that are gone after the call.
+pub(super) fn check_escapes(program: &mut Program, cx: &Checker) -> Result<()> {
+    fn parameters(d: &mut FuncDecl, out: &mut HashSet<String>) {
+        for p in d.params.iter().filter(|p| !p.escaping && !p.inout && !stdlib::is_library(p.span)) {
+            if matches!(p.ty.kind, TypeRefKind::Func(..)) {
+                out.insert(p.name.clone());
+            }
+        }
+        for s in &mut d.body.stmts {
+            stmt_parts(s, &mut |part| {
+                if let Part::Func(d) = part {
+                    parameters(d, out);
+                }
+            });
+        }
+    }
+    let mut closures = HashSet::new();
+    for item in &mut program.items {
+        functions(item).iter_mut().filter(|d| d.kind != FuncKind::Setter).for_each(|d| parameters(d, &mut closures));
+    }
+    if closures.is_empty() {
+        return Ok(());
+    }
+    let mut r = Ok(());
+    for_each_part(program, &mut |part| {
+        let (Part::Value(e) | Part::Target(e)) = part else { return };
+        if r.is_err() {
+            return;
+        }
+        r = walk_kept(cx, e, true, false, &mut |e, keeps| {
+            let kept = match &e.kind {
+                _ if !keeps => None,
+                ExprKind::Name(n) if closures.contains(n) => Some(("using", n)),
+                ExprKind::Closure(c) => {
+                    c.captures.iter().find(|v| closures.contains(&v.name)).map(|v| ("capturing", &v.name))
+                }
+                _ => None,
+            };
+            let Some((how, name)) = kept else { return Ok(()) };
+            let name = source_name(name);
+            let message = match how {
+                "using" => {
+                    format!("using non-escaping parameter '{name}' in a context expecting an '@escaping' closure")
+                }
+                _ => format!("escaping closure captures non-escaping parameter '{name}'"),
+            };
+            Err(Diagnostic::error(e.span, message)
+                .with_note(format!("declare the parameter as '{name}: @escaping ...'")))
+        });
+    });
+    r
 }
 
 /// Marks the accesses that the running program checks. `implicit` are the

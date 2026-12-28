@@ -18,3 +18,5 @@ let a: Duration = .milliseconds(1500)
 let b = Duration.seconds(2) + .milliseconds(250)
 print(a, b, b - a, a * 3, b / 2)
 print(a < b, a == .microseconds(1_500_000), Duration.nanoseconds(500))
+let parts = Duration.milliseconds(2500).components
+print(parts.seconds, parts.attoseconds, (Duration.zero - .milliseconds(1500)).components)

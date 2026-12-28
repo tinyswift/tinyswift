@@ -1,0 +1,11 @@
+deinit 100000
+deinit 75000
+deinit 50000
+deinit 25000
+list
+chain 100000
+closure 50000
+end is alive
+end is alive
+end is alive
+end is alive

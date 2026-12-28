@@ -120,7 +120,7 @@ pub(super) fn destructors<'a>(cx: &'a Ctx<'a>) -> Vec<Function> {
         kinds.push((cx.env_kind(c), cx.capture_slots(&c.captures)));
     }
     for (kind, slots) in kinds {
-        let mut b = FnBuilder::new(cx, destroy_name(kind), vec![Type::Object], vec![]);
+        let mut b = FnBuilder::destructor(cx, kind, Type::Object);
         let p = b.f.blocks[0].params[0].0;
         for (i, t) in slots.iter().enumerate() {
             if is_ref(*t) {

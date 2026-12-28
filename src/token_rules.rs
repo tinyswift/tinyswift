@@ -1,0 +1,200 @@
+//! What Swift rejects that shows in a program's tokens alone: words that
+//! cannot be names, stray semicolons, and modifiers and attributes that do
+//! not go with what follows them. The parser is lenient about these.
+
+use crate::diag::{Diagnostic, Result, Span};
+use crate::lexer::{Tok, Token};
+
+/// Words that name something only in backquotes. (The others are tokens of
+/// their own.)
+const RESERVED: [&str; 14] = [
+    "Any",
+    "Self",
+    "associatedtype",
+    "class",
+    "deinit",
+    "extension",
+    "fileprivate",
+    "internal",
+    "operator",
+    "precedencegroup",
+    "private",
+    "protocol",
+    "public",
+    "typealias",
+];
+
+/// The attributes of types that Swift knows and that say nothing here, or
+/// that the parser reads.
+const TYPE_ATTRIBUTES: [&str; 8] =
+    ["@escaping", "@autoclosure", "@Sendable", "@MainActor", "@convention", "@concurrent", "@preconcurrency", "@safe"];
+
+/// The modifiers that can follow another one.
+const MODIFIERS: [&str; 16] = [
+    "final",
+    "override",
+    "static",
+    "lazy",
+    "weak",
+    "unowned",
+    "nonisolated",
+    "required",
+    "convenience",
+    "public",
+    "private",
+    "fileprivate",
+    "internal",
+    "package",
+    "nonmutating",
+    "open",
+];
+
+fn word(t: Option<&Token>) -> &str {
+    match t.map(|t| &t.tok) {
+        Some(Tok::Ident(n)) => n,
+        _ => "",
+    }
+}
+
+fn is(t: Option<&Token>, tok: &Tok) -> bool {
+    t.is_some_and(|t| t.tok == *tok)
+}
+
+fn error<T>(at: Span, message: impl Into<String>) -> Result<T> {
+    Err(Diagnostic::error(at, message))
+}
+
+/// The declared name `t`: an identifier that is not a reserved word, nor an
+/// operator in backquotes.
+fn name(t: Option<&Token>) -> Result<()> {
+    let Some(t) = t else { return Ok(()) };
+    let Tok::Ident(n) = &t.tok else { return Ok(()) };
+    let quoted = t.span.end - t.span.start > n.len();
+    if !quoted && RESERVED.contains(&n.as_str()) {
+        return error(t.span, format!("keyword '{n}' cannot be used as an identifier here"));
+    }
+    if quoted && n.chars().all(|c| "/=-+!*%<>&|^~?.".contains(c)) {
+        return error(t.span, "expected pattern");
+    }
+    Ok(())
+}
+
+pub fn check(tokens: &[Token]) -> Result<()> {
+    // For each open brace: whether an enum's body, in which `case` declares.
+    let mut enums = vec![false];
+    let mut enum_next = false;
+    for (i, t) in tokens.iter().enumerate() {
+        let next = tokens.get(i + 1);
+        let before = i.checked_sub(1).map(|j| &tokens[j]);
+        match &t.tok {
+            Tok::LBrace => enums.push(std::mem::take(&mut enum_next)),
+            Tok::RBrace if enums.len() > 1 => {
+                enums.pop();
+            }
+            Tok::Semi => {
+                let alone = before.is_none_or(|b| matches!(b.tok, Tok::LBrace | Tok::Semi | Tok::Eof));
+                if alone {
+                    return error(t.span, "';' statements are not allowed");
+                }
+            }
+            Tok::Enum => {
+                enum_next = true;
+                name(next)?;
+            }
+            Tok::Struct | Tok::Func | Tok::Let | Tok::Var => name(next)?,
+            Tok::Case if enums.last() == Some(&true) => name(next)?,
+            Tok::Ident(w) => match w.as_str() {
+                "protocol" | "typealias" | "associatedtype" if !is(before, &Tok::Dot) => name(next)?,
+                "open" => open(tokens, i)?,
+                "final" => final_(tokens, i)?,
+                "inout" if is(tokens.get(i + 2), &Tok::Colon) && matches!(word(next), n if !n.is_empty()) => {
+                    let first = matches!(before.map(|b| &b.tok), Some(Tok::LParen | Tok::Comma));
+                    let quoted = t.span.end - t.span.start > w.len();
+                    if first && !quoted {
+                        return error(
+                            t.span,
+                            "'inout' before a parameter name is not allowed, place it before the parameter type instead",
+                        );
+                    }
+                }
+                "indirect" if is(next, &Tok::Case) => indirect(tokens, i)?,
+                _ => {}
+            },
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+/// `open`, the modifier: for classes, and what subclasses can override.
+fn open(tokens: &[Token], i: usize) -> Result<()> {
+    let mut is_static = false;
+    for t in tokens[i + 1..].iter().take_while(|t| !t.newline_before) {
+        match &t.tok {
+            Tok::Ident(w) if w == "static" => is_static = true,
+            Tok::Ident(w) if MODIFIERS.contains(&w.as_str()) => {}
+            Tok::Func | Tok::Var | Tok::Let if is_static => {
+                return error(
+                    tokens[i].span,
+                    "static declarations are implicitly 'final'; use 'public' instead of 'open'",
+                );
+            }
+            t if matches!(t, Tok::Struct | Tok::Enum | Tok::Init)
+                || matches!(t, Tok::Ident(w) if matches!(w.as_str(), "actor" | "protocol")) =>
+            {
+                return error(
+                    tokens[i].span,
+                    "only classes and overridable class members can be declared 'open'; use 'public'",
+                );
+            }
+            _ => break,
+        }
+    }
+    Ok(())
+}
+
+/// `final`, the modifier: not for initializers.
+fn final_(tokens: &[Token], i: usize) -> Result<()> {
+    let is_modifier = |t: &&Token| matches!(&t.tok, Tok::Ident(w) if MODIFIERS.contains(&w.as_str()));
+    match tokens[i + 1..].iter().find(|t| !is_modifier(t)) {
+        Some(t) if t.tok == Tok::Init => {
+            error(tokens[i].span, "'final' modifier cannot be applied to this declaration")
+        }
+        _ => Ok(()),
+    }
+}
+
+/// `indirect case A(T), B(T)`: every case has something to put elsewhere.
+fn indirect(tokens: &[Token], i: usize) -> Result<()> {
+    let mut j = i + 2;
+    while !word(tokens.get(j)).is_empty() {
+        if !is(tokens.get(j + 1), &Tok::LParen) {
+            let n = word(tokens.get(j));
+            return error(tokens[i].span, format!("enum case '{n}' without associated value cannot be 'indirect'"));
+        }
+        let mut depth = 0;
+        j += 1;
+        while let Some(t) = tokens.get(j) {
+            j += 1;
+            match t.tok {
+                Tok::LParen => depth += 1,
+                Tok::RParen if depth == 1 => break,
+                Tok::RParen => depth -= 1,
+                _ => {}
+            }
+        }
+        if !is(tokens.get(j), &Tok::Comma) {
+            break;
+        }
+        j += 1;
+    }
+    Ok(())
+}
+
+/// The attributes in front of a type: only known ones.
+pub fn type_attribute(attribute: &str, at: Span) -> Result<()> {
+    match TYPE_ATTRIBUTES.contains(&attribute) {
+        true => Ok(()),
+        false => error(at, format!("unknown attribute '{}'", &attribute[1..])),
+    }
+}
