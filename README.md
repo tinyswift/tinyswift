@@ -758,8 +758,8 @@ the program with a clear message.
 
 ## Benchmarks
 
-[benchmarks/](benchmarks/README.md) compares ten programs in tinyswift, Go
-and Rust: run time, memory, build time and size, including where tinyswift is
+[benchmarks/](benchmarks/README.md) compares ten programs in tinyswift,
+Swift, Go and Rust: run time, memory, build time and size, including where tinyswift is
 slower. `scripts/bench.py` repeats them on your machine.
 
 ## Development

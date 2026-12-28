@@ -1,6 +1,6 @@
-# The benchmarks against Swift, Go and Rust, with pinned toolchains
-# (Swift is the one on GitHub's machine), so that anyone
-# can see where the numbers in benchmarks/README.md come from and repeat them.
+# The benchmarks against Swift, Go and Rust, with pinned toolchains (Swift is
+# the one that GitHub's image has), so that anyone can see where the numbers
+# in benchmarks/README.md come from and repeat them.
 name: Benchmarks
 
 on:
