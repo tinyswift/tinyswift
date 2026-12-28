@@ -114,6 +114,18 @@ jobs:
       - run: scripts/swift-compat.sh
       - run: scripts/swift-access.sh
 
+  swift-suite:
+    name: Swift's own tests
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: sudo apt-get update && sudo apt-get install -y llvm-18-tools
+      - run: git clone --depth 1 --branch swift-6.2-RELEASE https://github.com/swiftlang/swift ../swift
+      - run: cargo build --release
+      - run: scripts/swift-suite.py ../swift
+
   sanitizers:
     name: Sanitizers (ASan + UBSan)
     runs-on: ubuntu-latest

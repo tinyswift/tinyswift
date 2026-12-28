@@ -42,7 +42,7 @@ fn functions(parallel: bool) -> &'static [Function] {
         let mut funcs = Vec::new();
         for mut f in m.funcs {
             // The runtime has no objects, so it never retains or releases.
-            if f.name == "main" || f.name == "$retain" || f.name == "$release" {
+            if f.name == "main" || f.name.starts_with('$') {
                 continue;
             }
             // For lists that WASI functions return.

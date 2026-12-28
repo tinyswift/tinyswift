@@ -1188,6 +1188,12 @@ impl<'g, 'm> FnGen<'g, 'm> {
                 self.emit(format!("call void @ts_rt_out(ptr {p}, i64 {n})"));
                 None
             }
+            Op::TrapMem(a, n) => {
+                let p = self.addr(*a, 0);
+                let n = self.v(*n);
+                self.emit(format!("call void @ts_rt_trap(ptr {p}, i64 {n})"));
+                None
+            }
             Op::ReadMem(a, n) => {
                 let p = self.addr(*a, 0);
                 let n = self.v(*n);

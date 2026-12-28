@@ -1173,6 +1173,10 @@ impl<'a> FnGen<'a> {
                 self.get(*a).op(op::I32_WRAP_I64);
                 self.get(*n).op(op::I32_WRAP_I64).call(RT_WRITE);
             }
+            Op::TrapMem(a, n) => {
+                self.get(*a).op(op::I32_WRAP_I64);
+                self.get(*n).op(op::I32_WRAP_I64).call(RT_TRAP);
+            }
             Op::ReadMem(a, n) => {
                 // Output so far comes first (such as a prompt).
                 self.code.call(RT_FLUSH);

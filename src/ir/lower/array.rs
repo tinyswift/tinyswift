@@ -168,7 +168,7 @@ pub(super) fn functions<'a>(cx: &'a Ctx<'a>) -> Vec<Function> {
         out.push(b.finish());
 
         // $destroy: releases the elements and frees the buffer.
-        let mut b = FnBuilder::new(cx, destroy_name(kind), vec![at], vec![]);
+        let mut b = FnBuilder::destructor(cx, kind, at);
         let p = b.f.blocks[0].params[0].0;
         if leaves.iter().any(|t| is_ref(*t)) {
             let n = b.emit(Type::Int, Op::Load(p, COUNT));

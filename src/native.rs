@@ -1788,6 +1788,13 @@ impl FnGen<'_, '_, '_> {
                 self.h.call(f, &[p, n]);
                 None
             }
+            Op::TrapMem(a, n) => {
+                let p = self.addr(*a);
+                let n = self.v(*n);
+                let f = self.h.funcs.trap;
+                self.h.call(f, &[p, n]);
+                None
+            }
             Op::ReadMem(a, n) => {
                 // Output so far comes first (such as a prompt).
                 let f = self.h.funcs.flush;

@@ -421,6 +421,7 @@ impl<'a> Cursor<'a> {
             "atomic.load" => Op::AtomicLoad(self.address()?.0),
             "atomic.add" => Op::AtomicAdd(self.address()?.0, self.next()?),
             "thread.base" => Op::ThreadBase,
+            "trap.write" => Op::TrapMem(self.address()?.0, self.next()?),
             "write" => Op::WriteMem(self.address()?.0, self.next()?),
             "read" => Op::ReadMem(self.address()?.0, self.next()?),
             "args.sizes" => Op::ArgsSizes,

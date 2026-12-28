@@ -287,7 +287,7 @@ pub(super) fn functions<'a>(cx: &'a Ctx<'a>) -> Vec<Function> {
         out.push(b.finish());
 
         // $destroy: releases the live entries' references, frees the table.
-        let mut b = FnBuilder::new(cx, destroy_name(kind), vec![t], vec![]);
+        let mut b = FnBuilder::destructor(cx, kind, t);
         let d = b.f.blocks[0].params[0].0;
         if leaf_tys.iter().any(|t| is_ref(*t)) {
             let n = b.emit(Type::Int, Op::Load(d, USED));

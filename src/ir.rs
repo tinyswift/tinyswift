@@ -133,6 +133,9 @@ pub enum Op {
     Bitcast(Value),
     /// ... and `len` bytes of memory at an address written to stdout, ...
     WriteMem(Value, Value),
+    /// Traps with the message (a line of text, with its end) at address `a`,
+    /// `n` bytes long.
+    TrapMem(Value, Value),
     /// ... up to `len` bytes read from stdin into memory at an address: the
     /// number read, 0 at the end of input, ...
     ReadMem(Value, Value),
@@ -224,6 +227,7 @@ impl Op {
             Op::Store(a, b, _)
             | Op::AtomicAdd(a, b)
             | Op::WriteMem(a, b)
+            | Op::TrapMem(a, b)
             | Op::ReadMem(a, b)
             | Op::FileRemove(a, b) => vec![*a, *b],
             Op::FileOpen(a, b, c) | Op::FileRead(a, b, c) | Op::FileWrite(a, b, c) => vec![*a, *b, *c],
@@ -248,6 +252,7 @@ impl Op {
             | Op::Store(a, b, _)
             | Op::AtomicAdd(a, b)
             | Op::WriteMem(a, b)
+            | Op::TrapMem(a, b)
             | Op::ReadMem(a, b)
             | Op::FileRemove(a, b) => {
                 f(*a);
@@ -291,6 +296,7 @@ impl Op {
             | Op::Store(a, b, _)
             | Op::AtomicAdd(a, b)
             | Op::WriteMem(a, b)
+            | Op::TrapMem(a, b)
             | Op::ReadMem(a, b)
             | Op::FileRemove(a, b) => {
                 f(a);
@@ -344,6 +350,7 @@ impl Op {
             Op::Store(a, b, _)
             | Op::AtomicAdd(a, b)
             | Op::WriteMem(a, b)
+            | Op::TrapMem(a, b)
             | Op::ReadMem(a, b)
             | Op::FileRemove(a, b) => vec![a, b],
             Op::FileOpen(a, b, c) | Op::FileRead(a, b, c) | Op::FileWrite(a, b, c) => vec![a, b, c],
@@ -610,6 +617,7 @@ impl fmt::Display for Op {
             Op::Bitcast(v) => write!(f, "bitcast {v}"),
             Op::Take(v) => write!(f, "take {v}"),
             Op::WriteMem(a, n) => write!(f, "write [{a}], {n}"),
+            Op::TrapMem(a, n) => write!(f, "trap.write [{a}], {n}"),
             Op::ReadMem(a, n) => write!(f, "read [{a}], {n}"),
             Op::ArgsSizes => write!(f, "args.sizes"),
             Op::Now(c) => write!(f, "now {c}"),

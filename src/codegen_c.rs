@@ -3599,6 +3599,11 @@ impl<'a> Gen<'a> {
             self.ensure_elem(k);
             return self.ensure_elem(v);
         }
+        if self.ensuring > 0 && matches!(t, Type::Class(_)) {
+            // Only pointed to, and its object may hold the type being defined.
+            self.deferred.push(t);
+            return;
+        }
         self.ensuring += 1;
         self.ensure_value_type(t);
         self.ensuring -= 1;
@@ -4013,6 +4018,20 @@ impl<'a> Gen<'a> {
     fn builtin(&mut self, e: &Expr, name: &str, args: &[Arg]) -> String {
         if name == crate::sema::SWAP_CONTENTS {
             return self.swap_contents(args);
+        }
+        // The message is only computed if the condition is false.
+        if let ("precondition", [cond, message]) = (name, args)
+            && contains_call(&message.value)
+        {
+            let c = self.expr(&cond.value);
+            let c = self.hoist(Type::Bool, c);
+            self.line(&format!("if (!{c}) {{"));
+            self.indent += 1;
+            let m = self.expr(&message.value);
+            self.line(&format!("ts_precondition(false, {m});"));
+            self.indent -= 1;
+            self.line("}");
+            return "((void)0)".into();
         }
         let vals = self.args(args);
         match name {
@@ -4696,6 +4715,35 @@ static void ts_report_live(void) { fprintf(stderr, "tinyswift: %lld live objects
 #define TS_LIVE(d) ((void)0)
 #endif
 
+/* Destroying an object releases what it holds, which may destroy more. So
+   that a long list doesn't need a stack as deep as it is long, objects that
+   would be destroyed at more than this depth wait on a list, linked through
+   their (negative) reference counts, for the outermost one to finish. */
+#define TS_MAX_DYING 500
+static TS_THREAD int ts_dying;
+static TS_THREAD ts_obj *ts_dying_next;
+static void ts_destroy(ts_obj *o) {
+    if (o->destroy) {
+        if (ts_dying >= TS_MAX_DYING) {
+            o->rc = INT64_MIN / 2 + (int64_t)(intptr_t)ts_dying_next;
+            ts_dying_next = o;
+            return;
+        }
+        ts_dying++;
+        o->destroy(o);
+        while (ts_dying == 1 && ts_dying_next) {
+            TS_LIVE(-1);
+            free(o);
+            o = ts_dying_next;
+            ts_dying_next = (ts_obj *)(intptr_t)(o->rc - INT64_MIN / 2);
+            o->destroy(o);
+        }
+        ts_dying--;
+    }
+    TS_LIVE(-1);
+    free(o);
+}
+
 static inline void ts_release(void *p) {
     ts_obj *o = p;
 #if defined(TS_PARALLEL) && !defined(TS_WEAK)
@@ -4706,9 +4754,7 @@ static inline void ts_release(void *p) {
 #else
     if (o && TS_RC_LOAD(o) > 0 && TS_RC_ADD(o, -1) == 0) {
 #endif
-        if (o->destroy) o->destroy(o);
-        TS_LIVE(-1);
-        free(o);
+        ts_destroy(o);
     }
 }
 
@@ -4841,7 +4887,10 @@ static void *ts_weak_load(const ts_wbox *b) {
     return o;
 }
 #else
-static inline void *ts_weak_get(const ts_wbox *b) { return b ? b->target : NULL; }
+/* The object, unless it is waiting to be destroyed. */
+static inline void *ts_weak_get(const ts_wbox *b) {
+    return b && b->target && ((ts_obj *)b->target)->rc > 0 ? b->target : NULL;
+}
 #endif
 
 static void ts_weak_assign(ts_wbox **slot, void *obj) {

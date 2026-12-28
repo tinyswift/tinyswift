@@ -286,7 +286,7 @@ pub(super) fn weak_box_destructor<'a>(cx: &'a Ctx<'a>) -> Vec<Function> {
     if !cx.uses_weak() {
         return Vec::new();
     }
-    let mut b = FnBuilder::new(cx, destroy_name(WBOX_KIND), vec![Type::Object], vec![]);
+    let mut b = FnBuilder::destructor(cx, WBOX_KIND, Type::Object);
     let p = b.f.blocks[0].params[0].0;
     let size = b.int(24);
     b.emit_call(FREE, vec![p, size], &[]);
@@ -361,6 +361,13 @@ impl<'a> FnBuilder<'a> {
             self.enter(live);
             self.weak_lock(false);
         } else {
+            // The target may be waiting to be destroyed.
+            let check = self.new_block();
+            self.branch(alive, check, none);
+            self.enter(check);
+            let count = self.emit(Type::Int, Op::Load(target, 0));
+            let limit = self.int(super::DYING / 2);
+            let alive = self.emit(Type::Bool, Op::Binary(BinOp::Lt, count, limit));
             self.branch(alive, live, none);
             self.enter(live);
             self.retain(&[target]);

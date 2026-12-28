@@ -206,6 +206,21 @@ func irName(_ n: String) -> String {
     return isMarked(n) ? "@\"\(n)\"" : "@" + n
 }
 
+// The text of a string literal without interpolations.
+func literalText(_ e: Expr) -> String? {
+    guard case .str(let pieces) = e.kind else {
+        return nil
+    }
+    var out = ""
+    for p in pieces {
+        guard case .lit(let s) = p else {
+            return nil
+        }
+        out += s
+    }
+    return out
+}
+
 // A string literal in tinyIR text.
 func irString(_ s: String) -> String {
     var out = "\""
@@ -575,6 +590,14 @@ final class Lower {
 
     func trap(with text: String) {
         terminate("trap \(irString(text))")
+        startDead()
+    }
+
+    // Traps with a computed message.
+    func trap(_ prefix: String, saying message: Expr) throws {
+        let m = hold(try value(message, .string))
+        _ = callRaw("rt:_tsTrapSaying", [text(prefix), m.id], [])
+        terminate("unreachable")
         startDead()
     }
 

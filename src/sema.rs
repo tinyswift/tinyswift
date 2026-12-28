@@ -864,7 +864,8 @@ fn check_program(mut program: Program, intrinsics: bool) -> Result<Checked> {
     }
     let mut class_order: Vec<(usize, StructId)> = Vec::new();
     for i in 0..cx.structs.len() {
-        if !cx.structs[i].is_class {
+        // An instance of a generic class, made for a type alias, comes later.
+        if !cx.structs[i].is_class || !item_of.contains_key(&StructId(i as u32)) {
             continue;
         }
         let mut depth = 0;
@@ -9312,7 +9313,7 @@ impl Checker {
                     _ => Type::UInt64,
                 }
             }
-            "_tsStore8" | "_tsStore32" | "_tsStore64" | "_tsWrite" if self.intrinsics => {
+            "_tsStore8" | "_tsStore32" | "_tsStore64" | "_tsWrite" | "_tsTrapWrite" if self.intrinsics => {
                 expect_args(name, args, &[None, None], span)?;
                 let vt = match name {
                     "_tsStore8" => Type::UInt8,
