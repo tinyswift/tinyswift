@@ -2124,7 +2124,7 @@ struct Parser {
 
     mutating func identName(_ what: String) throws -> String {
         let n = identAt(0)
-        if n.isEmpty {
+        if n.isEmpty || isAttribute() {
             throw ParseError(message: "expected \(what), found \(found())")
         }
         if n == "try" {
@@ -3543,6 +3543,11 @@ struct Parser {
         return k
     }
 
+    // Whether the next token is one like `@escaping`, which is no name.
+    func isAttribute() -> Bool {
+        return identAt(0).hasPrefix("@")
+    }
+
     mutating func funcParams() throws -> [FuncParam] {
         try expect("(", "to start parameter list")
         var params: [FuncParam] = []
@@ -3551,7 +3556,7 @@ struct Parser {
             let start = here()
             var first: String? = nil
             if eat("_") {
-            } else if !identAt(0).isEmpty {
+            } else if !identAt(0).isEmpty && !isAttribute() {
                 first = identAt(0)
                 _ = bump()
             } else if !identAt(1).isEmpty && !keywordLabel(0).isEmpty {
@@ -3562,7 +3567,7 @@ struct Parser {
             }
             var label: String? = first
             var name = ""
-            if !identAt(0).isEmpty {
+            if !identAt(0).isEmpty && !isAttribute() {
                 name = identAt(0)
                 _ = bump()
             } else if let n = first {
