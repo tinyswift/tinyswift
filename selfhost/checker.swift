@@ -5667,7 +5667,7 @@ struct Checker {
                 case .expr(let e) where !neverReturns(e):
                     body = [.returnStmt(e)]
                 default:
-                    break
+                    body = returningBranches(body)
                 }
             }
         }
@@ -5740,6 +5740,62 @@ struct Checker {
 
     // ---- statements ------------------------------------------------------
 
+    // The type of the `if` or `switch` expression `s`, which all its branches
+    // with a value have; `known` is that of the ones before it.
+    mutating func branchType(_ s: Stmt, _ known: Ty? = nil) throws -> Ty? {
+        scopes.append([:])
+        defer { scopes.removeLast() }
+        switch s.kind {
+        case .expr(let e) where !neverReturns(e):
+            let t = try expr(e, nil)
+            if case .null = t {
+                throw CheckError(message: "'nil' requires a contextual type", at: e.at, end: e.end)
+            }
+            if let first = known, !same(first, t) {
+                throw CheckError(
+                    message: "branches have mismatching types '\(display(first))' and '\(display(t))'", at: e.at, end: e.end)
+            }
+            return t
+        case .ifStmt(let cs, let then, let els):
+            scopes.append([:])
+            defer { scopes.removeLast() }
+            try conds(cs)
+            let t = try branchType(then[0], known)
+            scopes[scopes.count - 1] = [:]
+            return try branchType((els ?? then)[0], t)
+        case .switchStmt(let subject, let cases):
+            let st = try expr(subject, nil)
+            var found = known
+            for c in cases {
+                scopes.append([:])
+                defer { scopes.removeLast() }
+                if !c.patterns.isEmpty {
+                    try pattern(c.patterns[0], st)
+                }
+                found = try branchType(c.body[0], found)
+            }
+            return found
+        default:
+            return known
+        }
+    }
+
+    // A branch of an `if` or `switch` expression whose call never returns has
+    // no value: only the call is left of the statement `s` that uses it.
+    func withoutValue(_ s: Stmt) -> Stmt {
+        switch s.kind {
+        case .assign(_, _, let e) where e.at == s.at && e.end == s.end && neverReturns(e):
+            return Stmt.expr(e).placed(like: s)
+        case .returnStmt(let value):
+            if let e = value, e.at == s.at, e.end == s.end, neverReturns(e) {
+                return Stmt.expr(e).placed(like: s)
+            }
+        default:
+            break
+        }
+        return s
+    }
+
     mutating func block(_ stmts: [Stmt]) throws {
         scopes.append([:])
         for s in stmts {
@@ -5780,7 +5836,8 @@ struct Checker {
         }
     }
 
-    mutating func checkStmt(_ s: Stmt) throws {
+    mutating func checkStmt(_ s0: Stmt) throws {
+        let s = withoutValue(s0)
         switch s.kind {
         case .varDecl(let mutable, let name, let ty, let initial):
             if let e = initial, !userTask, case .asyncLet(let value) = e.kind {
@@ -5801,10 +5858,21 @@ struct Checker {
                 annotated = try resolveValue(t)
             }
             guard let e = value else {
+                if annotated == nil && !s.branches.isEmpty {
+                    annotated = try branchType(s.branches[0])
+                    if annotated == nil {
+                        throw CheckError(
+                            message: "a variable without any value is not supported", at: s.namesAt.first ?? noPlace)
+                    }
+                    if let t = annotated, case .void = t {
+                        throw CheckError(
+                            message: "constant '\(name)' inferred to have type 'Void'", at: s.namesAt.first ?? noPlace)
+                    }
+                }
                 guard let want = annotated else {
                     throw CheckError(message: "type annotation missing in pattern", at: s.namesAt.first ?? noPlace)
                 }
-                if scopes.count == 1 && ret == nil {
+                if scopes.count == 1 && ret == nil && s.branches.isEmpty {
                     throw CheckError(
                         message: "global variables without an initial value are not supported yet",
                         at: s.namesAt.first ?? noPlace)
@@ -6044,9 +6112,9 @@ struct Checker {
                 }
                 let t = try expr(e, nil)
                 switch t {
-                case .null, .void:
+                case .null:
                     throw CheckError(message: "'nil' requires a contextual type", at: e.at, end: e.end)
-                case .optional:
+                case .optional, .void:
                     ret = t
                 default:
                     ret = nilReturns ? .optional(t) : t
@@ -7584,7 +7652,11 @@ struct Checker {
                 if !sig.inouts.isEmpty {
                     throw CheckError(message: "functions with 'inout' parameters cannot be used as values yet ('\(n)')")
                 }
-                return .function(sig.params, sig.ret, sig.throwsType == nil ? "" : "throws")
+                var effects = sig.throwsType == nil ? "" : "throws"
+                if sig.isAsync {
+                    effects = effects.isEmpty ? "async" : "async throws"
+                }
+                return .function(sig.params, sig.ret, effects)
             }
             throw unknownName(n)
         case .paren(let inner):
@@ -9123,6 +9195,10 @@ struct Checker {
                 }
             }
             var body = c.body
+            if let t = retTy, case .void = t {
+            } else {
+                body = returningBranches(body)
+            }
             var single = false
             if body.count == 1, case .expr(let x) = body[0].kind, retTy == nil || !neverReturns(x) {
                 single = true
@@ -9496,8 +9572,22 @@ struct Checker {
             if let w = plain {
                 try instantiateExtended(w)
             }
+            if let w = plain, m == "random" || m == "init", memberOwner(w) == nil {
+                // `.random()` where a `Bool` is expected.
+                switch w {
+                case .int, .bool, .string, .character, .double, .sized:
+                    let base = Expr.name(display(w)).placed(access.nameAt, end: access.nameAt)
+                    return try redirect(m == "init" ? .name(display(w)) : .method(base, m), args, expected)
+                default:
+                    break
+                }
+            }
             guard let w = plain, let n = memberOwner(w) else {
                 throw CheckError(message: "cannot infer contextual base in reference to member '\(m)'", at: namePlace)
+            }
+            if m == "init" {
+                let base = Expr.name(n).placed(access.nameAt, end: access.nameAt)
+                return try redirect(.method(base, m), args, expected)
             }
             if caseNamed(structs[n]!, m) == nil {
                 let name = memberName(n, true, m, labels, access.nameAt)
@@ -11279,6 +11369,10 @@ struct Definite {
             for n in ns {
                 bind(n)
             }
+        case .assign(_, _, let value) where value.at == s.at && value.end == s.end && never.isFatalCall(value):
+            // A branch of an `if` expression that has no value.
+            try expr(value, &st)
+            st = deadFlow
         case .assign(let target, let op, let value):
             try expr(value, &st)
             guard case .name(let n) = target.kind else {
@@ -12214,7 +12308,8 @@ struct Mover {
         }
     }
 
-    mutating func moveStmt(_ s: Stmt) throws -> Bool {
+    mutating func moveStmt(_ s0: Stmt) throws -> Bool {
+        let s = c.withoutValue(s0)
         switch s.kind {
         case .varDecl(_, let name, let ty, let initial):
             if let e = initial {
@@ -12740,6 +12835,8 @@ struct Mover {
         var body = cl.body
         if body.count == 1, !same(inner.ret!, .void), case .expr(let e) = body[0].kind {
             body = [.returnStmt(e)]
+        } else if !same(inner.ret!, .void) {
+            body = returningBranches(body)
         }
         _ = try inner.block(body)
     }

@@ -153,7 +153,7 @@ impl Gen<'_> {
         }
     }
 
-    fn is_shared(&self, name: &str) -> bool {
+    pub(super) fn is_shared(&self, name: &str) -> bool {
         self.checked.boxed.contains(name) || self.checked.globals.iter().any(|(g, _)| g == name)
     }
 }

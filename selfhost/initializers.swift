@@ -543,7 +543,7 @@ struct InitWalk {
         default:
             return s
         }
-        return Stmt(kind: kind, at: s.at, namesAt: s.namesAt, end: s.end)
+        return Stmt(kind: kind, at: s.at, namesAt: s.namesAt, end: s.end, branches: s.branches)
     }
 }
 

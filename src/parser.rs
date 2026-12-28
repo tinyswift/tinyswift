@@ -49,6 +49,9 @@ pub fn parse_source(tokens: Vec<Token>, source: Option<std::rc::Rc<crate::diag::
         required_inits: Vec::new(),
         used_params: 0,
         async_lets: Vec::new(),
+        branch_vars: Vec::new(),
+        after: Vec::new(),
+        block_ends: HashMap::new(),
         nest_prefix: String::new(),
         imports: Vec::new(),
         module_imports: Vec::new(),
@@ -508,6 +511,68 @@ fn no_op_attribute_end(tokens: &[Token], i: usize) -> Option<usize> {
     (at > platform && platform == i + 3 && is(at, Tok::RParen)).then_some(at + 1)
 }
 
+/// Whether every branch of an `if` or `switch` gives a value: whether it can
+/// be used as an expression.
+pub fn has_branch_values(s: &Stmt) -> bool {
+    check_branches(s, &HashMap::new()).is_ok()
+}
+
+/// `ends` says where blocks end, by where their last statements start.
+fn check_branches(s: &Stmt, ends: &HashMap<usize, Span>) -> Result<()> {
+    let block = |b: &Block, what: &str| match b.stmts.as_slice() {
+        [Stmt { kind: StmtKind::Expr(_) | StmtKind::Throw(_), .. }] => Ok(()),
+        [s @ Stmt { kind: StmtKind::If { .. } | StmtKind::Switch { .. }, .. }] => check_branches(s, ends),
+        [] => Err(Diagnostic::error(s.span, format!("expected expression in branch of '{what}' expression"))),
+        [.., last] => Err(Diagnostic::error(
+            ends.get(&last.span.start).copied().unwrap_or(last.span),
+            format!(
+                "non-expression branch of '{what}' expression may only end with a 'throw'{}",
+                if what == "switch" { " or 'fallthrough'" } else { "" }
+            ),
+        )),
+    };
+    match &s.kind {
+        StmtKind::If { els: None, .. } => {
+            Err(Diagnostic::error(s.span, "'if' must have an unconditional 'else' to be used as expression"))
+        }
+        StmtKind::If { then, els: Some(els), .. } => {
+            block(then, "if")?;
+            block(els, "if")
+        }
+        StmtKind::Switch { cases, .. } => cases.iter().try_for_each(|c| block(&c.body, "switch")),
+        _ => unreachable!("only 'if' and 'switch' have branches"),
+    }
+}
+
+/// The error for an `if` or `switch` (`word`) used as a part of an expression.
+fn misplaced_branches(word: &str, span: Span) -> Diagnostic {
+    let text = format!("'{word}' may only be used as expression in return, throw, or as the source of an assignment");
+    Diagnostic::error(span, text)
+}
+
+/// Replaces the values of the branches (see `has_branch_values`) by what
+/// `make` makes of them. These statements have the span of the value.
+pub fn use_branch_values(s: &mut Stmt, make: &mut dyn FnMut(Expr) -> StmtKind) {
+    let mut block = |b: &mut Block| match &mut b.stmts[0] {
+        s @ Stmt { kind: StmtKind::Expr(_), .. } => {
+            let kind = std::mem::replace(&mut s.kind, StmtKind::Break(None));
+            let StmtKind::Expr(e) = kind else { unreachable!() };
+            s.span = e.span;
+            s.kind = make(e);
+        }
+        Stmt { kind: StmtKind::Throw(_), .. } => {}
+        s => use_branch_values(s, make),
+    };
+    match &mut s.kind {
+        StmtKind::If { then, els, .. } => {
+            block(then);
+            els.iter_mut().for_each(block);
+        }
+        StmtKind::Switch { cases, .. } => cases.iter_mut().for_each(|c| block(&mut c.body)),
+        _ => unreachable!("only 'if' and 'switch' have branches"),
+    }
+}
+
 /// The hidden field `discard self` sets.
 pub const DISCARDED: &str = "$discarded";
 
@@ -554,6 +619,13 @@ struct Parser {
     used_params: usize,
     /// Where the names of the constants declared `async let` start.
     async_lets: Vec<usize>,
+    /// Where the names of the variables start whose value an `if` or
+    /// `switch` gives.
+    branch_vars: Vec<usize>,
+    /// Statements that follow the one just parsed.
+    after: Vec<Stmt>,
+    /// Where blocks of several statements end, by where the last one starts.
+    block_ends: HashMap<usize, Span>,
     /// While parsing a nested type, its enclosing type's name and a dot.
     nest_prefix: String,
     /// Library modules imported so far.
@@ -664,7 +736,10 @@ impl Parser {
             return Ok(());
         }
         let t = self.tok();
-        if t.newline_before || matches!(t.tok, Tok::RBrace | Tok::Eof) {
+        if t.newline_before
+            || matches!(t.tok, Tok::RBrace | Tok::Eof)
+            || self.switch_depth > 0 && matches!(t.tok, Tok::Case | Tok::Default)
+        {
             Ok(())
         } else {
             Err(Diagnostic::error(t.span, "consecutive statements on a line must be separated by ';'"))
@@ -880,6 +955,7 @@ impl Parser {
                 self.end_of_stmt()?;
             } else {
                 items.push(Item::Stmt(self.stmt()?));
+                items.extend(self.after.drain(..).map(Item::Stmt));
             }
         }
         items.append(&mut self.nested_aliases);
@@ -907,6 +983,7 @@ impl Parser {
             nonisolated: std::mem::take(&mut self.nonisolated),
             required_inits: std::mem::take(&mut self.required_inits),
             async_lets: std::mem::take(&mut self.async_lets),
+            branch_vars: std::mem::take(&mut self.branch_vars),
             main_actor: Vec::new(),
             main_actor_elsewhere: false,
         })
@@ -2039,6 +2116,11 @@ impl Parser {
         body
     }
 
+    /// At `@unknown default` or `@unknown case`.
+    fn at_unknown_case(&self) -> bool {
+        matches!(self.peek(), Tok::Ident(n) if n == "@unknown") && matches!(self.peek_at(1), Tok::Case | Tok::Default)
+    }
+
     fn switch_stmt(&mut self) -> Result<Stmt> {
         let start = self.expect(&Tok::Switch, "")?;
         let subject = self.trailing(false, Self::expr)?;
@@ -2049,14 +2131,30 @@ impl Parser {
             let cstart = self.span();
             let mut patterns = Vec::new();
             let mut guard = None;
+            // `@unknown default`: there are no cases to come that it could
+            // warn about.
+            let unknown = self.at_unknown_case();
+            if unknown {
+                self.bump();
+            }
             match self.peek() {
                 Tok::Default => {
-                    self.bump();
+                    let word = self.bump().span;
+                    if !matches!(self.peek(), Tok::Colon | Tok::Where) {
+                        return Err(Diagnostic::error(word, "expected ':' after 'default'"));
+                    }
                 }
                 Tok::Case => {
                     self.bump();
                     loop {
+                        let start = self.span();
                         patterns.push(self.pattern(None)?);
+                        if unknown && !matches!(patterns.last().unwrap().kind, PatternKind::Wildcard) {
+                            return Err(Diagnostic::error(
+                                start,
+                                "'@unknown' is only supported for catch-all cases (\"case _\")",
+                            ));
+                        }
                         if !self.eat(&Tok::Comma) {
                             break;
                         }
@@ -2078,12 +2176,14 @@ impl Parser {
             }
             let colon = self.expect(&Tok::Colon, "after case pattern")?;
             let mut stmts = Vec::new();
-            while !matches!(self.peek(), Tok::Case | Tok::Default | Tok::RBrace | Tok::Eof) {
+            while !matches!(self.peek(), Tok::Case | Tok::Default | Tok::RBrace | Tok::Eof) && !self.at_unknown_case() {
                 if self.eat(&Tok::Semi) {
                     continue;
                 }
                 stmts.push(self.stmt()?);
+                stmts.append(&mut self.after);
             }
+            self.ends_with(&stmts, self.prev_span());
             if stmts.is_empty() {
                 let label = if patterns.is_empty() { "default" } else { "case" };
                 return Err(Diagnostic::error(
@@ -2091,6 +2191,10 @@ impl Parser {
                     format!("'{label}' label in a 'switch' must have at least one executable statement"),
                 )
                 .with_note("add 'break' to do nothing"));
+            }
+            if unknown && *self.peek() != Tok::RBrace {
+                let text = "'@unknown' can only be applied to the last case in a switch";
+                return Err(Diagnostic::error(cstart, text));
             }
             cases.push(SwitchCase { patterns, guard, body: Block { stmts }, span: cstart.to(colon) });
         }
@@ -2992,7 +3096,8 @@ impl Parser {
         loop {
             match self.peek() {
                 Tok::RBrace => {
-                    self.bump();
+                    let end = self.bump().span;
+                    self.ends_with(&stmts, end);
                     return Ok(Block { stmts });
                 }
                 Tok::Eof => {
@@ -3001,7 +3106,10 @@ impl Parser {
                 Tok::Semi => {
                     self.bump();
                 }
-                _ => stmts.push(self.stmt()?),
+                _ => {
+                    stmts.push(self.stmt()?);
+                    stmts.append(&mut self.after);
+                }
             }
         }
     }
@@ -3038,6 +3146,82 @@ impl Parser {
         let guard = if self.eat(&Tok::Where) { Some(self.expr()?) } else { None };
         let body = self.block()?;
         Ok(CatchClause { ty, pattern, guard, body, span: start.to(self.prev_span()), cast: None })
+    }
+
+    /// Notes where the block `stmts` ends.
+    fn ends_with(&mut self, stmts: &[Stmt], end: Span) {
+        if let [_, .., last] = stmts {
+            self.block_ends.insert(last.span.start, end);
+        }
+    }
+
+    /// At an `if` or `switch`, where an expression goes.
+    fn at_branches(&self) -> bool {
+        matches!(self.peek(), Tok::If | Tok::Switch)
+    }
+
+    /// An `if` or `switch` used as an expression: a statement whose branches
+    /// do with their values what `make` says.
+    fn branches(&mut self, make: &mut dyn FnMut(Expr) -> StmtKind) -> Result<Stmt> {
+        let mut s = self.branch_stmt()?;
+        use_branch_values(&mut s, make);
+        Ok(s)
+    }
+
+    /// An `if` or `switch` whose branches all have values. `as T` after it
+    /// applies to each of them.
+    fn branch_stmt(&mut self) -> Result<Stmt> {
+        let word = if *self.peek() == Tok::If { "if" } else { "switch" };
+        let start = self.span();
+        let mut s = if word == "if" { self.if_stmt()? } else { self.switch_stmt()? };
+        check_branches(&s, &self.block_ends)?;
+        while matches!(self.peek(), Tok::Ident(n) if n == "as")
+            && !self.tok().newline_before
+            && !matches!(self.peek_at(1), Tok::Question | Tok::Bang)
+        {
+            self.bump();
+            let ty = self.type_ref()?;
+            use_branch_values(&mut s, &mut |e| {
+                let span = e.span;
+                let cast =
+                    ExprKind::Cast { value: Box::new(e), kind: CastKind::As, ty: ty.clone(), target: Type::Unknown };
+                StmtKind::Expr(Expr::new(cast, span))
+            });
+        }
+        let t = self.tok();
+        if !t.newline_before
+            && !matches!(t.tok, Tok::RBrace | Tok::Semi | Tok::Comma | Tok::Case | Tok::Default | Tok::Eof)
+        {
+            return Err(misplaced_branches(word, start));
+        }
+        Ok(s)
+    }
+
+    /// `let name: ty = if ...`: a variable without a value, and then the
+    /// statement whose branches each give it one.
+    fn branches_var(&mut self, mutable: bool, name: String, name_span: Span, ty: Option<TypeRef>) -> Result<Stmt> {
+        let from = self.pos;
+        let mut s = self.branch_stmt()?;
+        self.branch_vars.push(name_span.start);
+        // Inside, the name may mean something else: then the value goes
+        // through a variable with another name.
+        let hidden = self.toks[from..self.pos].iter().any(|t| matches!(&t.tok, Tok::Ident(n) if *n == name));
+        let first = if hidden { format!("$branches_{name}") } else { name.clone() };
+        use_branch_values(&mut s, &mut |value| {
+            let target = Expr::new(ExprKind::Name(first.clone()), name_span);
+            StmtKind::Assign { target, op: AssignOp::Assign, value }
+        });
+        self.after.push(s);
+        let var = |mutable, name, ty, init| Stmt {
+            kind: StmtKind::VarDecl { mutable, name, name_span, ty, init, resolved: Type::Unknown },
+            span: name_span,
+        };
+        if hidden {
+            let value = Expr::new(ExprKind::Name(first.clone()), name_span);
+            self.after.push(var(mutable, name, None, Some(value)));
+            return Ok(var(false, first, ty, None));
+        }
+        Ok(var(mutable, name, ty, None))
     }
 
     fn stmt(&mut self) -> Result<Stmt> {
@@ -3173,7 +3357,15 @@ impl Parser {
                 } else {
                     let (name, name_span) = self.ident("variable name")?;
                     let ty = self.var_type()?;
-                    let init = if self.eat(&Tok::Assign) { Some(self.expr()?) } else { None };
+                    let assigned = self.eat(&Tok::Assign);
+                    if assigned && self.at_branches() {
+                        let mut s = self.branches_var(mutable, name, name_span, ty)?;
+                        s.span = start.to(self.prev_span());
+                        self.vars_from = Some((from, name_span.start));
+                        self.end_of_stmt()?;
+                        return Ok(s);
+                    }
+                    let init = if assigned { Some(self.expr()?) } else { None };
                     if ty.is_none() && init.is_none() {
                         return Err(Diagnostic::error(name_span, "type annotation missing in pattern"));
                     }
@@ -3323,7 +3515,11 @@ impl Parser {
                     return Err(Diagnostic::error(kw, "'return' cannot transfer control out of a defer statement"));
                 }
                 let t = self.tok();
-                let value = if t.newline_before || matches!(t.tok, Tok::RBrace | Tok::Semi | Tok::Eof) {
+                let ends = t.newline_before || matches!(t.tok, Tok::RBrace | Tok::Semi | Tok::Eof);
+                let value = if self.at_branches() {
+                    // On the next line, too.
+                    return self.branches(&mut |e| StmtKind::Return(Some(e)));
+                } else if ends {
                     None
                 } else {
                     Some(self.expr()?)
@@ -3423,6 +3619,9 @@ impl Parser {
                 match op {
                     Some(op) => {
                         self.bump();
+                        if self.at_branches() {
+                            return self.branches(&mut |value| StmtKind::Assign { target: e.clone(), op, value });
+                        }
                         let value = self.expr()?;
                         // `unsafe` in front of an assignment covers both sides.
                         if let Some(i) = marked {
@@ -4157,6 +4356,8 @@ impl Parser {
             Tok::Dot => {
                 let (name, nspan) = match self.peek().clone() {
                     Tok::Ident(n) => (n, self.bump().span),
+                    // `.init(x)`, of the type that is expected here.
+                    Tok::Init if *self.peek_at(1) == Tok::LParen => (String::from("init"), self.bump().span),
                     other => {
                         return Err(Diagnostic::error(
                             self.span(),
@@ -4208,6 +4409,9 @@ impl Parser {
                                 unchecked_sendable: Vec::new(),
                                 final_classes: Vec::new(),
                                 async_lets: Vec::new(),
+                                branch_vars: Vec::new(),
+                                after: Vec::new(),
+                                block_ends: HashMap::new(),
                                 nonisolated: Vec::new(),
                                 required_inits: Vec::new(),
                                 used_params: 0,
@@ -4363,6 +4567,8 @@ impl Parser {
                 }
                 ExprKind::Name(name)
             }
+            Tok::If => return Err(misplaced_branches("if", t.span)),
+            Tok::Switch => return Err(misplaced_branches("switch", t.span)),
             other => {
                 return Err(Diagnostic::error(t.span, format!("expected expression, found {}", other.describe())));
             }
@@ -4477,9 +4683,12 @@ fn memberwise_init(fields: &[FieldDecl], span: Span) -> FuncDecl {
         params.push(Param {
             label: Some(f.name.clone()),
             name: f.name.clone(),
+            default: f.default.clone().or_else(|| {
+                let starts_nil = f.mutable && matches!(ty.kind, TypeRefKind::Optional(_));
+                starts_nil.then(|| Expr::new(ExprKind::Nil, f.span))
+            }),
             ty,
             span: f.span,
-            default: f.default.clone(),
             inout: false,
             convention: ParamConvention::Default,
             escaping: false,

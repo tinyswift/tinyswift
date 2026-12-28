@@ -2600,7 +2600,9 @@ impl<'a> Gen<'a> {
             let mut v = self.expr(&a.value);
             // A borrowed argument could be released by the callee (through a
             // global or `self`), so keep it alive until the statement ends.
-            if self.managed(a.value.ty) && !v.contains("ts_autorelease") && !v.starts_with("(&ts_lit") {
+            // A function cannot reach a local variable of its caller, though.
+            let kept = !owned.is_empty() && matches!(&a.value.kind, ExprKind::Name(n) if !self.is_shared(n));
+            if !kept && self.managed(a.value.ty) && !v.contains("ts_autorelease") && !v.starts_with("(&ts_lit") {
                 let t = a.value.ty;
                 v = self.autorelease_e(t, &self.retain_e(t, &v));
             }

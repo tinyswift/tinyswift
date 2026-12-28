@@ -770,6 +770,8 @@ fn check_program(mut program: Program, intrinsics: bool, standins: Option<standi
         given_inits: HashSet::new(),
         async_let_spans: program.async_lets.iter().copied().collect(),
         global_async_lets: Vec::new(),
+        branch_vars: program.branch_vars.iter().copied().collect(),
+        branch_types: HashMap::new(),
         never_names: HashSet::new(),
         lock_params: HashSet::new(),
         locked_values: HashSet::new(),
@@ -1334,6 +1336,11 @@ fn check_program(mut program: Program, intrinsics: bool, standins: Option<standi
                 cx.stmt(&mut wait)?;
                 cx.global_async_lets.push(wait);
             }
+        }
+    }
+    for item in &mut program.items {
+        if let Item::Stmt(s) = item {
+            cx.settle_branch_var(Some(s))?;
         }
     }
     let waits = std::mem::take(&mut cx.global_async_lets);
@@ -2117,6 +2124,10 @@ struct Checker {
     locked_values: HashSet<String>,
     /// Statements that wait for the tasks of top-level `async let`s.
     global_async_lets: Vec<Stmt>,
+    /// See `Program::branch_vars`.
+    branch_vars: HashSet<usize>,
+    /// The types that branches gave variables, by unique name.
+    branch_types: HashMap<String, Type>,
     /// The symbols of `nonisolated` methods.
     nonisolated: HashSet<String>,
     /// Where the initializers are that every subclass has, too: those marked
@@ -4062,6 +4073,9 @@ impl Checker {
             let StmtKind::Expr(e) = st.kind else { unreachable!() };
             f.body.stmts.push(Stmt { kind: StmtKind::Return(Some(e)), span: st.span });
         }
+        if sig.ret != Type::Void && f.kind != FuncKind::Init {
+            return_branch_values(&mut f.body);
+        }
         // `self` in a mutating method of a struct or enum, the same way.
         let mut copied = copied;
         if let Some((id, true)) = sig.owner
@@ -4167,11 +4181,59 @@ impl Checker {
         while let Some(s) = b.stmts.get_mut(i) {
             let wait = self.async_let(s)?;
             self.stmt(s)?;
+            if i > 0 {
+                self.settle_branch_var(b.stmts.get_mut(i - 1))?;
+            }
             i += 1;
             if let Some(wait) = wait {
                 let body = Block { stmts: vec![wait] };
                 b.stmts.insert(i, Stmt { span: b.stmts[i - 1].span, kind: StmtKind::Defer(body) });
             }
+        }
+        Ok(())
+    }
+
+    /// The first `target = value` for `let target = if ...` gives the
+    /// variable its type; the values of the others have the same one.
+    fn branch_type(&mut self, target: &Expr, value: &Expr) -> Result<()> {
+        let ExprKind::Name(n) = &target.kind else { return Ok(()) };
+        let known = match self.scopes.iter().rev().find_map(|s| s.get(n)) {
+            Some(v) if v.ty == Type::Unknown => None,
+            Some(v) if self.branch_types.contains_key(&v.unique) => Some(v.ty),
+            _ => return Ok(()),
+        };
+        let saved = self.boxed.clone();
+        let t = self.expr(&mut value.clone(), None)?;
+        self.boxed = saved;
+        if t == Type::Nil {
+            return Err(Diagnostic::error(value.span, "'nil' requires a contextual type"));
+        }
+        if let Some(first) = known {
+            if first == t {
+                return Ok(());
+            }
+            let text = format!("branches have mismatching types '{first}' and '{t}'");
+            return Err(Diagnostic::error(value.span, text));
+        }
+        if t == Type::Void {
+            return Err(Diagnostic::error(target.span, format!("constant '{n}' inferred to have type 'Void'")));
+        }
+        let v = self.scopes.iter_mut().rev().find_map(|s| s.get_mut(n)).unwrap();
+        v.ty = t;
+        let unique = v.unique.clone();
+        self.branch_types.insert(unique.clone(), t);
+        self.globals.iter_mut().filter(|g| g.0 == unique).for_each(|g| g.1 = t);
+        Ok(())
+    }
+
+    /// Notes the type that the branches of `s` gave the variable before it.
+    fn settle_branch_var(&self, var: Option<&mut Stmt>) -> Result<()> {
+        if let Some(Stmt { kind: StmtKind::VarDecl { name, name_span, ty: None, init: None, resolved, .. }, .. }) = var
+        {
+            let Some(&t) = self.branch_types.get(name.as_str()) else {
+                return Err(Diagnostic::error(*name_span, "a variable without any value is not supported"));
+            };
+            *resolved = t;
         }
         Ok(())
     }
@@ -4216,11 +4278,21 @@ impl Checker {
                     Some(t) => Some(self.resolve_value_type(t)?),
                     None => None,
                 };
+                let branches = self.branch_vars.contains(&name_span.start);
+                if init.is_none() && branches && annotated.is_none() {
+                    // The first branch gives the type (see `Assign`).
+                    *name = self.declare(name, *name_span, Type::Unknown, *mutable)?;
+                    if !*mutable {
+                        self.let_keywords.insert(name.clone(), Span::new(stmt_start, stmt_start + 3));
+                        self.deferred.insert(name.clone());
+                    }
+                    return Ok(());
+                }
                 if init.is_none() {
                     let Some(t) = annotated else {
                         return Err(Diagnostic::error(*name_span, "type annotation missing in pattern"));
                     };
-                    if self.scopes.len() == 1 && self.ret_ty.is_none() {
+                    if self.scopes.len() == 1 && self.ret_ty.is_none() && !branches {
                         return Err(Diagnostic::error(
                             *name_span,
                             "global variables without an initial value are not supported yet",
@@ -4452,7 +4524,18 @@ impl Checker {
                 s.kind = StmtKind::Block(Block { stmts });
                 return self.stmt(s);
             }
+            // A branch of an `if` or `switch` expression without a value.
+            StmtKind::Assign { value, .. } | StmtKind::Return(Some(value))
+                if value.span == s.span && self.never_returns(value) =>
+            {
+                let e = std::mem::replace(value, Expr::new(ExprKind::Nil, s.span));
+                s.kind = StmtKind::Expr(e);
+                return self.stmt(s);
+            }
             StmtKind::Assign { target, op, value } => {
+                if value.span == s.span {
+                    self.branch_type(target, value)?;
+                }
                 if matches!(op, AssignOp::Assign)
                     && let (ExprKind::Name(a), ExprKind::Name(b)) = (&target.kind, &value.kind)
                     && a == b
@@ -4730,10 +4813,16 @@ impl Checker {
                     let Some(e) = value else {
                         return Err(Diagnostic::error(s.span, "non-void closure should return a value"));
                     };
-                    let t = self.expr(e, None)?;
-                    if matches!(t, Type::Nil | Type::Void) {
+                    let mut checked = e.clone();
+                    let t = self.expr(&mut checked, None)?;
+                    if t == Type::Nil {
                         return Err(Diagnostic::error(e.span, "'nil' requires a contextual type"));
                     }
+                    if t == Type::Void {
+                        self.ret_ty = Some(t);
+                        return self.stmt(s);
+                    }
+                    *e = checked;
                     let t = if self.nil_returns && t.optional_inner().is_none() { Type::optional(t) } else { t };
                     self.convert(e, t)?;
                     self.ret_ty = Some(t);
@@ -5581,7 +5670,7 @@ impl Checker {
                                 format!("functions with 'inout' parameters cannot be used as values yet ('{n}')"),
                             ));
                         }
-                        let t = Type::func_maybe_throwing(sig.params.clone(), sig.ret, sig.throws.is_some());
+                        let t = Type::func_effects(sig.params.clone(), sig.ret, sig.throws.is_some(), sig.is_async);
                         e.kind = ExprKind::FuncRef(sig.symbol.clone());
                         e.ty = t;
                         return Ok(t);
@@ -7069,6 +7158,19 @@ impl Checker {
                 if let Some(base) = self.implicit_static_base(expected, name, *nspan) {
                     *callee = Callee::Method(Box::new(base), name.clone(), *nspan);
                     return self.call(e, expected);
+                }
+                // `.random()` where a `Bool` is expected.
+                if let Some(t) = expected
+                    .filter(|_| matches!(name.as_str(), "random" | "init"))
+                    .filter(|t| t.is_numeric() || matches!(t, Type::Bool | Type::String | Type::Character))
+                {
+                    *callee = if name == "init" {
+                        Callee::Name(t.to_string(), *nspan)
+                    } else {
+                        let base = Expr::new(ExprKind::Name(t.to_string()), *nspan);
+                        Callee::Method(Box::new(base), name.clone(), *nspan)
+                    };
+                    return self.expr(e, expected);
                 }
                 let Some(Type::Enum(id)) = expected else {
                     return Err(Diagnostic::error(
@@ -9247,6 +9349,9 @@ impl Checker {
             }
             let single = c.body.stmts.len() == 1
                 && matches!(&c.body.stmts[0].kind, StmtKind::Expr(e) if ret.is_none() || !self.never_returns(e));
+            if ret != Some(Type::Void) {
+                return_branch_values(&mut c.body);
+            }
             if ret.is_none() {
                 // Infer the result from a single-expression body.
                 ret = Some(match &c.body.stmts.first() {
@@ -10916,4 +11021,14 @@ fn allow_slice(e: &mut Expr) {
 /// `N`, for the library's `__InlineArrayN` (`InlineArray<N, Element>`).
 fn inline_array_count(name: &str) -> Option<u64> {
     name.strip_prefix("__InlineArray")?.parse().ok()
+}
+
+/// The values of the branches of an `if` or `switch` that is all of a body
+/// are what the body returns.
+fn return_branch_values(body: &mut Block) {
+    if let [s @ Stmt { kind: StmtKind::If { .. } | StmtKind::Switch { .. }, .. }] = body.stmts.as_mut_slice()
+        && crate::parser::has_branch_values(s)
+    {
+        crate::parser::use_branch_values(s, &mut |e| StmtKind::Return(Some(e)));
+    }
 }

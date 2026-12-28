@@ -249,3 +249,26 @@ print(f(1, x: 2))
 // implicit super.init with several to choose from: 3:14 'super.init' isn't called on all paths before returning from initializer
 class A { init() {} ; init(x: Int) {} }
 class B: A { init(y: Int) { } }
+// if expression without an else: 2:9 'if' must have an unconditional 'else' to be used as expression
+let x = if 2 > 1 { 1 }
+// if expression whose branch has two statements: 2:34 non-expression branch of 'if' expression may only end with a 'throw'
+let x = if 2 > 1 { print("x"); 2 } else { 3 }
+// if expression with branches of two types: 2:33 branches have mismatching types 'Double' and 'Int'
+let x = if 1 > 2 { 1.5 } else { 2 }
+// if expression with a nil branch: 2:33 'nil' requires a contextual type
+let x = if 1 > 2 { 1.5 } else { nil }
+// if expression inside another: 2:11 'if' may only be used as expression in return, throw, or as the source of an assignment
+print(1 + if true { 1 } else { 2 })
+// switch expression in parentheses: 2:10 'switch' may only be used as expression in return, throw, or as the source of an assignment
+let a = (switch 1 { default: 2 })
+// unknown case that is not the last: 3:1 '@unknown' can only be applied to the last case in a switch
+switch 1 {
+@unknown case _: print(1)
+default: print(2) }
+// unknown case with a pattern: 3:15 '@unknown' is only supported for catch-all cases ("case _")
+switch 1 {
+@unknown case 1: print(1)
+default: print(2) }
+// switch expression whose branch has two statements: 3:18 non-expression branch of 'switch' expression may only end with a 'throw' or 'fallthrough'
+let x = switch 1 {
+default: 2 ; 1 + 3 }

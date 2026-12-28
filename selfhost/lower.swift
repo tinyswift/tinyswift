@@ -1221,7 +1221,7 @@ final class Lower {
                 return
             }
         }
-        try statements(stmts)
+        try statements(same(f.ret, .void) ? stmts : returningBranches(stmts))
     }
 
     // Returns `v` (an owned value, or nothing), or throws `error`.

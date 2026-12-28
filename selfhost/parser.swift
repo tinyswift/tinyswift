@@ -311,6 +311,105 @@ indirect enum StmtKind {
     case localFunc(FuncDecl)
 }
 
+// Throws unless every branch of an `if` or `switch` gives a value, so that it
+// can be used as an expression.
+// `ends` says where blocks end, by where their last statements start.
+func checkBranches(_ s: Stmt, _ ends: [Int: Int] = [:]) throws {
+    switch s.kind {
+    case .ifStmt(_, let then, let els):
+        guard let other = els else {
+            throw ParseError(message: "'if' must have an unconditional 'else' to be used as expression", at: s.at, end: s.end)
+        }
+        try checkBranch(then, "if", s, ends)
+        try checkBranch(other, "if", s, ends)
+    case .switchStmt(_, let cases):
+        for c in cases {
+            try checkBranch(c.body, "switch", s, ends)
+        }
+    default:
+        break
+    }
+}
+
+// The error for an `if` or `switch` (`word`) used as a part of an expression.
+func misplacedBranches(_ word: String, _ at: Int, _ end: Int) -> ParseError {
+    return ParseError(
+        message: "'\(word)' may only be used as expression in return, throw, or as the source of an assignment", at: at,
+        end: end)
+}
+
+func checkBranch(_ b: [Stmt], _ what: String, _ s: Stmt, _ ends: [Int: Int]) throws {
+    if b.count == 1 {
+        switch b[0].kind {
+        case .expr, .throwStmt:
+            return
+        case .ifStmt, .switchStmt:
+            try checkBranches(b[0], ends)
+            return
+        default:
+            break
+        }
+    }
+    guard let last = b.last else {
+        throw ParseError(message: "expected expression in branch of '\(what)' expression", at: s.at, end: s.end)
+    }
+    let end = ends[last.at]
+    throw ParseError(
+        message:
+        "non-expression branch of '\(what)' expression may only end with a 'throw'\(what == "switch" ? " or 'fallthrough'" : "")",
+        at: end ?? last.at, end: end == nil ? last.end : noPlace)
+}
+
+// The `if` or `switch` `s` (see `checkBranches`), whose branches do with their
+// values what `make` says. These statements are where the value is.
+func usingBranches(_ s: Stmt, _ make: (Expr) -> Stmt) -> Stmt {
+    var kind = s.kind
+    switch s.kind {
+    case .ifStmt(let conds, let then, let els):
+        kind = .ifStmt(conds, usingBranch(then, make), usingBranch(els ?? [], make))
+    case .switchStmt(let subject, let cases):
+        var new: [SwitchCase] = []
+        for c in cases {
+            new.append(
+                SwitchCase(patterns: c.patterns, guardExpr: c.guardExpr, body: usingBranch(c.body, make), at: c.at, end: c.end))
+        }
+        kind = .switchStmt(subject, new)
+    default:
+        break
+    }
+    return Stmt(kind: kind, at: s.at, namesAt: s.namesAt, end: s.end)
+}
+
+func usingBranch(_ b: [Stmt], _ make: (Expr) -> Stmt) -> [Stmt] {
+    switch b[0].kind {
+    case .expr(let e):
+        return [make(e).placed(e.at, end: e.end)]
+    case .ifStmt, .switchStmt:
+        return [usingBranches(b[0], make)]
+    default:
+        return b
+    }
+}
+
+// The values of the branches of an `if` or `switch` that is all of `body`
+// are what the body returns.
+func returningBranches(_ body: [Stmt]) -> [Stmt] {
+    if body.count == 1 {
+        switch body[0].kind {
+        case .ifStmt, .switchStmt:
+            do {
+                try checkBranches(body[0])
+                return [usingBranches(body[0]) { Stmt.returnStmt($0) }]
+            } catch {
+                return body
+            }
+        default:
+            break
+        }
+    }
+    return body
+}
+
 // A statement.
 struct Stmt {
     let kind: StmtKind
@@ -329,6 +428,14 @@ struct Stmt {
             x.end = end
         }
         return x
+    }
+
+    // The `if` or `switch` whose branches give the variable declared here its
+    // value, in the statement after this one.
+    var branches: [Stmt] = []
+
+    func placed(like s: Stmt) -> Stmt {
+        return placed(s.at, end: s.end)
     }
 
     static func varDecl(_ a: Bool, _ b: String, _ c: TypeRef?, _ d: Expr?) -> Stmt {
@@ -1213,8 +1320,12 @@ func memberwiseInit(_ fields: [Field], _ place: Int) -> FuncDecl {
         guard let ty = f.type else {
             continue
         }
+        var given = f.defaultValue
+        if f.mutable && given == nil, case .optional = ty.kind {
+            given = Expr.null.placed(f.at, end: f.end)
+        }
         params.append(
-            FuncParam(label: f.name, name: f.name, type: ty, defaultValue: f.defaultValue, isInout: false, convention: "",
+            FuncParam(label: f.name, name: f.name, type: ty, defaultValue: given, isInout: false, convention: "",
                 at: f.at, end: f.end))
         stmts.append(Stmt.assign(.member(.selfRef, f.name), "=", .name(f.name)).placed(f.at, end: noPlace))
     }
@@ -1602,6 +1713,10 @@ struct Parser {
     // After a declaration of a variable: its first token, and where its name
     // starts. A comma may follow, and another variable.
     var varsFrom: (Int, Int)? = nil
+    // Statements that follow the one just parsed.
+    var after: [Stmt] = []
+    // Where blocks of several statements end, by where the last one starts.
+    var blockEnds: [Int: Int] = [:]
     // Variables with the access level of another one: where the names of both
     // start.
     var sameAccess: [(Int, Int)] = []
@@ -2261,8 +2376,12 @@ struct Parser {
         case "{":
             return try closureExpr()
         case ".":
-            let name = identAt(0)
+            var name = identAt(0)
             let start = here()
+            if isPunct("init") && isPunctAt(1, "(") {
+                // `.init(x)`, of the type that is expected here.
+                name = "init"
+            }
             if name.isEmpty {
                 throw ParseError(message: "expected member name following '.', found \(found())")
             }
@@ -2302,6 +2421,8 @@ struct Parser {
             }
             try distinctLabels(labels, open)
             return .tuple(labels, elems)
+        case "if", "switch":
+            throw misplacedBranches(p, lastPlace(), lastEnd())
         default:
             throw ParseError(message: "expected expression, found '\(p)'", at: lastPlace())
         }
@@ -2833,6 +2954,10 @@ struct Parser {
                 try endOfStmt()
             } else {
                 out.append(.statement(try stmt()))
+                for s in after {
+                    out.append(.statement(s))
+                }
+                after = []
             }
         }
         out += nested
@@ -4220,6 +4345,7 @@ struct Parser {
         var stmts: [Stmt] = []
         while true {
             if eat("}") {
+                endsWith(stmts)
                 return stmts
             }
             if atEnd() {
@@ -4227,6 +4353,8 @@ struct Parser {
             }
             if !eat(";") {
                 stmts.append(try stmt())
+                stmts += after
+                after = []
             }
         }
     }
@@ -4237,6 +4365,8 @@ struct Parser {
         while !atEnd() {
             if !eat(";") {
                 stmts.append(try stmt())
+                stmts += after
+                after = []
             }
         }
         return stmts
@@ -4286,6 +4416,9 @@ struct Parser {
             return
         }
         if eat(";") {
+            return
+        }
+        if jumps.inSwitch && (isPunct("case") || isPunct("default")) {
             return
         }
         if !token().newlineBefore && !isPunct("}") && !atEnd() {
@@ -4403,6 +4536,71 @@ struct Parser {
         noTrailing = true
         defer { noTrailing = saved }
         return try binary(Prec.coalesce + 2)
+    }
+
+    // Notes where the block `stmts` ends: at the last token.
+    mutating func endsWith(_ stmts: [Stmt]) {
+        if stmts.count > 1 {
+            blockEnds[stmts[stmts.count - 1].at] = lastPlace()
+        }
+    }
+
+    // At an `if` or `switch`, where an expression goes.
+    func atBranches() -> Bool {
+        return isPunct("if") || isPunct("switch")
+    }
+
+    // An `if` or `switch` used as an expression: a statement whose branches
+    // do with their values what `make` says.
+    mutating func branches(_ make: (Expr) -> Stmt) throws -> Stmt {
+        return usingBranches(try branchStmt(), make)
+    }
+
+    // An `if` or `switch` whose branches all have values. `as T` after it
+    // applies to each of them.
+    mutating func branchStmt() throws -> Stmt {
+        let start = here()
+        let word = isPunct("if") ? "if" : "switch"
+        let end = token().end
+        var s = try word == "if" ? ifStmt() : switchStmt().placed(start, end: lastEnd())
+        try checkBranches(s, blockEnds)
+        while isIdent("as") && !token().newlineBefore && !isPunctAt(1, "?") && !isPunctAt(1, "!") {
+            _ = bump()
+            let ty = try typeRef()
+            s = usingBranches(s) { Stmt.expr(Expr.cast($0, "as", ty).placed($0.at, end: $0.end)) }
+        }
+        let ends = isPunct("}") || isPunct(";") || isPunct(",") || isPunct("case") || isPunct("default") || atEnd()
+        if !token().newlineBefore && !ends {
+            throw misplacedBranches(word, start, end)
+        }
+        return s
+    }
+
+    // `let name: ty = if ...`: a variable without a value, and then the
+    // statement whose branches each give it one.
+    mutating func branchesVar(_ mutable: Bool, _ name: String, _ place: Int, _ ty: TypeRef?) throws -> Stmt {
+        let from = pos
+        let s = try branchStmt()
+        // Inside, the name may mean something else: then the value goes
+        // through a variable with another name.
+        var hidden = false
+        for k in from..<pos where identText(toks[k]) == name {
+            hidden = true
+        }
+        let first = hidden ? "$branches_\(name)" : name
+        var target = Expr.name(first).placed(place, end: place + name.utf8.count)
+        target.nameAt = place
+        let to = target
+        after.append(usingBranches(s) { Stmt.assign(to, "=", $0) })
+        var declared = Stmt.varDecl(hidden ? false : mutable, first, ty, nil)
+        declared.namesAt = [place]
+        declared.branches = [s]
+        if hidden {
+            var last = Stmt.varDecl(mutable, name, nil, to).placed(place, end: place + name.utf8.count)
+            last.namesAt = [place]
+            after.append(last)
+        }
+        return declared
     }
 
     mutating func stmt() throws -> Stmt {
@@ -4532,7 +4730,14 @@ struct Parser {
                 let place = nameAt
                 let ty = try varType()
                 var initial: Expr? = nil
-                if eat("=") {
+                let assigned = eat("=")
+                if assigned && atBranches() {
+                    s = try branchesVar(mutable, name, place, ty)
+                    varsFrom = (from, place)
+                    try endOfStmt()
+                    return s
+                }
+                if assigned {
                     initial = try expr()
                 }
                 if ty == nil && initial == nil {
@@ -4563,7 +4768,10 @@ struct Parser {
             if jumps.inDefer {
                 throw ParseError(message: "'return' cannot transfer control out of a defer statement", at: start)
             }
-            if token().newlineBefore || isPunct("}") || isPunct(";") || atEnd() {
+            if atBranches() {
+                // On the next line, too.
+                return try branches { Stmt.returnStmt($0) }
+            } else if token().newlineBefore || isPunct("}") || isPunct(";") || atEnd() {
                 s = .returnStmt(nil)
             } else {
                 s = .returnStmt(try expr())
@@ -4618,6 +4826,9 @@ struct Parser {
             ]
             if assignments.contains(op) {
                 _ = bump()
+                if atBranches() {
+                    return try branches { Stmt.assign(e, op, $0) }
+                }
                 s = .assign(e, op, try expr())
                 if marked {
                     // `unsafe` in front of an assignment covers both sides.
@@ -4773,6 +4984,11 @@ struct Parser {
         return try identName("loop variable")
     }
 
+    // At `@unknown default` or `@unknown case`.
+    func atUnknownCase() -> Bool {
+        return isIdent("@unknown") && (isPunctAt(1, "case") || isPunctAt(1, "default"))
+    }
+
     mutating func switchStmt() throws -> Stmt {
         let start = here()
         try expect("switch")
@@ -4786,10 +5002,29 @@ struct Parser {
             let place = here()
             var patterns: [Pattern] = []
             var guardExpr: Expr? = nil
+            // `@unknown default`: there are no cases to come that it could
+            // warn about.
+            let unknown = atUnknownCase()
+            let mark = token().end
+            if unknown {
+                _ = bump()
+            }
             if eat("default") {
+                if !isPunct(":") && !isPunct("where") {
+                    throw ParseError(message: "expected ':' after 'default'", at: lastPlace(), end: lastEnd())
+                }
             } else if eat("case") {
                 while true {
-                    patterns.append(try pattern(""))
+                    let start = here()
+                    let first = token().end
+                    let p = try pattern("")
+                    patterns.append(p)
+                    if unknown {
+                        guard case .wildcard = p.kind else {
+                            throw ParseError(
+                                message: "'@unknown' is only supported for catch-all cases (\"case _\")", at: start, end: first)
+                        }
+                    }
                     if !eat(",") {
                         break
                     }
@@ -4807,16 +5042,23 @@ struct Parser {
             try expect(":", "after case pattern")
             let end = lastEnd()
             var stmts: [Stmt] = []
-            while !isPunct("case") && !isPunct("default") && !isPunct("}") && !atEnd() {
+            while !isPunct("case") && !isPunct("default") && !isPunct("}") && !atEnd() && !atUnknownCase() {
                 if !eat(";") {
                     stmts.append(try stmt())
+                    stmts += after
+                    after = []
                 }
             }
+            endsWith(stmts)
             if stmts.isEmpty {
                 let label = patterns.isEmpty ? "default" : "case"
                 throw ParseError(
                     message: "'\(label)' label in a 'switch' must have at least one executable statement", at: place,
                     end: end, notes: ["add 'break' to do nothing"])
+            }
+            if unknown && !isPunct("}") {
+                throw ParseError(
+                    message: "'@unknown' can only be applied to the last case in a switch", at: place, end: mark)
             }
             cases.append(SwitchCase(patterns: patterns, guardExpr: guardExpr, body: stmts, at: place, end: end))
         }

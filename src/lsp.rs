@@ -936,7 +936,9 @@ fn symbols(text: &str, modules: &[String]) -> Vec<Symbol> {
                 out.push(sym(name, TYPE_PARAMETER, *span, *name_span, Vec::new()))
             }
             Item::Stmt(s) => {
-                if let StmtKind::VarDecl { name, name_span, .. } = &s.kind {
+                if let StmtKind::VarDecl { name, name_span, .. } = &s.kind
+                    && !name.starts_with('$')
+                {
                     out.push(sym(name, VARIABLE, s.span, *name_span, Vec::new()));
                 }
             }

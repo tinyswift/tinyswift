@@ -1369,6 +1369,9 @@ extension Lower {
             x.body = locked(x.body, ret)
         }
         var single = false
+        if !same(ret, .void) {
+            x.body = returningBranches(x.body)
+        }
         if x.body.count == 1, case .expr(let e) = x.body[0].kind, !c.neverReturns(e) {
             single = true
         }
