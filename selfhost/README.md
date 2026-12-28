@@ -119,7 +119,7 @@ with the unrelated-cast check, `===`, `weak`/`unowned` properties,
 `deinit`, and property changes through `let` references. Protocols
 too: method and property requirements, refinement and its cycles,
 protocol extensions copied into conforming types, extensions of user
-types and of `String` ([`builtinextensions.swift`](builtinextensions.swift)), and `Equatable` (synthesized `==`) and `CustomStringConvertible`
+types and of built-in ones ([`builtinextensions.swift`](builtinextensions.swift)), and `Equatable` (synthesized `==`) and `CustomStringConvertible`
 conformances. Computed properties (getters, setters, overrides, protocol
 requirements) and enums with `Int` or `String` raw values come too,
 and so do generic structs, enums and classes, checked once per
