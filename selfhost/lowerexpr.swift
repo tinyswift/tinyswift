@@ -296,7 +296,7 @@ extension Lower {
                 slots.append(wait(own(try value(elems[k], ts[k]))).id)
             }
             forget(mark)
-            return Val(id: object(helper("destroy", t), slots), ty: t, owned: true)
+            return Val(id: make(t, slots), ty: t, owned: true)
         case .implicitMember(let name):
             if let inner = optionalInner(t), name == "none" {
                 return nilValue(inner)
@@ -324,13 +324,17 @@ extension Lower {
     // ---- strings ---------------------------------------------------------
 
     func text(_ s: String) -> Int {
-        return s.isEmpty ? int(0) : op("Int", "string " + irString(s))
+        let v = s.isEmpty ? int(0) : op("Int", "string " + irString(s))
+        if flat {
+            literals[v] = irString(s)
+        }
+        return v
     }
 
     func string(_ pieces: [Piece], _ t: Ty) throws -> Val {
         if case .named = t, case .lit(let s) = pieces[0] {
             let scalar = op("UInt32", "const \(s.unicodeScalars[0].value)")
-            return Val(id: object(helper("destroy", t), [scalar]), ty: t, owned: true)
+            return Val(id: make(t, [scalar]), ty: t, owned: true)
         }
         var plain = true
         var all = ""
@@ -345,6 +349,7 @@ extension Lower {
         if plain {
             return Val(id: text(all), ty: t)
         }
+        try allocates("string interpolation")
         var out = int(0)
         for p in pieces {
             switch p {
@@ -366,12 +371,36 @@ extension Lower {
 
     // The string `s` appended to `buffer`, which is taken over.
     func append(_ buffer: Int, _ s: Int) -> Int {
+        if flat {
+            // `print` writes each part at once.
+            if let literal = literals[s] {
+                emit("print " + literal)
+            } else {
+                _ = callRaw("rt:_tsWriteString", [s], [])
+            }
+            return buffer
+        }
         return callRaw("rt:_tsStrAppend", [buffer, s], ["Int"])[0]
     }
 
     // Appends what `print` shows for `v`; `nested` values, inside others,
     // are quoted and name their module.
     func show(_ buffer: Int, _ v: Val, _ nested: Bool) throws -> Int {
+        if flat {
+            switch v.ty {
+            case .int, .double, .bool, .sized:
+                emit("print %\(v.id)")
+                return buffer
+            case .string, .character:
+                if nested {
+                    _ = callRaw("rt:_tsWriteEscaped", [v.id], [])
+                    return buffer
+                }
+                return append(buffer, v.id)
+            default:
+                break
+            }
+        }
         switch v.ty {
         case .int:
             return callRaw("rt:_tsStrAppendInt", [buffer, v.id], ["Int"])[0]
@@ -430,6 +459,9 @@ extension Lower {
             if case .function(let ps, let r, _) = t, sameTypes(ps, sig.params), same(r, sig.ret),
                 let uid = localFuncs[sig.unique]
             {
+                if !locals[uid].flat.isEmpty {
+                    try allocates("a closure that captures variables")
+                }
                 var v = read(uid)
                 v.ty = t
                 return v
@@ -439,7 +471,8 @@ extension Lower {
             return try lower(.member(.selfRef, n), nil)
         }
         if let sig = c.funcValue(n, t) {
-            return Val(id: object(helper("destroy", t), [address(try thunk(sig))]), ty: t, owned: true)
+            let code = address(try thunk(sig))
+            return Val(id: flat ? code : object(helper("destroy", t), [code]), ty: t, owned: true)
         }
         throw missing("the value '\(n)'")
     }
@@ -552,7 +585,8 @@ extension Lower {
         for g in c.structs[owner]!.staticGetters where g.name == name {
             return Val(id: callRaw(need(g.symbol), [], [irType(g.ret)])[0], ty: g.ret, owned: true)
         }
-        return Val(id: int(2 + caseIndex(owner, name)), ty: t)
+        let number = int(2 + caseIndex(owner, name))
+        return Val(id: isFlat(.named(owner)) && flat ? make(.named(owner), [number]) : number, ty: t)
     }
 
     func caseIndex(_ n: String, _ name: String) -> Int {
@@ -632,6 +666,7 @@ extension Lower {
             case .double:
                 return try library("__tsDoubleDescription", [v])
             default:
+                try allocates("'description'")
                 return Val(id: try show(int(0), v, false), ty: .string, owned: true)
             }
         }
@@ -1117,7 +1152,6 @@ extension Lower {
             drop(v)
             return Val(id: is_, ty: .bool)
         }
-        let isBox = isWrapped(target)
         if kind == "as!" {
             let fails = branch(is_)
             let go = edge()
@@ -1131,17 +1165,17 @@ extension Lower {
             callRaw(dispatcher("castFails", from, Sig(name: qualifiedName(target), labels: [], params: [], ret: .void)), [v.id], [])
             terminate("unreachable")
             resume(go)
-            return isBox ? slot(v, 16, target, false) : Val(id: v.id, ty: target, owned: v.owned, risk: v.risk)
+            return unwrapped(v, target)
         }
         let depth = f.env.count
         let held = own(v)
         let no = branch(is_)
-        let r = isBox ? slot(held, 16, target, false) : Val(id: held.id, ty: target, owned: true)
+        let r = unwrapped(held, target)
         let yes = edge(own(wrap(r)).id)
         resume(no)
         drop(held)
         let none = nilValue(target)
-        return Val(id: join([yes, edge(none.id)], depth, "Int"), ty: .optional(target), owned: true)
+        return Val(id: join([yes, edge(none.id)], depth, irType(none.ty)), ty: none.ty, owned: true)
     }
 
     // ---- collections -----------------------------------------------------
@@ -1365,6 +1399,9 @@ extension Lower {
             }
             counted.append(l.cell ? .string : l.ty)
         }
+        if flat {
+            return Val(id: slots[0], ty: t)
+        }
         let blanks = Array(repeating: "", count: counted.count)
         // Closures destroy alike if they hold alike things.
         return Val(id: object(helper("destroyClosure", .tuple(blanks, counted)), slots), ty: t, owned: true)
@@ -1426,6 +1463,10 @@ extension Lower {
         c.scopes.removeLast()
         c.ret = savedRet
         c.inInit = savedInit
+        if flat && !f.captured.isEmpty {
+            types[0] = capturesType(f.captured)
+        }
+        lastEnvironment = types[0]
         finish(types, resultTypes(ret, finals))
         lastCaptured = f.captured
         stateUsed = f.usesState

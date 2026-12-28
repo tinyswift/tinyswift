@@ -29,7 +29,7 @@ func generateC(_ backend: String, _ o: Options, _ ir: String) throws -> (String,
     guard let text = linked else {
         throw UsageError(message: "cannot run '\(backend)' (set TINYSWIFT_BACKEND to the Rust compiler)")
     }
-    let generator = CBackend(text)
+    let generator = CBackend(text, noAlloc: o.noAlloc)
     let c = try generator.generate()
     return (c, generator.parallel)
 }

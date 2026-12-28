@@ -1080,8 +1080,7 @@ Status: ✅ done · 🚧 in progress · ⏳ planned
   (`ported_compiler_builds_itself` in `tests/selfhost.rs`). Every test
   program it compiles prints what it should, including those with C
   pointers, JSON coding, `#if` and checks for overlapping accesses. Left:
-  C functions with structs or callbacks, volatile registers and Wasm
-  exports.
+  C functions with structs or callbacks, and Wasm exports.
 * ✅ **Tasks through the ported front end**: they suspend and wait for each
   other, and child tasks run on several CPU cores under the same rules as in
   the Rust front end (`selfhost/parallel.swift`). `pfib(40)` with `async let`
@@ -1097,7 +1096,11 @@ Status: ✅ done · 🚧 in progress · ⏳ planned
   so C gets the same front end, optimizer and runtime library as the other
   back ends. The tool built from its own C compiles itself to the same C.
   The C also runs without an operating system, with an array as memory.
-  Still Rust only: `--no-alloc` and volatile registers, for firmware.
+* ✅ **Firmware from the tool in tinyswift**: `--no-alloc` (structs, enums and
+  optionals become plain numbers, `selfhost/flatten.swift`),
+  `--strict-memory-safety` and volatile registers. The Cortex-M3 example
+  takes 5.9 KB, down from 9.2 KB, and `scripts/embedded.sh` no longer uses
+  the C back end in Rust.
 
 ## How we keep it honest
 

@@ -245,7 +245,14 @@ counts ([`parallel.tir`](parallel.tir) instead of [`one.tir`](one.tir)),
 locks for actors, and an error slot for each thread.
 
 Not lowered: C functions that take or return structs or function pointers,
-`@_expose(wasm)` and volatile registers.
+`@_expose(wasm)`.
+
+With `--no-alloc` there are no objects: a struct, tuple, optional or enum is
+the numbers it consists of ([`flatten.swift`](flatten.swift)), nothing is
+counted, and what would need a heap is an error ([`safety.swift`](safety.swift)
+has the rules, and those of `--strict-memory-safety`). `print` writes each part
+at once. The C for such a program has no memory of its own but constants, and
+4 KiB to work on if it prints or parses a `Double`.
 
 ## Step 5: the command line tool (done)
 
@@ -322,8 +329,7 @@ target/selfhost/bin/tinyswift run examples/fib.swift
 The Rust compiler is called `tinyswift-backend` there, and
 `$TINYSWIFT_BACKEND` names another one. What the port cannot do yet is given
 to the Rust compiler with the same arguments, so every command and program
-still works: `--no-alloc`, `--strict-memory-safety`, programs with volatile
-registers and what else isn't lowered (below). With
+still works. With
 `TINYSWIFT_ONLY_PORTED=1` that is an error instead, which is how the tests
 make sure that the port did the work.
 
@@ -339,10 +345,8 @@ with imports from Wasm modules (`@_extern(wasm)`), which the port can't check.
 
 ## Next steps
 
-1. What isn't lowered yet: C functions with structs or callbacks, Wasm
-   exports, and volatile registers.
-2. `--no-alloc` needs a lowering that keeps structs and optional numbers out
-   of the heap.
+1. What isn't lowered yet: C functions with structs or callbacks, and
+   Wasm exports.
 
 The optimizer, the interpreter and the other back ends are in Rust, behind
 tinyIR.

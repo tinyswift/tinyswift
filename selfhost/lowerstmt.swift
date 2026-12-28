@@ -411,23 +411,24 @@ extension Lower {
                 throw missing("this pattern")
             }
             let index = 2 + caseIndex(n, name)
-            if k.payload.isEmpty {
+            if k.payload.isEmpty && !(flat && isFlat(v.ty)) {
                 return [branch(binary("Bool", "eq", v.id, int(index)))]
             }
             var tag = v.id
             if let t = tags[v.id] {
                 tag = t
             } else {
-                tag = callRaw("$tag", [v.id], ["Int"])[0]
+                tag = self.tag(v)
             }
             var no = [branch(binary("Bool", "eq", tag, int(index)))]
+            let start = payloadStart(n, name)
             for i in 0..<subs.count {
                 if case .wildcard = subs[i].kind {
                     continue
                 }
-                var x = Val(id: load(k.payload[i], v.id, 24 + 8 * i), ty: k.payload[i], risk: v.risk)
+                var x = Val(id: load(k.payload[i], v.id, start + 8 * i), ty: k.payload[i], risk: v.risk)
                 if v.risk > 0 {
-                    x = movable(x, .memory(v.id, 24 + 8 * i))
+                    x = movable(x, .memory(v.id, start + 8 * i))
                 }
                 no += try pattern(subs[i], x, &bound)
             }
@@ -681,7 +682,7 @@ extension Lower {
         }
         let savedTags = tags
         if case .named(let n) = v.ty, info(n).isEnum, !isPlainEnum(n) {
-            tags[v.id] = callRaw("$tag", [v.id], ["Int"])[0]
+            tags[v.id] = tag(v)
         }
         enter(Loop(label: label, isLoop: false, unlabeled: true, scopes: scopes.count, depth: f.env.count))
         let inside = f.env.count
@@ -761,7 +762,7 @@ extension Lower {
                 let t = try c.resolveValue(r)
                 if c.memberOwner(t) != nil {
                     no.append(branch(callRaw(typeTest(t), [e.id], ["Bool"])[0]))
-                    x = isWrapped(t) ? slot(e, 16, t, false) : Val(id: e.id, ty: t)
+                    x = unwrapped(e, t)
                 }
             } else if k.pattern == nil {
                 try declare("error", e, false)
@@ -821,6 +822,20 @@ extension Lower {
         try closureBody(name, names, sig.params, sig.inouts, sig.ret, d.body, single, uid)
         if d.mainActor {
             out[out.count - 1].needsMain = true
+        }
+        if flat && !lastCaptured.isEmpty {
+            var offsets: [Int] = []
+            var values: [Int] = []
+            for (k, x) in lastCaptured.enumerated() {
+                if locals[x].cell {
+                    throw CheckError(message: withoutHeap("a local function that captures variables"), at: d.nameAt)
+                }
+                offsets.append(24 + 8 * k)
+                values.append(raw(x))
+            }
+            locals[uid].flat = lastEnvironment
+            f.env[locals[uid].index] = makeFlat(lastEnvironment, offsets, values)
+            return
         }
         let object = closureObject(name, t)
         f.env[locals[uid].index] = object.id

@@ -829,10 +829,25 @@ func _tsWriteString(_ s: Int) {
     }
 }
 
+/// Writes `s` as `_tsStrAppendEscaped` shows it, without using the heap.
 func _tsWriteEscaped(_ s: Int) {
-    let e = _tsStrAppendEscaped(0, s)
-    _tsWriteString(e)
-    _tsFree(e, 32 + Int(_tsLoad64(e + 24)))
+    _tsStore8(_intText(), 34)
+    _tsWrite(_intText(), 1)
+    let n = _tsStrCount(s)
+    var start = 0
+    var i = 0
+    while i < n {
+        let k = _escape(Int(_tsLoad8(s + 32 + i)))
+        if k != 0 {
+            _tsWrite(s + 32 + start, i - start)
+            _tsWrite(_intText(), k)
+            start = i + 1
+        }
+        i += 1
+    }
+    _tsWrite(s + 32 + start, n - start)
+    _tsStore8(_intText(), 34)
+    _tsWrite(_intText(), 1)
 }
 
 func _tsStrEq(_ a: Int, _ b: Int) -> Bool {
