@@ -1,12 +1,14 @@
 #!/usr/bin/env python3
-"""Benchmarks against Go and Rust: the programs in benchmarks/, each written
-in tinyswift, Go and Rust, built with each language's usual release settings.
+"""Benchmarks against Swift, Go and Rust: the programs in benchmarks/, each
+written in Swift, Go and Rust, built with each language's usual release
+settings. tinyswift and Apple's Swift compiler get the same source.
 
     scripts/bench.py                    # all of them; takes a few minutes
     scripts/bench.py fib words          # some
     scripts/bench.py --runs 11 --json results.json
 
-Needs Go, rustc, a C compiler and clang. The tinyswift compiler is
+Needs Go, rustc, a C compiler and clang, and takes Swift along if there is a
+swiftc. The tinyswift compiler is
 $TINYSWIFT, else target/release/tinyswift, which it builds.
 
 A program that prints something else in one language than in the others is
@@ -33,17 +35,27 @@ CONFIGS = [
     "tinyswift (LLVM)",
     "tinyswift (C)",
     "tinyswift (Cranelift)",
+    "Swift",
     "Go",
     "Rust",
     "Rust, overflow checks",
 ]
+if not shutil.which("swiftc"):
+    print("note: there is no swiftc, so this leaves out Swift", file=sys.stderr)
+    CONFIGS.remove("Swift")
 
 
 def build_command(config: str, tinyswift: str, name: str, exe: str) -> list[str]:
     source = f"benchmarks/{name}"
     # What `cargo build --release` passes for a program of one file.
     rust = ["rustc", "--edition=2024", "-C", "opt-level=3", "-C", "strip=debuginfo", "-o", exe, f"{source}.rs"]
+    # What `swift build -c release` passes, and the standard library in the
+    # executable, as in the other languages. macOS has it in the system.
+    swift = ["swiftc", "-O", "-whole-module-optimization", f"{source}.swift", "-o", exe]
+    if sys.platform != "darwin":
+        swift.append("-static-stdlib")
     return {
+        "Swift": swift,
         "tinyswift (LLVM)": [tinyswift, "build", "--backend=llvm", f"{source}.swift", "-o", exe],
         "tinyswift (C)": [tinyswift, "build", "--backend=c", f"{source}.swift", "-o", exe],
         "tinyswift (Cranelift)": [tinyswift, "build", "--backend=cranelift", f"{source}.swift", "-o", exe],
@@ -96,7 +108,7 @@ def machine() -> dict[str, str]:
     elif os.path.exists("/proc/cpuinfo"):
         lines = pathlib.Path("/proc/cpuinfo").read_text().splitlines()
         cpu = next((l.split(": ")[1] for l in lines if l.startswith("model name")), cpu)
-    return {
+    about = {
         "CPU": f"{cpu}, {os.cpu_count()} cores",
         "System": f"{platform.system()} {platform.release()}",
         "C compiler": first_line(os.environ.get("CC", "cc"), "--version"),
@@ -104,6 +116,9 @@ def machine() -> dict[str, str]:
         "Go": first_line("go", "version"),
         "Rust": first_line("rustc", "--version"),
     }
+    if "Swift" in CONFIGS:
+        about["Swift"] = first_line("swiftc", "--version")
+    return about
 
 
 def table(title: str, results: dict, key: str, unit: str, digits: int) -> str:
@@ -117,7 +132,7 @@ def table(title: str, results: dict, key: str, unit: str, digits: int) -> str:
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Benchmarks against Go and Rust.")
+    parser = argparse.ArgumentParser(description="Benchmarks against Swift, Go and Rust.")
     parser.add_argument("programs", nargs="*", help=", ".join(PROGRAMS))
     parser.add_argument("--runs", type=int, default=5)
     parser.add_argument("--json", type=pathlib.Path, help="also write every single measurement here")

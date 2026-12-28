@@ -1,4 +1,5 @@
-# The benchmarks against Go and Rust, with pinned toolchains, so that anyone
+# The benchmarks against Swift, Go and Rust, with pinned toolchains
+# (Swift is the one on GitHub's machine), so that anyone
 # can see where the numbers in benchmarks/README.md come from and repeat them.
 name: Benchmarks
 
@@ -15,7 +16,7 @@ permissions:
 
 jobs:
   benchmarks:
-    name: tinyswift, Go and Rust
+    name: tinyswift, Swift, Go and Rust
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
