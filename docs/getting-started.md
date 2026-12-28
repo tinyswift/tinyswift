@@ -9,9 +9,6 @@ written (`scripts/check-guide.py`).
 
 ## Install
 
-> **There is no release yet.** Until 0.1.0 is out, build tinyswift
-> [from source](#from-source); the rest of this guide works the same.
-
 On Linux (x86-64, ARM64 or RISC-V, any distribution) and macOS 11 or later:
 
 ```

@@ -7,7 +7,7 @@ WebAssembly.
 Every tinyswift program is also a valid Swift program. See
 [ROADMAP.md](ROADMAP.md) for the vision and milestones.
 
-> **Status:** early, and not released yet. The language covers most of
+> **Status:** early: 0.1.0 is the first release. The language covers most of
 > what everyday Swift code uses: structs, enums, classes with ARC, generics,
 > protocols, closures, typed throws, `async`/`await` and actors on all CPU
 > cores, noncopyable types and spans. Much of Swift's standard library is
@@ -21,8 +21,15 @@ to a web server and a WebAssembly module in ten minutes. Or try it in the
 [playground](https://tinyswift.github.io/tinyswift/), without installing
 anything.
 
-There are no downloads yet, so for now build it from source, with Rust
-(1.97+) and a C compiler (`cc`, `gcc` or `clang`):
+On Linux and macOS:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/tinyswift/tinyswift/main/install.sh | sh
+~/.tinyswift/bin/tinyswift run ~/.tinyswift/examples/fib.swift
+```
+
+Or build it from source, with Rust (1.97+) and a C compiler (`cc`, `gcc` or
+`clang`):
 
 ```sh
 cargo build --release

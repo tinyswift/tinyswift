@@ -6,9 +6,7 @@ deliberate steps by someone who can write to this repository.
 1. **Prepare**, in a pull request:
    * the version in `Cargo.toml`, `Cargo.lock` and `selfhost/driver/main.swift`
      (`toolVersion`);
-   * its notes in `docs/release-notes/<version>.md`;
-   * for the first release: the notes that say there is no release yet
-     removed from `docs/getting-started.md` and `README.md`.
+   * its notes in `docs/release-notes/<version>.md`.
 2. **Draft:** on GitHub, Actions → *Release downloads* → *Run workflow*, with
    *draft* ticked. It builds the downloads, installs them and follows the
    getting started guide on every platform, and then puts them into a draft
