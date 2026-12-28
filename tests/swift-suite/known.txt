@@ -67,7 +67,6 @@ test/decl/ext/protocol.swift:413  # accepts: type 'SConforms2a' does not conform
 test/decl/func/special_func_name.swift:37  # accepts: argument passed to call that takes no arguments
 test/decl/func/special_func_name.swift:50  # accepts: type 'S22' has no member 'init'
 test/decl/inherit/inherit.swift:59  # accepts: inheritance from non-protocol, non-class type 'T'
-test/decl/init/default-initialization.swift:113  # accepts: 'super.init' isn't called on all paths before returning from initializer
 test/decl/nested/reserved_name.swift:17  # accepts: type 'S1.Type' has no member 'A'
 test/decl/protocol/associated_type_overrides_conformances.swift:102  # accepts: type 'S11<T>' does not conform to protocol 'P2'
 test/decl/protocol/associated_type_overrides_conformances.swift:108  # accepts: 'P2' requires the types 'T' and 'Never' be equivalent
