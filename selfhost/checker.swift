@@ -12173,8 +12173,19 @@ struct Mover {
         var inner = nested(lent)
         let scope = inner.c.scopes.count - 1
         for k in 0..<cl.captureNames.count {
-            let vt = typeOf(cl.captureValues[k]) ?? .int
-            inner.c.scopes[scope][cl.captureNames[k]] = VarInfo(ty: vt, mutable: false)
+            var value = cl.captureValues[k]
+            var marker = ""
+            if case .call(.name(let n), let margs) = value.kind, n == "__tsWeakCapture" || n == "__tsUnownedCapture" {
+                marker = n
+                value = margs[0].value
+            }
+            var vt = typeOf(value) ?? .int
+            if marker == "__tsWeakCapture" && optionalInner(vt) == nil {
+                vt = .optional(vt)
+            }
+            var held = VarInfo(ty: vt, mutable: false)
+            held.isReference = !marker.isEmpty
+            inner.c.scopes[scope][cl.captureNames[k]] = held
             inner.names[scope][cl.captureNames[k]] = ""
         }
         for k in 0..<ps.count {
