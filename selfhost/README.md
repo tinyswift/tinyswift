@@ -214,6 +214,7 @@ How the code differs from what `src/ir/lower.rs` makes:
   large, faster: the front end compiles itself about ten times as fast when
   built by itself as when built by the Rust compiler, and the binary is much
   smaller. Small structs in tight loops will be slower.
+  Numbers and `Bool` in arrays take only the bytes they need.
 * Every object starts with its count and the address of the function that
   destroys it, which also tells its type (`is`, `as?`, protocol calls).
 * Retains, strings, arrays and dictionaries are in

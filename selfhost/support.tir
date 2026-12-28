@@ -39,142 +39,177 @@ b2:
     return %0
 }
 
-func @$at(Int, Int) -> (Int) {
-b0(%0: Int, %1: Int):
-    %2: Int = call @$count(%0)
-    %3: Int = const 0
-    %4: Bool = le %3, %1
-    check %4, "Fatal error: Index out of range"
-    %5: Bool = lt %1, %2
+func @$at(Int, Int, Int) -> (Int) {
+b0(%0: Int, %1: Int, %2: Int):
+    %3: Int = call @$count(%0)
+    %4: Int = const 0
+    %5: Bool = le %4, %1
     check %5, "Fatal error: Index out of range"
-    %6: Int = const 8
-    %7: Int = wmul %1, %6
+    %6: Bool = lt %1, %3
+    check %6, "Fatal error: Index out of range"
+    %7: Int = wmul %1, %2
     %8: Int = wadd %0, %7
     return %8
 }
 
-func @$destroyArray(Int, Int) -> () {
-b0(%0: Int, %1: Int):
-    %2: Int = load [%0 + 16]
-    %3: Int = const 0
-    %4: Int = const 1
-    %5: Int = const 8
-    %6: Bool = eq %1, %4
-    branch %6, b1(%3), b3
-b1(%7: Int):
-    %8: Bool = lt %7, %2
-    branch %8, b2, b3
+func @$destroyArray(Int, Int, Int) -> () {
+b0(%0: Int, %1: Int, %2: Int):
+    %3: Int = load [%0 + 16]
+    %4: Int = const 0
+    %5: Int = const 1
+    %6: Int = const 8
+    %7: Bool = eq %1, %5
+    branch %7, b1(%4), b3
+b1(%8: Int):
+    %9: Bool = lt %8, %3
+    branch %9, b2, b3
 b2:
-    %9: Int = wmul %7, %5
-    %10: Int = wadd %0, %9
-    %11: Int = load [%10 + 32]
-    call @$release(%11)
-    %12: Int = wadd %7, %4
-    jump b1(%12)
+    %10: Int = wmul %8, %6
+    %11: Int = wadd %0, %10
+    %12: Int = load [%11 + 32]
+    call @$release(%12)
+    %13: Int = wadd %8, %5
+    jump b1(%13)
 b3:
-    %13: Int = load [%0 + 24]
-    %14: Int = wmul %13, %5
-    %15: Int = const 32
-    %16: Int = wadd %14, %15
-    call @rt:_tsFree(%0, %16)
+    %14: Int = load [%0 + 24]
+    %15: Int = wmul %14, %2
+    %16: Int = const 32
+    %17: Int = wadd %15, %16
+    call @rt:_tsFree(%0, %17)
     return
 }
 
-func @$reserve(Int, Int, Int, Int) -> (Int) {
+func @$unique(Int, Int, Int, Int) -> (Int) {
 b0(%0: Int, %1: Int, %2: Int, %3: Int):
     %4: Int = const 0
     %5: Bool = eq %0, %4
     branch %5, b1, b2
 b1:
-    %6: Bool = eq %1, %4
-    branch %6, b3, b5
-b2:
-    %7: Int = call @$references(%0)
-    %8: Int = const 1
-    %9: Bool = eq %7, %8
-    branch %9, b4, b5
-b3:
     return %0
+b2:
+    %6: Int = call @$references(%0)
+    %7: Int = const 1
+    %8: Bool = eq %6, %7
+    branch %8, b1, b3
+b3:
+    %9: Int = call @$grow(%0, %4, %1, %2, %3)
+    return %9
+}
+
+func @$reserve(Int, Int, Int, Int) -> (Int) {
+b0(%0: Int, %1: Int, %2: Int, %3: Int):
+    %4: Int = const 0
+    %5: Int = const 1
+    %6: Bool = eq %0, %4
+    branch %6, b3, b1
+b1:
+    %7: Int = call @$references(%0)
+    %8: Bool = eq %7, %5
+    branch %8, b2, b3
+b2:
+    %9: Int = load [%0 + 16]
+    %10: Int = load [%0 + 24]
+    %11: Bool = lt %9, %10
+    branch %11, b4, b3
+b3:
+    %12: Int = call @$grow(%0, %5, %1, %2, %3)
+    return %12
 b4:
+    return %0
+}
+
+func @$room(Int, Int, Int, Int, Int) -> (Int) {
+b0(%0: Int, %1: Int, %2: Int, %3: Int, %4: Int):
+    %5: Int = const 0
+    %6: Int = const 1
+    %7: Bool = eq %0, %5
+    branch %7, b3, b1
+b1:
+    %8: Int = call @$references(%0)
+    %9: Bool = eq %8, %6
+    branch %9, b2, b3
+b2:
     %10: Int = load [%0 + 16]
     %11: Int = load [%0 + 24]
     %12: Int = wadd %10, %1
     %13: Bool = le %12, %11
-    branch %13, b3, b5
-b5:
-    %14: Int = call @$grow(%0, %1, %2, %3)
+    branch %13, b4, b3
+b3:
+    %14: Int = call @$grow(%0, %1, %2, %3, %4)
     return %14
+b4:
+    return %0
 }
 
-func @$grow(Int, Int, Int, Int) -> (Int) {
-b0(%0: Int, %1: Int, %2: Int, %3: Int):
-    %4: Int = const 0
-    %5: Int = const 1
-    %6: Int = const 8
-    %7: Int = const 32
-    %8: Int = call @$count(%0)
-    %9: Int = wadd %8, %1
-    %10: Bool = eq %1, %4
-    branch %10, b3(%8), b1
+func @$grow(Int, Int, Int, Int, Int) -> (Int) {
+b0(%0: Int, %1: Int, %2: Int, %3: Int, %4: Int):
+    %5: Int = const 0
+    %6: Int = const 1
+    %7: Int = const 8
+    %8: Int = const 32
+    %9: Int = call @$count(%0)
+    %10: Int = wadd %9, %1
+    %11: Bool = eq %1, %5
+    branch %11, b3(%9), b1
 b1:
-    %11: Int = wadd %8, %8
-    %12: Bool = lt %9, %11
-    branch %12, b2(%11), b2(%9)
-b2(%13: Int):
-    %14: Int = const 4
-    %15: Bool = lt %13, %14
-    branch %15, b3(%14), b3(%13)
-b3(%16: Int):
-    %17: Int = wmul %16, %6
-    %18: Int = wadd %17, %7
-    %19: Int = call @rt:_tsAlloc(%18)
-    store [%19], %5
-    store [%19 + 8], %3
-    store [%19 + 16], %8
-    store [%19 + 24], %16
-    jump b4(%4)
-b4(%20: Int):
-    %21: Bool = lt %20, %8
-    branch %21, b5, b6
+    %12: Int = wadd %9, %9
+    %13: Bool = lt %10, %12
+    branch %13, b2(%12), b2(%10)
+b2(%14: Int):
+    %15: Int = const 4
+    %16: Bool = lt %14, %15
+    branch %16, b3(%15), b3(%14)
+b3(%17: Int):
+    %18: Int = wmul %17, %4
+    %19: Int = wadd %18, %8
+    %20: Int = call @rt:_tsAlloc(%19)
+    store [%20], %6
+    store [%20 + 8], %3
+    store [%20 + 16], %9
+    store [%20 + 24], %17
+    %21: Int = wmul %9, %4
+    jump b4(%5)
+b4(%22: Int):
+    %23: Bool = lt %22, %21
+    branch %23, b5, b6
 b5:
-    %22: Int = wmul %20, %6
-    %23: Int = wadd %0, %22
-    %24: Int = wadd %19, %22
-    %25: Int = load [%23 + 32]
-    store [%24 + 32], %25
-    %26: Int = wadd %20, %5
-    jump b4(%26)
+    %24: Int = wadd %0, %22
+    %25: Int = wadd %20, %22
+    %26: Int = load [%24 + 32]
+    store [%25 + 32], %26
+    %27: Int = wadd %22, %7
+    jump b4(%27)
 b6:
-    %27: Bool = eq %0, %4
-    branch %27, b13, b7
+    %28: Bool = eq %0, %5
+    branch %28, b13, b7
 b7:
-    %28: Int = load [%0]
-    %29: Bool = eq %28, %5
-    branch %29, b8, b9
+    %29: Int = load [%0]
+    %30: Bool = eq %29, %6
+    branch %30, b8, b9
 b8:
-    %30: Int = load [%0 + 24]
-    %31: Int = wmul %30, %6
-    %32: Int = wadd %31, %7
-    call @rt:_tsFree(%0, %32)
-    return %19
+    %31: Int = load [%0 + 24]
+    %32: Int = wmul %31, %4
+    %33: Int = wadd %32, %8
+    call @rt:_tsFree(%0, %33)
+    return %20
 b9:
-    %33: Bool = eq %2, %5
-    branch %33, b10(%4), b12
-b10(%34: Int):
-    %35: Bool = lt %34, %8
-    branch %35, b11, b12
+    %34: Bool = eq %2, %6
+    branch %34, b10(%5), b12
+b10(%35: Int):
+    %36: Bool = lt %35, %9
+    branch %36, b11, b12
 b11:
-    %36: Int = wmul %34, %6
-    %37: Int = wadd %19, %36
-    %38: Int = load [%37 + 32]
-    call @$retain(%38)
-    %39: Int = wadd %34, %5
-    jump b10(%39)
+    %37: Int = wmul %35, %7
+    %38: Int = wadd %20, %37
+    %39: Int = load [%38 + 32]
+    call @$retain(%39)
+    %40: Int = wadd %35, %6
+    jump b10(%40)
 b12:
     call @$release(%0)
-    return %19
+    return %20
 b13:
-    return %19
+    return %20
 }
 
 func @$destroyWeakBox(Int) -> () {

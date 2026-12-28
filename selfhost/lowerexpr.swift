@@ -698,7 +698,7 @@ extension Lower {
                 let depth = f.env.count
                 let none = branch(binary("Bool", "ne", n, int(0)))
                 let at = field == "first" ? int(0) : binary("Int", "sub", n, int(1))
-                var x = Val(id: load(elem, element(v.id, at), 32), ty: elem, risk: 2)
+                var x = Val(id: load(elem, element(v.id, at, elem), 32), ty: elem, risk: 2)
                 x = own(wrap(own(x)))
                 let some = edge(x.id)
                 resume(none)
@@ -1146,9 +1146,28 @@ extension Lower {
 
     // ---- collections -----------------------------------------------------
 
-    // The address of an array's element, less 32.
-    func element(_ a: Int, _ i: Int) -> Int {
-        return binary("Int", "wadd", a, binary("Int", "wmul", i, int(8)))
+    // The bytes an array's element takes: numbers and `Bool` are packed.
+    func stride(_ elem: Ty) -> Int {
+        switch irType(elem) {
+        case "Bool", "Int8", "UInt8":
+            return 1
+        case "Int16", "UInt16":
+            return 2
+        case "Int32", "UInt32", "Float":
+            return 4
+        default:
+            return 8
+        }
+    }
+
+    // The address of an array's element, less 32, ...
+    func element(_ a: Int, _ i: Int, _ elem: Ty) -> Int {
+        return binary("Int", "wadd", a, binary("Int", "wmul", i, int(stride(elem))))
+    }
+
+    // ... having checked the index.
+    func at(_ a: Int, _ i: Int, _ elem: Ty) -> Int {
+        return callRaw("$at", [a, i, int(stride(elem))], ["Int"])[0]
     }
 
     func arrayLiteral(_ elems: [Expr], _ t: Ty) throws -> Val {
@@ -1165,13 +1184,13 @@ extension Lower {
         }
         forget(mark)
         let n = int(ids.count)
-        let p = callRaw("rt:_tsAlloc", [int(32 + 8 * ids.count)], ["Int"])[0]
+        let p = callRaw("rt:_tsAlloc", [int(32 + stride(elem) * ids.count)], ["Int"])[0]
         store(p, 0, int(1))
         store(p, 8, address(helper("destroy", t)))
         store(p, 16, n)
         store(p, 24, n)
         for k in 0..<ids.count {
-            store(p, 32 + 8 * k, ids[k])
+            store(p, 32 + stride(elem) * k, ids[k])
         }
         return Val(id: p, ty: t, owned: true)
     }
@@ -1214,7 +1233,7 @@ extension Lower {
                 a = hold(a)
             }
             let i = try value(index, .int)
-            let p = callRaw("$at", [a.id, i.id], ["Int"])[0]
+            let p = at(a.id, i.id, elem)
             return slot(Val(id: p, ty: a.ty, owned: false, risk: a.risk), 32, elem, false, a)
         case .named(let n):
             guard let r = user, let sig = r.sig else {

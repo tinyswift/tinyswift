@@ -18,7 +18,8 @@
 // - An enum with associated values is an object holding the case's number
 //   and the values, or just the number for a case without any.
 // - Strings and arrays have the layout the runtime library uses: count at
-//   16, capacity at 24 and items from 32. The empty ones are 0.
+//   16, capacity at 24 and items from 32. The empty ones are 0. Numbers and
+//   `Bool` in arrays take only the bytes they need, everything else 8.
 // - `nil` is 0 for a type whose values are never 0, and 1 for strings,
 //   arrays and dictionaries. Optional numbers and nested optionals are
 //   objects with one slot. Addresses below 4096 are never objects.

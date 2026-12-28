@@ -649,7 +649,7 @@ extension Lower {
             write(uid, after)
         } else {
             let elem = arrayElem(a.ty)!
-            x = Val(id: load(elem, element(a.id, i), 32), ty: elem)
+            x = Val(id: load(elem, element(a.id, i, elem), 32), ty: elem)
             write(uid, binary("Int", "wadd", i, int(1)))
         }
         if tuple, case .tuple(_, let ts) = x.ty {
