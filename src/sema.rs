@@ -25,6 +25,7 @@ mod members;
 mod moves;
 mod parallel;
 mod protocols;
+mod redeclared;
 mod spans;
 pub mod stdlib;
 mod throwing;
@@ -601,6 +602,9 @@ pub fn library_source() -> String {
 fn check_program(mut program: Program, intrinsics: bool) -> Result<Checked> {
     parallel::add_actor_locks(&mut program);
     let access = access::Access::new(&mut program);
+    if !intrinsics {
+        redeclared::check(&program, &access)?;
+    }
     let mut cx = Checker {
         access,
         names: HashMap::new(),
@@ -964,10 +968,7 @@ fn check_program(mut program: Program, intrinsics: bool) -> Result<Checked> {
                     sig.symbol = format!("{}__o{same}", sig.symbol);
                 }
                 if cx.funcs.contains_key(&key) {
-                    return Err(Diagnostic::error(
-                        f.name_span,
-                        format!("invalid redeclaration of '{}'", sig.display()),
-                    ));
+                    return Err(redeclared::redeclaration(&sig.name, Some(&sig.labels), f.name_span));
                 }
                 if is_builtin(&sig.name) || is_builtin_type(&sig.name) || cx.struct_ids.contains_key(&sig.name) {
                     return Err(Diagnostic::error(
@@ -2196,10 +2197,7 @@ impl Checker {
                 if !(matches!(m.kind, FuncKind::Normal | FuncKind::Static) || subscript)
                     || all.iter().any(|s| s.params == sig.params)
                 {
-                    return Err(Diagnostic::error(
-                        m.name_span,
-                        format!("invalid redeclaration of '{}'", sig.display()),
-                    ));
+                    return Err(redeclared::redeclaration(&sig.name, Some(&sig.labels), m.name_span));
                 }
                 if self.struct_info(id).is_class && !self.struct_info(id).noncopyable {
                     return Err(Diagnostic::error(
@@ -2253,7 +2251,11 @@ impl Checker {
         let mut next_int = 0i64;
         for c in &e.cases {
             if cases.iter().any(|x| x.name == c.name) {
-                return Err(Diagnostic::error(c.span, format!("invalid redeclaration of '{}'", c.name)));
+                // Exact repeats have been reported (see `redeclared`).
+                return Err(Diagnostic::error(
+                    c.span,
+                    format!("overloading enum case '{}' by its labels is not supported yet", c.name),
+                ));
             }
             let mut payload = Vec::new();
             for (label, t) in &c.payload {
@@ -2668,7 +2670,7 @@ impl Checker {
         let mut sig = self.signature(f, None)?;
         let key = local_func_key(&sig.name, &sig.labels);
         if self.scopes.last().unwrap().contains_key(&key) {
-            return Err(Diagnostic::error(f.name_span, format!("invalid redeclaration of '{}'", sig.display())));
+            return Err(redeclared::redeclaration(&sig.name, Some(&sig.labels), f.name_span));
         }
         self.counter += 1;
         sig.symbol = format!("{}_{}", sig.symbol, self.counter);
@@ -2791,7 +2793,7 @@ impl Checker {
         noncopyable_generic_params(&f)?;
         let same = self.generic_funcs.get(&f.name).is_some_and(|v| v.iter().any(|g| param_labels(g) == sig.labels));
         if same {
-            return Err(Diagnostic::error(f.name_span, format!("invalid redeclaration of '{}'", sig.display())));
+            return Err(redeclared::redeclaration(&sig.name, Some(&sig.labels), f.name_span));
         }
         self.generic_funcs.entry(f.name.clone()).or_default().push(f);
         Ok(())
@@ -2847,7 +2849,7 @@ impl Checker {
             noncopyable_generic_params(&m)?;
             let key = (id, member_key(m.kind, &m.name), sig.labels.clone());
             if self.generic_methods.contains_key(&key) {
-                return Err(Diagnostic::error(m.name_span, format!("invalid redeclaration of '{}'", sig.display())));
+                return Err(redeclared::redeclaration(&sig.name, Some(&sig.labels), m.name_span));
             }
             self.generic_methods.insert(key, (m, outer.clone()));
         }

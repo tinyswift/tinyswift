@@ -57,6 +57,15 @@ pub fn parse_source(tokens: Vec<Token>, source: Option<std::rc::Rc<crate::diag::
     Ok(program)
 }
 
+/// `(a: 1, a: 2)`: the elements of a tuple have names of their own.
+fn distinct_labels<T>(elems: &[(Option<String>, T)], span: Span) -> Result<()> {
+    let repeated = |i: usize| elems[i].0.is_some() && elems[..i].iter().any(|(l, _)| *l == elems[i].0);
+    match (1..elems.len()).any(repeated) {
+        true => Err(Diagnostic::error(span, "cannot create a tuple with a duplicate element label")),
+        false => Ok(()),
+    }
+}
+
 /// Drops `@safe` and `@unsafe` (SE-0458), returning the name of each
 /// function or initializer declared `@unsafe`: with
 /// `--strict-memory-safety`, calls of those must be marked `unsafe`.
@@ -933,7 +942,10 @@ impl Parser {
                         "cannot create a single-element tuple with an element label",
                     ));
                 }
-                _ => TypeRef { kind: TypeRefKind::Tuple(elems), span: start.to(end) },
+                _ => {
+                    distinct_labels(&elems, start.to(end))?;
+                    TypeRef { kind: TypeRefKind::Tuple(elems), span: start.to(end) }
+                }
             }
         } else if self.eat(&Tok::LBracket) {
             let elem = self.type_ref()?;
@@ -1450,7 +1462,15 @@ impl Parser {
                     } else if is_enum {
                         return Err(Diagnostic::error(start, "enums must not contain stored properties"));
                     } else {
-                        body.fields.push(FieldDecl { mutable, ownership, name: fname, ty, default, span });
+                        body.fields.push(FieldDecl {
+                            mutable,
+                            ownership,
+                            name: fname,
+                            name_span: fspan,
+                            ty,
+                            default,
+                            span,
+                        });
                     }
                     self.end_of_stmt()?;
                 }
@@ -1661,6 +1681,7 @@ impl Parser {
             mutable: true,
             ownership: Ownership::Strong,
             name: hidden.clone(),
+            name_span: span,
             ty: Some(TypeRef { kind: TypeRefKind::Optional(Box::new(ty.clone())), span: ty.span }),
             default: Some(Expr::new(ExprKind::Nil, span)),
             span,
@@ -2021,6 +2042,7 @@ impl Parser {
                 mutable: true,
                 ownership: Ownership::Strong,
                 name: DISCARDED.into(),
+                name_span: span,
                 ty: Some(TypeRef { kind: TypeRefKind::Name("Bool".into()), span }),
                 default: Some(Expr::new(ExprKind::Bool(false), span)),
                 span,
@@ -3947,6 +3969,7 @@ impl Parser {
                         "cannot create a single-element tuple with an element label",
                     ));
                 }
+                distinct_labels(&elems, t.span.to(end))?;
                 return Ok(Expr::new(ExprKind::Tuple(elems), t.span.to(end)));
             }
             Tok::Ident(name) => {

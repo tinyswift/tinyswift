@@ -666,6 +666,30 @@ fn error_tests() {
     assert!(failures.is_empty(), "\n{}", failures.join("\n"));
 }
 
+/// Which declarations may share a name is as in Swift, which
+/// `scripts/swift-redeclarations.sh` asks about the same programs.
+#[test]
+fn redeclarations() {
+    let mut failures = Vec::new();
+    let text = include_str!("redeclarations.txt");
+    let programs = text.strip_prefix("// ").unwrap().split("\n// ");
+    let mut count = 0;
+    for program in programs {
+        let program = format!("// {program}\n");
+        let (name, want) = program.lines().next().unwrap().split_once(": ").unwrap();
+        let shown = match tinyswift::check(&program) {
+            Ok(_) => "ok".to_string(),
+            Err(d) => tinyswift::diag::SourceFile::new("x.swift", &program).render(&d).replacen(" error: ", " ", 1),
+        };
+        let got = shown.lines().next().unwrap().trim_start_matches("x.swift:").replacen(": ", " ", 1);
+        if got != want {
+            failures.push(format!("{name}: expected {want}, got {got}"));
+        }
+        count += 1;
+    }
+    assert!(failures.is_empty() && count > 650, "{count} programs\n{}", failures.join("\n"));
+}
+
 #[test]
 fn json_diagnostics() {
     let file = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/errors/undefined.swift");

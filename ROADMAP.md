@@ -893,6 +893,10 @@ Status: ✅ done · 🚧 in progress · ⏳ planned
   every program a public declaration can only name public types, and what
   implements a public protocol's requirement must be public.
   `scripts/swift-access.sh` compares the errors with Swift's in CI.
+* ✅ Declarations that may not share a name, such as a struct and a
+  protocol or a property and a method, are rejected as in Swift
+  (`src/sema/redeclared.rs`); `scripts/swift-redeclarations.sh` compares
+  672 programs with Swift in CI.
 * ✅ `private` and `fileprivate` inside a module: a file's private
   declarations are its own (two files can each have a `private func
   helper()`), a type's private members are for its body, the types nested in

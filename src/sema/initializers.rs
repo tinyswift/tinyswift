@@ -33,6 +33,7 @@ fn add_flag(s: &mut StructDecl, name: &str) {
         mutable: true,
         ownership: Ownership::Strong,
         name: name.into(),
+        name_span: span,
         ty: Some(TypeRef { kind: TypeRefKind::Name("Bool".into()), span }),
         default: Some(Expr::new(ExprKind::Bool(false), span)),
         span,
