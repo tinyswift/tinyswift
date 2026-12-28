@@ -1,0 +1,11 @@
+true 3 true [int 1, int 2]
+false false
+[int 1, int 2]
+[name bo]
+[[int 1, int 2]]
+true
+[name bo]
+6 [0, 0, 0]
+a-b
+1
+9 true

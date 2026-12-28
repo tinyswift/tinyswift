@@ -125,11 +125,6 @@ func checkMembers(_ e: TypeDecl) throws {
     if genericParameters(e.name).isEmpty {
         return
     }
-    if let m = e.body.methods.first(where: { $0.kind == "init" }) {
-        throw CheckError(
-            message: "initializers in extensions of '\(e.name)' are not supported yet", at: m.nameAt)
-            .noted("declare a static method instead")
-    }
     if let s = e.body.statics.first {
         throw CheckError(message: "static stored properties not supported in generic types", at: s.nameAt)
     }
@@ -275,7 +270,7 @@ extension Checker {
     // extension says so.
     func extensionConforms(_ t: Ty, _ p: String) -> Bool {
         if let parts = genericParts(t) {
-            return extendedGenerics[parts.0] != nil && (conformances[parts.0] ?? []).contains(p)
+            return extendedGenerics[parts.0] != nil && extensionMeets(parts.0, parts.1, p)
         }
         guard let n = extendedName(t), let ps = conformances[n] else {
             return false

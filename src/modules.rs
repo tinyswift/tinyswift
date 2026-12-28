@@ -833,6 +833,13 @@ impl Resolver<'_> {
         Ok(())
     }
 
+    fn requirements(&mut self, all: &mut [Requirement]) -> Result<()> {
+        all.iter_mut().try_for_each(|r| match &mut r.kind {
+            RequirementKind::Conforms(ps) => self.names(ps),
+            RequirementKind::Same(t) => self.type_ref(t),
+        })
+    }
+
     fn item(&mut self, item: &mut Item) -> Result<()> {
         match item {
             Item::Struct(s) => self.in_type(s.name.clone(), |r| {
@@ -861,6 +868,10 @@ impl Resolver<'_> {
             }),
             Item::Extension(e) => self.in_type(e.target.clone(), |r| {
                 r.names(&mut e.conforms)?;
+                r.requirements(&mut e.requires)?;
+                if let Some((args, _)) = &mut e.arguments {
+                    args.iter_mut().try_for_each(|t| r.type_ref(t))?;
+                }
                 r.members(&mut e.fields, &mut e.methods, &mut e.statics)
             }),
             Item::TypeAlias { name, ty, .. } => match name.rsplit_once('.') {
@@ -920,6 +931,7 @@ impl Resolver<'_> {
     fn func(&mut self, f: &mut FuncDecl) -> Result<()> {
         self.scoped(|r| {
             r.generics(&mut f.generics)?;
+            r.requirements(&mut f.requires)?;
             for p in &mut f.params {
                 r.type_ref(&mut p.ty)?;
                 p.default.iter_mut().try_for_each(|e| r.expr(e))?;

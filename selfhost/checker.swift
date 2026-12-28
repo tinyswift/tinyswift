@@ -1293,6 +1293,13 @@ func callsSuperInit(_ b: [Stmt]) -> Bool {
     return hasStmt(b) { isSuperInit($0) }
 }
 
+// What `self.init(...)` calls in an extension or a declaration of the type
+// `n`. (`Self` for `[Int]` and the like, which have no plain name.)
+func selfInitializer(_ n: String) -> Callee {
+    return n.hasPrefix("Array<") || n.hasPrefix("Optional<") || n.hasPrefix("Dictionary<")
+    ? .type(.name("Self")): .name(n)
+}
+
 // `self.init(...)`, before it is checked.
 func isSelfInit(_ s: Stmt) -> Bool {
     if case .expr(let e) = s.kind {
@@ -1366,7 +1373,7 @@ struct Job {
 // A nominal type's member declarations, kept for inferring its associated
 // types (with the type arguments of a generic instance).
 struct TypeMembers {
-    let methods: [FuncDecl]
+    var methods: [FuncDecl]
     let fields: [Field]
     let params: [String: Ty]
 }
@@ -1744,6 +1751,8 @@ struct Checker {
     var typeEnd = noPlace
     // Who can use what (see accesslevels.swift).
     let access = AccessRules()
+    // What constrained extensions depend on (see constraints.swift).
+    let constraints = Constraints()
 
     // A type C functions take: integers, floating point, Bool and pointers.
     func isFunction(_ t: Ty) -> Bool {
@@ -2167,7 +2176,8 @@ struct Checker {
         }
         // Members a protocol extension adds are called the same way.
         for p in protocolClosure(ps) {
-            for f in protoMembers[p] ?? [] where f.kind == "normal" || f.kind == "getter" {
+            // An `any P` does not know whether it meets requirements.
+            for f in protoMembers[p] ?? [] where f.requires.isEmpty && (f.kind == "normal" || f.kind == "getter") {
                 var usable = f.generics.isEmpty && !f.isMutating && !f.isAsync
                 for x in f.params where mentionsSelf(x.type) || x.isInout || x.variadic {
                     usable = false
@@ -2583,6 +2593,7 @@ struct Checker {
                 break
             }
         }
+        constraints.userTypes = userTypes
         // Protocol inheritance must name protocols and must not be circular.
         for n in protocolOrder {
             let decl = protocols[n]!
@@ -2611,6 +2622,7 @@ struct Checker {
         // Class superclasses and enum raw types may name protocols instead;
         // extensions add members and conformances.
         var methods: [String: [FuncDecl]] = [:]
+        var generics: [String: [GenericParam]] = [:]
         var statics: [String: [StaticDecl]] = [:]
         var conforms: [String: [String]] = [:]
         var places: [String: [Int]] = [:]
@@ -2624,6 +2636,7 @@ struct Checker {
                     ats.insert(d.superclassAt, at: 0)
                 }
                 methods[d.name] = d.body.methods
+                generics[d.name] = d.generics
                 statics[d.name] = d.body.statics
                 conforms[d.name] = cs
                 places[d.name] = ats
@@ -2635,6 +2648,7 @@ struct Checker {
                     ats.insert(r.at, at: 0)
                 }
                 methods[d.name] = d.body.methods
+                generics[d.name] = d.generics
                 statics[d.name] = d.body.statics
                 conforms[d.name] = cs
                 places[d.name] = ats
@@ -2651,7 +2665,16 @@ struct Checker {
                 }
             }
         }
-        for ext in extensions {
+        for item in kept {
+            let name = itemName(item)
+            for k in 0..<(methods[name] ?? []).count where !methods[name]![k].requires.isEmpty {
+                var requires = methods[name]![k].requires
+                try checkRequirementNames(&requires, name, generics[name]!)
+                methods[name]![k].requires = requires
+            }
+        }
+        for written in extensions {
+            var ext = written
             if !ext.body.fields.isEmpty {
                 throw CheckError(message: "extensions must not contain stored properties", at: ext.body.fields[0].at,
                     end: ext.body.fields[0].end)
@@ -2668,6 +2691,10 @@ struct Checker {
                         message: "static stored properties not supported in protocol extensions",
                         at: ext.body.statics[0].nameAt)
                 }
+                ext = try constrained(ext, nil)
+                for m in ext.body.methods {
+                    constraints.defaultOf[m.nameAt] = ext.name
+                }
                 protoMembers[ext.name] = (protoMembers[ext.name] ?? []) + ext.body.methods
                 continue
             }
@@ -2678,6 +2705,7 @@ struct Checker {
                 }
                 throw CheckError(message: "cannot find type '\(ext.name)' in scope", at: ext.nameAt)
             }
+            ext = try constrained(ext, generics[ext.name]!)
             methods[ext.name]! += ext.body.methods
             statics[ext.name]! += ext.body.statics
             conforms[ext.name]! += ext.conforms
@@ -2744,14 +2772,23 @@ struct Checker {
             if keepBodies && codable && !isLibraryType(name) && !builtin {
                 ms += try codingMembers(item, closure.contains("Encodable"), closure.contains("Decodable"))
             }
+            constraints.declared[name] = cs
+            try checkConditions(name, cs, places[name]!, generics[name]!)
             for p in closure {
+                let requires = condition(name, cs, p)
                 for m in protoMembers[p] ?? [] {
+                    // (A constrained member may be missing in an instance,
+                    // so both stay; see `applicable`.)
                     var own = false
                     for x in ms where x.kind == m.kind && x.name == m.name && methodLabels(x) == methodLabels(m) {
-                        own = true
+                        if x.requires.isEmpty && (m.requires.isEmpty || constraints.defaultOf[x.nameAt] != p) {
+                            own = true
+                        }
                     }
                     if !own {
-                        ms.append(m)
+                        var copy = m
+                        copy.requires = requires + m.requires
+                        ms.append(copy)
                     }
                 }
             }
@@ -3104,7 +3141,7 @@ struct Checker {
             return nil
         }
         var found: TypeRef? = nil
-        for p in conformances[name] ?? [] {
+        for p in conformances[genericBase(name)] ?? conformances[name] ?? [] {
             guard let pd = protocols[p] else {
                 continue
             }
@@ -3586,6 +3623,9 @@ struct Checker {
                 typePlaces[d.name] = d.nameAt
                 structOrder.append(d.name)
                 typeMembers[d.name] = TypeMembers(methods: d.body.methods, fields: [], params: [:])
+                if d.body.cases.contains(where: { !$0.payload.isEmpty }) {
+                    constraints.payloadEnums.append(d.name)
+                }
             default:
                 break
             }
@@ -3599,6 +3639,7 @@ struct Checker {
                 aliases[name] = try resolve(ty)
             }
         }
+        try checkRequirementTypes()
         // Pass 1a'': superclasses, and the classes in parent-first order.
         for item in file.items {
             switch item {
@@ -3692,11 +3733,15 @@ struct Checker {
             switch item {
             case .typeDecl(let d):
                 var plain = d
-                plain.body.methods = try takeGenericMethods(d.name, d.body.methods, d.kind == "class", [:])
+                plain.body.methods = try applicable(d.name, d.body.methods, d.name)
+                typeMembers[d.name]!.methods = plain.body.methods
+                plain.body.methods = try takeGenericMethods(d.name, plain.body.methods, d.kind == "class", [:])
                 stripped.append(.typeDecl(plain))
             case .enumDecl(let d):
                 var plain = d
-                plain.body.methods = try takeGenericMethods(d.name, d.body.methods, false, [:])
+                plain.body.methods = try applicable(d.name, d.body.methods, d.name)
+                typeMembers[d.name]!.methods = plain.body.methods
+                plain.body.methods = try takeGenericMethods(d.name, plain.body.methods, false, [:])
                 stripped.append(.enumDecl(plain))
             default:
                 stripped.append(item)
@@ -4545,14 +4590,13 @@ struct Checker {
         if !isLibraryType(name) {
             typeInstances.append(inst)
         }
-        conformances[inst] = conformances[name]
         if let d = decl {
             typeMembers[inst] = TypeMembers(methods: d.body.methods, fields: d.body.fields, params: params)
         } else if let d = enumDecl {
             typeMembers[inst] = TypeMembers(methods: d.body.methods, fields: [], params: params)
-        }
-        if synthesizedEq.contains(name) {
-            synthesizedEq.append(inst)
+            if d.body.cases.contains(where: { !$0.payload.isEmpty }) {
+                constraints.payloadEnums.append(inst)
+            }
         }
         let saved = typeParams
         typeParams = params
@@ -4568,9 +4612,9 @@ struct Checker {
                         message: "static stored properties not supported in generic types",
                         at: d.body.statics[0].nameAt)
                 }
+                methods = try meetRequirements(inst, name, d.body.methods)
                 try declareFields(inst, d.body.fields)
                 fields = d.body.fields
-                methods = d.body.methods
                 var hasInit = false
                 for m in methods where m.kind == "init" {
                     hasInit = true
@@ -4587,8 +4631,8 @@ struct Checker {
                         message: "static stored properties not supported in generic types",
                         at: d.body.statics[0].nameAt)
                 }
+                methods = try meetRequirements(inst, name, d.body.methods)
                 try declareCases(inst, d)
-                methods = d.body.methods
             }
             methods = try takeGenericMethods(inst, methods, structs[inst]!.isClass, params)
             try registerMethods(inst, methods)
@@ -4603,6 +4647,18 @@ struct Checker {
         typeParams = saved
         instanceWork.append(InstanceWork(name: inst, fields: fields, methods: methods, types: params))
         return .named(inst)
+    }
+
+    // Finds out which protocols the instance `inst` of `name` conforms to,
+    // and which of the declared `methods` it has.
+    mutating func meetRequirements(_ inst: String, _ name: String, _ methods: [FuncDecl]) throws -> [FuncDecl] {
+        conformances[inst] = try metConformances(inst, name)
+        if synthesizedEq.contains(name) && conformances[inst]!.contains("Equatable") {
+            synthesizedEq.append(inst)
+        }
+        let kept = try applicable(inst, methods, name)
+        typeMembers[inst]!.methods = kept
+        return kept
     }
 
     // Checks new instances' field defaults and queues their method bodies.
@@ -4644,8 +4700,14 @@ struct Checker {
             {
                 return n
             }
+            for x in [e, t] {
+                if let parts = genericParts(x), parts.0 == name {
+                    try instantiateExtended(x)
+                    return swiftTypeName(x)
+                }
+            }
         }
-        guard let d = genericStructs[name] else {
+        guard let d = genericStructs[name] ?? extendedGenerics[name] else {
             throw CheckError(message: "generic parameter could not be inferred in '\(name)'", at: calleePlace)
         }
         var names: [String] = []
@@ -4663,6 +4725,7 @@ struct Checker {
                 }
             }
         }
+        var requires: [TypeRequirement] = []
         for m in inits where !found {
             var sig = Sig(name: "init", labels: methodLabels(m), params: [], ret: .void)
             sig.defaults = paramDefaults(m)
@@ -4670,6 +4733,7 @@ struct Checker {
             if filledLabels == sig.labels {
                 found = true
                 args = filled
+                requires = m.requires
                 for p in m.params {
                     paramTypes.append(p.type)
                 }
@@ -4696,6 +4760,20 @@ struct Checker {
                 throw error.within(args[k].value.at, end: args[k].value.end)
             }
         }
+        // `extension Stack where Element == Int { init(upTo: Int) ... }`
+        for r in requires where r.member.isEmpty && bound[r.name] == nil {
+            if let written = r.same {
+                let saved = typeParams
+                typeParams = bound
+                defer { typeParams = saved }
+                do {
+                    bound[r.name] = try resolve(written)
+                } catch let u as Unsupported {
+                    throw u
+                } catch {
+                }
+            }
+        }
         var types: [Ty] = []
         for g in d.generics {
             guard let t = bound[g.name] else {
@@ -4703,6 +4781,11 @@ struct Checker {
                     .noted("write the type arguments, as in '\(name)<Int>(...)'")
             }
             types.append(t)
+        }
+        if genericStructs[name] == nil {
+            let t = withArguments(name, types)
+            try instantiateExtended(t)
+            return swiftTypeName(t)
         }
         typeAt = calleePlace
         guard case .named(let inst) = try genericType(name, types) else {
@@ -5520,7 +5603,7 @@ struct Checker {
                 }
                 let around = enter(inner)
                 defer { access.place = around }
-                try stmt(.assign(.selfRef, "=", .call(.name(s), args)))
+                try stmt(.assign(.selfRef, "=", .call(selfInitializer(s), args)))
                 return
             }
             // `try? f()` ignores the result and any error, so `f` may return
@@ -6188,10 +6271,7 @@ struct Checker {
                 return true
             }
             let info = structs[n]!
-            if !info.isEnum {
-                return false
-            }
-            for c in info.cases where !c.payload.isEmpty {
+            if !info.isEnum || constraints.payloadEnums.contains(n) {
                 return false
             }
             return true
@@ -6839,7 +6919,7 @@ struct Checker {
             }
             return t
         } catch let error as CheckError {
-            throw error.within(expr: e0)
+            throw explainUnmet(error).within(expr: e0)
         }
     }
 
@@ -8415,20 +8495,16 @@ struct Checker {
             want = .function([elem, elem], .bool, "")
         case ("reduce", ","):
             // `[1.5, 2].reduce(0, +)`: an integer literal takes a
-            // floating-point element type.
+            // floating-point element type, and any number type if the
+            // elements are added to it.
             var hint: Ty? = nil
-            var float = false
-            switch elem {
-            case .double:
-                float = true
-            case .sized(let n):
-                float = n == "Float"
-            default:
-                break
-            }
             switch args[0].value.kind {
             case .int, .bigInt:
-                if float {
+                if isNumeric(elem) && (isFloat(elem) || combines(args[1].value)) {
+                    hint = elem
+                }
+            case .float:
+                if isFloat(elem) && combines(args[1].value) {
                     hint = elem
                 }
             default:
@@ -8994,6 +9070,27 @@ struct Checker {
         }
     }
 
+    // `T(...)` for the type `t`, written from `at` to `end`.
+    mutating func typeCall(_ t: Ty, _ args: [Arg], _ labels: [String], _ at: Int, _ end: Int) throws -> Ty {
+        if genericParts(t) != nil, let made = try extensionInit(t, args, labels) {
+            return made
+        }
+        if case .dict = t {
+            if !args.isEmpty {
+                throw CheckError(message: "no '\(display(t))' initializer matches this call").noted("dictionaries are created with '[:]' or '[K: V]()'")
+            }
+            return t
+        }
+        if case .array(let elem) = t {
+            try arrayInit(args, labels, t, elem)
+            return t
+        }
+        guard case .named(let n) = t, let info = structs[n] else {
+            throw CheckError(message: "type '\(display(t))' has no initializers here", at: at, end: end)
+        }
+        return try initCall(n, info, args, labels)
+    }
+
     mutating func call(_ callee: Callee, _ args: [Arg], _ expected: Ty?) throws -> Ty {
         var labels: [String] = []
         for a in args {
@@ -9010,14 +9107,16 @@ struct Checker {
                 for f in functionNames(n) {
                     try useLibrary(f)
                 }
+                if let t = try inferredExtensionInit(n, args, labels, expected) {
+                    return t
+                }
                 if let t = try libraryCall(n, args, labels, expected) {
                     return t
                 }
             }
             if n == "Self" && !isVariable(n), let s = selfType ?? staticCtx {
-                if builtinInstances[s] != nil {
-                    throw CheckError(
-                        message: "'Self(...)' is not supported in extensions of '\(declaredName(s))' yet", at: calleePlace)
+                if let t = builtinInstances[s] {
+                    return try typeCall(t, args, labels, noPlace, noPlace)
                 }
                 name = s
             }
@@ -9075,21 +9174,7 @@ struct Checker {
             }
             return try caseCall(n, structs[n]!, m, args, labels)
         case .type(let tr):
-            let t = try resolveValue(tr)
-            if case .dict = t {
-                if !args.isEmpty {
-                    throw CheckError(message: "no '\(display(t))' initializer matches this call").noted("dictionaries are created with '[:]' or '[K: V]()'")
-                }
-                return t
-            }
-            if case .array(let elem) = t {
-                try arrayInit(args, labels, t, elem)
-                return t
-            }
-            guard case .named(let n) = t, let info = structs[n] else {
-                throw CheckError(message: "type '\(display(t))' has no initializers here", at: tr.at, end: tr.end)
-            }
-            return try initCall(n, info, args, labels)
+            return try typeCall(resolveValue(tr), args, labels, tr.at, tr.end)
         case .value(let f):
             let ft = try expr(f, nil)
             guard case .function = ft else {
@@ -9476,7 +9561,7 @@ struct Checker {
                 throw CheckError(message: "invalid redeclaration of '\(g.name)'", at: g.at)
             }
             stand[g.name] = .int
-            for k in 0..<g.constraints.count where !isProtocolName(g.constraints[k]) {
+            for k in 0..<g.constraints.count where !isConstraint(g.constraints[k]) {
                 let c = g.constraints[k]
                 throw CheckError(message: "cannot find type '\(c)' in scope", at: placeAt(g.constraintsAt, k))
             }
@@ -9566,7 +9651,7 @@ struct Checker {
                     throw CheckError(message: "invalid redeclaration of '\(g.name)'", at: g.at)
                 }
                 params[g.name] = .int
-                for k in 0..<g.constraints.count where !isProtocolName(g.constraints[k]) {
+                for k in 0..<g.constraints.count where !isConstraint(g.constraints[k]) {
                     let c = g.constraints[k]
                     throw CheckError(message: "cannot find type '\(c)' in scope", at: placeAt(g.constraintsAt, k))
                 }
@@ -9793,7 +9878,7 @@ struct Checker {
         if case .named(let n) = t {
             return conformsTo(n, p)
         }
-        if extensionConforms(t, p) {
+        if extensionConforms(t, p) || numberConforms(t, p) {
             return true
         }
         switch p {
@@ -9892,6 +9977,12 @@ struct Checker {
         let keepsMemberwise = !info.isClass && !ownInit.contains(base)
         if !info.inits.isEmpty {
             (args, labels) = withMemberDefaults(info.inits, args, labels)
+        }
+        let memberwise = keepsMemberwise && labels.allSatisfy { l in info.fields.contains(where: { $0.name == l }) }
+        if !memberwise && !info.inits.contains(where: { $0.labels == labels }), let error = unmetInit(name, labels) {
+            throw error
+        }
+        if !info.inits.isEmpty {
             var matching = false
             for sig in info.inits where sig.labels == labels {
                 matching = true

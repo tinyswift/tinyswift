@@ -706,6 +706,7 @@ pub(super) fn lock_actors(program: &mut Program, cx: &mut Checker) {
             name: name.clone(),
             name_span: span,
             generics: Vec::new(),
+            requires: Vec::new(),
             params: Vec::new(),
             ret: None,
             body,
