@@ -7,6 +7,7 @@
 //! inlining of small functions.
 
 use super::interp::{self, Val};
+use super::lower::ARRAY_ITEMS as ITEMS;
 use super::*;
 use super::{FastMap as HashMap, FastSet as HashSet};
 use crate::ast::Type;
@@ -250,7 +251,7 @@ struct Known {
 /// the earlier values dominate): a global or memory word loaded again
 /// without a store or call in between, an operation computed again, a
 /// condition checked again, and an array made unique again by
-/// `$arr_reserve(a, 0)` (copy on write) with nothing in between that could
+/// `$arr_unique(a)` (copy on write) with nothing in between that could
 /// have retained it.
 fn forward_values(f: &mut Function) -> bool {
     let n = f.blocks.len();
@@ -343,8 +344,14 @@ fn forward_values(f: &mut Function) -> bool {
                 Op::Store(p, v, off) => {
                     // Words at other addresses may be the same memory,
                     // unless they are at least 8 bytes away from the same
-                    // base (no value is wider).
-                    k.mem.retain(|(q, o, _), _| q == p && o.abs_diff(*off) >= 8);
+                    // base (no value is wider), or one is an array's count
+                    // or capacity and the other an element.
+                    let header = |v: Value, o: u32| o < ITEMS && matches!(tys[v.0 as usize], Type::Array(_));
+                    k.mem.retain(|(q, o, _), _| {
+                        q == p && o.abs_diff(*off) >= 8
+                            || header(*q, *o) && *off >= ITEMS
+                            || header(*p, *off) && *o >= ITEMS
+                    });
                     k.mem.insert((*p, *off, tys[v.0 as usize]), *v);
                 }
                 Op::Check(c, _) => {
@@ -365,13 +372,16 @@ fn forward_values(f: &mut Function) -> bool {
                         }
                     }
                 }
-                Op::Call(name, args)
-                    if name.starts_with("$arr_reserve") && args.len() == 2 && zero.contains(&args[1]) =>
-                {
+                Op::Call(name, args) if name.starts_with("$arr_unique") => {
                     if k.unique.contains(&args[0]) {
                         redundant = Some(args[0]);
                     } else {
+                        // A copy has as many elements.
+                        let count = k.mem.remove(&(args[0], 16, Type::Int));
                         k.mem.clear();
+                        if let (Some((r, _)), Some(n)) = (result, count) {
+                            k.mem.insert((r, 16, Type::Int), n);
+                        }
                         k.globals.clear();
                         k.unique.clear();
                         if let Some((r, _)) = result {

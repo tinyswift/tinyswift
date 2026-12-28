@@ -146,60 +146,62 @@ struct Unset {
     var returns = false
 }
 
-// Whether the body of an extension's initializer can end without giving
-// `self` a value.
-func leavesSelfUnset(_ b: [Stmt]) -> Bool {
-    let end = unsetAfter(b)
-    return end.falls || end.returns
-}
-
-func unsetAfter(_ b: [Stmt]) -> Unset {
-    var returns = false
-    for s in b {
-        let end = unsetAfter(s)
-        returns = returns || end.returns
-        if !end.falls {
-            return Unset(falls: false, returns: returns)
-        }
-    }
-    return Unset(falls: true, returns: returns)
-}
-
-func unsetAfter(any blocks: [[Stmt]]) -> Unset {
-    var out = Unset()
-    for b in blocks {
+extension NeverCalls {
+    // Whether the body of an extension's initializer can end without giving
+    // `self` a value.
+    func leavesSelfUnset(_ b: [Stmt]) -> Bool {
         let end = unsetAfter(b)
-        out = Unset(falls: out.falls || end.falls, returns: out.returns || end.returns)
+        return end.falls || end.returns
     }
-    return out
-}
 
-func unsetAfter(_ s: Stmt) -> Unset {
-    if isSelfInit(s) {
-        return Unset()
-    }
-    switch s.kind {
-    case .assign(let target, "=", _):
-        return Unset(falls: !isSelf(target))
-    case .returnStmt:
-        return Unset(falls: false, returns: true)
-    case .ifStmt(_, let then, let els):
-        if let e = els {
-            return unsetAfter(any: [then, e])
+    func unsetAfter(_ b: [Stmt]) -> Unset {
+        var returns = false
+        for s in b {
+            let end = unsetAfter(statement: s)
+            returns = returns || end.returns
+            if !end.falls {
+                return Unset(falls: false, returns: returns)
+            }
         }
-        return Unset(falls: true, returns: unsetAfter(then).returns)
-    case .guardStmt(_, let b), .whileStmt(_, let b), .forRange(_, _, _, _, let b), .forEach(_, _, _, let b):
-        return Unset(falls: !stmtReturns(s), returns: unsetAfter(b).returns)
-    case .block(let b), .repeatWhile(let b, _):
-        return unsetAfter(b)
-    case .switchStmt(_, let cases):
-        return unsetAfter(any: cases.map { $0.body })
-    case .doCatch(let body, let catches):
-        return unsetAfter(any: [body] + catches.map { $0.body })
-    case .labeled(_, let body):
-        return unsetAfter(body)
-    default:
-        return Unset(falls: !stmtReturns(s))
+        return Unset(falls: true, returns: returns)
+    }
+
+    func unsetAfter(any blocks: [[Stmt]]) -> Unset {
+        var out = Unset()
+        for b in blocks {
+            let end = unsetAfter(b)
+            out = Unset(falls: out.falls || end.falls, returns: out.returns || end.returns)
+        }
+        return out
+    }
+
+    func unsetAfter(statement s: Stmt) -> Unset {
+        if isSelfInit(s) {
+            return Unset()
+        }
+        switch s.kind {
+        case .assign(let target, "=", _):
+            return Unset(falls: !isSelf(target))
+        case .returnStmt:
+            return Unset(falls: false, returns: true)
+        case .ifStmt(_, let then, let els):
+            if let e = els {
+                return unsetAfter(any: [then, e])
+            }
+            return Unset(falls: true, returns: unsetAfter(then).returns)
+        case .guardStmt(_, let b), .whileStmt(_, let b), .forRange(_, _, _, _, let b), .forEach(_, _, _, let b):
+            return Unset(falls: !stmtReturns(s), returns: unsetAfter(b).returns)
+        case .block(let b), .repeatWhile(let b, _):
+            return unsetAfter(b)
+        case .switchStmt(_, let cases):
+            return unsetAfter(any: cases.map { $0.body })
+        case .doCatch(let body, let catches):
+            return unsetAfter(any: [body] + catches.map { $0.body })
+        case .labeled(_, let body):
+            return unsetAfter(statement: body)
+        default:
+            return Unset(falls: !stmtReturns(s))
+        }
     }
 }
 

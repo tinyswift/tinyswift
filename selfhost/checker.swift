@@ -95,7 +95,7 @@ func display(_ t: Ty) -> String {
 }
 
 // Protocols whose requirements use `Self` and so cannot be `any` types.
-let selfProtocols = ["Equatable", "Hashable", "Comparable", "Sequence", "IteratorProtocol"]
+let selfProtocols = ["Equatable", "Hashable", "Comparable", "Sequence", "IteratorProtocol", "AnyObject"]
 
 // Whether a type mentions `Self`.
 func mentionsSelf(_ t: TypeRef) -> Bool {
@@ -427,6 +427,8 @@ struct VarInfo {
     var isReference = false
     // An `inout` parameter (closures may not capture it).
     var isInout = false
+    // A closure that a function gets without `@escaping`.
+    var isLent = false
     // An `async let`: reading it waits for its value ("async", or
     // "async throws" when working it out may fail).
     var asyncLet = ""
@@ -1084,78 +1086,99 @@ func isTrue(_ conds: [Cond]) -> Bool {
     }
 }
 
-// Conservative "all paths return" analysis, as in the Rust checker.
-func blockReturns(_ b: [Stmt]) -> Bool {
-    for s in b where stmtReturns(s) {
-        return true
-    }
-    return false
-}
+// Which calls do not return, and what follows from that for the code around
+// them.
+final class NeverCalls {
+    // Where checked calls of functions with the result `Never` start and
+    // end.
+    var ends: [Int: Int] = [:]
+    // The names of functions and methods with that result.
+    var names: [String: Bool] = [:]
 
-func stmtReturns(_ s: Stmt) -> Bool {
-    switch s.kind {
-    case .returnStmt, .throwStmt:
-        return true
-    case .expr(let e):
-        return isFatalCall(e)
-    case .ifStmt(_, let then, let els):
-        if let e = els {
-            return blockReturns(then) && blockReturns(e)
-        }
-        return false
-    case .block(let b):
-        return blockReturns(b)
-    case .doCatch(let body, let catches):
-        for c in catches where !blockReturns(c.body) {
+    // Whether the checked expression `e` calls what does not return.
+    func isFatalCall(_ e: Expr) -> Bool {
+        guard case .call(let callee, _) = e.kind else {
             return false
         }
-        return blockReturns(body)
-    case .whileStmt(let conds, let body):
-        return isTrue(conds) && !breaksOut(body, "", true)
-    case .switchStmt(_, let cases):
-        for c in cases where !blockReturns(c.body) {
-            return false
-        }
-        return true
-    case .labeled(let label, let body):
-        switch body.kind {
-        case .whileStmt(let conds, let b):
-            return isTrue(conds) && !breaksOut(b, label, true)
-        case .switchStmt, .ifStmt, .block:
-            return stmtReturns(body) && !breaksOut([body], label, false)
-        default:
-            return false
-        }
-    default:
-        return false
-    }
-}
-
-// True if control cannot fall off the end of the block (for `guard`).
-func blockExits(_ b: [Stmt]) -> Bool {
-    for s in b {
-        switch s.kind {
-        case .breakStmt, .continueStmt:
+        if case .name("fatalError") = callee {
             return true
-        case .labeled(_, let body):
-            if blockExits([body]) {
-                return true
-            }
+        }
+        return e.at != noPlace && ends[e.at] == e.end
+    }
+
+    // Conservative "all paths return" analysis, as in the Rust checker.
+    func blockReturns(_ b: [Stmt]) -> Bool {
+        for s in b where stmtReturns(s) {
+            return true
+        }
+        return false
+    }
+
+    func stmtReturns(_ s: Stmt) -> Bool {
+        switch s.kind {
+        case .returnStmt, .throwStmt:
+            return true
+        case .expr(let e):
+            return isFatalCall(e)
         case .ifStmt(_, let then, let els):
-            if let e = els, blockExits(then) && blockExits(e) {
-                return true
+            if let e = els {
+                return blockReturns(then) && blockReturns(e)
             }
-        case .block(let inner):
-            if blockExits(inner) {
-                return true
+            return false
+        case .block(let b):
+            return blockReturns(b)
+        case .doCatch(let body, let catches):
+            for c in catches where !blockReturns(c.body) {
+                return false
+            }
+            return blockReturns(body)
+        case .whileStmt(let conds, let body):
+            return isTrue(conds) && !breaksOut(body, "", true)
+        case .switchStmt(_, let cases):
+            for c in cases where !blockReturns(c.body) {
+                return false
+            }
+            return true
+        case .labeled(let label, let body):
+            switch body.kind {
+            case .whileStmt(let conds, let b):
+                return isTrue(conds) && !breaksOut(b, label, true)
+            case .switchStmt, .ifStmt, .block:
+                return stmtReturns(body) && !breaksOut([body], label, false)
+            default:
+                return false
             }
         default:
-            if stmtReturns(s) {
-                return true
-            }
+            return false
         }
     }
-    return false
+
+    // Whether control cannot fall off the end of the block (for `guard`).
+    func blockExits(_ b: [Stmt]) -> Bool {
+        for s in b {
+            switch s.kind {
+            case .breakStmt, .continueStmt:
+                return true
+            case .labeled(_, let body):
+                if blockExits([body]) {
+                    return true
+                }
+            case .ifStmt(_, let then, let els):
+                if let e = els, blockExits(then) && blockExits(e) {
+                    return true
+                }
+            case .block(let inner):
+                if blockExits(inner) {
+                    return true
+                }
+            default:
+                if stmtReturns(s) {
+                    return true
+                }
+            }
+        }
+        return false
+    }
 }
 
 // True if `b` can break out of the enclosing statement: with an unlabeled
@@ -1325,7 +1348,7 @@ func isSelfInit(_ s: Stmt) -> Bool {
 
 let builtinProtocols = [
     "Equatable", "Hashable", "Comparable", "CustomStringConvertible", "Sequence", "IteratorProtocol", "Sendable",
-    "CaseIterable", "BitwiseCopyable",
+    "CaseIterable", "BitwiseCopyable", "AnyObject",
 ]
 
 // Rust's `is_builtin_type`.
@@ -1636,6 +1659,8 @@ struct Checker {
     var closureBases: [Int] = []
     // For each closure in `closureBases`: whether it captures anything.
     var closureCaptures: [Bool] = []
+    // And where it starts and ends (nowhere, for a local function).
+    var closurePlaces: [(Int, Int)] = []
     // What the local functions being checked capture, outermost first, with
     // how many closures and local functions enclose each.
     var localCaptures: [[Captured]] = []
@@ -1699,6 +1724,22 @@ struct Checker {
     var typeEnd = noPlace
     // Who can use what (see accesslevels.swift).
     let access = AccessRules()
+    let never = NeverCalls()
+    let escapes = Escapes()
+    // Aliases declared in generic types, by the type's name.
+    var genericAliases: [String: [(String, TypeRef)]] = [:]
+    // The names of all associated types.
+    var assocNames: [String: Bool] = [:]
+    // Where the initializers are that every subclass has, too: those marked
+    // `required` and those that protocols' extensions add; and those of
+    // classes, by `requiredKey`.
+    var requiredPlaces: [Int: Bool] = [:]
+    // Initializers in extensions of protocols, which every class that
+    // conforms gets, by where they are named.
+    var givenInits: [Int: Bool] = [:]
+    var requiredInits: [String: Bool] = [:]
+    // The initializer being checked calls another one (`self.init`).
+    var delegates = false
     // What constrained extensions depend on (see constraints.swift).
     let constraints = Constraints()
 
@@ -1924,6 +1965,10 @@ struct Checker {
             if let t = aliases[n] {
                 return t
             }
+            // A stand-in for an associated type has a name like `T.Item`.
+            if isStandIn(n), structs[n] != nil {
+                return .named(n)
+            }
             if let full = nestedTypeName(n) {
                 // The full name of a nested type.
                 if structs[full] == nil {
@@ -1953,6 +1998,12 @@ struct Checker {
             case "UnsafeRawPointer":
                 return .pointer(.void, false)
             default:
+                // An associated type hides other types of its name.
+                if assocNames[n] != nil, let owner = resolveSelf ?? selfType ?? staticCtx,
+                    let t = try assocBinding(owner, n)
+                {
+                    return t
+                }
                 if structs[n] != nil {
                     return .named(n)
                 }
@@ -2283,6 +2334,11 @@ struct Checker {
         if case .pointer(.void, true) = have, case .pointer(.void, false) = want {
             return true
         }
+        // A function that does not throw can be used where one may.
+        if case .function(let ps, let r, let has) = have, case .function(let qs, let q, let may) = want {
+            return sameTypes(ps, qs) && same(r, q) && (may.hasSuffix("throws") || !has.hasSuffix("throws"))
+                && has.hasPrefix("async") == may.hasPrefix("async")
+        }
         guard let inner = optionalInner(want) else {
             return false
         }
@@ -2420,7 +2476,37 @@ struct Checker {
         if n == "Self" {
             return selfType ?? staticCtx
         }
+        if let t = typeParams[n] {
+            return memberOwner(t)
+        }
         return structs[n] != nil ? n : nil
+    }
+
+    // The number type that `n` names: `Int`, or `T` in a function that is
+    // checked for one.
+    func numberNamed(_ n: String) -> Ty? {
+        if let t = typeParams[n] {
+            return isNumeric(t) ? t : nil
+        }
+        return numericByName(n)
+    }
+
+    // The type of `Int.max`, `Double.pi` and the like.
+    func numberMember(_ t: Ty, _ field: String) throws -> Ty {
+        let integer = isInteger(t)
+        if field == "zero" || (integer && (field == "max" || field == "min")) {
+            return t
+        }
+        if integer && field == "bitWidth" {
+            return .int
+        }
+        if !integer && ["pi", "infinity", "greatestFiniteMagnitude"].contains(field) {
+            return t
+        }
+        if display(t) == "Double" && ["ulpOfOne", "leastNormalMagnitude", "leastNonzeroMagnitude"].contains(field) {
+            return t
+        }
+        throw CheckError(message: "type '\(display(t))' has no member '\(field)'", at: namePlace)
     }
 
     // `T.member`: a static property or computed static property.
@@ -2564,6 +2650,12 @@ struct Checker {
                         stack.append(p)
                     }
                 }
+            }
+        }
+        // A protocol's extension gives its initializers to every class.
+        for e in extensions where isProtocolName(e.name) {
+            for m in e.body.methods where m.kind == "init" {
+                givenInits[m.nameAt] = true
             }
         }
         separate(&kept, &extensions)
@@ -2921,7 +3013,7 @@ struct Checker {
     mutating func checkProtocols(_ name: String) throws {
         let info = structs[name]!
         let fail = CheckError(message: "type '\(name)' does not conform to protocol")
-        for p in conformances[name] ?? [] {
+        checks: for p in conformances[name] ?? [] {
             let failP = CheckError(message: "\(fail.message) '\(p)'")
             if builtinSelf(name) != nil && protocols[p] == nil {
                 if conformsAlready(declaredName(name), p) {
@@ -3001,6 +3093,14 @@ struct Checker {
                 }
             case "Sendable":
                 try checkSendable(name, info)
+            case "AnyObject":
+                for q in conformances[name] ?? [] where q != "AnyObject" && protocolClosure([q]).contains("AnyObject") {
+                    if info.isClass {
+                        continue checks
+                    }
+                    throw CheckError(message: "non-class type '\(name)' cannot conform to class protocol '\(q)'")
+                }
+                throw CheckError(message: "only protocols can inherit from 'AnyObject'")
             case "BitwiseCopyable":
                 var held: [Ty] = []
                 for f in info.fields {
@@ -3101,6 +3201,10 @@ struct Checker {
     mutating func inferAssoc(_ name: String, _ member: String) throws -> Ty? {
         guard let decls = typeMembers[name] else {
             return nil
+        }
+        // A type parameter of that name is the associated type.
+        if let t = decls.params[member], member != genericBase(name) {
+            return t
         }
         var found: TypeRef? = nil
         for p in conformances[genericBase(name)] ?? conformances[name] ?? [] {
@@ -3214,6 +3318,23 @@ struct Checker {
         return iteratorElement(n) != nil ? .named(n) : nil
     }
 
+    // Whether the memberwise initializer of `name` takes what `want` does.
+    func memberwiseIs(_ name: String, _ want: Sig) -> Bool {
+        let info = structs[name]!
+        if info.isClass || info.isEnum || builtinSelf(name) != nil || ownInit.contains(genericBase(name)) {
+            return false
+        }
+        var next = 0
+        for f in info.fields where f.mutable || !f.hasDefault {
+            guard next < want.labels.count, want.labels[next] == f.name, let t = f.ty, same(t, want.params[next])
+            else {
+                return false
+            }
+            next += 1
+        }
+        return next == want.labels.count
+    }
+
     mutating func checkRequirements(_ name: String, _ proto: String, _ fail: CheckError) throws {
         let decl = protocols[proto]!
         let info = structs[name]!
@@ -3254,6 +3375,9 @@ struct Checker {
                     have = s
                 }
             }
+            if have == nil && f.kind == "init" && memberwiseIs(name, want) {
+                continue
+            }
             guard let h = have else {
                 throw failed
             }
@@ -3265,6 +3389,17 @@ struct Checker {
             // but not the other way around.
             if h.throwsType != nil && !f.throwing {
                 throw failed.noted("candidate throws, but protocol does not allow it")
+            }
+            if f.kind == "init" && info.isClass && !info.noncopyable && !info.isActor
+                && !finalClasses.contains(genericBase(name)) && requiredPlaces[h.decl] == nil && givenInits[h.decl] == nil
+                && requiredInits[requiredKey(h.decl, h.labels)] == nil
+            {
+                // (An inherited one is where the class is named.)
+                let written = typeMembers[name]!.methods.contains { $0.kind == "init" }
+                throw CheckError(
+                    message:
+                    "initializer requirement '\(want.shown)' can only be satisfied by a 'required' initializer in non-final class '\(name)'",
+                    at: written ? h.decl : typePlaces[name]!)
             }
             if h.isAsync && !f.isAsync {
                 throw failed.noted("candidate is 'async', but protocol requirement is not")
@@ -3451,7 +3586,10 @@ struct Checker {
         return sig
     }
 
-    mutating func checkFile(_ source: File) throws {
+    // Checks the program `source`. With `standIns` (see standins.swift), it
+    // passed before, and only the uses of its generic declarations are
+    // checked.
+    mutating func checkProgram(_ source: File, _ standIns: StandInUses?) throws {
         if !source.tests.isEmpty {
             throw Unsupported(what: "tests")
         }
@@ -3463,6 +3601,19 @@ struct Checker {
         }
         uncheckedSendable = source.uncheckedSendable
         finalClasses = source.finalClasses
+        for at in source.requiredInits {
+            requiredPlaces[at] = true
+        }
+        for item in source.items {
+            switch item {
+            case .protocolDecl(let p):
+                for a in p.assoc {
+                    assocNames[a.name] = true
+                }
+            default:
+                break
+            }
+        }
         foundation = source.imports.contains("Foundation")
         try checkSpans(source.items)
         var kept: [Item] = []
@@ -3481,6 +3632,7 @@ struct Checker {
         items += libraryDecls
         let merged = addFlags(try resolveExtensions(items))
         try checkExposure(merged)
+        try checkGenericRules(merged)
         for item in merged {
             switch item {
             case .typeDecl(let d) where !d.generics.isEmpty && extendedTypes.contains(d.name):
@@ -3593,6 +3745,12 @@ struct Checker {
                 if structs[name] != nil || aliases[name] != nil || isBuiltinTypeName(name) {
                     throw CheckError(message: "invalid redeclaration of '\(name)'", at: place)
                 }
+                if let parts = splitLastDot(name),
+                    genericStructs[parts[0]] != nil || genericEnums[parts[0]] != nil || extendedGenerics[parts[0]] != nil
+                {
+                    genericAliases[parts[0]] = (genericAliases[parts[0]] ?? []) + [(parts[1], ty)]
+                    continue
+                }
                 aliases[name] = try resolve(ty)
             }
         }
@@ -3605,6 +3763,9 @@ struct Checker {
                     continue
                 }
                 if let p = structs[sup] {
+                    if d.kind == "actor" && p.isClass {
+                        throw CheckError(message: "actor types do not support inheritance", at: d.superclassAt)
+                    }
                     if !p.isClass {
                         throw CheckError(message: "inheritance from non-class type '\(sup)'", at: d.superclassAt)
                             .noted("structs and enums cannot be inherited from")
@@ -3655,6 +3816,7 @@ struct Checker {
         }
         // Pass 1b'': a class without an initializer needs a default value for
         // every stored property.
+        var allInits: [String: [(Int, [String])]] = [:]
         for name in classOrder {
             for item in file.items {
                 switch item {
@@ -3669,6 +3831,7 @@ struct Checker {
                                 .noted("stored property '\(f.name)' has no default value; add one or write an 'init'")
                         }
                     }
+                    try requiredInitializers(d, &allInits)
                 default:
                     break
                 }
@@ -3733,6 +3896,14 @@ struct Checker {
             }
         }
         try checkRedeclared()
+        for s in funcs {
+            noteNever(s)
+        }
+        for (_, info) in structs {
+            for s in info.methods + info.staticMethods + info.getters + info.staticGetters {
+                noteNever(s)
+            }
+        }
         try inherit(file)
         // Pass 1c': static stored properties, in declaration order.
         // Static stored properties and field default values may each need
@@ -3863,6 +4034,10 @@ struct Checker {
             }
         }
         try inferOpaque(true)
+        if let uses = standIns {
+            try checkStandIns(uses, file.items)
+            return
+        }
         // Pass 3: function and method bodies.
         var i = 0
         for item in file.items {
@@ -3900,7 +4075,7 @@ struct Checker {
         recorder?.isOn = false
         safety?.isOn = false
         try checkUses(own)
-        try checkDefinite(own, checkedBodies)
+        try checkDefinite(own, checkedBodies, never)
         try checkTryPositions(own)
         var anyNoncopyable = false
         for (n, info) in structs where info.noncopyable && (!isLibraryType(n) || n.contains("<")) {
@@ -3909,6 +4084,7 @@ struct Checker {
         if anyNoncopyable || sawConsume {
             try checkMoves(own)
         }
+        try escapes.check()
         try checkSpanUses(own)
         try checkExports(source)
         for k in 0..<pointerStructs.count where !isCStruct(pointerStructs[k]) {
@@ -4168,7 +4344,7 @@ struct Checker {
             if fieldNamed(info, f.name) != nil {
                 throw CheckError(message: "invalid redeclaration of '\(f.name)'", at: f.at, end: f.end)
             }
-            if f.name.hasPrefix("$") && !isFlag(f.name) && !f.name.hasPrefix("$lazy_") {
+            if f.name.hasPrefix("$") && !isFlag(f.name) && !f.name.hasPrefix("$lazy_") && !isStandIn(name) {
                 throw Unsupported(what: "this field")
             }
             var ty: Ty? = nil
@@ -4275,6 +4451,9 @@ struct Checker {
         if let r = st.type {
             annotated = try resolveValue(r)
         }
+        // (The initial value of a property cannot wait.)
+        asyncCtx.append(false)
+        defer { asyncCtx.removeLast() }
         var t = try expr(st.value, annotated)
         staticCtx = nil
         if let want = annotated {
@@ -4310,6 +4489,8 @@ struct Checker {
             k += 1
         }
         let want = info.fields[k].ty
+        asyncCtx.append(false)
+        defer { asyncCtx.removeLast() }
         var t = try expr(value, want)
         if let w = want {
             try convert(t, w, value)
@@ -4561,6 +4742,8 @@ struct Checker {
         var fields: [Field] = []
         var methods: [FuncDecl] = []
         do {
+            try instanceAliases(name, inst)
+            params = typeParams
             if let d = decl {
                 if d.superclass != nil {
                     throw CheckError(message: "generic classes cannot have a superclass yet", at: d.superclassAt)
@@ -4571,6 +4754,9 @@ struct Checker {
                         at: d.body.statics[0].nameAt)
                 }
                 methods = try meetRequirements(inst, name, d.body.methods)
+                for m in methods where m.kind == "init" && requiredPlaces[m.nameAt] != nil {
+                    requiredInits[requiredKey(m.nameAt, paramLabels(m))] = true
+                }
                 try declareFields(inst, d.body.fields)
                 fields = d.body.fields
                 var hasInit = false
@@ -4605,6 +4791,31 @@ struct Checker {
         typeParams = saved
         instanceWork.append(InstanceWork(name: inst, fields: fields, methods: methods, types: params))
         return .named(inst)
+    }
+
+    // What the aliases declared in the generic type `name` mean in its
+    // instance `inst`, whose type arguments are in `typeParams`.
+    mutating func instanceAliases(_ name: String, _ inst: String) throws {
+        var left = genericAliases[name] ?? []
+        while !left.isEmpty {
+            // One can mention a later one.
+            var waiting: [(String, TypeRef)] = []
+            var first: Error? = nil
+            for (member, type) in left {
+                do {
+                    let t = try resolve(type)
+                    typeParams[member] = t
+                    aliases["\(inst).\(member)"] = t
+                } catch {
+                    first = first ?? error
+                    waiting.append((member, type))
+                }
+            }
+            if waiting.count == left.count, let e = first {
+                throw e
+            }
+            left = waiting
+        }
     }
 
     // Finds out which protocols the instance `inst` of `name` conforms to,
@@ -4707,9 +4918,14 @@ struct Checker {
             }
         }
         var bound: [String: Ty] = [:]
+        // `typealias Pair = (T, T)` in the type says what a `Pair` argument tells about `T`.
+        let aliases = genericAliases[name] ?? []
         for k in 0..<min(args.count, paramTypes.count) {
-            guard let pt = paramTypes[k] else {
+            guard var pt = paramTypes[k] else {
                 continue
+            }
+            for _ in aliases {
+                pt = replacedNames(pt, aliases)
             }
             let t = try expr(args[k].value, nil)
             do {
@@ -5116,7 +5332,11 @@ struct Checker {
                     if m.kind == "static" || m.kind == "staticGetter" {
                         throw CheckError(message: "cannot override static method '\(m.name)'", at: m.nameAt)
                     }
-                    if !m.isOverride {
+                    // Overriding a `required` initializer is said with
+                    // `required`.
+                    let isRequired = m.kind == "init" && requiredPlaces[m.nameAt] != nil
+                        && requiredInits[requiredKey(ps.decl, ps.labels)] != nil
+                    if !m.isOverride && !isRequired {
                         throw CheckError(message: "overriding declaration requires an 'override' keyword", at: m.nameAt)
                     }
                     if m.kind != "init" && (!sameTypes(sig.params, ps.params) || !same(sig.ret, ps.ret)) {
@@ -5129,6 +5349,19 @@ struct Checker {
                         throw CheckError(
                             message: "method does not override any method from its superclass", at: m.nameAt)
                             .noted("the superclass declares '\(ps.shown)' with different types")
+                    }
+                    if m.kind == "normal" {
+                        var mismatch = ""
+                        if sig.throwsType != nil && ps.throwsType == nil {
+                            mismatch = "cannot override non-throwing instance method with throwing instance method"
+                        } else if sig.isAsync && !ps.isAsync {
+                            mismatch = "cannot override non-async instance method with async instance method"
+                        } else if sig.escaping != ps.escaping || sig.inouts != ps.inouts {
+                            mismatch = "method does not override any method from its superclass"
+                        }
+                        if !mismatch.isEmpty {
+                            throw CheckError(message: mismatch, at: m.nameAt)
+                        }
                     }
                     if m.kind != "init" {
                         try access.checkOverride(property ? "property" : "instance method", ps.decl, m.nameAt)
@@ -5170,6 +5403,58 @@ struct Checker {
                 info.inits = [implicitInit(name)]
             }
             structs[name] = info
+        }
+    }
+
+    func noteNever(_ s: Sig) {
+        if case .named("Never") = s.ret {
+            never.names[s.name] = true
+        }
+    }
+
+    // What `requiredInits` calls the initializer at `at` (if not written,
+    // where the class is named).
+    func requiredKey(_ at: Int, _ labels: [String]) -> String {
+        return "\(at) \(labels.joined(separator: ":"))"
+    }
+
+    // Notes which initializers of the class `d` its subclasses must have,
+    // too, and checks that it has those which its superclass wants. `all`:
+    // the initializers of the classes before, by where they are, and their
+    // labels.
+    mutating func requiredInitializers(_ d: TypeDecl, _ all: inout [String: [(Int, [String])]]) throws {
+        var own: [(Int, [String])] = []
+        for m in d.body.methods where m.kind == "init" {
+            own.append((m.nameAt, paramLabels(m)))
+        }
+        let parent = structs[d.name]!.superclass
+        if own.isEmpty {
+            // The compiler gives it its superclass's, or `init()`.
+            if let p = parent {
+                own = all[p]!.map { (d.nameAt, $0.1) }
+            } else {
+                own = [(d.nameAt, [])]
+            }
+        }
+        all[d.name] = own
+        for (at, labels) in own where requiredPlaces[at] != nil {
+            requiredInits[requiredKey(at, labels)] = true
+        }
+        guard let p = parent else {
+            return
+        }
+        for (at, labels) in all[p]! where requiredInits[requiredKey(at, labels)] != nil {
+            guard let mine = own.first(where: { $0.1 == labels })?.0 else {
+                throw CheckError(
+                    message:
+                    "'required' initializer 'init(\(labelsText(labels)))' must be provided by subclass of '\(p)'",
+                    at: d.nameAt)
+            }
+            if mine != d.nameAt && requiredPlaces[mine] == nil {
+                throw CheckError(
+                    message: "'required' modifier must be present on all overrides of a required initializer", at: mine)
+            }
+            requiredInits[requiredKey(mine, labels)] = true
         }
     }
 
@@ -5264,6 +5549,8 @@ struct Checker {
                 }
             case .optional(let inner):
                 stack.append(inner)
+            case .tuple(_, let ts):
+                stack += ts
             default:
                 break
             }
@@ -5281,6 +5568,12 @@ struct Checker {
             var implicit = false
             for s in structs[p]!.inits where s.labels.isEmpty {
                 implicit = true
+                if s.throwsType != nil && (sig.throwsType == nil || sig.isRethrows) {
+                    throw CheckError(
+                        message:
+                        "missing call to superclass's initializer; 'super.init' is a throwing initializer and requires either an explicit call or that this initializer is also marked as 'throws'",
+                        at: f.nameAt)
+                }
             }
             if !implicit {
                 throw CheckError(
@@ -5308,6 +5601,8 @@ struct Checker {
         // gets its own copy.
         for k in 0..<f.params.count {
             if let d = f.params[k].defaultValue {
+                asyncCtx.append(false)
+                defer { asyncCtx.removeLast() }
                 try exprOf(d, sig.params[k])
             }
         }
@@ -5316,6 +5611,8 @@ struct Checker {
                 f.params[k].at, end: f.params[k].end)
             if f.params[k].isInout {
                 scopes[scopes.count - 1][f.params[k].name]!.isInout = true
+            } else if case .function = f.params[k].type.kind, !f.params[k].escaping, f.kind != "setter" {
+                scopes[scopes.count - 1][f.params[k].name]!.isLent = f.params[k].at != noPlace
             }
         }
         let isInit = f.kind == "init"
@@ -5328,7 +5625,7 @@ struct Checker {
         default:
             if !isInit && body.count == 1 {
                 switch body[0].kind {
-                case .expr(let e):
+                case .expr(let e) where !neverReturns(e):
                     body = [.returnStmt(e)]
                 default:
                     break
@@ -5343,6 +5640,7 @@ struct Checker {
             selfMutating = sig.isMutating || (f.consuming && owner != nil && structs[owner!]!.noncopyable)
         }
         inInit = isInit
+        delegates = isInit && hasStmt(f.body) { isSelfInit($0) }
         let savedThrows = (throwCtx, tryDepth)
         throwCtx = [ThrowCtx(kind: "func", ty: sig.throwsType)]
         tryDepth = 0
@@ -5364,7 +5662,7 @@ struct Checker {
         ret = nil
         scopes = saved
         if isInit, let o = owner {
-            if builtinSelf(o) != nil && leavesSelfUnset(f.body) {
+            if builtinSelf(o) != nil && never.leavesSelfUnset(f.body) {
                 throw CheckError(
                     message: "'self.init' isn't called on all paths before returning from initializer", at: f.nameAt)
             }
@@ -5380,11 +5678,24 @@ struct Checker {
         case .void:
             return
         default:
-            if !blockReturns(body) {
+            if !never.blockReturns(body) {
                 let what = owner == nil ? "global function" : "instance method"
                 throw CheckError(
                     message: "missing return in \(what) expected to return '\(display(sig.ret))'", at: f.endAt)
             }
+        }
+    }
+
+    // Whether `e`, which is not checked yet, calls what does not return.
+    func neverReturns(_ e: Expr) -> Bool {
+        guard case .call(let callee, _) = e.kind else {
+            return false
+        }
+        switch callee {
+        case .name(let n), .method(_, let n):
+            return n == "fatalError" || never.names[n] != nil
+        default:
+            return false
         }
     }
 
@@ -5525,6 +5836,10 @@ struct Checker {
                 guard inInit, let s = selfType else {
                     throw CheckError(message: "'self.init' can only be called inside an initializer", at: inner.nameAt)
                 }
+                let info = structs[s]!
+                if info.isClass && !info.noncopyable {
+                    throw CheckError(message: "'self.init' in a class is not supported yet", at: inner.nameAt)
+                }
                 let around = enter(inner)
                 defer { access.place = around }
                 try stmt(.assign(.selfRef, "=", selfInitValue(inner, s)!))
@@ -5560,7 +5875,7 @@ struct Checker {
             try self.conds(conds)
             let bound = scopes.removeLast()
             try block(els)
-            if !blockExits(els) {
+            if !never.blockExits(els) {
                 throw CheckError(
                     message:
                     "'guard' body must not fall through, consider using a 'return' or 'break' to exit the scope")
@@ -5710,7 +6025,7 @@ struct Checker {
                     throw CheckError(message: "non-void function should return a value")
                 }
                 let t = try expr(e, nil)
-                if isFatalCall(e) {
+                if never.isFatalCall(e) {
                     return
                 }
                 if let first = inferred {
@@ -5752,7 +6067,7 @@ struct Checker {
         case .labeled(_, let body):
             try stmt(body)
         case .deferStmt(let b):
-            // Errors cannot leave a `defer` body.
+            // Errors cannot leave a `defer` body, and it cannot wait.
             throwCtx.append(ThrowCtx(kind: "func"))
             let outer = starting.inDefer
             starting.inDefer = true
@@ -5760,6 +6075,8 @@ struct Checker {
                 throwCtx.removeLast()
                 starting.inDefer = outer
             }
+            asyncCtx.append(false)
+            defer { asyncCtx.removeLast() }
             try block(b)
         case .block(let b):
             try block(b)
@@ -5815,6 +6132,7 @@ struct Checker {
             closureBases.append(scopes.count)
             closureNonescaping.append(true)
             closureCaptures.append(false)
+            closurePlaces.append((noPlace, noPlace))
             localCaptures.append([])
             localDepths.append(closureBases.count - 1)
             localFunction = true
@@ -5829,6 +6147,7 @@ struct Checker {
             closureBases.removeLast()
             closureNonescaping.removeLast()
             closureCaptures.removeLast()
+            closurePlaces.removeLast()
             localDepths.removeLast()
             checkedLocals.removeLast()
             let found = localCaptures.removeLast()
@@ -6399,7 +6718,7 @@ struct Checker {
                     // a call, not a variable; `assign` handles a whole target.
                     throw CheckError(message: "cannot \(verb) this expression: it is not a variable")
                 }
-                if !f.mutable && !(inInit && isSelf && isOwn(field)) {
+                if !f.mutable && !(inInit && !delegates && isSelf && isOwn(field)) {
                     throw CheckError(message: "cannot \(verb) property: '\(field)' is a 'let' constant", at: namePlace)
                 }
                 try checkSetter(s, field, verb, namePlace)
@@ -6625,6 +6944,9 @@ struct Checker {
                 switch value.kind {
                 case .name(let m):
                     if m == n {
+                        if case .selfField = lookup(n) {
+                            break
+                        }
                         throw CheckError(message: "assigning a variable to itself")
                     }
                 default:
@@ -6692,17 +7014,52 @@ struct Checker {
                 if !isInteger(vt) {
                     throw CheckError(message: "shift amount must be an integer, found '\(display(vt))'", at: value.at, end: value.end)
                 }
-                if let f = forced {
-                    try checkAssignable(f, "assign to")
-                }
+                try checkForced(forced)
                 return
             }
         }
         let vt = try expr(value, tt)
-        try convert(vt, tt, value)
-        if let f = forced {
-            try checkAssignable(f, "assign to")
+        if op == "=" && samePlace(target, value) {
+            throw CheckError(message: "assigning a property to itself", at: target.at, end: value.end)
         }
+        try convert(vt, tt, value)
+        try checkForced(forced)
+    }
+
+    // Whether both are the same variable or stored property.
+    mutating func samePlace(_ a: Expr, _ b: Expr) -> Bool {
+        switch (ofSelf(a).kind, ofSelf(b).kind) {
+        case (.name(let x), .name(let y)):
+            return x == y
+        case (.selfRef, .selfRef):
+            return true
+        case (.member(let x, let m), .member(let y, let n)):
+            guard m == n && samePlace(x, y), let t = try? expr(x, nil), case .named(let s) = t else {
+                return false
+            }
+            return fieldNamed(structs[s]!, m) != nil
+        default:
+            return false
+        }
+    }
+
+    // Checks what the changed copy of `x!` is written back to.
+    mutating func checkForced(_ target: Expr?) throws {
+        var next = target
+        while let t = next {
+            forcedTarget = nil
+            try checkAssignable(t, "assign to")
+            next = forcedTarget
+        }
+        forcedTarget = nil
+    }
+
+    // `x` as a member, if it is one of `self`.
+    func ofSelf(_ e: Expr) -> Expr {
+        if case .name(let n) = e.kind, case .selfField = lookup(n) {
+            return Expr.member(.selfRef, n)
+        }
+        return e
     }
 
     // Replaces the outermost `x?` in an assignment target's chain with the
@@ -6823,6 +7180,12 @@ struct Checker {
         do {
             let t = try exprType(access.shared.isEmpty ? e0 : renamed(e0), expected)
             recorder?.add(e0, t)
+            if case .function = t, case .name(let n) = e0.kind, case .variable(let v) = lookup(n), v.isLent {
+                escapes.note(e0.at, e0.end, n, isCapture: false)
+            }
+            if case .named("Never") = t, case .call = e0.kind {
+                never.ends[e0.at] = e0.end
+            }
             if safety != nil {
                 noteSafety(e0, t, expected)
             }
@@ -7416,21 +7779,8 @@ struct Checker {
             switch base.kind {
             case .name(let n):
                 // `Int.max`, `Double.pi`, ...
-                if !isVariable(n), let nt = numericByName(n), !hasStatic(n, field) {
-                    let integer = isInteger(nt)
-                    if integer && (field == "max" || field == "min") {
-                        return nt
-                    }
-                    if integer && field == "bitWidth" {
-                        return .int
-                    }
-                    if !integer && ["pi", "infinity", "greatestFiniteMagnitude"].contains(field) {
-                        return nt
-                    }
-                    if n == "Double" && ["ulpOfOne", "leastNormalMagnitude", "leastNonzeroMagnitude"].contains(field) {
-                        return nt
-                    }
-                    throw CheckError(message: "type '\(n)' has no member '\(field)'", at: namePlace)
+                if !isVariable(n), let nt = numberNamed(n), !hasStatic(n, field) {
+                    return try numberMember(nt, field)
                 }
                 if n == "super" && !isVariable(n) {
                     let p = try superclassOfSelf()
@@ -7695,6 +8045,9 @@ struct Checker {
             if name == "none", let want = expected, optionalInner(want) != nil {
                 return want
             }
+            if let w = plain, isNumeric(w), !hasStatic(swiftTypeName(w), name) {
+                return try numberMember(w, name)
+            }
             guard let w = plain, let n = memberOwner(w) else {
                 throw CheckError(
                     message: "cannot infer contextual base in reference to member '\(name)'", at: namePlace)
@@ -7882,9 +8235,10 @@ struct Checker {
         var lt: Ty
         var rt: Ty
         // An implicit member (`.north`) or a literal takes its type from the other side.
-        if isImplicitMember(l) || (isLiteral(l) && !isLiteral(r)) || (isStrLiteral(l) && !isStrLiteral(r))
+        let rightFirst =
+            (isLiteral(l) && !isLiteral(r)) || (isStrLiteral(l) && !isStrLiteral(r))
             || (isArrayLiteral(l) && !isArrayLiteral(r))
-        {
+        if isImplicitMember(l) || (rightFirst && !isImplicitMember(r)) {
             rt = try expr(r, hint)
             // `opt == 2`, `s.first == "a"`: the literal takes the optional's
             // wrapped type.
@@ -8133,8 +8487,9 @@ struct Checker {
                     message: "passing value of type '\(display(want))' to an inout parameter requires explicit '&'",
                     at: args[k].value.at, end: args[k].value.end)
             }
-            if isClosureArg(args[k].value), case .function = want, k < sig.escaping.count, !sig.escaping[k] {
-                nonescapingArg = true
+            if case .function = want, k < sig.escaping.count, !sig.escaping[k] {
+                nonescapingArg = isClosureArg(args[k].value)
+                escapes.lend(args[k].value)
             }
             let t: Ty
             do {
@@ -8145,7 +8500,8 @@ struct Checker {
                 throw error
             }
             try convert(t, want, args[k].value, "in call to '\(sig.shown)'")
-            if case .function(_, _, let effects) = optionalInner(t) ?? t, effects.hasSuffix("throws") {
+            if case .null = args[k].value.kind {
+            } else if case .function(_, _, let effects) = optionalInner(t) ?? t, effects.hasSuffix("throws") {
                 throwingArg = true
             }
             if sig.externC, case .function = want, case .closure = args[k].value.kind {
@@ -8455,6 +8811,7 @@ struct Checker {
             optionalResult = true
         }
         nonescapingArg = isClosureArg(f)
+        escapes.lend(f)
         let ft: Ty
         do {
             ft = try expr(f, want)
@@ -8527,10 +8884,12 @@ struct Checker {
         closureBases.append(scopes.count)
         closureNonescaping.append(nonescaping)
         closureCaptures.append(false)
+        closurePlaces.append((access.place.at, access.place.end))
         defer {
             closureBases.removeLast()
             closureNonescaping.removeLast()
             lastClosureCaptured = closureCaptures.removeLast()
+            closurePlaces.removeLast()
         }
         try captureForCall(sig)
         var effects = sig.isAsync ? ["async"] : []
@@ -8605,6 +8964,12 @@ struct Checker {
         for k in 0..<closureBases.count where closureBases[k] > i {
             closureCaptures[k] = true
         }
+        if v.isLent, let k = closureBases.firstIndex(where: { $0 > i }) {
+            // Closures around those that are kept are kept, too.
+            for (at, end) in closurePlaces[k...] {
+                escapes.note(at, end, n, isCapture: true)
+            }
+        }
         for k in 0..<localCaptures.count where closureBases[localDepths[k]] > i {
             addCapture(k, Captured(name: n, scope: i))
         }
@@ -8623,6 +8988,7 @@ struct Checker {
         optionalResult = false
         let takenNonescaping = nonescapingArg
         nonescapingArg = false
+        let place = (access.place.at, access.place.end)
         let ofLock = lockClosure
         lockClosure = false
         var c = c0
@@ -8672,12 +9038,14 @@ struct Checker {
             closureBases.append(scopes.count)
             closureNonescaping.append(takenNonescaping)
             closureCaptures.append(false)
+            closurePlaces.append(place)
             scopes.append([:])
             defer {
                 scopes.removeLast()
                 closureBases.removeLast()
                 closureNonescaping.removeLast()
                 closureCaptures.removeLast()
+                closurePlaces.removeLast()
             }
             for k in 0..<names.count {
                 // (A weak or unowned reference has a type of its own.)
@@ -8699,9 +9067,20 @@ struct Checker {
             wantRet = r
             wantAsync = effects.hasPrefix("async")
         }
+        let whole = wantParams
+        let parts = unpacked(c, wantParams)
+        wantParams = parts ?? wantParams
         var count = c.params.count
         if c.implicitParams {
             count = wantParams?.count ?? 0
+        }
+        if let wp = wantParams, c.implicitParams {
+            if c.usedParams == 0 && !wp.isEmpty {
+                throw CheckError(
+                    message:
+                    "contextual type for closure argument list expects \(wp.count) argument\(wp.count == 1 ? "" : "s"), which cannot be implicitly ignored")
+            }
+            count = c.usedParams
         }
         if let wp = wantParams, wp.count != count {
             let s = wp.count == 1 ? "" : "s"
@@ -8742,6 +9121,7 @@ struct Checker {
         closureBases.append(scopes.count)
         closureNonescaping.append(takenNonescaping)
         closureCaptures.append(false)
+        closurePlaces.append(place)
         scopes.append([:])
         // A closure is async if it says so, its contextual type is, or its
         // body awaits (outside nested closures). A task's body is an async
@@ -8770,7 +9150,7 @@ struct Checker {
             }
             var body = c.body
             var single = false
-            if body.count == 1, case .expr = body[0].kind {
+            if body.count == 1, case .expr(let x) = body[0].kind, retTy == nil || !neverReturns(x) {
                 single = true
             }
             if retTy == nil {
@@ -8806,7 +9186,7 @@ struct Checker {
                 }
                 retTy = rt
             }
-            if !isVoid && !blockReturns(body) {
+            if !isVoid && !never.blockReturns(body) {
                 throw CheckError(message: "missing return in closure expected to return '\(display(rt))'", at: c.endAt)
             }
         } catch {
@@ -8816,6 +9196,7 @@ struct Checker {
             closureBases.removeLast()
             closureNonescaping.removeLast()
             closureCaptures.removeLast()
+            closurePlaces.removeLast()
             throw error
         }
         (ret, inInit, throwCtx, tryDepth, optDepth) = saved
@@ -8824,6 +9205,7 @@ struct Checker {
         closureBases.removeLast()
         closureNonescaping.removeLast()
         lastClosureCaptured = closureCaptures.removeLast()
+        closurePlaces.removeLast()
         if !takenNonescaping {
             try spanCapture(c)
         }
@@ -8831,7 +9213,19 @@ struct Checker {
         if throwing {
             effects += isAsync ? " throws" : "throws"
         }
-        return .function(ptys, retTy!, effects)
+        return .function(parts == nil ? ptys : whole!, retTy!, effects)
+    }
+
+    // The types of `k` and `v` in `{ k, v in ... }` (or `$0` and `$1`), given
+    // one tuple: a closure may name its parts.
+    func unpacked(_ c: Closure, _ given: [Ty]?) -> [Ty]? {
+        let count = c.implicitParams ? c.usedParams : c.params.count
+        if let ps = given, ps.count == 1, count > 1, case .tuple(_, let ts) = ps[0], ts.count == count,
+            c.params.allSatisfy({ $0.type == nil })
+        {
+            return ts
+        }
+        return nil
     }
 
     // An escaping closure may not use a span of the function around it.
@@ -8856,6 +9250,7 @@ struct Checker {
     func calledName(_ name: String) -> Expr {
         var e = Expr.name(name)
         e.at = access.nameAt
+        escapes.lend(e)
         e.nameAt = access.nameAt
         return e
     }
@@ -8878,6 +9273,7 @@ struct Checker {
                 .noted("the closure has type '\(display(ft))'")
         }
         for k in 0..<args.count {
+            escapes.lend(args[k].value)
             try exprOf(args[k].value, ps[k])
         }
         noteCall(args, ps, false)
@@ -9011,7 +9407,23 @@ struct Checker {
         return try initCall(n, info, args, labels)
     }
 
-    mutating func call(_ callee: Callee, _ args: [Arg], _ expected: Ty?) throws -> Ty {
+    // `T(...)` makes a value of the type that `T` stands for.
+    func constructed(_ callee: Callee) -> Callee {
+        guard case .name(let n) = callee, n != "Self", let t = typeParams[n], !isVariable(n) else {
+            return callee
+        }
+        switch t {
+        case .named(let s):
+            return .name(s)
+        case .string, .bool, .character:
+            return .name(display(t))
+        default:
+            return isNumeric(t) ? .name(display(t)) : callee
+        }
+    }
+
+    mutating func call(_ written: Callee, _ args: [Arg], _ expected: Ty?) throws -> Ty {
+        let callee = constructed(written)
         var labels: [String] = []
         for a in args {
             labels.append(a.label)
@@ -9099,6 +9511,7 @@ struct Checker {
         case .type(let tr):
             return try typeCall(resolveValue(tr), args, labels, tr.at, tr.end)
         case .value(let f):
+            escapes.lend(f)
             let ft = try expr(f, nil)
             guard case .function = ft else {
                 throw CheckError(message: "cannot call value of non-function type '\(display(ft))'", at: f.at, end: f.end)
@@ -9647,8 +10060,9 @@ struct Checker {
                 resolveSelf = owner ?? resolveSelf
                 let hint = closures ? closureHint(p, bound, names) : partialType(p, bound, names)
                 resolveSelf = savedSelf
-                if isClosureArg(probe), case .function = p.kind, !g.params[k].escaping {
-                    nonescapingArg = true
+                if case .function = p.kind, !g.params[k].escaping {
+                    nonescapingArg = isClosureArg(probe)
+                    escapes.lend(probe)
                 }
                 defer { nonescapingArg = false }
                 let t = try expr(probe, hint)
@@ -9670,10 +10084,6 @@ struct Checker {
                 try unify(r, want, names, &bound)
             }
         }
-        var key = "\(g.name)(\(paramLabels(g).joined(separator: ":")))<"
-        if let o = owner {
-            key = o + "." + g.kind + " " + key
-        }
         for p in g.generics {
             guard let t = bound[p.name] else {
                 throw CheckError(message: "generic parameter '\(p.name)' could not be inferred", at: place)
@@ -9690,7 +10100,19 @@ struct Checker {
             for c in p.constraints where !conforms(t, c) {
                 throw CheckError(message: "\(what) '\(g.name)' requires that '\(display(t))' conform to '\(c)'", at: place)
             }
-            key += display(t) + ","
+        }
+        return try instance(g, bound, owner, place)
+    }
+
+    // The signature of the instance of `g`, a member of `owner` if any, for
+    // the type arguments `bound`, which meet its constraints.
+    mutating func instance(_ g: FuncDecl, _ bound: [String: Ty], _ owner: String?, _ place: Int) throws -> Sig {
+        var key = "\(g.name)(\(paramLabels(g).joined(separator: ":")))<"
+        if let o = owner {
+            key = o + "." + g.kind + " " + key
+        }
+        for p in g.generics {
+            key += display(bound[p.name]!) + ","
         }
         try checkAssocReqs(g.name, g.generics, bound, place)
         let saved = (typeParams, genericsOK)
@@ -9801,6 +10223,9 @@ struct Checker {
         }
         if p == "BitwiseCopyable" {
             return isBitwiseCopyable(t)
+        }
+        if p == "AnyObject" {
+            return isClass(t) && !isNoncopyable(t)
         }
         if case .named(let n) = t {
             return conformsTo(n, p)
@@ -10210,6 +10635,10 @@ struct Checker {
         if !isMethod, let f = fieldNamed(info, name), let ft = f.ty, case .function = ft {
             return try closureArgs(args, ft)
         }
+        // A computed property that gives a closure.
+        if !isMethod, let g = getterNamed(s, name), case .function = g.ret {
+            return try redirect(.value(Expr.member(recv, name).placed(like: recv)), args, expected)
+        }
         var named = false
         for first in info.methods where first.name == name {
             named = true
@@ -10590,18 +11019,14 @@ struct DITarget {
     let isLoop: Bool
     // An unlabeled `break` leaves this statement (loops and `switch`).
     let unlabeled: Bool
+    // How many `defer`s are outside.
+    let defers: Int
     var breaks = deadFlow
     var continues = deadFlow
 }
 
-func isFatalCall(_ e: Expr) -> Bool {
-    if case .call(.name("fatalError"), _) = e.kind {
-        return true
-    }
-    return false
-}
-
 struct Definite {
+    let never: NeverCalls
     // Variables declared without a value, by id.
     var names: [String] = []
     var mutables: [Bool] = []
@@ -10617,7 +11042,10 @@ struct Definite {
     var targets: [DITarget] = []
     // For each enclosing `do` with `catch` clauses: the states where an
     // error can be thrown.
-    var throwing: [Flow] = []
+    var throwing: [(Flow, Int)] = []
+    // The `defer` statements to run when the blocks they are in end, and
+    // the names that they see.
+    var defers: [([Stmt], [[String: Int]])] = []
 
     func lookup(_ n: String) -> Int {
         var i = scopes.count - 1
@@ -10660,16 +11088,17 @@ struct Definite {
 
     // A whole function body (or the top-level code).
     mutating func body(_ b: [Stmt]) throws {
-        let saved = (scopes, base, targets, throwing)
+        let saved = (scopes, base, targets, throwing, defers)
         let savedUses = localUses
         localUses = [:]
         scopes = [[:]]
         base = names.count
         targets = []
         throwing = []
+        defers = []
         var st = Flow()
         try block(b, &st)
-        (scopes, base, targets, throwing) = saved
+        (scopes, base, targets, throwing, defers) = saved
         localUses = savedUses
     }
 
@@ -10691,10 +11120,11 @@ struct Definite {
                 ids += localUses[n] ?? []
             }
         }
-        let saved = (base, targets, throwing)
+        let saved = (base, targets, throwing, defers)
         base = names.count
         targets = []
         throwing = []
+        defers = []
         var st = Flow()
         for id in 0..<names.count {
             st.def.append(id)
@@ -10706,7 +11136,7 @@ struct Definite {
         localUses[f.name] = ids
         try block(f.body, &st)
         scopes.removeLast()
-        (base, targets, throwing) = saved
+        (base, targets, throwing, defers) = saved
         localUses[f.name] = ids
     }
 
@@ -10727,13 +11157,31 @@ struct Definite {
     mutating func block(_ b: [Stmt], _ st: inout Flow) throws {
         scopes.append([:])
         defer { scopes.removeLast() }
+        let outside = defers.count
         for s in b {
             try stmt(s, &st, "")
+        }
+        try leave(outside, &st)
+        defers.removeLast(defers.count - outside)
+    }
+
+    // Runs the `defer` statements after the first `outside` ones, the last
+    // one first.
+    mutating func leave(_ outside: Int, _ st: inout Flow) throws {
+        let all = defers
+        let inner = scopes
+        defer { (defers, scopes) = (all, inner) }
+        var k = all.count - 1
+        while k >= outside {
+            defers = Array(all[..<k])
+            scopes = all[k].1
+            try block(all[k].0, &st)
+            k -= 1
         }
     }
 
     mutating func loopBody(_ label: String, _ b: [Stmt], _ entry: Flow) throws -> (Flow, Flow) {
-        targets.append(DITarget(label: label, isLoop: true, unlabeled: true))
+        targets.append(DITarget(label: label, isLoop: true, unlabeled: true, defers: defers.count))
         // Variables declared in the body get the same ids on every pass,
         // and are out of scope after it.
         let outer = names.count
@@ -10816,14 +11264,14 @@ struct Definite {
             }
         case .expr(let e):
             try expr(e, &st)
-            if isFatalCall(e) {
+            if never.isFatalCall(e) {
                 st = deadFlow
             }
         case .ifStmt(let conds, let then, let els):
             scopes.append([:])
             defer { scopes.removeLast() }
             try self.conds(conds, &st)
-            targets.append(DITarget(label: label, isLoop: false, unlabeled: false))
+            targets.append(DITarget(label: label, isLoop: false, unlabeled: false, defers: defers.count))
             var t = st
             var e = st
             do {
@@ -10847,7 +11295,7 @@ struct Definite {
             try expr(subject, &st)
             let entry = st
             var ends = deadFlow
-            targets.append(DITarget(label: label, isLoop: false, unlabeled: true))
+            targets.append(DITarget(label: label, isLoop: false, unlabeled: true, defers: defers.count))
             do {
                 for c in cases {
                     var cs = entry
@@ -10905,15 +11353,18 @@ struct Definite {
             if let x = e {
                 try expr(x, &st)
             }
+            try leave(0, &st)
             st = deadFlow
         case .throwStmt(let e):
             try expr(e, &st)
+            try leave(throwing.last?.1 ?? 0, &st)
             thrown(st)
             st = deadFlow
         case .breakStmt(let l):
             var i = targets.count - 1
             while i >= 0 {
                 if l.isEmpty ? targets[i].unlabeled : targets[i].label == l {
+                    try leave(targets[i].defers, &st)
                     targets[i].breaks = joinFlows(targets[i].breaks, st)
                     break
                 }
@@ -10924,6 +11375,7 @@ struct Definite {
             var i = targets.count - 1
             while i >= 0 {
                 if targets[i].isLoop && (l.isEmpty || targets[i].label == l) {
+                    try leave(targets[i].defers, &st)
                     targets[i].continues = joinFlows(targets[i].continues, st)
                     break
                 }
@@ -10931,7 +11383,7 @@ struct Definite {
             }
             st = deadFlow
         case .block(let b):
-            targets.append(DITarget(label: label, isLoop: false, unlabeled: false))
+            targets.append(DITarget(label: label, isLoop: false, unlabeled: false, defers: defers.count))
             do {
                 try block(b, &st)
             } catch {
@@ -10940,16 +11392,14 @@ struct Definite {
             }
             st = joinFlows(st, targets.removeLast().breaks)
         case .deferStmt(let b):
-            // Checked where it is written, which is stricter than Swift.
-            var d = st
-            try block(b, &d)
+            defers.append((b, scopes))
         case .doCatch(let body, let catches):
             var catchAll = false
             for c in catches where c.type == nil && c.pattern == nil && c.guardExpr == nil {
                 catchAll = true
             }
-            targets.append(DITarget(label: label, isLoop: false, unlabeled: false))
-            throwing.append(deadFlow)
+            targets.append(DITarget(label: label, isLoop: false, unlabeled: false, defers: defers.count))
+            throwing.append((deadFlow, defers.count))
             var end = st
             do {
                 try block(body, &end)
@@ -10958,7 +11408,7 @@ struct Definite {
                 targets.removeLast()
                 throw error
             }
-            let caught = throwing.removeLast()
+            let caught = throwing.removeLast().0
             if !catchAll {
                 thrown(caught)
             }
@@ -11014,7 +11464,7 @@ struct Definite {
     mutating func thrown(_ st: Flow) {
         if !throwing.isEmpty {
             let last = throwing.count - 1
-            throwing[last] = joinFlows(throwing[last], st)
+            throwing[last].0 = joinFlows(throwing[last].0, st)
         }
     }
 
@@ -11085,10 +11535,11 @@ struct Definite {
         case .closure(let c):
             // Variables of the enclosing code are captured: they must be
             // initialized, and a `let` may not be assigned.
-            let saved = (base, targets, throwing)
+            let saved = (base, targets, throwing, defers)
             base = names.count
             targets = []
             throwing = []
+            defers = []
             closures.append((base, e))
             defer { closures.removeLast() }
             scopes.append([:])
@@ -11100,11 +11551,11 @@ struct Definite {
                 try block(c.body, &inner)
             } catch {
                 scopes.removeLast()
-                (base, targets, throwing) = saved
+                (base, targets, throwing, defers) = saved
                 throw error
             }
             scopes.removeLast()
-            (base, targets, throwing) = saved
+            (base, targets, throwing, defers) = saved
         case .str(let pieces):
             for p in pieces {
                 if case .interp(let x) = p {
@@ -11152,8 +11603,8 @@ struct Definite {
 }
 
 // Generic code is checked for the instances the program uses, `instances`.
-func checkDefinite(_ items: [Item], _ instances: [PendingBody]) throws {
-    var di = Definite()
+func checkDefinite(_ items: [Item], _ instances: [PendingBody], _ never: NeverCalls) throws {
+    var di = Definite(never: never)
     var top: [Stmt] = []
     for item in items {
         switch item {
@@ -12273,9 +12724,10 @@ struct Mover {
             inner.c.scopes[scope][cl.captureNames[k]] = held
             inner.names[scope][cl.captureNames[k]] = ""
         }
-        for k in 0..<ps.count {
+        let given = c.unpacked(cl, ps) ?? ps
+        for k in 0..<given.count {
             let name = k < cl.params.count ? cl.params[k].name : "$\(k)"
-            inner.c.scopes[scope][name] = VarInfo(ty: ps[k], mutable: true)
+            inner.c.scopes[scope][name] = VarInfo(ty: given[k], mutable: true)
             inner.names[scope][name] = ""
         }
         inner.ret = r
@@ -12697,7 +13149,7 @@ final class SpanWalk {
             ended = nil
         case .expr(let e):
             try expr(e, false)
-            if stmtReturns(s) {
+            if m.c.never.stmtReturns(s) {
                 ended = nil
             }
         }
@@ -13254,6 +13706,7 @@ func moduleFile(_ names: [String], _ files: [File]) throws -> File {
     var statics: [StaticDecl] = []
     var access: [Int: AccessMark] = [:]
     var bodies: [BodyMark] = []
+    var required: [Int] = []
     for k in 0..<files.count {
         for (at, mark) in files[k].access {
             access[at] = mark
@@ -13271,6 +13724,7 @@ func moduleFile(_ names: [String], _ files: [File]) throws -> File {
         unsafeFunctions += files[k].unsafeFunctions
         unchecked += files[k].uncheckedSendable
         finals += files[k].finalClasses
+        required += files[k].requiredInits
         tests += files[k].tests
         for item in files[k].items {
             guard case .statement(let st) = item, k != main else {
@@ -13309,7 +13763,7 @@ func moduleFile(_ names: [String], _ files: [File]) throws -> File {
     }
     return File(
         items: items, imports: imports, tests: tests, exposes: exposes, exposed: exposed, exposedAt: exposedAt,
-        cdecls: cdecls, uncheckedSendable: unchecked, finalClasses: finals, inlineArrays: inlineArrays, access: access,
+        cdecls: cdecls, uncheckedSendable: unchecked, finalClasses: finals, requiredInits: required, inlineArrays: inlineArrays, access: access,
         bodies: bodies, unsafeSpans: unsafeSpans, unsafeFunctions: unsafeFunctions, sources: files[0].sources, overloads: files[0].overloads)
 }
 

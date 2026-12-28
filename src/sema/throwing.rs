@@ -86,7 +86,7 @@ impl Checker {
         // A `rethrows` function throws only if a function argument throws.
         if self.all_sigs[sym].rethrows
             && let ExprKind::Call { args, .. } = &e.kind
-            && !args.iter().any(|a| a.value.ty.optional_inner().unwrap_or(a.value.ty).func_throws())
+            && !args.iter().any(|a| given_throws(&a.value))
         {
             return Ok(());
         }
@@ -401,6 +401,33 @@ fn chain_root(e: &mut Expr) -> Option<&mut Expr> {
     chain_root(first.0)
 }
 
+/// Whether the argument `e` is a function that throws, or an optional one.
+fn given_throws(e: &Expr) -> bool {
+    match &e.kind {
+        ExprKind::InjectOptional(e) | ExprKind::Paren(e) => given_throws(e),
+        ExprKind::Nil => false,
+        _ => e.ty.optional_inner().unwrap_or(e.ty).func_throws(),
+    }
+}
+
+/// Puts the variable `v` where the chain `e` starts, in place of `x?`, and
+/// gives back `x`.
+fn unbind(e: &mut Expr, v: &str) -> Option<Expr> {
+    match &mut e.kind {
+        ExprKind::BindOptional(a) => {
+            if let Some(deeper) = unbind(a, v) {
+                return Some(deeper);
+            }
+            let ExprKind::BindOptional(a) = std::mem::replace(&mut e.kind, ExprKind::Name(v.to_string())) else {
+                unreachable!()
+            };
+            Some(*a)
+        }
+        ExprKind::OptionalEval(_) | ExprKind::Closure(_) => None,
+        _ => unbind(children(e).into_iter().next()?.0, v),
+    }
+}
+
 fn unsupported_try(span: Span) -> Diagnostic {
     Diagnostic::error(span, "'try' is not supported in this position yet")
         .with_note("move the throwing call into its own 'let' first")
@@ -414,9 +441,7 @@ impl Normalizer<'_> {
                 args,
                 ..
             } => self.sigs.get(s).is_some_and(|sig| {
-                sig.throws.is_some()
-                    && (!sig.rethrows
-                        || args.iter().any(|a| a.value.ty.optional_inner().unwrap_or(a.value.ty).func_throws()))
+                sig.throws.is_some() && (!sig.rethrows || args.iter().any(|a| given_throws(&a.value)))
             }),
             ExprKind::Call { target: CallTarget::Closure, callee: Callee::Value(f), .. } => f.ty.func_throws(),
             ExprKind::Call { target: CallTarget::Witness(_), .. } => witness_throws(self.existentials, e).is_some(),
@@ -576,7 +601,10 @@ impl Normalizer<'_> {
                 }
             }
             if self.effect(e) {
-                return Err(unsupported_try(e.span));
+                if e.ty == Type::Void {
+                    return Err(unsupported_try(e.span));
+                }
+                return self.chain_value(e, out);
             }
             return Ok(());
         }
@@ -598,6 +626,52 @@ impl Normalizer<'_> {
             }
         }
         Ok(())
+    }
+
+    /// `x?.f()` where `f` throws, whose value goes nowhere:
+    /// `if let v = x { v.f() }`. `set` says what to do with `v.f()`.
+    fn chain(&mut self, e: Expr, out: &mut Vec<Stmt>, set: &dyn Fn(&mut Self, Expr) -> StmtKind) -> Result<()> {
+        let (span, ty) = (e.span, e.ty);
+        let ExprKind::OptionalEval(mut inner) = e.kind else { unreachable!() };
+        let v = self.fresh();
+        let Some(mut root) = unbind(&mut inner, &v) else { return Err(unsupported_try(span)) };
+        self.anf(&mut root, out, false)?;
+        let held = root.ty.optional_inner().unwrap_or(root.ty);
+        let mut rest = *inner;
+        if chain_root(&mut rest).is_some() {
+            rest = Expr { kind: ExprKind::OptionalEval(Box::new(rest)), span, ty };
+        }
+        let mut then = Vec::new();
+        let kind = set(self, rest);
+        self.stmt(Stmt { kind, span }, &mut then)?;
+        let cond = Cond::Let { mutable: false, name: v, name_span: span, value: root, ty: held };
+        out.push(Stmt { kind: StmtKind::If { conds: vec![cond], then: Block { stmts: then }, els: None }, span });
+        Ok(())
+    }
+
+    /// The same for a chain whose value is used: it goes into a variable.
+    fn chain_value(&mut self, e: &mut Expr, out: &mut Vec<Stmt>) -> Result<()> {
+        let (span, ty) = (e.span, e.ty);
+        let t = self.fresh();
+        let nil = Expr { kind: ExprKind::Nil, span, ty };
+        out.push(Stmt {
+            kind: StmtKind::VarDecl {
+                mutable: true,
+                name: t.clone(),
+                name_span: span,
+                ty: None,
+                init: Some(nil),
+                resolved: ty,
+            },
+            span,
+        });
+        let chain = std::mem::replace(e, self.name(&t, ty, span));
+        self.chain(chain, out, &|n, mut value| {
+            if value.ty != ty {
+                value = Expr { kind: ExprKind::InjectOptional(Box::new(value)), span, ty };
+            }
+            StmtKind::Assign { target: n.name(&t, ty, span), op: AssignOp::Assign, value }
+        })
     }
 
     /// `a && b`, `a || b`, `a ?? b` and `c ? x : y` where a part evaluated
@@ -692,6 +766,15 @@ impl Normalizer<'_> {
         };
         let mut body = Vec::new();
         self.stmt(assign, &mut body)?;
+        let caught = self.caught(body, kind, span);
+        out.push(caught);
+        let _ = self.any;
+        *e = self.name(&t, ty, span);
+        Ok(())
+    }
+
+    /// `do { body } catch { }`, or for `try!` a trap in the `catch`.
+    fn caught(&mut self, body: Vec<Stmt>, kind: TryKind, span: Span) -> Stmt {
         let handler = if kind == TryKind::Forced {
             let msg = Expr {
                 kind: ExprKind::Str(vec![InterpPart::Lit("'try!' expression unexpectedly raised an error".into())]),
@@ -712,7 +795,7 @@ impl Normalizer<'_> {
             Vec::new()
         };
         let error_var = self.fresh();
-        out.push(Stmt {
+        Stmt {
             kind: StmtKind::DoCatch {
                 body: Block { stmts: body },
                 catches: vec![CatchClause {
@@ -726,10 +809,7 @@ impl Normalizer<'_> {
                 error_var,
             },
             span,
-        });
-        let _ = self.any;
-        *e = self.name(&t, ty, span);
-        Ok(())
+        }
     }
 
     fn conds(&mut self, conds: &mut [Cond], out: &mut Vec<Stmt>) -> Result<()> {
@@ -831,6 +911,22 @@ impl Normalizer<'_> {
                 let block = |e: Expr| Block { stmts: vec![Stmt { span: e.span, kind: StmtKind::Expr(e) }] };
                 s.kind = StmtKind::If { conds: vec![Cond::Expr(*c)], then: block(*x), els: Some(block(*y)) };
                 return self.stmt(s, out);
+            }
+            if e.ty == Type::Void && self.effect(e) {
+                match std::mem::replace(&mut e.kind, ExprKind::Nil) {
+                    ExprKind::Try(TryKind::Forced, inner) => {
+                        let mut body = Vec::new();
+                        self.stmt(Stmt { kind: StmtKind::Expr(*inner), span: s.span }, &mut body)?;
+                        let caught = self.caught(body, TryKind::Forced, s.span);
+                        out.push(caught);
+                        return Ok(());
+                    }
+                    kind @ ExprKind::OptionalEval(_) => {
+                        let chain = Expr { kind, span: e.span, ty: e.ty };
+                        return self.chain(chain, out, &|_, value| StmtKind::Expr(value));
+                    }
+                    kind => e.kind = kind,
+                }
             }
         }
         match &mut s.kind {

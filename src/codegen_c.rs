@@ -412,9 +412,9 @@ pub fn generate(checked: &Checked, module: &str) -> String {
             let args: Vec<String> = f.params.iter().map(|p| var(&p.name)).collect();
             // A failing initializer frees the new object.
             let run = if sig.throws.is_some() {
-                "(void){}__i({});\n    if (ts_error.box) {{ ts_release(v_self); return NULL; }}\n    return v_self;"
+                "(void){}_u2E_new({});\n    if (ts_error.box) {{ ts_release(v_self); return NULL; }}\n    return v_self;"
             } else {
-                "return {}__i({});"
+                "return {}_u2E_new({});"
             };
             let run = run
                 .replacen("{}", &func(&sig.symbol), 1)
@@ -1268,7 +1268,7 @@ impl<'a> Gen<'a> {
         for (p, t) in f.params.iter().zip(&sig.params) {
             ps.push(format!("{} {}", c_type(*t), var(&p.name)));
         }
-        Some(format!("static {n} {}__i({})", func(&sig.symbol), ps.join(", ")))
+        Some(format!("static {n} {}_u2E_new({})", func(&sig.symbol), ps.join(", ")))
     }
 
     /// One function per overridden method that calls the implementation
@@ -3012,7 +3012,7 @@ impl<'a> Gen<'a> {
                 let owned = sig.owned.clone();
                 all.extend(self.args_owned(args, &owned));
                 if sig.kind == FuncKind::Init {
-                    format!("(void){}__i({})", func(symbol), all.join(", "))
+                    format!("(void){}_u2E_new({})", func(symbol), all.join(", "))
                 } else {
                     format!("{}({})", func(symbol), all.join(", "))
                 }
@@ -4527,7 +4527,9 @@ static ts_arr *ts_str_split(ts_str s, ts_str sep, const ts_arr_type *t) {
     ts_arr *a = NULL;
     int64_t start = 0;
     for (int64_t i = 0; i <= s->len;) {
-        int64_t j = i < s->len ? ts_grapheme_end(s->data, s->len, i) : i + 1;
+        /* ASCII before ASCII ends a character, but for "\r\n". */
+        bool ascii = i + 1 < s->len && (s->data[i] & 0x80) == 0 && (s->data[i + 1] & 0x80) == 0 && s->data[i] != '\r';
+        int64_t j = ascii || i == s->len ? i + 1 : ts_grapheme_end(s->data, s->len, i);
         bool at_sep = i < s->len && j - i == sep->len && memcmp(s->data + i, sep->data, (size_t)sep->len) == 0;
         if (at_sep || i == s->len) {
             if (i > start) {
@@ -4971,7 +4973,7 @@ static bool ts_parse_int(ts_str s, int64_t lo, int64_t hi, int64_t *out) {
     uint64_t v = 0;
     for (; p < end; p++) {
         if (*p < '0' || *p > '9') return false;
-        if (v > (UINT64_MAX - (uint64_t)(*p - '0')) / 10) return false;
+        if (v >= UINT64_MAX / 10 && v > (UINT64_MAX - (uint64_t)(*p - '0')) / 10) return false;
         v = v * 10 + (uint64_t)(*p - '0');
     }
     if (neg) {
@@ -4991,7 +4993,7 @@ static bool ts_parse_uint(ts_str s, uint64_t hi, uint64_t *out) {
     uint64_t v = 0;
     for (; p < end; p++) {
         if (*p < '0' || *p > '9') return false;
-        if (v > (UINT64_MAX - (uint64_t)(*p - '0')) / 10) return false;
+        if (v >= UINT64_MAX / 10 && v > (UINT64_MAX - (uint64_t)(*p - '0')) / 10) return false;
         v = v * 10 + (uint64_t)(*p - '0');
     }
     if (v > hi) return false;
@@ -5073,20 +5075,39 @@ static char **ts_argv;
 
 static ts_str ts_arg(int64_t i) { return ts_str_new(ts_argv[i], (int64_t)strlen(ts_argv[i])); }
 
+/* Reading a character at a time is slow if each one takes the stream's lock. */
+#if defined(__unix__) || defined(__APPLE__)
+#define TS_LOCK_STDIN() flockfile(stdin)
+#define TS_UNLOCK_STDIN() funlockfile(stdin)
+#define TS_GETCHAR() getchar_unlocked()
+#else
+#define TS_LOCK_STDIN() ((void)0)
+#define TS_UNLOCK_STDIN() ((void)0)
+#define TS_GETCHAR() getchar()
+#endif
+
 /* The next line of standard input, without "\n" or "\r\n" when `strip`;
    false at the end of the input. */
 static bool ts_read_line(bool strip, ts_str *out) {
     fflush(stdout);
     ts_sb b = { 0 };
+    char part[256];
+    size_t n = 0;
     int c;
     bool any = false;
-    while ((c = getchar()) != EOF) {
-        char ch = (char)c;
+    TS_LOCK_STDIN();
+    while ((c = TS_GETCHAR()) != EOF) {
         any = true;
         if (c == '\n' && strip) break;
-        ts_sb_put(&b, &ch, 1);
+        part[n++] = (char)c;
+        if (n == sizeof part) {
+            ts_sb_put(&b, part, n);
+            n = 0;
+        }
         if (c == '\n') break;
     }
+    TS_UNLOCK_STDIN();
+    if (n) ts_sb_put(&b, part, n);
     if (!any) return false;
     if (strip && c == '\n' && b.len > 0 && b.buf[b.len - 1] == '\r') b.len--;
     if (b.len == 0) {
@@ -5390,7 +5411,12 @@ static void ts_arr_insert(ts_arr **p, const ts_arr_type *t, const void *elem, in
 }
 
 static inline void ts_arr_append(ts_arr **p, const ts_arr_type *t, const void *elem) {
-    ts_arr_insert(p, t, elem, ts_arr_count(*p));
+    int64_t n = ts_arr_count(*p);
+    ts_arr_reserve(p, t, n + 1);
+    char *at = (*p)->items + n * t->size;
+    memcpy(at, elem, (size_t)t->size);
+    if (t->retain) t->retain(at, 1);
+    (*p)->count = n + 1;
 }
 
 static void ts_arr_append_all(ts_arr **p, const ts_arr_type *t, ts_arr *b) {
@@ -5498,48 +5524,78 @@ static int64_t ts_arr_extreme(const ts_arr *a, ts_cmp_fn cmp, int sign) {
     return best;
 }
 
-/* A stable merge sort, like Swift's. */
+/* A stable merge sort, like Swift's: an element moves ahead of another only
+   when it compares lower. The functions are inlined into each program's sorts,
+   where the size of an element and the comparison are known. */
+#if defined(__GNUC__)
+#define TS_SORT static inline __attribute__((always_inline))
+#else
+#define TS_SORT static inline
+#endif
+#define TS_SORT_RUN 8
+#define TS_SORT_ONE 64
+
 typedef int (*ts_cmp_ctx_fn)(void *ctx, const void *a, const void *b);
 
-/* Stable merge sort; an element moves ahead of another only when it compares lower. */
-static void ts_sort_items_ctx(char *items, int64_t n, int64_t size, ts_cmp_ctx_fn cmp, void *ctx) {
-    if (n < 2) return;
-    char *tmp = malloc((size_t)(n * size));
-    if (!tmp) ts_fatal("out of memory");
-    for (int64_t w = 1; w < n; w *= 2) {
+/* Merges the sorted items lo..<mid and mid..<hi; `tmp` has room for the first of them. */
+TS_SORT void ts_sort_merge(char *items, int64_t lo, int64_t mid, int64_t hi, char *tmp, int64_t size, ts_cmp_ctx_fn cmp, void *ctx) {
+    char *right = items + mid * size, *end = items + hi * size;
+    if (cmp(ctx, right, right - size) >= 0) return; /* in order already */
+    char *left = tmp, *left_end = tmp + (mid - lo) * size, *out = items + lo * size;
+    memcpy(tmp, out, (size_t)(left_end - left));
+    while (left < left_end && right < end) {
+        bool less = cmp(ctx, right, left) < 0;
+        memcpy(out, less ? right : left, (size_t)size);
+        right += less ? size : 0;
+        left += less ? 0 : size;
+        out += size;
+    }
+    memcpy(out, left, (size_t)(left_end - left));
+}
+
+TS_SORT void ts_sort_items(char *items, int64_t n, int64_t size, ts_cmp_ctx_fn cmp, void *ctx) {
+    /* Short runs by insertion. */
+    char one[TS_SORT_ONE];
+    char *item = size <= TS_SORT_ONE ? one : malloc((size_t)size);
+    int64_t half = TS_SORT_RUN; /* the longest first half of a merge */
+    while (half * 2 < n) half *= 2;
+    char *tmp = n > TS_SORT_RUN ? malloc((size_t)(half * size)) : NULL;
+    if (!item || (n > TS_SORT_RUN && !tmp)) ts_fatal("out of memory");
+    for (int64_t lo = 0; lo < n; lo += TS_SORT_RUN) {
+        int64_t hi = n - lo > TS_SORT_RUN ? lo + TS_SORT_RUN : n;
+        for (int64_t i = lo + 1; i < hi; i++) {
+            char *at = items + i * size, *first = items + lo * size;
+            if (cmp(ctx, at, at - size) >= 0) continue;
+            memcpy(item, at, (size_t)size);
+            do {
+                memcpy(at, at - size, (size_t)size);
+                at -= size;
+            } while (at > first && cmp(ctx, item, at - size) < 0);
+            memcpy(at, item, (size_t)size);
+        }
+    }
+    for (int64_t w = TS_SORT_RUN; w < n; w *= 2) {
         for (int64_t lo = 0; lo < n - w; lo += 2 * w) {
-            int64_t mid = lo + w, hi = lo + 2 * w < n ? lo + 2 * w : n, i = lo, j = mid, k = 0;
-            while (i < mid && j < hi) {
-                if (cmp(ctx, items + j * size, items + i * size) < 0) memcpy(tmp + (k++) * size, items + (j++) * size, (size_t)size);
-                else memcpy(tmp + (k++) * size, items + (i++) * size, (size_t)size);
-            }
-            while (i < mid) memcpy(tmp + (k++) * size, items + (i++) * size, (size_t)size);
-            while (j < hi) memcpy(tmp + (k++) * size, items + (j++) * size, (size_t)size);
-            memcpy(items + lo * size, tmp, (size_t)(k * size));
+            ts_sort_merge(items, lo, lo + w, n - lo > 2 * w ? lo + 2 * w : n, tmp, size, cmp, ctx);
         }
     }
     free(tmp);
+    if (item != one) free(item);
 }
 
-static void ts_arr_sort_ctx(ts_arr **p, const ts_arr_type *t, ts_cmp_ctx_fn cmp, void *ctx) {
+TS_SORT void ts_arr_sort_ctx(ts_arr **p, const ts_arr_type *t, ts_cmp_ctx_fn cmp, void *ctx) {
     if (ts_arr_count(*p) < 2) return;
     ts_arr_reserve(p, t, 0);
-    ts_sort_items_ctx((*p)->items, (*p)->count, t->size, cmp, ctx);
+    ts_sort_items((*p)->items, (*p)->count, t->size, cmp, ctx);
 }
 
-static int ts_cmp_plain(void *ctx, const void *a, const void *b) { return (*(ts_cmp_fn *)ctx)(a, b); }
+TS_SORT int ts_cmp_plain(void *ctx, const void *a, const void *b) { return (*(ts_cmp_fn *)ctx)(a, b); }
 
-static void ts_sort_items(char *items, int64_t n, int64_t size, ts_cmp_fn cmp) {
-    ts_sort_items_ctx(items, n, size, ts_cmp_plain, &cmp);
+TS_SORT void ts_arr_sort(ts_arr **p, const ts_arr_type *t, ts_cmp_fn cmp) {
+    ts_arr_sort_ctx(p, t, ts_cmp_plain, &cmp);
 }
 
-static void ts_arr_sort(ts_arr **p, const ts_arr_type *t, ts_cmp_fn cmp) {
-    if (ts_arr_count(*p) < 2) return;
-    ts_arr_reserve(p, t, 0);
-    ts_sort_items((*p)->items, (*p)->count, t->size, cmp);
-}
-
-static ts_arr *ts_arr_sorted(const ts_arr_type *t, ts_arr *a, ts_cmp_fn cmp) {
+TS_SORT ts_arr *ts_arr_sorted(const ts_arr_type *t, ts_arr *a, ts_cmp_fn cmp) {
     ts_arr *r = ts_retain(a);
     ts_arr_sort(&r, t, cmp);
     return r;

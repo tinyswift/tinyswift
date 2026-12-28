@@ -29,7 +29,7 @@ const VERSION: &str = "@0.2.0";
 /// Where the adapter has `blocking-write-and-flush` store its
 /// `result<_, stream-error>` (12 bytes). Free scratch memory of the
 /// program runtime (see `wasm.rs`).
-const RETPTR: i32 = 16;
+const RETPTR: i32 = 48;
 /// `blocking-write-and-flush` accepts at most this many bytes per call.
 const MAX_WRITE: i32 = 4096;
 /// `realloc` hands out memory from the address at `BUMP` up to the one at

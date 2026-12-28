@@ -1214,7 +1214,7 @@ final class Lower {
 
     // A function's statements. A single expression is its result.
     func body(_ stmts: [Stmt]) throws {
-        if stmts.count == 1, case .expr(let e) = stmts[0].kind {
+        if stmts.count == 1, case .expr(let e) = stmts[0].kind, !c.neverReturns(e) {
             if case .void = f.ret {
             } else {
                 try stmt(.returnStmt(e))

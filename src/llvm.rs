@@ -425,6 +425,7 @@ pub fn compile(m: &ir::Module) -> Result<String, String> {
     out.push_str("!0 = !{!\"branch_weights\", i32 1, i32 2000}\n");
     // Type-based alias analysis: linear memory (!3) never aliases the
     // module's globals (!5); the base address never changes once set (!6).
+    // Within memory, see `memory_tag`.
     out.push_str(concat!(
         "!1 = !{!\"tinyswift\"}\n",
         "!2 = !{!\"memory\", !1, i64 0}\n",
@@ -432,6 +433,10 @@ pub fn compile(m: &ir::Module) -> Result<String, String> {
         "!4 = !{!\"global\", !1, i64 0}\n",
         "!5 = !{!4, !4, i64 0}\n",
         "!6 = !{}\n",
+        "!7 = !{!\"array header\", !2, i64 0}\n",
+        "!8 = !{!7, !7, i64 0}\n",
+        "!9 = !{!\"contents\", !2, i64 0}\n",
+        "!10 = !{!9, !9, i64 0}\n",
     ));
     Ok(crate::library::rename_llvm(&out, &m.library))
 }
@@ -534,7 +539,18 @@ impl<'g, 'm> FnGen<'g, 'm> {
         // (`isFast` in selfhost/driver/cbackend.swift).
         let fast = matches!(&*f.name, "$count" | "$references" | "$at" | "$unique" | "$reserve")
             || f.name.starts_with("$own:");
-        let hint = if fast { " inlinehint" } else { "" };
+        // An array's memory is freed and used again for something else, with
+        // another tag: calls that stay calls keep the accesses apart.
+        let hint = match &*f.name {
+            "rt:_tsAllocArray" | "rt:_tsFreeArray" => " noinline",
+            // Else it goes into `$arr_reserve`, which is then too large to
+            // go into loops.
+            n if n.starts_with("$arr_grow") => " noinline cold",
+            // Which lets LLVM keep the variables that only it uses in registers.
+            "main" => " norecurse",
+            _ if fast || f.name.starts_with("$arr_reserve") || f.name.starts_with("$arr_unique") => " inlinehint",
+            _ => "",
+        };
         let mut out = format!(
             "define internal {} @ts_f{index}({}) nounwind{hint} {{\nentry:\n",
             ret_type(&f.ret),
@@ -916,6 +932,23 @@ impl<'g, 'm> FnGen<'g, 'm> {
         if off == 0 { p } else { self.val(format!("getelementptr i8, ptr {p}, i64 {off}")) }
     }
 
+    /// What an access to `off` bytes past `a` may alias. The program (the
+    /// runtime library is another matter) reaches an array's count and
+    /// capacity only through the array, and everything that lies `ITEMS`
+    /// or more bytes past what it is reached through is no such header: so
+    /// writing an element doesn't change any array's count.
+    fn memory_tag(&self, a: Value, off: u32) -> &'static str {
+        if self.f.name.starts_with("rt:") {
+            "!3"
+        } else if off >= ir::lower::ARRAY_ITEMS {
+            "!10"
+        } else if matches!(self.ty(a), Type::Array(_)) {
+            "!8"
+        } else {
+            "!3"
+        }
+    }
+
     /// Binds the results of a call that returned `r`.
     fn bind_results(&mut self, r: &str, results: &[(Value, Type)]) {
         match results {
@@ -1111,36 +1144,36 @@ impl<'g, 'm> FnGen<'g, 'm> {
                 None
             }
             Op::Load(a, off) => {
-                let p = self.addr(*a, *off);
+                let (p, tag) = (self.addr(*a, *off), self.memory_tag(*a, *off));
                 Some(match ty {
                     Type::Bool => {
-                        let b = self.val(format!("load i8, ptr {p}, align 1, !tbaa !3"));
+                        let b = self.val(format!("load i8, ptr {p}, align 1, !tbaa {tag}"));
                         self.val(format!("trunc i8 {b} to i1"))
                     }
-                    Type::Float | Type::Double => self.val(format!("load {}, ptr {p}, align 1", lt(ty))),
+                    Type::Float | Type::Double => self.val(format!("load {}, ptr {p}, align 1, !tbaa {tag}", lt(ty))),
                     _ => match ty.int_info() {
                         Some((bits, signed)) if bits < 64 => {
-                            let x = self.val(format!("load i{bits}, ptr {p}, align 1, !tbaa !3"));
+                            let x = self.val(format!("load i{bits}, ptr {p}, align 1, !tbaa {tag}"));
                             self.val(format!("{} i{bits} {x} to i64", if signed { "sext" } else { "zext" }))
                         }
-                        _ => self.val(format!("load i64, ptr {p}, align 1, !tbaa !3")),
+                        _ => self.val(format!("load i64, ptr {p}, align 1, !tbaa {tag}")),
                     },
                 })
             }
             Op::Store(a, v, off) => {
-                let p = self.addr(*a, *off);
+                let (p, tag) = (self.addr(*a, *off), self.memory_tag(*a, *off));
                 let x = self.v(*v);
                 let t = self.ty(*v);
                 match t.int_info() {
                     Some((bits, _)) if bits < 64 => {
                         let n = self.val(format!("trunc i64 {x} to i{bits}"));
-                        self.emit(format!("store i{bits} {n}, ptr {p}, align 1, !tbaa !3"));
+                        self.emit(format!("store i{bits} {n}, ptr {p}, align 1, !tbaa {tag}"));
                     }
                     _ if t == Type::Bool => {
                         let n = self.val(format!("zext i1 {x} to i8"));
-                        self.emit(format!("store i8 {n}, ptr {p}, align 1, !tbaa !3"));
+                        self.emit(format!("store i8 {n}, ptr {p}, align 1, !tbaa {tag}"));
                     }
-                    _ => self.emit(format!("store {} {x}, ptr {p}, align 1", lt(t))),
+                    _ => self.emit(format!("store {} {x}, ptr {p}, align 1, !tbaa {tag}", lt(t))),
                 }
                 None
             }

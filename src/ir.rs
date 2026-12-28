@@ -16,6 +16,7 @@ pub mod interp;
 pub mod lower;
 pub mod opt;
 pub mod rt;
+mod specialize;
 pub mod suspend;
 pub mod text;
 

@@ -816,7 +816,7 @@ extension Lower {
             names.append(p.name)
         }
         var single = false
-        if d.body.count == 1, case .expr = d.body[0].kind {
+        if d.body.count == 1, case .expr(let e) = d.body[0].kind, !c.neverReturns(e) {
             single = true
         }
         try closureBody(name, names, sig.params, sig.inouts, sig.ret, d.body, single, uid)

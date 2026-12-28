@@ -301,6 +301,10 @@ extension Lower {
             if let inner = optionalInner(t), name == "none" {
                 return nilValue(inner)
             }
+            let number = optionalInner(expected ?? t) ?? expected ?? t
+            if isNumeric(number), !c.hasStatic(swiftTypeName(number), name) {
+                return Val(id: op(irType(t), "const " + numericConstant(number, name)), ty: t)
+            }
             guard let n = c.memberOwner(t) else {
                 throw missing("this member")
             }
@@ -602,6 +606,8 @@ extension Lower {
         if let i = intInfo(t) {
             let (bits, signed) = i
             switch field {
+            case "zero":
+                return "0"
             case "bitWidth":
                 return String(bits)
             case "min":
@@ -615,6 +621,8 @@ extension Lower {
         }
         let float = same(t, .sized("Float"))
         switch field {
+        case "zero":
+            return "0.0"
         case "pi":
             return float ? "3.1415925" : "3.141592653589793"
         case "infinity":
@@ -632,7 +640,7 @@ extension Lower {
 
     func member(_ base: Expr, _ field: String, _ t: Ty) throws -> Val {
         if case .name(let n) = base.kind {
-            if !c.isVariable(n), let nt = numericByName(n), !c.hasStatic(n, field) {
+            if !c.isVariable(n), let nt = c.numberNamed(n), !c.hasStatic(n, field) {
                 return Val(id: op(irType(t), "const " + numericConstant(nt, field)), ty: t)
             }
             if n == "super" && !c.isVariable(n) {
@@ -1368,8 +1376,24 @@ extension Lower {
             x.body = locked(x.body, ret)
         }
         var single = false
-        if x.body.count == 1, case .expr = x.body[0].kind {
+        if x.body.count == 1, case .expr(let e) = x.body[0].kind, !c.neverReturns(e) {
             single = true
+        }
+        if let parts = c.unpacked(x, params) {
+            // `{ k, v in ... }`, given one tuple.
+            var bound: [String] = []
+            for k in 0..<parts.count {
+                bound.append(k < x.params.count ? x.params[k].name : "$\(k)")
+            }
+            names = ["$tuple"]
+            if single, case .expr(let e) = x.body[0].kind {
+                if case .void = ret {
+                } else {
+                    x.body = [.returnStmt(e)]
+                }
+            }
+            x.body.insert(.tupleDecl(false, bound, .name("$tuple")), at: 0)
+            single = false
         }
         try closureBody(name, names, params, [], ret, x.body, single, -1)
         if x.mainActor {

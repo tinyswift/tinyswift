@@ -10,7 +10,7 @@
 use super::*;
 
 /// Protocols the compiler knows without a declaration.
-pub(super) const BUILTIN_PROTOCOLS: [&str; 9] = [
+pub(super) const BUILTIN_PROTOCOLS: [&str; 10] = [
     "Equatable",
     "Hashable",
     "Comparable",
@@ -20,6 +20,7 @@ pub(super) const BUILTIN_PROTOCOLS: [&str; 9] = [
     "Sendable",
     "CaseIterable",
     "BitwiseCopyable",
+    "AnyObject",
 ];
 
 /// Library types that tasks may share.
@@ -130,7 +131,8 @@ impl Checker {
             .collect();
 
         // Protocol inheritance must name protocols and must not be circular.
-        let names: Vec<String> = self.protocols.keys().cloned().collect();
+        let mut names: Vec<String> = self.protocols.keys().cloned().collect();
+        names.sort_by_key(|n| (self.protocols[n].name_span.start, n.clone()));
         for n in &names {
             for (p, span) in &self.protocols[n].parents {
                 self.check_protocol_name(p, *span)?;
@@ -158,6 +160,12 @@ impl Checker {
             {
                 self.own_init.insert(s.name.clone());
             }
+        }
+
+        // A protocol's extension gives its initializers to every class.
+        for e in extensions.iter().filter(|e| self.protocols.contains_key(&e.target)) {
+            let inits = e.methods.iter().filter(|m| m.kind == FuncKind::Init);
+            self.given_inits.extend(inits.map(|m| m.name_span.start));
         }
 
         // Enum raw types and class superclasses may name protocols instead.
@@ -485,6 +493,18 @@ impl Checker {
                 Err(fail("protocol requires property 'description' with type 'String'".to_string()))
             }
             "Sendable" => self.check_sendable(id, decl_name, span),
+            "AnyObject" => {
+                let all = self.conformances.get(&id).into_iter().flatten();
+                let named = all.map(String::as_str).find(|p| {
+                    *p != "AnyObject" && self.protocol_closure([p.to_string()]).iter().any(|q| q == "AnyObject")
+                });
+                let message = match named {
+                    Some(_) if info.is_class => return Ok(()),
+                    Some(p) => format!("non-class type '{tname}' cannot conform to class protocol '{p}'"),
+                    None => "only protocols can inherit from 'AnyObject'".to_string(),
+                };
+                Err(Diagnostic::error(span, message))
+            }
             "BitwiseCopyable" => match member_types.iter().find(|t| !self.is_bitwise_copyable(**t)) {
                 Some(bad) => Err(fail(format!("it holds a '{bad}', which is not 'BitwiseCopyable'"))),
                 None if info.is_class => Err(fail("a class is a reference".into())),
@@ -588,6 +608,9 @@ impl Checker {
                     want.ret = t;
                 }
                 let key = (id, member_key(f.kind, &f.name), param_labels(f));
+                if f.kind == FuncKind::Init && !self.methods.contains_key(&key) && self.memberwise_is(id, &want) {
+                    continue;
+                }
                 let what = match f.kind {
                     FuncKind::Init => format!("initializer '{}' with type '{}'", want.display(), func_type(&want)),
                     FuncKind::Static => {
@@ -604,6 +627,24 @@ impl Checker {
                 // doesn't, but not the other way around.
                 if have.throws.is_some() && want.throws.is_none() {
                     return Err(fail(what).with_note("candidate throws, but protocol does not allow it"));
+                }
+                let info = self.struct_info(id);
+                if f.kind == FuncKind::Init
+                    && info.is_class
+                    && !info.noncopyable
+                    && !info.is_actor
+                    && !self.final_classes.contains(tname.split('<').next().unwrap_or(&tname))
+                    && !self.given_inits.contains(&have.decl.start)
+                    && !self.required_spans.contains(&have.decl.start)
+                    && !self.required_inits.contains(&(have.decl.start, have.labels.clone()))
+                {
+                    return Err(Diagnostic::error(
+                        have.decl,
+                        format!(
+                            "initializer requirement '{}' can only be satisfied by a 'required' initializer in non-final class '{tname}'",
+                            want.display()
+                        ),
+                    ));
                 }
                 if have.is_async && !want.is_async {
                     return Err(fail(what).with_note("candidate is 'async', but protocol requirement is not"));
@@ -656,6 +697,21 @@ impl Checker {
             };
         }
         r
+    }
+
+    /// Whether the memberwise initializer of `id` takes what `want` does.
+    fn memberwise_is(&self, id: StructId, want: &FuncSig) -> bool {
+        let info = self.struct_info(id);
+        let base = info.type_args.as_ref().map_or(&info.name, |a| &a.0);
+        if info.is_class || info.is_enum || info.builtin.is_some() || self.own_init.contains(base) {
+            return false;
+        }
+        let set = info.fields.iter().filter(|f| f.mutable || !f.has_default);
+        set.map(|f| (Some(f.name.as_str()), f.ty)).eq(want
+            .labels
+            .iter()
+            .map(Option::as_deref)
+            .zip(want.params.iter().copied()))
     }
 
     /// Whether `t` conforms to protocol `p` (built-in or declared).
@@ -1010,6 +1066,7 @@ fn synthesized_eq(type_name: &str, fields: &[FieldDecl], cases: Option<&[EnumCas
         variadic: false,
     };
     FuncDecl {
+        body_end: None,
         is_override: false,
         consuming: false,
         throws: None,

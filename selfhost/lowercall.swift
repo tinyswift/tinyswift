@@ -669,8 +669,9 @@ extension Lower {
     }
 
     // The call of `callee`, which `record` resolves, of type `t`.
-    func call(_ callee: Callee, _ args: [Arg], _ record: CallRecord?, _ t: Ty, _ expected: Ty?) throws -> Val
+    func call(_ written: Callee, _ args: [Arg], _ record: CallRecord?, _ t: Ty, _ expected: Ty?) throws -> Val
     {
+        let callee = c.constructed(written)
         if let r = record, let sig = r.sig {
             return try callSig(callee, r, sig, t)
         }

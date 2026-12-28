@@ -147,20 +147,40 @@ func __tsSortBy<T>(_ xs: inout [T], _ less: (T, T) throws -> Bool) rethrows {
 }
 func __tsSortedBy<T>(_ xs: [T], _ less: (T, T) throws -> Bool) rethrows -> [T] {
     var from = xs
-    var width = 1
-    while width < xs.count {
+    let n = xs.count
+    var width = 8
+    var first = 0
+    while first < n {
+        var i = first + 1
+        while i < min(first + width, n) {
+            var j = i
+            while j > first {
+                if !(try less(from[j], from[j - 1])) { break }
+                from.swapAt(j, j - 1)
+                j -= 1
+            }
+            i += 1
+        }
+        first += width
+    }
+    while width < n {
         var to: [T] = []
         var start = 0
-        while start < xs.count {
-            let middle = min(start + width, xs.count)
-            let end = min(start + 2 * width, xs.count)
+        while start < n {
+            let middle = min(start + width, n)
+            let end = min(start + 2 * width, n)
             var i = start
             var j = middle
-            while i < middle || j < end {
-                var second = i == middle
-                if i < middle && j < end { second = try less(from[j], from[i]) }
-                if second { to.append(from[j]); j += 1 } else { to.append(from[i]); i += 1 }
+            if j < end {
+                if !(try less(from[j], from[j - 1])) { j = end }
             }
+            let sorted = j == end
+            while i < middle && j < end {
+                if try less(from[j], from[i]) { to.append(from[j]); j += 1 } else { to.append(from[i]); i += 1 }
+            }
+            let rest = sorted ? end : middle
+            while i < rest { to.append(from[i]); i += 1 }
+            while j < end { to.append(from[j]); j += 1 }
             start = end
         }
         from = to

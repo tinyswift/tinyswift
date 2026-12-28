@@ -919,6 +919,7 @@ extension Checker {
             if name == "withLock" && isInstance(rt, "Mutex") && labels == [""],
             case .closure(let c) = args[0].value.kind
             {
+                escapes.lend(args[0].value)
                 return try withLock(rt, c, expected)
             }
             // A sequence's other methods are an array's, on its elements.

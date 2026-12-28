@@ -1,6 +1,5 @@
 # Pieces of Swift's tests that tinyswift gets wrong, and why (scripts/swift-suite.py).
 # Fixing one means deleting its line here.
-test/AssociatedTypeInference/missing_conformance.swift:49  # accepts: type 'Z<T1, T2, T3, Result, T4>' does not conform to protocol 'P1'
 test/Availability/availability_literals_inferred.swift:12  # accepts: 'S' is unavailable
 test/Availability/availability_literals_inferred.swift:21  # accepts: 'S1' is unavailable
 test/Concurrency/isolated_conformance.swift:146  # accepts: main actor-isolated conformance of 'PSendableS' to 'P' cannot satisfy conformance requirement for a 'Sendable' type parameter 'Self'
@@ -8,117 +7,65 @@ test/Concurrency/toplevel/no-async-5-top-level.swift:33  # accepts: call to main
 test/Concurrency/toplevel/synchronous_mainactor.swift:12  # accepts: main actor-isolated var 'a' cannot be accessed from outside of the actor
 test/Concurrency/toplevel/synchronous_mainactor.swift:5  # accepts: top-level code variables cannot have a global actor
 test/Concurrency/toplevel/synchronous_mainactor.swift:8  # accepts: main actor-isolated var 'a' can not be referenced from a nonisolated context
-test/Constraints/argument_matching.swift:1422  # accepts: missing argument label 'd:' in subscript
-test/Constraints/closures.swift:501  # accepts: contextual type for closure argument list expects 1 argument, which cannot be implicitly ignored
 test/Constraints/diag_ambiguities.swift:80  # accepts: binary operator '/' cannot be applied to operands of type 'T' and 'Int'
-test/Constraints/diagnostics.swift:184  # accepts: generic parameter 'T' is not used in function signature
-test/Constraints/generic_protocol_witness.swift:59  # accepts: type 'L<T>' does not conform to protocol 'Sequence'
-test/Constraints/invalid_archetype_constraint.swift:22  # accepts: 'Generator' is not a member type of type 'S'
-test/Constraints/issue-52995.swift:13  # accepts: type 'B<Y>' does not conform to protocol 'Nested'
-test/Constraints/issue-77924.swift:4  # accepts: cannot convert value of type 'Int' to expected argument type 'T'
 test/Constraints/moveonly_tuples.swift:13  # accepts: tuple with noncopyable element type 'Butt' is not supported
 test/Constraints/moveonly_tuples.swift:18  # accepts: type '(Int, Butt, T)' containing noncopyable element is not supported
-test/Constraints/overload.swift:191  # accepts: generic parameter 'T' is not used in function signature
-test/Constraints/override.swift:21  # accepts: method does not override any method from its superclass
 test/Constraints/ranking_ambiguities.swift:19  # accepts: ambiguous use of 'init'
 test/Constraints/ranking_ambiguities.swift:30  # accepts: ambiguous use of 'init'
-test/Constraints/same_types.swift:166  # accepts: 'a' is not a member type of type 'T'
-test/Generics/class_constraint.swift:24  # accepts: 'X' requires that 'U' be a class type
-test/Generics/concrete_conflict.swift:36  # accepts: no type for 'T' can satisfy both 'T == Int' and 'T == Bool'
-test/Generics/concrete_same_type_versus_anyobject.swift:11  # accepts: no type for 'T' can satisfy both 'T : AnyObject' and 'T == S'
+test/Constraints/ranking_ambiguities.swift:41  # accepts: ambiguous use of 'init'
+test/Constraints/ranking_ambiguities.swift:53  # accepts: ambiguous use of 'init'
+test/Constraints/tuple-arguments-unsupported.swift:24  # accepts: closure tuple parameter does not support destructuring with implicit parameters (outside of a call's arguments)
 test/Generics/conditional_conformances.swift:288  # accepts: 'P5' requires that 'T' conform to 'P1'
 test/Generics/constrained_type_witnesses.swift:15  # accepts: type 'S1<T>' does not conform to protocol 'P'
 test/Generics/constrained_type_witnesses.swift:24  # accepts: type 'S2<T>' does not conform to protocol 'P'
-test/Generics/function_decls.swift:18  # accepts: generic parameter 'T' is not used in function signature
-test/Generics/function_defs.swift:14  # accepts: cannot convert value of type 'U' to expected argument type 'T'
-test/Generics/function_defs.swift:159  # accepts: cannot convert value of type 'U' to expected argument type 'T'
+test/Generics/function_defs.swift:286  # accepts: 'Blarg' is not a member type of type 'T'
 test/Generics/function_defs.swift:36  # accepts: member 'isEqual' cannot be used on value of type 'any EqualComparable'; consider using a generic constraint instead
 test/Generics/function_defs.swift:48  # accepts: cannot convert value of type 'T' to type 'any EqualComparable & OtherEqualComparable' in coercion
-test/Generics/inheritance.swift:59  # accepts: RawRepresentable conformance cannot be synthesized because raw type 'T' is not Equatable
-test/Generics/inheritance.swift:62  # accepts: RawRepresentable conformance cannot be synthesized because raw type 'T' is not Equatable
 test/Generics/non_confluent.swift:38  # accepts: cannot build rewrite system for generic signature; rule length limit exceeded
-test/Generics/requirement_inference.swift:58  # accepts: type 'U' does not conform to protocol 'P1'
-test/NameLookup/name_lookup.swift:353  # accepts: static member 'crawl' cannot be used on instance of type 'GenericChameleon<Never>'
-test/NameLookup/name_lookup.swift:507  # accepts: cannot use instance member 'getFoo' within property initializer; property initializers run before 'self' is available
-test/NameLookup/name_lookup.swift:523  # accepts: cannot use instance member 'returnTwo' as a default parameter
+test/Generics/requirement_machine_diagnostics.swift:32  # accepts: 'Blarg' is not a member type of type 'T'
+test/Generics/requirement_machine_diagnostics.swift:90  # accepts: duplicate inheritance from 'AnyObject'
 test/NameLookup/scope_map_lookup.swift:30  # accepts: type 'Self.e' constrained to non-protocol, non-class type 'Self.e'
 test/Parse/ConditionalCompilation/decl_parse_errors.swift:30  # accepts: expected '}' in class
 test/Parse/ConditionalCompilation/decl_parse_errors.swift:4  # accepts: expected declaration
-test/Parse/enum.swift:480  # accepts: keyword 'operator' cannot be used as an identifier here
-test/Parse/escaped_identifiers.swift:52  # accepts: expected pattern
-test/Parse/escaped_identifiers.swift:53  # accepts: expected pattern
-test/Parse/escaped_identifiers.swift:54  # accepts: expected pattern
-test/Parse/escaped_identifiers.swift:55  # accepts: expected pattern
-test/Parse/execution_behavior_attrs.swift:7  # accepts: cannot use '@concurrent' on non-async function type
-test/Parse/identifiers.swift:33  # accepts: keyword 'Self' cannot be used as an identifier here
-test/Parse/identifiers.swift:35  # accepts: keyword 'public' cannot be used as an identifier here
+test/Parse/execution_behavior_attrs.swift:13  # accepts: cannot use '@concurrent' because function type is isolated to a global actor 'MainActor'
 test/Parse/ifconfig_expr.swift:74  # accepts: unexpected tokens in '#if' expression body
-test/Parse/ownership_modifiers.swift:104  # accepts: 'consuming' cannot be applied to nonescaping closure
-test/Parse/trailing-semi.swift:9  # accepts: unexpected ';' separator
+test/SILGen/borrowing_switch_multiple_patterns.swift:9  # accepts what Swift says is not implemented
 test/SILGen/diagnose_duplicate_functions.swift:18  # accepts: multiple definitions of symbol 'bar'
-test/SILGen/opaque_values_invalid.swift:9  # accepts: closure captures 'x' before it is declared
-test/SILGen/polymorphic_inout_aliasing.swift:27  # accepts: overlapping accesses to 'x', but modification requires exclusive access; consider calling MutableCollection.swapAt(_:_:)
-test/SILOptimizer/definite_init_address_only_let.swift:11  # accepts: constant 'x' used before being initialized
-test/SILOptimizer/definite_init_closures_fail.swift:59  # accepts: return from initializer without initializing all stored properties
+test/SILOptimizer/consume_operator_reinit_in_defer.swift:13  # accepts what Swift's own comment says should be accepted: `x` is set again in a `defer`
+test/SILOptimizer/consume_operator_reinit_in_defer.swift:22  # accepts what Swift's own comment says should be accepted: `x` is set again in a `defer`
+test/SILOptimizer/consume_operator_reinit_in_defer.swift:31  # accepts what Swift's own comment says should be accepted: `x` is set again in a `defer`
+test/SILOptimizer/consume_operator_reinit_in_defer.swift:43  # accepts what Swift's own comment says should be accepted: `x` is set again in a `defer`
 test/SILOptimizer/definite_init_disallow_move_only_dynamic.swift:11  # accepts: not supported
 test/SILOptimizer/definite_init_extension.swift:7  # accepts: return from initializer without initializing all stored properties
-test/SILOptimizer/missing_returns.swift:34  # accepts: missing return in getter for property expected to return 'T'
+test/SILOptimizer/moveonly_copyable_wrapper_capture.swift:11  # accepts: closures may capture and pass on a copyable `borrowing` or `consuming` parameter (a copy, which is safe)
+test/SILOptimizer/moveonly_copyable_wrapper_capture.swift:16  # accepts: closures may capture and pass on a copyable `borrowing` or `consuming` parameter (a copy, which is safe)
+test/SILOptimizer/moveonly_copyable_wrapper_capture.swift:21  # accepts: closures may capture and pass on a copyable `borrowing` or `consuming` parameter (a copy, which is safe)
+test/SILOptimizer/moveonly_copyable_wrapper_capture.swift:27  # accepts: closures may capture and pass on a copyable `borrowing` or `consuming` parameter (a copy, which is safe)
+test/SILOptimizer/moveonly_copyable_wrapper_capture.swift:31  # accepts: closures may capture and pass on a copyable `borrowing` or `consuming` parameter (a copy, which is safe)
+test/SILOptimizer/moveonly_copyable_wrapper_capture.swift:36  # accepts: closures may capture and pass on a copyable `borrowing` or `consuming` parameter (a copy, which is safe)
 test/SILOptimizer/noescape_param_exclusivity.swift:11  # accepts: passing a closure which captures a non-escaping function parameter 'fn' to a call to a non-escaping function parameter can allow re-entrant modification of a variable
 test/SILOptimizer/noescape_param_exclusivity.swift:31  # accepts: passing a closure which captures a non-escaping function parameter 'fn' to a call to a non-escaping function parameter can allow re-entrant modification of a variable
 test/SILOptimizer/noescape_param_exclusivity.swift:40  # accepts: passing a closure which captures a non-escaping function parameter 'inner' to a call to a non-escaping function parameter can allow re-entrant modification of a variable
-test/SILOptimizer/return.swift:3  # accepts: missing return in global function expected to return 'Int'
 test/Sema/circular_decl_checking.swift:47  # accepts: type 'Self.e' constrained to non-protocol, non-class type 'Self.e'
 test/Sema/consume_operator_noop_warning.swift:13  # accepts: 'anyBC' is borrowed and cannot be consumed
-test/Sema/diag_invalid_synthesized_init_proto_conformance.swift:7  # accepts: initializer requirement 'init()' can only be satisfied by a 'required' initializer in non-final class 'A'
-test/Sema/diag_self_assign.swift:141  # accepts: assigning a property to itself
-test/Sema/diag_self_assign.swift:149  # accepts: assigning a property to itself
 test/Sema/discard_trivially_destroyed.swift:102  # accepts: can only 'discard' type 'HasGenericStored<T>' if it contains trivially-destroyed stored properties at this time
 test/Sema/discard_trivially_destroyed.swift:84  # accepts: can only 'discard' type 'ContainsBoring' if it contains trivially-destroyed stored properties at this time
-test/Sema/immutability.swift:525  # accepts: 'let' property 'x' may not be initialized directly; use "self.init(...)" or "self = ..." instead
-test/Sema/immutability.swift:779  # accepts: cannot assign to property: 'self' is immutable
-test/Sema/issue-46000.swift:11  # accepts: cannot convert value of type 'T' to closure result type 'Void'
+test/Sema/lifetime_depend_nofeature.swift:16  # accepts: a function cannot have a ~Escapable 'inout' parameter 'span'
 test/Sema/moveonly_closure_ownership_inference.swift:50  # accepts: '$0' is borrowed and cannot be consumed
-test/Sema/moveonly_indirect_enum.swift:17  # accepts: noncopyable enum 'E2' cannot be marked indirect or have indirect cases yet
-test/Sema/moveonly_indirect_enum.swift:22  # accepts: noncopyable enum 'E3' cannot be marked indirect or have indirect cases yet
-test/Sema/moveonly_require_ownership_specifier.swift:74  # accepts: parameter of noncopyable type 'NoncopyableWrapper<T>' must specify ownership
 test/Sema/unsupported_recursive_value_type.swift:188  # accepts: value type 'IB<T>' has infinite size
 test/Sema/unsupported_recursive_value_type.swift:87  # accepts: value type 'X<T>' has infinite size
 test/Sema/unsupported_recursive_value_type.swift:94  # accepts: value type 'Y<T>' has infinite size
-test/attr/attr_autoclosure.swift:21  # accepts: argument type of '@autoclosure' parameter must be '()'
-test/attr/attr_autoclosure.swift:8  # accepts: '@autoclosure' only applies to function types
-test/attr/attr_convention.swift:12  # accepts: convention 'INTERCAL' not supported
-test/attr/attr_final.swift:73  # accepts: 'final' modifier cannot be applied to this declaration
-test/attr/attr_indirect.swift:13  # accepts: enum case in 'indirect' enum cannot also be 'indirect'
-test/attr/attr_indirect.swift:3  # accepts: enum case 'C' without associated value cannot be 'indirect'
-test/attr/attr_inout.swift:13  # accepts: 'inout' before a parameter name is not allowed, place it before the parameter type instead
-test/attr/attr_noescape.swift:230  # accepts: unknown attribute 'noescape'
-test/attr/attr_noescape.swift:261  # accepts: unknown attribute 'noescape'
-test/attr/attr_noescape.swift:267  # accepts: unknown attribute 'noescape'
-test/attr/attr_noescape.swift:274  # accepts: passing non-escaping parameter 'f' to function expecting an '@escaping' closure
-test/attr/attr_noescape.swift:309  # accepts: unknown attribute 'noescape'
-test/attr/attr_noescape.swift:315  # accepts: unknown attribute 'noescape'
-test/attr/attr_noescape.swift:335  # accepts: unknown attribute 'noescape'
 test/attr/attr_override.swift:530  # accepts: method does not override any method from its superclass
+test/attr/attr_usableFromInline_protocol.swift:19  # accepts: type alias 'Assoc' must be declared '@usableFromInline' because it matches a requirement in protocol 'PublicProtoWithReqs'
 test/attr/attr_usableFromInline_protocol.swift:38  # accepts: instance method 'foo()' must be declared '@usableFromInline' because it matches a requirement in protocol 'UFIProtoWithReqs'
 test/attr/attr_usableFromInline_protocol.swift:9  # accepts: instance method 'foo()' must be declared '@usableFromInline' because it matches a requirement in protocol 'PublicProtoWithReqs'
-test/attr/escaping_inout_arugment.swift:6  # accepts: inout expression is implicitly escaping
 test/attr/has_attribute.swift:11  # accepts: consecutive statements on a line must be separated by
-test/attr/open_swift5.swift:3  # accepts: static declarations are implicitly 'final'; use 'public' instead of 'open'
-test/attr/open_swift5.swift:8  # accepts: static declarations are implicitly 'final'; use 'public' instead of 'open'
-test/decl/class/actor/basic.swift:30  # accepts: only classes and overridable class members can be declared 'open'; use 'public'
 test/decl/class/actor/initializers.swift:10  # accepts: 'self.init' isn't called on all paths before returning from initializer
 test/decl/ext/extensions.swift:361  # accepts: 'S_52866<T>.A' (aka 'Int') requires the types 'T' and 'Never' be equivalent
 test/decl/ext/extensions.swift:66  # accepts: cannot extend a metatype 'S1_2.Type'
-test/decl/ext/generic.swift:116  # accepts: property 'worseHashEver' requires that 'T' conform to 'Hashable'
 test/decl/ext/protocol.swift:413  # accepts: type 'SConforms2a' does not conform to protocol 'PConforms2'
-test/decl/ext/protocol.swift:954  # accepts: type 'E' cannot be nested in protocol extension of 'BadProto2'
-test/decl/func/async.swift:20  # accepts: method does not override any method from its superclass
-test/decl/func/vararg.swift:23  # accepts: 'inout' must not be used on variadic parameters
-test/decl/func/vararg.swift:32  # accepts: a parameter following a variadic parameter requires a label
-test/decl/func/vararg.swift:33  # accepts: a parameter following a variadic parameter requires a label
-test/decl/func/vararg.swift:34  # accepts: a parameter following a variadic parameter requires a label
-test/decl/func/vararg.swift:49  # accepts: a parameter following a variadic parameter requires a label
-test/decl/func/vararg.swift:76  # accepts: variadic parameter cannot have a default value
+test/decl/func/special_func_name.swift:37  # accepts: argument passed to call that takes no arguments
+test/decl/func/special_func_name.swift:50  # accepts: type 'S22' has no member 'init'
 test/decl/inherit/inherit.swift:59  # accepts: inheritance from non-protocol, non-class type 'T'
 test/decl/init/default-initialization.swift:113  # accepts: 'super.init' isn't called on all paths before returning from initializer
 test/decl/nested/reserved_name.swift:17  # accepts: type 'S1.Type' has no member 'A'
@@ -130,38 +77,15 @@ test/decl/protocol/associated_type_overrides_conformances.swift:62  # accepts: t
 test/decl/protocol/associated_type_overrides_conformances.swift:86  # accepts: type 'S9<T>' does not conform to protocol 'P1'
 test/decl/protocol/conforms/circular_validation.swift:10  # accepts: type 'S' does not conform to protocol 'P'
 test/decl/protocol/conforms/inherited.swift:270  # accepts: protocol 'P13' requirement 'f13' cannot be satisfied by a non-final class ('A13') because it uses 'Self' in a non-parameter, non-result type position
-test/decl/protocol/conforms/init.swift:28  # accepts: initializer requirement 'init()' can only be satisfied by a 'required' initializer in non-final class 'C1c'
-test/decl/protocol/conforms/init.swift:38  # accepts: initializer requirement 'init()' can only be satisfied by a 'required' initializer in non-final class 'C2b'
-test/decl/protocol/conforms/init.swift:82  # accepts: initializer requirement 'init()' can only be satisfied by a 'required' initializer in non-final class 'Base'
-test/decl/protocol/protocol_with_default_args.swift:3  # accepts: default argument not permitted in a protocol method
 test/decl/protocol/req/recursion.swift:7  # accepts: cannot build rewrite system for generic signature; concrete nesting limit exceeded
 test/decl/protocol/special/coding/struct_codable_invalid_codingkeys.swift:13  # accepts: type 'InvalidCodingKeys2' does not conform to protocol 'Encodable'
-test/decl/subscript/noescape_accessors.swift:25  # accepts: assigning non-escaping parameter
-test/decl/subscript/noescape_accessors.swift:32  # accepts: assigning non-escaping parameter
-test/decl/typealias/on_constrained_protocol.swift:11  # accepts: 'Self.Content' (aka 'String') requires the types 'Int' and 'String' be equivalent
-test/decl/var/properties.swift:607  # accepts: static stored properties not supported in generic types
-test/decl/var/properties.swift:863  # accepts: property in protocol must have explicit { get } or { get set } specifier
-test/decl/var/properties.swift:869  # accepts: variable with a setter must also have a getter
-test/expr/closure/closures.swift:12  # accepts: contextual type for closure argument list expects 2 arguments, which cannot be implicitly ignored
-test/expr/closure/closures.swift:14  # accepts: contextual type for closure argument list expects 1 argument, which cannot be implicitly ignored
-test/expr/closure/closures.swift:1819  # accepts: call to method 'foo' in closure requires explicit use of 'self' to make capture semantics explicit
-test/expr/closure/closures.swift:401  # accepts: top-level statement cannot begin with a closure expression
-test/expr/delayed-ident/static_var.swift:20  # accepts: static stored properties not supported in generic types
-test/expr/expressions.swift:170  # accepts: contextual type for closure argument list expects 1 argument, which cannot be implicitly ignored
-test/expr/unary/async_await.swift:18  # accepts: 'async' call cannot occur in a defer body
-test/expr/unary/async_await.swift:35  # accepts: 'async' call in a function that does not support concurrency
-test/expr/unary/async_await.swift:43  # accepts: 'async' call cannot occur in a global variable initializer
+test/expr/unary/async_await.swift:53  # accepts: 'async' autoclosure parameter in a non-'async' function
+test/expr/unary/async_await.swift:57  # accepts: 'async' autoclosure parameter in a non-'async' function
 test/stdlib/UnicodeMetadata.swift  # the test expects a module name of its own
 test/stmt/defer.swift:125  # accepts: initializer chaining ('super.init') cannot be nested in another expression
-test/stmt/if_while_var.swift:210  # accepts: tuple pattern element label 'wrong' must be 'repetitions'
-test/stmt/statements.swift:12  # accepts: ';' statements are not allowed
-test/type/protocol_types.swift:55  # accepts: cannot find type 'P3' in scope
-test/type/self.swift:369  # accepts: cannot specialize 'Self'
 test/type/self.swift:380  # accepts: cannot specialize non-generic type 'Self'
 test/type/self.swift:7  # accepts: covariant 'Self' or 'Self?' can only appear as the type of a property, subscript or method result; did you mean 'C0'?
-validation-test/Sema/type_checker_crashers_fixed/issue-73986.swift:13  # accepts: cannot find 'UNKNOWN_CONSTANT' in scope
 validation-test/Sema/type_checker_crashers_fixed/rdar27261929.swift:12  # accepts: enum case 'value' expects a single parameter of type '([O], I)'
 validation-test/Sema/type_checker_crashers_fixed/rdar28048391.swift:7  # accepts: cannot convert return expression of type 'Self.Type' to return type 'Self'
-validation-test/compiler_crashers_2_fixed/0158-rdar40165062.swift:3  # accepts: no exact matches in call to initializer
-validation-test/compiler_crashers_2_fixed/issue-54359.swift:5  # accepts: '@autoclosure' must not be used on variadic parameters
+validation-test/compiler_crashers_2_fixed/issue-63997.swift:11  # accepts: same-type constraint 'Self' == 'J<Self.A>' is recursive
 validation-test/compiler_crashers_fixed/28806-swift-silmodule-get-or-create-function.swift:10  # accepts: multiple definitions of symbol 'main'
