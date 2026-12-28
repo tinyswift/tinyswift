@@ -500,9 +500,17 @@ func __String_removeAll(_ s: inout String, keepingCapacity: Bool = false) {
     s = ""
 }
 func __String_insert(_ s: inout String, _ c: Character, at i: __StringIndex) {
+    if i == __tsStrEndIndex(s) {
+        s.append(c)
+        return
+    }
     s = __tsStrPrefixUpTo(s, upTo: i) + String(c) + __tsStrSuffixFrom(s, from: i)
 }
 func __String_insert(_ s: inout String, contentsOf new: String, at i: __StringIndex) {
+    if i == __tsStrEndIndex(s) {
+        s += new
+        return
+    }
     s = __tsStrPrefixUpTo(s, upTo: i) + new + __tsStrSuffixFrom(s, from: i)
 }
 func __String_remove(_ s: inout String, at i: __StringIndex) -> Character {

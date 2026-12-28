@@ -74,3 +74,12 @@ func count<S: Sequence>(_ xs: S) -> Int {
     return n
 }
 print(count("abc"), count(["a": 1]), count([[1]]))
+
+// Inserting at the end, in the middle and at the start of a string.
+var inserted = "bd"
+let whole = inserted
+inserted.insert("e", at: inserted.endIndex)
+inserted.insert(contentsOf: "fg", at: inserted.endIndex)
+inserted.insert("c", at: inserted.index(after: inserted.startIndex))
+inserted.insert("a", at: inserted.startIndex)
+print(inserted, whole)

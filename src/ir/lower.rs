@@ -32,7 +32,7 @@
 use super::*;
 use crate::ast::*;
 use crate::diag::{Diagnostic, Span};
-use crate::sema::{Checked, FuncSig, bound_before_arguments};
+use crate::sema::{Checked, FuncSig, Nested, bound_before_arguments};
 use std::collections::{HashMap, HashSet};
 
 mod array;
@@ -3360,7 +3360,7 @@ impl<'a> FnBuilder<'a> {
     }
 
     /// Prints the description of a `CustomStringConvertible` value.
-    fn print_description(&mut self, t: Type, id: StructId, v: &[Value]) {
+    fn print_description(&mut self, t: Type, id: StructId, v: &[Value], nested: bool) {
         let s = match &self.cx.checked.descriptions[&id] {
             crate::sema::Description::Getter(sym) => {
                 let name = self.cx.callee_name(sym);
@@ -3379,7 +3379,14 @@ impl<'a> FnBuilder<'a> {
                 s
             }
         };
-        self.print_string(s, false);
+        let shown = if nested { self.cx.checked.nested_description(id) } else { Nested::Plain };
+        if let Nested::Named(name) = shown {
+            self.text(&format!("{name}("));
+        }
+        self.print_string(s, shown == Nested::Quoted);
+        if let Nested::Named(_) = shown {
+            self.text(")");
+        }
         self.release(&[s]);
     }
 
@@ -3441,7 +3448,7 @@ impl<'a> FnBuilder<'a> {
             _ if scalar(t) => self.print_scalar(v[0]),
             Type::String | Type::Character => self.print_string(v[0], nested),
             Type::Struct(id) | Type::Enum(id) | Type::Class(id) if self.cx.checked.descriptions.contains_key(&id) => {
-                self.print_description(t, id, v);
+                self.print_description(t, id, v, nested);
             }
             Type::Class(id) => self.print_class_name(id, v[0]),
             Type::Existential(_) => self.print_existential(t, v, nested, span)?,

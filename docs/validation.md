@@ -40,8 +40,26 @@ small programs, and runs each with tinyswift. No test file is copied here.
 
 `scripts/swift-bench.py` builds them with the LLVM, C and Cranelift back ends:
 52 of 182 files run and give the right results, and the others use something
-that is not supported. `--time` compares their speed with `swiftc -O`; the
-workflow "Swift's own benchmarks" runs that.
+that is not supported.
+
+`--time` compares their speed with `swiftc -O`, as the workflow "Swift's own
+benchmarks" does. On 2026-12-28, against Swift 6.4.3 on GitHub's Linux
+machines, over the 77 benchmarks that Swift does not optimize away:
+
+| Back end | Time compared with Swift (geometric mean) |
+| --- | ---: |
+| LLVM | 0.99 |
+| C | 2.03 |
+| Cranelift | 2.86 |
+
+The mean hides large differences. Much slower than Swift:
+
+* **Editing the middle of a string.** A `String.Index` counts characters here,
+  so using one walks the string. `insert(_:at:)` in a loop was up to 11,000
+  times slower than in Swift.
+* **Benchmarks that Swift works out while compiling**, 10 in number, take it
+  no time at all.
+* **Calls through protocols and superclasses:** about 6 times slower.
 
 ## What is left out
 

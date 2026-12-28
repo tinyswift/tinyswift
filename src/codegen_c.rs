@@ -8,7 +8,8 @@ mod order;
 
 use crate::ast::*;
 use crate::sema::{
-    Checked, Description, FuncSig, OperatorSymbols, Witness, bound_before_arguments, is_mutating_array_op, is_nil_lit,
+    Checked, Description, FuncSig, Nested, OperatorSymbols, Witness, bound_before_arguments, is_mutating_array_op,
+    is_nil_lit,
 };
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write;
@@ -3628,7 +3629,14 @@ impl<'a> Gen<'a> {
             return String::new();
         }
         let n = struct_c_name(id);
-        format!("    {{ ts_str d_ = ts_desc_{n}(v); ts_print_str(d_); ts_release(d_); return; }}\n")
+        let print = match self.checked.nested_description(id) {
+            Nested::Plain => "ts_print_str(d_);".to_string(),
+            Nested::Quoted => "if (qualified) ts_print_quoted(d_); else ts_print_str(d_);".to_string(),
+            Nested::Named(name) => format!(
+                "if (qualified) ts_print_cstr(\"{name}(\"); ts_print_str(d_); if (qualified) ts_print_cstr(\")\");"
+            ),
+        };
+        format!("    {{ ts_str d_ = ts_desc_{n}(v); {print} ts_release(d_); return; }}\n")
     }
 
     fn ensure_type(&mut self, t: Type) {

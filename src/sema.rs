@@ -216,6 +216,18 @@ pub enum Description {
     Getter(String),
 }
 
+/// How a library value shows inside another one, where Swift prints its
+/// `debugDescription`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Nested {
+    /// As anywhere else.
+    Plain,
+    /// In quotes, as a string.
+    Quoted,
+    /// As the argument of this name: `Set([1])`.
+    Named(&'static str),
+}
+
 /// The symbols of a type's `==` and `<` functions, if it has them.
 pub type OperatorSymbols = (Option<String>, Option<String>);
 
@@ -272,6 +284,23 @@ pub struct Checked {
 }
 
 impl Checked {
+    /// How the description of `id` shows inside another value.
+    pub(crate) fn nested_description(&self, id: StructId) -> Nested {
+        let Some(Description::Getter(sym)) = self.descriptions.get(&id) else { return Nested::Plain };
+        if !self.funcs.get(sym).is_some_and(|f| stdlib::is_library(f.decl)) {
+            return Nested::Plain;
+        }
+        let name = &self.structs[id.0 as usize].name;
+        match name.split('<').next().unwrap_or(name) {
+            "Set" => Nested::Named("Set"),
+            "ArraySlice" => Nested::Named("ArraySlice"),
+            "Range" | "__DoubleRange" => Nested::Named("Range"),
+            "ClosedRange" | "__DoubleClosedRange" => Nested::Named("ClosedRange"),
+            "Unicode.Scalar" => Nested::Quoted,
+            _ => Nested::Plain,
+        }
+    }
+
     /// The declared type `t` is, or what holds the members that extensions
     /// add to the built-in type `t`.
     pub(crate) fn member_owner(&self, t: Type) -> Option<StructId> {
