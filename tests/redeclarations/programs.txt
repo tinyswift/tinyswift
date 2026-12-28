@@ -1,0 +1,3572 @@
+// top struct struct
+struct B {}
+struct B {}
+// top struct generic
+struct B {}
+struct B<T> { var t: T }
+// top struct class
+struct B {}
+class B {}
+// top struct enum
+struct B {}
+enum B { case q }
+// top struct actor
+struct B {}
+actor B {}
+// top struct protocol
+struct B {}
+protocol B {}
+// top struct alias
+struct B {}
+typealias B = Int
+// top struct func
+struct B {}
+func B() {}
+// top struct func1
+struct B {}
+func B(x: Int) {}
+// top struct gfunc
+struct B {}
+func B<T>(_ t: T) {}
+// top struct let
+struct B {}
+let B = 1
+// top struct computed
+struct B {}
+var B: Int { 1 }
+// top generic struct
+struct B<T> { var t: T }
+struct B {}
+// top generic generic
+struct B<T> { var t: T }
+struct B<T> { var t: T }
+// top generic class
+struct B<T> { var t: T }
+class B {}
+// top generic enum
+struct B<T> { var t: T }
+enum B { case q }
+// top generic actor
+struct B<T> { var t: T }
+actor B {}
+// top generic protocol
+struct B<T> { var t: T }
+protocol B {}
+// top generic alias
+struct B<T> { var t: T }
+typealias B = Int
+// top generic func
+struct B<T> { var t: T }
+func B() {}
+// top generic func1
+struct B<T> { var t: T }
+func B(x: Int) {}
+// top generic gfunc
+struct B<T> { var t: T }
+func B<T>(_ t: T) {}
+// top generic let
+struct B<T> { var t: T }
+let B = 1
+// top generic computed
+struct B<T> { var t: T }
+var B: Int { 1 }
+// top class struct
+class B {}
+struct B {}
+// top class generic
+class B {}
+struct B<T> { var t: T }
+// top class class
+class B {}
+class B {}
+// top class enum
+class B {}
+enum B { case q }
+// top class actor
+class B {}
+actor B {}
+// top class protocol
+class B {}
+protocol B {}
+// top class alias
+class B {}
+typealias B = Int
+// top class func
+class B {}
+func B() {}
+// top class func1
+class B {}
+func B(x: Int) {}
+// top class gfunc
+class B {}
+func B<T>(_ t: T) {}
+// top class let
+class B {}
+let B = 1
+// top class computed
+class B {}
+var B: Int { 1 }
+// top enum struct
+enum B { case q }
+struct B {}
+// top enum generic
+enum B { case q }
+struct B<T> { var t: T }
+// top enum class
+enum B { case q }
+class B {}
+// top enum enum
+enum B { case q }
+enum B { case q }
+// top enum actor
+enum B { case q }
+actor B {}
+// top enum protocol
+enum B { case q }
+protocol B {}
+// top enum alias
+enum B { case q }
+typealias B = Int
+// top enum func
+enum B { case q }
+func B() {}
+// top enum func1
+enum B { case q }
+func B(x: Int) {}
+// top enum gfunc
+enum B { case q }
+func B<T>(_ t: T) {}
+// top enum let
+enum B { case q }
+let B = 1
+// top enum computed
+enum B { case q }
+var B: Int { 1 }
+// top actor struct
+actor B {}
+struct B {}
+// top actor generic
+actor B {}
+struct B<T> { var t: T }
+// top actor class
+actor B {}
+class B {}
+// top actor enum
+actor B {}
+enum B { case q }
+// top actor actor
+actor B {}
+actor B {}
+// top actor protocol
+actor B {}
+protocol B {}
+// top actor alias
+actor B {}
+typealias B = Int
+// top actor func
+actor B {}
+func B() {}
+// top actor func1
+actor B {}
+func B(x: Int) {}
+// top actor gfunc
+actor B {}
+func B<T>(_ t: T) {}
+// top actor let
+actor B {}
+let B = 1
+// top actor computed
+actor B {}
+var B: Int { 1 }
+// top protocol struct
+protocol B {}
+struct B {}
+// top protocol generic
+protocol B {}
+struct B<T> { var t: T }
+// top protocol class
+protocol B {}
+class B {}
+// top protocol enum
+protocol B {}
+enum B { case q }
+// top protocol actor
+protocol B {}
+actor B {}
+// top protocol protocol
+protocol B {}
+protocol B {}
+// top protocol alias
+protocol B {}
+typealias B = Int
+// top protocol func
+protocol B {}
+func B() {}
+// top protocol func1
+protocol B {}
+func B(x: Int) {}
+// top protocol gfunc
+protocol B {}
+func B<T>(_ t: T) {}
+// top protocol let
+protocol B {}
+let B = 1
+// top protocol computed
+protocol B {}
+var B: Int { 1 }
+// top alias struct
+typealias B = Int
+struct B {}
+// top alias generic
+typealias B = Int
+struct B<T> { var t: T }
+// top alias class
+typealias B = Int
+class B {}
+// top alias enum
+typealias B = Int
+enum B { case q }
+// top alias actor
+typealias B = Int
+actor B {}
+// top alias protocol
+typealias B = Int
+protocol B {}
+// top alias alias
+typealias B = Int
+typealias B = Int
+// top alias func
+typealias B = Int
+func B() {}
+// top alias func1
+typealias B = Int
+func B(x: Int) {}
+// top alias gfunc
+typealias B = Int
+func B<T>(_ t: T) {}
+// top alias let
+typealias B = Int
+let B = 1
+// top alias computed
+typealias B = Int
+var B: Int { 1 }
+// top func struct
+func B() {}
+struct B {}
+// top func generic
+func B() {}
+struct B<T> { var t: T }
+// top func class
+func B() {}
+class B {}
+// top func enum
+func B() {}
+enum B { case q }
+// top func actor
+func B() {}
+actor B {}
+// top func protocol
+func B() {}
+protocol B {}
+// top func alias
+func B() {}
+typealias B = Int
+// top func func
+func B() {}
+func B() {}
+// top func func1
+func B() {}
+func B(x: Int) {}
+// top func gfunc
+func B() {}
+func B<T>(_ t: T) {}
+// top func let
+func B() {}
+let B = 1
+// top func computed
+func B() {}
+var B: Int { 1 }
+// top func1 struct
+func B(x: Int) {}
+struct B {}
+// top func1 generic
+func B(x: Int) {}
+struct B<T> { var t: T }
+// top func1 class
+func B(x: Int) {}
+class B {}
+// top func1 enum
+func B(x: Int) {}
+enum B { case q }
+// top func1 actor
+func B(x: Int) {}
+actor B {}
+// top func1 protocol
+func B(x: Int) {}
+protocol B {}
+// top func1 alias
+func B(x: Int) {}
+typealias B = Int
+// top func1 func
+func B(x: Int) {}
+func B() {}
+// top func1 func1
+func B(x: Int) {}
+func B(x: Int) {}
+// top func1 gfunc
+func B(x: Int) {}
+func B<T>(_ t: T) {}
+// top func1 let
+func B(x: Int) {}
+let B = 1
+// top func1 computed
+func B(x: Int) {}
+var B: Int { 1 }
+// top gfunc struct
+func B<T>(_ t: T) {}
+struct B {}
+// top gfunc generic
+func B<T>(_ t: T) {}
+struct B<T> { var t: T }
+// top gfunc class
+func B<T>(_ t: T) {}
+class B {}
+// top gfunc enum
+func B<T>(_ t: T) {}
+enum B { case q }
+// top gfunc actor
+func B<T>(_ t: T) {}
+actor B {}
+// top gfunc protocol
+func B<T>(_ t: T) {}
+protocol B {}
+// top gfunc alias
+func B<T>(_ t: T) {}
+typealias B = Int
+// top gfunc func
+func B<T>(_ t: T) {}
+func B() {}
+// top gfunc func1
+func B<T>(_ t: T) {}
+func B(x: Int) {}
+// top gfunc gfunc
+func B<T>(_ t: T) {}
+func B<T>(_ t: T) {}
+// top gfunc let
+func B<T>(_ t: T) {}
+let B = 1
+// top gfunc computed
+func B<T>(_ t: T) {}
+var B: Int { 1 }
+// top let struct
+let B = 1
+struct B {}
+// top let generic
+let B = 1
+struct B<T> { var t: T }
+// top let class
+let B = 1
+class B {}
+// top let enum
+let B = 1
+enum B { case q }
+// top let actor
+let B = 1
+actor B {}
+// top let protocol
+let B = 1
+protocol B {}
+// top let alias
+let B = 1
+typealias B = Int
+// top let func
+let B = 1
+func B() {}
+// top let func1
+let B = 1
+func B(x: Int) {}
+// top let gfunc
+let B = 1
+func B<T>(_ t: T) {}
+// top let let
+let B = 1
+let B = 1
+// top let computed
+let B = 1
+var B: Int { 1 }
+// top computed struct
+var B: Int { 1 }
+struct B {}
+// top computed generic
+var B: Int { 1 }
+struct B<T> { var t: T }
+// top computed class
+var B: Int { 1 }
+class B {}
+// top computed enum
+var B: Int { 1 }
+enum B { case q }
+// top computed actor
+var B: Int { 1 }
+actor B {}
+// top computed protocol
+var B: Int { 1 }
+protocol B {}
+// top computed alias
+var B: Int { 1 }
+typealias B = Int
+// top computed func
+var B: Int { 1 }
+func B() {}
+// top computed func1
+var B: Int { 1 }
+func B(x: Int) {}
+// top computed gfunc
+var B: Int { 1 }
+func B<T>(_ t: T) {}
+// top computed let
+var B: Int { 1 }
+let B = 1
+// top computed computed
+var B: Int { 1 }
+var B: Int { 1 }
+// member struct struct
+struct S {
+    struct B {}
+    struct B {}
+}
+// member struct enum
+struct S {
+    struct B {}
+    enum B { case q }
+}
+// member struct alias
+struct S {
+    struct B {}
+    typealias B = Int
+}
+// member struct field
+struct S {
+    struct B {}
+    var B: Int = 0
+}
+// member struct computed
+struct S {
+    struct B {}
+    var B: Int { 1 }
+}
+// member struct static
+struct S {
+    struct B {}
+    static let B = 1
+}
+// member struct scomputed
+struct S {
+    struct B {}
+    static var B: Int { 1 }
+}
+// member struct func
+struct S {
+    struct B {}
+    func B() {}
+}
+// member struct func1
+struct S {
+    struct B {}
+    func B(x: Int) {}
+}
+// member struct sfunc
+struct S {
+    struct B {}
+    static func B() {}
+}
+// member struct sfunc1
+struct S {
+    struct B {}
+    static func B(x: Int) {}
+}
+// member enum struct
+struct S {
+    enum B { case q }
+    struct B {}
+}
+// member enum enum
+struct S {
+    enum B { case q }
+    enum B { case q }
+}
+// member enum alias
+struct S {
+    enum B { case q }
+    typealias B = Int
+}
+// member enum field
+struct S {
+    enum B { case q }
+    var B: Int = 0
+}
+// member enum computed
+struct S {
+    enum B { case q }
+    var B: Int { 1 }
+}
+// member enum static
+struct S {
+    enum B { case q }
+    static let B = 1
+}
+// member enum scomputed
+struct S {
+    enum B { case q }
+    static var B: Int { 1 }
+}
+// member enum func
+struct S {
+    enum B { case q }
+    func B() {}
+}
+// member enum func1
+struct S {
+    enum B { case q }
+    func B(x: Int) {}
+}
+// member enum sfunc
+struct S {
+    enum B { case q }
+    static func B() {}
+}
+// member enum sfunc1
+struct S {
+    enum B { case q }
+    static func B(x: Int) {}
+}
+// member alias struct
+struct S {
+    typealias B = Int
+    struct B {}
+}
+// member alias enum
+struct S {
+    typealias B = Int
+    enum B { case q }
+}
+// member alias alias
+struct S {
+    typealias B = Int
+    typealias B = Int
+}
+// member alias field
+struct S {
+    typealias B = Int
+    var B: Int = 0
+}
+// member alias computed
+struct S {
+    typealias B = Int
+    var B: Int { 1 }
+}
+// member alias static
+struct S {
+    typealias B = Int
+    static let B = 1
+}
+// member alias scomputed
+struct S {
+    typealias B = Int
+    static var B: Int { 1 }
+}
+// member alias func
+struct S {
+    typealias B = Int
+    func B() {}
+}
+// member alias func1
+struct S {
+    typealias B = Int
+    func B(x: Int) {}
+}
+// member alias sfunc
+struct S {
+    typealias B = Int
+    static func B() {}
+}
+// member alias sfunc1
+struct S {
+    typealias B = Int
+    static func B(x: Int) {}
+}
+// member field struct
+struct S {
+    var B: Int = 0
+    struct B {}
+}
+// member field enum
+struct S {
+    var B: Int = 0
+    enum B { case q }
+}
+// member field alias
+struct S {
+    var B: Int = 0
+    typealias B = Int
+}
+// member field field
+struct S {
+    var B: Int = 0
+    var B: Int = 0
+}
+// member field computed
+struct S {
+    var B: Int = 0
+    var B: Int { 1 }
+}
+// member field static
+struct S {
+    var B: Int = 0
+    static let B = 1
+}
+// member field scomputed
+struct S {
+    var B: Int = 0
+    static var B: Int { 1 }
+}
+// member field func
+struct S {
+    var B: Int = 0
+    func B() {}
+}
+// member field func1
+struct S {
+    var B: Int = 0
+    func B(x: Int) {}
+}
+// member field sfunc
+struct S {
+    var B: Int = 0
+    static func B() {}
+}
+// member field sfunc1
+struct S {
+    var B: Int = 0
+    static func B(x: Int) {}
+}
+// member computed struct
+struct S {
+    var B: Int { 1 }
+    struct B {}
+}
+// member computed enum
+struct S {
+    var B: Int { 1 }
+    enum B { case q }
+}
+// member computed alias
+struct S {
+    var B: Int { 1 }
+    typealias B = Int
+}
+// member computed field
+struct S {
+    var B: Int { 1 }
+    var B: Int = 0
+}
+// member computed computed
+struct S {
+    var B: Int { 1 }
+    var B: Int { 1 }
+}
+// member computed static
+struct S {
+    var B: Int { 1 }
+    static let B = 1
+}
+// member computed scomputed
+struct S {
+    var B: Int { 1 }
+    static var B: Int { 1 }
+}
+// member computed func
+struct S {
+    var B: Int { 1 }
+    func B() {}
+}
+// member computed func1
+struct S {
+    var B: Int { 1 }
+    func B(x: Int) {}
+}
+// member computed sfunc
+struct S {
+    var B: Int { 1 }
+    static func B() {}
+}
+// member computed sfunc1
+struct S {
+    var B: Int { 1 }
+    static func B(x: Int) {}
+}
+// member static struct
+struct S {
+    static let B = 1
+    struct B {}
+}
+// member static enum
+struct S {
+    static let B = 1
+    enum B { case q }
+}
+// member static alias
+struct S {
+    static let B = 1
+    typealias B = Int
+}
+// member static field
+struct S {
+    static let B = 1
+    var B: Int = 0
+}
+// member static computed
+struct S {
+    static let B = 1
+    var B: Int { 1 }
+}
+// member static static
+struct S {
+    static let B = 1
+    static let B = 1
+}
+// member static scomputed
+struct S {
+    static let B = 1
+    static var B: Int { 1 }
+}
+// member static func
+struct S {
+    static let B = 1
+    func B() {}
+}
+// member static func1
+struct S {
+    static let B = 1
+    func B(x: Int) {}
+}
+// member static sfunc
+struct S {
+    static let B = 1
+    static func B() {}
+}
+// member static sfunc1
+struct S {
+    static let B = 1
+    static func B(x: Int) {}
+}
+// member scomputed struct
+struct S {
+    static var B: Int { 1 }
+    struct B {}
+}
+// member scomputed enum
+struct S {
+    static var B: Int { 1 }
+    enum B { case q }
+}
+// member scomputed alias
+struct S {
+    static var B: Int { 1 }
+    typealias B = Int
+}
+// member scomputed field
+struct S {
+    static var B: Int { 1 }
+    var B: Int = 0
+}
+// member scomputed computed
+struct S {
+    static var B: Int { 1 }
+    var B: Int { 1 }
+}
+// member scomputed static
+struct S {
+    static var B: Int { 1 }
+    static let B = 1
+}
+// member scomputed scomputed
+struct S {
+    static var B: Int { 1 }
+    static var B: Int { 1 }
+}
+// member scomputed func
+struct S {
+    static var B: Int { 1 }
+    func B() {}
+}
+// member scomputed func1
+struct S {
+    static var B: Int { 1 }
+    func B(x: Int) {}
+}
+// member scomputed sfunc
+struct S {
+    static var B: Int { 1 }
+    static func B() {}
+}
+// member scomputed sfunc1
+struct S {
+    static var B: Int { 1 }
+    static func B(x: Int) {}
+}
+// member func struct
+struct S {
+    func B() {}
+    struct B {}
+}
+// member func enum
+struct S {
+    func B() {}
+    enum B { case q }
+}
+// member func alias
+struct S {
+    func B() {}
+    typealias B = Int
+}
+// member func field
+struct S {
+    func B() {}
+    var B: Int = 0
+}
+// member func computed
+struct S {
+    func B() {}
+    var B: Int { 1 }
+}
+// member func static
+struct S {
+    func B() {}
+    static let B = 1
+}
+// member func scomputed
+struct S {
+    func B() {}
+    static var B: Int { 1 }
+}
+// member func func
+struct S {
+    func B() {}
+    func B() {}
+}
+// member func func1
+struct S {
+    func B() {}
+    func B(x: Int) {}
+}
+// member func sfunc
+struct S {
+    func B() {}
+    static func B() {}
+}
+// member func sfunc1
+struct S {
+    func B() {}
+    static func B(x: Int) {}
+}
+// member func1 struct
+struct S {
+    func B(x: Int) {}
+    struct B {}
+}
+// member func1 enum
+struct S {
+    func B(x: Int) {}
+    enum B { case q }
+}
+// member func1 alias
+struct S {
+    func B(x: Int) {}
+    typealias B = Int
+}
+// member func1 field
+struct S {
+    func B(x: Int) {}
+    var B: Int = 0
+}
+// member func1 computed
+struct S {
+    func B(x: Int) {}
+    var B: Int { 1 }
+}
+// member func1 static
+struct S {
+    func B(x: Int) {}
+    static let B = 1
+}
+// member func1 scomputed
+struct S {
+    func B(x: Int) {}
+    static var B: Int { 1 }
+}
+// member func1 func
+struct S {
+    func B(x: Int) {}
+    func B() {}
+}
+// member func1 func1
+struct S {
+    func B(x: Int) {}
+    func B(x: Int) {}
+}
+// member func1 sfunc
+struct S {
+    func B(x: Int) {}
+    static func B() {}
+}
+// member func1 sfunc1
+struct S {
+    func B(x: Int) {}
+    static func B(x: Int) {}
+}
+// member sfunc struct
+struct S {
+    static func B() {}
+    struct B {}
+}
+// member sfunc enum
+struct S {
+    static func B() {}
+    enum B { case q }
+}
+// member sfunc alias
+struct S {
+    static func B() {}
+    typealias B = Int
+}
+// member sfunc field
+struct S {
+    static func B() {}
+    var B: Int = 0
+}
+// member sfunc computed
+struct S {
+    static func B() {}
+    var B: Int { 1 }
+}
+// member sfunc static
+struct S {
+    static func B() {}
+    static let B = 1
+}
+// member sfunc scomputed
+struct S {
+    static func B() {}
+    static var B: Int { 1 }
+}
+// member sfunc func
+struct S {
+    static func B() {}
+    func B() {}
+}
+// member sfunc func1
+struct S {
+    static func B() {}
+    func B(x: Int) {}
+}
+// member sfunc sfunc
+struct S {
+    static func B() {}
+    static func B() {}
+}
+// member sfunc sfunc1
+struct S {
+    static func B() {}
+    static func B(x: Int) {}
+}
+// member sfunc1 struct
+struct S {
+    static func B(x: Int) {}
+    struct B {}
+}
+// member sfunc1 enum
+struct S {
+    static func B(x: Int) {}
+    enum B { case q }
+}
+// member sfunc1 alias
+struct S {
+    static func B(x: Int) {}
+    typealias B = Int
+}
+// member sfunc1 field
+struct S {
+    static func B(x: Int) {}
+    var B: Int = 0
+}
+// member sfunc1 computed
+struct S {
+    static func B(x: Int) {}
+    var B: Int { 1 }
+}
+// member sfunc1 static
+struct S {
+    static func B(x: Int) {}
+    static let B = 1
+}
+// member sfunc1 scomputed
+struct S {
+    static func B(x: Int) {}
+    static var B: Int { 1 }
+}
+// member sfunc1 func
+struct S {
+    static func B(x: Int) {}
+    func B() {}
+}
+// member sfunc1 func1
+struct S {
+    static func B(x: Int) {}
+    func B(x: Int) {}
+}
+// member sfunc1 sfunc
+struct S {
+    static func B(x: Int) {}
+    static func B() {}
+}
+// member sfunc1 sfunc1
+struct S {
+    static func B(x: Int) {}
+    static func B(x: Int) {}
+}
+// class member struct struct
+class S {
+    struct B {}
+    struct B {}
+}
+// class member struct enum
+class S {
+    struct B {}
+    enum B { case q }
+}
+// class member struct alias
+class S {
+    struct B {}
+    typealias B = Int
+}
+// class member struct field
+class S {
+    struct B {}
+    var B: Int = 0
+}
+// class member struct computed
+class S {
+    struct B {}
+    var B: Int { 1 }
+}
+// class member struct static
+class S {
+    struct B {}
+    static let B = 1
+}
+// class member struct scomputed
+class S {
+    struct B {}
+    static var B: Int { 1 }
+}
+// class member struct func
+class S {
+    struct B {}
+    func B() {}
+}
+// class member struct func1
+class S {
+    struct B {}
+    func B(x: Int) {}
+}
+// class member struct sfunc
+class S {
+    struct B {}
+    static func B() {}
+}
+// class member struct sfunc1
+class S {
+    struct B {}
+    static func B(x: Int) {}
+}
+// class member enum struct
+class S {
+    enum B { case q }
+    struct B {}
+}
+// class member enum enum
+class S {
+    enum B { case q }
+    enum B { case q }
+}
+// class member enum alias
+class S {
+    enum B { case q }
+    typealias B = Int
+}
+// class member enum field
+class S {
+    enum B { case q }
+    var B: Int = 0
+}
+// class member enum computed
+class S {
+    enum B { case q }
+    var B: Int { 1 }
+}
+// class member enum static
+class S {
+    enum B { case q }
+    static let B = 1
+}
+// class member enum scomputed
+class S {
+    enum B { case q }
+    static var B: Int { 1 }
+}
+// class member enum func
+class S {
+    enum B { case q }
+    func B() {}
+}
+// class member enum func1
+class S {
+    enum B { case q }
+    func B(x: Int) {}
+}
+// class member enum sfunc
+class S {
+    enum B { case q }
+    static func B() {}
+}
+// class member enum sfunc1
+class S {
+    enum B { case q }
+    static func B(x: Int) {}
+}
+// class member alias struct
+class S {
+    typealias B = Int
+    struct B {}
+}
+// class member alias enum
+class S {
+    typealias B = Int
+    enum B { case q }
+}
+// class member alias alias
+class S {
+    typealias B = Int
+    typealias B = Int
+}
+// class member alias field
+class S {
+    typealias B = Int
+    var B: Int = 0
+}
+// class member alias computed
+class S {
+    typealias B = Int
+    var B: Int { 1 }
+}
+// class member alias static
+class S {
+    typealias B = Int
+    static let B = 1
+}
+// class member alias scomputed
+class S {
+    typealias B = Int
+    static var B: Int { 1 }
+}
+// class member alias func
+class S {
+    typealias B = Int
+    func B() {}
+}
+// class member alias func1
+class S {
+    typealias B = Int
+    func B(x: Int) {}
+}
+// class member alias sfunc
+class S {
+    typealias B = Int
+    static func B() {}
+}
+// class member alias sfunc1
+class S {
+    typealias B = Int
+    static func B(x: Int) {}
+}
+// class member field struct
+class S {
+    var B: Int = 0
+    struct B {}
+}
+// class member field enum
+class S {
+    var B: Int = 0
+    enum B { case q }
+}
+// class member field alias
+class S {
+    var B: Int = 0
+    typealias B = Int
+}
+// class member field field
+class S {
+    var B: Int = 0
+    var B: Int = 0
+}
+// class member field computed
+class S {
+    var B: Int = 0
+    var B: Int { 1 }
+}
+// class member field static
+class S {
+    var B: Int = 0
+    static let B = 1
+}
+// class member field scomputed
+class S {
+    var B: Int = 0
+    static var B: Int { 1 }
+}
+// class member field func
+class S {
+    var B: Int = 0
+    func B() {}
+}
+// class member field func1
+class S {
+    var B: Int = 0
+    func B(x: Int) {}
+}
+// class member field sfunc
+class S {
+    var B: Int = 0
+    static func B() {}
+}
+// class member field sfunc1
+class S {
+    var B: Int = 0
+    static func B(x: Int) {}
+}
+// class member computed struct
+class S {
+    var B: Int { 1 }
+    struct B {}
+}
+// class member computed enum
+class S {
+    var B: Int { 1 }
+    enum B { case q }
+}
+// class member computed alias
+class S {
+    var B: Int { 1 }
+    typealias B = Int
+}
+// class member computed field
+class S {
+    var B: Int { 1 }
+    var B: Int = 0
+}
+// class member computed computed
+class S {
+    var B: Int { 1 }
+    var B: Int { 1 }
+}
+// class member computed static
+class S {
+    var B: Int { 1 }
+    static let B = 1
+}
+// class member computed scomputed
+class S {
+    var B: Int { 1 }
+    static var B: Int { 1 }
+}
+// class member computed func
+class S {
+    var B: Int { 1 }
+    func B() {}
+}
+// class member computed func1
+class S {
+    var B: Int { 1 }
+    func B(x: Int) {}
+}
+// class member computed sfunc
+class S {
+    var B: Int { 1 }
+    static func B() {}
+}
+// class member computed sfunc1
+class S {
+    var B: Int { 1 }
+    static func B(x: Int) {}
+}
+// class member static struct
+class S {
+    static let B = 1
+    struct B {}
+}
+// class member static enum
+class S {
+    static let B = 1
+    enum B { case q }
+}
+// class member static alias
+class S {
+    static let B = 1
+    typealias B = Int
+}
+// class member static field
+class S {
+    static let B = 1
+    var B: Int = 0
+}
+// class member static computed
+class S {
+    static let B = 1
+    var B: Int { 1 }
+}
+// class member static static
+class S {
+    static let B = 1
+    static let B = 1
+}
+// class member static scomputed
+class S {
+    static let B = 1
+    static var B: Int { 1 }
+}
+// class member static func
+class S {
+    static let B = 1
+    func B() {}
+}
+// class member static func1
+class S {
+    static let B = 1
+    func B(x: Int) {}
+}
+// class member static sfunc
+class S {
+    static let B = 1
+    static func B() {}
+}
+// class member static sfunc1
+class S {
+    static let B = 1
+    static func B(x: Int) {}
+}
+// class member scomputed struct
+class S {
+    static var B: Int { 1 }
+    struct B {}
+}
+// class member scomputed enum
+class S {
+    static var B: Int { 1 }
+    enum B { case q }
+}
+// class member scomputed alias
+class S {
+    static var B: Int { 1 }
+    typealias B = Int
+}
+// class member scomputed field
+class S {
+    static var B: Int { 1 }
+    var B: Int = 0
+}
+// class member scomputed computed
+class S {
+    static var B: Int { 1 }
+    var B: Int { 1 }
+}
+// class member scomputed static
+class S {
+    static var B: Int { 1 }
+    static let B = 1
+}
+// class member scomputed scomputed
+class S {
+    static var B: Int { 1 }
+    static var B: Int { 1 }
+}
+// class member scomputed func
+class S {
+    static var B: Int { 1 }
+    func B() {}
+}
+// class member scomputed func1
+class S {
+    static var B: Int { 1 }
+    func B(x: Int) {}
+}
+// class member scomputed sfunc
+class S {
+    static var B: Int { 1 }
+    static func B() {}
+}
+// class member scomputed sfunc1
+class S {
+    static var B: Int { 1 }
+    static func B(x: Int) {}
+}
+// class member func struct
+class S {
+    func B() {}
+    struct B {}
+}
+// class member func enum
+class S {
+    func B() {}
+    enum B { case q }
+}
+// class member func alias
+class S {
+    func B() {}
+    typealias B = Int
+}
+// class member func field
+class S {
+    func B() {}
+    var B: Int = 0
+}
+// class member func computed
+class S {
+    func B() {}
+    var B: Int { 1 }
+}
+// class member func static
+class S {
+    func B() {}
+    static let B = 1
+}
+// class member func scomputed
+class S {
+    func B() {}
+    static var B: Int { 1 }
+}
+// class member func func
+class S {
+    func B() {}
+    func B() {}
+}
+// class member func func1
+class S {
+    func B() {}
+    func B(x: Int) {}
+}
+// class member func sfunc
+class S {
+    func B() {}
+    static func B() {}
+}
+// class member func sfunc1
+class S {
+    func B() {}
+    static func B(x: Int) {}
+}
+// class member func1 struct
+class S {
+    func B(x: Int) {}
+    struct B {}
+}
+// class member func1 enum
+class S {
+    func B(x: Int) {}
+    enum B { case q }
+}
+// class member func1 alias
+class S {
+    func B(x: Int) {}
+    typealias B = Int
+}
+// class member func1 field
+class S {
+    func B(x: Int) {}
+    var B: Int = 0
+}
+// class member func1 computed
+class S {
+    func B(x: Int) {}
+    var B: Int { 1 }
+}
+// class member func1 static
+class S {
+    func B(x: Int) {}
+    static let B = 1
+}
+// class member func1 scomputed
+class S {
+    func B(x: Int) {}
+    static var B: Int { 1 }
+}
+// class member func1 func
+class S {
+    func B(x: Int) {}
+    func B() {}
+}
+// class member func1 func1
+class S {
+    func B(x: Int) {}
+    func B(x: Int) {}
+}
+// class member func1 sfunc
+class S {
+    func B(x: Int) {}
+    static func B() {}
+}
+// class member func1 sfunc1
+class S {
+    func B(x: Int) {}
+    static func B(x: Int) {}
+}
+// class member sfunc struct
+class S {
+    static func B() {}
+    struct B {}
+}
+// class member sfunc enum
+class S {
+    static func B() {}
+    enum B { case q }
+}
+// class member sfunc alias
+class S {
+    static func B() {}
+    typealias B = Int
+}
+// class member sfunc field
+class S {
+    static func B() {}
+    var B: Int = 0
+}
+// class member sfunc computed
+class S {
+    static func B() {}
+    var B: Int { 1 }
+}
+// class member sfunc static
+class S {
+    static func B() {}
+    static let B = 1
+}
+// class member sfunc scomputed
+class S {
+    static func B() {}
+    static var B: Int { 1 }
+}
+// class member sfunc func
+class S {
+    static func B() {}
+    func B() {}
+}
+// class member sfunc func1
+class S {
+    static func B() {}
+    func B(x: Int) {}
+}
+// class member sfunc sfunc
+class S {
+    static func B() {}
+    static func B() {}
+}
+// class member sfunc sfunc1
+class S {
+    static func B() {}
+    static func B(x: Int) {}
+}
+// class member sfunc1 struct
+class S {
+    static func B(x: Int) {}
+    struct B {}
+}
+// class member sfunc1 enum
+class S {
+    static func B(x: Int) {}
+    enum B { case q }
+}
+// class member sfunc1 alias
+class S {
+    static func B(x: Int) {}
+    typealias B = Int
+}
+// class member sfunc1 field
+class S {
+    static func B(x: Int) {}
+    var B: Int = 0
+}
+// class member sfunc1 computed
+class S {
+    static func B(x: Int) {}
+    var B: Int { 1 }
+}
+// class member sfunc1 static
+class S {
+    static func B(x: Int) {}
+    static let B = 1
+}
+// class member sfunc1 scomputed
+class S {
+    static func B(x: Int) {}
+    static var B: Int { 1 }
+}
+// class member sfunc1 func
+class S {
+    static func B(x: Int) {}
+    func B() {}
+}
+// class member sfunc1 func1
+class S {
+    static func B(x: Int) {}
+    func B(x: Int) {}
+}
+// class member sfunc1 sfunc
+class S {
+    static func B(x: Int) {}
+    static func B() {}
+}
+// class member sfunc1 sfunc1
+class S {
+    static func B(x: Int) {}
+    static func B(x: Int) {}
+}
+// extension struct struct
+struct S {
+    struct B {}
+}
+extension S {
+    struct B {}
+}
+// extension struct enum
+struct S {
+    struct B {}
+}
+extension S {
+    enum B { case q }
+}
+// extension struct alias
+struct S {
+    struct B {}
+}
+extension S {
+    typealias B = Int
+}
+// extension struct computed
+struct S {
+    struct B {}
+}
+extension S {
+    var B: Int { 1 }
+}
+// extension struct static
+struct S {
+    struct B {}
+}
+extension S {
+    static let B = 1
+}
+// extension struct scomputed
+struct S {
+    struct B {}
+}
+extension S {
+    static var B: Int { 1 }
+}
+// extension struct func
+struct S {
+    struct B {}
+}
+extension S {
+    func B() {}
+}
+// extension struct func1
+struct S {
+    struct B {}
+}
+extension S {
+    func B(x: Int) {}
+}
+// extension struct sfunc
+struct S {
+    struct B {}
+}
+extension S {
+    static func B() {}
+}
+// extension struct sfunc1
+struct S {
+    struct B {}
+}
+extension S {
+    static func B(x: Int) {}
+}
+// extension enum struct
+struct S {
+    enum B { case q }
+}
+extension S {
+    struct B {}
+}
+// extension enum enum
+struct S {
+    enum B { case q }
+}
+extension S {
+    enum B { case q }
+}
+// extension enum alias
+struct S {
+    enum B { case q }
+}
+extension S {
+    typealias B = Int
+}
+// extension enum computed
+struct S {
+    enum B { case q }
+}
+extension S {
+    var B: Int { 1 }
+}
+// extension enum static
+struct S {
+    enum B { case q }
+}
+extension S {
+    static let B = 1
+}
+// extension enum scomputed
+struct S {
+    enum B { case q }
+}
+extension S {
+    static var B: Int { 1 }
+}
+// extension enum func
+struct S {
+    enum B { case q }
+}
+extension S {
+    func B() {}
+}
+// extension enum func1
+struct S {
+    enum B { case q }
+}
+extension S {
+    func B(x: Int) {}
+}
+// extension enum sfunc
+struct S {
+    enum B { case q }
+}
+extension S {
+    static func B() {}
+}
+// extension enum sfunc1
+struct S {
+    enum B { case q }
+}
+extension S {
+    static func B(x: Int) {}
+}
+// extension alias struct
+struct S {
+    typealias B = Int
+}
+extension S {
+    struct B {}
+}
+// extension alias enum
+struct S {
+    typealias B = Int
+}
+extension S {
+    enum B { case q }
+}
+// extension alias alias
+struct S {
+    typealias B = Int
+}
+extension S {
+    typealias B = Int
+}
+// extension alias computed
+struct S {
+    typealias B = Int
+}
+extension S {
+    var B: Int { 1 }
+}
+// extension alias static
+struct S {
+    typealias B = Int
+}
+extension S {
+    static let B = 1
+}
+// extension alias scomputed
+struct S {
+    typealias B = Int
+}
+extension S {
+    static var B: Int { 1 }
+}
+// extension alias func
+struct S {
+    typealias B = Int
+}
+extension S {
+    func B() {}
+}
+// extension alias func1
+struct S {
+    typealias B = Int
+}
+extension S {
+    func B(x: Int) {}
+}
+// extension alias sfunc
+struct S {
+    typealias B = Int
+}
+extension S {
+    static func B() {}
+}
+// extension alias sfunc1
+struct S {
+    typealias B = Int
+}
+extension S {
+    static func B(x: Int) {}
+}
+// extension field struct
+struct S {
+    var B: Int = 0
+}
+extension S {
+    struct B {}
+}
+// extension field enum
+struct S {
+    var B: Int = 0
+}
+extension S {
+    enum B { case q }
+}
+// extension field alias
+struct S {
+    var B: Int = 0
+}
+extension S {
+    typealias B = Int
+}
+// extension field computed
+struct S {
+    var B: Int = 0
+}
+extension S {
+    var B: Int { 1 }
+}
+// extension field static
+struct S {
+    var B: Int = 0
+}
+extension S {
+    static let B = 1
+}
+// extension field scomputed
+struct S {
+    var B: Int = 0
+}
+extension S {
+    static var B: Int { 1 }
+}
+// extension field func
+struct S {
+    var B: Int = 0
+}
+extension S {
+    func B() {}
+}
+// extension field func1
+struct S {
+    var B: Int = 0
+}
+extension S {
+    func B(x: Int) {}
+}
+// extension field sfunc
+struct S {
+    var B: Int = 0
+}
+extension S {
+    static func B() {}
+}
+// extension field sfunc1
+struct S {
+    var B: Int = 0
+}
+extension S {
+    static func B(x: Int) {}
+}
+// extension computed struct
+struct S {
+    var B: Int { 1 }
+}
+extension S {
+    struct B {}
+}
+// extension computed enum
+struct S {
+    var B: Int { 1 }
+}
+extension S {
+    enum B { case q }
+}
+// extension computed alias
+struct S {
+    var B: Int { 1 }
+}
+extension S {
+    typealias B = Int
+}
+// extension computed computed
+struct S {
+    var B: Int { 1 }
+}
+extension S {
+    var B: Int { 1 }
+}
+// extension computed static
+struct S {
+    var B: Int { 1 }
+}
+extension S {
+    static let B = 1
+}
+// extension computed scomputed
+struct S {
+    var B: Int { 1 }
+}
+extension S {
+    static var B: Int { 1 }
+}
+// extension computed func
+struct S {
+    var B: Int { 1 }
+}
+extension S {
+    func B() {}
+}
+// extension computed func1
+struct S {
+    var B: Int { 1 }
+}
+extension S {
+    func B(x: Int) {}
+}
+// extension computed sfunc
+struct S {
+    var B: Int { 1 }
+}
+extension S {
+    static func B() {}
+}
+// extension computed sfunc1
+struct S {
+    var B: Int { 1 }
+}
+extension S {
+    static func B(x: Int) {}
+}
+// extension static struct
+struct S {
+    static let B = 1
+}
+extension S {
+    struct B {}
+}
+// extension static enum
+struct S {
+    static let B = 1
+}
+extension S {
+    enum B { case q }
+}
+// extension static alias
+struct S {
+    static let B = 1
+}
+extension S {
+    typealias B = Int
+}
+// extension static computed
+struct S {
+    static let B = 1
+}
+extension S {
+    var B: Int { 1 }
+}
+// extension static static
+struct S {
+    static let B = 1
+}
+extension S {
+    static let B = 1
+}
+// extension static scomputed
+struct S {
+    static let B = 1
+}
+extension S {
+    static var B: Int { 1 }
+}
+// extension static func
+struct S {
+    static let B = 1
+}
+extension S {
+    func B() {}
+}
+// extension static func1
+struct S {
+    static let B = 1
+}
+extension S {
+    func B(x: Int) {}
+}
+// extension static sfunc
+struct S {
+    static let B = 1
+}
+extension S {
+    static func B() {}
+}
+// extension static sfunc1
+struct S {
+    static let B = 1
+}
+extension S {
+    static func B(x: Int) {}
+}
+// extension scomputed struct
+struct S {
+    static var B: Int { 1 }
+}
+extension S {
+    struct B {}
+}
+// extension scomputed enum
+struct S {
+    static var B: Int { 1 }
+}
+extension S {
+    enum B { case q }
+}
+// extension scomputed alias
+struct S {
+    static var B: Int { 1 }
+}
+extension S {
+    typealias B = Int
+}
+// extension scomputed computed
+struct S {
+    static var B: Int { 1 }
+}
+extension S {
+    var B: Int { 1 }
+}
+// extension scomputed static
+struct S {
+    static var B: Int { 1 }
+}
+extension S {
+    static let B = 1
+}
+// extension scomputed scomputed
+struct S {
+    static var B: Int { 1 }
+}
+extension S {
+    static var B: Int { 1 }
+}
+// extension scomputed func
+struct S {
+    static var B: Int { 1 }
+}
+extension S {
+    func B() {}
+}
+// extension scomputed func1
+struct S {
+    static var B: Int { 1 }
+}
+extension S {
+    func B(x: Int) {}
+}
+// extension scomputed sfunc
+struct S {
+    static var B: Int { 1 }
+}
+extension S {
+    static func B() {}
+}
+// extension scomputed sfunc1
+struct S {
+    static var B: Int { 1 }
+}
+extension S {
+    static func B(x: Int) {}
+}
+// extension func struct
+struct S {
+    func B() {}
+}
+extension S {
+    struct B {}
+}
+// extension func enum
+struct S {
+    func B() {}
+}
+extension S {
+    enum B { case q }
+}
+// extension func alias
+struct S {
+    func B() {}
+}
+extension S {
+    typealias B = Int
+}
+// extension func computed
+struct S {
+    func B() {}
+}
+extension S {
+    var B: Int { 1 }
+}
+// extension func static
+struct S {
+    func B() {}
+}
+extension S {
+    static let B = 1
+}
+// extension func scomputed
+struct S {
+    func B() {}
+}
+extension S {
+    static var B: Int { 1 }
+}
+// extension func func
+struct S {
+    func B() {}
+}
+extension S {
+    func B() {}
+}
+// extension func func1
+struct S {
+    func B() {}
+}
+extension S {
+    func B(x: Int) {}
+}
+// extension func sfunc
+struct S {
+    func B() {}
+}
+extension S {
+    static func B() {}
+}
+// extension func sfunc1
+struct S {
+    func B() {}
+}
+extension S {
+    static func B(x: Int) {}
+}
+// extension func1 struct
+struct S {
+    func B(x: Int) {}
+}
+extension S {
+    struct B {}
+}
+// extension func1 enum
+struct S {
+    func B(x: Int) {}
+}
+extension S {
+    enum B { case q }
+}
+// extension func1 alias
+struct S {
+    func B(x: Int) {}
+}
+extension S {
+    typealias B = Int
+}
+// extension func1 computed
+struct S {
+    func B(x: Int) {}
+}
+extension S {
+    var B: Int { 1 }
+}
+// extension func1 static
+struct S {
+    func B(x: Int) {}
+}
+extension S {
+    static let B = 1
+}
+// extension func1 scomputed
+struct S {
+    func B(x: Int) {}
+}
+extension S {
+    static var B: Int { 1 }
+}
+// extension func1 func
+struct S {
+    func B(x: Int) {}
+}
+extension S {
+    func B() {}
+}
+// extension func1 func1
+struct S {
+    func B(x: Int) {}
+}
+extension S {
+    func B(x: Int) {}
+}
+// extension func1 sfunc
+struct S {
+    func B(x: Int) {}
+}
+extension S {
+    static func B() {}
+}
+// extension func1 sfunc1
+struct S {
+    func B(x: Int) {}
+}
+extension S {
+    static func B(x: Int) {}
+}
+// extension sfunc struct
+struct S {
+    static func B() {}
+}
+extension S {
+    struct B {}
+}
+// extension sfunc enum
+struct S {
+    static func B() {}
+}
+extension S {
+    enum B { case q }
+}
+// extension sfunc alias
+struct S {
+    static func B() {}
+}
+extension S {
+    typealias B = Int
+}
+// extension sfunc computed
+struct S {
+    static func B() {}
+}
+extension S {
+    var B: Int { 1 }
+}
+// extension sfunc static
+struct S {
+    static func B() {}
+}
+extension S {
+    static let B = 1
+}
+// extension sfunc scomputed
+struct S {
+    static func B() {}
+}
+extension S {
+    static var B: Int { 1 }
+}
+// extension sfunc func
+struct S {
+    static func B() {}
+}
+extension S {
+    func B() {}
+}
+// extension sfunc func1
+struct S {
+    static func B() {}
+}
+extension S {
+    func B(x: Int) {}
+}
+// extension sfunc sfunc
+struct S {
+    static func B() {}
+}
+extension S {
+    static func B() {}
+}
+// extension sfunc sfunc1
+struct S {
+    static func B() {}
+}
+extension S {
+    static func B(x: Int) {}
+}
+// extension sfunc1 struct
+struct S {
+    static func B(x: Int) {}
+}
+extension S {
+    struct B {}
+}
+// extension sfunc1 enum
+struct S {
+    static func B(x: Int) {}
+}
+extension S {
+    enum B { case q }
+}
+// extension sfunc1 alias
+struct S {
+    static func B(x: Int) {}
+}
+extension S {
+    typealias B = Int
+}
+// extension sfunc1 computed
+struct S {
+    static func B(x: Int) {}
+}
+extension S {
+    var B: Int { 1 }
+}
+// extension sfunc1 static
+struct S {
+    static func B(x: Int) {}
+}
+extension S {
+    static let B = 1
+}
+// extension sfunc1 scomputed
+struct S {
+    static func B(x: Int) {}
+}
+extension S {
+    static var B: Int { 1 }
+}
+// extension sfunc1 func
+struct S {
+    static func B(x: Int) {}
+}
+extension S {
+    func B() {}
+}
+// extension sfunc1 func1
+struct S {
+    static func B(x: Int) {}
+}
+extension S {
+    func B(x: Int) {}
+}
+// extension sfunc1 sfunc
+struct S {
+    static func B(x: Int) {}
+}
+extension S {
+    static func B() {}
+}
+// extension sfunc1 sfunc1
+struct S {
+    static func B(x: Int) {}
+}
+extension S {
+    static func B(x: Int) {}
+}
+// generic extension alias alias
+struct S<T> {
+    var t: T
+    typealias B = Int
+}
+extension S {
+    typealias B = Int
+}
+// generic extension alias computed
+struct S<T> {
+    var t: T
+    typealias B = Int
+}
+extension S {
+    var B: Int { 1 }
+}
+// generic extension alias scomputed
+struct S<T> {
+    var t: T
+    typealias B = Int
+}
+extension S {
+    static var B: Int { 1 }
+}
+// generic extension alias func
+struct S<T> {
+    var t: T
+    typealias B = Int
+}
+extension S {
+    func B() {}
+}
+// generic extension alias func1
+struct S<T> {
+    var t: T
+    typealias B = Int
+}
+extension S {
+    func B(x: Int) {}
+}
+// generic extension alias sfunc
+struct S<T> {
+    var t: T
+    typealias B = Int
+}
+extension S {
+    static func B() {}
+}
+// generic extension alias sfunc1
+struct S<T> {
+    var t: T
+    typealias B = Int
+}
+extension S {
+    static func B(x: Int) {}
+}
+// generic extension field alias
+struct S<T> {
+    var t: T
+    var B: Int = 0
+}
+extension S {
+    typealias B = Int
+}
+// generic extension field computed
+struct S<T> {
+    var t: T
+    var B: Int = 0
+}
+extension S {
+    var B: Int { 1 }
+}
+// generic extension field scomputed
+struct S<T> {
+    var t: T
+    var B: Int = 0
+}
+extension S {
+    static var B: Int { 1 }
+}
+// generic extension field func
+struct S<T> {
+    var t: T
+    var B: Int = 0
+}
+extension S {
+    func B() {}
+}
+// generic extension field func1
+struct S<T> {
+    var t: T
+    var B: Int = 0
+}
+extension S {
+    func B(x: Int) {}
+}
+// generic extension field sfunc
+struct S<T> {
+    var t: T
+    var B: Int = 0
+}
+extension S {
+    static func B() {}
+}
+// generic extension field sfunc1
+struct S<T> {
+    var t: T
+    var B: Int = 0
+}
+extension S {
+    static func B(x: Int) {}
+}
+// generic extension computed alias
+struct S<T> {
+    var t: T
+    var B: Int { 1 }
+}
+extension S {
+    typealias B = Int
+}
+// generic extension computed computed
+struct S<T> {
+    var t: T
+    var B: Int { 1 }
+}
+extension S {
+    var B: Int { 1 }
+}
+// generic extension computed scomputed
+struct S<T> {
+    var t: T
+    var B: Int { 1 }
+}
+extension S {
+    static var B: Int { 1 }
+}
+// generic extension computed func
+struct S<T> {
+    var t: T
+    var B: Int { 1 }
+}
+extension S {
+    func B() {}
+}
+// generic extension computed func1
+struct S<T> {
+    var t: T
+    var B: Int { 1 }
+}
+extension S {
+    func B(x: Int) {}
+}
+// generic extension computed sfunc
+struct S<T> {
+    var t: T
+    var B: Int { 1 }
+}
+extension S {
+    static func B() {}
+}
+// generic extension computed sfunc1
+struct S<T> {
+    var t: T
+    var B: Int { 1 }
+}
+extension S {
+    static func B(x: Int) {}
+}
+// generic extension scomputed alias
+struct S<T> {
+    var t: T
+    static var B: Int { 1 }
+}
+extension S {
+    typealias B = Int
+}
+// generic extension scomputed computed
+struct S<T> {
+    var t: T
+    static var B: Int { 1 }
+}
+extension S {
+    var B: Int { 1 }
+}
+// generic extension scomputed scomputed
+struct S<T> {
+    var t: T
+    static var B: Int { 1 }
+}
+extension S {
+    static var B: Int { 1 }
+}
+// generic extension scomputed func
+struct S<T> {
+    var t: T
+    static var B: Int { 1 }
+}
+extension S {
+    func B() {}
+}
+// generic extension scomputed func1
+struct S<T> {
+    var t: T
+    static var B: Int { 1 }
+}
+extension S {
+    func B(x: Int) {}
+}
+// generic extension scomputed sfunc
+struct S<T> {
+    var t: T
+    static var B: Int { 1 }
+}
+extension S {
+    static func B() {}
+}
+// generic extension scomputed sfunc1
+struct S<T> {
+    var t: T
+    static var B: Int { 1 }
+}
+extension S {
+    static func B(x: Int) {}
+}
+// generic extension func alias
+struct S<T> {
+    var t: T
+    func B() {}
+}
+extension S {
+    typealias B = Int
+}
+// generic extension func computed
+struct S<T> {
+    var t: T
+    func B() {}
+}
+extension S {
+    var B: Int { 1 }
+}
+// generic extension func scomputed
+struct S<T> {
+    var t: T
+    func B() {}
+}
+extension S {
+    static var B: Int { 1 }
+}
+// generic extension func func
+struct S<T> {
+    var t: T
+    func B() {}
+}
+extension S {
+    func B() {}
+}
+// generic extension func func1
+struct S<T> {
+    var t: T
+    func B() {}
+}
+extension S {
+    func B(x: Int) {}
+}
+// generic extension func sfunc
+struct S<T> {
+    var t: T
+    func B() {}
+}
+extension S {
+    static func B() {}
+}
+// generic extension func sfunc1
+struct S<T> {
+    var t: T
+    func B() {}
+}
+extension S {
+    static func B(x: Int) {}
+}
+// generic extension func1 alias
+struct S<T> {
+    var t: T
+    func B(x: Int) {}
+}
+extension S {
+    typealias B = Int
+}
+// generic extension func1 computed
+struct S<T> {
+    var t: T
+    func B(x: Int) {}
+}
+extension S {
+    var B: Int { 1 }
+}
+// generic extension func1 scomputed
+struct S<T> {
+    var t: T
+    func B(x: Int) {}
+}
+extension S {
+    static var B: Int { 1 }
+}
+// generic extension func1 func
+struct S<T> {
+    var t: T
+    func B(x: Int) {}
+}
+extension S {
+    func B() {}
+}
+// generic extension func1 func1
+struct S<T> {
+    var t: T
+    func B(x: Int) {}
+}
+extension S {
+    func B(x: Int) {}
+}
+// generic extension func1 sfunc
+struct S<T> {
+    var t: T
+    func B(x: Int) {}
+}
+extension S {
+    static func B() {}
+}
+// generic extension func1 sfunc1
+struct S<T> {
+    var t: T
+    func B(x: Int) {}
+}
+extension S {
+    static func B(x: Int) {}
+}
+// generic extension sfunc alias
+struct S<T> {
+    var t: T
+    static func B() {}
+}
+extension S {
+    typealias B = Int
+}
+// generic extension sfunc computed
+struct S<T> {
+    var t: T
+    static func B() {}
+}
+extension S {
+    var B: Int { 1 }
+}
+// generic extension sfunc scomputed
+struct S<T> {
+    var t: T
+    static func B() {}
+}
+extension S {
+    static var B: Int { 1 }
+}
+// generic extension sfunc func
+struct S<T> {
+    var t: T
+    static func B() {}
+}
+extension S {
+    func B() {}
+}
+// generic extension sfunc func1
+struct S<T> {
+    var t: T
+    static func B() {}
+}
+extension S {
+    func B(x: Int) {}
+}
+// generic extension sfunc sfunc
+struct S<T> {
+    var t: T
+    static func B() {}
+}
+extension S {
+    static func B() {}
+}
+// generic extension sfunc sfunc1
+struct S<T> {
+    var t: T
+    static func B() {}
+}
+extension S {
+    static func B(x: Int) {}
+}
+// generic extension sfunc1 alias
+struct S<T> {
+    var t: T
+    static func B(x: Int) {}
+}
+extension S {
+    typealias B = Int
+}
+// generic extension sfunc1 computed
+struct S<T> {
+    var t: T
+    static func B(x: Int) {}
+}
+extension S {
+    var B: Int { 1 }
+}
+// generic extension sfunc1 scomputed
+struct S<T> {
+    var t: T
+    static func B(x: Int) {}
+}
+extension S {
+    static var B: Int { 1 }
+}
+// generic extension sfunc1 func
+struct S<T> {
+    var t: T
+    static func B(x: Int) {}
+}
+extension S {
+    func B() {}
+}
+// generic extension sfunc1 func1
+struct S<T> {
+    var t: T
+    static func B(x: Int) {}
+}
+extension S {
+    func B(x: Int) {}
+}
+// generic extension sfunc1 sfunc
+struct S<T> {
+    var t: T
+    static func B(x: Int) {}
+}
+extension S {
+    static func B() {}
+}
+// generic extension sfunc1 sfunc1
+struct S<T> {
+    var t: T
+    static func B(x: Int) {}
+}
+extension S {
+    static func B(x: Int) {}
+}
+// case struct case
+enum S {
+    case z
+    struct B {}
+    case B
+}
+// case struct pcase
+enum S {
+    case z
+    struct B {}
+    case B(Int)
+}
+// case struct lcase
+enum S {
+    case z
+    struct B {}
+    case B(x: Int)
+}
+// case enum case
+enum S {
+    case z
+    enum B { case q }
+    case B
+}
+// case enum pcase
+enum S {
+    case z
+    enum B { case q }
+    case B(Int)
+}
+// case enum lcase
+enum S {
+    case z
+    enum B { case q }
+    case B(x: Int)
+}
+// case alias case
+enum S {
+    case z
+    typealias B = Int
+    case B
+}
+// case alias pcase
+enum S {
+    case z
+    typealias B = Int
+    case B(Int)
+}
+// case alias lcase
+enum S {
+    case z
+    typealias B = Int
+    case B(x: Int)
+}
+// case computed case
+enum S {
+    case z
+    var B: Int { 1 }
+    case B
+}
+// case computed pcase
+enum S {
+    case z
+    var B: Int { 1 }
+    case B(Int)
+}
+// case computed lcase
+enum S {
+    case z
+    var B: Int { 1 }
+    case B(x: Int)
+}
+// case static case
+enum S {
+    case z
+    static let B = 1
+    case B
+}
+// case static pcase
+enum S {
+    case z
+    static let B = 1
+    case B(Int)
+}
+// case static lcase
+enum S {
+    case z
+    static let B = 1
+    case B(x: Int)
+}
+// case scomputed case
+enum S {
+    case z
+    static var B: Int { 1 }
+    case B
+}
+// case scomputed pcase
+enum S {
+    case z
+    static var B: Int { 1 }
+    case B(Int)
+}
+// case scomputed lcase
+enum S {
+    case z
+    static var B: Int { 1 }
+    case B(x: Int)
+}
+// case func case
+enum S {
+    case z
+    func B() {}
+    case B
+}
+// case func pcase
+enum S {
+    case z
+    func B() {}
+    case B(Int)
+}
+// case func lcase
+enum S {
+    case z
+    func B() {}
+    case B(x: Int)
+}
+// case func1 case
+enum S {
+    case z
+    func B(x: Int) {}
+    case B
+}
+// case func1 pcase
+enum S {
+    case z
+    func B(x: Int) {}
+    case B(Int)
+}
+// case func1 lcase
+enum S {
+    case z
+    func B(x: Int) {}
+    case B(x: Int)
+}
+// case sfunc case
+enum S {
+    case z
+    static func B() {}
+    case B
+}
+// case sfunc pcase
+enum S {
+    case z
+    static func B() {}
+    case B(Int)
+}
+// case sfunc lcase
+enum S {
+    case z
+    static func B() {}
+    case B(x: Int)
+}
+// case sfunc1 case
+enum S {
+    case z
+    static func B(x: Int) {}
+    case B
+}
+// case sfunc1 pcase
+enum S {
+    case z
+    static func B(x: Int) {}
+    case B(Int)
+}
+// case sfunc1 lcase
+enum S {
+    case z
+    static func B(x: Int) {}
+    case B(x: Int)
+}
+// case case struct
+enum S {
+    case z
+    case B
+    struct B {}
+}
+// case case enum
+enum S {
+    case z
+    case B
+    enum B { case q }
+}
+// case case alias
+enum S {
+    case z
+    case B
+    typealias B = Int
+}
+// case case computed
+enum S {
+    case z
+    case B
+    var B: Int { 1 }
+}
+// case case static
+enum S {
+    case z
+    case B
+    static let B = 1
+}
+// case case scomputed
+enum S {
+    case z
+    case B
+    static var B: Int { 1 }
+}
+// case case func
+enum S {
+    case z
+    case B
+    func B() {}
+}
+// case case func1
+enum S {
+    case z
+    case B
+    func B(x: Int) {}
+}
+// case case sfunc
+enum S {
+    case z
+    case B
+    static func B() {}
+}
+// case case sfunc1
+enum S {
+    case z
+    case B
+    static func B(x: Int) {}
+}
+// case case case
+enum S {
+    case z
+    case B
+    case B
+}
+// case case pcase
+enum S {
+    case z
+    case B
+    case B(Int)
+}
+// case case lcase
+enum S {
+    case z
+    case B
+    case B(x: Int)
+}
+// case pcase struct
+enum S {
+    case z
+    case B(Int)
+    struct B {}
+}
+// case pcase enum
+enum S {
+    case z
+    case B(Int)
+    enum B { case q }
+}
+// case pcase alias
+enum S {
+    case z
+    case B(Int)
+    typealias B = Int
+}
+// case pcase computed
+enum S {
+    case z
+    case B(Int)
+    var B: Int { 1 }
+}
+// case pcase static
+enum S {
+    case z
+    case B(Int)
+    static let B = 1
+}
+// case pcase scomputed
+enum S {
+    case z
+    case B(Int)
+    static var B: Int { 1 }
+}
+// case pcase func
+enum S {
+    case z
+    case B(Int)
+    func B() {}
+}
+// case pcase func1
+enum S {
+    case z
+    case B(Int)
+    func B(x: Int) {}
+}
+// case pcase sfunc
+enum S {
+    case z
+    case B(Int)
+    static func B() {}
+}
+// case pcase sfunc1
+enum S {
+    case z
+    case B(Int)
+    static func B(x: Int) {}
+}
+// case pcase case
+enum S {
+    case z
+    case B(Int)
+    case B
+}
+// case pcase pcase
+enum S {
+    case z
+    case B(Int)
+    case B(Int)
+}
+// case pcase lcase
+enum S {
+    case z
+    case B(Int)
+    case B(x: Int)
+}
+// case lcase struct
+enum S {
+    case z
+    case B(x: Int)
+    struct B {}
+}
+// case lcase enum
+enum S {
+    case z
+    case B(x: Int)
+    enum B { case q }
+}
+// case lcase alias
+enum S {
+    case z
+    case B(x: Int)
+    typealias B = Int
+}
+// case lcase computed
+enum S {
+    case z
+    case B(x: Int)
+    var B: Int { 1 }
+}
+// case lcase static
+enum S {
+    case z
+    case B(x: Int)
+    static let B = 1
+}
+// case lcase scomputed
+enum S {
+    case z
+    case B(x: Int)
+    static var B: Int { 1 }
+}
+// case lcase func
+enum S {
+    case z
+    case B(x: Int)
+    func B() {}
+}
+// case lcase func1
+enum S {
+    case z
+    case B(x: Int)
+    func B(x: Int) {}
+}
+// case lcase sfunc
+enum S {
+    case z
+    case B(x: Int)
+    static func B() {}
+}
+// case lcase sfunc1
+enum S {
+    case z
+    case B(x: Int)
+    static func B(x: Int) {}
+}
+// case lcase case
+enum S {
+    case z
+    case B(x: Int)
+    case B
+}
+// case lcase pcase
+enum S {
+    case z
+    case B(x: Int)
+    case B(Int)
+}
+// case lcase lcase
+enum S {
+    case z
+    case B(x: Int)
+    case B(x: Int)
+}
+// protocol assoc assoc
+protocol S {
+    associatedtype B
+    associatedtype B
+}
+// protocol assoc var
+protocol S {
+    associatedtype B
+    var B: Int { get }
+}
+// protocol assoc svar
+protocol S {
+    associatedtype B
+    static var B: Int { get }
+}
+// protocol assoc func
+protocol S {
+    associatedtype B
+    func B()
+}
+// protocol assoc func1
+protocol S {
+    associatedtype B
+    func B(x: Int)
+}
+// protocol assoc sfunc
+protocol S {
+    associatedtype B
+    static func B()
+}
+// protocol var assoc
+protocol S {
+    var B: Int { get }
+    associatedtype B
+}
+// protocol var var
+protocol S {
+    var B: Int { get }
+    var B: Int { get }
+}
+// protocol var svar
+protocol S {
+    var B: Int { get }
+    static var B: Int { get }
+}
+// protocol var func
+protocol S {
+    var B: Int { get }
+    func B()
+}
+// protocol var func1
+protocol S {
+    var B: Int { get }
+    func B(x: Int)
+}
+// protocol var sfunc
+protocol S {
+    var B: Int { get }
+    static func B()
+}
+// protocol svar assoc
+protocol S {
+    static var B: Int { get }
+    associatedtype B
+}
+// protocol svar var
+protocol S {
+    static var B: Int { get }
+    var B: Int { get }
+}
+// protocol svar svar
+protocol S {
+    static var B: Int { get }
+    static var B: Int { get }
+}
+// protocol svar func
+protocol S {
+    static var B: Int { get }
+    func B()
+}
+// protocol svar func1
+protocol S {
+    static var B: Int { get }
+    func B(x: Int)
+}
+// protocol svar sfunc
+protocol S {
+    static var B: Int { get }
+    static func B()
+}
+// protocol func assoc
+protocol S {
+    func B()
+    associatedtype B
+}
+// protocol func var
+protocol S {
+    func B()
+    var B: Int { get }
+}
+// protocol func svar
+protocol S {
+    func B()
+    static var B: Int { get }
+}
+// protocol func func
+protocol S {
+    func B()
+    func B()
+}
+// protocol func func1
+protocol S {
+    func B()
+    func B(x: Int)
+}
+// protocol func sfunc
+protocol S {
+    func B()
+    static func B()
+}
+// protocol func1 assoc
+protocol S {
+    func B(x: Int)
+    associatedtype B
+}
+// protocol func1 var
+protocol S {
+    func B(x: Int)
+    var B: Int { get }
+}
+// protocol func1 svar
+protocol S {
+    func B(x: Int)
+    static var B: Int { get }
+}
+// protocol func1 func
+protocol S {
+    func B(x: Int)
+    func B()
+}
+// protocol func1 func1
+protocol S {
+    func B(x: Int)
+    func B(x: Int)
+}
+// protocol func1 sfunc
+protocol S {
+    func B(x: Int)
+    static func B()
+}
+// protocol sfunc assoc
+protocol S {
+    static func B()
+    associatedtype B
+}
+// protocol sfunc var
+protocol S {
+    static func B()
+    var B: Int { get }
+}
+// protocol sfunc svar
+protocol S {
+    static func B()
+    static var B: Int { get }
+}
+// protocol sfunc func
+protocol S {
+    static func B()
+    func B()
+}
+// protocol sfunc func1
+protocol S {
+    static func B()
+    func B(x: Int)
+}
+// protocol sfunc sfunc
+protocol S {
+    static func B()
+    static func B()
+}
+// local let let
+func f() {
+    let B = 1
+    let B = 1
+}
+// local let func
+func f() {
+    let B = 1
+    func B() {}
+}
+// local let func1
+func f() {
+    let B = 1
+    func B(x: Int) {}
+}
+// local func let
+func f() {
+    func B() {}
+    let B = 1
+}
+// local func func
+func f() {
+    func B() {}
+    func B() {}
+}
+// local func func1
+func f() {
+    func B() {}
+    func B(x: Int) {}
+}
+// local func1 let
+func f() {
+    func B(x: Int) {}
+    let B = 1
+}
+// local func1 func
+func f() {
+    func B(x: Int) {}
+    func B() {}
+}
+// local func1 func1
+func f() {
+    func B(x: Int) {}
+    func B(x: Int) {}
+}
+// typaram twice
+struct S<T, T> { var t: T }
+// enum typaram twice
+enum S<T, T> { case t(T) }
+// func typaram twice
+func f<T, T>(_ t: T) {}
+// param twice
+func f(a: Int, a: Int) {}
+// closure param twice
+let f = { (a: Int, a: Int) in a }
+// tuple label twice
+let t = (a: 1, a: 2)
+// tuple type label twice
+var t: (a: Int, a: Int) = (1, 2)
+// protocol extension var
+protocol P { var a: Int { get } }
+extension P { var a: Int { 1 } }
+// protocol extensions
+protocol P {}
+extension P { var a: Int { 1 } }
+extension P { var a: Int { 1 } }
+// protocol extensions func
+protocol P {}
+extension P { func a() {} }
+extension P { func a() {} }
+// three
+protocol B {}
+struct B {}
+enum B {}
+// destructure
+let (a, a) = (1, 2)
+// inout
+func B(_ x: Int) {}
+func B(_ x: inout Int) {}
+// result
+func B() -> Int { 1 }
+func B() -> String { "" }
+// throws
+func B() {}
+func B() throws {}
+// async
+func B() {}
+func B() async {}
+// typaram member
+struct S<T> {
+    var t: T
+    typealias T = Int
+}
+// inner outer
+struct B { struct B {} }
+// init
+struct S {
+    init() {}
+    init() {}
+}
+// subscript
+struct S {
+    subscript(i: Int) -> Int { i }
+    subscript(j: Int) -> Int { j }
+}
+// static subscript
+struct S {
+    subscript(i: Int) -> Int { i }
+    func B(i: Int) -> Int { i }
+}
+// field params
+struct S {
+    var B: () -> Int
+    func B() -> Int { 1 }
+}
+// self conform
+protocol B {}
+struct B: B {}

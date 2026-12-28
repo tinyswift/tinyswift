@@ -110,6 +110,7 @@ jobs:
     container: swift:6.2
     steps:
       - uses: actions/checkout@v4
+      - run: scripts/swift-redeclarations.sh
       - run: scripts/swift-compat.sh
       - run: scripts/swift-access.sh
 
