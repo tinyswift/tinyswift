@@ -22,6 +22,8 @@ func __irNow(_ wall: Bool) -> Int { fatalError() }
 func __irByte(_ s: String, _ i: Int) -> UInt8 { fatalError() }
 func __irAppendByte(_ s: inout String, _ b: UInt8) { fatalError() }
 func __irRepairUTF8(_ s: inout String) { fatalError() }
+func __tsVolatileLoad<T>(_ address: UInt) -> T { fatalError() }
+func __tsVolatileStore<T>(_ address: UInt, _ x: T) { fatalError() }
 
 func _tsStrCount(_ s: String) -> Int { fatalError() }
 func _tsGraphemeEnd(_ s: String, _ i: Int) -> Int { fatalError() }

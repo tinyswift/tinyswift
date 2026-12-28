@@ -282,12 +282,17 @@ extension Lower {
                 switch a.kind {
                 case .end:
                     if kept[a.start] != nil {
-                        lines.append("    call @rt:_tsAccessEnd()")
+                        if flat {
+                            lines += flatCheck(a, next)
+                            next += 3
+                        } else {
+                            lines.append("    call @rt:_tsAccessEnd()")
+                        }
                     }
                 case .begin:
                     if kept[n] != nil {
                         lines += checkText("Begin", a, next)
-                        next += 4
+                        next += 5
                     }
                 case .brief:
                     if let c = checked[a.of.key], c[k] {
@@ -301,6 +306,9 @@ extension Lower {
     }
 
     func checkText(_ call: String, _ a: Access, _ n: Int) -> [String] {
+        if flat {
+            return flatCheck(a, n)
+        }
         let message = "overlapping accesses to '\(a.of.name)', but modification requires exclusive access"
         var lines = ["    %\(n): Int = const \(a.of.offset)"]
         if a.of.object >= 0 {

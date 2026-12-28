@@ -1,0 +1,30 @@
+Line(from: heapless_values.Point(x: 3, y: 0.5), to: Optional(heapless_values.Point(x: 18, y: 7.25)), tag: Optional((-4, "changed \"q\"\n")))
+true false 18 true
+0 end true true
+-
+1 number false false
+small 0.5
+2 other false false
+w 2
+3 other false false
+one
+4 other true false
+-
+5 end true true
+-
+6 number false false
+big 3.0
+7 other false false
+w 7
+8 other false false
+two 8 1.0
+9 other true false
+-
+true true left
+4 true a
+("one", 1) (true, heapless_values.Point(x: 0, y: 0.5))
+4 4
+23
+false true
+(1, (true, 2.5), Optional(200)) 2.5
+((1, 12), (1, 12))

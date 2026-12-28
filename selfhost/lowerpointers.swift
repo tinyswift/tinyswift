@@ -74,7 +74,7 @@ extension Lower {
             for k in 0..<parts.count {
                 slots.append(loadC(parts[k], p, offset + l.offsets[k]).id)
             }
-            return Val(id: object(helper("destroy", t), slots), ty: t, owned: true)
+            return Val(id: make(t, slots), ty: t, owned: true)
         }
         let v = load(t, p, offset)
         return Val(id: isStoredPointer(t) ? fromC(v) : v, ty: t)

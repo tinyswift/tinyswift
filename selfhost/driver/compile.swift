@@ -77,14 +77,26 @@ func compile(_ sources: Sources, _ o: Options, _ library: Library) throws -> Com
         var file = try parseProgram(sources.names, sources.chars, files, library, tokens)
         file.tests = []
         var checker = Checker(library: library)
-        checker.keepBodies = o.command != "check"
+        checker.keepBodies = o.command != "check" || o.noAlloc
+        if o.noAlloc || o.strict {
+            checker.safety = SafetyRules(noAlloc: o.noAlloc, strict: o.strict)
+        }
         try checker.checkFile(file)
-        if o.command == "check" {
+        if o.command == "check" && !o.noAlloc {
             return Compiled()
         }
+        if o.command == "check" {
+            // Some of what needs a heap shows only here.
+            do {
+                _ = try lowered(checker, o.module, file.items, false, false, library, [], true, true)
+            } catch is Unsupported {
+            }
+            return Compiled()
+        }
+        let registers = o.backend == "c" || ["emit-c", "emit-ir"].contains(o.command)
         let forced = threads && environment("TINYSWIFT_PARALLEL") != nil
         if !o.library {
-            return Compiled(ir: try lowered(checker, o.module, file.items, threads, forced, library, []))
+            return Compiled(ir: try lowered(checker, o.module, file.items, threads, forced, library, [], o.noAlloc, registers))
         }
         for item in file.items {
             if case .statement(let s) = item {
@@ -96,7 +108,7 @@ func compile(_ sources: Sources, _ o: Options, _ library: Library) throws -> Com
         }
         let exports = checker.cExports
         let header = checker.cHeader(fileName(outputPath(o)))
-        let ir = try lowered(checker, o.module, file.items, threads, forced, library, exports)
+        let ir = try lowered(checker, o.module, file.items, threads, forced, library, exports, o.noAlloc, registers)
         let source = "source \(irString(checker.cSource(header)))\n"
         return Compiled(ir: ir + "\n" + source, header: header, hasExports: !exports.isEmpty)
     }

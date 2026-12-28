@@ -794,7 +794,7 @@ fn ported_parser_agrees_on_files() {
 }
 
 /// The ported checker's sources.
-const CHECKER: [&str; 14] = [
+const CHECKER: [&str; 15] = [
     "lexer.swift",
     "diagnostics.swift",
     "conditional.swift",
@@ -803,6 +803,7 @@ const CHECKER: [&str; 14] = [
     "accesslevels.swift",
     "members.swift",
     "checker.swift",
+    "safety.swift",
     "builtinextensions.swift",
     "constraints.swift",
     "library.swift",
@@ -1138,6 +1139,12 @@ fn drive(exe: &Path, dir: &Path) -> Command {
     c
 }
 
+/// The compiler flags in a test's `// flags: ...` line.
+fn flags(src: &str) -> Vec<&str> {
+    let line = src.lines().find_map(|l| l.trim().strip_prefix("// flags:"));
+    line.map(|f| f.split_whitespace().collect()).unwrap_or_default()
+}
+
 /// Every error of the error tests is shown as by the Rust compiler, as text
 /// and as JSON.
 fn shows_errors(exe: &Path, dir: &Path) {
@@ -1151,9 +1158,10 @@ fn shows_errors(exe: &Path, dir: &Path) {
         for _ in 0..std::thread::available_parallelism().map_or(2, |n| n.get()) {
             scope.spawn(|| {
                 while let Some(file) = files.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed)) {
+                    let src = std::fs::read_to_string(file).unwrap();
                     for how in ["--diagnostics=json", "--diagnostics=text"] {
                         let show = |mut c: Command| {
-                            let out = c.args(["check", how]).arg(file).output().unwrap();
+                            let out = c.args(["check", how]).args(flags(&src)).arg(file).output().unwrap();
                             let text = [out.stdout, b"\n---\n".to_vec(), out.stderr].concat();
                             (out.status.code(), String::from_utf8_lossy(&text).into_owned())
                         };
@@ -1164,6 +1172,48 @@ fn shows_errors(exe: &Path, dir: &Path) {
             });
         }
     });
+}
+
+/// Programs without a heap have none in C either, and what would need one is
+/// an error. Hardware registers are read and written as such.
+fn runs_without_a_heap(exe: &Path, dir: &Path) {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let compile = |command: &str, args: &[&str], file: &Path| {
+        let out = drive(exe, dir).arg(command).args(args).arg(file).output().unwrap();
+        (out.status.success(), String::from_utf8_lossy(&[out.stdout, out.stderr].concat()).into_owned())
+    };
+    for board in ["qemu-mps2", "rp2040", "stm32f4", "esp32c6"] {
+        let (ok, c) =
+            compile("emit-c", &["--no-alloc"], &root.join("examples/embedded").join(board).join("main.swift"));
+        assert!(ok && c.contains("*(volatile uint32_t *)(uintptr_t)("), "{board}: {c}");
+        for memory in ["ts_scratch[", "ts_constants ="] {
+            assert!(!c.contains(memory), "{board} uses {memory}");
+        }
+    }
+    let blink = root.join("examples/embedded/rp2040/main.swift");
+    let (ok, text) = compile("build", &["--backend=cranelift"], &blink);
+    assert!(!ok && text.contains("memory-mapped registers need the C back end"), "{text}");
+
+    let file = dir.join("heap.swift");
+    for (src, want) in [
+        (
+            "func f() -> Int {\n    var n = 1\n    func add() { n += 1 }\n    add()\n    return n\n}\nprint(f())\n",
+            "heap.swift:3:10: error: a local function that captures variables allocates memory",
+        ),
+        // Found in the library, and shown where the program uses it.
+        ("let r = 0.5..<1.5\nprint(r)\n", "heap.swift:2:1: error: string interpolation allocates memory"),
+    ] {
+        std::fs::write(&file, src).unwrap();
+        for command in ["check", "run"] {
+            let (ok, text) = compile(command, &["--no-alloc"], &file);
+            assert!(!ok && text.contains(want), "{command}: {text}");
+        }
+    }
+    std::fs::write(&file, "var n = 1\nfunc f(_ x: inout Int) { x += n }\nf(&n)\n").unwrap();
+    for backend in ["--backend=cranelift", "--backend=c"] {
+        let (ok, text) = compile("run", &["--no-alloc", backend], &file);
+        assert!(!ok && text.contains("overlapping accesses to 'n'"), "{backend}: {text}");
+    }
 }
 
 /// Runs the run tests with the driver: in the interpreter, and from the C
@@ -1180,7 +1230,7 @@ fn runs_programs(exe: &Path, dir: &Path) {
         let src = std::fs::read_to_string(file).unwrap();
         let directive = |key: &str| src.lines().find_map(|l| l.trim().strip_prefix(key)).map(str::trim);
         let mut run = drive(exe, &work);
-        run.args(how).arg(file).arg("--");
+        run.args(how).args(flags(&src)).arg(file).arg("--");
         run.args(directive("// args:").unwrap_or_default().split_whitespace());
         run.stdin(match std::fs::File::open(file.with_extension("in")) {
             Ok(f) => f.into(),
@@ -1314,6 +1364,7 @@ fn ported_compiler_builds_itself() {
     }
     runs_programs(&second, &dir);
     tasks_suspend(&second, &dir);
+    runs_without_a_heap(&second, &dir);
 
     let leaks = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/selfhost_leaks.swift");
     let out = drive(&second, &dir).arg("run-ir").arg(leaks).env("TINYSWIFT_DEBUG_ARC", "1").output().unwrap();
@@ -1918,9 +1969,9 @@ fn uses_the_driver(exe: &Path, dir: &Path) {
     }
 
     // Without TINYSWIFT_ONLY_PORTED, the Rust compiler does the rest.
-    std::fs::write(dir.join("plain.swift"), "print(40 + 2)\n").unwrap();
-    let args = ["run", "--backend=c", "--no-alloc", "plain.swift"];
-    assert!(run(dir, &args).2.contains("not ported yet: '--no-alloc'"));
+    std::fs::write(dir.join("plain.tir"), "func @main() -> () {\nb0:\n    print \"42\\n\"\n    return\n}\n").unwrap();
+    let args = ["run", "--backend=cranelift", "plain.tir"];
+    assert!(run(dir, &args).2.contains("not ported yet: tinyIR files"));
     let out = drive(exe, dir).env_remove("TINYSWIFT_ONLY_PORTED").args(args).output().unwrap();
     assert_eq!(String::from_utf8_lossy(&out.stdout), "42\n", "{}", String::from_utf8_lossy(&out.stderr));
 }

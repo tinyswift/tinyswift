@@ -607,6 +607,10 @@ struct File {
     // access modifiers, none).
     var access: [Int: AccessMark] = [:]
     var bodies: [BodyMark] = []
+    // Where the expressions marked `unsafe` start and end, and where the
+    // names of `@unsafe` functions are (see safety.swift).
+    var unsafeSpans: [(Int, Int)] = []
+    var unsafeFunctions: [Int] = []
     // For the files of a program together: where they start and their
     // modules, and what the names made up for functions of one name in
     // several modules stand for (see modules.swift).
@@ -927,6 +931,8 @@ func parseTokens(_ tokens: [Token], _ modules: [String] = [], _ source: SourceTe
         var file = try parser.file()
         file.access = access
         file.bodies = bodies
+        file.unsafeSpans = parser.unsafeSpans
+        file.unsafeFunctions = unsafeFunctions(tokens)
         return file
     } catch let e as ParseError {
         throw e.placed(parser.token())
@@ -1428,6 +1434,7 @@ struct Parser {
     // Whether the last closure header said `throws`.
     var closureThrows = false
     var closureAsync = false
+    var unsafeSpans: [(Int, Int)] = []
     var pendingExtern = false
     // The dependencies `import` may name, and those it does.
     var modules: [String] = []
@@ -1605,7 +1612,9 @@ struct Parser {
         if unsafeKeyword() {
             // `unsafe` covers everything to its right and changes nothing.
             _ = bump()
-            return try expr()
+            let e = try expr()
+            unsafeSpans.append((e.at, e.end))
+            return e
         }
         if isIdent("await") && !awaitIsName() {
             _ = bump()
@@ -1983,6 +1992,7 @@ struct Parser {
                     }
                     do {
                         pieces.append(.interp(try sub.expr()))
+                        unsafeSpans += sub.unsafeSpans
                     } catch let e as ParseError {
                         throw e.placed(sub.token())
                     }
@@ -4019,7 +4029,9 @@ struct Parser {
     mutating func prefixedInner() throws -> Expr {
         if unsafeKeyword() {
             _ = bump()
-            return try prefixed()
+            let e = try prefixed()
+            unsafeSpans.append((e.at, e.end))
+            return e
         }
         if isIdent("await") && !awaitIsName() {
             _ = bump()
@@ -4230,6 +4242,7 @@ struct Parser {
             _ = bump()
             s = .expr(try expr())
         } else {
+            let marked = unsafeKeyword()
             let e = try expr()
             let op = punctAt(0)
             let assignments = [
@@ -4238,6 +4251,10 @@ struct Parser {
             if assignments.contains(op) {
                 _ = bump()
                 s = .assign(e, op, try expr())
+                if marked {
+                    // `unsafe` in front of an assignment covers both sides.
+                    unsafeSpans.append((e.at, lastEnd()))
+                }
             } else {
                 s = .expr(e)
             }
@@ -5062,4 +5079,25 @@ func typeSexpr(_ t: TypeRef) -> String {
     case .existential(let ps):
         return "(any \(ps.joined(separator: " ")))"
     }
+}
+
+// Where the names of the functions marked `@unsafe` are (`init` itself, for
+// an initializer).
+func unsafeFunctions(_ tokens: [Token]) -> [Int] {
+    var out: [Int] = []
+    for i in 0..<tokens.count where identText(tokens[i]) == "@unsafe" {
+        var k = i + 1
+        while k + 1 < tokens.count {
+            let w = word(tokens[k])
+            if w == "func" || w == "init" {
+                out.append(tokens[w == "func" ? k + 1 : k].at)
+                break
+            }
+            if ["{", "}", "var", "let", "struct", "enum"].contains(w) {
+                break
+            }
+            k += 1
+        }
+    }
+    return out
 }

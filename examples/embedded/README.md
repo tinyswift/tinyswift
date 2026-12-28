@@ -38,7 +38,7 @@ arm-none-eabi-gcc -mcpu=cortex-m3 -mthumb -Os -std=c11 --specs=nano.specs \
 qemu-system-arm -M mps2-an385 -nographic -semihosting -kernel fw.elf
 ```
 
-The image is about 9 KB.
+The image is about 6 KB.
 
 ## The boards
 
