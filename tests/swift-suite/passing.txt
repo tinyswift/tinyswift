@@ -343,6 +343,7 @@ test/Constraints/argument_matching.swift:1426
 test/Constraints/argument_matching.swift:1430
 test/Constraints/argument_matching.swift:1449
 test/Constraints/argument_matching.swift:1462
+test/Constraints/argument_matching.swift:1464
 test/Constraints/argument_matching.swift:1469
 test/Constraints/argument_matching.swift:1471
 test/Constraints/argument_matching.swift:1472
@@ -624,6 +625,8 @@ test/Constraints/closures.swift:446
 test/Constraints/closures.swift:501
 test/Constraints/closures.swift:56
 test/Constraints/closures.swift:571
+test/Constraints/closures.swift:58
+test/Constraints/closures.swift:59
 test/Constraints/closures.swift:62
 test/Constraints/closures.swift:627
 test/Constraints/closures.swift:677
@@ -836,6 +839,7 @@ test/Constraints/diagnostics.swift:15
 test/Constraints/diagnostics.swift:1536
 test/Constraints/diagnostics.swift:1572
 test/Constraints/diagnostics.swift:171
+test/Constraints/diagnostics.swift:177
 test/Constraints/diagnostics.swift:179
 test/Constraints/diagnostics.swift:184
 test/Constraints/diagnostics.swift:213
@@ -929,6 +933,7 @@ test/Constraints/fixes.swift:325
 test/Constraints/fixes.swift:54
 test/Constraints/fixes.swift:7
 test/Constraints/function.swift:126
+test/Constraints/function.swift:13
 test/Constraints/function.swift:145
 test/Constraints/function.swift:15
 test/Constraints/function.swift:166
@@ -1351,6 +1356,8 @@ test/Constraints/rdar45490737.swift:4
 test/Constraints/rdar45490737.swift:7
 test/Constraints/rdar45490737.swift:8
 test/Constraints/rdar46377919.swift:3
+test/Constraints/rdar46544601.swift:13
+test/Constraints/rdar46544601.swift:18
 test/Constraints/rdar46544601.swift:3
 test/Constraints/rdar46544601.swift:5
 test/Constraints/rdar47787705.swift:3
@@ -1499,6 +1506,9 @@ test/Constraints/tuple-arguments-supported.swift:20
 test/Constraints/tuple-arguments-supported.swift:22
 test/Constraints/tuple-arguments-supported.swift:23
 test/Constraints/tuple-arguments-supported.swift:24
+test/Constraints/tuple-arguments-supported.swift:26
+test/Constraints/tuple-arguments-supported.swift:27
+test/Constraints/tuple-arguments-supported.swift:28
 test/Constraints/tuple-arguments-supported.swift:46
 test/Constraints/tuple-arguments-supported.swift:47
 test/Constraints/tuple-arguments-supported.swift:5
@@ -1809,6 +1819,7 @@ test/Generics/deduction.swift:198
 test/Generics/deduction.swift:203
 test/Generics/deduction.swift:207
 test/Generics/deduction.swift:212
+test/Generics/deduction.swift:214
 test/Generics/deduction.swift:219
 test/Generics/deduction.swift:221
 test/Generics/deduction.swift:228
@@ -2399,7 +2410,9 @@ test/Interpreter/destructors.swift
 test/Interpreter/enum_runtime_alignment.swift
 test/Interpreter/errors.swift:breakInCatch
 test/Interpreter/existential_transform.swift
+test/Interpreter/field_offset_generic.swift
 test/Interpreter/generic_class_empty_field.swift
+test/Interpreter/generic_implicit_closure.swift
 test/Interpreter/hello_func.swift
 test/Interpreter/hello_toplevel.swift
 test/Interpreter/interpolation.swift
@@ -2412,6 +2425,7 @@ test/Interpreter/moveonly.swift:global_destroyed_once
 test/Interpreter/moveonly.swift:simple_deinit_called_once
 test/Interpreter/moveonly_computed_property_in_class.swift
 test/Interpreter/moveonly_consuming_param.swift
+test/Interpreter/moveonly_deinit_autoclosure.swift
 test/Interpreter/moveonly_maximize.swift
 test/Interpreter/noimplicitcopy_parameters.swift
 test/Interpreter/object.swift
@@ -2899,6 +2913,7 @@ test/Parse/omit_return.swift:1705
 test/Parse/omit_return.swift:1706
 test/Parse/omit_return.swift:1708
 test/Parse/omit_return.swift:172
+test/Parse/omit_return.swift:1722
 test/Parse/omit_return.swift:1725
 test/Parse/omit_return.swift:1729
 test/Parse/omit_return.swift:178
@@ -3074,6 +3089,7 @@ test/Parse/omit_return_ifdecl.swift:2414
 test/Parse/omit_return_ifdecl.swift:2426
 test/Parse/omit_return_ifdecl.swift:2427
 test/Parse/omit_return_ifdecl.swift:2429
+test/Parse/omit_return_ifdecl.swift:2445
 test/Parse/omit_return_ifdecl.swift:2450
 test/Parse/omit_return_ifdecl.swift:2456
 test/Parse/omit_return_ifdecl.swift:2515
@@ -3504,6 +3520,7 @@ test/SILGen/switch_expr_address_only_tuple_return_value_context.swift:26
 test/SILGen/unreachable_code.swift:103
 test/SILGen/unreachable_code.swift:123
 test/SILGen/unreachable_code.swift:128
+test/SILGen/unreachable_code.swift:135
 test/SILGen/unreachable_code.swift:18
 test/SILGen/unreachable_code.swift:3
 test/SILGen/unreachable_code.swift:31
@@ -3851,10 +3868,17 @@ test/SILOptimizer/moveonly_nonescaping_closures.swift:9
 test/SILOptimizer/moveonly_nonescaping_closures_function_conversion.swift:22
 test/SILOptimizer/moveonly_nonescaping_closures_function_conversion.swift:5
 test/SILOptimizer/moveonly_optional_force_unwrap.swift:10
+test/SILOptimizer/moveonly_optional_force_unwrap.swift:105
 test/SILOptimizer/moveonly_optional_force_unwrap.swift:11
+test/SILOptimizer/moveonly_optional_force_unwrap.swift:124
 test/SILOptimizer/moveonly_optional_force_unwrap.swift:13
+test/SILOptimizer/moveonly_optional_force_unwrap.swift:142
+test/SILOptimizer/moveonly_optional_force_unwrap.swift:29
 test/SILOptimizer/moveonly_optional_force_unwrap.swift:3
+test/SILOptimizer/moveonly_optional_force_unwrap.swift:39
+test/SILOptimizer/moveonly_optional_force_unwrap.swift:75
 test/SILOptimizer/moveonly_optional_force_unwrap.swift:9
+test/SILOptimizer/moveonly_optional_force_unwrap.swift:90
 test/SILOptimizer/moveonly_partial_consumption_deinit.swift:21
 test/SILOptimizer/moveonly_partial_consumption_deinit.swift:33
 test/SILOptimizer/moveonly_partial_consumption_deinit.swift:46
@@ -4209,6 +4233,8 @@ test/Sema/export_tuple_conformance.swift:3
 test/Sema/fixed_ambiguities/rdar27033993.swift:3
 test/Sema/fixed_ambiguities/rdar27033993.swift:4
 test/Sema/fixed_ambiguities/rdar35625339.swift:2
+test/Sema/fixed_ambiguities/rdar35625339.swift:4
+test/Sema/fixed_ambiguities/rdar35625473.swift:4
 test/Sema/immutability.swift:13
 test/Sema/immutability.swift:23
 test/Sema/immutability.swift:29
@@ -4513,6 +4539,10 @@ test/attr/attr_alwaysEmitIntoClient.swift:3
 test/attr/attr_alwaysEmitIntoClient.swift:5
 test/attr/attr_alwaysEmitIntoClient.swift:7
 test/attr/attr_alwaysEmitIntoClient.swift:9
+test/attr/attr_autoclosure.swift:11
+test/attr/attr_autoclosure.swift:13
+test/attr/attr_autoclosure.swift:14
+test/attr/attr_autoclosure.swift:15
 test/attr/attr_autoclosure.swift:21
 test/attr/attr_autoclosure.swift:28
 test/attr/attr_autoclosure.swift:35
@@ -5360,6 +5390,7 @@ test/decl/init/default-initialization.swift:103
 test/decl/init/default-initialization.swift:105
 test/decl/init/default-initialization.swift:106
 test/decl/init/default-initialization.swift:108
+test/decl/init/default-initialization.swift:113
 test/decl/init/default-initialization.swift:119
 test/decl/init/default-initialization.swift:14
 test/decl/init/default-initialization.swift:26
@@ -6108,6 +6139,10 @@ test/expr/cast/array_coerce.swift:28
 test/expr/cast/array_coerce.swift:29
 test/expr/cast/array_coerce.swift:3
 test/expr/cast/array_coerce.swift:32
+test/expr/cast/array_coerce.swift:36
+test/expr/cast/array_coerce.swift:37
+test/expr/cast/array_coerce.swift:39
+test/expr/cast/array_coerce.swift:42
 test/expr/cast/array_coerce.swift:6
 test/expr/cast/array_coerce.swift:8
 test/expr/cast/array_coerce.swift:9
@@ -6226,6 +6261,7 @@ test/expr/closure/let.swift:5
 test/expr/closure/multi_statement.swift:11
 test/expr/closure/multi_statement.swift:17
 test/expr/closure/multi_statement.swift:25
+test/expr/closure/nested_inner_closures.swift:3
 test/expr/closure/nested_inner_closures.swift:7
 test/expr/closure/nested_inner_closures.swift:8
 test/expr/closure/single_expr.swift:100
@@ -6235,9 +6271,12 @@ test/expr/closure/single_expr.swift:105
 test/expr/closure/single_expr.swift:106
 test/expr/closure/single_expr.swift:109
 test/expr/closure/single_expr.swift:24
+test/expr/closure/single_expr.swift:3
 test/expr/closure/single_expr.swift:39
+test/expr/closure/single_expr.swift:4
 test/expr/closure/single_expr.swift:40
 test/expr/closure/single_expr.swift:43
+test/expr/closure/single_expr.swift:44
 test/expr/closure/single_expr.swift:46
 test/expr/closure/single_expr.swift:48
 test/expr/closure/single_expr.swift:50
@@ -6245,12 +6284,17 @@ test/expr/closure/single_expr.swift:51
 test/expr/closure/single_expr.swift:52
 test/expr/closure/single_expr.swift:53
 test/expr/closure/single_expr.swift:54
+test/expr/closure/single_expr.swift:7
+test/expr/closure/single_expr.swift:80
+test/expr/closure/single_expr.swift:86
 test/expr/closure/single_expr.swift:98
 test/expr/closure/single_expr.swift:99
 test/expr/closure/single_expr_ifdecl.swift:100
 test/expr/closure/single_expr_ifdecl.swift:101
 test/expr/closure/single_expr_ifdecl.swift:102
 test/expr/closure/single_expr_ifdecl.swift:103
+test/expr/closure/single_expr_ifdecl.swift:141
+test/expr/closure/single_expr_ifdecl.swift:147
 test/expr/closure/single_expr_ifdecl.swift:161
 test/expr/closure/single_expr_ifdecl.swift:168
 test/expr/closure/single_expr_ifdecl.swift:173
@@ -6262,10 +6306,14 @@ test/expr/closure/single_expr_ifdecl.swift:190
 test/expr/closure/single_expr_ifdecl.swift:210
 test/expr/closure/single_expr_ifdecl.swift:218
 test/expr/closure/single_expr_ifdecl.swift:226
+test/expr/closure/single_expr_ifdecl.swift:3
+test/expr/closure/single_expr_ifdecl.swift:4
 test/expr/closure/single_expr_ifdecl.swift:48
+test/expr/closure/single_expr_ifdecl.swift:7
 test/expr/closure/single_expr_ifdecl.swift:78
 test/expr/closure/single_expr_ifdecl.swift:79
 test/expr/closure/single_expr_ifdecl.swift:82
+test/expr/closure/single_expr_ifdecl.swift:83
 test/expr/closure/single_expr_ifdecl.swift:95
 test/expr/closure/single_expr_ifdecl.swift:97
 test/expr/closure/single_expr_ifdecl.swift:99
@@ -6334,6 +6382,7 @@ test/expr/expressions.swift:322
 test/expr/expressions.swift:323
 test/expr/expressions.swift:324
 test/expr/expressions.swift:327
+test/expr/expressions.swift:328
 test/expr/expressions.swift:331
 test/expr/expressions.swift:332
 test/expr/expressions.swift:333
@@ -6503,6 +6552,7 @@ test/expr/unary/async_await.swift:49
 test/expr/unary/async_await.swift:5
 test/expr/unary/async_await.swift:50
 test/expr/unary/async_await.swift:51
+test/expr/unary/async_await.swift:62
 test/expr/unary/async_await.swift:73
 test/expr/unary/async_await.swift:89
 test/expr/unary/async_await.swift:91
@@ -6609,6 +6659,7 @@ test/stdlib/Character.swift:Comparable
 test/stdlib/Character.swift:String.append(_:_Character)
 test/stdlib/Character.swift:isASCII()
 test/stdlib/Character.swift:literal
+test/stdlib/Character.swift:utf6/16/unicodescalar_views
 test/stdlib/CharacterProperties.swift:ASCII_queries
 test/stdlib/CharacterProperties.swift:Newline
 test/stdlib/CharacterProperties.swift:Numbers
@@ -6617,6 +6668,7 @@ test/stdlib/CharacterProperties.swift:Whitespace
 test/stdlib/CharacterTraps.swift:CharacterFromEmptyString
 test/stdlib/CharacterTraps.swift:CharacterFromMoreThanOneGraphemeCluster
 test/stdlib/DictionaryUnchecked.swift:noCseOnInit
+test/stdlib/Filter.swift:chained_filter_order
 test/stdlib/FixedPointTruncation.swift
 test/stdlib/FloatingPointDiagnostics.swift:3
 test/stdlib/ImplicitlyUnwrappedOptional.swift:flatMap
@@ -6647,11 +6699,13 @@ test/stdlib/SIMD-nontrivial.swift:183
 test/stdlib/SIMD-nontrivial.swift:187
 test/stdlib/SIMD-nontrivial.swift:191
 test/stdlib/SIMD-nontrivial.swift:195
+test/stdlib/SetTraps.swift:RemoveFirstFromEmpty
 test/stdlib/StaticPrint.swift:StringInterpolation
 test/stdlib/StaticPrintDisabled.swift
 test/stdlib/Strideable.swift:Contains
 test/stdlib/Strideable.swift:Double
 test/stdlib/Strideable.swift:FloatingPointStride
+test/stdlib/StringCompatibilityDiagnostics.swift:3
 test/stdlib/StringOrderRelation.swift:StringOrderRelation/ASCII/NullByte
 test/stdlib/UTF8SpanQueriesComparisons.swift:UTF8Span/Sequence_equal
 test/stdlib/UnicodeScalarDiagnostics.swift:6
@@ -6659,7 +6713,10 @@ test/stdlib/UnicodeScalarDiagnostics.swift:8
 test/stdlib/UnsafePointerDiagnostics.swift:359
 test/stdlib/UnsafePointerDiagnostics_warning.swift:218
 test/stdlib/integer_comparison_typeinference.swift:Int8
+test/stdlib/sort_integers.swift
 test/stdlib/subString.swift:Persistent_Content
+test/stdlib/swap.swift:swap.Int
+test/stdlib/swap.swift:swap.class
 test/stmt/async.swift:8
 test/stmt/c_style_for.swift:27
 test/stmt/c_style_for.swift:28
@@ -6869,6 +6926,7 @@ test/type/array.swift:4
 test/type/array.swift:43
 test/type/dictionary.swift:15
 test/type/dictionary.swift:17
+test/type/dictionary.swift:22
 test/type/dictionary.swift:28
 test/type/dictionary.swift:4
 test/type/dictionary.swift:9
@@ -7200,6 +7258,7 @@ validation-test/compiler_crashers_2_fixed/0196-rdar48937223.swift:8
 validation-test/compiler_crashers_2_fixed/0197-issue-51518.swift:5
 validation-test/compiler_crashers_2_fixed/0199-rdar52679284.swift:3
 validation-test/compiler_crashers_2_fixed/0199-rdar52679284.swift:5
+validation-test/compiler_crashers_2_fixed/issue-48406.swift:5
 validation-test/compiler_crashers_2_fixed/issue-52260.swift:18
 validation-test/compiler_crashers_2_fixed/issue-52260.swift:7
 validation-test/compiler_crashers_2_fixed/issue-52601.swift:26
@@ -7247,8 +7306,14 @@ validation-test/compiler_crashers_fixed/00017-llvm-foldingset-llvm-attributesetn
 validation-test/compiler_crashers_fixed/00053-std-function-func-swift-type-subst.swift:13
 validation-test/execution/issue-52070.swift
 validation-test/stdlib/Algorithm.swift:sorted/strings
+validation-test/stdlib/Assert.swift:assertionFailure
+validation-test/stdlib/Assert.swift:assertionFailure/StringInterpolation
 validation-test/stdlib/Assert.swift:fatalError
 validation-test/stdlib/Assert.swift:fatalError/StringInterpolation
+validation-test/stdlib/Assert.swift:preconditionFailure
+validation-test/stdlib/Assert.swift:preconditionFailure/StringInterpolation
+validation-test/stdlib/Assert.swift:preconditionFailure~2
+validation-test/stdlib/AssertDiagnosticsSIL.swift:3
 validation-test/stdlib/AtomicsDiagnostics.swift:5
 validation-test/stdlib/BoolDiagnostics_Dataflow.swift:13
 validation-test/stdlib/BoolDiagnostics_Dataflow.swift:19
@@ -7266,3 +7331,4 @@ validation-test/stdlib/ErrorHandling.swift:ErrorHandling/Sequence_filter
 validation-test/stdlib/ErrorHandling.swift:ErrorHandling/forEach
 validation-test/stdlib/Generator.swift:IteratorsModelSequenceByDeclaration
 validation-test/stdlib/Generator.swift:RangeIteratorConformsToSequence
+validation-test/stdlib/StringBreadcrumbs.swift:stale_breadcrumbs

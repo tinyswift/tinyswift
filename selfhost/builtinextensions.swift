@@ -522,10 +522,10 @@ extension Checker {
         if !extendedTypes.contains(where: { declares($0, name) }) {
             return nil
         }
-        let saved = (sliceOK, access.recording)
+        let saved = access.recording
         access.recording = false
         let t = try? expr(recv, nil)
-        (sliceOK, access.recording) = saved
+        access.recording = saved
         guard let rt = t else {
             return nil
         }
@@ -542,12 +542,11 @@ extension Checker {
             if !same.isEmpty {
                 fits = try accepts(same, all)
             }
-            (sliceOK, access.recording) = saved
+            access.recording = saved
             if !fits {
                 return nil
             }
         }
-        sliceOK = false
         _ = try expr(recv, nil)
         return try memberCall(recv, rt, n, name, args, labels, expected)
     }

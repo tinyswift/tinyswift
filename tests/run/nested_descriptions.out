@@ -1,0 +1,8 @@
+Page(lines: Range(1..<3), marks: Set([7]))
+[Range(1..<2), Range(3..<5)] [ClosedRange(1...2)] 1..<2 1...2
+[Set(["x"])] ["x"] ["k": Set(["x"])]
+[ArraySlice(["b", "c"]), ArraySlice(["a"])] ["b", "c"]
+(Range(0.5..<1.5), 2) [ClosedRange(0.5...1.0)]
+["A"] A
+[Set([7])] [7] [Optional(Set([7]))]
+1..<3 [Range(1..<3)] [Set([7])]

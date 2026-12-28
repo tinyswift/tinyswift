@@ -772,7 +772,8 @@ impl Parser {
     /// A range inside `a[...]`: `i..<j`, `i...j`, `i...`, `..<j` or `...j`.
     /// It becomes a call of the marker `__tsSliceIndex` with the bounds
     /// labeled `from:` and `upTo:` or `through:`, which the type checker
-    /// turns into a slice. Any other index is returned as it is.
+    /// turns into a slice (`...` alone has no bounds). Any other index is
+    /// returned as it is.
     fn subscript_index(&mut self) -> Result<Expr> {
         let start = self.span();
         let mut args = Vec::new();
@@ -804,7 +805,7 @@ impl Parser {
         let closed = op.tok == Tok::Closed;
         let mut end = op.span;
         if *self.peek() == Tok::RBracket {
-            if !closed || args.is_empty() {
+            if !closed {
                 return Err(Diagnostic::error(self.span(), "expected an upper bound for the range"));
             }
         } else {
@@ -1697,6 +1698,7 @@ impl Parser {
                     convention: ParamConvention::Default,
                     escaping: false,
                     variadic: false,
+                    autoclosure: false,
                 };
                 let mut params = index;
                 params.push(param);
@@ -1787,6 +1789,7 @@ impl Parser {
             convention: ParamConvention::Default,
             escaping: false,
             variadic: false,
+            autoclosure: false,
         };
         let setter = Block {
             stmts: vec![stmt(StmtKind::Assign { target: slot(), op: AssignOp::Assign, value: name_of("newValue") })],
@@ -2507,11 +2510,17 @@ impl Parser {
                 self.bump();
             }
             // `@escaping`: the closure may outlive the call.
-            let escaping = matches!(self.peek(), Tok::Ident(a) if a == "@escaping");
+            let marked = |name: &str| {
+                let attributes = (0..).map_while(|i| match self.peek_at(i) {
+                    Tok::Ident(a) if a.starts_with('@') => Some(a),
+                    _ => None,
+                });
+                attributes.into_iter().any(|a| a == name)
+            };
+            let (escaping, autoclosure) = (marked("@escaping"), marked("@autoclosure"));
             if escaping && inout {
                 return Err(Diagnostic::error(self.span(), "inout expression is implicitly escaping"));
             }
-            let autoclosure = matches!(self.peek(), Tok::Ident(a) if a == "@autoclosure");
             let mut ty = self.type_ref()?;
             if convention == ParamConvention::Consuming && matches!(ty.kind, TypeRefKind::Func(..)) && !escaping {
                 return Err(Diagnostic::error(
@@ -2536,12 +2545,15 @@ impl Parser {
                 let tspan = ty.span.to(end);
                 ty = TypeRef { kind: TypeRefKind::Array(Box::new(ty)), span: tspan };
             }
-            let default = if self.eat(&Tok::Assign) { Some(self.expr()?) } else { None };
+            let mut default = if self.eat(&Tok::Assign) { Some(self.expr()?) } else { None };
+            if autoclosure {
+                default = default.map(Closure::delaying);
+            }
             // Where a variadic parameter's arguments end shows by the next label.
             if label.is_none() && params.last().is_some_and(|p: &Param| p.variadic) {
                 return Err(Diagnostic::error(pstart, "a parameter following a variadic parameter requires a label"));
             }
-            params.push(Param { label, name, span, ty, default, inout, convention, escaping, variadic });
+            params.push(Param { label, name, span, ty, default, inout, convention, escaping, variadic, autoclosure });
             if !self.eat(&Tok::Comma) {
                 break;
             }
@@ -4253,6 +4265,7 @@ fn memberwise_init(fields: &[FieldDecl], span: Span) -> FuncDecl {
             convention: ParamConvention::Default,
             escaping: false,
             variadic: false,
+            autoclosure: false,
         });
         let target =
             Expr::new(ExprKind::Member(Box::new(Expr::new(ExprKind::SelfRef, f.span)), f.name.clone(), f.span), f.span);

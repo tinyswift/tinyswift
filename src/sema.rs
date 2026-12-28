@@ -22,6 +22,7 @@ pub mod holds;
 mod initializers;
 mod inout_capture;
 mod json;
+mod library_members;
 mod members;
 mod moves;
 mod parallel;
@@ -60,8 +61,8 @@ pub struct FuncSig {
     /// The variables of enclosing functions that a local function uses. Its
     /// callers pass them along, in front of the arguments.
     pub captures: Vec<Capture>,
-    /// Which parameters are variadic (`Int...`, of type `[Int]`).
-    pub variadic: Vec<bool>,
+    /// How the arguments of a call are passed.
+    pub passing: Vec<Passing>,
     /// `rethrows`: a call throws only when a function argument throws.
     pub rethrows: bool,
     /// Which parameters the callee owns (`consuming` parameters of
@@ -81,8 +82,17 @@ pub struct FuncSig {
 }
 
 impl FuncSig {
+    /// Whether a call passes its arguments as they are written.
+    fn passes_as_written(&self) -> bool {
+        self.passing.iter().all(|p| *p == Passing::Value)
+    }
+
     pub fn display(&self) -> String {
-        format!("{}({})", self.name, labels_str(&self.labels))
+        match library_members::member_of(&self.name) {
+            // Without the receiver.
+            Some("init") | None => format!("{}({})", self.name, labels_str(&self.labels)),
+            Some(m) => format!("{m}({})", labels_str(self.labels.get(1..).unwrap_or_default())),
+        }
     }
 
     /// `f(_: Int, to: String)`: with the parameter types, to tell overloads apart.
@@ -206,6 +216,18 @@ pub enum Description {
     Getter(String),
 }
 
+/// How a library value shows inside another one, where Swift prints its
+/// `debugDescription`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Nested {
+    /// As anywhere else.
+    Plain,
+    /// In quotes, as a string.
+    Quoted,
+    /// As the argument of this name: `Set([1])`.
+    Named(&'static str),
+}
+
 /// The symbols of a type's `==` and `<` functions, if it has them.
 pub type OperatorSymbols = (Option<String>, Option<String>);
 
@@ -262,6 +284,23 @@ pub struct Checked {
 }
 
 impl Checked {
+    /// How the description of `id` shows inside another value.
+    pub(crate) fn nested_description(&self, id: StructId) -> Nested {
+        let Some(Description::Getter(sym)) = self.descriptions.get(&id) else { return Nested::Plain };
+        if !self.funcs.get(sym).is_some_and(|f| stdlib::is_library(f.decl)) {
+            return Nested::Plain;
+        }
+        let name = &self.structs[id.0 as usize].name;
+        match name.split('<').next().unwrap_or(name) {
+            "Set" => Nested::Named("Set"),
+            "ArraySlice" => Nested::Named("ArraySlice"),
+            "Range" | "__DoubleRange" => Nested::Named("Range"),
+            "ClosedRange" | "__DoubleClosedRange" => Nested::Named("ClosedRange"),
+            "Unicode.Scalar" => Nested::Quoted,
+            _ => Nested::Plain,
+        }
+    }
+
     /// The declared type `t` is, or what holds the members that extensions
     /// add to the built-in type `t`.
     pub(crate) fn member_owner(&self, t: Type) -> Option<StructId> {
@@ -316,9 +355,9 @@ pub fn record_types(on: bool) {
 type FuncKey = (String, Vec<Option<String>>, Vec<Type>);
 /// A generic function's name and labels plus its type arguments.
 /// A function's argument labels and default argument values.
-/// A candidate's argument labels, default arguments and variadic
-/// parameters.
-type Overload = (Vec<Option<String>>, Vec<Option<Expr>>, Vec<bool>);
+/// A candidate's argument labels, default arguments and ways to pass
+/// arguments.
+type Overload = (Vec<Option<String>>, Vec<Option<Expr>>, Vec<Passing>);
 type InstanceKey = (String, Vec<Option<String>>, Vec<Type>);
 /// A generic instance's function or method, its type arguments and its owner.
 type PendingBody = (FuncDecl, HashMap<String, Type>, Option<(StructId, bool)>);
@@ -963,7 +1002,7 @@ fn check_program(mut program: Program, intrinsics: bool, standins: Option<standi
     let mut kept = Vec::new();
     for item in std::mem::take(&mut program.items) {
         match item {
-            Item::Func(f) if !f.generics.is_empty() => cx.declare_generic(f)?,
+            Item::Func(f) if !f.generics.is_empty() || library_members::is_member(&f) => cx.declare_generic(f)?,
             Item::Struct(mut s) => {
                 let id = cx.struct_ids[&s.name];
                 cx.constrained_members(id, &mut s.methods, &s.fields, &s.name)?;
@@ -1663,7 +1702,14 @@ fn synthesize_class_inits(s: &mut StructDecl, parent_inits: Option<Vec<FuncDecl>
         let args = p
             .params
             .iter()
-            .map(|q| Arg { label: q.label.clone(), value: Expr::new(ExprKind::Name(q.name.clone()), span) })
+            .map(|q| {
+                let mut value = ExprKind::Name(q.name.clone());
+                if q.autoclosure {
+                    let callee = Callee::Name(q.name.clone(), span);
+                    value = ExprKind::Call { callee, args: Vec::new(), target: CallTarget::Unresolved };
+                }
+                Arg { label: q.label.clone(), value: Expr::new(value, span) }
+            })
             .collect();
         let call = ExprKind::Call {
             callee: Callee::Method(Box::new(Expr::new(ExprKind::Name("super".into()), span)), "init".into(), span),
@@ -2720,7 +2766,7 @@ impl Checker {
             inouts,
             escaping: f.params.iter().map(|p| p.escaping).collect(),
             captures: Vec::new(),
-            variadic: f.params.iter().map(|p| p.variadic).collect(),
+            passing: f.params.iter().map(Param::passing).collect(),
             rethrows,
             owned,
             consuming_self,
@@ -3077,7 +3123,18 @@ impl Checker {
                 self.type_params.extend(outer.iter().map(|(k, v)| (k.clone(), *v)));
                 let new_owner = owner.map(|o| o.0).or(self.sig_owner);
                 let saved_owner = std::mem::replace(&mut self.sig_owner, new_owner);
-                let hint = self.partial_type(&p.ty, &names, &bound).filter(|t| closures || !has_unknown(*t));
+                let mut hint = self.partial_type(&p.ty, &names, &bound).filter(|t| closures || !has_unknown(*t));
+                // `[]` for an `S: Sequence` with `S.Element == T`: a `[T]`.
+                if let (ExprKind::ArrayLit(_), TypeRefKind::Name(n), None) = (&a.value.kind, &p.ty.kind, hint)
+                    && let Some(g) = decl.generics.iter().find(|g| g.name == *n)
+                {
+                    let element = g.assoc_reqs.iter().find_map(|r| match r {
+                        AssocReq::Same(m, _, tr) if m == "Element" => Some(tr),
+                        _ => None,
+                    });
+                    let element = element.and_then(|tr| self.partial_type(tr, &names, &bound));
+                    hint = element.filter(|t| !has_unknown(*t)).map(Type::array);
+                }
                 self.sig_owner = saved_owner;
                 self.type_params = saved_params;
                 let mut probe = match &a.value.kind {
@@ -3091,6 +3148,21 @@ impl Checker {
                 self.nonescaping_arg = false;
                 self.boxed = saved_boxed;
                 unify(&p.ty, t?, &names, &mut bound, a.value.span, &self.instance_args)?;
+            }
+            // `where S.Element == (K, V)` says what `K` and `V` are.
+            for g in &decl.generics {
+                let Some(&base) = bound.get(&g.name) else { continue };
+                for req in &g.assoc_reqs {
+                    if let AssocReq::Same(m, _, tr) = req
+                        && let Ok(t) = self.member_type(base, m, span)
+                    {
+                        let mut told = bound.clone();
+                        // A type that differs is reported with the other requirements.
+                        if unify(tr, t, &names, &mut told, span, &self.instance_args).is_ok() {
+                            bound = told;
+                        }
+                    }
+                }
             }
         }
         if let (Some(r), Some(want)) = (&decl.ret, expected)
@@ -3146,7 +3218,7 @@ impl Checker {
         span: Span,
     ) -> Result<String> {
         let types: Vec<Type> = decl.generics.iter().map(|g| bound[&g.name]).collect();
-        self.check_assoc_reqs(&decl.name, &decl.generics, &bound, span)?;
+        self.check_assoc_reqs(&decl.name, &decl.generics, outer, &bound, span)?;
         let labels = param_labels(decl);
         let name = match owner {
             Some((id, _)) => format!("{}.{}", self.struct_info(id).name, member_key(decl.kind, &decl.name)),
@@ -3639,7 +3711,7 @@ impl Checker {
         let init = inits.iter().find(|f| {
             filled = args.to_vec();
             let defaults: Vec<Option<Expr>> = f.params.iter().map(|p| p.default.clone()).collect();
-            fill_defaults(&param_labels(f), &defaults, &param_variadic(f), &mut filled)
+            fill_defaults(&param_labels(f), &defaults, &param_passing(f), &mut filled)
         });
         let args = if init.is_some() { &filled[..] } else { args };
         let param_types: Vec<Option<TypeRef>> = if let Some(init) = init {
@@ -3723,7 +3795,7 @@ impl Checker {
     fn fill_member_defaults(&self, id: StructId, key: &str, args: &mut Vec<Arg>, labels: &mut Vec<Option<String>>) {
         // One that this module cannot use counts only if no other does.
         let hidden = |s: &FuncSig| self.hidden_member(s, self.user_span.start).is_some();
-        let exact = self.methods.get(&(id, key.to_string(), labels.clone())).filter(|s| !s.variadic.contains(&true));
+        let exact = self.methods.get(&(id, key.to_string(), labels.clone())).filter(|s| s.passes_as_written());
         if exact.is_some_and(|s| !hidden(s)) {
             return;
         }
@@ -3738,7 +3810,7 @@ impl Checker {
         }
         cands.sort_by(|a, b| (hidden(a), &a.symbol).cmp(&(hidden(b), &b.symbol)));
         for c in cands {
-            if fill_defaults(&c.labels, &c.defaults, &c.variadic, args) {
+            if fill_defaults(&c.labels, &c.defaults, &c.passing, args) {
                 *labels = c.labels.clone();
                 return;
             }
@@ -3747,16 +3819,18 @@ impl Checker {
 
     /// Like `fill_member_defaults`, for global (and generic) functions.
     fn fill_func_defaults(&self, name: &str, args: &mut Vec<Arg>, labels: &mut Vec<Option<String>>) {
-        if self.funcs_named(name).any(|s| s.labels == *labels && !s.variadic.contains(&true))
-            || self.generics_named(name).any(|f| param_labels(f) == *labels && !f.params.iter().any(|p| p.variadic))
+        if self.funcs_named(name).any(|s| s.labels == *labels && s.passes_as_written())
+            || self
+                .generics_named(name)
+                .any(|f| param_labels(f) == *labels && f.params.iter().all(|p| p.passing() == Passing::Value))
         {
             return;
         }
         let mut cands: Vec<Overload> =
-            self.funcs_named(name).map(|s| (s.labels.clone(), s.defaults.clone(), s.variadic.clone())).collect();
+            self.funcs_named(name).map(|s| (s.labels.clone(), s.defaults.clone(), s.passing.clone())).collect();
         cands.sort_by(|a, b| a.0.cmp(&b.0));
         for f in self.generics_named(name) {
-            cands.push((param_labels(f), f.params.iter().map(|p| p.default.clone()).collect(), param_variadic(f)));
+            cands.push((param_labels(f), f.params.iter().map(|p| p.default.clone()).collect(), param_passing(f)));
         }
         for (l, d, v) in cands {
             if fill_defaults(&l, &d, &v, args) {
@@ -3769,11 +3843,11 @@ impl Checker {
     /// Like `fill_member_defaults`, for local functions.
     fn fill_local_defaults(&self, name: &str, args: &mut Vec<Arg>, labels: &mut Vec<Option<String>>) {
         let cands = self.local_funcs(name);
-        if cands.iter().any(|s| s.labels == *labels && !s.variadic.contains(&true)) {
+        if cands.iter().any(|s| s.labels == *labels && s.passes_as_written()) {
             return;
         }
         for s in cands {
-            if fill_defaults(&s.labels, &s.defaults, &s.variadic, args) {
+            if fill_defaults(&s.labels, &s.defaults, &s.passing, args) {
                 labels.clone_from(&s.labels);
                 return;
             }
@@ -4272,14 +4346,16 @@ impl Checker {
             StmtKind::Assign { target, op, value }
                 if forced_in_place(target).is_some_and(|inner| {
                     // A class reference needs no write-back: its properties
-                    // change in place.
+                    // change in place. Nor does storage.
                     let mut probe = inner.clone();
                     self.expr(&mut probe, None)
                         .is_ok_and(|t| t.optional_inner().is_some_and(|i| !matches!(i, Type::Class(_))))
+                        && !is_storage(&probe)
                 }) =>
             {
-                // `d[k]!.x = v` changes a copy and writes it back:
-                // `var t = d[k]!; t.x = v; d[k] = t`.
+                // `s[k]!.x = v`, with a subscript of the program's own types,
+                // changes a copy and writes it back:
+                // `var t = s[k]!; t.x = v; s[k] = t`.
                 let span = s.span;
                 self.counter += 1;
                 let tmp = format!("unwrapped {}", self.counter);
@@ -4310,6 +4386,26 @@ impl Checker {
                     },
                 ];
                 s.kind = StmtKind::Block(Block { stmts });
+                return self.stmt(s);
+            }
+            // `a[i..<j] = xs` on an array.
+            StmtKind::Assign { target, op: AssignOp::Assign, value } if self.is_array_range(target) => {
+                let ExprKind::Subscript(base, _) = &target.kind else { unreachable!() };
+                let bounds = slice_bounds(target).unwrap();
+                let (at, base) = (target.span, (**base).clone());
+                let bound =
+                    |label: &str| bounds.iter().find(|a| a.label.as_deref() == Some(label)).map(|a| a.value.clone());
+                let number = |n: i128| Expr::new(ExprKind::Int(n), at);
+                let end = bound("upTo").or_else(|| {
+                    let last = Box::new(bound("through")?);
+                    Some(Expr::new(ExprKind::Binary(BinOp::Add, last, Box::new(number(1))), at))
+                });
+                let name = if end.is_some() { "__tsReplace" } else { "__tsReplaceFrom" };
+                let value = std::mem::replace(value, Expr::new(ExprKind::Nil, at));
+                let place = Expr::new(ExprKind::InOut(Box::new(base)), at);
+                let args = [Some(place), Some(bound("from").unwrap_or(number(0))), end, Some(value)];
+                let args = args.into_iter().flatten().map(|value| Arg { label: None, value }).collect();
+                s.kind = StmtKind::Expr(Expr::new(library_members::library_call(name.into(), args, at), s.span));
                 return self.stmt(s);
             }
             StmtKind::Assign { target, op, value } if self.changes_part_of_subscript(target, *op, value) => {
@@ -4446,6 +4542,7 @@ impl Checker {
                         }
                         return Ok(());
                     }
+                    self.array_of_sequence(tt, value);
                 }
                 self.expr(value, Some(tt))?;
                 if *op == AssignOp::Assign && same_place(target, value) {
@@ -4788,13 +4885,7 @@ impl Checker {
         }
         let StmtKind::ForEach { vars, tuple, seq, body, elem } = &mut s.kind else { unreachable!() };
         let st = self.expr(seq, None)?;
-        let pairs = st.dict_types().map(|(k, v)| Type::tuple(vec![(Some("key".into()), k), (Some("value".into()), v)]));
-        // A string is iterated through an array of its characters.
-        let chars = (st == Type::String).then(|| {
-            Type::array(Type::Character);
-            Type::Character
-        });
-        let Some(et) = st.array_elem().or(pairs).or(chars) else {
+        let Some(et) = builtin_element(st) else {
             return Err(Diagnostic::error(seq.span, format!("for-in loop requires '{st}' to conform to 'Sequence'")));
         };
         *elem = et;
@@ -5045,9 +5136,11 @@ impl Checker {
                 Err(Diagnostic::error(e.span, format!("cannot {verb} value: '{name}' is a 'let' constant"))
                     .let_to_var(None))
             }
-            ExprKind::Paren(inner) | ExprKind::TupleField(inner, _) | ExprKind::Checked(inner) => {
-                self.check_assignable(inner, verb)
-            }
+            ExprKind::Paren(inner)
+            | ExprKind::TupleField(inner, _)
+            | ExprKind::Checked(inner)
+            | ExprKind::ForceUnwrap(inner)
+            | ExprKind::BindOptional(inner) => self.check_assignable(inner, verb),
             ExprKind::Subscript(base, _) | ExprKind::DictDefault(base, ..) => {
                 match (self.check_assignable(base, verb), &base.kind) {
                     (Ok(()), _) => Ok(()),
@@ -5646,6 +5739,17 @@ impl Checker {
                     e.ty = sig.ret;
                     return Ok(sig.ret);
                 }
+                if let Some(f) = self.library_getter(bt, field) {
+                    let ExprKind::Member(base, _, nspan) = std::mem::replace(&mut e.kind, ExprKind::Nil) else {
+                        unreachable!()
+                    };
+                    let mut checked = Expr::new(ExprKind::Checked(base), nspan);
+                    checked.ty = bt;
+                    e.kind = library_members::library_call(f, vec![Arg { label: None, value: checked }], nspan);
+                    let r = self.expr(e, expected);
+                    strip_checked(e);
+                    return r;
+                }
                 // `x.description`: `String(x)`, or `String(describing: x)`. (`Int` and `Double` have
                 // library functions.)
                 if field == "description"
@@ -6124,9 +6228,6 @@ impl Checker {
                 let r = self.expr(inner, None);
                 self.opt_depth -= 1;
                 let t = r?;
-                if contains_mutation_through_chain(inner) {
-                    return Err(Diagnostic::error(e.span, "mutating through an optional chain is not supported yet"));
-                }
                 match t {
                     Type::Void => Type::Void,
                     t if t.optional_inner().is_some() => t,
@@ -6603,11 +6704,10 @@ impl Checker {
         Ok(ty)
     }
 
-    /// `a[i..<j]`, `a[i...j]`, `a[i...]`, `a[..<j]` and `a[...j]` on an
-    /// array. Swift's `ArraySlice` keeps the base's indices, which a copy
-    /// cannot, so a slice is only accepted where the two cannot be told
-    /// apart (see `allow_slices`); there it becomes a call of a prelude
-    /// function that copies the elements.
+    /// `a[i..<j]`, `a[i...j]`, `a[i...]`, `a[..<j]`, `a[...j]` and `a[...]`.
+    /// On an array it becomes a call of the library that makes an
+    /// `ArraySlice`, or an array where the two cannot be told apart (see
+    /// `allow_slices`).
     fn slice(&mut self, e: &mut Expr) -> Result<Type> {
         let span = e.span;
         let ExprKind::Subscript(base, _) = &e.kind else { unreachable!() };
@@ -6622,6 +6722,10 @@ impl Checker {
         // `s[i..<j]`, `s[i...]`, ... with `String.Index` bounds: a copy (a
         // `Substring` is a `String` here).
         if plain == Some(Type::String) {
+            if args.is_empty() {
+                *e = std::mem::replace(&mut **base, Expr::new(ExprKind::Nil, span));
+                return self.expr(e, None);
+            }
             if args
                 .iter()
                 .any(|a| plain_expr(&a.value) && self.expr(&mut a.value.clone(), None).is_ok_and(|t| t.is_integer()))
@@ -6653,29 +6757,36 @@ impl Checker {
                 ExprKind::Call { callee: Callee::Name(f.into(), span), args: bounds, target: CallTarget::Unresolved };
             return self.expr(e, None);
         }
-        if marker == SLICE_INDEX {
-            return Err(Diagnostic::error(span, "slices are only supported where a copy behaves the same").with_note(
-                format!("use the slice in 'Array(...)', 'String(...)', a 'for' loop, or with {SLICE_MEMBERS}"),
-            ));
-        }
+        // Only an `ArraySlice` will do.
+        let shared = marker == SLICE_INDEX;
         let bt = self.expr(&mut base.clone(), None)?;
+        let of_slice = matches!(bt, Type::Struct(id) if self.struct_info(id).name.starts_with("ArraySlice<"));
         if bt == Type::String {
             return Err(Diagnostic::error(
                 span,
                 "'subscript(_:)' is unavailable: cannot subscript String with an integer range, use a String.Index range instead",
             ));
         }
-        if bt.array_elem().is_none() {
+        if bt.array_elem().is_none() && !of_slice {
             return Err(Diagnostic::error(span, format!("value of type '{bt}' has no subscripts")));
         }
         let mut bounds = std::mem::take(args);
         let labels: Vec<_> = bounds.iter().map(|a| a.label.clone().unwrap_or_default()).collect();
         let name = match labels.iter().map(String::as_str).collect::<Vec<_>>().as_slice() {
-            ["from"] => "__tsArraySliceFrom",
-            [_, "through"] | ["through"] => "__tsArraySliceThrough",
-            _ => "__tsArraySlice",
+            ["from"] => "SliceFrom",
+            [] if of_slice => "SliceAll",
+            ["upTo"] if of_slice => "SliceUpTo",
+            ["through"] if of_slice => "SliceUpThrough",
+            [] => "SliceFrom",
+            [_, "through"] | ["through"] => "SliceThrough",
+            _ => "Slice",
         };
-        if labels[0] != "from" {
+        let name = match (of_slice, shared) {
+            (true, _) => format!("__tsSub{name}"),
+            (_, true) => format!("__ts{name}"),
+            _ => format!("__tsArray{name}"),
+        };
+        if !of_slice && labels.first().is_none_or(|l| l != "from") {
             bounds.insert(0, Arg { label: None, value: Expr::new(ExprKind::Int(0), index.span) });
         }
         let base = std::mem::replace(base, Box::new(Expr::new(ExprKind::Nil, span)));
@@ -6684,8 +6795,7 @@ impl Checker {
             b.label = None;
             call_args.push(b);
         }
-        e.kind =
-            ExprKind::Call { callee: Callee::Name(name.into(), span), args: call_args, target: CallTarget::Unresolved };
+        e.kind = ExprKind::Call { callee: Callee::Name(name, span), args: call_args, target: CallTarget::Unresolved };
         self.call(e, None)
     }
 
@@ -6890,6 +7000,14 @@ impl Checker {
                 t if t.is_numeric() || matches!(t, Type::String | Type::Bool | Type::Character) => *n = t.to_string(),
                 _ => {}
             }
+        }
+        // `Dictionary(grouping: xs, by: f)`: the library's initializers.
+        if let ExprKind::Call { callee: Callee::Name(n, _), args, .. } = &mut e.kind
+            && matches!(n.as_str(), "Array" | "Dictionary" | "String" | "Character" | "Int" | "Double")
+            && self.lookup(n).is_none()
+            && let Some(f) = self.library_init(n, args)
+        {
+            *n = f;
         }
         // `xs.filter { .. }.sorted()`: the library rewrites of a method call
         // may check its receiver more than once, which only plain receivers
@@ -7108,6 +7226,12 @@ impl Checker {
                 // `rawSpan.unsafeLoad(fromByteOffset: i, as: T.self)` ...
                 let load = self.raw_span_call(rt, name, *name_span, args)?;
                 let expected = load.or(expected);
+                if let Some(call) = self.library_method(rt, recv, unchecked_recv.as_ref(), name, args, *name_span) {
+                    e.kind = call;
+                    let r = self.expr(e, expected);
+                    strip_checked(e);
+                    return r;
+                }
                 if name == "withLock"
                     && self.is_mutex(rt)
                     && let Some(call) = self.with_lock(recv, args, *name_span)
@@ -7151,7 +7275,7 @@ impl Checker {
                         inouts: vec![false; r.params.len()],
                         escaping: vec![true; r.params.len()],
                         captures: Vec::new(),
-                        variadic: vec![false; r.params.len()],
+                        passing: vec![Passing::Value; r.params.len()],
                         rethrows: false,
                         owned: vec![false; r.params.len()],
                         consuming_self: false,
@@ -7496,6 +7620,10 @@ impl Checker {
                     *callee = Callee::Name(self.struct_info(id).name.clone(), tr.span);
                     return self.call(e, expected);
                 }
+                if let Some(f) = self.library_type_init(t, args) {
+                    *callee = Callee::Name(f, tr.span);
+                    return self.call(e, Some(t));
+                }
                 if t.dict_types().is_some() {
                     if !args.is_empty() {
                         return Err(Diagnostic::error(span, format!("no '{t}' initializer matches this call"))
@@ -7507,6 +7635,13 @@ impl Checker {
                 }
                 if t.array_elem().is_none() {
                     return Err(Diagnostic::error(tr.span, format!("type '{t}' has no initializers here")));
+                }
+                // `[Int](1...3)`: `Array(1...3)`, of that type.
+                if let [Arg { label: None, .. }] = args.as_slice() {
+                    let at = tr.span;
+                    *callee = Callee::Name("Array".into(), at);
+                    let r = self.call(e, Some(t))?;
+                    return if r == t { Ok(t) } else { Err(mismatch(span, r, t)) };
                 }
                 let op = self.array_init(args, t, false, span)?;
                 *target = CallTarget::Builtin(op);
@@ -7681,7 +7816,12 @@ impl Checker {
             *callee = Callee::Name(self.struct_info(id).name.clone(), name_span);
             return self.call(e, expected);
         }
-        // `Array("abc")` (the characters) or `Array(xs)` (a copy).
+        // `Array("abc")` (the characters) or `Array(xs)` (a copy). The
+        // library's generic code for sequences gets arrays, too.
+        let collects = name == "__tsCollect"
+            && matches!(args.as_slice(), [a] if plain_expr(&a.value)
+                && self.expr(&mut a.value.clone(), None).is_ok_and(|t| builtin_element(t).is_some_and(|_| t.dict_types().is_none())));
+        let name = if collects { "Array".to_string() } else { name };
         if name == "Array" && self.lookup(&name).is_none() && args.len() == 1 && args[0].label.is_none() {
             if self.is_sequence(&args[0].value, None) {
                 *callee = Callee::Name("__tsCollect".into(), name_span);
@@ -8062,7 +8202,17 @@ impl Checker {
             e.ty = r;
             return Ok(r);
         }
-        let sig = match self.methods.get(&key).cloned() {
+        let mut plain = self.methods.get(&key).cloned();
+        // A generic method of the same name takes what the others don't.
+        if let Some(sig) = &plain
+            && self.generic_methods.contains_key(&key)
+            && !self
+                .overload(&key, sig.clone(), args, span)
+                .is_ok_and(|s| self.check_args(&mut args.clone(), &s).is_ok())
+        {
+            plain = None;
+        }
+        let sig = match plain {
             Some(sig) => self.overload(&key, sig, args, span)?,
             None => match self.generic_method_call(&key, args, expected, span)? {
                 Some(sig) => sig,
@@ -8189,6 +8339,12 @@ impl Checker {
     ) -> Result<(String, Type)> {
         if let Some(r) = self.array_closure_method(recv, name, args, at)? {
             return Ok(r);
+        }
+        if name == "append"
+            && let [Arg { label: Some(l), value }] = args
+            && l == "contentsOf"
+        {
+            self.array_of_sequence(at, value);
         }
         let elem = at.array_elem().unwrap();
         let labels: Vec<Option<&str>> = args.iter().map(|a| a.label.as_deref()).collect();
@@ -9434,6 +9590,36 @@ impl Checker {
             && method.is_none_or(|m| !self.methods.keys().any(|k| k.0 == id && k.1 == *m))
     }
 
+    /// Whether `e` is `a[i..<j]` on an array.
+    fn is_array_range(&mut self, e: &Expr) -> bool {
+        let ExprKind::Subscript(base, _) = &e.kind else { return false };
+        slice_bounds(e).is_some() && self.expr(&mut base.clone(), None).is_ok_and(|t| t.array_elem().is_some())
+    }
+
+    /// Whether `e` is a sequence of characters other than an array or a
+    /// string.
+    fn gives_characters(&mut self, e: &Expr) -> bool {
+        if !self.is_sequence(e, None) {
+            return false;
+        }
+        let Ok(t) = self.expr(&mut e.clone(), None) else { return false };
+        self.member_type(t, "Element", e.span).is_ok_and(|t| t == Type::Character)
+    }
+
+    /// Where an array of type `t` takes the elements of `e`: another kind of
+    /// sequence becomes an array.
+    fn array_of_sequence(&mut self, t: Type, e: &mut Expr) {
+        if t.array_elem().is_none() || matches!(e.kind, ExprKind::ArrayLit(_)) {
+            return;
+        }
+        let saved_boxed = self.boxed.clone();
+        let vt = self.expr(&mut e.clone(), Some(t));
+        self.boxed = saved_boxed;
+        if vt.is_ok_and(|v| v.array_elem().is_none() && self.conforms_to(v, "Sequence")) {
+            collect_sequence(e);
+        }
+    }
+
     fn check_args(&mut self, args: &mut [Arg], sig: &FuncSig) -> Result<()> {
         // Two `inout` arguments may not overlap (Swift's exclusivity rule):
         // distinct stored properties are fine, array elements are not.
@@ -9600,6 +9786,9 @@ impl Checker {
             "String" => {
                 match args {
                     [a] if a.label.is_none() || a.label.as_deref() == Some("describing") => {
+                        if a.label.is_none() && self.gives_characters(&a.value) {
+                            collect_sequence(&mut a.value);
+                        }
                         let t = self.expr(&mut a.value, None)?;
                         if matches!(t, Type::Void | Type::Nil) {
                             return Err(Diagnostic::error(
@@ -10004,12 +10193,17 @@ fn compound_ok(op: BinOp, t: Type, span: Span) -> Result<()> {
 
 /// Inserts default values for the parameters a call leaves out, if the
 /// call's labels then match `labels`. Returns whether it did.
-fn fill_defaults(labels: &[Option<String>], defaults: &[Option<Expr>], variadic: &[bool], args: &mut Vec<Arg>) -> bool {
+fn fill_defaults(
+    labels: &[Option<String>],
+    defaults: &[Option<Expr>],
+    passing: &[Passing],
+    args: &mut Vec<Arg>,
+) -> bool {
     let mut plan = Vec::new();
     let mut next = 0;
     let mut packs: Vec<(usize, Vec<usize>)> = Vec::new();
     for (i, l) in labels.iter().enumerate() {
-        if variadic.get(i).copied().unwrap_or(false) {
+        if passing.get(i) == Some(&Passing::Pack) {
             // The argument with its label and the unlabeled ones after it
             // (none: an empty array).
             let mut taken = Vec::new();
@@ -10060,15 +10254,33 @@ fn fill_defaults(labels: &[Option<String>], defaults: &[Option<Expr>], variadic:
             continue;
         }
         args.push(match p {
-            Some(k) => old[k].take().unwrap(),
+            Some(k) => {
+                let mut arg = old[k].take().unwrap();
+                if passing.get(i) == Some(&Passing::Autoclosure) {
+                    arg.value = Closure::delaying(arg.value);
+                }
+                arg
+            }
             None => Arg { label: labels[i].clone(), value: defaults[i].clone().unwrap() },
         });
     }
     true
 }
 
-fn param_variadic(f: &FuncDecl) -> Vec<bool> {
-    f.params.iter().map(|p| p.variadic).collect()
+/// The type of the elements of a value of the built-in type `t`, if it is
+/// a sequence.
+fn builtin_element(t: Type) -> Option<Type> {
+    if t == Type::String {
+        // A string is iterated through an array of its characters.
+        Type::array(Type::Character);
+        return Some(Type::Character);
+    }
+    let pair = |(k, v)| Type::tuple(vec![(Some("key".into()), k), (Some("value".into()), v)]);
+    t.array_elem().or(t.dict_types().map(pair))
+}
+
+fn param_passing(f: &FuncDecl) -> Vec<Passing> {
+    f.params.iter().map(Param::passing).collect()
 }
 
 /// A parameter whose type is a `~Copyable` generic parameter must say
@@ -10216,16 +10428,6 @@ fn is_comparison(op: BinOp) -> bool {
             | BinOp::Identical
             | BinOp::NotIdentical
     )
-}
-
-/// True if an optional chain ends in an assignment target or a mutating call,
-/// which would need to write back through the optional.
-fn contains_mutation_through_chain(e: &Expr) -> bool {
-    match &e.kind {
-        ExprKind::Call { target: CallTarget::Method { mutating: true, .. }, .. } => true,
-        ExprKind::Call { target: CallTarget::Builtin(b), .. } => is_mutating_array_op(b) || b.starts_with("Dict."),
-        _ => false,
-    }
 }
 
 /// The built-in array methods.
@@ -10392,6 +10594,40 @@ fn forced_in_place(e: &Expr) -> Option<&Expr> {
         ExprKind::Member(base, ..) | ExprKind::TupleField(base, _) | ExprKind::Paren(base) => forced_in_place(base),
         ExprKind::Subscript(base, _) => forced_in_place(base),
         _ => None,
+    }
+}
+
+/// Whether the type-checked `e` names storage, which can change in place,
+/// and not what a getter or subscript of the program's own returned.
+fn is_storage(e: &Expr) -> bool {
+    match &e.kind {
+        ExprKind::Name(_) | ExprKind::SelfRef => true,
+        ExprKind::Member(base, ..) => matches!(base.ty, Type::Class(_)) || is_storage(base),
+        ExprKind::Subscript(base, _)
+        | ExprKind::DictDefault(base, ..)
+        | ExprKind::TupleField(base, _)
+        | ExprKind::Paren(base)
+        | ExprKind::ForceUnwrap(base) => is_storage(base),
+        _ => false,
+    }
+}
+
+/// `x?` in the optional chain `x?.append(y)`, which decides whether `y` is
+/// evaluated. A call finds the storage it changes after its arguments, so the back
+/// ends test `x` separately first, if doing it twice is no difference.
+pub fn bound_before_arguments(chain: &Expr) -> Option<&Expr> {
+    let ExprKind::Call { callee: Callee::Method(recv, ..), args, .. } = &chain.kind else { return None };
+    if args.is_empty() {
+        return None;
+    }
+    let mut e = &**recv;
+    loop {
+        match &e.kind {
+            ExprKind::BindOptional(_) => return Some(e).filter(|e| !has_call(e)),
+            ExprKind::Member(x, ..) | ExprKind::Subscript(x, _) => e = x,
+            ExprKind::TupleField(x, _) | ExprKind::Paren(x) | ExprKind::ForceUnwrap(x) => e = x,
+            _ => return None,
+        }
     }
 }
 
@@ -10593,10 +10829,17 @@ fn breaks_out(b: &Block, label: Option<&str>, unlabeled: bool) -> bool {
 }
 
 /// The marker call the parser puts in `a[i..<j]`; `allow_slices` renames it
-/// to `__tsSliceIndexOk` where a slice may be used.
+/// to `__tsSliceIndexOk` where a copy of the elements will do.
 const SLICE_INDEX: &str = "__tsSliceIndex";
-const SLICE_MEMBERS: &str = "'count', 'isEmpty', 'first', 'last', 'contains', 'map', 'reduce', 'joined', \
-     'allSatisfy', 'min', 'max', 'sorted', 'forEach' or 'enumerated'";
+
+/// The bounds of `a[i..<j]`.
+fn slice_bounds(e: &Expr) -> Option<&[Arg]> {
+    let ExprKind::Subscript(_, index) = &e.kind else { return None };
+    match &index.kind {
+        ExprKind::Call { callee: Callee::Name(n, _), args, .. } if n.starts_with(SLICE_INDEX) => Some(args),
+        _ => None,
+    }
+}
 
 /// Marks the slices that `e` uses where an `ArraySlice` and a copy of its
 /// elements behave the same: the argument of `Array(_:)` and `String(_:)`,

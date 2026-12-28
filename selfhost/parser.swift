@@ -246,6 +246,12 @@ struct Closure {
     var endAt = noPlace
 }
 
+// The closure that an `@autoclosure` parameter gets for `value`.
+func delayed(_ value: Expr) -> Expr {
+    let body = Stmt(kind: .expr(value), at: value.at, end: value.end)
+    return Expr.closure(Closure(params: [], implicitParams: true, ret: nil, body: [body])).placed(like: value)
+}
+
 // The hidden stored property of a type whose `deinit` must not always run
 // (selfhost/initializers.swift).
 let discardedFlag = "$discarded"
@@ -484,6 +490,9 @@ struct FuncParam {
     var escaping = false
     // `xs: T...`, of type `[T]`.
     var variadic = false
+    // `@autoclosure`: the argument is an expression that the function
+    // evaluates by calling the parameter.
+    var autoclosure = false
     // Written with one name, which is its label, too.
     var oneName = false
     var at = noPlace
@@ -1987,7 +1996,7 @@ struct Parser {
         let closed = isPunct("...")
         _ = bump()
         if isPunct("]") {
-            if !closed || args.isEmpty {
+            if !closed {
                 throw ParseError(message: "expected an upper bound for the range")
             }
         } else {
@@ -3785,11 +3794,17 @@ struct Parser {
                 convention = identAt(0)
                 _ = bump()
             }
-            let escaping = identAt(0) == "@escaping"
+            var escaping = false
+            var autoclosure = false
+            var k = 0
+            while identAt(k).hasPrefix("@") {
+                escaping = escaping || identAt(k) == "@escaping"
+                autoclosure = autoclosure || identAt(k) == "@autoclosure"
+                k += 1
+            }
             if escaping && isInout {
                 throw ParseError(message: "inout expression is implicitly escaping")
             }
-            let autoclosure = identAt(0) == "@autoclosure"
             var ty = try typeRef()
             if convention == "consuming" && !escaping, case .function = ty.kind {
                 throw ParseError(
@@ -3813,6 +3828,9 @@ struct Parser {
             if eat("=") {
                 value = try expr()
             }
+            if autoclosure, let e = value {
+                value = delayed(e)
+            }
             // Where a variadic parameter's arguments end shows by the next
             // label.
             if label == nil, let last = params.last, last.variadic {
@@ -3821,7 +3839,8 @@ struct Parser {
             params.append(
                 FuncParam(
                     label: label, name: name, type: ty, defaultValue: value, isInout: isInout,
-                    convention: convention, escaping: escaping, variadic: variadic, oneName: oneName, at: start, end: end))
+                    convention: convention, escaping: escaping, variadic: variadic, autoclosure: autoclosure,
+                    oneName: oneName, at: start, end: end))
             if !eat(",") {
                 break
             }

@@ -32,7 +32,7 @@
 use super::*;
 use crate::ast::*;
 use crate::diag::{Diagnostic, Span};
-use crate::sema::{Checked, FuncSig};
+use crate::sema::{Checked, FuncSig, Nested, bound_before_arguments};
 use std::collections::{HashMap, HashSet};
 
 mod array;
@@ -1756,6 +1756,33 @@ impl<'a> FnBuilder<'a> {
         if nullable(t) { (self.non_null(v[0]), v.to_vec()) } else { (v[0], v[1..].to_vec()) }
     }
 
+    /// Goes on if `has`, which tells whether the optional in place `p` has a
+    /// value. Otherwise traps if `forced`, and ends the optional chain with
+    /// `nil`, without the place and the values `held`, if not.
+    fn need_value(&mut self, has: Value, forced: bool, p: &Place, held: &[Value]) {
+        if forced {
+            self.emit_void(Op::Check(has, NIL_MSG.into()));
+        } else {
+            self.leave_chain_unless(has, |lw| {
+                lw.release(held);
+                lw.end_place(p);
+            });
+        }
+    }
+
+    /// Ends the optional chain with `nil`, after `done`, where `has` is
+    /// false.
+    fn leave_chain_unless(&mut self, has: Value, done: impl FnOnce(&mut Self)) {
+        let (exit, exit_tys) = self.chains.last().cloned().expect("optional chain");
+        let (ok, nil) = (self.new_block(), self.new_block());
+        self.branch(has, ok, nil);
+        self.enter(nil);
+        done(self);
+        let z = self.zeros(&exit_tys);
+        self.jump_with(exit, z);
+        self.enter(ok);
+    }
+
     /// Whether the optional `v` has a value.
     fn opt_has(&mut self, t: Type, v: &[Value]) -> Value {
         if nullable(t) { self.non_null(v[0]) } else { v[0] }
@@ -2192,6 +2219,22 @@ impl<'a> FnBuilder<'a> {
                 self.element_place(base, index, tys)
             }
             ExprKind::DictDefault(base, key, dflt) => self.dict_default_place(base, key, dflt, tys),
+            ExprKind::ForceUnwrap(x) | ExprKind::BindOptional(x) => {
+                let forced = matches!(e.kind, ExprKind::ForceUnwrap(_));
+                if let ExprKind::Subscript(base, key) = &x.without_parens().kind
+                    && matches!(base.ty, Type::Dict(_))
+                {
+                    let place = self.dict_value_place(base, key, forced)?;
+                    return Ok(Place { tys, ..place });
+                }
+                let p = self.place(x)?;
+                let v = self.read_place(&p);
+                let has = self.opt_has(x.ty, &v);
+                self.need_value(has, forced, &p, &[]);
+                // The value follows the flag, if there is one.
+                let flag = usize::from(!nullable(x.ty));
+                Ok(Place { root: p.root, offset: p.offset + flag, tys })
+            }
             _ => Err(unsupported(e.span, "assignment to this kind of target")),
         }
     }
@@ -3317,7 +3360,7 @@ impl<'a> FnBuilder<'a> {
     }
 
     /// Prints the description of a `CustomStringConvertible` value.
-    fn print_description(&mut self, t: Type, id: StructId, v: &[Value]) {
+    fn print_description(&mut self, t: Type, id: StructId, v: &[Value], nested: bool) {
         let s = match &self.cx.checked.descriptions[&id] {
             crate::sema::Description::Getter(sym) => {
                 let name = self.cx.callee_name(sym);
@@ -3336,7 +3379,14 @@ impl<'a> FnBuilder<'a> {
                 s
             }
         };
-        self.print_string(s, false);
+        let shown = if nested { self.cx.checked.nested_description(id) } else { Nested::Plain };
+        if let Nested::Named(name) = shown {
+            self.text(&format!("{name}("));
+        }
+        self.print_string(s, shown == Nested::Quoted);
+        if let Nested::Named(_) = shown {
+            self.text(")");
+        }
         self.release(&[s]);
     }
 
@@ -3398,7 +3448,7 @@ impl<'a> FnBuilder<'a> {
             _ if scalar(t) => self.print_scalar(v[0]),
             Type::String | Type::Character => self.print_string(v[0], nested),
             Type::Struct(id) | Type::Enum(id) | Type::Class(id) if self.cx.checked.descriptions.contains_key(&id) => {
-                self.print_description(t, id, v);
+                self.print_description(t, id, v, nested);
             }
             Type::Class(id) => self.print_class_name(id, v[0]),
             Type::Existential(_) => self.print_existential(t, v, nested, span)?,
@@ -3903,6 +3953,10 @@ impl<'a> FnBuilder<'a> {
             ExprKind::OptionalEval(inner) => {
                 let (exit, ps) = self.join_block(&tys);
                 self.chains.push((exit, tys.clone()));
+                if let Some(bound) = bound_before_arguments(inner) {
+                    let v = self.expr(bound)?;
+                    self.release(&v);
+                }
                 let v = self.expr(inner)?;
                 self.chains.pop();
                 let res = if e.ty == Type::Void || inner.ty == e.ty { v } else { self.opt_some(e.ty, v) };
@@ -3912,14 +3966,8 @@ impl<'a> FnBuilder<'a> {
             }
             ExprKind::BindOptional(x) => {
                 let v = self.expr(x)?;
-                let (exit, exit_tys) = self.chains.last().cloned().expect("optional chain");
-                let (ok, nil) = (self.new_block(), self.new_block());
                 let (has, payload) = self.opt_parts(x.ty, &v);
-                self.branch(has, ok, nil);
-                self.enter(nil);
-                let z = self.zeros(&exit_tys);
-                self.jump_with(exit, z);
-                self.enter(ok);
+                self.leave_chain_unless(has, |_| ());
                 payload
             }
             ExprKind::RawValue(x) => {

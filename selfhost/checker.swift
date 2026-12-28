@@ -453,8 +453,8 @@ struct Sig {
     var throwsType: Ty? = nil
     // `rethrows`: a call throws only when a function argument throws.
     var isRethrows = false
-    // Which parameters are `T...` (empty when none are).
-    var variadic: [Bool] = []
+    // How the arguments of a call are passed (empty: as they are written).
+    var passing: [Passing] = []
     // Default argument values, by parameter (empty when none have one).
     var defaults: [Expr?] = []
     // An `@_extern(c)` function.
@@ -685,13 +685,37 @@ func paramDefaults(_ f: FuncDecl) -> [Expr?] {
     return out
 }
 
-// Which parameters of `f` are variadic (empty when none are).
-func paramVariadic(_ f: FuncDecl) -> [Bool] {
-    var out: [Bool] = []
+// The type of the elements of a value of the built-in type `t`, if it is a
+// sequence.
+func builtinElement(_ t: Ty) -> Ty? {
+    switch t {
+    case .array(let e):
+        return e
+    case .string:
+        return .character
+    case .dict(let k, let v):
+        return .tuple(["key", "value"], [k, v])
+    default:
+        return nil
+    }
+}
+
+// How a call's arguments become the argument of a parameter: as it is
+// written, an array of a variadic parameter's arguments, or a closure for
+// an `@autoclosure` parameter.
+enum Passing {
+    case value
+    case pack
+    case autoclosure
+}
+
+// How the parameters of `f` get their arguments (empty: all as written).
+func paramPassing(_ f: FuncDecl) -> [Passing] {
+    var out: [Passing] = []
     var any = false
     for p in f.params {
-        out.append(p.variadic)
-        any = any || p.variadic
+        out.append(p.variadic ? .pack : p.autoclosure ? .autoclosure : .value)
+        any = any || p.variadic || p.autoclosure
     }
     return any ? out : []
 }
@@ -893,7 +917,7 @@ func catchesAll(_ catches: [CatchClause]) -> Bool {
 // in, and their labels, from the first candidate the call then matches
 // (unchanged if one matches already).
 func withDefaults(_ cands: [Sig], _ args: [Arg], _ labels: [String]) -> ([Arg], [String]) {
-    for c in cands where c.labels == labels && c.variadic.isEmpty {
+    for c in cands where c.labels == labels && c.passing.isEmpty {
         return (args, labels)
     }
     for c in cands {
@@ -901,7 +925,8 @@ func withDefaults(_ cands: [Sig], _ args: [Arg], _ labels: [String]) -> ([Arg], 
         var next = 0
         var ok = true
         for i in 0..<c.labels.count where ok {
-            if !c.variadic.isEmpty && c.variadic[i] {
+            let passing = c.passing.isEmpty ? Passing.value : c.passing[i]
+            if passing == .pack {
                 // The argument with its label and the unlabeled ones after
                 // it (none: an empty array).
                 var taken: [Expr] = []
@@ -915,7 +940,8 @@ func withDefaults(_ cands: [Sig], _ args: [Arg], _ labels: [String]) -> ([Arg], 
                 }
                 out.append(Arg(label: c.labels[i], value: .array(taken)))
             } else if next < args.count && args[next].label == c.labels[i] {
-                out.append(args[next])
+                let given = args[next]
+                out.append(passing == .autoclosure ? Arg(label: given.label, value: delayed(given.value)) : given)
                 next += 1
             } else if next + 1 == args.count && isTrailingClosure(args[next]) && restDefaulted(c, i + 1) {
                 // `t.keep { ... }` for `keep(where:)`.
@@ -940,6 +966,14 @@ func isTrailingClosure(_ a: Arg) -> Bool {
         return c.trailing
     }
     return false
+}
+
+// The body of a loop over tuples, which the variable `name` holds:
+// `let (a, b) = element` comes first.
+func tupleBody(_ vars: [String], _ name: String, _ body: [Stmt], _ namesAt: [Int]) -> [Stmt] {
+    var first = Stmt(kind: .tupleDecl(false, vars, .name(name)))
+    first.namesAt = namesAt.isEmpty ? [Int](repeating: noPlace, count: vars.count) : namesAt
+    return [first] + body
 }
 
 // Whether every parameter of `c` from `start` on has a default value.
@@ -1569,13 +1603,14 @@ struct Checker {
     var asyncCtx: [Bool] = [true]
     var awaitDepth = 0
     var assignTarget = false
-    var forcedTarget: Expr? = nil
     var userTask = false
     // The library (see library.swift): its sources, its types' names, its
     // functions not used yet, and the names of the generic ones in use.
     let library: Library
     var libraryTypes: [String: Bool] = [:]
     var libraryFuncs: [String: [FuncDecl]] = [:]
+    // Those for members of built-in types, all the time.
+    var memberFuncs: [String: [FuncDecl]] = [:]
     var libraryGenerics: [String: Bool] = [:]
     // The types of the values in `Expr.checked`, and where they come from.
     var checkedTypes: [Ty] = []
@@ -1614,7 +1649,6 @@ struct Checker {
     var localFunction = false
     // Set just before checking an operand where an array slice may stand
     // for a copy (`Array(xs[1...])`, `xs[..<n].count`).
-    var sliceOK = false
     // Whether the program imports Foundation.
     var foundation = false
     // Whether a protocol has an extension (whose members `any P` values have).
@@ -3149,7 +3183,7 @@ struct Checker {
 
     // `base.Member`: an associated type or nested alias of a resolved type.
     mutating func memberType(_ base: Ty, _ member: String, _ place: Int = noPlace) throws -> Ty {
-        if member == "Element", case .array(let e) = base {
+        if member == "Element", let e = builtinElement(base) {
             return e
         }
         try instantiateExtended(base)
@@ -3568,9 +3602,7 @@ struct Checker {
         if throwsType != nil, let tr = f.throwsType, case .name("rethrows") = tr.kind {
             sig.isRethrows = true
         }
-        for p in f.params where p.variadic {
-            sig.variadic = paramVariadic(f)
-        }
+        sig.passing = paramPassing(f)
         if inouts.contains(true) {
             sig.inouts = inouts
         }
@@ -4898,6 +4930,7 @@ struct Checker {
         for m in inits where !found {
             var sig = Sig(name: "init", labels: methodLabels(m), params: [], ret: .void)
             sig.defaults = paramDefaults(m)
+            sig.passing = paramPassing(m)
             let (filled, filledLabels) = withDefaults([sig], args, labels)
             if filledLabels == sig.labels {
                 found = true
@@ -5504,7 +5537,7 @@ struct Checker {
             return withDefaults(cands, args, labels)
         }
         let seen = cands.filter { hiddenMember($0, access.nameAt) == nil }
-        if seen.count == cands.count || cands.contains(where: { $0.labels == labels && $0.variadic.isEmpty }) {
+        if seen.count == cands.count || cands.contains(where: { $0.labels == labels && $0.passing.isEmpty }) {
             return withDefaults(seen, args, labels)
         }
         let first = withDefaults(seen, args, labels)
@@ -5813,7 +5846,9 @@ struct Checker {
                 try declare(names[k], ts[k], mutable, s.namesAt[k])
             }
         case .assign(let target, let op, let value):
-            if op == "=", case .tuple(_, let targets) = target.kind {
+            if op == "=", let call = sliceAssignment(target, value) {
+                _ = try expr(call, nil)
+            } else if op == "=", case .tuple(_, let targets) = target.kind {
                 try assignEach(targets, value)
             } else {
                 try assign(target, op, value)
@@ -5952,16 +5987,12 @@ struct Checker {
                 scopes.removeLast()
                 return
             }
-            sliceOK = true
             let st = try expr(seq, nil)
             if case .named(let n) = st {
                 // A user type conforming to `Sequence`: `var it =
                 // seq.makeIterator(); while let x = it.next() { ... }`.
                 guard let itTy = sequenceIterator(n) else {
                     throw CheckError(message: "for-in loop requires '\(n)' to conform to 'Sequence'", at: seq.at, end: seq.end)
-                }
-                if tuple {
-                    throw CheckError(message: "tuple patterns over a custom sequence are not supported yet")
                 }
                 counter += 1
                 let it = "iterator \(counter)"
@@ -5970,20 +6001,18 @@ struct Checker {
                     initial = .call(.method(seq, "makeIterator"), [])
                 }
                 counter += 1
-                let name = vars[0] == "_" ? "_unused \(counter)" : vars[0]
+                var name = vars[0] == "_" ? "_unused \(counter)" : vars[0]
+                var body = body
+                if tuple {
+                    name = "element \(counter)"
+                    body = tupleBody(vars, name, body, s.namesAt)
+                }
                 let next = Expr.call(.method(.name(it), "next"), [])
                 try stmt(
                         .block([.varDecl(true, it, nil, initial), .whileStmt([.bind(false, name, next, s.namesAt.first ?? noPlace)], body)]))
                 return
             }
-            var pairs: Ty? = nil
-            if case .dict(let k, let v) = st {
-                pairs = .tuple(["key", "value"], [k, v])
-            }
-            if same(st, .string) {
-                pairs = .character
-            }
-            guard let et = arrayElem(st) ?? pairs else {
+            guard let et = builtinElement(st) else {
                 throw CheckError(message: "for-in loop requires '\(display(st))' to conform to 'Sequence'", at: seq.at, end: seq.end)
             }
             var types = [et]
@@ -6666,16 +6695,8 @@ struct Checker {
                 throw CheckError(message: "cannot \(verb) value: 'self' is immutable")
                     .noted("mark method 'mutating' to make 'self' mutable")
             }
-        case .paren(let inner), .field(let inner, _):
+        case .paren(let inner), .field(let inner, _), .force(let inner), .bind(let inner):
             try checkAssignable(inner, verb)
-        case .force(let inner):
-            // `d[k]!.x = v` writes a changed copy back to `d[k]`; a class
-            // reference changes in place instead.
-            let t = try expr(inner, nil)
-            if verb != "assign to" || isClass(optionalInner(t) ?? .void) {
-                throw CheckError(message: "cannot \(verb) this expression: it is not a variable")
-            }
-            forcedTarget = inner
         case .member(let base, let field):
             if let t = typeNamed(base) {
                 guard let v = staticMember(t, field) else {
@@ -6957,7 +6978,6 @@ struct Checker {
                 break
             }
         }
-        forcedTarget = nil
         assignTarget = true
         let outer = starting.unset
         if op == "=" && maySet(target) {
@@ -6988,9 +7008,6 @@ struct Checker {
             try checkAssignable(target, "assign to")
         }
         starting.unset = outer
-        // The changed copy is written back last (see `checkAssignable`).
-        let forced = forcedTarget
-        forcedTarget = nil
         if op != "=" {
             let chars = Array(op)
             var bop = ""
@@ -7015,16 +7032,15 @@ struct Checker {
                 if !isInteger(vt) {
                     throw CheckError(message: "shift amount must be an integer, found '\(display(vt))'", at: value.at, end: value.end)
                 }
-                try checkForced(forced)
                 return
             }
         }
+        let value = op == "=" ? value : arrayOfSequence(tt, value) ?? value
         let vt = try expr(value, tt)
         if op == "=" && samePlace(target, value) {
             throw CheckError(message: "assigning a property to itself", at: target.at, end: value.end)
         }
         try convert(vt, tt, value)
-        try checkForced(forced)
     }
 
     // Whether both are the same variable or stored property.
@@ -7042,17 +7058,6 @@ struct Checker {
         default:
             return false
         }
-    }
-
-    // Checks what the changed copy of `x!` is written back to.
-    mutating func checkForced(_ target: Expr?) throws {
-        var next = target
-        while let t = next {
-            forcedTarget = nil
-            try checkAssignable(t, "assign to")
-            next = forcedTarget
-        }
-        forcedTarget = nil
     }
 
     // `x` as a member, if it is one of `self`.
@@ -7369,8 +7374,6 @@ struct Checker {
         if let t = expected, case .unknown = t {
             expected = nil
         }
-        let allowSlice = sliceOK
-        sliceOK = false
         // A literal's context looks through optionals.
         var plain = expected
         if let t = expected, let inner = optionalInner(t) {
@@ -7378,17 +7381,10 @@ struct Checker {
         }
         switch e.kind {
         case .call(let callee, let args):
-            if case .method(_, let m) = callee,
-                ["contains", "map", "reduce", "joined", "allSatisfy", "min", "max", "sorted", "forEach", "enumerated"]
-                .contains(m)
-            {
-                sliceOK = true
-            }
             callDepth += 1
             defer { callDepth -= 1 }
             lastCall = nil
             let t = try call(callee, args, expected)
-            sliceOK = false
             if let r = lastCall, r.depth != callDepth {
                 // Only an argument's.
                 lastCall = nil
@@ -7440,14 +7436,14 @@ struct Checker {
             defer { awaitDepth -= 1 }
             return try expr(inner, expected)
         default:
-            return try plainType(e, expected, plain, allowSlice)
+            return try plainType(e, expected, plain)
         }
     }
 
     // The type of an expression other than those that calls and closures nest
     // in: `exprType` calls itself through those, so its frame is kept small.
     // `plain` is `expected` without optionals.
-    mutating func plainType(_ e: Expr, _ expected: Ty?, _ plain: Ty?, _ allowSlice: Bool) throws -> Ty {
+    mutating func plainType(_ e: Expr, _ expected: Ty?, _ plain: Ty?) throws -> Ty {
         switch e.kind {
         case .int(let v):
             var t = Ty.int
@@ -7724,12 +7720,6 @@ struct Checker {
                         return try stringSlice(bounds)
                     }
                 }
-                if !allowSlice {
-                    throw CheckError(message: "slices are only supported where a copy behaves the same")
-                        .noted(
-                        "use the slice in 'Array(...)', 'String(...)', a 'for' loop, or with 'count', 'isEmpty', 'first', 'last', 'contains', 'map', 'reduce', 'joined', 'allSatisfy', 'min', 'max', 'sorted', 'forEach' or 'enumerated'"
-                    )
-                }
                 let bt = try expr(base, nil)
                 if same(bt, .string) {
                     throw CheckError(
@@ -7737,13 +7727,13 @@ struct Checker {
                         "'subscript(_:)' is unavailable: cannot subscript String with an integer range, use a String.Index range instead"
                     )
                 }
-                if arrayElem(bt) == nil {
+                guard let call = arraySlice(bt, base, bounds) else {
                     throw CheckError(message: "value of type '\(display(bt))' has no subscripts")
                 }
-                for b in bounds {
-                    try exprOf(b.value, .int)
-                }
-                return bt
+                // It is not the call around it.
+                callDepth += 1
+                defer { callDepth -= 1 }
+                return try redirect(.name(call.0), call.1, nil)
             }
             let bt = try expr(base, nil)
             if case .pointer(let pt, _) = bt {
@@ -7806,7 +7796,6 @@ struct Checker {
             default:
                 break
             }
-            sliceOK = ["count", "isEmpty", "first", "last"].contains(field)
             let outer = starting.unset
             if !starting.unset.isEmpty, case .selfRef = base.kind {
                 try checkSelfSet("property access", field, access.nameAt)
@@ -8079,11 +8068,7 @@ struct Checker {
                 optDepth -= 1
                 throw error
             }
-            let changes = changesReceiver(inner)
             optDepth -= 1
-            if changes {
-                throw CheckError(message: "mutating through an optional chain is not supported yet")
-            }
             if case .void = t {
                 return t
             }
@@ -8114,23 +8099,6 @@ struct Checker {
         default:
             throw Unsupported(what: "this expression")
         }
-    }
-
-    // Whether the call `e`, just checked, changes its receiver.
-    mutating func changesReceiver(_ e: Expr) -> Bool {
-        guard case .call(let callee, _) = e.kind, case .method(let recv, let name) = callee else {
-            return false
-        }
-        if let r = lastCall, r.depth == callDepth + 1 {
-            return r.changesSelf
-        }
-        if mutatingMethods.contains(name), let t = try? expr(recv, nil) {
-            if case .dict = t {
-                return true
-            }
-            return arrayElem(t) != nil
-        }
-        return false
     }
 
     // The element type of `InlineArray` type `t`.
@@ -9392,6 +9360,9 @@ struct Checker {
         if genericParts(t) != nil, let made = try extensionInit(t, args, labels) {
             return made
         }
+        if let made = libraryInit(libraryPrefix(t), args) {
+            return try redirect(.name(made.0), made.1, t)
+        }
         if case .dict = t {
             if !args.isEmpty {
                 throw CheckError(message: "no '\(display(t))' initializer matches this call").noted("dictionaries are created with '[:]' or '[K: V]()'")
@@ -9399,6 +9370,14 @@ struct Checker {
             return t
         }
         if case .array(let elem) = t {
+            if labels == [""] {
+                // `[Int](1...3)`: `Array(1...3)`, of that type.
+                let made = try redirect(.name("Array"), args, t)
+                if !same(made, t) {
+                    throw mismatch(made, t)
+                }
+                return t
+            }
             try arrayInit(args, labels, t, elem)
             return t
         }
@@ -9437,6 +9416,17 @@ struct Checker {
         case .name(let n):
             name = n
             if !isVariable(n) {
+                if ["Array", "Dictionary", "String", "Character", "Int", "Double"].contains(n),
+                    let made = libraryInit(n, args)
+                {
+                    return try redirect(.name(made.0), made.1, expected)
+                }
+                if n == "__tsCollect" && args.count == 1, let t = try? expr(args[0].value, nil),
+                    arrayElem(t) != nil || same(t, .string)
+                {
+                    // The library's generic code for sequences gets arrays, too.
+                    return try redirect(.name("Array"), args, expected)
+                }
                 for f in functionNames(n) {
                     try useLibrary(f)
                 }
@@ -9664,7 +9654,6 @@ struct Checker {
             return at
         }
         if name == "Array" && !isVariable(name) && args.count == 1 && labels[0].isEmpty {
-            sliceOK = true
             let t = try expr(args[0].value, expected)
             if same(t, .string) {
                 return .array(.character)
@@ -9790,8 +9779,13 @@ struct Checker {
         }
         if name == "String" {
             if args.count == 1 && (labels[0].isEmpty || labels[0] == "describing") {
-                sliceOK = labels[0].isEmpty
                 let t = try expr(args[0].value, nil)
+                if labels[0].isEmpty, case .named(let s) = t, sequenceIterator(s) != nil,
+                    let elem = try? memberType(t, "Element"), same(elem, .character)
+                {
+                    let chars = Expr.call(.name("__tsCollect"), [unlabeled(args[0].value)])
+                    return try redirect(.name("String"), [unlabeled(chars)], nil)
+                }
                 switch t {
                 case .void, .null:
                     throw CheckError(
@@ -9848,7 +9842,7 @@ struct Checker {
         for g in genericFuncs where names.contains(g.name) {
             var sig = Sig(name: name, labels: paramLabels(g), params: [], ret: .void)
             sig.defaults = paramDefaults(g)
-            sig.variadic = paramVariadic(g)
+            sig.passing = paramPassing(g)
             cands.append(sig)
         }
         (args, labels) = withDefaults(cands, args, labels)
@@ -10028,6 +10022,23 @@ struct Checker {
         return nil
     }
 
+    // Whether a call whose labels are those of the method `first` is one of a
+    // generic method with the same name, since the others don't take `args`.
+    mutating func takesGeneric(_ methods: [Sig], _ first: Sig, _ owner: String, _ args: [Arg]) throws -> Bool {
+        let same = (genericMethods[owner] ?? []).contains {
+            $0.decl.name == first.name && $0.decl.kind != "static" && paramLabels($0.decl) == first.labels
+        }
+        if !same {
+            return false
+        }
+        do {
+            try checkArgs(args, try overload(methods, first, args))
+            return false
+        } catch {
+            return true
+        }
+    }
+
     // Infers the type arguments of a call to generic function `g` (or a
     // generic method of `owner`, whose type binds `outer`), and returns
     // the instance's signature, queueing its body.
@@ -10059,7 +10070,17 @@ struct Checker {
                 }
                 let savedSelf = resolveSelf
                 resolveSelf = owner ?? resolveSelf
-                let hint = closures ? closureHint(p, bound, names) : partialType(p, bound, names)
+                var hint = closures ? closureHint(p, bound, names) : partialType(p, bound, names)
+                if hint == nil, case .array = probe.kind, case .name(let n) = p.kind {
+                    // `[]` for an `S: Sequence` with `S.Element == T`: a `[T]`.
+                    for q in g.generics where q.name == n {
+                        for r in q.assocReqs {
+                            if case .same("Element", _, let tr) = r, let elem = partialType(tr, bound, names) {
+                                hint = .array(elem)
+                            }
+                        }
+                    }
+                }
                 resolveSelf = savedSelf
                 if case .function = p.kind, !g.params[k].escaping {
                     nonescapingArg = isClosureArg(probe)
@@ -10072,6 +10093,23 @@ struct Checker {
                         try unify(p, t, names, &bound)
                     } catch let error as CheckError {
                         throw error.within(args[k].value.at, end: args[k].value.end)
+                    }
+                }
+            }
+            // `where S.Element == (K, V)` says what `K` and `V` are.
+            for p in g.generics {
+                guard let base = bound[p.name] else {
+                    continue
+                }
+                for r in p.assocReqs {
+                    if case .same(let m, _, let tr) = r, let t = try? memberType(base, m) {
+                        var told = bound
+                        // A type that differs is reported with the other
+                        // requirements.
+                        do {
+                            try unify(tr, t, names, &told)
+                            bound = told
+                        } catch {}
                     }
                 }
             }
@@ -10235,6 +10273,8 @@ struct Checker {
             return true
         }
         switch p {
+        case "Sequence":
+            return builtinElement(t) != nil
         case "Equatable":
             return equatable(t)
         case "Hashable":
@@ -10644,6 +10684,9 @@ struct Checker {
         for first in info.methods where first.name == name {
             named = true
             if first.labels == labels {
+                if try takesGeneric(info.methods, first, s, args) {
+                    break
+                }
                 let sig = try overload(info.methods, first, args)
                 if sig.isMutating {
                     try checkAssignable(recv, "use mutating member on immutable")
@@ -10712,7 +10755,8 @@ func overlaps(_ p: [String], _ q: [String]) -> Bool {
 
 // `src/sema/throwing.rs` moves throwing calls to the root of statements
 // and rejects a `try` it cannot move: in the rest of an optional chain, an
-// `inout` argument, the target of an assignment, a loop's condition or the
+// `inout` argument, the target of an assignment, the condition of a
+// `repeat` or the
 // guard of a case.
 func containsTry(_ e: Expr) -> Bool {
     switch e.kind {
@@ -10881,12 +10925,7 @@ func checkTry(_ s: Stmt) throws {
             try checkTry(c.body)
         }
     case .whileStmt(let conds, let body):
-        for c in conds {
-            switch c {
-            case .expr(let x), .bind(_, _, let x, _), .match(_, let x):
-                try checkNoTry(x)
-            }
-        }
+        try checkTry(conds)
         try checkTry(body)
     case .repeatWhile(let body, let c):
         try checkNoTry(c)
@@ -12042,21 +12081,19 @@ struct Mover {
 
     // The type of the sequence `seq` in a `for` loop.
     mutating func sequenceType(_ seq: Expr) -> Ty {
-        c.sliceOK = true
-        let t = typeOf(seq) ?? .void
-        c.sliceOK = false
-        return t
+        return typeOf(seq) ?? .void
     }
 
     // `for x in seq` over a user type is `var it = seq.makeIterator();
     // while let x = it.next() { ... }`.
-    mutating func customSequence(_ vs: [String], _ seq: Expr, _ body: [Stmt]) -> Stmt? {
+    mutating func customSequence(_ vs: [String], _ tuple: Bool, _ seq: Expr, _ body: [Stmt]) -> Stmt? {
         let st = sequenceType(seq)
         guard case .named(let n) = st, let itTy = c.sequenceIterator(n) else {
             return nil
         }
         let initial = same(itTy, st) ? seq : .call(.method(seq, "makeIterator"), [])
-        let name = vs[0] == "_" ? "_unused" : vs[0]
+        let name = tuple ? "element" : vs[0] == "_" ? "_unused" : vs[0]
+        let body = tuple ? tupleBody(vs, name, body, []) : body
         let next = Expr.call(.method(.name("iterator"), "next"), [])
         return .block([.varDecl(true, "iterator", nil, initial), .whileStmt([.bind(false, name, next, noPlace)], body)])
     }
@@ -12275,7 +12312,7 @@ struct Mover {
             try expr(hi, "copy")
             return try loopBody([v], [rangeType(lo, hi)], body)
         case .forEach(let vs, let tuple, let seq, let body):
-            if let rewritten = customSequence(vs, seq, body) {
+            if let rewritten = customSequence(vs, tuple, seq, body) {
                 return try stmt(rewritten)
             }
             try expr(seq, "copy")
@@ -13085,7 +13122,7 @@ final class SpanWalk {
             try expr(hi, false)
             try loop([v], [m.rangeType(lo, hi)], body)
         case .forEach(let vs, let tuple, let seq, let body):
-            if let rewritten = m.customSequence(vs, seq, body) {
+            if let rewritten = m.customSequence(vs, tuple, seq, body) {
                 try stmt(rewritten)
                 return
             }
@@ -13455,6 +13492,16 @@ func collectIndexes(_ e: Expr, _ out: inout [Expr]) {
         for x in children(e) {
             collectIndexes(x, &out)
         }
+    }
+}
+
+// Whether evaluating `e` may call a function.
+func hasCall(_ e: Expr) -> Bool {
+    switch e.kind {
+    case .call, .closure:
+        return true
+    default:
+        return children(e).contains(where: hasCall)
     }
 }
 

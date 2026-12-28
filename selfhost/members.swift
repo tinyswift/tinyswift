@@ -579,10 +579,10 @@ extension Checker {
         if let t = typeNamed(base) {
             return caseNamed(structs[t]!, name) != nil ? name : memberName(t, true, name, labels, at)
         }
-        let saved = (sliceOK, assignTarget, access.recording)
+        let saved = (assignTarget, access.recording)
         assignTarget = false
         access.recording = false
-        defer { (sliceOK, assignTarget, access.recording) = saved }
+        defer { (assignTarget, access.recording) = saved }
         if let t = try? expr(base, nil), let n = memberOwner(t) {
             return memberName(n, false, name, labels, at)
         }

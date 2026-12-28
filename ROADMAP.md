@@ -1033,8 +1033,7 @@ Status: ✅ done · 🚧 in progress · ⏳ planned
   contain themselves through arrays, and listed the language gaps to close
   before the parser can move. All are done now: `indirect` enums,
   `Unicode.Scalar`, byte access to strings (`s.utf8`, `String(decoding:as:)` with
-  U+FFFD repair), `Int(_:radix:)`, array slices (`a[i..<j]` and friends,
-  wherever a copy behaves like `ArraySlice`), and overloading functions and
+  U+FFFD repair), `Int(_:radix:)`, array slices (`a[i..<j]` and friends), and overloading functions and
   methods by parameter type. Step 2 is done: the parser, ported, parses
   285 of the 287 test programs, error tests, examples and its own sources
   to the same trees as `src/parser.rs` (and their 3,000 expressions,
@@ -1127,7 +1126,8 @@ Status: ✅ done · 🚧 in progress · ⏳ planned
 
 * **Swift compatibility test:** every program in `tests/run` and `examples`
   must also compile and produce the same output with the official `swiftc`.
-  CI will check this once Swift is added to the CI image.
+* **Swift's own tests and benchmarks:** the pieces of them that tinyswift
+  supports must behave as in Swift ([docs/validation.md](docs/validation.md)).
 * **Benchmarks:** build-time and run-time benchmarks against Go and Rust
   versions of the same programs (`benchmarks/`, `scripts/bench.py`), with
   results in `benchmarks/README.md`, tracked per release.

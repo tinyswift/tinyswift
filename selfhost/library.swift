@@ -361,7 +361,7 @@ extension Checker {
                 codable = true
             }
         }
-        var names = ["prelude"]
+        var names = ["prelude", "members"]
         if keepBodies {
             names.append("lowering")
         }
@@ -394,6 +394,9 @@ extension Checker {
             }
             if case .function(let f) = item {
                 libraryFuncs[name, default: []].append(f)
+                if name.hasPrefix("__") && !name.hasPrefix("__ts") {
+                    memberFuncs[name, default: []].append(f)
+                }
                 continue
             }
             if !name.isEmpty {
@@ -402,6 +405,156 @@ extension Checker {
             types.append(item)
         }
         return types
+    }
+
+    // The library's function for a member of a built-in type (see
+    // src/sema/library_members.rs): `xs.prefix(2)` on an array is a call of
+    // `__Array_prefix(xs, 2)`, `xs.indices` one of `__Array_get_indices(xs)`
+    // and `Dictionary(grouping: xs, by: f)` one of
+    // `__Dictionary_init(grouping: xs, by: f)`. Gives its name, the
+    // arguments with the label of a closure after the call, and whether it
+    // changes its first argument. It has `skip` parameters before `args`.
+    func libraryFunction(
+        _ type: String, _ member: String, _ args: [Arg], _ skip: Int
+    ) -> (name: String, args: [Arg], changes: Bool)? {
+        if type.isEmpty {
+            return nil
+        }
+        let name = "__\(type)_\(member)"
+        guard let all = memberFuncs[name] else {
+            return nil
+        }
+        for f in all {
+            var given: [Arg] = []
+            var fits = true
+            for p in f.params.dropFirst(skip) where fits {
+                let label = p.label ?? ""
+                var takes = false
+                if given.count < args.count {
+                    let a = args[given.count]
+                    if case .closure = a.value.kind {
+                        if case .function = p.type.kind {
+                            takes = a.label.isEmpty || a.label == label
+                        }
+                    } else {
+                        takes = a.label == label
+                    }
+                }
+                if takes {
+                    given.append(Arg(label: label, value: args[given.count].value))
+                } else if p.defaultValue == nil {
+                    fits = false
+                }
+            }
+            if fits && given.count == args.count {
+                return (name, given, f.params.first?.isInout ?? false)
+            }
+        }
+        return nil
+    }
+
+    // The library function for an initializer of the type called `type`.
+    func libraryInit(_ type: String, _ args: [Arg]) -> (String, [Arg])? {
+        guard let f = libraryFunction(type, "init", args, 0) else {
+            return nil
+        }
+        return (f.name, f.args)
+    }
+
+    // What the library's functions for the members of `t` start with.
+    func libraryPrefix(_ t: Ty) -> String {
+        switch t {
+        case .string:
+            return "String"
+        case .character:
+            return "Character"
+        case .double:
+            return "Double"
+        case .int:
+            return "Int"
+        case .array:
+            return "Array"
+        case .dict:
+            return "Dictionary"
+        case .optional:
+            return "Optional"
+        default:
+            return ""
+        }
+    }
+
+    // `a[i..<j] = xs` on an array as a call of the library, or nil.
+    mutating func sliceAssignment(_ target: Expr, _ value: Expr) -> Expr? {
+        guard case .subscriptExpr(let base, let index) = target.kind, case .call(.name(let marker), let bounds) = index.kind,
+            marker.hasPrefix("__tsSliceIndex"), let t = try? expr(base, nil), arrayElem(t) != nil
+        else {
+            return nil
+        }
+        var from = Expr.int(0)
+        var end: Expr? = nil
+        for b in bounds {
+            switch b.label {
+            case "from":
+                from = b.value
+            case "upTo":
+                end = b.value
+            default:
+                end = Expr.binary("+", b.value, .int(1))
+            }
+        }
+        var args = [Expr.inOut(base), from]
+        if let end {
+            args.append(end)
+        }
+        args.append(value)
+        let name = end == nil ? "__tsReplaceFrom" : "__tsReplace"
+        return Expr.call(.name(name), args.map { unlabeled($0) }).placed(like: target)
+    }
+
+    // Where an array of type `t` takes the elements of `e`: an array of
+    // them, if `e` is another kind of sequence.
+    mutating func arrayOfSequence(_ t: Ty, _ e: Expr) -> Expr? {
+        if arrayElem(t) == nil {
+            return nil
+        }
+        if case .array = e.kind {
+            return nil
+        }
+        guard let vt = try? expr(e, t), arrayElem(vt) == nil, conforms(vt, "Sequence") else {
+            return nil
+        }
+        return Expr.call(.name("__tsCollect"), [unlabeled(e)]).placed(like: e)
+    }
+
+    // The library call for `base[i..<j]` on an array of type `t`, whose
+    // result shares the array, or on a slice: its name and arguments.
+    func arraySlice(_ t: Ty, _ base: Expr, _ bounds: [Arg]) -> (String, [Arg])? {
+        var ofSlice = false
+        if case .named(let n) = t {
+            ofSlice = n.hasPrefix("ArraySlice<")
+        }
+        if !ofSlice && arrayElem(t) == nil {
+            return nil
+        }
+        var args = [unlabeled(base)]
+        let fromStart = bounds.isEmpty || bounds[0].label != "from"
+        if fromStart && !ofSlice {
+            args.append(unlabeled(.int(0)))
+        }
+        for b in bounds {
+            args.append(unlabeled(b.value))
+        }
+        var name = "Slice"
+        if bounds.isEmpty {
+            name = ofSlice ? "SliceAll" : "SliceFrom"
+        } else if bounds.count == 1 && !fromStart {
+            name = "SliceFrom"
+        } else if bounds.last!.label == "through" {
+            name = ofSlice && fromStart ? "SliceUpThrough" : "SliceThrough"
+        } else if ofSlice && fromStart {
+            name = "SliceUpTo"
+        }
+        return ((ofSlice ? "__tsSub" : "__ts") + name, args)
     }
 
     // Declares the library's functions called `name`, before the first use.
@@ -806,6 +959,12 @@ extension Checker {
         _ rt: Ty, _ recv: Expr, _ name: String, _ args: [Arg], _ labels: [String], _ expected: Ty?
     ) throws -> Ty? {
         let key = labels.joined(separator: ",")
+        // An array of strings makes a string.
+        let ofStrings = name == "joined" && same(rt, .array(.string))
+        if !ofStrings, let f = libraryFunction(libraryPrefix(rt), name, args, 1) {
+            let first = f.changes ? Expr.inOut(recv) : checked(rt, recv)
+            return try redirect(.name(f.name), [unlabeled(first)] + f.args, expected)
+        }
         switch rt {
         case .optional:
             // `x.take()` on an optional variable.
@@ -819,6 +978,9 @@ extension Checker {
         case .array:
             if name == "shuffle" && args.isEmpty {
                 return try redirect(.name("__tsShuffle"), [unlabeled(.inOut(recv))], nil)
+            }
+            if name == "append" && labels == ["contentsOf"], let xs = arrayOfSequence(rt, args[0].value) {
+                return try redirectMethod(recv, name, [Arg(label: "contentsOf", value: xs)], labels, expected)
             }
             if (name == "removeFirst" || name == "removeLast") && labels == [""] {
                 let f = name == "removeFirst" ? "__tsArrayRemoveFirstN" : "__tsArrayRemoveLastN"
@@ -977,6 +1139,9 @@ extension Checker {
         // Its calls are not the call around it.
         callDepth += 1
         defer { callDepth -= 1 }
+        if let f = libraryFunction(libraryPrefix(bt), "get_" + field, [], 1) {
+            return try redirect(.name(f.name), [unlabeled(checked(bt, base))], nil)
+        }
         switch bt {
         case .array(let elem):
             if field == "span" {

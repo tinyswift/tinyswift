@@ -63,10 +63,7 @@ extension Lower {
 
     // The type of `e`, which has been checked in its place.
     func typeOf(_ e: Expr, _ expected: Ty?) throws -> Ty {
-        c.sliceOK = true
-        let t = try c.expr(e, expected)
-        c.sliceOK = false
-        return t
+        return try c.expr(e, expected)
     }
 
     // The type that `e` names, if it does.
@@ -1291,34 +1288,30 @@ extension Lower {
         }
     }
 
+    // `s[i..<j]` on a string (an array's is a call of the library).
     func sliceValue(_ base: Expr, _ bounds: [Arg]) throws -> Val {
+        if bounds.isEmpty {
+            return try lower(base, nil)
+        }
         var labels = ""
-        var args = [unlabeled(base)]
         for b in bounds {
             labels += b.label + ":"
-            args.append(unlabeled(b.value))
         }
-        let isString = same(try typeOf(base, nil), .string)
-        var name = ""
-        if isString && bounds.count == 1 {
-            args[1] = bounds[0]
-        }
+        var name = "__tsStrPrefixThrough"
         switch labels {
         case "from:upTo:":
-            name = isString ? "__tsStrSliceIndex" : "__tsArraySlice"
+            name = "__tsStrSliceIndex"
         case "from:through:":
-            name = isString ? "__tsStrSliceThrough" : "__tsArraySliceThrough"
+            name = "__tsStrSliceThrough"
         case "from:":
-            name = isString ? "__tsStrSuffixFrom" : "__tsArraySliceFrom"
+            name = "__tsStrSuffixFrom"
         case "upTo:":
-            name = isString ? "__tsStrPrefixUpTo" : "__tsArraySlice"
+            name = "__tsStrPrefixUpTo"
         default:
-            name = isString ? "__tsStrPrefixThrough" : "__tsArraySliceThrough"
+            break
         }
-        if !isString && bounds.count == 1 && labels != "from:" {
-            args.insert(unlabeled(.int(0)), at: 1)
-        }
-        return try lower(.call(.name(name), args), nil)
+        let args = bounds.count == 1 ? bounds : bounds.map { unlabeled($0.value) }
+        return try lower(.call(.name(name), [unlabeled(base)] + args), nil)
     }
 
     // ---- closures --------------------------------------------------------

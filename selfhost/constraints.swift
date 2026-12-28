@@ -566,6 +566,7 @@ extension Checker {
         for m in d.body.methods where m.kind == "init" {
             var sig = Sig(name: "init", labels: methodLabels(m), params: [], ret: .void)
             sig.defaults = paramDefaults(m)
+            sig.passing = paramPassing(m)
             fits = fits || withDefaults([sig], args, labels).1 == sig.labels
         }
         if !fits {

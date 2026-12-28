@@ -773,9 +773,14 @@ slower. `scripts/bench.py` repeats them on your machine.
 cargo test          # unit tests, end-to-end run tests, diagnostic tests
 TINYSWIFT_DIFF_ITERS=100 cargo test --test difftest  # random programs, all backends
 TINYSWIFT_FUZZ_ITERS=100 cargo test --test fuzz      # mutated programs, no panics
+scripts/swift-suite.py swift                         # Swift's own tests, from a checkout of it
+scripts/swift-bench.py swift                         # and its benchmarks
 cargo clippy --all-targets
 cargo fmt
 ```
+
+[docs/validation.md](docs/validation.md) says how tinyswift is checked against
+Swift, with what result, and what it leaves out.
 
 * `src/lexer.rs`, `src/parser.rs`: source to AST.
 * `src/sema.rs`: name resolution and type checking.
