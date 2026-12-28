@@ -263,8 +263,19 @@ Status: ✅ done · 🚧 in progress · ⏳ planned
   used where it accepts the arguments (`src/sema/builtin_extensions.rs`).
 * ✅ Extensions of `Array`, `Dictionary` and `Optional`, in the same way:
   the members are made for each list of type arguments, like those of
-  generic types. Missing: initializers, constraints (`where Element:
-  Comparable`) and `extension [Int]`.
+  generic types. Initializers too (`Array(twice: 3)`, `[Int](twice: 3)`).
+* ✅ Constrained extensions: `extension Array where Element: Comparable`,
+  `where Element == Int`, `where Element.Item: P`, `extension [Int]`,
+  `extension Stack<Int>` and `where` on a single method or initializer.
+  Conditional conformances (`extension Stack: Equatable where Element:
+  Equatable`), and protocol extensions with `where Self: P` or `where Item
+  == Int`. An instance has the members whose requirements its type
+  arguments meet; using another gives Swift's error
+  (`src/sema/constraints.rs`). `Numeric`, `BinaryInteger`,
+  `FloatingPoint` and Swift's other number protocols can be used as
+  constraints. Missing: choosing between two members of the same name by
+  their constraints (except for what a protocol requires), conforming to
+  the number protocols, and `T.zero`.
 * ✅ Multi-line string literals (`"""`): the closing delimiter's
   indentation is removed from every line, with Swift's errors for lines
   that lack it, and `\` at a line's end joins it to the next. Raw

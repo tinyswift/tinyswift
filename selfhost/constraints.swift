@@ -1,0 +1,592 @@
+// Constrained extensions (`extension Array where Element: Comparable`), as
+// in src/sema/constraints.rs.
+//
+// Generic types are instantiated per list of type arguments, so what a
+// constraint decides is which members and conformances an instance has.
+// Each member carries the requirements it depends on (`FuncDecl.requires`);
+// making an instance drops the members whose requirements its type
+// arguments do not meet, and remembers why.
+
+// Protocols of Swift's number types. They can be used in constraints; only
+// the built-in number types conform to them.
+let numberProtocols = [
+    "AdditiveArithmetic", "Numeric", "SignedNumeric", "BinaryInteger", "FixedWidthInteger", "SignedInteger",
+    "UnsignedInteger", "FloatingPoint", "BinaryFloatingPoint", "Strideable",
+]
+
+// A member that an instance does not have, because its type arguments do
+// not meet the member's requirements.
+struct Unmet {
+    // The instance, as shown in errors.
+    let type: String
+    let kind: String
+    let name: String
+    let labels: [String]
+    // `requires that 'S' conform to 'Comparable'`
+    let message: String
+    // What the member belongs to, as declared.
+    let owner: String
+    let note: String
+
+    var text: String {
+        let all = labelsText(labels)
+        var member = ""
+        if kind == "init" {
+            return "initializer 'init(\(all))' \(message)"
+        } else if name == "subscript" {
+            member = "subscript 'subscript(\(all))'"
+        } else if kind == "getter" || kind == "setter" {
+            member = "property '\(name)'"
+        } else if kind == "staticGetter" {
+            member = "static property '\(name)'"
+        } else if kind == "static" {
+            member = "static method '\(name)(\(all))'"
+        } else {
+            member = "instance method '\(name)(\(all))'"
+        }
+        return "referencing \(member) on '\(owner)' \(message)"
+    }
+}
+
+// What constraints decide in a program.
+final class Constraints {
+    var userTypes: [String] = []
+    // The protocols each type is declared to conform to, and what its
+    // arguments must meet for that, by "Type: Protocol".
+    var declared: [String: [String]] = [:]
+    var conditions: [String: [TypeRequirement]] = [:]
+    // The types in `T == Type` requirements, with the names of the generic
+    // parameters there, to check.
+    var types: [([String], TypeRef)] = []
+    // The protocols that the members copied from protocol extensions come
+    // from, by where their names are.
+    var defaultOf: [Int: String] = [:]
+    var unmet: [Unmet] = []
+    // Enums with associated values (known before their cases are).
+    var payloadEnums: [String] = []
+}
+
+// How the types and requirements of a declaration are written, to compare
+// two of them.
+func writtenText(_ t: TypeRef) -> String {
+    switch t.kind {
+    case .name(let n):
+        return n
+    case .generic(let n, let args):
+        return "\(n)<\(writtenTexts(args))>"
+    case .array(let e):
+        return "[\(writtenText(e))]"
+    case .dict(let k, let v):
+        return "[\(writtenText(k)): \(writtenText(v))]"
+    case .optional(let e):
+        return "(\(writtenText(e)))?"
+    case .tuple(let labels, let ts):
+        return "(\(labels.joined(separator: ":")) \(writtenTexts(ts)))"
+    case .function(let ps, let r, let effects):
+        return "(\(writtenTexts(ps))) \(effects) -> \(writtenText(r))"
+    case .opaque(let ps):
+        return "some " + ps.joined(separator: " & ")
+    case .existential(let ps):
+        return "any " + ps.joined(separator: " & ")
+    }
+}
+
+func writtenTexts(_ ts: [TypeRef]) -> String {
+    return ts.map { writtenText($0) }.joined(separator: ", ")
+}
+
+func requirementTexts(_ all: [TypeRequirement]) -> [String] {
+    var out: [String] = []
+    for r in all {
+        if let t = r.same {
+            out.append("\(r.subject) == \(writtenText(t))")
+        }
+        for p in r.protocols {
+            out.append("\(r.subject): \(p)")
+        }
+    }
+    return out
+}
+
+// Whether two members look the same to a caller.
+func sameMember(_ a: FuncDecl, _ b: FuncDecl) -> Bool {
+    if a.kind != b.kind || a.name != b.name || paramLabels(a) != paramLabels(b) {
+        return false
+    }
+    for k in 0..<a.params.count where writtenText(a.params[k].type) != writtenText(b.params[k].type) {
+        return false
+    }
+    return true
+}
+
+// `sum(of:)`, or a property's name.
+func memberDisplay(_ m: FuncDecl) -> String {
+    if m.name != "subscript" && (m.kind == "getter" || m.kind == "setter" || m.kind == "staticGetter") {
+        return m.name
+    }
+    return "\(m.name)(\(labelsText(paramLabels(m))))"
+}
+
+// The generic built-in type called `name` with these type arguments.
+func withArguments(_ name: String, _ types: [Ty]) -> Ty {
+    switch name {
+    case "Array":
+        return .array(types[0])
+    case "Optional":
+        return .optional(types[0])
+    default:
+        return .dict(types[0], types[1])
+    }
+}
+
+// `{ $0 + $1 }` (or just `+`), whose operands have the same type.
+func combines(_ f: Expr) -> Bool {
+    guard case .closure(let c) = f.kind, c.body.count == 1, case .expr(let e) = c.body[0].kind,
+        case .binary(let op, let a, let b) = e.kind, case .name("$0") = a.kind, case .name("$1") = b.kind
+    else {
+        return false
+    }
+    return ["+", "-", "*", "/", "%"].contains(op)
+}
+
+extension Checker {
+    // Whether `p` can be used in a constraint.
+    func isConstraint(_ p: String) -> Bool {
+        return isProtocolName(p) || (numberProtocols.contains(p) && !constraints.userTypes.contains(p))
+    }
+
+    // Whether the number type `t` conforms to the number protocol `p`.
+    func numberConforms(_ t: Ty, _ p: String) -> Bool {
+        if !numberProtocols.contains(p) || isProtocolName(p) || !isNumeric(t) {
+            return false
+        }
+        let info = intInfo(t)
+        switch p {
+        case "SignedNumeric":
+            return info == nil || info!.1
+        case "BinaryInteger", "FixedWidthInteger":
+            return info != nil
+        case "SignedInteger":
+            return info != nil && info!.1
+        case "UnsignedInteger":
+            return info != nil && !info!.1
+        case "FloatingPoint", "BinaryFloatingPoint":
+            return info == nil
+        default:
+            return true
+        }
+    }
+
+    // `ext` with the type arguments of `extension Box<Int>` turned into
+    // requirements, and its requirements given to its members. (`generics`:
+    // the parameters of what it extends; `nil` for a protocol.)
+    func constrained(_ ext: TypeDecl, _ generics: [GenericParam]?) throws -> TypeDecl {
+        var out = ext
+        var requires: [TypeRequirement] = []
+        let target = ext.name
+        if let args = ext.arguments {
+            let params = generics ?? []
+            if params.isEmpty {
+                throw CheckError(
+                    message: "cannot specialize non-generic type '\(target)'", at: ext.nameAt, end: ext.nameEnd)
+            }
+            if params.count != args.count {
+                let how = args.count > params.count ? "many" : "few"
+                throw CheckError(
+                    message: "generic type '\(target)' specialized with too \(how) type parameters (got \(args.count), but expected \(params.count))",
+                    at: ext.nameAt, end: ext.argumentsEnd)
+            }
+            for k in 0..<args.count {
+                requires.append(TypeRequirement(name: params[k].name, at: args[k].at, same: args[k]))
+            }
+        }
+        requires += ext.requires
+        if !requires.isEmpty, let g = generics, g.isEmpty {
+            throw CheckError(
+                message: "trailing 'where' clause in extension of non-generic type '\(target)'", at: ext.nameAt,
+                end: ext.nameEnd)
+        }
+        try checkRequirementNames(&requires, target, generics)
+        for k in 0..<ext.body.methods.count {
+            var own = ext.body.methods[k].requires
+            try checkRequirementNames(&own, target, generics)
+            out.body.methods[k].requires = requires + own
+        }
+        if requires.isEmpty {
+            return out
+        }
+        if let s = ext.body.statics.first {
+            throw CheckError(message: "static stored properties not supported in generic types", at: s.nameAt)
+        }
+        if isExtendable(target) && !ext.conforms.isEmpty {
+            for r in requires where !r.member.isEmpty {
+                throw CheckError(
+                    message: "conformances of '\(target)' cannot depend on associated types yet", at: r.memberAt)
+            }
+        }
+        for p in ext.conforms {
+            constraints.conditions["\(target): \(p)"] = requires
+        }
+        return out
+    }
+
+    // Checks the names in the requirements of an extension of `owner` or of
+    // one of its members.
+    func checkRequirementNames(_ all: inout [TypeRequirement], _ owner: String, _ generics: [GenericParam]?) throws {
+        if all.isEmpty {
+            return
+        }
+        var names = (generics ?? []).map { $0.name }
+        var associated: [String] = []
+        if generics == nil {
+            for p in protocolClosure([owner]) {
+                for a in protocols[p]?.assoc ?? [] {
+                    associated.append(a.name)
+                }
+            }
+        }
+        for k in 0..<all.count {
+            let n = all[k].name
+            if associated.contains(n) {
+                all[k].name = "Self." + n
+            } else if !names.contains(n) && (n != "Self" || generics != nil) {
+                throw CheckError(message: "cannot find type '\(n)' in scope", at: all[k].at)
+            }
+            for i in 0..<all[k].protocols.count where !isConstraint(all[k].protocols[i]) {
+                let p = all[k].protocols[i]
+                throw CheckError(message: "cannot find type '\(p)' in scope", at: placeAt(all[k].protocolsAt, i))
+            }
+            if let t = all[k].same {
+                names.append("Self")
+                names += associated
+                constraints.types.append((names, t))
+            }
+        }
+    }
+
+    // Checks that the types in the program's `T == Type` requirements are
+    // there, once all types are known.
+    mutating func checkRequirementTypes() throws {
+        let saved = (typeParams, placeholders, genericsOK)
+        defer { (typeParams, placeholders, genericsOK) = saved }
+        genericsOK = true
+        for (names, t) in constraints.types {
+            typeParams = [:]
+            placeholders = [:]
+            for n in names {
+                typeParams[n] = .int
+                placeholders[n] = []
+            }
+            _ = try resolve(t)
+        }
+    }
+
+    // Checks that types which conform to a protocol under a condition also
+    // say when they conform to those it inherits from.
+    func checkConditions(_ name: String, _ conforms: [String], _ places: [Int], _ generics: [GenericParam]) throws {
+        for k in 0..<conforms.count where constraints.conditions["\(name): \(conforms[k])"] != nil {
+            let p = conforms[k]
+            for q in protocolClosure([p]) where q != "Sendable" && !conforms.contains(q) {
+                if extendedTypes.contains(name) && conformsAlready(name, q) {
+                    continue
+                }
+                let shown = generics.map { $0.name }.joined(separator: ", ")
+                throw CheckError(
+                    message: "conditional conformance of type '\(name)<\(shown)>' to protocol '\(p)' does not imply conformance to inherited protocol '\(q)'",
+                    at: placeAt(places, k))
+                    .noted("state it explicitly, as in 'extension \(name): \(q) where ...'")
+            }
+        }
+    }
+
+    // When the type called `name`, which declares `conforms`, conforms to
+    // `p`: nothing if it always does.
+    func condition(_ name: String, _ conforms: [String], _ p: String) -> [TypeRequirement] {
+        var found: [TypeRequirement]? = nil
+        for q in conforms where protocolClosure([q]).contains(p) {
+            guard let c = constraints.conditions["\(name): \(q)"] else {
+                return []
+            }
+            if q == p || found == nil {
+                found = c
+            }
+        }
+        return found ?? []
+    }
+
+    // The type that a requirement of a member of the type `n` is about.
+    mutating func requirementType(_ n: String, _ r: TypeRequirement) throws -> Ty? {
+        var t: Ty? = nil
+        if r.name == "Self" {
+            t = selfTypeOf(n)
+        } else if r.name.hasPrefix("Self.") {
+            t = try assocBinding(n, String(r.name.dropFirst(5)))
+        } else {
+            t = typeParams[r.name]
+        }
+        if let base = t, !r.member.isEmpty {
+            return try memberType(base, r.member, r.memberAt)
+        }
+        return t
+    }
+
+    // The first of the requirements `all` that the type `n` does not meet:
+    // what it asks for, and what its subject is.
+    mutating func unmetRequirement(_ n: String, _ all: [TypeRequirement]) throws -> (String, String)? {
+        for r in all {
+            guard let t = try requirementType(n, r) else {
+                return ("requires '\(r.subject)'", "'\(r.subject)' is not known")
+            }
+            let note = "where '\(r.subject)' = '\(display(t))'"
+            for p in r.protocols where !conforms(t, p) {
+                return ("requires that '\(display(t))' conform to '\(p)'", note)
+            }
+            if let written = r.same {
+                let saved = resolveSelf
+                resolveSelf = n
+                defer { resolveSelf = saved }
+                let want = try resolve(written)
+                if !same(t, want) {
+                    return ("requires the types '\(display(t))' and '\(display(want))' be equivalent", note)
+                }
+            }
+        }
+        return nil
+    }
+
+    // The protocols that the instance `inst` of the generic type `name`
+    // conforms to.
+    mutating func metConformances(_ inst: String, _ name: String) throws -> [String] {
+        var met: [String] = []
+        for p in constraints.declared[name] ?? [] {
+            if try unmetRequirement(inst, constraints.conditions["\(name): \(p)"] ?? []) == nil {
+                met.append(p)
+            }
+        }
+        return protocolClosure(met)
+    }
+
+    // Whether the generic built-in type `name` with the type arguments
+    // `types` conforms to `p` because an extension says so.
+    func extensionMeets(_ name: String, _ types: [Ty], _ p: String) -> Bool {
+        var args: [String: Ty] = [:]
+        let names = genericParameters(name)
+        for k in 0..<names.count {
+            args[names[k]] = types[k]
+        }
+        for q in constraints.declared[name] ?? [] where protocolClosure([q]).contains(p) {
+            let all = constraints.conditions["\(name): \(q)"] ?? []
+            if all.allSatisfy({ holds($0, args) }) {
+                return true
+            }
+        }
+        return false
+    }
+
+    func holds(_ r: TypeRequirement, _ args: [String: Ty]) -> Bool {
+        guard let t = args[r.name] else {
+            return false
+        }
+        if let want = r.same {
+            return isWritten(t, want, args)
+        }
+        return r.protocols.allSatisfy { conforms(t, $0) }
+    }
+
+    // Whether `written` stands for `t`.
+    func isWritten(_ t: Ty, _ written: TypeRef, _ args: [String: Ty]) -> Bool {
+        switch written.kind {
+        case .name(let n):
+            if let arg = args[n] ?? aliases[n] {
+                return same(arg, t)
+            }
+            return display(t) == n
+        case .array(let e):
+            if case .array(let x) = t {
+                return isWritten(x, e, args)
+            }
+            return false
+        case .optional(let e):
+            if case .optional(let x) = t {
+                return isWritten(x, e, args)
+            }
+            return false
+        case .dict(let k, let v):
+            if case .dict(let a, let b) = t {
+                return isWritten(a, k, args) && isWritten(b, v, args)
+            }
+            return false
+        case .generic(let n, let ws):
+            if let parts = genericParts(t) {
+                return parts.0 == n && areWritten(parts.1, ws, args)
+            }
+            guard case .named(let s) = t, genericBase(s) == n, let d = genericStructs[n]?.generics ?? genericEnums[n]?.generics,
+                let params = typeMembers[s]?.params
+            else {
+                return false
+            }
+            return areWritten(d.map { params[$0.name]! }, ws, args)
+        default:
+            return false
+        }
+    }
+
+    func areWritten(_ ts: [Ty], _ ws: [TypeRef], _ args: [String: Ty]) -> Bool {
+        if ts.count != ws.count {
+            return false
+        }
+        for k in 0..<ts.count where !isWritten(ts[k], ws[k], args) {
+            return false
+        }
+        return true
+    }
+
+    // Those of the members `methods` of the type `n` whose requirements it
+    // meets. (`owner`: its declared name.)
+    mutating func applicable(_ n: String, _ methods: [FuncDecl], _ owner: String) throws -> [FuncDecl] {
+        if methods.allSatisfy({ $0.requires.isEmpty }) {
+            return methods
+        }
+        let generic = genericBase(n) != n
+        var kept: [FuncDecl] = []
+        for m in methods {
+            if let reason = try unmetRequirement(n, m.requires) {
+                constraints.unmet.append(
+                    Unmet(
+                        type: display(selfTypeOf(n)), kind: m.kind, name: m.name, labels: paramLabels(m),
+                        message: reason.0, owner: constraints.defaultOf[m.nameAt] ?? owner, note: reason.1))
+                continue
+            }
+            var i = 0
+            while i < kept.count
+                && !(sameMember(kept[i], m) && !(kept[i].requires.isEmpty && m.requires.isEmpty))
+            {
+                i += 1
+            }
+            if i == kept.count {
+                kept.append(m)
+            } else if try prefersLater(kept[i], m, generic) {
+                kept[i] = m
+            }
+        }
+        return kept
+    }
+
+    // Whether `b` is to be used rather than `a`, which looks the same and
+    // was declared before. (`generic`: in an instance of a generic type.)
+    func prefersLater(_ a: FuncDecl, _ b: FuncDecl, _ generic: Bool) throws -> Bool {
+        let p = constraints.defaultOf[a.nameAt]
+        let q = constraints.defaultOf[b.nameAt]
+        let x = requirementTexts(a.requires)
+        let y = requirementTexts(b.requires)
+        let less = x.allSatisfy { y.contains($0) }
+        let more = y.allSatisfy { x.contains($0) }
+        if p == q && less && more {
+            throw CheckError(message: "invalid redeclaration of '\(memberDisplay(b))'", at: b.nameAt)
+        }
+        // A type's own members come before those of protocols, and those of
+        // a protocol before those of what it inherits from. What a protocol
+        // requires is chosen where a type conforms: the most constrained.
+        // Swift chooses the others where they are used.
+        var later = false
+        var known = true
+        if p != q {
+            later = q == nil
+        } else if let proto = p {
+            let d = protocols[proto]!
+            known = (less || more)
+                && (d.props.contains(where: { $0.name == a.name })
+                    || d.funcs.contains(where: { $0.name == a.name && paramLabels($0) == paramLabels(a) }))
+            later = less
+        } else {
+            known = false
+        }
+        // A generic type conforms once for all type arguments, so there only
+        // a member that is always available can be chosen.
+        if known && (!generic || (later ? more : less)) {
+            return later
+        }
+        throw CheckError(
+            message: "choosing between declarations of '\(memberDisplay(b))' by their constraints is not supported yet",
+            at: b.nameAt)
+    }
+
+    // Says why an instance lacks a member that its declaration has.
+    func explainUnmet(_ error: CheckError) -> CheckError {
+        for u in constraints.unmet {
+            let about = "type '\(u.type)'"
+            let missing = " has no member '\(u.name)'"
+            if error.message == "value of \(about)\(missing)" || error.message == "\(about)\(missing)"
+                || error.message == "value of optional \(about) must be unwrapped to refer to member '\(u.name)'"
+                || (u.name == "subscript" && error.message == "value of \(about) has no subscripts")
+            {
+                return CheckError(message: u.text, at: error.at, end: error.end).noted(u.note)
+            }
+        }
+        return error
+    }
+
+    // The error for a call of an initializer that the type `n` lacks, if
+    // its declaration has one with these labels.
+    func unmetInit(_ n: String, _ labels: [String]) -> CheckError? {
+        if constraints.unmet.isEmpty {
+            return nil
+        }
+        let type = display(selfTypeOf(n))
+        for u in constraints.unmet where u.kind == "init" && u.type == type && u.labels == labels {
+            return CheckError(message: u.text, at: calleePlace).noted(u.note)
+        }
+        return nil
+    }
+
+    // `T(...)`, for a generic built-in type `t`, with an initializer that
+    // an extension declares, if there is one.
+    mutating func extensionInit(_ t: Ty, _ args: [Arg], _ labels: [String]) throws -> Ty? {
+        try instantiateExtended(t)
+        guard let n = extendedName(t) else {
+            return nil
+        }
+        if try isExtensionInit(n, args, labels) {
+            return try initCall(n, structs[n]!, args, labels)
+        }
+        if usesExtensions && labels != [""], let error = unmetInit(n, labels) {
+            throw error
+        }
+        return nil
+    }
+
+    // `Array(...)`, likewise, with the type arguments from context or from
+    // the arguments.
+    mutating func inferredExtensionInit(_ name: String, _ args: [Arg], _ labels: [String], _ expected: Ty?) throws -> Ty? {
+        guard let d = extendedGenerics[name], usesExtensions else {
+            return nil
+        }
+        var fits = false
+        for m in d.body.methods where m.kind == "init" {
+            var sig = Sig(name: "init", labels: methodLabels(m), params: [], ret: .void)
+            sig.defaults = paramDefaults(m)
+            fits = fits || withDefaults([sig], args, labels).1 == sig.labels
+        }
+        if !fits {
+            return nil
+        }
+        // `Array(xs)` is a built-in initializer.
+        if name == "Array" && labels == [""] {
+            var t = Ty.void
+            do {
+                t = try expr(args[0].value, nil)
+            } catch let u as Unsupported {
+                throw u
+            } catch {
+            }
+            if same(t, .string) || arrayElem(t) != nil {
+                return nil
+            }
+            if case .named(let s) = t, sequenceIterator(s) != nil {
+                return nil
+            }
+        }
+        let inst = try inferGenericInit(name, args, labels, expected)
+        return try extensionInit(builtinInstances[inst]!, args, labels)
+    }
+}

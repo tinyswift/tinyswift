@@ -3260,3 +3260,463 @@ let xs: [A] = [B(), B()]
 print(xs.f(), [B()].f())
 @@@@
 print([1].description, ["a": 1].description)
+@@@@
+struct S { var v: Int }
+protocol P { associatedtype Item; var items: [Item] { get } }
+protocol Q { func q() -> Int }
+struct Box<T> { var t: T; init(t: T) { self.t = t } }
+extension Box where T: Comparable { func less(_ o: T) -> Bool { t < o }; var me: T { t }; static func make() -> Int { 1 }; init(twice: T) { t = twice }; subscript(i: Int) -> T { t } }
+extension Array where Element: Comparable { func top() -> Element? { self.max() } }
+extension Array where Element == Int { func tot() -> Int { 0 }; var nn: Int { 1 } }
+print([S(v: 1)].top() ?? S(v: 0))
+@@@@
+struct S { var v: Int }
+protocol P { associatedtype Item; var items: [Item] { get } }
+protocol Q { func q() -> Int }
+struct Box<T> { var t: T; init(t: T) { self.t = t } }
+extension Box where T: Comparable { func less(_ o: T) -> Bool { t < o }; var me: T { t }; static func make() -> Int { 1 }; init(twice: T) { t = twice }; subscript(i: Int) -> T { t } }
+extension Array where Element: Comparable { func top() -> Element? { self.max() } }
+extension Array where Element == Int { func tot() -> Int { 0 }; var nn: Int { 1 } }
+print(["a"].tot())
+@@@@
+struct S { var v: Int }
+protocol P { associatedtype Item; var items: [Item] { get } }
+protocol Q { func q() -> Int }
+struct Box<T> { var t: T; init(t: T) { self.t = t } }
+extension Box where T: Comparable { func less(_ o: T) -> Bool { t < o }; var me: T { t }; static func make() -> Int { 1 }; init(twice: T) { t = twice }; subscript(i: Int) -> T { t } }
+extension Array where Element: Comparable { func top() -> Element? { self.max() } }
+extension Array where Element == Int { func tot() -> Int { 0 }; var nn: Int { 1 } }
+print(["a"].nn)
+@@@@
+struct S { var v: Int }
+protocol P { associatedtype Item; var items: [Item] { get } }
+protocol Q { func q() -> Int }
+struct Box<T> { var t: T; init(t: T) { self.t = t } }
+extension Box where T: Comparable { func less(_ o: T) -> Bool { t < o }; var me: T { t }; static func make() -> Int { 1 }; init(twice: T) { t = twice }; subscript(i: Int) -> T { t } }
+extension Array where Element: Comparable { func top() -> Element? { self.max() } }
+extension Array where Element == Int { func tot() -> Int { 0 }; var nn: Int { 1 } }
+print(Box(t: S(v: 1)).less(S(v: 2)))
+@@@@
+struct S { var v: Int }
+protocol P { associatedtype Item; var items: [Item] { get } }
+protocol Q { func q() -> Int }
+struct Box<T> { var t: T; init(t: T) { self.t = t } }
+extension Box where T: Comparable { func less(_ o: T) -> Bool { t < o }; var me: T { t }; static func make() -> Int { 1 }; init(twice: T) { t = twice }; subscript(i: Int) -> T { t } }
+extension Array where Element: Comparable { func top() -> Element? { self.max() } }
+extension Array where Element == Int { func tot() -> Int { 0 }; var nn: Int { 1 } }
+print(Box(t: S(v: 1)).me)
+@@@@
+struct S { var v: Int }
+protocol P { associatedtype Item; var items: [Item] { get } }
+protocol Q { func q() -> Int }
+struct Box<T> { var t: T; init(t: T) { self.t = t } }
+extension Box where T: Comparable { func less(_ o: T) -> Bool { t < o }; var me: T { t }; static func make() -> Int { 1 }; init(twice: T) { t = twice }; subscript(i: Int) -> T { t } }
+extension Array where Element: Comparable { func top() -> Element? { self.max() } }
+extension Array where Element == Int { func tot() -> Int { 0 }; var nn: Int { 1 } }
+print(Box<S>.make())
+@@@@
+struct S { var v: Int }
+protocol P { associatedtype Item; var items: [Item] { get } }
+protocol Q { func q() -> Int }
+struct Box<T> { var t: T; init(t: T) { self.t = t } }
+extension Box where T: Comparable { func less(_ o: T) -> Bool { t < o }; var me: T { t }; static func make() -> Int { 1 }; init(twice: T) { t = twice }; subscript(i: Int) -> T { t } }
+extension Array where Element: Comparable { func top() -> Element? { self.max() } }
+extension Array where Element == Int { func tot() -> Int { 0 }; var nn: Int { 1 } }
+print(Box(twice: S(v: 1)))
+@@@@
+struct S { var v: Int }
+protocol P { associatedtype Item; var items: [Item] { get } }
+protocol Q { func q() -> Int }
+struct Box<T> { var t: T; init(t: T) { self.t = t } }
+extension Box where T: Comparable { func less(_ o: T) -> Bool { t < o }; var me: T { t }; static func make() -> Int { 1 }; init(twice: T) { t = twice }; subscript(i: Int) -> T { t } }
+extension Array where Element: Comparable { func top() -> Element? { self.max() } }
+extension Array where Element == Int { func tot() -> Int { 0 }; var nn: Int { 1 } }
+print(Box<S>(twice: S(v: 1)))
+@@@@
+struct S { var v: Int }
+protocol P { associatedtype Item; var items: [Item] { get } }
+protocol Q { func q() -> Int }
+struct Box<T> { var t: T; init(t: T) { self.t = t } }
+extension Box where T: Comparable { func less(_ o: T) -> Bool { t < o }; var me: T { t }; static func make() -> Int { 1 }; init(twice: T) { t = twice }; subscript(i: Int) -> T { t } }
+extension Array where Element: Comparable { func top() -> Element? { self.max() } }
+extension Array where Element == Int { func tot() -> Int { 0 }; var nn: Int { 1 } }
+print(Box(t: S(v: 1))[0])
+@@@@
+struct S { var v: Int }
+protocol P { associatedtype Item; var items: [Item] { get } }
+protocol Q { func q() -> Int }
+struct Box<T> { var t: T; init(t: T) { self.t = t } }
+extension Box where T: Comparable { func less(_ o: T) -> Bool { t < o }; var me: T { t }; static func make() -> Int { 1 }; init(twice: T) { t = twice }; subscript(i: Int) -> T { t } }
+extension Array where Element: Comparable { func top() -> Element? { self.max() } }
+extension Array where Element == Int { func tot() -> Int { 0 }; var nn: Int { 1 } }
+extension String where Element == Int { func f() {} }
+@@@@
+struct S { var v: Int }
+protocol P { associatedtype Item; var items: [Item] { get } }
+protocol Q { func q() -> Int }
+struct Box<T> { var t: T; init(t: T) { self.t = t } }
+extension Box where T: Comparable { func less(_ o: T) -> Bool { t < o }; var me: T { t }; static func make() -> Int { 1 }; init(twice: T) { t = twice }; subscript(i: Int) -> T { t } }
+extension Array where Element: Comparable { func top() -> Element? { self.max() } }
+extension Array where Element == Int { func tot() -> Int { 0 }; var nn: Int { 1 } }
+extension S where T == Int { func f() {} }
+@@@@
+struct S { var v: Int }
+protocol P { associatedtype Item; var items: [Item] { get } }
+protocol Q { func q() -> Int }
+struct Box<T> { var t: T; init(t: T) { self.t = t } }
+extension Box where T: Comparable { func less(_ o: T) -> Bool { t < o }; var me: T { t }; static func make() -> Int { 1 }; init(twice: T) { t = twice }; subscript(i: Int) -> T { t } }
+extension Array where Element: Comparable { func top() -> Element? { self.max() } }
+extension Array where Element == Int { func tot() -> Int { 0 }; var nn: Int { 1 } }
+extension S<Int> { func f() {} }
+@@@@
+struct S { var v: Int }
+protocol P { associatedtype Item; var items: [Item] { get } }
+protocol Q { func q() -> Int }
+struct Box<T> { var t: T; init(t: T) { self.t = t } }
+extension Box where T: Comparable { func less(_ o: T) -> Bool { t < o }; var me: T { t }; static func make() -> Int { 1 }; init(twice: T) { t = twice }; subscript(i: Int) -> T { t } }
+extension Array where Element: Comparable { func top() -> Element? { self.max() } }
+extension Array where Element == Int { func tot() -> Int { 0 }; var nn: Int { 1 } }
+extension Box<Int, Int> { func f() {} }
+@@@@
+struct S { var v: Int }
+protocol P { associatedtype Item; var items: [Item] { get } }
+protocol Q { func q() -> Int }
+struct Box<T> { var t: T; init(t: T) { self.t = t } }
+extension Box where T: Comparable { func less(_ o: T) -> Bool { t < o }; var me: T { t }; static func make() -> Int { 1 }; init(twice: T) { t = twice }; subscript(i: Int) -> T { t } }
+extension Array where Element: Comparable { func top() -> Element? { self.max() } }
+extension Array where Element == Int { func tot() -> Int { 0 }; var nn: Int { 1 } }
+extension Box<Nope> { func f() {} }
+@@@@
+struct S { var v: Int }
+protocol P { associatedtype Item; var items: [Item] { get } }
+protocol Q { func q() -> Int }
+struct Box<T> { var t: T; init(t: T) { self.t = t } }
+extension Box where T: Comparable { func less(_ o: T) -> Bool { t < o }; var me: T { t }; static func make() -> Int { 1 }; init(twice: T) { t = twice }; subscript(i: Int) -> T { t } }
+extension Array where Element: Comparable { func top() -> Element? { self.max() } }
+extension Array where Element == Int { func tot() -> Int { 0 }; var nn: Int { 1 } }
+extension Box where U: Comparable { func f() {} }
+@@@@
+struct S { var v: Int }
+protocol P { associatedtype Item; var items: [Item] { get } }
+protocol Q { func q() -> Int }
+struct Box<T> { var t: T; init(t: T) { self.t = t } }
+extension Box where T: Comparable { func less(_ o: T) -> Bool { t < o }; var me: T { t }; static func make() -> Int { 1 }; init(twice: T) { t = twice }; subscript(i: Int) -> T { t } }
+extension Array where Element: Comparable { func top() -> Element? { self.max() } }
+extension Array where Element == Int { func tot() -> Int { 0 }; var nn: Int { 1 } }
+extension Box where T: Nope { func f() {} }
+@@@@
+struct S { var v: Int }
+protocol P { associatedtype Item; var items: [Item] { get } }
+protocol Q { func q() -> Int }
+struct Box<T> { var t: T; init(t: T) { self.t = t } }
+extension Box where T: Comparable { func less(_ o: T) -> Bool { t < o }; var me: T { t }; static func make() -> Int { 1 }; init(twice: T) { t = twice }; subscript(i: Int) -> T { t } }
+extension Array where Element: Comparable { func top() -> Element? { self.max() } }
+extension Array where Element == Int { func tot() -> Int { 0 }; var nn: Int { 1 } }
+extension Box where T == Nope { func f() {} }
+@@@@
+struct S { var v: Int }
+protocol P { associatedtype Item; var items: [Item] { get } }
+protocol Q { func q() -> Int }
+struct Box<T> { var t: T; init(t: T) { self.t = t } }
+extension Box where T: Comparable { func less(_ o: T) -> Bool { t < o }; var me: T { t }; static func make() -> Int { 1 }; init(twice: T) { t = twice }; subscript(i: Int) -> T { t } }
+extension Array where Element: Comparable { func top() -> Element? { self.max() } }
+extension Array where Element == Int { func tot() -> Int { 0 }; var nn: Int { 1 } }
+extension P where Thing: Comparable { func f() {} }
+@@@@
+struct S { var v: Int }
+protocol P { associatedtype Item; var items: [Item] { get } }
+protocol Q { func q() -> Int }
+struct Box<T> { var t: T; init(t: T) { self.t = t } }
+extension Box where T: Comparable { func less(_ o: T) -> Bool { t < o }; var me: T { t }; static func make() -> Int { 1 }; init(twice: T) { t = twice }; subscript(i: Int) -> T { t } }
+extension Array where Element: Comparable { func top() -> Element? { self.max() } }
+extension Array where Element == Int { func tot() -> Int { 0 }; var nn: Int { 1 } }
+extension Box: Comparable where T: Comparable { static func < (a: Box<T>, b: Box<T>) -> Bool { a.t < b.t } }
+@@@@
+struct S { var v: Int }
+protocol P { associatedtype Item; var items: [Item] { get } }
+protocol Q { func q() -> Int }
+struct Box<T> { var t: T; init(t: T) { self.t = t } }
+extension Box where T: Comparable { func less(_ o: T) -> Bool { t < o }; var me: T { t }; static func make() -> Int { 1 }; init(twice: T) { t = twice }; subscript(i: Int) -> T { t } }
+extension Array where Element: Comparable { func top() -> Element? { self.max() } }
+extension Array where Element == Int { func tot() -> Int { 0 }; var nn: Int { 1 } }
+extension Box: Hashable where T: Hashable {}
+@@@@
+struct S { var v: Int }
+protocol P { associatedtype Item; var items: [Item] { get } }
+protocol Q { func q() -> Int }
+struct Box<T> { var t: T; init(t: T) { self.t = t } }
+extension Box where T: Comparable { func less(_ o: T) -> Bool { t < o }; var me: T { t }; static func make() -> Int { 1 }; init(twice: T) { t = twice }; subscript(i: Int) -> T { t } }
+extension Array where Element: Comparable { func top() -> Element? { self.max() } }
+extension Array where Element == Int { func tot() -> Int { 0 }; var nn: Int { 1 } }
+extension Box { func d() -> Int { 1 } }
+extension Box where T == Int { func d() -> Int { 2 } }
+print(Box(t: 1).d())
+@@@@
+struct S { var v: Int }
+protocol P { associatedtype Item; var items: [Item] { get } }
+protocol Q { func q() -> Int }
+struct Box<T> { var t: T; init(t: T) { self.t = t } }
+extension Box where T: Comparable { func less(_ o: T) -> Bool { t < o }; var me: T { t }; static func make() -> Int { 1 }; init(twice: T) { t = twice }; subscript(i: Int) -> T { t } }
+extension Array where Element: Comparable { func top() -> Element? { self.max() } }
+extension Array where Element == Int { func tot() -> Int { 0 }; var nn: Int { 1 } }
+extension Box where T == Int { func d() -> Int { 1 } }
+extension Box where T == Int { func d() -> Int { 2 } }
+print(Box(t: 1).d())
+@@@@
+struct S { var v: Int }
+protocol P { associatedtype Item; var items: [Item] { get } }
+protocol Q { func q() -> Int }
+struct Box<T> { var t: T; init(t: T) { self.t = t } }
+extension Box where T: Comparable { func less(_ o: T) -> Bool { t < o }; var me: T { t }; static func make() -> Int { 1 }; init(twice: T) { t = twice }; subscript(i: Int) -> T { t } }
+extension Array where Element: Comparable { func top() -> Element? { self.max() } }
+extension Array where Element == Int { func tot() -> Int { 0 }; var nn: Int { 1 } }
+extension Box where T == Int { func d() -> Int { 1 } }
+extension Box where T == String { func d() -> Int { 2 } }
+print(Box(t: 1).d(), Box(t: "a").d())
+@@@@
+struct S { var v: Int }
+protocol P { associatedtype Item; var items: [Item] { get } }
+protocol Q { func q() -> Int }
+struct Box<T> { var t: T; init(t: T) { self.t = t } }
+extension Box where T: Comparable { func less(_ o: T) -> Bool { t < o }; var me: T { t }; static func make() -> Int { 1 }; init(twice: T) { t = twice }; subscript(i: Int) -> T { t } }
+extension Array where Element: Comparable { func top() -> Element? { self.max() } }
+extension Array where Element == Int { func tot() -> Int { 0 }; var nn: Int { 1 } }
+extension Box: Q where T: Q { func q() -> Int { t.q() } }
+func g<T: Q>(_ t: T) { print(t.q()) }
+g(Box(t: 1))
+@@@@
+struct S { var v: Int }
+protocol P { associatedtype Item; var items: [Item] { get } }
+protocol Q { func q() -> Int }
+struct Box<T> { var t: T; init(t: T) { self.t = t } }
+extension Box where T: Comparable { func less(_ o: T) -> Bool { t < o }; var me: T { t }; static func make() -> Int { 1 }; init(twice: T) { t = twice }; subscript(i: Int) -> T { t } }
+extension Array where Element: Comparable { func top() -> Element? { self.max() } }
+extension Array where Element == Int { func tot() -> Int { 0 }; var nn: Int { 1 } }
+extension Box: Q where T: Q { func q() -> Int { t.q() } }
+let z: any Q = Box(t: 1)
+@@@@
+struct S { var v: Int }
+protocol P { associatedtype Item; var items: [Item] { get } }
+protocol Q { func q() -> Int }
+struct Box<T> { var t: T; init(t: T) { self.t = t } }
+extension Box where T: Comparable { func less(_ o: T) -> Bool { t < o }; var me: T { t }; static func make() -> Int { 1 }; init(twice: T) { t = twice }; subscript(i: Int) -> T { t } }
+extension Array where Element: Comparable { func top() -> Element? { self.max() } }
+extension Array where Element == Int { func tot() -> Int { 0 }; var nn: Int { 1 } }
+extension Array: Q where Element: Q { func q() -> Int { 1 } }
+func g<T: Q>(_ t: T) { print(t.q()) }
+g([1])
+@@@@
+struct S { var v: Int }
+protocol P { associatedtype Item; var items: [Item] { get } }
+protocol Q { func q() -> Int }
+struct Box<T> { var t: T; init(t: T) { self.t = t } }
+extension Box where T: Comparable { func less(_ o: T) -> Bool { t < o }; var me: T { t }; static func make() -> Int { 1 }; init(twice: T) { t = twice }; subscript(i: Int) -> T { t } }
+extension Array where Element: Comparable { func top() -> Element? { self.max() } }
+extension Array where Element == Int { func tot() -> Int { 0 }; var nn: Int { 1 } }
+extension Array: Equatable where Element: Q {}
+@@@@
+struct S { var v: Int }
+protocol P { associatedtype Item; var items: [Item] { get } }
+protocol Q { func q() -> Int }
+struct Box<T> { var t: T; init(t: T) { self.t = t } }
+extension Box where T: Comparable { func less(_ o: T) -> Bool { t < o }; var me: T { t }; static func make() -> Int { 1 }; init(twice: T) { t = twice }; subscript(i: Int) -> T { t } }
+extension Array where Element: Comparable { func top() -> Element? { self.max() } }
+extension Array where Element == Int { func tot() -> Int { 0 }; var nn: Int { 1 } }
+extension Array: Comparable where Element: Comparable { static func < (a: [Element], b: [Element]) -> Bool { true } }
+@@@@
+struct S { var v: Int }
+protocol P { associatedtype Item; var items: [Item] { get } }
+protocol Q { func q() -> Int }
+struct Box<T> { var t: T; init(t: T) { self.t = t } }
+extension Box where T: Comparable { func less(_ o: T) -> Bool { t < o }; var me: T { t }; static func make() -> Int { 1 }; init(twice: T) { t = twice }; subscript(i: Int) -> T { t } }
+extension Array where Element: Comparable { func top() -> Element? { self.max() } }
+extension Array where Element == Int { func tot() -> Int { 0 }; var nn: Int { 1 } }
+struct W<T> { var t: T
+func only() -> Int where T == Int { t }
+func bad() where U: Q {} }
+@@@@
+struct S { var v: Int }
+protocol P { associatedtype Item; var items: [Item] { get } }
+protocol Q { func q() -> Int }
+struct Box<T> { var t: T; init(t: T) { self.t = t } }
+extension Box where T: Comparable { func less(_ o: T) -> Bool { t < o }; var me: T { t }; static func make() -> Int { 1 }; init(twice: T) { t = twice }; subscript(i: Int) -> T { t } }
+extension Array where Element: Comparable { func top() -> Element? { self.max() } }
+extension Array where Element == Int { func tot() -> Int { 0 }; var nn: Int { 1 } }
+struct W<T> { var t: T
+func only() -> Int where T == Int { t } }
+print(W(t: 1).only())
+print(W(t: "s").only())
+@@@@
+struct S { var v: Int }
+protocol P { associatedtype Item; var items: [Item] { get } }
+protocol Q { func q() -> Int }
+struct Box<T> { var t: T; init(t: T) { self.t = t } }
+extension Box where T: Comparable { func less(_ o: T) -> Bool { t < o }; var me: T { t }; static func make() -> Int { 1 }; init(twice: T) { t = twice }; subscript(i: Int) -> T { t } }
+extension Array where Element: Comparable { func top() -> Element? { self.max() } }
+extension Array where Element == Int { func tot() -> Int { 0 }; var nn: Int { 1 } }
+func top<T>(_ x: T) where U: Q {}
+@@@@
+struct S { var v: Int }
+protocol P { associatedtype Item; var items: [Item] { get } }
+protocol Q { func q() -> Int }
+struct Box<T> { var t: T; init(t: T) { self.t = t } }
+extension Box where T: Comparable { func less(_ o: T) -> Bool { t < o }; var me: T { t }; static func make() -> Int { 1 }; init(twice: T) { t = twice }; subscript(i: Int) -> T { t } }
+extension Array where Element: Comparable { func top() -> Element? { self.max() } }
+extension Array where Element == Int { func tot() -> Int { 0 }; var nn: Int { 1 } }
+extension Box where T: Comparable { static let x = 1 }
+@@@@
+struct S { var v: Int }
+protocol P { associatedtype Item; var items: [Item] { get } }
+protocol Q { func q() -> Int }
+struct Box<T> { var t: T; init(t: T) { self.t = t } }
+extension Box where T: Comparable { func less(_ o: T) -> Bool { t < o }; var me: T { t }; static func make() -> Int { 1 }; init(twice: T) { t = twice }; subscript(i: Int) -> T { t } }
+extension Array where Element: Comparable { func top() -> Element? { self.max() } }
+extension Array where Element == Int { func tot() -> Int { 0 }; var nn: Int { 1 } }
+extension Array where Element: Q, Element == Int { func both() -> Int { 1 } }
+print([1].both())
+@@@@
+struct S { var v: Int }
+protocol P { associatedtype Item; var items: [Item] { get } }
+protocol Q { func q() -> Int }
+struct Box<T> { var t: T; init(t: T) { self.t = t } }
+extension Box where T: Comparable { func less(_ o: T) -> Bool { t < o }; var me: T { t }; static func make() -> Int { 1 }; init(twice: T) { t = twice }; subscript(i: Int) -> T { t } }
+extension Array where Element: Comparable { func top() -> Element? { self.max() } }
+extension Array where Element == Int { func tot() -> Int { 0 }; var nn: Int { 1 } }
+extension Box where T: Equatable { func m() { var t = t
+t = 1 } }
+Box(t: "a").m()
+@@@@
+struct S { var v: Int }
+protocol P { associatedtype Item; var items: [Item] { get } }
+protocol Q { func q() -> Int }
+struct Box<T> { var t: T; init(t: T) { self.t = t } }
+extension Box where T: Comparable { func less(_ o: T) -> Bool { t < o }; var me: T { t }; static func make() -> Int { 1 }; init(twice: T) { t = twice }; subscript(i: Int) -> T { t } }
+extension Array where Element: Comparable { func top() -> Element? { self.max() } }
+extension Array where Element == Int { func tot() -> Int { 0 }; var nn: Int { 1 } }
+extension Box where T: Sendable { func snd() -> Int { 1 } }
+print(Box(t: 1).snd())
+@@@@
+struct S { var v: Int }
+protocol P { associatedtype Item; var items: [Item] { get } }
+protocol Q { func q() -> Int }
+struct Box<T> { var t: T; init(t: T) { self.t = t } }
+extension Box where T: Comparable { func less(_ o: T) -> Bool { t < o }; var me: T { t }; static func make() -> Int { 1 }; init(twice: T) { t = twice }; subscript(i: Int) -> T { t } }
+extension Array where Element: Comparable { func top() -> Element? { self.max() } }
+extension Array where Element == Int { func tot() -> Int { 0 }; var nn: Int { 1 } }
+func f<T: Numeric>(_ xs: [T]) -> T { var t: T = 0
+for x in xs { t += x }
+return t }
+print(f([1, 2]), f([1.5]))
+print(f(["a"]))
+@@@@
+struct S { var v: Int }
+protocol P { associatedtype Item; var items: [Item] { get } }
+protocol Q { func q() -> Int }
+struct Box<T> { var t: T; init(t: T) { self.t = t } }
+extension Box where T: Comparable { func less(_ o: T) -> Bool { t < o }; var me: T { t }; static func make() -> Int { 1 }; init(twice: T) { t = twice }; subscript(i: Int) -> T { t } }
+extension Array where Element: Comparable { func top() -> Element? { self.max() } }
+extension Array where Element == Int { func tot() -> Int { 0 }; var nn: Int { 1 } }
+extension Box where T: BinaryInteger { func half() -> T { t / 2 } }
+print(Box(t: 9).half())
+print(Box(t: 9.0).half())
+@@@@
+struct S { var v: Int }
+protocol P { associatedtype Item; var items: [Item] { get } }
+protocol Q { func q() -> Int }
+struct Box<T> { var t: T; init(t: T) { self.t = t } }
+extension Box where T: Comparable { func less(_ o: T) -> Bool { t < o }; var me: T { t }; static func make() -> Int { 1 }; init(twice: T) { t = twice }; subscript(i: Int) -> T { t } }
+extension Array where Element: Comparable { func top() -> Element? { self.max() } }
+extension Array where Element == Int { func tot() -> Int { 0 }; var nn: Int { 1 } }
+extension Box where T: Q & Comparable { func h() -> Int { 1 } }
+print(Box(t: 9).h())
+@@@@
+struct S { var v: Int }
+protocol P { associatedtype Item; var items: [Item] { get } }
+protocol Q { func q() -> Int }
+struct Box<T> { var t: T; init(t: T) { self.t = t } }
+extension Box where T: Comparable { func less(_ o: T) -> Bool { t < o }; var me: T { t }; static func make() -> Int { 1 }; init(twice: T) { t = twice }; subscript(i: Int) -> T { t } }
+extension Array where Element: Comparable { func top() -> Element? { self.max() } }
+extension Array where Element == Int { func tot() -> Int { 0 }; var nn: Int { 1 } }
+extension Dictionary where Key == String { func k() -> Int { 1 } }
+print([1: 2].k())
+@@@@
+struct S { var v: Int }
+protocol P { associatedtype Item; var items: [Item] { get } }
+protocol Q { func q() -> Int }
+struct Box<T> { var t: T; init(t: T) { self.t = t } }
+extension Box where T: Comparable { func less(_ o: T) -> Bool { t < o }; var me: T { t }; static func make() -> Int { 1 }; init(twice: T) { t = twice }; subscript(i: Int) -> T { t } }
+extension Array where Element: Comparable { func top() -> Element? { self.max() } }
+extension Array where Element == Int { func tot() -> Int { 0 }; var nn: Int { 1 } }
+extension Optional where Wrapped: Q { func k() -> Int { 1 } }
+let i: Int? = 1
+print(i.k())
+@@@@
+protocol A { func n() -> String }
+extension A { func n() -> String { "A" } }
+struct G<T>: A { var t: T }
+extension G where T: Comparable { func n() -> String { "G" } }
+print(G(t: 1).n())
+@@@@
+protocol A { associatedtype I; var i: I { get } }
+extension A { func n() -> String { "A" } }
+extension A where I: Comparable { func n() -> String { "C" } }
+struct G: A { var i: Int }
+print(G(i: 1).n())
+@@@@
+protocol A { associatedtype I; var i: I { get }; func n() -> String }
+extension A { func n() -> String { "A" } }
+extension A where I: Comparable { func n() -> String { "C" } }
+struct G<I>: A { var i: I }
+print(G(i: true).n())
+print(G(i: 1).n())
+@@@@
+protocol P { func p() -> Int }
+struct S {}
+extension [Int]: P { func p() -> Int { 1 } }
+extension [S?] { func q() {} }
+let x: any P = [1]
+let y: any P = [""]
+@@@@
+struct S {}
+extension Array { init(twice x: Element) where Element: Comparable { self = [x, x] } }
+extension Array where Element: Comparable { init(two x: Element) { self = [x, x] } }
+let x = [S](two: S())
+@@@@
+extension Array { init(twice x: Element) { if count == 0 { self = [x, x] } } }
+@@@@
+struct S {}
+extension Array where Element: Comparable { init(two x: Element) { self = [x, x] } }
+let x = Array(two: S())
+@@@@
+extension Dictionary { init(k: Key) { self.init() } }
+let x = Dictionary(k: 1)
+@@@@
+extension [Int: ] { func f() {} }
+@@@@
+extension Array<Array<Int>> { func f() -> Int { 1 } }
+extension Int? { func g() -> Int { 2 } }
+extension Array<Int>? { func h() -> Int { 3 } }
+extension Foo<Int> { func h() -> Int { 3 } }
+@@@@
+struct S {}
+extension Int?? { func g() -> Int { 2 } }
+extension S? { func h() -> Int { 3 } }
+let a: S? = nil
+print(a.h())
+let i: Int? = 3
+print(i.h())
+@@@@
+func sum<T: Numeric>(_ xs: [T]) -> T { var s: T = 0; for x in xs { s += x }; return s }
+print(sum([1, 2]), sum([1.5, 2]))
+@@@@
+func sum<T: AdditiveArithmetic>(_ xs: [T]) -> T { var s = T.zero; for x in xs { s += x }; return s }
+print(sum([1, 2]), sum([1.5, 2]), Int.zero)
+@@@@
+protocol P {}
+struct Box<T: P> { var x: T }
+struct A: P {}
+struct B { var b: Box<A> }
+print(B(b: Box(x: A())).b.x)
+@@@@
+struct Box<T> { var x: T }
+extension Box: Equatable where T: Equatable {}

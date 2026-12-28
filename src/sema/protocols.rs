@@ -186,7 +186,17 @@ impl Checker {
 
         // Merge extensions.
         let mut proto_members: HashMap<String, Vec<FuncDecl>> = HashMap::new();
-        for ext in extensions {
+        for item in &mut program.items {
+            let (name, generics, methods) = match item {
+                Item::Struct(s) => (&s.name, &s.generics, &mut s.methods),
+                Item::Enum(e) => (&e.name, &e.generics, &mut e.methods),
+                _ => continue,
+            };
+            for m in methods {
+                self.check_requirement_names(&mut m.requires, name, Some(generics))?;
+            }
+        }
+        for mut ext in extensions {
             if let Some(f) = ext.fields.first() {
                 return Err(Diagnostic::error(f.span, "extensions must not contain stored properties"));
             }
@@ -201,16 +211,22 @@ impl Checker {
                         "static stored properties not supported in protocol extensions",
                     ));
                 }
+                self.constrain(&mut ext, None)?;
                 self.proto_ext_members.entry(ext.target.clone()).or_default().extend(ext.methods.iter().cloned());
+                self.default_of.extend(ext.methods.iter().map(|m| (m.name_span.start, ext.target.clone())));
                 proto_members.entry(ext.target.clone()).or_default().extend(ext.methods);
                 continue;
             }
             let target = program.items.iter_mut().find_map(|item| match item {
-                Item::Struct(s) if s.name == ext.target => Some((&mut s.methods, &mut s.statics, &mut s.conforms)),
-                Item::Enum(e) if e.name == ext.target => Some((&mut e.methods, &mut e.statics, &mut e.conforms)),
+                Item::Struct(s) if s.name == ext.target => {
+                    Some((&mut s.methods, &mut s.statics, &mut s.conforms, &s.generics))
+                }
+                Item::Enum(e) if e.name == ext.target => {
+                    Some((&mut e.methods, &mut e.statics, &mut e.conforms, &e.generics))
+                }
                 _ => None,
             });
-            let Some((methods, statics, conforms)) = target else {
+            let Some((methods, statics, conforms, generics)) = target else {
                 let msg = if is_builtin_type(&ext.target) || BUILTIN_PROTOCOLS.contains(&ext.target.as_str()) {
                     format!("extensions of built-in type '{}' are not supported yet", ext.target)
                 } else {
@@ -218,6 +234,7 @@ impl Checker {
                 };
                 return Err(Diagnostic::error(ext.target_span, msg));
             };
+            self.constrain(&mut ext, Some(generics))?;
             methods.extend(ext.methods);
             statics.extend(ext.statics);
             conforms.extend(ext.conforms);
@@ -236,16 +253,24 @@ impl Checker {
                 Item::Enum(e) => e.conforms.clone(),
                 _ => continue,
             };
+            let type_name = match item {
+                Item::Struct(s) => s.name.clone(),
+                Item::Enum(e) => e.name.clone(),
+                _ => continue,
+            };
+            let eq_requires = self.condition(&type_name, &conforms, "Equatable");
             let wants_eq = self.protocol_closure(conforms.into_iter().map(|(p, _)| p)).iter().any(|p| p == "Equatable");
             match item {
                 Item::Struct(s) if self.extended_builtins.contains(&s.name) => {}
                 Item::Struct(s) if wants_eq && !s.is_class && !has_eq(&s.methods) => {
-                    let f = synthesized_eq(&s.name, &s.fields, None, s.name_span);
+                    let mut f = synthesized_eq(&s.name, &s.fields, None, s.name_span);
+                    f.requires = eq_requires;
                     s.methods.push(f);
                     self.synthesized_eq.insert(s.name.clone());
                 }
                 Item::Enum(e) if wants_eq && e.cases.iter().any(|c| !c.payload.is_empty()) && !has_eq(&e.methods) => {
-                    let f = synthesized_eq(&e.name, &[], Some(&e.cases), e.name_span);
+                    let mut f = synthesized_eq(&e.name, &[], Some(&e.cases), e.name_span);
+                    f.requires = eq_requires;
                     e.methods.push(f);
                     self.synthesized_eq.insert(e.name.clone());
                 }
@@ -268,9 +293,9 @@ impl Checker {
                     _ => {}
                 }
             }
-            let (name, methods, conforms) = match item {
-                Item::Struct(s) => (&s.name, &mut s.methods, &s.conforms),
-                Item::Enum(e) => (&e.name, &mut e.methods, &e.conforms),
+            let (name, methods, conforms, generics) = match item {
+                Item::Struct(s) => (&s.name, &mut s.methods, &s.conforms, &s.generics),
+                Item::Enum(e) => (&e.name, &mut e.methods, &e.conforms, &e.generics),
                 _ => continue,
             };
             let mut seen = HashSet::new();
@@ -286,18 +311,28 @@ impl Checker {
             }
             let all = self.protocol_closure(conforms.iter().map(|(p, _)| p.clone()));
             self.declared_conforms.insert(name.clone(), conforms.clone());
+            self.check_conditions(name, generics)?;
             if self.extended_builtins.contains(name)
                 && let Some((_, span)) = conforms.first()
             {
                 self.forward_requirements(name, methods, &all, *span);
             }
             for p in &all {
+                let requires = self.condition(name, conforms, p);
                 for m in proto_members.get(p).into_iter().flatten() {
-                    let has_own = methods
-                        .iter()
-                        .any(|x| x.kind == m.kind && x.name == m.name && param_labels(x) == param_labels(m));
+                    // (A constrained member may be missing in an instance,
+                    // so both stay; see `applicable`.)
+                    let has_own = methods.iter().any(|x| {
+                        x.kind == m.kind
+                            && x.name == m.name
+                            && param_labels(x) == param_labels(m)
+                            && x.requires.is_empty()
+                            && (m.requires.is_empty() || self.default_of.get(&x.name_span.start) != Some(p))
+                    });
                     if !has_own {
-                        methods.push(m.clone());
+                        let mut m = m.clone();
+                        m.requires.splice(0..0, requires.iter().cloned());
+                        methods.push(m);
                     }
                 }
             }
@@ -368,11 +403,18 @@ impl Checker {
     }
 
     /// Records the protocols type `id` conforms to (inherited ones too).
-    pub(super) fn register_conformances(&mut self, id: StructId, decl_name: &str) {
-        if let Some(declared) = self.declared_conforms.get(decl_name) {
-            let all = self.protocol_closure(declared.iter().map(|(p, _)| p.clone()));
-            self.conformances.insert(id, all);
+    pub(super) fn register_conformances(&mut self, id: StructId, decl_name: &str) -> Result<()> {
+        let Some(declared) = self.declared_conforms.get(decl_name).cloned() else { return Ok(()) };
+        let mut met = Vec::new();
+        for (p, _) in declared {
+            let condition = self.conditions.get(&(decl_name.to_string(), p.clone())).cloned().unwrap_or_default();
+            if self.unmet_requirement(id, &condition)?.is_none() {
+                met.push(p);
+            }
         }
+        let all = self.protocol_closure(met);
+        self.conformances.insert(id, all);
+        Ok(())
     }
 
     /// Checks that type `id` meets the requirements of its protocols.
@@ -615,7 +657,7 @@ impl Checker {
         if p == "Sendable" {
             return self.is_sendable(t, &mut Vec::new());
         }
-        if self.extension_conforms(t, p) {
+        if self.extension_conforms(t, p) || self.number_conforms(t, p) {
             return true;
         }
         let (Type::Struct(id) | Type::Enum(id) | Type::Class(id)) = t else {
@@ -630,7 +672,10 @@ impl Checker {
         if p == "AnyObject" {
             return matches!(t, Type::Class(_)) && !self.struct_info(id).noncopyable;
         }
-        if matches!(p, "Equatable" | "Hashable") && self.struct_info(id).is_simple_enum() {
+        if matches!(p, "Equatable" | "Hashable")
+            && self.struct_info(id).is_simple_enum()
+            && !self.payload_enums.contains(&id)
+        {
             return true;
         }
         let mut c = Some(id);
@@ -967,6 +1012,7 @@ fn synthesized_eq(type_name: &str, fields: &[FieldDecl], cases: Option<&[EnumCas
         name: "==".into(),
         name_span: span,
         generics: Vec::new(),
+        requires: Vec::new(),
         params: vec![param("lhs"), param("rhs")],
         ret: Some(TypeRef { kind: TypeRefKind::Name("Bool".into()), span }),
         body: Block { stmts: body },
