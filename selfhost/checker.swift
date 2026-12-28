@@ -4727,6 +4727,11 @@ struct Checker {
         if structs[inst] != nil {
             return .named(inst)
         }
+        // A generic declaration's signature, checked with stand-in type
+        // arguments (`Int`): only its shape matters, so no instance is made.
+        if !placeholders.isEmpty {
+            return .unknown
+        }
         // A type that holds a bigger instance of itself would never end.
         var nesting = 0
         for ch in inst where ch == "<" {

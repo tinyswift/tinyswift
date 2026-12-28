@@ -13,7 +13,7 @@ literal.insert("x", at: literal.startIndex)
 literal.insert("y", at: literal.endIndex)
 print(literal)
 var empty = ""
-empty.insert("z", at: empty.startIndex)
+empty.insert(Character("\(literal.count)"), at: empty.startIndex)
 print(empty)
 struct Line { var text = "head tail" }
 var line = Line()
