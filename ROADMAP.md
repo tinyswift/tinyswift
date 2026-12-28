@@ -1074,9 +1074,15 @@ Status: ✅ done · 🚧 in progress · ⏳ planned
 * ✅ **The command line tool in tinyswift** (`selfhost/driver`): options,
   packages, tests, C libraries, error reports (as text and as JSON, with
   notes and fix-its), `fmt`, the language server, the tool server and
-  `import-c`. The Rust compiler only optimizes, interprets, generates code and
-  links, and does what is not ported yet (the C back end).
+  `import-c`. The Rust compiler optimizes, interprets and generates machine
+  code and WebAssembly.
   `scripts/bootstrap.sh` builds the tool with itself.
+* ✅ **The C back end in tinyswift** (`selfhost/driver/cbackend.swift`): it
+  makes C from tinyIR, not from the syntax tree as `src/codegen_c.rs` does,
+  so C gets the same front end, optimizer and runtime library as the other
+  back ends. The tool built from its own C compiles itself to the same C.
+  The C also runs without an operating system, with an array as memory.
+  Still Rust only: `--no-alloc` and volatile registers, for firmware.
 
 ## How we keep it honest
 
