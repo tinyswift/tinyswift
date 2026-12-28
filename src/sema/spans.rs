@@ -102,19 +102,35 @@ impl Checker {
     /// Whether values of type `t` are nothing but bits (`BitwiseCopyable`):
     /// without references.
     pub(super) fn is_bitwise_copyable(&self, t: Type) -> bool {
+        self.only_bits(t, &mut Vec::new())
+    }
+
+    /// The same, inside the types `outer` (one that contains itself is an
+    /// error found later).
+    fn only_bits(&self, t: Type, outer: &mut Vec<Type>) -> bool {
         if let Some(e) = t.optional_inner() {
-            return self.is_bitwise_copyable(e);
+            return self.only_bits(e, outer);
         }
         if let Some(elems) = t.tuple_elems() {
-            return elems.iter().all(|(_, e)| self.is_bitwise_copyable(*e));
+            return elems.iter().all(|(_, e)| self.only_bits(*e, outer));
         }
+        if outer.contains(&t) {
+            return true;
+        }
+        outer.push(t);
+        let bits = self.own_bits(t, outer);
+        outer.pop();
+        bits
+    }
+
+    fn own_bits(&self, t: Type, outer: &mut Vec<Type>) -> bool {
         match t {
             Type::Struct(id) => {
                 // The library's types only if Swift's are.
                 let info = self.struct_info(id);
                 !info.noncopyable
                     && self.span_type(t).is_none()
-                    && info.fields.iter().all(|f| self.is_bitwise_copyable(f.ty))
+                    && info.fields.iter().all(|f| self.only_bits(f.ty, outer))
             }
             Type::Enum(id) => {
                 let info = self.struct_info(id);
@@ -122,7 +138,7 @@ impl Checker {
                     && info
                         .cases
                         .iter()
-                        .all(|c| c.boxed.is_none() && c.payload.iter().all(|p| self.is_bitwise_copyable(p.1)))
+                        .all(|c| c.boxed.is_none() && c.payload.iter().all(|p| self.only_bits(p.1, outer)))
             }
             _ => is_c_scalar(t) || t.pointer_info().is_some(),
         }
@@ -131,6 +147,12 @@ impl Checker {
     /// How a `t` is laid out in memory, if raw spans can tell: numbers,
     /// `Bool`s and structs of those.
     fn raw_layout(&self, t: Type) -> Option<RawLayout> {
+        self.layout_inside(t, &mut Vec::new())
+    }
+
+    /// The same, inside the types `outer`, which cannot be part of
+    /// themselves.
+    fn layout_inside(&self, t: Type, outer: &mut Vec<Type>) -> Option<RawLayout> {
         if is_c_scalar(t) {
             let size = match t {
                 Type::Bool => 1,
@@ -141,10 +163,14 @@ impl Checker {
             return Some(RawLayout { size, stride: size, alignment: size, scalar: true });
         }
         let Type::Struct(id) = t else { return None };
+        if outer.contains(&t) {
+            return None;
+        }
+        outer.push(t);
         let info = self.struct_info(id);
         let (mut size, mut alignment) = (0, 1);
         for f in &info.fields {
-            let l = self.raw_layout(f.ty)?;
+            let l = self.layout_inside(f.ty, outer)?;
             // Swift puts what follows a struct right after its last
             // property, C after its padding.
             if l.size != l.stride {
@@ -153,6 +179,7 @@ impl Checker {
             size = u64::next_multiple_of(size, l.alignment) + l.size;
             alignment = alignment.max(l.alignment);
         }
+        outer.pop();
         let stride = u64::next_multiple_of(size, alignment);
         (size > 0).then_some(RawLayout { size, stride, alignment, scalar: false })
     }

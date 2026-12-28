@@ -1031,21 +1031,25 @@ extension Checker {
     // ---- the bytes of spans (src/sema/spans.rs) ----
 
     // Whether values of type `t` are nothing but bits, without references.
-    func isBitwiseCopyable(_ t: Ty) -> Bool {
+    func isBitwiseCopyable(_ t: Ty, _ outer: [String] = []) -> Bool {
         switch t {
         case .optional(let e):
-            return isBitwiseCopyable(e)
+            return isBitwiseCopyable(e, outer)
         case .tuple(_, let elems):
-            return elems.allSatisfy { isBitwiseCopyable($0) }
+            return elems.allSatisfy { isBitwiseCopyable($0, outer) }
         case .named(let n):
             guard let info = structs[n], !info.isClass, !info.noncopyable, spanType(t) == nil else {
                 return false
             }
-            for c in info.cases where c.indirect || !c.payload.allSatisfy({ isBitwiseCopyable($0) }) {
+            // One that contains itself is an error found later.
+            if outer.contains(n) {
+                return true
+            }
+            for c in info.cases where c.indirect || !c.payload.allSatisfy({ isBitwiseCopyable($0, outer + [n]) }) {
                 return false
             }
             for f in info.fields {
-                guard let ft = f.ty, isBitwiseCopyable(ft) else {
+                guard let ft = f.ty, isBitwiseCopyable(ft, outer + [n]) else {
                     return false
                 }
             }
@@ -1057,7 +1061,7 @@ extension Checker {
 
     // How a `t` is laid out in memory, if raw spans can tell: numbers,
     // `Bool`s and structs of those.
-    func rawLayout(_ t: Ty) -> RawLayout? {
+    func rawLayout(_ t: Ty, _ outer: [String] = []) -> RawLayout? {
         if isNumeric(t) || same(t, .bool) {
             var size = 8
             if let info = intInfo(t) {
@@ -1069,7 +1073,9 @@ extension Checker {
             }
             return RawLayout(size: size, stride: size, alignment: size, scalar: true)
         }
-        guard case .named(let n) = t, let info = structs[n], !info.isEnum, !info.isClass, !info.noncopyable else {
+        guard case .named(let n) = t, let info = structs[n], !info.isEnum, !info.isClass, !info.noncopyable,
+            !outer.contains(n)
+        else {
             return nil
         }
         var size = 0
@@ -1077,7 +1083,7 @@ extension Checker {
         for f in info.fields {
             // Swift puts what follows a struct right after its last
             // property, C after its padding.
-            guard let ft = f.ty, let l = rawLayout(ft), l.size == l.stride else {
+            guard let ft = f.ty, let l = rawLayout(ft, outer + [n]), l.size == l.stride else {
                 return nil
             }
             size = (size + l.alignment - 1) / l.alignment * l.alignment + l.size
