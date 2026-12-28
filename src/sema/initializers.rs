@@ -331,7 +331,8 @@ impl Walk<'_> {
             let StmtKind::Expr(e) = &s.kind else { unreachable!() };
             self.expr(e, st)?;
             if let Some(f) = self.fields.iter().find(|f| !before.all.contains(f)) {
-                let call = if self.implicit == Some(address(s)) { "implicitly generated super.init" } else { "super.init" };
+                let call =
+                    if self.implicit == Some(address(s)) { "implicitly generated super.init" } else { "super.init" };
                 return Err(Some(Diagnostic::error(
                     s.span,
                     format!("property 'self.{f}' not initialized at {call} call"),

@@ -600,8 +600,9 @@ Status: ✅ done · 🚧 in progress · ⏳ planned
   Classes and actors own noncopyable stored properties, which can be
   borrowed, changed in place and replaced but not moved out.
   Initializers can assign `self` or call another initializer; the object
-  they started with is freed without running `deinit`. Doing so after
-  `self` already has values is rejected for now.
+  they started with is freed without running `deinit`, or destroyed if it
+  already had all its values (having only some of them is an error, as in
+  Swift).
 * ✅ Static exclusivity enforcement: overlapping `inout` arguments, and an
   `inout` argument overlapping a `mutating` method's receiver, are compile
   errors (distinct stored properties may be accessed at once; array
@@ -615,7 +616,9 @@ Status: ✅ done · 🚧 in progress · ⏳ planned
   (`src/sema/exclusivity.rs`), so it notes an access only if the function
   called may get to code that uses the same storage, and looks for noted
   accesses only in that code: the examples and benchmarks have no checks
-  at all. Each task has its own list of accesses in progress. The other
+  at all. A `switch` over a noncopyable value in such storage reads it while
+  its cases run, and a `MutableSpan` of it uses it until the span's last use
+  (`src/sema/holds.rs`). Each task has its own list of accesses in progress. The other
   arguments of a call are now evaluated before the access starts, so
   `add(&c.x, c.bump())` gives the same result in every back end.
 * 🚧 `Span`/`InlineArray`-style safe views over contiguous memory:
@@ -637,9 +640,10 @@ Status: ✅ done · 🚧 in progress · ⏳ planned
   for integers, floating point, `Bool` and structs of those (whose bytes
   are a copy, so `mutableBytes` needs numbers). `BitwiseCopyable` is a
   constraint for generic code.
-  Still to come: storage inline rather than in a fixed-size array,
-  `mutableSpan` of an object's property. (Functions that return
-  spans need `@_lifetime`, which is experimental in Swift 6.2.)
+  `var span = object.array.mutableSpan` works on properties of objects too:
+  what else uses the array meanwhile stops the program.
+  Still to come: storage inline rather than in a fixed-size array.
+  (Functions that return spans need `@_lifetime`, which is experimental in Swift 6.2.)
 * ✅ Changing a part of what a type's own subscript returns
   (`grid[row, column].count += 1`): the element is read, changed and
   written back once, and the index evaluated once.
@@ -670,8 +674,10 @@ Status: ✅ done · 🚧 in progress · ⏳ planned
   (`func load() throws -> T`, `init(...) throws`); a method that doesn't
   throw still meets them, and calls through `any P` check for errors.
   Class initializers may throw too, also through `try super.init(...)`;
-  a failing one frees the new object (for now not in classes with a
-  `deinit`, which Swift runs once every stored property is set).
+  a failing one frees the new object, and runs the `deinit` of each class
+  in the hierarchy whose stored properties were all set, as in Swift
+  (`src/sema/initializers.rs`, which also checks that every path through an
+  initializer sets all of them).
 * ✅ Concurrency, step 1: `async` functions, `await`, `Task` (and
   `Task<T, Never>`), `async let` and actors, type-checked as in Swift
   (await marking, async contexts, actor isolation), with tasks run eagerly
