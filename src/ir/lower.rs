@@ -4235,6 +4235,14 @@ impl<'a> FnBuilder<'a> {
                 let strip = self.one(&args[0].value)?;
                 Ok(self.emit_call("rt:_tsReadLine", vec![strip], &[Type::Bool, Type::String]))
             }
+            CallTarget::Builtin(name) if name == "__tsGetShared" => {
+                let p = self.one(&args[0].value)?;
+                let i = self.one(&args[1].value)?;
+                let v = self.load_element(p, i, e.ty);
+                self.retain(&v);
+                self.release(&[p]);
+                Ok(v)
+            }
             CallTarget::Builtin(name) => self.builtin(e, name, args).map(|v| v.into_iter().collect()),
             _ => Err(unsupported(e.span, "this kind of call")),
         }
@@ -4361,6 +4369,22 @@ impl<'a> FnBuilder<'a> {
                 let v = self.expr(&args[2].value)?;
                 self.set_shared(p, i, args[0].value.ty.array_elem().unwrap(), &v);
                 return Ok(None);
+            }
+            "__tsRawItems" => return Ok(Some(self.one(&args[0].value)?)),
+            "__tsRawLoad" | "__tsRawStore" => {
+                let p = self.one(&args[0].value)?;
+                let i = self.one(&args[1].value)?;
+                let at = self.emit(Type::Int, Op::Binary(BinOp::WAdd, p, i));
+                let r = match args.get(2) {
+                    Some(v) => {
+                        let v = self.one(&v.value)?;
+                        self.emit_void(Op::Store(at, v, array::ITEMS));
+                        None
+                    }
+                    None => Some(self.emit(e.ty, Op::Load(at, array::ITEMS))),
+                };
+                self.release(&[p]);
+                return Ok(r);
             }
             "__tsVolatileLoad" | "__tsVolatileStore" => {
                 return Err(unsupported(e.span, "memory-mapped registers (they need the C backend)"));

@@ -945,6 +945,12 @@ struct MutableRawSpan: ~Copyable {
     var bytes: RawSpan {
         return RawSpan(__items: __items, __start: __start, __count: __count)
     }
+    func __load<T>(_ offset: Int, _ size: Int, _ alignment: Int) -> T {
+        return bytes.__load(offset, size, alignment)
+    }
+    func __loadStruct<T>(_ offset: Int, _ size: Int, _ alignment: Int) -> T {
+        return bytes.__loadStruct(offset, size, alignment)
+    }
     mutating func __store<T>(_ value: T, _ offset: Int, _ size: Int) {
         __tsCheckBytes(__start, offset, size, 1, __count)
         __tsRawStore(__items, __start + offset, value)

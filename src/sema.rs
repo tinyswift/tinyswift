@@ -710,7 +710,7 @@ fn check_program(mut program: Program, intrinsics: bool) -> Result<Checked> {
         Item::Enum(e) => e.name == "Task",
         _ => false,
     });
-    if !cx.intrinsics && !stdlib::own_names(&program).contains("Span") {
+    if !cx.intrinsics {
         spans::check_types(&program)?;
     }
     if !cx.intrinsics {
@@ -2225,7 +2225,7 @@ impl Checker {
                         format!("invalid redeclaration of '{}'", sig.display()),
                     ));
                 }
-                if self.struct_info(id).is_class {
+                if self.struct_info(id).is_class && !self.struct_info(id).noncopyable {
                     return Err(Diagnostic::error(
                         m.name_span,
                         format!("overloading '{}' by parameter type is not supported in classes yet", sig.display()),
@@ -5224,7 +5224,7 @@ impl Checker {
                 // from the unchecked base.
                 let unchecked = matches!(
                     field.as_str(),
-                    "utf8" | "unicodeScalars" | "span" | "mutableSpan" | "startIndex" | "endIndex" | "capitalized"
+                    "utf8" | "unicodeScalars" | "span" | "mutableSpan" | "bytes" | "mutableBytes" | "startIndex" | "endIndex" | "capitalized"
                 )
                 .then(|| (**base).clone());
                 let bt = self.expr(base, None)?;
@@ -5323,6 +5323,14 @@ impl Checker {
                         args: vec![Arg { label: None, value: Expr::new(ExprKind::InOut(Box::new(place)), span) }],
                         target: CallTarget::Unresolved,
                     };
+                    return self.expr(e, expected);
+                }
+                if matches!(field.as_str(), "bytes" | "mutableBytes")
+                    && let Some(elem) = self.span_element(bt)
+                    && let Some(base) = unchecked.clone()
+                {
+                    let (field, fspan) = (field.clone(), *fspan);
+                    self.span_bytes(e, base, elem, &field, fspan)?;
                     return self.expr(e, expected);
                 }
                 if let Some((pt, _)) = bt.pointer_info() {
@@ -6668,6 +6676,9 @@ impl Checker {
                     || plain_expr(recv))
                 .then(|| (**recv).clone());
                 let rt = self.expr(recv, None)?;
+                // `rawSpan.unsafeLoad(fromByteOffset: i, as: T.self)` ...
+                let load = self.raw_span_call(rt, name, *name_span, args)?;
+                let expected = load.or(expected);
                 if name == "withLock"
                     && self.is_mutex(rt)
                     && let Some(call) = self.with_lock(recv, args, *name_span)
@@ -9165,6 +9176,35 @@ impl Checker {
                 self.expr(&mut args[2].value, Some(elem))?;
                 self.convert(&mut args[2].value, elem)?;
                 Type::Void
+            }
+            // The same element read, both without a check of the index.
+            "__tsGetShared" => {
+                expect_args(name, args, &[None, None], span)?;
+                let t = self.expr(&mut args[0].value, None)?;
+                self.expr(&mut args[1].value, Some(Type::Int))?;
+                self.convert(&mut args[1].value, Type::Int)?;
+                t.array_elem().expect("array")
+            }
+            // The array of numbers or `Bool`s itself, for `__tsRawLoad` and
+            // `__tsRawStore`: they read and write a scalar at a byte offset
+            // from its first element (`RawSpan`).
+            "__tsRawItems" => {
+                expect_args(name, args, &[None], span)?;
+                self.expr(&mut args[0].value, None)?;
+                Type::array(Type::UInt8)
+            }
+            "__tsRawLoad" | "__tsRawStore" => {
+                let store = name == "__tsRawStore";
+                expect_args(name, args, &[None, None, None][..2 + store as usize], span)?;
+                self.expr(&mut args[0].value, None)?;
+                self.expr(&mut args[1].value, Some(Type::Int))?;
+                self.convert(&mut args[1].value, Type::Int)?;
+                if store {
+                    self.expr(&mut args[2].value, None)?;
+                    Type::Void
+                } else {
+                    expected.unwrap_or(Type::Void)
+                }
             }
             // Memory-mapped registers (`VOLATILE`): a fixed-width integer
             // at an address, read or written exactly once.

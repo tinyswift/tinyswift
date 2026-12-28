@@ -4124,13 +4124,32 @@ impl<'a> Gen<'a> {
                 let (at, old) = (self.fresh(), self.fresh());
                 let ct = c_type(t);
                 let v = self.retain_e(t, &vals[2]);
-                self.line(&format!("{ct} *{at} = ({ct} *)ts_arr_at({}, {});", vals[0], vals[1]));
+                self.line(&format!("{ct} *{at} = ({ct} *){}->items + {};", vals[0], vals[1]));
                 self.line(&format!("{ct} {old} = *{at};"));
                 self.line(&format!("*{at} = {v};"));
                 match self.release_s(t, &old) {
                     Some(r) => self.line(&r),
                     None => self.line(&format!("(void){old};")),
                 }
+                "0".into()
+            }
+            "__tsGetShared" => {
+                let t = self.fresh();
+                let ct = c_type(e.ty);
+                self.line(&format!("{ct} {t} = (({ct} *){}->items)[{}];", vals[0], vals[1]));
+                t
+            }
+            "__tsRawItems" => vals[0].clone(),
+            "__tsRawLoad" => {
+                let t = self.fresh();
+                let ct = c_type(e.ty);
+                self.line(&format!("{ct} {t}; memcpy(&{t}, {}->items + {}, sizeof {t});", vals[0], vals[1]));
+                t
+            }
+            "__tsRawStore" => {
+                let t = self.fresh();
+                let ct = c_type(args[2].value.ty);
+                self.line(&format!("{ct} {t} = {}; memcpy({}->items + {}, &{t}, sizeof {t});", vals[2], vals[0], vals[1]));
                 "0".into()
             }
             // Memory-mapped hardware registers (`import _Volatile`).
