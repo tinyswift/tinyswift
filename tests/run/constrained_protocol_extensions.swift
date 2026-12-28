@@ -42,13 +42,13 @@ struct Box<T: Named> { var t: T }
 struct B { var b: Box<A> }
 print(B(b: Box(t: A())).b.t.name)
 protocol Base { func n() -> String; func m() -> String }
-protocol B: Base { associatedtype T; var t: T { get } }
+protocol Based: Base { associatedtype T; var t: T { get } }
 extension Base { func n() -> String { "A" }; func m() -> String { "mA" } }
-extension B where T: Comparable { func n() -> String { "B cmp" } }
-extension B where T == Int { func m() -> String { "B int" } }
-struct X: B { var t: Int }
-struct Y: B { var t: Bool }
-struct Z: B { var t: String; func n() -> String { "Z" } }
+extension Based where T: Comparable { func n() -> String { "B cmp" } }
+extension Based where T == Int { func m() -> String { "B int" } }
+struct X: Based { var t: Int }
+struct Y: Based { var t: Bool }
+struct Z: Based { var t: String; func n() -> String { "Z" } }
 func both<V: Base>(_ v: V) -> String { v.n() + " " + v.m() }
 print(both(X(t: 1)), both(Y(t: true)), both(Z(t: "")))
 let all: [any Base] = [X(t: 1), Y(t: false), Z(t: "q")]
