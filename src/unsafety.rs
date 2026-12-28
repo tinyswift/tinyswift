@@ -154,6 +154,12 @@ impl Walker<'_> {
         {
             return Some(format!("'{name}', which is declared '@unsafe'"));
         }
+        // `unsafeLoad` (see `sema::spans`).
+        if let ExprKind::Call { callee: Callee::Method(_, name, _), .. } = &e.kind
+            && matches!(name.as_str(), "__load" | "__loadStruct")
+        {
+            return Some("'unsafeLoad', which is declared '@unsafe'".into());
+        }
         None
     }
 

@@ -1231,10 +1231,14 @@ func isSelf(_ e: Expr) -> Bool {
     return false
 }
 
-// The arguments of `self.init(...)`.
-func selfInitArgs(_ e: Expr) -> [Arg]? {
+// What `self.init(...)`, perhaps after `try`, gives `self` in type `t`:
+// `T(...)`.
+func selfInitValue(_ e: Expr, _ t: String) -> Expr? {
+    if case .tryExpr("plain", let inner) = e.kind, let value = selfInitValue(inner, t) {
+        return Expr.tryExpr("plain", value).placed(like: e)
+    }
     if case .call(.method(let base, "init"), let args) = e.kind, isSelf(base) {
-        return args
+        return Expr.call(selfInitializer(t), args).placed(like: e)
     }
     return nil
 }
@@ -1282,6 +1286,17 @@ func hasStmt(_ b: [Stmt], _ pred: (Stmt) -> Bool) -> Bool {
             for c in cases where hasStmt(c.body, pred) {
                 return true
             }
+        case .doCatch(let body, let catches):
+            if hasStmt(body, pred) {
+                return true
+            }
+            for c in catches where hasStmt(c.body, pred) {
+                return true
+            }
+        case .labeled(_, let body):
+            if hasStmt([body], pred) {
+                return true
+            }
         default:
             break
         }
@@ -1303,14 +1318,14 @@ func selfInitializer(_ n: String) -> Callee {
 // `self.init(...)`, before it is checked.
 func isSelfInit(_ s: Stmt) -> Bool {
     if case .expr(let e) = s.kind {
-        return selfInitArgs(e) != nil
+        return selfInitValue(e, "") != nil
     }
     return false
 }
 
 let builtinProtocols = [
     "Equatable", "Hashable", "Comparable", "CustomStringConvertible", "Sequence", "IteratorProtocol", "Sendable",
-    "CaseIterable",
+    "CaseIterable", "BitwiseCopyable",
 ]
 
 // Rust's `is_builtin_type`.
@@ -1441,78 +1456,6 @@ func isOpaqueUnknown(_ t: Ty) -> Bool {
 
 func opaqueKey(_ f: FuncDecl, _ owner: String?) -> String {
     return (owner ?? "") + "." + f.kind + "." + f.name + "(" + paramLabels(f).joined(separator: ":") + ")"
-}
-
-// Whether the initializer body `b` assigns `self` (or calls another
-// initializer) after a value was already given to `self` or one of its
-// stored properties `fields`. `set` is whether one was.
-func replacesSelf(_ b: [Stmt], _ fields: [FieldInfo], _ set: inout Bool) -> Stmt? {
-    for s in b {
-        var whole = false
-        var found: Stmt? = nil
-        switch s.kind {
-        case .expr(let e) where selfInitArgs(e) != nil:
-            whole = true
-        case .assign(let target, _, _) where isSelf(target):
-            whole = true
-        case .assign(let target, _, _):
-            switch target.kind {
-            case .name(let n):
-                for f in fields where f.name == n {
-                    set = true
-                }
-            case .member(let base, _) where isSelf(base):
-                set = true
-            default:
-                break
-            }
-        case .ifStmt(_, let then, let els):
-            found = replacesSelfIn([then, els ?? []], fields, &set)
-        case .switchStmt(_, let cases):
-            found = replacesSelfIn(cases.map { $0.body }, fields, &set)
-        case .doCatch(let body, let catches):
-            found = replacesSelf(body, fields, &set)
-            if found == nil {
-                found = replacesSelfIn(catches.map { $0.body }, fields, &set)
-            }
-        case .guardStmt(_, let els):
-            found = replacesSelfIn([els], fields, &set)
-        case .block(let inner), .deferStmt(let inner):
-            found = replacesSelf(inner, fields, &set)
-        case .whileStmt(_, let body), .repeatWhile(let body, _), .forRange(_, _, _, _, let body),
-                .forEach(_, _, _, let body):
-            found = replacesSelf(body, fields, &set)
-            if found == nil {
-                // The body may run again.
-                found = replacesSelf(body, fields, &set)
-            }
-        default:
-            break
-        }
-        if found != nil {
-            return found
-        }
-        if whole {
-            if set {
-                return s
-            }
-            set = true
-        }
-    }
-    return nil
-}
-
-func replacesSelfIn(_ branches: [[Stmt]], _ fields: [FieldInfo], _ set: inout Bool) -> Stmt? {
-    let before = set
-    for b in branches {
-        var inner = before
-        let found = replacesSelf(b, fields, &inner)
-        set = set || inner
-        if found != nil {
-            return found
-        }
-    }
-    return nil
 }
 
 struct InstanceWork {
@@ -1660,6 +1603,11 @@ struct Checker {
     var finalClasses: [String] = []
     // How many optional chains (`a?.b`) enclose the expression.
     var optDepth = 0
+    // Where the name `mutableSpan` is, if the initial value of the variable
+    // being declared is `place.mutableSpan`: the span uses the place while
+    // it lasts, which selfhost/access.swift can only tell for a variable.
+    // `noPlace - 1` once all of them are known to be right.
+    var declaredSpan = noPlace
     // Numbers hidden temporaries.
     var counter = 0
     // How the call checked last was resolved, for the ownership checker,
@@ -1707,9 +1655,9 @@ struct Checker {
     // The type whose static member is being checked.
     var staticCtx: String? = nil
     var inInit = false
-    // The stored properties an initializer assigns.
-    var assigned: [String] = []
-    var assignedSelf = false
+    // What the function being checked may not use yet, if it is an
+    // initializer.
+    var starting = Starting()
     // The structs in declaration order.
     var structOrder: [String] = []
     // The classes, superclasses first.
@@ -3053,6 +3001,20 @@ struct Checker {
                 }
             case "Sendable":
                 try checkSendable(name, info)
+            case "BitwiseCopyable":
+                var held: [Ty] = []
+                for f in info.fields {
+                    held.append(f.ty ?? .void)
+                }
+                for c in info.cases {
+                    held += c.payload
+                }
+                for t in held where !isBitwiseCopyable(t) {
+                    throw failP.noted("it holds a '\(display(t))', which is not 'BitwiseCopyable'")
+                }
+                if info.isClass {
+                    throw failP.noted("a class is a reference")
+                }
             case "CaseIterable":
                 break
             case "Encodable", "Decodable":
@@ -3502,13 +3464,7 @@ struct Checker {
         uncheckedSendable = source.uncheckedSendable
         finalClasses = source.finalClasses
         foundation = source.imports.contains("Foundation")
-        var ownSpan = false
-        for item in source.items where itemName(item) == "Span" {
-            ownSpan = true
-        }
-        if !ownSpan {
-            try checkSpans(source.items)
-        }
+        try checkSpans(source.items)
         var kept: [Item] = []
         var items = source.items
         for item in items {
@@ -3523,7 +3479,7 @@ struct Checker {
         }
         let libraryDecls = try libraryItems(source)
         items += libraryDecls
-        let merged = try resolveExtensions(items)
+        let merged = addFlags(try resolveExtensions(items))
         try checkExposure(merged)
         for item in merged {
             switch item {
@@ -4049,7 +4005,7 @@ struct Checker {
         if !structs.keys.contains(where: { spanType(.named($0)) != nil }) {
             return
         }
-        var top = SpanWalk(Mover(self))
+        let top = SpanWalk(Mover(self))
         for item in items {
             if case .statement(let st) = item {
                 try top.stmt(st)
@@ -4078,7 +4034,7 @@ struct Checker {
         var m = Mover(self)
         m.c.typeParams = types
         try m.enter(f, sig, owner)
-        var walk = SpanWalk(m)
+        let walk = SpanWalk(m)
         try walk.block(f.body)
     }
 
@@ -4212,7 +4168,7 @@ struct Checker {
             if fieldNamed(info, f.name) != nil {
                 throw CheckError(message: "invalid redeclaration of '\(f.name)'", at: f.at, end: f.end)
             }
-            if f.name.hasPrefix("$") && f.name != "$discarded" && !f.name.hasPrefix("$lazy_") {
+            if f.name.hasPrefix("$") && !isFlag(f.name) && !f.name.hasPrefix("$lazy_") {
                 throw Unsupported(what: "this field")
             }
             var ty: Ty? = nil
@@ -5215,32 +5171,6 @@ struct Checker {
             }
             structs[name] = info
         }
-        // A failing class initializer frees its object without running
-        // `deinit`, which Swift runs once all stored properties are set.
-        var deinits: [String] = []
-        var failing: [String: Int] = [:]
-        for item in file.items {
-            if case .typeDecl(let d) = item {
-                for m in d.body.methods {
-                    if m.kind == "deinit" {
-                        deinits.append(d.name)
-                    } else if m.kind == "init" && m.throwing {
-                        if failing[d.name] == nil {
-                            failing[d.name] = m.nameAt
-                        }
-                    }
-                }
-            }
-        }
-        for name in classOrder where deinits.contains(name) {
-            var c: String? = name
-            while let n = c {
-                if let place = failing[n] {
-                    throw CheckError(message: "initializers of classes with a 'deinit' cannot throw yet", at: place)
-                }
-                c = structs[n]!.superclass
-            }
-        }
     }
 
     // The `init()` that class `name` gets from the compiler.
@@ -5357,18 +5287,15 @@ struct Checker {
                     message: "'super.init' isn't called on all paths before returning from initializer", at: f.nameAt)
             }
         }
-        if f.kind == "init", let o = owner, isNoncopyableStruct(.named(o)) {
-            // Only an initializer without `self.init` sets the defaults.
-            var set = structs[o]!.fields.contains(where: { $0.hasDefault && $0.name != "$discarded" })
-                && !hasStmt(f.body) { isSelfInit($0) }
-            if let s = replacesSelf(f.body, structs[o]!.fields, &set) {
-                throw CheckError(
-                    message:
-                    "replacing a 'self' that already has values is not supported yet in an initializer of a noncopyable type", at: s.at,
-                    end: s.end
-                )
-            }
+        var missing: [String] = []
+        let outside = starting
+        starting = Starting()
+        if f.kind == "init", let o = owner {
+            let found = try followInit(f, o)
+            missing = found.0
+            starting.unsetAt = found.2
         }
+        starting.outerClosures = closureBases.count
         let saved = scopes
         let isLocal = localFunction
         localFunction = false
@@ -5416,8 +5343,6 @@ struct Checker {
             selfMutating = sig.isMutating || (f.consuming && owner != nil && structs[owner!]!.noncopyable)
         }
         inInit = isInit
-        assigned = []
-        assignedSelf = false
         let savedThrows = (throwCtx, tryDepth)
         throwCtx = [ThrowCtx(kind: "func", ty: sig.throwsType)]
         tryDepth = 0
@@ -5435,6 +5360,7 @@ struct Checker {
         staticCtx = nil
         selfMutating = false
         inInit = false
+        starting = outside
         ret = nil
         scopes = saved
         if isInit, let o = owner {
@@ -5442,21 +5368,11 @@ struct Checker {
                 throw CheckError(
                     message: "'self.init' isn't called on all paths before returning from initializer", at: f.nameAt)
             }
-            if assignedSelf {
-                return
-            }
-            let info = structs[o]!
-            var missing: [String] = info.isEnum ? ["assign 'self' to a case"] : []
-            for k in info.ownStart..<info.fields.count {
-                let fi = info.fields[k]
-                if !fi.hasDefault && !fi.weak && !assigned.contains(fi.name) {
-                    missing.append("'self.\(fi.name)' not initialized")
-                }
-            }
             if !missing.isEmpty {
                 throw CheckError(
                     message: "return from initializer without initializing all stored properties", at: f.nameAt)
-                    .noted(all: missing)
+                    .noted(all: structs[o]!.isEnum
+                    ? ["assign 'self' to a case"]: missing.map { "'self.\($0)' not initialized" })
             }
             return
         }
@@ -5499,6 +5415,11 @@ struct Checker {
     }
 
     mutating func stmt(_ s: Stmt) throws {
+        let outer = starting.unset
+        if !starting.unsetAt.isEmpty, let u = starting.unsetAt[s.at] {
+            starting.unset = u
+        }
+        defer { starting.unset = outer }
         do {
             try checkStmt(s)
             if safety != nil {
@@ -5546,6 +5467,9 @@ struct Checker {
                     scopes[scopes.count - 1][name]!.letAt = s.at
                 }
                 return
+            }
+            if declaredSpan != noPlace - 1, case .member(_, "mutableSpan") = e.kind {
+                declaredSpan = e.nameAt
             }
             var actual = try expr(e, annotated)
             if let want = annotated {
@@ -5597,15 +5521,13 @@ struct Checker {
                 }
             }
             // `self.init(...)` delegates to another initializer: `self = T(...)`.
-            if case .call(let callee, let args) = inner.kind, case .method(let recv, let name) = callee, name == "init",
-            case .selfRef = recv.kind
-            {
+            if selfInitValue(inner, "") != nil {
                 guard inInit, let s = selfType else {
                     throw CheckError(message: "'self.init' can only be called inside an initializer", at: inner.nameAt)
                 }
                 let around = enter(inner)
                 defer { access.place = around }
-                try stmt(.assign(.selfRef, "=", .call(selfInitializer(s), args)))
+                try stmt(.assign(.selfRef, "=", selfInitValue(inner, s)!))
                 return
             }
             // `try? f()` ignores the result and any error, so `f` may return
@@ -5657,7 +5579,12 @@ struct Checker {
             scopes.removeLast()
         case .repeatWhile(let body, let c):
             try block(body)
+            let outer = starting.unset
+            if let u = starting.unsetAt[c.at] {
+                starting.unset = u
+            }
             try cond(c)
+            starting.unset = outer
         case .forRange(let v, let lo, let hi, _, let body):
             var lt = Ty.int
             var ht = Ty.int
@@ -5827,7 +5754,12 @@ struct Checker {
         case .deferStmt(let b):
             // Errors cannot leave a `defer` body.
             throwCtx.append(ThrowCtx(kind: "func"))
-            defer { throwCtx.removeLast() }
+            let outer = starting.inDefer
+            starting.inDefer = true
+            defer {
+                throwCtx.removeLast()
+                starting.inDefer = outer
+            }
             try block(b)
         case .block(let b):
             try block(b)
@@ -5874,7 +5806,7 @@ struct Checker {
         localSigs[unique] = sig
         scopes[scopes.count - 1][key] = VarInfo(ty: .void, mutable: false, label: unique)
         let saved = (selfType, staticCtx, inInit, ret, selfMutating)
-        let savedInit = (assigned, assignedSelf, optDepth)
+        let savedDepth = optDepth
         let savedScopes = scopes
         // A recursive function passes what it captures on to itself: check
         // it again until all of that is known.
@@ -5901,7 +5833,7 @@ struct Checker {
             checkedLocals.removeLast()
             let found = localCaptures.removeLast()
             (selfType, staticCtx, inInit, ret, selfMutating) = saved
-            (assigned, assignedSelf, optDepth) = savedInit
+            optDepth = savedDepth
             scopes = savedScopes
             if let e = failure {
                 throw e
@@ -5971,6 +5903,7 @@ struct Checker {
     mutating func captureForCall(_ sig: Sig) throws {
         for c in sig.captures {
             if c.scope == 0 {
+                try checkSelfSet("method call", sig.name, access.nameAt)
                 try selfCapture()
             } else if let v = scopes[c.scope][c.name] {
                 try capture(c.name, v, c.scope)
@@ -6379,28 +6312,6 @@ struct Checker {
         }
     }
 
-    // The stored property of `self` that `e` names, if any.
-    func selfFieldName(_ e: Expr) -> String? {
-        switch e.kind {
-        case .member(let base, let f):
-            switch base.kind {
-            case .selfRef:
-                return f
-            default:
-                return nil
-            }
-        case .name(let n):
-            switch lookup(n) {
-            case .selfField:
-                return n
-            default:
-                return nil
-            }
-        default:
-            return nil
-        }
-    }
-
     // Whether `e` may be changed, in the Rust checker's words for `verb`
     // ("assign to", "use mutating member on immutable").
     mutating func checkAssignable(_ e: Expr, _ verb: String) throws {
@@ -6488,7 +6399,7 @@ struct Checker {
                     // a call, not a variable; `assign` handles a whole target.
                     throw CheckError(message: "cannot \(verb) this expression: it is not a variable")
                 }
-                if !f.mutable && !(inInit && isSelf) {
+                if !f.mutable && !(inInit && isSelf && isOwn(field)) {
                     throw CheckError(message: "cannot \(verb) property: '\(field)' is a 'let' constant", at: namePlace)
                 }
                 try checkSetter(s, field, verb, namePlace)
@@ -6497,7 +6408,7 @@ struct Checker {
                     return
                 }
             default:
-                if try extensionGetter(bt, field) != nil {
+                if try extensionGetter(bt, field) != nil || (field == "mutableSpan" && arrayElem(bt) != nil) {
                     throw CheckError(message: "cannot \(verb) this expression: it is not a variable")
                 }
                 throw CheckError(message: "cannot \(verb) property: '\(field)' is a get-only property", at: namePlace)
@@ -6725,6 +6636,10 @@ struct Checker {
         }
         forcedTarget = nil
         assignTarget = true
+        let outer = starting.unset
+        if op == "=" && maySet(target) {
+            starting.unset = []
+        }
         let tt: Ty
         do {
             tt = try expr(target, nil)
@@ -6733,6 +6648,8 @@ struct Checker {
             throw error
         }
         assignTarget = false
+        // What follows looks at the target again.
+        starting.unset = []
         var called = false
         do {
             called = try setterTarget(target)
@@ -6747,6 +6664,7 @@ struct Checker {
             }
             try checkAssignable(target, "assign to")
         }
+        starting.unset = outer
         // The changed copy is written back last (see `checkAssignable`).
         let forced = forcedTarget
         forcedTarget = nil
@@ -6784,17 +6702,6 @@ struct Checker {
         try convert(vt, tt, value)
         if let f = forced {
             try checkAssignable(f, "assign to")
-        }
-        if op == "=" && inInit, let f = selfFieldName(access.shared.isEmpty ? target : renamed(target)) {
-            assigned.append(f)
-        }
-        switch target.kind {
-        case .selfRef:
-            if op == "=" {
-                assignedSelf = true
-            }
-        default:
-            break
         }
     }
 
@@ -7268,6 +7175,7 @@ struct Checker {
             guard let s = selfType else {
                 throw CheckError(message: "cannot find 'self' in scope; 'self' is only available in methods")
             }
+            try checkSelfSet("", "", access.nameAt)
             try selfCapture()
             return selfTypeOf(s)
         case .name(let n):
@@ -7290,6 +7198,7 @@ struct Checker {
                     // `span` in an extension of `Array`.
                     return try expr(.member(.selfRef, n), expected)
                 }
+                try checkSelfSet("property access", n, access.nameAt)
                 try selfCapture()
                 return t
             case .none:
@@ -7525,6 +7434,7 @@ struct Checker {
                 }
                 if n == "super" && !isVariable(n) {
                     let p = try superclassOfSelf()
+                    try checkSelfSet("property access", field, access.nameAt)
                     // An inherited stored property is the same as `self.x`.
                     if let f = fieldNamed(structs[p]!, field), let t = f.ty {
                         useStored(p, "getter", field, access.nameAt)
@@ -7546,7 +7456,13 @@ struct Checker {
                 break
             }
             sliceOK = ["count", "isEmpty", "first", "last"].contains(field)
+            let outer = starting.unset
+            if !starting.unset.isEmpty, case .selfRef = base.kind {
+                try checkSelfSet("property access", field, access.nameAt)
+                starting.unset = []
+            }
             let bt = try expr(base, nil)
+            starting.unset = outer
             if let g = try extensionGetter(bt, field) {
                 use(g)
                 return g.ret
@@ -7565,10 +7481,12 @@ struct Checker {
                 return .array(.named("Unicode.Scalar"))
             }
             if field == "mutableSpan", let elem = arrayElem(bt) ?? inlineElem(bt) {
-                if try inObject(base) {
+                let place = access.nameAt
+                if declaredSpan != noPlace - 1, declaredSpan != place || place == noPlace, try inObject(base) {
                     throw CheckError(
-                        message: "a 'MutableSpan' of an object's property is not supported yet", at: namePlace)
-                        .noted("move the array to a local variable first")
+                        message: "a 'MutableSpan' of an object's property must be the initial value of a variable",
+                        at: namePlace)
+                        .noted("declare one, as in 'var span = object.array.mutableSpan'")
                 }
                 try checkAssignable(base, "pass immutable")
                 return try genericType("MutableSpan", [elem])
@@ -9149,6 +9067,9 @@ struct Checker {
                     "'init' is a member of the type; use 'type(of: ...)' to initialize a new object of the same dynamic type", at: namePlace
                 )
             }
+            if case .selfRef = recv.kind {
+                try checkSelfSet("method call", m, access.nameAt)
+            }
             return try methodCall(recv, m, args, labels, expected)
         case .implicit(let m):
             // `.some(x)` where an optional is expected wraps `x`.
@@ -9269,6 +9190,7 @@ struct Checker {
                         .noted("mark method 'mutating' to make 'self' mutable")
                 }
                 try checkArgs(args, sig)
+                try checkSelfSet("method call", name, calleePlace)
                 lastCall?.onSelf = true
                 if !sig.isAsync && !sig.nonisolated && foreignActor(.named(s)) {
                     try asyncOp("call to an actor-isolated method")
@@ -9877,6 +9799,9 @@ struct Checker {
         if p == "Sendable" {
             return isSendable(t, [])
         }
+        if p == "BitwiseCopyable" {
+            return isBitwiseCopyable(t)
+        }
         if case .named(let n) = t {
             return conformsTo(n, p)
         }
@@ -10094,6 +10019,9 @@ struct Checker {
         let info = structs[p]!
         var named = false
         let isInit = name == "init"
+        if !isInit {
+            try checkSelfSet("method call", name, access.nameAt)
+        }
         let candidates = isInit ? info.inits : info.methods
         let name = isInit ? initName(p, labels, access.nameAt) : name
         var cands: [Sig] = []
@@ -11361,6 +11289,7 @@ struct Mover {
 
     init(_ checker: Checker) {
         c = checker
+        c.declaredSpan = noPlace - 1
         // Everything was checked before: no expression is out of place now.
         c.tryDepth = 1
         c.awaitDepth = 1
@@ -11812,9 +11741,8 @@ struct Mover {
         case .assign(let target, let op, let value):
             try assign(target, op, value)
         case .expr(let e):
-            if let args = selfInitArgs(e), let t = c.selfType {
-                // `self.init(...)` is `self = T(...)`.
-                try assign(Expr.selfRef.placed(e.at, end: e.end), "=", Expr.call(.name(t), args).placed(e.at, end: e.end))
+            if let t = c.selfType, let value = selfInitValue(e, t) {
+                try assign(Expr.selfRef.placed(e.at, end: e.end), "=", value)
                 break
             }
             try expr(e, "borrow")
@@ -12143,6 +12071,10 @@ struct Mover {
             }
             return
         }
+        if (field == "bytes" || field == "mutableBytes") && spanType(typeOf(base)) != nil {
+            try expr(base, "borrow")
+            return
+        }
         if field == "mutableSpan" && nc {
             // It changes the array in place.
             try expr(base, "borrow")
@@ -12326,8 +12258,19 @@ struct Mover {
         var inner = nested(lent)
         let scope = inner.c.scopes.count - 1
         for k in 0..<cl.captureNames.count {
-            let vt = typeOf(cl.captureValues[k]) ?? .int
-            inner.c.scopes[scope][cl.captureNames[k]] = VarInfo(ty: vt, mutable: false)
+            var value = cl.captureValues[k]
+            var marker = ""
+            if case .call(.name(let n), let margs) = value.kind, n == "__tsWeakCapture" || n == "__tsUnownedCapture" {
+                marker = n
+                value = margs[0].value
+            }
+            var vt = typeOf(value) ?? .int
+            if marker == "__tsWeakCapture" && optionalInner(vt) == nil {
+                vt = .optional(vt)
+            }
+            var held = VarInfo(ty: vt, mutable: false)
+            held.isReference = !marker.isEmpty
+            inner.c.scopes[scope][cl.captureNames[k]] = held
             inner.names[scope][cl.captureNames[k]] = ""
         }
         for k in 0..<ps.count {
@@ -12511,15 +12454,17 @@ func spanType(_ t: Ty?) -> Bool? {
     guard let ty = t, case .named(let n) = ty else {
         return nil
     }
-    if n.hasPrefix("Span<") {
+    if n.hasPrefix("Span<") || n == "RawSpan" {
         return false
     }
-    return n.hasPrefix("MutableSpan<") ? true : nil
+    return n.hasPrefix("MutableSpan<") || n == "MutableRawSpan" ? true : nil
 }
 
 // Rejects the use of a span after its array was changed, or, for a
-// `MutableSpan`, used (src/sema/spans.rs).
-struct SpanWalk {
+// `MutableSpan`, used (src/sema/spans.rs). A class, because its methods call
+// each other for nested statements, and each would otherwise take stack space
+// for a copy of the `Checker` in it.
+final class SpanWalk {
     // Follows along for the types and the variables in scope.
     var m: Mover
     // By the variables' keys.
@@ -12541,6 +12486,18 @@ struct SpanWalk {
         m = mover
     }
 
+    func copy() -> SpanWalk {
+        let new = SpanWalk(m)
+        new.views = views
+        new.held = held
+        new.ended = ended
+        new.endedAt = endedAt
+        new.lent = lent
+        new.collecting = collecting
+        new.collected = collected
+        return new
+    }
+
     func joined(_ a: [String]?, _ b: [String]?) -> [String]? {
         guard let x = a else {
             return b
@@ -12558,7 +12515,7 @@ struct SpanWalk {
 
     // ---- statements ----
 
-    mutating func block(_ b: [Stmt]) throws {
+    func block(_ b: [Stmt]) throws {
         m.pushScope()
         defer { m.popScope() }
         var deferred: [Stmt] = []
@@ -12579,12 +12536,12 @@ struct SpanWalk {
         }
     }
 
-    mutating func release(_ name: String) {
+    func release(_ name: String) {
         held.removeAll(where: { $0 == name })
     }
 
     // The state after `b`, which runs from the state `start`.
-    mutating func branch(_ b: [Stmt], _ start: [String]?) throws -> [String]? {
+    func branch(_ b: [Stmt], _ start: [String]?) throws -> [String]? {
         let saved = ended
         ended = start
         try block(b)
@@ -12594,13 +12551,13 @@ struct SpanWalk {
     }
 
     // A loop body, which may run again after itself.
-    mutating func repeated(_ b: [Stmt]) throws {
+    func repeated(_ b: [Stmt]) throws {
         for _ in 0..<2 {
             ended = joined(ended, try branch(b, ended))
         }
     }
 
-    mutating func conds(_ cs: [Cond], _ declares: Bool) throws {
+    func conds(_ cs: [Cond], _ declares: Bool) throws {
         for cd in cs {
             switch cd {
             case .expr(let e), .bind(_, _, let e, _), .match(_, let e):
@@ -12612,14 +12569,14 @@ struct SpanWalk {
         }
     }
 
-    mutating func loop(_ vs: [String], _ types: [Ty], _ body: [Stmt]) throws {
+    func loop(_ vs: [String], _ types: [Ty], _ body: [Stmt]) throws {
         m.pushScope()
         try m.declareAll(vs, types)
         try repeated(body)
         m.popScope()
     }
 
-    mutating func stmt(_ s: Stmt) throws {
+    func stmt(_ s: Stmt) throws {
         do {
             try walkStmt(s)
         } catch let error as CheckError {
@@ -12627,7 +12584,7 @@ struct SpanWalk {
         }
     }
 
-    mutating func walkStmt(_ s: Stmt) throws {
+    func walkStmt(_ s: Stmt) throws {
         switch s.kind {
         case .varDecl(_, let name, _, let initial):
             var view: SpanView? = nil
@@ -12716,7 +12673,7 @@ struct SpanWalk {
             guard let sig = m.c.localFuncSig(f.name, paramLabels(f)) else {
                 return
             }
-            var inner = self
+            let inner = copy()
             inner.m = try m.localFunction(f, sig)
             inner.collecting = true
             inner.collected = []
@@ -12747,14 +12704,14 @@ struct SpanWalk {
     }
 
     // The variable `name` holds a new value.
-    mutating func bind(_ name: String, _ view: SpanView?) {
+    func bind(_ name: String, _ view: SpanView?) {
         views[name] = view
         release(name)
         ended = ended?.filter { $0 != name }
     }
 
     // What the span `e` views, if that is (part of) a variable.
-    mutating func spanView(_ e: Expr) -> SpanView? {
+    func spanView(_ e: Expr) -> SpanView? {
         guard let mutable = spanType(m.typeOf(e)) else {
             return nil
         }
@@ -12764,18 +12721,29 @@ struct SpanWalk {
         case .paren(let x), .consume(let x):
             return spanView(x)
         case .member(let b, _):
-            if let p = path(b) {
-                return SpanView(of: p.0, mutable: mutable)
-            }
-            return nil
+            return viewFrom(b, mutable)
+        case .call(.method(let b, _), _):
+            return viewFrom(b, mutable)
         default:
             return nil
         }
     }
 
+    // What a span made from `b` views. A part of a `Span`, which is a copy,
+    // views what that does, and that of a `MutableSpan` borrows it.
+    func viewFrom(_ b: Expr, _ mutable: Bool) -> SpanView? {
+        if spanType(m.typeOf(b)) != false, let p = path(b) {
+            return SpanView(of: p.0, mutable: mutable)
+        }
+        guard let v = spanView(b) else {
+            return nil
+        }
+        return SpanView(of: v.of, mutable: mutable)
+    }
+
     // ---- expressions ----
 
-    mutating func expr(_ e: Expr, _ write: Bool, _ want: Ty? = nil) throws {
+    func expr(_ e: Expr, _ write: Bool, _ want: Ty? = nil) throws {
         do {
             try walkExpr(e, write, want)
         } catch let error as CheckError {
@@ -12783,7 +12751,7 @@ struct SpanWalk {
         }
     }
 
-    mutating func walkExpr(_ e: Expr, _ write: Bool, _ want: Ty?) throws {
+    func walkExpr(_ e: Expr, _ write: Bool, _ want: Ty?) throws {
         if !collecting {
             try closures(e, want)
         }
@@ -12828,14 +12796,14 @@ struct SpanWalk {
     }
 
     // A closure captures these variables.
-    mutating func hold(_ names: [String]) {
+    func hold(_ names: [String]) {
         for n in names where views[unique(n)] != nil {
             held.append(unique(n))
         }
     }
 
     // The bodies of the closures in `e`, which run apart from it.
-    mutating func closures(_ e: Expr, _ want: Ty?) throws {
+    func closures(_ e: Expr, _ want: Ty?) throws {
         switch e.kind {
         case .name(let n):
             if m.key(n) == nil, let sig = m.c.localFuncs(n).first {
@@ -12846,7 +12814,7 @@ struct SpanWalk {
             guard let inner = m.enter(cl, m.typeOf(e, want), false) else {
                 return
             }
-            var walk = self
+            let walk = copy()
             walk.m = inner
             walk.ended = []
             try walk.block(cl.body)
@@ -12869,9 +12837,17 @@ struct SpanWalk {
         }
     }
 
+    // `span.bytes` and `span.mutableBytes`, which are calls.
+    func isBytes(_ e: Expr) -> Bool {
+        if case .member(let b, let f) = e.kind, f == "bytes" || f == "mutableBytes" {
+            return m.c.typeNamed(b) == nil && spanType(m.typeOf(b)) != nil
+        }
+        return false
+    }
+
     // The variable and stored properties that `e` is, and whether that is
     // the way to only a part of them.
-    mutating func path(_ e: Expr) -> ([String], Bool)? {
+    func path(_ e: Expr) -> ([String], Bool)? {
         switch e.kind {
         case .name(let n):
             if m.key(n) == nil, case .selfField = m.c.lookup(n) {
@@ -12883,7 +12859,7 @@ struct SpanWalk {
         case .paren(let x):
             return path(x)
         case .member(let b, let f):
-            if m.c.typeNamed(b) != nil {
+            if m.c.typeNamed(b) != nil || isBytes(e) {
                 return nil
             }
             guard let bt = m.typeOf(b) else {
@@ -12920,7 +12896,7 @@ struct SpanWalk {
     }
 
     // The path of `b`, then `name` (some part of it when empty).
-    mutating func step(_ b: Expr, _ name: String) -> ([String], Bool)? {
+    func step(_ b: Expr, _ name: String) -> ([String], Bool)? {
         guard let found = path(b) else {
             return nil
         }
@@ -12929,9 +12905,15 @@ struct SpanWalk {
     }
 
     // What `e` uses, in the order it runs.
-    mutating func uses(_ e: Expr, _ write: Bool, _ want: Ty?, _ out: inout [SpanUse]) throws {
+    func uses(_ e: Expr, _ write: Bool, _ want: Ty?, _ out: inout [SpanUse]) throws {
         if case .member(let b, "mutableSpan") = e.kind, spanType(m.typeOf(e)) == true {
             try uses(b, true, nil, &out)
+            return
+        }
+        if isBytes(e) {
+            for b in children(e) {
+                try uses(b, false, nil, &out)
+            }
             return
         }
         if let p = path(e) {
@@ -12954,7 +12936,7 @@ struct SpanWalk {
             guard let inner = m.enter(cl, m.typeOf(e, want), true) else {
                 return
             }
-            var walk = self
+            let walk = copy()
             walk.m = inner
             walk.collecting = true
             walk.collected = []

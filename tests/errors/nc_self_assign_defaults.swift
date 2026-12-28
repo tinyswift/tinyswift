@@ -1,4 +1,4 @@
-// expect-error: 7:9: replacing a 'self' that already has values is not supported yet in an initializer of a noncopyable type
+// expect-error: 6:5: conditional initialization or destruction of noncopyable types is not supported; this variable must be consistently in an initialized or uninitialized state through every code path
 struct T: ~Copyable {
     var n: Int
     var unit = "C"

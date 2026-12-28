@@ -473,14 +473,7 @@ extension Lower {
         writeSlot(o.slot, v.id)
         try close(o)
         if isCounted(p.ty) {
-            if c.inInit, p.steps.isEmpty, c.isNoncopyable(p.ty), case .local(let uid) = p.root, uid == localNamed("self") {
-                // What an initializer starts with is not a value yet.
-                var gone = old
-                gone.owned = true
-                discard(gone)
-            } else {
-                release(old.id)
-            }
+            release(old.id)
         }
         releaseHeld(p)
     }
@@ -575,6 +568,12 @@ extension Lower {
                 lasting.append((s, false))
             }
         }
+        var spanHold: Hold? = nil
+        if f.declaresSpan, sig.name == "__tsMutableSpan", let first = lasting.first {
+            // The span uses it until its last use.
+            spanHold = hold(first.0, true)
+            lasting = []
+        }
         beginSite(lasting)
         var opened: [Opened] = []
         var finals: [Ty] = []
@@ -603,6 +602,9 @@ extension Lower {
         calls(target.hasPrefix("call_indirect") ? "*" : String(target.dropFirst(5)))
         var results = callText("\(target)(\(list(ids)))", resultTypes(ret, finals))
         endSite()
+        if let h = spanHold {
+            keepHeld(h)
+        }
         var r = voidVal
         if case .void = ret {
         } else {
@@ -1174,6 +1176,14 @@ extension Lower {
             let r = op("UInt8", "load [%\(binary("Int", "wadd", a.id, vals[1].id)) + 32]")
             drop(a)
             return Val(id: r, ty: t)
+        case "__irRawLoad":
+            let r = load(t, binary("Int", "wadd", a.id, vals[1].id), 32)
+            drop(a)
+            return Val(id: r, ty: t)
+        case "__irRawStore":
+            store(binary("Int", "wadd", a.id, vals[1].id), 32, vals[2].id)
+            drop(a)
+            return voidVal
         case "__irHash":
             let r = try hash(a)
             drop(a)

@@ -696,21 +696,75 @@ enum Result<Success, Failure> {
 }
 
 // A read-only view of an array's elements (`xs.span`), which may not
-// outlive the code that made it.
+// outlive the code that made it: elements `__start..<__start + __count` of
+// `__items`.
 struct Span<Element> {
     let __items: [Element]
+    let __start: Int
+    let __count: Int
+    init() {
+        __items = []
+        __start = 0
+        __count = 0
+    }
+    init(__items: [Element]) {
+        self.__items = __items
+        __start = 0
+        __count = __items.count
+    }
+    init(__items: [Element], __start: Int, __count: Int) {
+        self.__items = __items
+        self.__start = __start
+        self.__count = __count
+    }
     var count: Int {
-        return __items.count
+        return __count
     }
     var isEmpty: Bool {
-        return __items.isEmpty
+        return __count == 0
     }
     var indices: Range {
-        return 0..<__items.count
+        return 0..<__count
     }
     subscript(position: Int) -> Element {
-        return __items[position]
+        if position < 0 || position >= __count {
+            fatalError("Index out of range")
+        }
+        return __tsGetShared(__items, __start + position)
     }
+    subscript(unchecked position: Int) -> Element {
+        return self[position]
+    }
+    func extracting(_ bounds: Range) -> Span<Element> {
+        __tsCheckRange(bounds.lowerBound, bounds.upperBound, __count)
+        return Span<Element>(__items: __items, __start: __start + bounds.lowerBound, __count: bounds.count)
+    }
+    func extracting(_ bounds: ClosedRange) -> Span<Element> {
+        return extracting(bounds.lowerBound..<bounds.upperBound + 1)
+    }
+    func extracting(first maxLength: Int) -> Span<Element> {
+        return extracting(0..<__tsAtMost(maxLength, __count))
+    }
+    func extracting(last maxLength: Int) -> Span<Element> {
+        return extracting(__count - __tsAtMost(maxLength, __count)..<__count)
+    }
+    func extracting(droppingFirst k: Int) -> Span<Element> {
+        return extracting(__tsAtMost(k, __count)..<__count)
+    }
+    func extracting(droppingLast k: Int) -> Span<Element> {
+        return extracting(0..<__count - __tsAtMost(k, __count))
+    }
+}
+
+func __tsCheckRange(_ lo: Int, _ hi: Int, _ count: Int) {
+    if lo < 0 || hi > count {
+        fatalError("Index range out of bounds")
+    }
+}
+
+func __tsAtMost(_ n: Int, _ count: Int) -> Int {
+    precondition(n >= 0, "Can't have a prefix of negative length")
+    return n < count ? n : count
 }
 
 // The same for changing the elements in place (`xs.mutableSpan`): the array
@@ -718,35 +772,67 @@ struct Span<Element> {
 // one of them uses at a time.
 struct MutableSpan<Element>: ~Copyable {
     let __items: [Element]
+    let __start: Int
+    let __count: Int
+    init(__items: [Element], __start: Int, __count: Int) {
+        self.__items = __items
+        self.__start = __start
+        self.__count = __count
+    }
     var count: Int {
-        return __items.count
+        return __count
     }
     var isEmpty: Bool {
-        return __items.isEmpty
+        return __count == 0
     }
     var indices: Range {
-        return 0..<__items.count
+        return 0..<__count
     }
     subscript(position: Int) -> Element {
         get {
-            return __items[position]
+            if position < 0 || position >= __count {
+                fatalError("Index out of range")
+            }
+            return __tsGetShared(__items, __start + position)
         }
         set {
-            __tsSetShared(__items, position, newValue)
+            if position < 0 || position >= __count {
+                fatalError("Index out of range")
+            }
+            __tsSetShared(__items, __start + position, newValue)
         }
     }
     var span: Span<Element> {
-        return Span<Element>(__items: __items)
+        return Span<Element>(__items: __items, __start: __start, __count: __count)
     }
     mutating func swapAt(_ i: Int, _ j: Int) {
-        let x = __items[i]
-        __tsSetShared(__items, i, __items[j])
-        __tsSetShared(__items, j, x)
+        let x = self[i]
+        self[i] = self[j]
+        self[j] = x
     }
     mutating func update(repeating repeatedValue: Element) {
-        for i in 0..<__items.count {
-            __tsSetShared(__items, i, repeatedValue)
+        for i in 0..<__count {
+            __tsSetShared(__items, __start + i, repeatedValue)
         }
+    }
+    mutating func extracting(_ bounds: Range) -> MutableSpan<Element> {
+        __tsCheckRange(bounds.lowerBound, bounds.upperBound, __count)
+        return MutableSpan<Element>(__items: __items, __start: __start + bounds.lowerBound, __count: bounds.count)
+    }
+    mutating func extracting(_ bounds: ClosedRange) -> MutableSpan<Element> {
+        return extracting(bounds.lowerBound..<bounds.upperBound + 1)
+    }
+    mutating func extracting(first maxLength: Int) -> MutableSpan<Element> {
+        return extracting(0..<__tsAtMost(maxLength, __count))
+    }
+    mutating func extracting(last maxLength: Int) -> MutableSpan<Element> {
+        return extracting(__count - __tsAtMost(maxLength, __count)..<__count)
+    }
+    mutating func extracting(droppingFirst k: Int) -> MutableSpan<Element> {
+        return extracting(__tsAtMost(k, __count)..<__count)
+    }
+    mutating func extracting(droppingLast k: Int) -> MutableSpan<Element> {
+        return extracting(0..<__count - __tsAtMost(k, __count))
     }
 }
 
@@ -755,7 +841,186 @@ func __tsMutableSpan<Element>(_ items: inout [Element]) -> MutableSpan<Element> 
     if !items.isEmpty {
         items[0] = items[0]
     }
-    return MutableSpan<Element>(__items: items)
+    return MutableSpan<Element>(__items: items, __start: 0, __count: items.count)
+}
+
+// The bytes of a span's elements (`span.bytes`). `__items` is the array that
+// holds them, whatever its elements are (they take `__width` bytes each):
+// only `__tsRawLoad` and `__tsRawStore` may use it. The type checker turns `unsafeLoad` into
+// `__load` with the size and alignment of the type, or `__loadStruct`.
+struct RawSpan {
+    let __items: [UInt8]
+    let __width: Int
+    let __start: Int
+    let __count: Int
+    init() {
+        __items = []
+        __width = 1
+        __start = 0
+        __count = 0
+    }
+    init(__items: [UInt8], __width: Int, __start: Int, __count: Int) {
+        self.__items = __items
+        self.__width = __width
+        self.__start = __start
+        self.__count = __count
+    }
+    var byteCount: Int {
+        return __count
+    }
+    var isEmpty: Bool {
+        return __count == 0
+    }
+    var byteOffsets: Range {
+        return 0..<__count
+    }
+    func __load<T>(_ offset: Int, _ size: Int, _ alignment: Int) -> T {
+        __tsCheckBytes(__start, offset, size, alignment, __count)
+        return __tsRawLoad(__items, __width, __start + offset, size)
+    }
+    func __loadStruct<T>(_ offset: Int, _ size: Int, _ alignment: Int) -> T {
+        __tsCheckBytes(__start, offset, size, alignment, __count)
+        let p = UnsafeMutablePointer<T>.allocate(capacity: 1)
+        let bytes = UnsafeMutableRawPointer(p).assumingMemoryBound(to: UInt8.self)
+        for i in 0..<size {
+            bytes[i] = __tsRawLoad(__items, __width, __start + offset + i, 1)
+        }
+        let value = p[0]
+        p.deallocate()
+        return value
+    }
+    func extracting(_ bounds: Range) -> RawSpan {
+        __tsCheckByteRange(bounds.lowerBound, bounds.upperBound, __count)
+        return RawSpan(__items: __items, __width: __width, __start: __start + bounds.lowerBound, __count: bounds.count)
+    }
+    func extracting(_ bounds: ClosedRange) -> RawSpan {
+        return extracting(bounds.lowerBound..<bounds.upperBound + 1)
+    }
+    func extracting(first maxLength: Int) -> RawSpan {
+        return extracting(0..<__tsAtMost(maxLength, __count))
+    }
+    func extracting(last maxLength: Int) -> RawSpan {
+        return extracting(__count - __tsAtMost(maxLength, __count)..<__count)
+    }
+    func extracting(droppingFirst k: Int) -> RawSpan {
+        return extracting(__tsAtMost(k, __count)..<__count)
+    }
+    func extracting(droppingLast k: Int) -> RawSpan {
+        return extracting(0..<__count - __tsAtMost(k, __count))
+    }
+}
+
+func __tsCheckByteRange(_ lo: Int, _ hi: Int, _ count: Int) {
+    if lo < 0 || hi > count {
+        fatalError("Byte offset range out of bounds")
+    }
+}
+
+func __tsCheckBytes(_ start: Int, _ offset: Int, _ size: Int, _ alignment: Int, _ count: Int) {
+    if offset < 0 || offset > count - size {
+        fatalError("Byte offset range out of bounds")
+    }
+    // The elements of an array start at a multiple of 16.
+    if (start + offset) % alignment != 0 {
+        fatalError("load from misaligned raw pointer")
+    }
+}
+
+// The same for changing the bytes (`mutableSpan.mutableBytes`).
+struct MutableRawSpan: ~Copyable {
+    let __items: [UInt8]
+    let __width: Int
+    let __start: Int
+    let __count: Int
+    init(__items: [UInt8], __width: Int, __start: Int, __count: Int) {
+        self.__items = __items
+        self.__width = __width
+        self.__start = __start
+        self.__count = __count
+    }
+    var byteCount: Int {
+        return __count
+    }
+    var isEmpty: Bool {
+        return __count == 0
+    }
+    var byteOffsets: Range {
+        return 0..<__count
+    }
+    var bytes: RawSpan {
+        return RawSpan(__items: __items, __width: __width, __start: __start, __count: __count)
+    }
+    func __load<T>(_ offset: Int, _ size: Int, _ alignment: Int) -> T {
+        return bytes.__load(offset, size, alignment)
+    }
+    func __loadStruct<T>(_ offset: Int, _ size: Int, _ alignment: Int) -> T {
+        return bytes.__loadStruct(offset, size, alignment)
+    }
+    mutating func __store<T>(_ value: T, _ offset: Int, _ size: Int) {
+        __tsCheckBytes(__start, offset, size, 1, __count)
+        __tsRawStore(__items, __width, __start + offset, size, value)
+    }
+    mutating func __storeStruct<T>(_ value: T, _ offset: Int, _ size: Int) {
+        __tsCheckBytes(__start, offset, size, 1, __count)
+        let p = UnsafeMutablePointer<T>.allocate(capacity: 1)
+        p[0] = value
+        let bytes = UnsafeMutableRawPointer(p).assumingMemoryBound(to: UInt8.self)
+        for i in 0..<size {
+            __tsRawStore(__items, __width, __start + offset + i, 1, bytes[i])
+        }
+        p.deallocate()
+    }
+    mutating func extracting(_ bounds: Range) -> MutableRawSpan {
+        __tsCheckByteRange(bounds.lowerBound, bounds.upperBound, __count)
+        return MutableRawSpan(__items: __items, __width: __width, __start: __start + bounds.lowerBound, __count: bounds.count)
+    }
+    mutating func extracting(_ bounds: ClosedRange) -> MutableRawSpan {
+        return extracting(bounds.lowerBound..<bounds.upperBound + 1)
+    }
+    mutating func extracting(first maxLength: Int) -> MutableRawSpan {
+        return extracting(0..<__tsAtMost(maxLength, __count))
+    }
+    mutating func extracting(last maxLength: Int) -> MutableRawSpan {
+        return extracting(__count - __tsAtMost(maxLength, __count)..<__count)
+    }
+    mutating func extracting(droppingFirst k: Int) -> MutableRawSpan {
+        return extracting(__tsAtMost(k, __count)..<__count)
+    }
+    mutating func extracting(droppingLast k: Int) -> MutableRawSpan {
+        return extracting(0..<__count - __tsAtMost(k, __count))
+    }
+}
+
+// `s.bytes` for elements of `stride` bytes each: numbers, `Bool`s, ...
+func __tsSpanBytes<Element>(_ s: Span<Element>, _ stride: Int) -> RawSpan {
+    return RawSpan(
+        __items: __tsRawItems(s.__items), __width: stride, __start: s.__start * stride, __count: s.__count * stride)
+}
+
+// ... and structs, which are laid out in memory for it as in C.
+func __tsStructSpanBytes<Element>(_ s: Span<Element>, _ stride: Int) -> RawSpan {
+    let n = s.__count * stride
+    var items = [UInt8](repeating: 0, count: n)
+    if n > 0 {
+        let p = UnsafeMutablePointer<Element>.allocate(capacity: s.__count)
+        let bytes = UnsafeMutableRawPointer(p).assumingMemoryBound(to: UInt8.self)
+        for i in 0..<n {
+            bytes[i] = 0
+        }
+        for i in 0..<s.__count {
+            p[i] = s[i]
+        }
+        for i in 0..<n {
+            items[i] = bytes[i]
+        }
+        p.deallocate()
+    }
+    return RawSpan(__items: items, __width: 1, __start: 0, __count: n)
+}
+
+func __tsMutableBytes<Element>(_ s: borrowing MutableSpan<Element>, _ stride: Int) -> MutableRawSpan {
+    return MutableRawSpan(
+        __items: __tsRawItems(s.__items), __width: stride, __start: s.__start * stride, __count: s.__count * stride)
 }
 
 // A dictionary's elements, for its `Sequence` methods (`d.sorted(by:)`).

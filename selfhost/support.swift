@@ -14,6 +14,8 @@ func __irShow<T>(_ out: String, _ x: T) -> String { fatalError() }
 func __irEqual<T>(_ a: T, _ b: T) -> Bool { fatalError() }
 func __irHash<T>(_ x: T) -> Int { fatalError() }
 func __irSetShared<T>(_ a: [T], _ i: Int, _ x: T) { fatalError() }
+func __irRawLoad<T>(_ a: [UInt8], _ offset: Int) -> T { fatalError() }
+func __irRawStore<T>(_ a: [UInt8], _ offset: Int, _ x: T) { fatalError() }
 // Makes room for `n` (more than 0) more items.
 func __irRoom<T>(_ xs: inout [T], _ n: Int) { fatalError() }
 // The address, less 32, of an item that may be changed there.
@@ -194,6 +196,43 @@ func __tsRawFromBits(_ x: Int) -> UnsafeMutableRawPointer {
 // Changes an element of an array that a `MutableSpan` shares.
 func __tsSetShared<T>(_ a: [T], _ i: Int, _ x: T) {
     __irSetShared(a, i, x)
+}
+
+func __tsGetShared<T>(_ a: [T], _ i: Int) -> T {
+    return a[i]
+}
+
+// The bytes of an array's elements, for `RawSpan`.
+func __tsRawItems<T>(_ a: [T]) -> [UInt8] {
+    return __irCast(a)
+}
+
+// The value of `size` bytes at `offset`, which need not be a multiple of it.
+func __tsRawLoad<T>(_ a: [UInt8], _ width: Int, _ offset: Int, _ size: Int) -> T {
+    if offset % size == 0 {
+        return __irRawLoad(a, offset)
+    }
+    let whole: [UInt64] = [0]
+    let bytes: [UInt8] = __tsRawItems(whole)
+    for i in 0..<size {
+        let byte: UInt8 = __irRawLoad(a, offset + i)
+        __irRawStore(bytes, i, byte)
+    }
+    return __irRawLoad(bytes, 0)
+}
+
+func __tsRawStore<T>(_ a: [UInt8], _ width: Int, _ offset: Int, _ size: Int, _ x: T) {
+    if offset % size == 0 {
+        __irRawStore(a, offset, x)
+        return
+    }
+    let whole: [UInt64] = [0]
+    let bytes: [UInt8] = __tsRawItems(whole)
+    __irRawStore(bytes, 0, x)
+    for i in 0..<size {
+        let byte: UInt8 = __irRawLoad(bytes, i)
+        __irRawStore(a, offset + i, byte)
+    }
 }
 
 // ---- tasks ---------------------------------------------------------------
