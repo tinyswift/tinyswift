@@ -49,7 +49,7 @@ for platform in "${platforms[@]}"; do
     mkdir -p "$stage/bin" "$stage/licenses"
     cp "target/$target/dist/tinyswift" "$stage/bin/"
     # Only what git tracks: no build products.
-    git archive HEAD packages examples docs/getting-started.md README.md | tar -x -C "$stage"
+    git archive HEAD packages examples docs/getting-started.md docs/validation.md README.md | tar -x -C "$stage"
     if [ -f LICENSE ]; then cp LICENSE "$stage/"; fi
     python3 scripts/third-party-licenses.py "$target" "$stage/licenses"
     python3 scripts/archive.py "$stage" "$out/$name.tar.gz"

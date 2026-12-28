@@ -340,7 +340,9 @@ wasmtime hello.wasm
   agent the compiler as a tool ([more](../README.md#ai-agents)).
 * **The language:** the [README](../README.md) goes through what works
   today: ownership, C libraries, concurrency, files, JSON, firmware.
-  What is Swift but not in tinyswift yet is an error that says so.
+  What Swift has and tinyswift lacks is an error at compile time; the
+  [validation results](validation.md#what-is-left-out) list the most
+  used features.
 * **No install:** try programs in the
   [playground](https://tinyswift.github.io/tinyswift/).
 * **Something wrong?** [Open an issue](https://github.com/tinyswift/tinyswift/issues)
