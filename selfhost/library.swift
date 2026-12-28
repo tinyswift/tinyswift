@@ -850,6 +850,11 @@ extension Checker {
             default:
                 break
             }
+        case .bool:
+            if name == "toggle" && args.isEmpty && plainExpr(recv) {
+                try checkAssignable(recv, "use mutating member on immutable")
+                return try redirect(.name("__tsToggle"), [unlabeled(.inOut(recv))], nil)
+            }
         case .double:
             switch (name, key) {
             case ("rounded", "") where args.isEmpty:

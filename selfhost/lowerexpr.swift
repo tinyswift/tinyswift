@@ -598,7 +598,7 @@ extension Lower {
 
     func member(_ base: Expr, _ field: String, _ t: Ty) throws -> Val {
         if case .name(let n) = base.kind {
-            if !c.isVariable(n), let nt = numericByName(n) {
+            if !c.isVariable(n), let nt = numericByName(n), !c.hasStatic(n, field) {
                 return Val(id: op(irType(t), "const " + numericConstant(nt, field)), ty: t)
             }
             if n == "super" && !c.isVariable(n) {
@@ -624,6 +624,16 @@ extension Lower {
             let r = callRaw(need(g.symbol), [x.id], [irType(t)])[0]
             drop(x)
             return Val(id: r, ty: g.ret, owned: true)
+        }
+        if field == "description", extendableName(v.ty) != nil {
+            switch v.ty {
+            case .string, .character:
+                return Val(id: v.id, ty: .string, owned: v.owned, risk: v.risk)
+            case .double:
+                return try library("__tsDoubleDescription", [v])
+            default:
+                return Val(id: try show(int(0), v, false), ty: .string, owned: true)
+            }
         }
         switch v.ty {
         case .pointer(let to, _):
@@ -717,15 +727,11 @@ extension Lower {
             let names = [
                 "isNaN": "__tsIsNaN", "isInfinite": "__tsIsInfinite", "isFinite": "__tsIsFinite", "isZero": "__tsIsZero",
                 "magnitude": "__tsMagnitude", "sign": "__tsSign", "bitPattern": "__tsDoubleBitPattern",
-                "description": "__tsDoubleDescription",
             ]
             if let n = names[field] {
                 return try library(n, [v])
             }
         case .int, .sized:
-            if field == "description" {
-                return Val(id: try show(int(0), v, false), ty: .string, owned: true)
-            }
             if let i = intInfo(v.ty) {
                 let bits = i.0
                 let names = [
@@ -1131,7 +1137,7 @@ extension Lower {
         let held = own(v)
         let no = branch(is_)
         let r = isBox ? slot(held, 16, target, false) : Val(id: held.id, ty: target, owned: true)
-        let yes = edge(r.id)
+        let yes = edge(own(wrap(r)).id)
         resume(no)
         drop(held)
         let none = nilValue(target)
@@ -1191,6 +1197,9 @@ extension Lower {
             return try sliceValue(base, bounds)
         }
         let bt = try typeOf(base, nil)
+        if c.extendedName(bt) != nil, let r = user, let sig = r.sig {
+            return try invoke("call " + irName(need(sig.symbol)), lower(base, nil), nil, sig, r.args)
+        }
         switch bt {
         case .dict:
             return try dictGet(base, index)
@@ -1198,9 +1207,6 @@ extension Lower {
             let p = try pointee(base, index)
             return try readSlot(open(p, 0).slot, t)
         case .string:
-            if let r = user, let sig = r.sig {
-                return try invoke("call " + irName(need(sig.symbol)), lower(base, nil), nil, sig, r.args)
-            }
             return try lower(.call(.name("__tsStrCharAt"), [unlabeled(base), unlabeled(index)]), nil)
         case .array(let elem):
             var a = try lower(base, nil)

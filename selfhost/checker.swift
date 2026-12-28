@@ -1712,7 +1712,7 @@ struct Checker {
     var conformances: [String: [String]] = [:]
     // The program extends `String` (see builtinextensions.swift), and the
     // members of it that only stand for the built-in ones.
-    var extended = false
+    var extendedTypes: [String] = []
     var forwarded: [String] = []
     // Where the names of types and (as `Type.case`) enum cases are.
     var typePlaces: [String: Int] = [:]
@@ -2229,7 +2229,7 @@ struct Checker {
         guard case .existential(let ps) = want else {
             return false
         }
-        if case .string = have {
+        if extendedName(have) != nil {
             // Only what an extension declares counts.
             return ps.contains(where: { extensionConforms(have, $0) }) && ps.allSatisfy { conforms(have, $0) }
         }
@@ -2411,7 +2411,7 @@ struct Checker {
         if let s = selfType, let g = getterNamed(s, name) {
             return .selfField(g.ret)
         }
-        if let s = selfType, isExtendable(s), let t = builtinProperty(name) {
+        if let s = selfType, let me = extendable(s), let t = builtinProperty(me, name) {
             return .selfField(t)
         }
         if let s = staticCtx {
@@ -2551,13 +2551,13 @@ struct Checker {
         for e in conditional {
             try conditionalCopyable(e, kept)
         }
-        for e in extensions where isExtendable(e.name) && !extended {
+        for e in extensions where isExtendable(e.name) && !extendedTypes.contains(e.name) {
             for item in kept {
                 if case .enumDecl(let d) = item, d.name == e.name {
                     throw CheckError(message: "invalid redeclaration of '\(e.name)'", at: e.nameAt)
                 }
             }
-            extended = true
+            extendedTypes.append(e.name)
             kept.append(.typeDecl(standIn(e)))
         }
         var userTypes: [String] = []
@@ -2696,7 +2696,7 @@ struct Checker {
                 hasEq = true
             }
             let closure = protocolClosure(cs)
-            let builtin = extended && isExtendable(name)
+            let builtin = extendedTypes.contains(name)
             if closure.contains("Equatable") && !hasEq && !builtin {
                 switch item {
                 case .typeDecl:
@@ -2717,7 +2717,7 @@ struct Checker {
                 let p = cs[k]
                 let place = placeAt(places[name]!, k)
                 try checkProtocolName(p, userTypes, place)
-                if seen.contains(p) || (builtin && haveAlready.contains(p)) {
+                if seen.contains(p) || (builtin && conformsAlready(name, p)) {
                     throw CheckError(message: "redundant conformance of '\(name)' to protocol '\(p)'", at: place)
                 }
                 seen.append(p)
@@ -2726,7 +2726,7 @@ struct Checker {
             let codable = closure.contains("Encodable") || closure.contains("Decodable")
             if builtin && !cs.isEmpty {
                 let at = placeAt(places[name]!, 0)
-                forwardRequirements(&ms, closure, at, at + cs[0].count)
+                forwardRequirements(name, &ms, closure, at, at + cs[0].count)
             }
             if keepBodies && codable && !isLibraryType(name) && !builtin {
                 ms += try codingMembers(item, closure.contains("Encodable"), closure.contains("Decodable"))
@@ -2926,7 +2926,7 @@ struct Checker {
         for p in conformances[name] ?? [] {
             let failP = CheckError(message: "\(fail.message) '\(p)'")
             if isExtendable(name) && protocols[p] == nil {
-                if haveAlready.contains(p) && p != "Sequence" {
+                if conformsAlready(name, p) {
                     continue
                 }
                 throw CheckError(message: "conformance of '\(name)' to '\(p)' is not supported yet")
@@ -3533,8 +3533,7 @@ struct Checker {
                     throw Unsupported(what: "this type")
                 }
                 if structs[d.name] != nil || genericStructs[d.name] != nil || genericEnums[d.name] != nil
-                    || (isBuiltinTypeName(d.name) && !(extended && isExtendable(d.name)))
-                    || isBuiltinFuncName(d.name)
+                    || ((isBuiltinTypeName(d.name) || isBuiltinFuncName(d.name)) && !extendedTypes.contains(d.name))
                 {
                     throw CheckError(message: "invalid redeclaration of '\(d.name)'", at: d.nameAt)
                 }
@@ -6509,7 +6508,7 @@ struct Checker {
         guard let s = memberOwner(bt), let getter = getterNamed(s, field) else {
             return false
         }
-        if case .string = bt, extensionGetter(bt, field) == nil {
+        if extendedName(bt) != nil, extensionGetter(bt, field) == nil {
             return false
         }
         guard let setter = structs[s]!.setters.first(where: { $0.name == field }) else {
@@ -7305,12 +7304,14 @@ struct Checker {
             return v
         case .subscriptExpr(let base, let index):
             if case .call(let c, let bounds) = index.kind, case .name(let m) = c, m.hasPrefix("__tsSliceIndex") {
-                if plainExpr(base), let bt = try? expr(base, nil), case .string = bt {
+                if plainExpr(base), let bt = try? expr(base, nil), extendableName(bt) != nil {
                     if let range = rangeIndex(index, bounds), let sig = try extensionSubscript(bt, range) {
                         rewrite = Rewrite(depth: exprDepth, expr: .subscriptExpr(base, range), expected: nil)
                         return sig.ret
                     }
-                    return try stringSlice(bounds)
+                    if case .string = bt {
+                        return try stringSlice(bounds)
+                    }
                 }
                 if !allowSlice {
                     throw CheckError(message: "slices are only supported where a copy behaves the same")
@@ -7368,7 +7369,7 @@ struct Checker {
             switch base.kind {
             case .name(let n):
                 // `Int.max`, `Double.pi`, ...
-                if !isVariable(n), let nt = numericByName(n) {
+                if !isVariable(n), let nt = numericByName(n), !hasStatic(n, field) {
                     let integer = isInteger(nt)
                     if integer && (field == "max" || field == "min") {
                         return nt
@@ -7411,6 +7412,9 @@ struct Checker {
             if let g = extensionGetter(bt, field) {
                 use(g)
                 return g.ret
+            }
+            if field == "description", extendableName(bt) != nil {
+                return .string
             }
             // The bytes and the scalars, as arrays (Swift's views, copied).
             if field == "utf8" && same(bt, .string) {
@@ -8109,10 +8113,8 @@ struct Checker {
             return ps.count == 1 && ps[0] == "Error"
         case .named(let n):
             return conformsTo(n, "Error")
-        case .string:
-            return extensionConforms(t, "Error")
         default:
-            return false
+            return extensionConforms(t, "Error")
         }
     }
 
@@ -9068,7 +9070,7 @@ struct Checker {
         }
         // The built-in methods of an extended type, by themselves. (`max(a,
         // b)` stays the function.)
-        if let s = selfType, isExtendable(s), isBuiltinMethod(name),
+        if let s = selfType, isBuiltinMethod(s, name),
             !((name == "min" || name == "max") && args.count > 1)
         {
             let at = access.nameAt
@@ -9134,7 +9136,7 @@ struct Checker {
                 return sig.ret
             }
         }
-        if let info = structs[name], try !isExtendable(name) || isExtensionInit(args, labels) {
+        if let info = structs[name], try !isExtendable(name) || isExtensionInit(name, args, labels) {
             return try initCall(name, info, args, labels)
         }
         if genericStructs[name] != nil || genericEnums[name] != nil {
@@ -9961,7 +9963,7 @@ struct Checker {
         }
         let rt = try expr(recv, nil)
         var name = name
-        if extended, case .string = rt {
+        if extendedName(rt) != nil {
             name = sourceMember(name)
         }
         if let t = try libraryMethodOn(rt, recv, name, args, labels, expected) {

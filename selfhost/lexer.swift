@@ -301,7 +301,7 @@ struct Lexer {
         if isDigit(c) {
             return try number(start)
         }
-        if c == "\"" {
+        if c == "\"" || (c == "#" && peek(hashes(pos)) == "\"") {
             return try string(start)
         }
         if c == "~" {
@@ -429,10 +429,13 @@ struct Lexer {
     }
 
     mutating func string(_ start: Int) throws -> Tok {
-        let multiline = threeQuotes(start)
+        // `#"..."#`: escapes and the closing quotes need as many `#`.
+        let hashes = hashes(start)
+        pos += hashes
+        let multiline = opensMultiline(pos, hashes)
         var lines = MultilineText(textEnd: end, end: end, indent: 0)
         if multiline {
-            lines = try multilineText(start)
+            lines = try multilineText(start, hashes)
             pos += 3
             lineBreak(lines.indent)
         } else {
@@ -455,18 +458,22 @@ struct Lexer {
                 throw error("unterminated string literal", start)
             }
             let c = peek(0)
-            if c == "\"" && !multiline {
-                pos += 1
-                break
-            }
-            if c != "\\" {
+            let escapes = c == "\\" || (c == "\"" && !multiline)
+            if !escapes || self.hashes(pos + 1) < hashes {
                 cur.append(c)
                 pos += 1
                 continue
             }
             let escStart = pos
-            let e = peek(1)
-            pos += 2
+            pos += 1 + hashes
+            if c == "\"" {
+                break
+            }
+            if hashes > 0 {
+                try noMoreHashes("delimited escape")
+            }
+            let e = peek(0)
+            pos += 1
             if e == "n" {
                 cur.append("\n")
             } else if e == "t" {
@@ -498,17 +505,54 @@ struct Lexer {
                 }
                 pos += 1
                 cur.append(Character(scalar))
-            } else if multiline, let lineEnd = escapedLineBreak(escStart) {
+            } else if multiline, let lineEnd = escapedLineBreak(escStart + hashes) {
                 pos = lineEnd
                 lineBreak(lines.indent)
             } else {
                 throw error("invalid escape sequence in literal", escStart)
             }
         }
+        if hashes > 0 {
+            try noMoreHashes("closing delimiter")
+        }
         if !cur.isEmpty || parts.isEmpty {
             parts.append(.lit(cur))
         }
         return .str(parts)
+    }
+
+    // How many `#` are at `i`.
+    func hashes(_ i: Int) -> Int {
+        var n = 0
+        while i + n < end && src[i + n] == "#" {
+            n += 1
+        }
+        return n
+    }
+
+    // Reports `#`s after those that `what` needs.
+    mutating func noMoreHashes(_ what: String) throws {
+        let start = pos
+        pos += hashes(start)
+        if pos > start {
+            throw error("too many '#' characters in \(what)", start)
+        }
+    }
+
+    // Whether the quote at `at`, after `hashes` times `#`, starts a
+    // multi-line literal. `#"""#` is one line: a quote in quotes.
+    func opensMultiline(_ at: Int, _ hashes: Int) -> Bool {
+        if !threeQuotes(at) {
+            return false
+        }
+        var i = at + 2
+        while hashes > 0 && i < end && !isLineBreak(src[i]) {
+            if src[i] == "\"" && self.hashes(i + 1) >= hashes {
+                return false
+            }
+            i += 1
+        }
+        return true
     }
 
     func isLineBreak(_ c: Character) -> Bool {
@@ -543,10 +587,20 @@ struct Lexer {
             if c == "\n" && !multiline {
                 return nil
             } else if c == "\"" {
-                guard let after = stringEnd(i) else {
+                guard let after = stringEnd(i, 0) else {
                     return nil
                 }
                 i = after
+                continue
+            } else if c == "#" {
+                let hashes = hashes(i)
+                i += hashes
+                if i < end && src[i] == "\"" {
+                    guard let after = stringEnd(i, hashes) else {
+                        return nil
+                    }
+                    i = after
+                }
                 continue
             } else if c == "(" {
                 depth += 1
@@ -575,26 +629,29 @@ struct Lexer {
         return nil
     }
 
-    // Where the string literal whose opening quote is at `start` ends.
-    func stringEnd(_ start: Int) -> Int? {
-        let multiline = threeQuotes(start)
-        var i = start + (multiline ? 3 : 1)
+    // Where the string literal ends whose opening quote is at `start`,
+    // after `hashes` times `#`.
+    func stringEnd(_ start: Int, _ hashes: Int) -> Int? {
+        let multiline = opensMultiline(start, hashes)
+        let quotes = multiline ? 3 : 1
+        var i = start + quotes
         while i < end {
             let c = src[i]
-            let next: Character = i + 1 < end ? src[i + 1] : "\0"
             if c == "\n" && !multiline {
                 return nil
-            } else if c == "\"" && !multiline {
-                return i + 1
-            } else if c == "\"" && threeQuotes(i) {
-                return i + 3
-            } else if c == "\\" && next == "(" {
-                guard let close = interpolationEnd(i + 2, multiline) else {
-                    return nil
+            } else if c == "\"" && (!multiline || threeQuotes(i)) && self.hashes(i + quotes) >= hashes {
+                return i + quotes + hashes
+            } else if c == "\\" && self.hashes(i + 1) >= hashes {
+                i += hashes
+                let next: Character = i + 1 < end ? src[i + 1] : "\0"
+                if next == "(" {
+                    guard let close = interpolationEnd(i + 2, multiline) else {
+                        return nil
+                    }
+                    i = close
+                } else if next != "\n" {
+                    i += 1
                 }
-                i = close
-            } else if c == "\\" && next != "\n" {
-                i += 1
             }
             i += 1
         }
@@ -602,13 +659,13 @@ struct Lexer {
     }
 
     // Finds the end and the indentation of the multi-line string literal
-    // at `start`, and checks its lines.
-    func multilineText(_ start: Int) throws -> MultilineText {
-        let first = start + 3
-        guard let after = stringEnd(start) else {
+    // at `start`, and checks its lines. It starts with `hashes` times `#`.
+    func multilineText(_ start: Int, _ hashes: Int) throws -> MultilineText {
+        let first = start + hashes + 3
+        guard let after = stringEnd(start + hashes, hashes) else {
             throw LexError(message: "unterminated string literal", at: start, end: first)
         }
-        let close = after - 3
+        let close = after - hashes - 3
         if !isLineBreak(src[first]) {
             throw LexError(
                 message: "multi-line string literal content must begin on a new line", at: first, end: first + 1)
@@ -626,17 +683,21 @@ struct Lexer {
         if src[last] == "\n" && src[last - 1] == "\r" {
             last -= 1
         }
-        // A backslash at the end of the last line, unless it is escaped.
+        // A backslash (and its `#`s) at the end of the last line, unless it
+        // is escaped.
         var slash = last
         while isBlank(src[slash - 1]) {
             slash -= 1
         }
         var slashes = 0
-        while slash - slashes > first && src[slash - slashes - 1] == "\\" {
+        var escape = slash - hashes - 1
+        while escape >= first && src[escape] == "\\" && self.hashes(escape + 1) >= hashes {
             slashes += 1
+            escape -= hashes + 1
         }
         if slashes % 2 == 1 {
-            throw LexError(message: "escaped newline at the last line is not allowed", at: slash - 1, end: last)
+            throw LexError(
+                message: "escaped newline at the last line is not allowed", at: slash - hashes - 1, end: last)
         }
         // The first lines in a row that differ from the closing quotes'
         // indentation at the same place.
@@ -686,8 +747,8 @@ struct Lexer {
         }
     }
 
-    // The line break after the backslash at `at`, if only blanks are
-    // between them.
+    // The line break after the escape that ends at `at`, if only blanks
+    // are between them.
     func escapedLineBreak(_ at: Int) -> Int? {
         var i = at + 1
         while i < end && isBlank(src[i]) {
