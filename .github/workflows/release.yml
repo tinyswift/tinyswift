@@ -34,27 +34,28 @@ env:
 
 jobs:
   build:
-    name: Build (${{ matrix.platform }})
-    runs-on: ${{ startsWith(matrix.platform, 'macos') && 'macos-latest' || 'ubuntu-24.04' }}
+    name: Build (${{ matrix.platforms }})
+    runs-on: ${{ startsWith(matrix.platforms, 'macos') && 'macos-latest' || 'ubuntu-24.04' }}
     strategy:
       fail-fast: false
       matrix:
-        platform: [linux-x86_64, linux-aarch64, linux-riscv64, macos-aarch64, macos-x86_64]
+        # One job for both kinds of Mac, as GitHub has few of them.
+        platforms: [linux-x86_64, linux-aarch64, linux-riscv64, macos-aarch64 macos-x86_64]
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
         with:
-          key: ${{ matrix.platform }}
+          key: ${{ matrix.platforms }}
       - uses: actions/setup-python@v5
         with:
           python-version: "3.13"
-      - if: startsWith(matrix.platform, 'linux')
+      - if: startsWith(matrix.platforms, 'linux')
         run: pip install -r scripts/dist-requirements.txt
-      - run: scripts/dist.sh ${{ matrix.platform }}
+      - run: scripts/dist.sh ${{ matrix.platforms }}
       - uses: actions/upload-artifact@v4
         with:
-          name: download-${{ matrix.platform }}
+          name: download-${{ matrix.platforms }}
           path: target/downloads/*.tar.gz
           if-no-files-found: error
 
