@@ -54,9 +54,6 @@ machines, over the 77 benchmarks that Swift does not optimize away:
 
 The mean hides large differences. Much slower than Swift:
 
-* **Editing the middle of a string.** A `String.Index` counts characters here,
-  so using one walks the string. `insert(_:at:)` in a loop was up to 11,000
-  times slower than in Swift.
 * **Benchmarks that Swift works out while compiling**, 10 in number, take it
   no time at all.
 * **Calls through protocols and superclasses:** about 6 times slower.

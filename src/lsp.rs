@@ -688,6 +688,11 @@ const ARRAY_MEMBERS: &[&str] = &[
     "swapAt",
 ];
 
+/// Where the word that ends `text` starts.
+fn start_of_word(text: &str) -> usize {
+    text.trim_end_matches(|c: char| c.is_alphanumeric() || c == '_').len()
+}
+
 fn completion_kind(symbol_kind: u32) -> u32 {
     match symbol_kind {
         CLASS => C_CLASS,
@@ -712,7 +717,7 @@ impl Server {
     /// the library's. Only names starting with the word being typed.
     fn complete(&self, uri: &str, text: &str, at: usize) -> Vec<(String, u32)> {
         let at = at.min(text.len());
-        let word_start = text[..at].rfind(|c: char| !(c.is_alphanumeric() || c == '_')).map_or(0, |i| i + 1);
+        let word_start = start_of_word(&text[..at]);
         let word = &text[word_start..at];
         let before = text[..word_start].trim_end_matches([' ', '\t']);
         // The module's declarations, this document without the line being
@@ -732,8 +737,7 @@ impl Server {
             }
         };
         if let Some(recv_end) = before.strip_suffix('.').map(str::len) {
-            let recv_start =
-                before[..recv_end].rfind(|c: char| !(c.is_alphanumeric() || c == '_')).map_or(0, |i| i + 1);
+            let recv_start = start_of_word(&before[..recv_end]);
             let recv = &before[recv_start..recv_end];
             let ty = if recv.is_empty() {
                 None
