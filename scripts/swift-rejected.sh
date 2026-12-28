@@ -23,7 +23,8 @@ for f in "$work"/*.swift; do
     errors=$(grep -E '^[^ ].*\.swift:[0-9]+:[0-9]+: error: ' "$f.log" | sed -E 's/^.*\.swift:([0-9]+:[0-9]+): error: /\1 /' || true)
     if [ "$want" = ok ]; then
         [ -z "$errors" ] && continue
-    elif grep -q "^${want%%:*}:" <<<"$errors"; then
+    # (Swift says what a class lacks where the class ends: after its line.)
+    elif grep -qE "^(${want%%:*}:|$((${want%%:*} + 1)):1 )" <<<"$errors"; then
         continue
     fi
     echo "FAIL $name: tinyswift says '$want', Swift says:"
