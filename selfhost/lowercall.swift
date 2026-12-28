@@ -58,6 +58,8 @@ enum Slot {
     case local(Int)
     case global(String)
     case memory(Int, Int)
+    // A slot of the value there, of a type (see flatten.swift).
+    indirect case part(Slot, Int, Ty)
     // C memory (see lowerpointers.swift).
     case foreign(Int, Int, Ty)
     // In `Lower.temps`, to be stored back.
@@ -88,6 +90,8 @@ extension Lower {
             return Val(id: op(irType(t), "load \(irName(n))"), ty: t, risk: 2)
         case .memory(let p, let offset):
             return Val(id: load(t, p, offset), ty: t, risk: 2)
+        case .part(let whole, let offset, let holder):
+            return Val(id: load(t, readSlot(whole, holder).id, offset), ty: t, risk: 1)
         case .foreign(let p, let offset, _):
             // A struct is a copy, which whoever changes the slot lets go of.
             return loadC(t, p, offset)
@@ -105,6 +109,9 @@ extension Lower {
             emit("store \(irName(n)), %\(v)")
         case .memory(let p, let offset):
             store(p, offset, v)
+        case .part(let whole, let offset, let holder):
+            let old = readSlot(whole, holder).id
+            writeSlot(whole, op(irType(holder), "flat.with %\(old) \(offset):%\(v)"))
         case .foreign(let p, let offset, let t):
             storeC(t, p, offset, v)
             if isCounted(t) {
@@ -334,6 +341,8 @@ extension Lower {
         }
         for i in 0..<count {
             switch p.steps[i] {
+            case .field(let offset, let holder) where flat:
+                o.slot = .part(o.slot, offset, holder)
             case .field(let offset, let holder):
                 let old = readSlot(o.slot, holder)
                 let unique = callRaw(helper("own", holder), [handOver(old.id, holder)], ["Int"])[0]
@@ -364,7 +373,9 @@ extension Lower {
             case .force(let inner):
                 let old = readSlot(o.slot, .optional(inner))
                 check(isSome(old), "Unexpectedly found nil while unwrapping an Optional value")
-                if isBoxed(inner) {
+                if flat {
+                    o.slot = .part(o.slot, 16, .optional(inner))
+                } else if isBoxed(inner) {
                     let unique = callRaw(helper("own", .optional(inner)), [handOver(old.id, .optional(inner))], ["Int"])[0]
                     writeSlot(o.slot, unique)
                     o.slot = .memory(unique, 16)
@@ -413,7 +424,7 @@ extension Lower {
         if info(n).isClass {
             _ = callRaw(target, ids, [])
         } else {
-            writeSlot(slot, callRaw(target, ids, ["Int"])[0])
+            writeSlot(slot, callRaw(target, ids, [irType(holder.ty)])[0])
         }
         drop(v)
     }
@@ -651,7 +662,7 @@ extension Lower {
             sig.throwsType = anyError
         }
         let fv = hold(v)
-        let code = op("Int", "load [%\(fv.id) + 16]")
+        let code = flat ? fv.id : op("Int", "load [%\(fv.id) + 16]")
         return try invoke("call_indirect %\(code)", fv, nil, sig, args)
     }
 
@@ -968,7 +979,7 @@ extension Lower {
             }
         }
         forget(mark)
-        return Val(id: object(helper("destroy", t), slots), ty: t, owned: true)
+        return Val(id: make(t, slots), ty: t, owned: true)
     }
 
     // `E(rawValue: x)`
@@ -977,7 +988,7 @@ extension Lower {
             throw missing("this initializer")
         }
         let v = try value(args[0].value, raw)
-        let r = callRaw(helper("fromRaw", inner), [v.id], ["Int"])[0]
+        let r = callRaw(helper("fromRaw", inner), [v.id], [flat ? irType(t) : "Int"])[0]
         drop(v)
         return Val(id: r, ty: t)
     }
@@ -992,7 +1003,7 @@ extension Lower {
             slots.append(wait(own(try value(args[i].value, k.payload[i]))).id)
         }
         forget(mark)
-        return Val(id: object(helper("destroy", t), slots), ty: t, owned: true)
+        return Val(id: make(t, slots, payloadStart(n, name)), ty: t, owned: true)
     }
 
     func arrayInit(_ args: [Arg], _ t: Ty) throws -> Val {
@@ -1036,12 +1047,28 @@ extension Lower {
                 drop(v)
             }
             if pair {
-                return Val(id: object(helper("destroy", t), r), ty: t, owned: true)
+                return Val(id: make(t, r), ty: t, owned: true)
             }
             return r.isEmpty ? voidVal : Val(id: r[0], ty: t, owned: true)
         }
         if let v = try taskCall(sig, args) {
             return v
+        }
+        if sig.name.hasPrefix("__tsVolatile") {
+            // C functions that the C back end defines; the others have no
+            // physical addresses.
+            if !registers {
+                let place = c.access.place
+                throw CheckError(
+                    message: "memory-mapped registers need the C back end (--backend=c)", at: place.at, end: place.end)
+            }
+            let address = try value(args[0].value, sig.params[0]).id
+            if args.count == 1 {
+                return Val(id: callRaw("c:ts_volatile_load_" + irType(t), [address], [irType(t)])[0], ty: t)
+            }
+            let v = try value(args[1].value, sig.params[1])
+            _ = callRaw("c:ts_volatile_store_" + irType(v.ty), [address, v.id], [])
+            return voidVal
         }
         if !sig.name.hasPrefix("__ir") {
             return nil
@@ -1135,6 +1162,7 @@ extension Lower {
             drop(a)
             return Val(id: r, ty: .bool)
         case "__irShow":
+            try allocates("creating a string")
             // The string is handed over.
             return Val(id: try show(own(a).id, vals[1], true), ty: .string, owned: true)
         case "__irEqual":
@@ -1244,12 +1272,14 @@ extension Lower {
             default:
                 break
             }
+            try allocates("creating a string")
             let r = try show(int(0), v, false)
             drop(v)
             return Val(id: r, ty: .string, owned: true)
         case "Character":
             let v = try lower(args[0].value, .character)
             if case .named = v.ty {
+                try allocates("creating a string")
                 let r = try show(int(0), v, false)
                 drop(v)
                 return Val(id: r, ty: .character, owned: true)
@@ -1338,8 +1368,10 @@ extension Lower {
             line = append(line, end.id)
             drop(end)
         }
-        _ = callRaw("rt:_tsWriteString", [line], [])
-        release(line)
+        if !flat {
+            _ = callRaw("rt:_tsWriteString", [line], [])
+            release(line)
+        }
         for v in parts {
             drop(v)
         }
@@ -1370,7 +1402,7 @@ extension Lower {
         let good = edge(x.id)
         resume(bad)
         let none = nilValue(t)
-        return Val(id: join([good, edge(none.id)], depth, "Int"), ty: .optional(t), owned: true)
+        return Val(id: join([good, edge(none.id)], depth, irType(none.ty)), ty: none.ty, owned: true)
     }
 
     // Methods of strings, arrays, dictionaries and characters.

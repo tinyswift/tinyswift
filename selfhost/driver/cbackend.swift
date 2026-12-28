@@ -143,9 +143,6 @@ let cPrelude = [
     "#define TS_OVERFLOW \"Fatal error: Arithmetic overflow\"",
     "#define TS_BITS \"Fatal error: Not enough bits to represent the passed value\"",
     "",
-    "/* Linear memory: where it starts, and its size in pages of 64 KiB. */",
-    "static char *ts_base;",
-    "static int64_t ts_pages;",
     "typedef uint8_t __attribute__((may_alias)) ts_at_bool;",
     "typedef int8_t __attribute__((may_alias)) ts_at_int8_t;",
     "typedef uint8_t __attribute__((may_alias)) ts_at_uint8_t;",
@@ -157,13 +154,21 @@ let cPrelude = [
     "typedef uint64_t __attribute__((may_alias, aligned(1))) ts_at_uint64_t;",
     "typedef float __attribute__((may_alias, aligned(1))) ts_at_float;",
     "typedef double __attribute__((may_alias, aligned(1))) ts_at_double;",
-    "#define TS_AT(T, a) (*(ts_at_##T *)(m + (a)))",
     "",
     "/* The real address for one in linear memory, and back. */",
+    "#ifndef TS_NO_ALLOC",
+    "#define TS_AT(T, a) (*(ts_at_##T *)(m + (a)))",
     "static inline void *ts_native(char *m, int64_t a) { return a ? m + a : 0; }",
     "static inline int64_t ts_linear(char *m, const void *p) {",
     "    return p ? (int64_t)((intptr_t)p - (intptr_t)m) : 0;",
     "}",
+    "#else",
+    "#define TS_AT(T, a) (*(ts_at_##T *)ts_place(a))",
+    "static inline void *ts_native(const char *m, int64_t a) { return a ? ts_place(a) : 0; }",
+    "static inline int64_t ts_linear(const char *m, const void *p) {",
+    "    return p ? (int64_t)(uintptr_t)p + TS_REAL : 0;",
+    "}",
+    "#endif",
     "",
     "/* Swift's smart shifts of integers of `bits` bits: by a negative amount, the",
     "   other way. */",
@@ -203,12 +208,14 @@ let cPrelude = [
     "    r = x; \\",
     "} while (0)",
     "",
+    "#ifndef TS_NO_ALLOC",
     "static int64_t ts_grow(int64_t n) {",
     "    int64_t old = ts_pages;",
     "    if (n < 0 || n > TS_MAX_PAGES - old) return -1;",
     "    ts_pages = old + n;",
     "    return old;",
     "}",
+    "#endif",
     "",
 ]
 
@@ -220,6 +227,21 @@ let staticBase = 32768
 let heapStart = 65536
 let heapTop = 12288
 let stringKind = 2147483647
+
+let linearMemory = [
+    "/* Linear memory: where it starts, and its size in pages of 64 KiB. */",
+    "static char *ts_base;",
+    "static int64_t ts_pages;",
+    "",
+]
+
+// Where the runtime keeps what it works on, below the heap's own data (see
+// the numbers in src/ir/runtime.swift).
+let scratchStart = 8192
+let scratchEnd = 12288
+
+// Where string literals start without a heap, if no table is there.
+let constantStart = 16384
 
 struct CFunction {
     let name: String
@@ -236,6 +258,11 @@ final class CBackend {
     var at = 0
     var parallel = false
     var isLibrary = false
+    // Whether the program must not have a heap: then linear memory is only
+    // the constant data, and `scratch` bytes if the program changes some.
+    let noAlloc: Bool
+    var stores = false
+    var scratch = 0
     // The runtime's C source.
     var source = ""
     var globals: [String: String] = [:]
@@ -249,6 +276,8 @@ final class CBackend {
     // put them there.
     var strings: [String: Int] = [:]
     var stringRows: [String] = []
+    // Without a heap, their objects: the address, C text and size of each.
+    var constants: [(Int, String, Int)] = []
     var low = staticBase
     var high = heapStart
     // The declarations of the program's C functions, and the structs that
@@ -265,8 +294,9 @@ final class CBackend {
     var parameters: [[Int]] = []
     var code: [String] = []
 
-    init(_ linked: String) {
+    init(_ linked: String, noAlloc: Bool) {
         text = Array(linked.utf8)
+        self.noAlloc = noAlloc
     }
 
     // ---- reading ---------------------------------------------------------
@@ -499,7 +529,9 @@ final class CBackend {
         var a = values[try value()]
         if eat(32) {
             at += 2
-            a += " + \(try number())"
+            let offset = try number()
+            uses(offset)
+            a += " + \(offset)"
         }
         try expect(93)
         return a
@@ -603,6 +635,13 @@ final class CBackend {
     // The program in C.
     func generate() throws -> String {
         try readModule()
+        if noAlloc {
+            low = high > heapStart ? high : constantStart
+            for (to, words) in tables where high <= heapStart {
+                low = max(low, to + 8 * words.count)
+            }
+            high = low
+        }
         guard let main = index["main"] else {
             throw CBackendError(message: "the program has no main function")
         }
@@ -610,7 +649,7 @@ final class CBackend {
         for i in 0..<functions.count {
             bodies.append(try function(i))
         }
-        var lines = ["", "/* ---- the program ---- */", ""] + cPrelude
+        var lines = ["", "/* ---- the program ---- */", ""] + (noAlloc ? constantMemory() : linearMemory) + cPrelude
         lines += structLines + declarations
         for g in globalOrder() {
             lines.append("static \(globals[g]!) \(globalNames[g]!); /* \(comment(g)) */")
@@ -620,10 +659,15 @@ final class CBackend {
         }
         lines.append("")
         lines += bodies
-        lines += start()
+        if !noAlloc {
+            lines += start()
+        }
         if isLibrary {
             lines += [
-                "void ts_lib_start(void) {", "    if (ts_base) return;", "    ts_start(0, 0);",
+                "void ts_lib_start(void) {",
+                noAlloc
+                ? "    static bool started;\n    if (started) return;\n    started = true;"
+                : "    if (ts_base) return;\n    ts_start(0, 0);",
                 "    \(functions[main].symbol)();", "}",
             ]
             for (f, name) in exports {
@@ -634,12 +678,12 @@ final class CBackend {
             }
         } else {
             lines += [
-                "int main(int argc, char **argv) {", "    ts_start(argc, argv);", "    \(functions[main].symbol)();",
+                noAlloc ? "int main(void) {" : "int main(int argc, char **argv) {\n    ts_start(argc, argv);", "    \(functions[main].symbol)();",
                 "    ts_rt_flush();", "    return 0;", "}",
             ]
         }
         lines.append("")
-        return "/* Generated by tinyswift. */\n" + source + lines.joined(separator: "\n")
+        return "/* Generated by tinyswift. */\n" + (noAlloc ? "#define TS_NO_ALLOC 1\n" : "") + source + lines.joined(separator: "\n")
     }
 
     // The function that C code in a library calls. The library's own source
@@ -660,6 +704,60 @@ final class CBackend {
             "\(head) __asm__(TS_SYM(\"\(name)\"));",
             "\(head) { \(give)\(f.symbol)(\(args.joined(separator: ", "))); }",
         ]
+    }
+
+    // What there is of linear memory without a heap: the constant data, and
+    // what the runtime needs to print a `Double` and the like. Other
+    // addresses are real ones plus `TS_REAL`.
+    func constantMemory() -> [String] {
+        var parts: [(Int, String, String, Int)] = []
+        for (to, words) in tables {
+            parts.append((to, "uint64_t t\(to)[\(words.count)]", "{" + wrapped(words, "    ") + "}", 8 * words.count))
+        }
+        for (to, text, size) in constants {
+            parts.append((to, "struct { int64_t head[4]; char bytes[\(size - 32)]; } s\(to)", text, size))
+        }
+        parts.sort { $0.0 < $1.0 }
+        var fields: [String] = []
+        var data: [String] = []
+        var end = parts.first?.0 ?? 0
+        for (to, field, text, size) in parts {
+            if to > end {
+                fields.append("    char gap\(to)[\(to - end)];")
+                data.append("    {0},")
+            }
+            fields.append("    \(field);")
+            data.append("    \(text),")
+            end = to + size
+        }
+        var lines = ["/* Real addresses in linear memory, which has none of its own. */", "#define TS_REAL ((int64_t)1 << 40)"]
+        if !parts.isEmpty {
+            lines += ["static const struct {"] + fields + ["} ts_constants = {"] + data + ["};"]
+        }
+        let changed = stores && scratch > 0
+        if changed {
+            lines.append("static _Alignas(8) char ts_scratch[\(scratch)];")
+        }
+        lines.append("static inline char *ts_place(int64_t a) {")
+        if changed {
+            lines.append("    if (a < \(scratchEnd)) return ts_scratch + (a - \(scratchEnd - scratch));")
+        }
+        if !parts.isEmpty {
+            lines.append("    if (a < TS_REAL) return (char *)&ts_constants + (a - \(parts[0].0));")
+        }
+        return lines + ["    return (char *)(uintptr_t)(a - TS_REAL);", "}", ""]
+    }
+
+    // The C address of what is at `a`.
+    func memory(_ a: String) -> String {
+        return noAlloc ? "ts_place(\(a))" : "m + \(a)"
+    }
+
+    // Notes that the program may use the memory from `a`.
+    func uses(_ a: Int) {
+        if noAlloc && a >= scratchStart && a < scratchEnd {
+            scratch = max(scratch, scratchEnd - a / 8 * 8)
+        }
     }
 
     // Sets linear memory up, with the constant data in it.
@@ -711,13 +809,17 @@ final class CBackend {
         let bytes = try unescaped(s)
         let size = (bytes.count + 39) / 8 * 8
         var to = low
-        if low + size <= heapStart {
+        if noAlloc || low + size <= heapStart {
             low += size
         } else {
             to = high
             high += size
         }
         strings[key] = to
+        if noAlloc {
+            constants.append((to, "{ {(int64_t)1 << 40, \(stringKind), \(bytes.count), \(bytes.count)}, \(cLiteral(bytes)) }", size))
+            return to
+        }
         stringRows.append("    {\(to), \(bytes.count), \(cLiteral(bytes))},")
         return to
     }
@@ -779,7 +881,7 @@ final class CBackend {
         for v in parameters[0].count..<values.count where values[v].hasPrefix("v") && valueTypes[v] != "" {
             variables[cValueType(valueTypes[v]), default: []].append(values[v])
         }
-        var out = "/* \(comment(f.name)) */\n\(prototype(i, true)) {\n    char *const m = ts_base;\n"
+        var out = "/* \(comment(f.name)) */\n\(prototype(i, true)) {\n    \(noAlloc ? "const char *const m = 0" : "char *const m = ts_base");\n"
         for t in variables.keys.sorted() {
             out += "    \(t) \(wrapped(variables[t]!, "        "));\n"
         }
@@ -807,7 +909,9 @@ final class CBackend {
                     let op = word()
                     if op == "const" {
                         at += 1
-                        values[results[0]] = constant(word(), cValueType(valueTypes[results[0]]))
+                        let n = word()
+                        uses(Int(n) ?? 0)
+                        values[results[0]] = constant(n, cValueType(valueTypes[results[0]]))
                     } else if op == "string" {
                         at += 1
                         values[results[0]] = "\(try string(try quoted()))"
@@ -924,6 +1028,7 @@ final class CBackend {
             } else {
                 let a = try address()
                 let v = try nextValue()
+                stores = true
                 emit("TS_AT(\(ctype(v)), \(a)) = \(values[v]);")
             }
         case "check":
@@ -934,7 +1039,7 @@ final class CBackend {
             try printing()
         case "write":
             let a = try address()
-            emit("ts_rt_out(m + \(a), \(values[try nextValue()]));")
+            emit("ts_rt_out(\(memory(a)), \(values[try nextValue()]));")
         case "args.get":
             emit("ts_rt_args_get(m + \(try address()));")
         case "jump":
@@ -1048,6 +1153,10 @@ final class CBackend {
         case "memory.size":
             return "ts_pages"
         case "memory.grow":
+            if noAlloc {
+                // The allocator, or something that has it built in.
+                throw CBackendError(message: "this program needs a heap, which is not allowed with --no-alloc")
+            }
             return "ts_grow(\(values[try value()]))"
         case "atomic.load":
             return "__atomic_load_n((int64_t *)(m + \(try address())), __ATOMIC_ACQUIRE)"
@@ -1209,6 +1318,13 @@ final class CBackend {
     func cCall(_ symbol: String, _ args: [Int], _ results: [Int]) {
         let parts = symbol.split(separator: "#").map { String($0) }
         let f = parts[0]
+        if f.hasPrefix("ts_volatile_") {
+            let isLoad = f.hasPrefix("ts_volatile_load_")
+            let t = cValueType(String(f.dropFirst(isLoad ? 17 : 18)))
+            let register = "*(volatile \(t) *)(uintptr_t)(\(values[args[0]]))"
+            emit(isLoad ? "\(values[results[0]]) = \(register);" : "\(register) = \(values[args[1]]);")
+            return
+        }
         if f == "ts_ptr_from_raw" {
             emit("\(values[results[0]]) = ts_linear(m, (void *)(intptr_t)\(values[args[0]]));")
             return

@@ -62,7 +62,9 @@ pub const RUNTIME_C: &str = r#"#define _GNU_SOURCE 1
 
 /* Linear memory is 4 GiB of address space, or with TS_MEMORY (for hardware
    without virtual memory) an array of that many bytes. */
-#ifdef TS_MEMORY
+#ifdef TS_NO_ALLOC /* no linear memory at all */
+static char ts_buf[64];
+#elif defined(TS_MEMORY)
 #define TS_MAX_PAGES ((int64_t)(TS_MEMORY) >> 16)
 static _Alignas(16) char ts_memory[TS_MEMORY];
 static char ts_buf[256];
@@ -71,8 +73,10 @@ static char ts_buf[256];
 static char ts_buf[1 << 16];
 #endif
 static int64_t ts_pos;
+#ifndef TS_NO_ALLOC
 static int ts_argc;
 static char **ts_argv;
+#endif
 
 static void ts_write(int fd, const char *p, int64_t n) {
 #ifdef TS_LIBRARY /* after what the C program has printed */
@@ -115,6 +119,10 @@ void ts_rt_out(const char *p, int64_t n) {
     }
     memcpy(ts_buf + ts_pos, p, (size_t)n);
     ts_pos += n;
+#if !defined(__unix__) && !defined(__APPLE__)
+    /* Firmware may never end, or write to the same port by itself. */
+    if (n > 0 && p[n - 1] == '\n') ts_rt_flush();
+#endif
 }
 #endif
 
@@ -147,6 +155,7 @@ _Noreturn void ts_rt_trap(const char *msg, int64_t n) {
     abort();
 }
 
+#ifndef TS_NO_ALLOC
 void *ts_rt_start(int argc, char **argv) {
     ts_argc = argc;
     ts_argv = argv;
@@ -161,6 +170,7 @@ void *ts_rt_start(int argc, char **argv) {
     return p;
 #endif
 }
+#endif
 
 int64_t ts_rt_read(char *p, int64_t n) {
     ts_rt_flush();
@@ -183,6 +193,7 @@ int64_t ts_rt_now(int32_t clock) {
 #endif
 }
 
+#ifndef TS_NO_ALLOC
 int64_t ts_rt_args_sizes(void) {
     int64_t total = 0;
     for (int i = 0; i < ts_argc; i++) total += (int64_t)strlen(ts_argv[i]) + 1;
@@ -196,6 +207,7 @@ void ts_rt_args_get(char *dst) {
         dst += n;
     }
 }
+#endif
 
 int64_t ts_rt_fopen(const char *path, int64_t mode) {
     FILE *f = fopen(path, mode ? "wb" : "rb");

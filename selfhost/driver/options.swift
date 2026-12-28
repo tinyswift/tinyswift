@@ -30,6 +30,9 @@ struct Options {
     var staticLink = false
     // `build --emit-library`: a C library and its header.
     var library = false
+    // The rules of safety.swift.
+    var noAlloc = false
+    var strict = false
     // C objects and libraries, for the linker.
     var link: [String] = []
     var runArguments: [String] = []
@@ -80,8 +83,10 @@ func parseOptions(_ args: [String]) throws -> Options {
             o.json = a.hasSuffix("json")
         } else if a == "--emit-library" {
             o.library = true
-        } else if a == "--no-alloc" || a == "--strict-memory-safety" {
-            throw NotPorted(what: "'\(a)'")
+        } else if a == "--no-alloc" {
+            o.noAlloc = true
+        } else if a == "--strict-memory-safety" {
+            o.strict = true
         } else if a == "--" {
             o.runArguments = Array(args[(i + 1)...])
             break

@@ -301,13 +301,13 @@ extension Lower {
             terminate("return %\(r2)")
             _ = inner
         case .named(let n) where info(n).isEnum:
-            let ta = callRaw("$tag", [a.id], ["Int"])[0]
-            let tb = callRaw("$tag", [b.id], ["Int"])[0]
+            let ta = tag(a)
+            let tb = tag(b)
             no.append(branch(binary("Bool", "eq", ta, tb)))
             let cases = info(n).cases
             for k in 0..<cases.count where !cases[k].payload.isEmpty {
                 let next = branch(binary("Bool", "eq", ta, int(2 + k)))
-                no += try sameSlots(a, b, 24, cases[k].payload)
+                no += try sameSlots(a, b, payloadStart(n, cases[k].name), cases[k].payload)
                 terminate("return %\(op("Bool", "const true"))")
                 resume(next)
             }
@@ -354,12 +354,12 @@ extension Lower {
             resume(none)
             return join([some, edge(int(0))], 0, "Int")
         case .named(let n) where info(n).isEnum:
-            let tag = callRaw("$tag", [v.id], ["Int"])[0]
+            let tag = tag(v)
             var ends: [Edge] = []
             let cases = info(n).cases
             for k in 0..<cases.count where !cases[k].payload.isEmpty {
                 let next = branch(binary("Bool", "eq", tag, int(2 + k)))
-                ends.append(edge(try combined(v, 24, cases[k].payload, tag)))
+                ends.append(edge(try combined(v, payloadStart(n, cases[k].name), cases[k].payload, tag)))
                 resume(next)
             }
             ends.append(edge(callRaw("rt:_tsMix", [tag], ["Int"])[0]))
@@ -436,7 +436,7 @@ extension Lower {
                 let s = append(buffer, text(name + "("))
                 return append(try showSlots(s, v, 16, labels, slotTypes(v.ty)), text(")"))
             }
-            let tag = callRaw("$tag", [v.id], ["Int"])[0]
+            let tag = tag(v)
             var ends: [Edge] = []
             for k in 0..<i.cases.count {
                 let next = branch(binary("Bool", "eq", tag, int(2 + k)))
@@ -444,7 +444,7 @@ extension Lower {
                 var s = append(buffer, text((nested ? name + "." : "") + x.name))
                 if !x.payload.isEmpty {
                     s = append(s, text("("))
-                    s = append(try showSlots(s, v, 24, x.labels, x.payload), text(")"))
+                    s = append(try showSlots(s, v, payloadStart(n, x.name), x.labels, x.payload), text(")"))
                 }
                 ends.append(edge(s))
                 resume(next)
@@ -465,19 +465,25 @@ extension Lower {
         let v = Val(id: fresh(), ty: t)
         for k in 0..<raws.count {
             let s = String(raws[k].dropFirst(1))
-            let raw = same(t, .string) ? text(s) : op("Int", "const " + s)
+            let raw = same(t, .string) ? text(s) : op(irType(t), "const " + s)
             if h.kind == "raw" {
                 let next = branch(binary("Bool", "eq", v.id, int(2 + k)))
                 terminate("return %\(raw)")
                 resume(next)
             } else {
                 let next = branch(try equal(v, Val(id: raw, ty: t)))
-                terminate("return %\(int(2 + k))")
+                let made = int(2 + k)
+                terminate("return %\(flat ? make(.optional(h.ty), [made]) : made)")
                 resume(next)
             }
         }
-        terminate("return %\(int(0))")
-        finish(["Int"], ["Int"])
+        if h.kind == "raw" {
+            terminate("return %\(zero(t))")
+            finish(["Int"], [irType(t)])
+            return
+        }
+        terminate("return %\(flat ? nilValue(h.ty).id : int(0))")
+        finish([irType(t)], [flat ? irType(.optional(h.ty)) : "Int"])
     }
 
     // ---- picking by type -------------------------------------------------
