@@ -12,9 +12,9 @@ print(f(.init(4)))
 let x: Int = .init(5.5)
 let d: Double = .init(3), s: String = .init(12), u: UInt8 = .init(7)
 print(x, d, s, u)
-func g(_ n: Int) -> String {
+func g(_ n: E) -> String {
     switch n {
-    case 1: return "one"
+    case .a: return "one"
         @unknown default: return "other"
     }
 }
@@ -25,7 +25,7 @@ func h(_ e: E) -> Int {
         return 2
     }
 }
-print(g(1), g(2), h(.a), h(.b))
+print(g(.a), g(.b), h(.a), h(.b))
 let t = if .random() { 1 } else { 1 } as Double
 print(t)
 let n: Int = .random(in: 3...3)

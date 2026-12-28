@@ -1574,7 +1574,7 @@ impl Parser {
             }
             // Mark what the previous member (if it had `override`) declared.
             if let Some(start) = overriding.take() {
-                for m in &mut body.methods[start..] {
+                for m in body.methods[start..].iter_mut().filter(|m| m.name != FAILABLE) {
                     m.is_override = true;
                 }
             }
@@ -1861,13 +1861,20 @@ impl Parser {
                 }
                 Tok::Init if !is_static => {
                     let start = self.bump().span;
-                    if *self.peek() == Tok::Question || *self.peek() == Tok::Bang {
-                        return Err(Diagnostic::error(self.span(), "failable initializers are not supported yet"));
+                    if *self.peek() == Tok::Bang {
+                        return Err(Diagnostic::error(self.span(), "initializers 'init!' are not supported yet"));
                     }
+                    let failable = self.eat(&Tok::Question);
                     let params = self.params()?;
-                    let throws = self.throws_clause()?;
+                    let mut throws = self.throws_clause()?;
                     let requires = self.where_clause(&mut [], true)?;
-                    let body_block = self.func_body_block()?;
+                    let mut body_block = self.func_body_block()?;
+                    return_nil(&mut body_block, failable, false)?;
+                    if failable {
+                        let made = failable_factory(&params, throws.as_ref(), &requires, start, self.prev_span())?;
+                        body.methods.push(made);
+                        throws = throws.or_else(|| Some(Some(named_type(NO_VALUE, start))));
+                    }
                     body.methods.push(FuncDecl {
                         body_end: None,
                         is_override: false,
@@ -2647,6 +2654,17 @@ impl Parser {
                 }
                 Tok::Init if !is_static => {
                     let ispan = self.bump().span;
+                    if self.eat(&Tok::Question) {
+                        // Every type that conforms has the function that
+                        // stands for calls of `init?`.
+                        let params = self.params()?;
+                        let throws = self.throws_clause()?;
+                        let mut made = failable_factory(&params, throws.as_ref(), &[], ispan, self.prev_span())?;
+                        made.body = Block::default();
+                        funcs.push(made);
+                        self.end_of_stmt()?;
+                        continue;
+                    }
                     let params = self.params()?;
                     let throws = self.throws_clause()?;
                     funcs.push(FuncDecl {
@@ -3619,7 +3637,7 @@ impl Parser {
                 match op {
                     Some(op) => {
                         self.bump();
-                        if self.at_branches() {
+                        if op == AssignOp::Assign && self.at_branches() {
                             return self.branches(&mut |value| StmtKind::Assign { target: e.clone(), op, value });
                         }
                         let value = self.expr()?;
@@ -4669,6 +4687,120 @@ const PREC_RANGE: u8 = 5;
 const PREC_ADD: u8 = 6;
 const PREC_MUL: u8 = 7;
 const PREC_SHIFT: u8 = 8;
+
+/// What `return nil` throws in an initializer `init?`.
+pub const NO_VALUE: &str = "__NoValue";
+/// The static function that stands for the calls of an `init?`.
+pub const FAILABLE: &str = "$init";
+
+fn named_type(name: &str, span: Span) -> TypeRef {
+    TypeRef { kind: TypeRefKind::Name(name.into()), span }
+}
+
+/// Makes `return nil` in the body of an initializer `init?` throw, which
+/// already gives up `self` whatever properties it has. In another one it is
+/// an error. `self.init(...)!` becomes `self = Self(...)!`. `caught`: inside a `do` with `catch` clauses.
+fn return_nil(b: &mut Block, failable: bool, caught: bool) -> Result<()> {
+    for s in &mut b.stmts {
+        let mut caught = caught;
+        match &mut s.kind {
+            StmtKind::Return(Some(Expr { kind: ExprKind::Nil, .. })) => {
+                if !failable {
+                    return Err(Diagnostic::error(s.span, "only a failable initializer can return 'nil'"));
+                }
+                if caught {
+                    let text = "'return nil' inside 'do' with 'catch' in an initializer is not supported yet";
+                    return Err(Diagnostic::error(s.span, text));
+                }
+                let callee = Callee::Name(NO_VALUE.into(), s.span);
+                let call = ExprKind::Call { callee, args: Vec::new(), target: CallTarget::Unresolved };
+                s.kind = StmtKind::Throw(Expr::new(call, s.span));
+            }
+            StmtKind::Expr(e) => {
+                if let ExprKind::ForceUnwrap(inner) = &mut e.kind
+                    && let ExprKind::Call { callee, .. } = &mut inner.kind
+                    && matches!(callee, Callee::Method(r, n, _) if n == "init" && matches!(r.kind, ExprKind::SelfRef))
+                {
+                    *callee = Callee::Name("Self".into(), inner.span);
+                    let value = std::mem::replace(e, Expr::new(ExprKind::Nil, s.span));
+                    let target = Expr::new(ExprKind::SelfRef, s.span);
+                    s.kind = StmtKind::Assign { target, op: AssignOp::Assign, value };
+                }
+            }
+            StmtKind::LocalFunc(_) => continue,
+            StmtKind::DoCatch { .. } => caught = true,
+            _ => {}
+        }
+        let mut r = Ok(());
+        crate::sema::holds::inner_blocks(s, &mut |b| {
+            if r.is_ok() {
+                r = return_nil(b, failable, caught);
+            }
+        });
+        r?;
+    }
+    Ok(())
+}
+
+/// The function that stands for the calls of an initializer `init?`:
+/// `static func $init(x: Int) -> Self? { do { return try Self(x: x) } catch { return nil } }`.
+pub fn failable_factory(
+    params: &[Param],
+    throws: Option<&Option<TypeRef>>,
+    requires: &[Requirement],
+    span: Span,
+    end: Span,
+) -> Result<FuncDecl> {
+    let expr = |kind| Expr::new(kind, span);
+    let mut args = Vec::new();
+    for p in params {
+        if p.variadic {
+            return Err(Diagnostic::error(p.span, "variadic parameters of 'init?' are not supported yet"));
+        }
+        let name = expr(ExprKind::Name(p.name.clone()));
+        let value = if p.inout {
+            expr(ExprKind::InOut(Box::new(name)))
+        } else if p.autoclosure {
+            let callee = Callee::Name(p.name.clone(), span);
+            expr(ExprKind::Call { callee, args: Vec::new(), target: CallTarget::Unresolved })
+        } else {
+            name
+        };
+        args.push(Arg { label: p.label.clone(), value });
+    }
+    let make = ExprKind::Call { callee: Callee::Name("Self".into(), span), args, target: CallTarget::Unresolved };
+    let made = expr(ExprKind::Try(TryKind::Plain, Box::new(expr(make))));
+    let stmt = |kind| Stmt { kind, span };
+    let catch = CatchClause {
+        ty: throws.map(|_| named_type(NO_VALUE, span)),
+        pattern: None,
+        guard: None,
+        body: Block { stmts: vec![stmt(StmtKind::Return(Some(expr(ExprKind::Nil))))] },
+        span,
+        cast: None,
+    };
+    let body = Block { stmts: vec![stmt(StmtKind::Return(Some(made)))] };
+    let ret = TypeRef { kind: TypeRefKind::Optional(Box::new(named_type("Self", span))), span };
+    Ok(FuncDecl {
+        body_end: None,
+        is_override: false,
+        consuming: false,
+        throws: throws.cloned(),
+        extern_c: None,
+        is_async: false,
+        mutating: false,
+        kind: FuncKind::Static,
+        symbol: String::new(),
+        name: FAILABLE.into(),
+        name_span: span,
+        generics: Vec::new(),
+        requires: requires.to_vec(),
+        params: params.to_vec(),
+        ret: Some(ret),
+        body: Block { stmts: vec![stmt(StmtKind::DoCatch { body, catches: vec![catch], error_var: String::new() })] },
+        span: span.to(end),
+    })
+}
 
 /// The memberwise initializer of a noncopyable struct, written out (the
 /// type is represented like a class, which has none).

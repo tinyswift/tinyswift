@@ -321,6 +321,9 @@ impl Checker {
             let all = self.protocol_closure(conforms.iter().map(|(p, _)| p.clone()));
             self.declared_conforms.insert(name.clone(), conforms.clone());
             self.check_conditions(name, generics)?;
+            if let Some((_, span)) = conforms.first() {
+                self.forward_failable(name, methods, &all, *span)?;
+            }
             if self.extended_builtins.contains(name)
                 && let Some((_, span)) = conforms.first()
             {
@@ -611,7 +614,9 @@ impl Checker {
                 if f.kind == FuncKind::Init && !self.methods.contains_key(&key) && self.memberwise_is(id, &want) {
                     continue;
                 }
+                let failable = is_named(&f.name, FAILABLE);
                 let what = match f.kind {
+                    _ if failable => format!("initializer '{}' with type '{}'", want.display(), func_type(&want)),
                     FuncKind::Init => format!("initializer '{}' with type '{}'", want.display(), func_type(&want)),
                     FuncKind::Static => {
                         format!("static function '{}' with type '{}'", want.display(), func_type(&want))
@@ -629,7 +634,7 @@ impl Checker {
                     return Err(fail(what).with_note("candidate throws, but protocol does not allow it"));
                 }
                 let info = self.struct_info(id);
-                if f.kind == FuncKind::Init
+                if (f.kind == FuncKind::Init || failable && self.is_failable(id, &want.labels))
                     && info.is_class
                     && !info.noncopyable
                     && !info.is_actor

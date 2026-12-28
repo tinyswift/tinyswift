@@ -272,3 +272,57 @@ default: print(2) }
 // switch expression whose branch has two statements: 3:18 non-expression branch of 'switch' expression may only end with a 'throw' or 'fallthrough'
 let x = switch 1 {
 default: 2 ; 1 + 3 }
+
+// return nil in an initializer without ?: 5:24 only a failable initializer can return 'nil'
+struct Age {
+    let years: Int
+    init(_ years: Int) {
+        if years < 0 { return nil }
+        self.years = years
+    }
+}
+
+// self.init of an init? in one without: 8:25 a non-failable initializer cannot delegate to failable initializer 'init(_:)' written with 'init?'
+struct Age {
+    let years: Int
+    init?(_ years: Int) {
+        if years < 0 { return nil }
+        self.years = years
+    }
+    init(months: Int) { self.init(months / 12) }
+}
+
+// super.init of an init? in one without: 6:26 a non-failable initializer cannot chain to failable initializer 'init(_:)' written with 'init?'
+class Base {
+    init?(_ n: Int) { if n < 0 { return nil } }
+}
+class Derived: Base {
+    init(twice n: Int) { super.init(n * 2) }
+}
+
+// an init? overrides one without: 5:32 failable initializer 'init()' cannot override a non-failable initializer
+class Base {
+    init() {}
+}
+class Derived: Base { override init?() { super.init() } }
+
+// an error in an init?: 5:44 errors thrown from here are not handled
+func read() throws -> Int { return 1 }
+struct Age {
+    let years: Int
+    init?(_ years: Int) { self.years = try read() }
+}
+
+// a property without a value in an init?: 5:5 return from initializer without initializing all stored properties
+struct Age {
+    let years: Int
+    let months: Int
+    init?(_ years: Int) {
+        if years < 0 { return nil }
+        self.years = years
+    }
+}
+
+// switch expression after +=: 3:9 'switch' may only be used as expression in return, throw, or as the source of an assignment
+var text = ""
+text += switch 1 { default: "a" }

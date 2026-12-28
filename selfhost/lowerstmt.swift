@@ -195,6 +195,7 @@ extension Lower {
             dropHeld(String(n.dropFirst(dropPrefix.count)))
             return
         }
+        let e = (try? c.chaining(e)) ?? e
         if let s = c.selfType, let value = selfInitValue(e, s) {
             let around = c.enter(e)
             defer { c.access.place = around }

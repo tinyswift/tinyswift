@@ -42,11 +42,12 @@ struct Holder {
     }
     mutating func set(_ n: Int) {
         item = if n == 0 { nil } else { Item("item\(n)") }
-        text += switch n {
+        let more = switch n {
         case 0: "-"
         case 1...3: if n == 2 { "two" } else { "few" }
         default: "many"
         }
+        text += more
     }
 }
 

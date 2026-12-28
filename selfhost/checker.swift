@@ -479,7 +479,7 @@ struct Sig {
 
     // `f(_:to:)`.
     var shown: String {
-        return "\(name)(\(labelsText(labels)))"
+        return "\(isNamed(name, failableName) ? "init" : name)(\(labelsText(labels)))"
     }
 
     // `(Int) throws -> String`.
@@ -1274,15 +1274,10 @@ func isSuperInit(_ s: Stmt) -> Bool {
     }
     if case .tryExpr(_, let inner) = e.kind {
         e = inner
+    } else if case .force(let inner) = e.kind {
+        e = inner
     }
     if case .call(.method(let base, "init"), _) = e.kind, case .name("super") = base.kind {
-        return true
-    }
-    return false
-}
-
-func isSelf(_ e: Expr) -> Bool {
-    if case .selfRef = e.kind {
         return true
     }
     return false
@@ -1774,6 +1769,11 @@ struct Checker {
     var requiredInits: [String: Bool] = [:]
     // The initializer being checked calls another one (`self.init`).
     var delegates = false
+    // Whether the initializer being checked may give `nil` (`init?`).
+    var failable = true
+    // Where calls of initializers `init?` are that throw instead of giving
+    // `nil`: in other initializers, and in the functions that stand for calls.
+    var directInits: [Int: Bool] = [:]
     // What constrained extensions depend on (see constraints.swift).
     let constraints = Constraints()
 
@@ -2785,6 +2785,7 @@ struct Checker {
             conforms[ext.name]! += ext.conforms
             places[ext.name]! += ext.conformsAt
         }
+        inheritFactories(kept, &methods)
         // Check conformance lists, then give each conforming type the
         // protocol extension members it does not implement itself.
         var out: [Item] = []
@@ -2839,6 +2840,10 @@ struct Checker {
             }
             var ms = methods[name]!
             let codable = closure.contains("Encodable") || closure.contains("Decodable")
+            if !cs.isEmpty {
+                let at = placeAt(places[name]!, 0)
+                try forwardFailable(name, &ms, closure, at, at + cs[0].count)
+            }
             if builtin && !cs.isEmpty {
                 let at = placeAt(places[name]!, 0)
                 forwardRequirements(name, &ms, closure, at, at + cs[0].count)
@@ -2915,6 +2920,28 @@ struct Checker {
             out[i] = .enumDecl(whole)
         }
         return out
+    }
+
+    // A class without initializers has its superclass's; those written `init?`
+    // come with the functions for their calls.
+    func inheritFactories(_ items: [Item], _ methods: inout [String: [FuncDecl]]) {
+        var parents: [String: String] = [:]
+        for item in items {
+            if case .typeDecl(let d) = item, let p = d.superclass, methods[p] != nil {
+                parents[d.name] = p
+            }
+        }
+        for name in parents.keys.sorted() {
+            var from = name
+            var steps = 0
+            while !methods[from]!.contains(where: { $0.kind == "init" }), let p = parents[from], steps < parents.count {
+                from = p
+                steps += 1
+            }
+            if from != name {
+                methods[name]! += methods[from]!.filter { isNamed($0.name, failableName) }
+            }
+        }
     }
 
     // `extension T: Copyable where P: Copyable {}`: `T`'s instances are
@@ -3398,6 +3425,8 @@ struct Checker {
             var kind = "function"
             if f.kind == "init" {
                 kind = "initializer"
+            } else if isNamed(f.name, failableName) {
+                kind = "initializer"
             } else if f.kind == "static" {
                 kind = "static function"
             }
@@ -3424,7 +3453,8 @@ struct Checker {
             if h.throwsType != nil && !f.throwing {
                 throw failed.noted("candidate throws, but protocol does not allow it")
             }
-            if f.kind == "init" && info.isClass && !info.noncopyable && !info.isActor
+            let required = f.kind == "init" || (isNamed(f.name, failableName) && isFailable(name, want.labels))
+            if required && info.isClass && !info.noncopyable && !info.isActor
                 && !finalClasses.contains(genericBase(name)) && requiredPlaces[h.decl] == nil && givenInits[h.decl] == nil
                 && requiredInits[requiredKey(h.decl, h.labels)] == nil
             {
@@ -5367,6 +5397,10 @@ struct Checker {
                     }
                 }
                 if let ps = psig {
+                    // Each class has its own function for an `init?`.
+                    if isNamed(m.name, failableName) {
+                        continue
+                    }
                     if m.kind == "static" || m.kind == "staticGetter" {
                         throw CheckError(message: "cannot override static method '\(m.name)'", at: m.nameAt)
                     }
@@ -5376,6 +5410,10 @@ struct Checker {
                         && requiredInits[requiredKey(ps.decl, ps.labels)] != nil
                     if !m.isOverride && !isRequired {
                         throw CheckError(message: "overriding declaration requires an 'override' keyword", at: m.nameAt)
+                    }
+                    if m.kind == "init", isFailable(name, sig.labels), !isFailable(info.superclass!, sig.labels) {
+                        throw CheckError(
+                            message: "failable initializer '\(sig.shown)' cannot override a non-failable initializer", at: m.nameAt)
                     }
                     if m.kind != "init" && (!sameTypes(sig.params, ps.params) || !same(sig.ret, ps.ret)) {
                         if property {
@@ -5432,7 +5470,7 @@ struct Checker {
                 for g in structs[p]!.setters where !hasSetter(name, g.name) {
                     info.setters.append(g)
                 }
-                info.staticMethods += structs[p]!.staticMethods
+                info.staticMethods += structs[p]!.staticMethods.filter { !isNamed($0.name, failableName) }
                 info.staticGetters += structs[p]!.staticGetters
                 if info.inits.isEmpty {
                     info.inits = inheritedInits(name, p)
@@ -5680,6 +5718,10 @@ struct Checker {
         }
         inInit = isInit
         delegates = isInit && hasStmt(f.body) { isSelfInit($0) }
+        if isNamed(f.name, failableName) {
+            directInits[f.nameAt] = true
+        }
+        failable = isInit && isFailable(owner!, sig.labels)
         let savedThrows = (throwCtx, tryDepth)
         throwCtx = [ThrowCtx(kind: "func", ty: sig.throwsType)]
         tryDepth = 0
@@ -5697,6 +5739,7 @@ struct Checker {
         staticCtx = nil
         selfMutating = false
         inInit = false
+        failable = true
         starting = outside
         ret = nil
         scopes = saved
@@ -5940,6 +5983,7 @@ struct Checker {
                     unwrapping = false
                 }
             }
+            inner = try chaining(inner)
             // `self.init(...)` delegates to another initializer: `self = T(...)`.
             if selfInitValue(inner, "") != nil {
                 guard inInit, let s = selfType else {
@@ -8618,6 +8662,15 @@ struct Checker {
                 if same(ft, anyError) || same(ft, t) {
                     return
                 }
+                // (An initializer `init?` only throws to return `nil`.)
+                if display(ft) == noValue {
+                    throw CheckError(
+                        message: viaCatch
+                        ? "errors thrown from here are not handled because the enclosing catch is not exhaustive"
+                        : call
+                        ? "errors thrown from here are not handled"
+                        : "error is not handled because the enclosing function is not declared 'throws'")
+                }
                 throw CheckError(
                     message: "thrown expression type '\(display(t))' cannot be converted to error type '\(display(ft))'")
             }
@@ -9469,12 +9522,19 @@ struct Checker {
     }
 
     // `T(...)` makes a value of the type that `T` stands for.
-    func constructed(_ callee: Callee) -> Callee {
+    func constructed(_ callee: Callee, _ args: [Arg]) -> Callee {
         guard case .name(let n) = callee, n != "Self", let t = typeParams[n], !isVariable(n) else {
             return callee
         }
         switch t {
         case .named(let s):
+            // Its protocol asks for an `init?`.
+            let labels = args.map { $0.label }
+            if let info = structs[s], !isFailable(s, labels),
+                info.staticMethods.contains(where: { isNamed($0.name, failableName) && $0.labels == labels })
+            {
+                return .method(Expr.name(s).placed(access.nameAt, end: access.nameAt), failableName)
+            }
             return .name(s)
         case .string, .bool, .character:
             return .name(display(t))
@@ -9484,7 +9544,7 @@ struct Checker {
     }
 
     mutating func call(_ written: Callee, _ args: [Arg], _ expected: Ty?) throws -> Ty {
-        let callee = constructed(written)
+        let callee = constructed(written, args)
         var labels: [String] = []
         for a in args {
             labels.append(a.label)
@@ -10447,6 +10507,96 @@ struct Checker {
         return out
     }
 
+    // The functions that stand for the calls of the initializers `init?` of
+    // the type `t`.
+    func failables(_ t: String) -> [Sig] {
+        return structs[t]!.staticMethods.filter { isNamed($0.name, failableName) && !isForwarded(t, $0) }
+    }
+
+    func isFailable(_ t: String, _ labels: [String]) -> Bool {
+        return failables(t).contains { $0.labels == labels }
+    }
+
+    // Gives the type `n` the functions of the requirements `init?` of the
+    // protocols `all` that its initializers without `?` meet.
+    mutating func forwardFailable(_ n: String, _ methods: inout [FuncDecl], _ all: [String], _ at: Int, _ end: Int) throws {
+        for p in all {
+            for r in protocols[p]?.funcs ?? [] where isNamed(r.name, failableName) {
+                let labels = methodLabels(r)
+                let same = methods.filter { methodLabels($0) == labels }
+                guard let own = same.first(where: { $0.kind == "init" && !$0.throwing }),
+                    !same.contains(where: { isNamed($0.name, failableName) })
+                else {
+                    continue
+                }
+                var made = try failableFactory(own.params, false, nil, at, end)
+                made.requires = own.requires
+                forwarded.append("\(n) static \(failableName)(\(labelsText(labels)))")
+                methods.append(made)
+            }
+        }
+    }
+
+    // Whether the type `t` has an initializer `init?` for a call with these
+    // arguments.
+    func callsFailable(_ t: String, _ args: [Arg], _ labels: [String]) -> Bool {
+        let all = failables(t)
+        if all.isEmpty || all.contains(where: { $0.labels == labels }) {
+            return !all.isEmpty
+        }
+        let given = withDefaults(all, args, labels).1
+        return !structs[t]!.inits.contains { $0.labels == labels } && all.contains { $0.labels == given }
+    }
+
+    // The call `e` of an initializer in another, with `try` if it calls one
+    // written `init?`: that one throws instead of giving `nil`, which only
+    // another `init?` lets out.
+    mutating func chaining(_ e: Expr) throws -> Expr {
+        var inner = e
+        while case .tryExpr(_, let x) = inner.kind {
+            inner = x
+        }
+        // `super.init(...)!`: a trap instead of `nil`.
+        if case .force(let call) = inner.kind, isSuperInit(.expr(call)) {
+            return try chaining(Expr.tryExpr("forced", call).placed(like: e))
+        }
+        guard inInit, let s = selfType, case .call(.method(let base, "init"), let args) = inner.kind else {
+            return e
+        }
+        var to = s
+        var how = "delegate"
+        switch base.kind {
+        case .selfRef:
+            break
+        case .name("super"):
+            guard let p = structs[s]!.superclass else {
+                return e
+            }
+            to = p
+            how = "chain"
+        default:
+            return e
+        }
+        let labels = args.map { $0.label }
+        if !callsFailable(to, args, labels) {
+            return e
+        }
+        if case .tryExpr("forced", _) = e.kind {
+            return e
+        }
+        if !failable {
+            throw CheckError(
+                message:
+                "a non-failable initializer cannot \(how) to failable initializer 'init(\(labelsText(labels)))' written with 'init?'",
+                at: e.at, end: e.end)
+        }
+        directInits[inner.at] = true
+        if case .tryExpr = e.kind {
+            return e
+        }
+        return Expr(kind: .tryExpr("plain", e)).placed(like: e)
+    }
+
     mutating func initCall(_ name: String, _ info: StructInfo, _ args: [Arg], _ labels: [String]) throws -> Ty {
         if let rt = info.rawType, args.count == 1, labels[0] == "rawValue" {
             let t = try expr(args[0].value, rt)
@@ -10463,6 +10613,10 @@ struct Checker {
             base.append(ch)
         }
         let keepsMemberwise = !info.isClass && !ownInit.contains(base)
+        if directInits[access.place.at] == nil && callsFailable(name, args, labels) {
+            let type = Expr.name(name).placed(access.nameAt, end: access.nameAt)
+            return try redirect(.method(type, failableName), args, .optional(selfTypeOf(name)))
+        }
         if !info.inits.isEmpty {
             (args, labels) = withMemberDefaults(info.inits, args, labels)
         }

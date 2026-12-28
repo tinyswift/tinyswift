@@ -10,7 +10,8 @@ use crate::diag::{Diagnostic, Result};
 /// Slices, and the members of built-in types that `library_members` finds.
 const MEMBERS: &str = include_str!("members.swift");
 
-const PRELUDE: &str = r#"enum CommandLine {
+const PRELUDE: &str = r#"struct __NoValue: Error {}
+enum CommandLine {
     static var arguments: [String] {
         var args: [String] = []
         for i in 0..<__tsArgCount() {

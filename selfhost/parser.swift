@@ -1337,6 +1337,128 @@ func memberwiseInit(_ fields: [Field], _ place: Int) -> FuncDecl {
     return f
 }
 
+func isSelf(_ e: Expr) -> Bool {
+    if case .selfRef = e.kind {
+        return true
+    }
+    return false
+}
+
+// What `return nil` throws in an initializer `init?`.
+let noValue = "__NoValue"
+// The static function that stands for the calls of an `init?`.
+let failableName = "$init"
+
+// The body `b` of an initializer, in which `return nil` throws if it is an
+// `init?` (which gives up `self` whatever properties it has) and is an error
+// if not. `self.init(...)!` becomes `self = Self(...)!`. `caught`: inside a
+// `do` with `catch` clauses.
+func returningNil(_ b: [Stmt], _ failable: Bool, _ caught: Bool) throws -> [Stmt] {
+    var out: [Stmt] = []
+    for s in b {
+        out.append(try returningNil(s, failable, caught))
+    }
+    return out
+}
+
+func returningNil(_ s: Stmt, _ failable: Bool, _ caught: Bool) throws -> Stmt {
+    var kind = s.kind
+    switch s.kind {
+    case .returnStmt(let e):
+        guard let value = e, case .null = value.kind else {
+            return s
+        }
+        if !failable {
+            throw ParseError(message: "only a failable initializer can return 'nil'", at: s.at, end: s.end)
+        }
+        if caught {
+            throw ParseError(
+                message: "'return nil' inside 'do' with 'catch' in an initializer is not supported yet", at: s.at, end: s.end)
+        }
+        kind = .throwStmt(Expr.call(.name(noValue), []).placed(s.at, end: s.end))
+    case .expr(let e):
+        if case .force(let inner) = e.kind, case .call(.method(let base, "init"), let args) = inner.kind, isSelf(base) {
+            let value = Expr.call(.name("Self"), args).placed(like: inner)
+            kind = .assign(.selfRef, "=", Expr(kind: .force(value)).placed(like: e))
+        }
+    case .ifStmt(let conds, let then, let els):
+        var other: [Stmt]? = nil
+        if let b = els {
+            other = try returningNil(b, failable, caught)
+        }
+        kind = .ifStmt(conds, try returningNil(then, failable, caught), other)
+    case .guardStmt(let conds, let els):
+        kind = .guardStmt(conds, try returningNil(els, failable, caught))
+    case .switchStmt(let subject, let cases):
+        var new: [SwitchCase] = []
+        for c in cases {
+            new.append(
+                SwitchCase(
+                    patterns: c.patterns, guardExpr: c.guardExpr, body: try returningNil(c.body, failable, caught), at: c.at,
+                    end: c.end))
+        }
+        kind = .switchStmt(subject, new)
+    case .repeatWhile(let body, let cond):
+        kind = .repeatWhile(try returningNil(body, failable, caught), cond)
+    case .whileStmt(let conds, let body):
+        kind = .whileStmt(conds, try returningNil(body, failable, caught))
+    case .forRange(let name, let from, let to, let closed, let body):
+        kind = .forRange(name, from, to, closed, try returningNil(body, failable, caught))
+    case .forEach(let names, let changes, let over, let body):
+        kind = .forEach(names, changes, over, try returningNil(body, failable, caught))
+    case .block(let body):
+        kind = .block(try returningNil(body, failable, caught))
+    case .deferStmt(let body):
+        kind = .deferStmt(try returningNil(body, failable, caught))
+    case .doCatch(let body, let catches):
+        var new: [CatchClause] = []
+        for c in catches {
+            new.append(
+                CatchClause(
+                    type: c.type, pattern: c.pattern, guardExpr: c.guardExpr, body: try returningNil(c.body, failable, true),
+                    at: c.at))
+        }
+        kind = .doCatch(try returningNil(body, failable, true), new)
+    case .labeled(let label, let inner):
+        kind = .labeled(label, try returningNil(inner, failable, caught))
+    default:
+        return s
+    }
+    return Stmt(kind: kind, at: s.at, namesAt: s.namesAt, end: s.end, branches: s.branches)
+}
+
+// The function that stands for the calls of an initializer `init?`:
+// `static func $init(x: Int) -> Self? { do { return try Self(x: x) } catch { return nil } }`.
+func failableFactory(_ params: [FuncParam], _ throwing: Bool, _ throwsType: TypeRef?, _ at: Int, _ end: Int) throws
+    -> FuncDecl
+{
+    var args: [Arg] = []
+    for p in params {
+        if p.variadic {
+            throw ParseError(message: "variadic parameters of 'init?' are not supported yet", at: p.at, end: p.end)
+        }
+        var value = Expr.name(p.name).placed(at, end: at)
+        if p.isInout {
+            value = Expr(kind: .inOut(value)).placed(at, end: at)
+        } else if p.autoclosure {
+            value = Expr.call(.name(p.name), []).placed(at, end: at)
+        }
+        args.append(Arg(label: p.label ?? "", value: value))
+    }
+    let make = Expr.call(.name("Self"), args).placed(at, end: at)
+    let made = Stmt.returnStmt(Expr(kind: .tryExpr("plain", make)).placed(at, end: at)).placed(at, end: at)
+    let none = Stmt.returnStmt(Expr.null.placed(at, end: at)).placed(at, end: at)
+    let type = TypeRef.name(noValue).placed(at, end: at)
+    let all = CatchClause(type: throwing ? type : nil, pattern: nil, guardExpr: nil, body: [none], at: at)
+    let own = TypeRef.name("Self").placed(at, end: at)
+    var f = FuncDecl(
+        name: failableName, generics: [], params: params, isAsync: false, throwing: throwing, throwsType: throwsType,
+        ret: TypeRef(kind: .optional(own)).placed(at, end: at), body: [Stmt.doCatch([made], [all]).placed(at, end: at)],
+        at: at, nameAt: at, endAt: at, end: end)
+    f.kind = "static"
+    return f
+}
+
 func isPunctToken(_ t: Token, _ p: String) -> Bool {
     switch t.tok {
     case .punct(let q):
@@ -3373,8 +3495,18 @@ struct Parser {
             } else if isPunct("init") && !isStatic {
                 let start = here()
                 _ = bump()
+                let failable = eat("?")
                 let params = try funcParams()
                 let (throwing, throwsType) = try throwsClause()
+                if failable {
+                    // Every type that conforms has the function that stands
+                    // for calls of `init?`.
+                    var made = try failableFactory(params, throwing, throwsType, start, lastEnd())
+                    made.body = []
+                    funcs.append(made)
+                    try endOfStmt()
+                    continue
+                }
                 var f = FuncDecl(
                     name: "init", generics: [], params: params, isAsync: false, throwing: throwing, throwsType: throwsType,
                     ret: nil, body: [], at: start, nameAt: start)
@@ -3473,7 +3605,7 @@ struct Parser {
         while true {
             // Mark what the previous member (if it had `override`) declared.
             if overriding >= 0 {
-                for i in overriding..<body.methods.count {
+                for i in overriding..<body.methods.count where body.methods[i].name != failableName {
                     body.methods[i].isOverride = true
                 }
                 overriding = -1
@@ -3724,9 +3856,10 @@ struct Parser {
             } else if isPunct("init") && !isStatic {
                 let start = here()
                 _ = bump()
-                if isPunct("?") || isPunct("!") {
-                    throw ParseError(message: "failable initializers are not supported yet")
+                if isPunct("!") {
+                    throw ParseError(message: "initializers 'init!' are not supported yet")
                 }
+                let failable = eat("?")
                 let params = try funcParams()
                 var throwing = false
                 var throwsType: TypeRef? = nil
@@ -3746,9 +3879,19 @@ struct Parser {
                 }
                 var none: [GenericParam] = []
                 let requires = try whereClause(&none, true)
+                let block = try returningNil(try functionBody(), failable, false)
+                if failable {
+                    var made = try failableFactory(params, throwing, throwsType, start, lastEnd())
+                    made.requires = requires
+                    body.methods.append(made)
+                    if !throwing {
+                        throwing = true
+                        throwsType = TypeRef.name(noValue).placed(start, end: start)
+                    }
+                }
                 var f = FuncDecl(
                     name: "init", generics: [], params: params, isAsync: false, throwing: throwing,
-                    throwsType: throwsType, ret: nil, body: try functionBody(), at: start, nameAt: start,
+                    throwsType: throwsType, ret: nil, body: block, at: start, nameAt: start,
                     endAt: lastPlace(), end: lastEnd())
                 f.requires = requires
                 f.kind = "init"
@@ -4826,7 +4969,7 @@ struct Parser {
             ]
             if assignments.contains(op) {
                 _ = bump()
-                if atBranches() {
+                if op == "=" && atBranches() {
                     return try branches { Stmt.assign(e, op, $0) }
                 }
                 s = .assign(e, op, try expr())

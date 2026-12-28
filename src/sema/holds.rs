@@ -113,7 +113,7 @@ fn block_mentions(b: &mut Block, names: &[String]) -> (bool, bool) {
 }
 
 /// Calls `f` on the blocks right inside `s`.
-pub(super) fn inner_blocks(s: &mut Stmt, f: &mut dyn FnMut(&mut Block)) {
+pub(crate) fn inner_blocks(s: &mut Stmt, f: &mut dyn FnMut(&mut Block)) {
     match &mut s.kind {
         StmtKind::If { then, els, .. } => {
             f(then);

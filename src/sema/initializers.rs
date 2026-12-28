@@ -114,7 +114,10 @@ pub(super) fn add_flags(program: &mut Program) {
 
 /// `e` without `try` and parentheses.
 fn plain(mut e: &Expr) -> &Expr {
-    while let ExprKind::Try(TryKind::Plain, inner) | ExprKind::Paren(inner) = &e.kind {
+    while let ExprKind::Try(TryKind::Plain | TryKind::Forced, inner)
+    | ExprKind::Paren(inner)
+    | ExprKind::ForceUnwrap(inner) = &e.kind
+    {
         e = inner;
     }
     e
@@ -125,7 +128,7 @@ fn calls_init(s: &Stmt, of: &str) -> bool {
     matches!(&s.kind, StmtKind::Expr(e) if is_init_call(e, of))
 }
 
-fn is_init_call(e: &Expr, of: &str) -> bool {
+pub(super) fn is_init_call(e: &Expr, of: &str) -> bool {
     matches!(&plain(e).kind, ExprKind::Call { callee: Callee::Method(r, n, _), .. } if n == "init" && match &r.kind {
         ExprKind::SelfRef => of == "self",
         ExprKind::Name(n) => of == n,
@@ -708,5 +711,123 @@ pub(super) fn throws_out(e: &Expr) -> bool {
         ExprKind::Try(TryKind::Plain, _) => true,
         ExprKind::Try(..) | ExprKind::Closure(_) => false,
         _ => definite::children(e).into_iter().any(throws_out),
+    }
+}
+
+impl Checker {
+    /// Whether the type `id` has an initializer `init?` with these labels.
+    pub(super) fn is_failable(&self, id: StructId, labels: &[Option<String>]) -> bool {
+        self.failable(id).any(|s| s.labels == labels)
+    }
+
+    /// The functions that stand for the calls of the initializers `init?`
+    /// of `id`.
+    fn failable(&self, id: StructId) -> impl Iterator<Item = &FuncSig> {
+        let name = &self.struct_info(id).name;
+        let name = name.split('<').next().unwrap_or(name).to_string();
+        let given = move |k: &MethodKey| self.forwarded.contains(&(name.clone(), k.1.clone(), k.2.clone()));
+        self.methods.iter().filter(move |(k, f)| k.0 == id && is_named(&f.name, FAILABLE) && !given(k)).map(|(_, f)| f)
+    }
+
+    /// Whether the call `T(args)` for the type `id` is one of an `init?`.
+    pub(super) fn calls_failable(
+        &self,
+        id: StructId,
+        args: &[Arg],
+        labels: &[Option<String>],
+        inits: &[FuncSig],
+    ) -> bool {
+        if self.is_failable(id, labels) {
+            return true;
+        }
+        !inits.iter().any(|s| s.labels == labels)
+            && self.failable(id).any(|s| fill_defaults(&s.labels, &s.defaults, &s.passing, &mut args.to_vec()))
+    }
+
+    /// Whether an initializer of `id` without `?` meets a requirement `init?`
+    /// for a call with these arguments.
+    pub(super) fn gives_failable(&self, id: StructId, args: &[Arg]) -> bool {
+        let labels: Vec<Option<String>> = args.iter().map(|a| a.label.clone()).collect();
+        !self.is_failable(id, &labels)
+            && self.methods.contains_key(&(id, member_key(FuncKind::Static, FAILABLE), labels))
+    }
+
+    /// Gives the type `ty` the functions of the requirements `init?` of the
+    /// protocols `all` that its initializers without `?` meet.
+    pub(super) fn forward_failable(
+        &mut self,
+        ty: &str,
+        methods: &mut Vec<FuncDecl>,
+        all: &[String],
+        span: Span,
+    ) -> Result<()> {
+        for p in all {
+            let Some(d) = self.protocols.get(p) else { continue };
+            for r in d.funcs.iter().filter(|r| is_named(&r.name, FAILABLE)) {
+                let labels = param_labels(r);
+                let same = |m: &&FuncDecl| param_labels(m) == labels;
+                let own = methods.iter().filter(same).find(|m| m.kind == FuncKind::Init && m.throws.is_none());
+                if let Some(own) = own
+                    && !methods.iter().filter(same).any(|m| is_named(&m.name, FAILABLE))
+                {
+                    let made = crate::parser::failable_factory(&own.params, None, &own.requires, span, span)?;
+                    self.forwarded.insert((ty.to_string(), member_key(FuncKind::Static, FAILABLE), labels));
+                    methods.push(made);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Puts `try` before the calls `self.init(...)` and `super.init(...)` of
+    /// initializers `init?` in the body `b` of an initializer of `id`, which
+    /// must be one, too (`failable`).
+    pub(super) fn mark_failable(&self, b: &mut Block, id: StructId, failable: bool) -> Result<()> {
+        for s in &mut b.stmts {
+            if let StmtKind::Expr(e) = &mut s.kind {
+                let (owner, how) = match () {
+                    () if is_self_init_call(e) => (Some(id), "delegate"),
+                    () if is_init_call(e, "super") => (self.struct_info(id).superclass, "chain"),
+                    () => continue,
+                };
+                let ExprKind::Call { args, .. } = &plain(e).kind else { continue };
+                let labels: Vec<Option<String>> = args.iter().map(|a| a.label.clone()).collect();
+                let inits: Vec<FuncSig> = Vec::new();
+                let others = |o| self.methods.contains_key(&(o, "init".to_string(), labels.clone()));
+                let Some(owner) = owner else { continue };
+                if !self.is_failable(owner, &labels)
+                    && (others(owner) || !self.calls_failable(owner, args, &labels, &inits))
+                {
+                    continue;
+                }
+                // `super.init(...)!`: a trap instead of `nil`.
+                if let ExprKind::ForceUnwrap(inner) = &mut e.kind {
+                    let call = std::mem::replace(&mut **inner, Expr::new(ExprKind::Nil, e.span));
+                    *e = Expr::new(ExprKind::Try(TryKind::Forced, Box::new(call)), e.span);
+                    continue;
+                }
+                if !failable {
+                    let text = format!(
+                        "a non-failable initializer cannot {how} to failable initializer 'init({})' written with 'init?'",
+                        labels_str(&labels)
+                    );
+                    return Err(Diagnostic::error(e.span, text));
+                }
+                if !matches!(e.kind, ExprKind::Try(..)) {
+                    let span = e.span;
+                    let call = std::mem::replace(e, Expr::new(ExprKind::Nil, span));
+                    *e = Expr::new(ExprKind::Try(TryKind::Plain, Box::new(call)), span);
+                }
+                continue;
+            }
+            let mut r = Ok(());
+            inner_blocks(s, &mut |b| {
+                if r.is_ok() {
+                    r = self.mark_failable(b, id, failable);
+                }
+            });
+            r?;
+        }
+        Ok(())
     }
 }
