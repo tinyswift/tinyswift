@@ -131,8 +131,8 @@ struct Three: Mapper {
 func strings<M: Mapper>(_ m: M) -> [String] where M.In == Int { m.map { "<\($0)>" } }
 print(strings(Three()), Three().pick(["a": 4], "a") ?? 0)
 
-protocol Holder: class {
-    var held: Int { get nonmutating set }
+protocol Holder: AnyObject {
+    var held: Int { get set }
 }
 final class Hand: Holder {
     var held = 0
