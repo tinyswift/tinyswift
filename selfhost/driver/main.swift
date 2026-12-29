@@ -5,7 +5,7 @@
 // not ported yet; with TINYSWIFT_ONLY_PORTED set, those are errors.
 import Foundation
 
-let toolVersion = "0.1.0"
+let toolVersion = "0.1.1"
 
 // The Rust compiler: $TINYSWIFT_BACKEND, or `tinyswift-backend` next to
 // this program or in PATH.
