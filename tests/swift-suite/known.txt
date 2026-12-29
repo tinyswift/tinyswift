@@ -76,8 +76,6 @@ test/attr/attr_inheritActorContext.swift:11  # accepts: @_inheritActorContext on
 test/attr/attr_inheritActorContext.swift:18  # accepts: @_inheritActorContext only applies to parameters with function types (got: 'Int?')
 test/attr/attr_inlinable_typealias.swift:14  # accepts: type alias 'PrivateAlias' is private and cannot be referenced from an '@inlinable' function
 test/attr/attr_noescape.swift:288  # accepts: '@escaping' may only be used in function parameter position
-test/attr/attr_override.swift:530  # accepts: method does not override any method from its superclass
-test/attr/attr_override.swift:580  # accepts: method does not override any method from its superclass
 test/attr/attr_usableFromInline_protocol.swift:19  # accepts: type alias 'Assoc' must be declared '@usableFromInline' because it matches a requirement in protocol 'PublicProtoWithReqs'
 test/attr/attr_usableFromInline_protocol.swift:38  # accepts: instance method 'foo()' must be declared '@usableFromInline' because it matches a requirement in protocol 'UFIProtoWithReqs'
 test/attr/attr_usableFromInline_protocol.swift:9  # accepts: instance method 'foo()' must be declared '@usableFromInline' because it matches a requirement in protocol 'PublicProtoWithReqs'
@@ -89,7 +87,6 @@ test/decl/ext/protocol.swift:413  # accepts: type 'SConforms2a' does not conform
 test/decl/func/keyword-argument-defaults.swift:115  # accepts: operator cannot have keyword arguments
 test/decl/func/special_func_name.swift:37  # accepts: argument passed to call that takes no arguments
 test/decl/func/special_func_name.swift:50  # accepts: type 'S22' has no member 'init'
-test/decl/inherit/inherit.swift:59  # accepts: inheritance from non-protocol, non-class type 'T'
 test/decl/protocol/associated_type_overrides_conformances.swift:102  # accepts: type 'S11<T>' does not conform to protocol 'P2'
 test/decl/protocol/associated_type_overrides_conformances.swift:108  # accepts: 'P2' requires the types 'T' and 'Never' be equivalent
 test/decl/protocol/associated_type_overrides_conformances.swift:34  # accepts: type 'S2<T>' does not conform to protocol 'P2'

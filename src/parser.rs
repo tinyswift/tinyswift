@@ -60,6 +60,8 @@ pub fn parse_source(tokens: Vec<Token>, source: Option<std::rc::Rc<crate::diag::
         final_classes: Vec::new(),
         nonisolated: Vec::new(),
         required_inits: Vec::new(),
+        final_members: Vec::new(),
+        class_members: Vec::new(),
         convenience_inits: Vec::new(),
         used_params: 0,
         async_lets: Vec::new(),
@@ -799,6 +801,8 @@ struct Parser {
     /// Where the names of the methods declared `nonisolated` start.
     nonisolated: Vec<usize>,
     required_inits: Vec<usize>,
+    final_members: Vec<usize>,
+    class_members: Vec<usize>,
     convenience_inits: Vec<usize>,
     /// Of the closure being parsed: see `Closure::used_params`.
     used_params: usize,
@@ -1300,6 +1304,8 @@ impl Parser {
             final_classes: std::mem::take(&mut self.final_classes),
             nonisolated: std::mem::take(&mut self.nonisolated),
             required_inits: std::mem::take(&mut self.required_inits),
+            final_members: std::mem::take(&mut self.final_members),
+            class_members: std::mem::take(&mut self.class_members),
             convenience_inits: std::mem::take(&mut self.convenience_inits),
             async_lets: std::mem::take(&mut self.async_lets),
             branch_vars: std::mem::take(&mut self.branch_vars),
@@ -2050,6 +2056,8 @@ impl Parser {
         self.expect(&Tok::LBrace, &format!("to start {what} body"))?;
         let mut body = TypeBody::default();
         let mut overriding: Option<usize> = None;
+        let mut finals: Option<usize> = None;
+        let mut of_class: Option<usize> = None;
         let mut indirect_case = false;
         let mut nonisolated: Option<(usize, usize, bool)> = None;
         loop {
@@ -2069,9 +2077,16 @@ impl Parser {
                     m.is_override = true;
                 }
             }
+            if let Some(start) = finals.take() {
+                self.final_members.extend(body.methods[start..].iter().map(|m| m.name_span.start));
+            }
+            if let Some(start) = of_class.take() {
+                self.class_members.extend(body.methods[start..].iter().map(|m| m.name_span.start));
+            }
             let from = self.pos;
-            // `final` changes nothing yet; `override` is checked by the type checker.
+            // The type checker checks what is `final` and what overrides.
             let mut is_override = false;
+            let mut is_final = false;
             let mut is_required = false;
             let mut is_convenience = false;
             while let Tok::Ident(n) = self.peek()
@@ -2087,6 +2102,7 @@ impl Parser {
                     is_convenience = true;
                 }
                 is_override |= n == "override";
+                is_final |= n == "final";
                 is_required |= n == "required";
                 self.bump();
             }
@@ -2101,6 +2117,9 @@ impl Parser {
             }
             if is_override {
                 overriding = Some(body.methods.len());
+            }
+            if is_final {
+                finals = Some(body.methods.len());
             }
             // `nonisolated` (or `nonisolated(unsafe)`): an actor member
             // used without `await`.
@@ -2159,6 +2178,9 @@ impl Parser {
             let is_static = is_class_member || matches!(self.peek(), Tok::Ident(n) if n == "static");
             if is_static {
                 self.bump();
+            }
+            if is_class_member {
+                of_class = Some(body.methods.len());
             }
             if !is_static && matches!(self.peek(), Tok::Ident(n) if n == "lazy") && *self.peek_at(1) == Tok::Var {
                 self.lazy_property(kind == Kind::Class, &mut body)?;
@@ -3088,6 +3110,7 @@ impl Parser {
             noncopyable,
             is_actor: false,
             superclass: None,
+            superclass_args: Vec::new(),
             conforms,
             name,
             name_span,
@@ -3570,7 +3593,21 @@ impl Parser {
         let name = format!("{}{name}", self.nest_prefix);
         let mut generics = self.generic_params()?;
         // `class C: Base, P`: the type checker tells a superclass from a protocol.
-        let mut conforms = if self.eat(&Tok::Colon) { self.name_list()? } else { Vec::new() };
+        let mut superclass_args = Vec::new();
+        let mut conforms = Vec::new();
+        if self.eat(&Tok::Colon) {
+            self.conformance(&mut conforms)?;
+            if conforms.len() == 1 && self.eat(&Tok::Lt) {
+                superclass_args.push(self.type_ref()?);
+                while self.eat(&Tok::Comma) {
+                    superclass_args.push(self.type_ref()?);
+                }
+                self.close_angle()?;
+            }
+            if self.eat(&Tok::Comma) {
+                conforms.extend(self.name_list()?);
+            }
+        }
         let superclass = if conforms.is_empty() { None } else { Some(conforms.remove(0)) };
         self.type_where(&mut generics)?;
         self.note_unchecked(&name);
@@ -3584,6 +3621,7 @@ impl Parser {
             is_actor,
             is_class: true,
             superclass,
+            superclass_args,
             conforms,
             name,
             name_span,
@@ -5504,6 +5542,8 @@ impl Parser {
                                 block_ends: HashMap::new(),
                                 nonisolated: Vec::new(),
                                 required_inits: Vec::new(),
+                                final_members: Vec::new(),
+                                class_members: Vec::new(),
                                 convenience_inits: Vec::new(),
                                 used_params: 0,
                                 nest_prefix: String::new(),

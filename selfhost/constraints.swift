@@ -458,7 +458,7 @@ extension Checker {
         } else if r.name.hasPrefix("Self.") {
             t = try assocBinding(n, String(r.name.dropFirst(5)))
         } else {
-            t = typeParams[r.name]
+            t = param(r.name)
         }
         if let base = t, !r.member.isEmpty {
             return try memberType(base, r.member, r.memberAt)

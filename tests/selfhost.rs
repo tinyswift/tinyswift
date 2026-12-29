@@ -815,12 +815,14 @@ fn ported_parser_agrees_on_files() {
 }
 
 /// The ported checker's sources.
-const CHECKER: [&str; 31] = [
+const CHECKER: [&str; 33] = [
     "lexer.swift",
     "localtypes.swift",
     "anyvalues.swift",
     "genericmembers.swift",
     "metatypes.swift",
+    "superclasses.swift",
+    "dynamicself.swift",
     "subscripts.swift",
     "diagnostics.swift",
     "conditional.swift",

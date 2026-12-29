@@ -1146,6 +1146,8 @@ pub struct StructDecl {
     pub is_actor: bool,
     /// `class B: A`
     pub superclass: Option<(String, Span)>,
+    /// `Int` in `class B: A<Int>`
+    pub superclass_args: Vec<TypeRef>,
     /// Protocols the type conforms to.
     pub conforms: Vec<(String, Span)>,
     pub name: String,
@@ -1408,6 +1410,10 @@ pub struct Program {
     pub nonisolated: Vec<usize>,
     /// Where the initializers marked `required` are.
     pub required_inits: Vec<usize>,
+    /// Where methods and properties marked `final` are named.
+    pub final_members: Vec<usize>,
+    /// The same for those marked `class`.
+    pub class_members: Vec<usize>,
     /// Where initializers marked `convenience` are named.
     pub convenience_inits: Vec<usize>,
     /// Where the names of the constants declared `async let` start.

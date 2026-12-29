@@ -227,6 +227,7 @@ pub(super) fn without_members(target: &str, span: Span) -> StructDecl {
         noncopyable: false,
         is_actor: false,
         superclass: None,
+        superclass_args: Vec::new(),
         conforms: Vec::new(),
         name: target.to_string(),
         name_span: span,

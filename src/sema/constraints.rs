@@ -352,8 +352,8 @@ impl Checker {
                 None => return Ok(None),
             }
         } else {
-            match self.type_params.get(&r.name) {
-                Some(t) => *t,
+            match self.param(&r.name) {
+                Some(t) => t,
                 None => return Ok(None),
             }
         };

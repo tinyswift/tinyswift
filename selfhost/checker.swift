@@ -1499,7 +1499,7 @@ struct Job {
 struct TypeMembers {
     var methods: [FuncDecl]
     let fields: [Field]
-    let params: [String: Ty]
+    var params: [String: Ty]
 }
 
 // A function or method with an opaque result type (`-> some P`) whose
@@ -1846,6 +1846,9 @@ struct Checker {
     // conforms gets, by where they are named.
     var givenInits: [Int: Bool] = [:]
     var requiredInits: [String: Bool] = [:]
+    var facts = ClassFacts()
+    // Where the function being checked is named.
+    var current = noPlace
     // The initializer being checked calls another one (`self.init`).
     var delegates = false
     // Whether the initializer being checked may give `nil` (`init?`).
@@ -2015,7 +2018,7 @@ struct Checker {
         case .name(let b) where !isVariable(b):
             owner = b
             // The name of a generic type inside itself.
-            if let t = typeParams[b], case .named(let n) = t {
+            if let t = param(b), case .named(let n) = t {
                 owner = n
             }
         case .typeExpr(let t) where m.first?.isUppercase == true && genericName(t) != nil:
@@ -2088,7 +2091,7 @@ struct Checker {
     mutating func resolveType(_ t: TypeRef) throws -> Ty {
         switch t.kind {
         case .name(let n):
-            if let t = typeParams[n] {
+            if let t = param(n) {
                 return t
             }
             if let t = aliases[n] {
@@ -2680,7 +2683,7 @@ struct Checker {
         if n == "Self" {
             return selfType ?? staticCtx
         }
-        if let t = typeParams[n] {
+        if let t = param(n) {
             return memberOwner(t)
         }
         return structs[n] != nil ? n : nil
@@ -2689,7 +2692,7 @@ struct Checker {
     // The number type that `n` names: `Int`, or `T` in a function that is
     // checked for one.
     func numberNamed(_ n: String) -> Ty? {
-        if let t = typeParams[n] {
+        if let t = param(n) {
             return isNumeric(t) ? t : nil
         }
         return numericByName(n)
@@ -3013,6 +3016,10 @@ struct Checker {
                 var cs = d.conforms
                 var ats = d.conformsAt
                 if let sup = d.superclass, isProtocolName(sup) {
+                    if !d.superclassArgs.isEmpty {
+                        throw CheckError(
+                            message: "cannot inherit from protocol type with generic argument '\(sup)'", at: d.nameAt)
+                    }
                     cs.insert(sup, at: 0)
                     ats.insert(d.superclassAt, at: 0)
                 }
@@ -3217,7 +3224,6 @@ struct Checker {
                 break
             }
         }
-        try inheritInits(&out)
         // `CaseIterable`: a synthesized `static let allCases`.
         for i in 0..<out.count {
             guard case .enumDecl(let d) = out[i], d.conforms.contains("CaseIterable"),
@@ -3311,7 +3317,7 @@ struct Checker {
     // Gives classes the `convenience` initializers of their superclasses, if
     // they have all the other ones of those, and the functions for the calls
     // of the inherited ones written `init?`.
-    func inheritInits(_ items: inout [Item]) throws {
+    mutating func inheritInits(_ items: inout [Item]) throws {
         var at: [String: Int] = [:]
         for k in 0..<items.count {
             if case .typeDecl(let d) = items[k], d.kind == "class" {
@@ -3363,6 +3369,7 @@ struct Checker {
                     }
                 }
                 items[at[n]!] = .typeDecl(whole)
+                typeMembers[n]!.methods = whole.body.methods
             }
         }
     }
@@ -4200,7 +4207,7 @@ struct Checker {
         }
         let libraryDecls = try libraryItems(source)
         items += libraryDecls
-        let merged = addFlags(try resolveExtensions(try inheritGenerics(items)))
+        let merged = try simplified(addFlags(try resolveExtensions(try inheritGenerics(items))))
         try checkExposure(merged)
         try checkGenericRules(merged)
         for item in merged {
@@ -4238,6 +4245,15 @@ struct Checker {
                 kept.append(item)
             }
         }
+        for item in kept {
+            if case .typeAlias(let name, let ty, _) = item, let parts = splitLastDot(name),
+                isGeneric(parts[0]) || extendedGenerics[parts[0]] != nil
+            {
+                genericAliases[parts[0]] = (genericAliases[parts[0]] ?? []) + [(parts[1], ty)]
+            }
+        }
+        let copies = try classCopies()
+        kept += copies
         var file = File(items: kept, imports: [], tests: [])
         let reserved = [
             "Int", "Double", "Bool", "String", "Character", "Void", "Array", "Optional", "Dictionary", "Error",
@@ -4299,22 +4315,52 @@ struct Checker {
                 break
             }
         }
-        // Pass 1a': type aliases. One can name others that come later.
-        var waiting = file.items
-        while !waiting.isEmpty {
+        // Pass 1a': type aliases. One can name others that come later. The
+        // copies of generic classes come before aliases that may use them.
+        var unbound = facts.copies
+        var waiting: [Item] = []
+        for generic in [false, true] {
+            for item in file.items {
+                if case .typeAlias(_, let ty, _) = item, usesGenerics(ty) == generic || (unbound.isEmpty && !generic) {
+                    if !generic || !unbound.isEmpty {
+                        waiting.append(item)
+                    }
+                }
+            }
+        }
+        while !waiting.isEmpty || !unbound.isEmpty {
             var failure: CheckError? = nil
             var again: [Item] = []
-            for item in waiting {
-                guard case .typeAlias(let name, let ty, let place) = item else {
+            let count = waiting.count + unbound.count
+            var bound = false
+            for k in 0...waiting.count {
+                var generic = k == waiting.count
+                if k < waiting.count, case .typeAlias(_, let ty, _) = waiting[k] {
+                    generic = usesGenerics(ty)
+                }
+                if generic && !bound {
+                    bound = true
+                    var left: [ClassCopy] = []
+                    for c in unbound {
+                        do {
+                            try bindCopy(c)
+                        } catch let e as CheckError {
+                            failure = failure ?? e
+                            left.append(c)
+                        }
+                    }
+                    unbound = left
+                }
+                guard k < waiting.count, case .typeAlias(let name, let ty, let place) = waiting[k] else {
                     continue
                 }
+                let item = waiting[k]
                 if structs[name] != nil || aliases[name] != nil || isBuiltinTypeName(name) {
                     throw CheckError(message: "invalid redeclaration of '\(name)'", at: place)
                 }
                 if let parts = splitLastDot(name),
                     genericStructs[parts[0]] != nil || genericEnums[parts[0]] != nil || extendedGenerics[parts[0]] != nil
                 {
-                    genericAliases[parts[0]] = (genericAliases[parts[0]] ?? []) + [(parts[1], ty)]
                     continue
                 }
                 do {
@@ -4324,20 +4370,24 @@ struct Checker {
                     again.append(item)
                 }
             }
-            if let e = failure, again.count == waiting.count {
+            if let e = failure, again.count + unbound.count == count {
                 throw e
             }
             waiting = again
         }
         try checkRequirementTypes()
         if standIns == nil {
-            try checkSameTypes(kept)
+            try checkSameTypes(Array(kept.prefix(kept.count - copies.count)))
         }
         // Pass 1a'': superclasses, and the classes in parent-first order.
-        for item in file.items {
-            switch item {
-            case .typeDecl(let d):
-                guard let sup = d.superclass else {
+        for k in 0..<file.items.count {
+            switch file.items[k] {
+            case .typeDecl(var d):
+                guard let written = d.superclass else {
+                    continue
+                }
+                let sup = try superclassNamed(d) ?? written
+                if sup.isEmpty {
                     continue
                 }
                 if let p = structs[sup] {
@@ -4353,13 +4403,21 @@ struct Checker {
                 } else {
                     throw CheckError(message: "cannot find type '\(sup)' in scope", at: d.superclassAt)
                 }
-                try access.checkSuperclass(d, sup)
+                try access.checkSuperclass(d, genericBase(sup))
+                if finalClasses.contains(genericBase(sup)) {
+                    throw CheckError(message: "inheritance from a final class '\(genericBase(sup))'", at: d.nameAt)
+                }
                 var info = structs[d.name]!
                 info.superclass = sup
                 structs[d.name] = info
+                d.superclass = sup
+                file.items[k] = .typeDecl(d)
             default:
                 break
             }
+        }
+        if !facts.missing.isEmpty {
+            throw CheckError(message: missingCopy)
         }
         var depths: [String: Int] = [:]
         var maxDepth = 0
@@ -4383,6 +4441,7 @@ struct Checker {
                 classOrder.append(name)
             }
         }
+        try inheritInits(&file.items)
         // Pass 1b: annotated field types.
         for item in file.items {
             switch item {
@@ -4415,6 +4474,8 @@ struct Checker {
                 }
             }
         }
+        // Pass 1b''': members that depend on the class of the object.
+        try copyDynamic(&file.items)
         // Pass 1b': enum cases.
         for item in file.items {
             switch item {
@@ -5091,7 +5152,13 @@ struct Checker {
         }
         let want = info.fields[k].ty
         asyncCtx.append(false)
-        defer { asyncCtx.removeLast() }
+        // (For the names of nested types.)
+        let around = resolveSelf
+        resolveSelf = name
+        defer {
+            asyncCtx.removeLast()
+            resolveSelf = around
+        }
         var t = try expr(value, want)
         if let w = want {
             try convert(t, w, value)
@@ -5334,6 +5401,10 @@ struct Checker {
                 message: "generic type '\(name)' is nested too deeply", at: builtin == nil ? noPlace : typePlaces[name]!)
                 .noted("a generic type cannot contain an instance of itself with a larger type argument")
         }
+        if decl?.superclass != nil {
+            askForCopy(name, types, inst)
+            throw CheckError(message: missingCopy)
+        }
         let made = withNested(Instance(template: name, name: inst, decl: decl, enumDecl: enumDecl))
         for m in made {
             declareInstance(m, types, generics)
@@ -5404,9 +5475,6 @@ struct Checker {
         var fields: [Field] = []
         var methods: [FuncDecl] = []
         if let d = m.decl {
-            if d.superclass != nil {
-                throw CheckError(message: "generic classes cannot have a superclass yet", at: d.superclassAt)
-            }
             if !d.body.statics.isEmpty {
                 throw CheckError(
                     message: "static stored properties not supported in generic types",
@@ -5541,7 +5609,7 @@ struct Checker {
         var args = args
         var inits: [FuncDecl] = []
         for hidden in [false, true] {
-            for m in d.body.methods where m.kind == "init" {
+            for m in genericInits(d) {
                 if access.allows(m.nameAt, access.level(m.nameAt), access.nameAt) != hidden {
                     inits.append(m)
                 }
@@ -5788,6 +5856,10 @@ struct Checker {
         var setters = 0
         var staticMethods = 0
         var staticGetters = 0
+        // (Those it inherits come after its own.)
+        for s in info.inits.dropFirst(methods.filter { $0.kind == "init" }.count) where info.superclass != nil {
+            try checkSuperMember("init", s.decl, typePlaces[name])
+        }
         for m in methods {
             switch m.kind {
             case "static":
@@ -5936,6 +6008,15 @@ struct Checker {
     }
 
     // Whether class `a` is `b` or inherits from it.
+    // Whether the member `m` of the class `name` may override one of the type
+    // `b` with its type `a`: a subclass.
+    func isNarrower(_ name: String, _ m: FuncDecl, _ a: Ty, _ b: Ty) -> Bool {
+        guard case .named(let x) = a, case .named(let y) = b, structs[x]!.isClass, structs[y]!.isClass else {
+            return false
+        }
+        return isSubclass(x, y) && (m.kind != "getter" || !hasSetter(name, m.name))
+    }
+
     func isSubclass(_ a: String, _ b: String) -> Bool {
         var c: String? = a
         while let x = c {
@@ -6021,12 +6102,15 @@ struct Checker {
                             .noted("declare '\(m.name)' as 'open' in the superclass to allow it")
                     }
                 }
+                if isCopied(name, m.nameAt) {
+                    continue
+                }
                 if let ps = psig {
                     // Each class has its own function for an `init?`.
                     if isNamed(m.name, failableName) {
                         continue
                     }
-                    if m.kind == "static" || m.kind == "staticGetter" {
+                    if isStaticKind(m.kind) && facts.ofClass[ps.decl] == nil {
                         throw CheckError(message: "cannot override static method '\(m.name)'", at: m.nameAt)
                     }
                     // Overriding a `required` initializer is said with
@@ -6040,7 +6124,10 @@ struct Checker {
                         throw CheckError(
                             message: "failable initializer '\(sig.shown)' cannot override a non-failable initializer", at: m.nameAt)
                     }
-                    if m.kind != "init" && (!sameTypes(sig.params, ps.params) || !same(sig.ret, ps.ret)) {
+                    if m.kind != "init"
+                        && (!sameTypes(sig.params, ps.params)
+                            || !same(sig.ret, ps.ret) && !isNarrower(name, m, sig.ret, ps.ret))
+                    {
                         if property {
                             throw CheckError(
                                 message:
@@ -6071,6 +6158,14 @@ struct Checker {
                             message: "cannot override mutable property with read-only property '\(m.name)'", at: m.nameAt)
                     }
                     if m.kind != "init" {
+                        if facts.returnsSelf[ps.decl] != nil && facts.returnsSelf[m.nameAt] == nil && isOpenClass(name) {
+                            throw CheckError(
+                                message: "cannot override a Self return type with a non-Self return type", at: m.nameAt)
+                        }
+                        if facts.finals[ps.decl] != nil {
+                            let what = property ? "property" : "instance method"
+                            throw CheckError(message: "\(what) overrides a 'final' \(what)", at: m.nameAt)
+                        }
                         try access.checkOverride(property ? "property" : "instance method", ps.decl, m.nameAt)
                     }
                 } else if m.isOverride {
@@ -6101,11 +6196,19 @@ struct Checker {
                 for g in structs[p]!.setters where !hasSetter(name, g.name) {
                     info.setters.append(g)
                 }
-                info.staticMethods += structs[p]!.staticMethods.filter { !isNamed($0.name, failableName) }
-                info.staticGetters += structs[p]!.staticGetters
+                for s in structs[p]!.staticMethods where !isNamed(s.name, failableName) {
+                    if !info.staticMethods.contains(where: { $0.name == s.name && $0.labels == s.labels }) {
+                        info.staticMethods.append(s)
+                    }
+                }
+                for s in structs[p]!.staticGetters where !info.staticGetters.contains(where: { $0.name == s.name }) {
+                    info.staticGetters.append(s)
+                }
                 if !hasDesignated(name, info) {
                     let own = info.inits.map { $0.labels }
-                    info.inits += inheritedInits(name, p).filter { !own.contains($0.labels) }
+                    for s in inheritedInits(name, p) where !own.contains(s.labels) {
+                        info.inits.append(s)
+                    }
                 }
             } else if !hasDesignated(name, info) && !info.inits.contains(where: { $0.labels.isEmpty }) {
                 info.inits.append(implicitInit(name))
@@ -6272,6 +6375,9 @@ struct Checker {
         if f.externC != nil {
             return // a C function: no body
         }
+        let around = current
+        current = f.nameAt
+        defer { current = around }
         // A subclass initializer must call `super.init`; Swift calls a
         // superclass `init()` implicitly at the end, if that is its only one.
         if f.kind == "init", let o = owner {
@@ -10297,7 +10403,7 @@ struct Checker {
 
     // `T(...)` makes a value of the type that `T` stands for.
     func constructed(_ callee: Callee, _ args: [Arg]) -> Callee {
-        guard case .name(let n) = callee, n != "Self", let t = typeParams[n], !isVariable(n) else {
+        guard case .name(let n) = callee, n != "Self", let t = param(n), !isVariable(n) else {
             return callee
         }
         switch t {
@@ -10359,6 +10465,7 @@ struct Checker {
                 if let t = builtinInstances[s] {
                     return try typeCall(t, args, labels, noPlace, noPlace)
                 }
+                facts.dynamicInit = isOpenClass(s)
                 name = s
             }
         case .method(let recv, let m):
@@ -10371,6 +10478,7 @@ struct Checker {
                     return t
                 }
                 if let t = typeNamed(recv) {
+                    facts.dynamicInit = m == "init" && n == "Self" && isOpenClass(t)
                     return try staticCall(t, m, args, labels, expected)
                 }
             default:
@@ -11371,6 +11479,8 @@ struct Checker {
             try convert(t, rt, args[0].value)
             return .optional(.named(name))
         }
+        let dynamic = facts.dynamicInit && directInits[access.place.at] == nil
+        facts.dynamicInit = false
         var args = args
         var labels = labels
         var base = ""
@@ -11382,6 +11492,9 @@ struct Checker {
         }
         let keepsMemberwise = !info.isClass && !ownInit.contains(base)
         if directInits[access.place.at] == nil && callsFailable(name, args, labels) {
+            if dynamic, let sig = info.inits.first(where: { $0.labels == labels }) {
+                try checkDynamicInit(sig)
+            }
             let type = Expr.name(name).placed(access.nameAt, end: access.nameAt)
             return try redirect(.method(type, failableName), args, .optional(selfTypeOf(name)))
         }
@@ -11392,6 +11505,9 @@ struct Checker {
         if !generics.isEmpty && takesGeneric(info.inits, "init", false, name, args, labels),
             let sig = try genericMethodCall(name, "init", false, args, labels, nil)
         {
+            if dynamic {
+                try checkDynamicInit(sig)
+            }
             try checkArgs(args, sig)
             return selfTypeOf(name)
         }
@@ -11408,6 +11524,9 @@ struct Checker {
                 let real = initName(name, labels, access.nameAt)
                 let matches = info.inits.filter { $0.labels == labels }
                 if let sig = matches.first(where: { $0.name == real }) ?? matches.first {
+                    if dynamic {
+                        try checkDynamicInit(sig)
+                    }
                     try checkArgs(args, sig)
                     return selfTypeOf(name)
                 }
@@ -11493,10 +11612,11 @@ struct Checker {
 
     // Inside a subclass member: the superclass, for `super`.
     func superclassOfSelf() throws -> String {
-        guard let s = selfType, structs[s]!.isClass else {
+        guard let s = selfType ?? staticCtx, structs[s]!.isClass else {
             throw CheckError(message: "'super' cannot be used outside of class members", at: calleePlace)
         }
-        guard let p = structs[s]!.superclass else {
+        let from = facts.origins["\(s) \(current)"] ?? s
+        guard let p = structs[from]!.superclass else {
             throw CheckError(message: "'super' members cannot be referenced in a root class", at: calleePlace)
         }
         return p
@@ -11527,6 +11647,9 @@ struct Checker {
         if takesGeneric(candidates, base, false, p, args, labels),
             let sig = try genericMethodCall(p, base, false, args, labels, nil)
         {
+            if own == nil {
+                try checkSuperMember(base, sig.decl)
+            }
             try checkArgs(args, sig)
             return isInit ? Ty.void : sig.ret
         }
@@ -11538,6 +11661,9 @@ struct Checker {
                         throw CheckError(
                             message: "must call a designated initializer of the superclass '\(p)'", at: access.place.at,
                             end: access.place.at + 5)
+                    }
+                    if own == nil {
+                        try checkSuperMember(base, sig.decl)
                     }
                     try checkArgs(args, sig)
                     return isInit ? Ty.void : sig.ret

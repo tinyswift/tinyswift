@@ -525,6 +525,9 @@ struct FuncDecl {
     var kind = "normal"
     var isMutating = false
     var isOverride = false
+    // Marked `final`, and `class`.
+    var isFinal = false
+    var ofClass = false
     var consuming = false
     // `nonisolated`: an actor member used without `await`.
     var nonisolated = false
@@ -626,6 +629,8 @@ struct TypeDecl {
     var name: String
     var generics: [GenericParam]
     var superclass: String?
+    // `Int` in `class B: A<Int>`.
+    var superclassArgs: [TypeRef] = []
     var conforms: [String]
     let noncopyable: Bool
     var body: TypeBody
@@ -636,6 +641,7 @@ struct TypeDecl {
     // Where the name of an extension's type ends.
     var nameEnd = noPlace
     var superclassAt = noPlace
+    var superclassEnd = noPlace
     var conformsAt: [Int] = []
     // Marked `@MainActor`.
     var mainActor = false
@@ -3941,8 +3947,22 @@ struct Parser {
         }
         var generics = try genericParams()
         var conforms: [String] = []
+        var superclassArgs: [TypeRef] = []
         if eat(":") {
-            conforms = try nameList()
+            var places: [Int] = []
+            try conformance(&conforms, &places)
+            if conforms.count == 1 && eat("<") {
+                superclassArgs.append(try typeRef())
+                while eat(",") {
+                    superclassArgs.append(try typeRef())
+                }
+                try closeAngle()
+            }
+            if eat(",") {
+                conforms += try nameList()
+                places += namesAt
+            }
+            namesAt = places
         }
         var superclass: String? = nil
         if !conforms.isEmpty {
@@ -3955,8 +3975,8 @@ struct Parser {
         aliasOwner = name
         let body = try typeBody("class")
         return TypeDecl(
-            kind: kind, name: name, generics: generics, superclass: superclass, conforms: conforms,
-            noncopyable: false, body: body, nameAt: start, superclassAt: superclassAt, conformsAt: conformsAt,
+            kind: kind, name: name, generics: generics, superclass: superclass, superclassArgs: superclassArgs,
+            conforms: conforms, noncopyable: false, body: body, nameAt: start, superclassAt: superclassAt, conformsAt: conformsAt,
             mainActor: marked)
     }
 
@@ -4443,6 +4463,8 @@ struct Parser {
         try expect("{", "to start \(kind) body")
         var body = TypeBody()
         var overriding = -1
+        var finals = -1
+        var ofClass = -1
         // Whether the previous member was `nonisolated`, and what it starts at.
         var nonisolated = ""
         var firstMethod = 0
@@ -4455,6 +4477,18 @@ struct Parser {
                     body.methods[i].isOverride = true
                 }
                 overriding = -1
+            }
+            if finals >= 0 {
+                for i in finals..<body.methods.count {
+                    body.methods[i].isFinal = true
+                }
+                finals = -1
+            }
+            if ofClass >= 0 {
+                for i in ofClass..<body.methods.count {
+                    body.methods[i].ofClass = true
+                }
+                ofClass = -1
             }
             if !nonisolated.isEmpty {
                 for k in firstField..<body.fields.count where body.fields[k].mutable && nonisolated != "unsafe" {
@@ -4480,6 +4514,9 @@ struct Parser {
                     isConvenience = true
                 }
                 isOverride = isOverride || isIdent("override")
+                if isIdent("final") {
+                    finals = body.methods.count
+                }
                 isRequired = isRequired || isIdent("required")
                 _ = bump()
             }
@@ -4534,7 +4571,6 @@ struct Parser {
                 try endOfStmt()
                 continue
             }
-            // (An override of a `class func` is an error of the type checker.)
             let isClassMember = isIdent("class")
                 && (isPunctAt(1, "func") || isPunctAt(1, "var") || isPunctAt(1, "let") || identAt(1) == "subscript")
             if isClassMember && kind != "class" {
@@ -4546,6 +4582,9 @@ struct Parser {
             let isStatic = isClassMember || isIdent("static")
             if isStatic {
                 _ = bump()
+            }
+            if isClassMember {
+                ofClass = body.methods.count
             }
             if !isStatic && isIdent("lazy") && isPunctAt(1, "var") {
                 try lazyProperty(kind == "class", &body)

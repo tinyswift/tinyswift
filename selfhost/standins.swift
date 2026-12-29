@@ -791,12 +791,13 @@ func isGap(_ e: Error) -> Bool {
 extension Checker {
     // Checks the program `source`, and then what is generic in it.
     mutating func checkFile(_ source: File) throws {
-        try checkProgram(source, nil)
+        var needed: [NeededCopy] = []
+        try checkCopying(source, nil, &needed)
         var file = source
         if let uses = addStandIns(&file) {
             var second = Checker(library: library)
             do {
-                try second.checkProgram(file, uses)
+                try second.checkCopying(file, uses, &needed)
             } catch {
                 if !isGap(error) {
                     throw error
@@ -838,7 +839,7 @@ extension Checker {
         }
         try checkPending()
         for item in items {
-            guard case .typeDecl(let d) = item, isStandIn(d.name) else {
+            guard case .typeDecl(let d) = item, isStandIn(d.name) || facts.copied[d.name] != nil else {
                 continue
             }
             for m in d.body.methods {

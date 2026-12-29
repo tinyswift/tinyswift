@@ -1334,7 +1334,9 @@ impl<'a> Gen<'a> {
                 let ic = struct_c_name(isig.owner.unwrap().0);
                 let mut all = vec![format!("({ic}{star})v_self")];
                 all.extend(args.iter().cloned());
-                let call = format!("{}({})", func(imp), all.join(", "));
+                // (An override may return a subclass.)
+                let cast = if isig.ret == sig.ret { String::new() } else { format!("({})", c_type(sig.ret)) };
+                let call = format!("{cast}{}({})", func(imp), all.join(", "));
                 let tail = if sig.ret == Type::Void { format!("{call}; return;") } else { format!("return {call};") };
                 writeln!(self.out, "    case {}: {tail}", cid.0).unwrap();
             }

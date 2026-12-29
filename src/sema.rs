@@ -17,6 +17,7 @@ mod builtin_extensions;
 mod concurrency;
 mod constraints;
 pub(crate) mod definite;
+mod dynamic_self;
 mod exclusivity;
 mod existentials;
 mod generic_rules;
@@ -39,6 +40,7 @@ mod spans;
 mod standins;
 pub mod stdlib;
 mod subscripts;
+mod superclasses;
 mod throwing;
 mod write_back;
 pub use existentials::{Req, Witness};
@@ -650,14 +652,15 @@ fn nullable_externs(program: &mut Program) -> String {
 /// runtime library is written with (`_tsLoad8`, `_tsStore64`, ...).
 pub fn check_with(program: Program, intrinsics: bool) -> Result<Checked> {
     let again = (!intrinsics).then(|| program.clone());
-    let checked = check_program(program, intrinsics, None).map_err(json::explain)?;
+    let mut copies = Vec::new();
+    let checked = superclasses::check(program, intrinsics, None, &mut copies).map_err(json::explain)?;
     if let Some(mut program) = again
         && let Some(uses) = standins::add(&mut program)
     {
         // The second pass numbers its types anew.
         let names = STRUCT_NAMES.with(|n| n.borrow().clone());
         let composites = composites().len();
-        let r = check_program(program, intrinsics, Some(uses));
+        let r = superclasses::check(program, intrinsics, Some(uses), &mut copies);
         let r = r.map(|_| ()).map_err(json::explain).or_else(standins::unless_gap);
         STRUCT_NAMES.with(|n| *n.borrow_mut() = names);
         COMPOSITES.with(|c| c.borrow_mut().truncate(composites));
@@ -673,7 +676,12 @@ pub fn library_source() -> String {
 
 /// Checks `program`. With `standins`, it passed before and only the uses of
 /// its generic declarations are checked, without a result.
-fn check_program(mut program: Program, intrinsics: bool, standins: Option<standins::Uses>) -> Result<Option<Checked>> {
+fn check_program(
+    mut program: Program,
+    intrinsics: bool,
+    standins: Option<standins::Uses>,
+    needed: &[superclasses::Needed],
+) -> Result<Option<Checked>> {
     parallel::add_actor_locks(&mut program);
     let access = access::Access::new(&mut program);
     if !intrinsics {
@@ -771,6 +779,8 @@ fn check_program(mut program: Program, intrinsics: bool, standins: Option<standi
         generic_types: HashMap::new(),
         has_nested: false,
         type_instances: HashMap::new(),
+        copies: Vec::new(),
+        copy_params: HashMap::new(),
         conditional_copyable: HashMap::new(),
         instance_items: Vec::new(),
         struct_spans: Vec::new(),
@@ -808,11 +818,17 @@ fn check_program(mut program: Program, intrinsics: bool, standins: Option<standi
         required_spans: program.required_inits.iter().copied().collect(),
         convenience_spans: program.convenience_inits.iter().copied().collect(),
         required_inits: HashSet::new(),
+        final_members: program.final_members.iter().copied().collect(),
+        class_members: program.class_members.iter().copied().collect(),
+        overrides_class_members: false,
+        copied: dynamic_self::Copied::default(),
+        current: None,
         given_inits: HashSet::new(),
         async_let_spans: program.async_lets.iter().copied().collect(),
         global_async_lets: Vec::new(),
         in_factory: false,
         direct_init: false,
+        dynamic_init: false,
         branch_vars: program.branch_vars.iter().copied().collect(),
         local_types: program.local_types.clone(),
         branch_types: HashMap::new(),
@@ -896,6 +912,16 @@ fn check_program(mut program: Program, intrinsics: bool, standins: Option<standi
         }
         cx.generic_types.insert(name, item);
     }
+    for item in &kept {
+        if let Item::TypeAlias { name, ty, .. } = item
+            && let Some((owner, member)) = name.rsplit_once('.')
+            && (cx.generic_types.contains_key(owner) || cx.extended_generics.contains_key(owner))
+        {
+            cx.generic_aliases.entry(owner.to_string()).or_default().push((member.to_string(), ty.clone()));
+        }
+    }
+    let declared_items = kept.len();
+    cx.add_copies(needed, &mut kept)?;
     program.items = kept;
 
     // Pass 1a: nominal type names.
@@ -933,26 +959,49 @@ fn check_program(mut program: Program, intrinsics: bool, standins: Option<standi
         }
         // Constraints ask for these while signatures are resolved.
         let name = name.clone();
-        cx.register_conformances(id, &name)?;
+        if !cx.copies.iter().any(|c| c.name == name) {
+            cx.register_conformances(id, &name)?;
+        }
     }
     STRUCT_NAMES.with(|n| *n.borrow_mut() = cx.structs.iter().map(|s| s.name.clone()).collect());
     cx.has_nested = cx.structs.iter().map(|s| &s.name).chain(cx.generic_types.keys()).any(|name| name.contains('.'));
 
     // Pass 1a': type aliases. One can name others that come later.
+    // The copies of generic classes come before aliases that may use them.
     let mut waiting: Vec<&Item> = program.items.iter().collect();
-    while !waiting.is_empty() {
+    let mut unbound: Vec<usize> = (0..cx.copies.len()).collect();
+    if !unbound.is_empty() {
+        let generic = |i: &&Item| matches!(i, Item::TypeAlias { ty, .. } if superclasses::uses_generics(ty));
+        let (last, first) = waiting.into_iter().partition(generic);
+        waiting = first;
+        waiting.extend::<Vec<_>>(last);
+    }
+    let first_generic =
+        waiting.iter().position(|i| matches!(i, Item::TypeAlias { ty, .. } if superclasses::uses_generics(ty)));
+    let mut copies_at = first_generic.unwrap_or(waiting.len());
+    while !waiting.is_empty() || !unbound.is_empty() {
         let mut error = None;
         let mut again = Vec::new();
-        for item in &waiting {
+        let count = waiting.len() + unbound.len();
+        for (i, item) in waiting.iter().map(Some).chain([None]).enumerate() {
+            if i == copies_at || item.is_none() {
+                let mut left = Vec::new();
+                for k in std::mem::take(&mut unbound) {
+                    if let Err(e) = cx.bind_copy(k) {
+                        error.get_or_insert(e);
+                        left.push(k);
+                    }
+                }
+                unbound = left;
+            }
+            let Some(item) = item else { break };
             let Item::TypeAlias { name, name_span, ty, .. } = item else { continue };
             if cx.struct_ids.contains_key(name) || cx.aliases.contains_key(name) || is_builtin_type(name) {
                 return Err(Diagnostic::error(*name_span, format!("invalid redeclaration of '{name}'")));
             }
-            if let Some((owner, member)) = name.rsplit_once('.')
-                && (cx.generic_types.contains_key(owner) || cx.extended_generics.contains_key(owner))
+            if (name.rsplit_once('.'))
+                .is_some_and(|(o, _)| cx.generic_types.contains_key(o) || cx.extended_generics.contains_key(o))
             {
-                let all = cx.generic_aliases.entry(owner.to_string()).or_default();
-                all.push((member.to_string(), ty.clone()));
                 continue;
             }
             match cx.resolve_type(ty) {
@@ -965,7 +1014,8 @@ fn check_program(mut program: Program, intrinsics: bool, standins: Option<standi
                 }
             }
         }
-        if let Some(e) = error.filter(|_| again.len() == waiting.len()) {
+        copies_at = 0;
+        if let Some(e) = error.filter(|_| again.len() + unbound.len() == count) {
             return Err(e);
         }
         waiting = again;
@@ -973,7 +1023,7 @@ fn check_program(mut program: Program, intrinsics: bool, standins: Option<standi
     cx.check_requirement_types()?;
     if !cx.intrinsics && standins.is_none() {
         let templates: Vec<Item> = cx.generic_types.values().cloned().collect();
-        cx.check_same_types(&program.items)?;
+        cx.check_same_types(&program.items[..declared_items])?;
         cx.check_same_types_in(&templates)?;
     }
 
@@ -991,7 +1041,11 @@ fn check_program(mut program: Program, intrinsics: bool, standins: Option<standi
             && let Some((sup, sspan)) = &s.superclass
         {
             let id = cx.struct_ids[&s.name];
-            let pid = match cx.struct_ids.get(sup) {
+            let named = cx.superclass_named(s, &item_of)?;
+            if named.is_none() && !s.superclass_args.is_empty() {
+                continue;
+            }
+            let pid = match named.as_ref().or_else(|| cx.struct_ids.get(sup)) {
                 Some(&pid) if s.is_actor && cx.struct_info(pid).is_class => {
                     return Err(Diagnostic::error(*sspan, "actor types do not support inheritance"));
                 }
@@ -1005,10 +1059,16 @@ fn check_program(mut program: Program, intrinsics: bool, standins: Option<standi
                 }
                 None => return Err(Diagnostic::error(*sspan, format!("cannot find type '{sup}' in scope"))),
             };
-            cx.access.check_superclass(s, sup, *sspan)?;
+            let template = cx.struct_info(pid).type_args.as_ref().map_or(sup, |(n, _)| n);
+            cx.access.check_superclass(s, template, *sspan)?;
+            if cx.final_classes.contains(template) {
+                let message = format!("inheritance from a final class '{template}'");
+                return Err(Diagnostic::error(s.name_span, message));
+            }
             cx.structs[id.0 as usize].superclass = Some(pid);
         }
     }
+    superclasses::all_there()?;
     let mut class_order: Vec<(usize, StructId)> = Vec::new();
     for i in 0..cx.structs.len() {
         // An instance of a generic class, made for a type alias, comes later.
@@ -1072,6 +1132,12 @@ fn check_program(mut program: Program, intrinsics: bool, standins: Option<standi
         }));
         let parent = cx.struct_info(id).superclass.map(|pid| item_of[&pid]);
         cx.required_initializers(&program.items, item_of[&id], parent)?;
+    }
+
+    // Pass 1b''': members that depend on the class of the object.
+    cx.overrides_class_members = dynamic_self::overrides_class_members(&program.items);
+    for &id in &class_order {
+        cx.copy_dynamic(id, &mut program.items, &item_of);
     }
 
     // Pass 1b': enum cases and raw values.
@@ -1167,7 +1233,7 @@ fn check_program(mut program: Program, intrinsics: bool, standins: Option<standi
                 continue;
             }
             // Each class has its own function for an `init?`.
-            if is_named(name, FAILABLE) {
+            if is_named(name, FAILABLE) || cx.is_copied(id, *span) {
                 continue;
             }
             let parent = pid.and_then(|p| cx.methods.get(&(p, key.1.clone(), key.2.clone())));
@@ -1189,7 +1255,10 @@ fn check_program(mut program: Program, intrinsics: bool, standins: Option<standi
                     )
                     .with_note(format!("declare '{name}' as 'open' in the superclass to allow it")));
                 }
-                Some(_) if matches!(kind, FuncKind::Static | FuncKind::StaticGetter) => {
+                Some(p)
+                    if matches!(kind, FuncKind::Static | FuncKind::StaticGetter)
+                        && !cx.class_members.contains(&p.decl.start) =>
+                {
                     return Err(Diagnostic::error(*span, format!("cannot override static {what} '{name}'")));
                 }
                 // Overriding a `required` initializer is said with `required`.
@@ -1219,7 +1288,9 @@ fn check_program(mut program: Program, intrinsics: bool, standins: Option<standi
                         );
                         return Err(Diagnostic::error(*span, text));
                     }
-                    if *kind != FuncKind::Init && (sig.params != psig.params || sig.ret != psig.ret) {
+                    let narrower = matches!((sig.ret, psig.ret), (Type::Class(a), Type::Class(b)) if cx.is_subclass(a, b))
+                        && (*kind != FuncKind::Getter || !cx.has_setter(id, name));
+                    if *kind != FuncKind::Init && (sig.params != psig.params || sig.ret != psig.ret && !narrower) {
                         let d = if what == "property" {
                             Diagnostic::error(
                                 *span,
@@ -1255,7 +1326,17 @@ fn check_program(mut program: Program, intrinsics: bool, standins: Option<standi
                             let text = format!("cannot override mutable property with read-only property '{name}'");
                             return Err(Diagnostic::error(*span, text));
                         }
+                        if cx.copied.returns_self.contains(&psig.decl.start)
+                            && !cx.copied.returns_self.contains(&span.start)
+                            && cx.is_open_class(id)
+                        {
+                            let text = "cannot override a Self return type with a non-Self return type";
+                            return Err(Diagnostic::error(*span, text));
+                        }
                         let what = if what == "method" { "instance method" } else { what };
+                        if cx.final_members.contains(&psig.decl.start) {
+                            return Err(Diagnostic::error(*span, format!("{what} overrides a 'final' {what}")));
+                        }
                         cx.access.check_override(what, psig.decl, *span)?;
                     }
                 }
@@ -2189,6 +2270,10 @@ struct Checker {
     /// values of new instances can be checked right away.
     ready: bool,
     instance_args: InstanceArgs,
+    /// The copies of generic classes for inheritance.
+    copies: Vec<superclasses::Copy>,
+    /// The generic parameters in those.
+    copy_params: HashMap<String, Type>,
     /// Whether the program has values of a type `T.Type`.
     has_metatypes: bool,
     /// Declared protocols by name.
@@ -2272,6 +2357,9 @@ struct Checker {
     /// The next call of an initializer is a `self.init(...)`: one of an
     /// `init?` throws instead of giving `nil`.
     direct_init: bool,
+    /// The next initializer is called on `Self` of a class that may have
+    /// subclasses.
+    dynamic_init: bool,
     /// Statements that wait for the tasks of top-level `async let`s.
     global_async_lets: Vec<Stmt>,
     /// See `Program::local_types`.
@@ -2293,6 +2381,13 @@ struct Checker {
     /// Those of classes, by where they are declared (if not written, where
     /// the class is named) and their labels.
     required_inits: HashSet<(usize, Vec<Option<String>>)>,
+    /// See `Program::final_members`.
+    final_members: HashSet<usize>,
+    class_members: HashSet<usize>,
+    overrides_class_members: bool,
+    copied: dynamic_self::Copied,
+    /// Where the function being checked is named.
+    current: Option<usize>,
     /// Checking a `nonisolated` method: its actor's state is outside.
     nonisolated_ctx: bool,
 }
@@ -2389,8 +2484,8 @@ impl Checker {
                 ));
             }
         };
-        if let Some(t) = self.type_params.get(name) {
-            return Ok(*t);
+        if let Some(t) = self.param(name) {
+            return Ok(t);
         }
         if let Some(t) = self.aliases.get(name) {
             return Ok(*t);
@@ -2577,7 +2672,11 @@ impl Checker {
         let Some(d) = &mut f.default else { return Ok(()) };
         let want = self.structs[id.0 as usize].fields[i].ty;
         let hint = if want == Type::Unknown { None } else { Some(want) };
-        let mut t = self.outside_async(|cx| cx.expr(d, hint))?;
+        // (For the names of nested types.)
+        let owner = self.sig_owner.replace(id);
+        let t = self.outside_async(|cx| cx.expr(d, hint));
+        self.sig_owner = owner;
+        let mut t = t?;
         if want != Type::Unknown {
             self.convert(d, want)?;
             t = want;
@@ -3353,6 +3452,15 @@ impl Checker {
             let parent = self.struct_info(id).superclass;
             let same = parent.and_then(|p| self.generic_owner(&(p, key.1.clone(), key.2.clone())));
             let message = match (same, m.is_override) {
+                _ if self.is_copied(id, m.name_span) => continue,
+                (Some(p), true)
+                    if !dynamic_self::same_constraints(
+                        m,
+                        &self.generic_methods[&(p, key.1.clone(), key.2.clone())].0,
+                    ) =>
+                {
+                    "method does not override any method from its superclass"
+                }
                 (Some(_), true) => "overriding generic methods is not supported yet",
                 (Some(_), false) => "overriding declaration requires an 'override' keyword",
                 (None, true) => "method does not override any method from its superclass",
@@ -3731,6 +3839,7 @@ impl Checker {
             Item::Enum(e) => e.generics.clone(),
             _ => unreachable!(),
         };
+        let inherits = matches!(&item, Item::Struct(s) if s.superclass.is_some());
         let mut inst_name =
             format!("{name}<{}>", types.iter().map(|t| swift_type_name(*t)).collect::<Vec<_>>().join(", "));
         if let Some(n) = inline_array_count(name) {
@@ -3741,6 +3850,9 @@ impl Checker {
         if inst_name.matches('<').count() > 32 {
             return Err(Diagnostic::error(span, format!("generic type '{name}' is nested too deeply"))
                 .with_note("a generic type cannot contain an instance of itself with a larger type argument"));
+        }
+        if inherits {
+            return self.need_copy(name, &types, inst_name, span);
         }
         let root = nested::Instance { id: StructId(0), template: name.to_string(), name: inst_name, item };
         let mut made = vec![root];
@@ -3883,9 +3995,6 @@ impl Checker {
         let mut declared = Vec::new();
         Ok(match item {
             Item::Struct(mut s) => {
-                if let Some((_, sp)) = &s.superclass {
-                    return Err(Diagnostic::error(*sp, "generic classes cannot have a superclass yet"));
-                }
                 if let Some(st) = s.statics.first() {
                     return Err(Diagnostic::error(
                         st.name_span,
@@ -4109,7 +4218,9 @@ impl Checker {
         };
         let names: Vec<String> = s.generics.iter().map(|g| g.name.clone()).collect();
         // The parameter types of the matching initializer.
-        let mut inits: Vec<&FuncDecl> = s.methods.iter().filter(|m| m.kind == FuncKind::Init).collect();
+        let inherited = self.inherited_inits(s);
+        let own = s.methods.iter().filter(|m| m.kind == FuncKind::Init);
+        let mut inits: Vec<&FuncDecl> = own.chain(&inherited).collect();
         inits.sort_by_key(|f| !self.access.allows_member(f.name_span.start, span.start));
         let mut filled = args.to_vec();
         let init = inits.iter().find(|f| {
@@ -4415,7 +4526,9 @@ impl Checker {
             },
         };
         let direct = std::mem::replace(&mut self.direct, direct);
+        let current = self.current.replace(f.name_span.start);
         let r = self.func_body_inner(f, owner, sig);
+        self.current = current;
         self.direct = direct;
         self.async_ctx.pop();
         self.await_depth = saved_await;
@@ -6236,6 +6349,11 @@ impl Checker {
                     self.capture_self(t, mutating, e.span)?;
                     t
                 }
+                None if self.static_ctx.is_some() => {
+                    let class = Expr::new(ExprKind::Name("Self".into()), e.span);
+                    e.kind = ExprKind::Member(Box::new(class), "self".into(), e.span);
+                    return self.expr(e, expected);
+                }
                 None => {
                     return Err(Diagnostic::error(
                         e.span,
@@ -6243,6 +6361,10 @@ impl Checker {
                     ));
                 }
             },
+            ExprKind::Member(base, name, at) if let Some(class) = self.static_super(base, name, *at)? => {
+                base.kind = ExprKind::Name(class);
+                return self.expr(e, expected);
+            }
             ExprKind::Member(base, field, fspan)
                 if matches!(&base.kind, ExprKind::Name(n) if n == "super") && self.lookup("super").is_none() =>
             {
@@ -6266,6 +6388,7 @@ impl Checker {
                 };
                 base.kind = ExprKind::SelfRef;
                 base.ty = Type::Class(id);
+                self.check_super_member(&name, sig.decl, nspan)?;
                 e.kind = ExprKind::Call {
                     callee: Callee::Method(base, name, nspan),
                     args: vec![],
@@ -6278,8 +6401,8 @@ impl Checker {
                 // `Int.max`, `Double.pi`, ...
                 if let ExprKind::Name(tn) = &base.kind
                     && self.lookup(tn).is_none()
-                    && let Some(nt) = match self.type_params.get(tn) {
-                        Some(t) => Some(*t).filter(|t| t.is_numeric()),
+                    && let Some(nt) = match self.param(tn) {
+                        Some(t) => Some(t).filter(|t| t.is_numeric()),
                         None => Type::numeric_by_name(tn),
                     }
                     && !self.extension_static(nt, field, *fspan)
@@ -7674,7 +7797,7 @@ impl Checker {
         if let ExprKind::Call { callee, args, .. } = &mut e.kind
             && let Callee::Name(n, nspan) = callee
             && n != "Self"
-            && let Some(&t) = self.type_params.get(n)
+            && let Some(t) = self.param(n)
             && self.lookup(n).is_none()
         {
             match t {
@@ -7784,6 +7907,10 @@ impl Checker {
                 let (name, nspan) = (name.clone(), *nspan);
                 return self.enum_case_call(e, id, &name, nspan);
             }
+            Callee::Method(recv, name, at) if let Some(class) = self.static_super(recv, name, *at)? => {
+                recv.kind = ExprKind::Name(class);
+                return self.expr(e, expected);
+            }
             Callee::Method(recv, name, name_span) => {
                 let own = (self.self_ctx.map(|(id, _)| id))
                     .filter(|_| self.in_init && name == "init" && matches!(recv.kind, ExprKind::SelfRef))
@@ -7827,6 +7954,9 @@ impl Checker {
                         let text = format!("must call a designated initializer of the superclass '{class}'");
                         return Err(Diagnostic::error(recv.span, text));
                     }
+                    if own.is_none() {
+                        self.check_super_member(&name, sig.decl, nspan)?;
+                    }
                     self.check_args(args, &sig)?;
                     let mut r = Expr::new(ExprKind::SelfRef, recv.span);
                     r.ty = Type::Class(id);
@@ -7856,6 +7986,8 @@ impl Checker {
                         return Ok(sig.ret);
                     }
                     if name == "init" {
+                        self.dynamic_init =
+                            matches!(&recv.kind, ExprKind::Name(n) if n == "Self") && self.is_open_class(id);
                         *callee = Callee::Name(self.struct_info(id).name.clone(), nspan);
                         return self.call(e, expected);
                     }
@@ -8621,7 +8753,8 @@ impl Checker {
                     *callee = Callee::Type(TypeRef { kind: TypeRefKind::Name(name), span: name_span });
                     return self.call(e, expected);
                 }
-                info.name.clone()
+                self.dynamic_init = self.is_open_class(id);
+                self.struct_info(id).name.clone()
             }
             _ => name,
         };
@@ -8764,13 +8897,20 @@ impl Checker {
             let keeps_memberwise = !info.is_class && !self.own_init.contains(base);
             let real = self.init_name(id, &labels, name_span.start);
             let direct = std::mem::take(&mut self.direct_init) || self.in_factory;
+            let dynamic = std::mem::take(&mut self.dynamic_init) && !self.in_factory;
             if !direct && self.calls_failable(id, args, &labels, &inits) {
+                if let Some(sig) = inits.iter().find(|s| dynamic && s.labels == labels) {
+                    self.check_dynamic_init(sig, name_span)?;
+                }
                 let base = Expr::new(ExprKind::Name(info.name.clone()), name_span);
                 *callee = Callee::Method(Box::new(base), FAILABLE.into(), name_span);
                 return self.call(e, expected);
             }
             self.fill_member_defaults(id, &real, args, &mut labels);
             if let Some(sig) = self.generic_init_call(id, args, &labels, expected, span)? {
+                if dynamic {
+                    self.check_dynamic_init(&sig, name_span)?;
+                }
                 self.check_args(args, &sig)?;
                 *target = CallTarget::Func(sig.symbol.clone());
                 e.ty = sig.ret;
@@ -8803,6 +8943,9 @@ impl Checker {
                     }
                     return Err(d);
                 };
+                if dynamic {
+                    self.check_dynamic_init(sig, name_span)?;
+                }
                 self.check_args(args, sig)?;
                 *target = CallTarget::Func(sig.symbol.clone());
                 e.ty = sig.ret;
@@ -9305,8 +9448,8 @@ impl Checker {
         if self.lookup(n).is_some() {
             return None;
         }
-        match self.type_params.get(n) {
-            Some(Type::Struct(id) | Type::Class(id) | Type::Enum(id)) => Some(self.struct_info(*id).name.clone()),
+        match self.param(n) {
+            Some(Type::Struct(id) | Type::Class(id) | Type::Enum(id)) => Some(self.struct_info(id).name.clone()),
             _ => self.struct_ids.contains_key(n).then(|| n.to_string()),
         }
     }
@@ -9367,8 +9510,8 @@ impl Checker {
         if n == "Self" {
             return self.self_ctx.map(|c| c.0).or(self.static_ctx);
         }
-        if let Some(t) = self.type_params.get(n) {
-            return self.member_owner(*t);
+        if let Some(t) = self.param(n) {
+            return self.member_owner(t);
         }
         self.struct_ids.get(n).copied()
     }
@@ -10253,11 +10396,30 @@ impl Checker {
     }
 
     /// Inside a subclass member: the class and its superclass, for `super`.
+    /// The name of the class, if `e` is `self` or `super` in a static member
+    /// (before the member `name`).
+    fn static_super(&self, e: &Expr, name: &str, at: Span) -> Result<Option<String>> {
+        let Some(id) = self.static_ctx.filter(|_| self.self_ctx.is_none()) else { return Ok(None) };
+        if matches!(e.kind, ExprKind::SelfRef) && self.lookup("self").is_none() {
+            return Ok(Some("Self".into()));
+        }
+        if !matches!(&e.kind, ExprKind::Name(n) if n == "super") || !self.struct_info(id).is_class {
+            return Ok(None);
+        }
+        let Some(pid) = self.struct_info(self.written_in(id)).superclass else {
+            return Err(Diagnostic::error(e.span, "'super' members cannot be referenced in a root class"));
+        };
+        for (_, sig) in self.methods.iter().filter(|(k, s)| k.0 == pid && s.name == name) {
+            self.check_super_member(name, sig.decl, at)?;
+        }
+        Ok(Some(self.struct_info(pid).name.clone()))
+    }
+
     fn super_ctx(&self, span: Span) -> Result<(StructId, StructId)> {
         let Some((id, _)) = self.self_ctx.filter(|c| self.struct_info(c.0).is_class) else {
             return Err(Diagnostic::error(span, "'super' cannot be used outside of class members"));
         };
-        match self.struct_info(id).superclass {
+        match self.struct_info(self.written_in(id)).superclass {
             Some(pid) => Ok((id, pid)),
             None => Err(Diagnostic::error(span, "'super' members cannot be referenced in a root class")),
         }

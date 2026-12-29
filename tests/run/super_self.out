@@ -1,0 +1,30 @@
+stack [1, 2] stack [5] false
+set stack
+get stack
+7 [7, 1, 2]
+<ints [1, 2]> <ints [5, 0, 9]> false
+set ints
+get ints
+set ints
+get ints
+7 [7, 7, 1, 2]
+<few [1, 2]>! <few [5, 0, 9]>! true
+set few
+get few
+set few
+get few
+7 [7, 7, 1, 2]
+Node.copy
+Node Node Node
+Leaf.copy
+Node.copy
+Leaf Leaf Leaf
+Leaf.copy
+Node.copy
+only Leaf
+Bud Bud Leaf
+Leaf.copy
+Node.copy
+only Leaf
+only Bud only Bud only Leaf
+b c c! b

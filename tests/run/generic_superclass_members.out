@@ -1,0 +1,20 @@
+filled
+full 3
+<IBox> (3, 3) 3 3 4 3
+IBox true
+3 [4]
+nil
+1.5 0.0 2 <KBox1>
+1.5 3
+2 KBox1
+deinit Box ["x": 1]
+deinit Box ["a": 1.5]
+deinit IBox
+deinit Box 9
+deinit IBox
+deinit Box 3
+<Alias q> q <KBox1> ["z": 1]
+Alias w
+IBox
+zzgoZed zzgoZed DerivedzzgoZed 2 zzgoZed
+3.5 [2.0, 2.0]

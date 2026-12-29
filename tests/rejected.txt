@@ -949,7 +949,7 @@ class C {
     class var x = 1
 }
 
-// a class method that is overridden without a word: 6:16 cannot override static method 'f'
+// a class method that is overridden without a word: 6:16 overriding declaration requires an 'override' keyword
 class C {
     class func f() {}
 }
@@ -1393,3 +1393,178 @@ s[1].up()
 struct S {
     subscript(a: Int..., b: Int) -> Int { b }
 }
+
+// a generic superclass without arguments: 3:10 reference to generic type 'A' requires arguments in <...>
+class A<T> {}
+class B: A {}
+
+// a generic superclass with too many arguments: 3:10 generic type 'A' specialized with too many type parameters (got 2, but expected 1)
+class A<T> {}
+class B: A<Int, Int> {}
+
+// an instance of a generic struct as a superclass: 3:10 inheritance from non-class type 'A<Int>'
+struct A<T> {}
+class B: A<Int> {}
+
+// an instance of a final generic class as a superclass: 3:7 inheritance from a final class 'A'
+final class A<T> {}
+class B: A<Int> {}
+
+// a method of a generic superclass overridden without `override`: 3:24 overriding declaration requires an 'override' keyword
+class A<T> { func f(_ x: T) {} }
+class B: A<Int> { func f(_ x: Int) {} }
+
+// an override with other types than the generic superclass has: 3:33 method does not override any method from its superclass
+class A<T> { func f(_ x: T) {} }
+class B: A<Int> { override func f(_ x: String) {} }
+
+// an argument of a generic superclass without the conformance it needs: 4:10 type 'S' does not conform to protocol 'Equatable'
+class A<T: Equatable> {}
+struct S {}
+class B: A<S> {}
+
+// a subclass of a generic class without initializers: 3:7 class 'B<U>' has no initializers
+class A<T> { var x: T; init(x: T) { self.x = x } }
+class B<U>: A<U> { var y: U }
+
+// a property of a generic superclass of another type: 3:38 cannot convert value of type 'U' to specified type 'Int'
+class A<T> { var x: T; init(x: T) { self.x = x } }
+class B<U>: A<U> { func g() -> Int { x } }
+
+// an operator on values of a generic superclass: 3:36 binary operator '+' cannot be applied to two 'U' operands
+class A<T> { var x: T; init(x: T) { self.x = x } }
+class B<U>: A<U> { func g() -> U { x + x } }
+
+// arguments for the class itself as its superclass: 2:10 cannot specialize non-generic type 'A'
+class A: A<Int> {}
+
+// a generic class that inherits from itself: 2:7 'A<T>' inherits from itself
+class A<T>: A<T> {}
+
+// a subclass of another instance of a generic class: 4:20 cannot convert value of type 'B' to specified type 'A<String>'
+class A<T> {}
+class B: A<Int> {}
+let b: A<String> = B()
+
+// a missing type as an argument of a superclass: 2:12 cannot find type 'Missing' in scope
+class B: A<Missing> {}
+class A<T> {}
+
+// a missing generic superclass: 2:10 cannot find type 'Missing' in scope
+class B: Missing<Int> {}
+
+// a protocol with arguments as a superclass: 3:7 cannot inherit from protocol type with generic argument 'P'
+protocol P {}
+class B: P<Int> {}
+
+// an initializer that a generic superclass does not have: 4:7 no 'B' initializer accepts the argument labels '()'
+class A<T> { init(x: T) {} }
+class B: A<Int> {}
+print(B())
+
+// an instance of a generic subclass without the conformance it needs: 5:9 type 'S' does not conform to protocol 'Equatable'
+class A<T> { func f() -> T { fatalError() } }
+class B<T: Equatable>: A<T> { func q(_ x: T) -> Bool { x == f() } }
+struct S {}
+let b = B<S>()
+
+// a private property of a generic superclass: 3:37 'x' is inaccessible due to 'private' protection level
+class A<T> { private var x = 1 }
+class B: A<Int> { func f() -> Int { x } }
+
+// an override of nothing in a generic superclass: 3:34 method does not override any method from its superclass
+class A<T> { func f() {} }
+class B<T>: A<T> { override func g() {} }
+
+// an argument of another type for a method of a generic superclass: 3:32 cannot convert value of type 'String' to specified type 'Int'
+class A<T> { func f(_ x: T) {} }
+class B: A<Int> { func g() { f("a") } }
+
+// too many arguments for the superclass of a generic class: 3:13 generic type 'A' specialized with too many type parameters (got 2, but expected 1)
+class A<T> {}
+class B<T>: A<T, T> {}
+
+// a missing type as an argument of the superclass of a generic class: 3:15 cannot find type 'Q' in scope
+class A<T> {}
+class B<T>: A<Q> {}
+
+// an override of a final method: 3:28 instance method overrides a 'final' instance method
+class A { final func f() {} }
+class B: A { override func f() {} }
+
+// an override of a final property of a generic class: 5:15 property overrides a 'final' property
+class A<T> { final var f: Int { 1 }
+ func g() {} }
+class B: A<Int> { override func g() {}
+ override var f: Int { 2 } }
+
+// a final class as a superclass: 3:7 inheritance from a final class 'A'
+final class A {}
+class B: A {}
+
+// a member of a constrained extension of a generic superclass: 6:17 value of type 'IBox' has no member 'most'
+class Box<T> { var unit: T; init(_ t: T) { unit = t } }
+extension Box where T: Comparable { func most() -> T { max(unit, unit) } }
+struct N {}
+class IBox: Box<N> {}
+print(IBox(N()).most())
+
+// an override of a settable property with a subclass: 3:27 property 'p' with type 'B' cannot override a property with type 'A'
+class A { var p: A { get { self } set {} } }
+class B: A { override var p: B { get { self } set {} } }
+
+// an override with an unrelated result: 3:28 method does not override any method from its superclass
+class A { func p() -> A { self } }
+class B: A { override func p() -> Int { 1 } }
+
+// an override with a wider result: 3:28 method does not override any method from its superclass
+class A { func p() -> B { B() } }
+class B: A { override func p() -> A { self } }
+
+// a static method overridden: 4:26 cannot override static method 'f'
+class A { static func f() {} }
+class B: A {
+    override static func f() {}
+}
+
+// overrides that return a subclass: ok
+class A { func f() -> A { self }; var g: A { self }; func h() -> Self { self } }
+class B: A {
+    override func f() -> B { self }
+    override var g: B { self }
+    override func h() -> Self { super.h() }
+}
+
+// a class method overridden: ok
+class A { class func f() {}; class var g: Int { 1 } }
+class B: A {
+    override class func f() { super.f() }
+    override static var g: Int { super.g + 1 }
+}
+
+// `self` in static methods: ok
+class A {
+    static func f() -> Int { 1 }
+    static func g() -> Int { self.f() }
+    class func h() -> A.Type { self }
+}
+
+// `Self(...)` without a required initializer: 5:9 constructing an object of class type 'Self' with a metatype value must use a 'required' initializer
+class A {
+    init() {}
+    func f() -> Self {
+        Self()
+    }
+}
+
+// an override of a method that returns `Self` with the class: 3:28 cannot override a Self return type with a non-Self return type
+class A { func f() -> Self { self } }
+class B: A { override func f() -> B { self } }
+
+// the same in a final class: ok
+class A { func f() -> Self { self } }
+final class B: A { override func f() -> B { self } }
+
+// an override of a generic method that asks for more: 3:28 method does not override any method from its superclass
+class A { func f<T>(_ x: T) {} }
+class B: A { override func f<T: Equatable>(_ x: T) {} }

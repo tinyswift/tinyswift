@@ -1097,6 +1097,7 @@ final class Lower {
         let b = c.bodies[symbol]!
         let d = b.decl
         enterContext(b.owner, b.types)
+        c.current = d.nameAt
         let sig = d.kind == "deinit" ? b.sig : try c.signature(d, b.owner)
         begin(symbol)
         f.needsMain = d.mainActor
@@ -1289,13 +1290,14 @@ final class Lower {
         while let o = from {
             for d in c.typeMembers[o]?.fields ?? [] where d.name == field.name {
                 if let e = d.defaultValue {
-                    let saved = (c.typeParams, c.selfType, c.staticCtx, c.inInit)
+                    let saved = (c.typeParams, c.selfType, c.staticCtx, c.inInit, c.resolveSelf)
                     c.typeParams = c.typeMembers[o]!.params
                     c.selfType = nil
+                    c.resolveSelf = o
                     c.staticCtx = nil
                     c.inInit = false
                     let v = own(try value(e, t))
-                    (c.typeParams, c.selfType, c.staticCtx, c.inInit) = saved
+                    (c.typeParams, c.selfType, c.staticCtx, c.inInit, c.resolveSelf) = saved
                     return v
                 }
             }

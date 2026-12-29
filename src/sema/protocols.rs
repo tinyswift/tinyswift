@@ -213,6 +213,10 @@ impl Checker {
                     if let Some((n, span)) = &s.superclass
                         && self.is_protocol_name(n)
                     {
+                        if !s.superclass_args.is_empty() {
+                            let message = "cannot inherit from protocol type with generic argument";
+                            return Err(Diagnostic::error(s.name_span, format!("{message} '{n}'")));
+                        }
                         s.conforms.insert(0, (n.clone(), *span));
                         s.superclass = None;
                     }

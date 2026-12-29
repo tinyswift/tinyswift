@@ -77,9 +77,17 @@ extension Checker {
     // inherits.
     func checkGenericOverrides(_ name: String) throws {
         for g in genericMethods[name] ?? [] where g.decl.kind != "init" && !isNamed(g.decl.name, failableName) {
+            if isCopied(name, g.decl.nameAt) {
+                continue
+            }
             var inherits = false
-            if let p = structs[name]!.superclass {
-                inherits = genericMember(p, g.decl.name, g.decl.kind == "static", paramLabels(g.decl)) != nil
+            if let p = structs[name]!.superclass,
+                let theirs = genericMember(p, g.decl.name, g.decl.kind == "static", paramLabels(g.decl))
+            {
+                inherits = true
+                if g.decl.isOverride && !sameConstraints(g.decl, theirs.1.decl) {
+                    throw CheckError(message: "method does not override any method from its superclass", at: g.decl.nameAt)
+                }
             }
             if inherits && g.decl.isOverride {
                 throw CheckError(message: "overriding generic methods is not supported yet", at: g.decl.nameAt)
