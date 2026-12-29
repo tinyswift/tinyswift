@@ -7,7 +7,7 @@ WebAssembly.
 Every tinyswift program is also a valid Swift program. See
 [ROADMAP.md](ROADMAP.md) for the vision and milestones.
 
-> **Status:** early: 0.1.0 is the first release. It has structs, enums,
+> **Status:** early: 0.1.1 is the latest release. It has structs, enums,
 > classes with ARC, generics, protocols, closures, typed throws,
 > `async`/`await` and actors on all CPU cores, noncopyable types and spans.
 > It lacks much that Swift programs use, such as `Any`, property observers,
