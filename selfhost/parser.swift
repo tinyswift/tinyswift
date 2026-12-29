@@ -3368,9 +3368,10 @@ struct Parser {
             if let last = sameAccess.last, last.1 == place {
                 throw severalComputed(start)
             }
-            if !observed() {
-                return (name, place, ty)
+            if observed() {
+                throw ParseError(message: "non-member observing properties require an initializer", at: place)
             }
+            return (name, place, ty)
         }
         pos = saved
         return nil
@@ -4508,10 +4509,13 @@ struct Parser {
                     if kind == "enum" {
                         throw ParseError(message: "enums must not contain stored properties", at: start)
                     }
-                    if isStatic || !mutable || isOverride {
-                        let what = !mutable ? "constants" : isOverride ? "inherited properties" : "static properties"
+                    if !mutable {
+                        throw ParseError(message: "'let' declarations cannot be observing properties", at: start)
+                    }
+                    if isStatic || isOverride {
+                        let what = isOverride ? "inherited" : "static"
                         throw ParseError(
-                            message: "property observers of \(what) are not supported yet", at: toks[pos + 1].at,
+                            message: "property observers of \(what) properties are not supported yet", at: toks[pos + 1].at,
                             end: toks[pos + 1].end)
                     }
                     guard let t = ty ?? valueType(value) else {
@@ -4669,6 +4673,8 @@ struct Parser {
                     }
                     setter = try functionBody()
                     setterEnd = lastPlace()
+                } else if acc == "willSet" || acc == "didSet" {
+                    throw observerBeside(acc, nameAt, getter != nil)
                 } else {
                     throw ParseError(message: "expected 'get' or 'set' accessor", at: nameAt)
                 }
@@ -4706,11 +4712,16 @@ struct Parser {
     ) throws {
         let start = here()
         _ = bump()
+        let first = identAt(0)
+        let firstAt = here()
         // Whether each uses its parameter.
         var found: [String: Bool] = [:]
         while !isPunct("}") {
             let word = try identName("'willSet' or 'didSet'")
             let at = nameAt
+            if word == "get" || word == "set" {
+                throw observerBeside(first, firstAt, word == "get")
+            }
             if word != "willSet" && word != "didSet" {
                 throw ParseError(message: "expected 'willSet' or 'didSet'", at: at)
             }
@@ -4768,6 +4779,11 @@ struct Parser {
         var setter = accessorDecl(name, nil, [valueParam("$new", ty, place)], set, "setter", start, place)
         setter.isMutating = true
         body.methods.append(setter)
+    }
+
+    // The error for an observer beside a getter or a setter.
+    func observerBeside(_ observer: String, _ at: Int, _ getter: Bool) -> ParseError {
+        return ParseError(message: "'\(observer)' cannot be provided together with a \(getter ? "getter" : "setter")", at: at)
     }
 
     func valueParam(_ name: String, _ ty: TypeRef, _ at: Int) -> FuncParam {

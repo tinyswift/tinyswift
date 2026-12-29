@@ -942,7 +942,10 @@ impl Parser {
             Ok(_) if *self.peek() == Tok::LBrace && self.same_access.last().is_some_and(|s| s.1 == span.start) => {
                 Err(several_computed(start))
             }
-            Ok(ty) if *self.peek() == Tok::LBrace && !self.observed() => Ok(Some((name, span, ty))),
+            Ok(_) if *self.peek() == Tok::LBrace && self.observed() => {
+                Err(Diagnostic::error(span, "non-member observing properties require an initializer"))
+            }
+            Ok(ty) if *self.peek() == Tok::LBrace => Ok(Some((name, span, ty))),
             _ => {
                 self.pos = saved;
                 Ok(None)
@@ -2184,13 +2187,13 @@ impl Parser {
                         if is_enum {
                             return Err(Diagnostic::error(start, "enums must not contain stored properties"));
                         }
-                        if is_static || !mutable || is_override {
-                            let what = match (mutable, is_override) {
-                                (false, _) => "constants",
-                                (true, true) => "inherited properties",
-                                (true, false) => "static properties",
-                            };
-                            let message = format!("property observers of {what} are not supported yet");
+                        if !mutable {
+                            let message = "'let' declarations cannot be observing properties";
+                            return Err(Diagnostic::error(start, message));
+                        }
+                        if is_static || is_override {
+                            let what = if is_override { "inherited" } else { "static" };
+                            let message = format!("property observers of {what} properties are not supported yet");
                             return Err(Diagnostic::error(self.toks[self.pos + 1].span, message));
                         }
                         let inferred = default.as_ref().and_then(value_type);
@@ -2384,6 +2387,7 @@ impl Parser {
                         let b = self.func_body_block()?;
                         setter = Some((pname, b, acc_span));
                     }
+                    "willSet" | "didSet" => return Err(observer_beside(&acc, acc_span, getter.is_some())),
                     _ => return Err(Diagnostic::error(acc_span, "expected 'get' or 'set' accessor")),
                 }
                 self.eat(&Tok::Semi);
@@ -2432,12 +2436,15 @@ impl Parser {
         mutating: bool,
     ) -> Result<()> {
         let start = self.bump().span;
+        let first = self.ident("'willSet' or 'didSet'")?;
+        self.pos -= 1;
         let mut found: [Option<bool>; 2] = [None, None];
         while *self.peek() != Tok::RBrace {
             let (word, span) = self.ident("'willSet' or 'didSet'")?;
             let which = match word.as_str() {
                 "willSet" => 0,
                 "didSet" => 1,
+                "get" | "set" => return Err(observer_beside(&first.0, first.1, word == "get")),
                 _ => return Err(Diagnostic::error(span, "expected 'willSet' or 'didSet'")),
             };
             if found[which].is_some() {
@@ -5677,6 +5684,12 @@ fn return_nil(b: &mut Block, failable: bool, caught: bool) -> Result<()> {
         r?;
     }
     Ok(())
+}
+
+/// The error for an observer beside a getter or a setter.
+fn observer_beside(observer: &str, at: Span, getter: bool) -> Diagnostic {
+    let other = if getter { "getter" } else { "setter" };
+    Diagnostic::error(at, format!("'{observer}' cannot be provided together with a {other}"))
 }
 
 /// The type of the value `e`, if that is plain to see.
