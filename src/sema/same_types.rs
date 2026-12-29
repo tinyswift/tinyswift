@@ -42,7 +42,7 @@ fn canon(same: &HashMap<String, String>, path: &str) -> String {
 fn names(t: &TypeRef, out: &mut Vec<String>) {
     match &t.kind {
         TypeRefKind::Name(n) => out.push(n.clone()),
-        TypeRefKind::Optional(a, _) | TypeRefKind::Array(a) => names(a, out),
+        TypeRefKind::Optional(a, _) | TypeRefKind::Array(a) | TypeRefKind::Member(a, _) => names(a, out),
         TypeRefKind::Dict(k, v) => [k, v].into_iter().for_each(|t| names(t, out)),
         TypeRefKind::Tuple(ts) => ts.iter().for_each(|(_, t)| names(t, out)),
         TypeRefKind::Func(ps, r, ..) => ps.iter().chain([&**r]).for_each(|t| names(t, out)),

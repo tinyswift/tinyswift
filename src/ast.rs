@@ -405,6 +405,8 @@ pub enum TypeRefKind {
     Func(Vec<TypeRef>, Box<TypeRef>, bool, bool),
     /// `Stack<Int>`: a generic type with its arguments.
     Generic(String, Vec<TypeRef>),
+    /// `Stack<Int>.Node`: a member type (`T.Item` is a name).
+    Member(Box<TypeRef>, String),
     /// `some P & Q`: an opaque result type (in parameter position the
     /// parser turns it into a generic parameter).
     /// `P<Int>` says what an associated type is.

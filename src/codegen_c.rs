@@ -767,8 +767,18 @@ fn print_call(t: Type, nested: bool, v: &str) -> String {
 /// A type's name without the types it is nested in, as Swift prints
 /// values: `Inner` for `Outer.Inner`.
 pub(crate) fn unqualified(name: &str) -> std::borrow::Cow<'_, str> {
-    let end = name.find('<').unwrap_or(name.len());
-    crate::modules::plain(name[..end].rfind('.').map_or(name, |i| &name[i + 1..]))
+    // (Not a dot in the arguments of a generic type.)
+    let (mut depth, mut start, mut last) = (0, 0, ' ');
+    for (i, c) in name.char_indices() {
+        match c {
+            '<' => depth += 1,
+            '>' if last != '-' => depth -= 1,
+            '.' if depth == 0 => start = i + 1,
+            _ => {}
+        }
+        last = c;
+    }
+    crate::modules::plain(&name[start..])
 }
 
 pub(crate) fn qualified_name(checked: &Checked, module: &str, t: Type) -> String {
@@ -780,7 +790,10 @@ pub(crate) fn qualified_name(checked: &Checked, module: &str, t: Type) -> String
             match &info.type_args {
                 Some((base, args)) => {
                     let args: Vec<String> = args.iter().map(|a| q(*a)).collect();
-                    format!("{module}.{}<{}>", crate::modules::plain(base), args.join(", "))
+                    // `List<Swift.Int>.Node`
+                    let outer = info.name.split('<').next().unwrap();
+                    let (outer, inner) = base.strip_prefix(outer).map_or((base.as_str(), ""), |rest| (outer, rest));
+                    format!("{module}.{}<{}>{inner}", crate::modules::plain(outer), args.join(", "))
                 }
                 None => format!("{module}.{}", crate::modules::plain(&info.name)),
             }

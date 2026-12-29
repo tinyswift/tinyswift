@@ -68,6 +68,7 @@ pub(super) fn text(t: &TypeRef) -> String {
         TypeRefKind::Name(n) => n.clone(),
         TypeRefKind::Generic(n, args) => format!("{n}<{}>", list(args)),
         TypeRefKind::Array(e) => format!("[{}]", text(e)),
+        TypeRefKind::Member(e, m) => format!("{}.{m}", text(e)),
         TypeRefKind::Dict(k, v) => format!("[{}: {}]", text(k), text(v)),
         TypeRefKind::Optional(e, _) => format!("({})?", text(e)),
         TypeRefKind::Tuple(ts) => {
@@ -416,13 +417,14 @@ impl Checker {
             TypeRefKind::Dict(k, v) => {
                 t.dict_types().is_some_and(|(a, b)| self.is_written(a, k, args) && self.is_written(b, v, args))
             }
-            TypeRefKind::Generic(n, ws) => {
+            TypeRefKind::Generic(..) | TypeRefKind::Member(..) => {
+                let Some((n, ws)) = nested::generic_name(written) else { return false };
                 if let Some((name, ts)) = builtin_extensions::generic_parts(t) {
                     return name == n && all(&ts, ws);
                 }
                 self.member_owner(t)
                     .and_then(|id| self.struct_info(id).type_args.as_ref())
-                    .is_some_and(|(name, ts)| name == n && all(ts, ws))
+                    .is_some_and(|(name, ts)| *name == n && all(ts, ws))
             }
             _ => false,
         }

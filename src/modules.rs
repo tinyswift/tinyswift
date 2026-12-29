@@ -783,7 +783,7 @@ impl Resolver<'_> {
     fn type_ref(&mut self, t: &mut TypeRef) -> Result<()> {
         match &mut t.kind {
             TypeRefKind::Name(n) => self.type_name(n, t.span),
-            TypeRefKind::Optional(i, _) | TypeRefKind::Array(i) => self.type_ref(i),
+            TypeRefKind::Optional(i, _) | TypeRefKind::Array(i) | TypeRefKind::Member(i, _) => self.type_ref(i),
             TypeRefKind::Tuple(es) => es.iter_mut().try_for_each(|(_, e)| self.type_ref(e)),
             TypeRefKind::Dict(k, v) => {
                 self.type_ref(k)?;

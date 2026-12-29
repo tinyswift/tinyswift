@@ -87,6 +87,7 @@ pub(crate) fn replaced(t: &TypeRef, map: &[(String, TypeRef)]) -> TypeRef {
         }
         TypeRefKind::Optional(a, forced) => TypeRefKind::Optional(Box::new(go(a)), *forced),
         TypeRefKind::Array(a) => TypeRefKind::Array(Box::new(go(a))),
+        TypeRefKind::Member(a, m) => TypeRefKind::Member(Box::new(go(a)), m.clone()),
         TypeRefKind::Dict(k, v) => TypeRefKind::Dict(Box::new(go(k)), Box::new(go(v))),
         TypeRefKind::Tuple(all) => TypeRefKind::Tuple(all.iter().map(|(l, a)| (l.clone(), go(a))).collect()),
         TypeRefKind::Func(ps, r, throws, is_async) => {
@@ -521,7 +522,7 @@ impl<'a> Maker<'a> {
         };
         let inner: Vec<&TypeRef> = match &t.kind {
             TypeRefKind::Name(_) | TypeRefKind::Opaque(..) | TypeRefKind::Existential(_) => return,
-            TypeRefKind::Optional(a, _) | TypeRefKind::Array(a) => vec![a],
+            TypeRefKind::Optional(a, _) | TypeRefKind::Array(a) | TypeRefKind::Member(a, _) => vec![a],
             TypeRefKind::Dict(k, v) => {
                 need(k, "Hashable");
                 vec![k, v]

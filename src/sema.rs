@@ -28,6 +28,7 @@ mod json;
 mod library_members;
 mod members;
 mod moves;
+mod nested;
 mod operator_calls;
 mod parallel;
 mod protocols;
@@ -846,6 +847,7 @@ fn check_program(mut program: Program, intrinsics: bool, standins: Option<standi
             stdlib::add_library(&mut program, &own, &stdlib::inline_array(n));
         }
     }
+    nested::inherit_generics(&mut program)?;
     cx.resolve_extensions(&mut program)?;
     initializers::add_flags(&mut program);
     access::declarations(&program, &cx)?;
@@ -915,7 +917,7 @@ fn check_program(mut program: Program, intrinsics: bool, standins: Option<standi
         cx.register_conformances(id, &name)?;
     }
     STRUCT_NAMES.with(|n| *n.borrow_mut() = cx.structs.iter().map(|s| s.name.clone()).collect());
-    cx.has_nested = cx.structs.iter().any(|s| s.name.contains('.'));
+    cx.has_nested = cx.structs.iter().map(|s| &s.name).chain(cx.generic_types.keys()).any(|name| name.contains('.'));
 
     // Pass 1a': type aliases, in order.
     for item in &program.items {
@@ -2325,6 +2327,13 @@ impl Checker {
                 }
                 return self.generic_type(name, types, t.span);
             }
+            TypeRefKind::Member(outer, member) => {
+                let outer = self.resolve_type(outer)?;
+                if outer == Type::Unknown {
+                    return Ok(outer);
+                }
+                return self.member_type(outer, member, t.span);
+            }
             TypeRefKind::Existential(protos) => return self.existential_type(protos),
             TypeRefKind::Opaque(..) => {
                 return Err(Diagnostic::error(
@@ -3510,6 +3519,10 @@ impl Checker {
             }
             return Err(Diagnostic::error(span, format!("cannot find type '{name}' in scope")));
         };
+        if let Some((outer, member)) = self.generic_parent(name) {
+            let outer = self.generic_type(outer, types, span)?;
+            return if outer == Type::Unknown { Ok(outer) } else { self.member_type(outer, member, span) };
+        }
         let (generics, decl_span, is_enum, is_class, mut noncopyable) = match &item {
             Item::Struct(s) => (s.generics.clone(), s.name_span, false, s.is_class, s.noncopyable),
             Item::Enum(e) => (e.generics.clone(), e.name_span, true, false, e.noncopyable),
@@ -3572,7 +3585,6 @@ impl Checker {
         builtin: Option<Type>,
         (decl_span, span): (Span, Span),
     ) -> Result<Type> {
-        let is_enum = matches!(item, Item::Enum(_));
         let key = (name.to_string(), types.clone());
         if let Some(&id) = self.type_instances.get(&key) {
             return Ok(self.nominal_type(id));
@@ -3599,42 +3611,88 @@ impl Checker {
             return Err(Diagnostic::error(span, format!("generic type '{name}' is nested too deeply"))
                 .with_note("a generic type cannot contain an instance of itself with a larger type argument"));
         }
-        let id = StructId(self.structs.len() as u32);
-        self.structs.push(StructInfo {
-            name: inst_name.clone(),
-            is_enum,
-            is_class,
-            noncopyable,
-            is_actor: false,
-            fields: Vec::new(),
-            cases: Vec::new(),
-            raw_type: None,
-            superclass: None,
-            own_start: 0,
-            type_args: Some((name.to_string(), types.clone())),
-            builtin,
-        });
-        if matches!(&item, Item::Enum(e) if e.cases.iter().any(|c| !c.payload.is_empty())) {
-            self.payload_enums.insert(id);
+        let root = nested::Instance { id: StructId(0), template: name.to_string(), name: inst_name, item };
+        let mut made = vec![root];
+        let mut next = 0;
+        while next < made.len() {
+            let nested::Instance { template, name, item, .. } = &made[next];
+            let (template, name) = (template.clone(), name.clone());
+            let (is_class, noncopyable, decl_span) = match item {
+                _ if next == 0 => (is_class, noncopyable, decl_span),
+                Item::Struct(s) => (s.is_class || s.noncopyable, s.noncopyable, s.name_span),
+                Item::Enum(e) => (false, e.noncopyable, e.name_span),
+                _ => unreachable!(),
+            };
+            let id = StructId(self.structs.len() as u32);
+            self.structs.push(StructInfo {
+                name: name.clone(),
+                is_enum: matches!(item, Item::Enum(_)),
+                is_class,
+                noncopyable,
+                is_actor: false,
+                fields: Vec::new(),
+                cases: Vec::new(),
+                raw_type: None,
+                superclass: None,
+                own_start: 0,
+                type_args: Some((template.clone(), types.clone())),
+                builtin,
+            });
+            if matches!(item, Item::Enum(e) if e.cases.iter().any(|c| !c.payload.is_empty())) {
+                self.payload_enums.insert(id);
+            }
+            self.struct_ids.insert(name.clone(), id);
+            self.struct_spans.push(decl_span);
+            STRUCT_NAMES.with(|n| n.borrow_mut().push(name.clone()));
+            self.type_instances.insert((template.clone(), types.clone()), id);
+            self.instance_args.insert(id, (template.clone(), types.clone()));
+            made[next].id = id;
+            for (nested, item) in self.nested_templates(&template) {
+                let name = format!("{name}{}", &nested[template.len()..]);
+                made.push(nested::Instance { id, template: nested, name, item });
+            }
+            next += 1;
         }
-        self.struct_ids.insert(inst_name.clone(), id);
-        self.struct_spans.push(decl_span);
-        STRUCT_NAMES.with(|n| n.borrow_mut().push(inst_name.clone()));
-        self.type_instances.insert(key, id);
-        self.instance_args.insert(id, (name.to_string(), types.clone()));
 
-        let mut params: HashMap<String, Type> = generics.iter().map(|g| g.name.clone()).zip(types).collect();
-        // Inside its own declaration, the bare name means this instance.
-        params.insert(name.to_string(), self.nominal_type(id));
-        let saved = std::mem::replace(&mut self.type_params, params);
-        let r = self.instance_aliases(name, &inst_name).and_then(|()| self.instance_decls(id, item, &inst_name));
-        let params = std::mem::replace(&mut self.type_params, saved);
-        let item = r?;
-        self.instance_items.push(InstanceItem { id, item, params, finished: false });
+        let bound: HashMap<String, Type> = generics.iter().map(|g| g.name.clone()).zip(types).collect();
+        let id = made[0].id;
+        let saved = self.type_params.clone();
+        let r = self.fill_instances(made, bound);
+        self.type_params = saved;
+        r?;
         if self.ready {
             self.finish_instances()?;
         }
         Ok(self.nominal_type(id))
+    }
+
+    /// Registers the members of a new instance and of the types nested in
+    /// it, with the type arguments `bound`.
+    fn fill_instances(&mut self, made: Vec<nested::Instance>, bound: HashMap<String, Type>) -> Result<()> {
+        // Inside its own declaration, the bare name means this instance.
+        let mut params: Vec<HashMap<String, Type>> = Vec::new();
+        for (i, m) in made.iter().enumerate() {
+            let mut all = bound.clone();
+            // The aliases of the types around it.
+            let outer = made.iter().position(|o| m.template.rsplit_once('.').is_some_and(|(n, _)| n == o.template));
+            if let Some(outer) = outer {
+                all.extend(params[outer].clone());
+            }
+            all.extend(self.nested_names(&made, i));
+            self.type_params = all;
+            self.instance_aliases(&m.template, &m.name)?;
+            params.push(self.type_params.clone());
+        }
+        for (m, params) in made.iter().zip(&params) {
+            self.type_params = params.clone();
+            self.register_conformances(m.id, &m.template)?;
+        }
+        for (m, params) in made.into_iter().zip(params).rev() {
+            self.type_params = params.clone();
+            let item = self.instance_decls(m.id, m.item, &m.name)?;
+            self.instance_items.push(InstanceItem { id: m.id, item, params, finished: false });
+        }
+        Ok(())
     }
 
     /// What the aliases declared in the generic type `name` mean in its
@@ -7291,11 +7349,16 @@ impl Checker {
         {
             return Ok(());
         }
-        let base = match &mut e.kind {
-            ExprKind::Member(base, ..) | ExprKind::Call { callee: Callee::Method(base, ..), .. } => base,
+        let mut base = match &mut e.kind {
+            ExprKind::Member(base, ..) | ExprKind::Call { callee: Callee::Method(base, ..), .. } => &mut **base,
             ExprKind::TypeExpr(_) => e,
             _ => return Ok(()),
         };
+        // `Stack<Int>.Node.make()`
+        while matches!(base.kind, ExprKind::Member(..)) {
+            let ExprKind::Member(inner, ..) = &mut base.kind else { unreachable!() };
+            base = inner;
+        }
         if let ExprKind::TypeExpr(tr) = &base.kind {
             let t = self.resolve_value_type(&tr.clone())?;
             self.instantiate_extended(t)?;
@@ -7303,6 +7366,9 @@ impl Checker {
                 return Err(Diagnostic::error(base.span, format!("type '{t}' cannot be used as a value here")));
             };
             base.kind = ExprKind::Name(self.struct_info(id).name.clone());
+            if self.has_nested {
+                self.qualify_nested(e);
+            }
         }
         Ok(())
     }
@@ -8994,6 +9060,18 @@ impl Checker {
         }
     }
 
+    /// The full name of the type `n`, which can be that of a generic type
+    /// inside itself.
+    fn type_named_here(&self, n: &str) -> Option<String> {
+        if self.lookup(n).is_some() {
+            return None;
+        }
+        match self.type_params.get(n) {
+            Some(Type::Struct(id) | Type::Class(id) | Type::Enum(id)) => Some(self.struct_info(*id).name.clone()),
+            _ => self.struct_ids.contains_key(n).then(|| n.to_string()),
+        }
+    }
+
     /// Spells out nested type names in `e`: `Inner` (inside `Outer`) and
     /// `Outer.Inner` both become the name `Outer.Inner`.
     fn qualify_nested(&self, e: &mut Expr) {
@@ -9008,8 +9086,7 @@ impl Checker {
             ExprKind::Member(base, m, _) => {
                 self.qualify_nested(base);
                 if let ExprKind::Name(b) = &base.kind
-                    && self.lookup(b).is_none()
-                    && self.struct_ids.contains_key(b.as_str())
+                    && let Some(b) = self.type_named_here(b)
                 {
                     let full = format!("{b}.{m}");
                     if self.struct_ids.contains_key(&full) || self.generic_types.contains_key(&full) {
@@ -9028,8 +9105,7 @@ impl Checker {
                 Callee::Method(recv, m, span) => {
                     self.qualify_nested(recv);
                     if let ExprKind::Name(b) = &recv.kind
-                        && self.lookup(b).is_none()
-                        && self.struct_ids.contains_key(b.as_str())
+                        && let Some(b) = self.type_named_here(b)
                     {
                         let full = format!("{b}.{m}");
                         if self.struct_ids.contains_key(&full) || self.generic_types.contains_key(&full) {
@@ -10888,9 +10964,9 @@ fn unify(
             }
             _ => Ok(()),
         },
-        TypeRefKind::Generic(name, args) => match t {
-            Type::Struct(id) | Type::Class(id) | Type::Enum(id) => match inst.get(&id) {
-                Some((n, ts)) if n == name && ts.len() == args.len() => {
+        TypeRefKind::Generic(..) | TypeRefKind::Member(..) => match t {
+            Type::Struct(id) | Type::Class(id) | Type::Enum(id) => match (inst.get(&id), nested::generic_name(tr)) {
+                (Some((n, ts)), Some((name, args))) if *n == name && ts.len() == args.len() => {
                     args.iter().zip(ts.clone()).try_for_each(|(a, t)| unify(a, t, names, bound, span, inst))
                 }
                 _ => Ok(()),

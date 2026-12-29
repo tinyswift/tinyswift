@@ -20,6 +20,7 @@ fn match_refs<'a>(req: &TypeRef, have: &'a TypeRef, member: &str) -> Option<&'a 
         (TypeRefKind::Optional(a, _), TypeRefKind::Optional(b, _)) | (TypeRefKind::Array(a), TypeRefKind::Array(b)) => {
             match_refs(a, b, member)
         }
+        (TypeRefKind::Member(a, m), TypeRefKind::Member(b, n)) if m == n => match_refs(a, b, member),
         (TypeRefKind::Dict(k1, v1), TypeRefKind::Dict(k2, v2)) => {
             match_refs(k1, k2, member).or_else(|| match_refs(v1, v2, member))
         }

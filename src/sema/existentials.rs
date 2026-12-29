@@ -38,7 +38,7 @@ const SELF_PROTOCOLS: [&str; 6] = ["Equatable", "Hashable", "Comparable", "Seque
 fn mentions_self(t: &TypeRef) -> bool {
     match &t.kind {
         TypeRefKind::Name(n) => n == "Self",
-        TypeRefKind::Optional(i, _) | TypeRefKind::Array(i) => mentions_self(i),
+        TypeRefKind::Optional(i, _) | TypeRefKind::Array(i) | TypeRefKind::Member(i, _) => mentions_self(i),
         TypeRefKind::Dict(k, v) => mentions_self(k) || mentions_self(v),
         TypeRefKind::Tuple(es) => es.iter().any(|(_, t)| mentions_self(t)),
         TypeRefKind::Func(ps, r, ..) => ps.iter().any(mentions_self) || mentions_self(r),

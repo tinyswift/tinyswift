@@ -50,6 +50,7 @@ pub fn parse_source(tokens: Vec<Token>, source: Option<std::rc::Rc<crate::diag::
         saw_replaced_self: false,
         alias_owner: None,
         nested_aliases: Vec::new(),
+        in_expr: false,
         unsafe_spans: Vec::new(),
         inline_arrays: Vec::new(),
         unchecked: false,
@@ -757,6 +758,8 @@ struct Parser {
     /// `typealias` members of types, as top-level aliases named
     /// `Type.Name`, and nested types, as top-level types named so.
     nested_aliases: Vec<Item>,
+    /// Whether the type being parsed starts an expression.
+    in_expr: bool,
     /// Expressions marked `unsafe`.
     unsafe_spans: Vec<Span>,
     /// The counts of the `InlineArray<N, T>` types written.
@@ -951,6 +954,28 @@ impl Parser {
                 Ok(None)
             }
         }
+    }
+
+    /// The member types after `t`, as in `Stack<Int>.Node`. (In an
+    /// expression, what follows can also be an enum case.)
+    fn member_types(&mut self, mut t: TypeRef) -> Result<TypeRef> {
+        while !self.in_expr
+            && *self.peek() == Tok::Dot
+            && !self.tok().space_before
+            && matches!(self.peek_at(1), Tok::Ident(n) if n.starts_with(|c: char| c.is_uppercase()) && n != "Type")
+        {
+            self.bump();
+            let (m, span) = self.ident("member type name")?;
+            t = TypeRef { span: t.span.to(span), kind: TypeRefKind::Member(Box::new(t), m) };
+        }
+        Ok(t)
+    }
+
+    /// Whether a `final class` starts here.
+    fn at_final_class(&self) -> bool {
+        matches!(self.peek(), Tok::Ident(n) if n == "final")
+            && matches!(self.peek_at(1), Tok::Ident(n) if n == "class")
+            && matches!(self.peek_at(2), Tok::Ident(n) if n != "subscript")
     }
 
     /// Whether the `{` here starts property observers.
@@ -1592,7 +1617,7 @@ impl Parser {
                 if matches!(name.as_str(), "Range" | "ClosedRange") {
                     return Err(Diagnostic::error(span.to(end), format!("only '{name}<Int>' is supported yet")));
                 }
-                TypeRef { kind: TypeRefKind::Generic(name, args), span: span.to(end) }
+                self.member_types(TypeRef { kind: TypeRefKind::Generic(name, args), span: span.to(end) })?
             } else {
                 // `C.Item`: an associated type (or a type's nested alias).
                 let mut name = name;
@@ -1615,6 +1640,7 @@ impl Parser {
                     }
                     let end = self.close_angle()?;
                     let t = TypeRef { kind: TypeRefKind::Generic(name, args), span: span.to(end) };
+                    let t = self.member_types(t)?;
                     return self.postfix_type(t);
                 }
                 if self.type_macros.get(&name).is_some_and(|m| !m.params.is_empty()) {
@@ -1971,6 +1997,7 @@ impl Parser {
             let mut is_required = false;
             let mut is_convenience = false;
             while let Tok::Ident(n) = self.peek()
+                && !self.at_final_class()
                 && ((n == "final" || n == "override" || n == "required") && kind == Kind::Class
                     || n == "convenience" && self.convenience_ahead())
             {
@@ -2014,13 +2041,14 @@ impl Parser {
                 }
                 continue;
             }
-            let nested_class = matches!(self.peek(), Tok::Ident(n) if n == "class" || n == "actor")
-                && matches!(self.peek_at(1), Tok::Ident(_));
+            let nested_class = self.at_final_class()
+                || matches!(self.peek(), Tok::Ident(n) if n == "class" || n == "actor")
+                    && matches!(self.peek_at(1), Tok::Ident(_));
             if matches!(self.peek(), Tok::Struct | Tok::Enum) || self.at_enum() || nested_class {
                 let owner = self.alias_owner.clone();
                 let start = self.span();
-                let Some((outer, false)) = owner.clone() else {
-                    return Err(Diagnostic::error(start, "types nested in generic types are not supported yet"));
+                let Some((outer, _)) = owner.clone() else {
+                    return Err(Diagnostic::error(start, "types cannot be nested here"));
                 };
                 let prefix = std::mem::replace(&mut self.nest_prefix, format!("{outer}."));
                 let discard = (self.saw_discard, self.saw_replaced_self);
@@ -5323,6 +5351,7 @@ impl Parser {
                                 saw_replaced_self: false,
                                 alias_owner: None,
                                 nested_aliases: Vec::new(),
+                                in_expr: false,
                                 unsafe_spans: Vec::new(),
                                 inline_arrays: Vec::new(),
                                 unchecked: false,
@@ -5462,8 +5491,10 @@ impl Parser {
                             span,
                         ));
                     }
-                    self.pos = save - 1;
-                    if let Ok(ty) = self.type_ref()
+                    let in_expr = std::mem::replace(&mut self.in_expr, true);
+                    let ty = self.reparse_type(save);
+                    self.in_expr = in_expr;
+                    if let Ok(ty) = ty
                         && *self.peek() == Tok::LParen
                         && !self.tok().space_before
                     {
@@ -5475,7 +5506,10 @@ impl Parser {
                             t.span.to(end),
                         ));
                     }
-                    if let Ok(ty) = &self.reparse_type(save)
+                    let in_expr = std::mem::replace(&mut self.in_expr, true);
+                    let ty = self.reparse_type(save);
+                    self.in_expr = in_expr;
+                    if let Ok(ty) = &ty
                         && *self.peek() == Tok::Dot
                     {
                         let span = ty.span;
