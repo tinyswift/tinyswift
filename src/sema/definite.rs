@@ -12,6 +12,8 @@
 //! run zero times (`repeat` bodies at least once), and a `let` assigned in a
 //! loop body that can run again is initialized twice.
 
+use super::moves::for_each_child;
+use super::parallel::{Part, stmt_parts};
 use super::*;
 
 /// What is known at one program point about the tracked variables.
@@ -60,38 +62,103 @@ struct Di<'a> {
     throws: Vec<(Flow, usize)>,
     /// The `defer` statements to run when the blocks they are in end.
     defers: Vec<Block>,
+    /// The functions and methods still to reach in the top-level code (the
+    /// first one last), with the globals without a value that they mention.
+    functions: Vec<(Span, Vec<String>)>,
+    /// The globals declared without a value, in the top-level code.
+    late: HashSet<String>,
 }
 
 pub(super) fn check(program: &Program, sigs: &HashMap<String, FuncSig>) -> Result<()> {
-    let none = HashSet::new();
     let mut top = Vec::new();
+    let mut late = HashSet::new();
+    let mut frozen = HashSet::new();
+    for item in &program.items {
+        if let Item::Stmt(s) = item {
+            if let StmtKind::VarDecl { name, init: None, mutable, .. } = &s.kind {
+                late.insert(name.clone());
+                if !mutable {
+                    frozen.insert(name.clone());
+                }
+            }
+            top.push(s.clone());
+        }
+    }
     for item in &program.items {
         match item {
-            Item::Stmt(s) => top.push(s.clone()),
-            Item::Func(f) => body(&f.body, &none, sigs)?,
+            Item::Func(f) => body(&f.body, &frozen, sigs)?,
             Item::Struct(StructDecl { methods, .. })
             | Item::Enum(EnumDecl { methods, .. })
             | Item::Extension(ExtensionDecl { methods, .. }) => {
                 for f in methods {
-                    body(&f.body, &none, sigs)?;
+                    body(&f.body, &frozen, sigs)?;
                 }
             }
             _ => {}
         }
     }
-    body(&Block { stmts: top }, &none, sigs)
+    let mut di = Di { functions: users(program, &late), late, ..Di::new(&HashSet::new(), sigs) };
+    let mut st = Some(St::default());
+    let outside = di.defers.len();
+    for s in &top {
+        di.reach(s.span.start, &st)?;
+        di.stmt(s, &mut st, None)?;
+    }
+    di.reach(usize::MAX, &st)?;
+    di.leave(outside, &mut st)
+}
+
+/// Calls `f` on the variables that `b` mentions.
+fn mentions(b: &mut Block, f: &mut dyn FnMut(&str)) {
+    fn expr(e: &mut Expr, f: &mut dyn FnMut(&str)) {
+        match &mut e.kind {
+            ExprKind::Name(n) => f(n),
+            ExprKind::Closure(c) => mentions(&mut c.body, f),
+            _ => {}
+        }
+        for_each_child(e, &mut |c| expr(c, f));
+    }
+    for s in &mut b.stmts {
+        stmt_parts(s, &mut |part| match part {
+            Part::Value(e) | Part::Target(e) => expr(e, f),
+            Part::Func(d) => mentions(&mut d.body, f),
+        });
+    }
+}
+
+/// The functions of `program` that mention a global `top` declares without a
+/// value (`late`).
+fn users(program: &Program, late: &HashSet<String>) -> Vec<(Span, Vec<String>)> {
+    let mut all = Vec::new();
+    if late.is_empty() {
+        return all;
+    }
+    for item in &program.items {
+        let functions = match item {
+            Item::Func(f) => std::slice::from_ref(f),
+            Item::Struct(StructDecl { methods, .. })
+            | Item::Enum(EnumDecl { methods, .. })
+            | Item::Extension(ExtensionDecl { methods, .. }) => methods,
+            _ => continue,
+        };
+        for f in functions {
+            let mut names = Vec::new();
+            mentions(&mut f.body.clone(), &mut |n| {
+                if late.contains(n) {
+                    names.push(n.to_string());
+                }
+            });
+            if !names.is_empty() {
+                all.push((f.name_span, names));
+            }
+        }
+    }
+    all.sort_by_key(|(at, _)| std::cmp::Reverse(at.start));
+    all
 }
 
 fn body(b: &Block, frozen: &HashSet<String>, sigs: &HashMap<String, FuncSig>) -> Result<()> {
-    let mut di = Di {
-        sigs,
-        tracked: HashMap::new(),
-        frozen: frozen.clone(),
-        targets: Vec::new(),
-        throws: Vec::new(),
-        defers: Vec::new(),
-    };
-    di.block(b, &mut Some(St::default()))
+    Di::new(frozen, sigs).block(b, &mut Some(St::default()))
 }
 
 fn what(mutable: bool) -> &'static str {
@@ -102,7 +169,31 @@ fn is_true(conds: &[Cond]) -> bool {
     matches!(conds, [Cond::Expr(Expr { kind: ExprKind::Bool(true), .. })])
 }
 
-impl Di<'_> {
+impl<'a> Di<'a> {
+    fn new(frozen: &HashSet<String>, sigs: &'a HashMap<String, FuncSig>) -> Self {
+        Di {
+            sigs,
+            tracked: HashMap::new(),
+            frozen: frozen.clone(),
+            targets: Vec::new(),
+            throws: Vec::new(),
+            defers: Vec::new(),
+            functions: Vec::new(),
+            late: HashSet::new(),
+        }
+    }
+
+    /// The top-level code is at `place`: the globals that the functions
+    /// before it mention must have a value, if they are declared already.
+    fn reach(&mut self, place: usize, st: &Flow) -> Result<()> {
+        while let Some((at, names)) = self.functions.pop_if(|(at, _)| at.start < place) {
+            for n in &names {
+                self.uninit(n, at, st, "used by function definition")?;
+            }
+        }
+        Ok(())
+    }
+
     fn block(&mut self, b: &Block, st: &mut Flow) -> Result<()> {
         let outside = self.defers.len();
         for s in &b.stmts {
@@ -415,7 +506,7 @@ impl Di<'_> {
                 self.expr(hi, st)
             }
             PatternKind::EnumCase { subpatterns, .. } => subpatterns.iter().try_for_each(|(_, p)| self.pattern(p, st)),
-            PatternKind::OptionalSome(p) => self.pattern(p, st),
+            PatternKind::OptionalSome(p) | PatternKind::Cast(p, ..) => self.pattern(p, st),
             PatternKind::Tuple(ps) => ps.iter().try_for_each(|p| self.pattern(p, st)),
             PatternKind::Wildcard | PatternKind::Bind { .. } | PatternKind::OptionalNone => Ok(()),
         }
@@ -451,6 +542,13 @@ impl Di<'_> {
             ExprKind::Closure(c) => {
                 for cap in &c.captures {
                     self.uninit(&cap.name, e.span, st, "captured by a closure")?;
+                }
+                if !self.late.is_empty() {
+                    let mut used = Vec::new();
+                    mentions(&mut c.body.clone(), &mut |n| used.push(n.to_string()));
+                    for n in used.iter().filter(|n| self.late.contains(*n)) {
+                        self.uninit(n, e.span, st, "captured by a closure")?;
+                    }
                 }
                 body(&c.body, &self.outer_constants(), self.sigs)
             }

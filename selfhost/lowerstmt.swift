@@ -177,6 +177,7 @@ extension Lower {
                 v.id = zero(v.ty)
             }
             try declare(name, v, true)
+            c.implicitVariable(name, ty)
             return
         }
         if case .member(_, "mutableSpan") = e.kind {
@@ -188,6 +189,7 @@ extension Lower {
             v = try coerce(v, w)
         }
         try declare(name, v, mutable)
+        c.implicitVariable(name, ty)
     }
 
     func expression(_ e: Expr) throws {
@@ -218,12 +220,21 @@ extension Lower {
 
     // ---- assignments -----------------------------------------------------
 
-    func assignment(_ target: Expr, _ o: String, _ value: Expr) throws {
+    func assignment(_ written: Expr, _ o: String, _ value: Expr) throws {
+        let target = o == "=" ? c.withForced(written) : c.forced(written)
         if case .optional(let inner) = target.kind {
             try chainedAssignment(inner, o, value)
             return
         }
         if o == "=", let call = c.sliceAssignment(target, value) {
+            drop(try lower(call, nil))
+            return
+        }
+        if let call = try c.ownAssignment(target, o, value) {
+            drop(try lower(call, nil))
+            return
+        }
+        if let call = c.staticSet(target, o, value) {
             drop(try lower(call, nil))
             return
         }
@@ -370,6 +381,17 @@ extension Lower {
             var no = [branch(isSome(v))]
             let inner = payload(v)
             no += try pattern(sub, inner, &bound)
+            return no
+        case .cast(let sub, let ref):
+            if optionalInner(v.ty) != nil {
+                var no = [branch(isSome(v))]
+                let inner = payload(v)
+                no += try pattern(p, inner, &bound)
+                return no
+            }
+            let target = try c.resolveValue(ref)
+            var no = [branch(callRaw(typeTest(target), [v.id], ["Bool"])[0])]
+            no += try pattern(sub, unwrapped(v, target), &bound)
             return no
         case .tuple(let subs):
             guard case .tuple(_, let ts) = v.ty else {
@@ -828,7 +850,8 @@ extension Lower {
             single = true
         }
         try closureBody(
-            name, names, sig.params, sig.inouts, sig.ret, same(sig.ret, .void) ? d.body : returningBranches(d.body), single, uid)
+            name, names, sig.params, sig.inouts, sig.ret, same(sig.ret, .void) ? d.body : returningBranches(d.body), single, uid,
+            d.params.map { p -> TypeRef? in p.type })
         if d.mainActor {
             out[out.count - 1].needsMain = true
         }

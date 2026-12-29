@@ -323,7 +323,7 @@ fn pattern_exprs(p: &mut Pattern, f: &mut dyn FnMut(&mut Expr)) {
             f(hi);
         }
         PatternKind::EnumCase { subpatterns, .. } => subpatterns.iter_mut().for_each(|(_, p)| pattern_exprs(p, f)),
-        PatternKind::OptionalSome(p) => pattern_exprs(p, f),
+        PatternKind::OptionalSome(p) | PatternKind::Cast(p, ..) => pattern_exprs(p, f),
         PatternKind::Tuple(ps) => ps.iter_mut().for_each(|p| pattern_exprs(p, f)),
     }
 }

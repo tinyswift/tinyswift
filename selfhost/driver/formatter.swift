@@ -17,6 +17,10 @@ struct TokenShape {
     var spelling = ""
     var isName = false
     var isTry = false
+    // An operator that the program declares, or an operator function's name.
+    var isOperator = false
+    // `func` and `operator`, which an operator's name may follow.
+    var introduces = false
     var isInteger = false
     var opens = false
     var closes = false
@@ -46,6 +50,7 @@ func tokenShape(_ t: Token) -> TokenShape {
     case .ident(let name):
         s.isName = true
         s.isTry = name == "try"
+        s.introduces = name == "operator"
         s.endsOperand = true
     case .int(_):
         s.isInteger = true
@@ -54,10 +59,14 @@ func tokenShape(_ t: Token) -> TokenShape {
         s.endsOperand = true
     case .punct(let p):
         s.spelling = p
+        s.introduces = p == "func"
         s.opens = p == "(" || p == "[" || p == "{"
         s.closes = p == ")" || p == "]" || p == "}"
         s.spaced = FormatRules.spaced.contains(p)
         s.endsOperand = FormatRules.endsOperand.contains(p)
+    case .custom(let fix, _):
+        s.isOperator = true
+        s.spaced = fix == .infix
     case .eof:
         break
     }
@@ -141,7 +150,12 @@ func genericBrackets(_ tokens: [Token], _ shapes: [TokenShape]) -> [Bool] {
     var out = Array(repeating: false, count: tokens.count)
     for i in 1..<max(tokens.count, 1) {
         let before = shapes[i - 1]
-        if shapes[i].spelling != "<" || tokens[i].spaceBefore || !(before.isName || before.spelling == "init") {
+        // `func +++ <T>(...)`
+        let named = i > 1 && before.isOperator && shapes[i - 2].spelling == "func"
+        // `init?<T>(...)`
+        let failable = i > 1 && shapes[i - 2].spelling == "init" && (before.spelling == "?" || before.spelling == "!")
+        let follows = !tokens[i].spaceBefore && (before.isName || before.spelling == "init" || failable)
+        if shapes[i].spelling != "<" || !(named || follows) {
             continue
         }
         var depth = 0
@@ -267,7 +281,9 @@ final class SourcePrinter {
         var continues = false
         if previousLast >= 0 {
             let last = shapes[previousLast]
-            continues = last.spelling == "," ? stack.last?.isBrace ?? true : last.spaced
+            // `prefix operator √` ends there.
+            let declares = previousLast > 0 && shapes[previousLast - 1].isName && shapes[previousLast - 1].introduces
+            continues = last.spelling == "," ? stack.last?.isBrace ?? true : last.spaced && !declares
         }
         // A line that starts with `.member` or a binary operator continues
         // the one before.
@@ -329,6 +345,12 @@ final class SourcePrinter {
         }
     }
 
+    // Whether item `i` is the name of an operator being declared, or of its
+    // function.
+    func namesOperator(_ line: Range<Int>, _ i: Int) -> Bool {
+        return i > line.lowerBound && shape(i).isOperator && shape(i - 1).introduces
+    }
+
     // Whether item `i` is a binary operator, by Swift's rule: operands touch
     // it on both sides or on neither.
     func isBinary(_ line: Range<Int>, _ i: Int) -> Bool {
@@ -337,7 +359,7 @@ final class SourcePrinter {
             if generic[items[i].token] {
                 return false
             }
-        } else if !t.spaced {
+        } else if !t.spaced || namesOperator(line, i) {
             return false
         }
         func separates(_ t: TokenShape) -> Bool {
@@ -377,6 +399,12 @@ final class SourcePrinter {
         if b == ":" && ternaries.last == depth {
             _ = ternaries.popLast()
             endsTernary = true
+        }
+        if left.isName && left.introduces && right.isOperator {
+            return true
+        }
+        if namesOperator(line, i - 1) && (b == ":" || b == "(" || b == "<") {
+            return original
         }
         if a == "(" || a == "[" || b == ")" || b == "]" || b == "," || b == ";" {
             return false
@@ -461,6 +489,8 @@ func sameToken(_ a: Tok, _ b: Tok) -> Bool {
             }
         }
         return true
+    case (.custom(let f, let x), .custom(let g, let y)):
+        return f == g && x == y
     case (.eof, .eof):
         return true
     default:
@@ -470,7 +500,7 @@ func sameToken(_ a: Tok, _ b: Tok) -> Bool {
 
 // Formats Swift source text.
 func formatSource(_ src: [Character]) throws -> [Character] {
-    var lexer = Lexer(src: src, end: src.count, pos: 0, inner: false)
+    var lexer = Lexer(src: src, end: src.count, pos: 0, inner: false, operators: DeclaredOperators(src))
     let tokens = try lexer.run()
     let shapes = tokens.map { tokenShape($0) }
     let items = formatItems(src, tokens)
@@ -482,7 +512,7 @@ func formatSource(_ src: [Character]) throws -> [Character] {
     func failure(_ why: String) -> LexError {
         return LexError(message: "internal error: the formatter would change the program (\(why))", at: 0, end: 0)
     }
-    var again = Lexer(src: out, end: out.count, pos: 0, inner: false)
+    var again = Lexer(src: out, end: out.count, pos: 0, inner: false, operators: DeclaredOperators(out))
     guard let new = try? again.run() else {
         throw failure("it no longer lexes")
     }

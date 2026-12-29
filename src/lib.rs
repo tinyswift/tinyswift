@@ -12,12 +12,14 @@ pub mod json;
 pub mod lexer;
 pub mod library;
 pub mod llvm;
+pub mod local_types;
 pub mod lsp;
 pub mod mcp;
 pub mod modules;
 #[cfg(feature = "cranelift")]
 pub mod native;
 pub mod noalloc;
+pub mod operators;
 pub mod package;
 pub mod parallel;
 pub mod parser;
@@ -104,17 +106,14 @@ pub fn check_module(file: &diag::SourceFile) -> Result<sema::Checked, Diagnostic
         }
         if !statics.is_empty() {
             let span = statics[0].name_span;
-            items.push(ast::Item::Enum(ast::EnumDecl {
-                name: sema::FILE_GLOBALS.into(),
-                name_span: span,
-                generics: Vec::new(),
-                conforms: Vec::new(),
-                raw_type: None,
-                noncopyable: false,
-                cases: Vec::new(),
-                methods: Vec::new(),
-                statics,
-            }));
+            let computed = items.iter_mut().find_map(|i| match i {
+                ast::Item::Enum(e) if e.name == ast::FILE_GLOBALS => Some(e),
+                _ => None,
+            });
+            match computed {
+                Some(e) => e.statics = statics,
+                None => items.push(ast::Item::Enum(ast::EnumDecl::globals(span, Vec::new(), statics))),
+            }
         }
         program.items = items;
     }

@@ -61,7 +61,7 @@ fn generic(name: &str, args: Vec<TypeRef>, span: Span) -> TypeRef {
     let mut args = args;
     let kind = match (name, args.len()) {
         ("Array", 1) => TypeRefKind::Array(Box::new(args.remove(0))),
-        ("Optional", 1) => TypeRefKind::Optional(Box::new(args.remove(0))),
+        ("Optional", 1) => TypeRefKind::Optional(Box::new(args.remove(0)), false),
         ("Dictionary", 2) => {
             let value = args.pop().unwrap();
             TypeRefKind::Dict(Box::new(args.pop().unwrap()), Box::new(value))
@@ -72,7 +72,7 @@ fn generic(name: &str, args: Vec<TypeRef>, span: Span) -> TypeRef {
 }
 
 /// `t` with the parameters in `map` replaced (`T`, and `T` in `T.Item`).
-pub(super) fn replaced(t: &TypeRef, map: &[(String, TypeRef)]) -> TypeRef {
+pub(crate) fn replaced(t: &TypeRef, map: &[(String, TypeRef)]) -> TypeRef {
     let go = |t: &TypeRef| replaced(t, map);
     let kind = match &t.kind {
         TypeRefKind::Name(n) => {
@@ -85,15 +85,16 @@ pub(super) fn replaced(t: &TypeRef, map: &[(String, TypeRef)]) -> TypeRef {
                 _ => t.kind.clone(),
             }
         }
-        TypeRefKind::Optional(a) => TypeRefKind::Optional(Box::new(go(a))),
+        TypeRefKind::Optional(a, forced) => TypeRefKind::Optional(Box::new(go(a)), *forced),
         TypeRefKind::Array(a) => TypeRefKind::Array(Box::new(go(a))),
+        TypeRefKind::Member(a, m) => TypeRefKind::Member(Box::new(go(a)), m.clone()),
         TypeRefKind::Dict(k, v) => TypeRefKind::Dict(Box::new(go(k)), Box::new(go(v))),
         TypeRefKind::Tuple(all) => TypeRefKind::Tuple(all.iter().map(|(l, a)| (l.clone(), go(a))).collect()),
         TypeRefKind::Func(ps, r, throws, is_async) => {
             TypeRefKind::Func(ps.iter().map(go).collect(), Box::new(go(r)), *throws, *is_async)
         }
         TypeRefKind::Generic(n, args) => TypeRefKind::Generic(n.clone(), args.iter().map(go).collect()),
-        TypeRefKind::Opaque(_) | TypeRefKind::Existential(_) => t.kind.clone(),
+        TypeRefKind::Opaque(..) | TypeRefKind::Existential(_) => t.kind.clone(),
     };
     TypeRef { kind, span: t.span }
 }
@@ -236,9 +237,53 @@ impl<'a> Maker<'a> {
         if has("Sequence") || has("IteratorProtocol") {
             add("Element", &mut [].iter());
         }
-        for r in &s.requirements {
-            if let AssocReq::Conforms(m, _, protos) = r {
-                add(m, &mut protos.iter());
+        // What protocols say about their associated types, too.
+        let mut names: Chosen = vec![("Self".into(), me.clone())];
+        for a in decls.iter().flat_map(|d| &d.assoc) {
+            names.push((a.name.clone(), named(format!("{name}.{}", a.name), span)));
+        }
+        let mut requirements = s.requirements.clone();
+        for r in decls.iter().flat_map(|d| &d.wheres) {
+            let path = r.path();
+            let path = path.strip_prefix("Self.").unwrap_or(&path).to_string();
+            if path == "Self" {
+                return None;
+            }
+            requirements.push(match &r.kind {
+                RequirementKind::Conforms(ps) => AssocReq::Conforms(path, r.span, ps.clone()),
+                RequirementKind::Same(t) => AssocReq::Same(path, r.span, replaced(t, &names)),
+            });
+        }
+        let own = |t: &TypeRef| match &t.kind {
+            TypeRefKind::Name(n) => n.strip_prefix(&name).and_then(|n| n.strip_prefix('.')).map(str::to_string),
+            _ => None,
+        };
+        for r in &requirements {
+            match r {
+                AssocReq::Conforms(m, _, protos) if !m.contains('.') => add(m, &mut protos.iter()),
+                AssocReq::Conforms(m, ..) => add(m.split('.').next().unwrap(), &mut [].iter()),
+                AssocReq::Same(m, ..) if m.is_empty() => return None,
+                AssocReq::Same(m, _, t) => {
+                    // `A == B` where `B` is the same as something, too.
+                    if let Some(to) = own(t) {
+                        let first = to.split('.').next().unwrap();
+                        let again =
+                            |r: &AssocReq| matches!(r, AssocReq::Same(n, ..) if n.split('.').next() == Some(first));
+                        if m.contains('.') || requirements.iter().any(again) {
+                            return None;
+                        }
+                    }
+                }
+            }
+        }
+        for r in &requirements {
+            if let AssocReq::Same(m, _, t) = r
+                && let Some(to) = own(t).filter(|to| !to.contains('.'))
+                && let Some((_, protos)) = assoc.iter().find(|(n, _)| n == m).cloned()
+                && let Some((_, others)) = assoc.iter_mut().find(|(n, _)| *n == to)
+            {
+                let new: Vec<String> = protos.into_iter().filter(|p| !others.contains(p)).collect();
+                others.extend(new);
             }
         }
         let mut types = map.to_vec();
@@ -247,7 +292,7 @@ impl<'a> Maker<'a> {
             if !protos.iter().all(|p| self.known(p) || constraints::number_for(std::slice::from_ref(p)).is_some()) {
                 return None;
             }
-            let equal = s.requirements.iter().find_map(|r| match r {
+            let equal = requirements.iter().find_map(|r| match r {
                 AssocReq::Same(m, _, t) if *m == a => Some(replaced(t, &types)),
                 _ => None,
             });
@@ -259,7 +304,7 @@ impl<'a> Maker<'a> {
                         shown: format!("{}.{a}", s.shown),
                         span,
                         protocols: protos,
-                        requirements: Vec::new(),
+                        requirements: requirements.iter().filter_map(|r| r.within(&a)).collect(),
                         noncopyable: false,
                     };
                     let ty = self.make(&subject, map, &around)?;
@@ -270,16 +315,21 @@ impl<'a> Maker<'a> {
 
         // The members that the protocols require.
         let mut methods: Vec<FuncDecl> = Vec::new();
+        let equal: Chosen = requirements
+            .iter()
+            .filter_map(|r| match r {
+                AssocReq::Same(m, _, t) => Some((m.clone(), t.clone())),
+                _ => None,
+            })
+            .collect();
+        let told = |t: &TypeRef| constraints::text(&replaced(t, &equal));
         for d in &decls {
             for f in &d.funcs {
                 let same = |m: &FuncDecl| {
                     m.name == f.name
                         && m.kind == f.kind
                         && param_labels(m) == param_labels(f)
-                        && m.params
-                            .iter()
-                            .zip(&f.params)
-                            .all(|(a, b)| constraints::text(&a.ty) == constraints::text(&b.ty))
+                        && m.params.iter().zip(&f.params).all(|(a, b)| told(&a.ty) == told(&b.ty))
                 };
                 if !methods.iter().any(same) {
                     let mut f = (*f).clone();
@@ -316,7 +366,7 @@ impl<'a> Maker<'a> {
         }
         if has("IteratorProtocol") {
             let element = named(format!("{name}.Element"), span);
-            let result = TypeRef { kind: TypeRefKind::Optional(Box::new(element)), span };
+            let result = TypeRef { kind: TypeRefKind::Optional(Box::new(element), false), span };
             let mut next = member(FuncKind::Normal, "next", Vec::new(), Some(result), span);
             next.mutating = true;
             other(next);
@@ -377,6 +427,14 @@ impl<'a> Maker<'a> {
         for p in self.closure(&s.protocols) {
             let assoc = self.protocols.get(p.as_str()).into_iter().flat_map(|d| &d.assoc);
             all.extend(assoc.filter(|a| a.name == member).flat_map(|a| a.constraints.iter().map(|c| c.0.clone())));
+            for r in self.protocols.get(p.as_str()).into_iter().flat_map(|d| &d.wheres) {
+                let path = r.path();
+                if let RequirementKind::Conforms(ps) = &r.kind
+                    && path.strip_prefix("Self.").unwrap_or(&path) == member
+                {
+                    all.extend(ps.iter().map(|p| p.0.clone()));
+                }
+            }
         }
         for r in &s.requirements {
             if let AssocReq::Conforms(m, _, protos) = r
@@ -463,8 +521,8 @@ impl<'a> Maker<'a> {
             }
         };
         let inner: Vec<&TypeRef> = match &t.kind {
-            TypeRefKind::Name(_) | TypeRefKind::Opaque(_) | TypeRefKind::Existential(_) => return,
-            TypeRefKind::Optional(a) | TypeRefKind::Array(a) => vec![a],
+            TypeRefKind::Name(_) | TypeRefKind::Opaque(..) | TypeRefKind::Existential(_) => return,
+            TypeRefKind::Optional(a, _) | TypeRefKind::Array(a) | TypeRefKind::Member(a, _) => vec![a],
             TypeRefKind::Dict(k, v) => {
                 need(k, "Hashable");
                 vec![k, v]
@@ -506,13 +564,18 @@ impl<'a> Maker<'a> {
                 RequirementKind::Same(t) if r.member.is_none() => Some(t),
                 _ => None,
             });
+            let own = g.assoc_reqs.iter().find_map(|r| match r {
+                AssocReq::Same(m, _, t) if m.is_empty() => Some(t),
+                _ => None,
+            });
+            let same = same.or(own);
             if let Some(t) = same {
                 // `T == U`, another parameter, or `T == [T]`.
                 // (Swift only warns about a type that is not `Sendable`.)
                 if generics.iter().any(|h| mentions(t, &h.name)) || g.constraints.iter().any(|(p, _)| p == "Sendable") {
                     return None;
                 }
-                map.push((g.name.clone(), t.clone()));
+                map.push((g.name.clone(), replaced(t, outer)));
                 continue;
             }
             let mut protocols: Vec<String> = g.constraints.iter().map(|(p, _)| p.clone()).collect();
@@ -540,7 +603,7 @@ impl<'a> Maker<'a> {
                 },
             ));
         }
-        let of_type = |r: &AssocReq| matches!(r, AssocReq::Conforms(m, ..) | AssocReq::Same(m, ..) if m == "Type");
+        let of_type = |r: &AssocReq| matches!(r, AssocReq::Conforms(m, ..) | AssocReq::Same(m, ..) if m.is_empty() || m == "Type" || m.ends_with(".Type"));
         if subjects.iter().any(|(_, s)| s.requirements.iter().any(of_type)) || !self.infer(&mut subjects, types) {
             return None;
         }

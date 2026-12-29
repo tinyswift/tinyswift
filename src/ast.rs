@@ -94,6 +94,11 @@ impl Type {
     }
 
     /// For `any P & Q`, returns its protocols.
+    /// Whether this is an array or a dictionary.
+    pub fn is_collection(self) -> bool {
+        self.array_elem().is_some() || self.dict_types().is_some()
+    }
+
     pub fn existential_protos(self) -> Option<Vec<String>> {
         match self {
             Type::Existential(id) => COMPOSITES.with(|all| match &all.borrow()[id.0 as usize] {
@@ -344,7 +349,12 @@ impl fmt::Display for Type {
                 };
             }
             Type::Array(_) => return write!(f, "[{}]", self.array_elem().unwrap()),
-            Type::Existential(_) => return write!(f, "any {}", self.existential_protos().unwrap().join(" & ")),
+            Type::Existential(_) => {
+                return match self.existential_protos().unwrap() {
+                    ps if ps.is_empty() => write!(f, "Any"),
+                    ps => write!(f, "any {}", ps.join(" & ")),
+                };
+            }
             Type::Pointer(_) => {
                 let (t, m) = self.pointer_info().unwrap();
                 let m = if m { "Mutable" } else { "" };
@@ -395,7 +405,8 @@ pub struct TypeRef {
 #[derive(Clone, Debug)]
 pub enum TypeRefKind {
     Name(String),
-    Optional(Box<TypeRef>),
+    /// `T?`, or `T!` if `true`.
+    Optional(Box<TypeRef>, bool),
     Tuple(Vec<(Option<String>, TypeRef)>),
     Array(Box<TypeRef>),
     Dict(Box<TypeRef>, Box<TypeRef>),
@@ -404,9 +415,12 @@ pub enum TypeRefKind {
     Func(Vec<TypeRef>, Box<TypeRef>, bool, bool),
     /// `Stack<Int>`: a generic type with its arguments.
     Generic(String, Vec<TypeRef>),
+    /// `Stack<Int>.Node`: a member type (`T.Item` is a name).
+    Member(Box<TypeRef>, String),
     /// `some P & Q`: an opaque result type (in parameter position the
     /// parser turns it into a generic parameter).
-    Opaque(Vec<(String, Span)>),
+    /// `P<Int>` says what an associated type is.
+    Opaque(Vec<(String, Span)>, Vec<AssocReq>),
     /// `any P & Q`.
     Existential(Vec<(String, Span)>),
 }
@@ -915,6 +929,9 @@ pub enum PatternKind {
     OptionalNone,
     /// `(p, q)` on a tuple.
     Tuple(Vec<Pattern>),
+    /// `p as T`, or `is T` with a wildcard: the value as a `T`. The type
+    /// checker fills in the value's type and what it is cast to.
+    Cast(Box<Pattern>, TypeRef, [Type; 2]),
 }
 
 #[derive(Clone, Debug)]
@@ -960,6 +977,31 @@ pub enum Passing {
     Pack,
     /// The expression for an `@autoclosure` parameter: a closure.
     Autoclosure,
+    /// Like `Value`, but no closure: the type is one without functions.
+    Data,
+}
+
+impl Passing {
+    pub fn is_as_written(self) -> bool {
+        matches!(self, Passing::Value | Passing::Data)
+    }
+}
+
+impl TypeRef {
+    /// Whether the type is known to hold no function: a trailing closure
+    /// belongs to another parameter.
+    fn is_data(&self) -> bool {
+        match &self.kind {
+            TypeRefKind::Array(_) | TypeRefKind::Dict(..) | TypeRefKind::Tuple(_) => true,
+            TypeRefKind::Optional(t, _) => t.is_data(),
+            TypeRefKind::Name(n) => {
+                let number = n.strip_prefix('U').unwrap_or(n).strip_prefix("Int");
+                number.is_some_and(|bits| matches!(bits, "" | "8" | "16" | "32" | "64"))
+                    || matches!(n.as_str(), "Bool" | "String" | "Character" | "Float" | "Double")
+            }
+            _ => false,
+        }
+    }
 }
 
 impl Param {
@@ -967,6 +1009,7 @@ impl Param {
         match self {
             Param { variadic: true, .. } => Passing::Pack,
             Param { autoclosure: true, .. } => Passing::Autoclosure,
+            Param { ty, .. } if ty.is_data() => Passing::Data,
             _ => Passing::Value,
         }
     }
@@ -1039,9 +1082,19 @@ pub struct FuncDecl {
 pub struct Requirement {
     pub name: String,
     pub span: Span,
-    /// `Item`
+    /// `Item`, or `Item.Element`
     pub member: Option<(String, Span)>,
     pub kind: RequirementKind,
+}
+
+impl Requirement {
+    /// `T.Item`
+    pub fn path(&self) -> String {
+        match &self.member {
+            Some((m, _)) => format!("{}.{m}", self.name),
+            None => self.name.clone(),
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -1141,6 +1194,27 @@ pub struct EnumDecl {
     pub statics: Vec<StaticDecl>,
 }
 
+/// The hidden enum whose static properties hold the global variables of a
+/// module's files other than `main.swift` (Swift initializes those lazily),
+/// and the computed global variables.
+pub const FILE_GLOBALS: &str = "__tsGlobals";
+
+impl EnumDecl {
+    pub fn globals(name_span: Span, methods: Vec<FuncDecl>, statics: Vec<StaticDecl>) -> Self {
+        EnumDecl {
+            name: FILE_GLOBALS.into(),
+            name_span,
+            generics: Vec::new(),
+            conforms: Vec::new(),
+            raw_type: None,
+            noncopyable: false,
+            cases: Vec::new(),
+            methods,
+            statics,
+        }
+    }
+}
+
 /// `protocol P: Q { requirements }`
 #[derive(Clone, Debug)]
 pub struct ProtocolDecl {
@@ -1153,6 +1227,11 @@ pub struct ProtocolDecl {
     pub props: Vec<PropReq>,
     /// `associatedtype Name: P & Q`
     pub assoc: Vec<AssocType>,
+    /// `protocol P<Name>`: the associated types that `P<Int>` is about.
+    pub primary: Vec<(String, Span)>,
+    /// The `where` of the protocol and those of its associated types: about
+    /// `Self` or an associated type (`Item`, `Self.Item`).
+    pub wheres: Vec<Requirement>,
 }
 
 /// An associated type requirement of a protocol.
@@ -1161,14 +1240,28 @@ pub struct AssocType {
     pub name: String,
     pub span: Span,
     pub constraints: Vec<(String, Span)>,
+    /// `associatedtype Name = Int`
+    pub default: Option<TypeRef>,
 }
 
 /// A `where` requirement on an associated type of a generic parameter:
-/// `C.Item: Equatable` or `C.Item == Int`.
+/// `C.Item: Equatable` or `C.Item == Int`. The associated type can be one
+/// of another (`Iterator.Element`), or the parameter itself (``).
 #[derive(Clone, Debug)]
 pub enum AssocReq {
     Conforms(String, Span, Vec<(String, Span)>),
     Same(String, Span, TypeRef),
+}
+
+impl AssocReq {
+    /// What this says about the associated types of the associated type `a`.
+    pub fn within(&self, a: &str) -> Option<AssocReq> {
+        let rest = |path: &str| Some(path.strip_prefix(a)?.strip_prefix('.')?.to_string());
+        Some(match self {
+            AssocReq::Conforms(path, at, ps) => AssocReq::Conforms(rest(path)?, *at, ps.clone()),
+            AssocReq::Same(path, at, t) => AssocReq::Same(rest(path)?, *at, t.clone()),
+        })
+    }
 }
 
 /// `var name: T { get }` or `{ get set }` in a protocol.
@@ -1327,6 +1420,22 @@ pub struct Program {
     pub main_actor: Vec<usize>,
     /// Whether anything else is marked `@MainActor`.
     pub main_actor_elsewhere: bool,
+    /// The types declared inside functions.
+    pub local_types: Vec<LocalType>,
+    /// The first `Any`.
+    pub any: Option<Span>,
+}
+
+/// A type declared inside a function (see `local_types`).
+#[derive(Clone, Debug)]
+pub struct LocalType {
+    /// `struct`, `enum`, ...
+    pub kind: &'static str,
+    /// From its name to the end of its body.
+    pub body: Span,
+    /// The variables and functions that are local around it, and which are
+    /// functions.
+    pub names: Vec<(String, bool)>,
 }
 
 /// A top-level function exported from Wasm under `name`.

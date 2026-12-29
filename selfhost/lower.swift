@@ -249,11 +249,14 @@ func irString(_ s: String) -> String {
 func unqualified(_ n: String) -> String {
     var start = 0
     let chars = Array(n)
+    // (Not a dot in the arguments of a generic type.)
+    var depth = 0
     for i in 0..<chars.count {
         if chars[i] == "<" || chars[i] == "(" {
-            break
-        }
-        if chars[i] == "." {
+            depth += 1
+        } else if chars[i] == ")" || chars[i] == ">" && chars[i - 1] != "-" {
+            depth -= 1
+        } else if chars[i] == "." && depth == 0 {
             start = i + 1
         }
     }
@@ -835,6 +838,11 @@ final class Lower {
         if same(v.ty, want) {
             return v
         }
+        if !c.implicitNames.isEmpty, let inner = optionalInner(v.ty), !c.convertible(v.ty, want) {
+            // Of something declared `T!`.
+            check(isSome(v), "Unexpectedly found nil while unwrapping an Optional value")
+            return try coerce(payload(v), want)
+        }
         switch want {
         case .optional(let inner):
             if case .null = v.ty {
@@ -1092,6 +1100,7 @@ final class Lower {
         c.staticCtx = nil
         c.selfMutating = false
         c.inInit = false
+        c.direct = ""
         c.ret = nil
         c.throwCtx = [ThrowCtx(kind: "doAll")]
         c.tryDepth = 1
@@ -1138,6 +1147,7 @@ final class Lower {
                 let isClass = info(o).isClass
                 c.selfType = o
                 c.inInit = isInit
+                c.direct = c.directIn(d)
                 let changes = !isClass && (sig.isMutating || isInit || d.kind == "setter")
                 c.selfMutating = sig.isMutating || changes
                 if isInit && !isClass {
@@ -1175,6 +1185,7 @@ final class Lower {
             } else {
                 try declare(p.name, v, p.convention == "consuming")
             }
+            c.implicitVariable(p.name, p.type)
         }
         // Those are returned instead of released.
         for uid in finals {
@@ -1563,7 +1574,7 @@ func closureNames(_ p: Pattern, _ inside: Bool, _ out: inout [String: Bool]) {
         for s in subs {
             closureNames(s, inside, &out)
         }
-    case .optionalSome(let s):
+    case .optionalSome(let s), .cast(let s, _):
         closureNames(s, inside, &out)
     default:
         break

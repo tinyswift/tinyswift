@@ -46,6 +46,7 @@ fn dump(src: &str, tokens: &[Token], indent: &str, out: &mut String) {
                 }
                 Ok(())
             }
+            Tok::Custom(fix, op) => writeln!(out, "{indent}{flags} operator {}", fix.function(op)),
             other => writeln!(out, "{indent}{flags} punct {}", other.spelling()),
         }
         .unwrap();
@@ -258,7 +259,7 @@ fn type_sexpr(t: &TypeRef) -> String {
     let names = |ps: &[(String, tinyswift::diag::Span)]| ps.iter().map(|p| p.0.as_str()).collect::<Vec<_>>().join(" ");
     match &t.kind {
         TypeRefKind::Name(n) => n.clone(),
-        TypeRefKind::Optional(x) => format!("(opt {})", type_sexpr(x)),
+        TypeRefKind::Optional(x, forced) => format!("({} {})", if *forced { "iuo" } else { "opt" }, type_sexpr(x)),
         TypeRefKind::Tuple(es) => {
             let es: String =
                 es.iter().map(|(l, t)| format!(" ({} {})", l.as_deref().unwrap_or("_"), type_sexpr(t))).collect();
@@ -271,7 +272,8 @@ fn type_sexpr(t: &TypeRef) -> String {
             format!("(func{is_async}{}{} -> {})", if *throws { " throws" } else { "" }, list(ps), type_sexpr(r))
         }
         TypeRefKind::Generic(n, args) => format!("(generic {n}{})", list(args)),
-        TypeRefKind::Opaque(ps) => format!("(some {})", names(ps)),
+        TypeRefKind::Member(t, m) => format!("(member {} {m})", type_sexpr(t)),
+        TypeRefKind::Opaque(ps, _) => format!("(some {})", names(ps)),
         TypeRefKind::Existential(ps) => format!("(any {})", names(ps)),
     }
 }
@@ -464,6 +466,7 @@ fn pattern_sexpr(p: &Pattern) -> Option<String> {
             s + ")"
         }
         PatternKind::OptionalSome(sub) => format!("(some {})", pattern_sexpr(sub)?),
+        PatternKind::Cast(sub, ty, _) => format!("(as {} {})", pattern_sexpr(sub)?, type_sexpr(ty)),
         PatternKind::OptionalNone => "none".into(),
         PatternKind::Tuple(elems) => {
             let mut s = "(tuple".to_string();
@@ -734,6 +737,24 @@ fn item_sexpr(item: &Item) -> Option<String> {
             let mut s = format!("(protocol {} {} (assoc", p.name, names("parents", &p.parents));
             for a in &p.assoc {
                 write!(s, " {}", names(&a.name, &a.constraints)).unwrap();
+                if let Some(t) = &a.default {
+                    write!(s, " (default {})", type_sexpr(t)).unwrap();
+                }
+            }
+            s += ") (primary";
+            for (n, _) in &p.primary {
+                write!(s, " {n}").unwrap();
+            }
+            s += ") (where";
+            for r in &p.wheres {
+                write!(s, " ({}", r.path()).unwrap();
+                match &r.kind {
+                    tinyswift::ast::RequirementKind::Conforms(ps) => {
+                        ps.iter().for_each(|p| write!(s, " {}", p.0).unwrap())
+                    }
+                    tinyswift::ast::RequirementKind::Same(t) => write!(s, " == {}", type_sexpr(t)).unwrap(),
+                }
+                s.push(')');
             }
             s += ") (props";
             for r in &p.props {
@@ -794,11 +815,16 @@ fn ported_parser_agrees_on_files() {
 }
 
 /// The ported checker's sources.
-const CHECKER: [&str; 21] = [
+const CHECKER: [&str; 29] = [
     "lexer.swift",
+    "localtypes.swift",
+    "anyvalues.swift",
+    "genericmembers.swift",
     "diagnostics.swift",
     "conditional.swift",
     "tokenrules.swift",
+    "operators.swift",
+    "operatorcalls.swift",
     "parser.swift",
     "modules.swift",
     "accesslevels.swift",
@@ -808,8 +834,11 @@ const CHECKER: [&str; 21] = [
     "builtinextensions.swift",
     "initializers.swift",
     "constraints.swift",
+    "sametypes.swift",
     "redeclared.swift",
     "standins.swift",
+    "implicitunwrap.swift",
+    "nested.swift",
     "genericrules.swift",
     "escaping.swift",
     "library.swift",
@@ -2046,7 +2075,15 @@ fn run_port(name: &str, mode: Option<&str>, snippets: &[String]) -> Vec<String> 
     let exe = build(
         &dir,
         "parser",
-        &["lexer.swift", "conditional.swift", "tokenrules.swift", "parser.swift", "parsedump/main.swift"],
+        &[
+            "lexer.swift",
+            "conditional.swift",
+            "tokenrules.swift",
+            "localtypes.swift",
+            "operators.swift",
+            "parser.swift",
+            "parsedump/main.swift",
+        ],
     );
     let input = dir.join("snippets.txt");
     let mut text = String::new();

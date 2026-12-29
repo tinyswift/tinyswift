@@ -4,6 +4,7 @@
 //! pointer to a witness table: one function per requirement of `P` (and of
 //! the protocols it inherits), in the order `existential_reqs` lists them.
 
+use super::implicit_unwrap::is_forced;
 use super::*;
 
 /// A requirement callable on an `any P` value: a method or a property getter.
@@ -16,6 +17,8 @@ pub struct Req {
     pub params: Vec<Type>,
     pub ret: Type,
     pub mutating: bool,
+    /// Declared `-> T!`.
+    pub implicit: bool,
     /// The error type a throwing method requirement throws.
     pub throws: Option<Type>,
 }
@@ -35,12 +38,12 @@ const SELF_PROTOCOLS: [&str; 6] = ["Equatable", "Hashable", "Comparable", "Seque
 fn mentions_self(t: &TypeRef) -> bool {
     match &t.kind {
         TypeRefKind::Name(n) => n == "Self",
-        TypeRefKind::Optional(i) | TypeRefKind::Array(i) => mentions_self(i),
+        TypeRefKind::Optional(i, _) | TypeRefKind::Array(i) | TypeRefKind::Member(i, _) => mentions_self(i),
         TypeRefKind::Dict(k, v) => mentions_self(k) || mentions_self(v),
         TypeRefKind::Tuple(es) => es.iter().any(|(_, t)| mentions_self(t)),
         TypeRefKind::Func(ps, r, ..) => ps.iter().any(mentions_self) || mentions_self(r),
         TypeRefKind::Generic(_, args) => args.iter().any(mentions_self),
-        TypeRefKind::Opaque(_) | TypeRefKind::Existential(_) => false,
+        TypeRefKind::Opaque(..) | TypeRefKind::Existential(_) => false,
     }
 }
 
@@ -67,7 +70,7 @@ impl Checker {
         {
             return Ok(t);
         }
-        self.existential_reqs(t, protos[0].1)?;
+        self.existential_reqs(t, protos.first().map_or(Span::default(), |p| p.1))?;
         Ok(t)
     }
 
@@ -96,6 +99,7 @@ impl Checker {
                     params: vec![],
                     ret: Type::String,
                     mutating: false,
+                    implicit: false,
                     throws: None,
                 });
                 continue;
@@ -104,6 +108,11 @@ impl Checker {
             if let Some(a) = decl.assoc.first() {
                 return Err(Diagnostic::error(span, format!("'any {p}' is not supported yet"))
                     .with_note(format!("protocol '{p}' has associated type '{}'", a.name)));
+            }
+            let other = decl.funcs.iter().find(|f| !f.generics.is_empty() || f.kind == FuncKind::Getter);
+            if let Some(f) = other {
+                return Err(Diagnostic::error(span, format!("'any {p}' is not supported yet"))
+                    .with_note(format!("protocol '{p}' requires '{}'", f.name)));
             }
             let uses_self = |what: &str| {
                 Diagnostic::error(span, format!("'any {p}' is not supported yet"))
@@ -121,6 +130,7 @@ impl Checker {
                     params: sig.params,
                     ret: sig.ret,
                     mutating: f.mutating,
+                    implicit: is_forced(f.ret.as_ref()),
                     throws: sig.throws,
                 });
             }
@@ -136,6 +146,7 @@ impl Checker {
                     params: vec![],
                     ret,
                     mutating: false,
+                    implicit: is_forced(Some(&pr.ty)),
                     throws: None,
                 });
             }
@@ -165,6 +176,7 @@ impl Checker {
                     params: if f.kind == FuncKind::Getter { vec![] } else { sig.params },
                     ret: sig.ret,
                     mutating: false,
+                    implicit: false,
                     throws: sig.throws,
                 });
             }
@@ -178,6 +190,15 @@ impl Checker {
     pub(super) fn erasable(&self, have: Type, want: Type) -> bool {
         let Some(ps) = want.existential_protos() else { return false };
         match have {
+            Type::Existential(_) => {
+                let all = self.protocol_closure(have.existential_protos().unwrap());
+                have != want && ps.iter().all(|p| all.contains(p))
+            }
+            _ if ps.is_empty() => match have {
+                Type::Struct(id) | Type::Enum(id) | Type::Class(id) => !self.struct_info(id).noncopyable,
+                Type::String | Type::Character | Type::Bool => true,
+                _ => have.is_numeric() || have.array_elem().is_some() || have.dict_types().is_some(),
+            },
             Type::Struct(_) | Type::Enum(_) | Type::Class(_) => ps.iter().all(|p| self.conforms_to(have, p)),
             // Only what an extension declares has a witness table.
             _ => ps.iter().any(|p| self.extension_conforms(have, p)) && ps.iter().all(|p| self.conforms_to(have, p)),
@@ -187,9 +208,17 @@ impl Checker {
     /// Wraps `e` (of a conforming nominal type) as the existential `want`,
     /// recording the concrete type's witness table.
     pub(super) fn erase(&mut self, e: &mut Expr, want: Type) -> Result<()> {
+        let Type::Existential(tid) = want else { unreachable!() };
+        if let Type::Existential(from) = e.ty {
+            self.widened.insert((from, tid));
+            let old = std::mem::replace(e, Expr::new(ExprKind::Nil, e.span));
+            let span = old.span;
+            *e = Expr::new(ExprKind::Erase(Box::new(old)), span);
+            e.ty = want;
+            return Ok(());
+        }
         self.instantiate_extended(e.ty)?;
         let id = self.member_owner(e.ty).expect("a type that can be wrapped");
-        let Type::Existential(tid) = want else { unreachable!() };
         if !self.witnesses.contains_key(&(id, tid)) {
             let mut table = Vec::new();
             for r in self.existential_reqs(want, e.span)? {
@@ -213,6 +242,41 @@ impl Checker {
         let old = std::mem::replace(e, Expr::new(ExprKind::Nil, span));
         *e = Expr::new(ExprKind::Erase(Box::new(old)), span);
         e.ty = want;
+        Ok(())
+    }
+
+    /// Every value that an `any P & Q` holds can be in the `any P` that it
+    /// becomes: adds those witness tables.
+    /// Also reports casts to a type of array where the value could be
+    /// another array, whose elements Swift would cast.
+    pub(super) fn widen_witnesses(&mut self) -> Result<()> {
+        loop {
+            let mut new = Vec::new();
+            for (from, to) in &self.widened {
+                let ids = self.witnesses.keys().filter(|(_, t)| t == from).map(|k| k.0);
+                for id in ids.filter(|id| !self.witnesses.contains_key(&(*id, *to))) {
+                    let table = self.existentials[to].iter().map(|r| self.witness(id, r).expect("a witness")).collect();
+                    new.push(((id, *to), table));
+                }
+            }
+            if new.is_empty() {
+                break;
+            }
+            self.witnesses.extend(new);
+        }
+        for (from, t, span) in &self.collection_casts {
+            let held = self.witnesses.keys().filter(|(_, any)| any == from);
+            let mut others: Vec<String> = held
+                .filter_map(|(id, _)| self.struct_info(*id).builtin)
+                .filter(|o| o != t && o.is_collection() && o.array_elem().is_some() == t.array_elem().is_some())
+                .map(|o| o.to_string())
+                .collect();
+            others.sort();
+            if let Some(o) = others.first() {
+                let message = format!("casting to '{t}' is not supported yet when the value may be of type '{o}'");
+                return Err(Diagnostic::error(*span, message));
+            }
+        }
         Ok(())
     }
 
@@ -264,6 +328,9 @@ impl Checker {
         let r = reqs[slot].clone();
         if r.mutating {
             return Err(Diagnostic::error(span, format!("cannot use mutating member '{name}' on an 'any' value yet")));
+        }
+        if r.implicit {
+            self.implicit_requirement(t, slot);
         }
         Ok((slot, r))
     }

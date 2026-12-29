@@ -14,6 +14,9 @@ let numberProtocols = [
     "UnsignedInteger", "FloatingPoint", "BinaryFloatingPoint", "Strideable",
 ]
 
+// In place of the protocols of a placeholder: it may have any member type.
+let anyMember = "?"
+
 // A member that an instance does not have, because its type arguments do
 // not meet the member's requirements.
 struct Unmet {
@@ -57,7 +60,8 @@ final class Constraints {
     var conditions: [String: [TypeRequirement]] = [:]
     // The types in `T == Type` requirements, with the names of the generic
     // parameters there, to check.
-    var types: [([String], TypeRef)] = []
+    // (Then those of associated types, of whose members nothing is known.)
+    var types: [([String], [String], TypeRef)] = []
     // The protocols that the members copied from protocol extensions come
     // from, by where their names are.
     var defaultOf: [Int: String] = [:]
@@ -76,6 +80,8 @@ func writtenText(_ t: TypeRef) -> String {
         return "\(n)<\(writtenTexts(args))>"
     case .array(let e):
         return "[\(writtenText(e))]"
+    case .member(let e, let m):
+        return "\(writtenText(e)).\(m)"
     case .dict(let k, let v):
         return "[\(writtenText(k)): \(writtenText(v))]"
     case .optional(let e):
@@ -87,7 +93,7 @@ func writtenText(_ t: TypeRef) -> String {
     case .opaque(let ps):
         return "some " + ps.joined(separator: " & ")
     case .existential(let ps):
-        return "any " + ps.joined(separator: " & ")
+        return ps.isEmpty ? "Any" : "any " + ps.joined(separator: " & ")
     }
 }
 
@@ -147,6 +153,20 @@ func combines(_ f: Expr) -> Bool {
         return false
     }
     return ["+", "-", "*", "/", "%"].contains(op)
+}
+
+func returnsSelf(_ f: FuncDecl) -> Bool {
+    if let r = f.ret, case .name("Self") = r.kind {
+        return true
+    }
+    return false
+}
+
+func isProtocol(_ item: Item, _ name: String) -> Bool {
+    if case .protocolDecl(let p) = item {
+        return p.name == name
+    }
+    return false
 }
 
 extension Checker {
@@ -239,11 +259,7 @@ extension Checker {
         var names = (generics ?? []).map { $0.name }
         var associated: [String] = []
         if generics == nil {
-            for p in protocolClosure([owner]) {
-                for a in protocols[p]?.assoc ?? [] {
-                    associated.append(a.name)
-                }
-            }
+            associated = associatedNames(owner)
         }
         for k in 0..<all.count {
             let n = all[k].name
@@ -258,8 +274,7 @@ extension Checker {
             }
             if let t = all[k].same {
                 names.append("Self")
-                names += associated
-                constraints.types.append((names, t))
+                constraints.types.append((names, associated, t))
             }
         }
     }
@@ -270,15 +285,136 @@ extension Checker {
         let saved = (typeParams, placeholders, genericsOK)
         defer { (typeParams, placeholders, genericsOK) = saved }
         genericsOK = true
-        for (names, t) in constraints.types {
+        for (names, associated, t) in constraints.types {
             typeParams = [:]
             placeholders = [:]
             for n in names {
                 typeParams[n] = .int
                 placeholders[n] = []
             }
+            for n in associated {
+                typeParams[n] = .int
+                placeholders[n] = [anyMember]
+            }
             _ = try resolve(t)
         }
+    }
+
+    // Checks what protocols say about associated types: that the names are
+    // there.
+    mutating func checkProtocolRequirements(_ userClasses: [String]) throws {
+        for n in protocolOrder {
+            var d = protocols[n]!
+            try checkRequirementNames(&d.wheres, n, nil)
+            protocols[n] = d
+            var associated = associatedNames(n)
+            for k in 0..<d.primary.count where !associated.contains(d.primary[k]) {
+                throw CheckError(
+                    message:
+                    "an associated type named '\(d.primary[k])' must be declared in the protocol '\(n)' or a protocol it inherits",
+                    at: d.primaryAt[k])
+            }
+            for a in d.assoc {
+                for k in 0..<a.constraints.count {
+                    let p = a.constraints[k]
+                    if constraints.userTypes.contains(p) && !userClasses.contains(p) && !isConstraint(p) {
+                        throw CheckError(
+                            message: "type 'Self.\(a.name)' constrained to non-protocol, non-class type '\(p)'",
+                            at: placeAt(a.constraintsAt, k))
+                    }
+                }
+            }
+            associated.append("Self")
+            for a in d.assoc {
+                if let t = a.standard {
+                    constraints.types.append(([], associated, t))
+                }
+            }
+            for (_, t) in protocolAliases[n] ?? [] {
+                constraints.types.append(([], associated, t))
+            }
+        }
+    }
+
+    // What the protocols `all` say that the associated type (or alias)
+    // `member` is where a type does not: the same as another, or a default.
+    func stated(_ all: [String], _ member: String) -> TypeRef? {
+        for p in all {
+            for (n, t) in protocolAliases[p] ?? [] where n == member {
+                return t
+            }
+        }
+        func isMember(_ path: String) -> Bool {
+            return path == member || path == "Self." + member
+        }
+        for p in all {
+            for r in protocols[p]?.wheres ?? [] {
+                guard let t = r.same else {
+                    continue
+                }
+                if isMember(r.subject) {
+                    return t
+                }
+                if case .name(let n) = t.kind, isMember(n) {
+                    return TypeRef.name(r.subject).placed(r.at, end: noPlace)
+                }
+            }
+        }
+        // The default of the protocol that inherits from the others with one.
+        var defaults: [(String, TypeRef)] = []
+        for p in all {
+            if let a = (protocols[p]?.assoc ?? []).first(where: { $0.name == member }), let t = a.standard {
+                defaults.append((p, t))
+            }
+        }
+        for (p, t) in defaults {
+            let mine = protocolClosure([p])
+            if defaults.allSatisfy({ mine.contains($0.0) || writtenText(t) == writtenText($0.1) }) {
+                return t
+            }
+        }
+        return nil
+    }
+
+    // Whether the member `sig` of the actor `name` can be used without
+    // waiting for it: a `nonisolated` one, one of the main actor, or one that
+    // a protocol's extension gives it.
+    func isOutside(_ name: String, _ kind: String, _ sig: Sig) -> Bool {
+        let decl = typeMembers[name]?.methods.first { $0.nameAt == sig.decl && $0.kind == kind && $0.name == sig.name }
+        return sig.nonisolated || (decl?.mainActor ?? false) || constraints.defaultOf[sig.decl] != nil
+    }
+
+    // Whether the type `name` has the generic method `want` that a protocol
+    // requires: the same, whatever its parameters are called.
+    mutating func hasGeneric(_ name: String, _ want: FuncDecl) throws -> Bool {
+        let all = genericMethods[name] ?? []
+        guard
+        let have = all.first(where: {
+            $0.decl.name == want.name && $0.decl.kind == want.kind && paramLabels($0.decl) == paramLabels(want)
+        }), have.decl.generics.count == want.generics.count, want.isMutating || !have.decl.isMutating
+        else {
+            return false
+        }
+        // The same types for both. (With a member of a parameter, which these
+        // types lack, there is nothing to compare.)
+        guard let a = standardSignature(have.decl, have.outer, name),
+            let b = standardSignature(want, typeParams, name)
+        else {
+            return true
+        }
+        return sameTypes(a.params, b.params) && same(a.ret, b.ret) && a.inouts == b.inouts
+    }
+
+    mutating func standardSignature(_ f: FuncDecl, _ outer: [String: Ty], _ owner: String) -> Sig? {
+        let some: [Ty] = [.sized("Int8"), .sized("UInt8"), .sized("Int16"), .sized("UInt16"), .sized("Int32"), .sized("UInt32")]
+        let saved = (typeParams, genericsOK)
+        defer { (typeParams, genericsOK) = saved }
+        typeParams = outer
+        genericsOK = true
+        for k in 0..<min(f.generics.count, some.count) {
+            typeParams[f.generics[k].name] = some[k]
+        }
+        return try? signature(f, owner)
     }
 
     // Checks that types which conform to a protocol under a condition also
@@ -416,7 +552,12 @@ extension Checker {
                 return isWritten(a, k, args) && isWritten(b, v, args)
             }
             return false
-        case .generic(let n, let ws):
+        case .generic, .member:
+            guard let generic = genericName(written) else {
+                return false
+            }
+            let n = generic.name
+            let ws = generic.args
             if let parts = genericParts(t) {
                 return parts.0 == n && areWritten(parts.1, ws, args)
             }

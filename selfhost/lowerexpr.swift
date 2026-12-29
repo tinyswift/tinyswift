@@ -130,6 +130,9 @@ extension Lower {
         if !c.access.shared.isEmpty {
             e = c.renamed(e)
         }
+        if !c.implicitNames.isEmpty {
+            e = c.withForced(e)
+        }
         switch e.kind {
         case .paren(let x), .awaitExpr(let x), .tryExpr("plain", let x):
             return try lower(x, expected)
@@ -536,7 +539,10 @@ extension Lower {
         if let g = try globalNamed(n) {
             return loadGlobal(g.name, g.mutable, t)
         }
-        return try staticMember(c.staticCtx!, n, t)
+        if let s = c.staticCtx, c.staticMember(s, n) != nil {
+            return try staticMember(s, n, t)
+        }
+        return try staticMember(globalsEnum, n, t)
     }
 
     func loadGlobal(_ name: String, _ mutable: Bool, _ t: Ty) -> Val {
@@ -792,7 +798,7 @@ extension Lower {
             drop(x)
             return Val(id: r, ty: t, owned: true)
         case .named(let n):
-            return try property(v, n, field, t)
+            return try property(v, n, field, t, on: base)
         default:
             break
         }
@@ -809,8 +815,8 @@ extension Lower {
     }
 
     // `v.field`, with `v` of the nominal type `n`.
-    func property(_ v: Val, _ n: String, _ field: String, _ t: Ty) throws -> Val {
-        if let g = c.getterNamed(n, field) {
+    func property(_ v: Val, _ n: String, _ field: String, _ t: Ty, on base: Expr? = nil) throws -> Val {
+        if let g = c.getterNamed(n, field, on: base) {
             let x = v.risk == 2 ? hold(v) : v
             if !isSelf(v) {
                 outsideCall(n, g)
@@ -847,7 +853,7 @@ extension Lower {
     // of type `n`: one that picks it by the object's type if a subclass
     // overrides it.
     func method(_ sig: Sig, _ kind: String, _ n: String) -> String {
-        if info(n).isClass {
+        if info(n).isClass && !sig.isInstance {
             for other in c.classOrder where c.isSubclass(other, n) {
                 if let s = memberSig(other, kind, sig), s.symbol != sig.symbol {
                     return dispatcher(kind, .named(n), sig)
@@ -1148,6 +1154,9 @@ extension Lower {
             throw missing("this cast")
         }
         let target = try c.resolveValue(ref)
+        if case .optional(.existential) = try typeOf(x, nil) {
+            return try lower(heldCast(x, kind, ref, e), nil)
+        }
         let v = try lower(x, nil)
         guard c.memberOwner(target) != nil else {
             throw missing("this cast")
@@ -1391,7 +1400,7 @@ extension Lower {
             x.body.insert(.tupleDecl(false, bound, .name("$tuple")), at: 0)
             single = false
         }
-        try closureBody(name, names, params, [], ret, x.body, single, -1)
+        try closureBody(name, names, params, [], ret, x.body, single, -1, x.params.map { $0.type })
         if x.mainActor {
             out[out.count - 1].needsMain = true
         }
@@ -1431,7 +1440,7 @@ extension Lower {
     // the closure's object, which `itself` (a local function) is known by.
     func closureBody(
         _ name: String, _ names: [String], _ params: [Ty], _ inouts: [Bool], _ ret: Ty, _ body: [Stmt], _ single: Bool,
-        _ itself: Int
+        _ itself: Int, _ written: [TypeRef?] = []
     ) throws {
         let outer = f
         outers.append(outer)
@@ -1443,6 +1452,8 @@ extension Lower {
         f.ret = ret
         let savedRet = c.ret
         let savedInit = c.inInit
+        let savedDirect = c.direct
+        c.direct = ""
         c.ret = ret
         c.inInit = false
         _ = fresh()
@@ -1470,6 +1481,7 @@ extension Lower {
             } else {
                 try declare(names[k], v, false)
             }
+            c.implicitVariable(names[k], k < written.count ? written[k] : nil)
         }
         if case .void = ret {
             try statements(body)
@@ -1483,6 +1495,7 @@ extension Lower {
         c.scopes.removeLast()
         c.ret = savedRet
         c.inInit = savedInit
+        c.direct = savedDirect
         if flat && !f.captured.isEmpty {
             types[0] = capturesType(f.captured)
         }

@@ -1,0 +1,11 @@
+3 a true 18 3 2.53 1
+leaf [1] 5 15 z 1
+a! 1 ["a": 2]
+2 b
+1-2-. a+. 1.5-end 1-.
+11 111 a.a.
+V(a: 3, b: 2) V(a: 1, b: 4) V(a: 1, b: 2)
+sub generic a subgeneric a int
+int generic intgeneric
+3 2
+subgeneric p

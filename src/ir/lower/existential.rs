@@ -110,6 +110,10 @@ impl<'a> FnBuilder<'a> {
 
     /// `any P` from a concrete value.
     pub(super) fn erase(&mut self, e: &'a Expr, inner: &'a Expr) -> Result<Vec<Value>> {
+        if matches!(inner.ty, Type::Existential(_)) {
+            // (The type's id stays the same.)
+            return self.expr(inner);
+        }
         let Some(id) = self.cx.checked.member_owner(inner.ty) else {
             return Err(unsupported(e.span, &format!("'{}' as an existential", inner.ty)));
         };
@@ -165,6 +169,38 @@ impl<'a> FnBuilder<'a> {
         Ok(r)
     }
 
+    /// Whether the `any P` value `v` holds a `to`.
+    fn holds(&mut self, v: &[Value], to: StructId) -> Value {
+        if self.cx.info(to).is_class {
+            // Any subclass instance: its box is the object itself, while a
+            // value box's kind never matches a class id.
+            let t = self.boolean(true);
+            return self.is_instance(t, v[0], to);
+        }
+        let k = self.int(self.cx.type_number(to) as i128);
+        self.emit(Type::Bool, Op::Binary(BinOp::Eq, v[1], k))
+    }
+
+    /// Whether `vals`, of type `from`, are a `to`.
+    pub(super) fn cast_test(&mut self, vals: &[Value], from: Type, to: Type, span: Span) -> Result<Value> {
+        let Some(id) = self.cx.checked.member_owner(to) else {
+            return Err(unsupported(span, &format!("casts to '{to}'")));
+        };
+        if matches!(from, Type::Existential(_)) {
+            return Ok(self.holds(vals, id));
+        }
+        let t = self.boolean(true);
+        Ok(self.is_instance(t, vals[0], id))
+    }
+
+    /// `vals`, of type `from`, as the `to` they are; not retained.
+    pub(super) fn cast_value(&mut self, vals: &[Value], from: Type, to: Type) -> Vec<Value> {
+        match self.cx.checked.member_owner(to) {
+            Some(id) if matches!(from, Type::Existential(_)) => self.unbox(vals[0], id),
+            _ => vals.to_vec(),
+        }
+    }
+
     /// `x is T`, `x as? T`, `x as! T` on an `any P` value.
     pub(super) fn existential_cast(
         &mut self,
@@ -179,15 +215,7 @@ impl<'a> FnBuilder<'a> {
         let v = self.expr(value)?;
         let (bx, id) = (v[0], v[1]);
         let tys = self.cx.leaves_at(target, e.span)?;
-        let ok = if self.cx.info(to).is_class {
-            // Any subclass instance: its box is the object itself, while a
-            // value box's kind never matches a class id.
-            let t = self.boolean(true);
-            self.is_instance(t, bx, to)
-        } else {
-            let k = self.int(self.cx.type_number(to) as i128);
-            self.emit(Type::Bool, Op::Binary(BinOp::Eq, id, k))
-        };
+        let ok = self.holds(&v, to);
         if kind == CastKind::Is {
             self.release(&[bx]);
             return Ok(vec![ok]);

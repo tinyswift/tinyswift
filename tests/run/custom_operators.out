@@ -1,0 +1,16 @@
+123 Pair<Int>(a: 13, b: 24)
+456 Pair<Int>(a: 12, b: 13)
+[2, 4, 6]
+first
+12 21
+5 3
+4 4
+0.5 0.5
+true true
+3
+high high -2 mid
+3
+oops
+mid 123
+Box(items: [7, 1, 4]) [8] true
+[3]

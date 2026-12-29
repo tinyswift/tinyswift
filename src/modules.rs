@@ -783,7 +783,7 @@ impl Resolver<'_> {
     fn type_ref(&mut self, t: &mut TypeRef) -> Result<()> {
         match &mut t.kind {
             TypeRefKind::Name(n) => self.type_name(n, t.span),
-            TypeRefKind::Optional(i) | TypeRefKind::Array(i) => self.type_ref(i),
+            TypeRefKind::Optional(i, _) | TypeRefKind::Array(i) | TypeRefKind::Member(i, _) => self.type_ref(i),
             TypeRefKind::Tuple(es) => es.iter_mut().try_for_each(|(_, e)| self.type_ref(e)),
             TypeRefKind::Dict(k, v) => {
                 self.type_ref(k)?;
@@ -797,7 +797,11 @@ impl Resolver<'_> {
                 self.type_name(n, t.span)?;
                 args.iter_mut().try_for_each(|a| self.type_ref(a))
             }
-            TypeRefKind::Opaque(ps) | TypeRefKind::Existential(ps) => self.names(ps),
+            TypeRefKind::Opaque(ps, same) => {
+                self.names(ps)?;
+                self.associated(same)
+            }
+            TypeRefKind::Existential(ps) => self.names(ps),
         }
     }
 
@@ -823,14 +827,16 @@ impl Resolver<'_> {
         }
         for g in generics {
             self.names(&mut g.constraints)?;
-            for r in &mut g.assoc_reqs {
-                match r {
-                    AssocReq::Conforms(_, _, ps) => self.names(ps)?,
-                    AssocReq::Same(_, _, t) => self.type_ref(t)?,
-                }
-            }
+            self.associated(&mut g.assoc_reqs)?;
         }
         Ok(())
+    }
+
+    fn associated(&mut self, all: &mut [AssocReq]) -> Result<()> {
+        all.iter_mut().try_for_each(|r| match r {
+            AssocReq::Conforms(_, _, ps) => self.names(ps),
+            AssocReq::Same(_, _, t) => self.type_ref(t),
+        })
     }
 
     fn requirements(&mut self, all: &mut [Requirement]) -> Result<()> {
@@ -863,7 +869,11 @@ impl Resolver<'_> {
             Item::Protocol(p) => self.in_type(p.name.clone(), |r| {
                 r.names(&mut p.parents)?;
                 p.props.iter_mut().try_for_each(|x| r.type_ref(&mut x.ty))?;
-                p.assoc.iter_mut().try_for_each(|x| r.names(&mut x.constraints))?;
+                for x in &mut p.assoc {
+                    r.names(&mut x.constraints)?;
+                    r.opt_type(&mut x.default)?;
+                }
+                r.requirements(&mut p.wheres)?;
                 r.members(&mut [], &mut p.funcs, &mut [])
             }),
             Item::Extension(e) => self.in_type(e.target.clone(), |r| {
@@ -1080,6 +1090,10 @@ impl Resolver<'_> {
                 subpatterns.iter_mut().try_for_each(|(_, p)| self.pattern(p))
             }
             PatternKind::OptionalSome(p) => self.pattern(p),
+            PatternKind::Cast(p, ty, _) => {
+                self.type_ref(ty)?;
+                self.pattern(p)
+            }
             PatternKind::Tuple(ps) => ps.iter_mut().try_for_each(|p| self.pattern(p)),
         }
     }

@@ -143,6 +143,8 @@ func typeText(_ t: TypeRef) -> String {
         return "\(n)<\(parts.joined(separator: ", "))>"
     case .array(let e):
         return "[\(typeText(e))]"
+    case .member(let e, let m):
+        return "\(typeText(e)).\(m)"
     case .dict(let k, let v):
         return "[\(typeText(k)): \(typeText(v))]"
     case .optional(let e):
@@ -167,10 +169,13 @@ func typeRefOf(_ e: Expr) -> TypeRef? {
     case .typeExpr(let t):
         return t
     case .member(let base, let m):
-        if let t = typeRefOf(base), case .name(let n) = t.kind {
+        guard let t = typeRefOf(base) else {
+            return nil
+        }
+        if case .name(let n) = t.kind {
             return .name(n + "." + m)
         }
-        return nil
+        return genericName(t) == nil ? nil : TypeRef(kind: .member(t, m))
     case .array(let elems):
         if elems.count == 1, let t = typeRefOf(elems[0]) {
             return .array(t)
@@ -320,10 +325,21 @@ extension Checker {
 
     // `Set` for `Set<Int>`.
     func genericBase(_ n: String) -> String {
-        for (i, c) in n.enumerated() where c == "<" {
-            return String(n.prefix(i))
+        // (`List<Int>.Node` is an instance of `List.Node`.)
+        var base = ""
+        var depth = 0
+        var last: Character = " "
+        for c in n {
+            if c == "<" {
+                depth += 1
+            } else if c == ">" && last != "-" {
+                depth -= 1
+            } else if depth == 0 {
+                base.append(c)
+            }
+            last = c
         }
-        return n
+        return base
     }
 
     // Whether `t` is an instance of the library's generic type `n` (or

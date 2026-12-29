@@ -1,0 +1,29 @@
+woof
+meow
+?
+4.0 Sq(s: 2.0)
+big sq 2.0 circle 1.0
+ok 1
+err 4
+net
+a int 1
+b string two
+c rex
+free rex
+2
+1 q true
+true false 2
+s1 x int none
+false true 3
+c c
+caught 9
+Int 1
+String two
+Double or Bool
+Double or Bool
+E b(2)
+array [1, 2, 3]
+other ["k": 1]
+E.a
+nil int 1 some s
+1 4 7

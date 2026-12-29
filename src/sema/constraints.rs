@@ -23,6 +23,9 @@ const NUMBER_PROTOCOLS: [&str; 10] = [
     "Strideable",
 ];
 
+/// In place of the protocols of a placeholder: it may have any member type.
+pub(super) const ANY_MEMBER: &str = "?";
+
 /// A member that an instance does not have, because its type arguments do
 /// not meet the member's requirements.
 pub(super) struct Unmet {
@@ -65,15 +68,16 @@ pub(super) fn text(t: &TypeRef) -> String {
         TypeRefKind::Name(n) => n.clone(),
         TypeRefKind::Generic(n, args) => format!("{n}<{}>", list(args)),
         TypeRefKind::Array(e) => format!("[{}]", text(e)),
+        TypeRefKind::Member(e, m) => format!("{}.{m}", text(e)),
         TypeRefKind::Dict(k, v) => format!("[{}: {}]", text(k), text(v)),
-        TypeRefKind::Optional(e) => format!("({})?", text(e)),
+        TypeRefKind::Optional(e, _) => format!("({})?", text(e)),
         TypeRefKind::Tuple(ts) => {
             let elems: Vec<String> =
                 ts.iter().map(|(l, t)| format!("{}: {}", l.as_deref().unwrap_or("_"), text(t))).collect();
             format!("({})", elems.join(", "))
         }
         TypeRefKind::Func(ps, r, throws, is_async) => format!("({}) {throws} {is_async} -> {}", list(ps), text(r)),
-        TypeRefKind::Opaque(ps) => format!("some {}", names(ps)),
+        TypeRefKind::Opaque(ps, _) => format!("some {}", names(ps)),
         TypeRefKind::Existential(ps) => format!("any {}", names(ps)),
     }
 }
@@ -81,10 +85,7 @@ pub(super) fn text(t: &TypeRef) -> String {
 fn texts(all: &[Requirement]) -> HashSet<String> {
     let mut out = HashSet::new();
     for r in all {
-        let subject = match &r.member {
-            Some((m, _)) => format!("{}.{m}", r.name),
-            None => r.name.clone(),
-        };
+        let subject = r.path();
         match &r.kind {
             RequirementKind::Conforms(ps) => out.extend(ps.iter().map(|(p, _)| format!("{subject}: {p}"))),
             RequirementKind::Same(t) => {
@@ -220,10 +221,7 @@ impl Checker {
         let mut names: Vec<String> = generics.unwrap_or_default().iter().map(|g| g.name.clone()).collect();
         let mut associated = Vec::new();
         if generics.is_none() {
-            for p in self.protocol_closure([owner.to_string()]) {
-                associated
-                    .extend(self.protocols.get(&p).into_iter().flat_map(|d| d.assoc.iter().map(|a| a.name.clone())));
-            }
+            associated = self.associated_names(owner);
         }
         for r in all {
             if associated.contains(&r.name) {
@@ -241,10 +239,43 @@ impl Checker {
                 }
                 RequirementKind::Same(t) => {
                     names.push("Self".into());
-                    names.extend(associated.iter().cloned());
-                    self.requirement_types.push((names.clone(), t.clone()));
+                    self.requirement_types.push((names.clone(), associated.clone(), t.clone()));
                 }
             }
+        }
+        Ok(())
+    }
+
+    /// Checks what protocols say about associated types: that the names are
+    /// there. (`names`: the protocols, in order.)
+    pub(super) fn check_protocol_requirements(&mut self, names: &[String]) -> Result<()> {
+        for n in names {
+            let mut wheres = std::mem::take(&mut self.protocols.get_mut(n).unwrap().wheres);
+            self.check_requirement_names(&mut wheres, n, None)?;
+            self.protocols.get_mut(n).unwrap().wheres = wheres;
+            let mut associated = self.associated_names(n);
+            let d = &self.protocols[n];
+            if let Some((a, span)) = d.primary.iter().find(|(a, _)| !associated.contains(a)) {
+                return Err(Diagnostic::error(
+                    *span,
+                    format!(
+                        "an associated type named '{a}' must be declared in the protocol '{n}' or a protocol it inherits"
+                    ),
+                ));
+            }
+            let not_protocol =
+                |p: &str| self.user_types.contains(p) && !self.user_classes.contains(p) && !self.is_constraint(p);
+            for a in &d.assoc {
+                if let Some((p, span)) = a.constraints.iter().find(|(p, _)| not_protocol(p)) {
+                    let message = format!("type 'Self.{}' constrained to non-protocol, non-class type '{p}'", a.name);
+                    return Err(Diagnostic::error(*span, message));
+                }
+            }
+            associated.push("Self".into());
+            let types: Vec<TypeRef> = (d.assoc.iter().filter_map(|a| a.default.clone()))
+                .chain(self.protocol_aliases.get(n).into_iter().flatten().map(|a| a.1.clone()))
+                .collect();
+            self.requirement_types.extend(types.into_iter().map(|t| (Vec::new(), associated.clone(), t)));
         }
         Ok(())
     }
@@ -252,10 +283,14 @@ impl Checker {
     /// Checks that the types in the program's `T == Type` requirements are
     /// there, once all types are known.
     pub(super) fn check_requirement_types(&mut self) -> Result<()> {
-        for (names, t) in std::mem::take(&mut self.requirement_types) {
+        for (mut names, associated, t) in std::mem::take(&mut self.requirement_types) {
+            // Nothing is known here about the members of associated types.
+            let (first, any) = (names.clone(), vec![ANY_MEMBER.to_string()]);
+            names.extend(associated.iter().cloned());
             let params = names.iter().map(|n| (n.clone(), Type::Int)).collect();
             let saved = std::mem::replace(&mut self.type_params, params);
-            self.placeholders = names.into_iter().map(|n| (n, Vec::new())).collect();
+            let unknown = associated.into_iter().map(|n| (n, any.clone()));
+            self.placeholders = first.into_iter().map(|n| (n, Vec::new())).chain(unknown).collect();
             let r = self.resolve_type(&t);
             self.placeholders.clear();
             self.type_params = saved;
@@ -332,10 +367,7 @@ impl Checker {
     /// asks for, and what its subject is.
     pub(super) fn unmet_requirement(&mut self, id: StructId, all: &[Requirement]) -> Result<Option<(String, String)>> {
         for r in all {
-            let subject = match &r.member {
-                Some((m, _)) => format!("{}.{m}", r.name),
-                None => r.name.clone(),
-            };
+            let subject = r.path();
             let Some(t) = self.requirement_type(id, r)? else {
                 return Ok(Some((format!("requires '{subject}'"), format!("'{subject}' is not known"))));
             };
@@ -381,17 +413,18 @@ impl Checker {
                 None => self.aliases.get(n).map_or_else(|| t.to_string() == *n, |a| *a == t),
             },
             TypeRefKind::Array(e) => t.array_elem().is_some_and(|x| self.is_written(x, e, args)),
-            TypeRefKind::Optional(e) => t.optional_inner().is_some_and(|x| self.is_written(x, e, args)),
+            TypeRefKind::Optional(e, _) => t.optional_inner().is_some_and(|x| self.is_written(x, e, args)),
             TypeRefKind::Dict(k, v) => {
                 t.dict_types().is_some_and(|(a, b)| self.is_written(a, k, args) && self.is_written(b, v, args))
             }
-            TypeRefKind::Generic(n, ws) => {
+            TypeRefKind::Generic(..) | TypeRefKind::Member(..) => {
+                let Some((n, ws)) = nested::generic_name(written) else { return false };
                 if let Some((name, ts)) = builtin_extensions::generic_parts(t) {
                     return name == n && all(&ts, ws);
                 }
                 self.member_owner(t)
                     .and_then(|id| self.struct_info(id).type_args.as_ref())
-                    .is_some_and(|(name, ts)| name == n && all(ts, ws))
+                    .is_some_and(|(name, ts)| *name == n && all(ts, ws))
             }
             _ => false,
         }

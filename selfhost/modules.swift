@@ -15,16 +15,9 @@
 // - functions of one name in several visible modules stay overloads of each
 //   other: a use of them names an entry of `File.overloads`.
 
-// Separates a renamed declaration's name from its module.
-let renameMark: Character = "\u{E000}"
-
 // What follows the mark, before the file's number (or the member's place),
 // in the name of a declaration that not all of its module sees.
 let privateTag = "0f"
-
-func isMarked(_ text: String) -> Bool {
-    return text.contains(renameMark)
-}
 
 func isNameCharacter(_ c: Character) -> Bool {
     return c.isLetter || c.isNumber || c == "_"
@@ -273,10 +266,11 @@ func fileTokens(_ chars: [Character], _ sources: SourceFiles, _ conditions: Cond
     known.modules = sources.dependencies
     var tokens: [[Token]] = []
     let starts = sources.starts
+    let operators = DeclaredOperators(chars)
     for k in 0..<starts.count {
         // (A line break separates the files.)
         let end = k + 1 < starts.count ? starts[k + 1] - 1 : chars.count
-        var lexer = Lexer(src: chars, end: end, pos: starts[k], inner: false)
+        var lexer = Lexer(src: chars, end: end, pos: starts[k], inner: false, operators: operators)
         tokens.append(try lexer.run())
     }
     for k in 0..<tokens.count {
@@ -291,11 +285,11 @@ func fileTokens(_ chars: [Character], _ sources: SourceFiles, _ conditions: Cond
 func parseProgram(
     _ names: [String], _ chars: [Character], _ sources: SourceFiles, _ library: Library, _ all: [[Token]]
 ) throws -> File {
-    let tokens = qualify(all, sources)
+    let (tokens, operators) = try resolveOperators(qualify(all, sources))
     var files: [File] = []
     for k in 0..<tokens.count {
         let source = SourceText(names[k], chars, sources.starts[k])
-        files.append(try parseTokens(tokens[k], sources.dependencies, source))
+        files.append(try parseTokens(tokens[k], sources.dependencies, source, operators))
     }
     return try moduleFile(names, try resolveNames(files, sources, library))
 }
@@ -359,15 +353,6 @@ func inaccessible(_ name: String, _ level: AccessLevel, _ place: Int, _ module: 
         return error.noted("'\(name)' can only be used in the file it is declared in")
     }
     return error.noted("'\(name)' is declared in module '\(module ?? "")' without 'public'")
-}
-
-// The part of a type's name before the first dot, and the rest with it.
-func splitFirstDot(_ name: String) -> (String, String) {
-    let chars = Array(name)
-    guard let k = chars.firstIndex(of: ".") else {
-        return (name, "")
-    }
-    return (String(chars[..<k]), String(chars[k...]))
 }
 
 // Whether a declaration of `name` must be renamed because the library has
@@ -1052,6 +1037,8 @@ final class Resolver {
             kind = .optional(try typeRef(i))
         case .array(let i):
             kind = .array(try typeRef(i))
+        case .member(let i, let m):
+            kind = .member(try typeRef(i), m)
         case .tuple(let labels, let ts):
             kind = .tuple(labels, try typeRefs(ts))
         case .dict(let k, let v):
@@ -1068,7 +1055,20 @@ final class Resolver {
         case .existential(let ps):
             kind = .existential(try typeNames(ps, t.namesAt, t.at))
         }
-        return TypeRef(kind: kind, at: t.at, namesAt: t.namesAt, end: t.end)
+        return TypeRef(kind: kind, at: t.at, namesAt: t.namesAt, primary: try associated(t.primary), end: t.end)
+    }
+
+    func associated(_ all: [AssocReq]) throws -> [AssocReq] {
+        var out: [AssocReq] = []
+        for r in all {
+            switch r {
+            case .conforms(let m, let at, let ps):
+                out.append(.conforms(m, at, try typeNames(ps, [], at)))
+            case .same(let m, let at, let t):
+                out.append(.same(m, at, try typeRef(t)))
+            }
+        }
+        return out
     }
 
     func typeRefs(_ ts: [TypeRef]) throws -> [TypeRef] {
@@ -1098,16 +1098,7 @@ final class Resolver {
         for g in gs {
             var new = g
             new.constraints = try typeNames(g.constraints, g.constraintsAt, g.at)
-            var reqs: [AssocReq] = []
-            for r in g.assocReqs {
-                switch r {
-                case .conforms(let m, let at, let ps):
-                    reqs.append(.conforms(m, at, try typeNames(ps, [], at)))
-                case .same(let m, let at, let t):
-                    reqs.append(.same(m, at, try typeRef(t)))
-                }
-            }
-            new.assocReqs = reqs
+            new.assocReqs = try associated(g.assocReqs)
             out.append(new)
         }
         return out
@@ -1170,14 +1161,15 @@ final class Resolver {
                 assoc.append(
                     AssocType(
                         name: x.name, constraints: try typeNames(x.constraints, x.constraintsAt, x.at), at: x.at,
-                        constraintsAt: x.constraintsAt))
+                        constraintsAt: x.constraintsAt, standard: try maybeType(x.standard)))
             }
             var body = TypeBody()
             body.methods = p.funcs
             return .protocolDecl(
                 ProtocolDecl(
                     name: p.name, parents: parents, funcs: try members(body).methods, props: props, assoc: assoc,
-                    nameAt: p.nameAt, parentsAt: p.parentsAt))
+                    nameAt: p.nameAt, parentsAt: p.parentsAt, primary: p.primary, primaryAt: p.primaryAt,
+                    wheres: try requirements(p.wheres)))
         case .extensionDecl(let d):
             enterType(d.name)
             defer { leaveType() }
@@ -1245,7 +1237,8 @@ final class Resolver {
             out.fields.append(
                 Field(
                     mutable: f.mutable, ownership: f.ownership, name: f.name, type: type,
-                    defaultValue: try maybeExpr(f.defaultValue), at: f.at, end: f.end, nameAt: f.nameAt))
+                    defaultValue: try maybeExpr(f.defaultValue), at: f.at, end: f.end, nameAt: f.nameAt,
+                    observed: f.observed))
         }
         out.statics = []
         for s in b.statics {
@@ -1454,6 +1447,9 @@ final class Resolver {
             kind = .enumCase(real, n, labels, try patterns(subs))
         case .optionalSome(let i):
             kind = .optionalSome(try pattern(i))
+        case .cast(let i, let t):
+            let real = try typeRef(t)
+            kind = .cast(try pattern(i), real)
         case .tuple(let ps):
             kind = .tuple(try patterns(ps))
         }

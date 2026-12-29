@@ -157,7 +157,9 @@ impl Finder<'_> {
             let (what, at, mark) = (What::Variable, f.name_span, f.span.start);
             self.add(scope, &f.name, Declared { what, at, mark, is_static: false, conditional });
         }
-        methods.iter().for_each(|f| self.function(scope, f, conditional));
+        // (The getter of a property with observers is where that is.)
+        let observes = |m: &FuncDecl| m.kind == FuncKind::Getter && fields.iter().any(|f| f.name_span == m.name_span);
+        methods.iter().filter(|m| !observes(m)).for_each(|f| self.function(scope, f, conditional));
         statics.iter().for_each(|s| self.variable(scope, &s.name, s.name_span, true, conditional));
     }
 }
@@ -191,7 +193,7 @@ pub(super) fn check(program: &Program, access: &Access) -> Result<()> {
                 finder.members(&scope, &e.fields, &e.methods, &e.statics, conditional);
             }
             // Global variables outside `main.swift`.
-            Item::Enum(e) if e.name == FILE_GLOBALS => finder.members("", &[], &[], &e.statics, false),
+            Item::Enum(e) if e.name == FILE_GLOBALS => finder.members("", &[], &e.methods, &e.statics, false),
             Item::Enum(e) => {
                 finder.type_name(&e.name, e.name_span);
                 finder.generics(&e.generics);

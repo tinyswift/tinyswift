@@ -20,9 +20,9 @@ small programs, and runs each with tinyswift. No test file is copied here.
 
 | Kind | As in Swift | Not supported | Wrong |
 | --- | ---: | ---: | ---: |
-| Checks of the type checker: a declaration that must be accepted, or rejected on a given line | 7,602 | 8,339 | 91 |
-| Unit tests of the standard library | 69 | 861 | 0 |
-| Programs whose output is checked | 37 | 195 | 1 |
+| Checks of the type checker: a declaration that must be accepted, or rejected on a given line | 9,629 | 6,279 | 114 |
+| Unit tests of the standard library | 84 | 846 | 0 |
+| Programs whose output is checked | 45 | 187 | 1 |
 
 * *Not supported* means that tinyswift reports an error for valid Swift. It
   never means a program that misbehaves.
@@ -39,7 +39,7 @@ small programs, and runs each with tinyswift. No test file is copied here.
 ## Swift's own benchmarks
 
 `scripts/swift-bench.py` builds them with the LLVM, C and Cranelift back ends:
-52 of 182 files run and give the right results, and the others use something
+55 of 182 files run and give the right results, and the others use something
 that is not supported.
 
 `--time` compares their speed with `swiftc -O`, as the workflow "Swift's own
@@ -63,15 +63,15 @@ pull it down. Much slower than Swift:
 
 The features that Swift's tests use most and tinyswift lacks:
 
-* **Types:** `Any` and `AnyHashable`, key paths, `Substring`,
-  `ContiguousArray`, `OptionSet`, types nested in generic types,
+* **Types:** optionals, tuples and functions as an `Any`, `AnyHashable`,
+  `AnyObject` values, `T.Type`, key paths, `Substring`,
+  `ContiguousArray`, `OptionSet`, generic types nested in generic ones,
   classes that inherit from generic ones, class methods, static subscripts.
-* **Initializers:** generic and `init!` ones.
-* **Protocols:** default associated types, generic requirements, `where`
-  clauses on types, the `Collection` family, extensions of `Sequence`,
+* **Protocols:** the `Collection` family, extensions of `Sequence`,
   `Hasher` and `hash(into:)`, `ExpressibleBy...Literal`.
-* **Declarations:** `willSet` and `didSet`, property wrappers, result
-  builders, macros, `callAsFunction`, globals without an initial value.
+* **Declarations:** `willSet` and `didSet` of variables and static
+  properties, property wrappers, result builders, macros,
+  `callAsFunction`.
 * **Expressions:** `type(of:)`, `inout` in function types (so no
   `reduce(into:)`), names of types used as functions (`map(String.init)`),
   `#line` and `#function`.

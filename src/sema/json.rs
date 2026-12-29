@@ -36,7 +36,7 @@ enum Shape {
 pub(crate) fn type_text(t: &TypeRef) -> Option<String> {
     Some(match &t.kind {
         TypeRefKind::Name(n) => n.clone(),
-        TypeRefKind::Optional(i) => format!("{}?", type_text(i)?),
+        TypeRefKind::Optional(i, _) => format!("{}?", type_text(i)?),
         TypeRefKind::Array(i) => format!("[{}]", type_text(i)?),
         TypeRefKind::Dict(k, v) => format!("[{}: {}]", type_text(k)?, type_text(v)?),
         TypeRefKind::Generic(n, args) => {
@@ -63,7 +63,7 @@ fn shape_of_ref(t: &TypeRef) -> Result<Shape> {
             }
             _ => return Err(unsupported(t.span, &format!("'{n}'"))),
         },
-        TypeRefKind::Optional(i) => {
+        TypeRefKind::Optional(i, _) => {
             let inner = shape_of_ref(i)?;
             if matches!(inner, Shape::Optional(..)) {
                 return Err(unsupported(t.span, "a nested optional"));
@@ -387,7 +387,7 @@ pub(super) fn type_ref_of(e: &Expr) -> Option<TypeRef> {
         ExprKind::Name(n) => TypeRefKind::Name(n.clone()),
         ExprKind::Member(base, m, _) => match type_ref_of(base)?.kind {
             TypeRefKind::Name(b) => TypeRefKind::Name(format!("{b}.{m}")),
-            _ => return None,
+            _ => TypeRefKind::Member(Box::new(type_ref_of(base)?), m.clone()),
         },
         ExprKind::ArrayLit(elems) if elems.len() == 1 => TypeRefKind::Array(Box::new(type_ref_of(&elems[0])?)),
         ExprKind::TypeExpr(t) => return Some(t.clone()),

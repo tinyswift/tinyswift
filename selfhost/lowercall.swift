@@ -32,6 +32,8 @@ enum Root {
     case value(Val)
     // C memory, and an offset.
     case memory(Int, Int)
+    // A computed static property or global variable: its getter and setter.
+    case shared(Sig, Sig)
 }
 
 enum Step {
@@ -72,6 +74,7 @@ enum Writeback {
     // `Lower.temps`.
     case key(Slot, Val, Ty, Ty, Int)
     case setter(Slot, Sig, [Val], String, Int)
+    case sharedSetter(Sig, Int)
 }
 
 struct Opened {
@@ -129,6 +132,14 @@ extension Lower {
         var e = c.hasNested ? c.qualifyNested(e0) : e0
         if !c.access.shared.isEmpty {
             e = c.renamed(e)
+        }
+        if !c.implicitNames.isEmpty {
+            e = c.withForced(e)
+        }
+        if let found = c.staticComputed(e), let get = info(found.0).staticGetters.first(where: { $0.name == found.1 }),
+            let set = info(found.0).staticMethods.first(where: { $0.name == staticSetter + found.1 })
+        {
+            return Place(root: .shared(get, set), ty: get.ret)
         }
         switch e.kind {
         case .paren(let x):
@@ -267,7 +278,7 @@ extension Lower {
             } else {
                 p = try place(base)
             }
-            if let g = c.getterNamed(n, field) {
+            if let g = c.getterNamed(n, field, on: base) {
                 var set = g
                 for s in info(n).setters where s.name == field {
                     set = s
@@ -362,6 +373,10 @@ extension Lower {
         case .memory(let at, let offset):
             // Its other steps are part of the offset, but for a setter or `!`.
             o = Opened(slot: .foreign(at, offset, p.holder))
+        case .shared(let get, let set):
+            temps.append(callRaw(need(get.symbol), [], [irType(get.ret)])[0])
+            o = Opened(slot: .temp(temps.count - 1))
+            o.back.append(.sharedSetter(set, temps.count - 1))
         case .value(let v):
             object = v.id
             temps.append(v.id)
@@ -437,6 +452,9 @@ extension Lower {
                 drop(x)
             case .setter(let slot, let set, let args, let n, let temp):
                 try callSetter(slot, set, args, n, Val(id: temps[temp], ty: set.params.last ?? .void, owned: true))
+            case .sharedSetter(let set, let temp):
+                _ = callRaw(need(set.symbol), [temps[temp]], [])
+                drop(Val(id: temps[temp], ty: set.params[0], owned: true))
             }
         }
     }
@@ -562,7 +580,8 @@ extension Lower {
         }
         for k in 0..<args.count {
             if case .inOut(let x) = args[k].value.kind {
-                let p = try self.place(x)
+                let implicit = optionalInner(sig.params[k]) == nil && c.isImplicit(x)
+                let p = try self.place(implicit ? .force(x) : x)
                 f.pending += p.holds
                 places.append((p, ids.count))
                 ids.append(-1)

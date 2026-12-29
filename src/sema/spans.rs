@@ -89,7 +89,8 @@ fn type_ref_text(t: &TypeRef) -> String {
             format!("{n}<{}>", args.iter().map(type_ref_text).collect::<Vec<_>>().join(", "))
         }
         TypeRefKind::Array(e) => format!("[{}]", type_ref_text(e)),
-        TypeRefKind::Optional(e) => format!("{}?", type_ref_text(e)),
+        TypeRefKind::Member(e, m) => format!("{}.{m}", type_ref_text(e)),
+        TypeRefKind::Optional(e, _) => format!("{}?", type_ref_text(e)),
         _ => "Span".into(),
     }
 }
@@ -156,6 +157,13 @@ impl Checker {
             }
             _ => is_c_scalar(t) || t.pointer_info().is_some(),
         }
+    }
+
+    /// Whether destroying what a value of the type `id` holds does nothing.
+    pub(super) fn contents_only_bits(&self, id: StructId) -> bool {
+        let info = self.struct_info(id);
+        info.fields.iter().all(|f| self.is_bitwise_copyable(f.ty))
+            && info.cases.iter().all(|c| c.payload.iter().all(|p| self.is_bitwise_copyable(p.1)))
     }
 
     /// How a `t` is laid out in memory, if raw spans can tell: numbers,

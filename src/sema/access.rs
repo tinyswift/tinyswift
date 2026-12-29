@@ -530,12 +530,12 @@ impl Declarations<'_> {
         let all = |ts: &mut dyn Iterator<Item = &TypeRef>| narrowest(ts.filter_map(|t| self.least(t)));
         match &t.kind {
             TypeRefKind::Name(n) => self.name(n),
-            TypeRefKind::Optional(t) | TypeRefKind::Array(t) => self.least(t),
+            TypeRefKind::Optional(t, _) | TypeRefKind::Array(t) | TypeRefKind::Member(t, _) => self.least(t),
             TypeRefKind::Tuple(ts) => all(&mut ts.iter().map(|(_, t)| t)),
             TypeRefKind::Dict(k, v) => all(&mut [&**k, &**v].into_iter()),
             TypeRefKind::Func(ps, r, ..) => all(&mut ps.iter().chain([&**r])),
             TypeRefKind::Generic(n, args) => narrowest(self.name(n).into_iter().chain(all(&mut args.iter()))),
-            TypeRefKind::Opaque(ps) | TypeRefKind::Existential(ps) => {
+            TypeRefKind::Opaque(ps, _) | TypeRefKind::Existential(ps) => {
                 narrowest(ps.iter().filter_map(|(p, _)| self.name(p)))
             }
         }
@@ -1036,7 +1036,7 @@ impl Uses<'_> {
                 self.expr(hi);
             }
             PatternKind::EnumCase { subpatterns, .. } => subpatterns.iter().for_each(|(_, p)| self.pattern(p)),
-            PatternKind::OptionalSome(p) => self.pattern(p),
+            PatternKind::OptionalSome(p) | PatternKind::Cast(p, ..) => self.pattern(p),
             PatternKind::Tuple(ps) => ps.iter().for_each(|p| self.pattern(p)),
         }
     }

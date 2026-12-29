@@ -208,7 +208,7 @@ struct NameUses {
             for s in subs {
                 pattern(s, hidden)
             }
-        case .optionalSome(let s):
+        case .optionalSome(let s), .cast(let s, _):
             pattern(s, hidden)
         default:
             break
@@ -467,7 +467,7 @@ extension Lower {
             return localStorage(uid)
         case .global(let n):
             return globalStorage(n)
-        case .memory:
+        case .memory, .shared:
             return nil
         case .value(let v):
             if let first = p.steps.first {

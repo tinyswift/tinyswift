@@ -1,0 +1,611 @@
+// Operators that the program declares: `infix operator +++ : MyGroup`.
+//
+// The lexer has to know them, for `+++` is three tokens otherwise, so it
+// looks for their declarations first (`DeclaredOperators`).
+// `resolveOperators` then reads the declarations and drops them. An
+// operator is a function of that name; a unary one is named `prefix -` or
+// `postfix ++`, which no other function can be. As src/operators.rs.
+
+struct PrecedenceGroup {
+    let name: String
+    // "left", "right" or "none".
+    let assoc: String
+    // Its place among the groups: it binds tighter than those below. Two
+    // groups may be unrelated, whatever their numbers.
+    let level: Int
+    // The groups it binds tighter than.
+    var above: [Int]
+}
+
+// The group of a declaration, before the ones it names are looked up.
+struct GroupDecl {
+    let name: String
+    let at: Int
+    var assoc = "none"
+    var higher: [(String, Int)] = []
+    var lower: [(String, Int)] = []
+}
+
+// A `typealias`. Some stand for their text wherever they are used: generic
+// ones (`typealias Pair<T> = (T, T)`) and those for several protocols
+// (`typealias Both = P & Q`).
+struct TypeMacro {
+    let several: Bool
+    let params: [String]
+    // What follows the `=`.
+    let body: [Token]
+}
+
+func isPunctToken(_ t: Token, in all: [String]) -> Bool {
+    if case .punct(let p) = t.tok {
+        return all.contains(p)
+    }
+    return false
+}
+
+// The precedence groups, and which one each declared operator is in.
+struct OperatorTable {
+    // How far apart Swift's own groups are, which leaves room between them.
+    static let step = 65536
+    // The group of operators declared without one.
+    static let byDefault = 11
+
+    var groups: [PrecedenceGroup] = []
+    var operators: [String: Int] = ["~=": 4]
+    // The types declared inside functions, of all files.
+    var localTypes: [LocalType] = []
+    // Where the first `Any` is.
+    var any = noPlace
+    // The associated types that protocols name in their headers, which are
+    // looked for in all files, too: what `P<Int>` is about.
+    var primary: [String: [String]] = ["Sequence": ["Element"], "IteratorProtocol": ["Element"]]
+
+    // The `typealias` declarations at the top level.
+    var typeMacros: [String: TypeMacro] = [:]
+    var severalAliases = false
+
+    init() {
+        let standard = [
+            ("Assignment", "right"), ("Ternary", "right"), ("LogicalDisjunction", "left"),
+            ("LogicalConjunction", "left"), ("Comparison", "none"), ("NilCoalescing", "right"), ("Casting", "none"),
+            ("RangeFormation", "none"), ("Addition", "left"), ("Multiplication", "left"), ("BitwiseShift", "none"),
+        ]
+        for (name, assoc) in standard {
+            let i = groups.count
+            let above = Array(0..<i)
+            let level = (i + 1) * OperatorTable.step
+            groups.append(PrecedenceGroup(name: name + "Precedence", assoc: assoc, level: level, above: above))
+        }
+        let level = 2 * OperatorTable.step + OperatorTable.step / 2
+        groups.append(PrecedenceGroup(name: "DefaultPrecedence", assoc: "none", level: level, above: [0, 1]))
+    }
+
+    // Notes `protocol P<A, B>` in `tokens`.
+    mutating func findPrimary(_ tokens: [Token]) {
+        func name(_ i: Int) -> String {
+            if i < tokens.count, case .ident(let n) = tokens[i].tok {
+                return n
+            }
+            return ""
+        }
+        func isPunct(_ i: Int, _ text: String) -> Bool {
+            if i < tokens.count, case .punct(let p) = tokens[i].tok {
+                return p == text
+            }
+            return false
+        }
+        for i in 0..<tokens.count where name(i) == "protocol" && !name(i + 1).isEmpty {
+            var all: [String] = []
+            var at = i + 3
+            while isPunct(i + 2, "<") && !name(at).isEmpty {
+                all.append(name(at))
+                if !isPunct(at + 1, ",") {
+                    break
+                }
+                at += 2
+            }
+            primary[name(i + 1)] = all
+        }
+    }
+
+    // Notes the type aliases at the top level of `tokens`.
+    mutating func findAliases(_ tokens: [Token]) {
+        func name(_ i: Int) -> String {
+            if i < tokens.count, case .ident(let n) = tokens[i].tok {
+                return n
+            }
+            return ""
+        }
+        func isPunct(_ i: Int, _ text: String) -> Bool {
+            return i < tokens.count && isPunctToken(tokens[i], in: [text])
+        }
+        var braces = 0
+        for i in 0..<tokens.count {
+            if isPunct(i, "{") {
+                braces += 1
+            } else if isPunct(i, "}") {
+                braces = max(braces - 1, 0)
+            }
+            if name(i) != "typealias" || name(i + 1).isEmpty || (braces > 0 && !isMarked(name(i + 1))) {
+                continue
+            }
+            var params: [String] = []
+            var at = i + 2
+            var depth = 0
+            while at < tokens.count && (depth > 0 || (at == i + 2 && isPunct(at, "<"))) {
+                if isPunct(at, "<") {
+                    depth += 1
+                } else if isPunct(at, ">") {
+                    depth -= 1
+                } else if depth == 1 && !name(at).isEmpty && isPunctToken(tokens[at - 1], in: ["<", ","]) {
+                    params.append(name(at))
+                }
+                at += 1
+            }
+            if isPunct(at, "=") {
+                let body = aliasBody(tokens, at + 1)
+                let marks = [".", "&", "<", ">", ","]
+                let several = body.contains { isPunctToken($0, in: ["&"]) }
+                    && body.allSatisfy { isPunctToken($0, in: marks) || isNameToken($0) }
+                severalAliases = severalAliases || several
+                let last = tokens[tokens.count - 1]
+                let end = Token(tok: .eof, newlineBefore: true, spaceBefore: true, at: last.at, end: last.end)
+                typeMacros[name(i + 1)] = TypeMacro(several: several, params: params, body: body + [end])
+            }
+        }
+    }
+
+    func isNameToken(_ t: Token) -> Bool {
+        if case .ident = t.tok {
+            return true
+        }
+        return false
+    }
+
+    // The tokens of the type that starts at `from`.
+    func aliasBody(_ tokens: [Token], _ from: Int) -> [Token] {
+        var body: [Token] = []
+        var depth = 0
+        for t in tokens[min(from, tokens.count)...] {
+            if (t.newlineBefore && depth == 0 && !body.isEmpty) || isPunctToken(t, in: ["}", ";"]) {
+                break
+            }
+            if case .eof = t.tok {
+                break
+            }
+            if isPunctToken(t, in: ["(", "[", "<"]) {
+                depth += 1
+            } else if isPunctToken(t, in: [")", "]", ">"]) {
+                depth -= 1
+            }
+            body.append(t)
+        }
+        return body
+    }
+
+    func group(_ op: String) -> Int {
+        return operators[op] ?? OperatorTable.byDefault
+    }
+
+    // Swift's own group at `level`.
+    static func standard(_ level: Int) -> Int {
+        return level / step - 1
+    }
+
+    // Whether `a` and `b`, two different groups, can stand side by side.
+    func related(_ a: Int, _ b: Int) -> Bool {
+        return groups[a].above.contains(b) || groups[b].above.contains(a)
+    }
+
+    func named(_ name: String, _ at: Int) throws -> Int {
+        for i in 0..<groups.count where groups[i].name == name {
+            return i
+        }
+        throw ParseError(message: "unknown precedence group '\(name)'", at: at)
+    }
+
+    mutating func add(_ decls: [GroupDecl]) throws {
+        // Groups may be declared after those that name them.
+        var left = decls
+        while !left.isEmpty {
+            let known = groups.map { $0.name }
+            var ready: [GroupDecl] = []
+            var waiting: [GroupDecl] = []
+            for d in left {
+                if (d.higher + d.lower).contains(where: { !known.contains($0.0) }) {
+                    waiting.append(d)
+                } else {
+                    ready.append(d)
+                }
+            }
+            if ready.isEmpty {
+                let own = waiting.map { $0.name }
+                for d in waiting {
+                    for (n, at) in d.higher + d.lower where !own.contains(n) {
+                        _ = try named(n, at)
+                    }
+                }
+                throw ParseError(message: "cycle in 'higherThan' relation", at: waiting[0].at)
+            }
+            for d in ready {
+                if groups.contains(where: { $0.name == d.name }) {
+                    throw ParseError(message: "precedence group redeclared", at: d.at)
+                }
+                try insert(d)
+            }
+            left = waiting
+        }
+    }
+
+    mutating func insert(_ d: GroupDecl) throws {
+        var above: [Int] = []
+        for (n, at) in d.higher {
+            let g = try named(n, at)
+            above = union(union(above, [g]), groups[g].above)
+        }
+        var below: [Int] = []
+        for (n, at) in d.lower {
+            let g = try named(n, at)
+            below = union(below, [g])
+            for i in 0..<groups.count where groups[i].above.contains(g) {
+                below = union(below, [i])
+            }
+        }
+        for b in below {
+            groups[b].above = union(union(groups[b].above, above), [groups.count])
+        }
+        var from = 0
+        for g in above {
+            from = max(from, groups[g].level)
+        }
+        var limit = Int.max
+        for g in below {
+            limit = min(limit, groups[g].level)
+        }
+        var next = from + 2 * OperatorTable.step
+        var found = false
+        for g in groups where g.level > from {
+            next = found ? min(next, g.level) : g.level
+            found = true
+        }
+        let to = min(limit, next)
+        let level = from == 0 ? min(limit, 4294967295) - 1 : from + (max(to, from) - from) / 2
+        groups.append(PrecedenceGroup(name: d.name, assoc: d.assoc, level: level, above: above))
+    }
+
+    func union(_ a: [Int], _ b: [Int]) -> [Int] {
+        return a + b.filter { !a.contains($0) }
+    }
+}
+
+// An operator's declaration.
+struct FoundOperator {
+    let fix: Fix
+    let name: String
+    let group: String
+    let groupAt: Int
+}
+
+// Reads and drops the declarations of operators and precedence groups, and
+// gives the functions of prefix and postfix operators names of their own.
+struct OperatorReader {
+    let tokens: [Token]
+    var groups: [GroupDecl] = []
+    var found: [FoundOperator] = []
+
+    init(_ tokens: [Token]) {
+        self.tokens = tokens
+    }
+
+    func word(_ i: Int) -> String {
+        if i >= 0 && i < tokens.count, case .ident(let n) = tokens[i].tok {
+            return n
+        }
+        return ""
+    }
+
+    func punct(_ i: Int) -> String {
+        if i < tokens.count, case .punct(let p) = tokens[i].tok {
+            return p
+        }
+        return ""
+    }
+
+    func custom(_ i: Int) -> String {
+        if i < tokens.count, case .custom(_, let op) = tokens[i].tok {
+            return op
+        }
+        return ""
+    }
+
+    func isEnd(_ i: Int) -> Bool {
+        if i < tokens.count, case .eof = tokens[i].tok {
+            return true
+        }
+        return false
+    }
+
+    func error(_ i: Int, _ message: String) -> ParseError {
+        let t = tokens[min(i, tokens.count - 1)]
+        return ParseError(message: message, at: t.at, end: t.end)
+    }
+
+    // Whether the modifier at `i` belongs to a function.
+    func modifiesFunction(_ i: Int) -> Bool {
+        for k in i + 1..<min(i + 9, tokens.count) {
+            let w = word(k)
+            if (!w.isEmpty && !w.hasPrefix("@")) || punct(k) == "mutating" {
+                continue
+            }
+            return punct(k) == "func" && !tokens[k].newlineBefore
+        }
+        return false
+    }
+
+    mutating func read(_ others: [FoundOperator]) throws -> [Token] {
+        var used = false
+        for i in 0..<tokens.count
+        where !custom(i).isEmpty || word(i) == "precedencegroup"
+            || (Fix.named(word(i)) != nil && punct(i + 1) == "func")
+        {
+            used = true
+            break
+        }
+        if !used {
+            return tokens
+        }
+        var out: [Token] = []
+        var fix: Fix? = nil
+        var newline = false
+        var depth = 0
+        var i = 0
+        while i < tokens.count {
+            if punct(i) == "{" {
+                depth += 1
+            } else if punct(i) == "}" {
+                depth = max(0, depth - 1)
+            }
+            let own = Fix.named(word(i))
+            if word(i) == "operator" && !custom(i + 1).isEmpty && Fix.named(word(i - 1)) == nil {
+                throw error(i, "operator must be declared as 'prefix', 'postfix', or 'infix'")
+            }
+            if let f = own, word(i + 1) == "operator" {
+                if !custom(i + 2).isEmpty {
+                    let end = try declaration(f, i, depth, others)
+                    newline = newline || tokens[i].newlineBefore
+                    i = end
+                    continue
+                }
+                if !tokens[i + 1].newlineBefore && i + 2 < tokens.count && (tokens[i + 2].newlineBefore || isEnd(i + 2)) {
+                    throw error(i + 1, "expected operator name in operator declaration")
+                }
+            }
+            if word(i) == "precedencegroup" && !word(i + 1).isEmpty {
+                let end = try group(i)
+                newline = newline || tokens[i].newlineBefore
+                i = end
+                continue
+            }
+            if let f = own, modifiesFunction(i) {
+                if let old = fix {
+                    throw error(i, "'\(f.word)' contradicts previous modifier '\(old.word)'")
+                }
+                if f == .infix {
+                    throw error(i, "'infix' modifier is not required or allowed on func declarations")
+                }
+                fix = f
+                newline = newline || tokens[i].newlineBefore
+                i += 1
+                continue
+            }
+            let t = tokens[i]
+            out.append(
+                Token(
+                    tok: t.tok, newlineBefore: t.newlineBefore || newline, spaceBefore: t.spaceBefore, at: t.at,
+                    end: t.end, mainActor: t.mainActor))
+            newline = false
+            i += 1
+            if punct(i - 1) == "func" && i < tokens.count {
+                let f = fix
+                fix = nil
+                let op = custom(i)
+                if !op.isEmpty {
+                    let n = tokens[i]
+                    out.append(
+                        Token(
+                            tok: .custom(f ?? .infix, op), newlineBefore: n.newlineBefore, spaceBefore: n.spaceBefore,
+                            at: n.at, end: n.end, mainActor: n.mainActor))
+                    i += 1
+                } else if let f {
+                    throw error(i, "'\(f.word)' requires a function with an operator identifier")
+                }
+            }
+        }
+        return out
+    }
+
+    // The operator declared at `i`; returns where its declaration ends.
+    mutating func declaration(_ f: Fix, _ i: Int, _ depth: Int, _ others: [FoundOperator]) throws -> Int {
+        let op = custom(i + 2)
+        var taken = op == "?"
+        switch f {
+        case .prefix:
+            taken = taken || op == "&" || op == "<"
+        case .infix:
+            taken = taken || op == "=" || op == "->"
+        case .postfix:
+            taken = taken || op == "!" || op == ">"
+        }
+        if taken {
+            throw error(i + 2, "cannot declare a custom '\(f.word)' '\(op)' operator")
+        }
+        if f == .postfix && (op.hasPrefix("?") || op.hasPrefix("!")) {
+            throw error(
+                i + 2,
+                "postfix operator names starting with '?' or '!' are disallowed to avoid collisions with built-in unwrapping operators"
+            )
+        }
+        if depth > 0 {
+            throw error(i, "'operator' may only be declared at file scope")
+        }
+        var end = i + 3
+        var group = ""
+        var groupAt = noPlace
+        if punct(end) == ":" {
+            if word(end + 1).isEmpty {
+                throw error(end, "expected precedence group name after ':' in operator declaration")
+            }
+            if f != .infix {
+                throw error(end, "only infix operators may declare a precedence")
+            }
+            group = word(end + 1)
+            groupAt = tokens[end + 1].at
+            end += 2
+        }
+        if punct(end) == "{" && !tokens[end].newlineBefore {
+            throw error(end, "operator should no longer be declared with body")
+        }
+        if (others + found).contains(where: { $0.fix == f && $0.name == op }) {
+            throw error(i, "operator redeclared")
+        }
+        found.append(FoundOperator(fix: f, name: op, group: group, groupAt: groupAt))
+        return end
+    }
+
+    // The precedence group declared at `i`; returns where its declaration
+    // ends.
+    mutating func group(_ i: Int) throws -> Int {
+        var d = GroupDecl(name: word(i + 1), at: tokens[i + 1].at)
+        if punct(i + 2) != "{" {
+            throw error(i + 2, "expected '{' after name of precedence group")
+        }
+        var at = i + 3
+        var seen: [String] = []
+        while punct(at) != "}" {
+            if punct(at) == ";" {
+                at += 1
+                continue
+            }
+            let key = word(at)
+            if key.isEmpty {
+                throw error(at, "expected operator attribute identifier in precedence group body")
+            }
+            if !["associativity", "assignment", "higherThan", "lowerThan"].contains(key) {
+                throw error(at, "'\(key)' is not a valid precedence group attribute")
+            }
+            if seen.contains(key) {
+                throw error(at, "'\(key)' attribute for precedence group declared multiple times")
+            }
+            seen.append(key)
+            if punct(at + 1) != ":" {
+                throw error(at + 1, "expected colon after attribute name in precedence group")
+            }
+            at += 2
+            if key == "associativity" {
+                d.assoc = word(at)
+                if d.assoc != "left" && d.assoc != "right" && d.assoc != "none" {
+                    throw error(at, "expected 'none', 'left', or 'right' after 'associativity'")
+                }
+                at += 1
+            } else if key == "assignment" {
+                if punct(at) != "true" && punct(at) != "false" {
+                    throw error(at, "expected 'true' or 'false' after 'assignment'")
+                }
+                at += 1
+            } else {
+                while true {
+                    if word(at).isEmpty {
+                        throw error(at, "expected name of related precedence group after '\(key)'")
+                    }
+                    if key == "higherThan" {
+                        d.higher.append((word(at), tokens[at].at))
+                    } else {
+                        d.lower.append((word(at), tokens[at].at))
+                    }
+                    at += 1
+                    if punct(at) != "," {
+                        break
+                    }
+                    at += 1
+                }
+            }
+        }
+        groups.append(d)
+        return at + 1
+    }
+}
+
+// Where the first `Any` in `tokens` is.
+func firstAny(_ tokens: [Token]) -> Int {
+    for t in tokens {
+        switch t.tok {
+        case .ident(let n):
+            if n == "Any" {
+                return t.at
+            }
+        case .str(let parts):
+            for p in parts {
+                if case .interp(let inner) = p {
+                    let at = firstAny(inner)
+                    if at != noPlace {
+                        return at
+                    }
+                }
+            }
+        default:
+            break
+        }
+    }
+    return noPlace
+}
+
+// The tokens of a program's files without the declarations of operators
+// and precedence groups, and what those say.
+// Also names the types declared inside functions (see localtypes.swift).
+func resolveOperators(_ all: [[Token]]) throws -> ([[Token]], OperatorTable) {
+    var table = OperatorTable()
+    let (files, localTypes) = try renameLocalTypes(all)
+    table.localTypes = localTypes
+    for tokens in files where table.any == noPlace {
+        table.any = firstAny(tokens)
+    }
+    var out: [[Token]] = []
+    var groups: [GroupDecl] = []
+    var found: [FoundOperator] = []
+    for tokens in files {
+        var reader = OperatorReader(tokens)
+        out.append(try reader.read(found))
+        groups += reader.groups
+        found += reader.found
+        table.findPrimary(tokens)
+        table.findAliases(tokens)
+    }
+    try table.add(groups)
+    for o in found where o.fix == .infix {
+        table.operators[o.name] = o.group.isEmpty ? OperatorTable.byDefault : try table.named(o.group, o.groupAt)
+    }
+    // Every operator function implements a declared operator.
+    for tokens in out {
+        for i in 1..<max(tokens.count, 1) {
+            if case .custom(let fix, let op) = tokens[i].tok, case .punct("func") = tokens[i - 1].tok {
+                try checkImplements(fix, op, tokens[i], found)
+            }
+        }
+    }
+    return (out, table)
+}
+
+func checkImplements(_ fix: Fix, _ op: String, _ name: Token, _ found: [FoundOperator]) throws {
+    func known(_ f: Fix) -> Bool {
+        return knownOperators(f).contains(op) || (f == .infix && op == "~=")
+            || found.contains { $0.fix == f && $0.name == op }
+    }
+    if known(fix) {
+        return
+    }
+    let unary = fix == .infix && (known(.prefix) || known(.postfix))
+    throw ParseError(
+        message: unary
+        ? "unary operator implementation must have a 'prefix' or 'postfix' modifier"
+        : "operator implementation without matching operator declaration", at: name.at, end: name.end)
+}
