@@ -299,8 +299,13 @@ pub fn generate(checked: &Checked, module: &str) -> String {
         let ct = struct_c_name(*id);
         for (name, sym) in [("eq", eq), ("lt", lt)] {
             if let Some(sym) = sym {
-                writeln!(g.out, "static bool ts_op{name}_{ct}({ct} a, {ct} b) {{ return {}(a, b); }}", func(sym))
-                    .unwrap();
+                // (One that a class inherits takes the superclass.)
+                let arg = |i: usize| match checked.funcs[sym].params[i] {
+                    p @ Type::Class(c) if c != *id => format!("({})", c_type(p)),
+                    _ => String::new(),
+                };
+                let call = format!("{}({}a, {}b)", func(sym), arg(0), arg(1));
+                writeln!(g.out, "static bool ts_op{name}_{ct}({ct} a, {ct} b) {{ return {call}; }}").unwrap();
             }
         }
     }

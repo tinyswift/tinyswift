@@ -9,7 +9,7 @@ class Animal {
     func describe() -> String { "a " + Self.kind + ", " + Self.plural(2) }
     func copy() -> Self { Self() }
     var other: Self { Self.make() }
-    func same<T>(_ x: T) -> (Self, T) { (Self(), x) }
+    func same<T>(_ x: T) -> Self? { print(x); return Self() }
 }
 class Dog: Animal {
     override class var kind: String { "dog" }
@@ -26,7 +26,7 @@ let a: Animal = Puppy()
 print(a.describe(), a.copy() is Puppy, a.other.describe())
 print(Dog.twice().map { $0.describe() })
 print(Dog.plural(3), Animal.plural(1))
-print(d.same(4).0.bark())
+print(d.same(4)!.bark())
 class Counter<T> {
     let v: T
     required init(_ v: T) { self.v = v }

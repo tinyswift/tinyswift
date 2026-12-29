@@ -108,7 +108,6 @@ test/expr/unary/async_await.swift:57  # accepts: 'async' autoclosure parameter i
 test/stdlib/UnicodeMetadata.swift  # the test expects a module name of its own
 test/stmt/defer.swift:125  # accepts: initializer chaining ('super.init') cannot be nested in another expression
 test/type/self.swift:380  # accepts: cannot specialize non-generic type 'Self'
-test/type/self.swift:7  # accepts: covariant 'Self' or 'Self?' can only appear as the type of a property, subscript or method result; did you mean 'C0'?
 validation-test/Sema/type_checker_crashers_fixed/rdar27261929.swift:12  # accepts: enum case 'value' expects a single parameter of type '([O], I)'
 validation-test/Sema/type_checker_crashers_fixed/rdar28048391.swift:7  # accepts: cannot convert return expression of type 'Self.Type' to return type 'Self'
 validation-test/compiler_crashers_2_fixed/issue-55167.swift:36  # accepts: converting non-escaping value to '@convention(c) () -> Void' may allow it to escape (an ordinary closure here)

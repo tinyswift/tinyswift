@@ -226,3 +226,121 @@ extension Checker {
         }
     }
 }
+
+// Checks where the members of classes say `Self`: only the type of a
+// property that can't be set or of a result, or an optional of it.
+struct SelfTypes {
+    var first: CheckError? = nil
+
+    mutating func report(_ at: Int, _ message: String) {
+        if first == nil || first!.at > at {
+            first = CheckError(message: message, at: at)
+        }
+    }
+
+    mutating func members(_ type: String, _ body: TypeBody) {
+        let stored = body.fields.map { ($0.type, $0.nameAt) } + body.statics.map { ($0.type, $0.nameAt) }
+        for (type, at) in stored {
+            if let t = type, selfIn(t, false) != nil {
+                report(at, "stored property cannot have covariant 'Self' type")
+            }
+        }
+        for f in body.methods {
+            if let t = f.ret, selfIn(t, false) != nil {
+                result(f, t, body.methods)
+            }
+            if f.kind == "setter" || f.name == subscriptSetter {
+                continue
+            }
+            for p in f.params {
+                if let at = selfIn(p.type, true) {
+                    let name = String(type.split(separator: ".").last!)
+                    report(
+                        at,
+                        "covariant 'Self' or 'Self?' can only appear as the type of a property, subscript or method result; did you mean '\(name)'?"
+                    )
+                }
+            }
+        }
+    }
+
+    mutating func result(_ f: FuncDecl, _ t: TypeRef, _ methods: [FuncDecl]) {
+        var type = t
+        if case .optional(let inner) = t.kind {
+            type = inner
+        }
+        let isSubscript = f.name == "subscript"
+        let isProperty = f.kind == "getter" || f.kind == "staticGetter"
+        if !isSelf(type) {
+            let of = isSubscript ? "subscript element type" : isProperty ? "property type" : "method result type"
+            report(f.nameAt, "covariant 'Self' or 'Self?' can only appear at the top level of \(of)")
+        } else if isSubscript && methods.contains(where: { $0.name == subscriptSetter || $0.kind == "setter" && $0.name == f.name }) {
+            report(f.nameAt, "mutable subscript cannot have covariant 'Self' type")
+        } else if isProperty && methods.contains(where: { $0.kind == "setter" && $0.name == f.name }) {
+            report(f.nameAt, "mutable property cannot have covariant 'Self' type")
+        }
+    }
+}
+
+func isSelf(_ t: TypeRef) -> Bool {
+    if case .name("Self") = t.kind {
+        return true
+    }
+    return false
+}
+
+// Where `t` says `Self`; for a parameter, not as the result of a function.
+func selfIn(_ t: TypeRef, _ parameter: Bool) -> Int? {
+    var parts: [TypeRef] = []
+    switch t.kind {
+    case .name:
+        return isSelf(t) ? t.at : nil
+    case .optional(let x):
+        parts = [x]
+    case .array(let x):
+        parts = [x]
+    case .member(let x, _):
+        parts = [x]
+    case .dict(let k, let v):
+        parts = [k, v]
+    case .tuple(_, let all):
+        parts = all
+    case .generic(_, let all):
+        parts = all
+    case .function(let ps, let r, _):
+        parts = parameter ? ps : ps + [r]
+    default:
+        break
+    }
+    for x in parts {
+        if let at = selfIn(x, parameter) {
+            return at
+        }
+    }
+    return nil
+}
+
+extension Checker {
+    func checkSelfTypes(_ items: [Item]) throws {
+        var classes: [String: Bool] = [:]
+        for item in items {
+            if case .typeDecl(let d) = item, d.kind == "class" || d.kind == "actor" {
+                classes[d.name] = true
+            }
+        }
+        var found = SelfTypes()
+        for item in items {
+            switch item {
+            case .typeDecl(let d) where classes[d.name] != nil && !isLibraryType(d.name):
+                found.members(d.name, d.body)
+            case .extensionDecl(let e) where classes[e.name] != nil && !isLibraryType(e.name):
+                found.members(e.name, e.body)
+            default:
+                break
+            }
+        }
+        if let error = found.first {
+            throw error
+        }
+    }
+}

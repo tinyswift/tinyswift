@@ -9633,6 +9633,7 @@ test/type/self.swift:369
 test/type/self.swift:375
 test/type/self.swift:40
 test/type/self.swift:48
+test/type/self.swift:7
 test/type/subclass_composition.swift:15
 test/type/subclass_composition.swift:291
 test/type/subclass_composition.swift:293

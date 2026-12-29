@@ -200,3 +200,92 @@ pub(super) fn overrides_class_members(items: &[Item]) -> bool {
         .iter()
         .any(|i| matches!(i, Item::Struct(s) if s.is_class && s.methods.iter().any(|m| m.is_override && is_static(m))))
 }
+
+/// Checks where the members of classes say `Self`: only the type of a
+/// property that can't be set or of a result, or an optional of it.
+pub(super) fn check_types(items: &[Item]) -> Result<()> {
+    let classes: HashSet<&str> = items
+        .iter()
+        .filter_map(|i| if let Item::Struct(s) = i { s.is_class.then_some(&*s.name) } else { None })
+        .collect();
+    let mut first: Option<Diagnostic> = None;
+    let mut report = |at: Span, message: String| {
+        if first.as_ref().is_none_or(|d| d.span.start > at.start) {
+            first = Some(Diagnostic::error(at, message));
+        }
+    };
+    for item in items {
+        let (name, fields, methods, statics) = match item {
+            Item::Struct(s) if s.is_class && !stdlib::is_library(s.name_span) => {
+                (&s.name, &s.fields, &s.methods, &s.statics)
+            }
+            Item::Extension(e) if classes.contains(&*e.target) => (&e.target, &e.fields, &e.methods, &e.statics),
+            _ => continue,
+        };
+        let stored = fields.iter().map(|f| (&f.ty, f.name_span)).chain(statics.iter().map(|s| (&s.ty, s.name_span)));
+        for (t, at) in stored {
+            if t.as_ref().is_some_and(|t| self_in(t, false).is_some()) {
+                report(at, "stored property cannot have covariant 'Self' type".into());
+            }
+        }
+        for f in methods {
+            if let Some(t) = &f.ret
+                && !stdlib::is_library(f.name_span)
+                && self_in(t, false).is_some()
+            {
+                let result = if let TypeRefKind::Optional(inner, _) = &t.kind { &**inner } else { t };
+                let is_property = matches!(f.kind, FuncKind::Getter | FuncKind::StaticGetter);
+                let is_subscript = f.name == "subscript";
+                let (of, what) = match (is_subscript, is_property) {
+                    (true, _) => ("subscript element type", "subscript"),
+                    (_, true) => ("property type", "property"),
+                    _ => ("method result type", ""),
+                };
+                let setter = |g: &FuncDecl| {
+                    g.kind == FuncKind::Setter && g.name == f.name
+                        || is_subscript && g.name == crate::parser::SUBSCRIPT_SETTER
+                };
+                if !is_self(result) {
+                    let message = format!("covariant 'Self' or 'Self?' can only appear at the top level of {of}");
+                    report(f.name_span, message);
+                } else if !what.is_empty() && methods.iter().any(setter) {
+                    report(f.name_span, format!("mutable {what} cannot have covariant 'Self' type"));
+                }
+            }
+            if f.kind == FuncKind::Setter || f.name == crate::parser::SUBSCRIPT_SETTER {
+                continue;
+            }
+            for p in &f.params {
+                if let Some(at) = self_in(&p.ty, true) {
+                    let class = name.rsplit('.').next().unwrap_or(name);
+                    report(
+                        at,
+                        format!(
+                            "covariant 'Self' or 'Self?' can only appear as the type of a property, subscript or \
+                             method result; did you mean '{class}'?"
+                        ),
+                    );
+                }
+            }
+        }
+    }
+    first.map_or(Ok(()), Err)
+}
+
+fn is_self(t: &TypeRef) -> bool {
+    matches!(&t.kind, TypeRefKind::Name(n) if n == "Self")
+}
+
+/// Where `t` says `Self`; for a parameter, not as the result of a function.
+fn self_in(t: &TypeRef, parameter: bool) -> Option<Span> {
+    let one = |t: &TypeRef| self_in(t, parameter);
+    match &t.kind {
+        TypeRefKind::Name(_) => is_self(t).then_some(t.span),
+        TypeRefKind::Optional(x, _) | TypeRefKind::Array(x) | TypeRefKind::Member(x, _) => one(x),
+        TypeRefKind::Dict(k, v) => one(k).or_else(|| one(v)),
+        TypeRefKind::Tuple(all) => all.iter().find_map(|(_, x)| one(x)),
+        TypeRefKind::Generic(_, all) => all.iter().find_map(one),
+        TypeRefKind::Func(ps, r, ..) => ps.iter().find_map(one).or_else(|| if parameter { None } else { one(r) }),
+        TypeRefKind::Opaque(..) | TypeRefKind::Existential(_) => None,
+    }
+}

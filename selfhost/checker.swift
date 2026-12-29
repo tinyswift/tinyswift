@@ -2372,7 +2372,7 @@ struct Checker {
 
     // Whether nominal type `t` (or a superclass) conforms to `p`.
     func conformsTo(_ t: String, _ p: String) -> Bool {
-        if p == "Equatable" || p == "Hashable", equatable(.named(t)) && structs[t]!.isEnum {
+        if p == "Equatable" || p == "Hashable", structs[t]!.isEnum && equatable(.named(t)) {
             return true
         }
         var cur: String? = t
@@ -4165,6 +4165,7 @@ struct Checker {
         localTypes = source.localTypes
         anyPlace = source.any
         try checkRedeclared(source.items, access)
+        try checkSelfTypes(source.items)
         safety?.marked = source.unsafeSpans
         for at in source.unsafeFunctions {
             safety?.unsafeFunctions[at] = true
@@ -7418,10 +7419,11 @@ struct Checker {
     func equatable(_ t: Ty) -> Bool {
         switch t {
         case .named(let n):
-            if conformances[n]?.contains("Equatable") == true {
+            let info = structs[n]!
+            // (Also what a class inherits.)
+            if conformances[n]?.contains("Equatable") == true || info.isClass && conformsTo(n, "Equatable") {
                 return true
             }
-            let info = structs[n]!
             if !info.isEnum || constraints.payloadEnums.contains(n) {
                 return false
             }

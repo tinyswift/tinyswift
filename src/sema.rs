@@ -686,6 +686,7 @@ fn check_program(
     let access = access::Access::new(&mut program);
     if !intrinsics {
         redeclared::check(&program, &access)?;
+        dynamic_self::check_types(&program.items)?;
     }
     let mut cx = Checker {
         access,
@@ -7263,6 +7264,12 @@ impl Checker {
                     let (mut a, mut b) = (std::mem::replace(&mut **l, dummy()), std::mem::replace(&mut **r, dummy()));
                     if oc.swap {
                         std::mem::swap(&mut a, &mut b);
+                    }
+                    // An inherited one takes the superclass.
+                    for (x, p) in [&mut a, &mut b].into_iter().zip(&oc.params) {
+                        if self.upcastable(x.ty, *p) {
+                            self.convert(x, *p)?;
+                        }
                     }
                     let args = vec![Arg { label: None, value: a }, Arg { label: None, value: b }];
                     let call = ExprKind::Call {

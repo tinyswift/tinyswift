@@ -877,7 +877,7 @@ mod tests {
         ));
         // The main actor, input.
         // The main actor's code, and marks this pass doesn't follow.
-        let main = "@MainActor func f() -> Int { return 1 }\n@MainActor final class M { func g() -> Int { return 1 } }\n\
+        let main = "@MainActor func f() -> Int { return 1 }\n@MainActor class M { func g() -> Int { return 1 } }\n\
                     class N: M {}";
         assert!(!moves(main, "", "await f()"));
         assert!(!moves(main, "", "await M().g()"));

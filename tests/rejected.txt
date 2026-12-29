@@ -1568,3 +1568,34 @@ final class B: A { override func f() -> B { self } }
 // an override of a generic method that asks for more: 3:28 method does not override any method from its superclass
 class A { func f<T>(_ x: T) {} }
 class B: A { override func f<T: Equatable>(_ x: T) {} }
+
+// `Self` as a parameter of a class's method: 2:23 covariant 'Self' or 'Self?' can only appear as the type of a property, subscript or method result; did you mean 'A'?
+class A { func f(_ x: Self) {} }
+
+// an optional `Self` as a parameter, in an extension: 3:34 covariant 'Self' or 'Self?' can only appear as the type of a property, subscript or method result; did you mean 'A'?
+class A {}
+extension A { static func f(_ x: Self?) {} }
+
+// `Self` in a tuple that a class's method returns: 2:16 covariant 'Self' or 'Self?' can only appear at the top level of method result type
+class A { func f() -> (Self, Int) { (self, 1) } }
+
+// an array of `Self` from a class's property: 2:15 covariant 'Self' or 'Self?' can only appear at the top level of property type
+class A { var all: [Self] { [self] } }
+
+// a function that returns `Self` from a class's subscript: 2:11 covariant 'Self' or 'Self?' can only appear at the top level of subscript element type
+class A { subscript(i: Int) -> () -> Self { { self } } }
+
+// a stored property of type `Self?`: 2:15 stored property cannot have covariant 'Self' type
+class A { var next: Self? = nil }
+
+// a property of type `Self` that can be set: 2:15 mutable property cannot have covariant 'Self' type
+class A { var me: Self { get { self } set {} } }
+
+// a subscript of type `Self` that can be set: 2:11 mutable subscript cannot have covariant 'Self' type
+class A { subscript(i: Int) -> Self { get { self } set {} } }
+
+// the result of a function as a parameter is `Self`: ok
+class A { func f(_ make: () -> Self) -> Self? { make() } }
+
+// `Self` as a parameter in a struct: ok
+struct A { func f(_ x: Self) -> [Self] { [x] } }

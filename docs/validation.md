@@ -20,7 +20,7 @@ small programs, and runs each with tinyswift. No test file is copied here.
 
 | Kind | As in Swift | Not supported | Wrong |
 | --- | ---: | ---: | ---: |
-| Checks of the type checker: a declaration that must be accepted, or rejected on a given line | 9,859 | 6,049 | 114 |
+| Checks of the type checker: a declaration that must be accepted, or rejected on a given line | 9,860 | 6,050 | 112 |
 | Unit tests of the standard library | 86 | 844 | 0 |
 | Programs whose output is checked | 49 | 183 | 1 |
 

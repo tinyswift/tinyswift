@@ -1089,6 +1089,8 @@ pub(super) struct OperatorCall {
     /// Negate the result (`a != b` as `!(a == b)`).
     pub negate: bool,
     pub ret: Type,
+    /// The types of the operands, in the order of the call.
+    pub params: Vec<Type>,
 }
 
 impl Checker {
@@ -1141,6 +1143,7 @@ impl Checker {
                 swap: false,
                 negate: false,
                 ret: sig.ret,
+                params: sig.params,
             });
         }
         let direct = op.symbol();
@@ -1163,7 +1166,14 @@ impl Checker {
                 (self.operator_func(name, t)?, swap, negate)
             }
         };
-        Some(OperatorCall { symbol: sig.symbol.clone(), name: sig.name.clone(), swap, negate, ret: sig.ret })
+        Some(OperatorCall {
+            symbol: sig.symbol.clone(),
+            name: sig.name.clone(),
+            swap,
+            negate,
+            ret: sig.ret,
+            params: sig.params,
+        })
     }
 }
 
