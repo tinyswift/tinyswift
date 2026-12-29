@@ -8,6 +8,7 @@ test/Concurrency/toplevel/no-async-5-top-level.swift:33  # accepts: call to main
 test/Concurrency/toplevel/synchronous_mainactor.swift:12  # accepts: main actor-isolated var 'a' cannot be accessed from outside of the actor
 test/Concurrency/toplevel/synchronous_mainactor.swift:5  # accepts: top-level code variables cannot have a global actor
 test/Concurrency/toplevel/synchronous_mainactor.swift:8  # accepts: main actor-isolated var 'a' can not be referenced from a nonisolated context
+test/Constraints/assignment.swift:84  # accepts: cannot assign value of type '(Self) -> Void' to type '(C) -> Void'
 test/Constraints/diag_ambiguities.swift:80  # accepts: binary operator '/' cannot be applied to operands of type 'T' and 'Int'
 test/Constraints/diag_ambiguities.swift:95  # accepts: cannot convert value of type 'T' to expected argument type 'Int'
 test/Constraints/moveonly_tuples.swift:13  # accepts: tuple with noncopyable element type 'Butt' is not supported
