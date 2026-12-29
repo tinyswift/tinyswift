@@ -530,7 +530,7 @@ impl Declarations<'_> {
         let all = |ts: &mut dyn Iterator<Item = &TypeRef>| narrowest(ts.filter_map(|t| self.least(t)));
         match &t.kind {
             TypeRefKind::Name(n) => self.name(n),
-            TypeRefKind::Optional(t) | TypeRefKind::Array(t) => self.least(t),
+            TypeRefKind::Optional(t, _) | TypeRefKind::Array(t) => self.least(t),
             TypeRefKind::Tuple(ts) => all(&mut ts.iter().map(|(_, t)| t)),
             TypeRefKind::Dict(k, v) => all(&mut [&**k, &**v].into_iter()),
             TypeRefKind::Func(ps, r, ..) => all(&mut ps.iter().chain([&**r])),

@@ -69,7 +69,7 @@ pub(super) fn text(t: &TypeRef) -> String {
         TypeRefKind::Generic(n, args) => format!("{n}<{}>", list(args)),
         TypeRefKind::Array(e) => format!("[{}]", text(e)),
         TypeRefKind::Dict(k, v) => format!("[{}: {}]", text(k), text(v)),
-        TypeRefKind::Optional(e) => format!("({})?", text(e)),
+        TypeRefKind::Optional(e, _) => format!("({})?", text(e)),
         TypeRefKind::Tuple(ts) => {
             let elems: Vec<String> =
                 ts.iter().map(|(l, t)| format!("{}: {}", l.as_deref().unwrap_or("_"), text(t))).collect();
@@ -412,7 +412,7 @@ impl Checker {
                 None => self.aliases.get(n).map_or_else(|| t.to_string() == *n, |a| *a == t),
             },
             TypeRefKind::Array(e) => t.array_elem().is_some_and(|x| self.is_written(x, e, args)),
-            TypeRefKind::Optional(e) => t.optional_inner().is_some_and(|x| self.is_written(x, e, args)),
+            TypeRefKind::Optional(e, _) => t.optional_inner().is_some_and(|x| self.is_written(x, e, args)),
             TypeRefKind::Dict(k, v) => {
                 t.dict_types().is_some_and(|(a, b)| self.is_written(a, k, args) && self.is_written(b, v, args))
             }

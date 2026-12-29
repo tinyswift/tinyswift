@@ -1515,9 +1515,9 @@ func returningNil(_ s: Stmt, _ failable: Bool, _ caught: Bool) throws -> Stmt {
 
 // The function that stands for the calls of an initializer `init?`:
 // `static func $init(x: Int) -> Self? { do { return try Self(x: x) } catch { return nil } }`.
-func failableFactory(_ params: [FuncParam], _ throwing: Bool, _ throwsType: TypeRef?, _ at: Int, _ end: Int) throws
-    -> FuncDecl
-{
+func failableFactory(
+    _ params: [FuncParam], _ throwing: Bool, _ throwsType: TypeRef?, _ forced: Bool, _ at: Int, _ end: Int
+) throws -> FuncDecl {
     var args: [Arg] = []
     for p in params {
         if p.variadic {
@@ -1542,6 +1542,7 @@ func failableFactory(_ params: [FuncParam], _ throwing: Bool, _ throwsType: Type
         ret: TypeRef(kind: .optional(own)).placed(at, end: at), body: [Stmt.doCatch([made], [all]).placed(at, end: at)],
         at: at, nameAt: at, endAt: at, end: end)
     f.kind = "static"
+    f.ret!.isForced = forced
     return f
 }
 
@@ -1668,6 +1669,8 @@ struct TypeRef {
     var primary: [AssocReq] = []
     // Where it ends.
     var end = noPlace
+    // Whether it is written `T!` (and is a `T?`).
+    var isForced = false
 
     // From `place` to `end`, unless it has a position already.
     func placed(_ place: Int, end: Int) -> TypeRef {
@@ -1943,6 +1946,8 @@ struct Parser {
     // Inside conditions and `switch`/`for` heads, `{` starts the body,
     // not a trailing closure.
     var noTrailing = false
+    // How many types the type being read is inside of, and itself.
+    var typeDepth = 0
     // Whether the last closure header said `throws`.
     var closureThrows = false
     var closureAsync = false
@@ -2984,6 +2989,8 @@ struct Parser {
 
     mutating func typeRef() throws -> TypeRef {
         let at = here()
+        typeDepth += 1
+        defer { typeDepth -= 1 }
         return try typeRefInner().placed(at, end: lastEnd())
     }
 
@@ -3301,6 +3308,14 @@ struct Parser {
                 t = TypeRef.optional(t).placed(start, end: lastEnd())
             }
             t = TypeRef.optional(t).placed(start, end: lastEnd())
+        }
+        if isPunct("!") && !token().spaceBefore {
+            if typeDepth > 1 {
+                throw ParseError(message: "using '!' is not allowed here; perhaps '?' was intended?")
+            }
+            _ = bump()
+            t = TypeRef.optional(t).placed(start, end: lastEnd())
+            t.isForced = true
         }
         return t
     }
@@ -4109,13 +4124,14 @@ struct Parser {
             } else if isPunct("init") && !isStatic {
                 let start = here()
                 _ = bump()
-                let failable = eat("?")
+                let forced = isPunct("!")
+                let failable = eat("?") || eat("!")
                 let params = try funcParams()
                 let (throwing, throwsType) = try throwsClause()
                 if failable {
                     // Every type that conforms has the function that stands
                     // for calls of `init?`.
-                    var made = try failableFactory(params, throwing, throwsType, start, lastEnd())
+                    var made = try failableFactory(params, throwing, throwsType, forced, start, lastEnd())
                     made.body = []
                     funcs.append(made)
                     try endOfStmt()
@@ -4554,10 +4570,8 @@ struct Parser {
             } else if isPunct("init") && !isStatic {
                 let start = here()
                 _ = bump()
-                if isPunct("!") {
-                    throw ParseError(message: "initializers 'init!' are not supported yet")
-                }
-                let failable = eat("?")
+                let forced = isPunct("!")
+                let failable = eat("?") || eat("!")
                 let params = try funcParams()
                 var throwing = false
                 var throwsType: TypeRef? = nil
@@ -4579,7 +4593,7 @@ struct Parser {
                 let requires = try whereClause(&none, true)
                 let block = try returningNil(try functionBody(), failable, false)
                 if failable {
-                    var made = try failableFactory(params, throwing, throwsType, start, lastEnd())
+                    var made = try failableFactory(params, throwing, throwsType, forced, start, lastEnd())
                     made.requires = requires
                     body.methods.append(made)
                     if !throwing {
@@ -6597,7 +6611,7 @@ func typeSexpr(_ t: TypeRef) -> String {
     case .name(let n):
         return n
     case .optional(let x):
-        return "(opt \(typeSexpr(x)))"
+        return "(\(t.isForced ? "iuo" : "opt") \(typeSexpr(x)))"
     case .tuple(let labels, let elems):
         var out = "(tuple"
         for i in 0..<elems.count {

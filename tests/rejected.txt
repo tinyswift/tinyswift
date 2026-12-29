@@ -982,3 +982,20 @@ f(1)
 
 // a generic alias that names a parameter twice: 2:19 invalid redeclaration of 'T'
 typealias Pair<T, T> = (T, T)
+
+// an implicitly unwrapped type inside another: 2:13 using '!' is not allowed here; perhaps '?' was intended?
+let xs: [Int!] = []
+
+// an implicitly unwrapped element of a tuple: 2:17 using '!' is not allowed here; perhaps '?' was intended?
+func f() -> (Int!, Int) { return (1, 2) }
+
+// a copy of an implicitly unwrapped variable: 3:42 value of optional type 'Int?' must be unwrapped to a value of type 'Int'
+func f(_ x: Int) {}
+func g() { let a: Int! = 1; let b = a; f(b) }
+
+// a copy of an implicitly unwrapped property: 3:45 binary operator '+' cannot be applied to operands of type 'Int?' and 'Int'
+struct S { var n: Int! = 1 }
+func g(_ s: S) -> Int { let b = s.n; return b + 1 }
+
+// an implicitly unwrapped value of the wrong type: 2:38 cannot convert value of type 'Int' to specified type 'String'
+func g(_ s: Int!) -> String { return s }

@@ -17,7 +17,7 @@ pub(super) struct TypeDecls {
 fn match_refs<'a>(req: &TypeRef, have: &'a TypeRef, member: &str) -> Option<&'a TypeRef> {
     match (&req.kind, &have.kind) {
         (TypeRefKind::Name(n), _) if n == member || *n == format!("Self.{member}") => Some(have),
-        (TypeRefKind::Optional(a), TypeRefKind::Optional(b)) | (TypeRefKind::Array(a), TypeRefKind::Array(b)) => {
+        (TypeRefKind::Optional(a, _), TypeRefKind::Optional(b, _)) | (TypeRefKind::Array(a), TypeRefKind::Array(b)) => {
             match_refs(a, b, member)
         }
         (TypeRefKind::Dict(k1, v1), TypeRefKind::Dict(k2, v2)) => {

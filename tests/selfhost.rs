@@ -259,7 +259,7 @@ fn type_sexpr(t: &TypeRef) -> String {
     let names = |ps: &[(String, tinyswift::diag::Span)]| ps.iter().map(|p| p.0.as_str()).collect::<Vec<_>>().join(" ");
     match &t.kind {
         TypeRefKind::Name(n) => n.clone(),
-        TypeRefKind::Optional(x) => format!("(opt {})", type_sexpr(x)),
+        TypeRefKind::Optional(x, forced) => format!("({} {})", if *forced { "iuo" } else { "opt" }, type_sexpr(x)),
         TypeRefKind::Tuple(es) => {
             let es: String =
                 es.iter().map(|(l, t)| format!(" ({} {})", l.as_deref().unwrap_or("_"), type_sexpr(t))).collect();
@@ -813,7 +813,7 @@ fn ported_parser_agrees_on_files() {
 }
 
 /// The ported checker's sources.
-const CHECKER: [&str; 24] = [
+const CHECKER: [&str; 25] = [
     "lexer.swift",
     "diagnostics.swift",
     "conditional.swift",
@@ -832,6 +832,7 @@ const CHECKER: [&str; 24] = [
     "sametypes.swift",
     "redeclared.swift",
     "standins.swift",
+    "implicitunwrap.swift",
     "genericrules.swift",
     "escaping.swift",
     "library.swift",

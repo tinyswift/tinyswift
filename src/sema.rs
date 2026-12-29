@@ -21,6 +21,7 @@ mod exclusivity;
 mod existentials;
 mod generic_rules;
 pub mod holds;
+mod implicit_unwrap;
 mod initializers;
 mod inout_capture;
 mod json;
@@ -549,14 +550,14 @@ pub fn is_c_callback(t: Type) -> bool {
 /// turn `nil` into C's null pointer and back.
 fn nullable_externs(program: &mut Program) -> String {
     fn raw_optional(t: &TypeRef) -> bool {
-        matches!(&t.kind, TypeRefKind::Optional(i)
+        matches!(&t.kind, TypeRefKind::Optional(i, _)
             if matches!(&i.kind, TypeRefKind::Name(n)
                 if matches!(n.as_str(), "UnsafeMutableRawPointer" | "UnsafeRawPointer" | "OpaquePointer"))
             || typed_optional(t).is_some())
     }
     /// `UnsafeMutablePointer<T>?`: whether it is mutable, and `T`.
     fn typed_optional(t: &TypeRef) -> Option<(bool, &TypeRef)> {
-        let TypeRefKind::Optional(i) = &t.kind else { return None };
+        let TypeRefKind::Optional(i, _) = &t.kind else { return None };
         match &i.kind {
             TypeRefKind::Generic(n, args)
                 if args.len() == 1 && (n == "UnsafeMutablePointer" || n == "UnsafePointer") =>
@@ -568,7 +569,7 @@ fn nullable_externs(program: &mut Program) -> String {
     }
     fn unwrapped(t: &TypeRef) -> TypeRef {
         match &t.kind {
-            TypeRefKind::Optional(i) if raw_optional(t) => (**i).clone(),
+            TypeRefKind::Optional(i, _) if raw_optional(t) => (**i).clone(),
             _ => t.clone(),
         }
     }
@@ -674,6 +675,7 @@ fn check_program(mut program: Program, intrinsics: bool, standins: Option<standi
         scopes: vec![HashMap::new()],
         counter: 0,
         deferred: HashSet::new(),
+        implicit: implicit_unwrap::Implicit::default(),
         let_keywords: HashMap::new(),
         ret_ty: None,
         opaque: HashMap::new(),
@@ -1987,6 +1989,7 @@ struct Checker {
     /// Unique names of `let` constants declared without a value (assigned
     /// later; `definite` checks they are assigned exactly once).
     deferred: HashSet<String>,
+    implicit: implicit_unwrap::Implicit,
     /// The `let` keyword of each constant declared by a statement (by
     /// unique name), for the fix-it that makes it a `var`.
     let_keywords: HashMap<String, Span>,
@@ -2245,7 +2248,10 @@ impl Checker {
     fn resolve_type(&mut self, t: &TypeRef) -> Result<Type> {
         let name = match &t.kind {
             TypeRefKind::Name(n) => n,
-            TypeRefKind::Optional(inner) => return Ok(Type::optional(self.resolve_value_type(inner)?)),
+            TypeRefKind::Optional(inner, forced) => {
+                self.implicit.any |= *forced;
+                return Ok(Type::optional(self.resolve_value_type(inner)?));
+            }
             TypeRefKind::Array(elem) => return Ok(Type::array(self.resolve_value_type(elem)?)),
             TypeRefKind::Func(params, ret, throws, is_async) => {
                 let mut ps = Vec::new();
@@ -2437,6 +2443,7 @@ impl Checker {
                 Some(t) => self.resolve_value_type(t)?,
                 None => Type::Unknown,
             };
+            self.implicit_field(id, &f.name, f.ty.as_ref());
             // `var x: T?` starts out `nil`.
             if f.mutable && f.default.is_none() && ty.optional_inner().is_some() {
                 f.default = Some(Expr::new(ExprKind::Nil, f.span));
@@ -2721,6 +2728,7 @@ impl Checker {
             (Some(t), _) => self.resolve_type(t)?,
             (None, _) => Type::Void,
         };
+        self.implicit_result(&symbol, f.ret.as_ref());
         let defaults = f.params.iter().map(|p| p.default.clone()).collect();
         if let Some(p) = f.params.iter().find(|p| p.inout && p.default.is_some()) {
             return Err(Diagnostic::error(p.span, "cannot provide default value to inout parameter"));
@@ -2889,6 +2897,7 @@ impl Checker {
         let unique = format!("{}.{}", self.struct_info(id).name, st.name);
         st.unique = unique.clone();
         st.resolved = t;
+        self.implicit_var(&unique, st.ty.as_ref());
         self.globals.push((unique.clone(), t));
         self.statics.insert((id, st.name.clone()), VarInfo { ty: t, mutable: st.mutable, unique });
         Ok(())
@@ -4204,6 +4213,7 @@ impl Checker {
             // `consuming` parameters are mutable, like `var`s.
             let mutable = p.inout || p.convention == ParamConvention::Consuming;
             p.name = self.declare(&p.name, p.span, *ty, mutable)?;
+            self.implicit_var(&p.name, Some(&p.ty));
             if p.inout {
                 self.inout_vars.insert(p.name.clone());
             }
@@ -4449,6 +4459,7 @@ impl Checker {
                     } else {
                         *resolved = t;
                         *name = self.declare(name, *name_span, t, *mutable)?;
+                        self.implicit_var(name, ty.as_ref());
                         if !*mutable {
                             self.let_keywords.insert(name.clone(), Span::new(stmt_start, stmt_start + 3));
                         }
@@ -4479,6 +4490,7 @@ impl Checker {
                 *resolved = actual;
                 let copy = self.inout_copies_next.remove(name.as_str());
                 *name = self.declare(name, *name_span, actual, *mutable)?;
+                self.implicit_var(name, ty.as_ref());
                 if !*mutable {
                     self.let_keywords.insert(name.clone(), Span::new(stmt_start, stmt_start + 3));
                 }
@@ -4719,6 +4731,10 @@ impl Checker {
                 {
                     return Err(Diagnostic::error(s.span, "'discard self' can only appear in a consuming method"));
                 }
+                let tt = match op {
+                    AssignOp::Compound(_) => self.unwrap_implicit(target).unwrap_or(tt),
+                    AssignOp::Assign => tt,
+                };
                 self.check_assignable(target, "assign to")?;
                 // `self = value` in a noncopyable type: the new value's
                 // contents are swapped into `self`'s object, and the old
@@ -5502,6 +5518,9 @@ impl Checker {
                 return Ok(());
             }
         }
+        if self.unwrap_implicit(e).is_some() {
+            return self.convert(e, want);
+        }
         if have == Type::Nil {
             return Err(Diagnostic::error(
                 e.span,
@@ -5578,7 +5597,7 @@ impl Checker {
     }
 
     fn cond(&mut self, e: &mut Expr) -> Result<()> {
-        let t = self.expr(e, Some(Type::Bool))?;
+        let t = self.unwrapped(e, Some(Type::Bool))?;
         if t != Type::Bool {
             return Err(Diagnostic::error(
                 e.span,
@@ -6007,9 +6026,17 @@ impl Checker {
                     self.check_self_set(Some(("property access", field)), *fspan)?;
                     self.unset = None;
                 }
+                let again = self.implicit.any.then(|| (**base).clone());
                 let bt = self.expr(base, None);
                 self.unset = outer;
                 let bt = bt?;
+                if let Some(base_again) = again
+                    && self.unwrap_implicit(base).is_some()
+                {
+                    let span = base_again.span;
+                    **base = Expr::new(ExprKind::ForceUnwrap(Box::new(base_again)), span);
+                    return self.expr(e, expected);
+                }
                 if let Some(sig) = self.extension_getter(bt, field, *fspan)? {
                     let ExprKind::Member(base, _, nspan) = std::mem::replace(&mut e.kind, ExprKind::Nil) else {
                         unreachable!()
@@ -6589,7 +6616,7 @@ impl Checker {
                 Type::tuple(types)
             }
             ExprKind::TupleField(base, i) => {
-                let bt = self.expr(base, None)?;
+                let bt = self.unwrapped(base, None)?;
                 let Some(elems) = bt.tuple_elems() else {
                     return Err(Diagnostic::error(e.span, format!("value of type '{bt}' has no member '{i}'")));
                 };
@@ -6606,7 +6633,7 @@ impl Checker {
             ExprKind::Paren(inner) => self.expr(inner, expected)?,
             ExprKind::Unary(op, inner) => {
                 let op = *op;
-                let t = self.expr(inner, expected)?;
+                let t = self.unwrapped(inner, expected)?;
                 let ok = match op {
                     UnOp::Neg => t.is_float() || t.int_info().is_some_and(|(_, signed)| signed),
                     UnOp::Not => t == Type::Bool,
@@ -6634,8 +6661,8 @@ impl Checker {
                 }
                 if is_shift(op) {
                     // `x << n`: `n` may be any integer type; the result has the type of `x`.
-                    let lt = self.expr(l, expected.filter(|t| t.is_integer()))?;
-                    let rt = self.expr(r, None)?;
+                    let lt = self.unwrapped(l, expected.filter(|t| t.is_integer()))?;
+                    let rt = self.unwrapped(r, None)?;
                     if !lt.is_integer() || !rt.is_integer() {
                         return Err(Diagnostic::error(
                             e.span,
@@ -6668,7 +6695,7 @@ impl Checker {
                             || (is_str_lit(l) && !is_str_lit(r))
                             || (is_collection_lit(l) && !is_collection_lit(r)))
                 {
-                    let rt = self.expr(r, hint)?;
+                    let rt = self.operand_of(op, r, hint)?;
                     // `opt == 2`, `s.first == "a"`: the literal takes the
                     // optional's wrapped type, then becomes optional below.
                     let rbase =
@@ -6682,9 +6709,9 @@ impl Checker {
                     } else {
                         hint
                     };
-                    (self.expr(l, lhint)?, rt)
+                    (self.operand_of(op, l, lhint)?, rt)
                 } else {
-                    let lt = self.expr(l, hint)?;
+                    let lt = self.operand_of(op, l, hint)?;
                     let lbase =
                         if is_literal_expr(r) || is_str_lit(r) { lt.optional_inner().unwrap_or(lt) } else { lt };
                     let rhint = if is_implicit_member(r)
@@ -6696,7 +6723,7 @@ impl Checker {
                     } else {
                         hint
                     };
-                    (lt, self.expr(r, rhint)?)
+                    (lt, self.operand_of(op, r, rhint)?)
                 };
                 // Pointer arithmetic and identity.
                 if let Some((pt, _)) = lt.pointer_info() {
@@ -6858,7 +6885,7 @@ impl Checker {
                 Type::array(elem)
             }
             ExprKind::DictDefault(base, key, dflt) => {
-                let bt = self.expr(base, None)?;
+                let bt = self.unwrapped(base, None)?;
                 let Some((k, v)) = bt.dict_types() else {
                     return Err(Diagnostic::error(
                         e.span,
@@ -6913,7 +6940,7 @@ impl Checker {
                 return self.slice(e);
             }
             ExprKind::Subscript(base, _) => {
-                let bt = self.expr(base, None)?;
+                let bt = self.unwrapped(base, None)?;
                 if let Some(t) = self.extension_subscript(e)? {
                     return Ok(t);
                 }
@@ -7542,7 +7569,31 @@ impl Checker {
                 let unchecked_recv = (matches!(recv.kind, ExprKind::Name(_) | ExprKind::Member(..))
                     || plain_expr(recv))
                 .then(|| (**recv).clone());
+                let again = self.implicit.any.then(|| (**recv).clone());
                 let rt = self.expr(recv, None)?;
+                if let Some(recv_again) = again
+                    && self.unwrap_implicit(recv).is_some()
+                {
+                    // The optional has these, too, and comes first.
+                    let of_optional = match name.as_str() {
+                        "map" => "__tsOptionalMap",
+                        "flatMap" => "__tsOptionalFlatMap",
+                        _ => "",
+                    };
+                    if !of_optional.is_empty() && matches!(args.as_slice(), [a] if a.label.is_none()) {
+                        let all = vec![Arg { label: None, value: recv_again.clone() }, args[0].clone()];
+                        let callee = Callee::Name(of_optional.into(), *name_span);
+                        let call = ExprKind::Call { callee, args: all, target: CallTarget::Unresolved };
+                        let mut call = Expr::new(call, span);
+                        if let Ok(t) = self.expr(&mut call, expected) {
+                            *e = call;
+                            return Ok(t);
+                        }
+                    }
+                    let span = recv_again.span;
+                    **recv = Expr::new(ExprKind::ForceUnwrap(Box::new(recv_again)), span);
+                    return self.call(e, expected);
+                }
                 // `rawSpan.unsafeLoad(fromByteOffset: i, as: T.self)` ...
                 let load = self.raw_span_call(rt, name, *name_span, args)?;
                 let expected = load.or(expected);
@@ -7919,7 +7970,7 @@ impl Checker {
                 return self.member_call(e, id, expected);
             }
             Callee::Value(f) => {
-                let ft = self.expr(f, None)?;
+                let ft = self.unwrapped(f, None)?;
                 if ft.func_parts().is_none() {
                     return Err(Diagnostic::error(f.span, format!("cannot call value of non-function type '{ft}'")));
                 }
@@ -8199,10 +8250,11 @@ impl Checker {
         let name = self.implicit_member_name(&name, Some(&labels), name_span.start).unwrap_or(name);
         // A variable or property of function type.
         let fn_valued = match self.lookup(&name) {
-            Some(Resolved::Var(v)) => v.ty.func_parts().is_some(),
+            Some(Resolved::Var(v)) => v.ty.func_parts().is_some() || self.implicit_function(v.ty, None, &v.unique),
             Some(Resolved::SelfField) => {
                 let id = self.self_ctx.unwrap().0;
-                self.struct_info(id).field(&name).is_some_and(|(_, f)| f.ty.func_parts().is_some())
+                let field = self.struct_info(id).field(&name);
+                field.is_some_and(|(_, f)| f.ty.func_parts().is_some() || self.implicit_function(f.ty, Some(id), &name))
             }
             _ => false,
         };
@@ -8514,7 +8566,7 @@ impl Checker {
         // A stored property holding a closure: `obj.handler(x)`.
         if !self.methods.contains_key(&key)
             && let Some((_, f)) = self.struct_info(id).field(name)
-            && f.ty.func_parts().is_some()
+            && (f.ty.func_parts().is_some() || self.implicit_function(f.ty, Some(id), name))
         {
             let ft = f.ty;
             let Callee::Method(recv, name, nspan) = std::mem::replace(callee, Callee::Name(String::new(), span)) else {
@@ -8522,6 +8574,7 @@ impl Checker {
             };
             let mut m = Expr::new(ExprKind::Member(recv, name, nspan), span);
             m.ty = ft;
+            let ft = self.unwrap_implicit(&mut m).unwrap_or(ft);
             *callee = Callee::Value(Box::new(m));
             let r = self.closure_args(args, ft, span)?;
             *target = CallTarget::Closure;
@@ -9556,6 +9609,7 @@ impl Checker {
                     continue;
                 }
                 let unique = self.declare(&name, sp, pty, false)?;
+                self.implicit_var(&unique, c.params.get(i).and_then(|p| p.1.as_ref()));
                 match c.params.get_mut(i) {
                     Some(p) => p.0 = unique,
                     None => c.params.push((unique, None, sp)),
@@ -10034,6 +10088,7 @@ impl Checker {
         if !inout {
             return Err(Diagnostic::error(a.value.span, format!("'&' used with non-inout argument of type '{t}'")));
         }
+        let t = if t != want { self.unwrap_implicit(inner).unwrap_or(t) } else { t };
         if t != want {
             return Err(Diagnostic::error(
                 inner.span,
@@ -10716,7 +10771,7 @@ fn unify(
                 }
             }
         }
-        TypeRefKind::Optional(inner) => match t.optional_inner() {
+        TypeRefKind::Optional(inner, _) => match t.optional_inner() {
             Some(ti) => unify(inner, ti, names, bound, span, inst),
             None => unify(inner, t, names, bound, span, inst),
         },
@@ -11033,7 +11088,7 @@ fn contains_bind(e: &Expr) -> bool {
 fn sig_params_throw(f: &FuncDecl) -> bool {
     f.params.iter().any(|p| {
         let t = match &p.ty.kind {
-            TypeRefKind::Optional(inner) => inner,
+            TypeRefKind::Optional(inner, _) => inner,
             _ => &p.ty,
         };
         matches!(t.kind, TypeRefKind::Func(_, _, true, _))

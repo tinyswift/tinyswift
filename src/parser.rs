@@ -41,6 +41,7 @@ pub fn parse_source(tokens: Vec<Token>, source: Option<std::rc::Rc<crate::diag::
         vars_from: None,
         same_access: Vec::new(),
         loop_depth: 0,
+        type_depth: 0,
         switch_depth: 0,
         labels: Vec::new(),
         no_trailing: false,
@@ -736,6 +737,8 @@ struct Parser {
     /// The precedence group of the operator to the left of the operand here.
     left_group: Option<usize>,
     loop_depth: usize,
+    /// How many types the type that is read here is inside of, and itself.
+    type_depth: usize,
     switch_depth: usize,
     /// Enclosing statement labels, and whether each labels a loop.
     labels: Vec<(String, bool)>,
@@ -1355,6 +1358,13 @@ impl Parser {
     }
 
     fn type_ref(&mut self) -> Result<TypeRef> {
+        self.type_depth += 1;
+        let t = self.type_ref_inner();
+        self.type_depth -= 1;
+        t
+    }
+
+    fn type_ref_inner(&mut self) -> Result<TypeRef> {
         // `sending T` (region-based isolation is not checked).
         if matches!(self.peek(), Tok::Ident(n) if n == "sending")
             && matches!(self.peek_at(1), Tok::Ident(_) | Tok::LParen | Tok::LBracket)
@@ -1545,7 +1555,7 @@ impl Parser {
                 self.bump();
                 let arg = Box::new(self.type_ref()?);
                 let end = self.close_angle()?;
-                let kind = if name == "Array" { TypeRefKind::Array(arg) } else { TypeRefKind::Optional(arg) };
+                let kind = if name == "Array" { TypeRefKind::Array(arg) } else { TypeRefKind::Optional(arg, false) };
                 TypeRef { kind, span: span.to(end) }
             } else if *self.peek() == Tok::Lt && !self.tok().space_before {
                 self.bump();
@@ -1683,8 +1693,15 @@ impl Parser {
             let end = self.bump().span;
             let span = t.span.to(end);
             for _ in 0..levels {
-                t = TypeRef { kind: TypeRefKind::Optional(Box::new(t)), span };
+                t = TypeRef { kind: TypeRefKind::Optional(Box::new(t), false), span };
             }
+        }
+        if *self.peek() == Tok::Bang && !self.tok().space_before {
+            if self.type_depth > 1 {
+                return Err(Diagnostic::error(self.span(), "using '!' is not allowed here; perhaps '?' was intended?"));
+            }
+            let span = t.span.to(self.bump().span);
+            t = TypeRef { kind: TypeRefKind::Optional(Box::new(t), true), span };
         }
         Ok(t)
     }
@@ -2247,17 +2264,16 @@ impl Parser {
                 }
                 Tok::Init if !is_static => {
                     let start = self.bump().span;
-                    if *self.peek() == Tok::Bang {
-                        return Err(Diagnostic::error(self.span(), "initializers 'init!' are not supported yet"));
-                    }
-                    let failable = self.eat(&Tok::Question);
+                    let forced = *self.peek() == Tok::Bang;
+                    let failable = self.eat(&Tok::Question) || self.eat(&Tok::Bang);
                     let params = self.params()?;
                     let mut throws = self.throws_clause()?;
                     let requires = self.where_clause(&mut [], true)?;
                     let mut body_block = self.func_body_block()?;
                     return_nil(&mut body_block, failable, false)?;
                     if failable {
-                        let made = failable_factory(&params, throws.as_ref(), &requires, start, self.prev_span())?;
+                        let made =
+                            failable_factory(&params, throws.as_ref(), forced, &requires, start, self.prev_span())?;
                         body.methods.push(made);
                         throws = throws.or_else(|| Some(Some(named_type(NO_VALUE, start))));
                     }
@@ -2390,7 +2406,7 @@ impl Parser {
             ownership: Ownership::Strong,
             name: hidden.clone(),
             name_span: span,
-            ty: Some(TypeRef { kind: TypeRefKind::Optional(Box::new(ty.clone())), span: ty.span }),
+            ty: Some(TypeRef { kind: TypeRefKind::Optional(Box::new(ty.clone()), false), span: ty.span }),
             default: Some(Expr::new(ExprKind::Nil, span)),
             span,
         });
@@ -2891,7 +2907,7 @@ impl Parser {
             let (name, args) = match t.kind {
                 TypeRefKind::Array(e) => ("Array", vec![*e]),
                 TypeRefKind::Dict(k, v) => ("Dictionary", vec![*k, *v]),
-                TypeRefKind::Optional(w) => ("Optional", vec![*w]),
+                TypeRefKind::Optional(w, _) => ("Optional", vec![*w]),
                 _ => unreachable!(),
             };
             target = name.to_string();
@@ -3123,12 +3139,14 @@ impl Parser {
                 }
                 Tok::Init if !is_static => {
                     let ispan = self.bump().span;
-                    if self.eat(&Tok::Question) {
+                    let forced = *self.peek() == Tok::Bang;
+                    if self.eat(&Tok::Question) || self.eat(&Tok::Bang) {
                         // Every type that conforms has the function that
                         // stands for calls of `init?`.
                         let params = self.params()?;
                         let throws = self.throws_clause()?;
-                        let mut made = failable_factory(&params, throws.as_ref(), &[], ispan, self.prev_span())?;
+                        let mut made =
+                            failable_factory(&params, throws.as_ref(), forced, &[], ispan, self.prev_span())?;
                         made.body = Block::default();
                         funcs.push(made);
                         self.end_of_stmt()?;
@@ -5169,6 +5187,7 @@ impl Parser {
                                 expanding: 0,
                                 left_group: None,
                                 loop_depth: 0,
+                                type_depth: 0,
                                 switch_depth: 0,
                                 labels: Vec::new(),
                                 no_trailing: false,
@@ -5540,6 +5559,7 @@ fn return_nil(b: &mut Block, failable: bool, caught: bool) -> Result<()> {
 pub fn failable_factory(
     params: &[Param],
     throws: Option<&Option<TypeRef>>,
+    forced: bool,
     requires: &[Requirement],
     span: Span,
     end: Span,
@@ -5573,7 +5593,7 @@ pub fn failable_factory(
         cast: None,
     };
     let body = Block { stmts: vec![stmt(StmtKind::Return(Some(made)))] };
-    let ret = TypeRef { kind: TypeRefKind::Optional(Box::new(named_type("Self", span))), span };
+    let ret = TypeRef { kind: TypeRefKind::Optional(Box::new(named_type("Self", span)), forced), span };
     Ok(FuncDecl {
         body_end: None,
         is_override: false,
@@ -5609,7 +5629,7 @@ fn memberwise_init(fields: &[FieldDecl], span: Span) -> FuncDecl {
             label: Some(f.name.clone()),
             name: f.name.clone(),
             default: f.default.clone().or_else(|| {
-                let starts_nil = f.mutable && matches!(ty.kind, TypeRefKind::Optional(_));
+                let starts_nil = f.mutable && matches!(ty.kind, TypeRefKind::Optional(_, _));
                 starts_nil.then(|| Expr::new(ExprKind::Nil, f.span))
             }),
             ty,

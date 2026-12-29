@@ -130,6 +130,9 @@ extension Lower {
         if !c.access.shared.isEmpty {
             e = c.renamed(e)
         }
+        if !c.implicitNames.isEmpty {
+            e = c.withForced(e)
+        }
         switch e.kind {
         case .paren(let x):
             return try place(x)
@@ -562,7 +565,8 @@ extension Lower {
         }
         for k in 0..<args.count {
             if case .inOut(let x) = args[k].value.kind {
-                let p = try self.place(x)
+                let implicit = optionalInner(sig.params[k]) == nil && c.isImplicit(x)
+                let p = try self.place(implicit ? .force(x) : x)
                 f.pending += p.holds
                 places.append((p, ids.count))
                 ids.append(-1)

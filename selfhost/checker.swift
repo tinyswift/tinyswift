@@ -423,6 +423,8 @@ struct VarInfo {
     var deferred = false
     // Where the `let` of its declaration is.
     var letAt = noPlace
+    // Declared `T!`.
+    var isImplicit = false
     // A weak or unowned capture.
     var isReference = false
     // An `inout` parameter (closures may not capture it).
@@ -442,6 +444,8 @@ struct Sig {
     // Methods only: whether it may change `self`.
     var isMutating = false
     var isAsync = false
+    // Declared `-> T!`.
+    var isImplicit = false
     // Existential requirements: "normal" or "getter".
     var kind = "normal"
     // Which parameters are `inout` (empty when none are).
@@ -525,6 +529,8 @@ struct FieldInfo {
     let hasDefault: Bool
     // `weak var`: starts out `nil` and needs no initial value.
     var weak = false
+    // Declared `T!`.
+    var isImplicit = false
 }
 
 struct CaseInfo {
@@ -1671,6 +1677,8 @@ struct Checker {
     var finalClasses: [String] = []
     // How many optional chains (`a?.b`) enclose the expression.
     var optDepth = 0
+    // What is declared with a type `T!` (see implicitunwrap.swift).
+    var implicitNames: [String: Bool] = [:]
     // Where the name `mutableSpan` is, if the initial value of the variable
     // being declared is `place.mutableSpan`: the span uses the place while
     // it lasts, which selfhost/access.swift can only tell for a variable.
@@ -2232,6 +2240,7 @@ struct Checker {
             for r in d.props where !r.isStatic {
                 var sig = Sig(name: r.name, labels: [], params: [], ret: try resolve(r.type))
                 sig.kind = "getter"
+                sig.isImplicit = r.type.isForced
                 out.append(sig)
             }
         }
@@ -2424,6 +2433,10 @@ struct Checker {
             rules.allocates("wrapping a value in an 'any' type", e.at, e.end)
         }
         if !convertible(have, want) {
+            if let e = value, let inner = optionalInner(have), isImplicit(e, want) {
+                try convert(inner, want, Expr.force(e).placed(like: e), note)
+                return
+            }
             do {
                 try convertFunction(have, want)
             } catch let error as CheckError {
@@ -2507,7 +2520,9 @@ struct Checker {
                 return .variable(v)
             }
             for g in structs[s]!.staticGetters where g.name == name {
-                return .variable(VarInfo(ty: g.ret, mutable: false))
+                var v = VarInfo(ty: g.ret, mutable: false)
+                v.isImplicit = g.isImplicit
+                return .variable(v)
             }
         }
         if let v = scopes[0][name] {
@@ -2520,7 +2535,9 @@ struct Checker {
                 return .variable(v)
             }
             for get in g.staticGetters where get.name == name {
-                return .variable(VarInfo(ty: get.ret, mutable: false))
+                var v = VarInfo(ty: get.ret, mutable: false)
+                v.isImplicit = get.isImplicit
+                return .variable(v)
             }
         }
         return .none
@@ -2582,7 +2599,9 @@ struct Checker {
             return v
         }
         for g in structs[t]!.staticGetters where g.name == field {
-            return VarInfo(ty: g.ret, mutable: false, label: "\(t).\(field)")
+            var v = VarInfo(ty: g.ret, mutable: false, label: "\(t).\(field)")
+            v.isImplicit = g.isImplicit
+            return v
         }
         return nil
     }
@@ -2765,6 +2784,12 @@ struct Checker {
                     throw CheckError(message: "invalid redeclaration of '\(p.name)'", at: p.nameAt)
                 }
                 protocols[p.name] = p
+                for r in p.props {
+                    _ = noteImplicit(r.name, r.type)
+                }
+                for f in p.funcs {
+                    _ = noteImplicit(f.name, f.ret)
+                }
                 protocolOrder.append(p.name)
             case .extensionDecl(let e):
                 if e.copyableWhere != nil {
@@ -3964,6 +3989,7 @@ struct Checker {
         }
         sig.isMutating = f.isMutating
         sig.isAsync = f.isAsync
+        sig.isImplicit = noteImplicit(f.name, f.ret)
         sig.nonisolated = f.nonisolated
         sig.externC = f.externC != nil
         sig.throwsType = throwsType
@@ -4788,6 +4814,7 @@ struct Checker {
             }
             var fi = FieldInfo(name: f.name, ty: ty, mutable: f.mutable, hasDefault: hasDefault)
             fi.weak = f.ownership == "weak"
+            fi.isImplicit = noteImplicit(f.name, f.type)
             info.fields.append(fi)
         }
         structs[name] = info
@@ -4889,6 +4916,7 @@ struct Checker {
         var info = structs[name]!
         staticDecls["\(name).\(st.name)"] = st
         info.statics[st.name] = VarInfo(ty: t, mutable: st.mutable, label: "\(name).\(st.name)")
+        info.statics[st.name]!.isImplicit = noteImplicit(st.name, st.type)
         structs[name] = info
     }
 
@@ -6071,6 +6099,7 @@ struct Checker {
         for k in 0..<f.params.count {
             try declare(f.params[k].name, sig.params[k], f.params[k].isInout || f.params[k].convention == "consuming",
                 f.params[k].at, end: f.params[k].end)
+            implicitVariable(f.params[k].name, f.params[k].type)
             if f.params[k].isInout {
                 scopes[scopes.count - 1][f.params[k].name]!.isInout = true
             } else if case .function = f.params[k].type.kind, !f.params[k].escaping, f.kind != "setter" {
@@ -6303,6 +6332,7 @@ struct Checker {
                 // `var x: T?` starts as `nil`; other values are assigned
                 // later (`checkDefinite` checks the uses).
                 try declare(name, want, mutable, s.namesAt.first ?? noPlace)
+                implicitVariable(name, ty)
                 if !mutable {
                     scopes[scopes.count - 1][name]!.deferred = true
                     scopes[scopes.count - 1][name]!.letAt = s.at
@@ -6327,6 +6357,7 @@ struct Checker {
                 break
             }
             try declare(name, actual, mutable, s.namesAt.first ?? noPlace)
+            implicitVariable(name, ty)
             if !mutable {
                 scopes[scopes.count - 1][name]!.letAt = s.at
             }
@@ -7436,7 +7467,8 @@ struct Checker {
         throw setterError(setter.name, place, "assign to")
     }
 
-    mutating func assign(_ target: Expr, _ op: String, _ value: Expr) throws {
+    mutating func assign(_ written: Expr, _ op: String, _ value: Expr) throws {
+        let target = op == "=" ? withForced(written) : forced(written)
         // `a?.b = v` is `if let t = a { t.b = v }`, writing a struct back
         // (`if var t = a { t.b = v; a = t }`).
         if case .optional(let inner) = target.kind {
@@ -7678,7 +7710,7 @@ struct Checker {
     }
 
     mutating func cond(_ e: Expr) throws {
-        let t = try expr(e, .bool)
+        let t = try expr(forced(e), .bool)
         switch t {
         case .bool:
             return
@@ -7883,6 +7915,9 @@ struct Checker {
             }
         default:
             break
+        }
+        if !implicitNames.isEmpty {
+            e = withForced(e)
         }
         var expected = expected
         if let t = expected, case .unknown = t {
@@ -8967,7 +9002,11 @@ struct Checker {
             let want = sig.params[k]
             let inout = k < sig.inouts.count && sig.inouts[k]
             if case .inOut(let inner) = args[k].value.kind {
-                let t = try expr(inner, want)
+                let inner = withForced(inner)
+                var t = try expr(inner, want)
+                if !same(t, want), let u = optionalInner(t), isImplicit(inner) {
+                    t = u
+                }
                 if !inout {
                     throw CheckError(
                         message: "'&' used with non-inout argument of type '\(display(t))'", at: args[k].value.at, end: args[k].value.end)
@@ -9658,6 +9697,7 @@ struct Checker {
                 let name = i < c.params.count ? c.params[i].name : "$\(i)"
                 if name != "_" {
                     try declare(name, ptys[i], ofLock, i < c.params.count ? c.params[i].at : noPlace)
+                    implicitVariable(name, i < c.params.count ? c.params[i].type : nil)
                 }
             }
             var body = c.body
@@ -10955,7 +10995,7 @@ struct Checker {
                 else {
                     continue
                 }
-                var made = try failableFactory(own.params, false, nil, at, end)
+                var made = try failableFactory(own.params, false, nil, false, at, end)
                 made.requires = own.requires
                 forwarded.append("\(n) static \(failableName)(\(labelsText(labels)))")
                 methods.append(made)
@@ -11009,6 +11049,11 @@ struct Checker {
         }
         if case .tryExpr("forced", _) = e.kind {
             return e
+        }
+        // An initializer `init!` may be one that traps instead.
+        if !failable && failables(to).contains(where: { $0.labels == labels && $0.isImplicit }) {
+            directInits[inner.at] = true
+            return Expr(kind: .tryExpr("forced", e)).placed(like: e)
         }
         if !failable {
             throw CheckError(
@@ -12712,6 +12757,7 @@ struct Mover {
             let owned = k < sig.owned.count && sig.owned[k]
             let storage = p.isInout ? "inout" : owned ? "owned" : "borrowed"
             c.scopes[c.scopes.count - 1][p.name] = VarInfo(ty: t, mutable: p.isInout || p.convention == "consuming")
+            c.implicitVariable(p.name, p.type)
             bindVar(p.name, MoveVar(storage: storage, nc: c.isNoncopyable(t), loopDepth: 0))
         }
         if f.kind != "init" {

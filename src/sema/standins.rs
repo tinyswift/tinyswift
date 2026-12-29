@@ -61,7 +61,7 @@ fn generic(name: &str, args: Vec<TypeRef>, span: Span) -> TypeRef {
     let mut args = args;
     let kind = match (name, args.len()) {
         ("Array", 1) => TypeRefKind::Array(Box::new(args.remove(0))),
-        ("Optional", 1) => TypeRefKind::Optional(Box::new(args.remove(0))),
+        ("Optional", 1) => TypeRefKind::Optional(Box::new(args.remove(0)), false),
         ("Dictionary", 2) => {
             let value = args.pop().unwrap();
             TypeRefKind::Dict(Box::new(args.pop().unwrap()), Box::new(value))
@@ -85,7 +85,7 @@ pub(crate) fn replaced(t: &TypeRef, map: &[(String, TypeRef)]) -> TypeRef {
                 _ => t.kind.clone(),
             }
         }
-        TypeRefKind::Optional(a) => TypeRefKind::Optional(Box::new(go(a))),
+        TypeRefKind::Optional(a, forced) => TypeRefKind::Optional(Box::new(go(a)), *forced),
         TypeRefKind::Array(a) => TypeRefKind::Array(Box::new(go(a))),
         TypeRefKind::Dict(k, v) => TypeRefKind::Dict(Box::new(go(k)), Box::new(go(v))),
         TypeRefKind::Tuple(all) => TypeRefKind::Tuple(all.iter().map(|(l, a)| (l.clone(), go(a))).collect()),
@@ -365,7 +365,7 @@ impl<'a> Maker<'a> {
         }
         if has("IteratorProtocol") {
             let element = named(format!("{name}.Element"), span);
-            let result = TypeRef { kind: TypeRefKind::Optional(Box::new(element)), span };
+            let result = TypeRef { kind: TypeRefKind::Optional(Box::new(element), false), span };
             let mut next = member(FuncKind::Normal, "next", Vec::new(), Some(result), span);
             next.mutating = true;
             other(next);
@@ -521,7 +521,7 @@ impl<'a> Maker<'a> {
         };
         let inner: Vec<&TypeRef> = match &t.kind {
             TypeRefKind::Name(_) | TypeRefKind::Opaque(..) | TypeRefKind::Existential(_) => return,
-            TypeRefKind::Optional(a) | TypeRefKind::Array(a) => vec![a],
+            TypeRefKind::Optional(a, _) | TypeRefKind::Array(a) => vec![a],
             TypeRefKind::Dict(k, v) => {
                 need(k, "Hashable");
                 vec![k, v]

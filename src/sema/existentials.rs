@@ -4,6 +4,7 @@
 //! pointer to a witness table: one function per requirement of `P` (and of
 //! the protocols it inherits), in the order `existential_reqs` lists them.
 
+use super::implicit_unwrap::is_forced;
 use super::*;
 
 /// A requirement callable on an `any P` value: a method or a property getter.
@@ -16,6 +17,8 @@ pub struct Req {
     pub params: Vec<Type>,
     pub ret: Type,
     pub mutating: bool,
+    /// Declared `-> T!`.
+    pub implicit: bool,
     /// The error type a throwing method requirement throws.
     pub throws: Option<Type>,
 }
@@ -35,7 +38,7 @@ const SELF_PROTOCOLS: [&str; 6] = ["Equatable", "Hashable", "Comparable", "Seque
 fn mentions_self(t: &TypeRef) -> bool {
     match &t.kind {
         TypeRefKind::Name(n) => n == "Self",
-        TypeRefKind::Optional(i) | TypeRefKind::Array(i) => mentions_self(i),
+        TypeRefKind::Optional(i, _) | TypeRefKind::Array(i) => mentions_self(i),
         TypeRefKind::Dict(k, v) => mentions_self(k) || mentions_self(v),
         TypeRefKind::Tuple(es) => es.iter().any(|(_, t)| mentions_self(t)),
         TypeRefKind::Func(ps, r, ..) => ps.iter().any(mentions_self) || mentions_self(r),
@@ -96,6 +99,7 @@ impl Checker {
                     params: vec![],
                     ret: Type::String,
                     mutating: false,
+                    implicit: false,
                     throws: None,
                 });
                 continue;
@@ -126,6 +130,7 @@ impl Checker {
                     params: sig.params,
                     ret: sig.ret,
                     mutating: f.mutating,
+                    implicit: is_forced(f.ret.as_ref()),
                     throws: sig.throws,
                 });
             }
@@ -141,6 +146,7 @@ impl Checker {
                     params: vec![],
                     ret,
                     mutating: false,
+                    implicit: is_forced(Some(&pr.ty)),
                     throws: None,
                 });
             }
@@ -170,6 +176,7 @@ impl Checker {
                     params: if f.kind == FuncKind::Getter { vec![] } else { sig.params },
                     ret: sig.ret,
                     mutating: false,
+                    implicit: false,
                     throws: sig.throws,
                 });
             }
@@ -269,6 +276,9 @@ impl Checker {
         let r = reqs[slot].clone();
         if r.mutating {
             return Err(Diagnostic::error(span, format!("cannot use mutating member '{name}' on an 'any' value yet")));
+        }
+        if r.implicit {
+            self.implicit_requirement(t, slot);
         }
         Ok((slot, r))
     }

@@ -835,6 +835,11 @@ final class Lower {
         if same(v.ty, want) {
             return v
         }
+        if !c.implicitNames.isEmpty, let inner = optionalInner(v.ty), !c.convertible(v.ty, want) {
+            // Of something declared `T!`.
+            check(isSome(v), "Unexpectedly found nil while unwrapping an Optional value")
+            return try coerce(payload(v), want)
+        }
         switch want {
         case .optional(let inner):
             if case .null = v.ty {
@@ -1175,6 +1180,7 @@ final class Lower {
             } else {
                 try declare(p.name, v, p.convention == "consuming")
             }
+            c.implicitVariable(p.name, p.type)
         }
         // Those are returned instead of released.
         for uid in finals {

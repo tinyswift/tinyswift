@@ -785,7 +785,7 @@ impl Checker {
                 if let Some(own) = own
                     && !methods.iter().filter(same).any(|m| is_named(&m.name, FAILABLE))
                 {
-                    let made = crate::parser::failable_factory(&own.params, None, &own.requires, span, span)?;
+                    let made = crate::parser::failable_factory(&own.params, None, false, &own.requires, span, span)?;
                     self.forwarded.insert((ty.to_string(), member_key(FuncKind::Static, FAILABLE), labels));
                     methods.push(made);
                 }
@@ -831,6 +831,13 @@ impl Checker {
                 if let ExprKind::ForceUnwrap(inner) = &mut e.kind {
                     let call = std::mem::replace(&mut **inner, Expr::new(ExprKind::Nil, e.span));
                     *e = Expr::new(ExprKind::Try(TryKind::Forced, Box::new(call)), e.span);
+                    continue;
+                }
+                // An initializer `init!` may be one that traps instead.
+                let key = (owner, member_key(FuncKind::Static, FAILABLE), labels.clone());
+                if !failable && self.methods.get(&key).is_some_and(|m| self.is_implicit_result(&m.symbol)) {
+                    let call = std::mem::replace(e, Expr::new(ExprKind::Nil, s.span));
+                    *e = Expr::new(ExprKind::Try(TryKind::Forced, Box::new(call)), s.span);
                     continue;
                 }
                 if !failable {

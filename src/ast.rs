@@ -395,7 +395,8 @@ pub struct TypeRef {
 #[derive(Clone, Debug)]
 pub enum TypeRefKind {
     Name(String),
-    Optional(Box<TypeRef>),
+    /// `T?`, or `T!` if `true`.
+    Optional(Box<TypeRef>, bool),
     Tuple(Vec<(Option<String>, TypeRef)>),
     Array(Box<TypeRef>),
     Dict(Box<TypeRef>, Box<TypeRef>),

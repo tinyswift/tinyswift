@@ -130,6 +130,9 @@ extension Lower {
         if !c.access.shared.isEmpty {
             e = c.renamed(e)
         }
+        if !c.implicitNames.isEmpty {
+            e = c.withForced(e)
+        }
         switch e.kind {
         case .paren(let x), .awaitExpr(let x), .tryExpr("plain", let x):
             return try lower(x, expected)
@@ -1394,7 +1397,7 @@ extension Lower {
             x.body.insert(.tupleDecl(false, bound, .name("$tuple")), at: 0)
             single = false
         }
-        try closureBody(name, names, params, [], ret, x.body, single, -1)
+        try closureBody(name, names, params, [], ret, x.body, single, -1, x.params.map { $0.type })
         if x.mainActor {
             out[out.count - 1].needsMain = true
         }
@@ -1434,7 +1437,7 @@ extension Lower {
     // the closure's object, which `itself` (a local function) is known by.
     func closureBody(
         _ name: String, _ names: [String], _ params: [Ty], _ inouts: [Bool], _ ret: Ty, _ body: [Stmt], _ single: Bool,
-        _ itself: Int
+        _ itself: Int, _ written: [TypeRef?] = []
     ) throws {
         let outer = f
         outers.append(outer)
@@ -1473,6 +1476,7 @@ extension Lower {
             } else {
                 try declare(names[k], v, false)
             }
+            c.implicitVariable(names[k], k < written.count ? written[k] : nil)
         }
         if case .void = ret {
             try statements(body)
