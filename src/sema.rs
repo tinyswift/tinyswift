@@ -1505,7 +1505,7 @@ fn check_program(mut program: Program, intrinsics: bool, standins: Option<standi
         let hidden = throwing::normalize(&mut program, &cx.all_sigs, &cx.existentials, any)?;
         cx.globals.extend(hidden);
     }
-    let moved = moves::check(&mut program, &cx.structs, &cx.all_sigs)?;
+    let moved = moves::check(&mut program, &cx.structs, &cx.all_sigs, &cx.existentials)?;
     {
         let scan = exclusivity::Scan::new(&mut program, &cx);
         exclusivity::check_closures(&mut program, &scan)?;
@@ -2994,6 +2994,14 @@ impl Checker {
             (_, Some((ps, r))) => *cands.iter().find(|s| s.params == ps && s.ret == r)?,
             _ => return Some(Err(Diagnostic::error(span, format!("ambiguous use of '{name}'")))),
         };
+        if sig.owned.contains(&true) {
+            return Some(Err(Diagnostic::error(
+                span,
+                format!(
+                    "functions with 'consuming' parameters of noncopyable types cannot be used as values yet ('{name}')"
+                ),
+            )));
+        }
         if sig.inouts.contains(&true) {
             return Some(Err(Diagnostic::error(
                 span,
@@ -5728,6 +5736,14 @@ impl Checker {
                         _ => None,
                     };
                     if let Some(sig) = pick {
+                        if sig.owned.contains(&true) {
+                            return Err(Diagnostic::error(
+                                e.span,
+                                format!(
+                                    "functions with 'consuming' parameters of noncopyable types cannot be used as values yet ('{n}')"
+                                ),
+                            ));
+                        }
                         if sig.inouts.contains(&true) {
                             return Err(Diagnostic::error(
                                 e.span,

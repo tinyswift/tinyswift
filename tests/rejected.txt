@@ -419,3 +419,82 @@ class B: A {
         else { self.init(b: true) }
     }
 }
+
+// a closure that consumes a borrowed argument: 4:13 'x' is borrowed and cannot be consumed
+struct NC: ~Copyable { consuming func eat() {} }
+func lend(_ body: (borrowing NC) -> Void) { body(NC()) }
+lend { x in x.eat() }
+
+// a closure that consumes its first argument: 4:8 '$0' is borrowed and cannot be consumed
+struct NC: ~Copyable { consuming func eat() {} }
+func lend(_ body: (borrowing NC) -> Void) { body(NC()) }
+lend { $0.eat() }
+
+// a function that consumes where one that borrows is expected: 5:6 functions with 'consuming' parameters of noncopyable types cannot be used as values yet ('eat')
+struct NC: ~Copyable {}
+func lend(_ body: (borrowing NC) -> Void) { body(NC()) }
+func eat(_ x: consuming NC) {}
+lend(eat)
+
+// a closure that uses what the same call consumes: 6:23 'x' used after consume
+struct M: ~Copyable { var n = 1 }
+func use(_ m: borrowing M) {}
+func both(_ f: () -> Void, eat m: consuming M) { f() }
+func b() {
+    let x = M(); both({ use(x) }, eat: x)
+}
+
+// a value lent to the call that consumes it: 6:18 'x' used after consume
+struct M: ~Copyable {
+    func with(_ m: consuming M) {}
+}
+func b() {
+    let x = M(); x.with(x)
+}
+
+// an argument lent to the call that consumes it: 5:23 'x' used after consume
+struct M: ~Copyable {}
+func both(_ a: borrowing M, eat b: consuming M) {}
+func b() {
+    let x = M(); both(x, eat: x)
+}
+
+// a defer that uses a consumed value: 5:37 'x' used after consume
+struct M: ~Copyable {}
+func eat(_ m: consuming M) {}
+func use(_ m: borrowing M) {}
+func t() { let x = M(); defer { use(x) }; eat(x) }
+
+// a defer that uses a returned value: 4:42 'x' used after consume
+struct M: ~Copyable {}
+func use(_ m: borrowing M) {}
+func t() -> M { let x = M(); defer { use(x) }; return x }
+
+// a catch that uses a value consumed before the error: 6:70 'x' used after consume
+struct M: ~Copyable {}
+func eat(_ m: consuming M) {}
+func use(_ m: borrowing M) {}
+func bad() throws {}
+func t() { let x = M(); do { eat(x); try bad(); return } catch { use(x) } }
+
+// a catch that uses a value set only without an error: 6:71 'x' used after consume
+struct M: ~Copyable {}
+func eat(_ m: consuming M) {}
+func use(_ m: borrowing M) {}
+func bad() throws {}
+func t() { var x = M(); do { eat(x); try bad(); x = M() } catch { use(x) } }
+
+// an inout parameter without a value when an error leaves: 5:35 missing reinitialization of inout parameter 'x' after consume
+struct M: ~Copyable {}
+func eat(_ m: consuming M) {}
+func bad() throws {}
+func t(_ x: inout M) throws { eat(x); try bad(); x = M() }
+
+// a subscript whose index consumes the value: 7:31 'x' used after consume
+struct M: ~Copyable {
+    var n = 1
+    subscript(_ m: Int) -> Int { n + m }
+}
+func eat(_ m: consuming M) -> Int { m.n }
+func t() { let x = M(); print(x[eat(x)]) }
+

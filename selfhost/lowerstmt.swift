@@ -334,16 +334,12 @@ extension Lower {
 
     // A value to match patterns with, which the innermost scope releases.
     func subject(_ v: Val) -> Val {
-        if v.risk == 0 && !(v.owned && isCounted(v.ty)) {
+        if v.risk == 0 && !(v.owned && isCounted(v.ty)) && !c.isNoncopyable(v.ty) {
             return v
         }
-        if !v.owned && c.isNoncopyable(v.ty) {
-            // A `switch` borrows it, and its parts.
-            var x = borrowed(v)
-            x.risk = 0
-            return x
-        }
-        var held = own(v)
+        // A `switch` borrows a noncopyable value and its parts, which stay
+        // until its end even if a case consumes or replaces the variable.
+        var held = own(!v.owned && c.isNoncopyable(v.ty) ? borrowed(v) : v)
         _ = local("", held, false)
         held.owned = false
         return held

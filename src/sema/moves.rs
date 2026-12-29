@@ -15,6 +15,7 @@
 //! `ExprKind::Consume`, so backends move the reference instead of copying
 //! it. The returned set names every variable moved from.
 
+use super::throwing::throwing_call;
 use super::*;
 
 #[derive(Clone, Copy, PartialEq)]
@@ -51,15 +52,53 @@ struct Loop {
     label: Option<String>,
     /// A labeled `if`: only `break label` leaves it.
     labeled_only: bool,
+    /// `continue` starts it again (not an `if` or `switch`).
+    repeats: bool,
     breaks: Vec<Consumed>,
+    /// How many `defer`s there were before it.
+    defers: usize,
+}
+
+/// What a `defer` does when its block is left.
+#[derive(Default)]
+struct Deferred {
+    /// The noncopyable variables it uses, and where.
+    uses: Vec<(String, Span)>,
+    /// Those that have a value again afterwards.
+    sets: Vec<String>,
+    /// The nesting depth of its statements.
+    depth: usize,
+}
+
+/// A `do` whose errors are caught.
+struct Catching {
+    /// How many `defer`s there were before it.
+    defers: usize,
+    /// What was consumed wherever an error may come from.
+    thrown: Vec<Consumed>,
+}
+
+/// A variable or stored property (`x.field`) that a call borrows, the
+/// variable's name in the source, and where the call says so.
+type Lent = (String, String, Span);
+
+/// Whether `path` is the variable or stored property `whole` or a part of it.
+fn is_within(path: &str, whole: &str) -> bool {
+    path.strip_prefix(whole).is_some_and(|rest| rest.is_empty() || rest.starts_with('.'))
 }
 
 struct Mover<'a> {
     structs: &'a [StructInfo],
     sigs: &'a HashMap<String, FuncSig>,
+    existentials: &'a HashMap<TyId, Vec<Req>>,
     vars: HashMap<String, VarState>,
     consumed: Consumed,
     loops: Vec<Loop>,
+    /// The `defer`s of the blocks around, in order.
+    defers: Vec<Deferred>,
+    /// The `defer` being checked.
+    deferring: Option<Deferred>,
+    catching: Vec<Catching>,
     loop_depth: usize,
     pending_label: Option<String>,
     top_level: bool,
@@ -89,6 +128,7 @@ pub(super) fn check(
     program: &mut Program,
     structs: &[StructInfo],
     sigs: &HashMap<String, FuncSig>,
+    existentials: &HashMap<TyId, Vec<Req>>,
 ) -> Result<HashSet<String>> {
     let mut moved = HashSet::new();
     let is_nc = |t: Type| nc_type(structs, t);
@@ -143,7 +183,7 @@ pub(super) fn check(
         }
     }
     // Top-level code, in order: its variables are globals.
-    let mut m = Mover::new(structs, sigs, &mut moved, true);
+    let mut m = Mover::new(structs, sigs, existentials, &mut moved, true);
     for item in &mut program.items {
         if let Item::Stmt(s) = item {
             m.stmt(s)?;
@@ -151,10 +191,10 @@ pub(super) fn check(
     }
     for item in &mut program.items {
         match item {
-            Item::Func(f) => function(structs, sigs, &mut moved, f, &HashMap::new())?,
+            Item::Func(f) => function(structs, sigs, existentials, &mut moved, f, &HashMap::new())?,
             Item::Struct(StructDecl { methods, .. }) | Item::Enum(EnumDecl { methods, .. }) => {
                 for f in methods {
-                    function(structs, sigs, &mut moved, f, &HashMap::new())?;
+                    function(structs, sigs, existentials, &mut moved, f, &HashMap::new())?;
                 }
             }
             _ => {}
@@ -212,12 +252,13 @@ fn check_type(structs: &[StructInfo], t: Type, span: Option<Span>) -> Result<()>
 fn function(
     structs: &[StructInfo],
     sigs: &HashMap<String, FuncSig>,
+    existentials: &HashMap<TyId, Vec<Req>>,
     moved: &mut HashSet<String>,
     f: &mut FuncDecl,
     outer: &HashMap<String, VarState>,
 ) -> Result<()> {
     let Some(sig) = sigs.get(&f.symbol) else { return Ok(()) };
-    let mut m = Mover::new(structs, sigs, moved, false);
+    let mut m = Mover::new(structs, sigs, existentials, moved, false);
     for (name, v) in outer {
         m.vars.insert(name.clone(), VarState { storage: Storage::Captured, ..*v });
     }
@@ -260,15 +301,20 @@ impl<'a> Mover<'a> {
     fn new(
         structs: &'a [StructInfo],
         sigs: &'a HashMap<String, FuncSig>,
+        existentials: &'a HashMap<TyId, Vec<Req>>,
         moved: &'a mut HashSet<String>,
         top_level: bool,
     ) -> Self {
         Mover {
             structs,
             sigs,
+            existentials,
             vars: HashMap::new(),
             consumed: HashMap::new(),
             loops: Vec::new(),
+            defers: Vec::new(),
+            deferring: None,
+            catching: Vec::new(),
             loop_depth: 0,
             pending_label: None,
             top_level,
@@ -320,12 +366,56 @@ impl Mover<'_> {
     }
 
     fn stmts(&mut self, stmts: &mut [Stmt]) -> Result<bool> {
+        let defers = self.defers.len();
+        let mut falls = true;
         for s in stmts {
             if !self.stmt(s)? {
-                return Ok(false);
+                falls = false;
+                break;
             }
         }
-        Ok(true)
+        if falls {
+            self.leave(defers)?;
+        }
+        self.defers.truncate(defers);
+        Ok(falls)
+    }
+
+    fn new_loop(&self, label: Option<String>, labeled_only: bool, repeats: bool) -> Loop {
+        Loop { label, labeled_only, repeats, breaks: Vec::new(), defers: self.defers.len() }
+    }
+
+    /// Runs the `defer`s after the first `kept`.
+    fn leave(&mut self, kept: usize) -> Result<()> {
+        for d in self.defers[kept..].iter().rev() {
+            for (n, span) in &d.uses {
+                if self.consumed.keys().any(|c| is_within(c, n)) {
+                    let shown = source_name(n);
+                    return Err(Diagnostic::error(*span, format!("'{shown}' used after consume"))
+                        .with_note(format!("'{shown}' is consumed before this 'defer' runs")));
+                }
+            }
+            for n in &d.sets {
+                self.consumed.retain(|k, _| !is_within(k, n));
+            }
+        }
+        Ok(())
+    }
+
+    /// An error may leave the enclosing `do` or function here.
+    fn throws(&mut self) -> Result<()> {
+        let before = self.consumed.clone();
+        self.leave(self.catching.last().map_or(0, |c| c.defers))?;
+        let thrown = std::mem::replace(&mut self.consumed, before);
+        match self.catching.last_mut() {
+            Some(c) => c.thrown.push(thrown),
+            None => {
+                let after = std::mem::replace(&mut self.consumed, thrown);
+                self.check_inouts()?;
+                self.consumed = after;
+            }
+        }
+        Ok(())
     }
 
     /// Walks `b` from the current state; returns the state at its end, or
@@ -417,7 +507,8 @@ impl Mover<'_> {
     /// `repeat`). Returns whether control can continue after it.
     fn looped(&mut self, at_least_once: bool, body: impl FnOnce(&mut Self) -> Result<bool>) -> Result<bool> {
         let label = self.pending_label.take();
-        self.loops.push(Loop { label, labeled_only: false, breaks: Vec::new() });
+        let lp = self.new_loop(label, false, true);
+        self.loops.push(lp);
         self.loop_depth += 1;
         let before = self.consumed.clone();
         let end = self.branch(body);
@@ -454,6 +545,11 @@ impl Mover<'_> {
                     ExprKind::Name(n) if *op == AssignOp::Assign => {
                         // Reinitializes a consumed variable.
                         let n = n.clone();
+                        if let Some(d) = &mut self.deferring
+                            && d.depth == self.depth
+                        {
+                            d.sets.push(n.clone());
+                        }
                         self.consumed.remove(&n);
                         let prefix = format!("{n}.");
                         self.consumed.retain(|k, _| !k.starts_with(&prefix));
@@ -501,7 +597,8 @@ impl Mover<'_> {
             StmtKind::If { conds, then, els } => {
                 let label = self.pending_label.take();
                 self.conds(conds)?;
-                self.loops.push(Loop { label, labeled_only: true, breaks: Vec::new() });
+                let lp = self.new_loop(label, true, false);
+                self.loops.push(lp);
                 let mut states = vec![];
                 let t = self.branch(|m| m.block(then));
                 let e = match els {
@@ -526,7 +623,8 @@ impl Mover<'_> {
                 // `switch` borrows its subject, and bindings borrow parts of it.
                 self.expr(subject, Ctx::Borrow)?;
                 let label = self.pending_label.take();
-                self.loops.push(Loop { label, labeled_only: false, breaks: Vec::new() });
+                let lp = self.new_loop(label, false, false);
+                self.loops.push(lp);
                 let mut states = Vec::new();
                 for c in cases.iter_mut() {
                     let st = self.branch(|m| {
@@ -599,6 +697,7 @@ impl Mover<'_> {
                 if let Some(e) = e {
                     self.expr(e, Ctx::Consume)?;
                 }
+                self.leave(0)?;
                 self.check_inouts()?;
                 return Ok(false);
             }
@@ -608,22 +707,31 @@ impl Mover<'_> {
                     None => !l.labeled_only,
                 });
                 if let Some(i) = i {
+                    self.leave(self.loops[i].defers)?;
                     let st = self.consumed.clone();
                     self.loops[i].breaks.push(st);
                 }
                 return Ok(false);
             }
-            StmtKind::Continue(_) => return Ok(false),
+            StmtKind::Continue(label) => {
+                let hit = |l: &&Loop| l.repeats && (label.is_none() || l.label == *label);
+                if let Some(defers) = self.loops.iter().rev().find(hit).map(|l| l.defers) {
+                    self.leave(defers)?;
+                }
+                return Ok(false);
+            }
             StmtKind::Throw(e) => {
                 self.expr(e, Ctx::Copy)?;
-                self.check_inouts()?;
+                self.throws()?;
                 return Ok(false);
             }
             StmtKind::DoCatch { body, catches, .. } => {
                 let before = self.consumed.clone();
+                self.catching.push(Catching { defers: self.defers.len(), thrown: Vec::new() });
                 let end = self.branch(|m| m.block(body))?;
-                // An error may come from anywhere in the body.
-                let start = join([before, end.clone().unwrap_or_default()]);
+                let thrown = self.catching.pop().unwrap().thrown;
+                // (Without errors, nothing reaches the `catch` clauses.)
+                let start = join(if thrown.is_empty() { vec![before] } else { thrown });
                 let mut states = vec![end];
                 for c in catches.iter_mut() {
                     self.consumed = start.clone();
@@ -641,22 +749,42 @@ impl Mover<'_> {
                     })?;
                     states.push(st);
                 }
+                let any = |c: &CatchClause| {
+                    let all = |p: &Pattern| matches!(p.kind, PatternKind::Bind { .. } | PatternKind::Wildcard);
+                    c.cast.is_none() && c.guard.is_none() && c.pattern.as_ref().is_none_or(all)
+                };
+                if !catches.iter().any(any) {
+                    self.consumed = start;
+                    self.throws()?;
+                }
                 return Ok(self.merge(states));
             }
             StmtKind::Block(b) => return self.block(b),
             StmtKind::Defer(b) => {
                 let before = self.consumed.clone();
+                let outside: HashSet<String> = self.vars.keys().cloned().collect();
+                let this = Deferred { depth: self.depth + 1, ..Default::default() };
+                let around = self.deferring.replace(this);
                 self.block(b)?;
+                let mut this = std::mem::replace(&mut self.deferring, around).unwrap();
+                this.uses.retain(|(n, _)| outside.contains(n));
+                this.sets.retain(|n| outside.contains(n));
+                if let Some(d) = &mut self.deferring {
+                    d.uses.extend(this.uses.iter().cloned());
+                }
                 if let Some((n, span)) = self.consumed.iter().find(|(k, _)| !before.contains_key(*k)) {
                     return Err(Diagnostic::error(
                         *span,
                         format!("'{}' cannot be consumed in a 'defer'", source_name(n)),
                     ));
                 }
+                // It runs later.
+                self.consumed = before;
+                self.defers.push(this);
             }
             StmtKind::LocalFunc(f) => {
                 let outer = self.vars.clone();
-                function(self.structs, self.sigs, self.moved, f, &outer)?;
+                function(self.structs, self.sigs, self.existentials, self.moved, f, &outer)?;
             }
             StmtKind::Labeled { label, body } => {
                 self.pending_label = Some(label.clone());
@@ -724,6 +852,12 @@ impl Mover<'_> {
             }
             return Ok(false);
         }
+        if let Some(d) = &mut self.deferring
+            && v.noncopyable
+            && !d.sets.iter().any(|n| n == name)
+        {
+            d.uses.push((name.to_string(), span));
+        }
         if self.consumed.contains_key(name) {
             return Err(Diagnostic::error(span, format!("'{shown}' used after consume"))
                 .with_note("assign it a new value first to use it again"));
@@ -783,10 +917,16 @@ impl Mover<'_> {
     }
 
     fn args(&mut self, args: &mut [Arg], owned: Option<&[bool]>) -> Result<()> {
+        self.args_after(None, args, owned)
+    }
+
+    /// The arguments of a call, whose receiver `on` (if any) is borrowed.
+    fn args_after(&mut self, on: Option<Lent>, args: &mut [Arg], owned: Option<&[bool]>) -> Result<()> {
+        let mut lent: Vec<Lent> = on.into_iter().collect();
         let escaping = self.arg_escaping.take();
         for (i, a) in args.iter_mut().enumerate() {
-            self.nonescaping_closure = matches!(a.value.kind, ExprKind::Closure(_))
-                && escaping.as_ref().is_some_and(|e| !e.get(i).copied().unwrap_or(true));
+            let closure = matches!(a.value.kind, ExprKind::Closure(_));
+            self.nonescaping_closure = closure && escaping.as_ref().is_some_and(|e| !e.get(i).copied().unwrap_or(true));
             let ctx = match (&a.value.kind, owned) {
                 (ExprKind::InOut(_), _) => Ctx::Borrow,
                 (_, Some(o)) if o.get(i).copied().unwrap_or(false) => Ctx::Consume,
@@ -794,13 +934,48 @@ impl Mover<'_> {
                 (_, None) => Ctx::Copy,
             };
             self.expr(&mut a.value, ctx)?;
+            if closure || ctx == Ctx::Borrow {
+                lent.extend(self.lent(&a.value));
+            }
+        }
+        // The call uses these until it returns.
+        for (path, name, span) in lent {
+            if self.consumed.keys().any(|c| is_within(c, &path) || is_within(&path, c)) {
+                return Err(Diagnostic::error(span, format!("'{name}' used after consume"))
+                    .with_note("another argument of the same call consumes it"));
+            }
         }
         Ok(())
+    }
+
+    /// The noncopyable variables, or stored properties of them, that a call
+    /// borrows with the argument `e`.
+    fn lent(&self, e: &Expr) -> Vec<Lent> {
+        match &e.kind {
+            ExprKind::Paren(x)
+            | ExprKind::InOut(x)
+            | ExprKind::ForceUnwrap(x)
+            | ExprKind::BindOptional(x)
+            | ExprKind::OptionalEval(x) => self.lent(x),
+            ExprKind::Closure(c) => {
+                let used = c.captures.iter().filter(|cap| self.vars.get(&cap.name).is_some_and(|v| v.noncopyable));
+                used.map(|cap| (cap.name.clone(), source_name(&cap.name).to_string(), e.span)).collect()
+            }
+            _ if !self.is_nc(e.ty) => Vec::new(),
+            ExprKind::Name(n) => vec![(n.clone(), source_name(n).to_string(), e.span)],
+            ExprKind::SelfRef => vec![("self".into(), "self".into(), e.span)],
+            ExprKind::Member(base, field, _) => {
+                let of = self.lent(base).pop();
+                of.map(|(path, name, _)| (format!("{path}.{field}"), name, e.span)).into_iter().collect()
+            }
+            _ => Vec::new(),
+        }
     }
 
     fn expr(&mut self, e: &mut Expr, ctx: Ctx) -> Result<()> {
         check_type(self.structs, e.ty, Some(e.span))?;
         let nc = self.is_nc(e.ty);
+        let throwing = throwing_call(self.sigs, self.existentials, e);
         match &mut e.kind {
             ExprKind::Name(n) => {
                 let n = n.clone();
@@ -899,14 +1074,18 @@ impl Mover<'_> {
                     }
                     CallTarget::Method { symbol, .. } | CallTarget::Super(symbol) => {
                         let sig = self.sigs.get(symbol.as_str()).cloned();
+                        let mut on = None;
                         if let Callee::Method(recv, _, _) = callee {
                             let rctx =
                                 if sig.as_ref().is_some_and(|s| s.consuming_self) { Ctx::Consume } else { Ctx::Borrow };
                             self.expr(recv, rctx)?;
+                            if rctx == Ctx::Borrow {
+                                on = self.lent(recv).pop();
+                            }
                         }
                         self.arg_escaping = sig.as_ref().map(|s| s.escaping.clone());
                         let owned = sig.map(|s| s.owned).unwrap_or_default();
-                        self.args(args, Some(&owned))?;
+                        self.args_after(on, args, Some(&owned))?;
                     }
                     // An enum case takes ownership of its associated values.
                     CallTarget::EnumCase(..) => {
@@ -932,7 +1111,7 @@ impl Mover<'_> {
                 if nc && ctx == Ctx::Copy {
                     return Err(Diagnostic::error(e.span, format!("noncopyable type '{}' cannot be used here", e.ty)));
                 }
-                return Ok(());
+                return if throwing { self.throws() } else { Ok(()) };
             }
             ExprKind::Closure(c) => {
                 // A closure passed for a non-escaping parameter borrows the
@@ -955,10 +1134,17 @@ impl Mover<'_> {
                     }
                 }
                 let outer = self.vars.clone();
-                let mut inner = Mover::new(self.structs, self.sigs, self.moved, false);
+                let mut inner = Mover::new(self.structs, self.sigs, self.existentials, self.moved, false);
                 for (name, v) in outer {
                     let storage = if v.noncopyable && nonescaping { Storage::Borrowed } else { Storage::Captured };
                     inner.vars.insert(name, VarState { storage, ..v });
+                }
+                // A closure borrows its arguments.
+                for ((name, ..), &t) in c.params.iter().zip(&c.param_types) {
+                    if inner.is_nc(t) {
+                        let v = VarState { storage: Storage::Borrowed, noncopyable: true, loop_depth: 0 };
+                        inner.vars.insert(name.clone(), v);
+                    }
                 }
                 inner.block(&mut c.body)?;
                 return Ok(());
