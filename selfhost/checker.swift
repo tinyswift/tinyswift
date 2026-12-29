@@ -78,6 +78,9 @@ func display(_ t: Ty) -> String {
     case .named(let n):
         return n
     case .existential(let ps):
+        if ps.isEmpty {
+            return "Any"
+        }
         return ps == ["$opaque"] ? "<unknown>" : "any " + ps.joined(separator: " & ")
     case .dict(let k, let v):
         return "[\(display(k)): \(display(v))]"
@@ -632,7 +635,7 @@ func boundNames(_ p: Pattern) -> [String] {
             out += boundNames(s)
         }
         return out
-    case .optionalSome(let sub):
+    case .optionalSome(let sub), .cast(let sub, _):
         return boundNames(sub)
     case .tuple(let elems):
         var out: [String] = []
@@ -654,7 +657,7 @@ func patternBinds(_ p: Pattern) -> Bool {
             return true
         }
         return false
-    case .optionalSome(let sub):
+    case .optionalSome(let sub), .cast(let sub, _):
         return patternBinds(sub)
     case .tuple(let elems):
         for e in elems where patternBinds(e) {
@@ -1605,6 +1608,9 @@ struct Checker {
     var instanceWork: [InstanceWork] = []
     // The types declared inside functions.
     var localTypes: [LocalType] = []
+    // Where the first `Any` is, if there is one.
+    var anyPlace = noPlace
+    var erased = Erased()
     var genericsOK = false
     // Conditionally `Copyable` types, with the parameters that decide.
     var copyableWhen: [String: [String]] = [:]
@@ -2086,6 +2092,8 @@ struct Checker {
                 return .pointer(.void, true)
             case "UnsafeRawPointer":
                 return .pointer(.void, false)
+            case "Any":
+                return .existential([])
             default:
                 // An associated type hides other types of its name.
                 if assocNames[n] != nil, let owner = resolveSelf ?? selfType ?? staticCtx,
@@ -2345,6 +2353,20 @@ struct Checker {
         guard case .existential(let ps) = want else {
             return false
         }
+        if case .existential(let held) = have {
+            let all = protocolClosure(held)
+            return !same(have, want) && ps.allSatisfy { all.contains($0) }
+        }
+        if ps.isEmpty {
+            switch have {
+            case .named(let n):
+                return structs[n]!.isClass || !isNoncopyable(have)
+            case .string, .character, .bool, .array, .dict:
+                return true
+            default:
+                return isNumeric(have)
+            }
+        }
         if extended && (extendedName(have) != nil || genericParts(have) != nil) {
             // Only what an extension declares counts.
             return ps.contains(where: { extensionConforms(have, $0) }) && ps.allSatisfy { conforms(have, $0) }
@@ -2456,6 +2478,7 @@ struct Checker {
     // Checks that `value`, which is a `have`, can be used as a `want`; the
     // error says where that is needed (`note`).
     mutating func convert(_ have: Ty, _ want: Ty, _ value: Expr? = nil, _ note: String = "") throws {
+        noteErased(have, want)
         if extended && erasable(have, want) {
             try instantiateExtended(have)
         }
@@ -2505,6 +2528,14 @@ struct Checker {
                 message: "'nil' cannot initialize or be assigned to non-optional type '\(display(want))'")
         default:
             break
+        }
+        if case .existential(let ps) = optionalInner(want) ?? want, ps.isEmpty {
+            switch have {
+            case .named, .unknown:
+                break
+            default:
+                throw CheckError(message: "values of type '\(display(have))' as 'Any' are not supported yet")
+            }
         }
         if let inner = optionalInner(have), same(inner, want) {
             throw CheckError(
@@ -2866,7 +2897,14 @@ struct Checker {
                 }
             }
             extendedTypes.append(e.name)
-            kept.append(.typeDecl(standIn(e)))
+            kept.append(.typeDecl(standIn(e.name, e.nameAt)))
+        }
+        if anyPlace != noPlace {
+            // An `Any` tells types apart as if each had an extension.
+            for n in builtinsInAny where !extendedTypes.contains(n) {
+                extendedTypes.append(n)
+                kept.append(.typeDecl(standIn(n, anyPlace)))
+            }
         }
         var userTypes: [String] = []
         for item in kept {
@@ -4080,6 +4118,7 @@ struct Checker {
         }
         access.start(source)
         localTypes = source.localTypes
+        anyPlace = source.any
         try checkRedeclared(source.items, access)
         safety?.marked = source.unsafeSpans
         for at in source.unsafeFunctions {
@@ -4560,6 +4599,7 @@ struct Checker {
         // The types are known: what follows works some out again.
         recorder?.isOn = false
         safety?.isOn = false
+        try checkCollectionCasts()
         try checkUses(own)
         try checkDefinite(own, checkedBodies, never, lateUsers(own))
         try checkTryPositions(own)
@@ -7238,6 +7278,15 @@ struct Checker {
                 throw CheckError(message: "'?' pattern cannot match values of non-optional type '\(display(ty))'")
             }
             try pattern(sub, inner)
+        case .cast(let sub, let ref):
+            if let inner = optionalInner(ty) {
+                // A type matches what an optional holds.
+                try pattern(p, inner)
+                return
+            }
+            let t = try resolveValue(ref)
+            try checkCast(ty, t, ref.at, ref.end)
+            try pattern(sub, t)
         case .tuple(let elems):
             guard case .tuple(_, let types) = ty else {
                 throw CheckError(message: "tuple pattern cannot match values of non-tuple type '\(display(ty))'")
@@ -7697,10 +7746,18 @@ struct Checker {
             throw error.within(expr: target)
         }
         if !called {
-            if case .member(let base, let f) = target.kind, f == "$discarded", case .selfRef = base.kind,
-                selfType == nil || !selfMutating
-            {
-                throw CheckError(message: "'discard self' can only appear in a consuming method")
+            if case .member(let base, let f) = target.kind, f == "$discarded", case .selfRef = base.kind {
+                guard let me = selfType, selfMutating else {
+                    throw CheckError(message: "'discard self' can only appear in a consuming method")
+                }
+                let info = structs[me]!
+                let isBits = info.fields.allSatisfy { $0.name == f || isBitwiseCopyable($0.ty!) }
+                    && info.cases.allSatisfy { $0.payload.allSatisfy { isBitwiseCopyable($0) } }
+                if !inInit && !isBits {
+                    throw CheckError(
+                        message:
+                        "can only 'discard' type '\(me)' if it contains trivially-destroyed stored properties at this time")
+                }
             }
             try checkAssignable(target, "assign to")
         }
@@ -8662,7 +8719,11 @@ struct Checker {
             if kind == "as" {
                 // `x as T` only converts: literals, upcasts, optional wrapping.
                 let vt = try expr(value, t)
+                noteErased(vt, t)
                 if !convertible(vt, t) {
+                    if let inner = optionalInner(vt), isImplicit(value, t), convertible(inner, t) {
+                        return t
+                    }
                     let error = CheckError(
                         message: "cannot convert value of type '\(display(vt))' to type '\(display(t))' in coercion")
                     let from = optionalInner(vt) ?? vt
@@ -8674,13 +8735,13 @@ struct Checker {
                 return t
             }
             let vt = try expr(value, nil)
-            try instantiateExtended(t)
-            if case .existential = vt, memberOwner(t) != nil {
-                // Inspecting the dynamic type of an `any P` value.
-                if !erasable(t, vt) {
-                    throw CheckError(
-                        message: "cast from '\(display(vt))' to unrelated type '\(display(t))' always fails")
-                }
+            if case .optional(.existential) = vt {
+                checkedTypes.append(vt)
+                let known = Expr.checked(checkedTypes.count - 1).placed(like: value)
+                return try expr(heldCast(known, kind, ty, e), expected)
+            }
+            if case .existential = vt {
+                try checkCast(vt, t, e.at, e.end)
                 return kind == "is" ? .bool : kind == "as?" ? .optional(t) : t
             }
             let from = optionalInner(vt) ?? vt
@@ -10198,6 +10259,9 @@ struct Checker {
                 if n == "super" && !isVariable(n) {
                     return try superCall(m, args, labels)
                 }
+                if m == "random" && !isVariable(n), let t = try random(n, args, labels) {
+                    return t
+                }
                 if let t = typeNamed(recv) {
                     return try staticCall(t, m, args, labels, expected)
                 }
@@ -10240,7 +10304,7 @@ struct Checker {
             if let w = plain {
                 try instantiateExtended(w)
             }
-            if let w = plain, m == "random" || m == "init", memberOwner(w) == nil {
+            if let w = plain, m == "random" || m == "init" {
                 // `.random()` where a `Bool` is expected.
                 switch w {
                 case .int, .bool, .string, .character, .double, .sized:
@@ -12445,7 +12509,7 @@ struct Definite {
             for sp in subs {
                 try pattern(sp, &st)
             }
-        case .optionalSome(let sub):
+        case .optionalSome(let sub), .cast(let sub, _):
             try pattern(sub, &st)
         case .tuple(let elems):
             for sp in elems {
@@ -13151,7 +13215,7 @@ struct Mover {
             for x in subs {
                 try pattern(x, storage)
             }
-        case .optionalSome(let sub):
+        case .optionalSome(let sub), .cast(let sub, _):
             try pattern(sub, storage)
         case .tuple(let ps):
             for x in ps {
@@ -14929,7 +14993,7 @@ func moduleFile(_ names: [String], _ files: [File]) throws -> File {
     return File(
         items: items, imports: imports, tests: tests, exposes: exposes, exposed: exposed, exposedAt: exposedAt,
         cdecls: cdecls, uncheckedSendable: unchecked, finalClasses: finals, requiredInits: required, convenienceInits: convenience, inlineArrays: inlineArrays, access: access,
-        bodies: bodies, unsafeSpans: unsafeSpans, unsafeFunctions: unsafeFunctions, localTypes: files[0].localTypes, sources: files[0].sources, overloads: files[0].overloads)
+        bodies: bodies, unsafeSpans: unsafeSpans, unsafeFunctions: unsafeFunctions, localTypes: files[0].localTypes, any: files[0].any, sources: files[0].sources, overloads: files[0].overloads)
 }
 
 // How many characters to insert, remove or replace to turn `a` into `b`.

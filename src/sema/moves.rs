@@ -480,7 +480,7 @@ impl Mover<'_> {
                 self.expr(hi, Ctx::Copy)
             }
             PatternKind::EnumCase { subpatterns, .. } => subpatterns.iter_mut().try_for_each(|(_, p)| self.pattern(p)),
-            PatternKind::OptionalSome(sub) => self.pattern(sub),
+            PatternKind::OptionalSome(sub) | PatternKind::Cast(sub, ..) => self.pattern(sub),
             PatternKind::OptionalNone => Ok(()),
             PatternKind::Tuple(elems) => elems.iter_mut().try_for_each(|p| self.pattern(p)),
             PatternKind::Wildcard => Ok(()),
@@ -1176,7 +1176,7 @@ fn bound_names(p: &Pattern, out: &mut Vec<String>) {
     match &p.kind {
         PatternKind::Bind { name, .. } => out.push(name.clone()),
         PatternKind::EnumCase { subpatterns, .. } => subpatterns.iter().for_each(|(_, p)| bound_names(p, out)),
-        PatternKind::OptionalSome(sub) => bound_names(sub, out),
+        PatternKind::OptionalSome(sub) | PatternKind::Cast(sub, ..) => bound_names(sub, out),
         PatternKind::Tuple(elems) => elems.iter().for_each(|p| bound_names(p, out)),
         _ => {}
     }

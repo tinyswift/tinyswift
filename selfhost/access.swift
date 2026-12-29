@@ -208,7 +208,7 @@ struct NameUses {
             for s in subs {
                 pattern(s, hidden)
             }
-        case .optionalSome(let s):
+        case .optionalSome(let s), .cast(let s, _):
             pattern(s, hidden)
         default:
             break

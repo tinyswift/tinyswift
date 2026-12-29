@@ -1447,6 +1447,9 @@ final class Resolver {
             kind = .enumCase(real, n, labels, try patterns(subs))
         case .optionalSome(let i):
             kind = .optionalSome(try pattern(i))
+        case .cast(let i, let t):
+            let real = try typeRef(t)
+            kind = .cast(try pattern(i), real)
         case .tuple(let ps):
             kind = .tuple(try patterns(ps))
         }

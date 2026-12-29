@@ -688,6 +688,8 @@ fn check_program(mut program: Program, intrinsics: bool, standins: Option<standi
         existentials: HashMap::new(),
         existentials_pending: HashSet::new(),
         witnesses: HashMap::new(),
+        widened: HashSet::new(),
+        collection_casts: Vec::new(),
         type_decls: HashMap::new(),
         inout_vars: HashSet::new(),
         nc_mutating: HashSet::new(),
@@ -1547,6 +1549,7 @@ fn check_program(mut program: Program, intrinsics: bool, standins: Option<standi
         }
     }
 
+    cx.widen_witnesses()?;
     // Also keeps Swift's evaluation order of assignments.
     {
         let any = cx.error_type(Span::default())?;
@@ -2047,6 +2050,10 @@ struct Checker {
     /// may mention `any P` itself).
     existentials_pending: HashSet<TyId>,
     witnesses: HashMap<(StructId, TyId), Vec<Witness>>,
+    /// Which `any P & Q` become which `any P`.
+    widened: HashSet<(TyId, TyId)>,
+    /// Where an `Any` is cast to a type of array or dictionary.
+    collection_casts: Vec<(TyId, Type, Span)>,
     /// Underlying types of `some P` results, by function symbol.
     opaque: HashMap<String, Type>,
     /// Functions whose `some P` result type is not inferred yet.
@@ -2421,6 +2428,7 @@ impl Checker {
             {
                 at
             }
+            "Any" => return self.existential_type(&[]),
             other => match self.struct_ids.get(other) {
                 Some(id) => self.nominal_type(*id),
                 None if self.protocols.contains_key(other) || protocols::BUILTIN_PROTOCOLS.contains(&other) => {
@@ -4873,9 +4881,17 @@ impl Checker {
                 if let ExprKind::Member(base, f, _) = &target.kind
                     && f == crate::parser::DISCARDED
                     && matches!(base.kind, ExprKind::SelfRef)
-                    && !self.self_ctx.is_some_and(|c| c.1)
                 {
-                    return Err(Diagnostic::error(s.span, "'discard self' can only appear in a consuming method"));
+                    let Some((me, true)) = self.self_ctx else {
+                        return Err(Diagnostic::error(s.span, "'discard self' can only appear in a consuming method"));
+                    };
+                    if !self.in_init && !self.contents_only_bits(me) {
+                        let name = &self.struct_info(me).name;
+                        let message = format!(
+                            "can only 'discard' type '{name}' if it contains trivially-destroyed stored properties at this time"
+                        );
+                        return Err(Diagnostic::error(s.span, message));
+                    }
                 }
                 let tt = match op {
                     AssignOp::Compound(_) => self.unwrap_implicit(target).unwrap_or(tt),
@@ -5680,6 +5696,12 @@ impl Checker {
                 e.span,
                 format!("'nil' cannot initialize or be assigned to non-optional type '{want}'"),
             ));
+        }
+        if want.optional_inner().unwrap_or(want).existential_protos().is_some_and(|ps| ps.is_empty())
+            && !matches!(have, Type::Unknown | Type::Struct(_) | Type::Enum(_))
+        {
+            let message = format!("values of type '{have}' as 'Any' are not supported yet");
+            return Err(Diagnostic::error(e.span, message));
         }
         let mut d = mismatch(e.span, have, want);
         if have.optional_inner() == Some(want) {
@@ -6618,15 +6640,32 @@ impl Checker {
                     return Ok(e.ty);
                 }
                 let vt = self.expr(value, None)?;
-                self.instantiate_extended(t)?;
-                if matches!(vt, Type::Existential(_)) && self.member_owner(t).is_some() {
-                    // Inspecting the dynamic type of an `any P` value.
-                    if !self.erasable(t, vt) {
-                        return Err(Diagnostic::error(
-                            e.span,
-                            format!("cast from '{vt}' to unrelated type '{t}' always fails"),
-                        ));
+                if vt.optional_inner().is_some_and(|i| matches!(i, Type::Existential(_))) {
+                    // Casts what the optional holds: `(x!) as! T`, `x? as? T`.
+                    let (span, kind, ty) = (e.span, kind, ty.clone());
+                    let ExprKind::Cast { value, .. } = std::mem::replace(&mut e.kind, ExprKind::Nil) else {
+                        unreachable!()
+                    };
+                    let value = Expr::new(ExprKind::Checked(value), span);
+                    let cast = |value: Expr, kind| {
+                        let value = Box::new(value);
+                        Expr::new(ExprKind::Cast { value, kind, ty, target: Type::Unknown }, span)
+                    };
+                    *e = if kind == CastKind::AsForced {
+                        cast(Expr::new(ExprKind::ForceUnwrap(Box::new(value)), span), kind)
+                    } else {
+                        let held = Expr::new(ExprKind::BindOptional(Box::new(value)), span);
+                        Expr::new(ExprKind::OptionalEval(Box::new(cast(held, CastKind::AsOptional))), span)
+                    };
+                    if kind == CastKind::Is {
+                        let some = std::mem::replace(e, Expr::new(ExprKind::Nil, span));
+                        let nil = Expr::new(ExprKind::Nil, span);
+                        *e = Expr::new(ExprKind::Binary(BinOp::Ne, Box::new(some), Box::new(nil)), span);
                     }
+                    return self.expr(e, expected);
+                }
+                if matches!(vt, Type::Existential(_)) {
+                    self.check_cast(vt, t, e.span)?;
                     *target = t;
                     e.ty = match kind {
                         CastKind::Is => Type::Bool,
@@ -7551,10 +7590,6 @@ impl Checker {
             }
             Callee::ImplicitMember(name, nspan) => {
                 let expected = expected.map(|t| t.optional_inner().unwrap_or(t));
-                if let Some(base) = self.implicit_static_base(expected, name, *nspan) {
-                    *callee = Callee::Method(Box::new(base), name.clone(), *nspan);
-                    return self.call(e, expected);
-                }
                 // `.random()` where a `Bool` is expected.
                 if let Some(t) = expected
                     .filter(|_| matches!(name.as_str(), "random" | "init"))
@@ -7567,6 +7602,10 @@ impl Checker {
                         Callee::Method(Box::new(base), name.clone(), *nspan)
                     };
                     return self.expr(e, expected);
+                }
+                if let Some(base) = self.implicit_static_base(expected, name, *nspan) {
+                    *callee = Callee::Method(Box::new(base), name.clone(), *nspan);
+                    return self.call(e, expected);
                 }
                 let Some(Type::Enum(id)) = expected else {
                     return Err(Diagnostic::error(
@@ -9458,6 +9497,38 @@ impl Checker {
         payload.len() == 1 && self.covers(&subs.iter().map(|s| &s[0].1).collect::<Vec<_>>(), payload[0].1)
     }
 
+    /// Whether a value of type `from` can be inspected for being a `to`.
+    fn check_cast(&mut self, from: Type, to: Type, span: Span) -> Result<()> {
+        self.instantiate_extended(to)?;
+        let ok = match (from, to) {
+            (Type::Existential(_), Type::Existential(_) | Type::Optional(_)) => false,
+            (Type::Existential(tid), _) if self.member_owner(to).is_some() => {
+                if !self.erasable(to, from) {
+                    let message = format!("cast from '{from}' to unrelated type '{to}' always fails");
+                    return Err(Diagnostic::error(span, message));
+                }
+                // Inspecting the dynamic type of an `any P` value.
+                if to.is_collection() && from.existential_protos().is_some_and(|ps| ps.is_empty()) {
+                    self.collection_casts.push((tid, to, span));
+                }
+                true
+            }
+            (Type::Class(a), Type::Class(b)) if !self.is_subclass(a, b) && !self.is_subclass(b, a) => {
+                let message = format!("cast from '{from}' to unrelated type '{to}' always fails");
+                return Err(Diagnostic::error(span, message));
+            }
+            (Type::Class(_), Type::Class(_)) => true,
+            _ => false,
+        };
+        match ok {
+            true => Ok(()),
+            false => Err(Diagnostic::error(
+                span,
+                format!("cannot cast from '{from}' to '{to}': only class types can be cast for now"),
+            )),
+        }
+    }
+
     fn pattern(&mut self, p: &mut Pattern, ty: Type) -> Result<()> {
         match &mut p.kind {
             PatternKind::Wildcard => {}
@@ -9507,6 +9578,18 @@ impl Checker {
                 self.pattern(sub, inner)?;
             }
             PatternKind::OptionalNone => {}
+            PatternKind::Cast(..) if ty.optional_inner().is_some() => {
+                // A type matches what an optional holds.
+                let inner = Pattern { kind: std::mem::replace(&mut p.kind, PatternKind::Wildcard), span: p.span };
+                p.kind = PatternKind::OptionalSome(Box::new(inner));
+                return self.pattern(p, ty);
+            }
+            PatternKind::Cast(sub, r, types) => {
+                let t = self.resolve_value_type(r)?;
+                self.check_cast(ty, t, r.span)?;
+                *types = [ty, t];
+                self.pattern(sub, t)?;
+            }
             PatternKind::Tuple(elems) => {
                 let Some(types) = ty.tuple_elems() else {
                     return Err(Diagnostic::error(
@@ -11131,7 +11214,7 @@ fn bound_names(p: &Pattern) -> Vec<String> {
     match &p.kind {
         PatternKind::Bind { name, .. } => vec![name.clone()],
         PatternKind::EnumCase { subpatterns, .. } => subpatterns.iter().flat_map(|(_, sp)| bound_names(sp)).collect(),
-        PatternKind::OptionalSome(sub) => bound_names(sub),
+        PatternKind::OptionalSome(sub) | PatternKind::Cast(sub, ..) => bound_names(sub),
         PatternKind::Tuple(elems) => elems.iter().flat_map(bound_names).collect(),
         _ => Vec::new(),
     }
@@ -11142,7 +11225,7 @@ fn bound_types(p: &Pattern, out: &mut Vec<(String, Type)>) {
     match &p.kind {
         PatternKind::Bind { name, ty, .. } => out.push((source_name(name).to_string(), *ty)),
         PatternKind::EnumCase { subpatterns, .. } => subpatterns.iter().for_each(|(_, sp)| bound_types(sp, out)),
-        PatternKind::OptionalSome(sub) => bound_types(sub, out),
+        PatternKind::OptionalSome(sub) | PatternKind::Cast(sub, ..) => bound_types(sub, out),
         PatternKind::Tuple(elems) => elems.iter().for_each(|sp| bound_types(sp, out)),
         _ => {}
     }
@@ -11278,7 +11361,8 @@ fn pattern_binds(p: &Pattern) -> bool {
     match &p.kind {
         PatternKind::Bind { .. } => true,
         PatternKind::EnumCase { subpatterns, .. } => subpatterns.iter().any(|(_, sp)| pattern_binds(sp)),
-        PatternKind::OptionalSome(sub) => pattern_binds(sub),
+        PatternKind::OptionalSome(sub) | PatternKind::Cast(sub, ..) => pattern_binds(sub),
+        PatternKind::Tuple(elems) => elems.iter().any(pattern_binds),
         _ => false,
     }
 }

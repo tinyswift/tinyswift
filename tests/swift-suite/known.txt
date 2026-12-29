@@ -63,7 +63,6 @@ test/SILOptimizer/noescape_param_exclusivity.swift:40  # accepts: passing a clos
 test/Sema/circular_decl_checking.swift:47  # accepts: type 'Self.e' constrained to non-protocol, non-class type 'Self.e'
 test/Sema/consume_operator_noop_warning.swift:13  # accepts: 'anyBC' is borrowed and cannot be consumed
 test/Sema/discard_trivially_destroyed.swift:102  # accepts: can only 'discard' type 'HasGenericStored<T>' if it contains trivially-destroyed stored properties at this time
-test/Sema/discard_trivially_destroyed.swift:84  # accepts: can only 'discard' type 'ContainsBoring' if it contains trivially-destroyed stored properties at this time
 test/Sema/immutability.swift:362  # accepts: type 'SetterMutatingConflict' does not conform to protocol 'OpaqueRefinement'
 test/Sema/lifetime_depend_nofeature.swift:16  # accepts: a function cannot have a ~Escapable 'inout' parameter 'span'
 test/Sema/unsupported_recursive_value_type.swift:188  # accepts: value type 'IB<T>' has infinite size

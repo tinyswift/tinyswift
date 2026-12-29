@@ -3183,6 +3183,14 @@ impl<'a> FnBuilder<'a> {
                 self.enter(ok);
                 return self.pattern(sub, &payload, t.optional_inner().unwrap(), fail);
             }
+            PatternKind::Cast(sub, _, [_, to]) => {
+                let is = self.cast_test(vals, t, *to, p.span)?;
+                let ok = self.new_block();
+                self.branch(is, ok, fail);
+                self.enter(ok);
+                let vals = self.cast_value(vals, t, *to);
+                return self.pattern(sub, &vals, *to, fail);
+            }
             PatternKind::OptionalNone => {
                 let has = self.opt_has(t, vals);
                 self.emit(Type::Bool, Op::Unary(UnaryOp::Not, has))
@@ -3222,6 +3230,10 @@ impl<'a> FnBuilder<'a> {
                     self.bind_pattern(sp, &vals[at..at + n], pt, bound)?;
                     at += n;
                 }
+            }
+            PatternKind::Cast(sub, _, [_, to]) => {
+                let vals = self.cast_value(vals, t, *to);
+                self.bind_pattern(sub, &vals, *to, bound)?
             }
             PatternKind::OptionalSome(sub) => {
                 self.bind_pattern(sub, Self::opt_payload(t, vals), t.optional_inner().unwrap(), bound)?

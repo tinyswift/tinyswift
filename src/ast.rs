@@ -94,6 +94,11 @@ impl Type {
     }
 
     /// For `any P & Q`, returns its protocols.
+    /// Whether this is an array or a dictionary.
+    pub fn is_collection(self) -> bool {
+        self.array_elem().is_some() || self.dict_types().is_some()
+    }
+
     pub fn existential_protos(self) -> Option<Vec<String>> {
         match self {
             Type::Existential(id) => COMPOSITES.with(|all| match &all.borrow()[id.0 as usize] {
@@ -344,7 +349,12 @@ impl fmt::Display for Type {
                 };
             }
             Type::Array(_) => return write!(f, "[{}]", self.array_elem().unwrap()),
-            Type::Existential(_) => return write!(f, "any {}", self.existential_protos().unwrap().join(" & ")),
+            Type::Existential(_) => {
+                return match self.existential_protos().unwrap() {
+                    ps if ps.is_empty() => write!(f, "Any"),
+                    ps => write!(f, "any {}", ps.join(" & ")),
+                };
+            }
             Type::Pointer(_) => {
                 let (t, m) = self.pointer_info().unwrap();
                 let m = if m { "Mutable" } else { "" };
@@ -919,6 +929,9 @@ pub enum PatternKind {
     OptionalNone,
     /// `(p, q)` on a tuple.
     Tuple(Vec<Pattern>),
+    /// `p as T`, or `is T` with a wildcard: the value as a `T`. The type
+    /// checker fills in the value's type and what it is cast to.
+    Cast(Box<Pattern>, TypeRef, [Type; 2]),
 }
 
 #[derive(Clone, Debug)]
@@ -1383,6 +1396,8 @@ pub struct Program {
     pub main_actor_elsewhere: bool,
     /// The types declared inside functions.
     pub local_types: Vec<LocalType>,
+    /// The first `Any`.
+    pub any: Option<Span>,
 }
 
 /// A type declared inside a function (see `local_types`).

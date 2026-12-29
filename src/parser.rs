@@ -23,6 +23,7 @@ pub fn parse_source(tokens: Vec<Token>, source: Option<std::rc::Rc<crate::diag::
     crate::token_rules::check(&tokens)?;
     let (mut tokens, operators) = operators::resolve(tokens)?;
     let local_types = crate::local_types::rename(&mut tokens)?;
+    let any = find_any(&tokens);
     let (mut access, bodies) = access_marks(&tokens);
     let (main_actor, main_actor_elsewhere) = main_actor_marks(&tokens);
     let tokens = drop_access_modifiers(tokens);
@@ -81,7 +82,20 @@ pub fn parse_source(tokens: Vec<Token>, source: Option<std::rc::Rc<crate::diag::
     program.main_actor = main_actor;
     program.main_actor_elsewhere = main_actor_elsewhere;
     program.local_types = local_types;
+    program.any = any;
     Ok(program)
+}
+
+/// The first `Any`.
+fn find_any(tokens: &[Token]) -> Option<Span> {
+    tokens.iter().find_map(|t| match &t.tok {
+        Tok::Ident(n) if n == "Any" => Some(t.span),
+        Tok::Str(parts) => parts.iter().find_map(|p| match p {
+            StrPart::Interp(inner) => find_any(inner),
+            StrPart::Lit(_) => None,
+        }),
+        _ => None,
+    })
 }
 
 /// `(a: 1, a: 2)`: the elements of a tuple have names of their own.
@@ -1292,6 +1306,7 @@ impl Parser {
             main_actor: Vec::new(),
             main_actor_elsewhere: false,
             local_types: Vec::new(),
+            any: None,
         })
     }
 
@@ -2808,6 +2823,25 @@ impl Parser {
     /// where bare identifiers introduce new variables.
     fn pattern(&mut self, bind: Option<bool>) -> Result<Pattern> {
         let start = self.span();
+        let is = |p: &Self, word: &str| matches!(p.peek(), Tok::Ident(n) if n == word);
+        if is(self, "is") {
+            self.bump();
+            let sub = Box::new(Pattern { kind: PatternKind::Wildcard, span: start });
+            let kind = PatternKind::Cast(sub, self.type_ref()?, [Type::Unknown; 2]);
+            return Ok(Pattern { kind, span: start.to(self.prev_span()) });
+        }
+        let mut p = self.uncast_pattern(bind)?;
+        while is(self, "as") {
+            self.bump();
+            let kind = PatternKind::Cast(Box::new(p), self.type_ref()?, [Type::Unknown; 2]);
+            p = Pattern { kind, span: start.to(self.prev_span()) };
+        }
+        Ok(p)
+    }
+
+    /// Without the `as T` that can follow.
+    fn uncast_pattern(&mut self, bind: Option<bool>) -> Result<Pattern> {
+        let start = self.span();
         let kind = match self.peek().clone() {
             Tok::Underscore => {
                 self.bump();
@@ -3960,10 +3994,10 @@ impl Parser {
                 self.bump();
                 ty = Some(self.type_ref()?);
             } else if matches!(self.peek(), Tok::Let | Tok::Var) {
-                let p = self.pattern(None)?;
-                if matches!(self.peek(), Tok::Ident(n) if n == "as") {
-                    self.bump();
-                    ty = Some(self.type_ref()?);
+                let mut p = self.pattern(None)?;
+                if let PatternKind::Cast(sub, t, _) = p.kind {
+                    ty = Some(t);
+                    p = *sub;
                 }
                 pattern = Some(p);
             } else {

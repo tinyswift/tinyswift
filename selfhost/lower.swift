@@ -1574,7 +1574,7 @@ func closureNames(_ p: Pattern, _ inside: Bool, _ out: inout [String: Bool]) {
         for s in subs {
             closureNames(s, inside, &out)
         }
-    case .optionalSome(let s):
+    case .optionalSome(let s), .cast(let s, _):
         closureNames(s, inside, &out)
     default:
         break

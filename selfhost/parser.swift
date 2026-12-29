@@ -777,6 +777,8 @@ struct File {
     var unsafeSpans: [(Int, Int)] = []
     var unsafeFunctions: [Int] = []
     var localTypes: [LocalType] = []
+    // Where the first `Any` is.
+    var any = noPlace
     // For the files of a program together: where they start and their
     // modules, and what the names made up for functions of one name in
     // several modules stand for (see modules.swift).
@@ -1188,6 +1190,7 @@ func parseTokens(
         file.unsafeSpans = parser.unsafeSpans
         file.unsafeFunctions = unsafeFunctions(tokens)
         file.localTypes = table.localTypes
+        file.any = table.any
         return file
     } catch let e as ParseError {
         throw e.placed(parser.token())
@@ -1608,6 +1611,8 @@ indirect enum PatternKind {
     case enumCase(String, String, [String], [Pattern])
     case optionalSome(Pattern)
     case tuple([Pattern])
+    // `p as T`, or `is T` with a wildcard.
+    case cast(Pattern, TypeRef)
 }
 
 // A pattern.
@@ -1654,6 +1659,10 @@ struct Pattern {
 
     static func tuple(_ a: [Pattern]) -> Pattern {
         return Pattern(kind: .tuple(a))
+    }
+
+    static func cast(_ a: Pattern, _ b: TypeRef) -> Pattern {
+        return Pattern(kind: .cast(a, b))
     }
 }
 
@@ -6257,7 +6266,17 @@ struct Parser {
     // introduce variables, and "" outside.
     mutating func pattern(_ bind: String) throws -> Pattern {
         let at = here()
-        return try patternInner(bind).placed(at, end: lastEnd())
+        if isIdent("is") {
+            _ = bump()
+            let any = Pattern(kind: .wildcard).placed(at, end: at)
+            return Pattern.cast(any, try typeRef()).placed(at, end: lastEnd())
+        }
+        var p = try patternInner(bind).placed(at, end: lastEnd())
+        while isIdent("as") {
+            _ = bump()
+            p = Pattern.cast(p, try typeRef()).placed(at, end: lastEnd())
+        }
+        return p
     }
 
     mutating func patternInner(_ bind: String) throws -> Pattern {
@@ -6397,10 +6416,10 @@ struct Parser {
                 _ = bump()
                 ty = try typeRef()
             } else if isPunct("let") || isPunct("var") {
-                let p = try pattern("")
-                if isIdent("as") {
-                    _ = bump()
-                    ty = try typeRef()
+                var p = try pattern("")
+                if case .cast(let sub, let t) = p.kind {
+                    ty = t
+                    p = sub
                 }
                 pat = p
             } else {
@@ -6599,6 +6618,8 @@ func patternSexpr(_ p: Pattern) -> String {
             out += " " + patternSexpr(e)
         }
         return out + ")"
+    case .cast(let sub, let t):
+        return "(as \(patternSexpr(sub)) \(typeSexpr(t)))"
     }
 }
 

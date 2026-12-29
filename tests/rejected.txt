@@ -1198,3 +1198,52 @@ print(f())
 func f() {
     extension Int { var a: Int { 1 } }
 }
+
+// an Any added to: 3:7 binary operator '+' cannot be applied to operands of type 'Any' and 'Int'
+let a: Any = 1
+print(a + 1)
+
+// an Any as a number: 3:14 cannot convert value of type 'Any' to specified type 'Int'
+let a: Any = 1
+let b: Int = a
+
+// a member of an Any: 3:9 value of type 'Any' has no member 'count'
+let a: Any = "a"
+print(a.count)
+
+// an Any compared: 3:7 binary operator '==' cannot be applied to two 'Any' operands
+let a: Any = 1
+print(a == a)
+
+// a cast in a pattern to a type that is missing: 4:15 cannot find type 'Missing' in scope
+let a: Any = 1
+switch a {
+case let b as Missing: print(b)
+default: print("?")
+}
+
+// casts that do not cover everything: 3:1 switch must be exhaustive
+let a: Any = 1
+switch a {
+case let b as Int: print(b)
+case is String: print("s")
+}
+
+// any with no protocol: 2:12 'any' requires a protocol, but 'Int' is not one
+let a: any Int = 1
+
+// discarding what holds a string: 4:28 can only 'discard' type 'S' if it contains trivially-destroyed stored properties at this time
+struct S: ~Copyable {
+    var a = "a"
+    consuming func end() { discard self }
+    deinit { print("end") }
+}
+
+// discarding what holds numbers: ok
+struct S: ~Copyable {
+    var a = 1
+    var b: (Double, Int?) = (1, nil)
+    consuming func end() { discard self }
+    deinit { print("end") }
+}
+S().end()

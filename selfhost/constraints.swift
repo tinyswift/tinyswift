@@ -93,7 +93,7 @@ func writtenText(_ t: TypeRef) -> String {
     case .opaque(let ps):
         return "some " + ps.joined(separator: " & ")
     case .existential(let ps):
-        return "any " + ps.joined(separator: " & ")
+        return ps.isEmpty ? "Any" : "any " + ps.joined(separator: " & ")
     }
 }
 

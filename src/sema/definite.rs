@@ -506,7 +506,7 @@ impl<'a> Di<'a> {
                 self.expr(hi, st)
             }
             PatternKind::EnumCase { subpatterns, .. } => subpatterns.iter().try_for_each(|(_, p)| self.pattern(p, st)),
-            PatternKind::OptionalSome(p) => self.pattern(p, st),
+            PatternKind::OptionalSome(p) | PatternKind::Cast(p, ..) => self.pattern(p, st),
             PatternKind::Tuple(ps) => ps.iter().try_for_each(|p| self.pattern(p, st)),
             PatternKind::Wildcard | PatternKind::Bind { .. } | PatternKind::OptionalNone => Ok(()),
         }

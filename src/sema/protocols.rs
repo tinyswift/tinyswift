@@ -120,6 +120,15 @@ impl Checker {
                 program.items.push(Item::Struct(builtin_extensions::stand_in(ext)));
             }
         }
+        // An `Any` tells types apart by their numbers, as if each had an
+        // extension.
+        if let Some(span) = program.any {
+            for name in builtin_extensions::IN_ANY {
+                if self.extended_builtins.insert(name.to_string()) {
+                    program.items.push(Item::Struct(builtin_extensions::without_members(name, span)));
+                }
+            }
+        }
         self.user_types = program
             .items
             .iter()

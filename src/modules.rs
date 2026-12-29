@@ -1090,6 +1090,10 @@ impl Resolver<'_> {
                 subpatterns.iter_mut().try_for_each(|(_, p)| self.pattern(p))
             }
             PatternKind::OptionalSome(p) => self.pattern(p),
+            PatternKind::Cast(p, ty, _) => {
+                self.type_ref(ty)?;
+                self.pattern(p)
+            }
             PatternKind::Tuple(ps) => ps.iter_mut().try_for_each(|p| self.pattern(p)),
         }
     }

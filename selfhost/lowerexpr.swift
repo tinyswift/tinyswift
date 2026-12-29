@@ -1154,6 +1154,9 @@ extension Lower {
             throw missing("this cast")
         }
         let target = try c.resolveValue(ref)
+        if case .optional(.existential) = try typeOf(x, nil) {
+            return try lower(heldCast(x, kind, ref, e), nil)
+        }
         let v = try lower(x, nil)
         guard c.memberOwner(target) != nil else {
             throw missing("this cast")

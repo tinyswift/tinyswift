@@ -54,6 +54,8 @@ struct OperatorTable {
     var operators: [String: Int] = ["~=": 4]
     // The types declared inside functions, of all files.
     var localTypes: [LocalType] = []
+    // Where the first `Any` is.
+    var any = noPlace
     // The associated types that protocols name in their headers, which are
     // looked for in all files, too: what `P<Int>` is about.
     var primary: [String: [String]] = ["Sequence": ["Element"], "IteratorProtocol": ["Element"]]
@@ -533,6 +535,30 @@ struct OperatorReader {
     }
 }
 
+// Where the first `Any` in `tokens` is.
+func firstAny(_ tokens: [Token]) -> Int {
+    for t in tokens {
+        switch t.tok {
+        case .ident(let n):
+            if n == "Any" {
+                return t.at
+            }
+        case .str(let parts):
+            for p in parts {
+                if case .interp(let inner) = p {
+                    let at = firstAny(inner)
+                    if at != noPlace {
+                        return at
+                    }
+                }
+            }
+        default:
+            break
+        }
+    }
+    return noPlace
+}
+
 // The tokens of a program's files without the declarations of operators
 // and precedence groups, and what those say.
 // Also names the types declared inside functions (see localtypes.swift).
@@ -540,6 +566,9 @@ func resolveOperators(_ all: [[Token]]) throws -> ([[Token]], OperatorTable) {
     var table = OperatorTable()
     let (files, localTypes) = try renameLocalTypes(all)
     table.localTypes = localTypes
+    for tokens in files where table.any == noPlace {
+        table.any = firstAny(tokens)
+    }
     var out: [[Token]] = []
     var groups: [GroupDecl] = []
     var found: [FoundOperator] = []

@@ -180,6 +180,28 @@ pub(super) fn conforms_already(name: &str, p: &str) -> bool {
     }
 }
 
+/// The built-in types whose values can become an `Any`.
+pub(super) const IN_ANY: [&str; 18] = [
+    "Int",
+    "Int8",
+    "Int16",
+    "Int32",
+    "Int64",
+    "UInt",
+    "UInt8",
+    "UInt16",
+    "UInt32",
+    "UInt64",
+    "Float",
+    "Double",
+    "Bool",
+    "String",
+    "Character",
+    "Array",
+    "Dictionary",
+    "Optional",
+];
+
 /// What the members in the first extension of a built-in type, `ext`, are
 /// added to.
 pub(super) fn stand_in(ext: &ExtensionDecl) -> StructDecl {
@@ -188,6 +210,11 @@ pub(super) fn stand_in(ext: &ExtensionDecl) -> StructDecl {
         // `[` in `extension [Int]`
         span.end = span.start + 1;
     }
+    without_members(&ext.target, span)
+}
+
+/// The same for the built-in type `target`, which `Any` at `span` needs.
+pub(super) fn without_members(target: &str, span: Span) -> StructDecl {
     let parameter = |name: &&str| GenericParam {
         name: name.to_string(),
         span,
@@ -201,9 +228,9 @@ pub(super) fn stand_in(ext: &ExtensionDecl) -> StructDecl {
         is_actor: false,
         superclass: None,
         conforms: Vec::new(),
-        name: ext.target.clone(),
+        name: target.to_string(),
         name_span: span,
-        generics: parameters(&ext.target).iter().map(parameter).collect(),
+        generics: parameters(target).iter().map(parameter).collect(),
         fields: Vec::new(),
         methods: Vec::new(),
         statics: Vec::new(),

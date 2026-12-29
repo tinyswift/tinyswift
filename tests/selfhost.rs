@@ -466,6 +466,7 @@ fn pattern_sexpr(p: &Pattern) -> Option<String> {
             s + ")"
         }
         PatternKind::OptionalSome(sub) => format!("(some {})", pattern_sexpr(sub)?),
+        PatternKind::Cast(sub, ty, _) => format!("(as {} {})", pattern_sexpr(sub)?, type_sexpr(ty)),
         PatternKind::OptionalNone => "none".into(),
         PatternKind::Tuple(elems) => {
             let mut s = "(tuple".to_string();
@@ -814,9 +815,10 @@ fn ported_parser_agrees_on_files() {
 }
 
 /// The ported checker's sources.
-const CHECKER: [&str; 27] = [
+const CHECKER: [&str; 28] = [
     "lexer.swift",
     "localtypes.swift",
+    "anyvalues.swift",
     "diagnostics.swift",
     "conditional.swift",
     "tokenrules.swift",

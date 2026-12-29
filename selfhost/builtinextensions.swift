@@ -109,15 +109,15 @@ func extendableName(_ t: Ty) -> String? {
 }
 
 // What the members in the first extension of a built-in type are added to.
-func standIn(_ e: TypeDecl) -> TypeDecl {
+func standIn(_ name: String, _ at: Int) -> TypeDecl {
     var generics: [GenericParam] = []
-    for n in genericParameters(e.name) {
+    for n in genericParameters(name) {
         generics.append(
-            GenericParam(name: n, constraints: n == "Key" ? ["Hashable"] : [], assocReqs: [], at: e.nameAt))
+            GenericParam(name: n, constraints: n == "Key" ? ["Hashable"] : [], assocReqs: [], at: at))
     }
     return TypeDecl(
-        kind: "struct", name: e.name, generics: generics, superclass: nil, conforms: [], noncopyable: false,
-        body: TypeBody(), nameAt: e.nameAt)
+        kind: "struct", name: name, generics: generics, superclass: nil, conforms: [], noncopyable: false,
+        body: TypeBody(), nameAt: at)
 }
 
 // Rejects what extensions of generic built-in types cannot contain.

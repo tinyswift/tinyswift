@@ -1036,7 +1036,7 @@ impl Uses<'_> {
                 self.expr(hi);
             }
             PatternKind::EnumCase { subpatterns, .. } => subpatterns.iter().for_each(|(_, p)| self.pattern(p)),
-            PatternKind::OptionalSome(p) => self.pattern(p),
+            PatternKind::OptionalSome(p) | PatternKind::Cast(p, ..) => self.pattern(p),
             PatternKind::Tuple(ps) => ps.iter().for_each(|p| self.pattern(p)),
         }
     }

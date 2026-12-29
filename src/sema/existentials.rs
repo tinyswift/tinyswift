@@ -70,7 +70,7 @@ impl Checker {
         {
             return Ok(t);
         }
-        self.existential_reqs(t, protos[0].1)?;
+        self.existential_reqs(t, protos.first().map_or(Span::default(), |p| p.1))?;
         Ok(t)
     }
 
@@ -190,6 +190,15 @@ impl Checker {
     pub(super) fn erasable(&self, have: Type, want: Type) -> bool {
         let Some(ps) = want.existential_protos() else { return false };
         match have {
+            Type::Existential(_) => {
+                let all = self.protocol_closure(have.existential_protos().unwrap());
+                have != want && ps.iter().all(|p| all.contains(p))
+            }
+            _ if ps.is_empty() => match have {
+                Type::Struct(id) | Type::Enum(id) | Type::Class(id) => !self.struct_info(id).noncopyable,
+                Type::String | Type::Character | Type::Bool => true,
+                _ => have.is_numeric() || have.array_elem().is_some() || have.dict_types().is_some(),
+            },
             Type::Struct(_) | Type::Enum(_) | Type::Class(_) => ps.iter().all(|p| self.conforms_to(have, p)),
             // Only what an extension declares has a witness table.
             _ => ps.iter().any(|p| self.extension_conforms(have, p)) && ps.iter().all(|p| self.conforms_to(have, p)),
@@ -199,9 +208,17 @@ impl Checker {
     /// Wraps `e` (of a conforming nominal type) as the existential `want`,
     /// recording the concrete type's witness table.
     pub(super) fn erase(&mut self, e: &mut Expr, want: Type) -> Result<()> {
+        let Type::Existential(tid) = want else { unreachable!() };
+        if let Type::Existential(from) = e.ty {
+            self.widened.insert((from, tid));
+            let old = std::mem::replace(e, Expr::new(ExprKind::Nil, e.span));
+            let span = old.span;
+            *e = Expr::new(ExprKind::Erase(Box::new(old)), span);
+            e.ty = want;
+            return Ok(());
+        }
         self.instantiate_extended(e.ty)?;
         let id = self.member_owner(e.ty).expect("a type that can be wrapped");
-        let Type::Existential(tid) = want else { unreachable!() };
         if !self.witnesses.contains_key(&(id, tid)) {
             let mut table = Vec::new();
             for r in self.existential_reqs(want, e.span)? {
@@ -225,6 +242,41 @@ impl Checker {
         let old = std::mem::replace(e, Expr::new(ExprKind::Nil, span));
         *e = Expr::new(ExprKind::Erase(Box::new(old)), span);
         e.ty = want;
+        Ok(())
+    }
+
+    /// Every value that an `any P & Q` holds can be in the `any P` that it
+    /// becomes: adds those witness tables.
+    /// Also reports casts to a type of array where the value could be
+    /// another array, whose elements Swift would cast.
+    pub(super) fn widen_witnesses(&mut self) -> Result<()> {
+        loop {
+            let mut new = Vec::new();
+            for (from, to) in &self.widened {
+                let ids = self.witnesses.keys().filter(|(_, t)| t == from).map(|k| k.0);
+                for id in ids.filter(|id| !self.witnesses.contains_key(&(*id, *to))) {
+                    let table = self.existentials[to].iter().map(|r| self.witness(id, r).expect("a witness")).collect();
+                    new.push(((id, *to), table));
+                }
+            }
+            if new.is_empty() {
+                break;
+            }
+            self.witnesses.extend(new);
+        }
+        for (from, t, span) in &self.collection_casts {
+            let held = self.witnesses.keys().filter(|(_, any)| any == from);
+            let mut others: Vec<String> = held
+                .filter_map(|(id, _)| self.struct_info(*id).builtin)
+                .filter(|o| o != t && o.is_collection() && o.array_elem().is_some() == t.array_elem().is_some())
+                .map(|o| o.to_string())
+                .collect();
+            others.sort();
+            if let Some(o) = others.first() {
+                let message = format!("casting to '{t}' is not supported yet when the value may be of type '{o}'");
+                return Err(Diagnostic::error(*span, message));
+            }
+        }
         Ok(())
     }
 

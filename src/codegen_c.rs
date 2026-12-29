@@ -69,6 +69,7 @@ pub fn generate(checked: &Checked, module: &str) -> String {
         late: String::new(),
         module: module.to_string(),
         closure_decls: String::new(),
+        widened: Default::default(),
         closure_defs: String::new(),
         boxes: HashMap::new(),
         done_helpers: HashSet::new(),
@@ -971,6 +972,8 @@ struct Gen<'a> {
     /// Closure environments, boxes and prototypes; then closure bodies.
     /// Both go after the function prototypes.
     closure_decls: String,
+    /// Which `any P & Q` (by their numbers) become which `any P`.
+    widened: std::collections::BTreeSet<(u32, u32)>,
     closure_defs: String,
     /// The C struct of the heap box for captured variables of each type.
     boxes: HashMap<Type, String>,
@@ -1129,6 +1132,19 @@ impl<'a> Gen<'a> {
                 entries.push(format!("{name}_m{i}"));
             }
             writeln!(out, "static const TW_{} {name} = {{ {} }};\n", tid.0, entries.join(", ")).unwrap();
+        }
+        // An `any P & Q` as an `any P`: the same box, and the other table.
+        for (from, to) in &self.widened {
+            let mut ids: Vec<StructId> =
+                self.checked.witnesses.keys().filter(|(_, t)| t.0 == *from).map(|k| k.0).collect();
+            ids.sort_by_key(|i| i.0);
+            writeln!(out, "static ts_any ts_widen_{from}_{to}(ts_any a) {{").unwrap();
+            writeln!(out, "    switch (((const ts_wt_head *)a.wt)->tid) {{").unwrap();
+            for id in ids {
+                let t = self.checked.structs[id.0 as usize].self_type(id);
+                writeln!(out, "    case {}: a.wt = &{}; break;", id.0, witness_table_name(TyId(*to), t)).unwrap();
+            }
+            writeln!(out, "    }}\n    return a;\n}}").unwrap();
         }
         out
     }
@@ -1547,7 +1563,7 @@ impl<'a> Gen<'a> {
                     let c = self.pattern_cond(pattern, &t, value.ty);
                     self.line(&format!("if (!({c})) {{ {undo}{fail} }}"));
                     let mut binds = Vec::new();
-                    pattern_binds(pattern, &t, self.checked, &mut binds);
+                    pattern_binds(pattern, &t, self.checked, &self.boxes, &mut binds);
                     for (name, ty, mutable, access) in binds {
                         self.bind(ty, &name, mutable, &access);
                         if self.top_level {
@@ -2423,6 +2439,10 @@ impl<'a> Gen<'a> {
             ExprKind::Erase(inner) => {
                 let v = self.expr(inner);
                 let Type::Existential(tid) = e.ty else { unreachable!() };
+                if let Type::Existential(from) = inner.ty {
+                    self.widened.insert((from.0, tid.0));
+                    return format!("ts_widen_{}_{}({v})", from.0, tid.0);
+                }
                 let wt = format!("&{}", witness_table_name(tid, inner.ty));
                 let bx = if matches!(inner.ty, Type::Class(_)) {
                     format!("(ts_obj *){}", self.retain_e(inner.ty, &v))
@@ -2449,16 +2469,7 @@ impl<'a> Gen<'a> {
             ExprKind::Cast { value, kind, target, .. } if matches!(value.ty, Type::Existential(_)) => {
                 let v = self.expr(value);
                 let v = self.hoist(value.ty, v);
-                let to = self.checked.member_owner(*target).expect("a type that can be wrapped");
-                let tc = c_type(*target);
-                // A class instance is its own box; values sit in a box type.
-                let (test, val) = if matches!(target, Type::Class(_)) {
-                    let test = format!("(((const ts_wt_head *){v}.wt)->is_class && ts_is_a({v}.box, {}))", to.0);
-                    (test, format!("(({tc}){v}.box)"))
-                } else {
-                    let tb = self.box_type(*target);
-                    (format!("(((const ts_wt_head *){v}.wt)->tid == {})", to.0), format!("(({tb} *){v}.box)->v"))
-                };
+                let (test, val) = self.cast_parts(&v, *target);
                 match kind {
                     CastKind::Is => test,
                     CastKind::AsOptional => {
@@ -2854,7 +2865,7 @@ impl<'a> Gen<'a> {
             let case_scope = self.scopes.len() - 1;
             if let Some(p) = &c.pattern {
                 let mut binds = Vec::new();
-                pattern_binds(p, &acc, self.checked, &mut binds);
+                pattern_binds(p, &acc, self.checked, &self.boxes, &mut binds);
                 for (name, ty, mutable, access) in binds {
                     self.bind(ty, &name, mutable, &access);
                 }
@@ -3977,7 +3988,7 @@ impl<'a> Gen<'a> {
             let case_scope = self.scopes.len() - 1;
             if let [p] = case.patterns.as_slice() {
                 let mut binds = Vec::new();
-                pattern_binds(p, &sw, self.checked, &mut binds);
+                pattern_binds(p, &sw, self.checked, &self.boxes, &mut binds);
                 for (name, ty, mutable, access) in binds {
                     self.bind(ty, &name, mutable, &access);
                 }
@@ -4020,6 +4031,18 @@ impl<'a> Gen<'a> {
         self.top_level = top;
     }
 
+    /// Whether the `any P` value `v` holds a `to`, and that.
+    fn cast_parts(&mut self, v: &str, to: Type) -> (String, String) {
+        let id = self.checked.member_owner(to).expect("a type that can be wrapped").0;
+        // A class instance is its own box; values sit in a box type.
+        if matches!(to, Type::Class(_)) {
+            let test = format!("(((const ts_wt_head *){v}.wt)->is_class && ts_is_a({v}.box, {id}))");
+            return (test, format!("(({}){v}.box)", c_type(to)));
+        }
+        let b = self.box_type(to);
+        (format!("(((const ts_wt_head *){v}.wt)->tid == {id})"), format!("(({b} *){v}.box)->v"))
+    }
+
     /// A C condition testing whether `acc` (of type `ty`) matches `p`.
     fn pattern_cond(&mut self, p: &Pattern, acc: &str, ty: Type) -> String {
         match &p.kind {
@@ -4056,6 +4079,16 @@ impl<'a> Gen<'a> {
                 let c = self.pattern_cond(sub, &format!("{acc}.val"), ty.optional_inner().unwrap());
                 let has = opt_has(ty, acc);
                 if c == "1" { has } else { format!("({has} && {c})") }
+            }
+            PatternKind::Cast(sub, _, [_, to]) => {
+                let (test, val) = match (ty, to) {
+                    (Type::Class(_), Type::Class(id)) => {
+                        (format!("ts_is_a({acc}, {})", id.0), format!("(({}){acc})", c_type(*to)))
+                    }
+                    _ => self.cast_parts(acc, *to),
+                };
+                let c = self.pattern_cond(sub, &val, *to);
+                if c == "1" { test } else { format!("({test} && {c})") }
             }
             PatternKind::OptionalNone => format!("!{}", opt_has(ty, acc)),
             PatternKind::Tuple(elems) => {
@@ -4351,19 +4384,34 @@ fn flatten_print<'e>(e: &'e Expr, out: &mut Vec<PrintPart<'e>>) {
 }
 
 /// Collects `(name, type, mutable, access path)` for each variable a pattern binds.
-fn pattern_binds(p: &Pattern, acc: &str, checked: &Checked, out: &mut Vec<(String, Type, bool, String)>) {
+fn pattern_binds(
+    p: &Pattern,
+    acc: &str,
+    checked: &Checked,
+    boxes: &HashMap<Type, String>,
+    out: &mut Vec<(String, Type, bool, String)>,
+) {
     match &p.kind {
         PatternKind::Bind { name, mutable, ty } => out.push((name.clone(), *ty, *mutable, acc.to_string())),
         PatternKind::EnumCase { subpatterns, resolved: Some((id, idx)), .. } => {
             let case = &checked.structs[id.0 as usize].cases[*idx];
             for (k, (_, sp)) in subpatterns.iter().enumerate() {
-                pattern_binds(sp, &payload_access(case, acc, k), checked, out);
+                pattern_binds(sp, &payload_access(case, acc, k), checked, boxes, out);
             }
         }
-        PatternKind::OptionalSome(sub) => pattern_binds(sub, &format!("{acc}.val"), checked, out),
+        PatternKind::OptionalSome(sub) => pattern_binds(sub, &format!("{acc}.val"), checked, boxes, out),
+        // (Testing the pattern made the type of box.)
+        PatternKind::Cast(sub, _, [from, to]) => {
+            let val = match (from, to) {
+                (Type::Class(_), _) => format!("(({}){acc})", c_type(*to)),
+                (_, Type::Class(_)) => format!("(({}){acc}.box)", c_type(*to)),
+                _ => format!("(({} *){acc}.box)->v", boxes[to]),
+            };
+            pattern_binds(sub, &val, checked, boxes, out)
+        }
         PatternKind::Tuple(elems) => {
             for (k, sp) in elems.iter().enumerate() {
-                pattern_binds(sp, &format!("{acc}.p{k}"), checked, out);
+                pattern_binds(sp, &format!("{acc}.p{k}"), checked, boxes, out);
             }
         }
         _ => {}

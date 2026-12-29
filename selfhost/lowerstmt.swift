@@ -382,6 +382,17 @@ extension Lower {
             let inner = payload(v)
             no += try pattern(sub, inner, &bound)
             return no
+        case .cast(let sub, let ref):
+            if optionalInner(v.ty) != nil {
+                var no = [branch(isSome(v))]
+                let inner = payload(v)
+                no += try pattern(p, inner, &bound)
+                return no
+            }
+            let target = try c.resolveValue(ref)
+            var no = [branch(callRaw(typeTest(target), [v.id], ["Bool"])[0])]
+            no += try pattern(sub, unwrapped(v, target), &bound)
+            return no
         case .tuple(let subs):
             guard case .tuple(_, let ts) = v.ty else {
                 throw missing("this pattern")
