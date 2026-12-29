@@ -1184,6 +1184,14 @@ fn check_program(mut program: Program, intrinsics: bool, standins: Option<standi
                         if let Some(m) = mismatch.filter(|_| what == "method") {
                             return Err(Diagnostic::error(*span, m));
                         }
+                        if *kind == FuncKind::Getter
+                            && !is_named(name, "subscript")
+                            && pid.is_some_and(|p| cx.has_setter(p, name))
+                            && !declared.iter().any(|d| d.0.0 == id && d.3 == FuncKind::Setter && d.4 == *name)
+                        {
+                            let text = format!("cannot override mutable property with read-only property '{name}'");
+                            return Err(Diagnostic::error(*span, text));
+                        }
                         let what = if what == "method" { "instance method" } else { what };
                         cx.access.check_override(what, psig.decl, *span)?;
                     }
@@ -2869,6 +2877,10 @@ impl Checker {
         best.map(|(_, c)| c.to_string())
     }
 
+    fn has_setter(&self, id: StructId, name: &str) -> bool {
+        self.methods.iter().any(|(k, s)| k.0 == id && s.kind == FuncKind::Setter && s.name == name)
+    }
+
     fn declare(&mut self, name: &str, span: Span, ty: Type, mutable: bool) -> Result<String> {
         if self.record && !stdlib::is_library(span) && span != Span::default() {
             // An `async let` has the type of its value.
@@ -4358,12 +4370,6 @@ impl Checker {
                     let Some(t) = annotated else {
                         return Err(Diagnostic::error(*name_span, "type annotation missing in pattern"));
                     };
-                    if self.scopes.len() == 1 && self.ret_ty.is_none() && !branches {
-                        return Err(Diagnostic::error(
-                            *name_span,
-                            "global variables without an initial value are not supported yet",
-                        ));
-                    }
                     // `var x: T?` starts as `nil`.
                     if *mutable && t.optional_inner().is_some() {
                         *init = Some(Expr::new(ExprKind::Nil, *name_span));

@@ -764,8 +764,10 @@ impl Parser {
         let saved = self.pos;
         self.pos += n + 1;
         let ty = self.type_ref();
+        // In `var a, b: T = e`, `a` has no type.
+        let alone = *self.peek() != Tok::Assign;
         self.pos = saved;
-        ty.map(Some)
+        ty.map(|t| alone.then_some(t))
     }
 
     fn program(&mut self) -> Result<Program> {

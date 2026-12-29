@@ -1,0 +1,9 @@
+3 true
+free 1
+xy [1, 2] ["a": 1] bigxy P(x: 1, s: "bigxy") b([1, 2]) 4 2
+free 2
+xy! [1, 2, 3] ["a": 1] bigxy P(x: 2, s: "bigxy") b([1, 2]) 4 3
+free 3
+xy!!
+true
+free 9

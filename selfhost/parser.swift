@@ -4550,8 +4550,10 @@ struct Parser {
         let saved = pos
         pos += n + 1
         let ty = try typeRef()
+        // In `var a, b: T = e`, `a` has no type.
+        let alone = !isPunct("=")
         pos = saved
-        return ty
+        return alone ? ty : nil
     }
 
     mutating func endOfStmt() throws {

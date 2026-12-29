@@ -502,3 +502,68 @@ func t(_ x: inout M) throws { defer { x = M() }; eat(x); try bad() }
 // a defer that uses a consumed copy: 2:54 'x' used after consume
 func t(_ s: String) { let x = s + "!"; defer { print(x) }; _ = consume x }
 
+// a function before a global has its value: 3:6 variable 'x' used by function definition before being initialized
+var x: Int
+func f() { print(1); print(x) }
+x = 3
+
+// a method before a global has its value: 7:16 constant 'y' used by function definition before being initialized
+let y: String
+struct S { let y: Int
+ func a() { print(y) }
+ func b(x: Int) -> Int { let y = 2; return y }
+}
+class K { func q() { let g = { print(y) }
+ g() } }
+y = "a"
+
+// a generic method and a global without a value: 6:8 variable 'z' used by function definition before being initialized
+func early() { print(z) }
+var z: Int
+if CommandLine.arguments.count > 1 { z = 2 }
+struct G<T> { let v: T
+  func m() { print(v, z) } }
+G(v: 1).m()
+
+// a global constant assigned twice: 4:1 immutable value 'z' may only be initialized once
+let z: Int
+z = 2
+z = 3
+
+// a global constant assigned in a function: 4:12 cannot assign to value: 'z' is a 'let' constant
+let z: Int
+z = 2
+func q() { z = 3 }
+
+// a global read in defer: 3:15 variable 'z' used before being initialized
+var z: Int
+defer { print(z) }
+print(1)
+
+// a global changed before it has a value: 3:1 variable 'z' passed by reference before being initialized
+var z: Int
+z += 1
+
+// a closure before a global has its value: 3:9 variable 'z' captured by a closure before being initialized
+var z: Int
+let c = { z }
+
+// an extension before a global has its value: 3:22 variable 'v' used by function definition before being initialized
+var v: Int
+extension Int { func ex() -> Int { self + v } }
+v = 1
+
+// a property before a global has its value: 3:16 variable 'v' used by function definition before being initialized
+var v: Int
+struct Q { var p: Int { 
+   v } }
+
+// a read-only override of a mutable property: 5:27 cannot override mutable property with read-only property 'y'
+class B { var y: Int { get { 1 } set { print(newValue) } } }
+class M: B {}
+class D: M { override var y: Int { get { 2 } set { print("d", newValue) } } }
+class E: M { override var y: Int { 3 } }
+
+// a name before one with a type and a value: 3:5 type annotation missing in pattern
+var a, b: Int
+var c, d: Int = 3

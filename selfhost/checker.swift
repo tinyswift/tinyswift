@@ -2567,6 +2567,62 @@ struct Checker {
         return nil
     }
 
+    // The functions of `items`, and the generic ones checked, that mention
+    // a global declared without a value, and where they are.
+    func lateUsers(_ items: [Item]) -> [(Int, [String])] {
+        var late: [String] = []
+        for item in items {
+            if case .statement(let s) = item, case .varDecl(let mutable, let n, let ty, nil) = s.kind {
+                if mutable, let t = ty, case .optional = t.kind {
+                    continue
+                }
+                late.append(n)
+            }
+        }
+        var out: [(Int, [String])] = []
+        if late.isEmpty {
+            return out
+        }
+        var c = self
+        c.scopes = [scopes[0]]
+        func add(_ f: FuncDecl, _ owner: String?) {
+            var used: [String] = []
+            collectNames(f.body, f.params.map { $0.name }, &used)
+            let isStatic = f.kind == "static" || f.kind == "staticGetter"
+            c.selfType = isStatic ? nil : owner
+            c.staticCtx = isStatic ? owner : nil
+            var globals: [String] = []
+            for n in used where late.contains(n) {
+                if case .variable = c.lookup(n) {
+                    globals.append(n)
+                }
+            }
+            if !globals.isEmpty {
+                out.append((f.nameAt, globals))
+            }
+        }
+        for item in items {
+            switch item {
+            case .function(let f) where f.generics.isEmpty:
+                add(f, nil)
+            case .typeDecl(let d) where d.generics.isEmpty:
+                for m in d.body.methods where m.generics.isEmpty {
+                    add(m, d.name)
+                }
+            case .enumDecl(let d) where d.generics.isEmpty:
+                for m in d.body.methods where m.generics.isEmpty {
+                    add(m, d.name)
+                }
+            default:
+                break
+            }
+        }
+        for p in checkedBodies {
+            add(p.decl, p.owner)
+        }
+        return out
+    }
+
     func isVariable(_ name: String) -> Bool {
         switch lookup(name) {
         case .none:
@@ -4268,7 +4324,7 @@ struct Checker {
         recorder?.isOn = false
         safety?.isOn = false
         try checkUses(own)
-        try checkDefinite(own, checkedBodies, never)
+        try checkDefinite(own, checkedBodies, never, lateUsers(own))
         try checkTryPositions(own)
         var anyNoncopyable = false
         for (n, info) in structs where info.noncopyable && (!isLibraryType(n) || n.contains("<")) {
@@ -5574,6 +5630,12 @@ struct Checker {
                             throw CheckError(message: mismatch, at: m.nameAt)
                         }
                     }
+                    if m.kind == "getter", !isNamed(m.name, "subscript"),
+                        structs[parent!]!.setters.contains(where: { $0.name == sig.name }),
+                        !decl!.body.methods.contains(where: { $0.kind == "setter" && $0.name == m.name }) {
+                        throw CheckError(
+                            message: "cannot override mutable property with read-only property '\(m.name)'", at: m.nameAt)
+                    }
                     if m.kind != "init" {
                         try access.checkOverride(property ? "property" : "instance method", ps.decl, m.nameAt)
                     }
@@ -6055,11 +6117,6 @@ struct Checker {
                 }
                 guard let want = annotated else {
                     throw CheckError(message: "type annotation missing in pattern", at: s.namesAt.first ?? noPlace)
-                }
-                if scopes.count == 1 && ret == nil && s.branches.isEmpty {
-                    throw CheckError(
-                        message: "global variables without an initial value are not supported yet",
-                        at: s.namesAt.first ?? noPlace)
                 }
                 // `var x: T?` starts as `nil`; other values are assigned
                 // later (`checkDefinite` checks the uses).
@@ -6933,8 +6990,13 @@ struct Checker {
         case .name(let n):
             switch lookup(n) {
             case .variable(let v):
-                if !v.mutable && !v.deferred {
+                // Only the top-level code may give a global constant its value.
+                let elsewhere = v.deferred && ret != nil && !scopes[1...].contains { $0[n] != nil }
+                if !v.mutable && (!v.deferred || elsewhere) {
                     let error = CheckError(message: "cannot \(verb) value: '\(v.label ?? n)' is a 'let' constant")
+                    if elsewhere {
+                        throw error
+                    }
                     throw v.isReference ? error : error.letToVar(v.letAt)
                 }
                 if access.checks, let owner = staticOwner(n) {
@@ -11489,6 +11551,9 @@ struct Definite {
     // The `defer` statements to run when the blocks they are in end, and
     // the names that they see.
     var defers: [([Stmt], [[String: Int]])] = []
+    // The functions and methods still to reach in the top-level code (the
+    // first one last), with the globals without a value that they mention.
+    var functions: [(Int, [String])] = []
 
     func lookup(_ n: String) -> Int {
         var i = scopes.count - 1
@@ -11529,7 +11594,28 @@ struct Definite {
             end: closure?.end ?? noPlace)
     }
 
-    // A whole function body (or the top-level code).
+    // The top-level code is at `place`: the globals that the functions
+    // before it mention must have a value, if they are declared already.
+    mutating func reach(_ place: Int, _ st: Flow) throws {
+        while !functions.isEmpty && functions[functions.count - 1].0 < place {
+            let (at, used) = functions.removeLast()
+            for n in used {
+                try uninit(n, st, "used by function definition", at)
+            }
+        }
+    }
+
+    mutating func topLevel(_ b: [Stmt]) throws {
+        var st = Flow()
+        for s in b {
+            try reach(s.at, st)
+            try stmt(s, &st, "")
+        }
+        try reach(Int.max, st)
+        try leave(0, &st)
+    }
+
+    // A whole function body.
     mutating func body(_ b: [Stmt]) throws {
         let saved = (scopes, base, targets, throwing, defers)
         let savedUses = localUses
@@ -12050,7 +12136,10 @@ struct Definite {
 }
 
 // Generic code is checked for the instances the program uses, `instances`.
-func checkDefinite(_ items: [Item], _ instances: [PendingBody], _ never: NeverCalls) throws {
+// `users`: the functions that mention globals declared without a value.
+func checkDefinite(
+    _ items: [Item], _ instances: [PendingBody], _ never: NeverCalls, _ users: [(Int, [String])] = []
+) throws {
     var di = Definite(never: never)
     var top: [Stmt] = []
     for item in items {
@@ -12074,7 +12163,8 @@ func checkDefinite(_ items: [Item], _ instances: [PendingBody], _ never: NeverCa
     for p in instances {
         try di.body(p.decl.body)
     }
-    try di.body(top)
+    di.functions = users.sorted { $0.0 > $1.0 }
+    try di.topLevel(top)
 }
 
 // A variable or stored property (`x.field`) that a call borrows.
