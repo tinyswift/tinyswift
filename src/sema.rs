@@ -7,6 +7,7 @@
 
 use crate::ast::*;
 use crate::diag::{Diagnostic, Result, Span};
+use crate::parser::{FAILABLE, NO_VALUE};
 use std::collections::{HashMap, HashSet};
 
 mod access;
@@ -89,6 +90,7 @@ impl FuncSig {
 
     pub fn display(&self) -> String {
         match library_members::member_of(&self.name) {
+            _ if is_named(&self.name, FAILABLE) => format!("init({})", labels_str(&self.labels)),
             // Without the receiver.
             Some("init") | None => format!("{}({})", self.name, labels_str(&self.labels)),
             Some(m) => format!("{m}({})", labels_str(self.labels.get(1..).unwrap_or_default())),
@@ -766,10 +768,15 @@ fn check_program(mut program: Program, intrinsics: bool, standins: Option<standi
         nonisolated_spans: program.nonisolated.iter().copied().collect(),
         nonisolated: HashSet::new(),
         required_spans: program.required_inits.iter().copied().collect(),
+        convenience_spans: program.convenience_inits.iter().copied().collect(),
         required_inits: HashSet::new(),
         given_inits: HashSet::new(),
         async_let_spans: program.async_lets.iter().copied().collect(),
         global_async_lets: Vec::new(),
+        in_factory: false,
+        direct_init: false,
+        branch_vars: program.branch_vars.iter().copied().collect(),
+        branch_types: HashMap::new(),
         never_names: HashSet::new(),
         lock_params: HashSet::new(),
         locked_values: HashSet::new(),
@@ -976,15 +983,31 @@ fn check_program(mut program: Program, intrinsics: bool, standins: Option<standi
         let Item::Struct(s) = &program.items[item_of[&id]] else { unreachable!() };
         let parent_inits = cx.struct_info(id).superclass.map(|pid| {
             let Item::Struct(p) = &program.items[item_of[&pid]] else { unreachable!() };
-            let inits = p.methods.iter().filter(|m| m.kind == FuncKind::Init).cloned().collect();
-            cx.access.usable_inits(s, p, inits)
+            let inits = p.methods.iter().filter(|m| m.kind == FuncKind::Init && !cx.is_convenience(m.name_span));
+            cx.access.usable_inits(s, p, inits.cloned().collect())
         });
         for (f, level) in parent_inits.iter().flatten() {
             cx.access.add_implicit_init(s, param_labels(f), *level);
         }
         let parent_inits = parent_inits.map(|all| all.into_iter().map(|(f, _)| f).collect());
+        // An inherited `init?` comes with the function for its calls.
+        let factories: Vec<FuncDecl> = match cx.struct_info(id).superclass.map(|pid| &program.items[item_of[&pid]]) {
+            Some(Item::Struct(p)) => p.methods.iter().filter(|m| is_named(&m.name, FAILABLE)).cloned().collect(),
+            _ => Vec::new(),
+        };
+        let own: Vec<_> = s.methods.iter().filter(|m| m.kind == FuncKind::Init).map(param_labels).collect();
+        let designated = s.methods.iter().any(|m| m.kind == FuncKind::Init && !cx.is_convenience(m.name_span));
+        let convenience = cx.inherited_convenience(&program.items, item_of[&id], &item_of, designated);
         let Item::Struct(s) = &mut program.items[item_of[&id]] else { unreachable!() };
-        synthesize_class_inits(s, parent_inits)?;
+        if !designated {
+            synthesize_class_inits(s, parent_inits)?;
+        }
+        s.methods.extend(convenience);
+        let inherited: Vec<_> = s.methods.iter().filter(|m| m.kind == FuncKind::Init).map(param_labels).collect();
+        s.methods.extend(factories.into_iter().filter(|f| {
+            let labels = param_labels(f);
+            inherited.contains(&labels) && !own.contains(&labels)
+        }));
         let parent = cx.struct_info(id).superclass.map(|pid| item_of[&pid]);
         cx.required_initializers(&program.items, item_of[&id], parent)?;
     }
@@ -1080,6 +1103,10 @@ fn check_program(mut program: Program, intrinsics: bool, standins: Option<standi
             if *kind == FuncKind::Deinit {
                 continue;
             }
+            // Each class has its own function for an `init?`.
+            if is_named(name, FAILABLE) {
+                continue;
+            }
             let parent = pid.and_then(|p| cx.methods.get(&(p, key.1.clone(), key.2.clone())));
             let what = match kind {
                 FuncKind::Init => "initializer",
@@ -1107,11 +1134,28 @@ fn check_program(mut program: Program, intrinsics: bool, standins: Option<standi
                     if !is_override
                         && cx.required_spans.contains(&span.start)
                         && cx.required_inits.contains(&(p.decl.start, p.labels.clone())) => {}
+                // Those marked `convenience` are replaced, not overridden.
+                Some(p) if *kind == FuncKind::Init && cx.is_convenience(p.decl) => {
+                    if *is_override {
+                        let text = "initializer does not override a designated initializer from its superclass";
+                        return Err(Diagnostic::error(*span, text));
+                    }
+                }
                 Some(_) if !is_override => {
                     return Err(Diagnostic::error(*span, "overriding declaration requires an 'override' keyword"));
                 }
                 Some(psig) => {
                     let sig = &cx.methods[key];
+                    if *kind == FuncKind::Init
+                        && cx.is_failable(id, &sig.labels)
+                        && pid.is_some_and(|p| !cx.is_failable(p, &sig.labels))
+                    {
+                        let text = format!(
+                            "failable initializer '{}' cannot override a non-failable initializer",
+                            sig.display()
+                        );
+                        return Err(Diagnostic::error(*span, text));
+                    }
                     if *kind != FuncKind::Init && (sig.params != psig.params || sig.ret != psig.ret) {
                         let d = if what == "property" {
                             Diagnostic::error(
@@ -1162,6 +1206,7 @@ fn check_program(mut program: Program, intrinsics: bool, standins: Option<standi
                 .methods
                 .iter()
                 .filter(|((sid, k, _), _)| *sid == pid && !is_named(k, "init") && k != "~deinit")
+                .filter(|(_, sig)| !is_named(&sig.name, FAILABLE))
                 .map(|((_, k, l), sig)| ((id, k.clone(), l.clone()), sig.clone()))
                 .collect();
             for (key, sig) in inherited {
@@ -1334,6 +1379,11 @@ fn check_program(mut program: Program, intrinsics: bool, standins: Option<standi
                 cx.stmt(&mut wait)?;
                 cx.global_async_lets.push(wait);
             }
+        }
+    }
+    for item in &mut program.items {
+        if let Item::Stmt(s) = item {
+            cx.settle_branch_var(Some(s))?;
         }
     }
     let waits = std::mem::take(&mut cx.global_async_lets);
@@ -1660,12 +1710,10 @@ fn wasm_exports(
 }
 
 /// A class without an initializer gets `init()` if every stored property
-/// has a default value; a subclass instead inherits its superclass's
+/// has a default value (one marked `convenience` doesn't count); a subclass instead inherits its superclass's
 /// initializers (`parent_inits`: those it can call, which may be none).
 fn synthesize_class_inits(s: &mut StructDecl, parent_inits: Option<Vec<FuncDecl>>) -> Result<()> {
-    if s.methods.iter().any(|m| m.kind == FuncKind::Init) {
-        return Ok(());
-    }
+    let own: Vec<_> = s.methods.iter().filter(|m| m.kind == FuncKind::Init).map(param_labels).collect();
     if let Some(f) = s.fields.iter().find(|f| f.default.is_none() && f.ownership != Ownership::Weak) {
         return Err(Diagnostic::error(s.name_span, format!("class '{}' has no initializers", s.name))
             .with_note(format!("stored property '{}' has no default value; add one or write an 'init'", f.name)));
@@ -1691,10 +1739,12 @@ fn synthesize_class_inits(s: &mut StructDecl, parent_inits: Option<Vec<FuncDecl>
         span,
     };
     let Some(parent_inits) = parent_inits else {
-        s.methods.push(synthesized("init", Vec::new(), Block::default(), false));
+        if !own.iter().any(Vec::is_empty) {
+            s.methods.push(synthesized("init", Vec::new(), Block::default(), false));
+        }
         return Ok(());
     };
-    for mut p in parent_inits {
+    for mut p in parent_inits.into_iter().filter(|p| !own.contains(&param_labels(p))) {
         for (i, q) in p.params.iter_mut().enumerate().filter(|(_, q)| q.variadic) {
             q.name = format!("$given{i}");
         }
@@ -1788,16 +1838,7 @@ fn member_key(kind: FuncKind, name: &str) -> String {
 }
 
 fn calls_super_init(b: &Block) -> bool {
-    walk_stmts(b, &mut |s| {
-        let StmtKind::Expr(e) = &s.kind else { return false };
-        let mut e: &Expr = e;
-        // `try super.init(...)`
-        while let ExprKind::Try(TryKind::Plain, inner) | ExprKind::Paren(inner) = &e.kind {
-            e = inner;
-        }
-        matches!(&e.kind, ExprKind::Call { callee: Callee::Method(recv, name, _), .. }
-            if name == "init" && matches!(&recv.kind, ExprKind::Name(n) if n == "super"))
-    })
+    walk_stmts(b, &mut |s| matches!(&s.kind, StmtKind::Expr(e) if initializers::is_init_call(e, "super")))
 }
 
 /// `{ $0 + $1 }` (or just `+`), whose operands have the same type.
@@ -2115,13 +2156,25 @@ struct Checker {
     /// and their unique names: they stand for the value in the mutex.
     lock_params: HashSet<usize>,
     locked_values: HashSet<String>,
+    /// Whether the body being checked is that of a function that stands for
+    /// the calls of an `init?`.
+    in_factory: bool,
+    /// The next call of an initializer is a `self.init(...)`: one of an
+    /// `init?` throws instead of giving `nil`.
+    direct_init: bool,
     /// Statements that wait for the tasks of top-level `async let`s.
     global_async_lets: Vec<Stmt>,
+    /// See `Program::branch_vars`.
+    branch_vars: HashSet<usize>,
+    /// The types that branches gave variables, by unique name.
+    branch_types: HashMap<String, Type>,
     /// The symbols of `nonisolated` methods.
     nonisolated: HashSet<String>,
     /// Where the initializers are that every subclass has, too: those marked
     /// `required`, and those that protocols' extensions add.
     required_spans: HashSet<usize>,
+    /// Where initializers marked `convenience` are named.
+    convenience_spans: HashSet<usize>,
     /// Initializers in extensions of protocols, which every class that
     /// conforms gets, by where they are named.
     given_inits: HashSet<usize>,
@@ -2751,7 +2804,7 @@ impl Checker {
         }
         Ok(FuncSig {
             extern_c: f.extern_c.clone(),
-            delegates: f.kind == FuncKind::Init && walk_stmts(&f.body, &mut initializers::is_self_init),
+            delegates: self.delegates_in(f),
             is_async: f.is_async,
             throws,
             name: f.name.clone(),
@@ -3520,7 +3573,9 @@ impl Checker {
                 self.type_decls.insert(id, decls);
                 self.struct_fields(id, &mut s)?;
                 if s.is_class {
-                    synthesize_class_inits(&mut s, None)?;
+                    if !s.methods.iter().any(|m| m.kind == FuncKind::Init && !self.is_convenience(m.name_span)) {
+                        synthesize_class_inits(&mut s, None)?;
+                    }
                     for m in s.methods.iter().filter(|m| self.required_spans.contains(&m.name_span.start)) {
                         self.required_inits.insert((m.name_span.start, param_labels(m)));
                     }
@@ -3983,11 +4038,18 @@ impl Checker {
         // A subclass initializer must call `super.init`; Swift calls a
         // superclass `init()` implicitly at the end, if that is its only one.
         let mut implicit = false;
+        if let Some((id, _)) = owner
+            && f.kind == FuncKind::Init
+        {
+            self.check_delegation(f, id)?;
+        }
         if f.kind == FuncKind::Init
+            && !self.is_convenience(f.name_span)
             && let Some(pid) = owner.and_then(|o| self.struct_info(o.0).superclass)
             && !calls_super_init(&f.body)
         {
-            let mut inits = self.methods.iter().filter(|((id, k, _), _)| *id == pid && is_named(k, "init"));
+            let mut inits = (self.methods.iter())
+                .filter(|((id, k, _), s)| *id == pid && is_named(k, "init") && !self.is_convenience(s.decl));
             let found = inits.next().filter(|((_, _, labels), _)| labels.is_empty() && inits.next().is_none());
             let Some((_, parent)) = found else {
                 return Err(Diagnostic::error(
@@ -4014,6 +4076,13 @@ impl Checker {
             }
             f.body.stmts.push(Stmt { kind: StmtKind::Expr(call), span });
             implicit = true;
+        }
+        self.in_factory = is_named(&f.name, FAILABLE);
+        if f.kind == FuncKind::Init
+            && let Some((id, _)) = owner
+        {
+            let failable = self.is_failable(id, &sig.labels);
+            self.mark_failable(&mut f.body, id, failable)?;
         }
         let (missing, unset_at) = match owner {
             Some((id, _)) if f.kind == FuncKind::Init => self.follow_init(f, id, sig.throws.is_some(), implicit)?,
@@ -4062,6 +4131,9 @@ impl Checker {
             let StmtKind::Expr(e) = st.kind else { unreachable!() };
             f.body.stmts.push(Stmt { kind: StmtKind::Return(Some(e)), span: st.span });
         }
+        if sig.ret != Type::Void && f.kind != FuncKind::Init {
+            return_branch_values(&mut f.body);
+        }
         // `self` in a mutating method of a struct or enum, the same way.
         let mut copied = copied;
         if let Some((id, true)) = sig.owner
@@ -4094,7 +4166,7 @@ impl Checker {
             }
         }
         self.in_init = f.kind == FuncKind::Init;
-        self.delegates = self.in_init && walk_stmts(&f.body, &mut initializers::is_self_init);
+        self.delegates = self.delegates_in(f);
         let outside = (std::mem::replace(&mut self.unset_at, unset_at), self.unset.take(), self.in_defer);
         self.in_defer = false;
         self.nonisolated_ctx = self.nonisolated.contains(&sig.symbol);
@@ -4167,11 +4239,59 @@ impl Checker {
         while let Some(s) = b.stmts.get_mut(i) {
             let wait = self.async_let(s)?;
             self.stmt(s)?;
+            if i > 0 {
+                self.settle_branch_var(b.stmts.get_mut(i - 1))?;
+            }
             i += 1;
             if let Some(wait) = wait {
                 let body = Block { stmts: vec![wait] };
                 b.stmts.insert(i, Stmt { span: b.stmts[i - 1].span, kind: StmtKind::Defer(body) });
             }
+        }
+        Ok(())
+    }
+
+    /// The first `target = value` for `let target = if ...` gives the
+    /// variable its type; the values of the others have the same one.
+    fn branch_type(&mut self, target: &Expr, value: &Expr) -> Result<()> {
+        let ExprKind::Name(n) = &target.kind else { return Ok(()) };
+        let known = match self.scopes.iter().rev().find_map(|s| s.get(n)) {
+            Some(v) if v.ty == Type::Unknown => None,
+            Some(v) if self.branch_types.contains_key(&v.unique) => Some(v.ty),
+            _ => return Ok(()),
+        };
+        let saved = self.boxed.clone();
+        let t = self.expr(&mut value.clone(), None)?;
+        self.boxed = saved;
+        if t == Type::Nil {
+            return Err(Diagnostic::error(value.span, "'nil' requires a contextual type"));
+        }
+        if let Some(first) = known {
+            if first == t {
+                return Ok(());
+            }
+            let text = format!("branches have mismatching types '{first}' and '{t}'");
+            return Err(Diagnostic::error(value.span, text));
+        }
+        if t == Type::Void {
+            return Err(Diagnostic::error(target.span, format!("constant '{n}' inferred to have type 'Void'")));
+        }
+        let v = self.scopes.iter_mut().rev().find_map(|s| s.get_mut(n)).unwrap();
+        v.ty = t;
+        let unique = v.unique.clone();
+        self.branch_types.insert(unique.clone(), t);
+        self.globals.iter_mut().filter(|g| g.0 == unique).for_each(|g| g.1 = t);
+        Ok(())
+    }
+
+    /// Notes the type that the branches of `s` gave the variable before it.
+    fn settle_branch_var(&self, var: Option<&mut Stmt>) -> Result<()> {
+        if let Some(Stmt { kind: StmtKind::VarDecl { name, name_span, ty: None, init: None, resolved, .. }, .. }) = var
+        {
+            let Some(&t) = self.branch_types.get(name.as_str()) else {
+                return Err(Diagnostic::error(*name_span, "a variable without any value is not supported"));
+            };
+            *resolved = t;
         }
         Ok(())
     }
@@ -4216,11 +4336,21 @@ impl Checker {
                     Some(t) => Some(self.resolve_value_type(t)?),
                     None => None,
                 };
+                let branches = self.branch_vars.contains(&name_span.start);
+                if init.is_none() && branches && annotated.is_none() {
+                    // The first branch gives the type (see `Assign`).
+                    *name = self.declare(name, *name_span, Type::Unknown, *mutable)?;
+                    if !*mutable {
+                        self.let_keywords.insert(name.clone(), Span::new(stmt_start, stmt_start + 3));
+                        self.deferred.insert(name.clone());
+                    }
+                    return Ok(());
+                }
                 if init.is_none() {
                     let Some(t) = annotated else {
                         return Err(Diagnostic::error(*name_span, "type annotation missing in pattern"));
                     };
-                    if self.scopes.len() == 1 && self.ret_ty.is_none() {
+                    if self.scopes.len() == 1 && self.ret_ty.is_none() && !branches {
                         return Err(Diagnostic::error(
                             *name_span,
                             "global variables without an initial value are not supported yet",
@@ -4452,7 +4582,18 @@ impl Checker {
                 s.kind = StmtKind::Block(Block { stmts });
                 return self.stmt(s);
             }
+            // A branch of an `if` or `switch` expression without a value.
+            StmtKind::Assign { value, .. } | StmtKind::Return(Some(value))
+                if value.span == s.span && self.never_returns(value) =>
+            {
+                let e = std::mem::replace(value, Expr::new(ExprKind::Nil, s.span));
+                s.kind = StmtKind::Expr(e);
+                return self.stmt(s);
+            }
             StmtKind::Assign { target, op, value } => {
+                if value.span == s.span {
+                    self.branch_type(target, value)?;
+                }
                 if matches!(op, AssignOp::Assign)
                     && let (ExprKind::Name(a), ExprKind::Name(b)) = (&target.kind, &value.kind)
                     && a == b
@@ -4564,21 +4705,26 @@ impl Checker {
                     *e = std::mem::replace(&mut **inner, Expr::new(ExprKind::Nil, e.span));
                 }
                 // `self.init(...)` delegates to another initializer: `self = T(...)`.
-                let tried = matches!(e.kind, ExprKind::Try(TryKind::Plain, _)) && initializers::is_self_init_call(e);
-                if tried && let ExprKind::Try(_, inner) = &mut e.kind {
+                // (In a class, the other one is called with this object.)
+                let own_class = |id: StructId| self.struct_info(id).is_class && !self.struct_info(id).noncopyable;
+                let object = self.in_init && self.self_ctx.is_some_and(|(id, _)| own_class(id));
+                let mut tried = None;
+                if !object
+                    && initializers::is_self_init_call(e)
+                    && let ExprKind::Try(kind, inner) = &mut e.kind
+                {
+                    tried = Some(*kind);
                     *e = std::mem::replace(&mut **inner, Expr::new(ExprKind::Nil, e.span));
                 }
                 if let ExprKind::Call { callee: Callee::Method(recv, name, nspan), args, .. } = &mut e.kind
                     && name == "init"
                     && matches!(recv.kind, ExprKind::SelfRef)
+                    && !object
                 {
                     let Some((id, _)) = self.self_ctx.filter(|_| self.in_init) else {
                         return Err(Diagnostic::error(*nspan, "'self.init' can only be called inside an initializer"));
                     };
                     let info = self.struct_info(id);
-                    if info.is_class && !info.noncopyable {
-                        return Err(Diagnostic::error(*nspan, "'self.init' in a class is not supported yet"));
-                    }
                     let callee = if info.builtin.is_some() && info.type_args.is_some() {
                         Callee::Type(TypeRef { kind: TypeRefKind::Name("Self".into()), span: *nspan })
                     } else {
@@ -4589,11 +4735,12 @@ impl Checker {
                         e.span,
                     );
                     let value = match tried {
-                        true => Expr::new(ExprKind::Try(TryKind::Plain, Box::new(value)), e.span),
-                        false => value,
+                        Some(kind) => Expr::new(ExprKind::Try(kind, Box::new(value)), e.span),
+                        None => value,
                     };
                     let target = Expr::new(ExprKind::SelfRef, recv.span);
                     s.kind = StmtKind::Assign { target, op: AssignOp::Assign, value };
+                    self.direct_init = tried.is_some();
                     return self.stmt(s);
                 }
                 // A statement `try? f()` ignores the result and any error:
@@ -4730,10 +4877,16 @@ impl Checker {
                     let Some(e) = value else {
                         return Err(Diagnostic::error(s.span, "non-void closure should return a value"));
                     };
-                    let t = self.expr(e, None)?;
-                    if matches!(t, Type::Nil | Type::Void) {
+                    let mut checked = e.clone();
+                    let t = self.expr(&mut checked, None)?;
+                    if t == Type::Nil {
                         return Err(Diagnostic::error(e.span, "'nil' requires a contextual type"));
                     }
+                    if t == Type::Void {
+                        self.ret_ty = Some(t);
+                        return self.stmt(s);
+                    }
+                    *e = checked;
                     let t = if self.nil_returns && t.optional_inner().is_none() { Type::optional(t) } else { t };
                     self.convert(e, t)?;
                     self.ret_ty = Some(t);
@@ -5581,7 +5734,7 @@ impl Checker {
                                 format!("functions with 'inout' parameters cannot be used as values yet ('{n}')"),
                             ));
                         }
-                        let t = Type::func_maybe_throwing(sig.params.clone(), sig.ret, sig.throws.is_some());
+                        let t = Type::func_effects(sig.params.clone(), sig.ret, sig.throws.is_some(), sig.is_async);
                         e.kind = ExprKind::FuncRef(sig.symbol.clone());
                         e.ty = t;
                         return Ok(t);
@@ -6990,12 +7143,18 @@ impl Checker {
 
     fn call(&mut self, e: &mut Expr, expected: Option<Type>) -> Result<Type> {
         // `T(...)` makes a value of the type that `T` stands for.
-        if let ExprKind::Call { callee: Callee::Name(n, _), .. } = &mut e.kind
+        if let ExprKind::Call { callee, args, .. } = &mut e.kind
+            && let Callee::Name(n, nspan) = callee
             && n != "Self"
             && let Some(&t) = self.type_params.get(n)
             && self.lookup(n).is_none()
         {
             match t {
+                // Its protocol asks for an `init?`.
+                Type::Struct(id) | Type::Class(id) | Type::Enum(id) if self.gives_failable(id, args) => {
+                    let base = Expr::new(ExprKind::Name(self.struct_info(id).name.clone()), *nspan);
+                    *callee = Callee::Method(Box::new(base), FAILABLE.into(), *nspan);
+                }
                 Type::Struct(id) | Type::Class(id) | Type::Enum(id) => *n = self.struct_info(id).name.clone(),
                 t if t.is_numeric() || matches!(t, Type::String | Type::Bool | Type::Character) => *n = t.to_string(),
                 _ => {}
@@ -7070,6 +7229,19 @@ impl Checker {
                     *callee = Callee::Method(Box::new(base), name.clone(), *nspan);
                     return self.call(e, expected);
                 }
+                // `.random()` where a `Bool` is expected.
+                if let Some(t) = expected
+                    .filter(|_| matches!(name.as_str(), "random" | "init"))
+                    .filter(|t| t.is_numeric() || matches!(t, Type::Bool | Type::String | Type::Character))
+                {
+                    *callee = if name == "init" {
+                        Callee::Name(t.to_string(), *nspan)
+                    } else {
+                        let base = Expr::new(ExprKind::Name(t.to_string()), *nspan);
+                        Callee::Method(Box::new(base), name.clone(), *nspan)
+                    };
+                    return self.expr(e, expected);
+                }
                 let Some(Type::Enum(id)) = expected else {
                     return Err(Diagnostic::error(
                         *nspan,
@@ -7080,9 +7252,17 @@ impl Checker {
                 return self.enum_case_call(e, id, &name, nspan);
             }
             Callee::Method(recv, name, name_span) => {
-                if matches!(&recv.kind, ExprKind::Name(n) if n == "super") && self.lookup("super").is_none() {
+                let own = (self.self_ctx.map(|(id, _)| id))
+                    .filter(|_| self.in_init && name == "init" && matches!(recv.kind, ExprKind::SelfRef))
+                    .filter(|&id| self.struct_info(id).is_class && !self.struct_info(id).noncopyable);
+                if own.is_some()
+                    || matches!(&recv.kind, ExprKind::Name(n) if n == "super") && self.lookup("super").is_none()
+                {
                     let (name, nspan) = (name.clone(), *name_span);
-                    let (id, pid) = self.super_ctx(recv.span)?;
+                    let (id, pid) = match own {
+                        Some(id) => (id, id),
+                        None => self.super_ctx(recv.span)?,
+                    };
                     let is_init = name == "init";
                     if !is_init {
                         self.check_self_set(Some(("method call", &name)), nspan)?;
@@ -7101,6 +7281,11 @@ impl Checker {
                     let Some(sig) = self.methods.get(&(pid, name.clone(), labels.clone())).cloned() else {
                         return Err(self.no_method(pid, &name, &labels, nspan, span));
                     };
+                    if is_init && own.is_none() && self.is_convenience(sig.decl) {
+                        let class = &self.struct_info(pid).name;
+                        let text = format!("must call a designated initializer of the superclass '{class}'");
+                        return Err(Diagnostic::error(recv.span, text));
+                    }
                     self.check_args(args, &sig)?;
                     let mut r = Expr::new(ExprKind::SelfRef, recv.span);
                     r.ty = Type::Class(id);
@@ -8012,6 +8197,12 @@ impl Checker {
             let base = info.type_args.as_ref().map_or(&info.name, |a| &a.0);
             let keeps_memberwise = !info.is_class && !self.own_init.contains(base);
             let real = self.init_name(id, &labels, name_span.start);
+            let direct = std::mem::take(&mut self.direct_init) || self.in_factory;
+            if !direct && self.calls_failable(id, args, &labels, &inits) {
+                let base = Expr::new(ExprKind::Name(info.name.clone()), name_span);
+                *callee = Callee::Method(Box::new(base), FAILABLE.into(), name_span);
+                return self.call(e, expected);
+            }
             if !inits.is_empty() {
                 self.fill_member_defaults(id, &real, args, &mut labels);
             }
@@ -9247,6 +9438,9 @@ impl Checker {
             }
             let single = c.body.stmts.len() == 1
                 && matches!(&c.body.stmts[0].kind, StmtKind::Expr(e) if ret.is_none() || !self.never_returns(e));
+            if ret != Some(Type::Void) {
+                return_branch_values(&mut c.body);
+            }
             if ret.is_none() {
                 // Infer the result from a single-expression body.
                 ret = Some(match &c.body.stmts.first() {
@@ -10102,6 +10296,36 @@ impl Checker {
                 self.convert(&mut args[0].value, Type::UInt64)?;
                 Type::Double
             }
+            "_tsStrMoveEnd" if stdlib::is_library(span) => {
+                expect_args(name, args, &[None; 3], span)?;
+                for (a, t) in args.iter_mut().zip([Type::String, Type::Int, Type::String]) {
+                    self.expr(&mut a.value, Some(t))?;
+                    self.convert(&mut a.value, t)?;
+                }
+                Type::Void
+            }
+            // Strings by byte offset, as functions of the runtime library.
+            "_tsStrCount" | "_tsGraphemeEnd" | "_tsGraphemeStart" | "_tsScalarStart" | "_tsSubstring"
+            | "_tsCharacterAt"
+                if stdlib::is_library(span) =>
+            {
+                let offsets = match name {
+                    "_tsStrCount" => 0,
+                    "_tsSubstring" => 2,
+                    _ => 1,
+                };
+                expect_args(name, args, &[None; 3][..1 + offsets], span)?;
+                for (i, a) in args.iter_mut().enumerate() {
+                    let t = if i == 0 { Type::String } else { Type::Int };
+                    self.expr(&mut a.value, Some(t))?;
+                    self.convert(&mut a.value, t)?;
+                }
+                match name {
+                    "_tsSubstring" => Type::String,
+                    "_tsCharacterAt" => Type::Character,
+                    _ => Type::Int,
+                }
+            }
             "_tsDoubleBits" if stdlib::is_library(span) => {
                 expect_args(name, args, &[None], span)?;
                 self.expr(&mut args[0].value, Some(Type::Double))?;
@@ -10886,4 +11110,14 @@ fn allow_slice(e: &mut Expr) {
 /// `N`, for the library's `__InlineArrayN` (`InlineArray<N, Element>`).
 fn inline_array_count(name: &str) -> Option<u64> {
     name.strip_prefix("__InlineArray")?.parse().ok()
+}
+
+/// The values of the branches of an `if` or `switch` that is all of a body
+/// are what the body returns.
+fn return_branch_values(body: &mut Block) {
+    if let [s @ Stmt { kind: StmtKind::If { .. } | StmtKind::Switch { .. }, .. }] = body.stmts.as_mut_slice()
+        && crate::parser::has_branch_values(s)
+    {
+        crate::parser::use_branch_values(s, &mut |e| StmtKind::Return(Some(e)));
+    }
 }

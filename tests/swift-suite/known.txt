@@ -14,6 +14,7 @@ test/Constraints/ranking_ambiguities.swift:19  # accepts: ambiguous use of 'init
 test/Constraints/ranking_ambiguities.swift:30  # accepts: ambiguous use of 'init'
 test/Constraints/ranking_ambiguities.swift:41  # accepts: ambiguous use of 'init'
 test/Constraints/ranking_ambiguities.swift:53  # accepts: ambiguous use of 'init'
+test/Constraints/tuple-arguments-unsupported.swift:22  # accepts: closure tuple parameter does not support destructuring with implicit parameters (outside of a call's arguments)
 test/Constraints/tuple-arguments-unsupported.swift:24  # accepts: closure tuple parameter does not support destructuring with implicit parameters (outside of a call's arguments)
 test/Generics/conditional_conformances.swift:288  # accepts: 'P5' requires that 'T' conform to 'P1'
 test/Generics/constrained_type_witnesses.swift:15  # accepts: type 'S1<T>' does not conform to protocol 'P'
@@ -25,11 +26,13 @@ test/Generics/non_confluent.swift:38  # accepts: cannot build rewrite system for
 test/Generics/requirement_machine_diagnostics.swift:32  # accepts: 'Blarg' is not a member type of type 'T'
 test/Generics/requirement_machine_diagnostics.swift:90  # accepts: duplicate inheritance from 'AnyObject'
 test/NameLookup/scope_map_lookup.swift:30  # accepts: type 'Self.e' constrained to non-protocol, non-class type 'Self.e'
+test/Parse/ConditionalCompilation/decl_parse_errors.swift:10  # accepts: an attribute whose declaration is left out by #if
 test/Parse/ConditionalCompilation/decl_parse_errors.swift:30  # accepts: expected '}' in class
 test/Parse/ConditionalCompilation/decl_parse_errors.swift:4  # accepts: expected declaration
 test/Parse/execution_behavior_attrs.swift:13  # accepts: cannot use '@concurrent' because function type is isolated to a global actor 'MainActor'
 test/Parse/ifconfig_expr.swift:74  # accepts: unexpected tokens in '#if' expression body
 test/SILGen/borrowing_switch_multiple_patterns.swift:9  # accepts what Swift says is not implemented
+test/SILGen/c_function_pointers.swift:3  # accepts: a C function pointer cannot be formed from a closure that captures context (an ordinary closure here)
 test/SILGen/diagnose_duplicate_functions.swift:18  # accepts: multiple definitions of symbol 'bar'
 test/SILOptimizer/consume_operator_reinit_in_defer.swift:13  # accepts what Swift's own comment says should be accepted: `x` is set again in a `defer`
 test/SILOptimizer/consume_operator_reinit_in_defer.swift:22  # accepts what Swift's own comment says should be accepted: `x` is set again in a `defer`
@@ -86,5 +89,7 @@ test/type/self.swift:380  # accepts: cannot specialize non-generic type 'Self'
 test/type/self.swift:7  # accepts: covariant 'Self' or 'Self?' can only appear as the type of a property, subscript or method result; did you mean 'C0'?
 validation-test/Sema/type_checker_crashers_fixed/rdar27261929.swift:12  # accepts: enum case 'value' expects a single parameter of type '([O], I)'
 validation-test/Sema/type_checker_crashers_fixed/rdar28048391.swift:7  # accepts: cannot convert return expression of type 'Self.Type' to return type 'Self'
+validation-test/compiler_crashers_2_fixed/issue-55167.swift:36  # accepts: converting non-escaping value to '@convention(c) () -> Void' may allow it to escape (an ordinary closure here)
+validation-test/compiler_crashers_2_fixed/issue-55167.swift:57  # accepts: converting non-escaping value to '@convention(c) () -> Void' may allow it to escape (an ordinary closure here)
 validation-test/compiler_crashers_2_fixed/issue-63997.swift:11  # accepts: same-type constraint 'Self' == 'J<Self.A>' is recursive
 validation-test/compiler_crashers_fixed/28806-swift-silmodule-get-or-create-function.swift:10  # accepts: multiple definitions of symbol 'main'

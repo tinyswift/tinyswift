@@ -5,7 +5,7 @@ let args = CommandLine.arguments
 if args.count != 2 {
     print("usage: lexer <file.swift>")
 } else if let source = try? String(contentsOfFile: args[1], encoding: .utf8) {
-    let chars = Array(source)
+    let chars = sourceCharacters(source)
     var lexer = Lexer(src: chars, end: chars.count, pos: 0, inner: false)
     do {
         dump(try lexer.run(), "")

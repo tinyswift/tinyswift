@@ -7,16 +7,17 @@ extension Lower {
         try pop()
     }
 
-    func stmt(_ s: Stmt) throws {
+    func stmt(_ s0: Stmt) throws {
         // Nothing runs after a jump.
         if f.dead {
             return
         }
+        let s = c.withoutValue(s0)
         let label = nextLabel
         nextLabel = ""
         switch s.kind {
         case .varDecl(let mutable, let name, let ty, let initial):
-            try variable(mutable, name, ty, initial)
+            try variable(mutable, name, ty, initial, s.branches)
         case .tupleDecl(let mutable, let names, let e):
             let v = own(try lower(e, nil))
             guard case .tuple(_, let ts) = v.ty else {
@@ -141,7 +142,7 @@ extension Lower {
         }
     }
 
-    func variable(_ mutable: Bool, _ name: String, _ ty: TypeRef?, _ initial: Expr?) throws {
+    func variable(_ mutable: Bool, _ name: String, _ ty: TypeRef?, _ initial: Expr?, _ branches: [Stmt]) throws {
         if let e = initial, !c.userTask, case .asyncLet(let value) = e.kind {
             try c.asyncLet(name, ty, value, 0)
             let t = c.asyncTask[0]
@@ -165,6 +166,9 @@ extension Lower {
             want = try c.resolveValue(t)
         }
         guard let e = value else {
+            if want == nil {
+                want = try c.branchType(branches[0])
+            }
             // Assigned later, and until then something that can be released.
             var v = Val(id: -1, ty: want!, owned: true)
             if let inner = optionalInner(v.ty) {
@@ -191,7 +195,8 @@ extension Lower {
             dropHeld(String(n.dropFirst(dropPrefix.count)))
             return
         }
-        if let s = c.selfType, let value = selfInitValue(e, s) {
+        let e = (try? c.chaining(e)) ?? e
+        if let s = c.selfType, !c.initsObject(s), let value = selfInitValue(e, s) {
             let around = c.enter(e)
             defer { c.access.place = around }
             try assignment(.selfRef, "=", value)
@@ -826,7 +831,8 @@ extension Lower {
         if d.body.count == 1, case .expr(let e) = d.body[0].kind, !c.neverReturns(e) {
             single = true
         }
-        try closureBody(name, names, sig.params, sig.inouts, sig.ret, d.body, single, uid)
+        try closureBody(
+            name, names, sig.params, sig.inouts, sig.ret, same(sig.ret, .void) ? d.body : returningBranches(d.body), single, uid)
         if d.mainActor {
             out[out.count - 1].needsMain = true
         }

@@ -311,6 +311,105 @@ indirect enum StmtKind {
     case localFunc(FuncDecl)
 }
 
+// Throws unless every branch of an `if` or `switch` gives a value, so that it
+// can be used as an expression.
+// `ends` says where blocks end, by where their last statements start.
+func checkBranches(_ s: Stmt, _ ends: [Int: Int] = [:]) throws {
+    switch s.kind {
+    case .ifStmt(_, let then, let els):
+        guard let other = els else {
+            throw ParseError(message: "'if' must have an unconditional 'else' to be used as expression", at: s.at, end: s.end)
+        }
+        try checkBranch(then, "if", s, ends)
+        try checkBranch(other, "if", s, ends)
+    case .switchStmt(_, let cases):
+        for c in cases {
+            try checkBranch(c.body, "switch", s, ends)
+        }
+    default:
+        break
+    }
+}
+
+// The error for an `if` or `switch` (`word`) used as a part of an expression.
+func misplacedBranches(_ word: String, _ at: Int, _ end: Int) -> ParseError {
+    return ParseError(
+        message: "'\(word)' may only be used as expression in return, throw, or as the source of an assignment", at: at,
+        end: end)
+}
+
+func checkBranch(_ b: [Stmt], _ what: String, _ s: Stmt, _ ends: [Int: Int]) throws {
+    if b.count == 1 {
+        switch b[0].kind {
+        case .expr, .throwStmt:
+            return
+        case .ifStmt, .switchStmt:
+            try checkBranches(b[0], ends)
+            return
+        default:
+            break
+        }
+    }
+    guard let last = b.last else {
+        throw ParseError(message: "expected expression in branch of '\(what)' expression", at: s.at, end: s.end)
+    }
+    let end = ends[last.at]
+    throw ParseError(
+        message:
+        "non-expression branch of '\(what)' expression may only end with a 'throw'\(what == "switch" ? " or 'fallthrough'" : "")",
+        at: end ?? last.at, end: end == nil ? last.end : noPlace)
+}
+
+// The `if` or `switch` `s` (see `checkBranches`), whose branches do with their
+// values what `make` says. These statements are where the value is.
+func usingBranches(_ s: Stmt, _ make: (Expr) -> Stmt) -> Stmt {
+    var kind = s.kind
+    switch s.kind {
+    case .ifStmt(let conds, let then, let els):
+        kind = .ifStmt(conds, usingBranch(then, make), usingBranch(els ?? [], make))
+    case .switchStmt(let subject, let cases):
+        var new: [SwitchCase] = []
+        for c in cases {
+            new.append(
+                SwitchCase(patterns: c.patterns, guardExpr: c.guardExpr, body: usingBranch(c.body, make), at: c.at, end: c.end))
+        }
+        kind = .switchStmt(subject, new)
+    default:
+        break
+    }
+    return Stmt(kind: kind, at: s.at, namesAt: s.namesAt, end: s.end)
+}
+
+func usingBranch(_ b: [Stmt], _ make: (Expr) -> Stmt) -> [Stmt] {
+    switch b[0].kind {
+    case .expr(let e):
+        return [make(e).placed(e.at, end: e.end)]
+    case .ifStmt, .switchStmt:
+        return [usingBranches(b[0], make)]
+    default:
+        return b
+    }
+}
+
+// The values of the branches of an `if` or `switch` that is all of `body`
+// are what the body returns.
+func returningBranches(_ body: [Stmt]) -> [Stmt] {
+    if body.count == 1 {
+        switch body[0].kind {
+        case .ifStmt, .switchStmt:
+            do {
+                try checkBranches(body[0])
+                return [usingBranches(body[0]) { Stmt.returnStmt($0) }]
+            } catch {
+                return body
+            }
+        default:
+            break
+        }
+    }
+    return body
+}
+
 // A statement.
 struct Stmt {
     let kind: StmtKind
@@ -329,6 +428,14 @@ struct Stmt {
             x.end = end
         }
         return x
+    }
+
+    // The `if` or `switch` whose branches give the variable declared here its
+    // value, in the statement after this one.
+    var branches: [Stmt] = []
+
+    func placed(like s: Stmt) -> Stmt {
+        return placed(s.at, end: s.end)
     }
 
     static func varDecl(_ a: Bool, _ b: String, _ c: TypeRef?, _ d: Expr?) -> Stmt {
@@ -641,8 +748,9 @@ struct File {
     var uncheckedAt: [Int] = []
     var finalClasses: [String] = []
     var finalAt: [Int] = []
-    // Where the initializers marked `required` are.
+    // Where the initializers marked `required` are, and `convenience`.
     var requiredInits: [Int] = []
+    var convenienceInits: [Int] = []
     // The counts of the `InlineArray` types it names.
     var inlineArrays: [Int] = []
     // The dependencies it imports.
@@ -970,12 +1078,17 @@ func accessMarks(_ tokens: [Token]) -> ([Int: AccessMark], [BodyMark]) {
 // `modules` are the dependencies that it can import.
 func parseTokens(_ tokens: [Token], _ modules: [String] = [], _ source: SourceText? = nil) throws -> File {
     try TokenRules(tokens: tokens).check()
-    let (access, bodies) = accessMarks(tokens)
+    var (access, bodies) = accessMarks(tokens)
     var parser = Parser(toks: dropAccessModifiers(tokens), pos: 0)
     parser.modules = modules
     parser.source = source
     do {
         var file = try parser.file()
+        for (from, to) in parser.sameAccess {
+            if let mark = access[from] {
+                access[to] = mark
+            }
+        }
         file.access = access
         file.bodies = bodies
         file.unsafeSpans = parser.unsafeSpans
@@ -991,6 +1104,120 @@ let noOpAttributes = [
     "@MainActor", "@Sendable", "@preconcurrency", "@discardableResult", "@inlinable", "@usableFromInline", "@frozen",
     "@inline", "@safe", "@unsafe",
 ]
+
+// The systems `@available` and `#available` may name.
+let platforms = [
+    "macOS", "OSX", "iOS", "tvOS", "watchOS", "visionOS", "macCatalyst", "macOSApplicationExtension",
+    "iOSApplicationExtension", "tvOSApplicationExtension", "watchOSApplicationExtension",
+    "visionOSApplicationExtension", "macCatalystApplicationExtension", "Android",
+]
+
+func isNumberToken(_ tokens: [Token], _ i: Int) -> Bool {
+    if i >= tokens.count {
+        return false
+    }
+    switch tokens[i].tok {
+    case .int(_), .float(_):
+        return true
+    default:
+        return false
+    }
+}
+
+// The end of a version (`13`, `10.15` or `10.15.4`) that starts at token `i`.
+func versionEnd(_ tokens: [Token], _ i: Int) -> Int? {
+    if !isNumberToken(tokens, i) {
+        return nil
+    }
+    if i + 1 < tokens.count && isPunctToken(tokens[i + 1], ".") && isNumberToken(tokens, i + 2) {
+        return i + 3
+    }
+    return isNumberToken(tokens, i + 1) && !tokens[i + 1].spaceBefore ? i + 2 : i + 1
+}
+
+// The end of `macOS 10.15, iOS 13,` at token `i`, with its last comma.
+func platformVersions(_ tokens: [Token], _ i: Int) -> Int? {
+    var at = i
+    while at < tokens.count && platforms.contains(identText(tokens[at])) {
+        guard let end = versionEnd(tokens, at + 1), end < tokens.count, isPunctToken(tokens[end], ",") else {
+            return nil
+        }
+        at = end + 1
+    }
+    return at > i ? at : nil
+}
+
+// The end of the attribute at token `i`, if it has arguments and changes
+// nothing: `@available` is about other platforms or, with `deprecated`,
+// about warnings. (What it makes unavailable is not supported.)
+func noOpAttributeEnd(_ tokens: [Token], _ i: Int) -> Int? {
+    let name = identText(tokens[i])
+    if !name.hasPrefix("@") || i + 4 > tokens.count || !isPunctToken(tokens[i + 1], "(") {
+        return nil
+    }
+    func closed(_ k: Int) -> Int? {
+        k < tokens.count && isPunctToken(tokens[k], ")") ? k + 1 : nil
+    }
+    if name == "@_semantics" {
+        // Hints for Swift's optimizer; others ask for checks.
+        if case .str(let parts) = tokens[i + 2].tok, parts.count == 1, case .lit(let s) = parts[0],
+            s.hasPrefix("optimize.") || s.hasPrefix("array.")
+        {
+            return closed(i + 3)
+        }
+        return nil
+    }
+    if name == "@_optimize" || name == "@_effects" {
+        return closed(i + 3)
+    }
+    if name != "@available" {
+        return nil
+    }
+    var at = i + 2
+    if !isPunctToken(tokens[at], "*") {
+        // `macOS 10.15, iOS 13, *` or `swift 5.9`
+        if let end = platformVersions(tokens, at), end < tokens.count, isPunctToken(tokens[end], "*") {
+            return closed(end + 1)
+        }
+        let word = identText(tokens[at])
+        if word == "swift" {
+            var known = false
+            if case .int(let v) = tokens[at + 1].tok {
+                known = (Int(v) ?? 7) < 7
+            } else if case .float(let v) = tokens[at + 1].tok {
+                known = (Double(v) ?? 7) < 7
+            }
+            if known, let end = versionEnd(tokens, at + 1) {
+                return closed(end)
+            }
+        } else if !platforms.contains(word) {
+            return nil
+        }
+    }
+    at += 1
+    // The long form is about one platform: `macOS, introduced: 10.15`.
+    let platform = at
+    while at + 2 < tokens.count && isPunctToken(tokens[at], ",") {
+        let word = identText(tokens[at + 1])
+        let named = isPunctToken(tokens[at + 2], ":")
+        if named && (word == "introduced" || word == "deprecated") {
+            guard let end = versionEnd(tokens, at + 3) else {
+                return nil
+            }
+            at = end
+        } else if word == "deprecated" {
+            at += 2
+        } else if named && (word == "message" || word == "renamed") && at + 3 < tokens.count {
+            guard case .str(_) = tokens[at + 3].tok else {
+                return nil
+            }
+            at += 4
+        } else {
+            return nil
+        }
+    }
+    return at > platform ? closed(at) : nil
+}
 
 // Drops the access modifiers, once `accessMarks` has read them: a modifier
 // is followed on its line by a declaration keyword (or another modifier).
@@ -1012,6 +1239,11 @@ func dropAccessModifiers(_ tokens: [Token]) -> [Token] {
             if let last = out.last, isPunctToken(last, "{"), next < tokens.count, isPunctToken(tokens[next], "in") {
                 next += 1
             }
+            newline = newline || t.newlineBefore
+            i = next
+            continue
+        }
+        if let next = noOpAttributeEnd(tokens, i) {
             newline = newline || t.newlineBefore
             i = next
             continue
@@ -1089,8 +1321,12 @@ func memberwiseInit(_ fields: [Field], _ place: Int) -> FuncDecl {
         guard let ty = f.type else {
             continue
         }
+        var given = f.defaultValue
+        if f.mutable && given == nil, case .optional = ty.kind {
+            given = Expr.null.placed(f.at, end: f.end)
+        }
         params.append(
-            FuncParam(label: f.name, name: f.name, type: ty, defaultValue: f.defaultValue, isInout: false, convention: "",
+            FuncParam(label: f.name, name: f.name, type: ty, defaultValue: given, isInout: false, convention: "",
                 at: f.at, end: f.end))
         stmts.append(Stmt.assign(.member(.selfRef, f.name), "=", .name(f.name)).placed(f.at, end: noPlace))
     }
@@ -1099,6 +1335,123 @@ func memberwiseInit(_ fields: [Field], _ place: Int) -> FuncDecl {
         body: stmts, at: place, nameAt: place, endAt: place)
     f.kind = "init"
     f.isMutating = true
+    return f
+}
+
+func isSelf(_ e: Expr) -> Bool {
+    if case .selfRef = e.kind {
+        return true
+    }
+    return false
+}
+
+// What `return nil` throws in an initializer `init?`.
+let noValue = "__NoValue"
+// The static function that stands for the calls of an `init?`.
+let failableName = "$init"
+
+// The body `b` of an initializer, in which `return nil` throws if it is an
+// `init?` (which gives up `self` whatever properties it has) and is an error
+// if not. `caught`: inside a
+// `do` with `catch` clauses.
+func returningNil(_ b: [Stmt], _ failable: Bool, _ caught: Bool) throws -> [Stmt] {
+    var out: [Stmt] = []
+    for s in b {
+        out.append(try returningNil(s, failable, caught))
+    }
+    return out
+}
+
+func returningNil(_ s: Stmt, _ failable: Bool, _ caught: Bool) throws -> Stmt {
+    var kind = s.kind
+    switch s.kind {
+    case .returnStmt(let e):
+        guard let value = e, case .null = value.kind else {
+            return s
+        }
+        if !failable {
+            throw ParseError(message: "only a failable initializer can return 'nil'", at: s.at, end: s.end)
+        }
+        if caught {
+            throw ParseError(
+                message: "'return nil' inside 'do' with 'catch' in an initializer is not supported yet", at: s.at, end: s.end)
+        }
+        kind = .throwStmt(Expr.call(.name(noValue), []).placed(s.at, end: s.end))
+    case .ifStmt(let conds, let then, let els):
+        var other: [Stmt]? = nil
+        if let b = els {
+            other = try returningNil(b, failable, caught)
+        }
+        kind = .ifStmt(conds, try returningNil(then, failable, caught), other)
+    case .guardStmt(let conds, let els):
+        kind = .guardStmt(conds, try returningNil(els, failable, caught))
+    case .switchStmt(let subject, let cases):
+        var new: [SwitchCase] = []
+        for c in cases {
+            new.append(
+                SwitchCase(
+                    patterns: c.patterns, guardExpr: c.guardExpr, body: try returningNil(c.body, failable, caught), at: c.at,
+                    end: c.end))
+        }
+        kind = .switchStmt(subject, new)
+    case .repeatWhile(let body, let cond):
+        kind = .repeatWhile(try returningNil(body, failable, caught), cond)
+    case .whileStmt(let conds, let body):
+        kind = .whileStmt(conds, try returningNil(body, failable, caught))
+    case .forRange(let name, let from, let to, let closed, let body):
+        kind = .forRange(name, from, to, closed, try returningNil(body, failable, caught))
+    case .forEach(let names, let changes, let over, let body):
+        kind = .forEach(names, changes, over, try returningNil(body, failable, caught))
+    case .block(let body):
+        kind = .block(try returningNil(body, failable, caught))
+    case .deferStmt(let body):
+        kind = .deferStmt(try returningNil(body, failable, caught))
+    case .doCatch(let body, let catches):
+        var new: [CatchClause] = []
+        for c in catches {
+            new.append(
+                CatchClause(
+                    type: c.type, pattern: c.pattern, guardExpr: c.guardExpr, body: try returningNil(c.body, failable, caught),
+                    at: c.at))
+        }
+        kind = .doCatch(try returningNil(body, failable, true), new)
+    case .labeled(let label, let inner):
+        kind = .labeled(label, try returningNil(inner, failable, caught))
+    default:
+        return s
+    }
+    return Stmt(kind: kind, at: s.at, namesAt: s.namesAt, end: s.end, branches: s.branches)
+}
+
+// The function that stands for the calls of an initializer `init?`:
+// `static func $init(x: Int) -> Self? { do { return try Self(x: x) } catch { return nil } }`.
+func failableFactory(_ params: [FuncParam], _ throwing: Bool, _ throwsType: TypeRef?, _ at: Int, _ end: Int) throws
+    -> FuncDecl
+{
+    var args: [Arg] = []
+    for p in params {
+        if p.variadic {
+            throw ParseError(message: "variadic parameters of 'init?' are not supported yet", at: p.at, end: p.end)
+        }
+        var value = Expr.name(p.name).placed(at, end: at)
+        if p.isInout {
+            value = Expr(kind: .inOut(value)).placed(at, end: at)
+        } else if p.autoclosure {
+            value = Expr.call(.name(p.name), []).placed(at, end: at)
+        }
+        args.append(Arg(label: p.label ?? "", value: value))
+    }
+    let make = Expr.call(.name("Self"), args).placed(at, end: at)
+    let made = Stmt.returnStmt(Expr(kind: .tryExpr("plain", make)).placed(at, end: at)).placed(at, end: at)
+    let none = Stmt.returnStmt(Expr.null.placed(at, end: at)).placed(at, end: at)
+    let type = TypeRef.name(noValue).placed(at, end: at)
+    let all = CatchClause(type: throwing ? type : nil, pattern: nil, guardExpr: nil, body: [none], at: at)
+    let own = TypeRef.name("Self").placed(at, end: at)
+    var f = FuncDecl(
+        name: failableName, generics: [], params: params, isAsync: false, throwing: throwing, throwsType: throwsType,
+        ret: TypeRef(kind: .optional(own)).placed(at, end: at), body: [Stmt.doCatch([made], [all]).placed(at, end: at)],
+        at: at, nameAt: at, endAt: at, end: end)
+    f.kind = "static"
     return f
 }
 
@@ -1475,6 +1828,16 @@ struct Parser {
     // Where the last name read starts, and the names of the last list.
     var nameAt = noPlace
     var namesAt: [Int] = []
+    // After a declaration of a variable: its first token, and where its name
+    // starts. A comma may follow, and another variable.
+    var varsFrom: (Int, Int)? = nil
+    // Statements that follow the one just parsed.
+    var after: [Stmt] = []
+    // Where blocks of several statements end, by where the last one starts.
+    var blockEnds: [Int: Int] = [:]
+    // Variables with the access level of another one: where the names of both
+    // start.
+    var sameAccess: [(Int, Int)] = []
     // Inside conditions and `switch`/`for` heads, `{` starts the body,
     // not a trailing closure.
     var noTrailing = false
@@ -1509,6 +1872,7 @@ struct Parser {
     var finalClasses: [String] = []
     var finalAt: [Int] = []
     var requiredInits: [Int] = []
+    var convenienceInits: [Int] = []
     // Of the closure being parsed: see `Closure.usedParams`.
     var usedParams = 0
     // The counts of the `InlineArray` types read.
@@ -2131,8 +2495,12 @@ struct Parser {
         case "{":
             return try closureExpr()
         case ".":
-            let name = identAt(0)
+            var name = identAt(0)
             let start = here()
+            if isPunct("init") && isPunctAt(1, "(") {
+                // `.init(x)`, of the type that is expected here.
+                name = "init"
+            }
             if name.isEmpty {
                 throw ParseError(message: "expected member name following '.', found \(found())")
             }
@@ -2172,6 +2540,8 @@ struct Parser {
             }
             try distinctLabels(labels, open)
             return .tuple(labels, elems)
+        case "if", "switch":
+            throw misplacedBranches(p, lastPlace(), lastEnd())
         default:
             throw ParseError(message: "expected expression, found '\(p)'", at: lastPlace())
         }
@@ -2703,6 +3073,10 @@ struct Parser {
                 try endOfStmt()
             } else {
                 out.append(.statement(try stmt()))
+                for s in after {
+                    out.append(.statement(s))
+                }
+                after = []
             }
         }
         out += nested
@@ -2711,7 +3085,7 @@ struct Parser {
             items: out, imports: imports, tests: tests, exposes: exposes, exposed: exposed, exposedAt: exposedAt,
             cdecls: cdecls,
             uncheckedSendable: uncheckedSendable, uncheckedAt: uncheckedAt, finalClasses: finalClasses,
-            finalAt: finalAt, requiredInits: requiredInits, inlineArrays: inlineArrays, moduleImports: moduleImports,
+            finalAt: finalAt, requiredInits: requiredInits, convenienceInits: convenienceInits, inlineArrays: inlineArrays, moduleImports: moduleImports,
             moduleImportsAt: moduleImportsAt)
     }
 
@@ -3118,8 +3492,18 @@ struct Parser {
             } else if isPunct("init") && !isStatic {
                 let start = here()
                 _ = bump()
+                let failable = eat("?")
                 let params = try funcParams()
                 let (throwing, throwsType) = try throwsClause()
+                if failable {
+                    // Every type that conforms has the function that stands
+                    // for calls of `init?`.
+                    var made = try failableFactory(params, throwing, throwsType, start, lastEnd())
+                    made.body = []
+                    funcs.append(made)
+                    try endOfStmt()
+                    continue
+                }
                 var f = FuncDecl(
                     name: "init", generics: [], params: params, isAsync: false, throwing: throwing, throwsType: throwsType,
                     ret: nil, body: [], at: start, nameAt: start)
@@ -3206,6 +3590,18 @@ struct Parser {
     }
 
     // The `{ members }` of a struct, class, enum or extension.
+    // Whether `convenience`, which marks an initializer, comes next.
+    func convenienceAhead() -> Bool {
+        if !isIdent("convenience") {
+            return false
+        }
+        var k = 1
+        while identAt(k) == "override" || identAt(k) == "required" {
+            k += 1
+        }
+        return isPunctAt(k, "init")
+    }
+
     mutating func typeBody(_ kind: String) throws -> TypeBody {
         try expect("{", "to start \(kind) body")
         var body = TypeBody()
@@ -3218,7 +3614,7 @@ struct Parser {
         while true {
             // Mark what the previous member (if it had `override`) declared.
             if overriding >= 0 {
-                for i in overriding..<body.methods.count {
+                for i in overriding..<body.methods.count where body.methods[i].name != failableName {
                     body.methods[i].isOverride = true
                 }
                 overriding = -1
@@ -3233,9 +3629,17 @@ struct Parser {
                     body.methods[k].nonisolated = true
                 }
             }
+            let from = pos
             var isOverride = false
             var isRequired = false
-            while kind == "class" && (isIdent("final") || isIdent("override") || isIdent("required")) {
+            var isConvenience = false
+            while (kind == "class" && (isIdent("final") || isIdent("override") || isIdent("required"))) || convenienceAhead() {
+                if isIdent("convenience") {
+                    if kind == "struct" || kind == "enum" {
+                        throw ParseError(message: "initializers in \(kind)s are not marked with 'convenience'")
+                    }
+                    isConvenience = true
+                }
                 isOverride = isOverride || isIdent("override")
                 isRequired = isRequired || isIdent("required")
                 _ = bump()
@@ -3245,6 +3649,9 @@ struct Parser {
                     throw ParseError(message: "'required' may only be used on 'init' declarations")
                 }
                 requiredInits.append(here())
+            }
+            if isConvenience {
+                convenienceInits.append(here())
             }
             if isOverride {
                 overriding = body.methods.count
@@ -3374,10 +3781,7 @@ struct Parser {
                 _ = bump()
                 let fname = try identName("property name")
                 let place = nameAt
-                var ty: TypeRef? = nil
-                if eat(":") {
-                    ty = try typeRef()
-                }
+                let ty = try varType()
                 if isPunct("{") {
                     guard let t = ty else {
                         throw ParseError(message: "computed property must have an explicit type", at: place)
@@ -3409,6 +3813,7 @@ struct Parser {
                         Field(mutable: mutable, ownership: ownership, name: fname, type: ty, defaultValue: value,
                             at: start, end: lastEnd(), nameAt: place))
                 }
+                varsFrom = (from, place)
                 try endOfStmt()
             } else if isIdent("subscript") && isPunctAt(1, "(") {
                 // `subscript(i: Int) -> T { ... }`: a computed property with
@@ -3470,9 +3875,10 @@ struct Parser {
             } else if isPunct("init") && !isStatic {
                 let start = here()
                 _ = bump()
-                if isPunct("?") || isPunct("!") {
-                    throw ParseError(message: "failable initializers are not supported yet")
+                if isPunct("!") {
+                    throw ParseError(message: "initializers 'init!' are not supported yet")
                 }
+                let failable = eat("?")
                 let params = try funcParams()
                 var throwing = false
                 var throwsType: TypeRef? = nil
@@ -3492,9 +3898,19 @@ struct Parser {
                 }
                 var none: [GenericParam] = []
                 let requires = try whereClause(&none, true)
+                let block = try returningNil(try functionBody(), failable, false)
+                if failable {
+                    var made = try failableFactory(params, throwing, throwsType, start, lastEnd())
+                    made.requires = requires
+                    body.methods.append(made)
+                    if !throwing {
+                        throwing = true
+                        throwsType = TypeRef.name(noValue).placed(start, end: start)
+                    }
+                }
                 var f = FuncDecl(
                     name: "init", generics: [], params: params, isAsync: false, throwing: throwing,
-                    throwsType: throwsType, ret: nil, body: try functionBody(), at: start, nameAt: start,
+                    throwsType: throwsType, ret: nil, body: block, at: start, nameAt: start,
                     endAt: lastPlace(), end: lastEnd())
                 f.requires = requires
                 f.kind = "init"
@@ -4091,6 +4507,7 @@ struct Parser {
         var stmts: [Stmt] = []
         while true {
             if eat("}") {
+                endsWith(stmts)
                 return stmts
             }
             if atEnd() {
@@ -4098,6 +4515,8 @@ struct Parser {
             }
             if !eat(";") {
                 stmts.append(try stmt())
+                stmts += after
+                after = []
             }
         }
     }
@@ -4108,13 +4527,60 @@ struct Parser {
         while !atEnd() {
             if !eat(";") {
                 stmts.append(try stmt())
+                stmts += after
+                after = []
             }
         }
         return stmts
     }
 
+    // The type of a variable: `: T`, or for `a` in `var a, b: T` the one
+    // that follows the last name.
+    mutating func varType() throws -> TypeRef? {
+        if eat(":") {
+            return try typeRef()
+        }
+        var n = 0
+        while isPunctAt(n, ",") && !identAt(n + 1).isEmpty {
+            n += 2
+        }
+        if n == 0 || !isPunctAt(n, ":") {
+            return nil
+        }
+        let saved = pos
+        pos += n + 1
+        let ty = try typeRef()
+        pos = saved
+        return ty
+    }
+
     mutating func endOfStmt() throws {
+        let from = varsFrom
+        varsFrom = nil
+        if let vars = from, isPunct(",") {
+            // `let a = 1, b = 2` is `let a = 1; let b = 2`.
+            var again: [Token] = []
+            var k = vars.0
+            while true {
+                let t = toks[k]
+                again.append(Token(tok: t.tok, newlineBefore: false, spaceBefore: t.spaceBefore, at: t.at, end: t.end,
+                    mainActor: t.mainActor))
+                if isPunctToken(t, "let") || isPunctToken(t, "var") {
+                    break
+                }
+                k += 1
+            }
+            let comma = token()
+            toks[pos] = Token(tok: .punct(";"), newlineBefore: false, spaceBefore: false, at: comma.at, end: comma.end)
+            _ = bump()
+            sameAccess.append((vars.1, here()))
+            toks.insert(contentsOf: again, at: pos)
+            return
+        }
         if eat(";") {
+            return
+        }
+        if jumps.inSwitch && (isPunct("case") || isPunct("default")) {
             return
         }
         if !token().newlineBefore && !isPunct("}") && !atEnd() {
@@ -4154,6 +4620,31 @@ struct Parser {
                 let p = try pattern("")
                 try expect("=", "after 'case' pattern")
                 out.append(.match(p, try expr()))
+            } else if isIdent("#available") || isIdent("#unavailable") {
+                // `#available(macOS 13, *)`: there are no versions to check here.
+                let available = isIdent("#available")
+                let place = here()
+                _ = bump()
+                try expect("(", "in availability query")
+                if available {
+                    if let end = platformVersions(toks, pos) {
+                        pos = end
+                    }
+                    try expect("*", "after the platforms of an availability query")
+                } else {
+                    repeat {
+                        let name = try identName("platform name")
+                        guard let end = versionEnd(toks, pos) else {
+                            throw ParseError(message: "expected version number")
+                        }
+                        if !platforms.contains(name) {
+                            throw ParseError(message: "unrecognized platform name '\(name)'", at: nameAt)
+                        }
+                        pos = end
+                    } while eat(",")
+                }
+                try expect(")", "to end availability query")
+                out.append(.expr(Expr.bool(available).placed(place, end: lastEnd())))
             } else {
                 out.append(.expr(try expr()))
             }
@@ -4207,6 +4698,71 @@ struct Parser {
         noTrailing = true
         defer { noTrailing = saved }
         return try binary(Prec.coalesce + 2)
+    }
+
+    // Notes where the block `stmts` ends: at the last token.
+    mutating func endsWith(_ stmts: [Stmt]) {
+        if stmts.count > 1 {
+            blockEnds[stmts[stmts.count - 1].at] = lastPlace()
+        }
+    }
+
+    // At an `if` or `switch`, where an expression goes.
+    func atBranches() -> Bool {
+        return isPunct("if") || isPunct("switch")
+    }
+
+    // An `if` or `switch` used as an expression: a statement whose branches
+    // do with their values what `make` says.
+    mutating func branches(_ make: (Expr) -> Stmt) throws -> Stmt {
+        return usingBranches(try branchStmt(), make)
+    }
+
+    // An `if` or `switch` whose branches all have values. `as T` after it
+    // applies to each of them.
+    mutating func branchStmt() throws -> Stmt {
+        let start = here()
+        let word = isPunct("if") ? "if" : "switch"
+        let end = token().end
+        var s = try word == "if" ? ifStmt() : switchStmt().placed(start, end: lastEnd())
+        try checkBranches(s, blockEnds)
+        while isIdent("as") && !token().newlineBefore && !isPunctAt(1, "?") && !isPunctAt(1, "!") {
+            _ = bump()
+            let ty = try typeRef()
+            s = usingBranches(s) { Stmt.expr(Expr.cast($0, "as", ty).placed($0.at, end: $0.end)) }
+        }
+        let ends = isPunct("}") || isPunct(";") || isPunct(",") || isPunct("case") || isPunct("default") || atEnd()
+        if !token().newlineBefore && !ends {
+            throw misplacedBranches(word, start, end)
+        }
+        return s
+    }
+
+    // `let name: ty = if ...`: a variable without a value, and then the
+    // statement whose branches each give it one.
+    mutating func branchesVar(_ mutable: Bool, _ name: String, _ place: Int, _ ty: TypeRef?) throws -> Stmt {
+        let from = pos
+        let s = try branchStmt()
+        // Inside, the name may mean something else: then the value goes
+        // through a variable with another name.
+        var hidden = false
+        for k in from..<pos where identText(toks[k]) == name {
+            hidden = true
+        }
+        let first = hidden ? "$branches_\(name)" : name
+        var target = Expr.name(first).placed(place, end: place + name.utf8.count)
+        target.nameAt = place
+        let to = target
+        after.append(usingBranches(s) { Stmt.assign(to, "=", $0) })
+        var declared = Stmt.varDecl(hidden ? false : mutable, first, ty, nil)
+        declared.namesAt = [place]
+        declared.branches = [s]
+        if hidden {
+            var last = Stmt.varDecl(mutable, name, nil, to).placed(place, end: place + name.utf8.count)
+            last.namesAt = [place]
+            after.append(last)
+        }
+        return declared
     }
 
     mutating func stmt() throws -> Stmt {
@@ -4279,6 +4835,11 @@ struct Parser {
             return .labeled(label, body)
         }
         var s = Stmt.expr(.null)
+        var from = pos
+        if pos > 0 && identText(toks[pos - 1]) == "async" && isPunct("let") {
+            from -= 1
+        }
+        var vars: Int? = nil
         if (isPunct("let") || isPunct("var")) && isPunctAt(1, "(") {
             let mutable = isPunct("var")
             _ = bump()
@@ -4312,21 +4873,42 @@ struct Parser {
         } else if isPunct("let") || isPunct("var") {
             let mutable = isPunct("var")
             _ = bump()
-            let name = try identName("variable name")
-            let place = nameAt
-            var ty: TypeRef? = nil
-            if eat(":") {
-                ty = try typeRef()
+            if eat("_") {
+                // `let _: T = e` checks `e` against the type and drops it.
+                vars = toks[pos - 1].at
+                var ty: TypeRef? = nil
+                if eat(":") {
+                    ty = try typeRef()
+                }
+                try expect("=", "after '_'")
+                let start = here()
+                var e = try expr()
+                if let t = ty {
+                    e = Expr.cast(e, "as", t).placed(start, end: lastEnd())
+                }
+                s = .block([Stmt.expr(e).placed(start, end: lastEnd())])
+            } else {
+                let name = try identName("variable name")
+                let place = nameAt
+                let ty = try varType()
+                var initial: Expr? = nil
+                let assigned = eat("=")
+                if assigned && atBranches() {
+                    s = try branchesVar(mutable, name, place, ty)
+                    varsFrom = (from, place)
+                    try endOfStmt()
+                    return s
+                }
+                if assigned {
+                    initial = try expr()
+                }
+                if ty == nil && initial == nil {
+                    throw ParseError(message: "type annotation missing in pattern", at: place)
+                }
+                s = .varDecl(mutable, name, ty, initial)
+                s.namesAt = [place]
+                vars = place
             }
-            var initial: Expr? = nil
-            if eat("=") {
-                initial = try expr()
-            }
-            if ty == nil && initial == nil {
-                throw ParseError(message: "type annotation missing in pattern", at: place)
-            }
-            s = .varDecl(mutable, name, ty, initial)
-            s.namesAt = [place]
         } else if isPunct("if") {
             return try ifStmt()
         } else if isPunct("switch") {
@@ -4348,7 +4930,10 @@ struct Parser {
             if jumps.inDefer {
                 throw ParseError(message: "'return' cannot transfer control out of a defer statement", at: start)
             }
-            if token().newlineBefore || isPunct("}") || isPunct(";") || atEnd() {
+            if atBranches() {
+                // On the next line, too.
+                return try branches { Stmt.returnStmt($0) }
+            } else if token().newlineBefore || isPunct("}") || isPunct(";") || atEnd() {
                 s = .returnStmt(nil)
             } else {
                 s = .returnStmt(try expr())
@@ -4403,6 +4988,9 @@ struct Parser {
             ]
             if assignments.contains(op) {
                 _ = bump()
+                if op == "=" && atBranches() {
+                    return try branches { Stmt.assign(e, op, $0) }
+                }
                 s = .assign(e, op, try expr())
                 if marked {
                     // `unsafe` in front of an assignment covers both sides.
@@ -4411,6 +4999,9 @@ struct Parser {
             } else {
                 s = .expr(e)
             }
+        }
+        if let name = vars {
+            varsFrom = (from, name)
         }
         try endOfStmt()
         return s
@@ -4555,6 +5146,11 @@ struct Parser {
         return try identName("loop variable")
     }
 
+    // At `@unknown default` or `@unknown case`.
+    func atUnknownCase() -> Bool {
+        return isIdent("@unknown") && (isPunctAt(1, "case") || isPunctAt(1, "default"))
+    }
+
     mutating func switchStmt() throws -> Stmt {
         let start = here()
         try expect("switch")
@@ -4568,10 +5164,29 @@ struct Parser {
             let place = here()
             var patterns: [Pattern] = []
             var guardExpr: Expr? = nil
+            // `@unknown default`: there are no cases to come that it could
+            // warn about.
+            let unknown = atUnknownCase()
+            let mark = token().end
+            if unknown {
+                _ = bump()
+            }
             if eat("default") {
+                if !isPunct(":") && !isPunct("where") {
+                    throw ParseError(message: "expected ':' after 'default'", at: lastPlace(), end: lastEnd())
+                }
             } else if eat("case") {
                 while true {
-                    patterns.append(try pattern(""))
+                    let start = here()
+                    let first = token().end
+                    let p = try pattern("")
+                    patterns.append(p)
+                    if unknown {
+                        guard case .wildcard = p.kind else {
+                            throw ParseError(
+                                message: "'@unknown' is only supported for catch-all cases (\"case _\")", at: start, end: first)
+                        }
+                    }
                     if !eat(",") {
                         break
                     }
@@ -4589,16 +5204,23 @@ struct Parser {
             try expect(":", "after case pattern")
             let end = lastEnd()
             var stmts: [Stmt] = []
-            while !isPunct("case") && !isPunct("default") && !isPunct("}") && !atEnd() {
+            while !isPunct("case") && !isPunct("default") && !isPunct("}") && !atEnd() && !atUnknownCase() {
                 if !eat(";") {
                     stmts.append(try stmt())
+                    stmts += after
+                    after = []
                 }
             }
+            endsWith(stmts)
             if stmts.isEmpty {
                 let label = patterns.isEmpty ? "default" : "case"
                 throw ParseError(
                     message: "'\(label)' label in a 'switch' must have at least one executable statement", at: place,
                     end: end, notes: ["add 'break' to do nothing"])
+            }
+            if unknown && !isPunct("}") {
+                throw ParseError(
+                    message: "'@unknown' can only be applied to the last case in a switch", at: place, end: mark)
             }
             cases.append(SwitchCase(patterns: patterns, guardExpr: guardExpr, body: stmts, at: place, end: end))
         }
