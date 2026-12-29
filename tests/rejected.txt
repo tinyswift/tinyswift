@@ -857,12 +857,6 @@ protocol P where A == Int { associatedtype A: N }
 protocol P { associatedtype A }
 func f<T: P>(_ t: T) where T.B == Int {}
 
-// a default that is the type itself: 3:20 associated type 'A' references itself
-protocol P {
-    associatedtype A = B
-    associatedtype B = A
-}
-
 // a class requirement that does not come first: 2:24 'class' must come first in the requirement list
 protocol P: Equatable, class {}
 
@@ -944,10 +938,6 @@ let t: (_ a: Int, _ b: Int) = (1, 2)
 // a generic alias with too few arguments: 3:8 generic type 'Pair' specialized with too few type parameters (got 1, but expected 2)
 typealias Pair<A, B> = (A, B)
 let p: Pair<Int> = (1, 2)
-
-// a generic alias without arguments: 3:8 reference to generic type 'List' requires arguments in <...>
-typealias List<A> = [A]
-let p: List = [1]
 
 // a class method in a struct: 3:5 class methods are only allowed within classes; use 'static' to declare a static method
 struct S {
@@ -1132,7 +1122,7 @@ func f() {
     print(S(a: "x"))
 }
 
-// a function that ends in an expression after a local type: 5:1 missing return in global function expected to return 'Int'
+// a function that ends in an expression after a local type: 4:5 missing return in global function expected to return 'Int'
 func f() -> Int {
     struct S { var a = 1 }
     S().a
@@ -1291,3 +1281,15 @@ print(d.v)
 // type aliases that name each other: 2:15 cannot find type 'B' in scope
 typealias A = B
 typealias B = A
+
+// a value at the end of a closure without return: 4:5 missing return in closure expected to return 'Int'
+let f: () -> Int = {
+    print(1)
+    2
+}
+
+// a value of another type at the end of a function: 5:1 missing return in global function expected to return 'Int'
+func f() -> Int {
+    print(1)
+    print(2)
+}

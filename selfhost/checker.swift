@@ -1781,6 +1781,8 @@ struct Checker {
     // What the function being checked may not use yet, if it is an
     // initializer.
     var starting = Starting()
+    // The type of the last expression used as a statement.
+    var lastValue = Ty.void
     // The structs in declaration order.
     var structOrder: [String] = []
     // The classes, superclasses first.
@@ -6386,7 +6388,8 @@ struct Checker {
             if !never.blockReturns(body) {
                 let what = owner == nil ? "global function" : "instance method"
                 throw CheckError(
-                    message: "missing return in \(what) expected to return '\(display(sig.ret))'", at: f.endAt)
+                    message: "missing return in \(what) expected to return '\(display(sig.ret))'",
+                    at: endingValue(body, sig.ret)?.at ?? f.endAt, end: endingValue(body, sig.ret)?.end ?? noPlace)
             }
         }
     }
@@ -6484,6 +6487,14 @@ struct Checker {
         for k in 0..<targets.count {
             try assign(targets[k], "=", Expr.field(.name(tmp), k))
         }
+    }
+
+    // The value that `body`, just checked, ends in, if it is a `t`: a `return` was likely forgotten there.
+    func endingValue(_ body: [Stmt], _ t: Ty) -> Expr? {
+        if let s = body.last, case .expr(let e) = s.kind, same(lastValue, t) {
+            return e
+        }
+        return nil
     }
 
     mutating func stmt(_ s: Stmt) throws {
@@ -6628,8 +6639,8 @@ struct Checker {
                     inner = x
                 }
                 throw CheckError(message: "'nil' requires a contextual type", at: inner.at, end: inner.end)
-            default:
-                break
+            case let t:
+                lastValue = t
             }
         case .ifStmt(let conds, let then, let els):
             scopes.append([:])
@@ -10001,7 +10012,8 @@ struct Checker {
                 retTy = rt
             }
             if !isVoid && !never.blockReturns(body) {
-                throw CheckError(message: "missing return in closure expected to return '\(display(rt))'", at: c.endAt)
+                throw CheckError(message: "missing return in closure expected to return '\(display(rt))'",
+                    at: endingValue(body, rt)?.at ?? c.endAt, end: endingValue(body, rt)?.end ?? noPlace)
             }
         } catch {
             (ret, inInit, throwCtx, tryDepth, optDepth) = saved

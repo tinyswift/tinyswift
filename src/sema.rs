@@ -393,6 +393,15 @@ fn strip_checked(e: &mut Expr) {
     moves::for_each_child(e, &mut |c| strip_checked(c));
 }
 
+/// The value that `b` ends in, if it is a `t`, where a `return` was
+/// likely forgotten.
+fn last_value(b: &Block, t: Type) -> Option<Span> {
+    match &b.stmts.last()?.kind {
+        StmtKind::Expr(e) if e.ty == t => Some(e.span),
+        _ => None,
+    }
+}
+
 /// Whether checking `e` twice is harmless: no closures, no assignments.
 fn plain_expr(e: &Expr) -> bool {
     match &e.kind {
@@ -4569,10 +4578,8 @@ impl Checker {
         if sig.ret != Type::Void && f.kind != FuncKind::Init && !block_returns(&f.body) {
             let what = if owner.is_some() { "instance method" } else { "global function" };
             let end = f.body_end.unwrap_or(f.span.end);
-            return Err(Diagnostic::error(
-                Span::new(end.saturating_sub(1), end),
-                format!("missing return in {what} expected to return '{}'", sig.ret),
-            ));
+            let at = last_value(&f.body, sig.ret).unwrap_or(Span::new(end.saturating_sub(1), end));
+            return Err(Diagnostic::error(at, format!("missing return in {what} expected to return '{}'", sig.ret)));
         }
         Ok(())
     }
@@ -10046,10 +10053,8 @@ impl Checker {
                 ret = Some(rt);
             }
             if rt != Type::Void && !block_returns(&c.body) {
-                return Err(Diagnostic::error(
-                    Span::new(span.end.saturating_sub(1), span.end),
-                    format!("missing return in closure expected to return '{rt}'"),
-                ));
+                let at = last_value(&c.body, rt).unwrap_or(Span::new(span.end.saturating_sub(1), span.end));
+                return Err(Diagnostic::error(at, format!("missing return in closure expected to return '{rt}'")));
             }
             Ok(())
         })();
