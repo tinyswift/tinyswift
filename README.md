@@ -7,12 +7,14 @@ WebAssembly.
 Every tinyswift program is also a valid Swift program. See
 [ROADMAP.md](ROADMAP.md) for the vision and milestones.
 
-> **Status:** early, and not released yet. The language covers most of
-> what everyday Swift code uses: structs, enums, classes with ARC, generics,
-> protocols, closures, typed throws, `async`/`await` and actors on all CPU
-> cores, noncopyable types and spans. Much of Swift's standard library is
-> still missing. Every test program is checked against the official Swift
-> toolchain in CI.
+> **Status:** early: 0.1.0 is the first release. It has structs, enums,
+> classes with ARC, generics, protocols, closures, typed throws,
+> `async`/`await` and actors on all CPU cores, noncopyable types and spans.
+> It lacks much that Swift programs use, such as `Any`, property observers,
+> key paths, class methods and large parts of the standard
+> library, so most existing Swift code needs changes. What is missing is an
+> error at compile time. [How tinyswift is checked against
+> Swift](docs/validation.md) has the results and the full list.
 
 ## Quick start
 
@@ -21,8 +23,15 @@ to a web server and a WebAssembly module in ten minutes. Or try it in the
 [playground](https://tinyswift.github.io/tinyswift/), without installing
 anything.
 
-There are no downloads yet, so for now build it from source, with Rust
-(1.97+) and a C compiler (`cc`, `gcc` or `clang`):
+On Linux and macOS:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/tinyswift/tinyswift/main/install.sh | sh
+~/.tinyswift/bin/tinyswift run ~/.tinyswift/examples/fib.swift
+```
+
+Or build it from source, with Rust (1.97+) and a C compiler (`cc`, `gcc` or
+`clang`):
 
 ```sh
 cargo build --release
