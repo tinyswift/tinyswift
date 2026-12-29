@@ -211,13 +211,6 @@ struct InitWalk {
         return s.all.count == fields.count
     }
 
-    // The other initializer is called in `s`, which must not have been before.
-    func once(_ before: SetFields, _ call: String, _ s: Stmt) throws {
-        if before.called && object {
-            throw CheckError(message: "'\(call)' called multiple times in initializer", at: s.at, end: s.end)
-        }
-    }
-
     // `self` is given up here.
     func giveUp(_ s: SetFields?, _ strict: Bool) throws {
         if let x = s, strict && x.some && !isComplete(x) {
@@ -278,7 +271,9 @@ struct InitWalk {
         starts(s.at, st)
         if isSuperInit(s), case .expr(let e) = s.kind {
             try expr(e, st)
-            try once(before, "super.init", s)
+            if before.called {
+                throw CheckError(message: "'super.init' called multiple times in initializer", at: s.at, end: s.end)
+            }
             for f in fields where !before.all.contains(f) {
                 let call = s.at == implicit ? "implicitly generated super.init" : "super.init"
                 throw CheckError(message: "property 'self.\(f)' not initialized at \(call) call", at: s.at, end: s.end)
@@ -297,7 +292,6 @@ struct InitWalk {
         if let value = whole {
             try expr(value, st)
             if object {
-                try once(before, "self.init", s)
                 completes[s.at] = true
             } else {
                 try giveUp(st, strictReplace)

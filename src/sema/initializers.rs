@@ -434,16 +434,6 @@ impl<'a> Walk<'a> {
         Ok(st)
     }
 
-    /// The other initializer is called at `span`, which must not have been
-    /// before.
-    fn once(&self, before: &Set, span: Span, call: &str) -> Res {
-        if before.called && self.object {
-            let text = format!("'{call}' called multiple times in initializer");
-            return Err(Some(Diagnostic::error(span, text)));
-        }
-        Ok(())
-    }
-
     /// `self` is given up here.
     fn give_up(&self, st: &Flow, strict: bool) -> Res {
         match st {
@@ -517,7 +507,9 @@ impl<'a> Walk<'a> {
         if calls_init(s, "super") {
             let StmtKind::Expr(e) = &s.kind else { unreachable!() };
             self.expr(e, st)?;
-            self.once(&before, s.span, "super.init")?;
+            if before.called {
+                return Err(Some(Diagnostic::error(s.span, "'super.init' called multiple times in initializer")));
+            }
             if let Some(f) = self.fields.iter().find(|f| !before.all.contains(f)) {
                 let call =
                     if self.implicit == Some(address(s)) { "implicitly generated super.init" } else { "super.init" };
@@ -538,7 +530,6 @@ impl<'a> Walk<'a> {
         if let Some(value) = whole {
             self.expr(value, st)?;
             if self.object {
-                self.once(&before, s.span, "self.init")?;
                 self.completes.insert(address(s));
             } else {
                 self.give_up(st, self.strict[1])?;

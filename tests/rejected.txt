@@ -336,7 +336,16 @@ class A {
     convenience init(_ b: Bool) { if b { self.init(x: 1) } }
 }
 
-// self.init twice: 6:9 'self.init' called multiple times in initializer
+// super.init twice: 6:9 'super.init' called multiple times in initializer
+class A { init(x: Int) {} }
+class B: A {
+    init() {
+        super.init(x: 1)
+        super.init(x: 2)
+    }
+}
+
+// self.init twice: ok
 class A {
     init(x: Int) {}
     convenience init() {
