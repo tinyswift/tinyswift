@@ -171,4 +171,5 @@ func drive(_ args: [String], _ backend: String) -> Int32 {
     }
 }
 
+growStack()
 c_exit(drive(Array(CommandLine.arguments[1...]), findBackend()))

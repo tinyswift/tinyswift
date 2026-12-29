@@ -245,24 +245,6 @@ func irString(_ s: String) -> String {
     return out + "\""
 }
 
-// `Inner` for the nested type `Outer.Inner`.
-func unqualified(_ n: String) -> String {
-    var start = 0
-    let chars = Array(n)
-    // (Not a dot in the arguments of a generic type.)
-    var depth = 0
-    for i in 0..<chars.count {
-        if chars[i] == "<" || chars[i] == "(" {
-            depth += 1
-        } else if chars[i] == ")" || chars[i] == ">" && chars[i - 1] != "-" {
-            depth -= 1
-        } else if chars[i] == "." && depth == 0 {
-            start = i + 1
-        }
-    }
-    return String(chars[start...])
-}
-
 final class Lower {
     var c: Checker
     // The module's name, which nested enum cases are printed with.

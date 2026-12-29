@@ -106,9 +106,9 @@ Status: ✅ done · 🚧 in progress · ⏳ planned
   implicit returns from single-expression bodies.
 * ✅ Subscripts (`subscript(x: Int, y: Int) -> T { get set }`, labeled
   `subscript(row r: Int)`, overloads by parameter type) in structs,
-  classes, enums and generic types, with `g[x, y] = v` and `g[i] += 1`.
-  Changing part of a subscript's value (`p[0].x = 1`) is not supported
-  yet. `try` may also appear in any condition of an `if` or `guard`.
+  classes, enums and generic types, with `g[x, y] = v`, `g[i] += 1` and
+  `p[0].x = 1`. They can be `static` or generic, and have default
+  arguments. `try` may also appear in any condition of an `if` or `guard`.
 * ✅ Ranges as values: `let r = 2..<5`, `Range<Int>`, `ClosedRange<Int>`
   (`count`, `contains`, `isEmpty`, bounds, printing), `Array(0..<n)`,
   `(0..<n).map { ... }`, `for i in (0..<n).reversed()`, and

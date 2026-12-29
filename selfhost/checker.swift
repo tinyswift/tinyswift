@@ -1781,6 +1781,8 @@ struct Checker {
     // What the function being checked may not use yet, if it is an
     // initializer.
     var starting = Starting()
+    // Whether the program has values of a type `T.Type`.
+    var hasMetatypes = false
     // The type of the last expression used as a statement.
     var lastValue = Ty.void
     // The structs in declaration order.
@@ -1807,6 +1809,8 @@ struct Checker {
     var synthesizedEq: [String] = []
     // What `Self` means in a signature being resolved.
     var resolveSelf: String? = nil
+    // Whether some subscript is a function (see subscripts.swift).
+    var functionSubscripts = false
     // Whether the program declares nested types.
     var hasNested = false
     // Whether the program uses `consume`.
@@ -3998,6 +4002,9 @@ struct Checker {
     // ---- declarations ----------------------------------------------------
 
     mutating func signature(_ f: FuncDecl, _ owner: String?) throws -> Sig {
+        if isNamed(f.name, "subscript") && (f.kind == "normal" || f.kind == "static") {
+            functionSubscripts = true
+        }
         if !f.generics.isEmpty && !genericsOK {
             throw Unsupported(what: "this function")
         }
@@ -5204,6 +5211,13 @@ struct Checker {
     mutating func genericType(_ name: String, _ types: [Ty]) throws -> Ty {
         let (place, end) = (typeAt, typeEnd)
         (typeAt, typeEnd) = (noPlace, noPlace)
+        if name == metatypeName {
+            hasMetatypes = true
+            if case .existential = types[0] {
+                throw CheckError(
+                    message: "the type of '\(display(types[0]))' as a value is not supported yet", at: place, end: end)
+            }
+        }
         switch (name, types.count) {
         case ("Array", 1):
             return .array(types[0])
@@ -5663,6 +5677,8 @@ struct Checker {
             if m.name.hasPrefix("~") {
                 throw Unsupported(what: "operators")
             }
+            var m = m
+            m.isMutating = m.isMutating && !(info.isClass && isNamed(m.name, subscriptSetter))
             var declared = try signature(m, name)
             declared.decl = m.nameAt
             declared.owner = name
@@ -7442,6 +7458,9 @@ struct Checker {
             }
             return !isDirect(base, s, field) && structs[s]!.setters.contains(where: { $0.name == field })
         case .subscriptExpr(let base, let index):
+            if functionSubscripts, let settable = settableSubscript(e) {
+                return settable
+            }
             guard let s = try subscriptOwner(try expr(base, nil), index) else {
                 return false
             }
@@ -7561,6 +7580,9 @@ struct Checker {
                     throw err
                 }
             }
+        case .subscriptExpr where settableSubscript(e) != nil:
+            let what = verb == "assign to" ? "assign through subscript" : "\(verb) value"
+            throw CheckError(message: "cannot \(what): subscript is get-only")
         case .subscriptExpr(let base, _), .subscriptDefault(let base, _, _):
             let bt = try expr(base, nil)
             if case .subscriptExpr(_, let index) = e.kind, try subscriptOwner(bt, index) != nil {
@@ -7620,6 +7642,14 @@ struct Checker {
         }
         var base = Expr.selfRef
         var field = ""
+        if settableSubscript(target) == true {
+            let t = try expr(target, nil)
+            let recording = access.recording
+            access.recording = false
+            defer { access.recording = recording }
+            _ = try expr(subscriptSet(target, checked(t, target)), nil)
+            return true
+        }
         if case .subscriptExpr(let b, let index) = target.kind, let s = try subscriptOwner(try expr(b, nil), index) {
             // A subscript's setter takes its index arguments first.
             var labels: [String] = []
@@ -8149,8 +8179,13 @@ struct Checker {
         }
     }
 
-    mutating func exprType(_ e0: Expr, _ expected: Ty?) throws -> Ty {
-        var e = hasNested ? qualifyNested(e0) : e0
+    // `e0` with what it stands for in place of what is only another way to
+    // write it. (A function of its own to keep the frame of `exprType` small.)
+    mutating func prepared(_ e0: Expr) throws -> Expr {
+        var e = try withTypes(hasNested ? qualifyNested(e0) : e0)
+        if functionSubscripts, let call = staticSubscript(e) {
+            e = call
+        }
         // `Box<Int>.make()`, `Either<Int, String>.left(1)`: the members of
         // a generic type instance.
         switch e.kind {
@@ -8183,6 +8218,11 @@ struct Checker {
         if !implicitNames.isEmpty {
             e = withForced(e)
         }
+        return e
+    }
+
+    mutating func exprType(_ e0: Expr, _ expected: Ty?) throws -> Ty {
+        let e = try prepared(e0)
         var expected = expected
         if let t = expected, case .unknown = t {
             expected = nil
@@ -8568,6 +8608,12 @@ struct Checker {
             if case .pointer(let pt, _) = bt {
                 try exprOf(index, .int)
                 return pt
+            }
+            if usesExtensions {
+                try instantiateExtended(bt)
+            }
+            if functionSubscripts, let t = try functionSubscript(bt, base, index, expected) {
+                return t
             }
             if case .named(let n) = bt, hasSubscript(n) {
                 return try userSubscript(n, index).ret
@@ -9053,6 +9099,11 @@ struct Checker {
             let rchar = (same(lbase, .character) || same(lbase, .named("Unicode.Scalar"))) && isStrLiteral(r)
             rt = try expr(
                 r, isImplicitMember(r) || (isLiteral(r) && isNumeric(lbase)) || isArrayLiteral(r) || rchar ? lt : hint)
+        }
+        // `T.self == Int.self`
+        if op == "==" || op == "!=", let a = metatypeOf(lt), let b = metatypeOf(rt) {
+            rewrite = Rewrite(depth: exprDepth, expr: .bool(same(a, b) == (op == "==")), expected: nil)
+            return .bool
         }
         // Pointer arithmetic and identity.
         if case .pointer = lt {
@@ -10847,7 +10898,9 @@ struct Checker {
     // arguments. `outer` binds the type's own generic parameters.
     mutating func takeGenericMethods(_ name: String, _ methods: [FuncDecl], _ outer: [String: Ty]) throws -> [FuncDecl] {
         var plain: [FuncDecl] = []
-        for m in methods {
+        for declared in methods {
+            var m = declared
+            m.isMutating = m.isMutating && !(structs[name]?.isClass == true && isNamed(m.name, subscriptSetter))
             if m.generics.isEmpty {
                 plain.append(m)
                 continue
@@ -14079,6 +14132,8 @@ struct Mover {
             // `a ?? b` consumes both sides.
             try expr(a, "consume")
             try expr(b, "consume", t)
+        case .subscriptExpr where c.subscriptCall(e) != nil:
+            try expr(c.subscriptCall(e)!, ctx)
         case .subscriptExpr(let b, let i) where userSubscript(b):
             try expr(b, "borrow")
             var lent = lentBy(b)

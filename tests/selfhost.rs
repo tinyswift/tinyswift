@@ -815,11 +815,13 @@ fn ported_parser_agrees_on_files() {
 }
 
 /// The ported checker's sources.
-const CHECKER: [&str; 29] = [
+const CHECKER: [&str; 31] = [
     "lexer.swift",
     "localtypes.swift",
     "anyvalues.swift",
     "genericmembers.swift",
+    "metatypes.swift",
+    "subscripts.swift",
     "diagnostics.swift",
     "conditional.swift",
     "tokenrules.swift",
@@ -881,13 +883,7 @@ fn ported_checker_agrees() {
     std::fs::write(&library, tinyswift::sema::library_source()).unwrap();
     let input = dir.join("files.txt");
     std::fs::write(&input, texts.iter().map(|t| format!("{t}\n@@@@\n")).collect::<String>()).unwrap();
-    // The Rust compiler passes the checker's large structs by their parts, so
-    // this copy needs a little over 8 MB of stack for `tests/tasks/parallel.swift`.
-    let out = Command::new("sh")
-        .args(["-c", "ulimit -s 32768 && exec \"$0\" \"$@\""])
-        .args([&exe, &library, &input])
-        .output()
-        .unwrap();
+    let out = deep(&exe).args([&library, &input]).output().unwrap();
     self_check(&exe, &library, &dir);
     access_check(&exe, &library, &dir);
     let _ = std::fs::remove_dir_all(&dir);
@@ -903,6 +899,15 @@ fn ported_checker_agrees() {
         errors += usize::from(want != "ok");
     }
     assert!(compared >= 1550 && errors >= 890, "only {compared} files compared ({errors} with errors)");
+}
+
+/// The ported checker, with room for nested statements: the Rust compiler
+/// passes its large structs by their parts, so a level takes half a megabyte.
+/// The command line tool asks for that itself (`growStack`).
+fn deep(exe: &Path) -> Command {
+    let mut c = Command::new("sh");
+    c.args(["-c", "ulimit -s 32768 && exec \"$0\" \"$@\""]).arg(exe);
+    c
 }
 
 /// Bootstrap: the ported front end checks its own sources (as one module,
@@ -940,7 +945,7 @@ fn self_check(exe: &Path, library: &Path, dir: &Path) {
         } else {
             assert_ne!(want, "ok", "mutation {from:?} -> {to:?} is still a correct program");
         }
-        let out = Command::new(exe).arg(library).arg("--module").args(&paths).output().unwrap();
+        let out = deep(exe).arg(library).arg("--module").args(&paths).output().unwrap();
         let got = String::from_utf8_lossy(&out.stdout).trim().to_string();
         assert_eq!(got, want, "the ported checker's verdict on its own sources (mutation {from:?} -> {to:?})");
     }

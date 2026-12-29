@@ -3655,13 +3655,17 @@ impl<'a> Gen<'a> {
     }
 
     /// The start of a print function that prints the description instead.
-    fn description_print(&self, id: StructId) -> String {
+    fn description_print(&self, id: StructId, module: &str) -> String {
         if !self.checked.descriptions.contains_key(&id) {
             return String::new();
         }
         let n = struct_c_name(id);
         let print = match self.checked.nested_description(id) {
             Nested::Plain => "ts_print_str(d_);".to_string(),
+            Nested::Type(t) => format!(
+                "if (qualified) ts_print_cstr({}); else ts_print_str(d_);",
+                c_string(&qualified_name(self.checked, module, t))
+            ),
             Nested::Quoted => "if (qualified) ts_print_quoted(d_); else ts_print_str(d_);".to_string(),
             Nested::Named(name) => format!(
                 "if (qualified) ts_print_cstr(\"{name}(\"); ts_print_str(d_); if (qualified) ts_print_cstr(\")\");"
@@ -3779,7 +3783,7 @@ impl<'a> Gen<'a> {
         writeln!(out, "}} {name};\n").unwrap();
         out.push_str(&self.description_proto(id));
         writeln!(out, "static void ts_print_{name}({name} v, bool qualified) {{").unwrap();
-        out.push_str(&self.description_print(id));
+        out.push_str(&self.description_print(id, module));
         let qname = qualified_name(self.checked, module, Type::Struct(id));
         writeln!(
             out,
@@ -3809,7 +3813,7 @@ impl<'a> Gen<'a> {
         out.push_str("};\n\n");
         // Swift prints an object as the module-qualified name of its class.
         out.push_str(&self.description_proto(id));
-        let desc = self.description_print(id);
+        let desc = self.description_print(id, &self.module);
         writeln!(
             out,
             "static void ts_print_{name}({name} v, bool qualified) {{\n    (void)qualified;\n{desc}    ts_print_cstr(ts_class_names[v->cid]);\n}}\n"
@@ -3915,7 +3919,7 @@ impl<'a> Gen<'a> {
         }
         let before = out.len();
         writeln!(out, "{header} {{").unwrap();
-        out.push_str(&self.description_print(id));
+        out.push_str(&self.description_print(id, module));
         let qname = qualified_name(self.checked, module, Type::Enum(id));
         writeln!(out, "    if (qualified) ts_print_cstr({});", c_string(&format!("{qname}."))).unwrap();
         out.push_str("    switch (v.tag) {\n");

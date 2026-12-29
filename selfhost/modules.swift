@@ -52,6 +52,26 @@ func splitMark(_ name: String) -> (String, String)? {
 // `plain` for messages: when they name declarations of one name in several
 // modules, `Module.name` tells them apart.
 func plainMessage(_ text: String) -> String {
+    let parts = text.components(separatedBy: "__Metatype<")
+    if parts.count > 1 {
+        // `Int.Type`
+        var depth = 1
+        var last: Character = " "
+        var inner = ""
+        var rest = ""
+        for c in parts[1...].joined(separator: "__Metatype<") {
+            if depth == 0 {
+                rest.append(c)
+                continue
+            }
+            depth += c == "<" ? 1 : c == ">" && last != "-" ? -1 : 0
+            if depth > 0 {
+                inner.append(c)
+            }
+            last = c
+        }
+        return plainMessage(parts[0] + inner + ".Type" + rest)
+    }
     if !isMarked(text) {
         return text
     }

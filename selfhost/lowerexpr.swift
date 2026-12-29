@@ -123,16 +123,25 @@ extension Lower {
         return callRaw(need(sig.symbol), ids, resultTypes(sig.ret, finals))
     }
 
-    func lower(_ e0: Expr, _ expected: Ty?) throws -> Val {
-        let around = c.enter(e0)
-        defer { c.access.place = around }
-        var e = c.hasNested ? c.qualifyNested(e0) : e0
+    // `e0` with what it stands for, as the checker sees it.
+    func prepared(_ e0: Expr) throws -> Expr {
+        var e = try c.withTypes(c.hasNested ? c.qualifyNested(e0) : e0)
+        if c.functionSubscripts, let call = c.staticSubscript(e) {
+            e = call
+        }
         if !c.access.shared.isEmpty {
             e = c.renamed(e)
         }
         if !c.implicitNames.isEmpty {
             e = c.withForced(e)
         }
+        return e
+    }
+
+    func lower(_ e0: Expr, _ expected: Ty?) throws -> Val {
+        let around = c.enter(e0)
+        defer { c.access.place = around }
+        let e = try prepared(e0)
         switch e.kind {
         case .paren(let x), .awaitExpr(let x), .tryExpr("plain", let x):
             return try lower(x, expected)

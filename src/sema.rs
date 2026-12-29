@@ -27,6 +27,7 @@ mod inout_capture;
 mod json;
 mod library_members;
 mod members;
+mod metatypes;
 mod moves;
 mod nested;
 mod operator_calls;
@@ -37,6 +38,7 @@ mod same_types;
 mod spans;
 mod standins;
 pub mod stdlib;
+mod subscripts;
 mod throwing;
 mod write_back;
 pub use existentials::{Req, Witness};
@@ -231,6 +233,8 @@ pub enum Nested {
     Quoted,
     /// As the argument of this name: `Set([1])`.
     Named(&'static str),
+    /// As the qualified name of this type: `Swift.Int`.
+    Type(Type),
 }
 
 /// The symbols of a type's `==` and `<` functions, if it has them.
@@ -295,13 +299,14 @@ impl Checked {
         if !self.funcs.get(sym).is_some_and(|f| stdlib::is_library(f.decl)) {
             return Nested::Plain;
         }
-        let name = &self.structs[id.0 as usize].name;
+        let StructInfo { name, type_args, .. } = &self.structs[id.0 as usize];
         match name.split('<').next().unwrap_or(name) {
             "Set" => Nested::Named("Set"),
             "ArraySlice" => Nested::Named("ArraySlice"),
             "Range" | "__DoubleRange" => Nested::Named("Range"),
             "ClosedRange" | "__DoubleClosedRange" => Nested::Named("ClosedRange"),
             "Unicode.Scalar" => Nested::Quoted,
+            metatypes::METATYPE => type_args.as_ref().map_or(Nested::Plain, |(_, args)| Nested::Type(args[0])),
             _ => Nested::Plain,
         }
     }
@@ -689,6 +694,7 @@ fn check_program(mut program: Program, intrinsics: bool, standins: Option<standi
         implicit: implicit_unwrap::Implicit::default(),
         write_back: write_back::WriteBack::default(),
         any_setter: false,
+        function_subscripts: false,
         observed: HashSet::new(),
         direct: Direct::No,
         let_keywords: HashMap::new(),
@@ -770,6 +776,7 @@ fn check_program(mut program: Program, intrinsics: bool, standins: Option<standi
         struct_spans: Vec::new(),
         ready: false,
         instance_args: HashMap::new(),
+        has_metatypes: false,
         protocols: HashMap::new(),
         conformances: HashMap::new(),
         declared_conforms: HashMap::new(),
@@ -2043,6 +2050,8 @@ struct Checker {
     write_back: write_back::WriteBack,
     /// Whether the program declares a setter.
     any_setter: bool,
+    /// Whether some subscript is a function (see `subscripts`).
+    function_subscripts: bool,
     /// The stored properties with observers.
     observed: HashSet<(StructId, String)>,
     /// Which of them the function being checked uses without those.
@@ -2180,6 +2189,8 @@ struct Checker {
     /// values of new instances can be checked right away.
     ready: bool,
     instance_args: InstanceArgs,
+    /// Whether the program has values of a type `T.Type`.
+    has_metatypes: bool,
     /// Declared protocols by name.
     protocols: HashMap<String, ProtocolDecl>,
     /// Each type's protocols, inherited ones included.
@@ -2816,6 +2827,7 @@ impl Checker {
         self.implicit_result(&symbol, f.ret.as_ref());
         self.any_setter |=
             (f.kind == FuncKind::Setter || f.name.starts_with(STATIC_SETTER)) && !stdlib::is_library(f.name_span);
+        self.function_subscripts |= f.name == "subscript" && matches!(f.kind, FuncKind::Normal | FuncKind::Static);
         let defaults = f.params.iter().map(|p| p.default.clone()).collect();
         if let Some(p) = f.params.iter().find(|p| p.inout && p.default.is_some()) {
             return Err(Diagnostic::error(p.span, "cannot provide default value to inout parameter"));
@@ -3563,6 +3575,12 @@ impl Checker {
 
     /// The instance of generic type `name` for `types`, created on first use.
     fn generic_type(&mut self, name: &str, types: Vec<Type>, span: Span) -> Result<Type> {
+        if name == metatypes::METATYPE {
+            self.has_metatypes = true;
+            if let Some(t) = types.first().filter(|t| t.existential_protos().is_some()) {
+                return Err(Diagnostic::error(span, format!("the type of '{t}' as a value is not supported yet")));
+            }
+        }
         match (name, types.as_slice()) {
             ("Array", [t]) => return Ok(Type::array(*t)),
             ("Optional", [t]) => return Ok(Type::optional(*t)),
@@ -3770,8 +3788,11 @@ impl Checker {
         let bound: HashMap<String, Type> = generics.iter().map(|g| g.name.clone()).zip(types).collect();
         let id = made[0].id;
         let saved = self.type_params.clone();
+        // `Self` means this type, whatever type uses it first.
+        let around = (self.self_ctx.take(), self.static_ctx.take());
         let r = self.fill_instances(made, bound);
         self.type_params = saved;
+        (self.self_ctx, self.static_ctx) = around;
         r?;
         if self.ready {
             self.finish_instances()?;
@@ -4291,13 +4312,14 @@ impl Checker {
         if has_call(base) || !plain_expr(base) || !plain {
             return false;
         }
+        let is_type = self.function_subscripts && self.type_name_expr(base).is_some();
         let base = self.expr(&mut (**base).clone(), None);
         if base.as_ref().is_ok_and(|t| self.extended(*t).is_some()) {
             let mut e = e.clone();
             return self.expr(&mut e, None).is_ok()
                 && matches!(e.kind, ExprKind::Call { target: CallTarget::Method { .. }, .. });
         }
-        let user = matches!(base, Ok(Type::Struct(_) | Type::Class(_)));
+        let user = is_type || matches!(base, Ok(Type::Struct(_) | Type::Class(_)));
         user && self.expr(&mut e.clone(), None).is_ok_and(|t| !matches!(t, Type::Class(_)))
     }
 
@@ -4970,6 +4992,10 @@ impl Checker {
                     && !matches!(self.lookup(a), Some(Resolved::SelfField))
                 {
                     return Err(Diagnostic::error(target.span.to(value.span), "assigning a variable to itself"));
+                }
+                if let Some(call) = self.set_function_subscript(target, *op, value)? {
+                    s.kind = StmtKind::Expr(call);
+                    return self.stmt(s);
                 }
                 self.assign_target = true;
                 let outer = self.unset.clone();
@@ -5973,6 +5999,10 @@ impl Checker {
     }
 
     fn expr_inner(&mut self, e: &mut Expr, expected: Option<Type>) -> Result<Type> {
+        self.rewrite_metatype(e)?;
+        if self.function_subscripts {
+            self.static_subscript(e);
+        }
         self.name_type_exprs(e)?;
         self.rewrite_task(e)?;
         self.rewrite_continuation(e, expected)?;
@@ -7031,6 +7061,14 @@ impl Checker {
                     };
                     (lt, self.operand_of(op, r, rhint)?)
                 };
+                // `T.self == Int.self`
+                if matches!(op, BinOp::Eq | BinOp::Ne)
+                    && let (Some(a), Some(b)) = (self.metatype_of(lt), self.metatype_of(rt))
+                {
+                    e.kind = ExprKind::Bool((a == b) == (op == BinOp::Eq));
+                    e.ty = Type::Bool;
+                    return Ok(Type::Bool);
+                }
                 // Pointer arithmetic and identity.
                 if let Some((pt, _)) = lt.pointer_info() {
                     let t = match op {
@@ -7263,6 +7301,15 @@ impl Checker {
                     e.ty = pt;
                     return Ok(pt);
                 }
+                if !stdlib::is_library(e.span) {
+                    self.instantiate_extended(bt)?;
+                }
+                if let Some(id) = self.member_owner(bt)
+                    && let Some(t) = self.function_subscript(e, id, expected)?
+                {
+                    return Ok(t);
+                }
+                let ExprKind::Subscript(_, index) = &mut e.kind else { unreachable!() };
                 if let Some((k, v)) = bt.dict_types() {
                     self.expr(index, Some(k))?;
                     self.convert(index, k)?;
@@ -7613,6 +7660,16 @@ impl Checker {
     }
 
     fn call(&mut self, e: &mut Expr, expected: Option<Type>) -> Result<Type> {
+        // `Int.init(x)` is `Int(x)`.
+        if let ExprKind::Call { callee, .. } = &mut e.kind
+            && let Callee::Method(recv, m, at) = callee
+            && m == "init"
+            && let ExprKind::Name(n) = &recv.kind
+            && (Type::numeric_by_name(n).is_some() || matches!(n.as_str(), "Bool" | "String" | "Character"))
+            && self.lookup(n).is_none()
+        {
+            *callee = Callee::Name(n.clone(), *at);
+        }
         // `T(...)` makes a value of the type that `T` stands for.
         if let ExprKind::Call { callee, args, .. } = &mut e.kind
             && let Callee::Name(n, nspan) = callee

@@ -1,0 +1,19 @@
+creating a A
+creating a B
+1 5
+[0, 1] [0, 1, 2]
+Int String Bool Array<Int> Dictionary<String, Double>
+Box<Int> Box<Array<A>> Inner (Int, String)
+Optional<Int> Optional<A> UInt8 Character
+Int String A
+true false 8 1 0
+Int Array<String> Double A B
+true A 9223372036854775807
+a value of type Int a value of type Int a value of type String
+Int 1
+9 9
+3 B 5
+9223372036854775807 true 12
+3 s 1
+2
+same

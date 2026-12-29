@@ -3379,6 +3379,11 @@ impl<'a> FnBuilder<'a> {
 
     /// Prints the description of a `CustomStringConvertible` value.
     fn print_description(&mut self, t: Type, id: StructId, v: &[Value], nested: bool) {
+        let shown = if nested { self.cx.checked.nested_description(id) } else { Nested::Plain };
+        if let Nested::Type(t) = shown {
+            let name = crate::codegen_c::qualified_name(self.cx.checked, &self.cx.module, t);
+            return self.text(&name);
+        }
         let s = match &self.cx.checked.descriptions[&id] {
             crate::sema::Description::Getter(sym) => {
                 let name = self.cx.callee_name(sym);
@@ -3397,7 +3402,6 @@ impl<'a> FnBuilder<'a> {
                 s
             }
         };
-        let shown = if nested { self.cx.checked.nested_description(id) } else { Nested::Plain };
         if let Nested::Named(name) = shown {
             self.text(&format!("{name}("));
         }

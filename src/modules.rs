@@ -64,6 +64,23 @@ pub fn plain(text: &str) -> Cow<'_, str> {
 /// `plain` for messages: when they name declarations of one name in
 /// several modules, `Module.name` tells them apart.
 pub fn plain_message(text: &str) -> Cow<'_, str> {
+    if let Some((before, rest)) = text.split_once("__Metatype<") {
+        let mut depth = 1;
+        let mut last = ' ';
+        let end = rest.find(|c: char| {
+            depth += match c {
+                '<' => 1,
+                '>' if last != '-' => -1,
+                _ => 0,
+            };
+            last = c;
+            depth == 0
+        });
+        if let Some(end) = end {
+            let text = format!("{before}{}.Type{}", &rest[..end], &rest[end + 1..]);
+            return Cow::Owned(plain_message(&text).into_owned());
+        }
+    }
     if !text.contains(MARK) {
         return Cow::Borrowed(text);
     }

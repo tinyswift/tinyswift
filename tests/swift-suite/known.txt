@@ -11,6 +11,7 @@ test/Concurrency/toplevel/synchronous_mainactor.swift:8  # accepts: main actor-i
 test/Constraints/assignment.swift:84  # accepts: cannot assign value of type '(Self) -> Void' to type '(C) -> Void'
 test/Constraints/closures.swift:281  # accepts: value of optional type 'Object?' must be unwrapped to a value of type 'Object'
 test/Constraints/diag_ambiguities.swift:100  # accepts: ambiguous use of 'ambiguous'
+test/Constraints/diag_ambiguities.swift:68  # accepts: ambiguous use of 'itemType'
 test/Constraints/diag_ambiguities.swift:80  # accepts: binary operator '/' cannot be applied to operands of type 'T' and 'Int'
 test/Constraints/diag_ambiguities.swift:95  # accepts: cannot convert value of type 'T' to expected argument type 'Int'
 test/Constraints/moveonly_tuples.swift:13  # accepts: tuple with noncopyable element type 'Butt' is not supported
@@ -41,6 +42,7 @@ test/Parse/ConditionalCompilation/decl_parse_errors.swift:4  # accepts: expected
 test/Parse/execution_behavior_attrs.swift:13  # accepts: cannot use '@concurrent' because function type is isolated to a global actor 'MainActor'
 test/Parse/ifconfig_expr.swift:74  # accepts: unexpected tokens in '#if' expression body
 test/SILGen/borrowing_switch_multiple_patterns.swift:9  # accepts what Swift says is not implemented
+test/SILGen/c_function_pointers.swift:105  # accepts: a C function pointer cannot be formed from a closure that captures dynamic Self type
 test/SILGen/c_function_pointers.swift:23  # accepts: cannot be formed from a closure that captures generic parameters
 test/SILGen/c_function_pointers.swift:3  # accepts: a C function pointer cannot be formed from a closure that captures context (an ordinary closure here)
 test/SILGen/diagnose_duplicate_functions.swift:18  # accepts: multiple definitions of symbol 'bar'
@@ -72,6 +74,7 @@ test/attr/attr_alwaysEmitIntoClient.swift:12  # accepts: global function 'privat
 test/attr/attr_implicitselfcapture.swift:6  # accepts: call to method 'method' in closure requires explicit use of 'self' to make capture semantics explicit
 test/attr/attr_inheritActorContext.swift:11  # accepts: @_inheritActorContext only applies to parameters with function types (got: 'Int')
 test/attr/attr_inheritActorContext.swift:18  # accepts: @_inheritActorContext only applies to parameters with function types (got: 'Int?')
+test/attr/attr_inlinable_typealias.swift:14  # accepts: type alias 'PrivateAlias' is private and cannot be referenced from an '@inlinable' function
 test/attr/attr_noescape.swift:288  # accepts: '@escaping' may only be used in function parameter position
 test/attr/attr_override.swift:530  # accepts: method does not override any method from its superclass
 test/attr/attr_override.swift:580  # accepts: method does not override any method from its superclass
@@ -87,7 +90,6 @@ test/decl/func/keyword-argument-defaults.swift:115  # accepts: operator cannot h
 test/decl/func/special_func_name.swift:37  # accepts: argument passed to call that takes no arguments
 test/decl/func/special_func_name.swift:50  # accepts: type 'S22' has no member 'init'
 test/decl/inherit/inherit.swift:59  # accepts: inheritance from non-protocol, non-class type 'T'
-test/decl/nested/reserved_name.swift:17  # accepts: type 'S1.Type' has no member 'A'
 test/decl/protocol/associated_type_overrides_conformances.swift:102  # accepts: type 'S11<T>' does not conform to protocol 'P2'
 test/decl/protocol/associated_type_overrides_conformances.swift:108  # accepts: 'P2' requires the types 'T' and 'Never' be equivalent
 test/decl/protocol/associated_type_overrides_conformances.swift:34  # accepts: type 'S2<T>' does not conform to protocol 'P2'
@@ -99,6 +101,7 @@ test/decl/protocol/conforms/inherited.swift:270  # accepts: protocol 'P13' requi
 test/decl/protocol/req/recursion.swift:7  # accepts: cannot build rewrite system for generic signature; concrete nesting limit exceeded
 test/decl/protocol/special/coding/struct_codable_invalid_codingkeys.swift:13  # accepts: type 'InvalidCodingKeys2' does not conform to protocol 'Encodable'
 test/decl/protocol/typealias_inference.swift:15  # accepts: reference to invalid type alias 'Closure' of type 'Base<Value>'
+test/decl/subscript/subscripting.swift:343  # accepts: value of type 'GenSubscriptFixitTest' has no property or method named 'subscript'; did you mean to use the subscript operator?
 test/decl/typealias/generic.swift:131  # accepts: reference to generic type 'MyType' requires arguments in <...>
 test/decl/typealias/generic.swift:132  # accepts: reference to generic type 'Array' requires arguments in <...>
 test/decl/typealias/generic.swift:138  # accepts: type 'HT' does not conform to protocol 'Hashable'

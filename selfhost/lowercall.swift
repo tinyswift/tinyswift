@@ -33,7 +33,8 @@ enum Root {
     // C memory, and an offset.
     case memory(Int, Int)
     // A computed static property or global variable: its getter and setter.
-    case shared(Sig, Sig)
+    // (or those of a static subscript, with its arguments).
+    case shared(Sig, Sig, [Val])
 }
 
 enum Step {
@@ -74,7 +75,7 @@ enum Writeback {
     // `Lower.temps`.
     case key(Slot, Val, Ty, Ty, Int)
     case setter(Slot, Sig, [Val], String, Int)
-    case sharedSetter(Sig, Int)
+    case sharedSetter(Sig, [Val], Int)
 }
 
 struct Opened {
@@ -136,10 +137,13 @@ extension Lower {
         if !c.implicitNames.isEmpty {
             e = c.withForced(e)
         }
+        if c.functionSubscripts, let call = c.subscriptCall(e), let p = try functionPlace(e, call) {
+            return p
+        }
         if let found = c.staticComputed(e), let get = info(found.0).staticGetters.first(where: { $0.name == found.1 }),
             let set = info(found.0).staticMethods.first(where: { $0.name == staticSetter + found.1 })
         {
-            return Place(root: .shared(get, set), ty: get.ret)
+            return Place(root: .shared(get, set, []), ty: get.ret)
         }
         switch e.kind {
         case .paren(let x):
@@ -310,6 +314,47 @@ extension Lower {
         }
     }
 
+    // The place `e`, which means the call `call` of a subscript that is a
+    // function; nil if that cannot be set.
+    func functionPlace(_ e: Expr, _ call: Expr) throws -> Place? {
+        guard c.settableSubscript(e) == true, case .call(.method(let base, _), let args) = call.kind else {
+            return nil
+        }
+        let t = try typeOf(call, nil)
+        guard let record = c.lastCall, let get = record.sig else {
+            throw missing("this subscript")
+        }
+        let new = Arg(label: "newValue", value: c.checked(t, e))
+        _ = try typeOf(.call(.method(base, subscriptSetter), args + [new]), nil)
+        guard let set = c.lastCall?.sig else {
+            throw missing("this subscript")
+        }
+        var p: Place
+        let isStatic = c.subscriptedType(base) != nil
+        let bt = try isStatic ? Ty.void : typeOf(base, nil)
+        if isStatic {
+            p = Place(root: .shared(get, set, []), ty: t)
+        } else if let n = c.memberOwner(bt), info(n).isClass {
+            let v = own(try lower(base, nil))
+            p = Place(root: .value(v), ty: bt, holds: [v])
+        } else {
+            p = try place(base)
+        }
+        var vals: [Val] = []
+        for k in 0..<record.args.count {
+            let v = own(try value(record.args[k].value, get.params[k], after: p.holds))
+            vals.append(v)
+            p.holds.append(v)
+        }
+        if isStatic {
+            p.root = .shared(get, set, vals)
+        } else {
+            p.steps.append(.computed(get, set, vals, c.memberOwner(bt)!, bt))
+        }
+        p.ty = t
+        return p
+    }
+
     func subscriptPlace(_ e: Expr, _ base: Expr, _ index: Expr) throws -> Place {
         c.lastSubscript = nil
         let t = try typeOf(e, nil)
@@ -373,10 +418,10 @@ extension Lower {
         case .memory(let at, let offset):
             // Its other steps are part of the offset, but for a setter or `!`.
             o = Opened(slot: .foreign(at, offset, p.holder))
-        case .shared(let get, let set):
-            temps.append(callRaw(need(get.symbol), [], [irType(get.ret)])[0])
+        case .shared(let get, let set, let args):
+            temps.append(callRaw(need(get.symbol), args.map { $0.id }, [irType(get.ret)])[0])
             o = Opened(slot: .temp(temps.count - 1))
-            o.back.append(.sharedSetter(set, temps.count - 1))
+            o.back.append(.sharedSetter(set, args, temps.count - 1))
         case .value(let v):
             object = v.id
             temps.append(v.id)
@@ -429,7 +474,7 @@ extension Lower {
                 for a in args {
                     ids.append(a.id)
                 }
-                let r = callRaw(method(get, "getter", n), ids, [irType(get.ret)])[0]
+                let r = callRaw(method(get, get.kind == "normal" ? "normal" : "getter", n), ids, [irType(get.ret)])[0]
                 if case .foreign = o.slot {
                     drop(holder)
                 }
@@ -452,9 +497,9 @@ extension Lower {
                 drop(x)
             case .setter(let slot, let set, let args, let n, let temp):
                 try callSetter(slot, set, args, n, Val(id: temps[temp], ty: set.params.last ?? .void, owned: true))
-            case .sharedSetter(let set, let temp):
-                _ = callRaw(need(set.symbol), [temps[temp]], [])
-                drop(Val(id: temps[temp], ty: set.params[0], owned: true))
+            case .sharedSetter(let set, let args, let temp):
+                _ = callRaw(need(set.symbol), args.map { $0.id } + [temps[temp]], [])
+                drop(Val(id: temps[temp], ty: set.params.last!, owned: true))
             }
         }
     }
@@ -466,7 +511,7 @@ extension Lower {
             ids.append(a.id)
         }
         ids.append(v.id)
-        let target = method(set, "setter", n)
+        let target = method(set, set.kind == "normal" ? "normal" : "setter", n)
         if info(n).isClass {
             _ = callRaw(target, ids, [])
         } else {

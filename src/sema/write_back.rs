@@ -64,6 +64,7 @@ impl Checker {
                     self.methods.contains_key(&(id, member_key(FuncKind::Static, &setter), vec![None]))
                 })
             }
+            FuncKind::Normal | FuncKind::Static if is_named(&sig.name, "subscript") => self.settable_subscript(sig),
             _ => false,
         }
     }
