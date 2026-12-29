@@ -4696,6 +4696,7 @@ struct Parser {
                 _ = bump()
                 let forced = isPunct("!")
                 let failable = eat("?") || eat("!")
+                var generics = try genericParams()
                 let params = try funcParams()
                 var throwing = false
                 var throwsType: TypeRef? = nil
@@ -4713,12 +4714,12 @@ struct Parser {
                     throwing = true
                     throwsType = TypeRef.name("rethrows").placed(lastPlace(), end: lastEnd())
                 }
-                var none: [GenericParam] = []
-                let requires = try whereClause(&none, true)
+                let requires = try whereClause(&generics, true)
                 let block = try returningNil(try functionBody(), failable, false)
                 if failable {
                     var made = try failableFactory(params, throwing, throwsType, forced, start, lastEnd())
                     made.requires = requires
+                    made.generics = generics
                     body.methods.append(made)
                     if !throwing {
                         throwing = true
@@ -4726,7 +4727,7 @@ struct Parser {
                     }
                 }
                 var f = FuncDecl(
-                    name: "init", generics: [], params: params, isAsync: false, throwing: throwing,
+                    name: "init", generics: generics, params: params, isAsync: false, throwing: throwing,
                     throwsType: throwsType, ret: nil, body: block, at: start, nameAt: start,
                     endAt: lastPlace(), end: lastEnd())
                 f.requires = requires

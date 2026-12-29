@@ -581,6 +581,8 @@ test/Constraints/argument_matching.swift:1285
 test/Constraints/argument_matching.swift:1287
 test/Constraints/argument_matching.swift:1288
 test/Constraints/argument_matching.swift:1289
+test/Constraints/argument_matching.swift:1292
+test/Constraints/argument_matching.swift:1298
 test/Constraints/argument_matching.swift:1307
 test/Constraints/argument_matching.swift:134
 test/Constraints/argument_matching.swift:1403
@@ -815,6 +817,8 @@ test/Constraints/argument_matching.swift:59
 test/Constraints/argument_matching.swift:60
 test/Constraints/argument_matching.swift:61
 test/Constraints/argument_matching.swift:62
+test/Constraints/argument_matching.swift:64
+test/Constraints/argument_matching.swift:67
 test/Constraints/argument_matching.swift:69
 test/Constraints/argument_matching.swift:7
 test/Constraints/argument_matching.swift:70
@@ -1040,6 +1044,7 @@ test/Constraints/construction.swift:185
 test/Constraints/construction.swift:217
 test/Constraints/construction.swift:280
 test/Constraints/construction.swift:283
+test/Constraints/construction.swift:285
 test/Constraints/construction.swift:3
 test/Constraints/construction.swift:33
 test/Constraints/construction.swift:34
@@ -1485,7 +1490,6 @@ test/Constraints/issue-50410.swift:9
 test/Constraints/issue-51599.swift:5
 test/Constraints/issue-52995.swift:13
 test/Constraints/issue-52995.swift:5
-test/Constraints/issue-52995.swift:9
 test/Constraints/issue-53125.swift:14
 test/Constraints/issue-53125.swift:20
 test/Constraints/issue-53125.swift:5
@@ -1493,6 +1497,9 @@ test/Constraints/issue-53125.swift:6
 test/Constraints/issue-53125.swift:7
 test/Constraints/issue-53125.swift:9
 test/Constraints/issue-53296.swift:5
+test/Constraints/issue-53305.swift:10
+test/Constraints/issue-53305.swift:16
+test/Constraints/issue-53305.swift:5
 test/Constraints/issue-54705.swift:13
 test/Constraints/issue-54705.swift:19
 test/Constraints/issue-54705.swift:29
@@ -1613,6 +1620,14 @@ test/Constraints/mutating_members.swift:12
 test/Constraints/mutating_members.swift:3
 test/Constraints/mutating_members.swift:5
 test/Constraints/mutating_members.swift:9
+test/Constraints/nested_generics.swift:15
+test/Constraints/nested_generics.swift:16
+test/Constraints/nested_generics.swift:17
+test/Constraints/nested_generics.swift:19
+test/Constraints/nested_generics.swift:20
+test/Constraints/nested_generics.swift:22
+test/Constraints/nested_generics.swift:23
+test/Constraints/nested_generics.swift:3
 test/Constraints/nested_pack_expansion.swift:31
 test/Constraints/nested_pack_expansion.swift:32
 test/Constraints/nested_pack_expansion.swift:33
@@ -1687,6 +1702,8 @@ test/Constraints/overload.swift:38
 test/Constraints/overload.swift:41
 test/Constraints/overload.swift:53
 test/Constraints/overload.swift:54
+test/Constraints/overload.swift:56
+test/Constraints/overload.swift:61
 test/Constraints/overload.swift:64
 test/Constraints/overload.swift:65
 test/Constraints/overload.swift:66
@@ -1700,7 +1717,9 @@ test/Constraints/overload_filtering.swift:8
 test/Constraints/overload_filtering.swift:9
 test/Constraints/override.swift:16
 test/Constraints/override.swift:21
+test/Constraints/override.swift:26
 test/Constraints/override.swift:3
+test/Constraints/override.swift:30
 test/Constraints/override.swift:7
 test/Constraints/pack-expansion-expressions.swift:102
 test/Constraints/pack-expansion-expressions.swift:108
@@ -1844,6 +1863,7 @@ test/Constraints/rdar121214563.swift:8
 test/Constraints/rdar143340082.swift:3
 test/Constraints/rdar143340082.swift:8
 test/Constraints/rdar143474242.swift:7
+test/Constraints/rdar143474242.swift:9
 test/Constraints/rdar154553285.swift:4
 test/Constraints/rdar32726044.swift:13
 test/Constraints/rdar32726044.swift:4
@@ -1925,6 +1945,7 @@ test/Constraints/result_builder_diags.swift:141
 test/Constraints/result_builder_diags.swift:142
 test/Constraints/result_builder_diags.swift:152
 test/Constraints/result_builder_diags.swift:180
+test/Constraints/result_builder_diags.swift:184
 test/Constraints/result_builder_diags.swift:189
 test/Constraints/result_builder_diags.swift:207
 test/Constraints/result_builder_diags.swift:262
@@ -2086,6 +2107,7 @@ test/Constraints/ternary_expr.swift:73
 test/Constraints/ternary_expr.swift:84
 test/Constraints/ternary_expr.swift:88
 test/Constraints/ternary_expr.swift:9
+test/Constraints/try_swift5.swift:4
 test/Constraints/tuple-arguments-supported.swift:10
 test/Constraints/tuple-arguments-supported.swift:11
 test/Constraints/tuple-arguments-supported.swift:13
@@ -3190,7 +3212,12 @@ test/Generics/runaway_conformance_access_path.swift:10
 test/Generics/runaway_conformance_access_path.swift:6
 test/Generics/same_type_minimize_concrete.swift:11
 test/Generics/same_type_minimize_concrete.swift:14
+test/Generics/same_type_minimize_concrete.swift:17
+test/Generics/same_type_minimize_concrete.swift:20
 test/Generics/same_type_minimize_concrete.swift:23
+test/Generics/same_type_minimize_concrete.swift:26
+test/Generics/same_type_minimize_concrete.swift:29
+test/Generics/same_type_minimize_concrete.swift:32
 test/Generics/same_type_minimize_concrete.swift:35
 test/Generics/same_type_minimize_concrete.swift:38
 test/Generics/same_type_minimize_concrete.swift:4
@@ -4670,14 +4697,21 @@ test/SILGen/guaranteed-let-peephole-reabstraction.swift:15
 test/SILGen/guaranteed-let-peephole-reabstraction.swift:19
 test/SILGen/guaranteed-let-peephole-reabstraction.swift:2
 test/SILGen/guaranteed-let-peephole-reabstraction.swift:8
+test/SILGen/infinite_type_from_generic_substitution.swift:11
 test/SILGen/infinite_type_from_generic_substitution.swift:15
+test/SILGen/infinite_type_from_generic_substitution.swift:19
+test/SILGen/infinite_type_from_generic_substitution.swift:20
 test/SILGen/infinite_type_from_generic_substitution.swift:23
+test/SILGen/infinite_type_from_generic_substitution.swift:28
 test/SILGen/infinite_type_from_generic_substitution.swift:3
 test/SILGen/infinite_type_from_generic_substitution.swift:32
+test/SILGen/infinite_type_from_generic_substitution.swift:36
+test/SILGen/infinite_type_from_generic_substitution.swift:37
 test/SILGen/infinite_type_from_generic_substitution.swift:7
 test/SILGen/inherit_initializers.swift:104
 test/SILGen/inherit_initializers.swift:108
 test/SILGen/inherit_initializers.swift:118
+test/SILGen/inherit_initializers.swift:123
 test/SILGen/inherit_initializers.swift:25
 test/SILGen/inherit_initializers.swift:29
 test/SILGen/inherit_initializers.swift:31
@@ -5624,6 +5658,7 @@ test/Sema/diag_ambiguous_overloads.swift:64
 test/Sema/diag_ambiguous_overloads.swift:7
 test/Sema/diag_ambiguous_overloads.swift:8
 test/Sema/diag_ambiguous_overloads.swift:9
+test/Sema/diag_ambiguous_overloads.swift:97
 test/Sema/diag_constantness_check.swift:224
 test/Sema/diag_constantness_check.swift:236
 test/Sema/diag_constantness_check.swift:367
@@ -5835,6 +5870,7 @@ test/Sema/keypaths_noncopyable.swift:36
 test/Sema/keypaths_noncopyable.swift:41
 test/Sema/keypaths_noncopyable.swift:63
 test/Sema/keypaths_noncopyable.swift:67
+test/Sema/keypaths_noncopyable.swift:7
 test/Sema/lifetime_depend_nofeature.swift:9
 test/Sema/moveonly_casts.swift:128
 test/Sema/moveonly_casts.swift:137
@@ -6310,6 +6346,9 @@ test/attr/attr_override.swift:316
 test/attr/attr_override.swift:322
 test/attr/attr_override.swift:379
 test/attr/attr_override.swift:380
+test/attr/attr_override.swift:459
+test/attr/attr_override.swift:469
+test/attr/attr_override.swift:475
 test/attr/attr_override.swift:491
 test/attr/attr_override.swift:492
 test/attr/attr_override.swift:494
@@ -6320,6 +6359,10 @@ test/attr/attr_override.swift:518
 test/attr/attr_override.swift:527
 test/attr/attr_override.swift:537
 test/attr/attr_override.swift:547
+test/attr/attr_override.swift:557
+test/attr/attr_override.swift:560
+test/attr/attr_override.swift:567
+test/attr/attr_override.swift:577
 test/attr/attr_override.swift:586
 test/attr/attr_override.swift:598
 test/attr/attr_override.swift:6
@@ -6331,6 +6374,8 @@ test/attr/attr_override.swift:649
 test/attr/attr_override.swift:653
 test/attr/attr_override.swift:673
 test/attr/attr_override.swift:676
+test/attr/attr_override.swift:679
+test/attr/attr_override.swift:682
 test/attr/attr_override.swift:688
 test/attr/attr_override.swift:707
 test/attr/attr_override.swift:709
@@ -6888,6 +6933,8 @@ test/decl/ext/specialize.swift:83
 test/decl/ext/specialize.swift:9
 test/decl/func/arg_rename.swift:11
 test/decl/func/arg_rename.swift:15
+test/decl/func/arg_rename.swift:17
+test/decl/func/arg_rename.swift:20
 test/decl/func/arg_rename.swift:22
 test/decl/func/arg_rename.swift:23
 test/decl/func/arg_rename.swift:25
@@ -7442,6 +7489,7 @@ test/decl/protocol/conforms/self.swift:3
 test/decl/protocol/conforms/self.swift:39
 test/decl/protocol/conforms/self.swift:84
 test/decl/protocol/conforms/self.swift:91
+test/decl/protocol/conforms/self.swift:96
 test/decl/protocol/conforms/variadic_generic_type.swift:13
 test/decl/protocol/conforms/variadic_generic_type.swift:4
 test/decl/protocol/conforms/variadic_generic_type.swift:9
@@ -8713,6 +8761,7 @@ test/expr/unary/if_expr.swift:395
 test/expr/unary/if_expr.swift:399
 test/expr/unary/if_expr.swift:403
 test/expr/unary/if_expr.swift:407
+test/expr/unary/if_expr.swift:411
 test/expr/unary/if_expr.swift:420
 test/expr/unary/if_expr.swift:430
 test/expr/unary/if_expr.swift:436
@@ -9053,6 +9102,7 @@ test/stmt/statements.swift:264
 test/stmt/statements.swift:27
 test/stmt/statements.swift:273
 test/stmt/statements.swift:283
+test/stmt/statements.swift:290
 test/stmt/statements.swift:300
 test/stmt/statements.swift:347
 test/stmt/statements.swift:351
@@ -9507,6 +9557,7 @@ validation-test/Sema/type_checker_crashers_fixed/rdar116122902.swift:8
 validation-test/Sema/type_checker_crashers_fixed/rdar139235128.swift:9
 validation-test/Sema/type_checker_crashers_fixed/rdar141012049.swift:3
 validation-test/Sema/type_checker_crashers_fixed/rdar27261929.swift:8
+validation-test/Sema/type_checker_crashers_fixed/rdar45470505.swift:3
 validation-test/Sema/type_checker_crashers_fixed/rdar50869732.swift:24
 validation-test/Sema/type_checker_crashers_fixed/rdar50869732.swift:3
 validation-test/Sema/type_checker_crashers_fixed/rdar50869732.swift:7
@@ -9566,7 +9617,6 @@ validation-test/compiler_crashers_2_fixed/0152-rdar39253925.swift:3
 validation-test/compiler_crashers_2_fixed/0158-rdar40165062.swift:3
 validation-test/compiler_crashers_2_fixed/0159-rdar39931339.swift:3
 validation-test/compiler_crashers_2_fixed/0159-rdar40009245.swift:3
-validation-test/compiler_crashers_2_fixed/0161-issue-49119.swift:10
 validation-test/compiler_crashers_2_fixed/0161-issue-49119.swift:5
 validation-test/compiler_crashers_2_fixed/0162-issue-50552.swift:5
 validation-test/compiler_crashers_2_fixed/0163-issue-50566.swift:10

@@ -122,7 +122,10 @@ fn generics(toks: &[Token]) -> Vec<bool> {
     for i in 1..toks.len() {
         // `func +++ <T>(...)`
         let operator = i > 1 && toks[i - 2].tok == Tok::Func && matches!(toks[i - 1].tok, Tok::Custom(..));
-        if toks[i].tok != Tok::Lt || !operator && (toks[i].space_before || !generic_name(&toks[i - 1].tok)) {
+        // `init?<T>(...)`
+        let failable = i > 1 && toks[i - 2].tok == Tok::Init && matches!(toks[i - 1].tok, Tok::Question | Tok::Bang);
+        let named = failable || generic_name(&toks[i - 1].tok);
+        if toks[i].tok != Tok::Lt || !operator && (toks[i].space_before || !named) {
             continue;
         }
         let mut depth = 0;

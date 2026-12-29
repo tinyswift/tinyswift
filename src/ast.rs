@@ -977,6 +977,31 @@ pub enum Passing {
     Pack,
     /// The expression for an `@autoclosure` parameter: a closure.
     Autoclosure,
+    /// Like `Value`, but no closure: the type is one without functions.
+    Data,
+}
+
+impl Passing {
+    pub fn is_as_written(self) -> bool {
+        matches!(self, Passing::Value | Passing::Data)
+    }
+}
+
+impl TypeRef {
+    /// Whether the type is known to hold no function: a trailing closure
+    /// belongs to another parameter.
+    fn is_data(&self) -> bool {
+        match &self.kind {
+            TypeRefKind::Array(_) | TypeRefKind::Dict(..) | TypeRefKind::Tuple(_) => true,
+            TypeRefKind::Optional(t, _) => t.is_data(),
+            TypeRefKind::Name(n) => {
+                let number = n.strip_prefix('U').unwrap_or(n).strip_prefix("Int");
+                number.is_some_and(|bits| matches!(bits, "" | "8" | "16" | "32" | "64"))
+                    || matches!(n.as_str(), "Bool" | "String" | "Character" | "Float" | "Double")
+            }
+            _ => false,
+        }
+    }
 }
 
 impl Param {
@@ -984,6 +1009,7 @@ impl Param {
         match self {
             Param { variadic: true, .. } => Passing::Pack,
             Param { autoclosure: true, .. } => Passing::Autoclosure,
+            Param { ty, .. } if ty.is_data() => Passing::Data,
             _ => Passing::Value,
         }
     }

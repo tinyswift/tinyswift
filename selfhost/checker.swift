@@ -484,6 +484,8 @@ struct Sig {
     var consumingSelf = false
     // The function's name for the lowering to tinyIR (see `Checker.keep`).
     var symbol = ""
+    // An instance of a generic method.
+    var isInstance = false
     // Where its name is declared, and for a member the type that has it.
     var decl = noPlace
     var owner = ""
@@ -722,6 +724,28 @@ enum Passing {
     case value
     case pack
     case autoclosure
+    // Like `value`, but no closure: the type is one without functions.
+    case data
+}
+
+// Whether all parameters get their arguments as they are written.
+func asWritten(_ passing: [Passing]) -> Bool {
+    return passing.allSatisfy { $0 == .value || $0 == .data }
+}
+
+// Whether `t` is known to hold no function: a trailing closure belongs to
+// another parameter.
+func isData(_ t: TypeRef) -> Bool {
+    switch t.kind {
+    case .array, .dict, .tuple:
+        return true
+    case .optional(let inner):
+        return isData(inner)
+    case .name(let n):
+        return builtinsInAny.contains(n) && !["Array", "Dictionary", "Optional"].contains(n)
+    default:
+        return false
+    }
 }
 
 // How the parameters of `f` get their arguments (empty: all as written).
@@ -729,8 +753,9 @@ func paramPassing(_ f: FuncDecl) -> [Passing] {
     var out: [Passing] = []
     var any = false
     for p in f.params {
-        out.append(p.variadic ? .pack : p.autoclosure ? .autoclosure : .value)
-        any = any || p.variadic || p.autoclosure
+        let data = p.defaultValue != nil && isData(p.type)
+        out.append(p.variadic ? .pack : p.autoclosure ? .autoclosure : data ? .data : .value)
+        any = any || p.variadic || p.autoclosure || data
     }
     return any ? out : []
 }
@@ -932,7 +957,7 @@ func catchesAll(_ catches: [CatchClause]) -> Bool {
 // in, and their labels, from the first candidate the call then matches
 // (unchanged if one matches already).
 func withDefaults(_ cands: [Sig], _ args: [Arg], _ labels: [String]) -> ([Arg], [String]) {
-    for c in cands where c.labels == labels && c.passing.isEmpty {
+    for c in cands where c.labels == labels && asWritten(c.passing) {
         return (args, labels)
     }
     for c in cands {
@@ -954,6 +979,9 @@ func withDefaults(_ cands: [Sig], _ args: [Arg], _ labels: [String]) -> ([Arg], 
                     }
                 }
                 out.append(Arg(label: c.labels[i], value: .array(taken)))
+            } else if passing == .data && next < args.count && isTrailingClosure(args[next]), let d = c.defaults[i] {
+                // A closure is for one of the parameters after it.
+                out.append(Arg(label: c.labels[i], value: d))
             } else if next < args.count && args[next].label == c.labels[i] {
                 let given = args[next]
                 out.append(passing == .autoclosure ? Arg(label: given.label, value: delayed(given.value)) : given)
@@ -3215,8 +3243,9 @@ struct Checker {
         return conveniencePlaces[at] != nil || givenInits[at] != nil
     }
 
-    func hasDesignated(_ info: StructInfo) -> Bool {
+    func hasDesignated(_ name: String, _ info: StructInfo) -> Bool {
         return info.inits.contains { !isConvenience($0.decl) }
+            || (genericMethods[name] ?? []).contains { $0.decl.kind == "init" && !isConvenience($0.decl.nameAt) }
     }
 
     // Whether initializers of the type `t` work on an object that stays the
@@ -4261,9 +4290,15 @@ struct Checker {
                 break
             }
         }
-        // Pass 1a': type aliases, in order.
-        for item in file.items {
-            if case .typeAlias(let name, let ty, let place) = item {
+        // Pass 1a': type aliases. One can name others that come later.
+        var waiting = file.items
+        while !waiting.isEmpty {
+            var failure: CheckError? = nil
+            var again: [Item] = []
+            for item in waiting {
+                guard case .typeAlias(let name, let ty, let place) = item else {
+                    continue
+                }
                 if structs[name] != nil || aliases[name] != nil || isBuiltinTypeName(name) {
                     throw CheckError(message: "invalid redeclaration of '\(name)'", at: place)
                 }
@@ -4273,8 +4308,17 @@ struct Checker {
                     genericAliases[parts[0]] = (genericAliases[parts[0]] ?? []) + [(parts[1], ty)]
                     continue
                 }
-                aliases[name] = try resolve(ty)
+                do {
+                    aliases[name] = try resolve(ty)
+                } catch let e as CheckError {
+                    failure = failure ?? e
+                    again.append(item)
+                }
             }
+            if let e = failure, again.count == waiting.count {
+                throw e
+            }
+            waiting = again
         }
         try checkRequirementTypes()
         if standIns == nil {
@@ -4380,13 +4424,13 @@ struct Checker {
                 var plain = d
                 plain.body.methods = try applicable(d.name, d.body.methods, d.name)
                 typeMembers[d.name]!.methods = plain.body.methods
-                plain.body.methods = try takeGenericMethods(d.name, plain.body.methods, d.kind == "class", [:])
+                plain.body.methods = try takeGenericMethods(d.name, plain.body.methods, [:])
                 stripped.append(.typeDecl(plain))
             case .enumDecl(let d):
                 var plain = d
                 plain.body.methods = try applicable(d.name, d.body.methods, d.name)
                 typeMembers[d.name]!.methods = plain.body.methods
-                plain.body.methods = try takeGenericMethods(d.name, plain.body.methods, false, [:])
+                plain.body.methods = try takeGenericMethods(d.name, plain.body.methods, [:])
                 stripped.append(.enumDecl(plain))
             default:
                 stripped.append(item)
@@ -5377,9 +5421,9 @@ struct Checker {
             methods = try meetRequirements(inst, name, d.body.methods)
             try declareCases(inst, d)
         }
-        methods = try takeGenericMethods(inst, methods, structs[inst]!.isClass, params)
+        methods = try takeGenericMethods(inst, methods, params)
         try registerMethods(inst, methods)
-        if structs[inst]!.isClass && !hasDesignated(structs[inst]!) && !structs[inst]!.inits.contains(where: { $0.labels.isEmpty }) {
+        if structs[inst]!.isClass && !hasDesignated(inst, structs[inst]!) && !structs[inst]!.inits.contains(where: { $0.labels.isEmpty }) {
             structs[inst]!.inits.append(implicitInit(inst))
         }
         try checkConformances(inst)
@@ -5919,6 +5963,7 @@ struct Checker {
             }
             let parent = structs[name]!.superclass
             var info = structs[name]!
+            try checkGenericOverrides(name)
             for m in decl!.body.methods where m.kind != "deinit" {
                 var sig = try signature(m, name)
                 sig.decl = m.nameAt
@@ -6040,11 +6085,11 @@ struct Checker {
                 }
                 info.staticMethods += structs[p]!.staticMethods.filter { !isNamed($0.name, failableName) }
                 info.staticGetters += structs[p]!.staticGetters
-                if !hasDesignated(info) {
+                if !hasDesignated(name, info) {
                     let own = info.inits.map { $0.labels }
                     info.inits += inheritedInits(name, p).filter { !own.contains($0.labels) }
                 }
-            } else if !hasDesignated(info) && !info.inits.contains(where: { $0.labels.isEmpty }) {
+            } else if !hasDesignated(name, info) && !info.inits.contains(where: { $0.labels.isEmpty }) {
                 info.inits.append(implicitInit(name))
             }
             structs[name] = info
@@ -6151,7 +6196,7 @@ struct Checker {
             return withDefaults(cands, args, labels)
         }
         let seen = cands.filter { hiddenMember($0, access.nameAt) == nil }
-        if seen.count == cands.count || cands.contains(where: { $0.labels == labels && $0.passing.isEmpty }) {
+        if seen.count == cands.count || cands.contains(where: { $0.labels == labels && asWritten($0.passing) }) {
             return withDefaults(seen, args, labels)
         }
         let first = withDefaults(seen, args, labels)
@@ -10395,6 +10440,7 @@ struct Checker {
             for sig in structs[s]!.staticMethods where sig.name == name {
                 cands.append(sig)
             }
+            cands += genericCandidates(s, name, true)
             (args, labels) = withMemberDefaults(cands, args, labels)
         }
         if let s = selfType {
@@ -10402,10 +10448,11 @@ struct Checker {
             for sig in structs[s]!.methods where sig.name == name {
                 cands.append(sig)
             }
+            cands += genericCandidates(s, name, false)
             (args, labels) = withMemberDefaults(cands, args, labels)
         }
         // An unqualified static method inside a static context.
-        if let s = staticCtx {
+        if let s = staticCtx, !takesGeneric(structs[s]!.staticMethods, name, true, s, args, labels) {
             for first in structs[s]!.staticMethods where first.name == name && first.labels == labels {
                 let sig = try overload(structs[s]!.staticMethods, first, args)
                 try checkArgs(args, sig)
@@ -10413,7 +10460,7 @@ struct Checker {
             }
         }
         // Implicit `self.method(...)` inside a method.
-        if let s = selfType {
+        if let s = selfType, !takesGeneric(structs[s]!.methods, name, false, s, args, labels) {
             for first in structs[s]!.methods where first.name == name && first.labels == labels {
                 let sig = try overload(structs[s]!.methods, first, args)
                 if sig.isMutating && !selfMutating {
@@ -10786,20 +10833,12 @@ struct Checker {
     // Moves the generic methods of type `name` out of `methods` into
     // `genericMethods`, after checking their signatures with stand-in type
     // arguments. `outer` binds the type's own generic parameters.
-    mutating func takeGenericMethods(_ name: String, _ methods: [FuncDecl], _ isClass: Bool, _ outer: [String: Ty])
-    throws -> [FuncDecl]
-    {
+    mutating func takeGenericMethods(_ name: String, _ methods: [FuncDecl], _ outer: [String: Ty]) throws -> [FuncDecl] {
         var plain: [FuncDecl] = []
         for m in methods {
             if m.generics.isEmpty {
                 plain.append(m)
                 continue
-            }
-            if isClass {
-                throw CheckError(message: "generic methods in classes are not supported yet", at: m.generics[0].at)
-            }
-            if m.kind != "normal" && m.kind != "static" {
-                throw CheckError(message: "generic initializers are not supported yet", at: m.generics[0].at)
             }
             var params = outer
             for g in m.generics {
@@ -10835,36 +10874,6 @@ struct Checker {
             genericMethods[name, default: []].append(GenericMethod(decl: m, outer: outer))
         }
         return plain
-    }
-
-    // The instance of a generic method `name(labels)` (static or not) of
-    // type `owner` for a call with `args`, if there is such a method.
-    mutating func genericMethodCall(
-        _ owner: String, _ name: String, _ isStatic: Bool, _ args: [Arg], _ labels: [String], _ expected: Ty?
-    ) throws -> Sig? {
-        for g in genericMethods[owner] ?? [] where g.decl.name == name && (g.decl.kind == "static") == isStatic {
-            if paramLabels(g.decl) == labels {
-                return try instantiate(g.decl, args, expected, owner, g.outer)
-            }
-        }
-        return nil
-    }
-
-    // Whether a call whose labels are those of the method `first` is one of a
-    // generic method with the same name, since the others don't take `args`.
-    mutating func takesGeneric(_ methods: [Sig], _ first: Sig, _ owner: String, _ args: [Arg]) throws -> Bool {
-        let same = (genericMethods[owner] ?? []).contains {
-            $0.decl.name == first.name && $0.decl.kind != "static" && paramLabels($0.decl) == first.labels
-        }
-        if !same {
-            return false
-        }
-        do {
-            try checkArgs(args, try overload(methods, first, args))
-            return false
-        } catch {
-            return true
-        }
     }
 
     // Infers the type arguments of a call to generic function `g` (or a
@@ -10972,10 +10981,11 @@ struct Checker {
             }
             var what = "global function"
             if owner != nil {
-                what = g.kind == "static" ? "static method" : "instance method"
+                what = g.kind == "static" ? "static method" : g.kind == "init" ? "initializer" : "instance method"
             }
+            let shown = g.kind == "init" ? "init(\(labelsText(paramLabels(g))))" : g.name
             for c in p.constraints where !conforms(t, c) {
-                throw CheckError(message: "\(what) '\(g.name)' requires that '\(display(t))' conform to '\(c)'", at: place)
+                throw CheckError(message: "\(what) '\(shown)' requires that '\(display(t))' conform to '\(c)'", at: place)
             }
         }
         return try instance(g, bound, owner, place)
@@ -11001,6 +11011,7 @@ struct Checker {
         if let o = owner {
             declared.owner = o
             declared.kind = g.kind
+            declared.isInstance = true
         }
         let sig = keep(g, declared, owner)
         if !instances.contains(key) {
@@ -11201,7 +11212,7 @@ struct Checker {
     }
 
     func isFailable(_ t: String, _ labels: [String]) -> Bool {
-        return failables(t).contains { $0.labels == labels }
+        return failables(t).contains { $0.labels == labels } || genericMember(t, failableName, true, labels) != nil
     }
 
     // Gives the type `n` the functions of the requirements `init?` of the
@@ -11227,7 +11238,7 @@ struct Checker {
     // Whether the type `t` has an initializer `init?` for a call with these
     // arguments.
     func callsFailable(_ t: String, _ args: [Arg], _ labels: [String]) -> Bool {
-        let all = failables(t)
+        let all = failables(t) + genericCandidates(t, failableName, true)
         if all.isEmpty || all.contains(where: { $0.labels == labels }) {
             return !all.isEmpty
         }
@@ -11309,14 +11320,21 @@ struct Checker {
             let type = Expr.name(name).placed(access.nameAt, end: access.nameAt)
             return try redirect(.method(type, failableName), args, .optional(selfTypeOf(name)))
         }
-        if !info.inits.isEmpty {
-            (args, labels) = withMemberDefaults(info.inits, args, labels)
+        let generics = genericCandidates(name, "init", false)
+        if !info.inits.isEmpty || !generics.isEmpty {
+            (args, labels) = withMemberDefaults(info.inits + generics, args, labels)
+        }
+        if !generics.isEmpty && takesGeneric(info.inits, "init", false, name, args, labels),
+            let sig = try genericMethodCall(name, "init", false, args, labels, nil)
+        {
+            try checkArgs(args, sig)
+            return selfTypeOf(name)
         }
         let memberwise = keepsMemberwise && labels.allSatisfy { l in info.fields.contains(where: { $0.name == l }) }
         if !memberwise && !info.inits.contains(where: { $0.labels == labels }), let error = unmetInit(name, labels) {
             throw error
         }
-        if !info.inits.isEmpty {
+        if !info.inits.isEmpty || !generics.isEmpty {
             var matching = false
             for sig in info.inits where sig.labels == labels {
                 matching = true
@@ -11330,7 +11348,7 @@ struct Checker {
                 }
                 throw CheckError(
                     message: "no '\(name)' initializer accepts the argument labels '(\(labelsText(labels)))'")
-                    .noted(all: foundCandidates(info.inits.map { "\(name)(\(labelsText($0.labels)))" }))
+                    .noted(all: foundCandidates((info.inits + generics).map { "\(name)(\(labelsText($0.labels)))" }))
             }
         }
         if info.isEnum || info.isClass {
@@ -11390,8 +11408,10 @@ struct Checker {
         for sig in structs[t]!.staticMethods where sig.name == name {
             cands.append(sig)
         }
+        cands += genericCandidates(t, name, true)
         let (args, labels) = withMemberDefaults(cands, args, labels)
-        for first in structs[t]!.staticMethods where first.name == name && first.labels == labels {
+        let isGeneric = takesGeneric(structs[t]!.staticMethods, name, true, t, args, labels)
+        for first in structs[t]!.staticMethods where first.name == name && first.labels == labels && !isGeneric {
             let sig = try overload(structs[t]!.staticMethods, first, args)
             try checkArgs(args, sig)
             return sig.ret
@@ -11436,7 +11456,15 @@ struct Checker {
         for sig in candidates where sig.name == name || isInit {
             cands.append(sig)
         }
+        let base = isInit ? "init" : name
+        cands += genericCandidates(p, base, false)
         let (args, labels) = withMemberDefaults(cands, args, labels)
+        if takesGeneric(candidates, base, false, p, args, labels),
+            let sig = try genericMethodCall(p, base, false, args, labels, nil)
+        {
+            try checkArgs(args, sig)
+            return isInit ? Ty.void : sig.ret
+        }
         for exact in isInit ? [true, false] : [true] {
             for sig in candidates where (sig.name == name) == exact {
                 named = true
@@ -11614,6 +11642,7 @@ struct Checker {
         for sig in info.methods where sig.name == name {
             cands.append(sig)
         }
+        cands += genericCandidates(s, name, false)
         let (args, labels) = withMemberDefaults(cands, args, labels)
         // A stored property holding a closure: `obj.handler(x)`.
         var isMethod = false
@@ -11631,7 +11660,7 @@ struct Checker {
         for first in info.methods where first.name == name {
             named = true
             if first.labels == labels {
-                if try takesGeneric(info.methods, first, s, args) {
+                if takesGeneric(info.methods, name, false, s, args, labels) {
                     break
                 }
                 let sig = try overload(info.methods, first, args)

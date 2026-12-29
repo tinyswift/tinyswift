@@ -853,7 +853,7 @@ extension Lower {
     // of type `n`: one that picks it by the object's type if a subclass
     // overrides it.
     func method(_ sig: Sig, _ kind: String, _ n: String) -> String {
-        if info(n).isClass {
+        if info(n).isClass && !sig.isInstance {
             for other in c.classOrder where c.isSubclass(other, n) {
                 if let s = memberSig(other, kind, sig), s.symbol != sig.symbol {
                     return dispatcher(kind, .named(n), sig)

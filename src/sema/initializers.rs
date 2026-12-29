@@ -732,7 +732,8 @@ pub(super) fn throws_out(e: &Expr) -> bool {
 impl Checker {
     /// Whether the type `id` has an initializer `init?` with these labels.
     pub(super) fn is_failable(&self, id: StructId, labels: &[Option<String>]) -> bool {
-        self.failable(id).any(|s| s.labels == labels)
+        let generic = (id, member_key(FuncKind::Static, FAILABLE), labels.to_vec());
+        self.failable(id).any(|s| s.labels == labels) || self.generic_methods.contains_key(&generic)
     }
 
     /// The functions that stand for the calls of the initializers `init?`

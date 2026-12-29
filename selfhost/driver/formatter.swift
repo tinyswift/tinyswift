@@ -152,7 +152,9 @@ func genericBrackets(_ tokens: [Token], _ shapes: [TokenShape]) -> [Bool] {
         let before = shapes[i - 1]
         // `func +++ <T>(...)`
         let named = i > 1 && before.isOperator && shapes[i - 2].spelling == "func"
-        let follows = !tokens[i].spaceBefore && (before.isName || before.spelling == "init")
+        // `init?<T>(...)`
+        let failable = i > 1 && shapes[i - 2].spelling == "init" && (before.spelling == "?" || before.spelling == "!")
+        let follows = !tokens[i].spaceBefore && (before.isName || before.spelling == "init" || failable)
         if shapes[i].spelling != "<" || !(named || follows) {
             continue
         }

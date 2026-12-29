@@ -2393,14 +2393,16 @@ impl Parser {
                     let start = self.bump().span;
                     let forced = *self.peek() == Tok::Bang;
                     let failable = self.eat(&Tok::Question) || self.eat(&Tok::Bang);
+                    let mut generics = self.generic_params()?;
                     let params = self.params()?;
                     let mut throws = self.throws_clause()?;
-                    let requires = self.where_clause(&mut [], true)?;
+                    let requires = self.where_clause(&mut generics, true)?;
                     let mut body_block = self.func_body_block()?;
                     return_nil(&mut body_block, failable, false)?;
                     if failable {
-                        let made =
+                        let mut made =
                             failable_factory(&params, throws.as_ref(), forced, &requires, start, self.prev_span())?;
+                        made.generics = generics.clone();
                         body.methods.push(made);
                         throws = throws.or_else(|| Some(Some(named_type(NO_VALUE, start))));
                     }
@@ -2416,7 +2418,7 @@ impl Parser {
                         symbol: String::new(),
                         name: "init".into(),
                         name_span: start,
-                        generics: Vec::new(),
+                        generics,
                         requires,
                         params,
                         ret: None,

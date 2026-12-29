@@ -74,6 +74,7 @@ test/attr/attr_inheritActorContext.swift:11  # accepts: @_inheritActorContext on
 test/attr/attr_inheritActorContext.swift:18  # accepts: @_inheritActorContext only applies to parameters with function types (got: 'Int?')
 test/attr/attr_noescape.swift:288  # accepts: '@escaping' may only be used in function parameter position
 test/attr/attr_override.swift:530  # accepts: method does not override any method from its superclass
+test/attr/attr_override.swift:580  # accepts: method does not override any method from its superclass
 test/attr/attr_usableFromInline_protocol.swift:19  # accepts: type alias 'Assoc' must be declared '@usableFromInline' because it matches a requirement in protocol 'PublicProtoWithReqs'
 test/attr/attr_usableFromInline_protocol.swift:38  # accepts: instance method 'foo()' must be declared '@usableFromInline' because it matches a requirement in protocol 'UFIProtoWithReqs'
 test/attr/attr_usableFromInline_protocol.swift:9  # accepts: instance method 'foo()' must be declared '@usableFromInline' because it matches a requirement in protocol 'PublicProtoWithReqs'
@@ -104,7 +105,6 @@ test/decl/typealias/generic.swift:138  # accepts: type 'HT' does not conform to 
 test/decl/typealias/generic.swift:49  # accepts: type 'T' constrained to non-protocol, non-class type 'Int'
 test/expr/unary/async_await.swift:53  # accepts: 'async' autoclosure parameter in a non-'async' function
 test/expr/unary/async_await.swift:57  # accepts: 'async' autoclosure parameter in a non-'async' function
-test/expr/unary/keypath/salvage-with-other-type-errors.swift:53  # accepts: operator function '!=' requires that 'Value' conform to 'Equatable'
 test/stdlib/UnicodeMetadata.swift  # the test expects a module name of its own
 test/stmt/defer.swift:125  # accepts: initializer chaining ('super.init') cannot be nested in another expression
 test/type/self.swift:380  # accepts: cannot specialize non-generic type 'Self'

@@ -1247,3 +1247,47 @@ struct S: ~Copyable {
     deinit { print("end") }
 }
 S().end()
+
+// a generic method of a class declared again: 5:19 overriding declaration requires an 'override' keyword
+class A {
+    func f<T>(_ x: T) {}
+}
+class B: A { func f<T>(_ x: T) {} }
+
+// a generic method that overrides nothing: 3:28 method does not override any method from its superclass
+class A {}
+class B: A { override func f<T>(_ x: T) {} }
+
+// a generic initializer for other types: 6:7 initializer 'init(_:)' requires that 'Double' conform to 'BinaryInteger'
+struct S {
+    var n: Int
+    init<T: BinaryInteger>(_ x: T) { n = Int(x) }
+}
+print(S(2.5))
+
+// a generic initializer that leaves a property out: 4:5 return from initializer without initializing all stored properties
+struct S {
+    var n: Int
+    init<T>(_ x: T) { print(x) }
+}
+print(S(1).n)
+
+// a generic initializer without memberwise ones: 6:7 no 'S' initializer accepts the argument labels '(n:)'
+struct S {
+    var n: Int
+    init<T>(_ x: T) { n = 1 }
+}
+print(S(n: 1))
+
+// type aliases in any order: ok
+typealias A = [B]
+typealias B = C
+struct S<T> { var v: T }
+typealias D = S<A>
+typealias C = Int
+let d: D = S(v: [1])
+print(d.v)
+
+// type aliases that name each other: 2:15 cannot find type 'B' in scope
+typealias A = B
+typealias B = A
