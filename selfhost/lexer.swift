@@ -10,7 +10,35 @@ enum Tok {
     case float(String)
     case str([Part])
     case punct(String)
+    // An operator that the program declares, or the name of an operator
+    // function.
+    case custom(Fix, String)
     case eof
+}
+
+// Where an operator stands.
+enum Fix {
+    case prefix, infix, postfix
+
+    var word: String {
+        switch self {
+        case .prefix:
+            return "prefix"
+        case .infix:
+            return "infix"
+        case .postfix:
+            return "postfix"
+        }
+    }
+
+    static func named(_ word: String) -> Fix? {
+        return word == "prefix" ? .prefix : word == "infix" ? .infix : word == "postfix" ? .postfix : nil
+    }
+
+    // The name of the function for the operator `op`.
+    func function(_ op: String) -> String {
+        return self == .infix ? op : word + " " + op
+    }
 }
 
 enum Part {
@@ -152,6 +180,194 @@ func integerLiteral(_ text: String) -> UInt64? {
     return digits == 0 ? nil : value
 }
 
+// The operators that have tokens of their own, or mean something else.
+let infixOperators = [
+    "+", "-", "*", "/", "%", "==", "!=", "<", ">", "<=", ">=", "&&", "||", "??", "..<", "...", "&", "|", "^", "<<",
+    ">>", "&+", "&-", "&*", "&<<", "&>>", "===", "!==", "+=", "-=", "*=", "/=", "%=", "&=", "|=", "^=", "<<=", ">>=",
+    "&+=", "&-=", "&*=", "=", "->",
+]
+let prefixOperators = ["+", "-", "!", "~", "&", "..<", "...", "."]
+let postfixOperators = ["!", "?", "...", "."]
+
+func knownOperators(_ fix: Fix) -> [String] {
+    switch fix {
+    case .prefix:
+        return prefixOperators
+    case .infix:
+        return infixOperators
+    case .postfix:
+        return postfixOperators
+    }
+}
+
+// The operators that the lexer does not know by itself: how they are
+// written, by `Fix.word` and name.
+struct DeclaredOperators {
+    var all: [String: Bool] = [:]
+
+    init() {}
+
+    // Looks for `infix operator +++` and the like in `src`.
+    init(_ src: [Character]) {
+        let word = Array("operator")
+        for i in 0..<src.count {
+            // Swift declares this one.
+            if src[i] == "~" && i + 1 < src.count && src[i + 1] == "=" {
+                all["infix ~="] = true
+            }
+            if src[i] != "o" || i + word.count >= src.count {
+                continue
+            }
+            var same = true
+            for k in 0..<word.count where src[i + k] != word[k] {
+                same = false
+                break
+            }
+            if !same {
+                continue
+            }
+            var from = i
+            while from > 0 && (src[from - 1] == " " || src[from - 1] == "\t") {
+                from -= 1
+            }
+            var start = from
+            while start > 0 && src[start - 1] >= "a" && src[start - 1] <= "z" {
+                start -= 1
+            }
+            var before = ""
+            for k in start..<from {
+                before.append(src[k])
+            }
+            guard from < i, let fix = Fix.named(before) else {
+                continue
+            }
+            var at = i + word.count
+            while at < src.count && (src[at] == " " || src[at] == "\t") {
+                at += 1
+            }
+            let op = operatorAt(src, at, src.count)
+            if !op.isEmpty && !knownOperators(fix).contains(op) {
+                all[fix.word + " " + op] = true
+            }
+        }
+    }
+
+    // The operator at `pos` in `src`, which ends at `end`, if it is a
+    // declared one.
+    func at(_ src: [Character], _ pos: Int, _ end: Int) -> (Fix, String)? {
+        if all.isEmpty {
+            return nil
+        }
+        let op = operatorAt(src, pos, end)
+        if op.isEmpty {
+            return nil
+        }
+        var left = false
+        if pos > 0 {
+            let c = src[pos - 1]
+            let opens = c == "(" || c == "[" || c == "{" || c == "," || c == ";" || c == ":"
+            left = !c.isWhitespace && !opens && !(c == "/" && pos > 1 && src[pos - 2] == "*")
+        }
+        var next = pos + op.count
+        var right = false
+        if next < end {
+            let c = src[next]
+            if c == "." {
+                right = !left
+            } else {
+                right = c != "/" && !c.isWhitespace && !closesOperand(c) && c != "}" && c != ";" && c != ":"
+            }
+        }
+        var fix: Fix = .infix
+        if left && !right {
+            fix = .postfix
+        } else if right && !left {
+            fix = .prefix
+        }
+        if all[fix.word + " " + op] == nil && !left && !right {
+            // `map(√)`: the operator as a function.
+            while next < end && src[next].isWhitespace {
+                next += 1
+            }
+            if next < end && closesOperand(src[next]) {
+                fix = all["prefix " + op] != nil ? .prefix : .postfix
+            }
+        }
+        return all[fix.word + " " + op] != nil ? (fix, op) : nil
+    }
+}
+
+func closesOperand(_ c: Character) -> Bool {
+    return c == ")" || c == "]" || c == ","
+}
+
+func isOperatorCharacter(_ c: Character) -> Bool {
+    if let a = c.asciiValue {
+        return a == 47 || (a >= 60 && a <= 63) || a == 45 || a == 43 || a == 33 || a == 42 || a == 37 || a == 38
+            || a == 124 || a == 94 || a == 126 || a == 46
+    }
+    var v = 0
+    for u in c.unicodeScalars {
+        v = Int(u.value)
+        break
+    }
+    if v < 0x2016 {
+        return (v >= 0xA1 && v <= 0xA7) || v == 0xA9 || v == 0xAB || v == 0xAC || v == 0xAE || v == 0xB0 || v == 0xB1
+            || v == 0xB6 || v == 0xBB || v == 0xBF || v == 0xD7 || v == 0xF7
+    }
+    let ranges = [
+        (0x2016, 0x2017), (0x2020, 0x2027), (0x2030, 0x203E), (0x2041, 0x2053), (0x2055, 0x205E), (0x2190, 0x23FF),
+        (0x2500, 0x2775), (0x2794, 0x2BFF), (0x2E00, 0x2E7F), (0x3001, 0x3003), (0x3008, 0x3020), (0x3030, 0x3030),
+    ]
+    return ranges.contains { v >= $0.0 && v <= $0.1 }
+}
+
+// The operator that starts at `pos` in `src`, which ends at `end`.
+func operatorAt(_ src: [Character], _ pos: Int, _ end: Int) -> String {
+    var op = ""
+    var i = pos
+    let dots = pos < end && src[pos] == "."
+    while i < end && isOperatorCharacter(src[i]) && (dots || src[i] != ".") {
+        if src[i] == "/" && i + 1 < end && (src[i + 1] == "/" || src[i + 1] == "*") {
+            break
+        }
+        op.append(src[i])
+        i += 1
+    }
+    return op
+}
+
+// The operator that a declaration names at `pos`. In `func +<T>(...)` the
+// `<` starts the generic parameters.
+func declaredOperator(_ src: [Character], _ pos: Int, _ end: Int) -> String {
+    let op = operatorAt(src, pos, end)
+    let next = pos + op.count
+    if op.count > 1 && op.hasSuffix("<") && next < end && (src[next].isLetter || src[next] == "_") {
+        return String(op.dropLast())
+    }
+    return op
+}
+
+// Whether `name` is an operator's function.
+func isOperator(_ name: String) -> Bool {
+    var some = false
+    for c in operatorSymbol(name) {
+        if !isOperatorCharacter(c) {
+            return false
+        }
+        some = true
+    }
+    return some
+}
+
+// The operator as written, without `prefix` or `postfix`.
+func operatorSymbol(_ name: String) -> String {
+    if name.hasPrefix("prefix ") {
+        return String(name.dropFirst(7))
+    }
+    return name.hasPrefix("postfix ") ? String(name.dropFirst(8)) : name
+}
+
 struct Lexer {
     let src: [Character]
     // Where the text ends (an interpolation's lexer stops at its ')').
@@ -162,6 +378,8 @@ struct Lexer {
     let inner: Bool
     // The library's text: its tokens have no position in the program.
     var library = false
+    // The operators that the program declares.
+    var operators = DeclaredOperators()
 
     func peek(_ n: Int) -> Character {
         return pos + n < end ? src[pos + n] : "\0"
@@ -239,6 +457,8 @@ struct Lexer {
     mutating func run() throws -> [Token] {
         var out: [Token] = []
         var afterDot = false
+        // After `func` or `operator`, which an operator's name may follow.
+        var naming = false
         while true {
             let before = pos
             let newline = try skipTrivia() || (out.isEmpty && !inner)
@@ -249,7 +469,11 @@ struct Lexer {
             }
             let start = pos
             var tok: Tok = .eof
-            if afterDot && !inner && isDigit(peek(0)) {
+            let name = naming ? declaredOperator(src, pos, end) : ""
+            if !name.isEmpty {
+                pos += name.count
+                tok = .custom(.infix, name)
+            } else if afterDot && !inner && isDigit(peek(0)) {
                 // `t.0`: after a '.', digits are a tuple index.
                 while isDigit(peek(0)) {
                     pos += 1
@@ -261,8 +485,13 @@ struct Lexer {
             switch tok {
             case .punct(let p):
                 afterDot = p == "."
+                naming = p == "func"
+            case .ident(let n):
+                afterDot = false
+                naming = n == "operator"
             default:
                 afterDot = false
+                naming = false
             }
             out.append(Token(tok: tok, newlineBefore: newline, spaceBefore: space, at: place(start), end: place(pos)))
         }
@@ -270,6 +499,12 @@ struct Lexer {
 
     mutating func next(_ start: Int) throws -> Tok {
         let c = peek(0)
+        let declared = operators.at(src, pos, end)
+        if let declared {
+            let (fix, op) = declared
+            pos += op.count
+            return .custom(fix, op)
+        }
         if isAlpha(c) || c == "_" || c.asciiValue == nil {
             while pos < end && isIdentChar(peek(0)) {
                 pos += 1
@@ -490,7 +725,7 @@ struct Lexer {
                     cur = ""
                 }
                 let close = try closingParen(escStart, multiline)
-                var sub = Lexer(src: src, end: close, pos: pos, inner: true, library: library)
+                var sub = Lexer(src: src, end: close, pos: pos, inner: true, library: library, operators: operators)
                 parts.append(.interp(try sub.run()))
                 pos = close + 1
             } else if e == "u" && peek(0) == "{" {
@@ -772,6 +1007,8 @@ func dump(_ tokens: [Token], _ indent: String) {
             print(indent + flags + " float " + v)
         case .punct(let p):
             print(indent + flags + " punct " + p)
+        case .custom(let fix, let op):
+            print(indent + flags + " operator " + fix.function(op))
         case .eof:
             print(indent + flags + " eof")
         case .str(let parts):

@@ -587,7 +587,7 @@ enum AssocReq {
 }
 
 struct FuncParam {
-    let label: String?
+    var label: String?
     var name: String
     var type: TypeRef
     var defaultValue: Expr?
@@ -1076,11 +1076,25 @@ func accessMarks(_ tokens: [Token]) -> ([Int: AccessMark], [BodyMark]) {
 
 // Parses a file, whose access modifiers are read before they are dropped.
 // `modules` are the dependencies that it can import.
-func parseTokens(_ tokens: [Token], _ modules: [String] = [], _ source: SourceText? = nil) throws -> File {
+// `operators` are those of the whole program, whose declarations `all` no
+// longer has; without them, the file is the whole program.
+func parseTokens(
+    _ all: [Token], _ modules: [String] = [], _ source: SourceText? = nil, _ operators: OperatorTable? = nil
+) throws -> File {
+    var tokens = all
+    var table = OperatorTable()
+    if let operators {
+        table = operators
+    } else {
+        let (files, own) = try resolveOperators([all])
+        tokens = files[0]
+        table = own
+    }
     try TokenRules(tokens: tokens).check()
     var (access, bodies) = accessMarks(tokens)
     var parser = Parser(toks: dropAccessModifiers(tokens), pos: 0)
     parser.modules = modules
+    parser.operators = table
     parser.source = source
     do {
         var file = try parser.file()
@@ -1670,16 +1684,26 @@ struct ParseError: Error {
     }
 }
 
-// Binary operators: precedence, in the Rust parser's numbering.
+// Binary operators: the levels of their precedence groups.
 enum Prec {
-    static let or = 1
-    static let and = 2
-    static let cmp = 3
-    static let coalesce = 4
-    static let range = 5
-    static let add = 6
-    static let mul = 7
-    static let shift = 8
+    static let or = 3 * OperatorTable.step
+    static let and = 4 * OperatorTable.step
+    static let cmp = 5 * OperatorTable.step
+    static let coalesce = 6 * OperatorTable.step
+    static let range = 8 * OperatorTable.step
+    static let add = 9 * OperatorTable.step
+    static let mul = 10 * OperatorTable.step
+    static let shift = 11 * OperatorTable.step
+}
+
+// `a op b` or, without a `right`, `op a` or `a op`: a call of the function
+// `name`, whose place is all of it.
+func operatorCall(_ name: String, _ left: Expr, _ right: Expr?) -> Expr {
+    var args = [Arg(label: "", value: left)]
+    if let right {
+        args.append(Arg(label: "", value: right))
+    }
+    return Expr.call(.name(name), args).placed(left.at, end: (right ?? left).end)
 }
 
 func binaryPrecedence(_ op: String) -> Int {
@@ -1884,6 +1908,9 @@ struct Parser {
     var usedParams = 0
     // The counts of the `InlineArray` types read.
     var inlineArrays: [Int] = []
+    var operators = OperatorTable()
+    // The precedence group of the operator to the left of the operand here.
+    var leftGroup: Int? = nil
 
     func peek(_ n: Int) -> Tok {
         let i = pos + n
@@ -1988,6 +2015,8 @@ struct Parser {
             return "string literal"
         case .punct(let p):
             return "'\(p)'"
+        case .custom(_, let op):
+            return "'\(op)'"
         case .eof:
             return "end of file"
         }
@@ -2056,13 +2085,42 @@ struct Parser {
             }
             return .tryExpr(kind, try expr())
         }
-        let cond = try binary(Prec.or)
+        return try loose(try ternary(), 0)
+    }
+
+    // The operators after `start` that bind as loosely as the ternary one or
+    // assignment, from the level `least` on.
+    mutating func loose(_ start: Expr, _ least: Int) throws -> Expr {
+        var lhs = start
+        while true {
+            guard case .custom(.infix, let op) = peek(0) else {
+                return lhs
+            }
+            let group = operators.group(op)
+            let level = operators.groups[group].level
+            if level < least {
+                return lhs
+            }
+            _ = bump()
+            let isRight = operators.groups[group].assoc == "right"
+            let rhs = try loose(try ternary(), isRight ? level : level + 1)
+            lhs = operatorCall(op, lhs, rhs)
+            if case .custom(.infix, let next) = peek(0), !isRight || operators.group(next) != group {
+                try beside(group, operators.group(next))
+            }
+        }
+    }
+
+    mutating func ternary() throws -> Expr {
+        let start = here()
+        let cond = try binary(2 * OperatorTable.step + 1)
         if isPunct("?") && token().spaceBefore {
             _ = bump()
             let a = try expr()
             try expect(":", "in ternary expression")
-            let b = try expr()
-            return .ternary(cond, a, b)
+            let isMarked = isIdent("try") || (isIdent("await") && !awaitIsName()) || unsafeKeyword()
+            let b = isMarked ? try expr() : try ternary()
+            return Expr.ternary(cond, a, b).placed(start, end: lastEnd())
         }
         return cond
     }
@@ -2073,13 +2131,35 @@ struct Parser {
     }
 
     mutating func binary(_ minPrec: Int) throws -> Expr {
-        return try binaryRest(try unary(), minPrec)
+        let left = leftGroup
+        leftGroup = nil
+        let start = try unary()
+        leftGroup = left
+        return try binaryRest(start, minPrec)
     }
 
     // The operators after `start`, binding at least as tightly as `minPrec`.
     mutating func binaryRest(_ start: Expr, _ minPrec: Int) throws -> Expr {
         var lhs = start
+        // The group of the operator to the left.
+        var left = leftGroup
+        leftGroup = nil
         while true {
+            if case .custom(.infix, let op) = peek(0) {
+                let group = operators.group(op)
+                try beside(left, group)
+                let level = operators.groups[group].level
+                if level < minPrec {
+                    break
+                }
+                _ = bump()
+                leftGroup = group
+                let rhs = try binary(operators.groups[group].assoc == "right" ? level : level + 1)
+                leftGroup = nil
+                lhs = operatorCall(op, lhs, rhs)
+                left = group
+                continue
+            }
             if minPrec <= Prec.coalesce && (isIdent("is") || isIdent("as")) {
                 var kind = identAt(0)
                 _ = bump()
@@ -2115,12 +2195,17 @@ struct Parser {
                 break
             }
             let prec = binaryPrecedence(op)
+            let group = OperatorTable.standard(prec)
+            try beside(left, group)
             if prec < minPrec {
                 break
             }
             let opAt = here()
             _ = bump()
+            leftGroup = group
             let rhs = try binary(prec + 1)
+            leftGroup = nil
+            left = group
             if prec == Prec.cmp, let next = binaryOperator(), binaryPrecedence(next) == Prec.cmp {
                 throw ParseError(
                     message: "adjacent operators are in non-associative precedence group 'ComparisonPrecedence'",
@@ -2136,7 +2221,60 @@ struct Parser {
         return try unaryInner().placed(at, end: lastEnd())
     }
 
+    // Checks that an operator of `group` can follow one of the group `left`.
+    func beside(_ left: Int?, _ group: Int) throws {
+        guard let left else {
+            return
+        }
+        let name = operators.groups[group].name
+        if left == group {
+            // Swift's own groups are looked at where they are parsed.
+            if case .custom = peek(0), operators.groups[group].assoc == "none" {
+                throw ParseError(message: "adjacent operators are in non-associative precedence group '\(name)'")
+            }
+        } else if !operators.related(left, group) {
+            let other = operators.groups[left].name
+            throw ParseError(message: "adjacent operators are in unordered precedence groups '\(other)' and '\(name)'")
+        }
+    }
+
+    // An operator as a function: `reduce(0, +)` is `{ $0 + $1 }`.
+    mutating func operatorValue() -> Expr? {
+        if !isPunctAt(1, ")") && !isPunctAt(1, ",") && !isPunctAt(1, "]") {
+            return nil
+        }
+        let start = here()
+        var body = Expr.name("$0")
+        var usedParams = 2
+        if case .custom(let fix, let op) = peek(0) {
+            _ = bump()
+            body = body.placed(start, end: lastEnd())
+            if fix == .infix {
+                body = operatorCall(op, body, Expr.name("$1").placed(start, end: lastEnd()))
+            } else {
+                body = operatorCall(fix.function(op), body, nil)
+                usedParams = 1
+            }
+        } else if let op = binaryOperator() {
+            _ = bump()
+            body = .binary(op, body, .name("$1"))
+        } else {
+            return nil
+        }
+        let statement = Stmt.expr(body).placed(start, end: lastEnd())
+        let function = Closure(params: [], implicitParams: true, ret: nil, body: [statement], usedParams: usedParams)
+        return Expr.closure(function).placed(start, end: lastEnd())
+    }
+
     mutating func unaryInner() throws -> Expr {
+        if let value = operatorValue() {
+            return value
+        }
+        if case .custom(.prefix, let op) = peek(0) {
+            let start = here()
+            _ = bump()
+            return operatorCall(Fix.prefix.function(op), try unary(), nil).placed(start, end: lastEnd())
+        }
         var op = ""
         if isPunct("-") {
             op = "-"
@@ -2202,6 +2340,11 @@ struct Parser {
         var chained = false
         while true {
             let tight = !token().spaceBefore
+            if case .custom(.postfix, let op) = peek(0) {
+                _ = bump()
+                e = operatorCall(Fix.postfix.function(op), e, nil).placed(e.at, end: lastEnd())
+                continue
+            }
             if isPunct("!") && tight {
                 _ = bump()
                 e = Expr.force(e).placed(e.at, end: lastEnd())
@@ -2411,6 +2554,7 @@ struct Parser {
                     pieces.append(.lit(s))
                 case .interp(let inner):
                     var sub = Parser(toks: inner, pos: 0)
+                    sub.operators = operators
                     if sub.atEnd() {
                         throw ParseError(message: "expected expression in interpolation", at: sub.here())
                     }
@@ -2461,6 +2605,8 @@ struct Parser {
             return .name(name)
         case .punct(let p):
             return try primaryPunct(p)
+        case .custom(_, let op):
+            throw ParseError(message: "expected expression, found '\(op)'", at: lastPlace(), end: lastEnd())
         case .eof:
             throw ParseError(message: "expected expression, found end of file", at: here())
         }
@@ -2894,16 +3040,7 @@ struct Parser {
                     _ = bump()
                 }
             }
-            // An operator as a function: `reduce(0, +)` is `{ $0 + $1 }`.
-            if let op = binaryOperator(), isPunctAt(1, ")") || isPunctAt(1, ",") {
-                let start = here()
-                _ = bump()
-                let body = Stmt.expr(.binary(op, .name("$0"), .name("$1"))).placed(start, end: lastEnd())
-                let function = Closure(params: [], implicitParams: true, ret: nil, body: [body], usedParams: 2)
-                args.append(Arg(label: label, value: Expr.closure(function).placed(start, end: lastEnd())))
-            } else {
-                args.append(Arg(label: label, value: try expr()))
-            }
+            args.append(Arg(label: label, value: try expr()))
             if !eat(",") {
                 break
             }
@@ -3516,12 +3653,12 @@ struct Parser {
             let isMutating = eat("mutating")
             if eat("func") {
                 let start = lastPlace()
-                let fname = try identName("function name")
+                let fname = try functionName()
                 let place = nameAt
                 if isPunct("<") {
                     throw ParseError(message: "generic protocol requirements are not supported yet")
                 }
-                let params = try funcParams()
+                let params = try operandsOf(fname, try funcParams())
                 let isAsync = isIdent("async")
                 if isAsync {
                     _ = bump()
@@ -4048,22 +4185,40 @@ struct Parser {
         return f
     }
 
+    // The name of a function, which may be an operator:
+    // `static func == (lhs: T, rhs: T) -> Bool`.
+    mutating func functionName() throws -> String {
+        if case .custom(let fix, let op) = peek(0) {
+            nameAt = here()
+            _ = bump()
+            return fix.function(op)
+        }
+        return try identName("function name")
+    }
+
+    // The parameters `params` of the function `name`; those of an operator
+    // have no labels.
+    func operandsOf(_ name: String, _ params: [FuncParam]) throws -> [FuncParam] {
+        var out = params
+        if isOperator(name) {
+            for i in 0..<out.count {
+                if let l = out[i].label, l != out[i].name {
+                    throw ParseError(message: "operator cannot have keyword arguments", at: out[i].at)
+                }
+                out[i].label = nil
+            }
+        }
+        return out
+    }
+
     mutating func funcDecl(member: Bool = false) throws -> FuncDecl {
         let start = here()
         try expect("func")
         let place = here()
         let marked = toks[pos].mainActor
-        // `static func == (lhs: T, rhs: T) -> Bool` defines an operator.
-        let op = punctAt(0)
-        var name = ""
-        if ["==", "!=", "<", "<=", ">", ">=", "+", "-", "*", "/", "%"].contains(op) {
-            _ = bump()
-            name = op
-        } else {
-            name = try identName("function name")
-        }
+        let name = try functionName()
         var generics = try genericParams()
-        var params = try funcParams()
+        var params = try operandsOf(name, try funcParams())
         // `x: some P` is shorthand for a generic parameter `<T: P>`.
         for i in 0..<params.count {
             switch params[i].type.kind {

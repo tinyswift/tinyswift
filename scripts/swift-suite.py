@@ -76,7 +76,7 @@ SKIPPED_REQUIREMENTS = re.compile(
 
 DECLARES = re.compile(
     r"\b(func|class|struct|enum|protocol|typealias|actor|let|var|precedencegroup|macro)\s+"
-    r"(`?\w+`?|[-+*/%<>=!&|^~?.]+)"
+    r"(`?\w+`?|(?:[-+*/%<>=!&|^~?.]|[^\w\s\x00-\x7f])+)"
 )
 MODIFIER = re.compile(
     r"(@\w+(\s*\([^()]*(\([^()]*\)[^()]*)*\))?|public|private|fileprivate|internal|open|package|"
@@ -196,6 +196,8 @@ class Chunk:
             pattern = code[code.index("("):]
             self.names.update(re.findall(r"\w+", pattern[:pattern.find(")")]))
         self.uses = set(re.findall(r"\w+|[-+*/%<>=!&|^~?.]+", code))
+        self.uses.update(re.findall(r"(?:[-+*/%<>=!&|^~?.]|[^\w\s\x00-\x7f])+|[^\w\s\x00-\x7f]+", code))
+        self.uses.update(re.findall(r"[^\w\s\x00-\x7f]+", code))
         self.is_decl = bool(self.names or self.extends)
 
 

@@ -3,6 +3,7 @@
 use crate::ast::*;
 use crate::diag::{Diagnostic, Result, Span};
 use crate::lexer::{StrPart, Tok, Token};
+use crate::operators::{self, Assoc, Fix, STEP};
 use std::collections::HashMap;
 
 pub fn parse(tokens: Vec<Token>) -> Result<Program> {
@@ -20,6 +21,7 @@ pub fn parse_source(tokens: Vec<Token>, source: Option<std::rc::Rc<crate::diag::
         None => tokens,
     };
     crate::token_rules::check(&tokens)?;
+    let (tokens, operators) = operators::resolve(tokens)?;
     let (mut access, bodies) = access_marks(&tokens);
     let (main_actor, main_actor_elsewhere) = main_actor_marks(&tokens);
     let tokens = drop_access_modifiers(tokens);
@@ -28,6 +30,8 @@ pub fn parse_source(tokens: Vec<Token>, source: Option<std::rc::Rc<crate::diag::
         pending_extern: None,
         source,
         toks: tokens,
+        operators: std::rc::Rc::new(operators),
+        left_group: None,
         pos: 0,
         vars_from: None,
         same_access: Vec::new(),
@@ -589,6 +593,9 @@ struct Parser {
     /// Variables with the access level of another one: where the names of
     /// both start.
     same_access: Vec<(usize, usize)>,
+    operators: std::rc::Rc<operators::Table>,
+    /// The precedence group of the operator to the left of the operand here.
+    left_group: Option<usize>,
     loop_depth: usize,
     switch_depth: usize,
     /// Enclosing statement labels, and whether each labels a loop.
@@ -2668,14 +2675,15 @@ impl Parser {
             match self.peek().clone() {
                 Tok::Func => {
                     self.bump();
-                    let (fname, fspan) = self.ident("function name")?;
+                    let (fname, fspan) = self.function_name()?;
                     if *self.peek() == Tok::Lt {
                         return Err(Diagnostic::error(
                             self.span(),
                             "generic protocol requirements are not supported yet",
                         ));
                     }
-                    let params = self.params()?;
+                    let mut params = self.params()?;
+                    operator_labels(&fname, &mut params)?;
                     let is_async = self.eat_word("async");
                     let throws = self.throws_clause()?;
                     let ret = if self.eat(&Tok::Arrow) { Some(self.type_ref()?) } else { None };
@@ -2975,28 +2983,21 @@ impl Parser {
         }
     }
 
+    fn function_name(&mut self) -> Result<(String, Span)> {
+        if let Tok::Custom(fix, op) = self.peek() {
+            let name = fix.function(op);
+            return Ok((name, self.bump().span));
+        }
+        self.ident("function name")
+    }
+
     fn func(&mut self, mutating: bool, member: bool) -> Result<FuncDecl> {
         let start = self.expect(&Tok::Func, "")?;
         // `static func == (lhs: T, rhs: T) -> Bool` defines an operator.
-        let (name, name_span) = match self.peek() {
-            Tok::EqEq
-            | Tok::NotEq
-            | Tok::Lt
-            | Tok::Le
-            | Tok::Gt
-            | Tok::Ge
-            | Tok::Plus
-            | Tok::Minus
-            | Tok::Star
-            | Tok::Slash
-            | Tok::Percent => {
-                let name = self.peek().spelling().to_string();
-                (name, self.bump().span)
-            }
-            _ => self.ident("function name")?,
-        };
+        let (name, name_span) = self.function_name()?;
         let mut generics = self.generic_params()?;
         let mut params = self.params()?;
+        operator_labels(&name, &mut params)?;
         // `x: some P` is shorthand for a generic parameter `<T: P>`.
         for p in &mut params {
             if let TypeRefKind::Opaque(protos) = &p.ty.kind {
@@ -3827,20 +3828,51 @@ impl Parser {
             let span = start.to(inner.span);
             return Ok(Expr::new(ExprKind::Try(kind, Box::new(inner)), span));
         }
-        let cond = self.binary(PREC_OR)?;
+        let start = self.ternary()?;
+        self.loose(start, 0)
+    }
+
+    /// The operators after `lhs` that bind as loosely as the ternary one or
+    /// assignment, from the level `min` on.
+    fn loose(&mut self, mut lhs: Expr, min: u32) -> Result<Expr> {
+        while let Tok::Custom(Fix::Infix, op) = self.peek() {
+            let op = op.clone();
+            let group = self.operators.group(&op);
+            let level = self.operators.groups[group].level;
+            if level < min {
+                break;
+            }
+            self.bump();
+            let mut rhs = self.ternary()?;
+            let right = self.operators.groups[group].assoc == Assoc::Right;
+            rhs = self.loose(rhs, if right { level } else { level + 1 })?;
+            lhs = operator_call(op, lhs, Some(rhs));
+            if let Tok::Custom(Fix::Infix, next) = self.peek() {
+                let next = self.operators.group(next);
+                if !right || next != group {
+                    self.beside(Some(group), next)?;
+                }
+            }
+        }
+        Ok(lhs)
+    }
+
+    fn ternary(&mut self) -> Result<Expr> {
+        let mut cond = self.binary(2 * STEP + 1)?;
         // Ternary `c ? a : b` (a `?` with space before; `x?` is optional binding).
         if *self.peek() == Tok::Question && self.tok().space_before {
             self.bump();
             let a = self.expr()?;
             self.expect(&Tok::Colon, "in ternary expression")?;
-            let b = self.expr()?;
+            let marked = matches!(self.peek(), Tok::Ident(n) if n == "try" || n == "await") || self.unsafe_keyword();
+            let b = if marked { self.expr()? } else { self.ternary()? };
             let span = cond.span.to(b.span);
-            return Ok(Expr::new(ExprKind::Ternary(Box::new(cond), Box::new(a), Box::new(b)), span));
+            cond = Expr::new(ExprKind::Ternary(Box::new(cond), Box::new(a), Box::new(b)), span);
         }
         Ok(cond)
     }
 
-    fn binop_info(t: &Tok) -> Option<(BinOp, u8)> {
+    fn binop_info(t: &Tok) -> Option<(BinOp, u32)> {
         Some(match t {
             Tok::OrOr => (BinOp::Or, PREC_OR),
             Tok::AndAnd => (BinOp::And, PREC_AND),
@@ -3865,14 +3897,34 @@ impl Parser {
 
     /// Precedence climbing. All Swift standard operators used here are
     /// left-associative except comparisons, which are non-associative.
-    fn binary(&mut self, min_prec: u8) -> Result<Expr> {
+    fn binary(&mut self, min_prec: u32) -> Result<Expr> {
+        let left = self.left_group.take();
         let lhs = self.unary()?;
+        self.left_group = left;
         self.binary_rest(lhs, min_prec)
     }
 
     /// The operators after `lhs`, binding at least as tightly as `min_prec`.
-    fn binary_rest(&mut self, mut lhs: Expr, min_prec: u8) -> Result<Expr> {
+    fn binary_rest(&mut self, mut lhs: Expr, min_prec: u32) -> Result<Expr> {
+        // The group of the operator to the left.
+        let mut left = self.left_group.take();
         loop {
+            if let Tok::Custom(Fix::Infix, op) = self.peek() {
+                let (op, group) = (op.clone(), self.operators.group(op));
+                self.beside(left, group)?;
+                let level = self.operators.groups[group].level;
+                if level < min_prec {
+                    break;
+                }
+                self.bump();
+                self.left_group = Some(group);
+                let right = self.operators.groups[group].assoc == Assoc::Right;
+                let rhs = self.binary(if right { level } else { level + 1 })?;
+                self.left_group = None;
+                lhs = operator_call(op, lhs, Some(rhs));
+                left = Some(group);
+                continue;
+            }
             // `x is T` / `x as? T` bind tighter than `??` and comparisons.
             if min_prec <= PREC_COALESCE
                 && let Tok::Ident(w) = self.peek()
@@ -3920,11 +3972,16 @@ impl Parser {
                 continue;
             }
             let Some((op, prec)) = Self::binop_info(self.peek()) else { break };
+            let group = operators::Table::standard(prec);
+            self.beside(left, group)?;
             if prec < min_prec {
                 break;
             }
             self.bump();
+            self.left_group = Some(group);
             let rhs = self.binary(prec + 1)?;
+            self.left_group = None;
+            left = Some(group);
             if prec == PREC_CMP
                 && let Some((_, p2)) = Self::binop_info(self.peek())
                 && p2 == PREC_CMP
@@ -3941,8 +3998,76 @@ impl Parser {
         Ok(lhs)
     }
 
+    /// Checks that an operator of `group` can follow one of the group `left`.
+    fn beside(&self, left: Option<usize>, group: usize) -> Result<()> {
+        let Some(left) = left else { return Ok(()) };
+        let name = |g: usize| &self.operators.groups[g].name;
+        if left == group {
+            // Swift's own groups are looked at where they are parsed.
+            if self.operators.groups[group].assoc == Assoc::None && matches!(self.peek(), Tok::Custom(..)) {
+                return Err(Diagnostic::error(
+                    self.span(),
+                    format!("adjacent operators are in non-associative precedence group '{}'", name(group)),
+                ));
+            }
+        } else if !self.operators.related(left, group) {
+            return Err(Diagnostic::error(
+                self.span(),
+                format!("adjacent operators are in unordered precedence groups '{}' and '{}'", name(left), name(group)),
+            ));
+        }
+        Ok(())
+    }
+
+    /// An operator as a function: `reduce(0, +)`, `sorted(by: >)`
+    /// is `{ $0 op $1 }`.
+    fn operator_value(&mut self) -> Option<Expr> {
+        if !matches!(self.peek_at(1), Tok::RParen | Tok::Comma | Tok::RBracket) {
+            return None;
+        }
+        let span = self.span();
+        let param = |n: &str| Expr::new(ExprKind::Name(n.into()), span);
+        let body = match self.peek() {
+            Tok::Custom(Fix::Infix, op) => operator_call(op.clone(), param("$0"), Some(param("$1"))),
+            Tok::Custom(fix, op) => operator_call(fix.function(op), param("$0"), None),
+            t => {
+                let (op, _) = Self::binop_info(t)?;
+                Expr::new(ExprKind::Binary(op, Box::new(param("$0")), Box::new(param("$1"))), span)
+            }
+        };
+        let used_params = if matches!(self.peek(), Tok::Custom(Fix::Prefix | Fix::Postfix, _)) { 1 } else { 2 };
+        self.bump();
+        let c = Closure {
+            params: Vec::new(),
+            implicit_params: true,
+            used_params,
+            ret: None,
+            is_async: false,
+            throws: false,
+            trailing: false,
+            body: Block { stmts: vec![Stmt { kind: StmtKind::Expr(body), span }] },
+            symbol: String::new(),
+            capture_list: Vec::new(),
+            captures: Vec::new(),
+            param_types: Vec::new(),
+            ret_type: Type::Unknown,
+        };
+        Some(Expr::new(ExprKind::Closure(Box::new(c)), span))
+    }
+
     fn unary(&mut self) -> Result<Expr> {
         let start = self.span();
+        if let Some(e) = self.operator_value() {
+            return Ok(e);
+        }
+        if let Tok::Custom(Fix::Prefix, op) = self.peek() {
+            let name = Fix::Prefix.function(op);
+            self.bump();
+            let operand = self.unary()?;
+            let mut e = operator_call(name, operand, None);
+            e.span = start.to(e.span);
+            return Ok(e);
+        }
         let op = match self.peek() {
             Tok::Minus => UnOp::Neg,
             Tok::Bang => UnOp::Not,
@@ -3996,6 +4121,13 @@ impl Parser {
             // Postfix `!` and `?` must directly follow their operand.
             let tight = !self.tok().space_before;
             match self.peek() {
+                Tok::Custom(Fix::Postfix, op) => {
+                    let name = Fix::Postfix.function(op);
+                    let end = self.bump().span;
+                    e = operator_call(name, e, None);
+                    e.span = e.span.to(end);
+                    continue;
+                }
                 Tok::Bang if tight => {
                     let end = self.bump().span;
                     let span = e.span.to(end);
@@ -4474,6 +4606,8 @@ impl Parser {
                                 pos: 0,
                                 vars_from: None,
                                 same_access: Vec::new(),
+                                operators: self.operators.clone(),
+                                left_group: None,
                                 loop_depth: 0,
                                 switch_depth: 0,
                                 labels: Vec::new(),
@@ -4678,33 +4812,7 @@ impl Parser {
                 }
                 _ => None,
             };
-            // An operator as a function: `reduce(0, +)`, `sorted(by: >)`
-            // is `{ $0 op $1 }`.
-            let value = if let Some((op, _)) = Self::binop_info(self.peek())
-                && matches!(self.peek_at(1), Tok::RParen | Tok::Comma)
-            {
-                let span = self.bump().span;
-                let param = |n: &str| Expr::new(ExprKind::Name(n.into()), span);
-                let body = Expr::new(ExprKind::Binary(op, Box::new(param("$0")), Box::new(param("$1"))), span);
-                let c = Closure {
-                    params: Vec::new(),
-                    implicit_params: true,
-                    used_params: 2,
-                    ret: None,
-                    is_async: false,
-                    throws: false,
-                    trailing: false,
-                    body: Block { stmts: vec![Stmt { kind: StmtKind::Expr(body), span }] },
-                    symbol: String::new(),
-                    capture_list: Vec::new(),
-                    captures: Vec::new(),
-                    param_types: Vec::new(),
-                    ret_type: Type::Unknown,
-                };
-                Expr::new(ExprKind::Closure(Box::new(c)), span)
-            } else {
-                self.expr()?
-            };
+            let value = self.expr()?;
             args.push(Arg { label, value });
             if !self.eat(&Tok::Comma) {
                 break;
@@ -4742,14 +4850,14 @@ struct TypeBody {
     statics: Vec<StaticDecl>,
 }
 
-const PREC_OR: u8 = 1;
-const PREC_AND: u8 = 2;
-const PREC_CMP: u8 = 3;
-const PREC_COALESCE: u8 = 4;
-const PREC_RANGE: u8 = 5;
-const PREC_ADD: u8 = 6;
-const PREC_MUL: u8 = 7;
-const PREC_SHIFT: u8 = 8;
+const PREC_OR: u32 = 3 * STEP;
+const PREC_AND: u32 = 4 * STEP;
+const PREC_CMP: u32 = 5 * STEP;
+const PREC_COALESCE: u32 = 6 * STEP;
+const PREC_RANGE: u32 = 8 * STEP;
+const PREC_ADD: u32 = 9 * STEP;
+const PREC_MUL: u32 = 10 * STEP;
+const PREC_SHIFT: u32 = 11 * STEP;
 
 /// The static function that sets the static property (or computed global)
 /// whose name follows.
@@ -4759,6 +4867,26 @@ pub const STATIC_SETTER: &str = "$set_";
 pub const NO_VALUE: &str = "__NoValue";
 /// The static function that stands for the calls of an `init?`.
 pub const FAILABLE: &str = "$init";
+
+/// `a op b` or, without a `right`, `op a` or `a op`: a call of the function
+/// `name`, whose place is all of it.
+fn operator_call(name: String, left: Expr, right: Option<Expr>) -> Expr {
+    let span = right.as_ref().map_or(left.span, |r| left.span.to(r.span));
+    let args = std::iter::once(left).chain(right).map(|value| Arg { label: None, value }).collect();
+    Expr::new(ExprKind::Call { callee: Callee::Name(name, span), args, target: CallTarget::Unresolved }, span)
+}
+
+/// The operands of an operator function have no labels.
+fn operator_labels(name: &str, params: &mut [Param]) -> Result<()> {
+    if operators::is_operator(name) {
+        for p in params {
+            if p.label.take().is_some_and(|l| l != p.name) {
+                return Err(Diagnostic::error(p.span, "operator cannot have keyword arguments"));
+            }
+        }
+    }
+    Ok(())
+}
 
 fn several_computed(at: Span) -> Diagnostic {
     Diagnostic::error(at, "'var' declarations with multiple variables cannot have explicit getters/setters")

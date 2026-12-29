@@ -46,6 +46,7 @@ fn dump(src: &str, tokens: &[Token], indent: &str, out: &mut String) {
                 }
                 Ok(())
             }
+            Tok::Custom(fix, op) => writeln!(out, "{indent}{flags} operator {}", fix.function(op)),
             other => writeln!(out, "{indent}{flags} punct {}", other.spelling()),
         }
         .unwrap();
@@ -794,11 +795,13 @@ fn ported_parser_agrees_on_files() {
 }
 
 /// The ported checker's sources.
-const CHECKER: [&str; 21] = [
+const CHECKER: [&str; 23] = [
     "lexer.swift",
     "diagnostics.swift",
     "conditional.swift",
     "tokenrules.swift",
+    "operators.swift",
+    "operatorcalls.swift",
     "parser.swift",
     "modules.swift",
     "accesslevels.swift",
@@ -2046,7 +2049,14 @@ fn run_port(name: &str, mode: Option<&str>, snippets: &[String]) -> Vec<String> 
     let exe = build(
         &dir,
         "parser",
-        &["lexer.swift", "conditional.swift", "tokenrules.swift", "parser.swift", "parsedump/main.swift"],
+        &[
+            "lexer.swift",
+            "conditional.swift",
+            "tokenrules.swift",
+            "operators.swift",
+            "parser.swift",
+            "parsedump/main.swift",
+        ],
     );
     let input = dir.join("snippets.txt");
     let mut text = String::new();

@@ -1,0 +1,390 @@
+//! Calls of operator functions: `a +++ b`, and `a + b` or `a += b` where the
+//! program declares a function for it.
+//!
+//! An operator is looked for in every type and among the global functions,
+//! and chosen by the operands' types.
+
+use super::*;
+
+/// How well an operator function suits the operands: how many of them have
+/// exactly the types it takes, and whether it is written for these types.
+type Score = (usize, bool);
+
+/// An operand of an operator.
+pub(super) struct Operand {
+    /// Its type, unless that depends on the operator.
+    ty: Option<Type>,
+    /// The operand, checked already if it can be.
+    value: Expr,
+}
+
+impl Checker {
+    /// Whether the program has functions of its own for the operator `name`.
+    pub(super) fn has_operator(&self, name: &str, span: Span) -> bool {
+        self.operator_names.contains(name) && !stdlib::is_library(span)
+    }
+
+    /// Checks an operand that doesn't depend on the operator, so that trying
+    /// several functions checks it once.
+    fn operand(&mut self, e: &Expr) -> Result<Operand> {
+        let mut x = e;
+        while let ExprKind::Paren(inner) = &x.kind {
+            x = inner;
+        }
+        let depends = is_literal_expr(x)
+            || is_str_lit(x)
+            || is_collection_lit(x)
+            || is_implicit_member(x)
+            || matches!(x.kind, ExprKind::Closure(_) | ExprKind::Nil | ExprKind::InOut(_) | ExprKind::Tuple(_));
+        let mut checked = e.clone();
+        let t = match self.expr(&mut checked, None) {
+            Ok(t) => t,
+            Err(_) if depends => return Ok(Operand { ty: None, value: e.clone() }),
+            // A name or a value that is wrong whatever the operator is.
+            Err(d) => return Err(d),
+        };
+        if t == Type::Nil {
+            return Ok(Operand { ty: None, value: e.clone() });
+        }
+        self.instantiate_extended(t)?;
+        if depends {
+            return Ok(Operand { ty: Some(t), value: e.clone() });
+        }
+        let mut value = Expr::new(ExprKind::Checked(Box::new(checked)), e.span);
+        value.ty = t;
+        Ok(Operand { ty: Some(t), value })
+    }
+
+    /// Makes `e`, a call of the operator `name`, a call of the function that
+    /// suits its operands. `None` when the program has none that does.
+    pub(super) fn operator_call(
+        &mut self,
+        e: &mut Expr,
+        operands: &[Operand],
+        expected: Option<Type>,
+    ) -> Result<Option<Type>> {
+        let span = e.span;
+        let ExprKind::Call { callee: Callee::Name(name, name_span), args, target } = &mut e.kind else {
+            return Ok(None);
+        };
+        let (name, at) = (name.clone(), *name_span);
+        let key = member_key(FuncKind::Static, &name);
+        let mut found: Vec<FuncSig> = Vec::new();
+        for ((_, k, _), sig) in &self.methods {
+            if *k == key {
+                found.push(sig.clone());
+            }
+        }
+        for ((_, k, _), sigs) in &self.method_overloads {
+            if *k == key {
+                found.extend(sigs.iter().cloned());
+            }
+        }
+        found.extend(self.funcs_named(&name).cloned());
+        found.retain(|s| s.params.len() == args.len());
+        found.sort_by(|a, b| a.symbol.cmp(&b.symbol));
+        found.dedup_by(|a, b| a.symbol == b.symbol);
+        let score = |sig: &FuncSig| operands.iter().zip(&sig.params).filter(|(o, p)| o.ty == Some(**p)).count();
+        let mut best: Vec<(Score, FuncSig)> = Vec::new();
+        let mut errors = Vec::new();
+        let add = |s: Score, sig: FuncSig, best: &mut Vec<(Score, FuncSig)>| match best.first() {
+            Some((b, _)) if *b > s => {}
+            Some((b, _)) if *b == s => best.push((s, sig)),
+            _ => *best = vec![(s, sig)],
+        };
+        for sig in found {
+            let mut given = arguments(args, operands, &sig.inouts, &sig.passing);
+            match self.check_args(&mut given, &sig) {
+                Ok(()) => {
+                    let fits = expected.is_none_or(|t| self.convertible(sig.ret, t));
+                    if fits || expected.is_none() {
+                        add((score(&sig), true), sig, &mut best);
+                    } else {
+                        errors.push((sig, None));
+                    }
+                }
+                Err(d) => errors.push((sig, Some(d))),
+            }
+        }
+        // The generic ones, for which their own types must fit exactly.
+        let exact = best.first().is_some_and(|(s, _)| s.0 == args.len());
+        if !exact {
+            for sig in self.generic_operators(&name, &key, operands, args, expected, at) {
+                let mut given = arguments(args, operands, &sig.inouts, &sig.passing);
+                match self.check_args(&mut given, &sig) {
+                    Ok(()) => add((score(&sig), false), sig, &mut best),
+                    Err(d) => errors.push((sig, Some(d))),
+                }
+            }
+        }
+        if best.is_empty() && errors.len() == 1 && errors[0].1.is_none() {
+            // The only one gives another type, which is for the caller to say.
+            best.push(((0, true), errors.pop().unwrap().0));
+        }
+        if best.len() > 1 {
+            let mut d = Diagnostic::error(at, format!("ambiguous use of operator '{}'", shown(&name)));
+            for (_, c) in &best {
+                d = d.with_note(format!("found candidate '{}'", c.display_typed()));
+            }
+            return Err(d);
+        }
+        let Some((_, sig)) = best.pop() else {
+            // One function that nearly fits says best what is wrong.
+            if let [(_, Some(d))] = errors.as_slice()
+                && is_custom(&name)
+            {
+                return Err(d.clone());
+            }
+            return Ok(None);
+        };
+        *args = arguments(args, operands, &sig.inouts, &sig.passing);
+        self.check_args(args, &sig)?;
+        for a in args.iter_mut() {
+            strip_checked(&mut a.value);
+        }
+        *target = CallTarget::Func(sig.symbol.clone());
+        e.ty = sig.ret;
+        e.span = span;
+        Ok(Some(sig.ret))
+    }
+
+    /// The instances of generic operator functions for these operands.
+    fn generic_operators(
+        &mut self,
+        name: &str,
+        key: &str,
+        operands: &[Operand],
+        args: &[Arg],
+        expected: Option<Type>,
+        at: Span,
+    ) -> Vec<FuncSig> {
+        let given = |f: &FuncDecl| {
+            let passing: Vec<Passing> = f.params.iter().map(|p| p.passing()).collect();
+            arguments(args, operands, &[], &passing)
+        };
+        let mut out = Vec::new();
+        let global: Vec<FuncDecl> =
+            self.generics_named(name).filter(|f| f.params.len() == args.len()).cloned().collect();
+        for decl in global {
+            if let Ok(symbol) = self.instantiate(&decl, &given(&decl), expected, at) {
+                out.push(self.all_sigs[&symbol].clone());
+            }
+        }
+        let mut owners: Vec<StructId> = operands.iter().filter_map(|o| self.member_owner(o.ty?)).collect();
+        owners.dedup();
+        for id in owners {
+            let keys: Vec<MethodKey> = self
+                .generic_methods
+                .keys()
+                .filter(|(i, k, l)| *i == id && k == key && l.len() == args.len())
+                .cloned()
+                .collect();
+            for k in keys {
+                let args = given(&self.generic_methods[&k].0);
+                if let Ok(Some(sig)) = self.generic_method_call(&k, &args, expected, at) {
+                    out.push(sig);
+                }
+            }
+        }
+        out
+    }
+
+    /// `a +++ b`: a call whose callee is an operator that the program
+    /// declares.
+    pub(super) fn custom_operator(&mut self, e: &mut Expr, expected: Option<Type>) -> Result<Type> {
+        let ExprKind::Call { callee: Callee::Name(name, _), args, .. } = &e.kind else { unreachable!() };
+        let name = name.clone();
+        let mut natural = Vec::new();
+        for a in args {
+            natural.push(self.operand(&a.value)?);
+        }
+        if let Some(t) = self.operator_call(e, &natural, expected)? {
+            return Ok(t);
+        }
+        if !self.operator_names.contains(&name) {
+            return Err(Diagnostic::error(e.span, format!("cannot find operator '{}' in scope", shown(&name))));
+        }
+        Err(self.no_operator(&name, &natural, e.span))
+    }
+
+    fn no_operator(&self, name: &str, natural: &[Operand], span: Span) -> Diagnostic {
+        let types: Vec<String> = natural.iter().map(|o| o.ty.map_or("_".to_string(), |t| format!("'{t}'"))).collect();
+        let text = match types.as_slice() {
+            [t] => format!("unary operator '{}' cannot be applied to an operand of type {t}", shown(name)),
+            _ => format!("binary operator '{name}' cannot be applied to operands of type {}", types.join(" and ")),
+        };
+        Diagnostic::error(span, text)
+    }
+
+    /// One of Swift's own operators, for which the program has functions.
+    pub(super) fn own_operation(&mut self, e: &mut Expr, expected: Option<Type>) -> Result<Option<Type>> {
+        match &e.kind {
+            ExprKind::Unary(op, _) if self.has_operator(unary_name(*op), e.span) => self.own_unary(e, expected),
+            ExprKind::Binary(op, ..) if self.has_operator(op.symbol(), e.span) => self.own_binary(e, expected),
+            _ => Ok(None),
+        }
+    }
+
+    /// `a op b` with one of Swift's own operators, for which the program has
+    /// functions: a call of one if it suits, or else `None`.
+    pub(super) fn own_binary(&mut self, e: &mut Expr, expected: Option<Type>) -> Result<Option<Type>> {
+        let ExprKind::Binary(op, l, r) = &e.kind else { return Ok(None) };
+        let op = *op;
+        let lt = self.operand(l)?;
+        let rt = self.operand(r)?;
+        let logic = matches!(op, BinOp::And | BinOp::Or);
+        if let (Some(a), Some(b)) = (lt.ty, rt.ty) {
+            let own = |t: Type| self.member_owner(t).is_some_and(|id| self.struct_info(id).builtin.is_none());
+            // Those of `Equatable` and `Comparable` types, and the like.
+            if !logic && !is_shift(op) && self.user_operator(op, a, b).is_some() {
+                return Ok(None);
+            }
+            // Swift's own operators on its own types, unless the program has
+            // one for just these types.
+            if a == b && !own(a) && self.operator_func(op.symbol(), a).is_none() {
+                return Ok(None);
+            }
+        }
+        let args = vec![Arg { label: None, value: (**l).clone() }, Arg { label: None, value: (**r).clone() }];
+        self.own_operator(e, op.symbol().to_string(), args, &[lt, rt], expected)
+    }
+
+    /// The same for `-a`, `!a` and `~a`.
+    pub(super) fn own_unary(&mut self, e: &mut Expr, expected: Option<Type>) -> Result<Option<Type>> {
+        let ExprKind::Unary(op, inner) = &e.kind else { return Ok(None) };
+        let name = unary_name(*op);
+        if is_literal_expr(inner) {
+            return Ok(None);
+        }
+        let t = self.operand(inner)?;
+        let args = vec![Arg { label: None, value: (**inner).clone() }];
+        self.own_operator(e, name.to_string(), args, &[t], expected)
+    }
+
+    fn own_operator(
+        &mut self,
+        e: &mut Expr,
+        name: String,
+        args: Vec<Arg>,
+        operands: &[Operand],
+        expected: Option<Type>,
+    ) -> Result<Option<Type>> {
+        let kind = ExprKind::Call { callee: Callee::Name(name, e.span), args, target: CallTarget::Unresolved };
+        let mut call = Expr::new(kind, e.span);
+        let t = self.operator_call(&mut call, operands, expected)?;
+        if t.is_some() {
+            *e = call;
+        }
+        Ok(t)
+    }
+
+    /// `a += b` where the program has a function `+=` that suits.
+    pub(super) fn own_assignment(&mut self, target: &Expr, op: BinOp, value: &Expr) -> Result<Option<Expr>> {
+        let name = format!("{}=", op.symbol());
+        if !self.has_operator(&name, target.span) || matches!(target.kind, ExprKind::OptionalEval(_)) {
+            return Ok(None);
+        }
+        let Ok(t) = self.expr(&mut target.clone(), None) else { return Ok(None) };
+        let operands = [Operand { ty: Some(t), value: target.clone() }, self.operand(value)?];
+        let args = vec![Arg { label: None, value: target.clone() }, Arg { label: None, value: value.clone() }];
+        let span = target.span.to(args[1].value.span);
+        let mut e = Expr::new(ExprKind::Nil, span);
+        Ok(self.own_operator(&mut e, name, args, &operands, None)?.map(|_| e))
+    }
+
+    /// The rules for where an operator function may be, and what it takes.
+    pub(super) fn operator_decl(&mut self, f: &FuncDecl, sig: &FuncSig, owner: Option<StructId>) -> Result<()> {
+        if !operators::is_operator(&f.name) || stdlib::is_library(f.name_span) {
+            return Ok(());
+        }
+        self.operator_names.insert(f.name.clone());
+        let name = shown(&f.name);
+        let error = |m: String| Err(Diagnostic::error(f.name_span, m));
+        let unary = name != f.name;
+        if let Some(id) = owner {
+            let own = self.nominal_type(id);
+            if f.kind != FuncKind::Static {
+                return error(format!("operator '{name}' declared in type '{own}' must be 'static'"));
+            }
+            let info = self.struct_info(id);
+            // Any instance of a generic type will do.
+            let base = |id: StructId| {
+                let info = self.struct_info(id);
+                info.type_args.as_ref().map_or(info.name.clone(), |(name, _)| name.clone())
+            };
+            let takes = sig.params.iter().any(|p| match p {
+                Type::Struct(p) | Type::Class(p) | Type::Enum(p) => base(*p) == base(id),
+                _ => false,
+            });
+            if !takes && info.builtin.is_none() {
+                return error(format!("member operator '{name}' must have at least one argument of type '{own}'"));
+            }
+        }
+        match (unary, sig.params.len()) {
+            (true, 1) | (false, 2) => Ok(()),
+            (true, _) => {
+                let word = f.name.split(' ').next().unwrap();
+                error(format!("'{word}' requires a function with one argument"))
+            }
+            (false, 1) => error("unary operator implementation must have a 'prefix' or 'postfix' modifier".to_string()),
+            _ => error("operators must have one or two arguments".to_string()),
+        }
+    }
+}
+
+pub(super) fn unary_name(op: UnOp) -> &'static str {
+    match op {
+        UnOp::Neg => "prefix -",
+        UnOp::Not => "prefix !",
+        UnOp::BitNot => "prefix ~",
+    }
+}
+
+/// The operator as written, without `prefix` or `postfix`.
+fn shown(name: &str) -> &str {
+    name.rsplit(' ').next().unwrap()
+}
+
+/// Whether `name` is an operator that Swift doesn't have.
+fn is_custom(name: &str) -> bool {
+    !matches!(
+        name,
+        "+" | "-"
+            | "*"
+            | "/"
+            | "%"
+            | "=="
+            | "!="
+            | "<"
+            | ">"
+            | "<="
+            | ">="
+            | "&&"
+            | "||"
+            | "&"
+            | "|"
+            | "^"
+            | "<<"
+            | ">>"
+            | "==="
+            | "!=="
+            | "prefix -"
+            | "prefix !"
+            | "prefix ~"
+    ) && !name.ends_with('=')
+}
+
+/// The operands as the arguments of a function with these `inout`
+/// parameters: an operator takes `x` where a function takes `&x`.
+fn arguments(args: &[Arg], operands: &[Operand], inouts: &[bool], passing: &[Passing]) -> Vec<Arg> {
+    let mut out = Vec::new();
+    for (i, (a, o)) in args.iter().zip(operands).enumerate() {
+        let value = match inouts.get(i) {
+            Some(true) => Expr::new(ExprKind::InOut(Box::new(a.value.clone())), a.value.span),
+            _ if passing.get(i) == Some(&Passing::Autoclosure) => Closure::delaying(a.value.clone()),
+            _ => o.value.clone(),
+        };
+        out.push(Arg { label: None, value });
+    }
+    out
+}

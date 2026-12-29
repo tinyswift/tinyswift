@@ -606,3 +606,124 @@ var b: some P {
         return "a"
     }
 }
+
+// an operator without a declaration: 2:6 operator implementation without matching operator declaration
+func +++ (a: Int, b: Int) -> Int { a }
+
+// an operator declared twice: 3:1 operator redeclared
+infix operator +++
+infix operator +++
+
+// an unknown precedence group: 2:22 unknown precedence group 'Adding'
+infix operator +++ : Adding
+
+// an operator inside a function: 3:5 'operator' may only be declared at file scope
+func f() {
+    infix operator +++
+}
+
+// two operators of a group without an associativity: 4:15 adjacent operators are in non-associative precedence group 'DefaultPrecedence'
+infix operator +++
+func +++ (a: Int, b: Int) -> Int { a }
+print(1 +++ 2 +++ 3)
+
+// two operators whose groups have no order: 6:15 adjacent operators are in unordered precedence groups 'Mine' and 'AdditionPrecedence'
+precedencegroup Mine {
+}
+infix operator +++ : Mine
+func +++ (a: Int, b: Int) -> Int { a }
+print(1 +++ 2 + 3)
+
+// an operator method that is not static: 3:10 operator '+' declared in type 'V' must be 'static'
+struct V {
+    func + (a: V, b: V) -> V { a }
+}
+
+// an operator that does not take its type: 3:17 member operator '+' must have at least one argument of type 'V'
+struct V {
+    static func + (a: Int, b: Int) -> Int { a }
+}
+
+// labels of an operator: 3:11 operator cannot have keyword arguments
+infix operator +++
+func +++ (left a: Int, b: Int) -> Int { a }
+
+// a modifier that an operator does not take: 3:1 'infix' modifier is not required or allowed on func declarations
+infix operator +++
+infix func +++ (a: Int, b: Int) -> Int { a }
+
+// a prefix operator without its modifier: 3:6 unary operator implementation must have a 'prefix' or 'postfix' modifier
+prefix operator +++
+func +++ (a: Int) -> Int { a }
+
+// a prefix function that is not an operator: 2:13 'prefix' requires a function with an operator identifier
+prefix func f(a: Int) -> Int { a }
+
+// a group for a prefix operator: 2:21 only infix operators may declare a precedence
+prefix operator +++ : AdditionPrecedence
+
+// an operator without a kind: 2:1 operator must be declared as 'prefix', 'postfix', or 'infix'
+operator +++
+
+// a postfix operator that starts with a question mark: 2:18 postfix operator names starting with '?' or '!' are disallowed to avoid collisions with built-in unwrapping operators
+postfix operator ?+
+
+// an operator that Swift keeps: 2:16 cannot declare a custom 'infix' '=' operator
+infix operator =
+
+// a precedence group declared twice: 3:17 precedence group redeclared
+precedencegroup A {}
+precedencegroup A {}
+
+// a key that precedence groups do not have: 3:5 'binds' is not a valid precedence group attribute
+precedencegroup A {
+    binds: left
+}
+
+// a custom operator for the wrong types: 4:13 cannot convert value of type 'String' to specified type 'Int'
+infix operator +++
+func +++ (a: Int, b: Int) -> Int { a }
+print(1 +++ "x")
+
+// an operator that changes a constant: 6:1 cannot assign to value: 'v' is a 'let' constant
+struct V {
+    static func += (a: inout V, b: V) {}
+}
+let v = V()
+v += V()
+
+// an operator that throws: 5:25 call can throw but is not marked with 'try'
+struct E: Error {}
+infix operator +++
+func +++ (a: Int, b: Int) throws -> Int { throw E() }
+func f() throws { print(1 +++ 2) }
+
+// an operator between types that have none: 6:7 binary operator '+' cannot be applied to operands of type 'V' and 'Int'
+struct V {
+    static func + (a: V, b: V) -> V { a }
+}
+let v = V()
+print(v + 1)
+
+// an operator used before its declaration: ok
+print(2 ** 3 ** 2, 2 * 3 ** 2)
+func ** (a: Int, b: Int) -> Int {
+    var r = 1
+    for _ in 0..<b { r *= a }
+    return r
+}
+infix operator ** : Power
+precedencegroup Power {
+    associativity: right
+    higherThan: MultiplicationPrecedence
+}
+
+// an operator of a type that takes only an optional of it: 3:17 member operator '+' must have at least one argument of type 'V'
+struct V {
+    static func + (a: V?, b: Int) -> Int { b }
+}
+
+// an operator of a generic type for one of its instances: ok
+struct V<T> {
+    static func + (a: V<Int>, b: Int) -> Int { b }
+}

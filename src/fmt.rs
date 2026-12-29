@@ -21,6 +21,7 @@
 
 use crate::diag::{Diagnostic, Result, Span};
 use crate::lexer::{self, Tok, Token};
+use crate::operators::Fix;
 
 const INDENT: &str = "    ";
 
@@ -119,7 +120,9 @@ fn generics(toks: &[Token]) -> Vec<bool> {
     use crate::ast::BinOp;
     let mut out = vec![false; toks.len()];
     for i in 1..toks.len() {
-        if toks[i].tok != Tok::Lt || toks[i].space_before || !generic_name(&toks[i - 1].tok) {
+        // `func +++ <T>(...)`
+        let operator = i > 1 && toks[i - 2].tok == Tok::Func && matches!(toks[i - 1].tok, Tok::Custom(..));
+        if toks[i].tok != Tok::Lt || !operator && (toks[i].space_before || !generic_name(&toks[i - 1].tok)) {
             continue;
         }
         let mut depth = 0;
@@ -226,7 +229,8 @@ fn spaced_op(t: &Tok) -> bool {
         | Tok::OrOr
         | Tok::Amp
         | Tok::QuestionQuestion
-        | Tok::OpEq(_) => true,
+        | Tok::OpEq(_)
+        | Tok::Custom(Fix::Infix, _) => true,
         _ => false,
     }
 }
@@ -317,7 +321,9 @@ impl<'a> Printer<'a> {
             indent -= 1;
         }
         let in_brace = self.stack.last().is_none_or(|o| o.brace);
-        let continues = match self.prev_last.map(|t| &self.toks[t].tok) {
+        // `prefix operator √` ends there.
+        let declares = |t: usize| t > 0 && matches!(&self.toks[t - 1].tok, Tok::Ident(n) if n == "operator");
+        let continues = match self.prev_last.filter(|&t| !declares(t)).map(|t| &self.toks[t].tok) {
             Some(Tok::Comma) => in_brace,
             Some(t) => spaced_op(t),
             None => false,
@@ -400,10 +406,19 @@ impl<'a> Printer<'a> {
         (left, right)
     }
 
+    /// The word before the operator at `line[j - 1]`, if the two declare it
+    /// or a function for it.
+    fn named_by(&self, line: &[usize], j: usize) -> Option<Tok> {
+        let word = self.tok(line[j.checked_sub(2)?])?;
+        let names = *word == Tok::Func || matches!(word, Tok::Ident(n) if n == "operator");
+        names.then(|| word.clone())
+    }
+
     fn binary(&self, line: &[usize], j: usize) -> bool {
         let Kind::Tok(t) = self.items[line[j]].kind else { return false };
         let op = match &self.toks[t].tok {
             Tok::Lt | Tok::Gt | Tok::Op(crate::ast::BinOp::Shr) => !self.generic[t],
+            Tok::Custom(..) if self.named_by(line, j + 1).is_some() => return false,
             tok => spaced_op(tok),
         };
         op && {
@@ -432,6 +447,15 @@ impl<'a> Printer<'a> {
         } else {
             None
         };
+        if matches!(&a, Tok::Ident(n) if n == "operator") && matches!(b, Tok::Custom(..)) {
+            return true;
+        }
+        if matches!(a, Tok::Custom(..))
+            && matches!(b, Tok::Colon | Tok::LParen | Tok::Lt)
+            && matches!(self.named_by(line, j), Some(Tok::Func | Tok::Ident(_)))
+        {
+            return orig;
+        }
         if matches!(a, Tok::LParen | Tok::LBracket) || matches!(b, Tok::RParen | Tok::RBracket) {
             return false;
         }

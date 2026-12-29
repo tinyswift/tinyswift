@@ -7,6 +7,7 @@
 
 use crate::ast::*;
 use crate::diag::{Diagnostic, Result, Span};
+use crate::operators;
 use crate::parser::{FAILABLE, NO_VALUE, STATIC_SETTER};
 use std::collections::{HashMap, HashSet};
 
@@ -26,6 +27,7 @@ mod json;
 mod library_members;
 mod members;
 mod moves;
+mod operator_calls;
 mod parallel;
 mod protocols;
 mod redeclared;
@@ -725,6 +727,7 @@ fn check_program(mut program: Program, intrinsics: bool, standins: Option<standi
         method_overloads: HashMap::new(),
         module_overloads: std::mem::take(&mut program.overloads),
         decl_modules: program.decl_modules.clone(),
+        operator_names: HashSet::new(),
         type_params: HashMap::new(),
         instances: HashMap::new(),
         pending: Vec::new(),
@@ -2068,6 +2071,8 @@ struct Checker {
     module_overloads: HashMap<String, Vec<(String, u8)>>,
     /// `Program::decl_modules`.
     decl_modules: HashMap<String, String>,
+    /// The operators that the program has functions for.
+    operator_names: HashSet<String>,
     /// While resolving types of a generic instance: its type arguments.
     type_params: HashMap<String, Type>,
     /// Instances made so far: (name, labels, type arguments) to symbol.
@@ -2634,7 +2639,9 @@ impl Checker {
         let saved = std::mem::replace(&mut self.sig_owner, owner.map(|o| o.0));
         let r = self.signature_inner(f, owner);
         self.sig_owner = saved;
-        r
+        let sig = r?;
+        self.operator_decl(f, &sig, owner.map(|o| o.0))?;
+        Ok(sig)
     }
 
     fn signature_inner(&mut self, f: &FuncDecl, owner: Option<(StructId, bool)>) -> Result<FuncSig> {
@@ -2653,7 +2660,7 @@ impl Checker {
             Some((id, _)) => format!("{}.{}", self.struct_info(id).name, member_key(f.kind, &f.name).replace(' ', ".")),
             // `main` is the program's entry point on the tinyIR backends.
             None if f.name == "main" && labels.is_empty() => "main$".to_string(),
-            None => f.name.clone(),
+            None => f.name.replace(' ', "."),
         };
         for l in &labels {
             symbol.push_str("__");
@@ -4419,6 +4426,12 @@ impl Checker {
                     self.inout_copies.insert(name.clone());
                 }
             }
+            StmtKind::Assign { target, op: AssignOp::Compound(op), value }
+                if let Some(call) = self.own_assignment(target, *op, value)? =>
+            {
+                self.check_effects(&call)?;
+                s.kind = StmtKind::Expr(call);
+            }
             // `(a, b) = (b, a)`: evaluate the value, then assign each element.
             StmtKind::Assign { target: Expr { kind: ExprKind::Tuple(elems), .. }, op: AssignOp::Assign, value } => {
                 let span = s.span;
@@ -5600,6 +5613,9 @@ impl Checker {
         self.rewrite_random(e);
         if matches!(&e.kind, ExprKind::Member(_, n, _) if n == "value") {
             self.throwing_task_value(e)?;
+        }
+        if let Some(t) = self.own_operation(e, expected)? {
+            return Ok(t);
         }
         let ty = match &mut e.kind {
             ExprKind::Try(kind, x) => self.try_expr(*kind, x, expected)?,
@@ -7238,6 +7254,11 @@ impl Checker {
             let r = self.call(e, expected);
             strip_checked(e);
             return r;
+        }
+        if let ExprKind::Call { callee: Callee::Name(n, _), target: CallTarget::Unresolved, .. } = &e.kind
+            && operators::is_operator(n)
+        {
+            return self.custom_operator(e, expected);
         }
         if let Some(t) = self.extension_call(e, expected)? {
             return Ok(t);

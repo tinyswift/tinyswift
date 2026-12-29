@@ -18,6 +18,7 @@ pub mod modules;
 #[cfg(feature = "cranelift")]
 pub mod native;
 pub mod noalloc;
+pub mod operators;
 pub mod package;
 pub mod parallel;
 pub mod parser;

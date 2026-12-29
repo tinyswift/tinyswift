@@ -2,6 +2,8 @@
 
 use crate::ast::BinOp;
 use crate::diag::{Diagnostic, Result, SourceFile, Span};
+use crate::operators::{self, Declared, Fix};
+use std::rc::Rc;
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum StrPart {
@@ -84,6 +86,9 @@ pub enum Tok {
     /// Their compound assignments (`&=`, `<<=`, `&+=`, ...).
     OpEq(BinOp),
     Tilde,
+    /// An operator that the program declares, or the name of an operator
+    /// function.
+    Custom(Fix, String),
     HalfOpen, // ..<
     Closed,   // ...
     Eof,
@@ -97,6 +102,7 @@ impl Tok {
             Tok::Float(v) => format!("floating-point literal '{v}'"),
             Tok::Str(_) => "string literal".into(),
             Tok::Eof => "end of file".into(),
+            Tok::Custom(_, op) => format!("'{op}'"),
             other => format!("'{}'", other.spelling()),
         }
     }
@@ -180,7 +186,7 @@ impl Tok {
             Tok::Tilde => "~",
             Tok::HalfOpen => "..<",
             Tok::Closed => "...",
-            Tok::Ident(_) | Tok::Int(_) | Tok::Float(_) | Tok::Str(_) | Tok::Eof => "",
+            Tok::Ident(_) | Tok::Int(_) | Tok::Float(_) | Tok::Str(_) | Tok::Custom(..) | Tok::Eof => "",
         }
     }
 }
@@ -197,17 +203,19 @@ pub struct Token {
 }
 
 pub fn lex(src: &str) -> Result<Vec<Token>> {
-    Lexer { src: src.as_bytes(), text: src, pos: 0, base: 0 }.run()
+    let operators = Rc::new(Declared::scan(src));
+    Lexer { src: src.as_bytes(), text: src, pos: 0, base: 0, operators }.run()
 }
 
 /// The tokens of a module's files, one file after the other, each ending
 /// with `Tok::Eof`.
 pub fn lex_files(file: &SourceFile) -> Result<Vec<Token>> {
     let mut out = Vec::new();
+    let operators = Rc::new(Declared::scan(&file.text));
     for i in 0..file.file_count() {
         let base = file.file_start(i);
         let text = &file.text[base..file.file_end(i)];
-        out.append(&mut Lexer { src: text.as_bytes(), text, pos: 0, base }.run()?);
+        out.append(&mut Lexer { src: text.as_bytes(), text, pos: 0, base, operators: operators.clone() }.run()?);
     }
     Ok(out)
 }
@@ -218,6 +226,8 @@ struct Lexer<'a> {
     pos: usize,
     /// Offset of `text` within the original file (for interpolations).
     base: usize,
+    /// The operators that the program declares.
+    operators: Rc<Declared>,
 }
 
 impl<'a> Lexer<'a> {
@@ -292,7 +302,16 @@ impl<'a> Lexer<'a> {
                 return Ok(out);
             }
             let after_dot = matches!(out.last(), Some(Token { tok: Tok::Dot, .. }));
-            let tok = if after_dot && self.peek().is_ascii_digit() {
+            let names = match out.last().map(|t: &Token| &t.tok) {
+                Some(Tok::Func) => true,
+                Some(Tok::Ident(w)) => w == "operator",
+                _ => false,
+            };
+            let op = if names { operators::declared_name(self.text, self.pos) } else { "" };
+            let tok = if !op.is_empty() {
+                self.pos += op.len();
+                Tok::Custom(Fix::Infix, op.to_string())
+            } else if after_dot && self.peek().is_ascii_digit() {
                 self.tuple_index(start)?
             } else {
                 self.next_tok(start)?
@@ -303,6 +322,12 @@ impl<'a> Lexer<'a> {
 
     fn next_tok(&mut self, start: usize) -> Result<Tok> {
         let c = self.peek();
+        if (c.is_ascii_punctuation() || c >= 0x80)
+            && let Some((fix, op)) = self.operators.at(self.text, self.pos)
+        {
+            self.pos += op.len();
+            return Ok(Tok::Custom(fix, op));
+        }
         if c.is_ascii_alphabetic() || c == b'_' || c >= 0x80 {
             return Ok(self.ident());
         }
@@ -674,6 +699,7 @@ impl<'a> Lexer<'a> {
                                 text: &self.text[..inner_end],
                                 pos: inner_start,
                                 base: self.base,
+                                operators: self.operators.clone(),
                             };
                             let mut toks = Vec::new();
                             loop {
@@ -801,7 +827,13 @@ impl<'a> Lexer<'a> {
                     continue;
                 }
                 b'/' if multiline && rest.starts_with(b"/*") => {
-                    let mut comment = Lexer { src: self.src, text: self.text, pos: i, base: self.base };
+                    let mut comment = Lexer {
+                        src: self.src,
+                        text: self.text,
+                        pos: i,
+                        base: self.base,
+                        operators: self.operators.clone(),
+                    };
                     comment.skip_trivia().ok()?;
                     i = comment.pos;
                     continue;

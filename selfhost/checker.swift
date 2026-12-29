@@ -1637,6 +1637,8 @@ struct Checker {
     var staticDecls: [String: StaticDecl] = [:]
     var rawValues: [String: [String]] = [:]
     var rewrite: Rewrite? = nil
+    // The operators that the program has functions for.
+    var operatorNames: [String: Bool] = [:]
     var exprDepth = 0
     var operands: (Ty, Ty) = (.void, .void)
     var lastSubscript: CallRecord? = nil
@@ -3886,6 +3888,7 @@ struct Checker {
         if let o = owner, f.consuming {
             sig.consumingSelf = structs[o]!.noncopyable
         }
+        try operatorDecl(f, sig, owner)
         return sig
     }
 
@@ -7351,6 +7354,10 @@ struct Checker {
             }
             return
         }
+        if let call = try ownAssignment(target, op, value) {
+            _ = try expr(call, nil)
+            return
+        }
         if op == "=" {
             switch target.kind {
             case .name(let n):
@@ -7985,6 +7992,9 @@ struct Checker {
         case .paren(let inner):
             return try expr(inner, expected)
         case .unary(let op, let inner):
+            if let t = try ownOperation(e, expected) {
+                return t
+            }
             let t = try expr(inner, expected)
             var ok = false
             switch op {
@@ -8003,6 +8013,9 @@ struct Checker {
             }
             return t
         case .binary(let op, let l, let r):
+            if let t = try ownOperation(e, expected) {
+                return t
+            }
             return try binary(op, l, r, expected)
         case .ternary(let c, let a, let b):
             try cond(c)
@@ -9840,6 +9853,9 @@ struct Checker {
         switch callee {
         case .name(let n):
             name = n
+            if isOperator(n) {
+                return try operatorCall(n, args, expected)
+            }
             if !isVariable(n) {
                 if ["Array", "Dictionary", "String", "Character", "Int", "Double"].contains(n),
                     let made = libraryInit(n, args)
@@ -13072,6 +13088,10 @@ struct Mover {
                     try expr(t, "borrow")
                 }
             }
+            return
+        }
+        if let call = try? c.ownAssignment(target, op, value) {
+            try expr(call, "copy")
             return
         }
         c.assignTarget = true

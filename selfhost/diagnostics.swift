@@ -98,7 +98,7 @@ final class Sources {
             }
             return end
         }
-        var lexer = Lexer(src: chars, end: chars.count, pos: at, inner: true)
+        var lexer = Lexer(src: chars, end: chars.count, pos: at, inner: true, operators: DeclaredOperators(chars))
         _ = try? lexer.next(at)
         return lexer.pos
     }

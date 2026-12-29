@@ -227,6 +227,10 @@ extension Lower {
             drop(try lower(call, nil))
             return
         }
+        if let call = try c.ownAssignment(target, o, value) {
+            drop(try lower(call, nil))
+            return
+        }
         if let call = c.staticSet(target, o, value) {
             drop(try lower(call, nil))
             return

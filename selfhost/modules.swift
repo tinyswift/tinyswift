@@ -273,10 +273,11 @@ func fileTokens(_ chars: [Character], _ sources: SourceFiles, _ conditions: Cond
     known.modules = sources.dependencies
     var tokens: [[Token]] = []
     let starts = sources.starts
+    let operators = DeclaredOperators(chars)
     for k in 0..<starts.count {
         // (A line break separates the files.)
         let end = k + 1 < starts.count ? starts[k + 1] - 1 : chars.count
-        var lexer = Lexer(src: chars, end: end, pos: starts[k], inner: false)
+        var lexer = Lexer(src: chars, end: end, pos: starts[k], inner: false, operators: operators)
         tokens.append(try lexer.run())
     }
     for k in 0..<tokens.count {
@@ -291,11 +292,11 @@ func fileTokens(_ chars: [Character], _ sources: SourceFiles, _ conditions: Cond
 func parseProgram(
     _ names: [String], _ chars: [Character], _ sources: SourceFiles, _ library: Library, _ all: [[Token]]
 ) throws -> File {
-    let tokens = qualify(all, sources)
+    let (tokens, operators) = try resolveOperators(qualify(all, sources))
     var files: [File] = []
     for k in 0..<tokens.count {
         let source = SourceText(names[k], chars, sources.starts[k])
-        files.append(try parseTokens(tokens[k], sources.dependencies, source))
+        files.append(try parseTokens(tokens[k], sources.dependencies, source, operators))
     }
     return try moduleFile(names, try resolveNames(files, sources, library))
 }
