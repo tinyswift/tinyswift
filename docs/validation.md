@@ -70,7 +70,7 @@ The features that Swift's tests use most and tinyswift lacks:
 * **Protocols:** default associated types, generic requirements, `where`
   clauses on types, the `Collection` family, extensions of `Sequence`,
   `Hasher` and `hash(into:)`, `ExpressibleBy...Literal`.
-* **Declarations:** `willSet` and `didSet`, property wrappers, result
+* **Declarations:** property wrappers, result
   builders, macros, `callAsFunction`, globals without an initial value.
 * **Expressions:** `type(of:)`, `inout` in function types (so no
   `reduce(into:)`), names of types used as functions (`map(String.init)`),

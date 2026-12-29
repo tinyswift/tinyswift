@@ -1006,7 +1006,7 @@ struct S { var x: Int { get { 1 } didSet { } } }
 // a constant with an observer: 2:12 'let' declarations cannot be observing properties
 struct S { let x = 1 { didSet {} } }
 
-// an old value of the wrong type: 4:29 cannot convert value of type 'Int' to specified type 'String'
+// an old value of the wrong type: 4:34 cannot convert value of type 'Int' to specified type 'String'
 struct S {
     var x: Int {
         didSet { let y: String = oldValue; print(y) }
