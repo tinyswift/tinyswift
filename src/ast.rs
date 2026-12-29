@@ -1141,6 +1141,27 @@ pub struct EnumDecl {
     pub statics: Vec<StaticDecl>,
 }
 
+/// The hidden enum whose static properties hold the global variables of a
+/// module's files other than `main.swift` (Swift initializes those lazily),
+/// and the computed global variables.
+pub const FILE_GLOBALS: &str = "__tsGlobals";
+
+impl EnumDecl {
+    pub fn globals(name_span: Span, methods: Vec<FuncDecl>, statics: Vec<StaticDecl>) -> Self {
+        EnumDecl {
+            name: FILE_GLOBALS.into(),
+            name_span,
+            generics: Vec::new(),
+            conforms: Vec::new(),
+            raw_type: None,
+            noncopyable: false,
+            cases: Vec::new(),
+            methods,
+            statics,
+        }
+    }
+}
+
 /// `protocol P: Q { requirements }`
 #[derive(Clone, Debug)]
 pub struct ProtocolDecl {

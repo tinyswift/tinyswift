@@ -567,3 +567,42 @@ class E: M { override var y: Int { 3 } }
 // a name before one with a type and a value: 3:5 type annotation missing in pattern
 var a, b: Int
 var c, d: Int = 3
+
+// a computed variable among others: 2:1 'var' declarations with multiple variables cannot have explicit getters/setters
+var a: Int, b: Int {
+    return 4
+}
+
+// a computed variable before others: 2:5 'var' declarations with multiple variables cannot have explicit getters/setters
+var a: Int {
+    return 4
+}, b: Int
+
+// assigning to a computed global without a setter: 3:1 cannot assign to value: 'x' is a get-only property
+var x: Int { 3 }
+x = 4
+
+// a computed global twice: 3:5 invalid redeclaration of 'x'
+var x: Int { 3 }
+var x = 4
+
+// assigning to a static property without a setter: 3:1 cannot assign to property: 'x' is a get-only property
+struct S { static var x: Int { 3 } }
+S.x = 4
+
+// a computed global before the global it reads has its value: 3:5 variable 'g' used by function definition before being initialized
+var g: Int
+var x: Int { g }
+g = 1
+
+// a computed global with an opaque type of two types: 5:5 function declares an opaque return type, but the return statements in its body do not have matching underlying types
+protocol P {}
+extension Int: P {}
+extension String: P {}
+var b: some P {
+    if 3 > 2 {
+        return 4
+    } else {
+        return "a"
+    }
+}

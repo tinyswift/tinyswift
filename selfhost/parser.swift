@@ -1345,6 +1345,13 @@ func isSelf(_ e: Expr) -> Bool {
     return false
 }
 
+// The hidden enum whose static properties hold the global variables of a
+// module's files other than `main.swift` (Swift initializes those lazily),
+// and the computed global variables.
+let globalsEnum = "__tsGlobals"
+// The static function that sets the static property (or computed global)
+// whose name follows.
+let staticSetter = "$set_"
 // What `return nil` throws in an initializer `init?`.
 let noValue = "__NoValue"
 // The static function that stands for the calls of an `init?`.
@@ -2905,8 +2912,43 @@ struct Parser {
     }
 
     // A file's declarations and statements, up to the end of the input.
+    // At `var name: T {`, a computed variable: goes to its `{`.
+    mutating func computedGlobal() throws -> (String, Int, TypeRef)? {
+        if !isPunct("var") || identAt(1).isEmpty || !isPunctAt(2, ":") {
+            return nil
+        }
+        let name = identAt(1)
+        let saved = pos
+        let start = here()
+        _ = bump()
+        let place = here()
+        _ = bump()
+        _ = bump()
+        if let ty = try? typeRef(), isPunct("{") {
+            if let last = sameAccess.last, last.1 == place {
+                throw severalComputed(start)
+            }
+            if !observed() {
+                return (name, place, ty)
+            }
+        }
+        pos = saved
+        return nil
+    }
+
+    func severalComputed(_ place: Int) -> ParseError {
+        return ParseError(message: "'var' declarations with multiple variables cannot have explicit getters/setters", at: place)
+    }
+
+    // Whether the `{` here starts property observers.
+    func observed() -> Bool {
+        return (identAt(1) == "willSet" || identAt(1) == "didSet") && (isPunctAt(2, "{") || isPunctAt(2, "("))
+    }
+
     mutating func file() throws -> File {
         var out: [Item] = []
+        // The computed variables.
+        var globals = TypeBody()
         while !atEnd() {
             out += nested
             nested = []
@@ -3072,6 +3114,15 @@ struct Parser {
                 out.append(.typeDecl(try classDecl()))
                 try endOfStmt()
             } else {
+                if let found = try computedGlobal() {
+                    let (name, place, ty) = found
+                    try computed(&globals, name, place, ty, true)
+                    if isPunct(",") {
+                        throw severalComputed(place)
+                    }
+                    try endOfStmt()
+                    continue
+                }
                 out.append(.statement(try stmt()))
                 for s in after {
                     out.append(.statement(s))
@@ -3081,6 +3132,12 @@ struct Parser {
         }
         out += nested
         nested = []
+        if !globals.methods.isEmpty {
+            out.append(
+                    .enumDecl(
+                    EnumDecl(
+                        name: globalsEnum, generics: [], rawType: nil, conforms: [], body: globals, nameAt: globals.methods[0].nameAt)))
+        }
         return File(
             items: out, imports: imports, tests: tests, exposes: exposes, exposed: exposed, exposedAt: exposedAt,
             cdecls: cdecls,
@@ -3964,16 +4021,13 @@ struct Parser {
             body.methods.append(accessorDecl(name, ty, index, g, isStatic ? "staticGetter" : "getter", start, place))
             body.methods[body.methods.count - 1].endAt = getterEnd
             if let s = setter {
-                if isStatic {
-                    throw ParseError(
-                        message: "static computed properties with a setter are not supported yet", at: setterAt)
-                }
                 let param = FuncParam(
                     label: nil, name: setterName, type: ty, defaultValue: nil, isInout: false, convention: "",
                     at: setterAt)
-                var f = accessorDecl(name, nil, index + [param], s, "setter", start, place)
+                var f = accessorDecl(
+                    isStatic ? staticSetter + name : name, nil, index + [param], s, isStatic ? "static" : "setter", start, place)
                 f.endAt = setterEnd
-                f.isMutating = true
+                f.isMutating = !isStatic
                 body.methods.append(f)
             }
         } else {

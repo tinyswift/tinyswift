@@ -1432,6 +1432,9 @@ struct GenericMethod {
     let outer: [String: Ty]
 }
 
+let mismatchedResults =
+    "function declares an opaque return type, but the return statements in its body do not have matching underlying types"
+
 struct PendingBody {
     let decl: FuncDecl
     let sig: Sig
@@ -2499,9 +2502,14 @@ struct Checker {
             return .variable(v)
         }
         // Globals declared outside `main.swift`.
-        if let g = structs[globalsEnum], var v = g.statics[name] {
-            v.label = nil
-            return .variable(v)
+        if let g = structs[globalsEnum] {
+            if var v = g.statics[name] {
+                v.label = nil
+                return .variable(v)
+            }
+            for get in g.staticGetters where get.name == name {
+                return .variable(VarInfo(ty: get.ret, mutable: false))
+            }
         }
         return .none
     }
@@ -2621,6 +2629,55 @@ struct Checker {
             add(p.decl, p.owner)
         }
         return out
+    }
+
+    // The type (or the hidden one of globals) whose computed static property
+    // `e` is, and its name.
+    func staticComputed(_ e: Expr) -> (String, String)? {
+        switch e.kind {
+        case .name(let n):
+            for k in 1..<scopes.count where scopes[k][n] != nil {
+                return nil
+            }
+            if case .selfField = lookup(n) {
+                return nil
+            }
+            if let s = staticCtx, structs[s]!.statics[n] != nil || structs[s]!.staticGetters.contains(where: { $0.name == n }) {
+                return structs[s]!.statics[n] == nil ? (s, n) : nil
+            }
+            if scopes[0][n] == nil, let g = structs[globalsEnum], g.staticGetters.contains(where: { $0.name == n }) {
+                return (globalsEnum, n)
+            }
+            return nil
+        case .member(let base, let n):
+            var owner = typeNamed(base)
+            if case .typeExpr(let t) = base.kind {
+                var c = self
+                if let bt = try? c.resolveValue(t) {
+                    owner = memberOwner(bt)
+                }
+            }
+            if let s = owner, let info = structs[s], info.statics[n] == nil,
+                info.staticGetters.contains(where: { $0.name == n })
+            {
+                return (s, n)
+            }
+            return nil
+        default:
+            return nil
+        }
+    }
+
+    // `target op value` for a computed static property or global: a call of
+    // what sets it.
+    func staticSet(_ target: Expr, _ op: String, _ value: Expr) -> Expr? {
+        guard let found = staticComputed(target) else {
+            return nil
+        }
+        let (owner, n) = found
+        let new = op == "=" ? value : Expr.binary(String(op.dropLast()), target, value).placed(target.at, end: value.end)
+        let call = Expr.call(.method(.name(owner), staticSetter + n), [Arg(label: "", value: new)])
+        return call.placed(target.at, end: value.end)
     }
 
     func isVariable(_ name: String) -> Bool {
@@ -4500,6 +4557,12 @@ struct Checker {
                 do {
                     let sig = try signature(w.f, w.owner)
                     try funcBody(w.f, sig, w.owner)
+                } catch let error as CheckError {
+                    var e = error
+                    if e.message == mismatchedResults {
+                        (e.at, e.end) = (w.f.nameAt, noPlace)
+                    }
+                    failure = e
                 } catch {
                     failure = error
                 }
@@ -6374,7 +6437,7 @@ struct Checker {
                     if !same(first, t) {
                         throw CheckError(
                             message:
-                            "function declares an opaque return type, but the return statements in its body do not have matching underlying types", at: e.at, end: e.end
+                            mismatchedResults, at: e.at, end: e.end
                         )
                             .noted("return statement has underlying type '\(display(t))', another has '\(display(first))'")
                     }
@@ -7141,6 +7204,14 @@ struct Checker {
         let around = enter(target0)
         defer { access.place = around }
         let target = access.shared.isEmpty ? target0 : renamed(target0)
+        if let found = staticComputed(target) {
+            let (s, n) = found
+            if structs[s]!.staticMethods.contains(where: { $0.name == staticSetter + n }) {
+                return true
+            }
+            let what = s == globalsEnum ? "value" : "property"
+            throw CheckError(message: "cannot assign to \(what): '\(n)' is a get-only property")
+        }
         var base = Expr.selfRef
         var field = ""
         if case .subscriptExpr(let b, let index) = target.kind, let s = try subscriptOwner(try expr(b, nil), index) {
@@ -7197,6 +7268,9 @@ struct Checker {
             return false
         }
         if typeNamed(base) != nil {
+            return false
+        }
+        if case .typeExpr = base.kind {
             return false
         }
         let bt = try expr(base, nil)
@@ -14432,6 +14506,7 @@ func moduleFile(_ names: [String], _ files: [File]) throws -> File {
     var finals: [String] = []
     var inlineArrays: [Int] = []
     var statics: [StaticDecl] = []
+    var computed: [FuncDecl] = []
     var access: [Int: AccessMark] = [:]
     var bodies: [BodyMark] = []
     var required: [Int] = []
@@ -14457,6 +14532,10 @@ func moduleFile(_ names: [String], _ files: [File]) throws -> File {
         convenience += files[k].convenienceInits
         tests += files[k].tests
         for item in files[k].items {
+            if case .enumDecl(let d) = item, d.name == globalsEnum {
+                computed += d.body.methods
+                continue
+            }
             guard case .statement(let st) = item, k != main else {
                 items.append(item)
                 continue
@@ -14486,18 +14565,21 @@ func moduleFile(_ names: [String], _ files: [File]) throws -> File {
             }
         }
     }
-    if !statics.isEmpty {
+    if !statics.isEmpty || !computed.isEmpty {
         var body = TypeBody()
         body.statics = statics
-        items.append(.enumDecl(EnumDecl(name: globalsEnum, generics: [], rawType: nil, conforms: [], body: body, nameAt: statics[0].nameAt)))
+        body.methods = computed
+        items.append(
+                .enumDecl(
+                EnumDecl(
+                    name: globalsEnum, generics: [], rawType: nil, conforms: [], body: body,
+                    nameAt: computed.isEmpty ? statics[0].nameAt : computed[0].nameAt)))
     }
     return File(
         items: items, imports: imports, tests: tests, exposes: exposes, exposed: exposed, exposedAt: exposedAt,
         cdecls: cdecls, uncheckedSendable: unchecked, finalClasses: finals, requiredInits: required, convenienceInits: convenience, inlineArrays: inlineArrays, access: access,
         bodies: bodies, unsafeSpans: unsafeSpans, unsafeFunctions: unsafeFunctions, sources: files[0].sources, overloads: files[0].overloads)
 }
-
-let globalsEnum = "__tsGlobals"
 
 // How many characters to insert, remove or replace to turn `a` into `b`.
 func editDistance(_ a: String, _ b: String) -> Int {

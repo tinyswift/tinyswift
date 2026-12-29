@@ -770,11 +770,41 @@ impl Parser {
         ty.map(|t| alone.then_some(t))
     }
 
+    /// At `var name: T {`, a computed variable: goes to its `{`.
+    fn computed_global(&mut self) -> Result<Option<(String, Span, TypeRef)>> {
+        let (Tok::Var, Tok::Ident(name), Tok::Colon) = (self.peek(), self.peek_at(1), self.peek_at(2)) else {
+            return Ok(None);
+        };
+        let name = name.clone();
+        let saved = self.pos;
+        let start = self.bump().span;
+        let span = self.bump().span;
+        self.bump();
+        match self.type_ref() {
+            Ok(_) if *self.peek() == Tok::LBrace && self.same_access.last().is_some_and(|s| s.1 == span.start) => {
+                Err(several_computed(start))
+            }
+            Ok(ty) if *self.peek() == Tok::LBrace && !self.observed() => Ok(Some((name, span, ty))),
+            _ => {
+                self.pos = saved;
+                Ok(None)
+            }
+        }
+    }
+
+    /// Whether the `{` here starts property observers.
+    fn observed(&self) -> bool {
+        matches!(self.peek_at(1), Tok::Ident(n) if n == "willSet" || n == "didSet")
+            && matches!(self.peek_at(2), Tok::LBrace | Tok::LParen)
+    }
+
     fn program(&mut self) -> Result<Program> {
         let mut items = Vec::new();
         let mut tests = Vec::new();
         let mut exposes = Vec::new();
         let mut cdecls = Vec::new();
+        // The computed variables.
+        let mut globals = TypeBody::default();
         loop {
             if *self.peek() == Tok::Eof {
                 // The end of a file; the last one's token stays.
@@ -957,12 +987,21 @@ impl Parser {
             {
                 items.push(Item::Struct(self.class_decl()?));
                 self.end_of_stmt()?;
+            } else if let Some((name, span, ty)) = self.computed_global()? {
+                self.computed(&mut globals, name, span, ty, true, Vec::new())?;
+                if *self.peek() == Tok::Comma {
+                    return Err(several_computed(span));
+                }
+                self.end_of_stmt()?;
             } else {
                 items.push(Item::Stmt(self.stmt()?));
                 items.extend(self.after.drain(..).map(Item::Stmt));
             }
         }
         items.append(&mut self.nested_aliases);
+        if let Some(first) = globals.methods.first() {
+            items.push(Item::Enum(EnumDecl::globals(first.name_span, globals.methods, Vec::new())));
+        }
         let imports = std::mem::take(&mut self.imports);
         let mut inline_arrays = std::mem::take(&mut self.inline_arrays);
         inline_arrays.sort_unstable();
@@ -1977,12 +2016,6 @@ impl Parser {
             ));
             body.methods.last_mut().unwrap().body_end = Some(end.end);
             if let Some((pname, b, span)) = setter {
-                if is_static {
-                    return Err(Diagnostic::error(
-                        span,
-                        "static computed properties with a setter are not supported yet",
-                    ));
-                }
                 let param = Param {
                     label: None,
                     name: pname,
@@ -1997,7 +2030,11 @@ impl Parser {
                 };
                 let mut params = index;
                 params.push(param);
-                body.methods.push(self.accessor(&name, name_span, None, params, b, FuncKind::Setter, is_static, start));
+                let (kind, name) = match is_static {
+                    true => (FuncKind::Static, format!("{STATIC_SETTER}{name}")),
+                    false => (FuncKind::Setter, name),
+                };
+                body.methods.push(self.accessor(&name, name_span, None, params, b, kind, is_static, start));
             }
         } else {
             let g = self.func_body_block()?;
@@ -4714,10 +4751,18 @@ const PREC_ADD: u8 = 6;
 const PREC_MUL: u8 = 7;
 const PREC_SHIFT: u8 = 8;
 
+/// The static function that sets the static property (or computed global)
+/// whose name follows.
+pub const STATIC_SETTER: &str = "$set_";
+
 /// What `return nil` throws in an initializer `init?`.
 pub const NO_VALUE: &str = "__NoValue";
 /// The static function that stands for the calls of an `init?`.
 pub const FAILABLE: &str = "$init";
+
+fn several_computed(at: Span) -> Diagnostic {
+    Diagnostic::error(at, "'var' declarations with multiple variables cannot have explicit getters/setters")
+}
 
 fn named_type(name: &str, span: Span) -> TypeRef {
     TypeRef { kind: TypeRefKind::Name(name.into()), span }

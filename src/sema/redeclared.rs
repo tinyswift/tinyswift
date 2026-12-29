@@ -191,7 +191,7 @@ pub(super) fn check(program: &Program, access: &Access) -> Result<()> {
                 finder.members(&scope, &e.fields, &e.methods, &e.statics, conditional);
             }
             // Global variables outside `main.swift`.
-            Item::Enum(e) if e.name == FILE_GLOBALS => finder.members("", &[], &[], &e.statics, false),
+            Item::Enum(e) if e.name == FILE_GLOBALS => finder.members("", &[], &e.methods, &e.statics, false),
             Item::Enum(e) => {
                 finder.type_name(&e.name, e.name_span);
                 finder.generics(&e.generics);

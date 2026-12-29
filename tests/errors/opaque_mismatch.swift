@@ -1,4 +1,4 @@
-// expect-error: 15:12: function declares an opaque return type, but the return statements in its body do not have matching underlying types
+// expect-error: 11:6: function declares an opaque return type, but the return statements in its body do not have matching underlying types
 protocol P {
     func f() -> Int
 }

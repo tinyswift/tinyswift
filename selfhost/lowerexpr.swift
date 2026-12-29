@@ -536,7 +536,10 @@ extension Lower {
         if let g = try globalNamed(n) {
             return loadGlobal(g.name, g.mutable, t)
         }
-        return try staticMember(c.staticCtx!, n, t)
+        if let s = c.staticCtx, c.staticMember(s, n) != nil {
+            return try staticMember(s, n, t)
+        }
+        return try staticMember(globalsEnum, n, t)
     }
 
     func loadGlobal(_ name: String, _ mutable: Bool, _ t: Ty) -> Val {

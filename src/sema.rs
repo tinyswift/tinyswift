@@ -7,7 +7,7 @@
 
 use crate::ast::*;
 use crate::diag::{Diagnostic, Result, Span};
-use crate::parser::{FAILABLE, NO_VALUE};
+use crate::parser::{FAILABLE, NO_VALUE, STATIC_SETTER};
 use std::collections::{HashMap, HashSet};
 
 mod access;
@@ -35,10 +35,6 @@ pub mod stdlib;
 mod throwing;
 pub use existentials::{Req, Witness};
 pub use throwing::witness_throws;
-
-/// The hidden enum whose static properties hold the global variables of a
-/// module's files other than `main.swift` (Swift initializes those lazily).
-pub const FILE_GLOBALS: &str = "__tsGlobals";
 
 #[derive(Clone, Debug)]
 pub struct FuncSig {
@@ -1892,6 +1888,8 @@ fn walk_stmts(b: &Block, pred: &mut dyn FnMut(&Stmt) -> bool) -> bool {
     })
 }
 
+const MISMATCHED_RESULTS: &str = "function declares an opaque return type, but the return statements in its body do not have matching underlying types";
+
 fn is_builtin(name: &str) -> bool {
     matches!(name, "print" | "abs" | "min" | "max" | "precondition" | "fatalError" | "Character")
 }
@@ -2938,6 +2936,9 @@ impl Checker {
         }
         // Globals declared outside `main.swift`.
         let id = *self.struct_ids.get(FILE_GLOBALS)?;
+        if self.methods.contains_key(&(id, member_key(FuncKind::StaticGetter, name), vec![])) {
+            return Some(Resolved::StaticGetter(id));
+        }
         self.statics.get(&(id, name.to_string())).map(|v| Resolved::Var(v.clone()))
     }
 
@@ -3651,7 +3652,12 @@ impl Checker {
                 let saved = (self.self_ctx, self.static_ctx, self.in_init, self.ret_ty, self.opt_depth);
                 let closures = std::mem::take(&mut self.closures);
                 self.infer_ret = Some(None);
-                let r = self.func_body(&mut body, owner);
+                let mut r = self.func_body(&mut body, owner);
+                if let Err(d) = &mut r
+                    && d.message == MISMATCHED_RESULTS
+                {
+                    d.span = f.name_span;
+                }
                 let found = self.infer_ret.take().flatten();
                 self.scopes.truncate(1);
                 self.scopes.extend(outer);
@@ -4922,11 +4928,9 @@ impl Checker {
                         Some((first, _)) if *first == t => {}
                         Some((first, _)) => {
                             let first = *first;
-                            return Err(Diagnostic::error(
-                                e.span,
-                                "function declares an opaque return type, but the return statements in its body do not have matching underlying types",
-                            )
-                            .with_note(format!("return statement has underlying type '{t}', another has '{first}'")));
+                            return Err(Diagnostic::error(e.span, MISMATCHED_RESULTS).with_note(format!(
+                                "return statement has underlying type '{t}', another has '{first}'"
+                            )));
                         }
                     }
                     return Ok(());
@@ -5095,10 +5099,7 @@ impl Checker {
     /// checked read of it) into a call of its setter.
     fn setter_call(&mut self, getter: &Expr, sig: &FuncSig, op: AssignOp, value: &mut Expr, ty: Type) -> Result<Expr> {
         let ExprKind::Call { callee: Callee::Method(recv, name, nspan), args: index, .. } = &getter.kind else {
-            return Err(Diagnostic::error(
-                getter.span,
-                format!("cannot assign to property: '{}' is a get-only property", sig.name),
-            ));
+            return self.static_setter_call(getter, sig, op, value, ty);
         };
         let (id, _) = sig.owner.unwrap();
         // A subscript's setter takes its index arguments first.
@@ -5139,6 +5140,48 @@ impl Checker {
             }
             (Err(d), _) => return Err(d),
         }
+        let mut args = index.clone();
+        args.push(Arg { label: None, value: self.new_value(getter, op, value, ty)? });
+        let mut call = Expr::new(
+            ExprKind::Call {
+                callee: Callee::Method(recv.clone(), name.clone(), *nspan),
+                args,
+                target: CallTarget::Method { symbol: setter.symbol.clone(), mutating: in_place },
+            },
+            getter.span,
+        );
+        call.ty = Type::Void;
+        Ok(call)
+    }
+
+    /// The same for a static property or a global variable.
+    fn static_setter_call(
+        &mut self,
+        getter: &Expr,
+        sig: &FuncSig,
+        op: AssignOp,
+        value: &mut Expr,
+        ty: Type,
+    ) -> Result<Expr> {
+        let owner = self.methods.iter().find(|(_, s)| s.symbol == sig.symbol).map(|(k, _)| k.0);
+        let setter = format!("{STATIC_SETTER}{}", sig.name);
+        let key = owner.map(|id| (id, member_key(FuncKind::Static, &setter), vec![None]));
+        let Some(setter) = key.and_then(|k| self.methods.get(&k)).cloned() else {
+            let global = owner.is_some_and(|id| self.struct_info(id).name == FILE_GLOBALS);
+            let what = if global { "value" } else { "property" };
+            let text = format!("cannot assign to {what}: '{}' is a get-only property", sig.name);
+            return Err(Diagnostic::error(getter.span, text));
+        };
+        let args = vec![Arg { label: None, value: self.new_value(getter, op, value, ty)? }];
+        let callee = Callee::Name(setter.name, getter.span);
+        let mut call = Expr::new(ExprKind::Call { callee, args, target: CallTarget::Func(setter.symbol) }, getter.span);
+        call.ty = Type::Void;
+        Ok(call)
+    }
+
+    /// What `x = value` (or `x += value`) sets the computed property that
+    /// `getter` reads to.
+    fn new_value(&mut self, getter: &Expr, op: AssignOp, value: &mut Expr, ty: Type) -> Result<Expr> {
         if let AssignOp::Compound(bop) = op {
             compound_ok(bop, ty, getter.span)?;
         }
@@ -5155,18 +5198,7 @@ impl Checker {
             new_value = Expr::new(ExprKind::Binary(bop, Box::new(getter.clone()), Box::new(new_value)), value.span);
             new_value.ty = ty;
         }
-        let mut args = index.clone();
-        args.push(Arg { label: None, value: new_value });
-        let mut call = Expr::new(
-            ExprKind::Call {
-                callee: Callee::Method(recv.clone(), name.clone(), *nspan),
-                args,
-                target: CallTarget::Method { symbol: setter.symbol.clone(), mutating: in_place },
-            },
-            getter.span,
-        );
-        call.ty = Type::Void;
-        Ok(call)
+        Ok(new_value)
     }
 
     /// `x[i]` (or `g[a, b]`, `m[row: r]`) of a type with a subscript: a call

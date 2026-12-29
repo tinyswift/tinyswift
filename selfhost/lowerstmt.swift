@@ -227,6 +227,10 @@ extension Lower {
             drop(try lower(call, nil))
             return
         }
+        if let call = c.staticSet(target, o, value) {
+            drop(try lower(call, nil))
+            return
+        }
         let tt = try typeOf(target, nil)
         let value = o == "+=" ? c.arrayOfSequence(tt, value) ?? value : value
         // What a place in a value being replaced refers to goes last.
