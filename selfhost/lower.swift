@@ -1097,6 +1097,7 @@ final class Lower {
         c.staticCtx = nil
         c.selfMutating = false
         c.inInit = false
+        c.direct = ""
         c.ret = nil
         c.throwCtx = [ThrowCtx(kind: "doAll")]
         c.tryDepth = 1
@@ -1143,6 +1144,7 @@ final class Lower {
                 let isClass = info(o).isClass
                 c.selfType = o
                 c.inInit = isInit
+                c.direct = c.directIn(d)
                 let changes = !isClass && (sig.isMutating || isInit || d.kind == "setter")
                 c.selfMutating = sig.isMutating || changes
                 if isInit && !isClass {

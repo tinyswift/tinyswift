@@ -37,6 +37,7 @@ mod spans;
 mod standins;
 pub mod stdlib;
 mod throwing;
+mod write_back;
 pub use existentials::{Req, Witness};
 pub(crate) use standins::replaced;
 pub use throwing::witness_throws;
@@ -676,6 +677,10 @@ fn check_program(mut program: Program, intrinsics: bool, standins: Option<standi
         counter: 0,
         deferred: HashSet::new(),
         implicit: implicit_unwrap::Implicit::default(),
+        write_back: write_back::WriteBack::default(),
+        any_setter: false,
+        observed: HashSet::new(),
+        direct: Direct::No,
         let_keywords: HashMap::new(),
         ret_ty: None,
         opaque: HashMap::new(),
@@ -1396,7 +1401,8 @@ fn check_program(mut program: Program, intrinsics: bool, standins: Option<standi
     let mut globals_seen = usize::MAX;
 
     // Pass 2: top-level statements (their variables are globals).
-    for item in &mut program.items {
+    let mut afters = Vec::new();
+    for (i, item) in program.items.iter_mut().enumerate() {
         if let Item::Stmt(s) = item {
             if !cx.opaque_pending.is_empty() && cx.scopes[0].len() != globals_seen {
                 globals_seen = cx.scopes[0].len();
@@ -1404,6 +1410,15 @@ fn check_program(mut program: Program, intrinsics: bool, standins: Option<standi
             }
             let wait = cx.async_let(s)?;
             cx.stmt(s)?;
+            let mut after = std::mem::take(&mut cx.write_back.after);
+            let mut next = 0;
+            while next < after.len() {
+                cx.stmt(&mut after[next])?;
+                next += 1;
+                let more = std::mem::take(&mut cx.write_back.after);
+                after.splice(next..next, more);
+            }
+            afters.push((i, after));
             if let Some(mut wait) = wait {
                 cx.stmt(&mut wait)?;
                 cx.global_async_lets.push(wait);
@@ -1414,6 +1429,9 @@ fn check_program(mut program: Program, intrinsics: bool, standins: Option<standi
         if let Item::Stmt(s) = item {
             cx.settle_branch_var(Some(s))?;
         }
+    }
+    for (i, after) in afters.into_iter().rev() {
+        program.items.splice(i + 1..i + 1, after.into_iter().map(Item::Stmt));
     }
     let waits = std::mem::take(&mut cx.global_async_lets);
     program.items.extend(waits.into_iter().rev().map(Item::Stmt));
@@ -1990,6 +2008,13 @@ struct Checker {
     /// later; `definite` checks they are assigned exactly once).
     deferred: HashSet<String>,
     implicit: implicit_unwrap::Implicit,
+    write_back: write_back::WriteBack,
+    /// Whether the program declares a setter.
+    any_setter: bool,
+    /// The stored properties with observers.
+    observed: HashSet<(StructId, String)>,
+    /// Which of them the function being checked uses without those.
+    direct: Direct,
     /// The `let` keyword of each constant declared by a statement (by
     /// unique name), for the fix-it that makes it a `var`.
     let_keywords: HashMap<String, Span>,
@@ -2233,6 +2258,14 @@ struct InstanceItem {
 
 type Enclosing = (Option<(StructId, bool)>, Option<StructId>, bool);
 
+enum Direct {
+    No,
+    /// Of `self`, in an initializer or `deinit`.
+    All,
+    /// This one of `self`, in its accessors and observers.
+    One(String),
+}
+
 struct ClosureCtx {
     /// Variables in scopes below this index are outside the closure.
     base: usize,
@@ -2444,6 +2477,9 @@ impl Checker {
                 None => Type::Unknown,
             };
             self.implicit_field(id, &f.name, f.ty.as_ref());
+            if s.methods.iter().any(|m| m.kind == FuncKind::Getter && m.name_span == f.name_span) {
+                self.observed.insert((id, f.name.clone()));
+            }
             // `var x: T?` starts out `nil`.
             if f.mutable && f.default.is_none() && ty.optional_inner().is_some() {
                 f.default = Some(Expr::new(ExprKind::Nil, f.span));
@@ -2535,7 +2571,10 @@ impl Checker {
                 continue;
             }
             let info = self.struct_info(id);
-            if matches!(m.kind, FuncKind::Getter) && info.field(&m.name).is_some() {
+            if matches!(m.kind, FuncKind::Getter)
+                && info.field(&m.name).is_some()
+                && !self.observed.contains(&(id, m.name.clone()))
+            {
                 return Err(Diagnostic::error(m.name_span, format!("invalid redeclaration of '{}'", m.name)));
             }
             m.symbol = sig.symbol.clone();
@@ -2729,6 +2768,8 @@ impl Checker {
             (None, _) => Type::Void,
         };
         self.implicit_result(&symbol, f.ret.as_ref());
+        self.any_setter |=
+            (f.kind == FuncKind::Setter || f.name.starts_with(STATIC_SETTER)) && !stdlib::is_library(f.name_span);
         let defaults = f.params.iter().map(|p| p.default.clone()).collect();
         if let Some(p) = f.params.iter().find(|p| p.inout && p.default.is_some()) {
             return Err(Diagnostic::error(p.span, "cannot provide default value to inout parameter"));
@@ -2919,6 +2960,20 @@ impl Checker {
             }
         }
         best.map(|(_, c)| c.to_string())
+    }
+
+    /// Whether `base.field` is the stored property itself, though it has
+    /// observers.
+    fn is_direct(&self, id: StructId, base: &Expr, field: &str) -> bool {
+        let here = match &self.direct {
+            Direct::No => return false,
+            Direct::All => true,
+            Direct::One(name) => name == field,
+        };
+        here && matches!(base.kind, ExprKind::SelfRef)
+            && self.closures.is_empty()
+            && self.self_ctx.is_some_and(|c| c.0 == id)
+            && self.observed.contains(&(id, field.to_string()))
     }
 
     fn has_setter(&self, id: StructId, name: &str) -> bool {
@@ -4129,7 +4184,18 @@ impl Checker {
         self.try_depth = 0;
         let saved_await = std::mem::replace(&mut self.await_depth, 0);
         self.async_ctx.push(sig.is_async);
+        let direct = match f.kind {
+            _ if owner.is_none() => Direct::No,
+            FuncKind::Init | FuncKind::Deinit => Direct::All,
+            FuncKind::Getter | FuncKind::Setter => Direct::One(f.name.clone()),
+            _ => match f.name.strip_prefix("$willSet_").or(f.name.strip_prefix("$didSet_")) {
+                Some(name) => Direct::One(name.to_string()),
+                None => Direct::No,
+            },
+        };
+        let direct = std::mem::replace(&mut self.direct, direct);
         let r = self.func_body_inner(f, owner, sig);
+        self.direct = direct;
         self.async_ctx.pop();
         self.await_depth = saved_await;
         (self.throw_ctx, self.try_depth) = saved;
@@ -4346,6 +4412,8 @@ impl Checker {
                 self.settle_branch_var(b.stmts.get_mut(i - 1))?;
             }
             i += 1;
+            let after = std::mem::take(&mut self.write_back.after);
+            b.stmts.splice(i..i, after);
             if let Some(wait) = wait {
                 let body = Block { stmts: vec![wait] };
                 b.stmts.insert(i, Stmt { span: b.stmts[i - 1].span, kind: StmtKind::Defer(body) });
@@ -4401,13 +4469,13 @@ impl Checker {
 
     fn stmt(&mut self, s: &mut Stmt) -> Result<()> {
         if self.unset_at.is_empty() {
-            return self.checked_stmt(s);
+            return self.write_back_stmt(s);
         }
         let outer = self.unset.clone();
         if let Some(unset) = self.unset_at.get(&s.span) {
             self.unset = unset.clone();
         }
-        let r = self.checked_stmt(s);
+        let r = self.write_back_stmt(s);
         self.unset = outer;
         r
     }
@@ -5441,10 +5509,14 @@ impl Checker {
                 }
             }
             ExprKind::Call { callee: Callee::Method(_, m, _), .. } if is_named(m, "subscript") => {
+                self.changed_in_place(e);
                 Err(Diagnostic::error(e.span, "changing part of a subscript's value is not supported yet")
                     .with_note("read it into a variable, change that, and assign it back"))
             }
-            _ => Err(Diagnostic::error(e.span, format!("cannot {verb} this expression: it is not a variable"))),
+            _ => {
+                self.changed_in_place(e);
+                Err(Diagnostic::error(e.span, format!("cannot {verb} this expression: it is not a variable")))
+            }
         }
     }
 
@@ -6293,6 +6365,7 @@ impl Checker {
                     *field = real;
                 }
                 if let Type::Struct(id) | Type::Enum(id) | Type::Class(id) = bt
+                    && !self.is_direct(id, base, field)
                     && let Some(sig) = self.methods.get(&(id, member_key(FuncKind::Getter, field), vec![])).cloned()
                 {
                     // A computed property: call its getter.
@@ -8554,12 +8627,16 @@ impl Checker {
         let key = (id, name.clone(), labels.clone());
         // A computed property that gives a closure.
         if !self.methods.contains_key(&key)
+            && !self.is_direct(id, recv, name)
             && let Some(g) = self.methods.get(&(id, member_key(FuncKind::Getter, name), Vec::new()))
             && g.ret.func_parts().is_some()
         {
             let Callee::Method(recv, name, nspan) = std::mem::replace(callee, Callee::Name(String::new(), span)) else {
                 unreachable!()
             };
+            let mut checked = Expr::new(ExprKind::Checked(recv.clone()), recv.span);
+            checked.ty = recv.ty;
+            let recv = Box::new(checked);
             *callee = Callee::Value(Box::new(Expr::new(ExprKind::Member(recv, name, nspan), span)));
             return self.expr(e, expected);
         }

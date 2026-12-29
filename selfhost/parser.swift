@@ -663,6 +663,8 @@ struct Field {
     var at = noPlace
     var end = noPlace
     var nameAt = noPlace
+    // Whether it has `willSet` or `didSet`.
+    var observed = false
 }
 
 struct StaticDecl {
@@ -2500,7 +2502,7 @@ struct Parser {
                 e = Expr.call(.value(e), args).placed(e.at, end: lastEnd())
                 continue
             }
-            if isPunct("{") && !noTrailing && !token().newlineBefore {
+            if isPunct("{") && !noTrailing && !token().newlineBefore && !observed() {
                 var callee: Callee? = nil
                 var args: [Arg] = []
                 switch e.kind {
@@ -4484,7 +4486,7 @@ struct Parser {
                 let fname = try identName("property name")
                 let place = nameAt
                 let ty = try varType()
-                if isPunct("{") {
+                if isPunct("{") && !observed() {
                     guard let t = ty else {
                         throw ParseError(message: "computed property must have an explicit type", at: place)
                     }
@@ -4501,6 +4503,28 @@ struct Parser {
                 }
                 if ty == nil && value == nil {
                     throw ParseError(message: "type annotation missing in pattern", at: place)
+                }
+                if isPunct("{") && observed() {
+                    if kind == "enum" {
+                        throw ParseError(message: "enums must not contain stored properties", at: start)
+                    }
+                    if isStatic || !mutable || isOverride {
+                        let what = !mutable ? "constants" : isOverride ? "inherited properties" : "static properties"
+                        throw ParseError(
+                            message: "property observers of \(what) are not supported yet", at: toks[pos + 1].at,
+                            end: toks[pos + 1].end)
+                    }
+                    guard let t = ty ?? valueType(value) else {
+                        throw ParseError(message: "a property with observers needs a type annotation here", at: place)
+                    }
+                    var field = Field(
+                        mutable: mutable, ownership: ownership, name: fname, type: t, defaultValue: value, at: start,
+                        end: lastEnd(), nameAt: place)
+                    field.observed = true
+                    try observers(&body, fname, place, t, kind != "class")
+                    body.fields.append(field)
+                    try endOfStmt()
+                    continue
                 }
                 if isStatic {
                     if isClassMember {
@@ -4672,6 +4696,118 @@ struct Parser {
             f.endAt = lastPlace()
             body.methods.append(f)
         }
+    }
+
+    // `{ willSet { ... } didSet { ... } }`: a getter and a setter with the
+    // name of the stored property, which only they, and the initializers,
+    // use directly. The observers are methods that the setter calls.
+    mutating func observers(
+        _ body: inout TypeBody, _ name: String, _ place: Int, _ ty: TypeRef, _ changes: Bool
+    ) throws {
+        let start = here()
+        _ = bump()
+        // Whether each uses its parameter.
+        var found: [String: Bool] = [:]
+        while !isPunct("}") {
+            let word = try identName("'willSet' or 'didSet'")
+            let at = nameAt
+            if word != "willSet" && word != "didSet" {
+                throw ParseError(message: "expected 'willSet' or 'didSet'", at: at)
+            }
+            if found[word] != nil {
+                throw ParseError(message: "variable already has '\(word)'", at: at)
+            }
+            var param = word == "willSet" ? "newValue" : "oldValue"
+            var used = false
+            if eat("(") {
+                param = try identName("parameter name")
+                try expect(")", "after the parameter name")
+                used = true
+            }
+            let from = pos
+            let stmts = try functionBody()
+            for k in from..<pos where isIdentToken(toks[k], param) {
+                used = true
+            }
+            found[word] = used
+            var f = accessorDecl("$\(word)_\(name)", nil, [valueParam(param, ty, at)], stmts, "normal", start, at)
+            f.endAt = lastPlace()
+            f.isMutating = changes
+            body.methods.append(f)
+            _ = eat(";")
+        }
+        _ = bump()
+        let end = lastEnd()
+        func placed(_ e: Expr) -> Expr {
+            return e.placed(place, end: end)
+        }
+        func call(_ word: String, _ value: Expr) -> Stmt {
+            let args = [Arg(label: "", value: value)]
+            return Stmt.expr(placed(.call(.method(placed(.selfRef), "$\(word)_\(name)"), args))).placed(place, end: end)
+        }
+        let stored = placed(.member(placed(.selfRef), name))
+        let new = placed(.name("$new"))
+        var set: [Stmt] = []
+        if found["willSet"] != nil {
+            set.append(call("willSet", new))
+        }
+        // Without a use of the old value, the new one stands for it.
+        var old = new
+        if found["didSet"] == true {
+            old = placed(.name("$old"))
+            var keep = Stmt.varDecl(false, "$old", nil, stored).placed(place, end: end)
+            keep.namesAt = [place]
+            set.append(keep)
+        }
+        set.append(Stmt.assign(stored, "=", new).placed(place, end: end))
+        if found["didSet"] != nil {
+            set.append(call("didSet", old))
+        }
+        let get = [Stmt.returnStmt(stored).placed(place, end: end)]
+        body.methods.append(accessorDecl(name, ty, [], get, "getter", start, place))
+        var setter = accessorDecl(name, nil, [valueParam("$new", ty, place)], set, "setter", start, place)
+        setter.isMutating = true
+        body.methods.append(setter)
+    }
+
+    func valueParam(_ name: String, _ ty: TypeRef, _ at: Int) -> FuncParam {
+        return FuncParam(label: nil, name: name, type: ty, defaultValue: nil, isInout: false, convention: "", at: at)
+    }
+
+    // The type of the value `e`, if that is plain to see.
+    func valueType(_ e: Expr?) -> TypeRef? {
+        guard let e = e else {
+            return nil
+        }
+        var name = ""
+        switch e.kind {
+        case .int:
+            name = "Int"
+        case .float:
+            name = "Double"
+        case .bool:
+            name = "Bool"
+        case .str:
+            name = "String"
+        case .unary(let o, let x):
+            return o == "-" ? valueType(x) : nil
+        case .call(.type(let t), _):
+            return t
+        case .call(.name(let n), _):
+            if let c = n.first, c.isUppercase {
+                name = n
+            } else {
+                return nil
+            }
+        case .array(let elems):
+            guard let t = valueType(elems.first) else {
+                return nil
+            }
+            return TypeRef(kind: .array(t)).placed(e.at, end: e.end)
+        default:
+            return nil
+        }
+        return TypeRef.name(name).placed(e.at, end: e.end)
     }
 
     func accessorDecl(
@@ -5293,6 +5429,10 @@ struct Parser {
     mutating func endOfStmt() throws {
         let from = varsFrom
         varsFrom = nil
+        if from != nil && isPunct("{") && observed() {
+            throw ParseError(
+                message: "property observers of variables are not supported yet", at: toks[pos + 1].at, end: toks[pos + 1].end)
+        }
         if let vars = from, isPunct(",") {
             // `let a = 1, b = 2` is `let a = 1; let b = 2`.
             var again: [Token] = []

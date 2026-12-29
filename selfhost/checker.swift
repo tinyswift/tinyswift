@@ -531,6 +531,8 @@ struct FieldInfo {
     var weak = false
     // Declared `T!`.
     var isImplicit = false
+    // Has `willSet` or `didSet`: a getter and a setter have its name too.
+    var observed = false
 }
 
 struct CaseInfo {
@@ -1710,6 +1712,9 @@ struct Checker {
     var throwCtx: [ThrowCtx] = [ThrowCtx(kind: "top")]
     // For each closure being checked: the number of scopes outside it.
     var closureBases: [Int] = []
+    // The property with observers that the function being checked uses
+    // without those ("*" for all of them).
+    var direct = ""
     // For each closure in `closureBases`: whether it captures anything.
     var closureCaptures: [Bool] = []
     // And where it starts and ends (nowhere, for a local function).
@@ -4815,6 +4820,7 @@ struct Checker {
             var fi = FieldInfo(name: f.name, ty: ty, mutable: f.mutable, hasDefault: hasDefault)
             fi.weak = f.ownership == "weak"
             fi.isImplicit = noteImplicit(f.name, f.type)
+            fi.observed = f.observed
             info.fields.append(fi)
         }
         structs[name] = info
@@ -5532,7 +5538,7 @@ struct Checker {
                     }
                 }
                 if m.kind == "getter" {
-                    if fieldNamed(info, m.name) != nil {
+                    if let f = fieldNamed(info, m.name), !f.observed {
                         throw CheckError(message: "invalid redeclaration of '\(m.name)'", at: m.nameAt)
                     }
                     info.getters.append(sig)
@@ -5624,7 +5630,11 @@ struct Checker {
     }
 
     // A computed property of type `s` (its getter), if any.
-    func getterNamed(_ s: String, _ name: String) -> Sig? {
+    // For `base.name`, none if that is the stored property itself.
+    func getterNamed(_ s: String, _ name: String, on base: Expr? = nil) -> Sig? {
+        if let b = base, isDirect(b, s, name) {
+            return nil
+        }
         if isNamed(name, "subscript") {
             return nil
         }
@@ -5632,6 +5642,34 @@ struct Checker {
             return g
         }
         return nil
+    }
+
+    // Whether `base.name` is the stored property itself, though it has
+    // observers.
+    func isDirect(_ base: Expr, _ s: String, _ name: String) -> Bool {
+        if direct.isEmpty || !isSelf(base) || !closureBases.isEmpty || selfType != s || direct != "*" && direct != name {
+            return false
+        }
+        let info = structs[s]!
+        return info.fields[info.ownStart...].contains { $0.observed && $0.name == name }
+    }
+
+    // The property with observers that `f`, a member, uses directly ("*" for
+    // all of them).
+    func directIn(_ f: FuncDecl) -> String {
+        switch f.kind {
+        case "init", "deinit":
+            return "*"
+        case "getter", "setter":
+            return f.name
+        case "normal":
+            for word in ["$willSet_", "$didSet_"] where f.name.hasPrefix(word) {
+                return String(f.name.dropFirst(word.count))
+            }
+            return ""
+        default:
+            return ""
+        }
     }
 
     func hasSubscript(_ s: String) -> Bool {
@@ -6082,6 +6120,9 @@ struct Checker {
         let saved = scopes
         let isLocal = localFunction
         localFunction = false
+        let savedDirect = direct
+        direct = isLocal || owner == nil ? "" : directIn(f)
+        defer { direct = savedDirect }
         if isLocal {
             scopes.append([:])
         } else {
@@ -7198,7 +7239,35 @@ struct Checker {
         }
     }
 
+    // Whether `e` is a value that a getter gives and a setter takes, so that
+    // changing it in place changes a copy, which is written back.
+    mutating func isWrittenBack(_ e: Expr) throws -> Bool {
+        switch e.kind {
+        case .name, .member:
+            if let found = staticComputed(e) {
+                return structs[found.0]!.staticMethods.contains(where: { $0.name == staticSetter + found.1 })
+            }
+            guard case .member(let base, let field) = e.kind, typeNamed(base) == nil,
+                let s = memberOwner(try expr(base, nil))
+            else {
+                return false
+            }
+            return !isDirect(base, s, field) && structs[s]!.setters.contains(where: { $0.name == field })
+        case .subscriptExpr(let base, let index):
+            guard let s = try subscriptOwner(try expr(base, nil), index) else {
+                return false
+            }
+            return structs[s]!.setters.contains(where: { isNamed($0.name, "subscript") })
+        default:
+            return false
+        }
+    }
+
     mutating func checkPlace(_ e: Expr, _ verb: String) throws {
+        if try isWrittenBack(e) {
+            _ = try setterTarget(e)
+            return
+        }
         switch e.kind {
         case .name(let n):
             switch lookup(n) {
@@ -7425,7 +7494,7 @@ struct Checker {
         }
         let bt = try expr(base, nil)
         try instantiateExtended(bt)
-        guard let s = memberOwner(bt), let getter = getterNamed(s, field) else {
+        guard let s = memberOwner(bt), let getter = getterNamed(s, field, on: base) else {
             return false
         }
         if try extendedName(bt) != nil && extensionGetter(bt, field) == nil {
@@ -8473,7 +8542,7 @@ struct Checker {
                     // Its fields without a type annotation are still to infer.
                     try finishInstances()
                 }
-                if let g = getterNamed(s, field) {
+                if let g = getterNamed(s, field, on: base) {
                     use(g)
                     return g.ret
                 }
@@ -11403,7 +11472,7 @@ struct Checker {
             return try closureArgs(args, ft)
         }
         // A computed property that gives a closure.
-        if !isMethod, let g = getterNamed(s, name), case .function = g.ret {
+        if !isMethod, let g = getterNamed(s, name, on: recv), case .function = g.ret {
             return try redirect(.value(Expr.member(recv, name).placed(like: recv)), args, expected)
         }
         var named = false
@@ -13443,7 +13512,7 @@ struct Mover {
             return
         }
         let bt = typeOf(base)
-        if let t = bt, case .named(let n) = t, c.getterNamed(n, field) != nil {
+        if let t = bt, case .named(let n) = t, c.getterNamed(n, field, on: base) != nil {
             // A computed property is a call.
             try expr(base, "borrow")
             if nc && ctx == "copy" {
@@ -14307,7 +14376,7 @@ final class SpanWalk {
             case .pointer:
                 return nil
             case .named(let n):
-                if m.c.structs[n]!.isClass || m.c.getterNamed(n, f) != nil {
+                if m.c.structs[n]!.isClass || m.c.getterNamed(n, f, on: b) != nil {
                     return nil
                 }
                 return step(b, f)

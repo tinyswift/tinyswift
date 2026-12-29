@@ -1,0 +1,42 @@
+items = [1, 2]
+items = [1, 2, 3]
+items = [7, 2, 3]
+items = [8, 2, 3]
+point = 5
+point = 6
+point = 7
+7
+items = [8, 2, 3, 9]
+items = [2, 3, 8, 9]
+items = [2, 3, 8]
+9 [2, 3, 8] 7
+[3] = 4
+4
+[4] = 5
+3
+[1, 4, 5]
+get copy
+items = [1, 7]
+set copy
+get copy
+point = 4
+set copy
+holder
+get copy
+items = [1, 7, 6]
+set copy
+[1, 7, 6] 4
+get copy
+items = [1, 7, 6, 3]
+set copy
+[1, 7, 6, 3]
+items = [2, 3, 8, 5]
+failed [2, 3, 8, 5]
+items = []
+point = 2
+items = [100]
+items = [101]
+items = []
+1 2 101
+items = [8]
+[8]

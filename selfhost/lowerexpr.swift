@@ -798,7 +798,7 @@ extension Lower {
             drop(x)
             return Val(id: r, ty: t, owned: true)
         case .named(let n):
-            return try property(v, n, field, t)
+            return try property(v, n, field, t, on: base)
         default:
             break
         }
@@ -815,8 +815,8 @@ extension Lower {
     }
 
     // `v.field`, with `v` of the nominal type `n`.
-    func property(_ v: Val, _ n: String, _ field: String, _ t: Ty) throws -> Val {
-        if let g = c.getterNamed(n, field) {
+    func property(_ v: Val, _ n: String, _ field: String, _ t: Ty, on base: Expr? = nil) throws -> Val {
+        if let g = c.getterNamed(n, field, on: base) {
             let x = v.risk == 2 ? hold(v) : v
             if !isSelf(v) {
                 outsideCall(n, g)
@@ -1449,6 +1449,8 @@ extension Lower {
         f.ret = ret
         let savedRet = c.ret
         let savedInit = c.inInit
+        let savedDirect = c.direct
+        c.direct = ""
         c.ret = ret
         c.inInit = false
         _ = fresh()
@@ -1490,6 +1492,7 @@ extension Lower {
         c.scopes.removeLast()
         c.ret = savedRet
         c.inInit = savedInit
+        c.direct = savedDirect
         if flat && !f.captured.isEmpty {
             types[0] = capturesType(f.captured)
         }

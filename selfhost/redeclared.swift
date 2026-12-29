@@ -155,7 +155,8 @@ struct RedeclarationFinder {
                 scope, f.name,
                 Declared(kind: "variable", at: f.nameAt, mark: f.at, isStatic: false, conditional: conditional))
         }
-        for f in body.methods {
+        // (The getter of a property with observers is where that is.)
+        for f in body.methods where f.kind != "getter" || !body.fields.contains(where: { $0.nameAt == f.nameAt }) {
             function(scope, f, conditional)
         }
         for s in body.statics {

@@ -153,7 +153,7 @@ fn closure_bodies(e: &mut Expr, f: &mut dyn FnMut(&mut Block)) {
 }
 
 /// Calls `f` on the expressions of `s` itself, not those of blocks in it.
-fn own_exprs(s: &mut Stmt, f: &mut dyn FnMut(&mut Expr)) {
+pub(super) fn own_exprs(s: &mut Stmt, f: &mut dyn FnMut(&mut Expr)) {
     let mut blocks = Vec::new();
     inner_blocks(s, &mut |b| blocks.push(std::mem::take(b)));
     stmt_parts(s, &mut |part| {

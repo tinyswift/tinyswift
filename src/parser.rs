@@ -873,6 +873,10 @@ impl Parser {
     /// After a statement: require a newline, ';', '}' or end of file.
     fn end_of_stmt(&mut self) -> Result<()> {
         let vars = self.vars_from.take();
+        if vars.is_some() && *self.peek() == Tok::LBrace && self.observed() {
+            let message = "property observers of variables are not supported yet";
+            return Err(Diagnostic::error(self.toks[self.pos + 1].span, message));
+        }
         if *self.peek() == Tok::Comma
             && let Some((from, name)) = vars
         {
@@ -2159,7 +2163,7 @@ impl Parser {
                     let mutable = self.bump().tok == Tok::Var;
                     let (fname, fspan) = self.ident("property name")?;
                     let ty = self.var_type()?;
-                    if *self.peek() == Tok::LBrace {
+                    if *self.peek() == Tok::LBrace && !self.observed() {
                         // Computed property.
                         let Some(ty) = ty else {
                             return Err(Diagnostic::error(fspan, "computed property must have an explicit type"));
@@ -2176,6 +2180,43 @@ impl Parser {
                         return Err(Diagnostic::error(fspan, "type annotation missing in pattern"));
                     }
                     let span = start.to(self.prev_span());
+                    if *self.peek() == Tok::LBrace && self.observed() {
+                        if is_enum {
+                            return Err(Diagnostic::error(start, "enums must not contain stored properties"));
+                        }
+                        if is_static || !mutable || is_override {
+                            let what = match (mutable, is_override) {
+                                (false, _) => "constants",
+                                (true, true) => "inherited properties",
+                                (true, false) => "static properties",
+                            };
+                            let message = format!("property observers of {what} are not supported yet");
+                            return Err(Diagnostic::error(self.toks[self.pos + 1].span, message));
+                        }
+                        let inferred = default.as_ref().and_then(value_type);
+                        let Some(ty) = ty.clone().or(inferred) else {
+                            let message = "a property with observers needs a type annotation here";
+                            return Err(Diagnostic::error(fspan, message));
+                        };
+                        let nil = || Some(Expr::new(ExprKind::Nil, fspan));
+                        let default = default.or_else(|| match ty.kind {
+                            TypeRefKind::Optional(..) => nil(),
+                            _ => None,
+                        });
+                        self.observers(&mut body, &fname, fspan, &ty, kind != Kind::Class)?;
+                        let ty = Some(ty);
+                        body.fields.push(FieldDecl {
+                            mutable,
+                            ownership,
+                            name: fname,
+                            name_span: fspan,
+                            ty,
+                            default,
+                            span,
+                        });
+                        self.end_of_stmt()?;
+                        continue;
+                    }
                     if is_static {
                         if is_class_member {
                             let message = "class stored properties not supported in classes; did you mean 'static'?";
@@ -2376,6 +2417,89 @@ impl Parser {
             let g = self.func_body_block()?;
             body.methods.push(self.accessor(&name, name_span, Some(ty), index, g, FuncKind::Getter, is_static, start));
         }
+        Ok(())
+    }
+
+    /// `{ willSet { ... } didSet { ... } }`: a getter and a setter with the
+    /// name of the stored property, which only they, and the initializers,
+    /// use directly. The observers are methods that the setter calls.
+    fn observers(
+        &mut self,
+        body: &mut TypeBody,
+        name: &str,
+        name_span: Span,
+        ty: &TypeRef,
+        mutating: bool,
+    ) -> Result<()> {
+        let start = self.bump().span;
+        let mut found: [Option<bool>; 2] = [None, None];
+        while *self.peek() != Tok::RBrace {
+            let (word, span) = self.ident("'willSet' or 'didSet'")?;
+            let which = match word.as_str() {
+                "willSet" => 0,
+                "didSet" => 1,
+                _ => return Err(Diagnostic::error(span, "expected 'willSet' or 'didSet'")),
+            };
+            if found[which].is_some() {
+                let message = format!("variable already has '{word}'");
+                return Err(Diagnostic::error(span, message));
+            }
+            let mut param = ["newValue", "oldValue"][which].to_string();
+            let mut used = false;
+            if self.eat(&Tok::LParen) {
+                param = self.ident("parameter name")?.0;
+                self.expect(&Tok::RParen, "after the parameter name")?;
+                used = true;
+            }
+            let from = self.pos;
+            let block = self.func_body_block()?;
+            used |= self.toks[from..self.pos].iter().any(|t| matches!(&t.tok, Tok::Ident(n) if *n == param));
+            found[which] = Some(used);
+            let param = new_value(param, ty.clone(), span);
+            let method = format!("${word}_{name}");
+            let mut f = self.accessor(&method, span, None, vec![param], block, FuncKind::Normal, false, start);
+            f.mutating = mutating;
+            body.methods.push(f);
+            self.eat(&Tok::Semi);
+        }
+        self.bump();
+        let expr = |kind| Expr::new(kind, name_span);
+        let this = || Box::new(expr(ExprKind::SelfRef));
+        let stored = || expr(ExprKind::Member(this(), name.to_string(), name_span));
+        let named = |n: &str| expr(ExprKind::Name(n.to_string()));
+        let stmt = |kind| Stmt { kind, span: name_span };
+        let call = |word: &str, value: Expr| {
+            let callee = Callee::Method(this(), format!("${word}_{name}"), name_span);
+            let args = vec![Arg { label: None, value }];
+            stmt(StmtKind::Expr(expr(ExprKind::Call { callee, args, target: CallTarget::Unresolved })))
+        };
+        let mut stmts = Vec::new();
+        if found[0].is_some() {
+            stmts.push(call("willSet", named("$new")));
+        }
+        // Without a use of the old value, the new one stands for it.
+        let mut old = "$new";
+        if found[1] == Some(true) {
+            old = "$old";
+            stmts.push(stmt(StmtKind::VarDecl {
+                mutable: false,
+                name: old.into(),
+                name_span,
+                ty: None,
+                init: Some(stored()),
+                resolved: Type::Unknown,
+            }));
+        }
+        stmts.push(stmt(StmtKind::Assign { target: stored(), op: AssignOp::Assign, value: named("$new") }));
+        if found[1].is_some() {
+            stmts.push(call("didSet", named(old)));
+        }
+        let get = Block { stmts: vec![stmt(StmtKind::Return(Some(stored())))] };
+        let param = new_value("$new".into(), ty.clone(), name_span);
+        let ty = Some(ty.clone());
+        body.methods.push(self.accessor(name, name_span, ty, vec![], get, FuncKind::Getter, false, start));
+        let set = Block { stmts };
+        body.methods.push(self.accessor(name, name_span, None, vec![param], set, FuncKind::Setter, false, start));
         Ok(())
     }
 
@@ -4786,6 +4910,7 @@ impl Parser {
                 Tok::LBrace
                     if !self.no_trailing
                         && !self.tok().newline_before
+                        && !self.observed()
                         && matches!(e.kind, ExprKind::Call { .. } | ExprKind::Member(..) | ExprKind::Name(_)) =>
                 {
                     let start = self.bump().span;
@@ -5552,6 +5677,25 @@ fn return_nil(b: &mut Block, failable: bool, caught: bool) -> Result<()> {
         r?;
     }
     Ok(())
+}
+
+/// The type of the value `e`, if that is plain to see.
+fn value_type(e: &Expr) -> Option<TypeRef> {
+    let name = match &e.kind {
+        ExprKind::Int(_) => "Int",
+        ExprKind::Float(_) => "Double",
+        ExprKind::Bool(_) => "Bool",
+        ExprKind::Str(_) => "String",
+        ExprKind::Unary(UnOp::Neg, x) => return value_type(x),
+        ExprKind::Call { callee: Callee::Type(t), .. } => return Some(t.clone()),
+        ExprKind::Call { callee: Callee::Name(n, _), .. } if n.starts_with(char::is_uppercase) => n,
+        ExprKind::ArrayLit(elems) => {
+            let kind = TypeRefKind::Array(Box::new(value_type(elems.first()?)?));
+            return Some(TypeRef { kind, span: e.span });
+        }
+        _ => return None,
+    };
+    Some(named_type(name, e.span))
 }
 
 /// The function that stands for the calls of an initializer `init?`:
