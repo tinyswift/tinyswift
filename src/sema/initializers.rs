@@ -216,6 +216,8 @@ struct Walk<'a> {
     /// The address of a `super.init()` that is not in the source.
     implicit: Option<usize>,
     delegates: bool,
+    /// `self` is an object of a class, which stays the same one.
+    object: bool,
     /// The states in which statements start.
     before: HashMap<Span, Flow>,
     /// The `defer` blocks that have yet to run.
@@ -237,7 +239,7 @@ impl Checker {
         implicit: bool,
     ) -> Result<(Vec<String>, UnsetAt)> {
         let info = self.struct_info(id);
-        let delegates = walk_stmts(&f.body, &mut is_self_init);
+        let delegates = self.delegates_in(f);
         let own = &info.fields[info.own_start..];
         // An enum has none, but must become one of its cases.
         let fields: Vec<String> = match info.is_enum {
@@ -264,6 +266,7 @@ impl Checker {
             subclass,
             implicit: f.body.stmts.last().filter(|_| implicit).map(address),
             delegates,
+            object: info.is_class && !info.noncopyable,
             before: HashMap::new(),
             defers: Vec::new(),
             kept: Vec::new(),
@@ -277,6 +280,11 @@ impl Checker {
             "conditional initialization or destruction of noncopyable types is not supported; this variable must be consistently in an initialized or uninitialized state through every code path",
         )))?;
         let end = join(walk.end.take(), state);
+        if walk.object && end.as_ref().is_some_and(|end| !end.called) {
+            let call = if delegates { "self.init" } else { "super.init" };
+            let text = format!("'{call}' isn't called on all paths before returning from initializer");
+            return Err(Diagnostic::error(f.name_span, text));
+        }
         let missing = match end {
             Some(end) => fields.iter().filter(|f| !end.all.contains(f)).cloned().collect(),
             None => Vec::new(),
@@ -426,6 +434,16 @@ impl<'a> Walk<'a> {
         Ok(st)
     }
 
+    /// The other initializer is called at `span`, which must not have been
+    /// before.
+    fn once(&self, before: &Set, span: Span, call: &str) -> Res {
+        if before.called && self.object {
+            let text = format!("'{call}' called multiple times in initializer");
+            return Err(Some(Diagnostic::error(span, text)));
+        }
+        Ok(())
+    }
+
     /// `self` is given up here.
     fn give_up(&self, st: &Flow, strict: bool) -> Res {
         match st {
@@ -499,6 +517,7 @@ impl<'a> Walk<'a> {
         if calls_init(s, "super") {
             let StmtKind::Expr(e) = &s.kind else { unreachable!() };
             self.expr(e, st)?;
+            self.once(&before, s.span, "super.init")?;
             if let Some(f) = self.fields.iter().find(|f| !before.all.contains(f)) {
                 let call =
                     if self.implicit == Some(address(s)) { "implicitly generated super.init" } else { "super.init" };
@@ -518,8 +537,13 @@ impl<'a> Walk<'a> {
         };
         if let Some(value) = whole {
             self.expr(value, st)?;
-            self.give_up(st, self.strict[1])?;
-            self.replaces = true;
+            if self.object {
+                self.once(&before, s.span, "self.init")?;
+                self.completes.insert(address(s));
+            } else {
+                self.give_up(st, self.strict[1])?;
+                self.replaces = true;
+            }
             *st = Some(Set { all: self.fields.to_vec(), some: true, called: true });
             return Ok(());
         }
@@ -781,10 +805,22 @@ impl Checker {
 
     /// Puts `try` before the calls `self.init(...)` and `super.init(...)` of
     /// initializers `init?` in the body `b` of an initializer of `id`, which
-    /// must be one, too (`failable`).
+    /// must be one, too (`failable`). `self.init(...)!` becomes `self = T(...)!`
+    /// except in a class.
     pub(super) fn mark_failable(&self, b: &mut Block, id: StructId, failable: bool) -> Result<()> {
         for s in &mut b.stmts {
             if let StmtKind::Expr(e) = &mut s.kind {
+                let forced = matches!(&e.kind, ExprKind::ForceUnwrap(x) if is_self_init_call(x));
+                let info = self.struct_info(id);
+                if forced && (!info.is_class || info.noncopyable) {
+                    let ExprKind::ForceUnwrap(inner) = &mut e.kind else { unreachable!() };
+                    let ExprKind::Call { callee, .. } = &mut inner.kind else { continue };
+                    *callee = Callee::Name("Self".into(), e.span);
+                    let value = std::mem::replace(e, Expr::new(ExprKind::Nil, s.span));
+                    let target = Expr::new(ExprKind::SelfRef, s.span);
+                    s.kind = StmtKind::Assign { target, op: AssignOp::Assign, value };
+                    continue;
+                }
                 let (owner, how) = match () {
                     () if is_self_init_call(e) => (Some(id), "delegate"),
                     () if is_init_call(e, "super") => (self.struct_info(id).superclass, "chain"),
@@ -829,5 +865,85 @@ impl Checker {
             r?;
         }
         Ok(())
+    }
+}
+
+impl Checker {
+    /// Whether the initializer named at `at` is marked `convenience`. (Those
+    /// that the extension of a protocol gives a class are such ones, too.)
+    pub(super) fn is_convenience(&self, at: Span) -> bool {
+        self.convenience_spans.contains(&at.start) || self.given_inits.contains(&at.start)
+    }
+
+    /// Whether the initializer `f` leaves giving `self` a value to another.
+    pub(super) fn delegates_in(&self, f: &FuncDecl) -> bool {
+        f.kind == FuncKind::Init
+            && (self.convenience_spans.contains(&f.name_span.start) || walk_stmts(&f.body, &mut is_self_init))
+    }
+
+    /// Of the two kinds of initializers in a class, only those marked
+    /// `convenience` call another one of the class, and they must.
+    pub(super) fn check_delegation(&self, f: &FuncDecl, id: StructId) -> Result<()> {
+        let info = self.struct_info(id);
+        if !info.is_class || info.noncopyable || info.is_actor {
+            return Ok(());
+        }
+        let mut first = None;
+        let mut both = None;
+        walk_stmts(&f.body, &mut |s| {
+            let of = ["self", "super"].into_iter().find(|of| calls_init(s, of));
+            if of.is_some() && first.is_some() && first != of {
+                both = Some(s.span);
+            }
+            first = first.or(of);
+            both.is_some()
+        });
+        if let Some(at) = both {
+            let text =
+                "initializer cannot both delegate ('self.init') and chain to a superclass initializer ('super.init')";
+            return Err(Diagnostic::error(at, text));
+        }
+        if !self.is_convenience(f.name_span) {
+            if walk_stmts(&f.body, &mut is_self_init) {
+                let text = format!(
+                    "designated initializer for '{}' cannot delegate (with 'self.init'); did you mean this to be a convenience initializer?",
+                    info.name
+                );
+                return Err(Diagnostic::error(f.name_span, text));
+            }
+        } else if walk_stmts(&f.body, &mut |s| calls_init(s, "super")) {
+            let text = format!(
+                "convenience initializer for '{}' must delegate (with 'self.init') rather than chaining to a superclass initializer (with 'super.init')",
+                info.name
+            );
+            return Err(Diagnostic::error(f.name_span, text));
+        }
+        Ok(())
+    }
+
+    /// The `convenience` initializers that the class `items[class]` inherits:
+    /// all of them if it has all the other ones of its superclass.
+    /// `designated`: it declares one of those itself.
+    pub(super) fn inherited_convenience(
+        &self,
+        items: &[Item],
+        class: usize,
+        item_of: &HashMap<StructId, usize>,
+        designated: bool,
+    ) -> Vec<FuncDecl> {
+        let Item::Struct(s) = &items[class] else { unreachable!() };
+        let Some(pid) = self.struct_info(self.struct_ids[&s.name]).superclass else { return Vec::new() };
+        let Item::Struct(p) = &items[item_of[&pid]] else { unreachable!() };
+        let has = |f: &FuncDecl| {
+            let labels = param_labels(f);
+            s.methods.iter().any(|m| m.kind == FuncKind::Init && param_labels(m) == labels)
+        };
+        let inits = || p.methods.iter().filter(|m| m.kind == FuncKind::Init);
+        if designated && !inits().filter(|m| !self.is_convenience(m.name_span)).all(has) {
+            return Vec::new();
+        }
+        let given = inits().filter(|m| self.is_convenience(m.name_span) && !has(m)).cloned().collect();
+        let usable = self.access.usable_inits(s, p, given);
+        usable.into_iter().map(|(f, _)| FuncDecl { is_override: false, ..f }).collect()
     }
 }

@@ -170,6 +170,8 @@ struct InitWalk {
     var completes: [Int: Bool] = [:]
     var replaces = false
     let delegates: Bool
+    // `self` is an object of a class, which stays the same one.
+    let object: Bool
     // The states in which statements start, by their places.
     var before: [Int: SetFields] = [:]
     var dead: [Int: Bool] = [:]
@@ -207,6 +209,13 @@ struct InitWalk {
 
     func isComplete(_ s: SetFields) -> Bool {
         return s.all.count == fields.count
+    }
+
+    // The other initializer is called in `s`, which must not have been before.
+    func once(_ before: SetFields, _ call: String, _ s: Stmt) throws {
+        if before.called && object {
+            throw CheckError(message: "'\(call)' called multiple times in initializer", at: s.at, end: s.end)
+        }
     }
 
     // `self` is given up here.
@@ -269,6 +278,7 @@ struct InitWalk {
         starts(s.at, st)
         if isSuperInit(s), case .expr(let e) = s.kind {
             try expr(e, st)
+            try once(before, "super.init", s)
             for f in fields where !before.all.contains(f) {
                 let call = s.at == implicit ? "implicitly generated super.init" : "super.init"
                 throw CheckError(message: "property 'self.\(f)' not initialized at \(call) call", at: s.at, end: s.end)
@@ -286,8 +296,13 @@ struct InitWalk {
         }
         if let value = whole {
             try expr(value, st)
-            try giveUp(st, strictReplace)
-            replaces = true
+            if object {
+                try once(before, "self.init", s)
+                completes[s.at] = true
+            } else {
+                try giveUp(st, strictReplace)
+                replaces = true
+            }
             return SetFields(all: fields, some: true, called: true)
         }
         switch s.kind {
@@ -624,7 +639,7 @@ extension Checker {
     // where it may not use `self` yet.
     func followInit(_ f: FuncDecl, _ name: String) throws -> ([String], [Stmt], [Int: [NotSet]]) {
         let info = structs[name]!
-        let delegates = hasStmt(f.body) { isSelfInit($0) }
+        let delegates = delegatesIn(f)
         // An enum has none, but must become one of its cases.
         var fields: [String] = info.isEnum ? ["self"] : []
         var preset: [String] = []
@@ -642,7 +657,7 @@ extension Checker {
         }
         // Swift calls a superclass `init()` implicitly at the end.
         var body = f.body
-        if subclass && !callsSuperInit(body) {
+        if subclass && !callsSuperInit(body) && !isConvenience(f.nameAt) {
             var call = Expr.call(.method(.name("super"), "init"), []).placed(f.endAt, end: noPlace)
             for s in structs[info.superclass!]!.inits where s.labels.isEmpty && s.throwsType != nil {
                 call = Expr.tryExpr("plain", call).placed(f.endAt, end: noPlace)
@@ -653,12 +668,18 @@ extension Checker {
             fields: fields, strictThrow: info.noncopyable && !flags.isEmpty,
             strictReplace: info.noncopyable && !info.isEnum, subclass: subclass, place: f.nameAt,
             implicit: body.count > f.body.count ? f.endAt : noPlace,
-            delegates: delegates)
+            delegates: delegates, object: initsObject(name))
         let complete = !subclass && preset.count == fields.count && !delegates
         let last = try walk.block(
             body, SetFields(all: preset, some: !preset.isEmpty, called: !subclass && !delegates))
         var missing: [String] = []
         if let end = joinSet(walk.ended, last) {
+            if walk.object && !end.called {
+                throw CheckError(
+                    message:
+                    "'\(delegates ? "self.init" : "super.init")' isn't called on all paths before returning from initializer",
+                    at: f.nameAt)
+            }
             missing = fields.filter { !end.all.contains($0) }
         }
         var unsetAt: [Int: [NotSet]] = [:]

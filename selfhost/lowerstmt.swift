@@ -196,7 +196,7 @@ extension Lower {
             return
         }
         let e = (try? c.chaining(e)) ?? e
-        if let s = c.selfType, let value = selfInitValue(e, s) {
+        if let s = c.selfType, !c.initsObject(s), let value = selfInitValue(e, s) {
             let around = c.enter(e)
             defer { c.access.place = around }
             try assignment(.selfRef, "=", value)

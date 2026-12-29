@@ -1286,8 +1286,11 @@ func isSuperInit(_ s: Stmt) -> Bool {
 // What `self.init(...)`, perhaps after `try`, gives `self` in type `t`:
 // `T(...)`.
 func selfInitValue(_ e: Expr, _ t: String) -> Expr? {
-    if case .tryExpr("plain", let inner) = e.kind, let value = selfInitValue(inner, t) {
-        return Expr.tryExpr("plain", value).placed(like: e)
+    if case .tryExpr(let kind, let inner) = e.kind, kind != "optional", let value = selfInitValue(inner, t) {
+        return Expr.tryExpr(kind, value).placed(like: e)
+    }
+    if case .force(let inner) = e.kind, let value = selfInitValue(inner, t) {
+        return Expr(kind: .force(value)).placed(like: e)
     }
     if case .call(.method(let base, "init"), let args) = e.kind, isSelf(base) {
         return Expr.call(selfInitializer(t), args).placed(like: e)
@@ -1365,6 +1368,14 @@ func callsSuperInit(_ b: [Stmt]) -> Bool {
 func selfInitializer(_ n: String) -> Callee {
     return n.hasPrefix("Array<") || n.hasPrefix("Optional<") || n.hasPrefix("Dictionary<")
     ? .type(.name("Self")): .name(n)
+}
+
+// The callee of `self.init(...)`.
+func isOwnInit(_ callee: Callee) -> Bool {
+    if case .method(let base, "init") = callee {
+        return isSelf(base)
+    }
+    return false
 }
 
 // `self.init(...)`, before it is checked.
@@ -1763,6 +1774,8 @@ struct Checker {
     // `required` and those that protocols' extensions add; and those of
     // classes, by `requiredKey`.
     var requiredPlaces: [Int: Bool] = [:]
+    // Where initializers marked `convenience` are named.
+    var conveniencePlaces: [Int: Bool] = [:]
     // Initializers in extensions of protocols, which every class that
     // conforms gets, by where they are named.
     var givenInits: [Int: Bool] = [:]
@@ -2747,6 +2760,12 @@ struct Checker {
                 methods[name]![k].requires = requires
             }
         }
+        var classes: [String: Bool] = [:]
+        for item in kept {
+            if case .typeDecl(let d) = item, d.kind == "class" {
+                classes[d.name] = true
+            }
+        }
         for written in extensions {
             var ext = written
             if !ext.body.fields.isEmpty {
@@ -2780,12 +2799,19 @@ struct Checker {
                 throw CheckError(message: "cannot find type '\(ext.name)' in scope", at: ext.nameAt)
             }
             ext = try constrained(ext, generics[ext.name]!)
+            if classes[ext.name] != nil,
+                let f = ext.body.methods.first(where: { $0.kind == "init" && conveniencePlaces[$0.nameAt] == nil })
+            {
+                throw CheckError(
+                    message:
+                    "designated initializer cannot be declared in an extension of '\(ext.name)'; did you mean this to be a convenience initializer?",
+                    at: f.nameAt)
+            }
             methods[ext.name]! += ext.body.methods
             statics[ext.name]! += ext.body.statics
             conforms[ext.name]! += ext.conforms
             places[ext.name]! += ext.conformsAt
         }
-        inheritFactories(kept, &methods)
         // Check conformance lists, then give each conforming type the
         // protocol extension members it does not implement itself.
         var out: [Item] = []
@@ -2897,6 +2923,7 @@ struct Checker {
                 break
             }
         }
+        try inheritInits(&out)
         // `CaseIterable`: a synthesized `static let allCases`.
         for i in 0..<out.count {
             guard case .enumDecl(let d) = out[i], d.conforms.contains("CaseIterable"),
@@ -2922,24 +2949,125 @@ struct Checker {
         return out
     }
 
-    // A class without initializers has its superclass's; those written `init?`
-    // come with the functions for their calls.
-    func inheritFactories(_ items: [Item], _ methods: inout [String: [FuncDecl]]) {
-        var parents: [String: String] = [:]
-        for item in items {
-            if case .typeDecl(let d) = item, let p = d.superclass, methods[p] != nil {
-                parents[d.name] = p
+    // Whether the initializer named at `at` is marked `convenience`. (Those
+    // that the extension of a protocol gives a class are such ones, too.)
+    func isConvenience(_ at: Int) -> Bool {
+        return conveniencePlaces[at] != nil || givenInits[at] != nil
+    }
+
+    func hasDesignated(_ info: StructInfo) -> Bool {
+        return info.inits.contains { !isConvenience($0.decl) }
+    }
+
+    // Whether initializers of the type `t` work on an object that stays the
+    // same one.
+    func initsObject(_ t: String?) -> Bool {
+        guard let s = t, let info = structs[s] else {
+            return false
+        }
+        return info.isClass && !info.noncopyable
+    }
+
+    // Whether the initializer `f` leaves giving `self` a value to another.
+    func delegatesIn(_ f: FuncDecl) -> Bool {
+        return f.kind == "init" && (conveniencePlaces[f.nameAt] != nil || hasStmt(f.body) { isSelfInit($0) })
+    }
+
+    // Of the two kinds of initializers in a class, only those marked
+    // `convenience` call another one of the class, and they must.
+    func checkDelegation(_ f: FuncDecl, _ info: StructInfo, _ name: String) throws {
+        if !info.isClass || info.noncopyable || info.isActor {
+            return
+        }
+        var both = (at: noPlace, end: noPlace)
+        var delegating = false
+        var chaining = false
+        _ = hasStmt(f.body) { s in
+            if both.end == noPlace && (isSelfInit(s) || isSuperInit(s)) {
+                delegating = delegating || isSelfInit(s)
+                chaining = chaining || isSuperInit(s)
+                if delegating && chaining {
+                    both = (s.at, s.end)
+                }
+            }
+            return false
+        }
+        if both.end != noPlace {
+            throw CheckError(
+                message:
+                "initializer cannot both delegate ('self.init') and chain to a superclass initializer ('super.init')",
+                at: both.at, end: both.end)
+        }
+        if !isConvenience(f.nameAt) {
+            if hasStmt(f.body, { isSelfInit($0) }) {
+                throw CheckError(
+                    message:
+                    "designated initializer for '\(name)' cannot delegate (with 'self.init'); did you mean this to be a convenience initializer?",
+                    at: f.nameAt)
+            }
+        } else if callsSuperInit(f.body) {
+            throw CheckError(
+                message:
+                "convenience initializer for '\(name)' must delegate (with 'self.init') rather than chaining to a superclass initializer (with 'super.init')",
+                at: f.nameAt)
+        }
+    }
+
+    // Gives classes the `convenience` initializers of their superclasses, if
+    // they have all the other ones of those, and the functions for the calls
+    // of the inherited ones written `init?`.
+    func inheritInits(_ items: inout [Item]) throws {
+        var at: [String: Int] = [:]
+        for k in 0..<items.count {
+            if case .typeDecl(let d) = items[k], d.kind == "class" {
+                at[d.name] = k
             }
         }
-        for name in parents.keys.sorted() {
-            var from = name
-            var steps = 0
-            while !methods[from]!.contains(where: { $0.kind == "init" }), let p = parents[from], steps < parents.count {
-                from = p
-                steps += 1
+        // The labels of the initializers of each class that are not marked.
+        var labels: [String: [[String]]] = [:]
+        for name in at.keys.sorted() {
+            var chain: [String] = []
+            var next: String? = name
+            while let n = next, labels[n] == nil, let k = at[n], case .typeDecl(let d) = items[k], !chain.contains(n) {
+                chain.append(n)
+                next = d.superclass
             }
-            if from != name {
-                methods[name]! += methods[from]!.filter { isNamed($0.name, failableName) }
+            for n in chain.reversed() {
+                guard case .typeDecl(let d) = items[at[n]!] else {
+                    continue
+                }
+                let inits = d.body.methods.filter { $0.kind == "init" }
+                var own = inits.filter { !isConvenience($0.nameAt) }.map { methodLabels($0) }
+                let designated = !own.isEmpty
+                guard let p = d.superclass, let k = at[p], case .typeDecl(let parent) = items[k], let theirs = labels[p] else {
+                    labels[n] = designated ? own : [[]]
+                    continue
+                }
+                let all = inits.map { methodLabels($0) }
+                if !designated {
+                    own = theirs
+                }
+                labels[n] = own
+                var whole = d
+                var had = all + own
+                if !designated || !theirs.contains(where: { !all.contains($0) }) {
+                    for f in parent.body.methods where f.kind == "init" && isConvenience(f.nameAt) && !had.contains(methodLabels(f)) {
+                        let level = access.initLevel(f.nameAt, methodLabels(f), parent.nameAt)
+                        if access.checks && !access.allows(f.nameAt, level, d.nameAt) {
+                            continue
+                        }
+                        var copy = f
+                        copy.isOverride = false
+                        whole.body.methods.append(copy)
+                        had.append(methodLabels(f))
+                    }
+                }
+                for f in parent.body.methods where isNamed(f.name, failableName) {
+                    if had.contains(methodLabels(f)) && !all.contains(methodLabels(f)) {
+                        whole.body.methods.append(f)
+                    }
+                }
+                items[at[n]!] = .typeDecl(whole)
             }
         }
     }
@@ -3666,6 +3794,9 @@ struct Checker {
         for at in source.requiredInits {
             requiredPlaces[at] = true
         }
+        for at in source.convenienceInits {
+            conveniencePlaces[at] = true
+        }
         for item in source.items {
             switch item {
             case .protocolDecl(let p):
@@ -3884,7 +4015,7 @@ struct Checker {
                 switch item {
                 case .typeDecl(let d) where d.name == name:
                     var hasInit = false
-                    for m in d.body.methods where m.kind == "init" {
+                    for m in d.body.methods where m.kind == "init" && !isConvenience(m.nameAt) {
                         hasInit = true
                     }
                     if !hasInit {
@@ -4827,7 +4958,7 @@ struct Checker {
                 try declareFields(inst, d.body.fields)
                 fields = d.body.fields
                 var hasInit = false
-                for m in methods where m.kind == "init" {
+                for m in methods where m.kind == "init" && !isConvenience(m.nameAt) {
                     hasInit = true
                 }
                 if d.kind == "class" && !hasInit {
@@ -4847,8 +4978,8 @@ struct Checker {
             }
             methods = try takeGenericMethods(inst, methods, structs[inst]!.isClass, params)
             try registerMethods(inst, methods)
-            if structs[inst]!.isClass && structs[inst]!.inits.isEmpty {
-                structs[inst]!.inits = [implicitInit(inst)]
+            if structs[inst]!.isClass && !hasDesignated(structs[inst]!) && !structs[inst]!.inits.contains(where: { $0.labels.isEmpty }) {
+                structs[inst]!.inits.append(implicitInit(inst))
             }
             try checkConformances(inst)
         } catch {
@@ -5385,6 +5516,10 @@ struct Checker {
                 }
                 // A member of another module's class that this one cannot see
                 // is not there to override.
+                // Those marked `convenience` are replaced, not overridden.
+                if let ps = psig, m.kind == "init", isConvenience(ps.decl) {
+                    psig = nil
+                }
                 if let ps = psig, m.isOverride, m.kind != "init" {
                     if !access.seesParent(ps.decl, m.nameAt) {
                         psig = nil
@@ -5472,11 +5607,12 @@ struct Checker {
                 }
                 info.staticMethods += structs[p]!.staticMethods.filter { !isNamed($0.name, failableName) }
                 info.staticGetters += structs[p]!.staticGetters
-                if info.inits.isEmpty {
-                    info.inits = inheritedInits(name, p)
+                if !hasDesignated(info) {
+                    let own = info.inits.map { $0.labels }
+                    info.inits += inheritedInits(name, p).filter { !own.contains($0.labels) }
                 }
-            } else if info.inits.isEmpty {
-                info.inits = [implicitInit(name)]
+            } else if !hasDesignated(info) && !info.inits.contains(where: { $0.labels.isEmpty }) {
+                info.inits.append(implicitInit(name))
             }
             structs[name] = info
         }
@@ -5504,12 +5640,14 @@ struct Checker {
             own.append((m.nameAt, paramLabels(m)))
         }
         let parent = structs[d.name]!.superclass
-        if own.isEmpty {
+        if !own.contains(where: { !isConvenience($0.0) }) {
             // The compiler gives it its superclass's, or `init()`.
+            var given: [(Int, [String])] = [(d.nameAt, [])]
             if let p = parent {
-                own = all[p]!.map { (d.nameAt, $0.1) }
-            } else {
-                own = [(d.nameAt, [])]
+                given = all[p]!.filter { !isConvenience($0.0) }.map { (d.nameAt, $0.1) }
+            }
+            for (at, labels) in given where !own.contains(where: { $0.1 == labels }) {
+                own.append((at, labels))
             }
         }
         all[d.name] = own
@@ -5547,11 +5685,11 @@ struct Checker {
     // can call, which are no more visible than it is.
     func inheritedInits(_ name: String, _ parent: String) -> [Sig] {
         if !access.checks {
-            return structs[parent]!.inits
+            return structs[parent]!.inits.filter { !isConvenience($0.decl) }
         }
         let place = typePlaces[name] ?? noPlace
         var out: [Sig] = []
-        for s in structs[parent]!.inits {
+        for s in structs[parent]!.inits where !isConvenience(s.decl) {
             let level = access.initLevel(s.decl, s.labels, typePlaces[parent] ?? noPlace)
             if access.allows(s.decl, level, place) {
                 access.implicitInits[access.initKey(place, s.labels)] = lower(access.level(place), level)
@@ -5640,9 +5778,12 @@ struct Checker {
         }
         // A subclass initializer must call `super.init`; Swift calls a
         // superclass `init()` implicitly at the end, if that is its only one.
-        if f.kind == "init", let o = owner, let p = structs[o]!.superclass, !callsSuperInit(f.body) {
+        if f.kind == "init", let o = owner {
+            try checkDelegation(f, structs[o]!, o)
+        }
+        if f.kind == "init", let o = owner, let p = structs[o]!.superclass, !callsSuperInit(f.body), !isConvenience(f.nameAt) {
             var implicit = false
-            let inits = structs[p]!.inits
+            let inits = structs[p]!.inits.filter { !isConvenience($0.decl) }
             for s in inits where s.labels.isEmpty && inits.count == 1 {
                 implicit = true
                 if s.throwsType != nil && (sig.throwsType == nil || sig.isRethrows) {
@@ -5717,7 +5858,7 @@ struct Checker {
             selfMutating = sig.isMutating || (f.consuming && owner != nil && structs[owner!]!.noncopyable)
         }
         inInit = isInit
-        delegates = isInit && hasStmt(f.body) { isSelfInit($0) }
+        delegates = delegatesIn(f)
         if isNamed(f.name, failableName) {
             directInits[f.nameAt] = true
         }
@@ -5985,13 +6126,10 @@ struct Checker {
             }
             inner = try chaining(inner)
             // `self.init(...)` delegates to another initializer: `self = T(...)`.
-            if selfInitValue(inner, "") != nil {
+            // (In a class, the other one is called with this object.)
+            if selfInitValue(inner, "") != nil && !(inInit && initsObject(selfType)) {
                 guard inInit, let s = selfType else {
                     throw CheckError(message: "'self.init' can only be called inside an initializer", at: inner.nameAt)
-                }
-                let info = structs[s]!
-                if info.isClass && !info.noncopyable {
-                    throw CheckError(message: "'self.init' in a class is not supported yet", at: inner.nameAt)
                 }
                 let around = enter(inner)
                 defer { access.place = around }
@@ -9600,8 +9738,8 @@ struct Checker {
             if m == "init" {
                 switch recv.kind {
                 case .selfRef:
-                    if inInit {
-                        throw Unsupported(what: "delegating initializers")
+                    if inInit, let s = selfType {
+                        return try superCall(m, args, labels, s)
                     }
                 default:
                     break
@@ -10557,7 +10695,7 @@ struct Checker {
             inner = x
         }
         // `super.init(...)!`: a trap instead of `nil`.
-        if case .force(let call) = inner.kind, isSuperInit(.expr(call)) {
+        if case .force(let call) = inner.kind, isSuperInit(.expr(call)) || (initsObject(selfType) && isSelfInit(.expr(call))) {
             return try chaining(Expr.tryExpr("forced", call).placed(like: e))
         }
         guard inInit, let s = selfType, case .call(.method(let base, "init"), let args) = inner.kind else {
@@ -10726,8 +10864,9 @@ struct Checker {
     }
 
     // `super.m(...)` and `super.init(...)`.
-    mutating func superCall(_ name: String, _ args: [Arg], _ labels: [String]) throws -> Ty {
-        let p = try superclassOfSelf()
+    // (`own`: `self.init(...)` in the class `own`.)
+    mutating func superCall(_ name: String, _ args: [Arg], _ labels: [String], _ own: String? = nil) throws -> Ty {
+        let p = try own ?? superclassOfSelf()
         if name == "init" && !inInit {
             throw CheckError(message: "'super.init' cannot be called outside of an initializer", at: namePlace)
         }
@@ -10744,10 +10883,15 @@ struct Checker {
             cands.append(sig)
         }
         let (args, labels) = withMemberDefaults(cands, args, labels)
-        for own in isInit ? [true, false] : [true] {
-            for sig in candidates where (sig.name == name) == own {
+        for exact in isInit ? [true, false] : [true] {
+            for sig in candidates where (sig.name == name) == exact {
                 named = true
                 if sig.labels == labels {
+                    if isInit && own == nil && isConvenience(sig.decl) {
+                        throw CheckError(
+                            message: "must call a designated initializer of the superclass '\(p)'", at: access.place.at,
+                            end: access.place.at + 5)
+                    }
                     try checkArgs(args, sig)
                     return isInit ? Ty.void : sig.ret
                 }
@@ -12484,7 +12628,7 @@ struct Mover {
         case .assign(let target, let op, let value):
             try assign(target, op, value)
         case .expr(let e):
-            if let t = c.selfType, let value = selfInitValue(e, t) {
+            if let t = c.selfType, !c.initsObject(t), let value = selfInitValue(e, t) {
                 try assign(Expr.selfRef.placed(e.at, end: e.end), "=", value)
                 break
             }
@@ -14011,6 +14155,7 @@ func moduleFile(_ names: [String], _ files: [File]) throws -> File {
     var access: [Int: AccessMark] = [:]
     var bodies: [BodyMark] = []
     var required: [Int] = []
+    var convenience: [Int] = []
     for k in 0..<files.count {
         for (at, mark) in files[k].access {
             access[at] = mark
@@ -14029,6 +14174,7 @@ func moduleFile(_ names: [String], _ files: [File]) throws -> File {
         unchecked += files[k].uncheckedSendable
         finals += files[k].finalClasses
         required += files[k].requiredInits
+        convenience += files[k].convenienceInits
         tests += files[k].tests
         for item in files[k].items {
             guard case .statement(let st) = item, k != main else {
@@ -14067,7 +14213,7 @@ func moduleFile(_ names: [String], _ files: [File]) throws -> File {
     }
     return File(
         items: items, imports: imports, tests: tests, exposes: exposes, exposed: exposed, exposedAt: exposedAt,
-        cdecls: cdecls, uncheckedSendable: unchecked, finalClasses: finals, requiredInits: required, inlineArrays: inlineArrays, access: access,
+        cdecls: cdecls, uncheckedSendable: unchecked, finalClasses: finals, requiredInits: required, convenienceInits: convenience, inlineArrays: inlineArrays, access: access,
         bodies: bodies, unsafeSpans: unsafeSpans, unsafeFunctions: unsafeFunctions, sources: files[0].sources, overloads: files[0].overloads)
 }
 

@@ -47,6 +47,7 @@ pub fn parse_source(tokens: Vec<Token>, source: Option<std::rc::Rc<crate::diag::
         final_classes: Vec::new(),
         nonisolated: Vec::new(),
         required_inits: Vec::new(),
+        convenience_inits: Vec::new(),
         used_params: 0,
         async_lets: Vec::new(),
         branch_vars: Vec::new(),
@@ -615,6 +616,7 @@ struct Parser {
     /// Where the names of the methods declared `nonisolated` start.
     nonisolated: Vec<usize>,
     required_inits: Vec<usize>,
+    convenience_inits: Vec<usize>,
     /// Of the closure being parsed: see `Closure::used_params`.
     used_params: usize,
     /// Where the names of the constants declared `async let` start.
@@ -982,6 +984,7 @@ impl Parser {
             final_classes: std::mem::take(&mut self.final_classes),
             nonisolated: std::mem::take(&mut self.nonisolated),
             required_inits: std::mem::take(&mut self.required_inits),
+            convenience_inits: std::mem::take(&mut self.convenience_inits),
             async_lets: std::mem::take(&mut self.async_lets),
             branch_vars: std::mem::take(&mut self.branch_vars),
             main_actor: Vec::new(),
@@ -1582,10 +1585,18 @@ impl Parser {
             // `final` changes nothing yet; `override` is checked by the type checker.
             let mut is_override = false;
             let mut is_required = false;
+            let mut is_convenience = false;
             while let Tok::Ident(n) = self.peek()
-                && (n == "final" || n == "override" || n == "required")
-                && kind == Kind::Class
+                && ((n == "final" || n == "override" || n == "required") && kind == Kind::Class
+                    || n == "convenience" && self.convenience_ahead())
             {
+                if n == "convenience" {
+                    if matches!(kind, Kind::Struct | Kind::Enum) {
+                        let text = format!("initializers in {what}s are not marked with 'convenience'");
+                        return Err(Diagnostic::error(self.span(), text));
+                    }
+                    is_convenience = true;
+                }
                 is_override |= n == "override";
                 is_required |= n == "required";
                 self.bump();
@@ -1595,6 +1606,9 @@ impl Parser {
                     return Err(Diagnostic::error(self.span(), "'required' may only be used on 'init' declarations"));
                 }
                 self.required_inits.push(self.span().start);
+            }
+            if is_convenience {
+                self.convenience_inits.push(self.span().start);
             }
             if is_override {
                 overriding = Some(body.methods.len());
@@ -3166,6 +3180,15 @@ impl Parser {
         Ok(CatchClause { ty, pattern, guard, body, span: start.to(self.prev_span()), cast: None })
     }
 
+    /// At `convenience`: whether it marks an initializer.
+    fn convenience_ahead(&self) -> bool {
+        let mut i = 1;
+        while matches!(self.peek_at(i), Tok::Ident(n) if n == "override" || n == "required") {
+            i += 1;
+        }
+        *self.peek_at(i) == Tok::Init
+    }
+
     /// Notes where the block `stmts` ends.
     fn ends_with(&mut self, stmts: &[Stmt], end: Span) {
         if let [_, .., last] = stmts {
@@ -4432,6 +4455,7 @@ impl Parser {
                                 block_ends: HashMap::new(),
                                 nonisolated: Vec::new(),
                                 required_inits: Vec::new(),
+                                convenience_inits: Vec::new(),
                                 used_params: 0,
                                 nest_prefix: String::new(),
                                 imports: Vec::new(),
@@ -4699,10 +4723,9 @@ fn named_type(name: &str, span: Span) -> TypeRef {
 
 /// Makes `return nil` in the body of an initializer `init?` throw, which
 /// already gives up `self` whatever properties it has. In another one it is
-/// an error. `self.init(...)!` becomes `self = Self(...)!`. `caught`: inside a `do` with `catch` clauses.
+/// an error. `caught`: inside a `do` with `catch` clauses.
 fn return_nil(b: &mut Block, failable: bool, caught: bool) -> Result<()> {
     for s in &mut b.stmts {
-        let mut caught = caught;
         match &mut s.kind {
             StmtKind::Return(Some(Expr { kind: ExprKind::Nil, .. })) => {
                 if !failable {
@@ -4716,19 +4739,14 @@ fn return_nil(b: &mut Block, failable: bool, caught: bool) -> Result<()> {
                 let call = ExprKind::Call { callee, args: Vec::new(), target: CallTarget::Unresolved };
                 s.kind = StmtKind::Throw(Expr::new(call, s.span));
             }
-            StmtKind::Expr(e) => {
-                if let ExprKind::ForceUnwrap(inner) = &mut e.kind
-                    && let ExprKind::Call { callee, .. } = &mut inner.kind
-                    && matches!(callee, Callee::Method(r, n, _) if n == "init" && matches!(r.kind, ExprKind::SelfRef))
-                {
-                    *callee = Callee::Name("Self".into(), inner.span);
-                    let value = std::mem::replace(e, Expr::new(ExprKind::Nil, s.span));
-                    let target = Expr::new(ExprKind::SelfRef, s.span);
-                    s.kind = StmtKind::Assign { target, op: AssignOp::Assign, value };
-                }
-            }
             StmtKind::LocalFunc(_) => continue,
-            StmtKind::DoCatch { .. } => caught = true,
+            StmtKind::DoCatch { body, catches, .. } => {
+                return_nil(body, failable, true)?;
+                for c in catches {
+                    return_nil(&mut c.body, failable, caught)?;
+                }
+                continue;
+            }
             _ => {}
         }
         let mut r = Ok(());

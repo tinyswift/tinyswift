@@ -193,6 +193,12 @@ impl Checker {
 
         self.separate(program, &mut extensions);
 
+        let classes: HashSet<String> = (program.items.iter())
+            .filter_map(|item| match item {
+                Item::Struct(s) if s.is_class && !s.is_actor => Some(s.name.clone()),
+                _ => None,
+            })
+            .collect();
         // Merge extensions.
         let mut proto_members: HashMap<String, Vec<FuncDecl>> = HashMap::new();
         for item in &mut program.items {
@@ -244,6 +250,16 @@ impl Checker {
                 return Err(Diagnostic::error(ext.target_span, msg));
             };
             self.constrain(&mut ext, Some(generics))?;
+            if classes.contains(&ext.target)
+                && let Some(f) = (ext.methods.iter())
+                    .find(|m| m.kind == FuncKind::Init && !self.convenience_spans.contains(&m.name_span.start))
+            {
+                let text = format!(
+                    "designated initializer cannot be declared in an extension of '{}'; did you mean this to be a convenience initializer?",
+                    ext.target
+                );
+                return Err(Diagnostic::error(f.name_span, text));
+            }
             methods.extend(ext.methods);
             statics.extend(ext.statics);
             conforms.extend(ext.conforms);

@@ -1315,6 +1315,8 @@ pub struct Program {
     pub nonisolated: Vec<usize>,
     /// Where the initializers marked `required` are.
     pub required_inits: Vec<usize>,
+    /// Where initializers marked `convenience` are named.
+    pub convenience_inits: Vec<usize>,
     /// Where the names of the constants declared `async let` start.
     pub async_lets: Vec<usize>,
     /// Where the names of the variables start whose value an `if` or

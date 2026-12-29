@@ -1,0 +1,63 @@
+a 4 ["shape"]
+free a
+free note a
+polygon5 5 ["shape", "made from sides"]
+free polygon5
+free note polygon5
+polygon3! 3 ["shape", "made from sides"]
+free polygon3!
+free note polygon3
+yes 1 ["shape"]
+free yes
+free note yes
+polygon3! 3 ["shape", "made from sides"]
+free polygon3!
+free note polygon3
+square polygon7 4 ["shape", "made from sides", "square"] side 7
+free square polygon7
+free note square polygon7
+square polygon3! 4 ["shape", "made from sides"] side 3
+free square polygon3!
+free note square polygon3
+polygon6 6 ["shape", "made from sides"] [1, 2]
+free polygon6
+free note polygon6
+p 2 ["shape"] [1, 2]
+free p
+free note p
+nameless 0 ["shape"]
+free nameless
+free note nameless
+square polygon2 4 ["shape", "made from sides"] side 2
+polygon3! 3 ["shape", "made from sides"] [1, 2]
+n 0 ["shape"]
+free square polygon2
+free note square polygon2
+free polygon3!
+free note polygon3
+free n
+free note n
+port 80
+free port 80
+free note port 80
+bad -1
+free port 0
+free note port 0
+bad 0
+free note port 200
+bad 200
+half 2
+free even 2
+none
+none
+free even 4
+none
+half 21
+free even 21
+half 3
+free even 3
+none
+number 3
+free note number 3
+["x"] 0
+20 30 6

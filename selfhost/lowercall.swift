@@ -898,7 +898,12 @@ extension Lower {
                 return newObject(n)
             }
             if isNamed(sig.name, "init"), case .void = t {
-                // `super.init()` of a class without initializers.
+                // `super.init()` of a class without initializers, or
+                // `self.init()` in one with only `convenience` ones.
+                if isOwnInit(callee) {
+                    _ = callRaw(helper("setup", .named(c.selfType!)), [raw(localNamed("self")!)], [])
+                    return voidVal
+                }
                 initialize(info(c.selfType!).superclass!, raw(localNamed("self")!))
                 return voidVal
             }
@@ -940,12 +945,22 @@ extension Lower {
             if case .name("super") = x.kind, !c.isVariable("super") {
                 isSuper = true
                 recv = .selfRef
+            } else if d.kind == "init" && isOwnInit(callee) {
+                isSuper = true
             }
         }
         if d.kind == "init" {
             outsideCall(owner, sig)
             let target = "call " + irName(need(sig.symbol))
             if isSuper {
+                if isOwnInit(callee) {
+                    // It may be inherited.
+                    var from = c.selfType!
+                    while from != owner {
+                        _ = callRaw(helper("defaults", .named(from)), [raw(localNamed("self")!)], [])
+                        from = info(from).superclass!
+                    }
+                }
                 return try invoke(target, read(localNamed("self")!), nil, sig, r.args, .void)
             }
             guard let n = c.memberOwner(t) else {

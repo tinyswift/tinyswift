@@ -233,7 +233,7 @@ struct S: AnyObject {}
 // class constraint: 3:1 global function 'f' requires that 'Int' conform to 'AnyObject'
 func f<T: AnyObject>(_ x: T) {}
 f(3)
-// delegating to another initializer in a class: 2:42 'self.init' in a class is not supported yet
+// delegating to another initializer in a class: 2:28 designated initializer for 'A' cannot delegate (with 'self.init'); did you mean this to be a convenience initializer?
 class A { init(x: Int) {}; init() { self.init(x: 1) } }
 // closure with too many tuple parts: 2:16 contextual closure type '((key: Int, value: Int)) -> ()' expects 1 argument, but 3 were used in closure body
 [1: 2].forEach { a, b, c in print(a) }
@@ -317,12 +317,96 @@ struct Age {
 struct Age {
     let years: Int
     let months: Int
-    init?(_ years: Int) {
-        if years < 0 { return nil }
-        self.years = years
-    }
+    init?(_ years: Int) { self.years = years }
 }
 
 // switch expression after +=: 3:9 'switch' may only be used as expression in return, throw, or as the source of an assignment
 var text = ""
 text += switch 1 { default: "a" }
+
+// convenience initializer calls super.init: 4:17 convenience initializer for 'B' must delegate (with 'self.init') rather than chaining to a superclass initializer (with 'super.init')
+class A { init(x: Int) {} }
+class B: A {
+    convenience init() { super.init(x: 1) }
+}
+
+// convenience initializer without self.init: 4:17 'self.init' isn't called on all paths before returning from initializer
+class A {
+    init(x: Int) {}
+    convenience init(_ b: Bool) { if b { self.init(x: 1) } }
+}
+
+// self.init twice: 6:9 'self.init' called multiple times in initializer
+class A {
+    init(x: Int) {}
+    convenience init() {
+        self.init(x: 1)
+        self.init(x: 2)
+    }
+}
+
+// self before self.init: 5:9 'self' used before 'self.init' call or assignment to 'self'
+class A {
+    var n: Int
+    convenience init() {
+        n = 1
+        self.init(x: 2)
+    }
+    init(x: Int) { n = x }
+}
+
+// super.init of a convenience initializer: 7:20 must call a designated initializer of the superclass 'A'
+class A {
+    init(x: Int) {}
+    convenience init() { self.init(x: 1) }
+}
+class B: A {
+    init(y: Int) { super.init() }
+}
+
+// convenience initializer is overridden: 7:14 initializer does not override a designated initializer from its superclass
+class A {
+    init(x: Int) {}
+    convenience init() { self.init(x: 1) }
+}
+class B: A {
+    override init() { super.init(x: 3) }
+}
+
+// convenience initializer that is not inherited: 9:9 no 'B' initializer accepts the argument labels '()'
+class A {
+    init(x: Int) {}
+    convenience init() { self.init(x: 1) }
+}
+class B: A {
+    init(y: Int) { super.init(x: 3) }
+}
+let b = B()
+
+// designated initializer in an extension of a class: 4:5 designated initializer cannot be declared in an extension of 'A'; did you mean this to be a convenience initializer?
+class A { init(x: Int) {} }
+extension A {
+    init(y: Int) { self.init(x: y) }
+}
+
+// convenience in a struct: 5:5 initializers in structs are not marked with 'convenience'
+struct A {
+    let x: Int
+    init(x: Int) { self.x = x }
+    convenience init() { self.init(x: 1) }
+}
+
+// super.init in one branch only: 4:5 'super.init' isn't called on all paths before returning from initializer
+class A { init(x: Int) {} }
+class B: A {
+    init(b: Bool) { if b { super.init(x: 1) } }
+}
+
+// self.init and super.init in one initializer: 6:16 initializer cannot both delegate ('self.init') and chain to a superclass initializer ('super.init')
+class A { init() {} }
+class B: A {
+    init(b: Bool) {
+        if b { super.init() }
+        else { self.init(b: true) }
+    }
+}

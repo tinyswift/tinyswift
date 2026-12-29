@@ -768,6 +768,7 @@ fn check_program(mut program: Program, intrinsics: bool, standins: Option<standi
         nonisolated_spans: program.nonisolated.iter().copied().collect(),
         nonisolated: HashSet::new(),
         required_spans: program.required_inits.iter().copied().collect(),
+        convenience_spans: program.convenience_inits.iter().copied().collect(),
         required_inits: HashSet::new(),
         given_inits: HashSet::new(),
         async_let_spans: program.async_lets.iter().copied().collect(),
@@ -982,8 +983,8 @@ fn check_program(mut program: Program, intrinsics: bool, standins: Option<standi
         let Item::Struct(s) = &program.items[item_of[&id]] else { unreachable!() };
         let parent_inits = cx.struct_info(id).superclass.map(|pid| {
             let Item::Struct(p) = &program.items[item_of[&pid]] else { unreachable!() };
-            let inits = p.methods.iter().filter(|m| m.kind == FuncKind::Init).cloned().collect();
-            cx.access.usable_inits(s, p, inits)
+            let inits = p.methods.iter().filter(|m| m.kind == FuncKind::Init && !cx.is_convenience(m.name_span));
+            cx.access.usable_inits(s, p, inits.cloned().collect())
         });
         for (f, level) in parent_inits.iter().flatten() {
             cx.access.add_implicit_init(s, param_labels(f), *level);
@@ -991,14 +992,22 @@ fn check_program(mut program: Program, intrinsics: bool, standins: Option<standi
         let parent_inits = parent_inits.map(|all| all.into_iter().map(|(f, _)| f).collect());
         // An inherited `init?` comes with the function for its calls.
         let factories: Vec<FuncDecl> = match cx.struct_info(id).superclass.map(|pid| &program.items[item_of[&pid]]) {
-            Some(Item::Struct(p)) if !s.methods.iter().any(|m| m.kind == FuncKind::Init) => {
-                p.methods.iter().filter(|m| is_named(&m.name, FAILABLE)).cloned().collect()
-            }
+            Some(Item::Struct(p)) => p.methods.iter().filter(|m| is_named(&m.name, FAILABLE)).cloned().collect(),
             _ => Vec::new(),
         };
+        let own: Vec<_> = s.methods.iter().filter(|m| m.kind == FuncKind::Init).map(param_labels).collect();
+        let designated = s.methods.iter().any(|m| m.kind == FuncKind::Init && !cx.is_convenience(m.name_span));
+        let convenience = cx.inherited_convenience(&program.items, item_of[&id], &item_of, designated);
         let Item::Struct(s) = &mut program.items[item_of[&id]] else { unreachable!() };
-        synthesize_class_inits(s, parent_inits)?;
-        s.methods.extend(factories);
+        if !designated {
+            synthesize_class_inits(s, parent_inits)?;
+        }
+        s.methods.extend(convenience);
+        let inherited: Vec<_> = s.methods.iter().filter(|m| m.kind == FuncKind::Init).map(param_labels).collect();
+        s.methods.extend(factories.into_iter().filter(|f| {
+            let labels = param_labels(f);
+            inherited.contains(&labels) && !own.contains(&labels)
+        }));
         let parent = cx.struct_info(id).superclass.map(|pid| item_of[&pid]);
         cx.required_initializers(&program.items, item_of[&id], parent)?;
     }
@@ -1125,6 +1134,13 @@ fn check_program(mut program: Program, intrinsics: bool, standins: Option<standi
                     if !is_override
                         && cx.required_spans.contains(&span.start)
                         && cx.required_inits.contains(&(p.decl.start, p.labels.clone())) => {}
+                // Those marked `convenience` are replaced, not overridden.
+                Some(p) if *kind == FuncKind::Init && cx.is_convenience(p.decl) => {
+                    if *is_override {
+                        let text = "initializer does not override a designated initializer from its superclass";
+                        return Err(Diagnostic::error(*span, text));
+                    }
+                }
                 Some(_) if !is_override => {
                     return Err(Diagnostic::error(*span, "overriding declaration requires an 'override' keyword"));
                 }
@@ -1694,12 +1710,10 @@ fn wasm_exports(
 }
 
 /// A class without an initializer gets `init()` if every stored property
-/// has a default value; a subclass instead inherits its superclass's
+/// has a default value (one marked `convenience` doesn't count); a subclass instead inherits its superclass's
 /// initializers (`parent_inits`: those it can call, which may be none).
 fn synthesize_class_inits(s: &mut StructDecl, parent_inits: Option<Vec<FuncDecl>>) -> Result<()> {
-    if s.methods.iter().any(|m| m.kind == FuncKind::Init) {
-        return Ok(());
-    }
+    let own: Vec<_> = s.methods.iter().filter(|m| m.kind == FuncKind::Init).map(param_labels).collect();
     if let Some(f) = s.fields.iter().find(|f| f.default.is_none() && f.ownership != Ownership::Weak) {
         return Err(Diagnostic::error(s.name_span, format!("class '{}' has no initializers", s.name))
             .with_note(format!("stored property '{}' has no default value; add one or write an 'init'", f.name)));
@@ -1725,10 +1739,12 @@ fn synthesize_class_inits(s: &mut StructDecl, parent_inits: Option<Vec<FuncDecl>
         span,
     };
     let Some(parent_inits) = parent_inits else {
-        s.methods.push(synthesized("init", Vec::new(), Block::default(), false));
+        if !own.iter().any(Vec::is_empty) {
+            s.methods.push(synthesized("init", Vec::new(), Block::default(), false));
+        }
         return Ok(());
     };
-    for mut p in parent_inits {
+    for mut p in parent_inits.into_iter().filter(|p| !own.contains(&param_labels(p))) {
         for (i, q) in p.params.iter_mut().enumerate().filter(|(_, q)| q.variadic) {
             q.name = format!("$given{i}");
         }
@@ -2157,6 +2173,8 @@ struct Checker {
     /// Where the initializers are that every subclass has, too: those marked
     /// `required`, and those that protocols' extensions add.
     required_spans: HashSet<usize>,
+    /// Where initializers marked `convenience` are named.
+    convenience_spans: HashSet<usize>,
     /// Initializers in extensions of protocols, which every class that
     /// conforms gets, by where they are named.
     given_inits: HashSet<usize>,
@@ -2786,7 +2804,7 @@ impl Checker {
         }
         Ok(FuncSig {
             extern_c: f.extern_c.clone(),
-            delegates: f.kind == FuncKind::Init && walk_stmts(&f.body, &mut initializers::is_self_init),
+            delegates: self.delegates_in(f),
             is_async: f.is_async,
             throws,
             name: f.name.clone(),
@@ -3555,7 +3573,9 @@ impl Checker {
                 self.type_decls.insert(id, decls);
                 self.struct_fields(id, &mut s)?;
                 if s.is_class {
-                    synthesize_class_inits(&mut s, None)?;
+                    if !s.methods.iter().any(|m| m.kind == FuncKind::Init && !self.is_convenience(m.name_span)) {
+                        synthesize_class_inits(&mut s, None)?;
+                    }
                     for m in s.methods.iter().filter(|m| self.required_spans.contains(&m.name_span.start)) {
                         self.required_inits.insert((m.name_span.start, param_labels(m)));
                     }
@@ -4018,11 +4038,18 @@ impl Checker {
         // A subclass initializer must call `super.init`; Swift calls a
         // superclass `init()` implicitly at the end, if that is its only one.
         let mut implicit = false;
+        if let Some((id, _)) = owner
+            && f.kind == FuncKind::Init
+        {
+            self.check_delegation(f, id)?;
+        }
         if f.kind == FuncKind::Init
+            && !self.is_convenience(f.name_span)
             && let Some(pid) = owner.and_then(|o| self.struct_info(o.0).superclass)
             && !calls_super_init(&f.body)
         {
-            let mut inits = self.methods.iter().filter(|((id, k, _), _)| *id == pid && is_named(k, "init"));
+            let mut inits = (self.methods.iter())
+                .filter(|((id, k, _), s)| *id == pid && is_named(k, "init") && !self.is_convenience(s.decl));
             let found = inits.next().filter(|((_, _, labels), _)| labels.is_empty() && inits.next().is_none());
             let Some((_, parent)) = found else {
                 return Err(Diagnostic::error(
@@ -4139,7 +4166,7 @@ impl Checker {
             }
         }
         self.in_init = f.kind == FuncKind::Init;
-        self.delegates = self.in_init && walk_stmts(&f.body, &mut initializers::is_self_init);
+        self.delegates = self.delegates_in(f);
         let outside = (std::mem::replace(&mut self.unset_at, unset_at), self.unset.take(), self.in_defer);
         self.in_defer = false;
         self.nonisolated_ctx = self.nonisolated.contains(&sig.symbol);
@@ -4678,21 +4705,26 @@ impl Checker {
                     *e = std::mem::replace(&mut **inner, Expr::new(ExprKind::Nil, e.span));
                 }
                 // `self.init(...)` delegates to another initializer: `self = T(...)`.
-                let tried = matches!(e.kind, ExprKind::Try(TryKind::Plain, _)) && initializers::is_self_init_call(e);
-                if tried && let ExprKind::Try(_, inner) = &mut e.kind {
+                // (In a class, the other one is called with this object.)
+                let own_class = |id: StructId| self.struct_info(id).is_class && !self.struct_info(id).noncopyable;
+                let object = self.in_init && self.self_ctx.is_some_and(|(id, _)| own_class(id));
+                let mut tried = None;
+                if !object
+                    && initializers::is_self_init_call(e)
+                    && let ExprKind::Try(kind, inner) = &mut e.kind
+                {
+                    tried = Some(*kind);
                     *e = std::mem::replace(&mut **inner, Expr::new(ExprKind::Nil, e.span));
                 }
                 if let ExprKind::Call { callee: Callee::Method(recv, name, nspan), args, .. } = &mut e.kind
                     && name == "init"
                     && matches!(recv.kind, ExprKind::SelfRef)
+                    && !object
                 {
                     let Some((id, _)) = self.self_ctx.filter(|_| self.in_init) else {
                         return Err(Diagnostic::error(*nspan, "'self.init' can only be called inside an initializer"));
                     };
                     let info = self.struct_info(id);
-                    if info.is_class && !info.noncopyable {
-                        return Err(Diagnostic::error(*nspan, "'self.init' in a class is not supported yet"));
-                    }
                     let callee = if info.builtin.is_some() && info.type_args.is_some() {
                         Callee::Type(TypeRef { kind: TypeRefKind::Name("Self".into()), span: *nspan })
                     } else {
@@ -4703,12 +4735,12 @@ impl Checker {
                         e.span,
                     );
                     let value = match tried {
-                        true => Expr::new(ExprKind::Try(TryKind::Plain, Box::new(value)), e.span),
-                        false => value,
+                        Some(kind) => Expr::new(ExprKind::Try(kind, Box::new(value)), e.span),
+                        None => value,
                     };
                     let target = Expr::new(ExprKind::SelfRef, recv.span);
                     s.kind = StmtKind::Assign { target, op: AssignOp::Assign, value };
-                    self.direct_init = tried;
+                    self.direct_init = tried.is_some();
                     return self.stmt(s);
                 }
                 // A statement `try? f()` ignores the result and any error:
@@ -7220,9 +7252,17 @@ impl Checker {
                 return self.enum_case_call(e, id, &name, nspan);
             }
             Callee::Method(recv, name, name_span) => {
-                if matches!(&recv.kind, ExprKind::Name(n) if n == "super") && self.lookup("super").is_none() {
+                let own = (self.self_ctx.map(|(id, _)| id))
+                    .filter(|_| self.in_init && name == "init" && matches!(recv.kind, ExprKind::SelfRef))
+                    .filter(|&id| self.struct_info(id).is_class && !self.struct_info(id).noncopyable);
+                if own.is_some()
+                    || matches!(&recv.kind, ExprKind::Name(n) if n == "super") && self.lookup("super").is_none()
+                {
                     let (name, nspan) = (name.clone(), *name_span);
-                    let (id, pid) = self.super_ctx(recv.span)?;
+                    let (id, pid) = match own {
+                        Some(id) => (id, id),
+                        None => self.super_ctx(recv.span)?,
+                    };
                     let is_init = name == "init";
                     if !is_init {
                         self.check_self_set(Some(("method call", &name)), nspan)?;
@@ -7241,6 +7281,11 @@ impl Checker {
                     let Some(sig) = self.methods.get(&(pid, name.clone(), labels.clone())).cloned() else {
                         return Err(self.no_method(pid, &name, &labels, nspan, span));
                     };
+                    if is_init && own.is_none() && self.is_convenience(sig.decl) {
+                        let class = &self.struct_info(pid).name;
+                        let text = format!("must call a designated initializer of the superclass '{class}'");
+                        return Err(Diagnostic::error(recv.span, text));
+                    }
                     self.check_args(args, &sig)?;
                     let mut r = Expr::new(ExprKind::SelfRef, recv.span);
                     r.ty = Type::Class(id);

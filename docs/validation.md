@@ -20,8 +20,8 @@ small programs, and runs each with tinyswift. No test file is copied here.
 
 | Kind | As in Swift | Not supported | Wrong |
 | --- | ---: | ---: | ---: |
-| Checks of the type checker: a declaration that must be accepted, or rejected on a given line | 7,560 | 8,380 | 92 |
-| Unit tests of the standard library | 67 | 863 | 0 |
+| Checks of the type checker: a declaration that must be accepted, or rejected on a given line | 7,602 | 8,338 | 92 |
+| Unit tests of the standard library | 69 | 861 | 0 |
 | Programs whose output is checked | 37 | 195 | 1 |
 
 * *Not supported* means that tinyswift reports an error for valid Swift. It
@@ -66,7 +66,7 @@ The features that Swift's tests use most and tinyswift lacks:
 * **Types:** `Any` and `AnyHashable`, key paths, `Substring`,
   `ContiguousArray`, `OptionSet`, types nested in generic types,
   classes that inherit from generic ones, class methods, static subscripts.
-* **Initializers:** convenience, generic and `init!` ones.
+* **Initializers:** generic and `init!` ones.
 * **Protocols:** default associated types, generic requirements, `where`
   clauses on types, the `Collection` family, extensions of `Sequence`,
   `Hasher` and `hash(into:)`, `ExpressibleBy...Literal`.

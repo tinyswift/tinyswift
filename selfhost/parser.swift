@@ -748,8 +748,9 @@ struct File {
     var uncheckedAt: [Int] = []
     var finalClasses: [String] = []
     var finalAt: [Int] = []
-    // Where the initializers marked `required` are.
+    // Where the initializers marked `required` are, and `convenience`.
     var requiredInits: [Int] = []
+    var convenienceInits: [Int] = []
     // The counts of the `InlineArray` types it names.
     var inlineArrays: [Int] = []
     // The dependencies it imports.
@@ -1351,7 +1352,7 @@ let failableName = "$init"
 
 // The body `b` of an initializer, in which `return nil` throws if it is an
 // `init?` (which gives up `self` whatever properties it has) and is an error
-// if not. `self.init(...)!` becomes `self = Self(...)!`. `caught`: inside a
+// if not. `caught`: inside a
 // `do` with `catch` clauses.
 func returningNil(_ b: [Stmt], _ failable: Bool, _ caught: Bool) throws -> [Stmt] {
     var out: [Stmt] = []
@@ -1376,11 +1377,6 @@ func returningNil(_ s: Stmt, _ failable: Bool, _ caught: Bool) throws -> Stmt {
                 message: "'return nil' inside 'do' with 'catch' in an initializer is not supported yet", at: s.at, end: s.end)
         }
         kind = .throwStmt(Expr.call(.name(noValue), []).placed(s.at, end: s.end))
-    case .expr(let e):
-        if case .force(let inner) = e.kind, case .call(.method(let base, "init"), let args) = inner.kind, isSelf(base) {
-            let value = Expr.call(.name("Self"), args).placed(like: inner)
-            kind = .assign(.selfRef, "=", Expr(kind: .force(value)).placed(like: e))
-        }
     case .ifStmt(let conds, let then, let els):
         var other: [Stmt]? = nil
         if let b = els {
@@ -1415,7 +1411,7 @@ func returningNil(_ s: Stmt, _ failable: Bool, _ caught: Bool) throws -> Stmt {
         for c in catches {
             new.append(
                 CatchClause(
-                    type: c.type, pattern: c.pattern, guardExpr: c.guardExpr, body: try returningNil(c.body, failable, true),
+                    type: c.type, pattern: c.pattern, guardExpr: c.guardExpr, body: try returningNil(c.body, failable, caught),
                     at: c.at))
         }
         kind = .doCatch(try returningNil(body, failable, true), new)
@@ -1876,6 +1872,7 @@ struct Parser {
     var finalClasses: [String] = []
     var finalAt: [Int] = []
     var requiredInits: [Int] = []
+    var convenienceInits: [Int] = []
     // Of the closure being parsed: see `Closure.usedParams`.
     var usedParams = 0
     // The counts of the `InlineArray` types read.
@@ -3088,7 +3085,7 @@ struct Parser {
             items: out, imports: imports, tests: tests, exposes: exposes, exposed: exposed, exposedAt: exposedAt,
             cdecls: cdecls,
             uncheckedSendable: uncheckedSendable, uncheckedAt: uncheckedAt, finalClasses: finalClasses,
-            finalAt: finalAt, requiredInits: requiredInits, inlineArrays: inlineArrays, moduleImports: moduleImports,
+            finalAt: finalAt, requiredInits: requiredInits, convenienceInits: convenienceInits, inlineArrays: inlineArrays, moduleImports: moduleImports,
             moduleImportsAt: moduleImportsAt)
     }
 
@@ -3593,6 +3590,18 @@ struct Parser {
     }
 
     // The `{ members }` of a struct, class, enum or extension.
+    // Whether `convenience`, which marks an initializer, comes next.
+    func convenienceAhead() -> Bool {
+        if !isIdent("convenience") {
+            return false
+        }
+        var k = 1
+        while identAt(k) == "override" || identAt(k) == "required" {
+            k += 1
+        }
+        return isPunctAt(k, "init")
+    }
+
     mutating func typeBody(_ kind: String) throws -> TypeBody {
         try expect("{", "to start \(kind) body")
         var body = TypeBody()
@@ -3623,7 +3632,14 @@ struct Parser {
             let from = pos
             var isOverride = false
             var isRequired = false
-            while kind == "class" && (isIdent("final") || isIdent("override") || isIdent("required")) {
+            var isConvenience = false
+            while (kind == "class" && (isIdent("final") || isIdent("override") || isIdent("required"))) || convenienceAhead() {
+                if isIdent("convenience") {
+                    if kind == "struct" || kind == "enum" {
+                        throw ParseError(message: "initializers in \(kind)s are not marked with 'convenience'")
+                    }
+                    isConvenience = true
+                }
                 isOverride = isOverride || isIdent("override")
                 isRequired = isRequired || isIdent("required")
                 _ = bump()
@@ -3633,6 +3649,9 @@ struct Parser {
                     throw ParseError(message: "'required' may only be used on 'init' declarations")
                 }
                 requiredInits.append(here())
+            }
+            if isConvenience {
+                convenienceInits.append(here())
             }
             if isOverride {
                 overriding = body.methods.count
