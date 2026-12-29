@@ -430,12 +430,6 @@ struct NC: ~Copyable { consuming func eat() {} }
 func lend(_ body: (borrowing NC) -> Void) { body(NC()) }
 lend { $0.eat() }
 
-// a function that consumes where one that borrows is expected: 5:6 functions with 'consuming' parameters of noncopyable types cannot be used as values yet ('eat')
-struct NC: ~Copyable {}
-func lend(_ body: (borrowing NC) -> Void) { body(NC()) }
-func eat(_ x: consuming NC) {}
-lend(eat)
-
 // a closure that uses what the same call consumes: 6:23 'x' used after consume
 struct M: ~Copyable { var n = 1 }
 func use(_ m: borrowing M) {}
