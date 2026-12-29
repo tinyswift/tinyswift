@@ -1069,7 +1069,20 @@ final class Resolver {
         case .existential(let ps):
             kind = .existential(try typeNames(ps, t.namesAt, t.at))
         }
-        return TypeRef(kind: kind, at: t.at, namesAt: t.namesAt, end: t.end)
+        return TypeRef(kind: kind, at: t.at, namesAt: t.namesAt, primary: try associated(t.primary), end: t.end)
+    }
+
+    func associated(_ all: [AssocReq]) throws -> [AssocReq] {
+        var out: [AssocReq] = []
+        for r in all {
+            switch r {
+            case .conforms(let m, let at, let ps):
+                out.append(.conforms(m, at, try typeNames(ps, [], at)))
+            case .same(let m, let at, let t):
+                out.append(.same(m, at, try typeRef(t)))
+            }
+        }
+        return out
     }
 
     func typeRefs(_ ts: [TypeRef]) throws -> [TypeRef] {
@@ -1099,16 +1112,7 @@ final class Resolver {
         for g in gs {
             var new = g
             new.constraints = try typeNames(g.constraints, g.constraintsAt, g.at)
-            var reqs: [AssocReq] = []
-            for r in g.assocReqs {
-                switch r {
-                case .conforms(let m, let at, let ps):
-                    reqs.append(.conforms(m, at, try typeNames(ps, [], at)))
-                case .same(let m, let at, let t):
-                    reqs.append(.same(m, at, try typeRef(t)))
-                }
-            }
-            new.assocReqs = reqs
+            new.assocReqs = try associated(g.assocReqs)
             out.append(new)
         }
         return out
@@ -1171,14 +1175,15 @@ final class Resolver {
                 assoc.append(
                     AssocType(
                         name: x.name, constraints: try typeNames(x.constraints, x.constraintsAt, x.at), at: x.at,
-                        constraintsAt: x.constraintsAt))
+                        constraintsAt: x.constraintsAt, standard: try maybeType(x.standard)))
             }
             var body = TypeBody()
             body.methods = p.funcs
             return .protocolDecl(
                 ProtocolDecl(
                     name: p.name, parents: parents, funcs: try members(body).methods, props: props, assoc: assoc,
-                    nameAt: p.nameAt, parentsAt: p.parentsAt))
+                    nameAt: p.nameAt, parentsAt: p.parentsAt, primary: p.primary, primaryAt: p.primaryAt,
+                    wheres: try requirements(p.wheres)))
         case .extensionDecl(let d):
             enterType(d.name)
             defer { leaveType() }

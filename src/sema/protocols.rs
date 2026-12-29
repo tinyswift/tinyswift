@@ -130,6 +130,13 @@ impl Checker {
             })
             .collect();
 
+        self.user_classes = (program.items.iter())
+            .filter_map(|i| match i {
+                Item::Struct(s) if s.is_class => Some(s.name.clone()),
+                _ => None,
+            })
+            .collect();
+
         // Protocol inheritance must name protocols and must not be circular.
         let mut names: Vec<String> = self.protocols.keys().cloned().collect();
         names.sort_by_key(|n| (self.protocols[n].name_span.start, n.clone()));
@@ -150,6 +157,20 @@ impl Checker {
                 }
             }
         }
+
+        // `typealias Pair = (Item, Item)` in a protocol or its extension.
+        for item in std::mem::take(&mut program.items) {
+            match item {
+                Item::TypeAlias { name, ty, .. }
+                    if name.rsplit_once('.').is_some_and(|(p, _)| self.protocols.contains_key(p)) =>
+                {
+                    let (p, alias) = name.rsplit_once('.').unwrap();
+                    self.protocol_aliases.entry(p.to_string()).or_default().push((alias.to_string(), ty));
+                }
+                item => program.items.push(item),
+            }
+        }
+        self.check_protocol_requirements(&names)?;
 
         // Which types declare an initializer in their own body: those keep
         // no memberwise initializer, while initializers added by
@@ -608,6 +629,10 @@ impl Checker {
                 return Err(fail(format!("nested type '{}'", a.name))
                     .with_note(format!("add 'typealias {} = ...' to '{tname}'", a.name)));
             };
+            if self.is_noncopyable(at) {
+                return Err(Diagnostic::error(span, format!("type '{tname}' does not conform to protocol '{proto}'"))
+                    .with_note(format!("associated type '{}' ('{at}') must conform to 'Copyable'", a.name)));
+            }
             for (c, _) in &a.constraints {
                 if !self.conforms_to(at, c) {
                     return Err(Diagnostic::error(
@@ -619,9 +644,34 @@ impl Checker {
             }
             assoc_saved.push((a.name.clone(), self.type_params.insert(a.name.clone(), at)));
         }
+        // Those it inherits, and type aliases.
+        let others = self.associated_names(proto);
+        for name in others {
+            if !assoc_saved.iter().any(|(n, _)| *n == name)
+                && let Some(t) = self.assoc_binding(id, &name)?
+            {
+                assoc_saved.push((name.clone(), self.type_params.insert(name, t)));
+            }
+        }
         let saved = self.type_params.insert("Self".to_string(), t);
+        let crosses = |member: &str| {
+            let message = format!(
+                "conformance of '{tname}' to protocol '{proto}' crosses into actor-isolated code and can cause data races"
+            );
+            Diagnostic::error(span, message)
+                .with_note(format!("'{member}' is isolated to the actor; mark it 'nonisolated' to use it here"))
+        };
         let r = (|| -> Result<()> {
+            if let Some((message, note)) = self.unmet_requirement(id, &decl.wheres)? {
+                return Err(Diagnostic::error(span, format!("'{proto}' {message}")).with_note(note));
+            }
             for f in &decl.funcs {
+                if !f.generics.is_empty() {
+                    if !self.has_generic(id, f) {
+                        return Err(fail(format!("generic function '{}'", f.name)));
+                    }
+                    continue;
+                }
                 let mut want = self.signature(f, None)?;
                 if f.kind == FuncKind::Init {
                     want.ret = t;
@@ -637,6 +687,8 @@ impl Checker {
                     FuncKind::Static => {
                         format!("static function '{}' with type '{}'", want.display(), func_type(&want))
                     }
+                    FuncKind::Getter => format!("subscript with type '{}'", func_type(&want)),
+                    FuncKind::Setter => "a subscript that can be set".to_string(),
                     _ => format!("function '{}' with type '{}'", want.display(), func_type(&want)),
                 };
                 let Some(have) = self.method_with_params(&key, &want.params) else { return Err(fail(what)) };
@@ -669,6 +721,30 @@ impl Checker {
                 }
                 if have.is_async && !want.is_async {
                     return Err(fail(what).with_note("candidate is 'async', but protocol requirement is not"));
+                }
+                let isolated = self.is_isolated(id) && !matches!(f.kind, FuncKind::Static | FuncKind::Init);
+                if isolated && !want.is_async && !self.is_outside(have.decl.start) {
+                    return Err(crosses(&f.name));
+                }
+                // What returns `Self` must do so in classes that inherit it.
+                let returns_self =
+                    |t: &Option<TypeRef>| matches!(t, Some(TypeRef { kind: TypeRefKind::Name(n), .. }) if n == "Self");
+                let open = self.struct_info(id).is_class
+                    && !self.final_classes.contains(tname.split('<').next().unwrap_or(&tname))
+                    && !self.given_inits.contains(&have.decl.start);
+                if open && returns_self(&f.ret) {
+                    let decls = self.type_decls.get(&id);
+                    let own =
+                        decls.and_then(|d| d.methods.iter().find(|m| m.name_span == have.decl && m.kind == f.kind));
+                    if own.is_some_and(|m| !returns_self(&m.ret)) {
+                        return Err(Diagnostic::error(
+                            have.decl,
+                            format!(
+                                "method '{}' in non-final class '{tname}' must return 'Self' to conform to protocol '{proto}'",
+                                want.display()
+                            ),
+                        ));
+                    }
                 }
                 if have.inouts != want.inouts {
                     return Err(fail(what).with_note("candidate has different 'inout' parameters"));
@@ -704,6 +780,19 @@ impl Checker {
                 if !ok {
                     return Err(fail(what));
                 }
+                if self.is_isolated(id) && !p.is_static {
+                    let info = self.struct_info(id);
+                    let safe = match info.field(&p.name) {
+                        Some((_, f)) => !f.mutable,
+                        None => {
+                            let getter = self.methods.get(&(id, member_key(FuncKind::Getter, &p.name), vec![]));
+                            getter.is_none_or(|g| self.is_outside(g.decl.start))
+                        }
+                    };
+                    if !safe {
+                        return Err(crosses(&p.name));
+                    }
+                }
             }
             Ok(())
         })();
@@ -718,6 +807,55 @@ impl Checker {
             };
         }
         r
+    }
+
+    /// Whether `id` is an actor, whose members others wait for.
+    fn is_isolated(&self, id: StructId) -> bool {
+        self.struct_info(id).is_actor
+    }
+
+    /// Whether the member of an actor named at `at` can be used without
+    /// waiting for it: a `nonisolated` one, one of the main actor, or one that
+    /// a protocol's extension gives it.
+    fn is_outside(&self, at: usize) -> bool {
+        self.nonisolated_spans.contains(&at) || self.main_actor_spans.contains(&at) || self.default_of.contains_key(&at)
+    }
+
+    /// Whether `id` has the generic method `want` that a protocol requires:
+    /// the same, whatever its parameters are called.
+    fn has_generic(&mut self, id: StructId, want: &FuncDecl) -> bool {
+        let key = (id, member_key(want.kind, &want.name), param_labels(want));
+        let Some((have, outer)) = self.generic_methods.get(&key).cloned() else { return false };
+        if have.generics.len() != want.generics.len() || have.mutating && !want.mutating {
+            return false;
+        }
+        // The same types for both.
+        let some = [Type::Int8, Type::UInt8, Type::Int16, Type::UInt16, Type::Int32, Type::UInt32];
+        let mut types = |f: &FuncDecl, scope: HashMap<String, Type>| {
+            let mut scope = scope;
+            scope.extend(f.generics.iter().map(|g| g.name.clone()).zip(some));
+            let saved = std::mem::replace(&mut self.type_params, scope);
+            let owner = self.sig_owner.replace(id);
+            let r = self.signature(f, None);
+            self.type_params = saved;
+            self.sig_owner = owner;
+            r.map(|s| (s.params, s.ret, s.inouts))
+        };
+        let own = types(&have, outer);
+        let scope = self.type_params.clone();
+        let mut types = |f: &FuncDecl| {
+            let mut scope = scope.clone();
+            scope.extend(f.generics.iter().map(|g| g.name.clone()).zip(some));
+            let saved = std::mem::replace(&mut self.type_params, scope);
+            let r = self.signature(f, None);
+            self.type_params = saved;
+            r.map(|s| (s.params, s.ret, s.inouts))
+        };
+        match (own, types(want)) {
+            (Ok(a), Ok(b)) => a == b,
+            // (A member of a parameter, which these types lack.)
+            _ => true,
+        }
     }
 
     /// Whether the memberwise initializer of `id` takes what `want` does.

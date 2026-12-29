@@ -8,7 +8,7 @@ import Foundation
 
 func parseOne(_ text: String, _ mode: String) -> String {
     let chars = sourceCharacters(text)
-    var lexer = Lexer(src: chars, end: chars.count, pos: 0, inner: false)
+    var lexer = Lexer(src: chars, end: chars.count, pos: 0, inner: false, operators: DeclaredOperators(chars))
     var tokens: [Token] = []
     do {
         tokens = try lexer.run()
@@ -18,7 +18,9 @@ func parseOne(_ text: String, _ mode: String) -> String {
         return "error"
     }
     do {
-        var parser = Parser(toks: try parserTokens(tokens), pos: 0)
+        let (files, operators) = try resolveOperators([try parserTokens(tokens)])
+        var parser = Parser(toks: files[0], pos: 0)
+        parser.operators = operators
         if mode == "--stmts" {
             return blockSexpr(try parser.statements())
         }

@@ -558,7 +558,7 @@ struct FuncDecl {
 struct TypeRequirement {
     var name: String
     var at = noPlace
-    // `Item`, or "".
+    // `Item`, `Item.Element`, or "".
     var member = ""
     var memberAt = noPlace
     var protocols: [String] = []
@@ -580,7 +580,8 @@ struct GenericParam {
     var constraintsAt: [Int] = []
 }
 
-// The `Int` is where the member's name starts.
+// The `Int` is where the member's name starts, which can be one of another
+// (`Iterator.Element`), or "": the parameter itself.
 enum AssocReq {
     case conforms(String, Int, [String])
     case same(String, Int, TypeRef)
@@ -707,6 +708,8 @@ struct AssocType {
     let constraints: [String]
     var at = noPlace
     var constraintsAt: [Int] = []
+    // `associatedtype Name = Int`
+    var standard: TypeRef? = nil
 }
 
 struct ProtocolDecl {
@@ -717,6 +720,12 @@ struct ProtocolDecl {
     let assoc: [AssocType]
     var nameAt = noPlace
     var parentsAt: [Int] = []
+    // `protocol P<Name>`: the associated types that `P<Int>` is about.
+    var primary: [String] = []
+    var primaryAt: [Int] = []
+    // The `where` of the protocol and those of its associated types: about
+    // `Self` or an associated type (`Item`, `Self.Item`).
+    var wheres: [TypeRequirement] = []
 }
 
 struct TestDecl {
@@ -1595,6 +1604,8 @@ struct TypeRef {
     var at = noPlace
     // Where the protocols of an `any` or `some` type start.
     var namesAt: [Int] = []
+    // `some P<Int>` says what an associated type is.
+    var primary: [AssocReq] = []
     // Where it ends.
     var end = noPlace
 
@@ -2790,14 +2801,61 @@ struct Parser {
     }
 
     mutating func protocolList() throws -> [String] {
-        var out = [try identName("protocol name")]
+        var same: [AssocReq] = []
+        let out = try constraintList("", &same)
+        if case .same(_, let at, _)? = same.first {
+            throw ParseError(
+                message: "protocols with primary associated types are not supported here yet", at: at)
+        }
+        return out
+    }
+
+    // `P & Q<Int>`: what `subject` (an associated type, or empty for the
+    // type itself) conforms to. What `Q`'s primary associated types are
+    // goes to `same`.
+    mutating func constraintList(_ subject: String, _ same: inout [AssocReq]) throws -> [String] {
+        var out = [try constraint(subject, &same)]
         var places = [nameAt]
         while eat("&") {
-            out.append(try identName("protocol name"))
+            out.append(try constraint(subject, &same))
             places.append(nameAt)
         }
         namesAt = places
         return out
+    }
+
+    // `P` or `P<Int>`, which starts at `nameAt` then.
+    mutating func constraint(_ subject: String, _ same: inout [AssocReq]) throws -> String {
+        let name = try identName("protocol name")
+        let start = nameAt
+        if !eat("<") {
+            return name
+        }
+        let at = lastPlace()
+        var args = [try typeRef()]
+        while eat(",") {
+            args.append(try typeRef())
+        }
+        try closeAngle()
+        nameAt = start
+        guard let primary = operators.primary[name] else {
+            throw ParseError(message: "'\(name)<...>' is not supported as a constraint yet", at: start)
+        }
+        if primary.isEmpty {
+            throw ParseError(
+                message: "protocol '\(name)' does not have primary associated types that can be constrained", at: start)
+        }
+        if primary.count != args.count {
+            let how = args.count > primary.count ? "many" : "few"
+            throw ParseError(
+                message:
+                "protocol type '\(name)' specialized with too \(how) type arguments (got \(args.count), but expected \(primary.count))",
+                at: start)
+        }
+        for k in 0..<args.count {
+            same.append(.same(subject.isEmpty ? primary[k] : "\(subject).\(primary[k])", at, args[k]))
+        }
+        return name
     }
 
     // The `>` closing generic arguments, splitting a `>>` token.
@@ -2933,9 +2991,11 @@ struct Parser {
         } else if (isIdent("any") || isIdent("some")) && !identAt(1).isEmpty && !toks[pos + 1].newlineBefore {
             let any = isIdent("any")
             _ = bump()
-            let protocols = try protocolList()
+            var same: [AssocReq] = []
+            let protocols = any ? try protocolList() : try constraintList("", &same)
             t = any ? .existential(protocols) : .opaque(protocols)
             t.namesAt = namesAt
+            t.primary = same
         } else {
             let name = try identName("type name")
             let angle = isPunct("<") && !token().spaceBefore
@@ -3331,7 +3391,7 @@ struct Parser {
         let marked = toks[pos - 1].mainActor
         let start = nameAt
         var conformsAt: [Int] = []
-        let generics = try genericParams()
+        var generics = try genericParams()
         var rawType: TypeRef? = nil
         var conforms: [String] = []
         var noncopyable = false
@@ -3355,6 +3415,7 @@ struct Parser {
                 }
             }
         }
+        try typeWhere(&generics)
         noteUnchecked(name, start)
         aliasOwner = name
         aliasOwnerGeneric = !generics.isEmpty
@@ -3395,7 +3456,7 @@ struct Parser {
         let marked = toks[pos - 1].mainActor
         let start = nameAt
         var conformsAt: [Int] = []
-        let generics = try genericParams()
+        var generics = try genericParams()
         var conforms: [String] = []
         var noncopyable = false
         if eat(":") {
@@ -3416,6 +3477,7 @@ struct Parser {
                 }
             }
         }
+        try typeWhere(&generics)
         noteUnchecked(name, start)
         aliasOwner = name
         aliasOwnerGeneric = !generics.isEmpty
@@ -3476,7 +3538,7 @@ struct Parser {
             finalClasses.append(name)
             finalAt.append(start)
         }
-        let generics = try genericParams()
+        var generics = try genericParams()
         var conforms: [String] = []
         if eat(":") {
             conforms = try nameList()
@@ -3487,6 +3549,7 @@ struct Parser {
             conformsAt = namesAt
             superclassAt = conformsAt.removeFirst()
         }
+        try typeWhere(&generics)
         noteUnchecked(name, start)
         aliasOwner = name
         aliasOwnerGeneric = !generics.isEmpty
@@ -3495,6 +3558,14 @@ struct Parser {
             kind: kind, name: name, generics: generics, superclass: superclass, conforms: conforms,
             noncopyable: false, body: body, nameAt: start, superclassAt: superclassAt, conformsAt: conformsAt,
             mainActor: marked)
+    }
+
+    // The `where` of a generic type.
+    mutating func typeWhere(_ generics: inout [GenericParam]) throws {
+        if isPunct("where") && generics.isEmpty {
+            throw ParseError(message: "'where' clause cannot be applied to a non-generic top-level declaration")
+        }
+        _ = try whereClause(&generics, false)
     }
 
     mutating func extensionDecl() throws -> TypeDecl {
@@ -3614,11 +3685,47 @@ struct Parser {
         _ = bump()
         let name = try identName("protocol name")
         let start = nameAt
+        var primary: [String] = []
+        var primaryAt: [Int] = []
+        if eat("<") {
+            while true {
+                let n = try identName("primary associated type name")
+                if primary.contains(n) {
+                    throw ParseError(message: "duplicate primary associated type name '\(n)'", at: nameAt)
+                }
+                primary.append(n)
+                primaryAt.append(nameAt)
+                if !eat(",") {
+                    break
+                }
+            }
+            try expect(">", "to complete primary associated type list")
+        }
         var parentsAt: [Int] = []
         var parents: [String] = []
         if eat(":") {
             parents = try nameList()
             parentsAt = namesAt
+        }
+        var none: [GenericParam] = []
+        var wheres: [TypeRequirement] = []
+        for r in try whereClause(&none, true) {
+            // `where Self: P` is the same as inheriting from `P`.
+            if r.name == "Self" && r.member.isEmpty && r.same == nil {
+                parents += r.protocols
+                parentsAt += r.protocolsAt
+            } else {
+                wheres.append(r)
+            }
+        }
+        for k in 0..<parents.count where parents[k] == "class" {
+            if k > 0 {
+                throw ParseError(
+                    message: parents[0] == "AnyObject"
+                    ? "redundant 'class' requirement": "'class' must come first in the requirement list",
+                    at: parentsAt[k])
+            }
+            parents[k] = "AnyObject"
         }
         try expect("{", "to start protocol body")
         var funcs: [FuncDecl] = []
@@ -3635,15 +3742,44 @@ struct Parser {
                 _ = bump()
                 let aname = try identName("associated type name")
                 let place = nameAt
-                namesAt = []
                 var constraints: [String] = []
+                var constraintsAt: [Int] = []
+                var same: [AssocReq] = []
                 if eat(":") {
-                    constraints = try protocolList()
+                    constraints = try constraintList(aname, &same)
+                    constraintsAt = namesAt
+                    while eat(",") {
+                        constraints += try constraintList(aname, &same)
+                        constraintsAt += namesAt
+                    }
                 }
-                if isPunct("=") {
-                    throw ParseError(message: "default associated types are not supported yet")
+                for r in same {
+                    if case .same(let path, let at, let t) = r {
+                        wheres.append(TypeRequirement(name: "Self", at: place, member: path, memberAt: at, same: t))
+                    }
                 }
-                assoc.append(AssocType(name: aname, constraints: constraints, at: place, constraintsAt: namesAt))
+                let standard = eat("=") ? try typeRef() : nil
+                wheres += try whereClause(&none, true)
+                assoc.append(
+                    AssocType(
+                        name: aname, constraints: constraints, at: place, constraintsAt: constraintsAt,
+                        standard: standard))
+                try endOfStmt()
+                continue
+            }
+            if isIdent("typealias") {
+                _ = bump()
+                let alias = try identName("type alias name")
+                let place = nameAt
+                if !isPunct("=") {
+                    throw ParseError(
+                        message:
+                        "type alias is missing an assigned type; use 'associatedtype' to define an associated type requirement",
+                        at: place)
+                }
+                _ = bump()
+                nested.append(.typeAlias("\(name).\(alias)", try typeRef(), place))
+                try endOfStmt()
                 continue
             }
             let isStatic = isIdent("static")
@@ -3655,10 +3791,8 @@ struct Parser {
                 let start = lastPlace()
                 let fname = try functionName()
                 let place = nameAt
-                if isPunct("<") {
-                    throw ParseError(message: "generic protocol requirements are not supported yet")
-                }
-                let params = try operandsOf(fname, try funcParams())
+                var generics = try genericParams()
+                var params = try operandsOf(fname, try funcParams())
                 let isAsync = isIdent("async")
                 if isAsync {
                     _ = bump()
@@ -3668,6 +3802,11 @@ struct Parser {
                 if eat("->") {
                     ret = try typeRef()
                 }
+                if let r = try whereClause(&generics, true).first {
+                    throw ParseError(
+                        message: "requirements on associated types in protocol methods are not supported yet", at: r.at)
+                }
+                ownGenerics(&generics, &params)
                 for p in params {
                     if let d = p.defaultValue {
                         throw ParseError(
@@ -3678,7 +3817,7 @@ struct Parser {
                     throw ParseError(message: "protocol methods must not have bodies")
                 }
                 var f = FuncDecl(
-                    name: fname, generics: [], params: params, isAsync: isAsync, throwing: throwing,
+                    name: fname, generics: generics, params: params, isAsync: isAsync, throwing: throwing,
                     throwsType: throwsType, ret: ret, body: [], at: start, nameAt: place)
                 f.isMutating = isMutating
                 f.kind = isStatic ? "static" : "normal"
@@ -3709,28 +3848,26 @@ struct Parser {
                 let place = nameAt
                 try expect(":", "after property name")
                 let ty = try typeRef()
-                try expect("{", "for property requirement ('{ get }' or '{ get set }')")
-                var settable = false
-                var gettable = false
-                while !identAt(0).isEmpty {
-                    let w = identAt(0)
-                    if w == "set" {
-                        settable = true
-                    } else if w == "get" {
-                        gettable = true
-                    } else {
-                        throw ParseError(message: "expected 'get' or 'set' in property requirement")
-                    }
-                    _ = bump()
-                }
-                try expect("}", "to end property requirement")
-                if !gettable {
-                    throw ParseError(
-                        message: settable
-                        ? "variable with a setter must also have a getter"
-                        : "property in protocol must have explicit { get } or { get set } specifier", at: place)
-                }
+                let settable = try requiredAccessors(place, "property")
                 props.append(PropReq(name: pname, type: ty, settable: settable, isStatic: isStatic, at: place))
+            } else if isIdent("subscript") && isPunctAt(1, "(") {
+                let place = here()
+                _ = bump()
+                if isStatic {
+                    throw ParseError(message: "static subscripts are not supported yet", at: place)
+                }
+                let params = try indexParams()
+                try expect("->", "after subscript parameters")
+                let ty = try typeRef()
+                let settable = try requiredAccessors(place, "subscript")
+                funcs.append(accessorDecl("subscript", ty, params, [], "getter", place, place))
+                if settable {
+                    let value = FuncParam(
+                        label: nil, name: "newValue", type: ty, defaultValue: nil, isInout: false, convention: "", at: place)
+                    var f = accessorDecl("subscript", nil, params + [value], [], "setter", place, place)
+                    f.isMutating = true
+                    funcs.append(f)
+                }
             } else if isPunct("let") {
                 throw ParseError(
                     message:
@@ -3741,7 +3878,63 @@ struct Parser {
             }
             try endOfStmt()
         }
-        return ProtocolDecl(name: name, parents: parents, funcs: funcs, props: props, assoc: assoc, nameAt: start, parentsAt: parentsAt)
+        for t in funcs.compactMap({ $0.ret }) + props.map({ $0.type }) {
+            if case .opaque = t.kind {
+                throw ParseError(
+                    message:
+                    "'some' type cannot be the return type of a protocol requirement; did you mean to add an associated type?",
+                    at: t.at, end: t.end)
+            }
+        }
+        return ProtocolDecl(
+            name: name, parents: parents, funcs: funcs, props: props, assoc: assoc, nameAt: start, parentsAt: parentsAt,
+            primary: primary, primaryAt: primaryAt, wheres: wheres)
+    }
+
+    // `{ get }` or `{ get set }` after a requirement declared at `place`:
+    // whether it can be set.
+    mutating func requiredAccessors(_ place: Int, _ what: String) throws -> Bool {
+        try expect("{", "for \(what) requirement ('{ get }' or '{ get set }')")
+        var settable = false
+        var gettable = false
+        while !identAt(0).isEmpty {
+            let w = identAt(0)
+            if w == "set" {
+                settable = true
+            } else if w == "get" {
+                gettable = true
+            } else if w != "nonmutating" || identAt(1) != "set" {
+                throw ParseError(message: "expected 'get' or 'set' in property requirement")
+            }
+            _ = bump()
+            _ = eat(";")
+        }
+        try expect("}", "to end property requirement")
+        if gettable {
+            return settable
+        }
+        let named = what == "subscript" ? "subscript" : settable ? "variable" : "property"
+        throw ParseError(
+            message: settable
+            ? "\(named) with a setter must also have a getter"
+            : "\(named) in protocol must have explicit { get } or { get set } specifier", at: place)
+    }
+
+    // The parameters of a subscript, which have no argument label unless one
+    // is written: `subscript(row r: Int)`.
+    mutating func indexParams() throws -> [FuncParam] {
+        var params: [FuncParam] = []
+        for p in try funcParams() {
+            if p.isInout || p.defaultValue != nil {
+                throw ParseError(message: "this subscript parameter is not supported yet", at: p.at, end: p.end)
+            }
+            let label = p.oneName ? nil : p.label
+            params.append(
+                FuncParam(
+                    label: label, name: p.name, type: p.type, defaultValue: nil, isInout: false,
+                    convention: p.convention, at: p.at, end: p.end))
+        }
+        return params
     }
 
     // `lazy var x: T = e` in a class becomes a hidden `T?` property and a
@@ -4017,18 +4210,7 @@ struct Parser {
                 if isStatic {
                     throw ParseError(message: "static subscripts are not supported yet", at: start)
                 }
-                var params: [FuncParam] = []
-                for p in try funcParams() {
-                    if p.isInout || p.defaultValue != nil {
-                        throw ParseError(message: "this subscript parameter is not supported yet", at: p.at, end: p.end)
-                    }
-                    // No argument label unless one is written.
-                    let label = p.oneName ? nil : p.label
-                    params.append(
-                        FuncParam(
-                            label: label, name: p.name, type: p.type, defaultValue: nil, isInout: false,
-                            convention: p.convention, at: p.at, end: p.end))
-                }
+                let params = try indexParams()
                 try expect("->", "after subscript parameters")
                 let ty = try typeRef()
                 if !isPunct("{") {
@@ -4203,7 +4385,8 @@ struct Parser {
         if isOperator(name) {
             for i in 0..<out.count {
                 if let l = out[i].label, l != out[i].name {
-                    throw ParseError(message: "operator cannot have keyword arguments", at: out[i].at)
+                    throw ParseError(
+                        message: "operator cannot have keyword arguments", at: out[i].at, end: out[i].end)
                 }
                 out[i].label = nil
             }
@@ -4219,22 +4402,7 @@ struct Parser {
         let name = try functionName()
         var generics = try genericParams()
         var params = try operandsOf(name, try funcParams())
-        // `x: some P` is shorthand for a generic parameter `<T: P>`.
-        for i in 0..<params.count {
-            switch params[i].type.kind {
-            case .opaque(let protocols):
-                var g = "some " + protocols.joined(separator: " & ")
-                while generics.contains(where: { $0.name == g }) {
-                    g += " "
-                }
-                let t = params[i].type
-                generics.append(
-                    GenericParam(name: g, constraints: protocols, assocReqs: [], at: t.at, constraintsAt: t.namesAt))
-                params[i].type = TypeRef.name(g).placed(t.at, end: t.end)
-            default:
-                break
-            }
-        }
+        ownGenerics(&generics, &params)
         let isAsync = isIdent("async")
         if isAsync {
             _ = bump()
@@ -4263,6 +4431,23 @@ struct Parser {
         return f
     }
 
+    // `x: some P` is shorthand for a generic parameter `<T: P>`.
+    func ownGenerics(_ generics: inout [GenericParam], _ params: inout [FuncParam]) {
+        for i in 0..<params.count {
+            let t = params[i].type
+            guard case .opaque(let protocols) = t.kind else {
+                continue
+            }
+            var g = "some " + protocols.joined(separator: " & ")
+            while generics.contains(where: { $0.name == g }) {
+                g += " "
+            }
+            generics.append(
+                GenericParam(name: g, constraints: protocols, assocReqs: t.primary, at: t.at, constraintsAt: t.namesAt))
+            params[i].type = TypeRef.name(g).placed(t.at, end: t.end)
+        }
+    }
+
     // `<T, U: P & Q>` after a declaration's name, if present.
     mutating func genericParams() throws -> [GenericParam] {
         var out: [GenericParam] = []
@@ -4274,6 +4459,7 @@ struct Parser {
             let place = nameAt
             var constraintsAt: [Int] = []
             var constraints: [String] = []
+            var same: [AssocReq] = []
             var noncopyable = false
             if eat(":") {
                 while true {
@@ -4285,7 +4471,7 @@ struct Parser {
                         }
                         noncopyable = true
                     } else {
-                        constraints.append(try identName("protocol name"))
+                        constraints.append(try constraint("", &same))
                         constraintsAt.append(nameAt)
                     }
                     if !eat("&") {
@@ -4293,7 +4479,7 @@ struct Parser {
                     }
                 }
             }
-            var g = GenericParam(name: name, constraints: constraints, assocReqs: [])
+            var g = GenericParam(name: name, constraints: constraints, assocReqs: same)
             g.noncopyable = noncopyable
             g.at = place
             g.constraintsAt = constraintsAt
@@ -4318,10 +4504,12 @@ struct Parser {
             let name = try identName("generic parameter name")
             let place = nameAt
             var member = ""
-            if eat(".") {
-                member = try identName("associated type name")
+            var memberAt = nameAt
+            while eat(".") {
+                let part = try identName("associated type name")
+                memberAt = member.isEmpty ? nameAt : memberAt
+                member = member.isEmpty ? part : "\(member).\(part)"
             }
-            let memberAt = nameAt
             var index = -1
             for i in 0..<generics.count where index < 0 && generics[i].name == name {
                 index = i
@@ -4335,8 +4523,14 @@ struct Parser {
                     r.same = try typeRef()
                 } else {
                     try expect(":", "in 'where' requirement")
-                    r.protocols = try protocolList()
+                    var same: [AssocReq] = []
+                    r.protocols = try constraintList(member, &same)
                     r.protocolsAt = namesAt
+                    for q in same {
+                        if case .same(let path, let at, let t) = q {
+                            others.append(TypeRequirement(name: name, at: place, member: path, memberAt: at, same: t))
+                        }
+                    }
                 }
                 others.append(r)
                 if !eat(",") {
@@ -4344,15 +4538,19 @@ struct Parser {
                 }
                 continue
             }
-            if member.isEmpty {
-                try expect(":", "in 'where' requirement")
-                generics[index].constraints += try protocolList()
-                generics[index].constraintsAt += namesAt
-            } else if eat("==") {
+            if eat("==") {
                 generics[index].assocReqs.append(.same(member, memberAt, try typeRef()))
             } else {
                 try expect(":", "in 'where' requirement")
-                generics[index].assocReqs.append(.conforms(member, memberAt, try protocolList()))
+                var same: [AssocReq] = []
+                let all = try constraintList(member, &same)
+                generics[index].assocReqs += same
+                if member.isEmpty {
+                    generics[index].constraints += all
+                    generics[index].constraintsAt += namesAt
+                } else {
+                    generics[index].assocReqs.append(.conforms(member, memberAt, all))
+                }
             }
             if !eat(",") {
                 return others
@@ -4908,7 +5106,7 @@ struct Parser {
         let saved = noTrailing
         noTrailing = true
         defer { noTrailing = saved }
-        return try binary(Prec.coalesce + 2)
+        return try binary(Prec.range + 1)
     }
 
     // Notes where the block `stmts` ends: at the last token.
@@ -5517,11 +5715,11 @@ struct Parser {
             _ = bump()
             return .bind(bind == "var", n)
         }
-        let lo = try binary(Prec.coalesce + 2)
+        let lo = try binary(Prec.range + 1)
         if isPunct("..<") || isPunct("...") {
             let inclusive = isPunct("...")
             _ = bump()
-            return .range(lo, try binary(Prec.coalesce + 2), inclusive)
+            return .range(lo, try binary(Prec.range + 1), inclusive)
         }
         return .expr(lo)
     }
@@ -6020,6 +6218,24 @@ func protocolSexpr(_ p: ProtocolDecl) -> String {
     var out = "(protocol \(p.name) \(namesSexpr("parents", p.parents)) (assoc"
     for a in p.assoc {
         out += " " + namesSexpr(a.name, a.constraints)
+        if let t = a.standard {
+            out += " (default \(typeSexpr(t)))"
+        }
+    }
+    out += ") (primary"
+    for n in p.primary {
+        out += " " + n
+    }
+    out += ") (where"
+    for r in p.wheres {
+        out += " (\(r.subject)"
+        for q in r.protocols {
+            out += " " + q
+        }
+        if let t = r.same {
+            out += " == " + typeSexpr(t)
+        }
+        out += ")"
     }
     out += ") (props"
     for r in p.props {

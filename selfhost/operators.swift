@@ -35,6 +35,9 @@ struct OperatorTable {
 
     var groups: [PrecedenceGroup] = []
     var operators: [String: Int] = ["~=": 4]
+    // The associated types that protocols name in their headers, which are
+    // looked for in all files, too: what `P<Int>` is about.
+    var primary: [String: [String]] = ["Sequence": ["Element"], "IteratorProtocol": ["Element"]]
 
     init() {
         let standard = [
@@ -50,6 +53,34 @@ struct OperatorTable {
         }
         let level = 2 * OperatorTable.step + OperatorTable.step / 2
         groups.append(PrecedenceGroup(name: "DefaultPrecedence", assoc: "none", level: level, above: [0, 1]))
+    }
+
+    // Notes `protocol P<A, B>` in `tokens`.
+    mutating func findPrimary(_ tokens: [Token]) {
+        func name(_ i: Int) -> String {
+            if i < tokens.count, case .ident(let n) = tokens[i].tok {
+                return n
+            }
+            return ""
+        }
+        func isPunct(_ i: Int, _ text: String) -> Bool {
+            if i < tokens.count, case .punct(let p) = tokens[i].tok {
+                return p == text
+            }
+            return false
+        }
+        for i in 0..<tokens.count where name(i) == "protocol" && !name(i + 1).isEmpty {
+            var all: [String] = []
+            var at = i + 3
+            while isPunct(i + 2, "<") && !name(at).isEmpty {
+                all.append(name(at))
+                if !isPunct(at + 1, ",") {
+                    break
+                }
+                at += 2
+            }
+            primary[name(i + 1)] = all
+        }
     }
 
     func group(_ op: String) -> Int {
@@ -416,6 +447,7 @@ func resolveOperators(_ files: [[Token]]) throws -> ([[Token]], OperatorTable) {
         out.append(try reader.read(found))
         groups += reader.groups
         found += reader.found
+        table.findPrimary(tokens)
     }
     try table.add(groups)
     for o in found where o.fix == .infix {

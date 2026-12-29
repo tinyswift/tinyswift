@@ -1775,6 +1775,8 @@ struct Checker {
     var genericAliases: [String: [(String, TypeRef)]] = [:]
     // The names of all associated types.
     var assocNames: [String: Bool] = [:]
+    // `typealias` members of protocols and their extensions.
+    var protocolAliases: [String: [(String, TypeRef)]] = [:]
     // Where the initializers are that every subclass has, too: those marked
     // `required` and those that protocols' extensions add; and those of
     // classes, by `requiredKey`.
@@ -2062,6 +2064,10 @@ struct Checker {
                 if let parts = splitLastDot(n) {
                     let base = parts[0]
                     let member = parts[1]
+                    let known = placeholders[splitFirstDot(base).0] ?? []
+                    if known.contains(anyMember) {
+                        return .int
+                    }
                     if let protos = placeholders[base] {
                         // A generic parameter checked with a stand-in type:
                         // the member must be an associated type of one of
@@ -2174,6 +2180,10 @@ struct Checker {
             if let a = d.assoc.first {
                 throw CheckError(message: "'any \(p)' is not supported yet", at: places.first ?? noPlace)
                     .noted("protocol '\(p)' has associated type '\(a.name)'")
+            }
+            if let f = d.funcs.first(where: { !$0.generics.isEmpty || $0.kind == "getter" }) {
+                throw CheckError(message: "'any \(p)' is not supported yet", at: places.first ?? noPlace)
+                    .noted("protocol '\(p)' requires '\(f.name)'")
             }
             for f in d.funcs where f.kind == "normal" {
                 var uses = false
@@ -2814,6 +2824,23 @@ struct Checker {
                 }
             }
         }
+        // `typealias Pair = (Item, Item)` in a protocol or its extension.
+        var others: [Item] = []
+        for item in kept {
+            if case .typeAlias(let name, let ty, _) = item, let parts = splitLastDot(name), protocols[parts[0]] != nil {
+                protocolAliases[parts[0], default: []].append((parts[1], ty))
+            } else {
+                others.append(item)
+            }
+        }
+        kept = others
+        var userClasses: [String] = []
+        for item in kept {
+            if case .typeDecl(let d) = item, d.kind == "class" || d.kind == "actor" {
+                userClasses.append(d.name)
+            }
+        }
+        try checkProtocolRequirements(userClasses)
         // A protocol's extension gives its initializers to every class.
         for e in extensions where isProtocolName(e.name) {
             for m in e.body.methods where m.kind == "init" {
@@ -3453,6 +3480,15 @@ struct Checker {
 
     // `base.Member`: an associated type or nested alias of a resolved type.
     mutating func memberType(_ base: Ty, _ member: String, _ place: Int = noPlace) throws -> Ty {
+        // `member` can be one of another, as in `Iterator.Element`; the empty
+        // name is `base` itself.
+        if member.isEmpty {
+            return base
+        }
+        let (first, rest) = memberPath(member)
+        if !rest.isEmpty {
+            return try memberType(try memberType(base, first, place), rest, place)
+        }
         if member == "Element", let e = builtinElement(base) {
             return e
         }
@@ -3510,8 +3546,16 @@ struct Checker {
         if let t = decls.params[member], member != genericBase(name) {
             return t
         }
+        // (`typealias Pair = (Item, Item)` stands for that.)
+        let all = conformances[genericBase(name)] ?? conformances[name] ?? []
+        var plain: Chosen = []
+        for p in all {
+            for (n, t) in protocolAliases[p] ?? [] {
+                plain.append((n, replacedNames(t, plain)))
+            }
+        }
         var found: TypeRef? = nil
-        for p in conformances[genericBase(name)] ?? conformances[name] ?? [] {
+        for p in all {
             guard let pd = protocols[p] else {
                 continue
             }
@@ -3530,10 +3574,10 @@ struct Checker {
                         continue
                     }
                     for k in 0..<f.params.count where found == nil {
-                        found = matchRefs(f.params[k].type, m.params[k].type, member)
+                        found = matchRefs(replacedNames(f.params[k].type, plain), m.params[k].type, member)
                     }
                     if found == nil, let r = f.ret, let h = m.ret {
-                        found = matchRefs(r, h, member)
+                        found = matchRefs(replacedNames(r, plain), h, member)
                     }
                 }
             }
@@ -3548,14 +3592,14 @@ struct Checker {
                     }
                 }
                 if let h = have {
-                    found = matchRefs(pr.type, h, member)
+                    found = matchRefs(replacedNames(pr.type, plain), h, member)
                 }
             }
             if found != nil {
                 break
             }
         }
-        guard let tr = found else {
+        guard let tr = found ?? stated(all, member) else {
             return nil
         }
         let saved = (typeParams, resolveSelf)
@@ -3566,9 +3610,9 @@ struct Checker {
     }
 
     // Checks `where C.Item: P` and `where C.Item == T` for the bound type
-    // arguments of generic function `fname`.
+    // arguments of `what`.
     mutating func checkAssocReqs(
-        _ fname: String, _ generics: [GenericParam], _ bound: [String: Ty], _ place: Int
+        _ what: String, _ generics: [GenericParam], _ bound: [String: Ty], _ place: Int
     ) throws {
         for g in generics {
             let base = bound[g.name]!
@@ -3578,7 +3622,7 @@ struct Checker {
                     let t = try memberType(base, m, at)
                     for p in protos where !conforms(t, p) {
                         throw CheckError(
-                            message: "global function '\(fname)' requires that '\(display(t))' conform to '\(p)'", at: place)
+                            message: "\(what) requires that '\(display(t))' conform to '\(p)'", at: place)
                     }
                 case .same(let m, let at, let tr):
                     let t = try memberType(base, m, at)
@@ -3589,7 +3633,7 @@ struct Checker {
                     if !same(t, other) {
                         throw CheckError(
                             message:
-                            "global function '\(fname)' requires the types '\(display(t))' and '\(display(other))' be equivalent", at: place)
+                            "\(what) requires the types '\(display(t))' and '\(display(other))' be equivalent", at: place)
                     }
                 }
             }
@@ -3654,12 +3698,37 @@ struct Checker {
                 throw fail.noted("protocol requires nested type '\(a.name)'")
                     .noted("add 'typealias \(a.name) = ...' to '\(name)'")
             }
+            if isNoncopyable(at) {
+                throw fail.noted("associated type '\(a.name)' ('\(display(at))') must conform to 'Copyable'")
+            }
             for c in a.constraints where !conforms(at, c) {
                 throw fail.noted("associated type '\(a.name)' ('\(display(at))') must conform to '\(c)'")
             }
             typeParams[a.name] = at
         }
+        // Those it inherits, and type aliases.
+        for n in associatedNames(proto) where !decl.assoc.contains(where: { $0.name == n }) {
+            if let t = try assocBinding(name, n) {
+                typeParams[n] = t
+            }
+        }
+        func crosses(_ member: String) -> CheckError {
+            return CheckError(
+                message:
+                "conformance of '\(name)' to protocol '\(proto)' crosses into actor-isolated code and can cause data races"
+            )
+                .noted("'\(member)' is isolated to the actor; mark it 'nonisolated' to use it here")
+        }
+        if let unmet = try unmetRequirement(name, decl.wheres) {
+            throw CheckError(message: "'\(proto)' \(unmet.0)").noted(unmet.1)
+        }
         for f in decl.funcs {
+            if !f.generics.isEmpty {
+                if try !hasGeneric(name, f) {
+                    throw fail.noted("protocol requires generic function '\(f.name)'")
+                }
+                continue
+            }
             var want = try signature(f, nil)
             let wantInouts = want.inouts
             if f.kind == "init" {
@@ -3673,9 +3742,16 @@ struct Checker {
             } else if f.kind == "static" {
                 kind = "static function"
             }
-            let failed = fail.noted("protocol requires \(kind) '\(want.shown)' with type '\(want.functionType)'")
+            var failed = fail.noted("protocol requires \(kind) '\(want.shown)' with type '\(want.functionType)'")
+            var candidates = f.kind == "init" ? info.inits : f.kind == "static" ? info.staticMethods : info.methods
+            if f.kind == "getter" {
+                failed = fail.noted("protocol requires subscript with type '\(want.functionType)'")
+                candidates = info.getters
+            } else if f.kind == "setter" {
+                failed = fail.noted("protocol requires a subscript that can be set")
+                candidates = info.setters
+            }
             var have: Sig? = nil
-            let candidates = f.kind == "init" ? info.inits : f.kind == "static" ? info.staticMethods : info.methods
             for s in candidates where s.name == want.name && s.labels == want.labels {
                 if have == nil || sameTypes(s.params, want.params) {
                     have = s
@@ -3711,6 +3787,19 @@ struct Checker {
             if h.isAsync && !f.isAsync {
                 throw failed.noted("candidate is 'async', but protocol requirement is not")
             }
+            if info.isActor && f.kind != "static" && f.kind != "init" && !f.isAsync && !isOutside(name, f.kind, h) {
+                throw crosses(f.name)
+            }
+            // What returns `Self` must do so in classes that inherit it.
+            if info.isClass && !finalClasses.contains(genericBase(name)) && givenInits[h.decl] == nil && returnsSelf(f),
+                let own = typeMembers[name]?.methods.first(where: { $0.nameAt == h.decl && $0.kind == f.kind }),
+                !returnsSelf(own)
+            {
+                throw CheckError(
+                    message:
+                    "method '\(want.shown)' in non-final class '\(name)' must return 'Self' to conform to protocol '\(proto)'",
+                    at: h.decl)
+            }
             if h.inouts != wantInouts {
                 throw failed.noted("candidate has different 'inout' parameters")
             }
@@ -3738,9 +3827,15 @@ struct Checker {
                 if !same(t, want) || (p.settable && !f.mutable) {
                     throw failed
                 }
+                if info.isActor && f.mutable {
+                    throw crosses(p.name)
+                }
             } else if let g = getterNamed(name, p.name) {
                 if !same(g.ret, want) || (p.settable && !hasSetter(name, p.name)) {
                     throw failed
+                }
+                if info.isActor && !isOutside(name, "getter", g) {
+                    throw crosses(p.name)
                 }
             } else {
                 throw failed
@@ -3919,6 +4014,10 @@ struct Checker {
                 for a in p.assoc {
                     assocNames[a.name] = true
                 }
+            case .typeAlias(let name, _, _):
+                if let parts = splitLastDot(name), source.items.contains(where: { isProtocol($0, parts[0]) }) {
+                    assocNames[parts[1]] = true
+                }
             default:
                 break
             }
@@ -3975,16 +4074,6 @@ struct Checker {
                 typePlaces[d.name] = d.nameAt
             default:
                 kept.append(item)
-            }
-        }
-        for (_, d) in genericStructs {
-            for g in d.generics where !g.assocReqs.isEmpty {
-                throw Unsupported(what: "associated types")
-            }
-        }
-        for (_, d) in genericEnums {
-            for g in d.generics where !g.assocReqs.isEmpty {
-                throw Unsupported(what: "associated types")
             }
         }
         var file = File(items: kept, imports: [], tests: [])
@@ -4064,6 +4153,9 @@ struct Checker {
             }
         }
         try checkRequirementTypes()
+        if standIns == nil {
+            try checkSameTypes(kept)
+        }
         // Pass 1a'': superclasses, and the classes in parent-first order.
         for item in file.items {
             switch item {
@@ -4597,6 +4689,19 @@ struct Checker {
                             message: "return type '\(display(t))' does not conform to protocol '\(p)'", at: inferredAt, end: inferredEnd)
                             .noted("the function's result type is opaque ('some')")
                     }
+                    for q in r.primary {
+                        guard case .same(let m, let at, let tr) = q else {
+                            continue
+                        }
+                        let have = try memberType(t, m, at)
+                        let want = try resolve(tr)
+                        if !same(have, want) {
+                            throw CheckError(
+                                message:
+                                "return type of '\(w.f.name)' requires the types '\(display(have))' and '\(display(want))' be equivalent",
+                                at: at)
+                        }
+                    }
                 }
                 opaque[opaqueKey(w.f, w.owner)] = t
                 setOpaqueResult(w, t)
@@ -4986,6 +5091,17 @@ struct Checker {
             }
             for c in generics[k].constraints where !conforms(types[k], c) {
                 throw CheckError(message: "type '\(display(types[k]))' does not conform to protocol '\(c)'", at: place, end: end)
+            }
+        }
+        if placeholders.isEmpty && generics.contains(where: { !$0.assocReqs.isEmpty }) {
+            var bound: [String: Ty] = [:]
+            for k in 0..<generics.count {
+                bound[generics[k].name] = types[k]
+            }
+            do {
+                try checkAssocReqs("'\(name)'", generics, bound, noPlace)
+            } catch let e as CheckError {
+                throw e.within(place, end: end)
             }
         }
         return try typeInstance(name, types, genericStructs[name], genericEnums[name], nil)
@@ -10553,6 +10669,16 @@ struct Checker {
             }
             // `where S.Element == (K, V)` says what `K` and `V` are.
             for p in g.generics {
+                if bound[p.name] == nil {
+                    // `where T == S.Element` says what `T` is.
+                    for r in p.assocReqs {
+                        if case .same("", _, let tr) = r, bound[p.name] == nil, let t = partialType(tr, bound, names),
+                            !hasUnknown(t)
+                        {
+                            bound[p.name] = t
+                        }
+                    }
+                }
                 guard let base = bound[p.name] else {
                     continue
                 }
@@ -10608,7 +10734,7 @@ struct Checker {
         for p in g.generics {
             key += display(bound[p.name]!) + ","
         }
-        try checkAssocReqs(g.name, g.generics, bound, place)
+        try checkAssocReqs("global function '\(g.name)'", g.generics, bound, place)
         let saved = (typeParams, genericsOK)
         typeParams = bound
         genericsOK = true
@@ -13612,6 +13738,8 @@ struct Mover {
                 throw cannot
             }
             try useVar(variable(x) ?? "self", "consume", true, e.at)
+        case .cast(let x, "as", _) where nc:
+            try expr(x, ctx)
         case .member(let base, let field):
             try member(base, field, ctx, nc, cannot, e.at)
         case .call(let callee, let args):

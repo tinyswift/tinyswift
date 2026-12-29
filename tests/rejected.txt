@@ -727,3 +727,108 @@ struct V {
 struct V<T> {
     static func + (a: V<Int>, b: Int) -> Int { b }
 }
+
+// a protocol without primary associated types: 3:11 protocol 'P' does not have primary associated types that can be constrained
+protocol P { associatedtype A }
+func f<T: P<Int>>(_ t: T) {}
+
+// too many primary associated types: 3:11 protocol type 'P' specialized with too many type arguments (got 2, but expected 1)
+protocol P<A> { associatedtype A }
+func f<T: P<Int, Int>>(_ t: T) {}
+
+// a primary associated type that is not declared: 2:12 an associated type named 'B' must be declared in the protocol 'P' or a protocol it inherits
+protocol P<B> { associatedtype A }
+
+// a primary associated type named twice: 2:15 duplicate primary associated type name 'A'
+protocol P<A, A> { associatedtype A }
+
+// two types for one associated type: 4:10 no type for 'Self.A' can satisfy both 'Self.A == Int' and 'Self.A == Bool'
+protocol P { associatedtype A }
+protocol Q: P where A == Int {}
+protocol R: Q where A == Bool {}
+
+// a same-type requirement that contradicts a conformance: 3:10 no type for 'Self.A' can satisfy both 'Self.A == Int' and 'Self.A : N'
+protocol N {}
+protocol P where A == Int { associatedtype A: N }
+
+// an associated type that is not there: 3:30 'B' is not a member type of type 'T'
+protocol P { associatedtype A }
+func f<T: P>(_ t: T) where T.B == Int {}
+
+// a default that is the type itself: 3:20 associated type 'A' references itself
+protocol P {
+    associatedtype A = B
+    associatedtype B = A
+}
+
+// a class requirement that does not come first: 2:24 'class' must come first in the requirement list
+protocol P: Equatable, class {}
+
+// a type alias in a protocol without a type: 3:15 type alias is missing an assigned type; use 'associatedtype' to define an associated type requirement
+protocol P {
+    typealias A
+}
+
+// an opaque result of a requirement: 4:20 'some' type cannot be the return type of a protocol requirement; did you mean to add an associated type?
+protocol Q {}
+protocol P {
+    func make() -> some Q
+}
+
+// a requirement about Self that is no protocol: 2:18 same-type requirement makes generic parameter 'Self' non-generic
+protocol P where Self == Int {}
+
+// a constraint that is a struct: 3:32 type 'Self.A' constrained to non-protocol, non-class type 'S'
+struct S {}
+protocol P { associatedtype A: S }
+
+// where on a type that is not generic: 2:10 'where' clause cannot be applied to a non-generic top-level declaration
+struct S where Int: Equatable {}
+
+// a setter without a getter: 3:9 variable with a setter must also have a getter
+protocol P {
+    var x: Int { set }
+}
+
+// a subscript that cannot be set: 5:8 type 'S' does not conform to protocol 'P'
+protocol P {
+    subscript(i: Int) -> Int { get set }
+}
+struct S: P {
+    subscript(i: Int) -> Int { i }
+}
+
+// a missing generic requirement: 5:8 type 'S' does not conform to protocol 'P'
+protocol P {
+    func f<T>(_ t: T) -> T
+}
+struct S: P {
+    func f<T>(_ t: T) -> Int { 1 }
+}
+
+// a requirement of the protocol that is not met: 4:8 'P' requires that 'N' conform to 'Hashable'
+protocol P where A: Hashable { associatedtype A }
+struct N {}
+struct S: P { typealias A = N }
+
+// a type argument whose associated type differs: 5:8 'G' requires the types 'Int' and 'String' be equivalent
+protocol P { associatedtype A }
+struct I: P { typealias A = Int }
+struct G<T: P> where T.A == String {}
+let x: G<I>? = nil
+
+// an actor whose method meets a requirement: 3:7 conformance of 'A' to protocol 'P' crosses into actor-isolated code and can cause data races
+protocol P { func f() }
+actor A: P { func f() {} }
+
+// a class whose method does not return Self: 4:10 method 'f()' in non-final class 'C' must return 'Self' to conform to protocol 'P'
+protocol P { func f() -> Self }
+class C: P {
+    func f() -> C { self }
+}
+
+// an opaque result with another type: 5:19 return type of 'f' requires the types 'String' and 'Int' be equivalent
+protocol P<A> { associatedtype A; var a: A { get } }
+struct I: P { var a: Int { 1 } }
+struct T: P { var a: String { "" } }
+func f() -> some P<Int> { T() }

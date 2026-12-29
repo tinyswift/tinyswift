@@ -38,7 +38,16 @@ fn match_refs<'a>(req: &TypeRef, have: &'a TypeRef, member: &str) -> Option<&'a 
 
 impl Checker {
     /// `base.Member`: an associated type or nested alias of a resolved type.
+    /// (`member` can be one of another, as in `Iterator.Element`; the empty
+    /// name is `base` itself.)
     pub(super) fn member_type(&mut self, base: Type, member: &str, span: Span) -> Result<Type> {
+        if member.is_empty() {
+            return Ok(base);
+        }
+        if let Some((first, rest)) = member.split_once('.') {
+            let t = self.member_type(base, first, span)?;
+            return self.member_type(t, rest, span);
+        }
         if member == "Element"
             && let Some(e) = builtin_element(base)
         {
@@ -109,22 +118,33 @@ impl Checker {
         {
             return Ok(Some(*t));
         }
+        // (`typealias Pair = (Item, Item)` stands for that.)
+        let mut aliases: Vec<(String, TypeRef)> = Vec::new();
+        for (n, t) in protos.iter().filter_map(|p| self.protocol_aliases.get(p)).flatten() {
+            let t = standins::replaced(t, &aliases);
+            aliases.push((n.clone(), t));
+        }
+        let plain = |t: &TypeRef| standins::replaced(t, &aliases);
         let mut found: Option<TypeRef> = None;
-        for p in protos {
-            let Some(pd) = self.protocols.get(&p) else { continue };
+        for p in &protos {
+            let Some(pd) = self.protocols.get(p) else { continue };
             if !pd.assoc.iter().any(|a| a.name == member) {
                 continue;
             }
             for f in &pd.funcs {
                 let labels = param_labels(f);
-                let Some(m) =
-                    decls.methods.iter().find(|m| m.name == f.name && m.kind == f.kind && param_labels(m) == labels)
+                let generic = self.generic_methods.iter().filter(|(k, _)| k.0 == id).map(|(_, m)| &m.0);
+                let Some(m) = decls
+                    .methods
+                    .iter()
+                    .chain(generic)
+                    .find(|m| m.name == f.name && m.kind == f.kind && param_labels(m) == labels)
                 else {
                     continue;
                 };
                 let pairs = f.params.iter().map(|p| &p.ty).zip(m.params.iter().map(|p| &p.ty));
                 let rets = f.ret.iter().zip(m.ret.iter());
-                if let Some(t) = pairs.chain(rets).find_map(|(r, h)| match_refs(r, h, member)) {
+                if let Some(t) = pairs.chain(rets).find_map(|(r, h)| match_refs(&plain(r), h, member)) {
                     found = Some(t.clone());
                     break;
                 }
@@ -140,7 +160,7 @@ impl Checker {
                         .find(|m| m.kind == FuncKind::Getter && m.name == pr.name)
                         .and_then(|m| m.ret.as_ref())
                 });
-                if let Some(t) = have.and_then(|h| match_refs(&pr.ty, h, member)) {
+                if let Some(t) = have.and_then(|h| match_refs(&plain(&pr.ty), h, member)) {
                     found = Some(t.clone());
                     break;
                 }
@@ -149,7 +169,7 @@ impl Checker {
                 break;
             }
         }
-        let Some(tr) = found else { return Ok(None) };
+        let Some(tr) = found.or_else(|| self.stated(&protos, member)) else { return Ok(None) };
         let params = self.type_decls[&id].params.clone();
         let saved = std::mem::replace(&mut self.type_params, params);
         let saved_owner = self.sig_owner.replace(id);
@@ -159,11 +179,49 @@ impl Checker {
         r.map(Some)
     }
 
+    /// What the protocols `all` say that the associated type (or alias)
+    /// `member` is where a type does not: the same as another, or a default.
+    fn stated(&self, all: &[String], member: &str) -> Option<TypeRef> {
+        let decls = || all.iter().filter_map(|p| self.protocols.get(p));
+        let alias = all.iter().filter_map(|p| self.protocol_aliases.get(p)).flatten().find(|(n, _)| n == member);
+        if let Some((_, t)) = alias {
+            return Some(t.clone());
+        }
+        let is_member = |path: &str| path.strip_prefix("Self.").unwrap_or(path) == member;
+        let same = decls().flat_map(|d| &d.wheres).find_map(|r| {
+            let RequirementKind::Same(t) = &r.kind else { return None };
+            if is_member(&r.path()) {
+                return Some(t.clone());
+            }
+            match &t.kind {
+                TypeRefKind::Name(n) if is_member(n) => {
+                    Some(TypeRef { kind: TypeRefKind::Name(r.path()), span: r.span })
+                }
+                _ => None,
+            }
+        });
+        if same.is_some() {
+            return same;
+        }
+        // The default of the protocol that inherits from the others with one.
+        let defaults: Vec<(&str, &TypeRef)> = decls()
+            .filter_map(|d| {
+                let a = d.assoc.iter().find(|a| a.name == member)?;
+                Some((d.name.as_str(), a.default.as_ref()?))
+            })
+            .collect();
+        let chosen = defaults.iter().find(|(p, t)| {
+            let all = self.protocol_closure([p.to_string()]);
+            defaults.iter().all(|(q, u)| all.iter().any(|a| a == q) || constraints::text(t) == constraints::text(u))
+        });
+        chosen.map(|(_, t)| (*t).clone())
+    }
+
     /// Checks `where C.Item: P` and `where C.Item == T` for the bound
-    /// type arguments of generic function `fname`.
+    /// type arguments of `what`.
     pub(super) fn check_assoc_reqs(
         &mut self,
-        fname: &str,
+        what: &str,
         generics: &[GenericParam],
         outer: &HashMap<String, Type>,
         bound: &HashMap<String, Type>,
@@ -179,7 +237,7 @@ impl Checker {
                             if !self.conforms_to(t, p) {
                                 return Err(Diagnostic::error(
                                     span,
-                                    format!("global function '{fname}' requires that '{t}' conform to '{p}'"),
+                                    format!("{what} requires that '{t}' conform to '{p}'"),
                                 ));
                             }
                         }
@@ -195,9 +253,7 @@ impl Checker {
                         if t != other {
                             return Err(Diagnostic::error(
                                 span,
-                                format!(
-                                    "global function '{fname}' requires the types '{t}' and '{other}' be equivalent"
-                                ),
+                                format!("{what} requires the types '{t}' and '{other}' be equivalent"),
                             ));
                         }
                     }

@@ -31,6 +31,7 @@ mod operator_calls;
 mod parallel;
 mod protocols;
 mod redeclared;
+mod same_types;
 mod spans;
 mod standins;
 pub mod stdlib;
@@ -707,7 +708,17 @@ fn check_program(mut program: Program, intrinsics: bool, standins: Option<standi
             .iter()
             .filter_map(|i| if let Item::Protocol(p) = i { Some(&p.assoc) } else { None })
             .flat_map(|a| a.iter().map(|a| a.name.clone()))
+            .chain(program.items.iter().filter_map(|i| match i {
+                Item::TypeAlias { name, .. } => {
+                    let (owner, alias) = name.rsplit_once('.')?;
+                    let of_protocol = |i: &Item| matches!(i, Item::Protocol(p) if p.name == owner);
+                    program.items.iter().any(of_protocol).then(|| alias.to_string())
+                }
+                _ => None,
+            }))
             .collect(),
+        protocol_aliases: HashMap::new(),
+        user_classes: HashSet::new(),
         opt_depth: 0,
         declared_span: None,
         globals: Vec::new(),
@@ -765,6 +776,7 @@ fn check_program(mut program: Program, intrinsics: bool, standins: Option<standi
         unchecked_sendable: program.unchecked_sendable.iter().map(|(n, _)| n.clone()).collect(),
         final_classes: program.final_classes.iter().map(|(n, _)| n.clone()).collect(),
         nonisolated_spans: program.nonisolated.iter().copied().collect(),
+        main_actor_spans: program.main_actor.iter().copied().collect(),
         nonisolated: HashSet::new(),
         required_spans: program.required_inits.iter().copied().collect(),
         convenience_spans: program.convenience_inits.iter().copied().collect(),
@@ -792,6 +804,8 @@ fn check_program(mut program: Program, intrinsics: bool, standins: Option<standi
                 funcs: Vec::new(),
                 props: Vec::new(),
                 assoc: Vec::new(),
+                primary: Vec::new(),
+                wheres: Vec::new(),
             }),
         );
     }
@@ -913,6 +927,11 @@ fn check_program(mut program: Program, intrinsics: bool, standins: Option<standi
         }
     }
     cx.check_requirement_types()?;
+    if !cx.intrinsics && standins.is_none() {
+        let templates: Vec<Item> = cx.generic_types.values().cloned().collect();
+        cx.check_same_types(&program.items)?;
+        cx.check_same_types_in(&templates)?;
+    }
 
     // Pass 1a'': superclasses, and the classes in parent-first order.
     let mut item_of: HashMap<StructId, usize> = HashMap::new();
@@ -2105,6 +2124,7 @@ struct Checker {
     /// Types that declare an initializer in their own body.
     own_init: HashSet<String>,
     /// Names of all struct, class and enum declarations.
+    user_classes: HashSet<String>,
     user_types: HashSet<String>,
     /// Whether the runtime library's memory intrinsics are available.
     intrinsics: bool,
@@ -2142,7 +2162,9 @@ struct Checker {
     conditions: HashMap<(String, String), Vec<Requirement>>,
     /// The types in `T == Type` requirements, with the names of the generic
     /// parameters there, to check.
-    requirement_types: Vec<(Vec<String>, TypeRef)>,
+    requirement_types: Vec<(Vec<String>, Vec<String>, TypeRef)>,
+    /// `typealias` members of protocols and their extensions.
+    protocol_aliases: HashMap<String, Vec<(String, TypeRef)>>,
     /// The protocols that the members copied from protocol extensions come
     /// from, by where their names are.
     default_of: HashMap<usize, String>,
@@ -2159,6 +2181,7 @@ struct Checker {
     final_classes: HashSet<String>,
     /// Where the names of `nonisolated` methods start.
     nonisolated_spans: HashSet<usize>,
+    main_actor_spans: HashSet<usize>,
     /// Where the names of `async let` constants start.
     async_let_spans: HashSet<usize>,
     /// The names of functions and methods whose result is `Never`.
@@ -2263,7 +2286,7 @@ impl Checker {
                 return self.generic_type(name, types, t.span);
             }
             TypeRefKind::Existential(protos) => return self.existential_type(protos),
-            TypeRefKind::Opaque(_) => {
+            TypeRefKind::Opaque(..) => {
                 return Err(Diagnostic::error(
                     t.span,
                     "'some' types are only supported for function parameters and results",
@@ -2300,12 +2323,18 @@ impl Checker {
             // A generic parameter checked with a stand-in type: the member
             // must be an associated type of one of its protocols.
             let has = self.protocol_closure(protos).iter().any(|p| {
-                self.protocols.get(p).is_some_and(|d| d.assoc.iter().any(|a| a.name == member))
+                p == constraints::ANY_MEMBER
+                    || self.protocols.get(p).is_some_and(|d| d.assoc.iter().any(|a| a.name == member))
                     || (member == "Element" && matches!(p.as_str(), "Sequence" | "IteratorProtocol"))
             });
             if !has {
                 return Err(Diagnostic::error(t.span, format!("'{member}' is not a member type of type '{base}'")));
             }
+            return Ok(Type::Int);
+        }
+        if let Some((first, _)) = name.split_once('.')
+            && self.placeholders.get(first).is_some_and(|p| p.iter().any(|p| p == constraints::ANY_MEMBER))
+        {
             return Ok(Type::Int);
         }
         if let Some((base, member)) = name.rsplit_once('.') {
@@ -2668,7 +2697,7 @@ impl Checker {
         }
         let ret = match (&f.ret, owner) {
             (_, Some((id, _))) if f.kind == FuncKind::Init => self.nominal_type(id),
-            (Some(TypeRef { kind: TypeRefKind::Opaque(protos), span }), _) => {
+            (Some(TypeRef { kind: TypeRefKind::Opaque(protos, _), span }), _) => {
                 if !self.type_params.is_empty() {
                     return Err(Diagnostic::error(
                         *span,
@@ -2957,7 +2986,7 @@ impl Checker {
     /// A function declared inside a function body. It is visible in the
     /// rest of the enclosing scope (and to itself, for recursion).
     fn local_func(&mut self, f: &mut FuncDecl) -> Result<()> {
-        if let Some(TypeRef { kind: TypeRefKind::Opaque(_), span }) = &f.ret {
+        if let Some(TypeRef { kind: TypeRefKind::Opaque(..), span }) = &f.ret {
             return Err(Diagnostic::error(*span, "opaque result types on local functions are not supported yet"));
         }
         let mut sig = self.signature(f, None)?;
@@ -3232,6 +3261,19 @@ impl Checker {
             }
             // `where S.Element == (K, V)` says what `K` and `V` are.
             for g in &decl.generics {
+                // `where T == S.Element` says what `T` is.
+                if !bound.contains_key(&g.name) {
+                    for req in &g.assoc_reqs {
+                        if let AssocReq::Same(m, _, tr) = req
+                            && m.is_empty()
+                            && let Some(t) = self.partial_type(tr, &names, &bound)
+                            && !has_unknown(t)
+                        {
+                            bound.insert(g.name.clone(), t);
+                            break;
+                        }
+                    }
+                }
                 let Some(&base) = bound.get(&g.name) else { continue };
                 for req in &g.assoc_reqs {
                     if let AssocReq::Same(m, _, tr) = req
@@ -3299,7 +3341,7 @@ impl Checker {
         span: Span,
     ) -> Result<String> {
         let types: Vec<Type> = decl.generics.iter().map(|g| bound[&g.name]).collect();
-        self.check_assoc_reqs(&decl.name, &decl.generics, outer, &bound, span)?;
+        self.check_assoc_reqs(&format!("global function '{}'", decl.name), &decl.generics, outer, &bound, span)?;
         let labels = param_labels(decl);
         let name = match owner {
             Some((id, _)) => format!("{}.{}", self.struct_info(id).name, member_key(decl.kind, &decl.name)),
@@ -3442,6 +3484,10 @@ impl Checker {
                     return Err(Diagnostic::error(span, format!("type '{t}' does not conform to protocol '{c}'")));
                 }
             }
+        }
+        if self.placeholders.is_empty() && generics.iter().any(|g| !g.assoc_reqs.is_empty()) {
+            let bound = generics.iter().map(|g| g.name.clone()).zip(types.iter().copied()).collect();
+            self.check_assoc_reqs(&format!("'{name}'"), &generics, &HashMap::new(), &bound, span)?;
         }
         self.type_instance(name, types, item, is_class, noncopyable, None, (decl_span, span))
     }
@@ -3673,7 +3719,9 @@ impl Checker {
                 let span = f.ret.as_ref().map(|r| r.span).unwrap_or(f.name_span);
                 match (r, found) {
                     (Ok(()), Some((t, tspan))) if t != Type::Unknown => {
-                        let Some(TypeRef { kind: TypeRefKind::Opaque(protos), .. }) = &f.ret else { unreachable!() };
+                        let Some(TypeRef { kind: TypeRefKind::Opaque(protos, same), .. }) = &f.ret else {
+                            unreachable!()
+                        };
                         for (p, _) in protos {
                             if !self.conforms_to(t, p) {
                                 return Err(Diagnostic::error(
@@ -3681,6 +3729,17 @@ impl Checker {
                                     format!("return type '{t}' does not conform to protocol '{p}'"),
                                 )
                                 .with_note("the function's result type is opaque ('some')"));
+                            }
+                        }
+                        for r in same {
+                            let AssocReq::Same(m, at, tr) = r else { continue };
+                            let (have, want) = (self.member_type(t, m, *at)?, self.resolve_type(tr)?);
+                            if have != want {
+                                let name = &f.name;
+                                let message = format!(
+                                    "return type of '{name}' requires the types '{have}' and '{want}' be equivalent"
+                                );
+                                return Err(Diagnostic::error(*at, message));
                             }
                         }
                         let symbol = self.signature(&f, owner)?.symbol;
@@ -11053,7 +11112,7 @@ fn receiver_overlap(recv: &Expr, args: &[Arg]) -> Result<()> {
 
 /// True if `f` returns `some P`.
 fn is_opaque(f: &FuncDecl) -> bool {
-    matches!(&f.ret, Some(TypeRef { kind: TypeRefKind::Opaque(_), .. }))
+    matches!(&f.ret, Some(TypeRef { kind: TypeRefKind::Opaque(..), .. }))
 }
 
 /// Conservative "all paths return" analysis.

@@ -182,6 +182,23 @@ func numberFor(_ protocols: [String]) -> String? {
     return protocols.contains("UnsignedInteger") ? "UInt" : "Int"
 }
 
+// What `r` says about the associated types of the associated type `a`.
+func within(_ r: AssocReq, _ a: String) -> AssocReq? {
+    switch r {
+    case .conforms(let path, let at, let ps):
+        let (first, rest) = memberPath(path)
+        return first == a && !rest.isEmpty ? .conforms(rest, at, ps) : nil
+    case .same(let path, let at, let t):
+        let (first, rest) = memberPath(path)
+        return first == a && !rest.isEmpty ? .same(rest, at, t) : nil
+    }
+}
+
+// `Item` for `Self.Item`.
+func withoutSelf(_ path: String) -> String {
+    return path.hasPrefix("Self.") ? String(path.dropFirst(5)) : path
+}
+
 struct StandInMaker {
     var protocols: [String: ProtocolDecl] = [:]
     // The parameters of generic types.
@@ -243,10 +260,12 @@ struct StandInMaker {
         count += 1
         let name = "\(s.shown)\(renameMark)\(standInTag)\(count)"
         let me = TypeRef.name(name).placed(at, end: noPlace)
-        if !associate(s, name, all, map, outer + [(sorted, me)]) {
+        guard let requirements = allRequirements(s, name, all),
+            associate(s, name, all, map, outer + [(sorted, me)], requirements)
+        else {
             return nil
         }
-        guard let methods = members(s, name, all, isClass) else {
+        guard let methods = members(s, name, all, isClass, requirements) else {
             return nil
         }
         var conforms: [String] = []
@@ -270,10 +289,65 @@ struct StandInMaker {
         return me
     }
 
+    // What is said about the associated types of the stand-in `name` for `s`,
+    // by the protocols `all`, too; `nil` if that is too much.
+    func allRequirements(_ s: Subject, _ name: String, _ all: [String]) -> [AssocReq]? {
+        var names: Chosen = [("Self", TypeRef.name(name).placed(s.at, end: noPlace))]
+        for p in all {
+            for a in protocols[p]?.assoc ?? [] {
+                names.append((a.name, TypeRef.name("\(name).\(a.name)").placed(s.at, end: noPlace)))
+            }
+        }
+        var out = s.requirements
+        for p in all {
+            for r in protocols[p]?.wheres ?? [] {
+                let path = withoutSelf(r.subject)
+                if path == "Self" {
+                    return nil
+                }
+                if let t = r.same {
+                    out.append(.same(path, r.at, replacedNames(t, names)))
+                } else {
+                    out.append(.conforms(path, r.at, r.protocols))
+                }
+            }
+        }
+        for r in out {
+            guard case .same(let m, _, let t) = r else {
+                continue
+            }
+            if m.isEmpty {
+                return nil
+            }
+            // `A == B` where `B` is the same as something, too.
+            if let to = ownMember(t, name) {
+                let first = memberPath(to).0
+                for q in out {
+                    if case .same(let n, _, _) = q, memberPath(n).0 == first {
+                        return nil
+                    }
+                }
+                if m.contains(".") {
+                    return nil
+                }
+            }
+        }
+        return out
+    }
+
+    // `Item` if `t` is `name.Item`.
+    func ownMember(_ t: TypeRef, _ name: String) -> String? {
+        if case .name(let n) = t.kind, n.hasPrefix(name + ".") {
+            return String(n.dropFirst(name.count + 1))
+        }
+        return nil
+    }
+
     // Declares the associated types of the stand-in `name` for `s`, which
     // conforms to `all`. `false` if one cannot be made.
     mutating func associate(
-        _ s: Subject, _ name: String, _ all: [String], _ map: Chosen, _ around: [([String], TypeRef)]
+        _ s: Subject, _ name: String, _ all: [String], _ map: Chosen, _ around: [([String], TypeRef)],
+        _ requirements: [AssocReq]
     ) -> Bool {
         let types = map + [(s.name, TypeRef.name(name).placed(s.at, end: noPlace))]
         var names: [String] = []
@@ -295,9 +369,15 @@ struct StandInMaker {
         if all.contains("Sequence") || all.contains("IteratorProtocol") {
             add("Element", [])
         }
-        for r in s.requirements {
+        for r in requirements {
             if case .conforms(let m, _, let more) = r {
-                add(m, more)
+                let (first, rest) = memberPath(m)
+                add(first, rest.isEmpty ? more : [])
+            }
+        }
+        for r in requirements {
+            if case .same(let m, _, let t) = r, let to = ownMember(t, name), wanted[to] != nil, let more = wanted[m] {
+                add(to, more)
             }
         }
         for member in names {
@@ -306,7 +386,7 @@ struct StandInMaker {
                 return false
             }
             var same: TypeRef? = nil
-            for r in s.requirements {
+            for r in requirements {
                 if case .same(let m, _, let t) = r, m == member, same == nil {
                     same = replacedNames(t, types)
                 }
@@ -316,7 +396,8 @@ struct StandInMaker {
                 continue
             }
             let subject = Subject(
-                name: "\(s.shown).\(member)", shown: "\(s.shown).\(member)", at: s.at, protocols: protos, requirements: [])
+                name: "\(s.shown).\(member)", shown: "\(s.shown).\(member)", at: s.at, protocols: protos,
+                requirements: requirements.compactMap { within($0, member) })
             guard let t = make(subject, map, around) else {
                 return false
             }
@@ -327,18 +408,34 @@ struct StandInMaker {
 
     // The members that the protocols `all` require of the stand-in `name`
     // for `s`; `nil` if they cannot be made.
-    mutating func members(_ s: Subject, _ name: String, _ all: [String], _ isClass: Bool) -> [FuncDecl]? {
+    mutating func members(
+        _ s: Subject, _ name: String, _ all: [String], _ isClass: Bool, _ requirements: [AssocReq]
+    ) -> [FuncDecl]? {
         let at = s.at
         let me = TypeRef.name(name).placed(at, end: noPlace)
         var methods: [FuncDecl] = []
         func has(_ kind: String, _ name: String) -> Bool {
             return methods.contains { $0.kind == kind && $0.name == name }
         }
+        // (Types that are the same are, whatever they are called.)
+        var equal: Chosen = []
+        for r in requirements {
+            if case .same(let m, _, let t) = r {
+                equal.append((m, t))
+            }
+        }
+        func plain(_ f: FuncDecl) -> FuncDecl {
+            var out = f
+            for k in 0..<f.params.count {
+                out.params[k].type = replacedNames(f.params[k].type, equal)
+            }
+            return out
+        }
         for p in all {
             guard let d = protocols[p] else {
                 continue
             }
-            for f in d.funcs where !methods.contains(where: { sameMember($0, f) }) {
+            for f in d.funcs where !methods.contains(where: { sameMember(plain($0), plain(f)) }) {
                 var m = f
                 m.isMutating = f.isMutating && !isClass
                 m.body = trapBody(f.nameAt)
@@ -394,6 +491,9 @@ struct StandInMaker {
         for p in closure(s.protocols) {
             for a in protocols[p]?.assoc ?? [] where a.name == member {
                 all += a.constraints
+            }
+            for r in protocols[p]?.wheres ?? [] where withoutSelf(r.subject) == member {
+                all += r.protocols
             }
         }
         for r in s.requirements {
@@ -516,13 +616,19 @@ struct StandInMaker {
         var map = outer
         for g in generics {
             let mine = more.filter { $0.name == g.name }
-            if let r = mine.first(where: { $0.member.isEmpty && $0.same != nil }), let t = r.same {
+            var same = mine.first(where: { $0.member.isEmpty && $0.same != nil })?.same
+            for r in g.assocReqs {
+                if case .same("", _, let t) = r, same == nil {
+                    same = t
+                }
+            }
+            if let t = same {
                 // `T == U`, another parameter, or `T == [T]`. (Swift only
                 // warns about a type that is not `Sendable`.)
                 if generics.contains(where: { mentions(t, $0.name) }) || g.constraints.contains("Sendable") {
                     return nil
                 }
-                map.append((g.name, t))
+                map.append((g.name, replacedNames(t, outer)))
                 continue
             }
             var s = Subject(
@@ -541,11 +647,13 @@ struct StandInMaker {
         }
         for s in subjects {
             for r in s.requirements {
+                var path = ""
                 switch r {
-                case .conforms("Type", _, _), .same("Type", _, _):
+                case .conforms(let m, _, _), .same(let m, _, _):
+                    path = m
+                }
+                if path.isEmpty || path == "Type" || path.hasSuffix(".Type") {
                     return nil
-                default:
-                    break
                 }
             }
         }

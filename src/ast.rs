@@ -406,7 +406,8 @@ pub enum TypeRefKind {
     Generic(String, Vec<TypeRef>),
     /// `some P & Q`: an opaque result type (in parameter position the
     /// parser turns it into a generic parameter).
-    Opaque(Vec<(String, Span)>),
+    /// `P<Int>` says what an associated type is.
+    Opaque(Vec<(String, Span)>, Vec<AssocReq>),
     /// `any P & Q`.
     Existential(Vec<(String, Span)>),
 }
@@ -1039,9 +1040,19 @@ pub struct FuncDecl {
 pub struct Requirement {
     pub name: String,
     pub span: Span,
-    /// `Item`
+    /// `Item`, or `Item.Element`
     pub member: Option<(String, Span)>,
     pub kind: RequirementKind,
+}
+
+impl Requirement {
+    /// `T.Item`
+    pub fn path(&self) -> String {
+        match &self.member {
+            Some((m, _)) => format!("{}.{m}", self.name),
+            None => self.name.clone(),
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -1174,6 +1185,11 @@ pub struct ProtocolDecl {
     pub props: Vec<PropReq>,
     /// `associatedtype Name: P & Q`
     pub assoc: Vec<AssocType>,
+    /// `protocol P<Name>`: the associated types that `P<Int>` is about.
+    pub primary: Vec<(String, Span)>,
+    /// The `where` of the protocol and those of its associated types: about
+    /// `Self` or an associated type (`Item`, `Self.Item`).
+    pub wheres: Vec<Requirement>,
 }
 
 /// An associated type requirement of a protocol.
@@ -1182,14 +1198,28 @@ pub struct AssocType {
     pub name: String,
     pub span: Span,
     pub constraints: Vec<(String, Span)>,
+    /// `associatedtype Name = Int`
+    pub default: Option<TypeRef>,
 }
 
 /// A `where` requirement on an associated type of a generic parameter:
-/// `C.Item: Equatable` or `C.Item == Int`.
+/// `C.Item: Equatable` or `C.Item == Int`. The associated type can be one
+/// of another (`Iterator.Element`), or the parameter itself (``).
 #[derive(Clone, Debug)]
 pub enum AssocReq {
     Conforms(String, Span, Vec<(String, Span)>),
     Same(String, Span, TypeRef),
+}
+
+impl AssocReq {
+    /// What this says about the associated types of the associated type `a`.
+    pub fn within(&self, a: &str) -> Option<AssocReq> {
+        let rest = |path: &str| Some(path.strip_prefix(a)?.strip_prefix('.')?.to_string());
+        Some(match self {
+            AssocReq::Conforms(path, at, ps) => AssocReq::Conforms(rest(path)?, *at, ps.clone()),
+            AssocReq::Same(path, at, t) => AssocReq::Same(rest(path)?, *at, t.clone()),
+        })
+    }
 }
 
 /// `var name: T { get }` or `{ get set }` in a protocol.

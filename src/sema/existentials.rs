@@ -40,7 +40,7 @@ fn mentions_self(t: &TypeRef) -> bool {
         TypeRefKind::Tuple(es) => es.iter().any(|(_, t)| mentions_self(t)),
         TypeRefKind::Func(ps, r, ..) => ps.iter().any(mentions_self) || mentions_self(r),
         TypeRefKind::Generic(_, args) => args.iter().any(mentions_self),
-        TypeRefKind::Opaque(_) | TypeRefKind::Existential(_) => false,
+        TypeRefKind::Opaque(..) | TypeRefKind::Existential(_) => false,
     }
 }
 
@@ -104,6 +104,11 @@ impl Checker {
             if let Some(a) = decl.assoc.first() {
                 return Err(Diagnostic::error(span, format!("'any {p}' is not supported yet"))
                     .with_note(format!("protocol '{p}' has associated type '{}'", a.name)));
+            }
+            let other = decl.funcs.iter().find(|f| !f.generics.is_empty() || f.kind == FuncKind::Getter);
+            if let Some(f) = other {
+                return Err(Diagnostic::error(span, format!("'any {p}' is not supported yet"))
+                    .with_note(format!("protocol '{p}' requires '{}'", f.name)));
             }
             let uses_self = |what: &str| {
                 Diagnostic::error(span, format!("'any {p}' is not supported yet"))

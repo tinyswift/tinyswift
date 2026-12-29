@@ -272,7 +272,7 @@ fn type_sexpr(t: &TypeRef) -> String {
             format!("(func{is_async}{}{} -> {})", if *throws { " throws" } else { "" }, list(ps), type_sexpr(r))
         }
         TypeRefKind::Generic(n, args) => format!("(generic {n}{})", list(args)),
-        TypeRefKind::Opaque(ps) => format!("(some {})", names(ps)),
+        TypeRefKind::Opaque(ps, _) => format!("(some {})", names(ps)),
         TypeRefKind::Existential(ps) => format!("(any {})", names(ps)),
     }
 }
@@ -735,6 +735,24 @@ fn item_sexpr(item: &Item) -> Option<String> {
             let mut s = format!("(protocol {} {} (assoc", p.name, names("parents", &p.parents));
             for a in &p.assoc {
                 write!(s, " {}", names(&a.name, &a.constraints)).unwrap();
+                if let Some(t) = &a.default {
+                    write!(s, " (default {})", type_sexpr(t)).unwrap();
+                }
+            }
+            s += ") (primary";
+            for (n, _) in &p.primary {
+                write!(s, " {n}").unwrap();
+            }
+            s += ") (where";
+            for r in &p.wheres {
+                write!(s, " ({}", r.path()).unwrap();
+                match &r.kind {
+                    tinyswift::ast::RequirementKind::Conforms(ps) => {
+                        ps.iter().for_each(|p| write!(s, " {}", p.0).unwrap())
+                    }
+                    tinyswift::ast::RequirementKind::Same(t) => write!(s, " == {}", type_sexpr(t)).unwrap(),
+                }
+                s.push(')');
             }
             s += ") (props";
             for r in &p.props {
@@ -795,7 +813,7 @@ fn ported_parser_agrees_on_files() {
 }
 
 /// The ported checker's sources.
-const CHECKER: [&str; 23] = [
+const CHECKER: [&str; 24] = [
     "lexer.swift",
     "diagnostics.swift",
     "conditional.swift",
@@ -811,6 +829,7 @@ const CHECKER: [&str; 23] = [
     "builtinextensions.swift",
     "initializers.swift",
     "constraints.swift",
+    "sametypes.swift",
     "redeclared.swift",
     "standins.swift",
     "genericrules.swift",
