@@ -52,6 +52,8 @@ struct OperatorTable {
 
     var groups: [PrecedenceGroup] = []
     var operators: [String: Int] = ["~=": 4]
+    // The types declared inside functions, of all files.
+    var localTypes: [LocalType] = []
     // The associated types that protocols name in their headers, which are
     // looked for in all files, too: what `P<Int>` is about.
     var primary: [String: [String]] = ["Sequence": ["Element"], "IteratorProtocol": ["Element"]]
@@ -122,7 +124,7 @@ struct OperatorTable {
             } else if isPunct(i, "}") {
                 braces = max(braces - 1, 0)
             }
-            if name(i) != "typealias" || name(i + 1).isEmpty || braces > 0 {
+            if name(i) != "typealias" || name(i + 1).isEmpty || (braces > 0 && !isMarked(name(i + 1))) {
                 continue
             }
             var params: [String] = []
@@ -533,8 +535,11 @@ struct OperatorReader {
 
 // The tokens of a program's files without the declarations of operators
 // and precedence groups, and what those say.
-func resolveOperators(_ files: [[Token]]) throws -> ([[Token]], OperatorTable) {
+// Also names the types declared inside functions (see localtypes.swift).
+func resolveOperators(_ all: [[Token]]) throws -> ([[Token]], OperatorTable) {
     var table = OperatorTable()
+    let (files, localTypes) = try renameLocalTypes(all)
+    table.localTypes = localTypes
     var out: [[Token]] = []
     var groups: [GroupDecl] = []
     var found: [FoundOperator] = []

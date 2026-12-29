@@ -1051,3 +1051,150 @@ let u: S<Bool>.U? = nil
 struct S<T> { struct U { var v: T; func outer() -> S { S(u: self) } }
   var u: U }
 print(S<Int>.U(v: 1).outer().u.v)
+
+// a local type that uses a variable around it: 4:41 struct declaration cannot close over value 'x' defined in outer scope
+func f(_ p: Int) -> Int {
+    let x = p
+    struct S { func g() -> Int { return x } }
+    return S().g()
+}
+
+// a local type that uses a parameter around it: 4:46 enum declaration cannot close over value 'p' defined in outer scope
+let p = 1
+func f(_ p: Int) -> Int {
+    enum S { static func g() -> Int { return p + 1 } }
+    return S.g()
+}
+
+// a local type with a member of the name of a variable around it: ok
+func f(_ p: Int) -> Int {
+    let x = p
+    struct S { var x: Int; func g(p: Int) -> Int { let y = x; return y + p } }
+    return S(x: x).g(p: 1)
+}
+print(f(2))
+
+// a local type in a generic function: 3:12 type 'S' cannot be nested in generic function 'f(_:)'
+func f<T>(_ t: T) {
+    struct S { var a = 1 }
+    print(S())
+}
+
+// a local type in a method of a generic type: 4:16 type 'S' cannot be nested in generic function 'f()'
+struct G<T> {
+    func f() {
+        struct S { var a = 1 }
+        print(S())
+    }
+}
+
+// a local type in an extension of a protocol: 4:38 type 'S' cannot be nested in generic function 'f(a:_:)'
+protocol P {}
+extension P {
+    func f(a: Int, _ b: Int) { class S {} }
+}
+
+// a local type in an extension of a generic type: 3:21 type 'S' cannot be nested in generic function 'f()'
+extension Array {
+    func f() { enum S {} }
+}
+
+// a local protocol in a generic function: 2:30 protocol 'P' cannot be nested in a generic context
+func f<T>(_ t: T) { protocol P {} }
+
+// a local type in a closure in a generic function: 3:22 type 'S' cannot be nested in closure in generic context
+func f<T>(_ t: T) {
+    let c = { struct S {} }
+    c()
+}
+
+// a local type used outside its block: 4:11 cannot find 'S' in scope
+func f() {
+    if true { struct S {} }
+    print(S())
+}
+
+// a local type declared twice: 4:12 invalid redeclaration of 'S'
+func f() {
+    struct S {}
+    struct S {}
+}
+
+// a local type twice in blocks: ok
+func f() {
+    if true { struct S { var a = 1 }; print(S().a) } else { struct S { var b = 2 }; print(S().b) }
+}
+f()
+
+// the wrong argument for a local type: 4:16 cannot convert value of type 'String' to specified type 'Int'
+func f() {
+    struct S { var a: Int }
+    print(S(a: "x"))
+}
+
+// a function that ends in an expression after a local type: 5:1 missing return in global function expected to return 'Int'
+func f() -> Int {
+    struct S { var a = 1 }
+    S().a
+}
+
+// a local type that a function returns: 2:13 cannot find type 'S' in scope
+func f() -> S {
+    struct S { var a = 1 }
+    return S()
+}
+
+// an extension in a function: 3:5 declaration is only valid at file scope
+func f() {
+    extension Int { var a: Int { 1 } }
+}
+
+// a local type alias: ok
+func f() -> Int {
+    typealias Pair = (Int, Int)
+    let p: Pair = (1, 2)
+    return p.0
+}
+print(f())
+
+// two local types that differ: 4:42 cannot find 'h' in scope
+func f() -> Int {
+    struct S {}
+    func g() { struct S {}; let a = S(); h(a) }
+    func h(_ s: S) {}
+    return 1
+}
+
+// a private initializer of a local type: 7:7 'S' initializer is inaccessible due to 'private' protection level
+func f() {
+  struct S {
+    var a: Int
+    private init(b: Int) { a = b }
+  }
+  _ = S(b: 1)
+}
+
+// a private method of a local type: 7:7 'g' is inaccessible due to 'private' protection level
+func f() {
+  class S {
+    private func g() {}
+    func h() { g() }
+  }
+  S().g()
+}
+
+// a private member of a local type used in it: ok
+func f() -> Int {
+  struct S {
+    private var a = 1
+    private func g() -> Int { return a }
+    func h() -> Int { return g() }
+  }
+  return S().h()
+}
+print(f())
+
+// an extension in a function: 3:5 declaration is only valid at file scope
+func f() {
+    extension Int { var a: Int { 1 } }
+}

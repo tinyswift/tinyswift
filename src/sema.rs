@@ -796,6 +796,7 @@ fn check_program(mut program: Program, intrinsics: bool, standins: Option<standi
         in_factory: false,
         direct_init: false,
         branch_vars: program.branch_vars.iter().copied().collect(),
+        local_types: program.local_types.clone(),
         branch_types: HashMap::new(),
         never_names: HashSet::new(),
         lock_params: HashSet::new(),
@@ -2229,6 +2230,8 @@ struct Checker {
     direct_init: bool,
     /// Statements that wait for the tasks of top-level `async let`s.
     global_async_lets: Vec<Stmt>,
+    /// See `Program::local_types`.
+    local_types: Vec<LocalType>,
     /// See `Program::branch_vars`.
     branch_vars: HashSet<usize>,
     /// The types that branches gave variables, by unique name.
@@ -3019,6 +3022,11 @@ impl Checker {
 
     /// Swift lookup order: locals, then members of `self`, then globals.
     fn lookup(&self, name: &str) -> Option<Resolved> {
+        self.lookup_near(name).or_else(|| self.lookup_global(name))
+    }
+
+    /// Local variables and members.
+    fn lookup_near(&self, name: &str) -> Option<Resolved> {
         if let Some(v) = self.scopes[1..].iter().rev().find_map(|s| s.get(name)) {
             return Some(Resolved::Var(v.clone()));
         }
@@ -3041,6 +3049,18 @@ impl Checker {
                 return Some(Resolved::StaticGetter(id));
             }
         }
+        None
+    }
+
+    /// Reports a use in a local type of what is declared around it.
+    fn check_outer(&self, name: &str, span: Span) -> Result<()> {
+        if self.local_types.is_empty() || self.lookup_near(name).is_some() {
+            return Ok(());
+        }
+        crate::local_types::check_use(&self.local_types, name, span)
+    }
+
+    fn lookup_global(&self, name: &str) -> Option<Resolved> {
         if let Some(v) = self.scopes[0].get(name) {
             return Some(Resolved::Var(v.clone()));
         }
@@ -5909,6 +5929,7 @@ impl Checker {
                 self.real_self = true;
                 return self.expr(e, expected);
             }
+            ExprKind::Name(n) if let Err(d) = self.check_outer(n, e.span) => return Err(d),
             ExprKind::Name(n) => match self.lookup(n.strip_prefix(concurrency::TASK_OF).unwrap_or(n)) {
                 Some(Resolved::Var(info))
                     if !n.starts_with(concurrency::TASK_OF)
@@ -8625,6 +8646,7 @@ impl Checker {
             return Ok(e.ty);
         }
 
+        self.check_outer(&name, name_span)?;
         if let Some(t) = self.builtin(&name, args, span, expected)? {
             *target = CallTarget::Builtin(name);
             e.ty = t;

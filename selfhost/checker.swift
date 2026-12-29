@@ -1603,6 +1603,8 @@ struct Checker {
     var genericStructs: [String: TypeDecl] = [:]
     var genericEnums: [String: EnumDecl] = [:]
     var instanceWork: [InstanceWork] = []
+    // The types declared inside functions.
+    var localTypes: [LocalType] = []
     var genericsOK = false
     // Conditionally `Copyable` types, with the parameters that decide.
     var copyableWhen: [String: [String]] = [:]
@@ -2527,6 +2529,46 @@ struct Checker {
 
     // Swift's lookup order: locals, then members of `self`, then globals.
     func lookup(_ name: String) -> Resolved {
+        if let near = lookupNear(name) {
+            return near
+        }
+        if let v = scopes[0][name] {
+            return .variable(v)
+        }
+        // Globals declared outside `main.swift`.
+        if let g = structs[globalsEnum] {
+            if var v = g.statics[name] {
+                v.label = nil
+                return .variable(v)
+            }
+            for get in g.staticGetters where get.name == name {
+                var v = VarInfo(ty: get.ret, mutable: false)
+                v.isImplicit = get.isImplicit
+                return .variable(v)
+            }
+        }
+        return .none
+    }
+
+    // Reports a use, at `place`, of what is declared around a local type in
+    // that type.
+    func checkOuter(_ name: String, _ place: Int, _ end: Int) throws {
+        if localTypes.isEmpty {
+            return
+        }
+        for t in localTypes where t.at <= place && place < t.end {
+            guard let outer = t.names.first(where: { $0.name == name }), lookupNear(name) == nil else {
+                continue
+            }
+            throw CheckError(
+                message: outer.isFunc
+                ? "using the local function '\(name)' in a type declared next to it is not supported yet"
+                : "\(t.kind) declaration cannot close over value '\(name)' defined in outer scope", at: place, end: end)
+        }
+    }
+
+    // Local variables and members.
+    func lookupNear(_ name: String) -> Resolved? {
         var i = scopes.count - 1
         while i >= 1 {
             if let v = scopes[i][name] {
@@ -2553,22 +2595,7 @@ struct Checker {
                 return .variable(v)
             }
         }
-        if let v = scopes[0][name] {
-            return .variable(v)
-        }
-        // Globals declared outside `main.swift`.
-        if let g = structs[globalsEnum] {
-            if var v = g.statics[name] {
-                v.label = nil
-                return .variable(v)
-            }
-            for get in g.staticGetters where get.name == name {
-                var v = VarInfo(ty: get.ret, mutable: false)
-                v.isImplicit = get.isImplicit
-                return .variable(v)
-            }
-        }
-        return .none
+        return nil
     }
 
     func displayName(_ name: String) -> String {
@@ -4052,6 +4079,7 @@ struct Checker {
             throw Unsupported(what: "tests")
         }
         access.start(source)
+        localTypes = source.localTypes
         try checkRedeclared(source.items, access)
         safety?.marked = source.unsafeSpans
         for at in source.unsafeFunctions {
@@ -8212,6 +8240,7 @@ struct Checker {
             return selfTypeOf(s)
         case .name(let n):
             useName(n)
+            try checkOuter(n, e.at, e.end)
             switch lookup(n) {
             case .variable(let v):
                 try noteCapture(n, v)
@@ -10566,6 +10595,7 @@ struct Checker {
             }
             return .void
         }
+        try checkOuter(name, calleePlace, noPlace)
         var cands: [Sig] = []
         let names = functionNames(name)
         for s in funcs where names.contains(s.name) {
@@ -14899,7 +14929,7 @@ func moduleFile(_ names: [String], _ files: [File]) throws -> File {
     return File(
         items: items, imports: imports, tests: tests, exposes: exposes, exposed: exposed, exposedAt: exposedAt,
         cdecls: cdecls, uncheckedSendable: unchecked, finalClasses: finals, requiredInits: required, convenienceInits: convenience, inlineArrays: inlineArrays, access: access,
-        bodies: bodies, unsafeSpans: unsafeSpans, unsafeFunctions: unsafeFunctions, sources: files[0].sources, overloads: files[0].overloads)
+        bodies: bodies, unsafeSpans: unsafeSpans, unsafeFunctions: unsafeFunctions, localTypes: files[0].localTypes, sources: files[0].sources, overloads: files[0].overloads)
 }
 
 // How many characters to insert, remove or replace to turn `a` into `b`.

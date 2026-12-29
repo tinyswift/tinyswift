@@ -776,6 +776,7 @@ struct File {
     // names of `@unsafe` functions are (see safety.swift).
     var unsafeSpans: [(Int, Int)] = []
     var unsafeFunctions: [Int] = []
+    var localTypes: [LocalType] = []
     // For the files of a program together: where they start and their
     // modules, and what the names made up for functions of one name in
     // several modules stand for (see modules.swift).
@@ -1081,7 +1082,14 @@ func accessMarks(_ tokens: [Token]) -> ([Int: AccessMark], [BodyMark]) {
             level = nil
             set = nil
         }
-        let context = around[around.count - 1]
+        var context = around[around.count - 1]
+        if !context.declares && i + 1 < tokens.count && isMarked(identText(tokens[i + 1]))
+            && (isPunctToken(t, "struct") || isPunctToken(t, "enum")
+                || ["class", "actor", "protocol"].contains(identText(t)))
+        {
+            // A type declared inside a function, see localtypes.swift.
+            context = AccessContext(declares: true)
+        }
         if !context.declares {
             i += 1
             continue
@@ -1179,6 +1187,7 @@ func parseTokens(
         file.bodies = bodies
         file.unsafeSpans = parser.unsafeSpans
         file.unsafeFunctions = unsafeFunctions(tokens)
+        file.localTypes = table.localTypes
         return file
     } catch let e as ParseError {
         throw e.placed(parser.token())
@@ -3395,6 +3404,75 @@ struct Parser {
         return (identAt(1) == "willSet" || identAt(1) == "didSet") && (isPunctAt(2, "{") || isPunctAt(2, "("))
     }
 
+    // A `typealias` that is not a member of a type. There is no item for
+    // one whose uses are expanded, see `TypeMacro`.
+    mutating func typeAlias() throws -> Item? {
+        _ = bump()
+        let name = try identName("type alias name")
+        let place = nameAt
+        var generics = try genericParams()
+        try expect("=", "in type alias")
+        let ty = try typeRef()
+        if !generics.isEmpty || operators.typeMacros[name]?.several == true {
+            for i in 0..<generics.count {
+                let g = generics[i]
+                if generics[0..<i].contains(where: { $0.name == g.name }) {
+                    throw ParseError(message: "invalid redeclaration of '\(g.name)'", at: g.at)
+                }
+            }
+            _ = try whereClause(&generics, false)
+            return nil
+        }
+        return .typeAlias(name, ty, place)
+    }
+
+    // A type declared inside a function, which has a name of its own (see
+    // localtypes.swift) and moves to the top level.
+    mutating func localType() throws {
+        let (prefix, owner, saved, trailing) = (nestPrefix, aliasOwner, jumps, noTrailing)
+        let (discard, replacedSelf, pending, inside) = (sawDiscard, sawReplacedSelf, after, inExpr)
+        nestPrefix = ""
+        aliasOwner = ""
+        jumps = JumpContext()
+        noTrailing = false
+        inExpr = false
+        let depth = typeDepth
+        typeDepth = 0
+        after = []
+        var item: Item? = nil
+        if isPunct("struct") {
+            item = .typeDecl(try structDecl())
+        } else if atEnum() {
+            item = .enumDecl(try enumDecl())
+        } else if isIdent("typealias") {
+            item = try typeAlias()
+        } else if isIdent("protocol") {
+            item = .protocolDecl(try protocolDecl())
+        } else {
+            item = .typeDecl(try classDecl())
+        }
+        nestPrefix = prefix
+        aliasOwner = owner
+        jumps = saved
+        noTrailing = trailing
+        sawDiscard = discard
+        sawReplacedSelf = replacedSelf
+        after = pending
+        inExpr = inside
+        typeDepth = depth
+        if let item {
+            nested.append(item)
+        }
+    }
+
+    // Whether one starts here.
+    func atLocalType() -> Bool {
+        let next = isIdent("final") || isIdent("indirect") ? 1 : 0
+        return isMarked(identAt(next + 1))
+            && (isPunctAt(next, "struct") || isPunctAt(next, "enum")
+                || ["class", "actor", "protocol", "typealias"].contains(identAt(next)))
+    }
+
     mutating func file() throws -> File {
         var out: [Item] = []
         // The computed variables.
@@ -3558,25 +3636,9 @@ struct Parser {
             } else if isPunct("mutating") {
                 throw ParseError(message: "'mutating' is only valid on methods")
             } else if isIdent("typealias") {
-                _ = bump()
-                let name = try identName("type alias name")
-                let place = nameAt
-                var generics = try genericParams()
-                try expect("=", "in type alias")
-                let ty = try typeRef()
-                if !generics.isEmpty || operators.typeMacros[name]?.several == true {
-                    for i in 0..<generics.count {
-                        let g = generics[i]
-                        if generics[0..<i].contains(where: { $0.name == g.name }) {
-                            throw ParseError(message: "invalid redeclaration of '\(g.name)'", at: g.at)
-                        }
-                    }
-                    // (Its uses are expanded, see `TypeMacro`.)
-                    _ = try whereClause(&generics, false)
-                    try endOfStmt()
-                    continue
+                if let item = try typeAlias() {
+                    out.append(item)
                 }
-                out.append(.typeAlias(name, ty, place))
                 try endOfStmt()
             } else if isIdent("protocol") {
                 out.append(.protocolDecl(try protocolDecl()))
@@ -5716,6 +5778,17 @@ struct Parser {
     }
 
     mutating func stmtInner() throws -> Stmt {
+        if atLocalType() {
+            let start = here()
+            try localType()
+            // (The block still counts it.)
+            let s = Stmt.block([]).placed(start, end: lastEnd())
+            try endOfStmt()
+            return s
+        }
+        if isIdent("extension") && !identAt(1).isEmpty {
+            throw ParseError(message: "declaration is only valid at file scope")
+        }
         if isIdent("async") && isPunctAt(1, "let") {
             _ = bump()
             let s = try stmt()

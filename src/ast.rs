@@ -1381,6 +1381,20 @@ pub struct Program {
     pub main_actor: Vec<usize>,
     /// Whether anything else is marked `@MainActor`.
     pub main_actor_elsewhere: bool,
+    /// The types declared inside functions.
+    pub local_types: Vec<LocalType>,
+}
+
+/// A type declared inside a function (see `local_types`).
+#[derive(Clone, Debug)]
+pub struct LocalType {
+    /// `struct`, `enum`, ...
+    pub kind: &'static str,
+    /// From its name to the end of its body.
+    pub body: Span,
+    /// The variables and functions that are local around it, and which are
+    /// functions.
+    pub names: Vec<(String, bool)>,
 }
 
 /// A top-level function exported from Wasm under `name`.

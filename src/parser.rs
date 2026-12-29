@@ -21,7 +21,8 @@ pub fn parse_source(tokens: Vec<Token>, source: Option<std::rc::Rc<crate::diag::
         None => tokens,
     };
     crate::token_rules::check(&tokens)?;
-    let (tokens, operators) = operators::resolve(tokens)?;
+    let (mut tokens, operators) = operators::resolve(tokens)?;
+    let local_types = crate::local_types::rename(&mut tokens)?;
     let (mut access, bodies) = access_marks(&tokens);
     let (main_actor, main_actor_elsewhere) = main_actor_marks(&tokens);
     let tokens = drop_access_modifiers(tokens);
@@ -79,6 +80,7 @@ pub fn parse_source(tokens: Vec<Token>, source: Option<std::rc::Rc<crate::diag::
     program.unsafe_decls = unsafe_decls;
     program.main_actor = main_actor;
     program.main_actor_elsewhere = main_actor_elsewhere;
+    program.local_types = local_types;
     Ok(program)
 }
 
@@ -239,9 +241,19 @@ fn access_marks(tokens: &[Token]) -> (HashMap<usize, AccessMark>, Vec<(usize, Sp
             }
             _ => {}
         }
-        let Some(&Some((default, most))) = around.last() else {
-            i += 1;
-            continue;
+        let (default, most) = match around.last() {
+            Some(&Some(levels)) => levels,
+            // A type declared inside a function, see `local_types`.
+            _ if matches!(next, Some(n) if matches!(&n.tok, Tok::Ident(n) if n.contains(crate::modules::MARK)))
+                && (matches!(t.tok, Tok::Struct | Tok::Enum)
+                    || matches!(&t.tok, Tok::Ident(w) if ["class", "actor", "protocol"].contains(&w.as_str()))) =>
+            {
+                (Internal, Open)
+            }
+            _ => {
+                i += 1;
+                continue;
+            }
         };
         if let Some((l, for_set, after)) = access_modifier(tokens, i)
             && tokens
@@ -671,7 +683,7 @@ fn type_macros(tokens: &[Token]) -> HashMap<String, TypeMacro> {
         let (Tok::Ident(w), Some(Tok::Ident(name))) = (&tokens[i].tok, tokens.get(i + 1).map(|t| &t.tok)) else {
             continue;
         };
-        if w != "typealias" || braces > 0 {
+        if w != "typealias" || braces > 0 && !name.contains(crate::modules::MARK) {
             continue;
         }
         let mut params = Vec::new();
@@ -984,6 +996,54 @@ impl Parser {
             && matches!(self.peek_at(2), Tok::LBrace | Tok::LParen)
     }
 
+    /// A `typealias` that is not a member of a type. There is no item for
+    /// one whose uses are expanded, see `TypeMacro`.
+    fn type_alias(&mut self) -> Result<Option<Item>> {
+        let start = self.bump().span;
+        let (name, name_span) = self.ident("type alias name")?;
+        let mut generics = self.generic_params()?;
+        self.expect(&Tok::Assign, "in type alias")?;
+        let ty = self.type_ref()?;
+        if !generics.is_empty() || self.type_macros.get(&name).is_some_and(|m| m.several) {
+            for (i, g) in generics.iter().enumerate() {
+                if generics[..i].iter().any(|o| o.name == g.name) {
+                    return Err(Diagnostic::error(g.span, format!("invalid redeclaration of '{}'", g.name)));
+                }
+            }
+            self.where_clause(&mut generics, false)?;
+            return Ok(None);
+        }
+        Ok(Some(Item::TypeAlias { name, name_span, ty, span: start.to(self.prev_span()) }))
+    }
+
+    /// A type declared inside a function, which has a name of its own (see
+    /// `local_types`) and moves to the top level.
+    fn local_type(&mut self) -> Result<()> {
+        let outside = (
+            (self.loop_depth, self.switch_depth, self.no_trailing, self.in_defer, self.type_depth),
+            (self.saw_discard, self.saw_replaced_self, self.used_params, self.in_expr),
+            std::mem::take(&mut self.nest_prefix),
+            self.alias_owner.take(),
+            std::mem::take(&mut self.labels),
+            std::mem::take(&mut self.after),
+        );
+        (self.loop_depth, self.switch_depth, self.no_trailing, self.in_defer, self.type_depth) = Default::default();
+        self.in_expr = false;
+        let item = match self.peek() {
+            Tok::Struct => self.struct_decl().map(|s| Some(Item::Struct(s))),
+            _ if self.at_enum() => self.enum_decl().map(|e| Some(Item::Enum(e))),
+            Tok::Ident(n) if n == "typealias" => self.type_alias(),
+            Tok::Ident(n) if n == "protocol" => self.protocol_decl().map(|p| Some(Item::Protocol(p))),
+            _ => self.class_decl().map(|c| Some(Item::Struct(c))),
+        };
+        let (depths, seen);
+        (depths, seen, self.nest_prefix, self.alias_owner, self.labels, self.after) = outside;
+        (self.loop_depth, self.switch_depth, self.no_trailing, self.in_defer, self.type_depth) = depths;
+        (self.saw_discard, self.saw_replaced_self, self.used_params, self.in_expr) = seen;
+        self.nested_aliases.extend(item?);
+        Ok(())
+    }
+
     fn program(&mut self) -> Result<Program> {
         let mut items = Vec::new();
         let mut tests = Vec::new();
@@ -1167,23 +1227,7 @@ impl Parser {
             } else if *self.peek() == Tok::Mutating {
                 return Err(Diagnostic::error(self.span(), "'mutating' is only valid on methods"));
             } else if matches!(self.peek(), Tok::Ident(n) if n == "typealias") {
-                let start = self.bump().span;
-                let (name, name_span) = self.ident("type alias name")?;
-                let mut generics = self.generic_params()?;
-                self.expect(&Tok::Assign, "in type alias")?;
-                let ty = self.type_ref()?;
-                if !generics.is_empty() || self.type_macros.get(&name).is_some_and(|m| m.several) {
-                    for (i, g) in generics.iter().enumerate() {
-                        if generics[..i].iter().any(|o| o.name == g.name) {
-                            return Err(Diagnostic::error(g.span, format!("invalid redeclaration of '{}'", g.name)));
-                        }
-                    }
-                    // (Its uses are expanded, see `TypeMacro`.)
-                    self.where_clause(&mut generics, false)?;
-                    self.end_of_stmt()?;
-                    continue;
-                }
-                items.push(Item::TypeAlias { name, name_span, ty, span: start.to(self.prev_span()) });
+                items.extend(self.type_alias()?);
                 self.end_of_stmt()?;
             } else if matches!(self.peek(), Tok::Ident(n) if n == "protocol") {
                 items.push(Item::Protocol(self.protocol_decl()?));
@@ -1247,6 +1291,7 @@ impl Parser {
             branch_vars: std::mem::take(&mut self.branch_vars),
             main_actor: Vec::new(),
             main_actor_elsewhere: false,
+            local_types: Vec::new(),
         })
     }
 
@@ -4028,6 +4073,23 @@ impl Parser {
         if *self.peek() == Tok::Func {
             let f = self.func(false, false)?;
             return Ok(Stmt { kind: StmtKind::LocalFunc(Box::new(f)), span: start.to(self.prev_span()) });
+        }
+        let next = usize::from(matches!(self.peek(), Tok::Ident(n) if n == "final" || n == "indirect"));
+        let keyword = match self.peek_at(next) {
+            Tok::Struct | Tok::Enum => true,
+            Tok::Ident(n) => ["class", "actor", "protocol", "typealias"].contains(&n.as_str()),
+            _ => false,
+        };
+        if keyword && matches!(self.peek_at(next + 1), Tok::Ident(n) if n.contains(crate::modules::MARK)) {
+            self.local_type()?;
+            // (The block still counts it.)
+            let kind = StmtKind::Block(Block { stmts: Vec::new() });
+            let span = start.to(self.prev_span());
+            self.end_of_stmt()?;
+            return Ok(Stmt { kind, span });
+        }
+        if matches!(self.peek(), Tok::Ident(n) if n == "extension") && matches!(self.peek_at(1), Tok::Ident(_)) {
+            return Err(Diagnostic::error(start, "declaration is only valid at file scope"));
         }
         // `async let x = f()`: a `let` whose value a task works out
         // (`sema::concurrency::async_let`).

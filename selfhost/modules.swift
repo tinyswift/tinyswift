@@ -15,16 +15,9 @@
 // - functions of one name in several visible modules stay overloads of each
 //   other: a use of them names an entry of `File.overloads`.
 
-// Separates a renamed declaration's name from its module.
-let renameMark: Character = "\u{E000}"
-
 // What follows the mark, before the file's number (or the member's place),
 // in the name of a declaration that not all of its module sees.
 let privateTag = "0f"
-
-func isMarked(_ text: String) -> Bool {
-    return text.contains(renameMark)
-}
 
 func isNameCharacter(_ c: Character) -> Bool {
     return c.isLetter || c.isNumber || c == "_"

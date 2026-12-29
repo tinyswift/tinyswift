@@ -12,6 +12,7 @@ pub mod json;
 pub mod lexer;
 pub mod library;
 pub mod llvm;
+pub mod local_types;
 pub mod lsp;
 pub mod mcp;
 pub mod modules;
