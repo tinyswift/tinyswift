@@ -11,7 +11,7 @@ Every tinyswift program is also a valid Swift program. See
 > classes with ARC, generics, protocols, closures, typed throws,
 > `async`/`await` and actors on all CPU cores, noncopyable types and spans.
 > It lacks much that Swift programs use, such as `Any`, property observers,
-> failable initializers, class methods and large parts of the standard
+> key paths, class methods and large parts of the standard
 > library, so most existing Swift code needs changes. What is missing is an
 > error at compile time. [How tinyswift is checked against
 > Swift](docs/validation.md) has the results and the full list.
