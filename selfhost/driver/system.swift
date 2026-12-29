@@ -37,6 +37,10 @@ import Foundation
 @_extern(c, "flock") func c_flock(_ fd: Int32, _ operation: Int32) -> Int32
 @_extern(c, "closedir") func c_closedir(_ dir: UnsafeMutableRawPointer) -> Int32
 
+// The third resource is the stack, on Linux and macOS.
+@_extern(c, "getrlimit") func c_getrlimit(_ resource: Int32, _ limit: UnsafeMutablePointer<UInt>) -> Int32
+@_extern(c, "setrlimit") func c_setrlimit(_ resource: Int32, _ limit: UnsafeMutablePointer<UInt>) -> Int32
+
 @_extern(c, "strerror") func c_strerror(_ code: Int32) -> UnsafeMutablePointer<UInt8>
 
 #if os(macOS)
@@ -110,6 +114,24 @@ func writeAll(_ file: Int32, _ text: String) -> Bool {
         done += n
     }
     return true
+}
+
+// Makes room for deeply nested programs: every pass follows the nesting of
+// statements and expressions, and the checker takes its whole state along.
+func growStack() {
+    // How much this process may use, and how much it may ask for.
+    let limit = UnsafeMutablePointer<UInt>.allocate(capacity: 2)
+    defer { limit.deallocate() }
+    guard c_getrlimit(3, limit) == 0 else { return }
+    let wanted = min(limit[1], 64 << 20)
+    guard limit[0] < wanted else { return }
+    limit[0] = wanted
+    guard c_setrlimit(3, limit) == 0 else { return }
+    // Linux lets the stack grow to the new limit at once, macOS only in a
+    // program that starts after the change.
+    #if os(macOS)
+    become(CommandLine.arguments)
+    #endif
 }
 
 // Replaces this process by `command`, which is looked up in PATH if it has

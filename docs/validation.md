@@ -20,9 +20,9 @@ small programs, and runs each with tinyswift. No test file is copied here.
 
 | Kind | As in Swift | Not supported | Wrong |
 | --- | ---: | ---: | ---: |
-| Checks of the type checker: a declaration that must be accepted, or rejected on a given line | 9,629 | 6,279 | 114 |
-| Unit tests of the standard library | 84 | 846 | 0 |
-| Programs whose output is checked | 45 | 187 | 1 |
+| Checks of the type checker: a declaration that must be accepted, or rejected on a given line | 9,807 | 6,098 | 117 |
+| Unit tests of the standard library | 85 | 845 | 0 |
+| Programs whose output is checked | 47 | 185 | 1 |
 
 * *Not supported* means that tinyswift reports an error for valid Swift. It
   never means a program that misbehaves.
@@ -64,15 +64,16 @@ pull it down. Much slower than Swift:
 The features that Swift's tests use most and tinyswift lacks:
 
 * **Types:** optionals, tuples and functions as an `Any`, `AnyHashable`,
-  `AnyObject` values, `T.Type`, key paths, `Substring`,
+  `AnyObject` values, types of protocols (`P.Type`) and of objects whose
+  class has subclasses as values, key paths, `Substring`,
   `ContiguousArray`, `OptionSet`, generic types nested in generic ones,
-  classes that inherit from generic ones, class methods, static subscripts.
+  classes that inherit from generic ones, class methods.
 * **Protocols:** the `Collection` family, extensions of `Sequence`,
   `Hasher` and `hash(into:)`, `ExpressibleBy...Literal`.
 * **Declarations:** `willSet` and `didSet` of variables and static
   properties, property wrappers, result builders, macros,
   `callAsFunction`.
-* **Expressions:** `type(of:)`, `inout` in function types (so no
+* **Expressions:** `inout` in function types (so no
   `reduce(into:)`), names of types used as functions (`map(String.init)`),
   `#line` and `#function`.
 * **Patterns:** one-sided ranges (`case 1...:`), loops over `1...`.

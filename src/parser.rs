@@ -288,7 +288,7 @@ fn access_marks(tokens: &[Token]) -> (HashMap<usize, AccessMark>, Vec<(usize, Sp
         let declares = is_type
             || matches!(t.tok, Tok::Func | Tok::Let | Tok::Var | Tok::Init)
             || word == "typealias" && named
-            || word == "subscript" && matches!(next, Some(n) if n.tok == Tok::LParen);
+            || word == "subscript" && matches!(next, Some(n) if matches!(n.tok, Tok::LParen | Tok::Lt));
         if declares {
             let explicit = level.is_some();
             let own = level.take().unwrap_or(default).min(most);
@@ -1684,7 +1684,7 @@ impl Parser {
                 let mut span = span;
                 while *self.peek() == Tok::Dot
                     && !self.tok().space_before
-                    && matches!(self.peek_at(1), Tok::Ident(n) if n.starts_with(|c: char| c.is_uppercase()))
+                    && matches!(self.peek_at(1), Tok::Ident(n) if n.starts_with(|c: char| c.is_uppercase()) && (n != "Type" || self.quoted(1)))
                 {
                     self.bump();
                     let (m, mspan) = self.ident("member type name")?;
@@ -1774,9 +1774,27 @@ impl Parser {
         r
     }
 
-    /// `t` with the `?` that follow it.
+    /// Whether the name `n` tokens ahead is written in backticks.
+    fn quoted(&self, n: usize) -> bool {
+        let t = &self.toks[(self.pos + n).min(self.toks.len() - 1)];
+        matches!(&t.tok, Tok::Ident(name) if t.span.end - t.span.start > name.len())
+    }
+
+    /// `t` with the `?` and `.Type` that follow it.
     fn postfix_type(&mut self, mut t: TypeRef) -> Result<TypeRef> {
         loop {
+            // `T.Type`: see `sema/metatypes.rs`.
+            if !self.in_expr
+                && *self.peek() == Tok::Dot
+                && !self.tok().space_before
+                && matches!(self.peek_at(1), Tok::Ident(n) if n == "Type")
+                && !self.quoted(1)
+            {
+                self.bump();
+                let span = t.span.to(self.bump().span);
+                t = TypeRef { kind: TypeRefKind::Generic("__Metatype".into(), vec![t]), span };
+                continue;
+            }
             let levels = match self.peek() {
                 Tok::Question if !self.tok().space_before => 1,
                 // `Int??` lexes as the `??` operator.
@@ -2103,7 +2121,7 @@ impl Parser {
             }
             let nested_class = self.at_final_class()
                 || matches!(self.peek(), Tok::Ident(n) if n == "class" || n == "actor")
-                    && matches!(self.peek_at(1), Tok::Ident(n) if n != "subscript" || *self.peek_at(2) != Tok::LParen);
+                    && matches!(self.peek_at(1), Tok::Ident(n) if n != "subscript" || !matches!(self.peek_at(2), Tok::LParen | Tok::Lt));
             if matches!(self.peek(), Tok::Struct | Tok::Enum) || self.at_enum() || nested_class {
                 let owner = self.alias_owner.clone();
                 let start = self.span();
@@ -2341,18 +2359,26 @@ impl Parser {
                 }
                 // `subscript(i: Int) -> T { ... }`: a computed property with
                 // parameters, named "subscript".
-                Tok::Ident(n) if n == "subscript" && *self.peek_at(1) == Tok::LParen => {
+                Tok::Ident(n) if n == "subscript" && matches!(self.peek_at(1), Tok::LParen | Tok::Lt) => {
                     let span = self.bump().span;
-                    if is_static {
-                        return Err(Diagnostic::error(span, "static subscripts are not supported yet"));
-                    }
+                    let mut generics = self.generic_params()?;
                     let params = self.index_params()?;
                     self.expect(&Tok::Arrow, "after subscript parameters")?;
                     let ty = self.type_ref()?;
+                    let requires = self.where_clause(&mut generics, true)?;
                     if *self.peek() != Tok::LBrace {
                         return Err(Diagnostic::error(self.span(), "expected '{' to start subscript body"));
                     }
+                    let plain =
+                        !is_static && generics.is_empty() && params.iter().all(|p| p.default.is_none() && !p.variadic);
+                    let from = body.methods.len();
                     self.computed(&mut body, "subscript".into(), span, ty, false, params)?;
+                    for f in body.methods[from..].iter_mut().filter(|_| !plain) {
+                        subscript_function(f, is_static, kind == Kind::Class, &generics);
+                    }
+                    for f in &mut body.methods[from..] {
+                        f.requires.clone_from(&requires);
+                    }
                     self.end_of_stmt()?;
                 }
                 Tok::Func => {
@@ -3417,22 +3443,33 @@ impl Parser {
                     let settable = self.required_accessors(pspan, "property")?;
                     props.push(PropReq { name: pname, name_span: pspan, ty, settable, is_static });
                 }
-                Tok::Ident(n) if n == "subscript" && *self.peek_at(1) == Tok::LParen => {
+                Tok::Ident(n) if n == "subscript" && matches!(self.peek_at(1), Tok::LParen | Tok::Lt) => {
                     let span = self.bump().span;
-                    if is_static {
-                        return Err(Diagnostic::error(span, "static subscripts are not supported yet"));
-                    }
+                    let mut generics = self.generic_params()?;
                     let mut params = self.index_params()?;
+                    if let Some(p) = params.iter().find(|p| p.default.is_some()) {
+                        let message = "default argument not permitted in a protocol subscript";
+                        return Err(Diagnostic::error(p.span, message));
+                    }
                     self.expect(&Tok::Arrow, "after subscript parameters")?;
                     let ty = self.type_ref()?;
+                    let requires = self.where_clause(&mut generics, true)?;
                     let settable = self.required_accessors(span, "subscript")?;
+                    let plain = !is_static && generics.is_empty() && !params.iter().any(|p| p.variadic);
                     let name = "subscript";
+                    let from = funcs.len();
                     let (kind, body) = (FuncKind::Getter, Block::default());
                     funcs.push(self.accessor(name, span, Some(ty.clone()), params.clone(), body, kind, false, start));
                     if settable {
                         params.push(new_value("newValue".into(), ty, span));
                         let (kind, body) = (FuncKind::Setter, Block::default());
                         funcs.push(self.accessor(name, span, None, params, body, kind, false, start));
+                    }
+                    for f in &mut funcs[from..] {
+                        if !plain {
+                            subscript_function(f, is_static, false, &generics);
+                        }
+                        f.requires.clone_from(&requires);
                     }
                 }
                 Tok::Let => {
@@ -3494,15 +3531,21 @@ impl Parser {
     fn index_params(&mut self) -> Result<Vec<Param>> {
         let from = self.pos;
         let mut params = self.params()?;
+        let mut after_variadic = false;
         for p in &mut params {
             let at = self.toks[from..self.pos].iter().position(|t| t.span.start == p.span.start);
             let single = at.is_none_or(|i| self.toks[from + i + 1].tok == Tok::Colon);
             if single {
                 p.label = None;
             }
-            if p.inout || p.default.is_some() {
+            if p.inout {
                 return Err(Diagnostic::error(p.span, "this subscript parameter is not supported yet"));
             }
+            if p.label.is_none() && after_variadic {
+                let message = "a parameter following a variadic parameter requires a label";
+                return Err(Diagnostic::error(p.span, message));
+            }
+            after_variadic = p.variadic;
         }
         Ok(params)
     }
@@ -5616,9 +5659,12 @@ impl Parser {
                     self.pos = save;
                 }
                 // `typealias Id = Int`, `Id(5)` and `Id.max`.
-                let (name, alias) =
-                    if matches!(self.peek(), Tok::Dot | Tok::LParen) { self.plain_type(name) } else { (name, false) };
-                if alias && *self.peek() == Tok::Dot {
+                let (name, alias) = if matches!(self.peek(), Tok::Dot | Tok::LParen | Tok::LBracket) {
+                    self.plain_type(name)
+                } else {
+                    (name, false)
+                };
+                if alias && matches!(self.peek(), Tok::Dot | Tok::LBracket) {
                     let ty = TypeRef { kind: TypeRefKind::Name(name), span: t.span };
                     return Ok(Expr::new(ExprKind::TypeExpr(ty), t.span));
                 }
@@ -5720,6 +5766,21 @@ const PREC_SHIFT: u32 = 11 * STEP;
 /// The static function that sets the static property (or computed global)
 /// whose name follows.
 pub const STATIC_SETTER: &str = "$set_";
+
+/// The function that sets a subscript which is not just a computed property
+/// (see `sema/subscripts.rs`).
+pub const SUBSCRIPT_SETTER: &str = "$set_subscript";
+
+/// Makes the accessor `f` of a subscript a function.
+fn subscript_function(f: &mut FuncDecl, is_static: bool, in_class: bool, generics: &[GenericParam]) {
+    if f.kind == FuncKind::Setter {
+        f.name = SUBSCRIPT_SETTER.into();
+        f.mutating = !is_static && !in_class;
+        f.params.last_mut().unwrap().label = Some("newValue".into());
+    }
+    f.kind = if is_static { FuncKind::Static } else { FuncKind::Normal };
+    f.generics = generics.to_vec();
+}
 
 /// What `return nil` throws in an initializer `init?`.
 pub const NO_VALUE: &str = "__NoValue";

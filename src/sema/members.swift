@@ -188,6 +188,14 @@ extension ArraySlice: Equatable where Element: Equatable {
         return nil
     }
 }
+// `T.Type` (see `metatypes.rs`).
+struct __Metatype<T>: CustomStringConvertible {
+    init() {}
+    init(of value: T) {}
+    var description: String {
+        return __tsTypeName()
+    }
+}
 struct __SliceIterator<Element>: IteratorProtocol {
     let __base: [Element]
     var __next: Int

@@ -1117,7 +1117,7 @@ func accessMarks(_ tokens: [Token]) -> ([Int: AccessMark], [BodyMark]) {
             || (named && ["class", "actor", "protocol", "extension"].contains(word))
         let tuple = i + 1 < tokens.count && isPunctToken(tokens[i + 1], "(")
         if isType || ["func", "let", "var", "init"].contains(keyword) || (word == "typealias" && named)
-            || (word == "subscript" && tuple)
+            || (word == "subscript" && (tuple || i + 1 < tokens.count && isPunctToken(tokens[i + 1], "<")))
         {
             let own = lower(level ?? context.level, context.most)
             let mark = AccessMark(level: own, set: lower(set ?? own, own), explicit: level != nil)
@@ -1451,6 +1451,9 @@ let globalsEnum = "__tsGlobals"
 // The static function that sets the static property (or computed global)
 // whose name follows.
 let staticSetter = "$set_"
+// The function that sets a subscript which is not just a computed property
+// (see subscripts.swift).
+let subscriptSetter = "$set_subscript"
 // What `return nil` throws in an initializer `init?`.
 let noValue = "__NoValue"
 // The static function that stands for the calls of an `init?`.
@@ -2709,12 +2712,12 @@ struct Parser {
                 pos = save
             }
             // `typealias Id = Int`, `Id(5)` and `Id.max`.
-            if isPunct(".") || isPunct("("), case .ident(let written) = toks[pos - 1].tok, written == name {
+            if isPunct(".") || isPunct("(") || isPunct("["), case .ident(let written) = toks[pos - 1].tok, written == name {
                 let start = lastPlace()
                 let end = lastEnd()
                 let (name, alias) = plainType(name)
                 let ty = TypeRef.name(name).placed(start, end: end)
-                if alias && isPunct(".") {
+                if alias && (isPunct(".") || isPunct("[")) {
                     return .typeExpr(ty)
                 }
                 if isPunct("(") && !token().newlineBefore {
@@ -3222,7 +3225,9 @@ struct Parser {
             } else {
                 // `C.Item`: an associated or nested type.
                 var full = name
-                while isPunct(".") && !token().spaceBefore && identAt(1).first?.isUppercase == true {
+                while isPunct(".") && !token().spaceBefore && identAt(1).first?.isUppercase == true
+                    && (identAt(1) != "Type" || quoted(1))
+                {
                     _ = bump()
                     full += "." + (try identName("member type name"))
                 }
@@ -3326,11 +3331,27 @@ struct Parser {
         return (name, false)
     }
 
-    // `t` with the `?` that follow it.
+    // Whether the name `n` tokens ahead is written in backticks.
+    func quoted(_ n: Int) -> Bool {
+        let t = toks[min(pos + n, toks.count - 1)]
+        return t.end - t.at > identAt(n).count
+    }
+
+    // `t` with the `?` and `.Type` that follow it.
     mutating func postfixType(_ type: TypeRef, _ start: Int) throws -> TypeRef {
         var t = type
         // `Int??` lexes as the `??` operator.
-        while (isPunct("?") || isPunct("??")) && !token().spaceBefore {
+        while !token().spaceBefore {
+            // `T.Type`: see metatypes.swift.
+            if !inExpr && isPunct(".") && identAt(1) == "Type" && !quoted(1) {
+                _ = bump()
+                _ = bump()
+                t = TypeRef.generic("__Metatype", [t]).placed(start, end: lastEnd())
+                continue
+            }
+            if !isPunct("?") && !isPunct("??") {
+                break
+            }
             let double = isPunct("??")
             _ = bump()
             if double {
@@ -4229,16 +4250,20 @@ struct Parser {
                 let ty = try typeRef()
                 let settable = try requiredAccessors(place, "property")
                 props.append(PropReq(name: pname, type: ty, settable: settable, isStatic: isStatic, at: place))
-            } else if isIdent("subscript") && isPunctAt(1, "(") {
+            } else if atSubscript(0) {
                 let place = here()
                 _ = bump()
-                if isStatic {
-                    throw ParseError(message: "static subscripts are not supported yet", at: place)
-                }
+                var generics = try genericParams()
                 let params = try indexParams()
+                if let p = params.first(where: { $0.defaultValue != nil }) {
+                    throw ParseError(
+                        message: "default argument not permitted in a protocol subscript", at: p.at, end: p.end)
+                }
                 try expect("->", "after subscript parameters")
                 let ty = try typeRef()
+                let requires = try whereClause(&generics, true)
                 let settable = try requiredAccessors(place, "subscript")
+                let from = funcs.count
                 funcs.append(accessorDecl("subscript", ty, params, [], "getter", place, place))
                 if settable {
                     let value = FuncParam(
@@ -4246,6 +4271,12 @@ struct Parser {
                     var f = accessorDecl("subscript", nil, params + [value], [], "setter", place, place)
                     f.isMutating = true
                     funcs.append(f)
+                }
+                for k in from..<funcs.count {
+                    if isStatic || !generics.isEmpty || params.contains(where: { $0.variadic }) {
+                        subscriptFunction(&funcs[k], isStatic, false, generics)
+                    }
+                    funcs[k].requires = requires
                 }
             } else if isPunct("let") {
                 throw ParseError(
@@ -4304,16 +4335,37 @@ struct Parser {
     mutating func indexParams() throws -> [FuncParam] {
         var params: [FuncParam] = []
         for p in try funcParams() {
-            if p.isInout || p.defaultValue != nil {
+            if p.isInout {
                 throw ParseError(message: "this subscript parameter is not supported yet", at: p.at, end: p.end)
             }
-            let label = p.oneName ? nil : p.label
-            params.append(
-                FuncParam(
-                    label: label, name: p.name, type: p.type, defaultValue: nil, isInout: false,
-                    convention: p.convention, at: p.at, end: p.end))
+            var own = p
+            own.label = p.oneName ? nil : p.label
+            if own.label == nil, let last = params.last, last.variadic {
+                throw ParseError(message: "a parameter following a variadic parameter requires a label", at: p.at, end: p.end)
+            }
+            params.append(own)
         }
         return params
+    }
+
+    // Whether a subscript's declaration is `k` tokens ahead.
+    func atSubscript(_ k: Int) -> Bool {
+        return identAt(k) == "subscript" && (isPunctAt(k + 1, "(") || isPunctAt(k + 1, "<"))
+    }
+
+    // Makes the accessor `f` of a subscript a function.
+    func subscriptFunction(_ f: inout FuncDecl, _ isStatic: Bool, _ inClass: Bool, _ generics: [GenericParam]) {
+        if f.kind == "setter" {
+            f.name = subscriptSetter
+            f.isMutating = !isStatic && !inClass
+            let last = f.params.removeLast()
+            f.params.append(
+                FuncParam(
+                    label: "newValue", name: last.name, type: last.type, defaultValue: nil, isInout: false,
+                    convention: "", at: last.at, end: last.end))
+        }
+        f.kind = isStatic ? "static" : "normal"
+        f.generics = generics
     }
 
     // `lazy var x: T = e` in a class becomes a hidden `T?` property and a
@@ -4456,7 +4508,7 @@ struct Parser {
                 continue
             }
             let nestedClass = finalClassAhead() || (isIdent("class") || isIdent("actor")) && !identAt(1).isEmpty
-                && !(isIdent("class") && identAt(1) == "subscript" && isPunctAt(2, "("))
+                && !(isIdent("class") && atSubscript(1))
             if isPunct("struct") || atEnum() || nestedClass {
                 if aliasOwner.isEmpty {
                     throw ParseError(message: "types cannot be nested here")
@@ -4645,21 +4697,28 @@ struct Parser {
                 }
                 varsFrom = (from, place)
                 try endOfStmt()
-            } else if isIdent("subscript") && isPunctAt(1, "(") {
+            } else if atSubscript(0) {
                 // `subscript(i: Int) -> T { ... }`: a computed property with
                 // parameters, named "subscript".
                 let start = here()
                 _ = bump()
-                if isStatic {
-                    throw ParseError(message: "static subscripts are not supported yet", at: start)
-                }
+                var generics = try genericParams()
                 let params = try indexParams()
                 try expect("->", "after subscript parameters")
                 let ty = try typeRef()
+                let requires = try whereClause(&generics, true)
                 if !isPunct("{") {
                     throw ParseError(message: "expected '{' to start subscript body")
                 }
+                let plain = !isStatic && generics.isEmpty && params.allSatisfy { $0.defaultValue == nil && !$0.variadic }
+                let from = body.methods.count
                 try computed(&body, "subscript", start, ty, false, params)
+                for k in from..<body.methods.count {
+                    if !plain {
+                        subscriptFunction(&body.methods[k], isStatic, kind == "class", generics)
+                    }
+                    body.methods[k].requires = requires
+                }
                 try endOfStmt()
             } else if isPunct("func") {
                 var f = try funcDecl(member: true)

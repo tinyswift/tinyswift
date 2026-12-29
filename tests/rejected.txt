@@ -1293,3 +1293,103 @@ func f() -> Int {
     print(1)
     print(2)
 }
+
+// a type that is another type's: 3:22 cannot convert value of type 'Int.Type' to specified type 'String.Type'
+let a = Int.self
+let b: String.Type = a
+
+// self of an unknown name: 2:9 cannot find 'Foo' in scope
+let x = Foo.self
+
+// an instance method of a type: 3:8 type 'S' has no member 'g'
+struct S { func g() {} }
+S.self.g()
+
+// generic types from their values: ok
+func make<T>(_ type: T.Type, _ f: () -> T) -> [T] { [f()] }
+let xs: [Int] = make(Int.self) { 1 }
+struct Key<T> { let type: T.Type; init(_ type: T.Type) { self.type = type } }
+let k = Key(String.self)
+print(xs, k.type == String.self)
+
+// a static subscript that is get-only: 3:1 cannot assign through subscript: subscript is get-only
+struct S { static subscript(i: Int) -> Int { i } }
+S[1] = 2
+
+
+// a generic subscript that is get-only: 4:1 cannot assign through subscript: subscript is get-only
+struct S { subscript<T: Equatable>(t: T) -> Int { 1 } }
+var s = S()
+s["a"] = 2
+
+
+// an instance without static subscripts: 3:7 cannot find 'S' in scope
+struct S { subscript(i: Int) -> Int { i } }
+print(S[1])
+
+
+// a static subscript on a value: 3:7 value of type 'S' has no subscripts
+struct S { static subscript(i: Int) -> Int { i } }
+print(S()[1])
+
+
+// a static subscript given the wrong type: 3:9 cannot convert value of type 'String' to specified type 'Int'
+struct S { static subscript(i: Int) -> Int { i } }
+print(S["a"])
+
+
+// a constant's generic subscript set: 4:1 cannot use mutating member on immutable value: 's' is a 'let' constant
+struct S { var n = 0; subscript<T: Equatable>(t: T) -> Int { get { n } set { n = newValue } } }
+let s = S()
+s["a"] = 2
+
+
+// a static subscript set to the wrong type: 3:8 cannot convert value of type 'String' to specified type 'Int'
+struct S { static subscript(i: Int) -> Int { get { i } set { } } }
+S[1] = "a"
+
+
+// a generic subscript whose constraint is not met: 4:7 instance method 'subscript' requires that 'N' conform to 'Equatable'
+struct N {}
+struct S { subscript<T: Equatable>(t: T) -> Int { 1 } }
+print(S()[N()])
+
+
+// a default argument in a protocol's subscript: 2:24 default argument not permitted in a protocol subscript
+protocol P { subscript(i: Int = 1) -> Int { get } }
+
+
+// a missing static subscript: 3:8 type 'S' does not conform to protocol 'P'
+protocol P { static subscript(i: Int) -> Int { get } }
+struct S: P {}
+
+
+// a static subscript that must be settable: 3:8 type 'S' does not conform to protocol 'P'
+protocol P { static subscript(i: Int) -> Int { get set } }
+struct S: P { static subscript(i: Int) -> Int { i } }
+
+
+// two static subscripts alike: 4:12 invalid redeclaration of 'subscript(_:)'
+struct S {
+    static subscript(i: Int) -> Int { i }
+    static subscript(i: Int) -> Int { i }
+}
+
+
+// a generic subscript that is get-only changed in place: 5:1 cannot use mutating member on immutable value: subscript is get-only
+struct P { var x = 1; mutating func up() { x += 1 } }
+struct S { subscript<T>(k: T) -> P { P() } }
+var s = S()
+s[1].up()
+
+
+// a constant changed through a generic subscript: 5:1 cannot use mutating member on immutable value: 's' is a 'let' constant
+struct P { var x = 1; mutating func up() { x += 1 } }
+struct S { var p = P(); subscript<T>(k: T) -> P { get { p } set { p = newValue } } }
+let s = S()
+s[1].up()
+
+// an unlabeled subscript parameter after a variadic one: 3:26 a parameter following a variadic parameter requires a label
+struct S {
+    subscript(a: Int..., b: Int) -> Int { b }
+}

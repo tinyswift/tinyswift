@@ -435,6 +435,9 @@ extension Lower {
                 0]
         case .named(let n):
             let i = info(n)
+            if nested, let t = c.metatypeOf(v.ty) {
+                return append(buffer, text(qualifiedName(t)))
+            }
             if c.conformsTo(n, "CustomStringConvertible") {
                 let s = try property(v, n, "description", .string)
                 let kind = nested ? nestedDescription(n) : ""
