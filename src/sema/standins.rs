@@ -72,7 +72,7 @@ fn generic(name: &str, args: Vec<TypeRef>, span: Span) -> TypeRef {
 }
 
 /// `t` with the parameters in `map` replaced (`T`, and `T` in `T.Item`).
-pub(super) fn replaced(t: &TypeRef, map: &[(String, TypeRef)]) -> TypeRef {
+pub(crate) fn replaced(t: &TypeRef, map: &[(String, TypeRef)]) -> TypeRef {
     let go = |t: &TypeRef| replaced(t, map);
     let kind = match &t.kind {
         TypeRefKind::Name(n) => {

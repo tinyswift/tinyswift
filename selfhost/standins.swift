@@ -21,16 +21,6 @@ func isStandIn(_ name: String) -> Bool {
     return parts.1.hasPrefix(standInTag)
 }
 
-// Types for type parameters, by name.
-typealias Chosen = [(String, TypeRef)]
-
-func chosen(_ map: Chosen, _ name: String) -> TypeRef? {
-    for (n, t) in map where n == name {
-        return t
-    }
-    return nil
-}
-
 // A generic method of a type, by where it is named.
 struct MethodUse {
     let owner: TypeRef
@@ -67,46 +57,6 @@ func genericRef(_ name: String, _ args: [TypeRef], _ at: Int) -> TypeRef {
         t = .dict(args[0], args[1])
     }
     return t.placed(at, end: noPlace)
-}
-
-// `T` and `Item` of `T.Item`; `T` and "" of `T`.
-func memberPath(_ path: String) -> (String, String) {
-    let (first, rest) = splitFirstDot(path)
-    return (first, String(rest.dropFirst()))
-}
-
-// `t` with the parameters in `map` replaced (`T`, and `T` in `T.Item`).
-func replacedNames(_ t: TypeRef, _ map: Chosen) -> TypeRef {
-    let kind: TypeRefKind
-    switch t.kind {
-    case .name(let n):
-        let (first, rest) = memberPath(n)
-        guard let to = chosen(map, first) else {
-            return t
-        }
-        if rest.isEmpty {
-            kind = to.kind
-        } else if case .name(let owner) = to.kind {
-            kind = .name("\(owner).\(rest)")
-        } else {
-            return t
-        }
-    case .optional(let a):
-        kind = .optional(replacedNames(a, map))
-    case .array(let a):
-        kind = .array(replacedNames(a, map))
-    case .dict(let k, let v):
-        kind = .dict(replacedNames(k, map), replacedNames(v, map))
-    case .tuple(let labels, let ts):
-        kind = .tuple(labels, ts.map { replacedNames($0, map) })
-    case .function(let ps, let r, let effects):
-        kind = .function(ps.map { replacedNames($0, map) }, replacedNames(r, map), effects)
-    case .generic(let n, let args):
-        kind = .generic(n, args.map { replacedNames($0, map) })
-    case .opaque, .existential:
-        return t
-    }
-    return TypeRef(kind: kind, at: t.at, namesAt: t.namesAt, end: t.end)
 }
 
 // `{ fatalError(); fatalError() }`: one alone would be the result.

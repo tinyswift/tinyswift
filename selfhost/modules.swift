@@ -362,15 +362,6 @@ func inaccessible(_ name: String, _ level: AccessLevel, _ place: Int, _ module: 
     return error.noted("'\(name)' is declared in module '\(module ?? "")' without 'public'")
 }
 
-// The part of a type's name before the first dot, and the rest with it.
-func splitFirstDot(_ name: String) -> (String, String) {
-    let chars = Array(name)
-    guard let k = chars.firstIndex(of: ".") else {
-        return (name, "")
-    }
-    return (String(chars[..<k]), String(chars[k...]))
-}
-
 // Whether a declaration of `name` must be renamed because the library has
 // one. Without dependencies, a function replaces the library's of its name,
 // but a type must not: the library's own code uses it.

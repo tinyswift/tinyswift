@@ -26,6 +26,23 @@ struct GroupDecl {
     var lower: [(String, Int)] = []
 }
 
+// A `typealias`. Some stand for their text wherever they are used: generic
+// ones (`typealias Pair<T> = (T, T)`) and those for several protocols
+// (`typealias Both = P & Q`).
+struct TypeMacro {
+    let several: Bool
+    let params: [String]
+    // What follows the `=`.
+    let body: [Token]
+}
+
+func isPunctToken(_ t: Token, in all: [String]) -> Bool {
+    if case .punct(let p) = t.tok {
+        return all.contains(p)
+    }
+    return false
+}
+
 // The precedence groups, and which one each declared operator is in.
 struct OperatorTable {
     // How far apart Swift's own groups are, which leaves room between them.
@@ -38,6 +55,10 @@ struct OperatorTable {
     // The associated types that protocols name in their headers, which are
     // looked for in all files, too: what `P<Int>` is about.
     var primary: [String: [String]] = ["Sequence": ["Element"], "IteratorProtocol": ["Element"]]
+
+    // The `typealias` declarations at the top level.
+    var typeMacros: [String: TypeMacro] = [:]
+    var severalAliases = false
 
     init() {
         let standard = [
@@ -81,6 +102,81 @@ struct OperatorTable {
             }
             primary[name(i + 1)] = all
         }
+    }
+
+    // Notes the type aliases at the top level of `tokens`.
+    mutating func findAliases(_ tokens: [Token]) {
+        func name(_ i: Int) -> String {
+            if i < tokens.count, case .ident(let n) = tokens[i].tok {
+                return n
+            }
+            return ""
+        }
+        func isPunct(_ i: Int, _ text: String) -> Bool {
+            return i < tokens.count && isPunctToken(tokens[i], in: [text])
+        }
+        var braces = 0
+        for i in 0..<tokens.count {
+            if isPunct(i, "{") {
+                braces += 1
+            } else if isPunct(i, "}") {
+                braces = max(braces - 1, 0)
+            }
+            if name(i) != "typealias" || name(i + 1).isEmpty || braces > 0 {
+                continue
+            }
+            var params: [String] = []
+            var at = i + 2
+            var depth = 0
+            while at < tokens.count && (depth > 0 || (at == i + 2 && isPunct(at, "<"))) {
+                if isPunct(at, "<") {
+                    depth += 1
+                } else if isPunct(at, ">") {
+                    depth -= 1
+                } else if depth == 1 && !name(at).isEmpty && isPunctToken(tokens[at - 1], in: ["<", ","]) {
+                    params.append(name(at))
+                }
+                at += 1
+            }
+            if isPunct(at, "=") {
+                let body = aliasBody(tokens, at + 1)
+                let marks = [".", "&", "<", ">", ","]
+                let several = body.contains { isPunctToken($0, in: ["&"]) }
+                    && body.allSatisfy { isPunctToken($0, in: marks) || isNameToken($0) }
+                severalAliases = severalAliases || several
+                let last = tokens[tokens.count - 1]
+                let end = Token(tok: .eof, newlineBefore: true, spaceBefore: true, at: last.at, end: last.end)
+                typeMacros[name(i + 1)] = TypeMacro(several: several, params: params, body: body + [end])
+            }
+        }
+    }
+
+    func isNameToken(_ t: Token) -> Bool {
+        if case .ident = t.tok {
+            return true
+        }
+        return false
+    }
+
+    // The tokens of the type that starts at `from`.
+    func aliasBody(_ tokens: [Token], _ from: Int) -> [Token] {
+        var body: [Token] = []
+        var depth = 0
+        for t in tokens[min(from, tokens.count)...] {
+            if (t.newlineBefore && depth == 0 && !body.isEmpty) || isPunctToken(t, in: ["}", ";"]) {
+                break
+            }
+            if case .eof = t.tok {
+                break
+            }
+            if isPunctToken(t, in: ["(", "[", "<"]) {
+                depth += 1
+            } else if isPunctToken(t, in: [")", "]", ">"]) {
+                depth -= 1
+            }
+            body.append(t)
+        }
+        return body
     }
 
     func group(_ op: String) -> Int {
@@ -448,6 +544,7 @@ func resolveOperators(_ files: [[Token]]) throws -> ([[Token]], OperatorTable) {
         groups += reader.groups
         found += reader.found
         table.findPrimary(tokens)
+        table.findAliases(tokens)
     }
     try table.add(groups)
     for o in found where o.fix == .infix {

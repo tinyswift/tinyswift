@@ -37,6 +37,7 @@ mod standins;
 pub mod stdlib;
 mod throwing;
 pub use existentials::{Req, Witness};
+pub(crate) use standins::replaced;
 pub use throwing::witness_throws;
 
 #[derive(Clone, Debug)]
