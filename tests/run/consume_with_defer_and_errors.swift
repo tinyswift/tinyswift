@@ -5,7 +5,7 @@ struct M: ~Copyable { var r = R(7)
 func eat(_ m: consuming M) { print("eat") }
 func use(_ m: borrowing M) { print("use", m.r.v) }
 func bad() throws { throw E() }
-func a(_ x: inout M) throws { defer { x = M(); print("again") }; eat(x); try bad() }
+func a(_ x: inout M) throws { defer { print("again") }; eat(x); x = M(); try bad() }
 func b() { let x = M(); defer { use(x) }; use(x) }
 func c() { var x = M(); eat(x); x = M(); defer { use(x) }; print("c") }
 func d(_ x: inout M) { do { eat(x); throw E() } catch { x = M() } }

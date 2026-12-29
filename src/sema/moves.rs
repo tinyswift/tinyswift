@@ -59,16 +59,9 @@ struct Loop {
     defers: usize,
 }
 
-/// What a `defer` does when its block is left.
-#[derive(Default)]
-struct Deferred {
-    /// The noncopyable variables it uses, and where.
-    uses: Vec<(String, Span)>,
-    /// Those that have a value again afterwards.
-    sets: Vec<String>,
-    /// The nesting depth of its statements.
-    depth: usize,
-}
+/// The variables that a `defer` uses when its block is left, and where. As
+/// in Swift, that includes those it gives a new value.
+type Deferred = Vec<(String, Span)>;
 
 /// A `do` whose errors are caught.
 struct Catching {
@@ -385,18 +378,15 @@ impl Mover<'_> {
         Loop { label, labeled_only, repeats, breaks: Vec::new(), defers: self.defers.len() }
     }
 
-    /// Runs the `defer`s after the first `kept`.
-    fn leave(&mut self, kept: usize) -> Result<()> {
+    /// The `defer`s after the first `kept` run here.
+    fn leave(&self, kept: usize) -> Result<()> {
         for d in self.defers[kept..].iter().rev() {
-            for (n, span) in &d.uses {
+            for (n, span) in d {
                 if self.consumed.keys().any(|c| is_within(c, n)) {
                     let shown = source_name(n);
                     return Err(Diagnostic::error(*span, format!("'{shown}' used after consume"))
                         .with_note(format!("'{shown}' is consumed before this 'defer' runs")));
                 }
-            }
-            for n in &d.sets {
-                self.consumed.retain(|k, _| !is_within(k, n));
             }
         }
         Ok(())
@@ -404,16 +394,10 @@ impl Mover<'_> {
 
     /// An error may leave the enclosing `do` or function here.
     fn throws(&mut self) -> Result<()> {
-        let before = self.consumed.clone();
         self.leave(self.catching.last().map_or(0, |c| c.defers))?;
-        let thrown = std::mem::replace(&mut self.consumed, before);
         match self.catching.last_mut() {
-            Some(c) => c.thrown.push(thrown),
-            None => {
-                let after = std::mem::replace(&mut self.consumed, thrown);
-                self.check_inouts()?;
-                self.consumed = after;
-            }
+            Some(c) => c.thrown.push(self.consumed.clone()),
+            None => self.check_inouts()?,
         }
         Ok(())
     }
@@ -545,10 +529,8 @@ impl Mover<'_> {
                     ExprKind::Name(n) if *op == AssignOp::Assign => {
                         // Reinitializes a consumed variable.
                         let n = n.clone();
-                        if let Some(d) = &mut self.deferring
-                            && d.depth == self.depth
-                        {
-                            d.sets.push(n.clone());
+                        if let Some(d) = &mut self.deferring {
+                            d.push((n.clone(), target.span));
                         }
                         self.consumed.remove(&n);
                         let prefix = format!("{n}.");
@@ -763,14 +745,12 @@ impl Mover<'_> {
             StmtKind::Defer(b) => {
                 let before = self.consumed.clone();
                 let outside: HashSet<String> = self.vars.keys().cloned().collect();
-                let this = Deferred { depth: self.depth + 1, ..Default::default() };
-                let around = self.deferring.replace(this);
+                let around = self.deferring.replace(Vec::new());
                 self.block(b)?;
                 let mut this = std::mem::replace(&mut self.deferring, around).unwrap();
-                this.uses.retain(|(n, _)| outside.contains(n));
-                this.sets.retain(|n| outside.contains(n));
+                this.retain(|(n, _)| outside.contains(n));
                 if let Some(d) = &mut self.deferring {
-                    d.uses.extend(this.uses.iter().cloned());
+                    d.extend(this.iter().cloned());
                 }
                 if let Some((n, span)) = self.consumed.iter().find(|(k, _)| !before.contains_key(*k)) {
                     return Err(Diagnostic::error(
@@ -852,11 +832,8 @@ impl Mover<'_> {
             }
             return Ok(false);
         }
-        if let Some(d) = &mut self.deferring
-            && v.noncopyable
-            && !d.sets.iter().any(|n| n == name)
-        {
-            d.uses.push((name.to_string(), span));
+        if let Some(d) = &mut self.deferring {
+            d.push((name.to_string(), span));
         }
         if self.consumed.contains_key(name) {
             return Err(Diagnostic::error(span, format!("'{shown}' used after consume"))

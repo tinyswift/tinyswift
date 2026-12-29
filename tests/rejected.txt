@@ -492,3 +492,13 @@ struct M: ~Copyable {
 func eat(_ m: consuming M) -> Int { m.n }
 func t() { let x = M(); print(x[eat(x)]) }
 
+
+// a defer that sets a consumed value: 5:39 'x' used after consume
+struct M: ~Copyable {}
+func eat(_ m: consuming M) {}
+func bad() throws {}
+func t(_ x: inout M) throws { defer { x = M() }; eat(x); try bad() }
+
+// a defer that uses a consumed copy: 2:54 'x' used after consume
+func t(_ s: String) { let x = s + "!"; defer { print(x) }; _ = consume x }
+

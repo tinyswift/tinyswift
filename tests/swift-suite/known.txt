@@ -54,7 +54,6 @@ test/Sema/consume_operator_noop_warning.swift:13  # accepts: 'anyBC' is borrowed
 test/Sema/discard_trivially_destroyed.swift:102  # accepts: can only 'discard' type 'HasGenericStored<T>' if it contains trivially-destroyed stored properties at this time
 test/Sema/discard_trivially_destroyed.swift:84  # accepts: can only 'discard' type 'ContainsBoring' if it contains trivially-destroyed stored properties at this time
 test/Sema/lifetime_depend_nofeature.swift:16  # accepts: a function cannot have a ~Escapable 'inout' parameter 'span'
-test/Sema/moveonly_closure_ownership_inference.swift:50  # accepts: '$0' is borrowed and cannot be consumed
 test/Sema/unsupported_recursive_value_type.swift:188  # accepts: value type 'IB<T>' has infinite size
 test/Sema/unsupported_recursive_value_type.swift:87  # accepts: value type 'X<T>' has infinite size
 test/Sema/unsupported_recursive_value_type.swift:94  # accepts: value type 'Y<T>' has infinite size

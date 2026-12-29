@@ -12123,16 +12123,6 @@ struct MoveLoop {
     var breaks: [[String]] = []
 }
 
-// What a `defer` does when its block is left.
-struct Deferred {
-    // How many scopes there are in its block.
-    let depth: Int
-    // The noncopyable variables it uses, and where.
-    var uses: [Lent] = []
-    // Those that have a value again afterwards.
-    var sets: [String] = []
-}
-
 // A `do` whose errors are caught.
 struct Catching {
     // How many `defer`s there were before it.
@@ -12220,10 +12210,12 @@ struct Mover {
     // consumed afterwards.
     var escaped: [String] = []
     var loops: [MoveLoop] = []
-    // The `defer`s of the blocks around, in order.
-    var defers: [Deferred] = []
+    // The `defer`s of the blocks around, in order: the variables they use
+    // when their blocks are left. As in Swift, that includes those they give
+    // a new value.
+    var defers: [[Lent]] = []
     // The `defer` being checked.
-    var deferring: Deferred? = nil
+    var deferring: [Lent]? = nil
     var catching: [Catching] = []
     // The expression being checked.
     var exprAt = noPlace
@@ -12482,31 +12474,26 @@ struct Mover {
         return true
     }
 
-    // Runs the `defer`s after the first `kept`.
-    mutating func leave(_ kept: Int) throws {
+    // The `defer`s after the first `kept` run here.
+    func leave(_ kept: Int) throws {
         var i = defers.count
         while i > kept {
             i -= 1
-            for u in defers[i].uses where consumed.contains(where: { isWithin($0, u.path) }) {
+            for u in defers[i] where consumed.contains(where: { isWithin($0, u.path) }) {
                 throw CheckError(message: "'\(u.name)' used after consume", at: u.at, end: u.end)
                     .noted("'\(u.name)' is consumed before this 'defer' runs")
-            }
-            for k in defers[i].sets {
-                reinitialize(k)
             }
         }
     }
 
     // An error may leave the enclosing `do` or function here.
     mutating func throwsHere() throws {
-        let before = consumed
         try leave(catching.last?.defers ?? 0)
         if catching.isEmpty {
             try checkInouts()
         } else {
             catching[catching.count - 1].thrown.append(consumed)
         }
-        consumed = before
     }
 
     // Continues from the joined states; false if there are none.
@@ -12882,14 +12869,12 @@ struct Mover {
             let before = consumed
             let outside = vars
             let around = deferring
-            deferring = Deferred(depth: names.count + 1)
+            deferring = []
             _ = try block(b)
-            var this = deferring!
-            this.uses = this.uses.filter { outside[$0.path] != nil }
-            this.sets = this.sets.filter { outside[$0] != nil }
+            let this = deferring!.filter { outside[$0.path] != nil }
             deferring = around
             if deferring != nil {
-                deferring!.uses += this.uses
+                deferring! += this
             }
             for k in consumed where !before.contains(k) {
                 throw CheckError(message: "'\(sourceName(k))' cannot be consumed in a 'defer'", at: consumedAt[k]!)
@@ -12956,8 +12941,8 @@ struct Mover {
         switch target.kind {
         case .name(let n):
             if op == "=", let k = key(n) {
-                if let d = deferring, d.depth == names.count {
-                    deferring!.sets.append(k)
+                if deferring != nil {
+                    deferring!.append(Lent(path: k, name: n, at: target.at, end: target.end))
                 }
                 reinitialize(k)
                 return
@@ -13016,8 +13001,8 @@ struct Mover {
             }
             return
         }
-        if let d = deferring, v.nc && !d.sets.contains(k) {
-            deferring!.uses.append(Lent(path: k, name: name, at: exprAt, end: exprEnd))
+        if deferring != nil {
+            deferring!.append(Lent(path: k, name: name, at: exprAt, end: exprEnd))
         }
         if consumed.contains(k) {
             throw CheckError(message: "'\(name)' used after consume", at: place)
