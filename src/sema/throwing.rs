@@ -434,20 +434,25 @@ fn unsupported_try(span: Span) -> Diagnostic {
         .with_note("move the throwing call into its own 'let' first")
 }
 
+/// Whether `e` itself is a call that may throw.
+pub(super) fn throwing_call(sigs: &HashMap<String, FuncSig>, existentials: &HashMap<TyId, Vec<Req>>, e: &Expr) -> bool {
+    match &e.kind {
+        ExprKind::Call {
+            target: CallTarget::Func(s) | CallTarget::Method { symbol: s, .. } | CallTarget::Super(s),
+            args,
+            ..
+        } => sigs
+            .get(s)
+            .is_some_and(|sig| sig.throws.is_some() && (!sig.rethrows || args.iter().any(|a| given_throws(&a.value)))),
+        ExprKind::Call { target: CallTarget::Closure, callee: Callee::Value(f), .. } => f.ty.func_throws(),
+        ExprKind::Call { target: CallTarget::Witness(_), .. } => witness_throws(existentials, e).is_some(),
+        _ => false,
+    }
+}
+
 impl Normalizer<'_> {
     fn throwing_call(&self, e: &Expr) -> bool {
-        match &e.kind {
-            ExprKind::Call {
-                target: CallTarget::Func(s) | CallTarget::Method { symbol: s, .. } | CallTarget::Super(s),
-                args,
-                ..
-            } => self.sigs.get(s).is_some_and(|sig| {
-                sig.throws.is_some() && (!sig.rethrows || args.iter().any(|a| given_throws(&a.value)))
-            }),
-            ExprKind::Call { target: CallTarget::Closure, callee: Callee::Value(f), .. } => f.ty.func_throws(),
-            ExprKind::Call { target: CallTarget::Witness(_), .. } => witness_throws(self.existentials, e).is_some(),
-            _ => false,
-        }
+        throwing_call(self.sigs, self.existentials, e)
     }
 
     /// Whether evaluating `e` may throw or contains `try?`/`try!` (closure

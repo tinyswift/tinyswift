@@ -7831,6 +7831,11 @@ struct Checker {
             // A function used as a value.
             try useLibrary(n)
             if let sig = funcValue(n, plain) {
+                if sig.owned.contains(true) {
+                    throw CheckError(
+                        message:
+                        "functions with 'consuming' parameters of noncopyable types cannot be used as values yet ('\(n)')")
+                }
                 if !sig.inouts.isEmpty {
                     throw CheckError(message: "functions with 'inout' parameters cannot be used as values yet ('\(n)')")
                 }
@@ -9114,6 +9119,11 @@ struct Checker {
         }
         guard let sig = pick else {
             throw CheckError(message: "ambiguous use of '\(n)'")
+        }
+        if sig.owned.contains(true) {
+            throw CheckError(
+                message:
+                "functions with 'consuming' parameters of noncopyable types cannot be used as values yet ('\(n)')")
         }
         if sig.inouts.contains(true) {
             throw CheckError(message: "functions with 'inout' parameters cannot be used as values yet ('\(n)')")
@@ -12067,6 +12077,32 @@ func checkDefinite(_ items: [Item], _ instances: [PendingBody], _ never: NeverCa
     try di.body(top)
 }
 
+// A variable or stored property (`x.field`) that a call borrows.
+struct Lent {
+    let path: String
+    let name: String
+    let at: Int
+    let end: Int
+}
+
+// Whether `c` catches every error.
+func catchesAll(_ c: CatchClause) -> Bool {
+    if c.type != nil || c.guardExpr != nil {
+        return false
+    }
+    switch c.pattern?.kind {
+    case .none, .some(.bind), .some(.wildcard):
+        return true
+    default:
+        return false
+    }
+}
+
+// Whether `path` is `whole` or a part of it.
+func isWithin(_ path: String, _ whole: String) -> Bool {
+    return path == whole || path.hasPrefix(whole + ".")
+}
+
 // A variable as the ownership checker sees it. Storage is "owned" (a
 // local, or a parameter the function owns), "global", "borrowed",
 // "inout" or "captured" (a variable of an enclosing function).
@@ -12080,7 +12116,19 @@ struct MoveLoop {
     let label: String
     // A labeled `if`: only `break label` leaves it.
     let labeledOnly: Bool
-    var breaks: [[String]]
+    // `continue` starts it again (not an `if` or `switch`).
+    let repeats: Bool
+    // How many `defer`s there were before it.
+    let defers: Int
+    var breaks: [[String]] = []
+}
+
+// A `do` whose errors are caught.
+struct Catching {
+    // How many `defer`s there were before it.
+    let defers: Int
+    // What was consumed wherever an error may come from.
+    var thrown: [[String]] = []
 }
 
 // How the checker resolved the call it checked last: the arguments (with
@@ -12162,6 +12210,16 @@ struct Mover {
     // consumed afterwards.
     var escaped: [String] = []
     var loops: [MoveLoop] = []
+    // The `defer`s of the blocks around, in order: the variables they use
+    // when their blocks are left. As in Swift, that includes those they give
+    // a new value.
+    var defers: [[Lent]] = []
+    // The `defer` being checked.
+    var deferring: [Lent]? = nil
+    var catching: [Catching] = []
+    // The expression being checked.
+    var exprAt = noPlace
+    var exprEnd = noPlace
     var loopDepth = 0
     var pendingLabel = ""
     // Inside a `consuming` method (where `discard self` is allowed).
@@ -12300,6 +12358,9 @@ struct Mover {
         m.consumed = []
         m.escaped = []
         m.loops = []
+        m.defers = []
+        m.deferring = nil
+        m.catching = []
         m.loopDepth = 0
         m.pendingLabel = ""
         m.consumingMethod = false
@@ -12399,13 +12460,40 @@ struct Mover {
     // Walks a block; returns whether control can reach its end.
     mutating func block(_ b: [Stmt]) throws -> Bool {
         pushScope()
-        defer { popScope() }
+        let before = defers.count
+        defer {
+            defers.removeLast(defers.count - before)
+            popScope()
+        }
         for st in b {
             if try !stmt(st) {
                 return false
             }
         }
+        try leave(before)
         return true
+    }
+
+    // The `defer`s after the first `kept` run here.
+    func leave(_ kept: Int) throws {
+        var i = defers.count
+        while i > kept {
+            i -= 1
+            for u in defers[i] where consumed.contains(where: { isWithin($0, u.path) }) {
+                throw CheckError(message: "'\(u.name)' used after consume", at: u.at, end: u.end)
+                    .noted("'\(u.name)' is consumed before this 'defer' runs")
+            }
+        }
+    }
+
+    // An error may leave the enclosing `do` or function here.
+    mutating func throwsHere() throws {
+        try leave(catching.last?.defers ?? 0)
+        if catching.isEmpty {
+            try checkInouts()
+        } else {
+            catching[catching.count - 1].thrown.append(consumed)
+        }
     }
 
     // Continues from the joined states; false if there are none.
@@ -12567,7 +12655,7 @@ struct Mover {
 
     // Starts a loop body; `endLoop` finishes it.
     mutating func startLoop() -> [String] {
-        loops.append(MoveLoop(label: pendingLabel, labeledOnly: false, breaks: []))
+        loops.append(MoveLoop(label: pendingLabel, labeledOnly: false, repeats: true, defers: defers.count))
         pendingLabel = ""
         loopDepth += 1
         return consumed
@@ -12638,7 +12726,7 @@ struct Mover {
             pendingLabel = ""
             pushScope()
             try conds(cs)
-            loops.append(MoveLoop(label: label, labeledOnly: true, breaks: []))
+            loops.append(MoveLoop(label: label, labeledOnly: true, repeats: false, defers: defers.count))
             let saved = consumed
             var states: [[String]] = []
             if try block(then) {
@@ -12669,7 +12757,7 @@ struct Mover {
             let st = typeOf(subject)
             let label = pendingLabel
             pendingLabel = ""
-            loops.append(MoveLoop(label: label, labeledOnly: false, breaks: []))
+            loops.append(MoveLoop(label: label, labeledOnly: false, repeats: false, defers: defers.count))
             let saved = consumed
             var states: [[String]] = []
             for cs in cases {
@@ -12719,6 +12807,7 @@ struct Mover {
             if let x = e {
                 try expr(x, "consume", ret)
             }
+            try leave(0)
             try checkInouts()
             return false
         case .breakStmt(let label):
@@ -12726,28 +12815,37 @@ struct Mover {
             while i >= 0 {
                 let hit = label.isEmpty ? !loops[i].labeledOnly : loops[i].label == label
                 if hit {
+                    try leave(loops[i].defers)
                     loops[i].breaks.append(consumed)
                     break
                 }
                 i -= 1
             }
             return false
-        case .continueStmt:
+        case .continueStmt(let label):
+            var i = loops.count - 1
+            while i >= 0 {
+                if loops[i].repeats && (label.isEmpty || loops[i].label == label) {
+                    try leave(loops[i].defers)
+                    break
+                }
+                i -= 1
+            }
             return false
         case .throwStmt(let e):
             try expr(e, "copy")
-            try checkInouts()
+            try throwsHere()
             return false
         case .doCatch(let body, let catches):
             let before = consumed
             var states: [[String]] = []
-            var end: [String] = []
+            catching.append(Catching(defers: defers.count))
             if try block(body) {
-                end = consumed
-                states.append(end)
+                states.append(consumed)
             }
-            // An error may come from anywhere in the body.
-            let start = joinConsumed([before, end])
+            // (Without errors, nothing reaches the `catch` clauses.)
+            let thrown = catching.removeLast().thrown
+            let start = thrown.isEmpty ? before : joinConsumed(thrown)
             for cl in catches {
                 consumed = start
                 pushScope()
@@ -12760,15 +12858,30 @@ struct Mover {
                 }
                 popScope()
             }
+            if !catches.contains(where: { catchesAll($0) }) {
+                consumed = start
+                try throwsHere()
+            }
             return merge(states)
         case .block(let b):
             return try block(b)
         case .deferStmt(let b):
             let before = consumed
+            let outside = vars
+            let around = deferring
+            deferring = []
             _ = try block(b)
+            let this = deferring!.filter { outside[$0.path] != nil }
+            deferring = around
+            if deferring != nil {
+                deferring! += this
+            }
             for k in consumed where !before.contains(k) {
                 throw CheckError(message: "'\(sourceName(k))' cannot be consumed in a 'defer'", at: consumedAt[k]!)
             }
+            // It runs later.
+            consumed = before
+            defers.append(this)
         case .localFunc(let f):
             try follow(s)
             if let sig = c.localFuncSig(f.name, paramLabels(f)) {
@@ -12828,6 +12941,9 @@ struct Mover {
         switch target.kind {
         case .name(let n):
             if op == "=", let k = key(n) {
+                if deferring != nil {
+                    deferring!.append(Lent(path: k, name: n, at: target.at, end: target.end))
+                }
                 reinitialize(k)
                 return
             }
@@ -12884,6 +13000,9 @@ struct Mover {
                     message: "noncopyable '\(name)' cannot be captured by a closure or local function yet", at: place)
             }
             return
+        }
+        if deferring != nil {
+            deferring!.append(Lent(path: k, name: name, at: exprAt, end: exprEnd))
         }
         if consumed.contains(k) {
             throw CheckError(message: "'\(name)' used after consume", at: place)
@@ -13029,8 +13148,12 @@ struct Mover {
     // `callee(args)`; `record` is how the checker resolved it (nil for what
     // the compiler provides, which copies its arguments).
     mutating func call(_ callee: Callee, _ args: [Arg], _ record: CallRecord?) throws {
+        var lent: [Lent] = []
         switch callee {
         case .name(let n):
+            if record?.onSelf == true && record?.consumingSelf == false {
+                lent += lentBy(.name("self"))
+            }
             if c.isVariable(n) && record?.onSelf != true {
                 try expr(.name(n), "borrow")
             }
@@ -13047,6 +13170,9 @@ struct Mover {
             }
             if isValue {
                 try expr(recv, record?.consumingSelf == true ? "consume" : "borrow")
+                if record?.consumingSelf != true {
+                    lent += lentBy(recv)
+                }
             }
         case .value(let f):
             try expr(f, "borrow")
@@ -13080,8 +13206,52 @@ struct Mover {
             }
             try expr(value, ctx, k < r.params.count ? r.params[k] : nil)
             nonescapingClosure = false
+            if case .closure = value.kind {
+                lent += lentBy(value)
+            } else if ctx == "borrow" {
+                lent += lentBy(value)
+            }
         }
+        try checkLent(lent)
         try capture(r.captures, true)
+    }
+
+    // A call may not consume the variables `lent` to it.
+    func checkLent(_ lent: [Lent]) throws {
+        for l in lent {
+            if consumed.contains(where: { isWithin($0, l.path) || isWithin(l.path, $0) }) {
+                throw CheckError(message: "'\(l.name)' used after consume", at: l.at, end: l.end)
+                    .noted("another argument of the same call consumes it")
+            }
+        }
+    }
+
+    // The noncopyable variables, or stored properties of them, that a call
+    // borrows with the argument `e`.
+    mutating func lentBy(_ e: Expr) -> [Lent] {
+        switch e.kind {
+        case .paren(let x), .inOut(let x), .force(let x), .bind(let x), .optional(let x):
+            return lentBy(x)
+        case .closure(let cl):
+            var out: [Lent] = []
+            for n in captures(cl.body, cl.captureNames + cl.params.map { $0.name }) {
+                if let k = key(n), let v = vars[k], v.nc {
+                    out.append(Lent(path: k, name: n, at: e.at, end: e.end))
+                }
+            }
+            return out
+        case .name(let n):
+            if let k = key(n), let v = vars[k], v.nc {
+                return [Lent(path: k, name: n, at: e.at, end: e.end)]
+            }
+        case .member(let base, let field):
+            if let t = typeOf(e), c.isNoncopyable(t), let l = lentBy(base).last {
+                return [Lent(path: "\(l.path).\(field)", name: l.name, at: e.at, end: e.end)]
+            }
+        default:
+            break
+        }
+        return []
     }
 
     // A local function that captures `captured` is called, or used as a
@@ -13167,6 +13337,10 @@ struct Mover {
             let name = k < cl.params.count ? cl.params[k].name : "$\(k)"
             inner.c.scopes[scope][name] = VarInfo(ty: given[k], mutable: true)
             inner.names[scope][name] = ""
+            // A closure borrows its arguments.
+            if c.isNoncopyable(given[k]) {
+                inner.bindVar(name, MoveVar(storage: "borrowed", nc: true, loopDepth: 0))
+            }
         }
         inner.ret = r
         inner.c.ret = r
@@ -13208,6 +13382,9 @@ struct Mover {
     // `e` used as `ctx` ("consume", "borrow" or "copy") where `want` is
     // expected.
     mutating func expr(_ e: Expr, _ ctx: String, _ want: Ty? = nil) throws {
+        let around = (exprAt, exprEnd)
+        (exprAt, exprEnd) = (e.at, e.end)
+        defer { (exprAt, exprEnd) = around }
         do {
             try moveExpr(e, ctx, want)
         } catch let error as CheckError {
@@ -13260,8 +13437,18 @@ struct Mover {
             }
         case .closure(let cl):
             try closure(cl, t)
-        case .paren(let x), .tryExpr(_, let x), .awaitExpr(let x), .asyncLet(let x):
+        case .paren(let x), .awaitExpr(let x), .asyncLet(let x):
             try expr(x, ctx, variable(x) == nil ? want : nil)
+        case .tryExpr(let how, let x):
+            if how != "plain" {
+                catching.append(Catching(defers: defers.count))
+            }
+            try expr(x, ctx, variable(x) == nil ? want : nil)
+            if how == "plain" {
+                try throwsHere()
+            } else {
+                catching.removeLast()
+            }
         case .force(let x), .bind(let x), .optional(let x):
             try expr(x, ctx)
         case .inOut(let x):
@@ -13274,9 +13461,12 @@ struct Mover {
             try expr(b, "consume", t)
         case .subscriptExpr(let b, let i) where userSubscript(b):
             try expr(b, "borrow")
+            var lent = lentBy(b)
             for a in c.subscriptArgs(i) {
                 try expr(a.value, "borrow")
+                lent += lentBy(a.value)
             }
+            try checkLent(lent)
             if nc && ctx == "copy" {
                 throw cannot
             }
