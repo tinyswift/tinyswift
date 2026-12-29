@@ -2201,11 +2201,6 @@ impl Parser {
                             let message = "a property with observers needs a type annotation here";
                             return Err(Diagnostic::error(fspan, message));
                         };
-                        let nil = || Some(Expr::new(ExprKind::Nil, fspan));
-                        let default = default.or_else(|| match ty.kind {
-                            TypeRefKind::Optional(..) => nil(),
-                            _ => None,
-                        });
                         self.observers(&mut body, &fname, fspan, &ty, kind != Kind::Class)?;
                         let ty = Some(ty);
                         body.fields.push(FieldDecl {

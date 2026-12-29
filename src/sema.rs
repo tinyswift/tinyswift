@@ -5432,7 +5432,7 @@ impl Checker {
                     Ok(())
                 } else {
                     let msg = match &e.kind {
-                        ExprKind::Subscript(..) => format!("cannot {verb} through subscript: subscript is get-only"),
+                        ExprKind::Subscript(..) => format!("cannot {verb} value: subscript is get-only"),
                         _ => format!("cannot {verb} property: 'pointee' is a get-only property"),
                     };
                     Err(Diagnostic::error(e.span, msg).with_note(format!(
@@ -5510,6 +5510,10 @@ impl Checker {
             }
             ExprKind::Call { callee: Callee::Method(_, m, _), .. } if is_named(m, "subscript") => {
                 self.changed_in_place(e);
+                if !self.is_settable(e) {
+                    let message = format!("cannot {verb} value: subscript is get-only");
+                    return Err(Diagnostic::error(e.span, message));
+                }
                 Err(Diagnostic::error(e.span, "changing part of a subscript's value is not supported yet")
                     .with_note("read it into a variable, change that, and assign it back"))
             }

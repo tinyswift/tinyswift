@@ -45,7 +45,7 @@ impl Checker {
         }
     }
 
-    fn is_settable(&self, e: &Expr) -> bool {
+    pub(super) fn is_settable(&self, e: &Expr) -> bool {
         let ExprKind::Call { target: CallTarget::Method { symbol, .. } | CallTarget::Func(symbol), .. } = &e.kind
         else {
             return false;

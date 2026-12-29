@@ -5,10 +5,9 @@ struct Point {
 struct Path {
     var points = [Point()]
     subscript(i: Int) -> Point {
-        get { points[i] }
-        set { points[i] = newValue }
+        points[i]
     }
 }
 var p = Path()
-// expect-error: 14:1: changing part of a subscript's value is not supported yet
+// expect-error: 13:1: cannot use mutating member on immutable value: subscript is get-only
 p[0].move()

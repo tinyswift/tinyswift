@@ -7382,8 +7382,7 @@ struct Checker {
                     _ = try setterTarget(e)
                     return
                 }
-                throw CheckError(message: "changing part of a subscript's value is not supported yet")
-                    .noted("read it into a variable, change that, and assign it back")
+                throw CheckError(message: "cannot \(verb) value: subscript is get-only")
             }
             if case .pointer(_, let m) = bt {
                 if !m {
