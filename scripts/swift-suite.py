@@ -312,6 +312,8 @@ def pieces(path, name, shim):
         src = open(path).read()
     except UnicodeDecodeError:
         return
+    # A name for system versions that the options of Swift's test suite define.
+    src = re.sub(r"\bSwiftStdlib(?:Target|CurrentOS)? \d+(?:\.\d+)*", "macOS 10.15", src)
     runs = run_lines(src)
     if not runs or SKIPPED_REQUIREMENTS.search(src) or "split-file" in src:
         return

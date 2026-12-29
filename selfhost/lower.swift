@@ -1125,7 +1125,7 @@ final class Lower {
         }
         var params: [String] = []
         let isInit = d.kind == "init"
-        let delegates = isInit && hasStmt(d.body) { isSelfInit($0) }
+        let delegates = c.delegatesIn(d)
         let isStatic = d.kind == "static" || d.kind == "staticGetter"
         var finals: [Int] = []
         var this: Val? = nil
@@ -1221,7 +1221,7 @@ final class Lower {
                 return
             }
         }
-        try statements(stmts)
+        try statements(same(f.ret, .void) ? stmts : returningBranches(stmts))
     }
 
     // Returns `v` (an owned value, or nothing), or throws `error`.

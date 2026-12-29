@@ -20,8 +20,8 @@ small programs, and runs each with tinyswift. No test file is copied here.
 
 | Kind | As in Swift | Not supported | Wrong |
 | --- | ---: | ---: | ---: |
-| Checks of the type checker: a declaration that must be accepted, or rejected on a given line | 7,245 | 8,700 | 87 |
-| Unit tests of the standard library | 52 | 878 | 0 |
+| Checks of the type checker: a declaration that must be accepted, or rejected on a given line | 7,602 | 8,338 | 92 |
+| Unit tests of the standard library | 69 | 861 | 0 |
 | Programs whose output is checked | 37 | 195 | 1 |
 
 * *Not supported* means that tinyswift reports an error for valid Swift. It
@@ -48,15 +48,13 @@ machines, over the 77 benchmarks that Swift does not optimize away:
 
 | Back end | Time compared with Swift (geometric mean) |
 | --- | ---: |
-| LLVM | 0.99 |
-| C | 2.03 |
-| Cranelift | 2.86 |
+| LLVM | 0.49 |
+| C | 0.84 |
+| Cranelift | 1.50 |
 
-The mean hides large differences. Much slower than Swift:
+The mean hides large differences, and a few benchmarks that build strings
+pull it down. Much slower than Swift:
 
-* **Editing the middle of a string.** A `String.Index` counts characters here,
-  so using one walks the string. `insert(_:at:)` in a loop was up to 11,000
-  times slower than in Swift.
 * **Benchmarks that Swift works out while compiling**, 10 in number, take it
   no time at all.
 * **Calls through protocols and superclasses:** about 6 times slower.
@@ -68,16 +66,15 @@ The features that Swift's tests use most and tinyswift lacks:
 * **Types:** `Any` and `AnyHashable`, key paths, `Substring`,
   `ContiguousArray`, `OptionSet`, types nested in generic types,
   classes that inherit from generic ones, class methods, static subscripts.
-* **Initializers:** failable, convenience and generic ones.
+* **Initializers:** generic and `init!` ones.
 * **Protocols:** default associated types, generic requirements, `where`
   clauses on types, the `Collection` family, extensions of `Sequence`,
   `Hasher` and `hash(into:)`, `ExpressibleBy...Literal`.
 * **Declarations:** `willSet` and `didSet`, property wrappers, result
-  builders, macros, `callAsFunction`, globals without an initial value,
-  several names in one declaration with a type (`let a, b: Int`).
-* **Expressions:** `if` and `switch` as expressions, `type(of:)`, `inout` in
-  function types (so no `reduce(into:)`), names of types used as functions
-  (`map(String.init)`), `#line` and `#function`.
+  builders, macros, `callAsFunction`, globals without an initial value.
+* **Expressions:** `type(of:)`, `inout` in function types (so no
+  `reduce(into:)`), names of types used as functions (`map(String.init)`),
+  `#line` and `#function`.
 * **Patterns:** one-sided ranges (`case 1...:`), loops over `1...`.
 * **Numbers:** `Double.nan`, `magnitude`, arithmetic that reports overflow,
   `Int(exactly:)`, `UInt32(bitPattern:)`.

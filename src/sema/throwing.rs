@@ -37,7 +37,15 @@ impl Checker {
                     t = any;
                     via_catch = true;
                 }
-                ThrowCtx::Func(None) => {
+                ThrowCtx::Func(Some(ft)) if ft == any || ft == t => return Ok(()),
+                ThrowCtx::Func(Some(ft)) if ft.to_string() != NO_VALUE => {
+                    return Err(Diagnostic::error(
+                        span,
+                        format!("thrown expression type '{t}' cannot be converted to error type '{ft}'"),
+                    ));
+                }
+                // (An initializer `init?` only throws to return `nil`.)
+                ThrowCtx::Func(_) => {
                     let msg = if via_catch {
                         "errors thrown from here are not handled because the enclosing catch is not exhaustive"
                     } else if call {
@@ -46,13 +54,6 @@ impl Checker {
                         "error is not handled because the enclosing function is not declared 'throws'"
                     };
                     return Err(Diagnostic::error(span, msg));
-                }
-                ThrowCtx::Func(Some(ft)) if ft == any || ft == t => return Ok(()),
-                ThrowCtx::Func(Some(ft)) => {
-                    return Err(Diagnostic::error(
-                        span,
-                        format!("thrown expression type '{t}' cannot be converted to error type '{ft}'"),
-                    ));
                 }
             }
         }

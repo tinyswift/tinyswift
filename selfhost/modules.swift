@@ -1203,7 +1203,9 @@ final class Resolver {
             case .varDecl(let mutable, let n, let t, let e):
                 // Not a local: `header` named it.
                 let type = try maybeType(t)
-                return .statement(rebuilt(s, .varDecl(mutable, n, type, try maybeExpr(e))))
+                var new = rebuilt(s, .varDecl(mutable, n, type, try maybeExpr(e)))
+                new.branches = try block(s.branches)
+                return .statement(new)
             case .tupleDecl(let mutable, let ns, let e):
                 return .statement(rebuilt(s, .tupleDecl(mutable, ns, try expr(e))))
             case .guardStmt(let cs, let b):
@@ -1323,11 +1325,14 @@ final class Resolver {
     }
 
     func rebuilt(_ s: Stmt, _ kind: StmtKind) -> Stmt {
-        return Stmt(kind: kind, at: s.at, namesAt: s.namesAt, end: s.end)
+        return Stmt(kind: kind, at: s.at, namesAt: s.namesAt, end: s.end, branches: s.branches)
     }
 
     func stmt(_ s: Stmt) throws -> Stmt {
-        return rebuilt(s, try stmtKind(s.kind))
+        let branches = try block(s.branches)
+        var new = rebuilt(s, try stmtKind(s.kind))
+        new.branches = branches
+        return new
     }
 
     func stmtKind(_ s: StmtKind) throws -> StmtKind {

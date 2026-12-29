@@ -567,11 +567,14 @@ pub fn lower_with(checked: &Checked, module: &str, stable: bool) -> Result<Modul
     for (i, st) in statics.into_iter().enumerate() {
         m.funcs.push(static_init(&cx, st, i)?);
     }
+    // Classes with initializers that call others.
+    let delegating: HashSet<StructId> =
+        (cx.checked.funcs.values()).filter(|s| s.delegates).filter_map(|s| s.owner.map(|(id, _)| id)).collect();
     for f in funcs {
         m.funcs.push(lower_func(&cx, f, false)?);
         if f.kind == FuncKind::Init
             && let Some(Type::Class(id)) = cx.checked.funcs.get(&f.symbol).map(|s| s.ret)
-            && cx.has_subclasses(id)
+            && (cx.has_subclasses(id) || delegating.contains(&id))
         {
             m.funcs.push(lower_func(&cx, f, true)?);
         }
@@ -1430,7 +1433,10 @@ fn lower_func<'a>(cx: &'a Ctx<'a>, f: &'a FuncDecl, body_only: bool) -> Result<F
         b.write_var("self", vals);
         b.is_init = true;
     }
-    if body_only && let Type::Class(id) = sig.ret {
+    if body_only
+        && !sig.delegates
+        && let Type::Class(id) = sig.ret
+    {
         b.own_defaults(id)?;
     }
     b.push_scope();
@@ -4743,6 +4749,20 @@ impl<'a> FnBuilder<'a> {
             "_tsTrapWrite" => {
                 self.emit_void(Op::TrapMem(vals[0], vals[1]));
                 None
+            }
+            "_tsStrMoveEnd" if args[0].value.ty == Type::String => {
+                self.emit_call("rt:_tsStrMoveEnd", vals.clone(), &[]);
+                self.release(&vals[..1]);
+                self.release(&vals[2..]);
+                None
+            }
+            "_tsStrCount" | "_tsGraphemeEnd" | "_tsGraphemeStart" | "_tsScalarStart" | "_tsSubstring"
+            | "_tsCharacterAt"
+                if args[0].value.ty == Type::String =>
+            {
+                let r = self.emit_call(&format!("rt:{name}"), vals.clone(), &[e.ty])[0];
+                self.release(&vals[..1]);
+                Some(r)
             }
             "_tsDoubleBits" | "_tsFloatBits" | "_tsDoubleFromBits" => Some(self.emit(e.ty, Op::Bitcast(vals[0]))),
             "_tsMemorySize" => Some(self.emit(Type::Int, Op::MemorySize)),

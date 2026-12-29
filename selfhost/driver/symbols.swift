@@ -260,7 +260,7 @@ struct SymbolFinder {
                 // From `typealias` to the end of the type.
                 out.append(Symbol(name, .typeParameter, before[at] ?? at, type.end, at, ends[at] ?? at))
             case .statement(let s):
-                if case .varDecl(_, let name, _, _) = s.kind, let at = s.namesAt.first {
+                if case .varDecl(_, let name, _, _) = s.kind, !name.hasPrefix("$"), let at = s.namesAt.first {
                     out.append(Symbol(name, .variable, s.at, s.end, at, ends[at] ?? at))
                 }
             }

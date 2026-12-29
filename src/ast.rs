@@ -1315,8 +1315,13 @@ pub struct Program {
     pub nonisolated: Vec<usize>,
     /// Where the initializers marked `required` are.
     pub required_inits: Vec<usize>,
+    /// Where initializers marked `convenience` are named.
+    pub convenience_inits: Vec<usize>,
     /// Where the names of the constants declared `async let` start.
     pub async_lets: Vec<usize>,
+    /// Where the names of the variables start whose value an `if` or
+    /// `switch` gives, in the statement after them.
+    pub branch_vars: Vec<usize>,
     /// What is marked `@MainActor`: where the names of functions and types,
     /// and closures, start.
     pub main_actor: Vec<usize>,

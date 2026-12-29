@@ -7,7 +7,7 @@
 import Foundation
 
 func parseOne(_ text: String, _ mode: String) -> String {
-    let chars = Array(text)
+    let chars = sourceCharacters(text)
     var lexer = Lexer(src: chars, end: chars.count, pos: 0, inner: false)
     var tokens: [Token] = []
     do {

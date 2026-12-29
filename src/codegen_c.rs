@@ -1604,6 +1604,11 @@ impl<'a> Gen<'a> {
                     self.line(&format!("ts_arr_append_all(&{t}, &{}, {v});", arr_desc(target.ty)));
                     return;
                 }
+                if *op == AssignOp::Compound(BinOp::Add) && target.ty == Type::String {
+                    let t = self.place(target);
+                    self.line(&format!("ts_str_append(&{t}, {v});"));
+                    return;
+                }
                 let t = self.place(target);
                 match op {
                     AssignOp::Assign => self.store(target.ty, &t, &v),
@@ -2595,7 +2600,9 @@ impl<'a> Gen<'a> {
             let mut v = self.expr(&a.value);
             // A borrowed argument could be released by the callee (through a
             // global or `self`), so keep it alive until the statement ends.
-            if self.managed(a.value.ty) && !v.contains("ts_autorelease") && !v.starts_with("(&ts_lit") {
+            // A function cannot reach a local variable of its caller, though.
+            let kept = !owned.is_empty() && matches!(&a.value.kind, ExprKind::Name(n) if !self.is_shared(n));
+            if !kept && self.managed(a.value.ty) && !v.contains("ts_autorelease") && !v.starts_with("(&ts_lit") {
                 let t = a.value.ty;
                 v = self.autorelease_e(t, &self.retain_e(t, &v));
             }
@@ -2877,7 +2884,7 @@ impl<'a> Gen<'a> {
                 let vals = self.args(args);
                 let v = self.hoist(Type::String, vals[0].clone());
                 let p = self.place(recv);
-                self.line(&format!("{{ ts_str n = ts_str_concat({p}, {v}); ts_release({p}); {p} = n; }}"));
+                self.line(&format!("ts_str_append(&{p}, {v});"));
                 return "((void)0)".into();
             }
             CallTarget::Builtin(name) if name.starts_with("String.") => {
@@ -4129,6 +4136,20 @@ impl<'a> Gen<'a> {
                     format!("ts_from_u64_{sfx}((uint64_t)({v}))")
                 }
             }
+            "_tsStrCount" => format!("({}->len)", vals[0]),
+            "_tsGraphemeEnd" | "_tsGraphemeStart" | "_tsScalarStart" | "_tsSubstring" | "_tsCharacterAt"
+            | "_tsStrMoveEnd" => {
+                self.need_unicode = true;
+                let args = vals.join(", ");
+                match name {
+                    "_tsGraphemeEnd" => format!("ts_grapheme_end({0}->data, {0}->len, {1})", vals[0], vals[1]),
+                    "_tsGraphemeStart" => format!("ts_grapheme_start({args})"),
+                    "_tsStrMoveEnd" => format!("ts_str_move_end({args})"),
+                    "_tsScalarStart" => format!("ts_scalar_start({args})"),
+                    "_tsSubstring" => format!("((ts_str)ts_autorelease(ts_substring({args})))"),
+                    _ => format!("((ts_str)ts_autorelease(ts_char_at({args})))"),
+                }
+            }
             "_tsDoubleBits" => format!("ts_double_bits({})", vals[0]),
             "_tsDoubleFromBits" => format!("ts_double_from_bits({})", vals[0]),
             "abs" if e.ty.is_integer() => format!("ts_abs_{}({})", int_suffix(e.ty), vals[0]),
@@ -4978,30 +4999,50 @@ typedef struct ts_string {
     ts_obj h;
     int64_t len;
     const char *data; /* NUL-terminated; may also contain NULs */
+    int64_t cap;      /* the bytes there is room for after the header; 0 in literals */
 } ts_string;
 typedef ts_string *ts_str;
 
-static ts_str ts_str_new(const char *data, int64_t len) {
-    ts_string *s = ts_alloc(sizeof(ts_string) + (size_t)len + 1, NULL);
+/* A string that starts with a's bytes, then b's, with room for cap bytes. */
+static ts_str ts_str_join(const char *a, int64_t an, const char *b, int64_t bn, int64_t cap) {
+    ts_string *s = ts_alloc(sizeof(ts_string) + (size_t)cap + 1, NULL);
     char *buf = (char *)(s + 1);
-    if (len) memcpy(buf, data, (size_t)len);
-    buf[len] = 0;
-    s->len = len;
+    if (an) memcpy(buf, a, (size_t)an);
+    if (bn) memcpy(buf + an, b, (size_t)bn);
+    buf[an + bn] = 0;
+    s->len = an + bn;
     s->data = buf;
+    s->cap = cap;
     return s;
 }
+
+static ts_str ts_str_new(const char *data, int64_t len) { return ts_str_join(data, len, NULL, 0, len); }
 
 static ts_str ts_str_concat(ts_str a, ts_str b) {
     if (a->len == 0) return ts_retain(b);
     if (b->len == 0) return ts_retain(a);
-    ts_string *s = ts_alloc(sizeof(ts_string) + (size_t)(a->len + b->len) + 1, NULL);
-    char *buf = (char *)(s + 1);
-    memcpy(buf, a->data, (size_t)a->len);
-    memcpy(buf + a->len, b->data, (size_t)b->len);
-    buf[a->len + b->len] = 0;
-    s->len = a->len + b->len;
-    s->data = buf;
-    return s;
+    return ts_str_join(a->data, a->len, b->data, b->len, a->len + b->len);
+}
+
+/* Appends b to the string at place p: in place when nothing else holds the
+   string and it has room. One that is full grows to twice its size, so that
+   appending again and again takes time in proportion to what is appended. */
+static void ts_str_append(ts_str *p, ts_str b) {
+    ts_str a = *p;
+    int64_t len = a->len + b->len;
+    if (b->len && a->len && TS_RC_LOAD(&a->h) == 1) {
+        if (len <= a->cap) {
+            char *buf = (char *)(a + 1);
+            memcpy(buf + a->len, b->data, (size_t)b->len);
+            buf[len] = 0;
+            a->len = len;
+            return;
+        }
+        *p = ts_str_join(a->data, a->len, b->data, b->len, 2 * len);
+    } else {
+        *p = ts_str_concat(a, b);
+    }
+    ts_release(a);
 }
 
 static inline bool ts_str_eq(ts_str a, ts_str b) {
@@ -5090,6 +5131,7 @@ static ts_str ts_str_repeat(ts_str s, int64_t n) {
     buf[len] = 0;
     r->len = len;
     r->data = buf;
+    r->cap = len;
     return r;
 }
 
