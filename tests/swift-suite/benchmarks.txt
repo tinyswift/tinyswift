@@ -2,6 +2,7 @@
 # correctly (scripts/swift-bench.py).
 Ackermann
 AngryPhonebook
+Array2D
 ArrayLiteral
 ArrayOfGenericRef
 ArrayOfPOD
@@ -13,6 +14,7 @@ Calculator
 CharacterLiteralsLarge
 CharacterLiteralsSmall
 Chars
+ClassArrayGetter
 DeadArray
 DictionaryLiteralTest
 Exclusivity
@@ -26,6 +28,7 @@ LinkedList
 Memset
 MonteCarloE
 MonteCarloPi
+NIOChannelPipeline
 NopDeinit
 ObjectAllocation
 ObserverClosure
