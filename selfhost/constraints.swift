@@ -80,6 +80,8 @@ func writtenText(_ t: TypeRef) -> String {
         return "\(n)<\(writtenTexts(args))>"
     case .array(let e):
         return "[\(writtenText(e))]"
+    case .member(let e, let m):
+        return "\(writtenText(e)).\(m)"
     case .dict(let k, let v):
         return "[\(writtenText(k)): \(writtenText(v))]"
     case .optional(let e):
@@ -550,7 +552,12 @@ extension Checker {
                 return isWritten(a, k, args) && isWritten(b, v, args)
             }
             return false
-        case .generic(let n, let ws):
+        case .generic, .member:
+            guard let generic = genericName(written) else {
+                return false
+            }
+            let n = generic.name
+            let ws = generic.args
             if let parts = genericParts(t) {
                 return parts.0 == n && areWritten(parts.1, ws, args)
             }

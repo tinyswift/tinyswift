@@ -996,6 +996,8 @@ func replacedNames(_ t: TypeRef, _ map: Chosen) -> TypeRef {
         kind = .optional(replacedNames(a, map))
     case .array(let a):
         kind = .array(replacedNames(a, map))
+    case .member(let a, let m):
+        kind = .member(replacedNames(a, map), m)
     case .dict(let k, let v):
         kind = .dict(replacedNames(k, map), replacedNames(v, map))
     case .tuple(let labels, let ts):
@@ -1656,6 +1658,8 @@ indirect enum TypeRefKind {
     case function([TypeRef], TypeRef, String)
     // `(A) throws -> R`.
     case generic(String, [TypeRef])
+    // `Stack<Int>.Node`: a member type (`T.Item` is a name).
+    case member(TypeRef, String)
     case opaque([String])
     case existential([String])
 }
@@ -1948,6 +1952,8 @@ struct Parser {
     // Inside conditions and `switch`/`for` heads, `{` starts the body,
     // not a trailing closure.
     var noTrailing = false
+    // Whether the type being parsed starts an expression.
+    var inExpr = false
     // How many types the type being read is inside of, and itself.
     var typeDepth = 0
     // Whether the last closure header said `throws`.
@@ -1968,7 +1974,6 @@ struct Parser {
     var pendingSilgen = false
     // How many type aliases around this one are being expanded.
     var expanding = 0
-    var aliasOwnerGeneric = false
     var nestPrefix = ""
     // Nested types and type aliases, hoisted to the top level.
     var nested: [Item] = []
@@ -2664,6 +2669,9 @@ struct Parser {
             if isPunctAt(last, "<") && !toks[pos + last].spaceBefore && startsUppercase(name) {
                 // `Stack<Int>(...)` calls a generic type's initializer.
                 let save = pos
+                let savedInExpr = inExpr
+                inExpr = true
+                defer { inExpr = savedInExpr }
                 pos -= 1
                 if let ty = try? typeRef(), isPunct("{"), !noTrailing, !token().newlineBefore {
                     // `Stack<Int> { ... }`: the caller adds the closure.
@@ -3192,7 +3200,7 @@ struct Parser {
                     }
                     return TypeRef.name(name).placed(start, end: lastEnd())
                 }
-                t = .generic(name, args)
+                t = try memberTypes(TypeRef.generic(name, args).placed(start, end: lastEnd()), start)
             } else {
                 // `C.Item`: an associated or nested type.
                 var full = name
@@ -3208,7 +3216,8 @@ struct Parser {
                         args.append(try typeRef())
                     }
                     try closeAngle()
-                    return try postfixType(TypeRef.generic(full, args).placed(start, end: lastEnd()), start)
+                    let made = TypeRef.generic(full, args).placed(start, end: lastEnd())
+                    return try postfixType(try memberTypes(made, start), start)
                 }
                 if let m = operators.typeMacros[full], !m.params.isEmpty {
                     throw ParseError(
@@ -3721,7 +3730,6 @@ struct Parser {
         try typeWhere(&generics)
         noteUnchecked(name, start)
         aliasOwner = name
-        aliasOwnerGeneric = !generics.isEmpty
         var body = try typeBody("enum")
         for m in body.methods where m.kind == "deinit" {
             if noncopyable {
@@ -3782,7 +3790,6 @@ struct Parser {
         try typeWhere(&generics)
         noteUnchecked(name, start)
         aliasOwner = name
-        aliasOwnerGeneric = !generics.isEmpty
         sawDiscard = false
         sawReplacedSelf = false
         var body = try typeBody("struct")
@@ -3854,7 +3861,6 @@ struct Parser {
         try typeWhere(&generics)
         noteUnchecked(name, start)
         aliasOwner = name
-        aliasOwnerGeneric = !generics.isEmpty
         let body = try typeBody("class")
         return TypeDecl(
             kind: kind, name: name, generics: generics, superclass: superclass, conforms: conforms,
@@ -3954,7 +3960,6 @@ struct Parser {
         var none: [GenericParam] = []
         let requires = try whereClause(&none, true)
         aliasOwner = target
-        aliasOwnerGeneric = false
         let body = try typeBody("extension")
         return TypeDecl(
             kind: "extension", name: target, generics: [], superclass: nil, conforms: conforms, noncopyable: false,
@@ -4280,6 +4285,25 @@ struct Parser {
     }
 
     // The `{ members }` of a struct, class, enum or extension.
+    // Whether a `final class` comes next.
+    func finalClassAhead() -> Bool {
+        return isIdent("final") && identAt(1) == "class" && !identAt(2).isEmpty && identAt(2) != "subscript"
+    }
+
+    // The member types after `t`, as in `Stack<Int>.Node`. (In an
+    // expression, what follows can also be an enum case.)
+    mutating func memberTypes(_ t: TypeRef, _ start: Int) throws -> TypeRef {
+        var t = t
+        while !inExpr && isPunct(".") && !token().spaceBefore && identAt(1).first?.isUppercase == true
+            && identAt(1) != "Type"
+        {
+            _ = bump()
+            let m = try identName("member type name")
+            t = TypeRef(kind: .member(t, m)).placed(start, end: lastEnd())
+        }
+        return t
+    }
+
     // Whether `convenience`, which marks an initializer, comes next.
     func convenienceAhead() -> Bool {
         if !isIdent("convenience") {
@@ -4323,7 +4347,9 @@ struct Parser {
             var isOverride = false
             var isRequired = false
             var isConvenience = false
-            while (kind == "class" && (isIdent("final") || isIdent("override") || isIdent("required"))) || convenienceAhead() {
+            while !finalClassAhead()
+                && ((kind == "class" && (isIdent("final") || isIdent("override") || isIdent("required"))) || convenienceAhead())
+            {
                 if isIdent("convenience") {
                     if kind == "struct" || kind == "enum" {
                         throw ParseError(message: "initializers in \(kind)s are not marked with 'convenience'")
@@ -4358,11 +4384,11 @@ struct Parser {
                 nested.append(.typeAlias(aliasOwner + "." + name, ty, place))
                 continue
             }
-            let nestedClass = (isIdent("class") || isIdent("actor")) && !identAt(1).isEmpty
+            let nestedClass = finalClassAhead() || (isIdent("class") || isIdent("actor")) && !identAt(1).isEmpty
                 && !(isIdent("class") && identAt(1) == "subscript" && isPunctAt(2, "("))
             if isPunct("struct") || atEnum() || nestedClass {
-                if aliasOwner.isEmpty || aliasOwnerGeneric {
-                    throw ParseError(message: "types nested in generic types are not supported yet")
+                if aliasOwner.isEmpty {
+                    throw ParseError(message: "types cannot be nested here")
                 }
                 let owner = aliasOwner
                 let prefix = nestPrefix
@@ -4379,7 +4405,6 @@ struct Parser {
                 }
                 nestPrefix = prefix
                 aliasOwner = owner
-                aliasOwnerGeneric = false
                 sawDiscard = discard
                 sawReplacedSelf = replacedSelf
                 nested.append(item)
@@ -6790,6 +6815,8 @@ func typeSexpr(_ t: TypeRef) -> String {
             out += " " + typeSexpr(a)
         }
         return out + ")"
+    case .member(let t, let m):
+        return "(member \(typeSexpr(t)) \(m))"
     case .opaque(let ps):
         return "(some \(ps.joined(separator: " ")))"
     case .existential(let ps):

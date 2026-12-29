@@ -1044,6 +1044,8 @@ final class Resolver {
             kind = .optional(try typeRef(i))
         case .array(let i):
             kind = .array(try typeRef(i))
+        case .member(let i, let m):
+            kind = .member(try typeRef(i), m)
         case .tuple(let labels, let ts):
             kind = .tuple(labels, try typeRefs(ts))
         case .dict(let k, let v):

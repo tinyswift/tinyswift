@@ -2043,7 +2043,7 @@ impl Parser {
             }
             let nested_class = self.at_final_class()
                 || matches!(self.peek(), Tok::Ident(n) if n == "class" || n == "actor")
-                    && matches!(self.peek_at(1), Tok::Ident(_));
+                    && matches!(self.peek_at(1), Tok::Ident(n) if n != "subscript" || *self.peek_at(2) != Tok::LParen);
             if matches!(self.peek(), Tok::Struct | Tok::Enum) || self.at_enum() || nested_class {
                 let owner = self.alias_owner.clone();
                 let start = self.span();

@@ -21,7 +21,7 @@ func typeNames(_ t: TypeRef) -> [String] {
     switch t.kind {
     case .name(let n):
         return [n]
-    case .optional(let a), .array(let a):
+    case .optional(let a), .array(let a), .member(let a, _):
         return typeNames(a)
     case .dict(let k, let v):
         return typeNames(k) + typeNames(v)

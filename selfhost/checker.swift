@@ -102,7 +102,7 @@ func mentionsSelf(_ t: TypeRef) -> Bool {
     switch t.kind {
     case .name(let n):
         return n == "Self"
-    case .optional(let inner), .array(let inner):
+    case .optional(let inner), .array(let inner), .member(let inner, _):
         return mentionsSelf(inner)
     case .dict(let k, let v):
         return mentionsSelf(k) || mentionsSelf(v)
@@ -126,7 +126,7 @@ func mentionsName(_ t: TypeRef, _ n: String) -> Bool {
     switch t.kind {
     case .name(let m):
         return m == n || m.hasPrefix(n + ".")
-    case .optional(let inner), .array(let inner):
+    case .optional(let inner), .array(let inner), .member(let inner, _):
         return mentionsName(inner, n)
     case .dict(let k, let v):
         return mentionsName(k, n) || mentionsName(v, n)
@@ -181,6 +181,10 @@ func matchRefs(_ req: TypeRef, _ have: TypeRef, _ member: String) -> TypeRef? {
                 }
             }
             return matchRefs(r1, r2, member)
+        }
+    case .member(let a, let m):
+        if case .member(let b, let n) = have.kind, m == n {
+            return matchRefs(a, b, member)
         }
     case .generic(let n1, let a1):
         if case .generic(let n2, let a2) = have.kind, n1 == n2, a1.count == a2.count {
@@ -1963,11 +1967,27 @@ struct Checker {
 
     // `T.Inner` for a type `T` (no variable shadowing it) with a nested
     // type `Inner`: the nested type's full name.
-    func nestedMember(_ base: Expr, _ m: String) -> String? {
-        guard case .name(let b) = base.kind, !isVariable(b), structs[b] != nil else {
+    mutating func nestedMember(_ base: Expr, _ m: String) -> String? {
+        var owner = ""
+        switch base.kind {
+        case .name(let b) where !isVariable(b):
+            owner = b
+            // The name of a generic type inside itself.
+            if let t = typeParams[b], case .named(let n) = t {
+                owner = n
+            }
+        case .typeExpr(let t) where m.first?.isUppercase == true && genericName(t) != nil:
+            // `Stack<Int>.Node`
+            if let found = try? resolveValue(t), case .named(let n) = found {
+                owner = n
+            }
+        default:
+            break
+        }
+        if structs[owner] == nil {
             return nil
         }
-        let full = b + "." + m
+        let full = owner + "." + m
         if structs[full] != nil || genericStructs[full] != nil || genericEnums[full] != nil {
             return full
         }
@@ -1976,11 +1996,11 @@ struct Checker {
 
     // Spells out nested type names in `e`: `Inner` (inside `Outer`) and
     // `Outer.Inner` both become the name `Outer.Inner`.
-    func qualifyNested(_ e: Expr) -> Expr {
+    mutating func qualifyNested(_ e: Expr) -> Expr {
         return qualified(e).placed(like: e)
     }
 
-    func qualified(_ e: Expr) -> Expr {
+    mutating func qualified(_ e: Expr) -> Expr {
         switch e.kind {
         case .name(let n):
             if !isVariable(n), let full = nestedTypeName(n) {
@@ -2164,6 +2184,9 @@ struct Checker {
                 pts.append(try resolveValue(p))
             }
             return .function(pts, try resolve(r), effects)
+        case .member(let outer, let m):
+            let base = try resolve(outer)
+            return hasUnknown(base) ? base : try memberType(base, m, t.at, t.end)
         case .opaque:
             throw CheckError(message: "'some' types are only supported for function parameters and results")
         }
@@ -3509,7 +3532,7 @@ struct Checker {
     }
 
     // `base.Member`: an associated type or nested alias of a resolved type.
-    mutating func memberType(_ base: Ty, _ member: String, _ place: Int = noPlace) throws -> Ty {
+    mutating func memberType(_ base: Ty, _ member: String, _ place: Int = noPlace, _ end: Int = noPlace) throws -> Ty {
         // `member` can be one of another, as in `Iterator.Element`; the empty
         // name is `base` itself.
         if member.isEmpty {
@@ -3517,7 +3540,7 @@ struct Checker {
         }
         let (first, rest) = memberPath(member)
         if !rest.isEmpty {
-            return try memberType(try memberType(base, first, place), rest, place)
+            return try memberType(try memberType(base, first, place, end), rest, place, end)
         }
         if member == "Element", let e = builtinElement(base) {
             return e
@@ -3534,8 +3557,11 @@ struct Checker {
             if member == "Element", let it = sequenceIterator(n), case .named(let i) = it, let t = iteratorElement(i) {
                 return t
             }
+            if member == "Iterator", let it = sequenceIterator(n) {
+                return it
+            }
         }
-        throw CheckError(message: "'\(member)' is not a member type of '\(display(base))'", at: place)
+        throw CheckError(message: "'\(member)' is not a member type of '\(display(base))'", at: place, end: end)
     }
 
     // The type that type `name` binds to the associated type (or alias)
@@ -4069,7 +4095,7 @@ struct Checker {
         }
         let libraryDecls = try libraryItems(source)
         items += libraryDecls
-        let merged = addFlags(try resolveExtensions(items))
+        let merged = addFlags(try resolveExtensions(try inheritGenerics(items)))
         try checkExposure(merged)
         try checkGenericRules(merged)
         for item in merged {
@@ -5108,6 +5134,11 @@ struct Checker {
             }
             throw CheckError(message: "cannot find type '\(name)' in scope")
         }
+        if let parts = splitLastDot(name), isGeneric(parts[0]) {
+            (typeAt, typeEnd) = (place, end)
+            let outer = try genericType(parts[0], types)
+            return hasUnknown(outer) ? outer : try memberType(outer, parts[1], place)
+        }
         if generics.count != types.count {
             let how = types.count > generics.count ? "many" : "few"
             throw CheckError(
@@ -5175,92 +5206,116 @@ struct Checker {
                 message: "generic type '\(name)' is nested too deeply", at: builtin == nil ? noPlace : typePlaces[name]!)
                 .noted("a generic type cannot contain an instance of itself with a larger type argument")
         }
-        typePlaces[inst] = typePlaces[name]
-        var params: [String: Ty] = [:]
-        for k in 0..<generics.count {
-            params[generics[k].name] = types[k]
+        let made = withNested(Instance(template: name, name: inst, decl: decl, enumDecl: enumDecl))
+        for m in made {
+            declareInstance(m, types, generics)
         }
-        params[name] = builtin ?? .named(inst)
+        if let t = builtin {
+            builtinInstances[inst] = t
+        }
+        let saved = typeParams
+        defer { typeParams = saved }
+        var bound: [String: Ty] = [:]
+        for k in 0..<generics.count {
+            bound[generics[k].name] = types[k]
+        }
+        var params: [[String: Ty]] = []
+        for m in made {
+            // With the aliases of the types around it.
+            typeParams = bound
+            if let parts = splitLastDot(m.template), let outer = made.firstIndex(where: { $0.template == parts[0] }) {
+                typeParams = params[outer]
+            }
+            nestedNames(made, m, builtin, &typeParams)
+            typeMembers[m.name] = TypeMembers(
+                methods: m.decl?.body.methods ?? m.enumDecl!.body.methods, fields: m.decl?.body.fields ?? [],
+                params: typeParams)
+            try instanceAliases(m.template, m.name)
+            params.append(typeParams)
+        }
+        for k in 0..<made.count {
+            typeParams = params[k]
+            conformances[made[k].name] = try metConformances(made[k].name, made[k].template)
+        }
+        for k in 0..<made.count {
+            // Those nested furthest in come first.
+            let i = made.count - 1 - k
+            typeParams = params[i]
+            try fillInstance(made[i], params[i])
+        }
+        return .named(inst)
+    }
+
+    // Registers the type `m`, an instance for `types`.
+    mutating func declareInstance(_ m: Instance, _ types: [Ty], _ generics: [GenericParam]) {
+        typePlaces[m.name] = typePlaces[m.template]
         var info = StructInfo()
-        info.isEnum = enumDecl != nil
-        info.isClass = decl?.kind == "class"
-        info.noncopyable = decl?.noncopyable ?? enumDecl!.noncopyable
-        if info.noncopyable, let when = copyableWhen[name] {
+        info.isEnum = m.enumDecl != nil
+        info.isClass = m.decl?.kind == "class"
+        info.noncopyable = m.decl?.noncopyable ?? m.enumDecl!.noncopyable
+        if info.noncopyable, let when = copyableWhen[m.template] {
             // Copyable when the parameters it names are.
             info.noncopyable = false
             for k in 0..<generics.count where when.contains(generics[k].name) && isNoncopyable(types[k]) {
                 info.noncopyable = true
             }
         }
-        structs[inst] = info
-        if let t = builtin {
-            builtinInstances[inst] = t
+        structs[m.name] = info
+        if !isLibraryType(m.template) {
+            typeInstances.append(m.name)
         }
-        if !isLibraryType(name) {
-            typeInstances.append(inst)
+        if let d = m.enumDecl, d.body.cases.contains(where: { !$0.payload.isEmpty }) {
+            constraints.payloadEnums.append(m.name)
         }
-        if let d = decl {
-            typeMembers[inst] = TypeMembers(methods: d.body.methods, fields: d.body.fields, params: params)
-        } else if let d = enumDecl {
-            typeMembers[inst] = TypeMembers(methods: d.body.methods, fields: [], params: params)
-            if d.body.cases.contains(where: { !$0.payload.isEmpty }) {
-                constraints.payloadEnums.append(inst)
-            }
-        }
-        let saved = typeParams
-        typeParams = params
+    }
+
+    // Registers the members of the new instance `m`, whose type arguments
+    // are in `typeParams`.
+    mutating func fillInstance(_ m: Instance, _ params: [String: Ty]) throws {
+        let (name, inst) = (m.template, m.name)
         var fields: [Field] = []
         var methods: [FuncDecl] = []
-        do {
-            try instanceAliases(name, inst)
-            params = typeParams
-            if let d = decl {
-                if d.superclass != nil {
-                    throw CheckError(message: "generic classes cannot have a superclass yet", at: d.superclassAt)
-                }
-                if !d.body.statics.isEmpty {
-                    throw CheckError(
-                        message: "static stored properties not supported in generic types",
-                        at: d.body.statics[0].nameAt)
-                }
-                methods = try meetRequirements(inst, name, d.body.methods)
-                for m in methods where m.kind == "init" && requiredPlaces[m.nameAt] != nil {
-                    requiredInits[requiredKey(m.nameAt, paramLabels(m))] = true
-                }
-                try declareFields(inst, d.body.fields)
-                fields = d.body.fields
-                var hasInit = false
-                for m in methods where m.kind == "init" && !isConvenience(m.nameAt) {
-                    hasInit = true
-                }
-                if d.kind == "class" && !hasInit {
-                    for f in structs[inst]!.fields where !f.hasDefault && !f.weak {
-                        throw CheckError(message: "class '\(inst)' has no initializers", at: d.nameAt)
-                            .noted("stored property '\(f.name)' has no default value; add one or write an 'init'")
-                    }
-                }
-            } else if let d = enumDecl {
-                if !d.body.statics.isEmpty {
-                    throw CheckError(
-                        message: "static stored properties not supported in generic types",
-                        at: d.body.statics[0].nameAt)
-                }
-                methods = try meetRequirements(inst, name, d.body.methods)
-                try declareCases(inst, d)
+        if let d = m.decl {
+            if d.superclass != nil {
+                throw CheckError(message: "generic classes cannot have a superclass yet", at: d.superclassAt)
             }
-            methods = try takeGenericMethods(inst, methods, structs[inst]!.isClass, params)
-            try registerMethods(inst, methods)
-            if structs[inst]!.isClass && !hasDesignated(structs[inst]!) && !structs[inst]!.inits.contains(where: { $0.labels.isEmpty }) {
-                structs[inst]!.inits.append(implicitInit(inst))
+            if !d.body.statics.isEmpty {
+                throw CheckError(
+                    message: "static stored properties not supported in generic types",
+                    at: d.body.statics[0].nameAt)
             }
-            try checkConformances(inst)
-        } catch {
-            typeParams = saved
-            throw error
+            methods = try meetRequirements(inst, name, d.body.methods)
+            for m in methods where m.kind == "init" && requiredPlaces[m.nameAt] != nil {
+                requiredInits[requiredKey(m.nameAt, paramLabels(m))] = true
+            }
+            try declareFields(inst, d.body.fields)
+            fields = d.body.fields
+            var hasInit = false
+            for m in methods where m.kind == "init" && !isConvenience(m.nameAt) {
+                hasInit = true
+            }
+            if d.kind == "class" && !hasInit {
+                for f in structs[inst]!.fields where !f.hasDefault && !f.weak {
+                    throw CheckError(message: "class '\(inst)' has no initializers", at: d.nameAt)
+                        .noted("stored property '\(f.name)' has no default value; add one or write an 'init'")
+                }
+            }
+        } else if let d = m.enumDecl {
+            if !d.body.statics.isEmpty {
+                throw CheckError(
+                    message: "static stored properties not supported in generic types",
+                    at: d.body.statics[0].nameAt)
+            }
+            methods = try meetRequirements(inst, name, d.body.methods)
+            try declareCases(inst, d)
         }
-        typeParams = saved
+        methods = try takeGenericMethods(inst, methods, structs[inst]!.isClass, params)
+        try registerMethods(inst, methods)
+        if structs[inst]!.isClass && !hasDesignated(structs[inst]!) && !structs[inst]!.inits.contains(where: { $0.labels.isEmpty }) {
+            structs[inst]!.inits.append(implicitInit(inst))
+        }
+        try checkConformances(inst)
         instanceWork.append(InstanceWork(name: inst, fields: fields, methods: methods, types: params))
-        return .named(inst)
     }
 
     // What the aliases declared in the generic type `name` mean in its
@@ -10920,11 +10975,15 @@ struct Checker {
                 }
                 try unify(r, tr2, names, &bound)
             }
-        case .generic(let g, let refs):
+        case .generic, .member:
             // `Node<T>` against an instance `Node<Int>`.
-            guard case .named(let inst) = t, inst.hasPrefix(g + "<"), let members = typeMembers[inst] else {
+            guard let written = genericName(tr), case .named(let inst) = t, inst.contains("<"),
+                genericBase(inst) == written.name, let members = typeMembers[inst]
+            else {
                 return
             }
+            let g = written.name
+            let refs = written.args
             var generics: [GenericParam] = []
             if let d = genericStructs[g] {
                 generics = d.generics

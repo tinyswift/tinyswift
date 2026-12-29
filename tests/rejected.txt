@@ -595,7 +595,6 @@ struct M: ~Copyable {
 func eat(_ m: consuming M) -> Int { m.n }
 func t() { let x = M(); print(x[eat(x)]) }
 
-
 // a defer that sets a consumed value: 5:39 'x' used after consume
 struct M: ~Copyable {}
 func eat(_ m: consuming M) {}
@@ -1021,3 +1020,34 @@ struct S {
     var x = 0 { didSet {} }
     var x: Int { return 1 }
 }
+
+// nested in generic, wrong argument: 3:21 cannot convert value of type 'String' to specified type 'Int'
+struct S<T> { struct U { var v: T } }
+let u = S<Int>.U(v: "a")
+
+// nested in generic, no such type: 3:8 'W' is not a member type of 'S<Int>'
+struct S<T> { struct U { var v: T } }
+let u: S<Int>.W? = nil
+
+// nested in generic, other instance: 4:22 cannot convert value of type 'S<Int>.U' to specified type 'S<String>.U'
+struct S<T> { struct U { var v: T } }
+let u = S<Int>.U(v: 1)
+let w: S<String>.U = u
+
+// nested in generic, operator the parameter lacks: 4:31 binary operator '+' cannot be applied to two 'T' operands
+struct S<T> {
+  struct U { var v: T
+    func plus() -> T { return v + v } } }
+
+// nested in generic, static stored property: 3:23 static stored properties not supported in generic types
+struct S<T> {
+  enum K { static let z = 3 } }
+
+// nested in generic, constrained: 3:8 type 'Bool' does not conform to protocol 'Comparable'
+struct S<T: Comparable> { struct U { var v: T } }
+let u: S<Bool>.U? = nil
+
+// nested in generic, fine: ok
+struct S<T> { struct U { var v: T; func outer() -> S { S(u: self) } }
+  var u: U }
+print(S<Int>.U(v: 1).outer().u.v)

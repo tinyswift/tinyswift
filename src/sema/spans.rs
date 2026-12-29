@@ -89,6 +89,7 @@ fn type_ref_text(t: &TypeRef) -> String {
             format!("{n}<{}>", args.iter().map(type_ref_text).collect::<Vec<_>>().join(", "))
         }
         TypeRefKind::Array(e) => format!("[{}]", type_ref_text(e)),
+        TypeRefKind::Member(e, m) => format!("{}.{m}", type_ref_text(e)),
         TypeRefKind::Optional(e, _) => format!("{}?", type_ref_text(e)),
         _ => "Span".into(),
     }

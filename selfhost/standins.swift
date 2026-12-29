@@ -529,7 +529,7 @@ struct StandInMaker {
         switch t.kind {
         case .name, .opaque, .existential:
             return
-        case .optional(let a), .array(let a):
+        case .optional(let a), .array(let a), .member(let a, _):
             inner = [a]
         case .dict(let k, let v):
             need(k, "Hashable", &needs)

@@ -272,6 +272,7 @@ fn type_sexpr(t: &TypeRef) -> String {
             format!("(func{is_async}{}{} -> {})", if *throws { " throws" } else { "" }, list(ps), type_sexpr(r))
         }
         TypeRefKind::Generic(n, args) => format!("(generic {n}{})", list(args)),
+        TypeRefKind::Member(t, m) => format!("(member {} {m})", type_sexpr(t)),
         TypeRefKind::Opaque(ps, _) => format!("(some {})", names(ps)),
         TypeRefKind::Existential(ps) => format!("(any {})", names(ps)),
     }
@@ -813,7 +814,7 @@ fn ported_parser_agrees_on_files() {
 }
 
 /// The ported checker's sources.
-const CHECKER: [&str; 25] = [
+const CHECKER: [&str; 26] = [
     "lexer.swift",
     "diagnostics.swift",
     "conditional.swift",
@@ -833,6 +834,7 @@ const CHECKER: [&str; 25] = [
     "redeclared.swift",
     "standins.swift",
     "implicitunwrap.swift",
+    "nested.swift",
     "genericrules.swift",
     "escaping.swift",
     "library.swift",

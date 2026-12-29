@@ -436,7 +436,7 @@ struct Exposure {
         switch t.kind {
         case .name(let n):
             return named(n)
-        case .optional(let i), .array(let i):
+        case .optional(let i), .array(let i), .member(let i, _):
             return least(i)
         case .tuple(_, let ts):
             return leastOf(ts)
@@ -932,12 +932,18 @@ extension Checker {
     func hiddenType(_ t: Ty) -> HiddenType? {
         var out: HiddenType? = nil
         var left = [t]
+        // A type and one nested in it name each other.
+        var seen: Set<String> = []
         while let t = left.popLast() {
             switch t {
             case .named(let n):
+                if seen.contains(n) {
+                    continue
+                }
+                seen.insert(n)
                 out = narrower(out, access.typeScope(genericBase(n)))
                 if n != genericBase(n), let m = typeMembers[n] {
-                    for (_, arg) in m.params where !same(arg, t) {
+                    for (_, arg) in m.params {
                         left.append(arg)
                     }
                 }

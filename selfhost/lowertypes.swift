@@ -22,7 +22,14 @@ extension Lower {
             for g in generics {
                 args.append(qualifiedName(c.typeMembers[n]!.params[g.name]!))
             }
-            return "\(module).\(plain(base))<\(args.joined(separator: ", "))>"
+            // `List<Swift.Int>.Node`
+            var outer = base
+            for (i, ch) in n.enumerated() where ch == "<" {
+                outer = String(n.prefix(i))
+                break
+            }
+            let inner = base.hasPrefix(outer) ? String(base.dropFirst(outer.count)) : ""
+            return "\(module).\(plain(inner.isEmpty ? base : outer))<\(args.joined(separator: ", "))>\(inner)"
         case .array(let e):
             return "Swift.Array<\(qualifiedName(e))>"
         case .optional(let e):

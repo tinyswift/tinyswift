@@ -1,0 +1,25 @@
+4
+2
+1
+3
+node 4
+node a true
+back false
+a 4
+2.5
+Tree<String, Int>(entries: [nested_in_generic.Tree<Swift.String, Swift.Int>.Entry(key: "a", value: 1)], last: Optional(nested_in_generic.Tree<Swift.String, Swift.Int>.Entry.Kind.leaf("a")))
+Entry(key: "a", value: 1) leaf("a")
+inner([])
+0
+[nested_in_generic.List<Swift.Int>.End.back, nested_in_generic.List<Swift.Int>.End.front]
+[<3, 3>, <3, 3>, <3, 3>] Poly<Int>(corners: [<3, 3>, <3, 3>, <3, 3>])
+true false Poly<Int>(corners: [<3, 3>]) 2
+<3, 3> <a, b>
+Poly<Int>(corners: [<9, 3>, <3, 3>, <3, 3>])
+24
+2 <9, 3>
+Box<Int>(state: nested_in_generic.Outer.Box<Swift.Int>.State.full(3)) full(3)
+full 3
+empty
+1 2
+2

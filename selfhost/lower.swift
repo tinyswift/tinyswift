@@ -249,11 +249,14 @@ func irString(_ s: String) -> String {
 func unqualified(_ n: String) -> String {
     var start = 0
     let chars = Array(n)
+    // (Not a dot in the arguments of a generic type.)
+    var depth = 0
     for i in 0..<chars.count {
         if chars[i] == "<" || chars[i] == "(" {
-            break
-        }
-        if chars[i] == "." {
+            depth += 1
+        } else if chars[i] == ")" || chars[i] == ">" && chars[i - 1] != "-" {
+            depth -= 1
+        } else if chars[i] == "." && depth == 0 {
             start = i + 1
         }
     }
