@@ -354,10 +354,12 @@ struct BuilderFinder {
             let tokens = files[f]
             var i = 0
             while i < tokens.count {
-                guard let (builder, end) = try attribute(tokens, i) else {
+                guard let (builder, last) = try attribute(tokens, i) else {
                     i += 1
                     continue
                 }
+                // (The file may end inside its type arguments.)
+                let end = min(last, tokens.count - 1)
                 for k in i..<end {
                     marks[f][k] = true
                 }
@@ -389,6 +391,9 @@ struct BuilderFinder {
                             "result builder attribute '\(builder.name)' can only be applied to a \(kind) if it defines a getter",
                             at: tokens[i].at, end: tokens[i].end)
                     }
+                } else {
+                    throw ParseError(
+                        message: "expected a declaration after '@\(builder.name)'", at: tokens[i].at, end: tokens[i].end)
                 }
                 i = end
             }
