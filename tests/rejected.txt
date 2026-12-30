@@ -1740,3 +1740,9 @@ struct Plain { var x = 0 }
 var h = Hasher()
 h.combine(1)
 h.combine(Plain())
+
+// a literal made from the type itself: 2:13 type 'K' does not conform to protocol 'ExpressibleByIntegerLiteral'
+final class K: ExpressibleByIntegerLiteral {
+    init(integerLiteral value: K) {}
+}
+let k: K = 9

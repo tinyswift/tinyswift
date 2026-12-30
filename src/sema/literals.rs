@@ -95,6 +95,9 @@ impl Checker {
         match p {
             "ExpressibleByNilLiteral" => t.optional_inner().is_some(),
             "ExpressibleByBooleanLiteral" => t == Type::Bool,
+            "_ExpressibleByBuiltinLiteral" => {
+                t.is_numeric() || matches!(t, Type::Bool | Type::String | Type::Character)
+            }
             "ExpressibleByIntegerLiteral" => t.is_numeric(),
             "ExpressibleByFloatLiteral" => t.is_numeric() && !t.is_integer(),
             "ExpressibleByStringLiteral" | "ExpressibleByStringInterpolation" => t == Type::String,

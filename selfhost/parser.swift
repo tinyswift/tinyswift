@@ -1587,6 +1587,19 @@ func isPunctToken(_ t: Token, _ p: String) -> Bool {
     }
 }
 
+// Whether `t`, or what a string literal interpolates, is the name `n`.
+func mentions(_ t: Token, _ n: String) -> Bool {
+    guard case .str(let parts) = t.tok else {
+        return isIdentToken(t, n)
+    }
+    for p in parts {
+        if case .interp(let inner) = p, inner.contains(where: { mentions($0, n) }) {
+            return true
+        }
+    }
+    return false
+}
+
 func isIdentToken(_ t: Token, _ n: String) -> Bool {
     switch t.tok {
     case .ident(let q):
@@ -4952,7 +4965,7 @@ struct Parser {
             }
             let from = pos
             let stmts = try functionBody()
-            for k in from..<pos where isIdentToken(toks[k], param) {
+            for k in from..<pos where mentions(toks[k], param) {
                 used = true
             }
             found[word] = used

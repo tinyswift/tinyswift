@@ -2604,7 +2604,7 @@ impl Parser {
             }
             let from = self.pos;
             let block = self.func_body_block()?;
-            used |= self.toks[from..self.pos].iter().any(|t| matches!(&t.tok, Tok::Ident(n) if *n == param));
+            used |= mentions(&self.toks[from..self.pos], &param);
             found[which] = Some(used);
             let param = new_value(param, ty.clone(), span);
             let method = format!("${word}_{name}");
@@ -5936,6 +5936,15 @@ fn return_nil(b: &mut Block, failable: bool, caught: bool) -> Result<()> {
         r?;
     }
     Ok(())
+}
+
+/// Whether `tokens` use the name `name`.
+fn mentions(tokens: &[Token], name: &str) -> bool {
+    tokens.iter().any(|t| match &t.tok {
+        Tok::Ident(n) => n == name,
+        Tok::Str(parts) => parts.iter().any(|p| matches!(p, StrPart::Interp(inner) if mentions(inner, name))),
+        _ => false,
+    })
 }
 
 /// The error for an observer beside a getter or a setter.

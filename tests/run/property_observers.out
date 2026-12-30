@@ -42,3 +42,4 @@ Box<Int>(value: 2, list: [3, 4], count: 2)
 name init! init
 name new init!
 deinit gone
+1 -> 5

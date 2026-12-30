@@ -111,6 +111,8 @@ extension Checker {
             return optionalInner(t) != nil
         case "ExpressibleByBooleanLiteral":
             return same(t, .bool)
+        case "_ExpressibleByBuiltinLiteral":
+            return isNumeric(t) || same(t, .bool) || same(t, .string) || same(t, .character)
         case "ExpressibleByIntegerLiteral":
             return isNumeric(t)
         case "ExpressibleByFloatLiteral":

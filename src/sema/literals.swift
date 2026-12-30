@@ -21,27 +21,29 @@ extension __RawHashable {
         hasher.combine(rawValue)
     }
 }
+// What the compiler makes from a literal: only built-in types.
+protocol _ExpressibleByBuiltinLiteral {}
 protocol ExpressibleByNilLiteral {
     init(nilLiteral: ())
 }
 protocol ExpressibleByBooleanLiteral {
-    associatedtype BooleanLiteralType
+    associatedtype BooleanLiteralType: _ExpressibleByBuiltinLiteral
     init(booleanLiteral value: BooleanLiteralType)
 }
 protocol ExpressibleByIntegerLiteral {
-    associatedtype IntegerLiteralType
+    associatedtype IntegerLiteralType: _ExpressibleByBuiltinLiteral
     init(integerLiteral value: IntegerLiteralType)
 }
 protocol ExpressibleByFloatLiteral {
-    associatedtype FloatLiteralType
+    associatedtype FloatLiteralType: _ExpressibleByBuiltinLiteral
     init(floatLiteral value: FloatLiteralType)
 }
 protocol ExpressibleByUnicodeScalarLiteral {
-    associatedtype UnicodeScalarLiteralType
+    associatedtype UnicodeScalarLiteralType: _ExpressibleByBuiltinLiteral
     init(unicodeScalarLiteral value: UnicodeScalarLiteralType)
 }
 protocol ExpressibleByExtendedGraphemeClusterLiteral: ExpressibleByUnicodeScalarLiteral {
-    associatedtype ExtendedGraphemeClusterLiteralType
+    associatedtype ExtendedGraphemeClusterLiteralType: _ExpressibleByBuiltinLiteral
     init(extendedGraphemeClusterLiteral value: ExtendedGraphemeClusterLiteralType)
 }
 extension ExpressibleByExtendedGraphemeClusterLiteral
@@ -51,7 +53,7 @@ where ExtendedGraphemeClusterLiteralType == UnicodeScalarLiteralType {
     }
 }
 protocol ExpressibleByStringLiteral: ExpressibleByExtendedGraphemeClusterLiteral {
-    associatedtype StringLiteralType
+    associatedtype StringLiteralType: _ExpressibleByBuiltinLiteral
     init(stringLiteral value: StringLiteralType)
 }
 extension ExpressibleByStringLiteral where StringLiteralType == ExtendedGraphemeClusterLiteralType {
