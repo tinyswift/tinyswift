@@ -3940,6 +3940,13 @@ impl<'a> FnBuilder<'a> {
             ExprKind::Tuple(elems) => {
                 let mut out = Vec::new();
                 for (_, x) in elems {
+                    // (`()` holds a call that gives nothing.)
+                    if let ExprKind::Call { target: CallTarget::Builtin(b), args, .. } = &x.kind
+                        && b == "print"
+                    {
+                        self.print(args)?;
+                        continue;
+                    }
                     out.extend(self.expr(x)?);
                 }
                 out
@@ -4533,6 +4540,13 @@ impl<'a> FnBuilder<'a> {
             crate::sema::holds::DROP => {
                 let held = self.one(&args[0].value)?;
                 return Ok(Some(self.emit_call("rt:_tsAccessDrop", vec![held], &[Type::Int])[0]));
+            }
+            "__tsHash" => {
+                let t = args[0].value.ty;
+                let v = self.expr(&args[0].value)?;
+                let h = self.hash_key(t, &v, args[0].value.span)?;
+                self.release(&v);
+                return Ok(Some(h));
             }
             "__tsRawItems" => return Ok(Some(self.one(&args[0].value)?)),
             "__tsRawLoad" | "__tsRawStore" => {

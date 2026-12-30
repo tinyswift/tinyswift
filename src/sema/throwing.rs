@@ -37,6 +37,11 @@ impl Checker {
                     t = any;
                     via_catch = true;
                 }
+                ThrowCtx::Func(Some(_)) if self.rethrowing => {
+                    let what = if call { "call can throw, but the error is not handled; " } else { "" };
+                    let rule = "a function declared 'rethrows' may only throw if its parameter does";
+                    return Err(Diagnostic::error(span, format!("{what}{rule}")));
+                }
                 ThrowCtx::Func(Some(ft)) if ft == any || ft == t => return Ok(()),
                 ThrowCtx::Func(Some(ft)) if ft.to_string() != NO_VALUE => {
                     return Err(Diagnostic::error(
@@ -72,12 +77,12 @@ impl Checker {
             // A call of a closure value of a throwing function type.
             ExprKind::Call { target: CallTarget::Closure, callee: Callee::Value(f), .. } if f.ty.func_throws() => {
                 let any = self.error_type(e.span)?;
-                return self.try_marked(any, e.span);
+                return self.passed_on(any, e.span);
             }
             // A throwing requirement called on an `any P` value.
             ExprKind::Call { target: CallTarget::Witness(_), .. } => {
                 return match witness_throws(&self.existentials, e) {
-                    Some(t) => self.try_marked(t, e.span),
+                    Some(t) => self.passed_on(t, e.span),
                     None => Ok(()),
                 };
             }
@@ -87,11 +92,21 @@ impl Checker {
         // A `rethrows` function throws only if a function argument throws.
         if self.all_sigs[sym].rethrows
             && let ExprKind::Call { args, .. } = &e.kind
-            && !args.iter().any(|a| given_throws(&a.value))
         {
-            return Ok(());
+            return match args.iter().any(|a| given_throws(&a.value)) {
+                true => self.passed_on(t, e.span),
+                false => Ok(()),
+            };
         }
         self.try_marked(t, e.span)
+    }
+
+    /// The same for what may be a parameter's error in a `rethrows` function.
+    fn passed_on(&mut self, t: Type, span: Span) -> Result<()> {
+        let saved = std::mem::replace(&mut self.rethrowing, false);
+        let r = self.try_marked(t, span);
+        self.rethrowing = saved;
+        r
     }
 
     /// `a && (try f())`: the right side of `&&`, `||` and `??` is evaluated
@@ -128,20 +143,14 @@ impl Checker {
             self.throw_ctx.pop();
         }
         self.try_depth -= 1;
-        let t = r?;
+        let mut t = r?;
+        if kind == TryKind::Optional {
+            t = self.value_of(inner, t);
+        }
         Ok(match kind {
             // `try?` on an optional does not add another level.
             TryKind::Optional if t.optional_inner().is_some() => t,
-            TryKind::Optional => {
-                if t == Type::Void {
-                    return Err(Diagnostic::error(
-                        inner.span,
-                        "'try?' on a call without a result is not supported yet",
-                    )
-                    .with_note("use 'do' with an empty 'catch' instead"));
-                }
-                Type::optional(t)
-            }
+            TryKind::Optional => Type::optional(t),
             _ => t,
         })
     }
@@ -182,6 +191,7 @@ impl Checker {
         let r = self.block(body);
         self.throw_ctx.pop();
         r?;
+        let rethrowing = std::mem::replace(&mut self.rethrowing, false);
         self.scopes.push(HashMap::new());
         let r = (|| -> Result<()> {
             *error_var = self.declare("$error", span, any, false)?;
@@ -203,6 +213,7 @@ impl Checker {
                 )
                 .with_note("add a 'catch' clause without a pattern"));
             }
+            self.rethrowing = rethrowing;
             // What the clauses do not handle goes further out.
             let mut v = Expr::new(ExprKind::Name(error_var.clone()), span);
             v.ty = any;
@@ -215,6 +226,7 @@ impl Checker {
                 cast: None,
             });
         }
+        self.rethrowing = rethrowing;
         Ok(())
     }
 
@@ -578,6 +590,16 @@ impl Normalizer<'_> {
         if let ExprKind::Try(kind, _) = &e.kind {
             let kind = *kind;
             return self.try_value(e, kind, out);
+        }
+        // The value `()` of a call: the call becomes a statement.
+        if e.ty == Type::unit()
+            && let ExprKind::Tuple(elems) = &mut e.kind
+        {
+            for (_, call) in std::mem::take(elems) {
+                let span = call.span;
+                self.stmt(Stmt { kind: StmtKind::Expr(call), span }, out)?;
+            }
+            return Ok(());
         }
         if self.conditional(e, out)? {
             return Ok(());

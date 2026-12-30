@@ -13,6 +13,7 @@ func __irIsZero<T>(_ x: T) -> Bool { fatalError() }
 func __irShow<T>(_ out: String, _ x: T) -> String { fatalError() }
 func __irEqual<T>(_ a: T, _ b: T) -> Bool { fatalError() }
 func __irHash<T>(_ x: T) -> Int { fatalError() }
+func __tsHash<T>(_ x: T) -> Int { return __irHash(x) }
 func __irSetShared<T>(_ a: [T], _ i: Int, _ x: T) { fatalError() }
 func __irRawLoad<T>(_ a: [UInt8], _ offset: Int) -> T { fatalError() }
 func __irRawStore<T>(_ a: [UInt8], _ offset: Int, _ x: T) { fatalError() }

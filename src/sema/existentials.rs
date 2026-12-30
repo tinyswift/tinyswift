@@ -138,7 +138,7 @@ impl Checker {
                 if mentions_self(&pr.ty) {
                     return Err(uses_self(&format!("property '{}'", pr.name)));
                 }
-                let ret = self.resolve_value_type(&pr.ty)?;
+                let ret = self.resolve_value_type(&pr.ty)?.as_result();
                 reqs.push(Req {
                     name: pr.name.clone(),
                     kind: FuncKind::Getter,

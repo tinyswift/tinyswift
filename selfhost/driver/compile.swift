@@ -18,6 +18,7 @@ func sourceFiles(_ sources: Sources, _ o: Options) -> SourceFiles {
         let modules = sources.names.map { o.fileModules[$0] ?? o.module }
         files = SourceFiles(starts: sources.starts, modules: modules, root: o.module, dependencies: o.dependencies)
     }
+    files.mainModule = sources.names.count == 1 ? o.module : "main"
     sources.files = files
     return files
 }

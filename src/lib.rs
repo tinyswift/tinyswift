@@ -33,6 +33,7 @@ pub mod unicode;
 pub mod unsafety;
 pub mod wasm;
 #[rustfmt::skip]
+mod entry;
 mod unicode_tables;
 
 use diag::Diagnostic;
@@ -117,6 +118,7 @@ pub fn check_module(file: &diag::SourceFile) -> Result<sema::Checked, Diagnostic
         }
         program.items = items;
     }
+    entry::add(&mut program)?;
     sema::check(program)
 }
 

@@ -8,12 +8,14 @@ test/Concurrency/toplevel/no-async-5-top-level.swift:33  # accepts: call to main
 test/Concurrency/toplevel/synchronous_mainactor.swift:12  # accepts: main actor-isolated var 'a' cannot be accessed from outside of the actor
 test/Concurrency/toplevel/synchronous_mainactor.swift:5  # accepts: top-level code variables cannot have a global actor
 test/Concurrency/toplevel/synchronous_mainactor.swift:8  # accepts: main actor-isolated var 'a' can not be referenced from a nonisolated context
+test/Constraints/array_literal.swift:109  # accepts: the element types of a literal in a generic function that nothing calls
 test/Constraints/assignment.swift:84  # accepts: cannot assign value of type '(Self) -> Void' to type '(C) -> Void'
 test/Constraints/closures.swift:281  # accepts: value of optional type 'Object?' must be unwrapped to a value of type 'Object'
 test/Constraints/diag_ambiguities.swift:100  # accepts: ambiguous use of 'ambiguous'
 test/Constraints/diag_ambiguities.swift:68  # accepts: ambiguous use of 'itemType'
 test/Constraints/diag_ambiguities.swift:80  # accepts: binary operator '/' cannot be applied to operands of type 'T' and 'Int'
 test/Constraints/diag_ambiguities.swift:95  # accepts: cannot convert value of type 'T' to expected argument type 'Int'
+test/Constraints/dictionary_literal.swift:107  # accepts: the element types of a literal in a generic function that nothing calls
 test/Constraints/moveonly_tuples.swift:13  # accepts: tuple with noncopyable element type 'Butt' is not supported
 test/Constraints/moveonly_tuples.swift:18  # accepts: type '(Int, Butt, T)' containing noncopyable element is not supported
 test/Constraints/ranking_ambiguities.swift:19  # accepts: ambiguous use of 'init'
@@ -35,6 +37,7 @@ test/Generics/protocol_extension_where_clause.swift:12  # accepts: 'A' was defin
 test/Generics/rdar90402519.swift:25  # accepts: cannot build rewrite system for protocol; concrete nesting limit exceeded
 test/Generics/requirement_machine_diagnostics.swift:90  # accepts: duplicate inheritance from 'AnyObject'
 test/Generics/superclass_constraint.swift:97  # accepts: no type for 'Self.Assoc' can satisfy both 'Self.Assoc : Other' and 'Self.Assoc : A'
+test/Interpreter/moveonly_address_maximize.swift  # a value consumed on one path only is destroyed at the end of the scope on the others, in Swift where the paths join
 test/NameLookup/scope_map_lookup.swift:30  # accepts: type 'Self.e' constrained to non-protocol, non-class type 'Self.e'
 test/Parse/ConditionalCompilation/decl_parse_errors.swift:10  # accepts: an attribute whose declaration is left out by #if
 test/Parse/ConditionalCompilation/decl_parse_errors.swift:30  # accepts: expected '}' in class

@@ -311,7 +311,14 @@ func parseProgram(
         let source = SourceText(names[k], chars, sources.starts[k])
         files.append(try parseTokens(tokens[k], sources.dependencies, source, operators))
     }
-    return try moduleFile(names, try resolveNames(files, sources, library))
+    sources.names = names
+    sources.lines = [0]
+    for k in 0..<chars.count where chars[k] == "\n" {
+        sources.lines.append(k + 1)
+    }
+    var file = try moduleFile(names, try resolveNames(files, sources, library))
+    file.sources = sources
+    return try withEntry(file)
 }
 
 // A top-level declaration.

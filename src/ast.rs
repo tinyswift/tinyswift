@@ -56,6 +56,20 @@ impl Type {
         Type::Tuple(intern(Composite::Tuple(elems)))
     }
 
+    /// The type `Void` of a value: an empty tuple. (`Type::Void` is that of
+    /// what gives no value: a function's result.)
+    pub fn unit() -> Type {
+        Type::tuple(Vec::new())
+    }
+
+    pub fn as_value(self) -> Type {
+        if self == Type::Void { Type::unit() } else { self }
+    }
+
+    pub fn as_result(self) -> Type {
+        if self == Type::unit() { Type::Void } else { self }
+    }
+
     pub fn array(elem: Type) -> Type {
         Type::Array(intern(Composite::Array(elem)))
     }
@@ -125,7 +139,7 @@ impl Type {
     }
 
     pub fn func(params: Vec<Type>, ret: Type) -> Type {
-        Type::Func(intern(Composite::Func(params, ret, false, false)))
+        Type::func_effects(params, ret, false, false)
     }
 
     /// A function type that may be `throws`.
@@ -135,7 +149,7 @@ impl Type {
 
     /// A function type that may be `throws` and `async`.
     pub fn func_effects(params: Vec<Type>, ret: Type, throws: bool, is_async: bool) -> Type {
-        Type::Func(intern(Composite::Func(params, ret, throws, is_async)))
+        Type::Func(intern(Composite::Func(params, ret.as_result(), throws, is_async)))
     }
 
     /// Whether this is an `async` function type.
@@ -1383,6 +1397,10 @@ pub struct Program {
     /// Where the program's files start, and their modules (without a name
     /// if there are no dependencies).
     pub file_modules: Vec<(usize, String)>,
+    /// Where `@main` is written.
+    pub mains: Vec<Span>,
+    /// For `#line` and the like.
+    pub places: crate::sema::magic::Places,
     /// Names that stand for functions of several modules (or of a module
     /// and the library), which are overloads of each other: the functions'
     /// names, and how near they are (of two that fit a call equally well,

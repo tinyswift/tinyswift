@@ -69,8 +69,10 @@ pub fn parse_source(tokens: Vec<Token>, source: Option<std::rc::Rc<crate::diag::
         after: Vec::new(),
         block_ends: HashMap::new(),
         nest_prefix: String::new(),
+        interpolated: false,
         imports: Vec::new(),
         module_imports: Vec::new(),
+        mains: Vec::new(),
     };
     let mut program = p.program()?;
     for (from, to) in std::mem::take(&mut p.same_access) {
@@ -817,10 +819,13 @@ struct Parser {
     block_ends: HashMap<usize, Span>,
     /// While parsing a nested type, its enclosing type's name and a dot.
     nest_prefix: String,
+    /// Whether it parses the value in a string's `\(...)`.
+    interpolated: bool,
     /// Library modules imported so far.
     imports: Vec<String>,
     /// Dependencies imported so far.
     module_imports: Vec<(String, Span)>,
+    mains: Vec<Span>,
     /// Whether `discard self` appeared in the type being parsed.
     saw_discard: bool,
     /// Whether the type being parsed has a statement `self = ...` or
@@ -1086,6 +1091,10 @@ impl Parser {
                 continue;
             }
             self.nonisolated_modifier();
+            if matches!(self.peek(), Tok::Ident(n) if n == "@main") {
+                let at = self.bump().span;
+                self.mains.push(at);
+            }
             if matches!(self.peek(), Tok::Ident(n) if n == "@_expose") {
                 let start = self.bump().span;
                 self.expect(&Tok::LParen, "after '@_expose'")?;
@@ -1293,6 +1302,8 @@ impl Parser {
             access: Default::default(),
             bodies: Vec::new(),
             file_modules: Default::default(),
+            places: Default::default(),
+            mains: std::mem::take(&mut self.mains),
             overloads: Default::default(),
             decl_modules: Default::default(),
             exposes,
@@ -2979,7 +2990,8 @@ impl Parser {
                 Tok::RParen | Tok::RBracket | Tok::RBrace => {
                     depth -= 1;
                     if depth == 0 {
-                        return false;
+                        // `()`
+                        return k == self.pos + 1;
                     }
                 }
                 Tok::Comma if depth == 1 => return true,
@@ -5547,8 +5559,10 @@ impl Parser {
                                 convenience_inits: Vec::new(),
                                 used_params: 0,
                                 nest_prefix: String::new(),
+                                interpolated: true,
                                 imports: Vec::new(),
                                 module_imports: Vec::new(),
+                                mains: Vec::new(),
                             };
                             if *sub.peek() == Tok::Eof {
                                 return Err(Diagnostic::error(sub.span(), "expected expression in interpolation"));
@@ -5613,6 +5627,10 @@ impl Parser {
             }
             Tok::LParen => {
                 let mut elems = Vec::new();
+                if *self.peek() == Tok::RParen {
+                    let end = self.bump().span;
+                    return Ok(Expr::new(ExprKind::Tuple(elems), t.span.to(end)));
+                }
                 loop {
                     let label = match (self.peek().clone(), self.peek_at(1)) {
                         (Tok::Ident(l), Tok::Colon) => {
@@ -5640,6 +5658,9 @@ impl Parser {
                 }
                 distinct_labels(&elems, t.span.to(end))?;
                 return Ok(Expr::new(ExprKind::Tuple(elems), t.span.to(end)));
+            }
+            Tok::Ident(name) if name == "#line" && (t.newline_before || self.pos == 1 && !self.interpolated) => {
+                return Err(Diagnostic::error(t.span, "#line directive was renamed to #sourceLocation"));
             }
             Tok::Ident(name) => {
                 // `Stack<Int>(...)` calls a generic type's initializer.
@@ -5998,6 +6019,12 @@ pub fn failable_factory(
         body: Block { stmts: vec![stmt(StmtKind::DoCatch { body, catches: vec![catch], error_var: String::new() })] },
         span: span.to(end),
     })
+}
+
+/// The parameters of the memberwise initializer of a struct with `fields`,
+/// whose types are all written.
+pub fn memberwise_params(fields: &[FieldDecl]) -> Vec<Param> {
+    memberwise_init(fields, Span::default()).params
 }
 
 /// The memberwise initializer of a noncopyable struct, written out (the

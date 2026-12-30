@@ -1599,3 +1599,144 @@ class A { func f(_ make: () -> Self) -> Self? { make() } }
 
 // `Self` as a parameter in a struct: ok
 struct A { func f(_ x: Self) -> [Self] { [x] } }
+
+// the result of a function without one as an `Int`: 3:14 cannot convert value of type '()' to specified type 'Int'
+func f() {}
+let x: Int = f()
+
+// a number for `()`: 2:13 cannot convert value of type 'Int' to specified type '()'
+let x: () = 1
+
+// a member of `()`: 3:9 value of tuple type '()' has no member 'count'
+let a = ()
+print(a.count)
+
+// `()` as a condition: 2:4 type '()' cannot be used as a boolean; test for '!= 0' instead
+if () { print(1) }
+
+// `()` as a key: 2:9 type '()' does not conform to protocol 'Hashable'
+let d: [(): Int] = [:]
+
+// `()` for an `Int` parameter: 3:3 cannot convert value of type '()' to specified type 'Int'
+func f(_ x: Int) {}
+f(())
+
+// a chain gives an optional `()`: 4:15 value of optional type '()?' must be unwrapped to a value of type '()'
+struct S { func g() {} }
+let s: S? = S()
+let r: Void = s?.g()
+
+// `()` in collections, optionals and generic types: ok
+func f() {}
+let all: [()] = [(), f()]
+let o: ()? = f()
+let r: Result<Void, any Error> = .success(())
+let m = [1, 2].map { _ in f() }
+let n: [Void] = m
+
+// a `rethrows` function that throws an error of its own: 3:52 a function declared 'rethrows' may only throw if its parameter does
+struct E: Error {}
+func f(_ g: () throws -> Void) rethrows { try g(); throw E() }
+
+// a `rethrows` function that calls another one that throws: 3:56 call can throw, but the error is not handled; a function declared 'rethrows' may only throw if its parameter does
+func h() throws {}
+func f(_ g: () throws -> Void) rethrows { try g(); try h() }
+
+// a `rethrows` function that throws in a `catch` or handles its errors: ok
+struct E: Error {}
+func h() throws {}
+func f(_ g: () throws -> Void) rethrows {
+    do { try g() } catch { throw E() }
+    do { try h() } catch {}
+    let k: () throws -> Void = { throw E() }
+    try? k()
+}
+
+// `#line` at the start of a line: 2:1 #line directive was renamed to #sourceLocation
+#line
+
+// `#line` in the middle of one: ok
+let n = #line
+
+// a type for integer literals and a decimal: 5:12 cannot convert value of type 'Double' to specified type 'W'
+struct W: ExpressibleByIntegerLiteral {
+    init(integerLiteral value: Int) {}
+}
+let w: W = 1.5
+
+// a type for text without interpolation: 5:12 cannot convert value of type 'String' to specified type 'W'
+struct W: ExpressibleByStringLiteral {
+    init(stringLiteral value: String) {}
+}
+let w: W = "a\(1)"
+
+// a type for decimals and an integer literal: 5:12 cannot convert value of type 'Int' to specified type 'W'
+struct W: ExpressibleByFloatLiteral {
+    init(floatLiteral value: Double) {}
+}
+let w: W = 1
+
+// an array literal with an element of another type: 5:16 cannot convert value of type 'String' to specified type 'Int'
+struct W: ExpressibleByArrayLiteral {
+    init(arrayLiteral elements: Int...) {}
+}
+let w: W = [1, "a"]
+
+// an array literal for a type that takes none: 4:12 empty collection literal requires an explicit type
+struct W {}
+let v: [W] = []
+let w: W = []
+
+// an option set without a raw value: 2:8 type 'Options' does not conform to protocol 'OptionSet'
+struct Options: OptionSet {
+}
+
+// an enum without raw values that is `RawRepresentable`: 2:6 type 'E' does not conform to protocol 'RawRepresentable'
+enum E: RawRepresentable {
+    case a
+}
+
+// a raw value of the wrong type: 4:1 global function 'f' requires the types 'String' and 'Int' be equivalent
+enum E: String { case a }
+func f<R: RawRepresentable>(_ r: R) where R.RawValue == Int {}
+f(E.a)
+
+// an initializer for a literal that a class may not inherit: 3:5 initializer requirement 'init(integerLiteral:)' can only be satisfied by a 'required' initializer in non-final class 'C'
+class C: ExpressibleByIntegerLiteral {
+    init(integerLiteral value: Int) {}
+}
+
+// a static property as a pattern that matches only some values: 4:1 switch must be exhaustive
+struct Code: Equatable { let n: Int; static let ok = Code(n: 0) }
+let c = Code.ok
+switch c { case .ok: print("ok") }
+
+// a pattern that is no member: 4:17 enum case pattern cannot match values of non-enum type 'Code'
+struct Code: Equatable { let n: Int }
+let c = Code(n: 1)
+switch c { case .ok: break; default: break }
+
+// protocols of the program with the names of the library's: ok
+protocol OptionSet { func go() -> Int }
+extension OptionSet { func more() -> Int { go() + 1 } }
+struct A: OptionSet { func go() -> Int { 4 } }
+_ = A().more()
+
+// a payload enum that is not hashable: 3:6 type 'Holder' does not conform to protocol 'Hashable'
+struct Plain { var x = 0 }
+enum Holder: Hashable { case plain(Plain) }
+
+// hashing with a custom hash(into:): ok
+struct Mine: Hashable {
+    var x = 0
+    static func == (a: Mine, b: Mine) -> Bool { a.x == b.x }
+    func hash(into hasher: inout Hasher) { hasher.combine(x) }
+}
+var seen: Set<Mine> = [Mine()]
+seen.insert(Mine(x: 1))
+
+// combining a value that is not hashable: 5:1 instance method 'combine' requires that 'Plain' conform to 'Hashable'
+struct Plain { var x = 0 }
+var h = Hasher()
+h.combine(1)
+h.combine(Plain())

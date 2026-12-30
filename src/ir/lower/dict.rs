@@ -386,7 +386,10 @@ impl<'a> FnBuilder<'a> {
 
     /// The hash of a key of type `t` (borrowed leaves), as the C backend
     /// computes it.
-    fn hash_key(&mut self, t: Type, v: &[Value], span: Span) -> Result<Value> {
+    pub(super) fn hash_key(&mut self, t: Type, v: &[Value], span: Span) -> Result<Value> {
+        if let Some((_, sym)) = self.cx.checked.hashers.iter().find(|(h, _)| *h == t) {
+            return Ok(self.emit_call(sym, v.to_vec(), &[Type::Int])[0]);
+        }
         let mix = |b: &mut Self, x: Value| b.emit_call("rt:_tsMix", vec![x], &[Type::Int])[0];
         Ok(match t {
             Type::String | Type::Character => self.emit_call("rt:_tsStrHash", vec![v[0]], &[Type::Int])[0],

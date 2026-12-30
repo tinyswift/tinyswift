@@ -21,12 +21,15 @@ mod dynamic_self;
 mod exclusivity;
 mod existentials;
 mod generic_rules;
+mod hashing;
 pub mod holds;
 mod implicit_unwrap;
 mod initializers;
 mod inout_capture;
 mod json;
 mod library_members;
+mod literals;
+pub mod magic;
 mod members;
 mod metatypes;
 mod moves;
@@ -264,6 +267,9 @@ pub struct Checked {
     pub operators: HashMap<StructId, OperatorSymbols>,
     /// Structs usable as dictionary keys.
     pub hashable: HashSet<StructId>,
+    /// The functions that hash the values of types the backends do not hash
+    /// themselves.
+    pub hashers: Vec<(Type, String)>,
     /// `CustomStringConvertible` types: how to get their description.
     pub descriptions: HashMap<StructId, Description>,
     /// Unique names of `inout` parameters (pointers to the caller's storage).
@@ -758,7 +764,11 @@ fn check_program(
         declared_span: None,
         globals: Vec::new(),
         all_sigs: HashMap::new(),
+        rethrowing: false,
         generic_funcs: HashMap::new(),
+        hash_wanted: Default::default(),
+        hash_seen: HashSet::new(),
+        hashers: Vec::new(),
         generic_methods: HashMap::new(),
         hoisted: Vec::new(),
         nil_returns: false,
@@ -791,9 +801,11 @@ fn check_program(
         protocols: HashMap::new(),
         conformances: HashMap::new(),
         declared_conforms: HashMap::new(),
+        type_places: HashMap::new(),
         own_init: HashSet::new(),
         user_types: HashSet::new(),
         synthesized_eq: HashSet::new(),
+        synthesized_hash: HashSet::new(),
         pointer_structs: Vec::new(),
         co_entry: None,
         await_depth: 0,
@@ -824,6 +836,9 @@ fn check_program(
         overrides_class_members: false,
         copied: dynamic_self::Copied::default(),
         current: None,
+        function: None,
+        call_at: None,
+        places: program.places.clone(),
         given_inits: HashSet::new(),
         async_let_spans: program.async_lets.iter().copied().collect(),
         global_async_lets: Vec::new(),
@@ -1600,6 +1615,7 @@ fn check_program(
     // Methods of generic type instances go back into their type.
     let mut checked_methods: HashMap<StructId, Vec<FuncDecl>> = HashMap::new();
     loop {
+        cx.make_hashers()?;
         cx.finish_instances()?;
         let Some((mut f, params, owner)) = cx.pending.pop() else { break };
         cx.type_params = params;
@@ -1724,6 +1740,7 @@ fn check_program(
         boxed: cx.boxed,
         operators,
         hashable,
+        hashers: cx.hashers,
         descriptions,
         existentials: cx.existentials,
         witnesses: cx.witnesses,
@@ -2121,6 +2138,9 @@ struct Checker {
     funcs: HashMap<FuncKey, FuncSig>,
     methods: HashMap<MethodKey, FuncSig>,
     all_sigs: HashMap<String, FuncSig>,
+    /// In a `rethrows` function, outside closures and `catch`: only what its
+    /// parameters throw may leave it.
+    rethrowing: bool,
     structs: Vec<StructInfo>,
     struct_ids: HashMap<String, StructId>,
     scopes: Vec<HashMap<String, VarInfo>>,
@@ -2214,6 +2234,11 @@ struct Checker {
     /// Generic functions by name; each call instantiates a copy for its
     /// concrete type arguments (monomorphization).
     generic_funcs: HashMap<String, Vec<FuncDecl>>,
+    /// Hashable types to make hashers for, those that were, and the
+    /// functions that hash their values (see hashing.rs).
+    hash_wanted: std::cell::RefCell<Vec<Type>>,
+    hash_seen: HashSet<Type>,
+    hashers: Vec<(Type, String)>,
     /// Generic methods, with the generic parameters of their type's
     /// instance; each call instantiates a copy, like a generic function.
     generic_methods: HashMap<MethodKey, (FuncDecl, HashMap<String, Type>)>,
@@ -2283,6 +2308,8 @@ struct Checker {
     conformances: HashMap<StructId, Vec<String>>,
     /// The conformances each type declaration lists (by declaration name).
     declared_conforms: HashMap<String, Vec<(String, Span)>>,
+    /// Where the types' declarations have their names.
+    type_places: HashMap<String, Span>,
     /// Types that declare an initializer in their own body.
     own_init: HashSet<String>,
     /// Names of all struct, class and enum declarations.
@@ -2294,6 +2321,8 @@ struct Checker {
     foundation: bool,
     /// Types whose `==` the compiler wrote.
     synthesized_eq: HashSet<String>,
+    /// Enums whose `hash(into:)` is synthesized.
+    synthesized_hash: HashSet<String>,
     /// Struct pointee types of pointer types, with where they were named:
     /// checked to have a C layout once every struct is resolved.
     pointer_structs: Vec<(Type, Span)>,
@@ -2389,6 +2418,11 @@ struct Checker {
     copied: dynamic_self::Copied,
     /// Where the function being checked is named.
     current: Option<usize>,
+    /// What `#function` is.
+    function: Option<String>,
+    /// The call being checked, and where the name of its function starts.
+    call_at: Option<(Span, usize)>,
+    places: magic::Places,
     /// Checking a `nonisolated` method: its actor's state is outside.
     nonisolated_ctx: bool,
 }
@@ -2581,6 +2615,9 @@ impl Checker {
                     {
                         return Ok(at);
                     }
+                    if let Some(d) = self.unbound_member(t.span, other) {
+                        return Err(d);
+                    }
                     return Err(Diagnostic::error(t.span, format!("cannot find type '{other}' in scope")));
                 }
             },
@@ -2588,11 +2625,44 @@ impl Checker {
     }
 
     fn resolve_value_type(&mut self, t: &TypeRef) -> Result<Type> {
-        let ty = self.resolve_type(t)?;
-        if ty == Type::Void {
-            return Err(Diagnostic::error(t.span, "values of type 'Void' are not supported here"));
+        Ok(self.resolve_type(t)?.as_value())
+    }
+
+    /// The type of `e`, checked before, as a value: a call that gives none
+    /// has the value `()`.
+    fn value_of(&mut self, e: &mut Expr, t: Type) -> Type {
+        if t != Type::Void {
+            return t;
         }
-        Ok(ty)
+        match &mut e.kind {
+            // `x?.f()` is a `()?`.
+            ExprKind::OptionalEval(inner) => {
+                let t = self.value_of(inner, Type::Void);
+                e.ty = if t.optional_inner().is_some() { t } else { Type::optional(t) };
+                return e.ty;
+            }
+            ExprKind::Paren(inner) | ExprKind::Try(TryKind::Plain, inner) | ExprKind::Await(inner) => {
+                e.ty = self.value_of(inner, Type::Void);
+                return e.ty;
+            }
+            ExprKind::Ternary(_, a, b) => {
+                self.value_of(a, Type::Void);
+                e.ty = self.value_of(b, Type::Void);
+                return e.ty;
+            }
+            _ => {}
+        }
+        let span = e.span;
+        let call = std::mem::replace(e, Expr::new(ExprKind::Nil, span));
+        *e = Expr::new(ExprKind::Tuple(vec![(None, call)]), span);
+        e.ty = Type::unit();
+        e.ty
+    }
+
+    /// Checks `e`, whose value is used.
+    fn value(&mut self, e: &mut Expr, expected: Option<Type>) -> Result<Type> {
+        let t = self.expr(e, expected)?;
+        Ok(self.value_of(e, t))
     }
 
     fn struct_info(&self, id: StructId) -> &StructInfo {
@@ -2675,15 +2745,14 @@ impl Checker {
         let hint = if want == Type::Unknown { None } else { Some(want) };
         // (For the names of nested types.)
         let owner = self.sig_owner.replace(id);
+        let function = self.function.replace(self.struct_info(id).name.clone());
         let t = self.outside_async(|cx| cx.expr(d, hint));
         self.sig_owner = owner;
-        let mut t = t?;
+        self.function = function;
+        let mut t = self.value_of(d, t?);
         if want != Type::Unknown {
             self.convert(d, want)?;
             t = want;
-        }
-        if t == Type::Void {
-            return Err(Diagnostic::error(d.span, "invalid default value for a stored property"));
         }
         if t == Type::Nil {
             return Err(Diagnostic::error(d.span, "'nil' requires a contextual type"));
@@ -2921,7 +2990,7 @@ impl Checker {
                 // Known once the body's return statements are inferred.
                 self.opaque.get(&symbol).copied().unwrap_or(Type::Unknown)
             }
-            (Some(t), _) => self.resolve_type(t)?,
+            (Some(t), _) => self.resolve_type(t)?.as_result(),
             (None, _) => Type::Void,
         };
         self.implicit_result(&symbol, f.ret.as_ref());
@@ -3085,12 +3154,13 @@ impl Checker {
         };
         let r = annotated.and_then(|a| self.outside_async(|cx| cx.expr(&mut st.init, a)).map(|t| (a, t)));
         self.static_ctx = None;
-        let (annotated, mut t) = r?;
+        let (annotated, t) = r?;
+        let mut t = self.value_of(&mut st.init, t);
         if let Some(want) = annotated {
             self.convert(&mut st.init, want)?;
             t = want;
         }
-        if matches!(t, Type::Void | Type::Nil) {
+        if t == Type::Nil {
             return Err(Diagnostic::error(st.init.span, "invalid initial value for a static property"));
         }
         let unique = format!("{}.{}", self.struct_info(id).name, st.name);
@@ -3690,6 +3760,9 @@ impl Checker {
                 return Err(Diagnostic::error(span, format!("the type of '{t}' as a value is not supported yet")));
             }
         }
+        // (Their results are `Void`.)
+        let results = ["Task", "__ThrowingTask", "CheckedContinuation", "UnsafeContinuation"].contains(&name);
+        let types: Vec<Type> = types.into_iter().map(|t| if results { t.as_result() } else { t.as_value() }).collect();
         match (name, types.as_slice()) {
             ("Array", [t]) => return Ok(Type::array(*t)),
             ("Optional", [t]) => return Ok(Type::optional(*t)),
@@ -4514,6 +4587,8 @@ impl Checker {
             return Ok(());
         }
         let saved = (std::mem::replace(&mut self.throw_ctx, vec![ThrowCtx::Func(sig.throws)]), self.try_depth);
+        let rethrowing = sig.rethrows && !stdlib::is_library(f.name_span);
+        let saved_rethrowing = std::mem::replace(&mut self.rethrowing, rethrowing);
         self.try_depth = 0;
         let saved_await = std::mem::replace(&mut self.await_depth, 0);
         self.async_ctx.push(sig.is_async);
@@ -4528,12 +4603,15 @@ impl Checker {
         };
         let direct = std::mem::replace(&mut self.direct, direct);
         let current = self.current.replace(f.name_span.start);
+        let function = self.function.replace(magic::function_name(f));
         let r = self.func_body_inner(f, owner, sig);
         self.current = current;
+        self.function = function;
         self.direct = direct;
         self.async_ctx.pop();
         self.await_depth = saved_await;
         (self.throw_ctx, self.try_depth) = saved;
+        self.rethrowing = saved_rethrowing;
         r
     }
 
@@ -4765,7 +4843,7 @@ impl Checker {
             _ => return Ok(()),
         };
         let saved = self.boxed.clone();
-        let t = self.expr(&mut value.clone(), None)?;
+        let t = self.expr(&mut value.clone(), None)?.as_value();
         self.boxed = saved;
         if t == Type::Nil {
             return Err(Diagnostic::error(value.span, "'nil' requires a contextual type"));
@@ -4776,9 +4854,6 @@ impl Checker {
             }
             let text = format!("branches have mismatching types '{first}' and '{t}'");
             return Err(Diagnostic::error(value.span, text));
-        }
-        if t == Type::Void {
-            return Err(Diagnostic::error(target.span, format!("constant '{n}' inferred to have type 'Void'")));
         }
         let v = self.scopes.iter_mut().rev().find_map(|s| s.get_mut(n)).unwrap();
         v.ty = t;
@@ -4873,7 +4948,7 @@ impl Checker {
                 let init = init.as_mut().unwrap();
                 let spans = matches!(&init.kind, ExprKind::Member(_, f, _) if f == "mutableSpan");
                 self.declared_span = spans.then_some(init.span);
-                let mut actual = self.expr(init, annotated)?;
+                let mut actual = self.value(init, annotated)?;
                 self.declared_span = None;
                 if let Some(want) = annotated {
                     self.convert(init, want)?;
@@ -4881,12 +4956,6 @@ impl Checker {
                 }
                 if actual == Type::Nil {
                     return Err(Diagnostic::error(init.span, "'nil' requires a contextual type"));
-                }
-                if actual == Type::Void {
-                    return Err(Diagnostic::error(
-                        *name_span,
-                        format!("constant '{name}' inferred to have type 'Void'"),
-                    ));
                 }
                 *resolved = actual;
                 let copy = self.inout_copies_next.remove(name.as_str());
@@ -5447,7 +5516,7 @@ impl Checker {
                     None => {}
                     Some(e) => {
                         let t = self.expr(e, Some(want))?;
-                        if want == Type::Void && t == Type::Void {
+                        if want == Type::Void && t.as_result() == Type::Void {
                             // `return f()` of a `Void` call is `f(); return`.
                             let e = value.take().unwrap();
                             let span = s.span;
@@ -5872,6 +5941,9 @@ impl Checker {
     /// Converts an already type-checked expression to `want`, wrapping it in
     /// an optional (`T` to `T?`, `nil` to `T?`) where Swift does so implicitly.
     fn convert(&mut self, e: &mut Expr, want: Type) -> Result<()> {
+        if e.ty == Type::Void && want != Type::Void {
+            self.value_of(e, Type::Void);
+        }
         let have = e.ty;
         if have == want {
             return Ok(());
@@ -5969,7 +6041,7 @@ impl Checker {
     fn unify_elements(&mut self, elems: &mut [Expr], span: Span) -> Result<Type> {
         let mut types = Vec::new();
         for x in elems.iter_mut() {
-            types.push(self.expr(x, None)?);
+            types.push(self.value(x, None)?);
         }
         let Some(mut t) = types.iter().copied().find(|t| *t != Type::Nil) else {
             return Err(Diagnostic::error(span, "'nil' requires a contextual type"));
@@ -6004,7 +6076,7 @@ impl Checker {
             match c {
                 Cond::Expr(e) => self.cond(e)?,
                 Cond::Let { mutable, name, name_span, value, ty } => {
-                    let t = self.expr(value, None)?;
+                    let t = self.value(value, None)?;
                     let Some(inner) = t.optional_inner() else {
                         return Err(Diagnostic::error(
                             value.span,
@@ -6015,7 +6087,7 @@ impl Checker {
                     *name = self.declare(name, *name_span, inner, *mutable)?;
                 }
                 Cond::Case { pattern, value } => {
-                    let t = self.expr(value, None)?;
+                    let t = self.value(value, None)?;
                     self.pattern(pattern, t)?;
                 }
             }
@@ -6037,6 +6109,25 @@ impl Checker {
     /// Type-checks an expression. `expected` is a contextual type hint used
     /// to give integer literals the type `Double` where needed.
     fn expr(&mut self, e: &mut Expr, expected: Option<Type>) -> Result<Type> {
+        let ExprKind::Call { callee, .. } = &e.kind else {
+            if let ExprKind::Name(n) = &e.kind
+                && let Some(literal) = self.magic(n, e.span)
+            {
+                e.kind = literal;
+            }
+            return self.expr_recorded(e, expected);
+        };
+        let at = match callee {
+            Callee::Name(_, at) | Callee::ImplicitMember(_, at) | Callee::Method(_, _, at) => at.start,
+            Callee::Type(_) | Callee::Value(_) => e.span.start,
+        };
+        let before = self.call_at.replace((e.span, at));
+        let t = self.expr_recorded(e, expected);
+        self.call_at = before;
+        t
+    }
+
+    fn expr_recorded(&mut self, e: &mut Expr, expected: Option<Type>) -> Result<Type> {
         if !self.record {
             return self.expr_unrecorded(e, expected).map_err(|d| self.explain_unmet(d));
         }
@@ -6107,6 +6198,7 @@ impl Checker {
                 target: CallTarget::Unresolved,
             };
         }
+        self.own_literal(e, expected);
         let t = self.expr_inner(e, expected)?;
         self.check_effects(e)?;
         Ok(t)
@@ -6121,6 +6213,7 @@ impl Checker {
         self.rewrite_task(e)?;
         self.rewrite_continuation(e, expected)?;
         self.rewrite_random(e);
+        self.rewrite_hash(e);
         if matches!(&e.kind, ExprKind::Member(_, n, _) if n == "value") {
             self.throwing_task_value(e)?;
         }
@@ -6192,10 +6285,7 @@ impl Checker {
             ExprKind::Str(parts) => {
                 for p in parts {
                     if let InterpPart::Expr(x) = p {
-                        let t = self.expr(x, None)?;
-                        if t == Type::Void {
-                            return Err(Diagnostic::error(x.span, "cannot interpolate a value of type 'Void'"));
-                        }
+                        self.value(x, None)?;
                     }
                 }
                 Type::String
@@ -7006,7 +7096,7 @@ impl Checker {
             }
             ExprKind::Coalesce(l, r) => {
                 self.operator_try(l, r)?;
-                let lt = self.expr(l, expected.map(Type::optional))?;
+                let lt = self.value(l, expected.map(Type::optional))?;
                 let Some(inner) = lt.optional_inner() else {
                     return Err(Diagnostic::error(
                         l.span,
@@ -7060,14 +7150,14 @@ impl Checker {
                 let mut types = Vec::new();
                 for (i, (label, x)) in elems.iter_mut().enumerate() {
                     let hint = hints.as_ref().map(|h| h[i].1);
-                    let mut t = self.expr(x, hint)?;
+                    let mut t = self.value(x, hint)?;
                     if let Some(h) = hint
                         && self.convertible(t, h)
                     {
                         self.convert(x, h)?;
                         t = h;
                     }
-                    if t == Type::Void || t == Type::Nil {
+                    if t == Type::Nil {
                         return Err(Diagnostic::error(x.span, format!("tuple element cannot have type '{t}'")));
                     }
                     let label = label.clone().or_else(|| hints.as_ref().and_then(|h| h[i].0.clone()));
@@ -7164,6 +7254,7 @@ impl Checker {
                         || rbase.is_numeric()
                         || is_collection_lit(l)
                         || ((rbase == Type::Character || self.is_scalar_type(rbase)) && is_str_lit(l))
+                        || self.literal_label(l, rbase).is_some()
                     {
                         Some(rt)
                     } else {
@@ -7178,6 +7269,7 @@ impl Checker {
                         || (is_literal_expr(r) && lbase.is_numeric())
                         || is_collection_lit(r)
                         || ((lbase == Type::Character || self.is_scalar_type(lbase)) && is_str_lit(r))
+                        || self.literal_label(r, lbase).is_some()
                     {
                         Some(lt)
                     } else {
@@ -7353,9 +7445,6 @@ impl Checker {
                     }
                     None => self.unify_elements(elems, e.span)?,
                 };
-                if elem == Type::Void {
-                    return Err(Diagnostic::error(e.span, "array elements cannot have type 'Void'"));
-                }
                 Type::array(elem)
             }
             ExprKind::DictDefault(base, key, dflt) => {
@@ -7401,9 +7490,6 @@ impl Checker {
                         e.span,
                         format!("type '{k}' does not conform to protocol 'Hashable'"),
                     ));
-                }
-                if v == Type::Void {
-                    return Err(Diagnostic::error(e.span, "dictionary values cannot have type 'Void'"));
                 }
                 Type::dict(k, v)
             }
@@ -8734,8 +8820,8 @@ impl Checker {
             let t = match (hint, args.first_mut()) {
                 (Some(t), _) => t,
                 (None, Some(a)) if a.label.as_deref() == Some("repeating") => {
-                    let et = self.expr(&mut a.value, None)?;
-                    if matches!(et, Type::Nil | Type::Void) {
+                    let et = self.value(&mut a.value, None)?;
+                    if et == Type::Nil {
                         return Err(Diagnostic::error(a.value.span, "'nil' requires a contextual type"));
                     }
                     checked = true;
@@ -9357,8 +9443,8 @@ impl Checker {
                     _ => false,
                 };
                 let hint = (elem.is_numeric() && takes).then_some(elem);
-                let rt = self.expr(&mut args[0].value, hint)?;
-                if matches!(rt, Type::Nil | Type::Void) {
+                let rt = self.value(&mut args[0].value, hint)?;
+                if rt == Type::Nil {
                     return Err(Diagnostic::error(args[0].value.span, "'nil' requires a contextual type"));
                 }
                 ("reduce", Type::func(vec![rt, elem], rt))
@@ -9386,7 +9472,7 @@ impl Checker {
             self.convert(f, want)?;
         }
         let ret = match op.as_str() {
-            "Array.map" => Type::array(fr),
+            "Array.map" => Type::array(fr.as_value()),
             "Array.compactMap" => match fr.optional_inner() {
                 Some(inner) => Type::array(inner),
                 None => {
@@ -9401,11 +9487,8 @@ impl Checker {
             "Array.allSatisfy" | "Array.containsWhere" => Type::Bool,
             "Array.firstWhere" => Type::optional(elem),
             "Array.firstIndexWhere" => Type::optional(Type::Int),
-            _ => fr, // reduce
+            _ => fr.as_value(), // reduce
         };
-        if fr == Type::Void && op == "Array.map" {
-            return Err(Diagnostic::error(f.span, "'map' needs a closure that returns a value; use 'forEach'"));
-        }
         Ok(Some((op, ret)))
     }
 
@@ -9535,16 +9618,6 @@ impl Checker {
         }
     }
 
-    /// Types usable as dictionary keys.
-    fn is_hashable(&self, t: Type) -> bool {
-        match t {
-            Type::Bool | Type::String | Type::Character => true,
-            t if t.is_integer() => true,
-            Type::Enum(_) | Type::Struct(_) => self.conforms_to(t, "Hashable"),
-            _ => false,
-        }
-    }
-
     /// Whether class `a` is `b` or inherits from it.
     fn is_subclass(&self, a: StructId, b: StructId) -> bool {
         let mut c = Some(a);
@@ -9571,6 +9644,7 @@ impl Checker {
 
     /// Whether `convert` would accept a value of type `have` for `want`.
     fn convertible(&self, have: Type, want: Type) -> bool {
+        let have = if want == Type::Void { have } else { have.as_value() };
         if have == want || self.upcastable(have, want) || self.erasable(have, want) {
             return true;
         }
@@ -9634,10 +9708,7 @@ impl Checker {
     }
 
     fn switch(&mut self, subject: &mut Expr, cases: &mut Vec<SwitchCase>, span: Span) -> Result<()> {
-        let st = self.expr(subject, None)?;
-        if st == Type::Void {
-            return Err(Diagnostic::error(subject.span, "cannot switch over a value of type 'Void'"));
-        }
+        let st = self.value(subject, None)?;
         // `case .a(let x), .b(let x):` becomes one case per pattern, each with
         // its own copy of the body; every pattern must bind the same names,
         // with the same types. As in Swift, a `where` clause belongs to the
@@ -9857,6 +9928,14 @@ impl Checker {
         }
     }
 
+    /// Whether `.name` is a static property of `t`, not a case.
+    fn is_static_value(&self, t: Type, name: &str) -> bool {
+        let (Type::Struct(id) | Type::Enum(id) | Type::Class(id)) = t else { return false };
+        !self.struct_info(id).cases.iter().any(|c| c.name == name)
+            && (self.statics.contains_key(&(id, name.to_string()))
+                || self.methods.contains_key(&(id, member_key(FuncKind::StaticGetter, name), vec![])))
+    }
+
     fn pattern(&mut self, p: &mut Pattern, ty: Type) -> Result<()> {
         match &mut p.kind {
             PatternKind::Wildcard => {}
@@ -9945,6 +10024,31 @@ impl Checker {
                     Some((_, sub)) => PatternKind::OptionalSome(Box::new(sub)),
                     None => PatternKind::OptionalNone,
                 };
+                return self.pattern(p, ty);
+            }
+            PatternKind::EnumCase { type_name, case, subpatterns, .. }
+                if ty.optional_inner().is_some()
+                    && type_name.as_deref().is_none_or(|n| n == "Optional")
+                    && case == "some"
+                    && subpatterns.is_empty() =>
+            {
+                p.kind = PatternKind::OptionalSome(Box::new(Pattern { kind: PatternKind::Wildcard, span: p.span }));
+            }
+            // `case .a:` for an optional enum.
+            PatternKind::EnumCase { .. } if ty.optional_inner().is_some() => {
+                p.kind = PatternKind::OptionalSome(Box::new(p.clone()));
+                return self.pattern(p, ty);
+            }
+            PatternKind::EnumCase { type_name, case, subpatterns, .. }
+                if subpatterns.is_empty() && self.is_static_value(ty, case) =>
+            {
+                p.kind = PatternKind::Expr(match type_name.take() {
+                    Some(n) => {
+                        let base = Expr::new(ExprKind::Name(n), p.span);
+                        Expr::new(ExprKind::Member(Box::new(base), case.clone(), p.span), p.span)
+                    }
+                    None => Expr::new(ExprKind::ImplicitMember(case.clone(), p.span), p.span),
+                });
                 return self.pattern(p, ty);
             }
             PatternKind::EnumCase { type_name, case, subpatterns, resolved } => {
@@ -10175,6 +10279,7 @@ impl Checker {
         c.throws = throwing;
         let thrown = if throwing { Some(self.error_type(span)?) } else { None };
         let saved_throws = (std::mem::replace(&mut self.throw_ctx, vec![ThrowCtx::Func(thrown)]), self.try_depth);
+        let saved_rethrowing = std::mem::replace(&mut self.rethrowing, false);
         self.try_depth = 0;
         let saved_await = std::mem::replace(&mut self.await_depth, 0);
         // A closure is async if it says so, its contextual type is, or its
@@ -10268,6 +10373,7 @@ impl Checker {
         (self.ret_ty, self.in_init, self.opt_depth) = saved;
         self.nil_returns = saved_nil;
         (self.throw_ctx, self.try_depth) = saved_throws;
+        self.rethrowing = saved_rethrowing;
         self.async_ctx.pop();
         self.await_depth = saved_await;
         self.scopes.pop();
@@ -10336,8 +10442,8 @@ impl Checker {
                 args.push(Arg { label: None, value: call });
                 continue;
             }
-            let t = self.expr(&mut value, None)?;
-            if matches!(t, Type::Nil | Type::Void) {
+            let t = self.value(&mut value, None)?;
+            if t == Type::Nil {
                 return Err(Diagnostic::error(value.span, "'nil' requires a contextual type"));
             }
             if matches!(value.kind, ExprKind::InOut(_)) {
@@ -10716,10 +10822,7 @@ impl Checker {
                 for a in args.iter_mut() {
                     match a.label.as_deref() {
                         None => {
-                            let t = self.expr(&mut a.value, None)?;
-                            if t == Type::Void {
-                                return Err(Diagnostic::error(a.value.span, "cannot print a value of type 'Void'"));
-                            }
+                            let t = self.value(&mut a.value, None)?;
                             if t == Type::Nil {
                                 return Err(Diagnostic::error(
                                     a.value.span,
@@ -10780,8 +10883,8 @@ impl Checker {
                         if a.label.is_none() && self.gives_characters(&a.value) {
                             collect_sequence(&mut a.value);
                         }
-                        let t = self.expr(&mut a.value, None)?;
-                        if matches!(t, Type::Void | Type::Nil) {
+                        let t = self.value(&mut a.value, None)?;
+                        if t == Type::Nil {
                             return Err(Diagnostic::error(
                                 a.value.span,
                                 format!("cannot convert a value of type '{t}' to 'String'"),
@@ -10961,6 +11064,12 @@ impl Checker {
                     return Err(Diagnostic::error(span, format!("'{name}' takes an object, not '{t}'")));
                 }
                 if name == "__tsCoPark" { Type::Int } else { Type::Void }
+            }
+            "__tsHash" => {
+                expect_args(name, args, &[None], span)?;
+                let t = self.expr(&mut args[0].value, None)?;
+                self.is_hashable(t);
+                Type::Int
             }
             "__tsMutexLock" | "__tsMutexUnlock" => {
                 expect_args(name, args, &[None], span)?;
@@ -11268,6 +11377,12 @@ fn fill_defaults(
     for (i, p) in plan.into_iter().enumerate() {
         if let Some((_, taken)) = packs.iter().find(|(j, _)| *j == i) {
             let mut elems: Vec<Expr> = taken.iter().map(|k| old[*k].take().unwrap().value).collect();
+            if let [only] = &elems[..]
+                && let Some(all) = literals::given_elements(only)
+            {
+                args.push(Arg { label: labels[i].clone(), value: all.clone() });
+                continue;
+            }
             // An inherited initializer passes on the array it got.
             if elems.len() == 1 && matches!(&elems[0].kind, ExprKind::Name(n) if n.starts_with("$given")) {
                 args.push(Arg { label: labels[i].clone(), value: elems.pop().unwrap() });
@@ -11369,9 +11484,10 @@ fn unify(
 ) -> Result<()> {
     match &tr.kind {
         TypeRefKind::Name(n) if names.contains(n) => {
-            if matches!(t, Type::Nil | Type::Void) || has_unknown(t) {
+            if t == Type::Nil || has_unknown(t) {
                 return Ok(());
             }
+            let t = t.as_value();
             match bound.get(n) {
                 Some(&old) if old != t => Err(Diagnostic::error(
                     span,
@@ -11408,14 +11524,6 @@ fn unify(
         TypeRefKind::Func(ps, r, ..) => match t.func_parts() {
             Some((tps, tr)) if tps.len() == ps.len() => {
                 ps.iter().zip(tps).try_for_each(|(p, t)| unify(p, t, names, bound, span, inst))?;
-                // A closure that returns nothing: `R` is `Void`.
-                if let TypeRefKind::Name(n) = &r.kind
-                    && tr == Type::Void
-                    && names.contains(n)
-                {
-                    bound.entry(n.clone()).or_insert(Type::Void);
-                    return Ok(());
-                }
                 unify(r, tr, names, bound, span, inst)
             }
             _ => Ok(()),

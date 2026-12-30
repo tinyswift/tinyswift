@@ -40,6 +40,15 @@ extension Lower {
         return try coerce(v, want)
     }
 
+    // The value of `e`, also if it has none: that is `()`, or for a chain
+    // such as `x?.f()` a `()?`.
+    func valued(_ e: Expr, _ expected: Ty?) throws -> Val {
+        if isChain(e), case .void = try typeOf(e, expected) {
+            return try lower(e, .optional(unitType))
+        }
+        return asValue(try lower(e, expected))
+    }
+
     // The same (of its own type without `want`), while `holds` wait: they
     // are released if it throws.
     func value(_ e: Expr, _ want: Ty?, after holds: [Val]) throws -> Val {
@@ -125,7 +134,7 @@ extension Lower {
 
     // `e0` with what it stands for, as the checker sees it.
     func prepared(_ e0: Expr) throws -> Expr {
-        var e = try c.withTypes(c.hasNested ? c.qualifyNested(e0) : e0)
+        var e = try c.withTypes(c.magic(c.hasNested ? c.qualifyNested(e0) : e0))
         if c.functionSubscripts, let call = c.staticSubscript(e) {
             e = call
         }
@@ -168,7 +177,7 @@ extension Lower {
         case .tryExpr(let kind, let x):
             return try tryValue(kind, x, expected)
         case .optional(let x):
-            return try chain(x)
+            return try chain(x, expected)
         case .bind(let x):
             let v = borrowed(try lower(x, nil))
             let none = branch(isSome(v))
@@ -226,6 +235,14 @@ extension Lower {
         case .ternary(let cond, let a, let b):
             let depth = f.env.count
             let no = try test(cond)
+            if case .void = t {
+                drop(try lower(a, nil))
+                let end = edge()
+                _ = join(no, depth)
+                drop(try lower(b, nil))
+                _ = join([end, edge()], depth)
+                return voidVal
+            }
             let first = own(try value(a, t))
             let end = edge(first.id)
             _ = join(no, depth)
@@ -233,7 +250,7 @@ extension Lower {
             return Val(id: join([end, edge(second.id)], depth, irType(t)), ty: t, owned: true)
         case .coalesce(let l, let r):
             let depth = f.env.count
-            let v = try lower(l, nil)
+            let v = try valued(l, nil)
             let none = branch(isSome(v))
             let first = own(try coerce(payload(v), t))
             let end = edge(first.id)
@@ -373,7 +390,7 @@ extension Lower {
             case .interp(let x):
                 let mark = f.pending.count
                 _ = wait(Val(id: out, ty: .string, owned: true))
-                let v = try lower(x, nil)
+                let v = try valued(x, nil)
                 forget(mark)
                 out = try show(out, v, false)
                 drop(v)
@@ -599,7 +616,7 @@ extension Lower {
             return loadGlobal(g, v.mutable, v.ty)
         }
         for g in c.structs[owner]!.staticGetters where g.name == name {
-            return Val(id: callRaw(need(g.symbol), [], [irType(g.ret)])[0], ty: g.ret, owned: true)
+            return callGetter(need(g.symbol), [], g.ret)
         }
         let number = int(2 + caseIndex(owner, name))
         return Val(id: isFlat(.named(owner)) && flat ? make(.named(owner), [number]) : number, ty: t)
@@ -803,9 +820,9 @@ extension Lower {
         case .existential(let ps):
             let name = dispatcher("getter", .existential(ps), Sig(name: field, labels: [], params: [], ret: t))
             let x = hold(own(v))
-            let r = callRaw(name, [x.id], [irType(t)])[0]
+            let r = callGetter(name, [x.id], t)
             drop(x)
-            return Val(id: r, ty: t, owned: true)
+            return r
         case .named(let n):
             return try property(v, n, field, t, on: base)
         default:
@@ -830,9 +847,10 @@ extension Lower {
             if !isSelf(v) {
                 outsideCall(n, g)
             }
-            let r = callRaw(method(g, "getter", n), [x.id], [irType(t)])[0]
+            var r = callGetter(method(g, "getter", n), [x.id], t)
             drop(x)
-            return Val(id: r, ty: g.ret, owned: true)
+            r.ty = g.ret
+            return r
         }
         if field == "rawValue" && info(n).rawType != nil {
             return Val(id: callRaw(helper("raw", v.ty), [v.id], [irType(t)])[0], ty: t)
@@ -906,7 +924,7 @@ extension Lower {
         let (lt, rt) = c.operands
         // `x == nil`
         if (o == "==" || o == "!=") && (isNilLiteral(l) || isNilLiteral(r)) {
-            let v = try lower(isNilLiteral(l) ? r : l, nil)
+            let v = try valued(isNilLiteral(l) ? r : l, nil)
             let some = isSome(v)
             drop(v)
             return Val(id: o == "!=" ? some : op("Bool", "not %\(some)"), ty: .bool)
@@ -1051,7 +1069,13 @@ extension Lower {
             return callRaw("rt:_tsStrHash", [v.id], ["Int"])[0]
         case .array(let elem):
             return try libraryRaw("__arrHash", [elem], [v.id])[0]
+        case .dict(let k, let value):
+            return try libraryRaw("__tsHashedDictionary", [k, value], [v.id])[0]
         case .named(let n):
+            let own = c.ownHash(n)
+            if own.into || own.value {
+                return try libraryRaw("__tsHashed", [v.ty], [v.id])[0]
+            }
             if isPlainEnum(n) {
                 return callRaw("rt:_tsMix", [v.id], ["Int"])[0]
             }
@@ -1090,7 +1114,7 @@ extension Lower {
         }
         let depth = f.env.count
         f.handlers.append(Handler(scopes: scopes.count, pending: f.pending.count))
-        var v = try lower(e, want)
+        var v = try kind == "optional" ? valued(e, want) : lower(e, want)
         let h = f.handlers.removeLast()
         if kind != "optional" {
             if !h.edges.isEmpty {
@@ -1131,10 +1155,13 @@ extension Lower {
     }
 
     // `a?.b.c`: nil if an optional on the way is.
-    func chain(_ e: Expr) throws -> Val {
+    func chain(_ e: Expr, _ want: Ty?) throws -> Val {
         let depth = f.env.count
         f.chains.append([])
         var v = try lower(e, nil)
+        if v.id < 0, let w = want, let i = optionalInner(w), case .void = asResult(i) {
+            v = asValue(v)
+        }
         if v.id < 0 {
             let none = f.chains.removeLast()
             _ = join(none + [edge()], depth)
@@ -1366,7 +1393,7 @@ extension Lower {
                     locals[locals.count - 1].ownership = weak ? "weak" : "unowned"
                     continue
                 }
-                let v = own(try lower(x.captureValues[k], nil))
+                let v = own(try valued(x.captureValues[k], nil))
                 try declare(x.captureNames[k], v, false)
             }
             x.captureNames = []
