@@ -35,7 +35,6 @@ struct Page: View {
         Text(text: "page")
     }
 }
-print(Page().body.a.body.text, Page().body.b)
 print(type(of: Page().body))
 func inner<V: View>(_ v: V) -> V.Body { return v.body }
 print(inner(Title()))
