@@ -328,7 +328,8 @@ fn members(tokens: &[Token], open: usize, in_class: bool, wrapper: &mut Wrapper,
                     k += 1;
                 }
                 let last = close(tokens, k);
-                wrapper.inits.push(params(&tokens[k + 1..last]));
+                // (Nothing, if no parameters follow.)
+                wrapper.inits.push(params(tokens.get(k + 1..last).unwrap_or_default()));
                 i = last;
             }
             _ => {}
