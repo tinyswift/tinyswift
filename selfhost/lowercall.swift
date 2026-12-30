@@ -1603,7 +1603,8 @@ extension Lower {
         case "hasPrefix", "hasSuffix", "contains":
             let names = ["hasPrefix": "HasPrefix", "hasSuffix": "HasSuffix", "contains": "Contains"]
             let s = hold(try lower(recv, nil))
-            let x = try lower(args[0].value, .string)
+            let given = try lower(args[0].value, .string)
+            let x = c.isSubstring(given.ty) ? try coerce(given, .string) : given
             let r = callRaw("rt:_tsStr" + names[m]!, [s.id, x.id], ["Bool"])[0]
             drop(x)
             drop(s)
@@ -1615,10 +1616,6 @@ extension Lower {
             return Val(id: r, ty: .string, owned: true)
         case "reversed":
             return try library("__arrReversed", [library("__strCharacters", [lower(recv, nil)])])
-        case "split":
-            let s = hold(try lower(recv, nil))
-            let x = try value(args[0].value, .character)
-            return try library("__strSplit", [s, x])
         default:
             throw missing("'String.\(m)'")
         }

@@ -66,6 +66,8 @@ func usesGenerics(_ t: TypeRef) -> Bool {
         return ts.contains { usesGenerics($0) }
     case .function(let ps, let r, _):
         return ps.contains { usesGenerics($0) } || usesGenerics(r)
+    case .existential:
+        return sameTypes(in: t).contains { usesGenerics($0) }
     default:
         return false
     }

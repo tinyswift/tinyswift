@@ -318,7 +318,7 @@ extension Lower {
                 no += try leaving([branch(isSome(v))])
                 try declare(name, payload(v), mutable)
             case .match(let p, let e):
-                var v = subject(own(try valued(e, nil)))
+                var v = subject(own(try valued(onlyCasts([p]) ? told(e) : e, nil)))
                 if c.isNoncopyable(v.ty) {
                     // The names take their parts over.
                     v.risk = 1
@@ -648,6 +648,10 @@ extension Lower {
             return
         }
         let st = try typeOf(seq, nil)
+        if c.anySequence(st) {
+            try forEach(label, vars, tuple, collected(seq), body)
+            return
+        }
         if case .named(let n) = st {
             guard let iterator = c.sequenceIterator(n) else {
                 throw missing("this loop")
@@ -708,11 +712,21 @@ extension Lower {
         _ = join([edge()], depth)
     }
 
+    // `x` as something whose type can be told.
+    func told(_ x: Expr) throws -> Expr {
+        let t = try typeOf(x, nil)
+        return c.needsAny(t) ? c.boxed(x, t) : x
+    }
+
     // ---- switch ----------------------------------------------------------
 
     func switchStmt(_ label: String, _ subject: Expr, _ cases: [SwitchCase]) throws {
         let depth = f.env.count
         push()
+        var subject = subject
+        if onlyCasts(cases.flatMap { $0.patterns }) {
+            subject = try told(subject)
+        }
         let found = try valued(subject, nil)
         let v = self.subject(found)
         if let s = found.storage, c.isNoncopyable(found.ty) {

@@ -201,6 +201,26 @@ fn indirect(tokens: &[Token], i: usize) -> Result<()> {
     Ok(())
 }
 
+/// `tokens` without the `try` and `await` in front of an `if` or `switch`:
+/// they mean nothing there.
+pub fn unmark_branches(mut tokens: Vec<Token>) -> Vec<Token> {
+    let (mut kept, mut i): (Vec<Token>, usize) = (Vec::with_capacity(tokens.len()), 0);
+    while i < tokens.len() {
+        let mut j = i;
+        while !is(tokens.get(j.wrapping_sub(1)), &Tok::Dot) && ["try", "await"].contains(&word(tokens.get(j))) {
+            j += 1;
+        }
+        if j > i && (is(tokens.get(j), &Tok::If) || is(tokens.get(j), &Tok::Switch)) {
+            tokens[j].newline_before |= tokens[i].newline_before;
+            tokens[j].space_before |= tokens[i].space_before;
+            i = j;
+        }
+        kept.push(tokens[i].clone());
+        i += 1;
+    }
+    kept
+}
+
 /// The attributes in front of a type: only known ones.
 pub fn type_attribute(attribute: &str, at: Span) -> Result<()> {
     match TYPE_ATTRIBUTES.contains(&attribute) {

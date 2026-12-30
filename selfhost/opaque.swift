@@ -1,0 +1,258 @@
+// `-> some P`: the type behind it comes from what the function returns. For a
+// generic function or a member of a generic type that is another one for
+// each instance.
+
+// A function or method with an opaque result type (`-> some P`) whose
+// underlying type is still to infer from its body.
+struct OpaqueWork {
+    let f: FuncDecl
+    let owner: String?
+    // What the type parameters around it stand for.
+    var params: [String: Ty] = [:]
+    // Its body, once those of its type are checked.
+    var waiting: PendingBody? = nil
+}
+
+// The result type of a `some P` function before its body is inferred. (For
+// a member of an instance, its key in `Checker.opaqueMembers` comes second.)
+let opaqueUnknown = Ty.existential(["$opaque"])
+
+func isOpaqueUnknown(_ t: Ty) -> Bool {
+    if case .existential(let ps) = t, ps.first == "$opaque" {
+        return true
+    }
+    return false
+}
+
+// The member of an instance whose result type is `t`, if that is not known.
+func opaqueMember(_ t: Ty) -> String? {
+    if case .existential(let ps) = t, ps.count == 2, ps[0] == "$opaque" {
+        return ps[1]
+    }
+    return nil
+}
+
+// The key of `f` in `Checker.opaque`, for what the type parameters around it
+// stand for.
+func opaqueKey(_ f: FuncDecl, _ owner: String?, _ params: [String: Ty]) -> String {
+    let bound = params.map { "|\($0.key)=\(display($0.value))" }.sorted().joined()
+    return bound + (owner ?? "") + "." + f.kind + "." + f.name + "(" + paramLabels(f).joined(separator: ":") + ")"
+}
+
+extension Checker {
+    // The type behind the opaque result of `f`, `opaqueUnknown` before the
+    // body's return statements are known.
+    mutating func opaqueResult(_ f: FuncDecl, _ owner: String?) throws -> Ty {
+        let key = opaqueKey(f, owner, typeParams)
+        if let t = opaque[key] {
+            return t
+        }
+        // (With placeholders only the shape of the signature matters.)
+        if typeParams.isEmpty || !placeholders.isEmpty || opaqueOpen.contains(key) {
+            return opaqueUnknown
+        }
+        let work = OpaqueWork(f: f, owner: owner, params: memberParams(f, typeParams))
+        if filling > 0 || !opaqueReady {
+            opaqueMembers[key] = work
+            return .existential(["$opaque", key])
+        }
+        let (found, failure) = try inferResult(work)
+        guard let t = found else {
+            throw failure!
+        }
+        return t
+    }
+
+    // `t`, the type of an expression, which is not known if it is the first
+    // use of a member of an instance with an opaque result.
+    mutating func settled(_ t: Ty) throws -> Ty {
+        guard let key = opaqueMember(t), let work = opaqueMembers[key] else {
+            return t
+        }
+        let (found, failure) = try inferResult(work)
+        guard let known = found else {
+            throw failure!
+        }
+        opaque[key] = known
+        setOpaqueResult(work, known)
+        if var body = opaqueMembers.removeValue(forKey: key)?.waiting {
+            body.sig.ret = known
+            pending.append(body)
+        }
+        return known
+    }
+
+    // What the type parameters around the member `m` stand for: `params`,
+    // without the names that only its type's own members know.
+    func memberParams(_ m: FuncDecl, _ params: [String: Ty]) -> [String: Ty] {
+        if m.given.isEmpty {
+            return params
+        }
+        // `Pair(self, self)` in a protocol's extension makes another.
+        return params.filter { n, t in
+            guard case .named(let made) = t else {
+                return true
+            }
+            let base = genericBase(made)
+            return base == made || base != n && splitLastDot(base)?[1] != n
+        }
+    }
+
+    // Infers the underlying types of pending `some P` results by checking
+    // their bodies, repeating while that makes progress (one opaque
+    // function may return another's result). With `last`, a body that
+    // still fails reports its error.
+    mutating func inferOpaque(_ last: Bool) throws {
+        while true {
+            var progress = false
+            var firstErr: Error? = nil
+            let work = opaquePending
+            opaquePending = []
+            for w in work {
+                let (found, failure) = try inferResult(w)
+                if let t = found {
+                    setOpaqueResult(w, t)
+                    progress = true
+                } else {
+                    firstErr = firstErr ?? failure
+                    opaquePending.append(w)
+                }
+            }
+            if !progress || opaquePending.isEmpty {
+                if last, let e = firstErr {
+                    throw e
+                }
+                return
+            }
+        }
+    }
+
+    // The type that the body of `w` returns, noted in `opaque`, or why it is
+    // not known; that may go away once more is.
+    mutating func inferResult(_ w: OpaqueWork) throws -> (Ty?, Error?) {
+        let savedScopes = scopes
+        let savedCtx = (throwCtx, tryDepth, asyncCtx, awaitDepth)
+        let saved = (selfType, staticCtx, inInit, ret, optDepth)
+        let savedPlaces = (typeAt, typeEnd, nonescapingArg, exprDepth)
+        let savedParams = (typeParams, genericsOK, filling)
+        let savedInferred = (inferring, inferred, inferredAt, inferredEnd)
+        let (savedMutating, savedStarting, savedBases) = (selfMutating, starting, closureBases)
+        scopes = [scopes[0]]
+        (typeParams, filling, nonescapingArg, exprDepth) = (w.params, 0, false, 0)
+        inferring = true
+        inferred = nil
+        opaqueOpen.append(opaqueKey(w.f, w.owner, w.params))
+        var failure: Error? = nil
+        do {
+            genericsOK = true
+            let sig = try signature(w.f, w.owner)
+            genericsOK = savedParams.1
+            try funcBody(w.f, sig, w.owner)
+        } catch let error as CheckError {
+            var e = error
+            if e.message == mismatchedResults {
+                (e.at, e.end) = (w.f.nameAt, noPlace)
+            }
+            failure = e
+        } catch {
+            failure = error
+        }
+        opaqueOpen.removeLast()
+        let found = inferred
+        let (at, end) = (inferredAt, inferredEnd)
+        scopes = savedScopes
+        (throwCtx, tryDepth, asyncCtx, awaitDepth) = savedCtx
+        (selfType, staticCtx, inInit, ret, optDepth) = saved
+        (typeAt, typeEnd, nonescapingArg, exprDepth) = savedPlaces
+        (inferring, inferred, inferredAt, inferredEnd) = savedInferred
+        (selfMutating, starting, closureBases) = (savedMutating, savedStarting, savedBases)
+        defer { (typeParams, genericsOK, filling) = savedParams }
+        let (from, to) = (w.f.ret?.at ?? w.f.nameAt, w.f.ret?.end ?? noPlace)
+        if failure == nil, found == nil {
+            throw CheckError(
+                message:
+                "function declares an opaque return type, but has no return statements in its body from which to infer an underlying type",
+                at: from, end: to)
+        }
+        guard failure == nil, let t = found, !isOpaqueUnknown(t) else {
+            return (
+                nil,
+                failure ?? CheckError(message: "cannot infer the underlying type of this opaque result", at: from, end: to)
+            )
+        }
+        try checkOpaque(w.f, t, at, end)
+        opaque[opaqueKey(w.f, w.owner, w.params)] = t
+        return (t, nil)
+    }
+
+    // Checks that `t`, what `f` returns, is what its `some P` says.
+    mutating func checkOpaque(_ f: FuncDecl, _ t: Ty, _ from: Int, _ to: Int) throws {
+        guard let r = f.ret, case .opaque(let protos) = r.kind else {
+            return
+        }
+        for k in 0..<protos.count where !conforms(t, protos[k]) {
+            let p = protos[k]
+            throw CheckError(
+                message: "return type '\(display(t))' does not conform to protocol '\(p)'", at: from, end: to)
+                .noted("the function's result type is opaque ('some')")
+        }
+        for q in r.primary {
+            if case .inherits(_, let at, let parent) = q {
+                let want = try superclassConstraint("some", parent)
+                if !ancestors(t).contains(want) {
+                    throw CheckError(
+                        message:
+                        "return type of '\(f.name)' requires that '\(display(t))' inherit from '\(display(.named(want)))'",
+                        at: at)
+                }
+            }
+            guard case .same(let m, let at, let tr) = q else {
+                continue
+            }
+            let have = try memberType(t, m, at)
+            let want = try resolve(tr)
+            if !same(have, want) {
+                throw CheckError(
+                    message:
+                    "return type of '\(f.name)' requires the types '\(display(have))' and '\(display(want))' be equivalent",
+                    at: at)
+            }
+        }
+    }
+
+    // Gives the registered signature of `w` its inferred result type.
+    mutating func setOpaqueResult(_ w: OpaqueWork, _ t: Ty) {
+        let labels = paramLabels(w.f)
+        guard let o = w.owner else {
+            for k in 0..<funcs.count where funcs[k].name == w.f.name && funcs[k].labels == labels {
+                if isOpaqueUnknown(funcs[k].ret) {
+                    funcs[k].ret = t
+                }
+            }
+            return
+        }
+        var info = structs[o]!
+        for k in 0..<info.methods.count where info.methods[k].name == w.f.name && info.methods[k].labels == labels {
+            if isOpaqueUnknown(info.methods[k].ret) {
+                info.methods[k].ret = t
+            }
+        }
+        for k in 0..<info.getters.count where info.getters[k].name == w.f.name {
+            if isOpaqueUnknown(info.getters[k].ret) {
+                info.getters[k].ret = t
+            }
+        }
+        for k in 0..<info.staticMethods.count
+        where info.staticMethods[k].name == w.f.name && info.staticMethods[k].labels == labels {
+            if isOpaqueUnknown(info.staticMethods[k].ret) {
+                info.staticMethods[k].ret = t
+            }
+        }
+        for k in 0..<info.staticGetters.count where info.staticGetters[k].name == w.f.name {
+            if isOpaqueUnknown(info.staticGetters[k].ret) {
+                info.staticGetters[k].ret = t
+            }
+        }
+        structs[o] = info
+    }
+}

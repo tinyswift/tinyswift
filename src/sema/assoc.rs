@@ -79,7 +79,7 @@ impl Checker {
         if base == Type::String {
             match member {
                 "Index" => return self.resolve_type(&known(named("__StringIndex"))),
-                "SubSequence" => return Ok(base),
+                "SubSequence" => return self.resolve_type(&known(named("Substring"))),
                 "Indices" => {
                     return self.resolve_type(&known(TypeRefKind::Array(Box::new(known(named("__StringIndex"))))));
                 }

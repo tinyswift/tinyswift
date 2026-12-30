@@ -53,6 +53,12 @@ struct Unmet {
     }
 }
 
+// What a protocol says that its associated types are.
+struct KnownTypes {
+    let base: String
+    let types: [(String, Ty)]
+}
+
 // What constraints decide in a program.
 final class Constraints {
     var userTypes: [String] = []
@@ -69,6 +75,8 @@ final class Constraints {
     // from, by where their names are.
     var defaultOf: [Int: String] = [:]
     var unmet: [Unmet] = []
+    // `P<Int>` in an `any P<Int>`, which is a protocol of that name here.
+    var known: [String: KnownTypes] = [:]
     // Enums with associated values (known before their cases are).
     var payloadEnums: [String] = []
 }
@@ -96,7 +104,13 @@ func writtenText(_ t: TypeRef) -> String {
     case .opaque(let ps):
         return "some " + ps.joined(separator: " & ")
     case .existential(let ps):
-        return ps.isEmpty ? "Any" : "any " + ps.joined(separator: " & ")
+        var out = ps.isEmpty ? "Any" : "any " + ps.joined(separator: " & ")
+        for r in t.primary {
+            if case .same(let a, _, let x) = r {
+                out += "<\(a) == \(writtenText(x))>"
+            }
+        }
+        return out
     }
 }
 
@@ -399,7 +413,7 @@ extension Checker {
                     return t
                 }
                 // (`SubSequence.SubSequence == SubSequence` says nothing.)
-                if case .name(let n) = t.kind, isMember(n), !r.subject.split(separator: ".").contains(member) {
+                if case .name(let n) = t.kind, isMember(n), !r.subject.split(separator: ".").contains(Substring(member)) {
                     return TypeRef.name(r.subject).placed(r.at, end: noPlace)
                 }
             }

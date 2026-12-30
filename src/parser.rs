@@ -8,6 +8,7 @@ use crate::lexer::{StrPart, Tok, Token};
 use crate::observers::{self, Owner};
 use crate::operators::{self, Assoc, Fix, STEP};
 use crate::wrappers::{self, Start, Wrapped, Wrapper};
+use crate::yields;
 use std::collections::{HashMap, HashSet};
 
 pub fn parse(tokens: Vec<Token>) -> Result<Program> {
@@ -21,6 +22,7 @@ pub fn parse_source(tokens: Vec<Token>, source: Option<std::rc::Rc<crate::diag::
         None => crate::conditional::resolve(tokens, &Default::default(), &[])?,
     };
     let (tokens, unavailable) = crate::unavailable::drop(tokens);
+    let tokens = crate::token_rules::unmark_branches(tokens);
     let tokens = crate::packs::expand(tokens)?;
     let tokens = match &source {
         Some(f) => crate::modules::qualify(tokens, f),
@@ -41,7 +43,7 @@ pub fn parse_source(tokens: Vec<Token>, source: Option<std::rc::Rc<crate::diag::
     let tokens = drop_access_modifiers(tokens);
     let (tokens, unsafe_decls) = take_safety_attributes(tokens);
     let primaries = primary_types(&tokens);
-    let type_macros = type_macros(&tokens);
+    let type_macros = type_macros(&tokens, &primaries);
     let mut p = Parser {
         pending_extern: None,
         source,
@@ -66,6 +68,7 @@ pub fn parse_source(tokens: Vec<Token>, source: Option<std::rc::Rc<crate::diag::
         labels: Vec::new(),
         no_trailing: false,
         in_defer: false,
+        yielding: None,
         saw_discard: false,
         saw_replaced_self: false,
         alias_owner: None,
@@ -122,10 +125,15 @@ pub fn parse_source(tokens: Vec<Token>, source: Option<std::rc::Rc<crate::diag::
     Ok(program)
 }
 
-/// The first `Any`, or `any P`: what makes a value of any type one.
+/// The first `Any`, `any P` or cast: what makes a value of any type one.
 fn find_any(tokens: &[Token]) -> Option<Span> {
     tokens.iter().enumerate().find_map(|(i, t)| match &t.tok {
-        Tok::Ident(n) if n == "Any" || n == "AnyHashable" => Some(t.span),
+        Tok::Ident(n) if n == "Any" || n == "AnyHashable" || n == "is" => Some(t.span),
+        Tok::Ident(n) if n == "as" => {
+            let after = matches!(tokens.get(i + 1).map(|t| &t.tok), Some(Tok::Question | Tok::Bang));
+            let bound = i > 1 && matches!(tokens[i - 2].tok, Tok::Let | Tok::Var);
+            (after || bound).then_some(t.span)
+        }
         Tok::Ident(n) if n == "any" => match tokens.get(i + 1).map(|t| &t.tok) {
             Some(Tok::Ident(p)) if !matches!(p.as_str(), "Error" | "AnyObject") => Some(t.span),
             _ => None,
@@ -446,8 +454,9 @@ fn drop_access_modifiers(tokens: Vec<Token>) -> Vec<Token> {
             continue;
         }
         // Methods do not change the value unless they say so.
-        if matches!(&t.tok, Tok::Ident(n) if n == "nonmutating")
-            && matches!(tokens.get(i + 1).map(|t| &t.tok), Some(Tok::Func))
+        let word = word_of(t);
+        if word == "nonmutating" && matches!(tokens.get(i + 1).map(|t| &t.tok), Some(Tok::Func))
+            || NO_OP_MODIFIERS.contains(&word) && tokens.get(i + 1).is_some_and(continues_decl)
         {
             newline |= t.newline_before;
             i += 1;
@@ -475,7 +484,14 @@ fn drop_access_modifiers(tokens: Vec<Token>) -> Vec<Token> {
             i = next;
             continue;
         }
+        let named = TYPE_NAMES
+            .iter()
+            .find(|(n, _)| *n == word)
+            .filter(|(n, _)| !declared.contains(n) && !matches!(out.last().map(|t| &t.tok), Some(Tok::Dot)));
         let mut t = t.clone();
+        if let Some((_, name)) = named {
+            t.tok = Tok::Ident(name.to_string());
+        }
         t.newline_before |= newline;
         newline = false;
         out.push(t);
@@ -544,8 +560,38 @@ fn main_actor_marks(tokens: &[Token]) -> (Vec<usize>, bool) {
 /// registers and `Mutex` (see sema/stdlib.rs).
 pub const LIBRARY_MODULES: [&str; 3] = ["Foundation", "_Volatile", "Synchronization"];
 
+/// Modifiers the parser drops: they are about code that can be replaced
+/// while the program runs, constants, and how `self` is passed.
+const NO_OP_MODIFIERS: [&str; 3] = ["dynamic", "_const", "__consuming"];
+
+/// Other names of types, most of them those of C.
+const TYPE_NAMES: [(&str, &str); 15] = [
+    ("Float32", "Float"),
+    ("Float64", "Double"),
+    ("CBool", "Bool"),
+    ("CDouble", "Double"),
+    ("CFloat", "Float"),
+    ("CInt", "Int32"),
+    ("CLong", "Int"),
+    ("CLongLong", "Int64"),
+    ("CShort", "Int16"),
+    ("CSignedChar", "Int8"),
+    ("CUnsignedChar", "UInt8"),
+    ("CUnsignedInt", "UInt32"),
+    ("CUnsignedLong", "UInt"),
+    ("CUnsignedLongLong", "UInt64"),
+    ("CUnsignedShort", "UInt16"),
+];
+
 /// Attributes the parser drops.
-const NO_OP_ATTRIBUTES: [&str; 19] = [
+const NO_OP_ATTRIBUTES: [&str; 26] = [
+    "@concurrent",
+    "@_eagerMove",
+    "@_noEagerMove",
+    "@_borrowed",
+    "@_nonoverride",
+    "@_weakLinked",
+    "@dynamicCallable",
     "@dynamicMemberLookup",
     "@MainActor",
     "@Sendable",
@@ -807,8 +853,11 @@ struct TypeMacro {
     body: Vec<Token>,
 }
 
+/// Names, and where they are.
+type Names = Vec<(String, Span)>;
+
 /// The aliases that are declared at the top level.
-fn type_macros(tokens: &[Token]) -> HashMap<String, TypeMacro> {
+fn type_macros(tokens: &[Token], primaries: &HashMap<String, Vec<String>>) -> HashMap<String, TypeMacro> {
     let is = |i: usize, tok: &Tok| tokens.get(i).is_some_and(|t| t.tok == *tok);
     let mut out = HashMap::new();
     let mut braces = 0usize;
@@ -857,13 +906,17 @@ fn type_macros(tokens: &[Token]) -> HashMap<String, TypeMacro> {
             depth -= matches!(t.tok, Tok::RParen | Tok::RBracket | Tok::Gt) as i32;
             body.push(t.clone());
         }
-        let several = body.iter().any(|t| matches!(t.tok, Tok::Amp | Tok::Op(BinOp::BitAnd)))
-            && body.iter().all(|t| {
-                matches!(
-                    t.tok,
-                    Tok::Ident(_) | Tok::Dot | Tok::Amp | Tok::Op(BinOp::BitAnd) | Tok::Lt | Tok::Gt | Tok::Comma
-                )
-            });
+        // (`typealias Ints = Store<Int>`, a protocol too.)
+        let known = matches!(&body[..], [Token { tok: Tok::Ident(p), .. }, Token { tok: Tok::Lt, .. }, ..]
+            if primaries.contains_key(p));
+        let several = known
+            || body.iter().any(|t| matches!(t.tok, Tok::Amp | Tok::Op(BinOp::BitAnd)))
+                && body.iter().all(|t| {
+                    matches!(
+                        t.tok,
+                        Tok::Ident(_) | Tok::Dot | Tok::Amp | Tok::Op(BinOp::BitAnd) | Tok::Lt | Tok::Gt | Tok::Comma
+                    )
+                });
         let mut end = tokens.last().unwrap().clone();
         end.tok = Tok::Eof;
         body.push(end);
@@ -910,6 +963,8 @@ struct Parser {
     no_trailing: bool,
     /// Inside a `defer` body, which control flow may not leave.
     in_defer: bool,
+    /// In a `_read` or (`true`) `_modify` accessor: where its `yield`s are.
+    yielding: Option<(bool, Vec<Span>)>,
     /// The primary associated types of protocols (`protocol P<A>`).
     primaries: std::rc::Rc<HashMap<String, Vec<String>>>,
     type_macros: std::rc::Rc<HashMap<String, TypeMacro>>,
@@ -1182,6 +1237,7 @@ impl Parser {
         self.in_expr = false;
         let item = match self.peek() {
             Tok::Struct => self.struct_decl().map(|s| Some(Item::Struct(s))),
+            Tok::Func => self.func(false, false).map(|f| Some(Item::Func(f))),
             _ if self.at_enum() => self.enum_decl().map(|e| Some(Item::Enum(e))),
             Tok::Ident(n) if n == "typealias" => self.type_alias(),
             Tok::Ident(n) if n == "protocol" => self.protocol_decl().map(|p| Some(Item::Protocol(p))),
@@ -1790,9 +1846,8 @@ impl Parser {
             && !self.toks[self.pos + 1].newline_before
         {
             self.bump();
-            let protos = self.protocol_list()?;
-            let end = protos.last().unwrap().1;
-            TypeRef { kind: TypeRefKind::Existential(protos), span: start.to(end) }
+            let (protos, same) = self.protocol_list()?;
+            TypeRef { kind: TypeRefKind::Existential(protos, same), span: start.to(self.prev_span()) }
         } else if matches!(self.peek(), Tok::Ident(n) if n == "some")
             && matches!(self.peek_at(1), Tok::Ident(_))
             && !self.toks[self.pos + 1].newline_before
@@ -1881,15 +1936,17 @@ impl Parser {
                     let message = format!("reference to generic type '{name}' requires arguments in <...>");
                     return Err(Diagnostic::error(span, message));
                 }
-                if let Some(protos) = self.several(&name, span, &mut Vec::new(), "")? {
-                    return self.postfix_type(TypeRef { kind: TypeRefKind::Existential(protos), span });
+                let mut same = Vec::new();
+                if let Some(protos) = self.several(&name, span, &mut same, "")? {
+                    return self.postfix_type(TypeRef { kind: TypeRefKind::Existential(protos, same), span });
                 }
                 // `P & Q` is `any P & Q`.
                 if matches!(self.peek(), Tok::Amp | Tok::Op(BinOp::BitAnd)) && matches!(self.peek_at(1), Tok::Ident(_))
                 {
                     self.pos -= 1;
-                    let protos = self.protocol_list()?;
-                    return Ok(TypeRef { kind: TypeRefKind::Existential(protos), span: start.to(self.prev_span()) });
+                    let (protos, same) = self.protocol_list()?;
+                    let kind = TypeRefKind::Existential(protos, same);
+                    return Ok(TypeRef { kind, span: start.to(self.prev_span()) });
                 }
                 // `String.Index` is the library's `__StringIndex`.
                 if name == "String.Index" || name == "Substring.Index" {
@@ -1968,7 +2025,7 @@ impl Parser {
                 let span = t.span.to(self.bump().span);
                 let kind = match &t.kind {
                     TypeRefKind::Name(n) if n == "Any" => {
-                        TypeRefKind::Existential(vec![("__AnyMetatype".into(), span)])
+                        TypeRefKind::Existential(vec![("__AnyMetatype".into(), span)], Vec::new())
                     }
                     _ => TypeRefKind::Generic("__Metatype".into(), vec![t]),
                 };
@@ -2736,10 +2793,11 @@ impl Parser {
         index: Vec<Param>,
     ) -> Result<()> {
         let start = self.span();
-        let is_accessor = |t: &Tok| matches!(t, Tok::Ident(n) if n == "get" || n == "set");
+        let is_accessor =
+            |t: &Tok| matches!(t, Tok::Ident(n) if ["get", "set", "_read", "_modify"].contains(&n.as_str()));
         let is = |t: &Tok, words: &[&str]| matches!(t, Tok::Ident(n) if words.contains(&n.as_str()));
         let special = is(self.peek_at(1), &["get"]) && is(self.peek_at(2), &["async", "throws"])
-            || (*self.peek_at(1) == Tok::Mutating || is(self.peek_at(1), &["nonmutating", "__consuming"]))
+            || (*self.peek_at(1) == Tok::Mutating || is(self.peek_at(1), &["nonmutating", "borrowing", "__consuming"]))
                 && is_accessor(self.peek_at(2));
         if is_accessor(self.peek_at(1)) && *self.peek_at(2) == Tok::LBrace
             || special
@@ -2763,12 +2821,21 @@ impl Parser {
                         nonmutating |= is(self.peek(), &["set"]);
                         continue;
                     }
-                    "__consuming" if is_accessor(self.peek()) => continue,
+                    "__consuming" | "borrowing" if is_accessor(self.peek()) => continue,
                     "get" => {
                         effects.is_async = self.eat_word("async");
                         effects.throws = self.throws_clause()?;
                         let b = self.func_body_block()?;
                         getter = Some((b, self.prev_span()));
+                    }
+                    "_read" => {
+                        let mut b = self.yielding_body(false)?;
+                        yields::settle(&mut b.0, &b.1)?;
+                        getter = getter.or(Some((b.0, self.prev_span())));
+                    }
+                    "_modify" => {
+                        let b = self.yielding_body(true)?.0;
+                        setter = setter.or(Some((yields::YIELDED.to_string(), b, acc_span)));
                     }
                     "set" => {
                         let mut pname = "newValue".to_string();
@@ -3108,6 +3175,48 @@ impl Parser {
         body.methods.push(self.accessor(name, name_span, None, vec![param], set, FuncKind::Setter, false, start));
     }
 
+    /// `lazy var name: T = value` in a function, as a hidden variable and
+    /// one with accessors: puts their tokens in its place.
+    fn lazy_variable(&mut self) -> Result<()> {
+        let from = self.pos;
+        let at = self.bump().span;
+        self.bump(); // var
+        let name = self.ident("variable name")?;
+        let span = self.span();
+        let start = self.pos + 1;
+        let mut ty = None;
+        if self.eat(&Tok::Colon) {
+            self.type_ref()?;
+            ty = Some(self.toks[start..self.pos].to_vec());
+        }
+        self.expect(&Tok::Assign, "to give the 'lazy' variable its value")?;
+        let start = self.pos;
+        let seen = (self.used_params, self.unsafe_spans.len(), self.after.len());
+        let value = self.expr()?;
+        self.used_params = seen.0;
+        self.unsafe_spans.truncate(seen.1);
+        self.after.truncate(seen.2);
+        let Some(ty) = ty.or_else(|| value_type(&value).and_then(|t| type_tokens(&t))) else {
+            return Err(Diagnostic::error(span, "a 'lazy' variable needs a type annotation here"));
+        };
+        let hidden = format!("ts__lazy_{}", name.0);
+        let mut out = wrappers::quote(&format!("var {hidden}: ("), at);
+        out.extend(ty.iter().cloned());
+        out.extend(wrappers::quote(")? = nil; var", at));
+        out.push(Token { tok: Tok::Ident(name.0), span: name.1, newline_before: false, space_before: true });
+        out.extend(wrappers::quote(":", at));
+        out.extend(ty.iter().cloned());
+        out.extend(wrappers::quote(&format!("{{ get {{ if {hidden} == nil {{ let ts__lazyValue:"), at));
+        out.extend(ty);
+        out.extend(wrappers::quote("=", at));
+        out.extend_from_slice(&self.toks[start..self.pos]);
+        let rest = format!("; {hidden} = ts__lazyValue }}; return {hidden}! }} set {{ {hidden} = newValue }} }}");
+        out.extend(wrappers::quote(&rest, at));
+        self.toks.splice(from..self.pos, out);
+        self.pos = from;
+        Ok(())
+    }
+
     /// `lazy var name: T = value`: a hidden optional stored property, set
     /// by a getter the first time it is read.
     fn lazy_property(&mut self, in_class: bool, body: &mut TypeBody) -> Result<()> {
@@ -3117,13 +3226,13 @@ impl Parser {
         if !in_class {
             return Err(Diagnostic::error(start, "'lazy' properties are only supported in classes for now"));
         }
-        if *self.peek() != Tok::Colon {
-            return Err(Diagnostic::error(self.span(), "a 'lazy' property needs a type annotation here"));
-        }
-        self.bump();
-        let ty = self.type_ref()?;
+        let at = self.span();
+        let ty = if self.eat(&Tok::Colon) { Some(self.type_ref()?) } else { None };
         self.expect(&Tok::Assign, "to give the 'lazy' property its value")?;
         let value = self.expr()?;
+        let Some(ty) = ty.or_else(|| value_type(&value)) else {
+            return Err(Diagnostic::error(at, "a 'lazy' property needs a type annotation here"));
+        };
         let span = start.to(self.prev_span());
         let hidden = format!("$lazy_{name}");
         let slot =
@@ -3240,6 +3349,44 @@ impl Parser {
         let body = self.block().and_then(|b| self.built_body(open, b));
         (self.loop_depth, self.switch_depth, self.labels, self.in_defer) = saved;
         body
+    }
+
+    /// The body of a `_read` or `_modify` accessor, and where it yields.
+    fn yielding_body(&mut self, modify: bool) -> Result<(Block, Vec<Span>)> {
+        let at = self.span();
+        let outer = self.yielding.replace((modify, Vec::new()));
+        let body = self.func_body_block();
+        let (_, places) = std::mem::replace(&mut self.yielding, outer).unwrap();
+        let body = body?;
+        // (One that stops the program gives nothing.)
+        let stops = |s: &Stmt| {
+            matches!(&s.kind, StmtKind::Expr(e) if matches!(&e.kind, ExprKind::Call { callee: Callee::Name(n, _), .. }
+                if n == "fatalError" || n == "preconditionFailure"))
+        };
+        if places.is_empty() && !body.stmts.last().is_some_and(stops) {
+            return Err(Diagnostic::error(at, "accessor must yield before returning"));
+        }
+        Ok((body, places))
+    }
+
+    /// `yield x` in a `_read` accessor, or `yield &x` in a `_modify` one.
+    fn yield_stmt(&mut self, modify: bool) -> Result<Stmt> {
+        let start = self.span();
+        self.bump();
+        let kind = if modify {
+            if !self.eat(&Tok::Op(BinOp::BitAnd)) {
+                self.expect(&Tok::Amp, "before what is changed")?;
+            }
+            let target = self.unary()?;
+            let value = Expr::new(ExprKind::Name(yields::YIELDED.into()), target.span);
+            StmtKind::Assign { target, op: AssignOp::Assign, value }
+        } else {
+            StmtKind::Return(Some(self.expr()?))
+        };
+        let span = start.to(self.prev_span());
+        self.yielding.as_mut().unwrap().1.push(span);
+        self.end_of_stmt()?;
+        Ok(Stmt { kind, span })
     }
 
     /// At `@unknown default` or `@unknown case`.
@@ -4416,20 +4563,16 @@ impl Parser {
     }
 
     /// `P & Q & R`
-    fn protocol_list(&mut self) -> Result<Vec<(String, Span)>> {
+    fn protocol_list(&mut self) -> Result<(Names, Vec<AssocReq>)> {
         let mut same = Vec::new();
         let out = self.constraints("", &mut same)?;
-        match same.first() {
-            Some(AssocReq::Same(_, span, _)) => {
-                let message = "protocols with primary associated types are not supported here yet";
-                Err(Diagnostic::error(*span, message))
-            }
+        match same.iter().find(|r| matches!(r, AssocReq::Inherits(..))) {
             Some(AssocReq::Inherits(_, span, t)) => {
                 let TypeRefKind::Generic(name, _) = &t.kind else { unreachable!() };
                 let message = format!("'{name}<...>' is not supported as a constraint here yet");
                 Err(Diagnostic::error(*span, message))
             }
-            _ => Ok(out),
+            _ => Ok((out, same)),
         }
     }
 
@@ -4749,13 +4892,21 @@ impl Parser {
         }
         let start = self.span();
         let at_top = std::mem::take(&mut self.at_top);
-        if *self.peek() == Tok::Func {
+        if !at_top && matches!(self.peek(), Tok::Ident(n) if n == "lazy") && *self.peek_at(1) == Tok::Var {
+            self.lazy_variable()?;
+        }
+        if let Some((modify, _)) = self.yielding
+            && matches!(self.peek(), Tok::Ident(n) if n == "yield")
+        {
+            return self.yield_stmt(modify);
+        }
+        if *self.peek() == Tok::Func && !matches!(self.peek_at(1), Tok::Ident(n) if crate::local_types::is_local(n)) {
             let f = self.func(false, false)?;
             return Ok(Stmt { kind: StmtKind::LocalFunc(Box::new(f)), span: start.to(self.prev_span()) });
         }
         let next = usize::from(matches!(self.peek(), Tok::Ident(n) if n == "final" || n == "indirect"));
         let keyword = match self.peek_at(next) {
-            Tok::Struct | Tok::Enum => true,
+            Tok::Struct | Tok::Enum | Tok::Func => true,
             Tok::Ident(n) => ["class", "actor", "protocol", "typealias"].contains(&n.as_str()),
             _ => false,
         };
@@ -5662,7 +5813,11 @@ impl Parser {
                 self.bump();
                 return self.postfix();
             }
-            Tok::Ident(n) if n == "consume" && matches!(self.peek_at(1), Tok::Ident(_)) => {
+            Tok::Ident(n)
+                if n == "consume"
+                    && matches!(self.peek_at(1), Tok::Ident(_) | Tok::SelfKw)
+                    && !self.toks[self.pos + 1].newline_before =>
+            {
                 self.bump();
                 let operand = self.postfix()?;
                 let span = start.to(operand.span);
@@ -5865,7 +6020,13 @@ impl Parser {
                     if !self.no_trailing
                         && !self.tok().newline_before
                         && !self.observed()
-                        && matches!(e.kind, ExprKind::Call { .. } | ExprKind::Member(..) | ExprKind::Name(_)) =>
+                        && matches!(
+                            e.kind,
+                            ExprKind::Call { .. }
+                                | ExprKind::Member(..)
+                                | ExprKind::Name(_)
+                                | ExprKind::ImplicitMember(..)
+                        ) =>
                 {
                     let start = self.bump().span;
                     let mut closure = self.trailing(true, |p| p.closure(start))?;
@@ -5882,6 +6043,14 @@ impl Parser {
                         ExprKind::Member(base, name, nspan) => Expr::new(
                             ExprKind::Call {
                                 callee: Callee::Method(base, name, nspan),
+                                args: vec![arg],
+                                target: CallTarget::Unresolved,
+                            },
+                            span,
+                        ),
+                        ExprKind::ImplicitMember(name, nspan) => Expr::new(
+                            ExprKind::Call {
+                                callee: Callee::ImplicitMember(name, nspan),
                                 args: vec![arg],
                                 target: CallTarget::Unresolved,
                             },
@@ -6298,6 +6467,7 @@ impl Parser {
                                 labels: Vec::new(),
                                 no_trailing: false,
                                 in_defer: false,
+                                yielding: None,
                                 saw_discard: false,
                                 saw_replaced_self: false,
                                 alias_owner: None,

@@ -34,11 +34,11 @@ func checkFiles(_ files: [String]) -> String {
     var modules: [String] = []
     for f in files {
         let parts = f.split(separator: "=")
-        modules.append(parts.count > 1 ? parts[0] : "")
-        guard let text = try? String(contentsOfFile: parts.last!, encoding: .utf8) else {
+        modules.append(parts.count > 1 ? String(parts[0]) : "")
+        guard let text = try? String(contentsOfFile: String(parts.last!), encoding: .utf8) else {
             return "cannot read \(f)"
         }
-        sources.add(parts.last!, text)
+        sources.add(String(parts.last!), text)
     }
     let root = modules.last!
     var dependencies: [String] = []

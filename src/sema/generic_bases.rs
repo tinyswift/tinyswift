@@ -88,7 +88,8 @@ impl Checker {
             ExprKind::Member(base, ..) | ExprKind::Call { callee: Callee::Method(base, ..), .. } => base,
             _ => return is_implicit_member(e),
         };
-        matches!(&base.kind, ExprKind::Name(n) if self.generic_types.contains_key(n) && self.lookup(n).is_none())
+        is_implicit_member(base)
+            || matches!(&base.kind, ExprKind::Name(n) if self.generic_types.contains_key(n) && self.lookup(n).is_none())
     }
 
     /// The instance of the generic type `name` that `expected` is.

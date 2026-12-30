@@ -484,7 +484,8 @@ pub enum TypeRefKind {
     /// `P<Int>` says what an associated type is.
     Opaque(Vec<(String, Span)>, Vec<AssocReq>),
     /// `any P & Q`.
-    Existential(Vec<(String, Span)>),
+    /// (With what `any P<Int>` says of `P`'s associated types.)
+    Existential(Vec<(String, Span)>, Vec<AssocReq>),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]

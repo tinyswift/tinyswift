@@ -54,6 +54,32 @@ impl Checker {
         }
         let t = Type::existential(protos.iter().map(|p| p.0.clone()).collect());
         let all = self.protocol_closure(t.existential_protos().unwrap());
+        for p in &all {
+            // `protocol IntStore: Store where Item == Int`
+            if self.constrained.contains_key(p) {
+                continue;
+            }
+            let wheres = self.protocols.get(p).map(|d| d.wheres.clone()).unwrap_or_default();
+            let mut known = Vec::new();
+            for r in wheres {
+                let path = r.path();
+                let a = path.strip_prefix("Self.").unwrap_or(&path);
+                if let RequirementKind::Same(t) = &r.kind
+                    && a != "Self"
+                    && !a.contains('.')
+                    && !self.of_self(t, Type::existential(vec![p.clone()]))
+                {
+                    if known.is_empty() {
+                        // (The type can be about `any P` itself.)
+                        self.constrained.insert(p.clone(), (p.clone(), Vec::new()));
+                    }
+                    known.push((a.to_string(), self.resolve_value_type(t)?));
+                }
+            }
+            if !known.is_empty() {
+                self.constrained.insert(p.clone(), (p.clone(), known));
+            }
+        }
         self.any_setter |= all.iter().filter_map(|p| self.protocols.get(p)).any(|d| d.props.iter().any(|p| p.settable));
         if let Type::Existential(tid) = t
             && self.existentials_pending.contains(&tid)
@@ -64,6 +90,103 @@ impl Checker {
         Ok(t)
     }
 
+    /// `any P<Int> & Q`: `same` says what associated types are.
+    pub(super) fn constrained_type(&mut self, protos: &[(String, Span)], same: &[AssocReq]) -> Result<Type> {
+        if same.is_empty() {
+            return self.existential_type(protos);
+        }
+        self.existential_type(protos)?;
+        let mut all = protos.to_vec();
+        let mut left: Vec<&AssocReq> = same.iter().collect();
+        for (p, span) in &mut all {
+            let Some(d) = self.protocols.get(p) else { continue };
+            let mut primary: Vec<String> = d.primary.iter().map(|p| p.0.clone()).collect();
+            if primary.is_empty() && self.is_library_protocol(p) {
+                primary.push("Element".into());
+            }
+            let mut known = Vec::new();
+            for a in primary {
+                let Some(i) = left.iter().position(|r| matches!(r, AssocReq::Same(m, ..) if *m == a)) else { continue };
+                let AssocReq::Same(_, _, t) = left.remove(i) else { unreachable!() };
+                let t = self.resolve_value_type(t)?;
+                if has_unknown(t) {
+                    return Ok(Type::Unknown);
+                }
+                known.push((a, t));
+            }
+            if known.is_empty() {
+                continue;
+            }
+            let args: Vec<String> = known.iter().map(|(_, t)| swift_type_name(*t)).collect();
+            let name = format!("{p}<{}>", args.join(", "));
+            if !self.protocols.contains_key(&name) {
+                let decl = ProtocolDecl {
+                    name: name.clone(),
+                    name_span: *span,
+                    parents: vec![(p.clone(), *span)],
+                    funcs: Vec::new(),
+                    props: Vec::new(),
+                    assoc: Vec::new(),
+                    primary: Vec::new(),
+                    wheres: Vec::new(),
+                };
+                self.protocols.insert(name.clone(), decl);
+                self.constrained.insert(name.clone(), (p.clone(), known));
+            }
+            *p = name;
+        }
+        self.existential_type(&all)
+    }
+
+    /// What the associated types of the `any P<Int>` type `any` are known
+    /// to be.
+    pub(super) fn bounds(&self, any: Type) -> HashMap<String, Type> {
+        if self.constrained.is_empty() {
+            return HashMap::new();
+        }
+        let all = self.protocol_closure(any.existential_protos().unwrap_or_default());
+        let known = all.iter().filter_map(|p| self.constrained.get(p)).flat_map(|(_, known)| known);
+        known.flat_map(|(a, t)| [(a.clone(), *t), (format!("Self.{a}"), *t)]).collect()
+    }
+
+    /// Binds what `t` says about the parameters in `any P<T>`.
+    pub(super) fn unify_bounds(
+        &mut self,
+        tr: &TypeRef,
+        t: Type,
+        names: &[String],
+        bound: &mut HashMap<String, Type>,
+        span: Span,
+    ) -> Result<()> {
+        let (tr, t) = match &tr.kind {
+            TypeRefKind::Optional(inner, _) => (&**inner, t.optional_inner().unwrap_or(t)),
+            _ => (tr, t),
+        };
+        let TypeRefKind::Existential(_, same) = &tr.kind else { return Ok(()) };
+        for r in same {
+            let AssocReq::Same(a, _, want) = r else { continue };
+            let known = match t.existential_protos() {
+                Some(_) => self.bounds(t).get(a).copied(),
+                None => self.member_type(t, a, span).ok(),
+            };
+            if let Some(known) = known {
+                unify(want, known, names, bound, span, &self.instance_args)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether the values of type `have` have the associated types that `p`,
+    /// a protocol of an `any` type that `have` conforms to, says.
+    fn has_bounds(&mut self, have: Type, p: &str) -> bool {
+        let Some((_, known)) = self.constrained.get(p).cloned() else { return true };
+        let own = have.existential_protos().map(|_| self.bounds(have));
+        known.iter().all(|(a, t)| match &own {
+            Some(own) => own.get(a) == Some(t),
+            None => self.member_type(have, a, Span::default()).is_ok_and(|m| m == *t),
+        })
+    }
+
     /// The requirements callable on values of the existential type `t`.
     pub(super) fn existential_reqs(&mut self, t: Type) -> Result<Vec<Req>> {
         let Type::Existential(tid) = t else { unreachable!() };
@@ -71,7 +194,8 @@ impl Checker {
             return Ok(r.clone());
         }
         self.existentials_pending.insert(tid);
-        let reqs = self.collect_reqs(t);
+        let bounds = self.bounds(t);
+        let reqs = self.within_names(&bounds, |c| c.collect_reqs(t));
         self.existentials_pending.remove(&tid);
         let reqs = reqs?;
         self.existentials.insert(tid, reqs.clone());
@@ -173,8 +297,21 @@ impl Checker {
     }
 
     /// Whether a value of type `have` can be wrapped as `want` (`any P`).
-    pub(super) fn erasable(&self, have: Type, want: Type) -> bool {
-        let Some(ps) = want.existential_protos() else { return false };
+    pub(super) fn erasable(&mut self, have: Type, want: Type) -> bool {
+        let Some(mut ps) = want.existential_protos() else { return false };
+        if !self.constrained.is_empty() && have != want {
+            let bound: Vec<String> = ps.iter().filter(|p| self.constrained.contains_key(*p)).cloned().collect();
+            for p in ps.iter_mut() {
+                if let Some((base, _)) = self.constrained.get(p) {
+                    p.clone_from(base);
+                }
+            }
+            return self.erases(have, want, ps) && bound.iter().all(|p| self.has_bounds(have, p));
+        }
+        self.erases(have, want, ps)
+    }
+
+    fn erases(&self, have: Type, want: Type, ps: Vec<String>) -> bool {
         match have {
             Type::Existential(_) => {
                 let all = self.protocol_closure(have.existential_protos().unwrap());

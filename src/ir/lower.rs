@@ -4831,6 +4831,12 @@ impl<'a> FnBuilder<'a> {
                 self.release(&vals[2..]);
                 None
             }
+            "_tsFindCharacter" if args[0].value.ty == Type::String => {
+                let r = self.emit_call("rt:_tsFindCharacter", vals.clone(), &[Type::Int])[0];
+                self.release(&vals[..1]);
+                self.release(&vals[2..]);
+                Some(r)
+            }
             "_tsStrCount" | "_tsGraphemeEnd" | "_tsGraphemeStart" | "_tsScalarStart" | "_tsSubstring"
             | "_tsCharacterAt"
                 if args[0].value.ty == Type::String =>

@@ -3,6 +3,8 @@
 //! moves its declaration to the top level. (As with other marks, messages
 //! and output leave it out.) What such a type may not use is noted here:
 //! the variables around it, and the parameters of a generic function.
+//! A generic function in another one that is not generic is moved the same
+//! way.
 
 use std::collections::HashSet;
 
@@ -13,6 +15,11 @@ use crate::modules::MARK;
 
 /// What follows the mark, before the place, in the name of a local type.
 pub const LOCAL: &str = "0t";
+
+/// Whether a declaration was renamed here (and not by its module).
+pub fn is_local(name: &str) -> bool {
+    name.split(MARK).any(|part| part.starts_with(LOCAL))
+}
 
 /// Generic types and protocols of the library that can be extended.
 const LIBRARY: [&str; 7] = ["Array", "Dictionary", "Optional", "Set", "Sequence", "Comparable", "Equatable"];
@@ -129,7 +136,7 @@ pub fn rename(tokens: &mut [Token]) -> Result<Vec<LocalType>> {
     let mut generic: Option<HashSet<String>> = None;
     // What the next `{` starts.
     let mut members: Option<(bool, Option<usize>)> = None;
-    let mut func: Option<(String, bool)> = None;
+    let mut func: Option<(String, bool, Option<usize>)> = None;
     let mut names: Vec<(String, bool)> = Vec::new();
     // In the header of a statement, as in `if let x = y {`.
     let mut header = false;
@@ -177,8 +184,9 @@ pub fn rename(tokens: &mut [Token]) -> Result<Vec<LocalType>> {
         }
         match &tokens[i].tok {
             Tok::LBrace => {
-                let (type_generic, local) = members.unwrap_or_default();
+                let (type_generic, mut local) = members.unwrap_or_default();
                 let f = func.take();
+                local = local.or(f.as_ref().and_then(|f| f.2));
                 let generic = type_generic || f.as_ref().is_some_and(|f| f.1);
                 let mut names = std::mem::take(&mut names);
                 if members.is_none() && f.is_none() && !header {
@@ -225,10 +233,26 @@ pub fn rename(tokens: &mut [Token]) -> Result<Vec<LocalType>> {
                 };
                 let own = tokens.get(after).is_some_and(|t| t.tok == Tok::Lt);
                 let (text, some, params) = signature(tokens, &name, after);
+                let mut local = None;
+                let around = braces.iter().any(|b| b.generic);
+                let method = braces.iter().any(|b| b.members);
                 if let Some(b) = braces.last_mut().filter(|b| !b.members) {
-                    b.names.push((name, true));
+                    if (own || some) && !around {
+                        let at = tokens[i + 1].span;
+                        // (Two of one name are overloads.)
+                        let real = match found.iter().find(|f| f.from == b.open && f.name == name) {
+                            Some(f) => f.real.clone(),
+                            None => format!("{name}{MARK}{LOCAL}{}", at.start),
+                        };
+                        found.push(Found { name, real, from: b.open, to: tokens.len() });
+                        local = Some(locals.len());
+                        let names = if method { vec![("self".to_string(), false)] } else { Vec::new() };
+                        locals.push(LocalType { kind: "func", body: at, names });
+                    } else {
+                        b.names.push((name, true));
+                    }
                 }
-                func = Some((text, own || some));
+                func = Some((text, own || some, local));
                 names = params;
             }
             // (A requirement of a protocol has no body.)
@@ -310,6 +334,9 @@ pub fn check_use(types: &[LocalType], name: &str, span: Span) -> Result<()> {
             return Err(Diagnostic::error(
                 span,
                 match func {
+                    _ if t.kind == "func" => {
+                        format!("using '{name}' in a generic function declared next to it is not supported yet")
+                    }
                     true => {
                         format!("using the local function '{name}' in a type declared next to it is not supported yet")
                     }

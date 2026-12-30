@@ -154,7 +154,12 @@ struct OperatorTable {
             if isPunct(at, "=") {
                 let body = aliasBody(tokens, at + 1)
                 let marks = [".", "&", "<", ">", ","]
-                let several = body.contains { isPunctToken($0, in: ["&"]) }
+                // (`typealias Ints = Store<Int>`, a protocol too.)
+                var known = false
+                if body.count > 1, case .ident(let p) = body[0].tok, primary[p] != nil {
+                    known = isPunctToken(body[1], in: ["<"])
+                }
+                let several = known || body.contains { isPunctToken($0, in: ["&"]) }
                     && body.allSatisfy { isPunctToken($0, in: marks) || isNameToken($0) }
                 severalAliases = severalAliases || several
                 let last = tokens[tokens.count - 1]
@@ -589,15 +594,21 @@ func isTypeName(_ tokens: [Token], _ i: Int) -> Bool {
     return false
 }
 
-// Where the first `Any` in `tokens` is, or `any P`: what makes a value of any
-// type one.
+// Where the first `Any`, `any P` or cast in `tokens` is: what makes a value
+// of any type one.
 func firstAny(_ tokens: [Token]) -> Int {
     for k in 0..<tokens.count {
         let t = tokens[k]
         switch t.tok {
         case .ident(let n):
-            if n == "Any" || n == "AnyHashable" {
+            if n == "Any" || n == "AnyHashable" || n == "is" {
                 return t.at
+            }
+            if n == "as" && k + 1 < tokens.count {
+                let bound = k > 1 && (isPunctToken(tokens[k - 2], "let") || isPunctToken(tokens[k - 2], "var"))
+                if bound || isPunctToken(tokens[k + 1], "?") || isPunctToken(tokens[k + 1], "!") {
+                    return t.at
+                }
             }
             if protocolsInAny.contains(n) && isTypeName(tokens, k) {
                 return t.at
@@ -628,7 +639,7 @@ func resolveOperators(_ all: [[Token]]) throws -> ([[Token]], OperatorTable) {
     var table = OperatorTable()
     var kept: [[Token]] = []
     for tokens in all {
-        kept.append(table.unavailable.drop(tokens))
+        kept.append(unmarkBranches(table.unavailable.drop(tokens)))
     }
     kept = try expandPacks(kept)
     let (files, localTypes) = try renameLocalTypes(kept)

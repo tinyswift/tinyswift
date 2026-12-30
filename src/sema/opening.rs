@@ -194,7 +194,7 @@ func __c{n}({own}) {effects}{result}{{
         Ok(self.all_sigs[&sig].clone())
     }
 
-    fn within_names<T>(&mut self, names: &HashMap<String, Type>, f: impl FnOnce(&mut Self) -> T) -> T {
+    pub(super) fn within_names<T>(&mut self, names: &HashMap<String, Type>, f: impl FnOnce(&mut Self) -> T) -> T {
         let mut inner = self.type_params.clone();
         inner.extend(names.iter().map(|(k, v)| (k.clone(), *v)));
         let saved = std::mem::replace(&mut self.type_params, inner);
@@ -245,18 +245,28 @@ func __c{n}({own}) {effects}{result}{{
                 return self.assoc_bound(n, any);
             }
             TypeRefKind::Optional(inner, _) => return Some(Type::optional(self.covariant(inner, any)?)),
+            TypeRefKind::Opaque(protos, same) => {
+                let any = TypeRef { kind: TypeRefKind::Existential(protos.clone(), same.clone()), span: t.span };
+                return self.resolve_type(&any).ok();
+            }
             _ => {}
         }
-        (!self.of_self(t, any)).then(|| self.resolve_type(t).ok()).flatten()
+        if self.of_self(t, any) {
+            return None;
+        }
+        let bounds = self.bounds(any);
+        self.within_names(&bounds, |c| c.resolve_type(t)).ok()
     }
 
     /// Whether the type `t` in a member of the protocols of `any` has `Self`
     /// or an associated type in it.
     pub(super) fn of_self(&self, t: &TypeRef, any: Type) -> bool {
         let mut names = HashSet::from(["Self".to_string()]);
+        let bounds = self.bounds(any);
         for p in self.protocol_closure(any.existential_protos().unwrap_or_default()) {
             names.extend(self.protocols.get(&p).iter().flat_map(|d| d.assoc.iter().map(|a| a.name.clone())));
         }
+        names.retain(|n| !bounds.contains_key(n));
         fn has(t: &TypeRef, names: &HashSet<String>) -> bool {
             match &t.kind {
                 TypeRefKind::Name(n) => names.contains(n),
@@ -265,7 +275,9 @@ func __c{n}({own}) {effects}{result}{{
                 TypeRefKind::Tuple(es) => es.iter().any(|(_, t)| has(t, names)),
                 TypeRefKind::Func(ps, r, ..) => ps.iter().any(|p| has(p, names)) || has(r, names),
                 TypeRefKind::Generic(_, args) => args.iter().any(|a| has(a, names)),
-                TypeRefKind::Opaque(..) | TypeRefKind::Existential(_) => false,
+                // (Another type for each `Self`.)
+                TypeRefKind::Opaque(..) => true,
+                TypeRefKind::Existential(_, same) => constraints::same_types(same).any(|t| has(t, names)),
             }
         }
         has(t, &names)
@@ -273,6 +285,9 @@ func __c{n}({own}) {effects}{result}{{
 
     /// The `any Q` that the associated type `name` of `any` is known to be.
     fn assoc_bound(&mut self, name: &str, any: Type) -> Option<Type> {
+        if let Some(t) = self.bounds(any).get(name) {
+            return Some(*t);
+        }
         let mut found = false;
         let mut all: Vec<(String, Span)> = Vec::new();
         for p in self.protocol_closure(any.existential_protos()?) {
@@ -295,7 +310,16 @@ func __c{n}({own}) {effects}{result}{{
         let ps = self.protocol_closure(any.existential_protos().unwrap_or_default());
         let required = ps.iter().filter_map(|p| self.protocols.get(p)).flat_map(|d| d.funcs.iter());
         let added = ps.iter().filter_map(|p| self.proto_ext_members.get(p)).flatten();
-        required.chain(added).filter(|f| is_named(&f.name, name)).cloned().collect()
+        let mut all: Vec<FuncDecl> = required.chain(added).filter(|f| is_named(&f.name, name)).cloned().collect();
+        let bounds = self.written_bounds(any);
+        if !bounds.is_empty() {
+            for f in &mut all {
+                for t in f.params.iter_mut().map(|p| &mut p.ty).chain(&mut f.ret) {
+                    *t = standins::replaced(t, &bounds);
+                }
+            }
+        }
+        all
     }
 
     /// The property `name` that the protocols of `any` require.
@@ -304,7 +328,15 @@ func __c{n}({own}) {effects}{result}{{
         let all = ps.iter().filter_map(|p| self.protocols.get(p)).flat_map(|d| d.props.iter());
         let mut all = all.filter(|p| p.name == name && !p.is_static);
         let first = all.next()?;
-        Some(all.find(|p| p.settable).unwrap_or(first).clone())
+        let mut p = all.find(|p| p.settable).unwrap_or(first).clone();
+        p.ty = standins::replaced(&p.ty, &self.written_bounds(any));
+        Some(p)
+    }
+
+    /// `bounds`, as they are written.
+    fn written_bounds(&self, any: Type) -> Vec<(String, TypeRef)> {
+        let bounds = self.bounds(any).into_iter();
+        bounds.map(|(n, t)| (n, self.written(t, Span::default()))).collect()
     }
 
     /// The error for a member that needs to know what an `any P` holds.
@@ -585,7 +617,11 @@ func __c{n}({own}) {effects}{result}{{
         }
         let mut names = outer.clone();
         names.extend(bound.iter().map(|(k, v)| (k.clone(), *v)));
-        let ret = match &decl.ret {
+        // (`[S.Element]` of an `any Collection<Int>` is an `[Int]`.)
+        let known: Vec<(String, TypeRef)> =
+            self.written_bounds(any).into_iter().map(|(a, t)| (format!("{open}.{a}"), t)).collect();
+        let result = decl.ret.as_ref().map(|t| standins::replaced(t, &known));
+        let ret = match &result {
             None => Type::Void,
             Some(t) => match &t.kind {
                 TypeRefKind::Name(n) if n == open => any,
@@ -758,7 +794,7 @@ func __c{n}({own}) {effects}{result}{{
 }
 
 /// `e`, which is checked and a `t`, as part of what is not.
-fn checked(mut e: Expr, t: Type) -> Expr {
+pub(super) fn checked(mut e: Expr, t: Type) -> Expr {
     let span = e.span;
     e.ty = t;
     let mut c = Expr::new(ExprKind::Checked(Box::new(e)), span);

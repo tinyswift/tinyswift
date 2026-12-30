@@ -73,6 +73,11 @@ impl Conditions {
     pub fn is_wasm(&self) -> bool {
         self.arch == "wasm32"
     }
+
+    /// Whether addresses have 32 bits.
+    fn has_small_pointers(&self) -> bool {
+        ["wasm32", "arm", "armv7", "armv7em", "riscv32"].contains(&self.arch.as_str())
+    }
 }
 
 /// An `#if` whose `#endif` has not come yet.
@@ -225,7 +230,8 @@ impl Condition<'_> {
         }
         let v = match name.as_str() {
             "swift" | "compiler" => self.version()?,
-            "os" | "arch" | "canImport" | "targetEnvironment" | "hasFeature" | "hasAttribute" => {
+            "os" | "arch" | "canImport" | "targetEnvironment" | "hasFeature" | "hasAttribute" | "_runtime"
+            | "_endian" | "_pointerBitWidth" => {
                 let a = self.next("a name")?;
                 let Tok::Ident(arg) = &a.tok else {
                     return Err(Diagnostic::error(a.span, format!("expected a name in '{name}(...)'")));
@@ -234,6 +240,9 @@ impl Condition<'_> {
                 match name.as_str() {
                     "os" => arg == self.conditions.os,
                     "arch" => arg == self.conditions.arch,
+                    "_runtime" => arg == "_Native",
+                    "_endian" => arg == "little",
+                    "_pointerBitWidth" => arg == if self.conditions.has_small_pointers() { "_32" } else { "_64" },
                     "canImport" => {
                         crate::parser::LIBRARY_MODULES.contains(&arg.as_str()) || self.modules.contains(&arg)
                     }
@@ -336,6 +345,7 @@ mod tests {
             ("canImport(Foundation)", true),
             ("canImport(Net) && !canImport(UIKit)", true),
             ("arch(wasm32)", true),
+            ("_runtime(_ObjC) || !_endian(little) || _pointerBitWidth(_64)", false),
         ] {
             let src = format!("#if {cond}\nyes\n#endif");
             assert_eq!(names(&src, &c).unwrap() == "yes", want, "{cond}");

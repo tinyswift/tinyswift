@@ -5,7 +5,7 @@ Swift. These checks run in CI on every pull request.
 
 | Check | What it compares with |
 | --- | --- |
-| Swift's own tests | The Swift 6.2 compiler's test suite, cut into 17,185 pieces |
+| Swift's own tests | The Swift 6.2 compiler's test suite, cut into 18,910 pieces |
 | Swift's own benchmarks | The 182 files of Swift's `benchmark/single-source`, which check their own results |
 | Swift compatibility | Every program of `tests/run` and `examples`, and hundreds of invalid ones, compiled by Swift 6.2 |
 | Differential testing | Random programs, on every back end and with Swift 6.2 |
@@ -20,9 +20,9 @@ small programs, and runs each with tinyswift. No test file is copied here.
 
 | Kind | As in Swift | Not supported | Wrong |
 | --- | ---: | ---: | ---: |
-| Checks of the type checker: a declaration that must be accepted, or rejected on a given line | 11,922 | 3,941 | 159 |
-| Unit tests of the standard library | 196 | 733 | 1 |
-| Programs whose output is checked | 75 | 154 | 4 |
+| Checks of the type checker: a declaration that must be accepted, or rejected on a given line | 13,564 | 3,991 | 192 |
+| Unit tests of the standard library | 207 | 722 | 1 |
+| Programs whose output is checked | 78 | 148 | 7 |
 
 * *Not supported* means that tinyswift reports an error for valid Swift. It
   never means a program that misbehaves.
@@ -39,7 +39,7 @@ small programs, and runs each with tinyswift. No test file is copied here.
 ## Swift's own benchmarks
 
 `scripts/swift-bench.py` builds them with the LLVM, C and Cranelift back ends:
-75 of 182 files run and give the right results, and the others use something
+81 of 182 files run and give the right results, and the others use something
 that is not supported.
 
 `--time` compares their speed with `swiftc -O`, as the workflow "Swift's own
@@ -65,10 +65,10 @@ The features that Swift's tests use most and tinyswift lacks:
 
 * **Types:** tuples and functions as an `Any`, types of protocols
   (`P.Type`) and of objects whose class has subclasses as values,
-  `Substring`, generic types nested in generic ones, generic functions
-  inside functions.
-* **Protocols:** `Dictionary` as a `Collection`, `any Collection<Int>`,
-  custom `StringInterpolation` types.
+  generic types nested in generic ones, generic functions that use the
+  variables of the function around them.
+* **Protocols:** `Dictionary` as a `Collection`, arrays as an
+  `any Collection`, custom `StringInterpolation` types.
 * **Declarations:** macros; several property wrappers on one variable, and
   wrappers of parameters; result builders whose `buildEither` has a type
   parameter that only the other branch says.

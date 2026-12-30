@@ -915,11 +915,10 @@ impl Resolver<'_> {
                 }
                 args.iter_mut().try_for_each(|a| self.type_ref(a))
             }
-            TypeRefKind::Opaque(ps, same) => {
+            TypeRefKind::Opaque(ps, same) | TypeRefKind::Existential(ps, same) => {
                 self.names(ps)?;
                 self.associated(same)
             }
-            TypeRefKind::Existential(ps) => self.names(ps),
         }
     }
 

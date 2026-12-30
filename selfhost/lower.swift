@@ -839,6 +839,9 @@ final class Lower {
         if case .void = v.ty {
             return try coerce(asValue(v), want)
         }
+        if case .string = want, c.isSubstring(v.ty) {
+            return try lower(.member(held(v), "description"), want)
+        }
         if let how = c.pathConversion(v.ty, want) {
             return try lower(.member(held(v), how), want)
         }

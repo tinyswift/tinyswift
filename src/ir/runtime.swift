@@ -1627,6 +1627,13 @@ func _tsNextPiece(_ s: Int, _ start: Int, _ sep: Int) -> (Int, Int) {
     return (n, n + 1)
 }
 
+/// Where the next character `c` of `s` starts, from byte offset `start` on;
+/// the end of `s` if there is none.
+func _tsFindCharacter(_ s: Int, _ start: Int, _ c: Int) -> Int {
+    let (at, _) = _tsNextPiece(s, start, c)
+    return at
+}
+
 // ---- hashing ------------------------------------------------------------------
 // Dictionary keys hash with SplitMix64's finalizer over the value's bits, or
 // over a string's bytes folded into a word. (Dictionaries keep the order of

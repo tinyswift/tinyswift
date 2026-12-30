@@ -8,7 +8,8 @@ use crate::ast::{Arg, CallTarget, Callee, Expr, ExprKind, Item, Program};
 use crate::diag::{Diagnostic, Result};
 
 /// Slices, and the members of built-in types that `library_members` finds.
-const MEMBERS: &str = concat!(include_str!("members.swift"), "\n", include_str!("numbers.swift"));
+const MEMBERS: &str =
+    concat!(include_str!("members.swift"), "\n", include_str!("numbers.swift"), "\n", include_str!("substring.swift"));
 /// Raw values, literals and option sets.
 const LITERALS: &str = include_str!("literals.swift");
 
@@ -371,22 +372,17 @@ func __tsSignum(_ x: Int) -> Int {
 func __tsQuotientAndRemainder(_ x: Int, dividingBy other: Int) -> (quotient: Int, remainder: Int) {
     return (x / other, x % other)
 }
-func __tsStrDropFirst(_ s: String, _ k: Int = 1) -> String {
-    precondition(k >= 0, "Can't drop a negative number of elements from a collection")
-    return _tsSubstring(s, __tsStrAdvance(s, 0, k), _tsStrCount(s))
+func __tsStrDropFirst(_ s: String, _ k: Int = 1) -> Substring {
+    return Substring(s).dropFirst(k)
 }
-func __tsStrDropLast(_ s: String, _ k: Int = 1) -> String {
-    precondition(k >= 0, "Can't drop a negative number of elements from a collection")
-    return _tsSubstring(s, 0, __tsStrRetreat(s, _tsStrCount(s), k))
+func __tsStrDropLast(_ s: String, _ k: Int = 1) -> Substring {
+    return Substring(s).dropLast(k)
 }
-func __tsStrPrefix(_ s: String, _ k: Int) -> String {
-    precondition(k >= 0, "Can't take a prefix of negative length from a collection")
-    return _tsSubstring(s, 0, __tsStrAdvance(s, 0, k))
+func __tsStrPrefix(_ s: String, _ k: Int) -> Substring {
+    return Substring(s).prefix(k)
 }
-func __tsStrSuffix(_ s: String, _ k: Int) -> String {
-    precondition(k >= 0, "Can't take a suffix of negative length from a collection")
-    let n = _tsStrCount(s)
-    return _tsSubstring(s, __tsStrRetreat(s, n, k), n)
+func __tsStrSuffix(_ s: String, _ k: Int) -> Substring {
+    return Substring(s).suffix(k)
 }
 // The byte offset `k` characters after or before the offset `i`, or the
 // end of `s` that is nearer.
@@ -409,9 +405,7 @@ func __tsStrRetreat(_ s: String, _ i: Int, _ k: Int) -> Int {
     }
     return at
 }
-// `String.Index`: the offset of a character's first byte (indices of a
-// string and of its substrings are not shared, a known difference from
-// Swift).
+// `String.Index`: the offset of a character's first byte.
 struct __StringIndex: Comparable {
     let _offset: Int
     static func < (a: __StringIndex, b: __StringIndex) -> Bool {
@@ -517,60 +511,45 @@ func __tsStrLastIndexOf(_ s: String, of x: Character) -> __StringIndex? {
     }
     return nil
 }
-func __tsStrSliceIndex(_ s: String, _ lo: __StringIndex, _ hi: __StringIndex) -> String {
+func __tsStrSliceIndex(_ s: String, _ lo: __StringIndex, _ hi: __StringIndex) -> Substring {
     precondition(
         lo._offset >= 0 && lo._offset <= hi._offset && hi._offset <= _tsStrCount(s),
         "String index range is out of bounds")
-    return _tsSubstring(s, _tsScalarStart(s, lo._offset), _tsScalarStart(s, hi._offset))
+    return Substring(__base: s, __lo: _tsScalarStart(s, lo._offset), __hi: _tsScalarStart(s, hi._offset))
 }
-func __tsStrSliceThrough(_ s: String, _ lo: __StringIndex, _ hi: __StringIndex) -> String {
+func __tsStrSliceAll(_ s: String) -> Substring {
+    return Substring(s)
+}
+func __tsStrSliceThrough(_ s: String, _ lo: __StringIndex, _ hi: __StringIndex) -> Substring {
     return __tsStrSliceIndex(s, lo, __tsStrIndexAfter(s, after: hi))
 }
-func __tsStrInRange(_ s: String, _ r: Range<__StringIndex>) -> String {
+func __tsStrInRange(_ s: String, _ r: Range<__StringIndex>) -> Substring {
     return __tsStrSliceIndex(s, r.lowerBound, r.upperBound)
 }
-func __tsStrInClosedRange(_ s: String, _ r: ClosedRange<__StringIndex>) -> String {
+func __tsStrInClosedRange(_ s: String, _ r: ClosedRange<__StringIndex>) -> Substring {
     return __tsStrSliceThrough(s, r.lowerBound, r.upperBound)
 }
-func __tsStrPrefixUpTo(_ s: String, upTo i: __StringIndex) -> String {
+func __tsStrPrefixUpTo(_ s: String, upTo i: __StringIndex) -> Substring {
     return __tsStrSliceIndex(s, __StringIndex(_offset: 0), i)
 }
-func __tsStrPrefixThrough(_ s: String, through i: __StringIndex) -> String {
+func __tsStrPrefixThrough(_ s: String, through i: __StringIndex) -> Substring {
     return __tsStrPrefixUpTo(s, upTo: __tsStrIndexAfter(s, after: i))
 }
-func __tsStrSuffixFrom(_ s: String, from i: __StringIndex) -> String {
+func __tsStrSuffixFrom(_ s: String, from i: __StringIndex) -> Substring {
     return __tsStrSliceIndex(s, i, __tsStrEndIndex(s))
 }
 func __tsStrSplit(
     _ s: String, separator: Character, maxSplits: Int = Int.max, omittingEmptySubsequences: Bool = true
-) -> [String] {
-    return __tsStrSplitWhere(s, maxSplits: maxSplits, omittingEmptySubsequences: omittingEmptySubsequences) {
-        $0 == separator
-    }
+) -> [Substring] {
+    return Substring(s).split(
+        separator: separator, maxSplits: maxSplits, omittingEmptySubsequences: omittingEmptySubsequences)
 }
 func __tsStrSplitWhere(
     _ s: String, maxSplits: Int = Int.max, omittingEmptySubsequences: Bool = true,
     whereSeparator isSeparator: (Character) throws -> Bool
-) rethrows -> [String] {
-    precondition(maxSplits >= 0, "Must take zero or more splits")
-    var out: [String] = []
-    let n = _tsStrCount(s)
-    var start = 0
-    var i = 0
-    while i < n && out.count < maxSplits {
-        let after = _tsGraphemeEnd(s, i)
-        if try isSeparator(_tsCharacterAt(s, i)) {
-            if i > start || !omittingEmptySubsequences {
-                out.append(_tsSubstring(s, start, i))
-            }
-            start = after
-        }
-        i = after
-    }
-    if start < n || !omittingEmptySubsequences {
-        out.append(_tsSubstring(s, start, n))
-    }
-    return out
+) rethrows -> [Substring] {
+    return try Substring(s).split(
+        maxSplits: maxSplits, omittingEmptySubsequences: omittingEmptySubsequences, whereSeparator: isSeparator)
 }
 func __tsStrStarts(_ s: String, with prefix: String) -> Bool {
     return s.hasPrefix(prefix)

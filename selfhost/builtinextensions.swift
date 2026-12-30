@@ -47,6 +47,8 @@ func conformsAlready(_ n: String, _ p: String) -> Bool {
         return n == "String" || n == "Array"
     case "RandomAccessCollection", "MutableCollection":
         return n == "Array"
+    case "StringProtocol":
+        return n == "String"
     default:
         return false
     }

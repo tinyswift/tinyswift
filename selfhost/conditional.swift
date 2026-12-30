@@ -208,7 +208,8 @@ struct Condition {
         switch name {
         case "swift", "compiler":
             v = try version()
-        case "os", "arch", "canImport", "targetEnvironment", "hasFeature", "hasAttribute":
+        case "os", "arch", "canImport", "targetEnvironment", "hasFeature", "hasAttribute", "_runtime", "_endian",
+                "_pointerBitWidth":
             let a = try next("a name")
             guard case .ident(let arg) = a.tok else {
                 throw ParseError(message: "expected a name in '\(name)(...)'", at: a.at)
@@ -218,6 +219,14 @@ struct Condition {
                 v = arg == conditions.os
             case "arch":
                 v = arg == conditions.arch
+            case "_runtime":
+                v = arg == "_Native"
+            case "_endian":
+                v = arg == "little"
+            case "_pointerBitWidth":
+                // Whether addresses have 32 bits.
+                let small = ["wasm32", "arm", "armv7", "armv7em", "riscv32"].contains(conditions.arch)
+                v = arg == (small ? "_32" : "_64")
             case "canImport":
                 v = arg == "Foundation" || arg == "_Volatile" || arg == "Synchronization"
                     || conditions.modules.contains(arg)

@@ -143,7 +143,7 @@ extension Lower {
             e = c.calledGetter(e)
         }
         if c.callableTypes {
-            e = c.calledValue(e)
+            e = try c.calledValue(e)
         }
         e = c.intended(e)
         if !c.implicitNames.isEmpty {
@@ -155,7 +155,10 @@ extension Lower {
     func lower(_ e0: Expr, _ expected: Ty?) throws -> Val {
         let around = c.enter(e0)
         defer { c.access.place = around }
-        let e = try prepared(e0)
+        var e = try prepared(e0)
+        if let t = withoutOptionals(expected), let chain = c.implicitChain(e, t) {
+            e = chain
+        }
         switch e.kind {
         case .paren(let x), .awaitExpr(let x), .tryExpr("plain", let x):
             return try lower(x, expected)
@@ -1211,8 +1214,8 @@ extension Lower {
             throw missing("this cast")
         }
         let target = try c.resolveValue(ref)
-        if case .optional(.existential) = try typeOf(x, nil) {
-            return try lower(heldCast(x, kind, ref, e), nil)
+        if let other = c.otherCast(x, kind, ref, try typeOf(x, nil), target, e) {
+            return try lower(other, nil)
         }
         let v = try lower(x, nil)
         guard c.memberOwner(target) != nil else {
@@ -1358,7 +1361,7 @@ extension Lower {
     // `s[i..<j]` on a string (an array's is a call of the library).
     func sliceValue(_ base: Expr, _ bounds: [Arg]) throws -> Val {
         if bounds.isEmpty {
-            return try lower(base, nil)
+            return try lower(.call(.name("__tsStrSliceAll"), [unlabeled(base)]), nil)
         }
         var labels = ""
         for b in bounds {

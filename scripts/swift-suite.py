@@ -201,6 +201,8 @@ class Chunk:
         self.uses.update(re.findall(r"(?:[-+*/%<>=!&|^~?.]|[^\w\s\x00-\x7f])+|[^\w\s\x00-\x7f]+", code))
         self.uses.update(re.findall(r"[^\w\s\x00-\x7f]+", code))
         self.is_decl = bool(self.names or self.extends)
+        # (`let _ = x` declares nothing that others use.)
+        self.names.discard("_")
 
 
 def chunks(src):

@@ -110,6 +110,14 @@ impl Checker {
         args: &mut Vec<Arg>,
         at: Span,
     ) -> Option<ExprKind> {
+        if name == "joined" && t.array_elem().is_some_and(|e| self.is_substring(e)) {
+            let mut e =
+                Expr::new(ExprKind::Checked(Box::new(std::mem::replace(recv, Expr::new(ExprKind::Nil, at)))), at);
+            e.ty = t;
+            let mut all = vec![Arg { label: None, value: e }];
+            all.append(args);
+            return Some(library_call("__tsJoinedText".into(), all, at));
+        }
         // An array of strings makes a string.
         if name == "joined" && t.array_elem() == Some(Type::String) {
             return None;
@@ -134,6 +142,15 @@ impl Checker {
         let mut all = vec![Arg { label: None, value: first }];
         all.append(args);
         Some(library_call(function, all, at))
+    }
+
+    /// Whether the library has a function for a member `name` of `t`.
+    pub(super) fn library_has_member(&self, t: Type, name: &str) -> bool {
+        self.library_prefixes(t).iter().any(|p| {
+            [format!("__{p}_{name}"), format!("__{p}_get_{name}")]
+                .iter()
+                .any(|f| self.generic_funcs.contains_key(f) || self.funcs_named(f).next().is_some())
+        })
     }
 
     /// Whether `id` stands for a built-in type to which the library gives a

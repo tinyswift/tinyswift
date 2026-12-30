@@ -952,7 +952,7 @@ final class Resolver {
     func resolvedTypeName(_ name: String, _ place: Int) throws -> String {
         let (first, rest) = splitFirstDot(name)
         if !rest.isEmpty {
-            try moduleMember(first, place, rest.split(separator: ".")[0], place)
+            try moduleMember(first, place, String(rest.split(separator: ".")[0]), place)
         }
         let real = (try find(first, place, true) ?? first) + rest
         // A nested type named inside the type around it.

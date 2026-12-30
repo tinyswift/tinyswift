@@ -534,7 +534,7 @@ let bufferNames = [
 // `Collection` and the library's protocols that refine it.
 let collectionProtocols = [
     "Collection", "BidirectionalCollection", "RandomAccessCollection", "MutableCollection",
-    "RangeReplaceableCollection",
+    "RangeReplaceableCollection", "StringProtocol",
 ]
 
 struct FuncDecl {
@@ -743,7 +743,7 @@ struct EnumDecl {
 
 struct PropReq {
     var name: String
-    let type: TypeRef
+    var type: TypeRef
     let settable: Bool
     let isStatic: Bool
     var at = noPlace
@@ -1052,6 +1052,10 @@ func replacedNames(_ t: TypeRef, _ map: Chosen) -> TypeRef {
     switch t.kind {
     case .name(let n):
         let (first, rest) = memberPath(n)
+        // (`Self.Item` can be in there itself.)
+        if !rest.isEmpty, let to = chosen(map, n) {
+            return TypeRef(kind: to.kind, at: t.at, namesAt: to.namesAt, primary: to.primary, end: t.end)
+        }
         // (A stand-in is replaced already; two `some P` have the same name
         // in there.)
         guard let to = chosen(map, first), !isMarked(rest) else {
@@ -1069,6 +1073,9 @@ func replacedNames(_ t: TypeRef, _ map: Chosen) -> TypeRef {
     case .array(let a):
         kind = .array(replacedNames(a, map))
     case .member(let a, let m):
+        if case .name(let n) = a.kind, let to = chosen(map, n + "." + m) {
+            return TypeRef(kind: to.kind, at: t.at, namesAt: to.namesAt, primary: to.primary, end: t.end)
+        }
         kind = .member(replacedNames(a, map), m)
     case .dict(let k, let v):
         kind = .dict(replacedNames(k, map), replacedNames(v, map))
@@ -1078,6 +1085,14 @@ func replacedNames(_ t: TypeRef, _ map: Chosen) -> TypeRef {
         kind = .function(ps.map { replacedNames($0, map) }, replacedNames(r, map), effects)
     case .generic(let n, let args):
         kind = .generic(n, args.map { replacedNames($0, map) })
+    case .existential(let ps) where !t.primary.isEmpty:
+        var out = TypeRef(kind: .existential(ps), at: t.at, namesAt: t.namesAt, end: t.end)
+        for r in t.primary {
+            if case .same(let a, let at, let x) = r {
+                out.primary.append(.same(a, at, replacedNames(x, map)))
+            }
+        }
+        return out
     case .opaque, .existential:
         return t
     }
@@ -1292,9 +1307,21 @@ func parseTokens(
     }
 }
 
+// Modifiers the parser drops: they are about code that can be replaced
+// while the program runs, constants, and how `self` is passed.
+let noOpModifiers = ["dynamic", "_const", "__consuming"]
+
+// Other names of types, most of them those of C.
+let typeNames = [
+    "Float32": "Float", "Float64": "Double", "CBool": "Bool", "CDouble": "Double", "CFloat": "Float", "CInt": "Int32",
+    "CLong": "Int", "CLongLong": "Int64", "CShort": "Int16", "CSignedChar": "Int8", "CUnsignedChar": "UInt8",
+    "CUnsignedInt": "UInt32", "CUnsignedLong": "UInt", "CUnsignedLongLong": "UInt64", "CUnsignedShort": "UInt16",
+]
+
 // Attributes the parser drops, as in the Rust parser.
 let noOpAttributes = [
-    "@dynamicMemberLookup", "@MainActor", "@Sendable", "@preconcurrency", "@discardableResult", "@inlinable", "@usableFromInline", "@frozen",
+    "@concurrent", "@_eagerMove", "@_noEagerMove", "@_borrowed", "@_nonoverride", "@_weakLinked",
+    "@dynamicCallable", "@dynamicMemberLookup", "@MainActor", "@Sendable", "@preconcurrency", "@discardableResult", "@inlinable", "@usableFromInline", "@frozen",
     "@inline", "@safe", "@unsafe", "@rethrows", "@_alwaysEmitIntoClient",
     "@_inheritActorContext", "@_implicitSelfCapture", "@_assemblyVision", "@_fixed_layout", "@_transparent",
     "@_marker", "@_disfavoredOverload", "@_spi",
@@ -1462,7 +1489,10 @@ func dropAccessModifiers(_ tokens: [Token]) -> [Token] {
             continue
         }
         // Methods do not change the value unless they say so.
-        if modifier == "nonmutating" && i + 1 < tokens.count && isPunctToken(tokens[i + 1], "func") {
+        if i + 1 < tokens.count,
+            (modifier == "nonmutating" && isPunctToken(tokens[i + 1], "func"))
+            || (noOpModifiers.contains(modifier) && continuesDecl(tokens[i + 1]))
+        {
             newline = newline || t.newlineBefore
             i += 1
             continue
@@ -1486,7 +1516,17 @@ func dropAccessModifiers(_ tokens: [Token]) -> [Token] {
             i = m.next
             continue
         }
-        out.append(Token(tok: t.tok, newlineBefore: t.newlineBefore || newline, spaceBefore: t.spaceBefore,
+        var tok = t.tok
+        if let name = typeNames[modifier], declared[modifier] == nil {
+            var member = false
+            if let last = out.last, isPunctToken(last, ".") {
+                member = true
+            }
+            if !member {
+                tok = .ident(name)
+            }
+        }
+        out.append(Token(tok: tok, newlineBefore: t.newlineBefore || newline, spaceBefore: t.spaceBefore,
             at: t.at, end: t.end, mainActor: t.mainActor || marks[i] != nil))
         newline = false
         i += 1
@@ -2190,6 +2230,10 @@ struct Parser {
     var moduleImports: [String] = []
     var moduleImportsAt: [Int] = []
     var jumps = JumpContext()
+    // In a `_read` or `_modify` accessor: "read" or "modify", and where its
+    // `yield`s start.
+    var yielding = ""
+    var yieldsAt: [Int] = []
     var sawDiscard = false
     var sawReplacedSelf = false
     // The type whose body is being parsed, and whether it is generic.
@@ -2633,7 +2677,7 @@ struct Parser {
             // `copy x` is `x`: values are copied where they need to be.
             _ = bump()
             return try postfix()
-        } else if isIdent("consume") && !identAt(1).isEmpty {
+        } else if isIdent("consume") && (!identAt(1).isEmpty || isPunctAt(1, "self")) && !toks[pos + 1].newlineBefore {
             _ = bump()
             return .consume(try postfix())
         } else {
@@ -2883,6 +2927,8 @@ struct Parser {
                     callee = .method(base, name)
                 case .name(let name):
                     callee = .name(name)
+                case .implicitMember(let name):
+                    callee = .implicit(name)
                 default:
                     break
                 }
@@ -3292,15 +3338,12 @@ struct Parser {
         return unsafe ? "unsafe" : "nonisolated"
     }
 
-    mutating func protocolList() throws -> [String] {
-        var same: [AssocReq] = []
+    mutating func protocolList(_ same: inout [AssocReq]) throws -> [String] {
         let out = try constraintList("", &same)
-        if case .same(_, let at, _)? = same.first {
-            throw ParseError(
-                message: "protocols with primary associated types are not supported here yet", at: at)
-        }
-        if case .inherits(_, let at, let t)? = same.first, case .generic(let name, _) = t.kind {
-            throw ParseError(message: "'\(name)<...>' is not supported as a constraint here yet", at: at)
+        for r in same {
+            if case .inherits(_, let at, let t) = r, case .generic(let name, _) = t.kind {
+                throw ParseError(message: "'\(name)<...>' is not supported as a constraint here yet", at: at)
+            }
         }
         return out
     }
@@ -3569,7 +3612,7 @@ struct Parser {
             let any = isIdent("any")
             _ = bump()
             var same: [AssocReq] = []
-            let protocols = any ? try protocolList() : try constraintList("", &same)
+            let protocols = any ? try protocolList(&same) : try constraintList("", &same)
             t = any ? .existential(protocols) : .opaque(protocols)
             t.namesAt = namesAt
             t.primary = same
@@ -3650,13 +3693,15 @@ struct Parser {
                 if let all = try several(full, "", &same) {
                     t = .existential(all)
                     t.namesAt = all.map { _ in start }
+                    t.primary = same
                     return try postfixType(t.placed(start, end: lastEnd()), start)
                 }
                 // `P & Q` is `any P & Q`.
                 if isPunct("&") && !identAt(1).isEmpty {
                     pos -= 1
-                    t = .existential(try protocolList())
+                    t = .existential(try protocolList(&same))
                     t.namesAt = namesAt
+                    t.primary = same
                     return t.placed(start, end: lastEnd())
                 }
                 // `String.Index` is the library's `__StringIndex`.
@@ -3897,6 +3942,8 @@ struct Parser {
         var item: Item? = nil
         if isPunct("struct") {
             item = .typeDecl(try structDecl())
+        } else if isPunct("func") {
+            item = .function(try funcDecl())
         } else if atEnum() {
             item = .enumDecl(try enumDecl())
         } else if isIdent("typealias") {
@@ -3925,6 +3972,7 @@ struct Parser {
         let next = isIdent("final") || isIdent("indirect") ? 1 : 0
         return isMarked(identAt(next + 1))
             && (isPunctAt(next, "struct") || isPunctAt(next, "enum")
+                || (isPunctAt(next, "func") && isLocalName(identAt(next + 1)))
                 || ["class", "actor", "protocol", "typealias"].contains(identAt(next)))
     }
 
@@ -4823,7 +4871,7 @@ struct Parser {
 
     // Whether `get` or `set` is `k` tokens ahead.
     func isAccessor(_ k: Int) -> Bool {
-        return identAt(k) == "get" || identAt(k) == "set"
+        return ["get", "set", "_read", "_modify"].contains(identAt(k))
     }
 
     // The parameters of a subscript, which have no argument label unless one
@@ -4864,6 +4912,46 @@ struct Parser {
         f.generics = generics
     }
 
+    // `lazy var name: T = value` in a function, as a hidden variable and one
+    // with accessors: puts their tokens in its place.
+    mutating func lazyVariable() throws {
+        let from = pos
+        let (at, end) = (here(), token().end)
+        _ = bump()
+        _ = bump()
+        let nameEnd = token().end
+        let name = try identName("variable name")
+        let place = nameAt
+        let (next, nextEnd) = (here(), token().end)
+        var type: [Token] = []
+        if eat(":") {
+            let start = pos
+            _ = try typeRef()
+            type = Array(toks[start..<pos])
+        }
+        try expect("=", "to give the 'lazy' variable its value")
+        let start = pos
+        let (used, spans, later) = (usedParams, unsafeSpans, after)
+        let value = try expr()
+        (usedParams, unsafeSpans, after) = (used, spans, later)
+        if type.isEmpty, let t = valueType(value) {
+            type = typeTokens(t, at, end)
+        }
+        if type.isEmpty {
+            throw ParseError(message: "a 'lazy' variable needs a type annotation here", at: next, end: nextEnd)
+        }
+        let hidden = "ts__lazy_" + name
+        var out = quotedTokens("var \(hidden): (", at, end) + type
+        out += quotedTokens(")? = nil; var", at, end)
+        out.append(nameToken(name, place, nameEnd, space: true))
+        out += quotedTokens(":", at, end) + type
+        out += quotedTokens("{ get { if \(hidden) == nil { let ts__lazyValue:", at, end) + type
+        out += quotedTokens("=", at, end) + Array(toks[start..<pos])
+        out += quotedTokens("; \(hidden) = ts__lazyValue }; return \(hidden)! } set { \(hidden) = newValue } }", at, end)
+        toks.replaceSubrange(from..<pos, with: out)
+        pos = from
+    }
+
     // `lazy var x: T = e` in a class becomes a hidden `T?` property and a
     // computed one, which works the value out when it is first read.
     mutating func lazyProperty(_ inClass: Bool, _ body: inout TypeBody) throws {
@@ -4875,13 +4963,13 @@ struct Parser {
         if !inClass {
             throw ParseError(message: "'lazy' properties are only supported in classes for now", at: start)
         }
-        if !isPunct(":") {
-            throw ParseError(message: "a 'lazy' property needs a type annotation here")
-        }
-        _ = bump()
-        let ty = try typeRef()
+        let (at, atEnd) = (here(), token().end)
+        let given = eat(":") ? try typeRef() : nil
         try expect("=", "to give the 'lazy' property its value")
         let value = try expr()
+        guard let ty = given ?? valueType(value) else {
+            throw ParseError(message: "a 'lazy' property needs a type annotation here", at: at, end: atEnd)
+        }
         let end = lastEnd()
         let slot = Expr.member(.selfRef, "$lazy_" + name).placed(start, end: end)
         let made = Expr.name("$lazyValue").placed(start, end: end)
@@ -5348,7 +5436,7 @@ struct Parser {
         var setterAt = noPlace
         let w = identAt(1)
         let special = w == "get" && (identAt(2) == "async" || identAt(2) == "throws")
-            || (isPunctAt(1, "mutating") || w == "nonmutating" || w == "__consuming") && isAccessor(2)
+            || (isPunctAt(1, "mutating") || w == "nonmutating" || w == "borrowing" || w == "__consuming") && isAccessor(2)
         if isAccessor(1) && (isPunctAt(2, "{") || isPunctAt(2, "(")) || special {
             _ = bump()
             var getter: [Stmt]? = nil
@@ -5363,7 +5451,7 @@ struct Parser {
                     continue
                 }
                 let acc = try identName("'get' or 'set'")
-                if (acc == "nonmutating" || acc == "__consuming") && isAccessor(0) {
+                if (acc == "nonmutating" || acc == "borrowing" || acc == "__consuming") && isAccessor(0) {
                     // The setter does not change the value itself.
                     nonmutating = nonmutating || acc == "nonmutating" && isIdent("set")
                     continue
@@ -5372,8 +5460,24 @@ struct Parser {
                     try getterEffects(&effects)
                     getter = try functionBody()
                     getterEnd = lastPlace()
+                } else if acc == "_read" {
+                    let block = try yieldingBody("read")
+                    if getter == nil {
+                        getter = try settled(block)
+                        getterEnd = lastPlace()
+                    }
+                } else if acc == "_modify" {
+                    let at = nameAt
+                    let block = try yieldingBody("modify")
+                    if setter == nil {
+                        setter = block
+                        setterName = yielded
+                        setterAt = at
+                        setterEnd = lastPlace()
+                    }
                 } else if acc == "set" {
                     setterAt = nameAt
+                    setterName = "newValue"
                     if eat("(") {
                         setterName = try identName("setter parameter name")
                         try expect(")", "after setter parameter")
@@ -6486,6 +6590,12 @@ struct Parser {
         }
         let onTop = atTop
         atTop = false
+        if !onTop && isIdent("lazy") && isPunctAt(1, "var") {
+            try lazyVariable()
+        }
+        if !yielding.isEmpty && isIdent("yield") {
+            return try yieldStmt()
+        }
         if atLocalType() {
             let start = here()
             try localType()
