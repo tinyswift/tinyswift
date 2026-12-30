@@ -1726,7 +1726,7 @@ _ = A().more()
 struct Plain { var x = 0 }
 enum Holder: Hashable { case plain(Plain) }
 
-// hashing with a custom hash(into:): ok
+// hashing with a custom hash function: ok
 struct Mine: Hashable {
     var x = 0
     static func == (a: Mine, b: Mine) -> Bool { a.x == b.x }
