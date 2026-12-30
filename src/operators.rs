@@ -37,6 +37,9 @@ impl Fix {
     }
 }
 
+/// Punctuation that functions cannot be named after.
+const RESERVED: [&str; 4] = ["=", "->", ".", "?"];
+
 /// Whether `name` is an operator's function.
 pub fn is_operator(name: &str) -> bool {
     let op = name.strip_prefix("prefix ").or_else(|| name.strip_prefix("postfix ")).unwrap_or(name);
@@ -465,6 +468,9 @@ fn check(tokens: &[Token], found: &[Found]) -> Result<()> {
         let Tok::Custom(fix, op) = &t.tok else { continue };
         if i == 0 || tokens[i - 1].tok != Tok::Func {
             continue;
+        }
+        if RESERVED.contains(&op.as_str()) {
+            return Err(Diagnostic::error(t.span, "expected identifier in function declaration"));
         }
         let known = |f: Fix| {
             let own: &[&str] = match f {

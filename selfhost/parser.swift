@@ -5082,6 +5082,7 @@ struct Parser {
         let start = here()
         try expect("func")
         let place = here()
+        let placeEnd = toks[pos].end
         let marked = toks[pos].mainActor
         let name = try functionName()
         var generics = try genericParams()
@@ -5103,6 +5104,9 @@ struct Parser {
         if silgen {
         } else if pendingExtern {
             pendingExtern = false
+            if isOperator(name) {
+                throw ParseError(message: "'@_extern(c)' operators are not supported yet", at: place, end: placeEnd)
+            }
             if isPunct("{") {
                 throw ParseError(message: "an '@_extern(c)' function cannot have a body")
             }

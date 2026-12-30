@@ -3823,6 +3823,9 @@ impl Parser {
         if extern_c.as_deref() == Some(SILGEN) && *self.peek() == Tok::LBrace {
             extern_c = None;
         }
+        if extern_c.as_deref().is_some_and(|c| c != SILGEN) && operators::is_operator(&name) {
+            return Err(Diagnostic::error(name_span, "'@_extern(c)' operators are not supported yet"));
+        }
         let body = if let Some(conv) = &extern_c {
             if *self.peek() == Tok::LBrace {
                 return Err(Diagnostic::error(

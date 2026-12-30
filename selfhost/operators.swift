@@ -600,6 +600,9 @@ func checkImplements(_ fix: Fix, _ op: String, _ name: Token, _ found: [FoundOpe
         return knownOperators(f).contains(op) || (f == .infix && op == "~=")
             || found.contains { $0.fix == f && $0.name == op }
     }
+    if op == "=" || op == "->" || op == "." || op == "?" {
+        throw ParseError(message: "expected identifier in function declaration", at: name.at, end: name.end)
+    }
     if known(fix) {
         return
     }
